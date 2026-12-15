@@ -204,7 +204,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .output(output_schema_for::<EditResult>)
         .params(concat!(
             "view: a saved view's id; ",
-            "set: {align?: {bend: number, to: horizontal|vertical} or longest_edge (flat views only, resolve once to ordinary rotation, cannot accompany rotation); scale?, visual_style?, reference_style?, reference_hides_model?, tangent_edges?, line_group?: an ISO 128 line group by its wide line (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (design is refused on a view of a linked design or a flat pattern view) as drawing.view.snapshot's, exploded?, pose?, overlays?, configuration?: as drawing.view.base's: each a value, or null to follow the parent (a base view keeps a scale; a base view's line group follows its sheet's, then its drawing's); reference_shown_percent?; view?: a base view's direction; line?: a section view's cutting line, as drawing.view.section takes it and checked for kind and shape by the same rules, but a line that misses the part is kept, so a drag can cross empty paper (the cut moves; the view stays where it is placed, keeps its letter and looks the new line's arrows' way); place?: {at: [x, y]} or {aligned: n}; linked?: a projected view's display settings all following its parent (true) or all its own, as they are now (false); axonometry?: a pictorial view's, as drawing.view.projected takes it; boundary? or boundary_mm?: a detail view's region, as drawing.view.detail takes it; border?: whether a detail view draws its region's outline round itself; name?: what the view is called wherever the app names it, one line of at most 256 bytes, printed as the view's label's name line when the label has none of its own (\"\" for the name the app gives it)} → {view, changed: [fields], followers: [the views projected from it whose settings changed with it], outside?: [it and the views lined up with it, when it moved or changed size and their boundary leaves the sheet's drawing space or lies over its title block, none moved back in]}. One undo step; ",
+            "set: {align?: {bend: number, to: horizontal|vertical} or longest_edge (flat views only, resolve once to ordinary rotation, cannot accompany rotation); scale?, visual_style?, reference_style?, reference_hides_model?, tangent_edges?, line_group?: an ISO 128 line group by its wide line (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (design is refused on a view of a linked design or a flat pattern view) as drawing.view.snapshot's, exploded?, pose?, overlays?, configuration?: as drawing.view.base's: each a value, or null to follow the parent (a base or flat pattern view's scale follows its sheet's, and it keeps a scale when its sheet has none; a base view's line group follows its sheet's, then its drawing's); reference_shown_percent?; view?: a base view's direction; line?: a section view's cutting line, as drawing.view.section takes it and checked for kind and shape by the same rules, but a line that misses the part is kept, so a drag can cross empty paper (the cut moves; the view stays where it is placed, keeps its letter and looks the new line's arrows' way); place?: {at: [x, y]} or {aligned: n}; linked?: a projected view's display settings all following its parent (true) or all its own, as they are now (false); axonometry?: a pictorial view's, as drawing.view.projected takes it; boundary? or boundary_mm?: a detail view's region, as drawing.view.detail takes it; border?: whether a detail view draws its region's outline round itself; name?: what the view is called wherever the app names it, one line of at most 256 bytes, printed as the view's label's name line when the label has none of its own (\"\" for the name the app gives it)} → {view, changed: [fields], followers: [the views projected from it whose settings changed with it], outside?: [it and the views lined up with it, when it moved or changed size and their boundary leaves the sheet's drawing space or lies over its title block, none moved back in]}. One undo step; ",
             "no model is evaluated, but to check a new source, hide or hide_bodies, a view of another configuration evaluates a copy of the design; ",
             "the design is unchanged.",
         )),
@@ -254,7 +254,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .params(concat!(
             "sheet: id or name; ",
             "view?: as drawing.view.snapshot's (front by default); ",
-            "scale?: \"paper:model\" (default: the largest preset scale at which it keeps the room two rows of dimensions take to the sheet's drawing border and title block, centred where it goes, or 1:1 with nothing to measure; saved either way); ",
+            "scale?: \"paper:model\" (default: the sheet's scale when it has one, which the view then follows, else the largest preset scale at which it keeps the room two rows of dimensions take to the sheet's drawing border and title block, centred where it goes, or 1:1 with nothing to measure, and saved); ",
             "position_mm?: [x, y] for its centre (default the sheet's centre; with its scale fitted, the middle of the room above, below or beside the title block when that holds it at a larger preset); ",
             "visual_style?, reference_style?, reference_hides_model?, reference_shown_percent?, tangent_edges?, source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (as drawing.view.snapshot's), exploded?: \"assembled\" (default) or an exploded view of the design by its name or id, pose?: \"designed\" (default), [{joint: id or name, values: [as joint.drive takes them]}] or {study: id or name, step: a whole step of its timeline}, overlays?: up to 8 other positions, each as pose takes one, drawn over its own in narrow phantom lines (the parts each moves, visible lines only), configuration?: \"active\" (default) or a row of the design's configuration table by its name or id: settings it sets itself (each left out follows the default) → {view, sheet, scale: {text, factor, fitted}, boundary_mm, outside?: [it, when its boundary leaves the sheet's drawing space or lies over its title block]}. A view of the drawing's design. One undo step; ",
             "a view of another configuration evaluates a copy of the design; ",
@@ -269,8 +269,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .params(concat!(
             "parent: a saved view's id; ",
             "side: left, right, above or below, where it sits (the drawing's projection says which side of the model it shows), or above_right, above_left, below_right or below_left for a pictorial view on that diagonal, which shows what its two neighbours show and is never lined up; ",
-            "place?: {at: [x, y]} or {aligned: n} (a side's default: lined up with its parent, its boundary 20 mm past the parent's; a diagonal's: at the point that puts its boundary 20 mm past the parent's on both axes; a diagonal takes {at} only); ",
-            "axonometry?: a pictorial view's (ISO 5456-3): \"isometric\" (default), \"dimetric\" (its depth at half: for a parent of main importance) or {scales: [x, y, depth]}, its parent's paper x, paper y and depth in that proportion (a trimetric view; each squared at most the other two squared together), refused with a side → {view, sheet: its parent's, scale: its parent's, boundary_mm, outside?}. Its scale and display settings follow its parent; ",
+            "place?: {at: [x, y]} or {aligned: n}, n the view centre's own x (left, right) or y (above, below) on the sheet in mm, not a distance from the parent, with a warning when it lands on the other side (a side's default: lined up with its parent, its boundary 20 mm past the parent's; a diagonal's: at the point that puts its boundary 20 mm past the parent's on both axes; a diagonal takes {at} only); ",
+            "axonometry?: a pictorial view's (ISO 5456-3): \"isometric\" (default), \"dimetric\" (its depth at half: for a parent of main importance) or {scales: [x, y, depth]}, its parent's paper x, paper y and depth in that proportion (a trimetric view; each squared at most the other two squared together), refused with a side → {view, sheet: its parent's, scale: its parent's, boundary_mm, outside?, warnings?}. Its scale and display settings follow its parent; ",
             "drawing.view.edit sets its own. No view is made from a pictorial or flat pattern view yet. One undo step; ",
             "a view of another configuration evaluates a copy of the design; ",
             "the design is unchanged.",
@@ -1018,6 +1018,7 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
     {
         return Err(bad(EDIT, format!("view {} has the letter {letter}", ids::encode(holder.id))));
     }
+    let sheet_scale = d.views.get(at).and_then(|view| d.own_scale(view.sheet));
     let Some(view) = d.views.get_mut(at).map(std::sync::Arc::make_mut) else { return Ok(Vec::new()) };
     let before = view.clone();
     let unparented = view.kind.unparented();
@@ -1038,8 +1039,8 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
         own.line_group = (!linked).then_some(resolved.line_group.value);
     }
     if let Some(scale) = set.scale {
-        if let Some(what) = unparented.filter(|_| scale.is_none()) {
-            return Err(bad(EDIT, format!("{what} has no parent to follow: it keeps a scale")));
+        if let Some(what) = unparented.filter(|_| scale.is_none() && sheet_scale.is_none()) {
+            return Err(bad(EDIT, format!("{what} has no parent to follow, and its sheet has no scale: it keeps a scale")));
         }
         own.scale = scale.map(|s| s.0);
     }
@@ -1528,6 +1529,13 @@ fn move_view(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
+/// The scale of the sheet view `id` is on, when it is a base or flat pattern view with none of its own:
+/// the one it would lose on another sheet.
+fn sheet_scale_of(d: &Drawing, id: u64) -> Option<Scale> {
+    let view = d.view(id).filter(|view| view.kind.unparented().is_some() && view.settings.scale.is_none())?;
+    d.own_scale(view.sheet)
+}
+
 fn move_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
     let request: MoveParams = crate::schema::read(MOVE, p)?;
     let id = request.view.0;
@@ -1552,11 +1560,16 @@ fn move_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
             None => from,
         };
         let places = d.places_beside(id, to).map_err(|e| bad(MOVE, e.to_string()))?;
+        // A move resizes nothing: a view at its sheet's scale keeps it as its own.
+        let kept = sheet_scale_of(d, id);
         for (moved, place) in &places {
             if let Some(view) = d.view_index(*moved).and_then(|at| d.views.get_mut(at)) {
                 let view = Arc::make_mut(view);
                 view.sheet = sheet;
                 view.place = *place;
+                if *moved == id && kept.is_some() {
+                    view.settings.scale = kept;
+                }
             }
         }
         d.give_letter(id).map_err(|e| bad(MOVE, e.to_string()))?;
@@ -1665,6 +1678,10 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
                 // it shows.
                 ViewKind::Detail { parent, boundary, border } => {
                     view.kind = ViewKind::Detail { parent: copy_of(*parent).unwrap_or(*parent), boundary: *boundary, border: *border }
+                }
+                // On another sheet, a copy of a view at its sheet's scale keeps that as its own.
+                ViewKind::Base { .. } | ViewKind::Flat { .. } if original.sheet != sheet => {
+                    view.settings.scale = sheet_scale_of(d, *old).or(original.settings.scale);
                 }
                 ViewKind::Base { .. } | ViewKind::Flat { .. } => {}
             }
@@ -1803,13 +1820,15 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
         rotation: 0.0,
         name: String::new(),
     };
-    // The record's rules first, at 1:1 unless a scale is given, so a bad direction, percent or place
+    // On a sheet with a scale, a view given none follows it, and nothing is fitted.
+    let follows = view.settings.scale.is_none() && record.own_scale(sheet).is_some();
+    // The record's rules first, at 1:1 unless it has a scale, so a bad direction, percent or place
     // is refused as the record says; then what it shows; then the fitted scale, which is saved. With
     // nothing to measure, 1:1.
     let one = Scale::new(1.0, 1.0).map_err(|e| bad(BASE, e.to_string()))?;
     let mut staged = Drawing::clone(&record);
     staged.add_views([Arc::new(View {
-        settings: ViewOverrides { scale: view.settings.scale.or(Some(one)), ..view.settings.clone() },
+        settings: ViewOverrides { scale: view.settings.scale.or((!follows).then_some(one)), ..view.settings.clone() },
         ..view.clone()
     })]);
     staged.validate().map_err(|e| bad(BASE, e.to_string()))?;
@@ -1820,7 +1839,7 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
     check_bodies(&shown, view.settings.hide_bodies.as_deref().unwrap_or_default(), &[], BASE)?;
     check_shows_bodies(&shown, &resolved, BASE)?;
     let mut fitted = false;
-    if view.settings.scale.is_none() {
+    if view.settings.scale.is_none() && !follows {
         let room = Room::on(crate::drawing_view::sheet(&staged, sheet, BASE)?, BASE)?;
         // Fitted to the box it is placed by, its overlays included.
         let drawn = crate::drawing_view::DrawnView::new(s, resolved.clone());
@@ -1890,11 +1909,36 @@ fn projected(s: &mut Session, p: &Value) -> Result<Value> {
             Beside::Diagonal(_) => ViewPlace::At([centre.x, centre.y]),
         };
     }
+    // A view lined up on the wrong side of its parent reads as the other projection (#32894).
+    let warning = match (beside, view.place) {
+        (Beside::Side(side), ViewPlace::Aligned(along)) if request.place.is_some() => wrong_side(side, along, side.along(parent_centre)),
+        _ => None,
+    };
     s.edit_drawing(PROJECTED, |d| {
         d.add_views([Arc::new(view)]);
         d.give_letter(id).map_err(|e| bad(PROJECTED, e.to_string()))
     })?;
-    created(s, PROJECTED, id, false)
+    let mut reply = created(s, PROJECTED, id, false)?;
+    if let Some(warning) = warning {
+        reply["warnings"] = json!([warning]);
+    }
+    Ok(reply)
+}
+
+/// The warning when a view asked for on `side` is lined up at `along`, on or past its parent's
+/// centre `parent` the other way; `along` is a place on the sheet, not a distance from the parent.
+fn wrong_side(side: ProjectedSide, along: f64, parent: f64) -> Option<String> {
+    let (past, axis, asked) = match side {
+        ProjectedSide::Right => (along > parent, "x", "right of"),
+        ProjectedSide::Left => (along < parent, "x", "left of"),
+        ProjectedSide::Above => (along > parent, "y", "above"),
+        ProjectedSide::Below => (along < parent, "y", "below"),
+    };
+    (!past).then(|| {
+        format!(
+            "`place.aligned` is the view centre's {axis} on the sheet, not a distance from its parent: {along} mm doesn't put it {asked} its parent, whose centre is at {axis} {parent} mm"
+        )
+    })
 }
 
 fn auxiliary(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2977,6 +3021,7 @@ fn created_at(s: &Session, cmd: &str, id: u64, fitted: bool, placed: OnSheet) ->
         boundary_mm: BoxResult { min: placed.boundary.min.into(), max: placed.boundary.max.into() },
         letter,
         outside: outside_results(outside),
+        warnings: Vec::new(),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))

@@ -747,6 +747,7 @@ mod imp {
         guard(what, || {
             let shaft =
                 if matches!(input, BlendInput::Round) && native_cylinder_rims(body, edges) { smlib_round_shaft_copy_ordered(body)? } else { None };
+            let own_form = shaft.is_none();
             let (sb, order) = match shaft {
                 Some((shaft, order)) => (std::sync::Arc::new(shaft), order),
                 None => smlib_operand_ordered(body)?,
@@ -757,7 +758,12 @@ mod imp {
             };
             let edge_ids = smlib_edges_for_blend(edges, order.as_ref());
             let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
-            let (r, extra) = op(&tagged, edge_ids.as_deref()).map_err(|e| crate::failure::translated(e, |e| match e {
+            // The body's own SMLib form passed its whole check (its feature's end check, kept with
+            // its record): the blend takes it as checked rather than checking it again. Only a
+            // pass is told, and only of the form the check was of (not a shaft's copy).
+            let checked = own_form && crate::validation::known_now(body).is_some_and(|c| c.is_valid());
+            let blended = if checked { tagged.with_input_checked(|| op(&tagged, edge_ids.as_deref())) } else { op(&tagged, edge_ids.as_deref()) };
+            let (r, extra) = blended.map_err(|e| crate::failure::translated(e, |e| match e {
                 SmError::Unsupported => super::unsupported(&format!("this {what}, which SMLib cannot build exactly")),
                 SmError::Refused(solidcore_ops::Error::EdgeNotBlendable { reason: solidcore_ops::Unblendable::NotTwoFaces, .. }) => {
                     KernelError::Invalid("This open rim belongs to only one face. Pick an edge shared by two faces, or thicken the surface first.".into())
@@ -1011,7 +1017,7 @@ mod imp {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use cad_geom::det::DetMath;
-    use solidcore_record::Vec3;
+    use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
     use super::*;
     use crate::history::{Change, FaceOrigin};
@@ -1232,6 +1238,47 @@ mod tests {
         let added = volume(&built) - clear_vol;
         assert!((added - expected_added).abs() < 1e-3, "added={added:.6} vs expected={expected_added:.6}");
         assert_eq!(built.classify_point(Vec3::new(0.0, -25.05, 16.0)).unwrap(), crate::PointClass::Outside);
+    }
+
+    /// #31899: the same boss on a truncated cone, top radius 25, base radius 30 (its wall leans in
+    /// over the top) or 22 (out). A blend of its foot wider than the 1 mm to the rim is trimmed by
+    /// the cone continued past the rim. Each volume is the cone's and the boss's plus, over the
+    /// height `u`, the integral of the circle the blend reaches to as far as it lies over the
+    /// continued cone, less the boss's circle (by quadrature).
+    #[test]
+    fn a_boss_foot_blend_wider_than_the_room_to_a_cones_rim_is_trimmed_by_the_cone() {
+        let on_cone = |radius: f64| {
+            let section = [Vec2::ZERO, Vec2::new(radius, 0.0), Vec2::new(25.0, 15.0), Vec2::new(0.0, 15.0)];
+            let region = Region2 { outer: Loop2::polygon(&section), holes: vec![] };
+            let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+            let cone = crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().pop().unwrap();
+            let boss = crate::cylinder(Vec3::new(0.0, -6.5, 15.0), Vec3::new(0.0, 0.0, 1.0), 17.5, 25.0).unwrap();
+            crate::boolean(&cone, &boss, crate::BoolOp::Union).unwrap().unwrap()
+        };
+        let foot = [Vec3::new(17.5, -6.5, 15.0)];
+        // the cone's base radius, the size, the volume with a chamfer and with a round (none: the
+        // round that passes this cone's rim by so little is still refused)
+        let rows = [
+            (30.0, 1.2, 59869.2416, None),
+            (30.0, 1.5, 59913.9686, None),
+            (30.0, 2.0, 60007.0212, Some(59884.1369)),
+            (30.0, 3.0, 60255.7005, Some(59999.5833)),
+            (22.0, 1.2, 50193.2122, Some(50146.8242)),
+            (22.0, 1.5, 50238.6151, Some(50166.3340)),
+            (22.0, 2.0, 50335.1806, Some(50208.2325)),
+            (22.0, 3.0, 50603.8585, Some(50325.9537)),
+        ];
+        for (radius, size, chamfered, rounded) in rows {
+            let body = on_cone(radius);
+            let kinds = [("chamfer", Kind::Chamfer, Some(chamfered)), ("fillet", Kind::Round(FilletTurn::Mitre), rounded)];
+            for (name, kind, want) in kinds {
+                let Some(want) = want else { continue };
+                let built = imp::blend(&body, name, kind, &foot, &[size]).unwrap_or_else(|e| panic!("{name} {size} on {radius}: {e:?}"));
+                assert!(built.validity().is_empty(), "{name} {size} on {radius}: {:?}", built.validity());
+                let got = volume(&built);
+                assert!((got - want).abs() < 1e-3, "{name} {size} on {radius}: {got} vs {want}");
+            }
+        }
     }
 
     /// A fixed-angle chamfer's refusal identifies the edge, limiting top face and first
