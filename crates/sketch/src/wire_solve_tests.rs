@@ -1671,3 +1671,67 @@ fn fillet_allows_corner_when_line_has_unpinned_infinite_tangent() {
     sk.add_wire_constraint(k).unwrap();
     sk.fillet_drawn_lines(&a, &b, 1.0).unwrap();
 }
+
+#[test]
+fn midpoint_break_target_is_refused_without_changing_the_sketch() {
+    let mut sk = Sketch::new();
+    let l = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    let q = sk.add_drawn_wire_in(&[v(5.0, 0.0, 0.0)], WireSpace::Component).unwrap();
+    sk.add_wire_constraint(WireConstraintKind::Midpoint { p: sk.wire_point(&q).unwrap(), line: l.clone() }).unwrap();
+    let before = sk.clone();
+    let err = sk.break_drawn_wire(&l, &[v(8.0, 0.0, 0.0)]).unwrap_err();
+    assert!(err.to_string().contains("midpoint"));
+    assert_eq!(sk, before);
+}
+
+#[test]
+fn midpoint_trim_drops_the_relation_and_uses_its_point_as_a_boundary() {
+    let mut sk = Sketch::new();
+    let l = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    let held = sk.add_drawn_wire_in(&[v(5.0, 0.0, 0.0)], WireSpace::Component).unwrap();
+    // Ink is excluded from geometric intersections; the relation still supplies a boundary.
+    sk.wires.iter_mut().find(|w| w.id == held).unwrap().ink_diameter = Some(1.0);
+    let p = sk.point_operand(&held).unwrap();
+    sk.add_wire_constraint(WireConstraintKind::Midpoint { p, line: l.clone() }).unwrap();
+    let frame = crate::WireFrame::identity(sk.frame.0);
+    sk.trim_drawn_wire(&l, &frame, crate::WirePick::World(v(9.0, 0.0, 0.0))).unwrap();
+    // Removing the right half leaves [0,5], while the held point stays at the old midpoint 5.
+    assert!(close(at(&sk, &format!("{l}.start")), v(0.0, 0.0, 0.0)));
+    assert!(close(at(&sk, &format!("{l}.end")), v(5.0, 0.0, 0.0)));
+    assert!(sk.wire_constraints.is_empty());
+    assert!(close(at(&sk, &held), v(5.0, 0.0, 0.0)));
+}
+
+#[test]
+fn midpoint_extend_releases_the_moved_line_or_arc_end() {
+    for arc in [false, true] {
+        let mut sk = Sketch::new();
+        let w = if arc {
+            sk.add_drawn_arc_in(&[v(0.0, 0.0, 0.0), v(5.0, 5.0, 0.0), v(10.0, 0.0, 0.0)], WireSpace::Component).unwrap()
+        } else {
+            line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0))
+        };
+        let target = line(&mut sk, v(10.0, -2.0, 0.0), v(10.0, 2.0, 0.0));
+        sk.add_wire_constraint(WireConstraintKind::Midpoint {
+            p: sk.wire_point(&format!("{w}.end")).unwrap(), line: target,
+        }).unwrap();
+        let frame = crate::WireFrame::identity(sk.frame.0);
+        sk.extend_drawn_wire(&w, &frame, crate::WirePick::World(v(10.0, 0.0, 0.0))).unwrap();
+        assert!(sk.wire_constraints.is_empty());
+        assert!(!close(at(&sk, &format!("{w}.end")), v(10.0, 0.0, 0.0)));
+    }
+}
+
+#[test]
+fn midpoint_planar_endpoint_alias_resolves_to_the_shared_point() {
+    let mut sk = Sketch::new();
+    sk.add_line(cad_values::Vec2::new(0.0, 0.0), cad_values::Vec2::new(5.0, 0.0), None, None, Some("l1")).unwrap();
+    let shared = sk.resolve_point("l1.end").unwrap();
+    sk.add_line(cad_values::Vec2::new(5.0, 0.0), cad_values::Vec2::new(5.0, 4.0), Some(shared), None, Some("l2")).unwrap();
+    let p = sk.point_operand("l2.start").unwrap();
+    assert_eq!(p, sk.point_operand("l1.end").unwrap());
+    let l = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    sk.add_wire_constraint(WireConstraintKind::Midpoint { p, line: l }).unwrap();
+    assert!(sk.solve_wires(None).ok);
+    assert_eq!(sk.point_by_ref("l2.start").unwrap().pos, cad_values::Vec2::new(5.0, 0.0));
+}

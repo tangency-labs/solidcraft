@@ -818,6 +818,16 @@ impl Sketch {
         }
         let last_index = w.fit.len() - 1;
         let is_arc = matches!(shape, Shape::Arc(..));
+        for c in &self.wire_constraints {
+            if let WireConstraintKind::Midpoint { line, .. } = &c.kind
+                && line == id
+            {
+                return Err(SketchError::Invalid(format!(
+                    "3D constraint {} holds a point at the midpoint of `{id}`: delete it to break the line",
+                    c.id
+                )));
+            }
+        }
         // The constraints as they will be: those on the curve's end move to the last piece.
         let mut ids = vec![id.to_string()];
         for _ in 1..pieces.len() {

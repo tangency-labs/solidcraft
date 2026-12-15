@@ -1021,7 +1021,10 @@ impl Sketch {
         if let Some(p) = self.wire_point(r) {
             return Some(p);
         }
-        if self.linked_wire(r).is_some_and(|w| w.pts.len() == 1) || self.point_index(r).is_some() {
+        if let Some(point) = self.point_by_ref(r) {
+            return Some(WirePoint { wire: point.id.clone(), index: 0 });
+        }
+        if self.linked_wire(r).is_some_and(|w| w.pts.len() == 1) {
             return Some(WirePoint { wire: r.to_string(), index: 0 });
         }
         let (id, role) = r.rsplit_once('.')?;
