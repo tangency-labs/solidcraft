@@ -5922,4 +5922,125 @@ mod tests {
         assert!(boundary_lies_on_quadric(&frustum, BoxSide::VMin, 0.0, &cyl(25.0), 1e-5).unwrap());
         assert!(!boundary_lies_on_quadric(&frustum, BoxSide::VMin, 3.0, &cyl(28.0), 1e-5).unwrap());
     }
+
+    /// #33140: an offset inset past both principal radii has `(1 - d k1) < 0` and
+    /// `(1 - d k2) < 0`, so their product `Q = (1 - d k1)(1 - d k2)` turns positive again
+    /// while the offset sheet is inverted inside out. Both general and pole-factored
+    /// regularity proofs must refuse it as folding (naming the smallest principal radius)
+    /// rather than certifying it regular, while outward and sub-radius offsets stay regular.
+    #[test]
+    fn issue_33140_inset_past_both_principal_radii_is_not_certified_regular() {
+        let k = Kernel::default();
+        let b = Binomials::new();
+        let pt = |x: f64, y: f64, z: f64, w: f64| CPoint::new(x * w, y * w, z * w, w);
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+
+        // Synthetic doubly-inverted form: d k1 = d k2 = 2, X = 1 ->
+        // q0 = 1 + 4 = 5, q1 = 4, Q = 5 - 4 = +1 > 0, but 2 X^3 - q1 = -2 < 0.
+        let inverted = RegularityForms {
+            q0: Bounded::exact(Bernstein2::constant(5.0)),
+            q1: Bounded::exact(Bernstein2::constant(4.0)),
+            x2: Bounded::exact(Bernstein2::constant(1.0)),
+            pole_factored: false,
+        };
+        assert!(
+            !inverted.certified(&b).unwrap(),
+            "doubly-inverted regularity form must not certify as regular"
+        );
+
+        // 1. Exact rational biquadratic octant of a sphere of radius R = 5 (outward normal
+        //    S_u x S_v points away from origin, so inset is d < 0, outward is d > 0).
+        //    Pole at v = 1 exercises RegularityForms::new_pole.
+        let r = 5.0_f64;
+        let horiz = [(1.0, 0.0, 1.0), (1.0, 1.0, c), (0.0, 1.0, 1.0)];
+        let merid = [(1.0, 0.0, 1.0), (1.0, 1.0, c), (0.0, 1.0, 1.0)];
+        let sphere_net: Vec<Vec<CPoint>> = horiz
+            .iter()
+            .map(|&(hx, hy, hw)| {
+                merid
+                    .iter()
+                    .map(|&(mr, mz, mw)| pt(r * hx * mr, r * hy * mr, r * mz, hw * mw))
+                    .collect()
+            })
+            .collect();
+        let quad_knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let polar_octant =
+            Nurb::new(sphere_net, 2, 2, quad_knots.clone(), quad_knots.clone()).unwrap();
+
+        // Check orientation: outward offset (+10) and sub-radius inset (-2) are regular;
+        // inset past both principal radii (-10 = -2R) must fold with largest ~ R = 5.
+        assert_eq!(
+            certify_regular(&k, &polar_octant, 10.0, None).unwrap(),
+            Regularity::Regular
+        );
+        assert_eq!(
+            certify_regular(&k, &polar_octant, -2.0, None).unwrap(),
+            Regularity::Regular
+        );
+        match certify_regular(&k, &polar_octant, -10.0, None).unwrap() {
+            Regularity::Folds { largest, .. } => {
+                assert!((largest - r).abs() < 1e-6, "polar octant largest={largest}");
+            }
+            other => panic!("polar octant inset -10 (2R) expected Folds, got {other:?}"),
+        }
+
+        // 2. Non-polar sub-patch of the same sphere (v in [0, 0.5], no pole): exercises the
+        //    general RegularityForms::new path.
+        let sub_box = Some([0.0, 1.0, 0.0, 0.5]);
+        assert_eq!(
+            certify_regular(&k, &polar_octant, 10.0, sub_box).unwrap(),
+            Regularity::Regular
+        );
+        assert_eq!(
+            certify_regular(&k, &polar_octant, -2.0, sub_box).unwrap(),
+            Regularity::Regular
+        );
+        match certify_regular(&k, &polar_octant, -10.0, sub_box).unwrap() {
+            Regularity::Folds { largest, .. } => {
+                assert!((largest - r).abs() < 1e-6, "non-polar sphere largest={largest}");
+            }
+            other => panic!("non-polar sphere inset -10 (2R) expected Folds, got {other:?}"),
+        }
+
+        // 3. Polynomial dome z = -(x^2 / 4 + y^2 / 10) over [-0.5, 0.5]^2: principal radii
+        //    at the apex are R1 = 2 and R2 = 5 (outward normal +Z, so inset is d < 0).
+        //    Singly inverted (-3: R1 < |d| < R2) and doubly inverted (-10: |d| > R2) must
+        //    both report Folds with largest ~ R1 = 2; outward (+10) and inset (-1) stay Regular.
+        let xs = [-0.5_f64, 0.0, 0.5];
+        let ys = [-0.5_f64, 0.0, 0.5];
+        // For quadratic f(x) = -a x^2 on [-h, h], Bezier control values are [-a h^2, +a h^2, -a h^2].
+        let bz = |h: f64, a: f64| [-a * h * h, a * h * h, -a * h * h];
+        let zx = bz(0.5, 0.25);
+        let zy = bz(0.5, 0.10);
+        let dome_net: Vec<Vec<CPoint>> = xs
+            .iter()
+            .zip(zx.iter())
+            .map(|(&x, &zxi)| {
+                ys.iter()
+                    .zip(zy.iter())
+                    .map(|(&y, &zyj)| pt(x, y, zxi + zyj, 1.0))
+                    .collect()
+            })
+            .collect();
+        let dome = Nurb::new(dome_net, 2, 2, quad_knots.clone(), quad_knots).unwrap();
+        assert_eq!(
+            certify_regular(&k, &dome, 10.0, None).unwrap(),
+            Regularity::Regular
+        );
+        assert_eq!(
+            certify_regular(&k, &dome, -1.0, None).unwrap(),
+            Regularity::Regular
+        );
+        for d in [-3.0, -10.0] {
+            match certify_regular(&k, &dome, d, None).unwrap() {
+                Regularity::Folds { largest, .. } => {
+                    assert!(
+                        (largest - 2.0).abs() < 1e-4,
+                        "dome d={d} expected largest ~ 2.0, got {largest}"
+                    );
+                }
+                other => panic!("dome d={d} expected Folds, got {other:?}"),
+            }
+        }
+    }
 }
