@@ -190,23 +190,29 @@ impl Sketch {
         self.constraints.iter().any(|c| c.driven && matches!(&c.kind, ConstraintKind::OffsetDistance { output, .. } if offset.owns_output(output)))
     }
 
-    /// Whether a driving dimension reads an output of offset `index`, a chain of lines and arcs
-    /// (#32863): the length of an offset side, say. Its outputs are then unknowns of the solve,
+    /// Whether a driving dimension of offset `index`'s own geometry reads an output of it, a
+    /// chain of lines and arcs (#32863): the length of an offset side, say. Its outputs are then unknowns of the solve,
     /// kept one offset of their sources at the offset's distance, so the dimension moves the
     /// sources with them. Held in place, as an offset's outputs otherwise are, they could only
     /// refuse it.
     pub(crate) fn offset_is_dimensioned(&self, index: usize) -> bool {
         let Some(offset) = self.offsets.get(index).filter(|o| o.topology.is_none()) else { return false };
+        // The dimension is the offset's own: it reads an output, and everything it reads is an
+        // output or a source of this offset (a side's length, the gap between two sides). One
+        // that reads other geometry too (a free point to an offset side) moves that geometry
+        // against the outputs held in place, as before, and leaves the sources as drawn.
+        let ends = |curve: &crate::Curve, p: usize| matches!(curve.kind, CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } if a == p || b == p);
+        let is_output = |curve: &crate::Curve| offset.outputs.contains(&curve.id);
+        let is_source = |curve: &crate::Curve| offset.sources.iter().any(|(id, _)| *id == curve.id);
         let reads = |c: &crate::Constraint| {
             let (points, curves) = c.kind.indices();
-            let output = |k: usize| self.curves.get(k).is_some_and(|curve| offset.outputs.contains(&curve.id));
-            curves.iter().any(|k| output(*k))
-                || points.iter().any(|p| {
-                    self.curves.iter().any(|curve| {
-                        offset.outputs.contains(&curve.id)
-                            && matches!(curve.kind, CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } if a == *p || b == *p)
-                    })
-                })
+            let on = |own: &dyn Fn(&crate::Curve) -> bool| {
+                curves.iter().any(|k| self.curves.get(*k).is_some_and(own))
+                    || points.iter().any(|p| self.curves.iter().any(|curve| own(curve) && ends(curve, *p)))
+            };
+            let within = curves.iter().all(|k| self.curves.get(*k).is_some_and(|curve| is_output(curve) || is_source(curve)))
+                && points.iter().all(|p| self.curves.iter().any(|curve| (is_output(curve) || is_source(curve)) && ends(curve, *p)));
+            on(&is_output) && within
         };
         let dimensioned = self.constraints.iter().any(|c| {
             !c.driven

@@ -5467,6 +5467,38 @@ fn an_offsets_distance_turns_driven_and_other_constraints_set_it() {
     assert!(e.contains("over-constrain"), "{e}");
 }
 
+/// The same rectangle with its height free and a free point above it, dimensioned 40 from the
+/// offset's top side (review of #32877): the point moves and the rectangle stays as drawn, 94
+/// high, as before #32863's fix. Only a dimension of the offset's own geometry moves its source.
+#[test]
+fn a_point_dimensioned_to_an_offset_side_moves_and_the_source_keeps_its_size() {
+    let len = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        let c = sk.curves.iter().find(|c| c.id == id).unwrap();
+        let solidcraft_sketch::CurveKind::Line { a, b } = c.kind else { panic!("{id} is a line") };
+        sk.point(a).unwrap().dist(sk.point(b).unwrap())
+    };
+    // the offset's horizontal sides: the point is 40 from the one dimensioned afterwards
+    for side in ["l7", "l9"] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [32.5, 47]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 65}));
+        run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": 4, "side": "inside"}));
+        let p = run(&mut s, "sketch.point", json!({"point": [0, 80]}))["point"].as_str().unwrap().to_owned();
+        let at = |s: &Session| {
+            let sk = sketch(s);
+            sk.point(sk.point_index(&p).unwrap()).unwrap()
+        };
+        let before = at(&s);
+        let d = s.execute("sketch.dimension", &json!({"entities": [p, side], "value": 40}));
+        assert!(d.is_ok(), "{side}: {d:?}");
+        assert!(close(len(&s, "l2"), 94.0) && close(len(&s, "l8"), 86.0), "{side}: {} {}", len(&s, "l2"), len(&s, "l8"));
+        assert!(close(len(&s, "l1"), 65.0) && close(len(&s, "l7"), 57.0), "{side}");
+        assert!(at(&s).dist(before) > 1.0, "{side}: the point moved, from {before:?} to {:?}", at(&s));
+    }
+}
+
 /// A 65 by 94 rectangle with its outline offset 4 inward, and the 94 deleted: one freedom, the
 /// height. The offset's upright side takes a driving dimension of 80, and the rectangle follows
 /// it to 88 high, the offset still 4 inside it (#32863). The offset's lines are held in place
