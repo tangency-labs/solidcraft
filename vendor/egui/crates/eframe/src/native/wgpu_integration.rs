@@ -1524,7 +1524,7 @@ pub(super) struct IosSceneApps {
     native_options: NativeOptions,
     factory: crate::IosSceneAppCreator,
     scenes: std::collections::BTreeMap<String, IosSceneApp>,
-    failed_scenes: std::collections::BTreeSet<String>,
+    failed_scenes: std::collections::BTreeMap<String, FailedScene>,
 }
 
 #[cfg(target_os = "ios")]
@@ -1557,15 +1557,38 @@ impl IosSceneApps {
             SceneEventKind, connected_scene_sessions, scene_storage_key, take_scene_events,
             with_scene_session,
         };
-        let events = take_scene_events();
+        let mut events = take_scene_events();
         let connected = connected_scene_sessions();
-        // Drop failure markers for sessions that UIKit already disconnected/discarded so a
-        // subsequent reconnect gets a fresh retry.
-        self.failed_scenes.retain(|id| connected.contains(id));
+        self.failed_scenes.retain(|id, _| connected.contains(id));
+        // Process failures before the app lookup. Drop stale events up to the fresh
+        // activation, including when a disconnect and reconnect share one batch.
+        events.retain(|event| {
+            let Some(failure) = self.failed_scenes.get_mut(&event.session_id) else {
+                return true;
+            };
+            match event.kind {
+                SceneEventKind::Disconnected | SceneEventKind::Discarded => {
+                    self.failed_scenes.remove(&event.session_id);
+                    return false;
+                }
+                SceneEventKind::CloseFailed => failure.close_failed(),
+                SceneEventKind::Active => failure.activated(),
+                _ => {}
+            }
+            matches!(failure, FailedScene::Ready)
+        });
         for id in connected {
-            if self.scenes.contains_key(&id) || self.failed_scenes.contains(&id) {
+            if self.scenes.contains_key(&id) {
                 continue;
             }
+            let retry = if let Some(failure) = self.failed_scenes.get_mut(&id) {
+                if !failure.take_retry() {
+                    continue;
+                }
+                true
+            } else {
+                false
+            };
             let mut options = self.native_options.clone();
             options.ios_scene_app_creator = None;
             if let Some(path) = &self.native_options.persistence_path {
@@ -1589,14 +1612,20 @@ impl IosSceneApps {
             let result = match with_scene_session(&id, || app.resumed(event_loop)) {
                 Ok(result) => result,
                 Err(error) => {
-                    if self.scenes.is_empty() {
+                    if self.scenes.is_empty() && !retry {
                         return Err(error);
                     }
                     // Keep already-running scenes alive; close the failed scene instead of
                     // tearing down the entire process.
                     log::error!("Scene {id} failed to start: {error}");
-                    self.failed_scenes.insert(id.clone());
-                    let _ = winit::platform::ios::request_close_scene(&id);
+                    if !retry {
+                        let mut failure = FailedScene::Closing;
+                        if let Err(error) = winit::platform::ios::request_close_scene(&id) {
+                            log::error!("Could not close failed scene {id}: {error}");
+                            failure.close_failed();
+                        }
+                        self.failed_scenes.insert(id.clone(), failure);
+                    }
                     continue;
                 }
             };
@@ -1605,19 +1634,20 @@ impl IosSceneApps {
                     window.request_redraw();
                 }
             }
-            self.scenes.insert(
-                id,
-                IosSceneApp {
-                    app,
-                    lifecycle: IosSceneLifecycle::default(),
-                    close_requested: false,
-                },
-            );
+            let mut lifecycle = IosSceneLifecycle::default();
+            if retry {
+                self.failed_scenes.remove(&id);
+                // The original Connected notification was consumed before an app existed.
+                lifecycle.apply(crate::IosSceneEvent::Connected);
+                with_scene_session(&id, || {
+                    if let Some(running) = app.running.as_mut() {
+                        running.app.on_scene_event(crate::IosSceneEvent::Connected);
+                    }
+                });
+            }
+            self.scenes.insert(id, IosSceneApp { app, lifecycle, close_requested: false });
         }
         for event in events {
-            if event.kind == SceneEventKind::Discarded {
-                self.failed_scenes.remove(&event.session_id);
-            }
             let Some(scene) = self.scenes.get_mut(&event.session_id) else {
                 continue;
             };
@@ -1865,6 +1895,40 @@ impl WinitApp for IosSceneApps {
     }
 }
 
+// A rejected close permits one fresh activation to restart the failed session.
+// Redraws and repeated close callbacks never drive a startup loop.
+#[cfg(any(target_os = "ios", test))]
+enum FailedScene {
+    Closing,
+    RetryOnActivation,
+    Ready,
+    Retried,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl FailedScene {
+    fn close_failed(&mut self) {
+        if matches!(self, Self::Closing) {
+            *self = Self::RetryOnActivation;
+        }
+    }
+
+    fn activated(&mut self) {
+        if matches!(self, Self::RetryOnActivation) {
+            *self = Self::Ready;
+        }
+    }
+
+    fn take_retry(&mut self) -> bool {
+        if matches!(self, Self::Ready) {
+            *self = Self::Retried;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 // Keep the presentability decision separate from process-wide Resumed/Suspended. In Stage
 // Manager one scene can enter the background while another is still drawing and accepting input.
 #[cfg(any(target_os = "ios", test))]
@@ -1903,8 +1967,24 @@ impl IosSceneLifecycle {
 
 #[cfg(test)]
 mod ios_scene_tests {
-    use super::IosSceneLifecycle;
+    use super::{FailedScene, IosSceneLifecycle};
     use crate::IosSceneEvent::*;
+
+    #[test]
+    fn rejected_close_only_retries_the_failed_window_on_one_fresh_activation() {
+        let mut failed = FailedScene::Closing;
+        failed.activated();
+        assert!(!failed.take_retry(), "an activation before rejection is stale");
+        failed.close_failed();
+        failed.close_failed();
+        assert!(!failed.take_retry(), "a redraw alone must not retry");
+        failed.activated();
+        assert!(failed.take_retry());
+        assert!(!failed.take_retry(), "the retry has already been consumed");
+        failed.close_failed();
+        failed.activated();
+        assert!(!failed.take_retry(), "a late callback cannot rearm a failed retry");
+    }
 
     #[test]
     fn backgrounding_one_scene_does_not_suspend_another() {
