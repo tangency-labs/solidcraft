@@ -2032,6 +2032,17 @@ pub enum FileExportResult {
 #[serde(deny_unknown_fields)]
 pub struct ImportCacheClearParams {}
 
+/// Open mcmaster.com in a window of its own; it takes nothing.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InsertMcMasterParams {}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InsertMcMasterResult {
+    /// The window is open (or was brought to the front).
+    pub opened: bool,
+}
+
 /// Read the active design again from the file it was opened or saved as, as File > Revert to
 /// Saved does. It takes nothing and never asks: unsaved changes are lost.
 #[derive(Debug, Deserialize, JsonSchema)]

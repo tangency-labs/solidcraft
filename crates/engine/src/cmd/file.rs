@@ -139,6 +139,17 @@ pub static COMMANDS: &[CommandSpec] = &[
             "tolerance? (see occurrence.move); envelope?: \"box\" (also add the import's envelope, a hidden box around every body it placed, in its component, as solid.bounding_solid with `component` makes it → envelope: the body; inspect.clearance and inspect.interference check it instead of the parts with `envelopes: true`); ",
             "link?: bool (default true: keep a STEP source link for Update Links; false keeps an independent copy; without a disk path the web app keeps a copy); ",
         )),
+    CommandSpec::new("file.insert_mcmaster", "McMaster-Carr", crate::checked!("file.insert_mcmaster", insert_mcmaster))
+        .at("SOLID", "INSERT")
+        .icon("import")
+        .noundo()
+        .contract(&INSERT_MCMASTER_CONTRACT)
+        .output(output_schema_for::<crate::schema::file::InsertMcMasterResult>)
+        .params(concat!(
+            "→ opened: true. Opens mcmaster.com in a window of the system's web view (or brings it to the front); the user browses, ",
+            "and each 3-D STEP they download there is inserted into the open design as a part named `<part number> <description>`, ",
+            "through Insert STEP. Desktop app only: the CLI and scripts have no window and are refused; the browser build opens the site in a new tab",
+        )),
     CommandSpec::new("file.insert_mesh", "Insert Mesh", crate::checked!("file.insert_mesh", insert_mesh)).begins_edit()
         .at("SOLID", "INSERT")
         .icon("import")
@@ -450,6 +461,17 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<crate::schema::file::ImportCacheClearResult>)
         .params("→ removed: number of local cached imports (and models kept for designs opened here) deleted; leaves open designs and remembered stand-up answers unchanged"),
 ];
+
+const INSERT_MCMASTER_CONTRACT: crate::schema::TypedContract<crate::schema::file::InsertMcMasterParams> = crate::schema::TypedContract::new();
+
+/// Open the McMaster-Carr window through the host (`Session::mcmaster_open`).
+fn insert_mcmaster(s: &mut Session, _p: &Value) -> Result<Value> {
+    let cmd = "file.insert_mcmaster";
+    let open =
+        s.mcmaster_open.clone().ok_or_else(|| bad(cmd, "not supported here: the McMaster-Carr window opens from the desktop app's Insert tab"))?;
+    open().map_err(|e| bad(cmd, e))?;
+    Ok(json!({"opened": true}))
+}
 
 const CLEAR_IMPORT_CACHE_CONTRACT: crate::schema::TypedContract<crate::schema::file::ImportCacheClearParams> = crate::schema::TypedContract::new();
 

@@ -36,6 +36,10 @@ cadir = ["solidcraft-engine/cadir", "solidcraft-cli/cadir"]
 # test): `--no-default-features --features kernel-stub`, so without what still needs solidcore
 # outside the kernel router (`mesh-convert`, `cadir`). The stub kernel itself comes with step 10d.
 kernel-stub = []
+# Insert > McMaster-Carr's window on the system's web view (crates/mcmaster, wry). Off by default
+# for now: on Linux it needs libwebkit2gtk-4.1 to build and run. Without it the button opens
+# mcmaster.com in the system's browser.
+mcmaster = ["solidcraft-mcmaster/webview"]
 
 # The workspace lints, except unsafe_code: denied, not forbidden, so that src/open_documents.rs
 # (macOS file-open events), src/native_crash.rs (Windows exception filter), src/native_crash_macos.rs
@@ -78,6 +82,8 @@ solidcraft-ui-egui = { workspace = true }
 # SolidCraft's look (icons, glyphs, built-in themes), installed at startup.
 solidcraft-look = { workspace = true }
 solidcraft-ui-text = { workspace = true }
+# Insert > McMaster-Carr: the window's folders, its launcher and (feature `mcmaster`) the window.
+solidcraft-mcmaster = { workspace = true }
 solidcraft-theme = { workspace = true }
 solidcraft-space-mouse = { workspace = true }
 # "clipboard" is not a default here: eframe 0.37 builds egui-winit without it, and then every

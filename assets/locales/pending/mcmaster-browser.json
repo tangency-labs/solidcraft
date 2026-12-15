@@ -1,0 +1,98 @@
+{
+  "en": {
+    "cmd.file.insert_mcmaster": "McMaster-Carr",
+    "help.file.insert_mcmaster": "Opens mcmaster.com in a window of its own. Browse and sign in as usual; each 3-D STEP you download there goes into the open design as a part named with its part number and description. Use it to bring purchased hardware into a design without saving and inserting files yourself.",
+    "ui.mcmaster_download_failed": "McMaster-Carr: the download of {file} did not finish",
+    "ui.mcmaster_downloaded": "McMaster-Carr: saved {path}",
+    "ui.mcmaster_failed": "McMaster-Carr: {name} could not be inserted: {error}",
+    "ui.mcmaster_gone": "McMaster-Carr: the file of {name} is no longer in the parts folder; download it again",
+    "ui.mcmaster_inserting": "Inserting {name}…",
+    "ui.mcmaster_opened": "McMaster-Carr is open: download a part's 3-D STEP to insert it",
+    "ui.mcmaster_recent_title": "Recent McMaster-Carr Parts",
+    "ui.mcmaster_web": "mcmaster.com opened in a new tab: download a part's 3-D STEP, then use Insert STEP"
+  },
+  "de": {
+    "cmd.file.insert_mcmaster": "McMaster-Carr",
+    "help.file.insert_mcmaster": "Öffnet mcmaster.com in einem eigenen Fenster. Suchen und melden Sie sich wie gewohnt an; jede 3D-STEP-Datei, die Sie dort herunterladen, kommt als Teil mit Teilenummer und Beschreibung in das geöffnete Design. So bringen Sie Kaufteile ins Design, ohne Dateien selbst zu speichern und einzufügen.",
+    "ui.mcmaster_download_failed": "McMaster-Carr: Der Download von {file} wurde nicht abgeschlossen",
+    "ui.mcmaster_downloaded": "McMaster-Carr: {path} gespeichert",
+    "ui.mcmaster_failed": "McMaster-Carr: {name} konnte nicht eingefügt werden: {error}",
+    "ui.mcmaster_gone": "McMaster-Carr: Die Datei von {name} ist nicht mehr im Teileordner; laden Sie sie erneut herunter",
+    "ui.mcmaster_inserting": "{name} wird eingefügt…",
+    "ui.mcmaster_opened": "McMaster-Carr ist geöffnet: Laden Sie die 3D-STEP-Datei eines Teils herunter, um es einzufügen",
+    "ui.mcmaster_recent_title": "Zuletzt verwendete McMaster-Carr-Teile",
+    "ui.mcmaster_web": "mcmaster.com wurde in einem neuen Tab geöffnet: Laden Sie die 3D-STEP-Datei eines Teils herunter und verwenden Sie dann STEP einfügen"
+  },
+  "ja": {
+    "cmd.file.insert_mcmaster": "McMaster-Carr",
+    "help.file.insert_mcmaster": "mcmaster.com を専用のウィンドウで開きます。普段どおりに閲覧・サインインでき、そこでダウンロードした 3D STEP は部品番号と説明の名前で、開いている設計に部品として入ります。ファイルを自分で保存して挿入せずに購入部品を設計に取り込むときに使います。",
+    "ui.mcmaster_download_failed": "McMaster-Carr: {file} のダウンロードが完了しませんでした",
+    "ui.mcmaster_downloaded": "McMaster-Carr: {path} を保存しました",
+    "ui.mcmaster_failed": "McMaster-Carr: {name} を挿入できませんでした: {error}",
+    "ui.mcmaster_gone": "McMaster-Carr: {name} のファイルが部品フォルダーにありません。もう一度ダウンロードしてください",
+    "ui.mcmaster_inserting": "{name} を挿入しています…",
+    "ui.mcmaster_opened": "McMaster-Carr を開きました: 部品の 3D STEP をダウンロードすると挿入されます",
+    "ui.mcmaster_recent_title": "最近の McMaster-Carr 部品",
+    "ui.mcmaster_web": "mcmaster.com を新しいタブで開きました: 部品の 3D STEP をダウンロードしてから STEP を挿入を使ってください"
+  },
+  "zh": {
+    "cmd.file.insert_mcmaster": "McMaster-Carr",
+    "help.file.insert_mcmaster": "在单独的窗口中打开 mcmaster.com。像平常一样浏览和登录；在那里下载的每个 3D STEP 都会以零件号和描述命名，作为零件加入当前设计。用于把外购件带入设计，无需自己保存和插入文件。",
+    "ui.mcmaster_download_failed": "McMaster-Carr：{file} 未下载完成",
+    "ui.mcmaster_downloaded": "McMaster-Carr：已保存 {path}",
+    "ui.mcmaster_failed": "McMaster-Carr：无法插入 {name}：{error}",
+    "ui.mcmaster_gone": "McMaster-Carr：{name} 的文件已不在零件文件夹中；请重新下载",
+    "ui.mcmaster_inserting": "正在插入 {name}…",
+    "ui.mcmaster_opened": "McMaster-Carr 已打开：下载零件的 3D STEP 即可插入",
+    "ui.mcmaster_recent_title": "最近的 McMaster-Carr 零件",
+    "ui.mcmaster_web": "已在新标签页中打开 mcmaster.com：下载零件的 3D STEP，然后使用插入 STEP"
+  },
+  "ko": {
+    "cmd.file.insert_mcmaster": "McMaster-Carr",
+    "help.file.insert_mcmaster": "mcmaster.com을 별도 창에서 엽니다. 평소처럼 둘러보고 로그인하세요. 그곳에서 내려받은 3D STEP은 부품 번호와 설명으로 이름이 붙어 열린 디자인에 부품으로 들어갑니다. 파일을 직접 저장하고 삽입하지 않고 구매 부품을 디자인에 넣을 때 사용합니다.",
+    "ui.mcmaster_download_failed": "McMaster-Carr: {file} 다운로드가 끝나지 않았습니다",
+    "ui.mcmaster_downloaded": "McMaster-Carr: {path} 저장됨",
+    "ui.mcmaster_failed": "McMaster-Carr: {name}을(를) 삽입할 수 없습니다: {error}",
+    "ui.mcmaster_gone": "McMaster-Carr: {name}의 파일이 부품 폴더에 없습니다. 다시 내려받으세요",
+    "ui.mcmaster_inserting": "{name} 삽입 중…",
+    "ui.mcmaster_opened": "McMaster-Carr가 열렸습니다: 부품의 3D STEP을 내려받으면 삽입됩니다",
+    "ui.mcmaster_recent_title": "최근 McMaster-Carr 부품",
+    "ui.mcmaster_web": "새 탭에서 mcmaster.com을 열었습니다: 부품의 3D STEP을 내려받은 뒤 STEP 삽입을 사용하세요"
+  },
+  "vi": {
+    "cmd.file.insert_mcmaster": "McMaster-Carr",
+    "help.file.insert_mcmaster": "Mở mcmaster.com trong một cửa sổ riêng. Duyệt và đăng nhập như bình thường; mỗi tệp STEP 3D bạn tải xuống ở đó sẽ được đưa vào thiết kế đang mở thành một chi tiết mang mã chi tiết và mô tả. Dùng để đưa linh kiện mua sẵn vào thiết kế mà không phải tự lưu và chèn tệp.",
+    "ui.mcmaster_download_failed": "McMaster-Carr: tải xuống {file} chưa hoàn tất",
+    "ui.mcmaster_downloaded": "McMaster-Carr: đã lưu {path}",
+    "ui.mcmaster_failed": "McMaster-Carr: không thể chèn {name}: {error}",
+    "ui.mcmaster_gone": "McMaster-Carr: tệp của {name} không còn trong thư mục chi tiết; hãy tải lại",
+    "ui.mcmaster_inserting": "Đang chèn {name}…",
+    "ui.mcmaster_opened": "McMaster-Carr đã mở: tải STEP 3D của một chi tiết để chèn nó",
+    "ui.mcmaster_recent_title": "Chi tiết McMaster-Carr gần đây",
+    "ui.mcmaster_web": "Đã mở mcmaster.com trong thẻ mới: tải STEP 3D của chi tiết, rồi dùng Chèn STEP"
+  },
+  "ar": {
+    "cmd.file.insert_mcmaster": "McMaster-Carr",
+    "help.file.insert_mcmaster": "يفتح mcmaster.com في نافذة خاصة به. تصفّح وسجّل الدخول كالمعتاد؛ وكل ملف STEP ثلاثي الأبعاد تنزّله هناك يدخل التصميم المفتوح كقطعة باسم رقمها ووصفها. استخدمه لإدخال القطع المشتراة في التصميم دون حفظ الملفات وإدراجها بنفسك.",
+    "ui.mcmaster_download_failed": "McMaster-Carr: لم يكتمل تنزيل {file}",
+    "ui.mcmaster_downloaded": "McMaster-Carr: تم حفظ {path}",
+    "ui.mcmaster_failed": "McMaster-Carr: تعذّر إدراج {name}: {error}",
+    "ui.mcmaster_gone": "McMaster-Carr: لم يعد ملف {name} في مجلد القطع؛ نزّله مرة أخرى",
+    "ui.mcmaster_inserting": "جارٍ إدراج {name}…",
+    "ui.mcmaster_opened": "تم فتح McMaster-Carr: نزّل ملف STEP ثلاثي الأبعاد لقطعة لإدراجها",
+    "ui.mcmaster_recent_title": "قطع McMaster-Carr الأخيرة",
+    "ui.mcmaster_web": "تم فتح mcmaster.com في علامة تبويب جديدة: نزّل ملف STEP ثلاثي الأبعاد لقطعة، ثم استخدم إدراج STEP"
+  },
+  "he": {
+    "cmd.file.insert_mcmaster": "McMaster-Carr",
+    "help.file.insert_mcmaster": "פותח את mcmaster.com בחלון משלו. גלשו והתחברו כרגיל; כל קובץ STEP תלת־ממדי שתורידו שם ייכנס לעיצוב הפתוח כחלק בשם מספר החלק והתיאור שלו. השתמשו בו כדי להכניס חלקים קנויים לעיצוב בלי לשמור ולהוסיף קבצים בעצמכם.",
+    "ui.mcmaster_download_failed": "McMaster-Carr: ההורדה של {file} לא הסתיימה",
+    "ui.mcmaster_downloaded": "McMaster-Carr: {path} נשמר",
+    "ui.mcmaster_failed": "McMaster-Carr: לא ניתן להוסיף את {name}: {error}",
+    "ui.mcmaster_gone": "McMaster-Carr: הקובץ של {name} כבר לא בתיקיית החלקים; הורידו אותו שוב",
+    "ui.mcmaster_inserting": "מוסיף את {name}…",
+    "ui.mcmaster_opened": "McMaster-Carr פתוח: הורידו קובץ STEP תלת־ממדי של חלק כדי להוסיף אותו",
+    "ui.mcmaster_recent_title": "חלקי McMaster-Carr אחרונים",
+    "ui.mcmaster_web": "mcmaster.com נפתח בכרטיסייה חדשה: הורידו קובץ STEP תלת־ממדי של חלק, ואז השתמשו בהוספת STEP"
+  }
+}

@@ -1418,6 +1418,11 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         restore_file: None,
         download_design: None,
         easyprint_upload: Some(std::sync::Arc::new(easyprint_upload)),
+        #[cfg(feature = "mcmaster")]
+        mcmaster: Some(std::sync::Arc::new(mcmaster_open)),
+        #[cfg(not(feature = "mcmaster"))]
+        mcmaster: None,
+        mcmaster_parts: mcmaster_folders().map(|f| f.parts),
         browser_files: None,
         agent_http: Some(std::sync::Arc::new(agent_http)),
         agent_http_stream: Some(std::sync::Arc::new(agent_http_stream)),
@@ -1580,6 +1585,28 @@ fn agent_http_stream(
 
 /// Open with EasyPrint: upload the model to Printables' import endpoint on a worker and answer on
 /// `done` with the address to open. Through [`agent_http`]: no redirects, a timeout, no cookies.
+/// Where Insert > McMaster-Carr keeps its parts and its web view's data: under SolidCraft's
+/// per-user data folder.
+fn mcmaster_folders() -> Option<solidcraft_mcmaster::launcher::Folders> {
+    solidcraft_engine::recovery::data_dir().map(|d| solidcraft_mcmaster::launcher::Folders::under(&d))
+}
+
+/// Insert > McMaster-Carr: start the McMaster-Carr window (this executable with
+/// `--mcmaster-browser`, `solidcraft_mcmaster::browser`), or bring the one already open to the
+/// front. Its events go to `events` until it is closed.
+#[cfg(feature = "mcmaster")]
+fn mcmaster_open(events: std::sync::mpsc::Sender<solidcraft_mcmaster::protocol::Event>) -> Result<(), String> {
+    static WINDOW: std::sync::Mutex<Option<solidcraft_mcmaster::launcher::Browser>> = std::sync::Mutex::new(None);
+    let mut window = WINDOW.lock().map_err(|_| "the McMaster-Carr window could not be reached".to_string())?;
+    if let Some(open) = window.as_mut().filter(|w| w.running()) {
+        return open.show().map_err(|e| e.to_string());
+    }
+    let folders = mcmaster_folders().ok_or("no per-user data folder for McMaster-Carr parts")?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    *window = Some(solidcraft_mcmaster::launcher::Browser::spawn(&exe, &folders, events).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
 fn easyprint_upload(name: &str, bytes: Vec<u8>, done: std::sync::mpsc::Sender<Result<String, String>>) {
     use solidcraft_engine::easyprint;
     let name = name.to_string();
@@ -1950,6 +1977,20 @@ pub fn run() -> eframe::Result {
         let rest: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
         let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
         gpu_probe::child(&rest, adapter.as_deref(), |backend| wgpu_options(false, backend));
+    }
+    // `solidcraft --mcmaster-browser <parts> <profile>`: Insert > McMaster-Carr's window
+    // (`mcmaster_open`), a process of its own so its web view never shares the design's window.
+    if std::env::args_os().nth(1).is_some_and(|a| a == solidcraft_mcmaster::launcher::ARG) {
+        #[cfg(feature = "mcmaster")]
+        {
+            let options = solidcraft_mcmaster::browser::Options::from_args(std::env::args_os().skip(2));
+            let done = options
+                .ok_or_else(|| "usage: --mcmaster-browser <parts folder> <profile folder>".to_string())
+                .and_then(solidcraft_mcmaster::browser::run);
+            std::process::exit(if done.is_ok() { 0 } else { 1 });
+        }
+        #[cfg(not(feature = "mcmaster"))]
+        std::process::exit(2);
     }
     // One engine binary serves the window and the CLI: each package's `solidcraft-cli` starts this
     // program with `--cli` (packaging/*/package.*). The CLI never enters the watchdog: it has no

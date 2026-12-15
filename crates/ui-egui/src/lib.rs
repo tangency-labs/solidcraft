@@ -212,6 +212,7 @@ mod manage_dialogs_tests;
 mod material_card_review;
 mod material_editor;
 
+pub(crate) mod mcmaster_ui;
 #[cfg(test)]
 mod measurement_ui_tests;
 #[cfg(test)]
@@ -761,6 +762,11 @@ pub struct Services {
     /// Upload a model to EasyPrint (Printables' slicer in the browser) and answer with the address
     /// to open (`easyprint_ui`); None: this host can't, and the menu doesn't offer it.
     pub easyprint_upload: Option<easyprint_ui::Upload>,
+    /// Open the McMaster-Carr window, which sends what the user downloads (`mcmaster_ui`); None:
+    /// this host can't, and Insert > McMaster-Carr opens the site in a new tab.
+    pub mcmaster: Option<mcmaster_ui::Open>,
+    /// The folder the McMaster-Carr window saves parts in, for the recent list.
+    pub mcmaster_parts: Option<std::path::PathBuf>,
     /// Adapter names and descriptive labels from the desktop renderer's chosen backends.
     pub graphics_adapters: Vec<(String, String)>,
     /// The graphics card saved in Preferences when the window's adapter was chosen (empty:
@@ -1032,6 +1038,8 @@ pub struct SolveApp {
     pub(crate) app_exit: Option<dialogs_save_mesh::AppExit>,
     /// Open with EasyPrint: the upload in flight and the question before the first one.
     pub(crate) easyprint: easyprint_ui::State,
+    /// Insert > McMaster-Carr: what the window downloaded, and the recent parts.
+    pub(crate) mcmaster: mcmaster_ui::State,
     /// Install plugin…: the plugin waiting for the user's answer.
     pub(crate) plugin_install: plugin_install::State,
     /// Plugin updates found at start, and the one being downloaded or reviewed.
@@ -1599,6 +1607,7 @@ impl SolveApp {
             slicer_wait: None,
             app_exit: None,
             easyprint: Default::default(),
+            mcmaster: Default::default(),
             plugin_install: Default::default(),
             plugin_updates: Default::default(),
             workshop: Default::default(),
@@ -1817,6 +1826,7 @@ impl SolveApp {
             applied_system_fonts: false,
         };
         easyprint_ui::install(&mut app);
+        mcmaster_ui::install(&mut app);
         forms_prototype::startup(&mut app);
         app
     }
@@ -3997,6 +4007,10 @@ impl SolveApp {
             });
             return;
         }
+        if id == mcmaster_ui::COMMAND {
+            mcmaster_ui::start(self);
+            return;
+        }
         if matches!(id, "file.insert_step" | "pointcloud.insert") {
             self.pick_open(|app, path| {
                 if let Some(path) = path {
@@ -5913,6 +5927,7 @@ impl SolveApp {
         dialogs_save_mesh::tick_wait(self, ctx);
         dialogs_save_mesh::tick_app_exit(self, ctx);
         easyprint_ui::tick(self, ctx);
+        mcmaster_ui::tick(self, ctx);
         render_workspace::sync_backend(self);
         render_workspace::tick(self, ctx);
         parts_library::tick(self, ctx);
@@ -6585,6 +6600,7 @@ impl SolveApp {
         delete::show(self, ui.ctx());
         opacity_menu::show(self, ui.ctx());
         easyprint_ui::show(self, ui.ctx());
+        mcmaster_ui::show(self, ui.ctx());
         plugin_install::show(self, ui.ctx());
         workshop::show(self, ui.ctx());
         import_report::show(self, ui.ctx());
