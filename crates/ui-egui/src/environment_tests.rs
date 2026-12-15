@@ -127,6 +127,12 @@ fn a_form_opens_form_mode_and_finish_makes_a_solid() {
         assert!(crate::scenario::handle_at(&format!("button:{id}")).is_some(), "{id} is in the header");
     }
 
+    // A tool that would change the design waits for the Form; the Form stays open.
+    h.app.start("solid.extrude");
+    h.frames(1);
+    assert!(h.app.dialog.is_none() && h.app.session.forms_prototype.is_some());
+    assert!(h.app.status.as_ref().is_some_and(|(text, ..)| text.contains("Form first")), "{:?}", h.app.status);
+
     finish_form(&mut h);
     h.frames(2);
     assert!(open(&h.app).is_none());
