@@ -876,6 +876,7 @@ fn change(
     if let Some(text) = set.text {
         dimension.text = text;
     }
+    let dragged = placed.is_some();
     if let Some(placed) = placed {
         place_text_in(dimension, placed);
     }
@@ -957,6 +958,11 @@ fn change(
                 return Err(bad(EDIT, "a cone's angle has no direction, reading or side: it reads between its silhouettes"));
             }
         }
+    }
+    // A line between the ends was put by the direction it measured in: another direction puts it
+    // where the offset says, as an `offset_mm` does, unless the same edit drags it.
+    if !dragged && kind_settings(&before.kind).0 != kind_settings(&dimension.kind).0 {
+        dimension.between_mm = None;
     }
     Ok(changed_fields(&before, dimension))
 }

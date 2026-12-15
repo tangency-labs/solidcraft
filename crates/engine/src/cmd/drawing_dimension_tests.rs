@@ -4902,6 +4902,66 @@ fn a_faces_line_can_run_between_the_faces() {
     assert!(!layout_lines(&past, "extension_lines").is_empty(), "{past}");
 }
 
+/// A line between two silhouettes can run between their ends too (#24363): the near sides of two
+/// bosses' round silhouettes, 2 apart, dragged to the middle of their length, read 2 with the line
+/// across them and no extension lines; another `direction` puts it back where the offset says, and
+/// so does a drag past an end.
+#[test]
+fn a_silhouettes_line_can_run_between_their_ends() {
+    let (mut s, view) = front_view();
+    let drawing = s.drawing("test").unwrap().id;
+    run(&mut s, "drawing.close", json!({}));
+    for (radius, z) in [(5, 15), (3, 25)] {
+        let boss = json!({"radius": radius, "height": 20, "base": [80, 20, z], "axis": "X", "operation": "join", "targets": ["Box"]});
+        run(&mut s, "solid.cylinder", boss);
+    }
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    let on = |r: f64, z: f64| json!([90.0, 20.0 + r * 30f64.to_radians().det_sin(), z + r * 30f64.to_radians().det_cos()]);
+    let kind = json!({"silhouettes": {"a": {"face": on(5.0, 15.0), "side": "near"}, "b": {"face": on(3.0, 25.0), "side": "near"}}});
+    // The view is centred on the box and bosses' middle, (50, 15): the bosses run from x 230 to 250 on the sheet, and
+    // the silhouettes sit 5 and 3 mm above and below their axes.
+    let added = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": kind, "line_through_mm": [240, 156]}));
+    reads(&added, 2.0, "2.00");
+    assert!(layout_lines(&added, "extension_lines").is_empty(), "{added}");
+    let lines = layout_lines(&added, "dimension_lines");
+    assert!(!lines.is_empty() && lines.iter().all(|l| off_the_line(l, Vec2::new(240.0, 156.0)) < 1e-9), "{added}");
+    assert!(added["record"]["between_mm"].is_number(), "{added}");
+    let id = added["dimension"].clone();
+    let (changed, turned) = drag_to(&mut s, &added, json!({"direction": "vertical"}));
+    assert!(changed.as_array().unwrap().contains(&json!("direction")) && changed.as_array().unwrap().contains(&json!("between_mm")), "{changed}");
+    assert!(turned["record"]["between_mm"].is_null(), "{turned}");
+    drag_to(&mut s, &added, json!({"direction": "aligned"}));
+    drag_to(&mut s, &added, json!({"line_through_mm": [240, 156]}));
+    assert!(run(&mut s, INSPECT, json!({"dimension": id}))["record"]["between_mm"].is_number());
+    let (_, past) = drag_to(&mut s, &added, json!({"line_through_mm": [300, 156]}));
+    assert!(past["record"]["between_mm"].is_null() && !layout_lines(&past, "extension_lines").is_empty(), "{past}");
+}
+
+/// Two slanted walls dimensioned `horizontal` take a line between their ends (#24363): a box with its
+/// top edges along Y chamfered 4, the two chamfer faces seen edge-on as slanted lines in the front view.
+/// The line dragged to their middle runs across at that height, from one slanted wall to the other.
+#[test]
+fn horizontal_faces_on_slanted_walls_take_a_line_between_their_ends() {
+    let (mut s, view) = front_view();
+    let drawing = s.drawing("test").unwrap().id;
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 30], [80, 20, 30]], "distance": 4, "body": "Box"}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    let kind = json!({"faces": {"a": [2, 20, 28], "b": [78, 20, 28], "direction": "horizontal"}});
+    let usual = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": kind}));
+    assert!(!layout_lines(&usual, "extension_lines").is_empty(), "{usual}");
+    // The chamfers reach from height 26 to 30, that is 161 to 165 on the sheet (the box is centred on (200, 150)).
+    let added = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": kind, "line_through_mm": [200, 163]}));
+    assert!(layout_lines(&added, "extension_lines").is_empty(), "{added}");
+    let lines = layout_lines(&added, "dimension_lines");
+    assert!(!lines.is_empty() && lines.iter().all(|l| off_the_line(l, Vec2::new(200.0, 163.0)) < 1e-9), "{added}");
+    assert!(added["record"]["between_mm"].is_number(), "{added}");
+    // The line runs from one wall to the other at that height: the walls are 2 and 78 from the box's end.
+    let points: Vec<Vec2> = lines.iter().flatten().copied().collect();
+    let (left, right) = points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.x), hi.max(p.x)));
+    assert!((left - 162.0).abs() < 1.0 && (right - 238.0).abs() < 1.0, "{left} {right}: {added}");
+}
+
 /// A drawing whose units are micrometres spelled with Greek mu (`\u{3bc}m`) scales dimension
 /// numbers, `{value}` templates, layout boxes, undo/redo and saved drawings identically to `\u{b5}m`
 /// and `um`: 25.4 mm reads 25400.00 and a 6 mm hole reads Ø6000.00.

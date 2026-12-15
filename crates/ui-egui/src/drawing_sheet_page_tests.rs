@@ -2393,6 +2393,60 @@ fn dimension_tool_places_a_cylinders_diameter_between_its_ends() {
     assert!(read["record"]["between_mm"].is_number(), "its line lies across the rod: {read}");
 }
 
+/// A shaded view with lines can't be drawn by the sheet: the rod's view turned so, after its two
+/// outlines are picked, whatever the pointer is over has no place for the dimension.
+fn shade_the_view(h: &mut Harness) {
+    let view = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().views[0].id);
+    h.app.run("drawing.view.edit", json!({"view": view, "set": {"visual_style": "shaded"}})).unwrap();
+}
+
+/// A placement the engine refuses is said before the click, in the engine's words without the
+/// command's name, rather than showing nothing (#20181): the rod's outlines picked, then its view
+/// turned shaded (the sheet can't draw it), then the pointer over the rod.
+#[test]
+fn dimension_tool_says_why_it_cannot_place_before_the_click() {
+    use crate::drawing_workspace::dimension::refusal;
+    let mut h = rod_dimensioning();
+    let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    click_paper(&mut h, 140.0, 183.0);
+    click_paper(&mut h, 140.0, 177.0);
+    shade_the_view(&mut h);
+    let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+    h.step(&json!({"move": [paper.left() + paper.width() * 140.0 / 420.0, paper.bottom() - paper.height() * 190.0 / 297.0]})).unwrap();
+    h.frames(2);
+    let why = refusal(&h.app).map(str::to_owned).unwrap_or_default();
+    assert!(why.contains("isn't drawn") && !why.contains("drawing.dimension.add"), "{why:?}");
+    click_paper(&mut h, 100.0, 180.0);
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before, "nothing is placed");
+}
+
+/// Where the engine won't place the dimension, Enter does what a click does: it adds nothing, keeps
+/// the picks and says why in the engine's words (#20181). The rod's two outlines, then its view
+/// turned shaded, with the pointer over the rod.
+#[test]
+fn dimension_tool_enter_where_it_cannot_place_adds_nothing_and_says_why() {
+    use crate::drawing_workspace::dimension::{picked_shapes, refusal};
+    let mut h = rod_dimensioning();
+    let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    click_paper(&mut h, 140.0, 183.0);
+    click_paper(&mut h, 140.0, 177.0);
+    shade_the_view(&mut h);
+    h.step(&json!({"move": on_screen(140.0, 190.0)})).unwrap();
+    h.frames(2);
+    assert!(refusal(&h.app).is_some(), "the panel already says why");
+    // The status bar is cleared first, so the reason below is the one Enter gives.
+    h.app.status = None;
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before, "nothing is placed");
+    assert_eq!(picked_shapes(&h.app).len(), 2, "the picks stay");
+    let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
+    assert!(status.contains("isn't drawn"), "{status}");
+    // The message log holds the reason once: `run` reports it, and nothing writes it again.
+    let logged: u32 = h.app.messages.iter().filter(|m| m.text.contains("isn't drawn")).map(|m| m.count).sum();
+    assert_eq!(logged, 1, "the reason is logged once");
+}
+
 /// Esc drops the tool's picks first and keeps the tool, as in a sketch; the next Esc leaves it.
 #[test]
 fn dimension_tool_escape_drops_picks_then_the_tool() {
