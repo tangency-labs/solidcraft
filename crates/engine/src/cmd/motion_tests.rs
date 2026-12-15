@@ -4466,16 +4466,18 @@ fn saved_route_od_only_supplies_clearance_against_requested_parts() {
     assert!(length_only.get("clearance").is_none(), "{length_only}");
     let err = |s: &mut Session, params: &Value| {
         let e = s.execute("route.check", params).unwrap_err().to_string();
-        // Both refusals: `od` without a target, and a target without `od` (its message names
-        // `against` alone, as before `solved_against` and `wall` existed).
+        // A target without `od` (its message names `against` alone, as before `solved_against`
+        // and `wall` existed).
         assert!(e.contains("give `od`"), "{e}");
     };
+    // `od` alone sizes the fold check (#32658), for a saved route or bare anchors; it asks for no
+    // clearance.
     let mut explicit = check.clone();
     explicit["od"] = json!(6);
-    err(&mut s, &explicit);
+    assert!(run(&mut s, "route.check", explicit.clone()).get("clearance").is_none());
     explicit.as_object_mut().unwrap().remove("route");
     explicit["anchors"] = anchors;
-    err(&mut s, &explicit);
+    assert!(run(&mut s, "route.check", explicit).get("clearance").is_none());
     check["against"] = json!(["A"]);
     assert!(run(&mut s, "route.check", check.clone())["clearance"].is_object());
     run(&mut s, "route.edit", json!({"route": made["route"], "name": "Dress pack"}));
@@ -5802,8 +5804,9 @@ fn solved_against_is_refused_where_it_cannot_run() {
         .unwrap_err()
         .to_string();
     assert!(unlengthed.contains("lengths"), "{unlengthed}");
-    let bare = s.execute("route.check", &json!({"route": "Hinge cable", "od": 2, "joint": "Turn", "from": 0, "to": -10})).unwrap_err().to_string();
-    assert!(bare.contains("od"), "{bare}");
+    // `od` alone sizes the fold check (#32658); it asks for no clearance or overlap check.
+    let bare = run(&mut s, "route.check", json!({"route": "Hinge cable", "od": 2, "joint": "Turn", "from": 0, "to": -10}));
+    assert!(bare["clearance"].is_null() && bare["solved_interference"].is_null(), "{bare}");
 }
 
 fn placed_part(id: u64, component: u64, parent: u64, x: f64) -> solidcraft_doc::Occurrence {
@@ -6103,6 +6106,93 @@ fn an_export_with_model_threads_writes_a_previewed_joints_placement() {
     let (rest, _) = stl(&mut s, "rest.stl", true);
     assert!(rest != threaded, "the preview's turn changes the file");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #32658: a corner whose radius is less than half the cable's outside diameter cannot be bent
+/// without folding the cable's inner side, and Route Check says so on that turn. Half the 8 mm
+/// cable's diameter is 4: a 1 mm corner folds, a 4 mm or 6 mm one does not, and a route with no
+/// diameter is never flagged.
+#[test]
+fn route_check_flags_a_corner_tighter_than_half_the_cable() {
+    let folds = |radius: f64, od: Option<f64>| {
+        let mut s = Session::default();
+        for (name, corner, grounded) in [("A", [0.0, 0.0, 0.0], true), ("B", [60.0, 0.0, 0.0], true), ("C", [60.0, 60.0, 0.0], false)] {
+            s.execute("component.create", &json!({"name": name, "grounded": grounded})).unwrap();
+            s.execute("solid.box", &json!({"corner": corner, "length": 10, "width": 10, "height": 10})).unwrap();
+            s.execute("component.activate", &json!({"component": 0})).unwrap();
+        }
+        s.execute(
+            "joint.create",
+            &json!({"type": "slider", "a": {"occurrence": "A:1", "point": [5, 5, 10], "z": [0, 0, 1]}, "b": {"occurrence": "C:1", "point": [65, 65, 10], "z": [0, 0, 1]}, "name": "S", "flip": true}),
+        )
+        .unwrap();
+        let mut route = json!({"anchors": [
+            {"occurrence": "A:1", "point": [5, 5, 10]},
+            {"occurrence": "B:1", "point": [65, 5, 10], "radius": radius, "round": true},
+            {"occurrence": "C:1", "point": [65, 65, 10]}
+        ]});
+        if let Some(od) = od {
+            route["od"] = json!(od);
+        }
+        s.execute("route.create", &route).unwrap();
+        let r = s.execute("route.check", &json!({"route": "Route1", "joint": "S", "from": 0, "to": 1, "samples": 2})).unwrap();
+        let turn = &r["turns"][0];
+        assert_eq!(turn["anchor"], 1, "{r}");
+        turn["folds"].as_bool().unwrap_or(false)
+    };
+    assert!(folds(1.0, Some(8.0)));
+    // Anchors in line on a diagonal: the turn is rounding noise, not a bend.
+    let mut s = Session::default();
+    for (name, corner, grounded) in [("A", [0.0, 0.0, 0.0], true), ("C", [40.0, 40.0, 0.0], false)] {
+        s.execute("component.create", &json!({"name": name, "grounded": grounded})).unwrap();
+        s.execute("solid.box", &json!({"corner": corner, "length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+    }
+    s.execute("joint.create", &json!({"type": "slider", "a": {"occurrence": "A:1", "point": [0, 0, 10], "z": [0, 0, 1]}, "b": {"occurrence": "C:1", "point": [40, 40, 10], "z": [0, 0, 1]}, "name": "S", "flip": true})).unwrap();
+    s.execute("route.create", &json!({"anchors": [
+        {"occurrence": "A:1", "point": [0, 0, 10]}, {"occurrence": "A:1", "point": [1, 1, 10], "radius": 1}, {"occurrence": "A:1", "point": [2, 2, 10]}
+    ], "od": 8})).unwrap();
+    let r = s.execute("route.check", &json!({"route": "Route1", "joint": "S", "from": 0, "to": 1, "samples": 2})).unwrap();
+    assert!(r["turns"][0]["folds"].is_null(), "a straight run does not fold: {r}");
+
+    // The issue's route, checked by its anchors with `od` alone: the corner folds in `turns`, and
+    // `rounded` does not call it a fit.
+    let mut s = Session::default();
+    for (name, corner, grounded) in [("A", [0.0, 0.0, 0.0], true), ("B", [60.0, 0.0, 0.0], true), ("C", [60.0, 60.0, 0.0], false)] {
+        s.execute("component.create", &json!({"name": name, "grounded": grounded})).unwrap();
+        s.execute("solid.box", &json!({"corner": corner, "length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+    }
+    s.execute("joint.create", &json!({"type": "slider", "a": {"occurrence": "A:1", "point": [5, 5, 10], "z": [0, 0, 1]}, "b": {"occurrence": "C:1", "point": [65, 65, 10], "z": [0, 0, 1]}, "name": "S", "flip": true})).unwrap();
+    let anchors = json!([
+        {"occurrence": "A:1", "point": [5, 5, 10]},
+        {"occurrence": "B:1", "point": [65, 5, 10], "radius": 1, "round": true},
+        {"occurrence": "C:1", "point": [65, 65, 10]}
+    ]);
+    let r = s.execute("route.check", &json!({"anchors": anchors, "od": 8, "joint": "S", "from": 0, "to": 1, "samples": 2})).unwrap();
+    assert_eq!(r["turns"][0]["folds"], true, "{r}");
+    let samples = r["rounded"]["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 2, "{r}");
+    for sample in samples {
+        assert_eq!(sample["result"], "folds", "{r}");
+        assert_eq!(
+            (sample["corner"].as_u64(), sample["radius_mm"].as_f64(), sample["min_radius_mm"].as_f64()),
+            (Some(1), Some(1.0), Some(4.0)),
+            "{r}"
+        );
+    }
+    assert!(r["rounded"]["length"].is_null(), "no pose fits, so no length: {r}");
+    // A 4 mm corner (exactly half) bends without folding: it fits.
+    let anchors = json!([
+        {"occurrence": "A:1", "point": [5, 5, 10]},
+        {"occurrence": "B:1", "point": [65, 5, 10], "radius": 4, "round": true},
+        {"occurrence": "C:1", "point": [65, 65, 10]}
+    ]);
+    let r = s.execute("route.check", &json!({"anchors": anchors, "od": 8, "joint": "S", "from": 0, "to": 1, "samples": 2})).unwrap();
+    assert!(r["rounded"]["samples"].as_array().unwrap().iter().all(|x| x["result"] == "fits"), "{r}");
+    assert!(!folds(4.0, Some(8.0)));
+    assert!(!folds(6.0, Some(8.0)));
+    assert!(!folds(1.0, None));
 }
 
 /// Showing an exploded view and leaving it keeps the moves not captured yet: they are the

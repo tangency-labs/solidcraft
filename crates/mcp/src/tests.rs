@@ -5731,6 +5731,14 @@ fn batch_runs_a_script_file() {
     let bodies = tool(&mut s, "inspect_design", json!({"measure": false}))["bodies"].as_array().map(Vec::len);
     assert_eq!(bodies, Some(1));
 
+    // A Windows editor can prefix either script form with a UTF-8 byte order mark (#32892).
+    let read = json!([{"command": "parameters.list"}]);
+    for script in [read.clone(), json!({"commands": read})] {
+        let path = file(&root, "utf8.json", &format!("\u{feff}{script}"));
+        let r = tool(&mut s, "batch", json!({"path": path}));
+        assert_eq!(r["completed"], 1, "{r}");
+    }
+
     // `{commands}`, as `solidcraft-cli script` writes it; a failing step rolls the batch back.
     let script = json!({"commands": [{"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}, {"command": "parameters.change", "params": {"name": "h2", "expression": "1 +"}}]});
     let r = raw_tool(&mut s, "batch", json!({"path": file(&root, "script.json", &script.to_string())}));
@@ -5744,6 +5752,7 @@ fn batch_runs_a_script_file() {
         (json!({"path": outside}), "outside"),
         (json!({"path": root.join("missing.json").to_string_lossy()}), "missing.json"),
         (json!({"path": file(&root, "bad.json", "[{")}), "not JSON"),
+        (json!({"path": file(&root, "double-bom.json", &format!("\u{feff}\u{feff}{steps}"))}), "not JSON"),
         (json!({"path": file(&root, "empty.json", "[]")}), "no steps"),
         (json!({"path": file(&root, "odd.json", "{\"steps\": []}")}), "no `commands`"),
         (json!({"path": array, "commands": steps}), "not both"),
@@ -6787,8 +6796,8 @@ fn a_lost_assistant_send_is_not_sent_twice() {
 }
 
 /// A screw's counterbore through MCP alone (#12321): `describe_command` lists `head` and
-/// `head_gap`, `execute` forwards them to `solid.hole` unchanged (the command has no typed
-/// contract), the recess measures as the head table says, and a wrong head or gap is refused
+/// `head_gap`, in its prose and in its input schema (RFC #32260), `execute` forwards them to
+/// `solid.hole`, the recess measures as the head table says, and a wrong head or gap is refused
 /// with the value named, leaving the part as it was.
 #[test]
 fn execute_forwards_a_screw_head_to_a_hole_and_describes_it() {
@@ -6796,7 +6805,7 @@ fn execute_forwards_a_screw_head_to_a_hole_and_describes_it() {
     let d = tool(&mut s, "describe_command", json!({"id": "solid.hole"}));
     let params = d["params"].as_str().unwrap();
     assert!(params.contains("head?: \"ISO 4762\"") && params.contains("head_gap?"), "{params}");
-    assert!(d["input"].is_null(), "no typed contract: execute forwards the parameters to the command unchanged: {d}");
+    assert!(d["input"]["properties"]["head"].is_object() && d["input"]["properties"]["head_gap"].is_object(), "{d}");
     tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 80, "width": 30, "height": 10, "body_name": "Plate"}}));
     // ISO 4762 M4 (dk 7, k 4) with the default 0.5 mm gap: a Ø4.5 bore under a Ø8 × 4.5 recess.
     let want = 24000.0 - PI * 2.25 * 2.25 * (10.0 - 4.5) - PI * 4.0 * 4.0 * 4.5;
@@ -9764,6 +9773,45 @@ fn document_scoped_batch_preserves_explicit_app_refusal() {
     assert!(text.contains("read-only document cannot be modified"), "{r}");
     assert!(!text.contains("did not answer") && !text.contains("may have run"), "{r}");
     let _log = seen.lock().unwrap();
+}
+
+/// The calls the server makes of its session refuse text or list `params` too: each ran the
+/// command as if it had none.
+#[test]
+fn the_headless_backend_refuses_params_that_are_not_an_object_and_runs_nothing() {
+    use crate::Backend;
+    let mut h = panel_headless();
+    let doc = h.session.doc.clone();
+    for params in [json!("{\"name\": \"Lid\"}"), json!([{"name": "Lid"}]), json!(5)] {
+        let step = json!({"command": "component.create", "params": params});
+        for method in ["engine.execute", "command"] {
+            let e = h.call(method, step.clone()).unwrap_err();
+            assert!(e.contains("`params` must be an object"), "{method} {params}: {e}");
+        }
+        let panel = json!({"command": "panel.focus", "params": params});
+        assert!(h.call("engine.execute", panel.clone()).unwrap_err().contains("`params` must be an object"), "{params}");
+        // The server runs a batch with a panel step itself, one step after another.
+        let mixed = h.call("engine.batch", json!({"commands": [step, panel], "rollback": false})).unwrap();
+        assert!(mixed["failed"]["error"].as_str().unwrap_or_default().contains("`params` must be an object"), "{params}: {mixed}");
+    }
+    assert_eq!(*h.session.doc, *doc);
+}
+
+/// Text `params` sent to the tools that run a command are refused, and nothing is made.
+#[test]
+fn the_command_tools_refuse_params_that_are_not_an_object() {
+    let mut s = server();
+    let text = json!("{\"name\": \"Lid\"}");
+    for (name, arguments) in
+        [("execute", json!({"command": "component.create", "params": text})), ("call_command", json!({"id": "component.create", "params": text}))]
+    {
+        let r = raw_tool(&mut s, name, arguments);
+        assert!(r["error"]["message"].as_str().unwrap_or_default().contains("argument `params` must be of type \"object\""), "{name}: {r}");
+    }
+    let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "component.create", "params": text}]}));
+    assert!(r.to_string().contains("must be"), "{r}");
+    let inspected = tool(&mut s, "execute", json!({"command": "document.inspect"}));
+    assert!(!inspected.to_string().contains("Component1"), "{inspected}");
 }
 
 /// #31762: `measure` counts (`count_only`) and pages (`limit`/`offset`) bodies, `inspect_design`

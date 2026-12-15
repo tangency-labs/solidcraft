@@ -761,6 +761,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              so it is turned by default (`up: \"z\"` keeps its axes). `names` picks what the bodies are named after when the solids' own names say nothing useful. \
              An OpenUSD file (.usd/.usda/.usdc/.usdz) opens as meshes, turned to Z up when the stage says Y is up; `geometry: \"exact\"` brings its exact B-rep \
              where it has one (as SolidCraft's own OpenUSD exports carry) as B-rep bodies of an Import feature instead. \
+             When the desktop app reuses an open tab, the reply includes `already_open: true`, `reloaded: false` and `dirty` (unsaved changes). \
+             The counts describe the tab, which can differ from the file on disk even when clean. \
              A file of another kind opens with an installed importer plugin that claims its extension (the `<plugin>.<entry>` tools \
              titled \"Open .ext files with …\" list them). \
              A KiCad board takes the options `thickness`, `components`, `copper`, `silkscreen`, `color` and `representation`, the same as \
@@ -2556,7 +2558,8 @@ fn script_file(a: &Map<String, Value>) -> Result<Option<Vec<Value>>, String> {
         return Err("give `commands` or `path`, not both".into());
     }
     let text = vfs::read_to_string(path, MAX_SCRIPT_BYTES).map_err(|e| format!("script file `{path}`: {e}"))?;
-    let script: Value = serde_json::from_str(&text).map_err(|e| format!("script file `{path}` is not JSON: {e}"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let script: Value = serde_json::from_str(text).map_err(|e| format!("script file `{path}` is not JSON: {e}"))?;
     let steps = match script {
         Value::Array(steps) => steps,
         Value::Object(mut o) => match o.remove("commands") {
