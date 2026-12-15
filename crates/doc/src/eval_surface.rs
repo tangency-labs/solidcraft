@@ -1171,7 +1171,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             // a design saved before `corners` moves each face on its own, as it always did (#32027)
             let corners = corners.unwrap_or(kernel::OffsetCorners::Apart);
-            let made = Traced::step(kernel::offset_surface_with(&mb.body, &picked, d, tol, corners)?, &[&mb.traced()]);
+            let (moved, kept_apart) = kernel::offset_surface_with(&mb.body, &picked, d, tol, corners)?;
+            // faces extended corners could not join move apart: never silently (#32027)
+            for note in kept_apart {
+                append_warning(warning, format!("Offset: {note}"));
+            }
+            let made = Traced::step(moved, &[&mb.traced()]);
             let name = new_name(st, f, 0);
             st.bodies.push(ModelBody::traced_new(name, made, f.id));
             stays_a_surface(st, *stays_surface);

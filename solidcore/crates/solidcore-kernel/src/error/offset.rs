@@ -35,7 +35,7 @@
 //! | [`OffsetFailure::PeriodicBranchAmbiguous`], [`OffsetFailure::PeriodicSeamIncidence`] | `SM_ERR` (solidcore-native)            |
 //! | [`OffsetFailure::ReachUncertified`]    | `SM_ERR` (solidcore-native)               |
 //! | [`OffsetFailure::SeamOpened`]          | `SM_ERR` (solidcore-native)               |
-//! | [`OffsetFailure::SheetFaceVanishes`], [`OffsetFailure::SheetOffsetEmpty`], [`OffsetFailure::SheetNonManifold`], [`OffsetFailure::SheetClosedBesideOpen`] | `SM_ERR` (#32027, solidcore-native) |
+//! | [`OffsetFailure::SheetFaceVanishes`], [`OffsetFailure::SheetOffsetEmpty`], [`OffsetFailure::SheetNonManifold`], [`OffsetFailure::SheetClosedBesideOpen`], [`OffsetFailure::SheetNotJoined`] | `SM_ERR` (#32027, solidcore-native) |
 //! | [`OffsetFailure::SideMissesFace`]      | `SM_ERR` (#18252, solidcore-native)       |
 //! | [`OffsetFailure::SplitAtEdgeEnd`]      | `SM_ERR`                                  |
 //! | [`OffsetFailure::StageFailed`]         | the site's (`SM_ERR`, or `SM_ERR_NULL_POINTER` for an `NER`) |
@@ -609,6 +609,21 @@ pub enum OffsetFailure {
         /// A face of the closed set, of the operation's input.
         face: FaceId,
     },
+    /// A sheet's faces offset joined across their sharp edges (#32027): Stage S2 could not
+    /// build or certify the closed boundary the joined offset is cut from (a gap it could not
+    /// close, or a step of its own that failed), so the faces are not joined. `defect` names
+    /// what S2 found (a closedness defect's kind, or the failed step's own words); `face` and
+    /// `edge` where it found it, of the operation's input, where S2 names them. The caller
+    /// moves the faces apart instead, saying so; the joined offset is not built.
+    SheetNotJoined {
+        /// What S2 found: a closedness defect's kind (`CurveOffSheet`, `EndpointMismatch`,
+        /// ...) or the failed step's words.
+        defect: &'static str,
+        /// A face of the input beside the gap, where S2 names one.
+        face: Option<FaceId>,
+        /// The input edge at the gap, where S2 names one.
+        edge: Option<EdgeId>,
+    },
     /// A sheet's faces offset joined across their sharp edges (#32027): the offset of `face`
     /// by `distance` vanishes, trimmed away by its neighbours' offsets (an inward offset past
     /// a narrow face), or left turned inside out. The offset is refused rather than built
@@ -990,6 +1005,9 @@ impl OffsetFailure {
             | Self::MoveCollapses { face, .. }
             | Self::ExtendedFaceCollapses { face, .. }
             | Self::FaceHasNoFaceuse { face } => Some(EntityRef::Face(face)),
+            Self::SheetNotJoined { face, edge, .. } => face
+                .map(EntityRef::Face)
+                .or_else(|| edge.map(EntityRef::Edge)),
             Self::WallsTouch { face, .. }
             | Self::LoopsCross { face, .. }
             | Self::LoopGapUncertified { face }
@@ -1253,6 +1271,7 @@ impl OffsetFailure {
             | Self::SheetOffsetEmpty { .. }
             | Self::SheetNonManifold { .. }
             | Self::SheetClosedBesideOpen { .. }
+            | Self::SheetNotJoined { .. }
             | Self::BossInsetsPart { .. }
             | Self::WallsTouch { .. } => false,
             Self::Failed(_) | Self::Missing(_) | Self::InvalidValue(_) | Self::Inconsistent(_) => {
@@ -1359,6 +1378,7 @@ impl OffsetFailure {
             | Self::SheetOffsetEmpty { .. }
             | Self::SheetNonManifold { .. }
             | Self::SheetClosedBesideOpen { .. }
+            | Self::SheetNotJoined { .. }
             | Self::BossInsetsPart { .. }
             | Self::WallsTouch { .. } => false,
             Self::Defect { .. }
@@ -1451,6 +1471,7 @@ impl OffsetFailure {
             | Self::SheetOffsetEmpty { .. }
             | Self::SheetNonManifold { .. }
             | Self::SheetClosedBesideOpen { .. }
+            | Self::SheetNotJoined { .. }
             | Self::BossInsetsPart { .. } => SM_ERR,
             Self::DistanceUnresolved { .. } | Self::ToleranceUnresolved { .. } => {
                 SM_ERR_INVALID_INPUT
@@ -1514,6 +1535,7 @@ impl OffsetFailure {
             | Self::ShellVoidsTouch { .. }
             | Self::SheetNonManifold { .. }
             | Self::SheetClosedBesideOpen { .. }
+            | Self::SheetNotJoined { .. }
             | Self::VertexCurveNotArc => ErrorKind::Unsupported,
             Self::Collapses { .. }
             | Self::ExtendedFaceCollapses { .. }
@@ -2160,6 +2182,18 @@ impl core::fmt::Display for OffsetFailure {
                  it; offset the closed set and the open sheet one at a time",
                 face.index()
             ),
+            Self::SheetNotJoined { defect, face, edge } => {
+                write!(f, "the joined offset could not be closed")?;
+                match (face, edge) {
+                    (Some(face), Some(edge)) => {
+                        write!(f, " at edge {} of face {}", edge.index(), face.index())?;
+                    }
+                    (Some(face), None) => write!(f, " at face {}", face.index())?,
+                    (None, Some(edge)) => write!(f, " at edge {}", edge.index())?,
+                    (None, None) => {}
+                }
+                write!(f, " ({defect}), so the faces are moved apart")
+            }
             Self::ShellLeavesNoCavity { distance } => write!(
                 f,
                 "an inward shell by {distance} leaves no offset of the solid: the wall is as \
@@ -2982,6 +3016,13 @@ mod tests {
                 true,
             ),
             (
+                O::SheetClosedBesideOpen { face },
+                ErrorKind::Unsupported,
+                false,
+                false,
+                false,
+            ),
+            (
                 O::SheetFaceVanishes {
                     face,
                     distance: -21.0,
@@ -3001,7 +3042,11 @@ mod tests {
                 false,
             ),
             (
-                O::SheetClosedBesideOpen { face },
+                O::SheetNotJoined {
+                    defect: "CurveOffSheet",
+                    face: Some(face),
+                    edge: Some(EdgeId::from_index(2)),
+                },
                 ErrorKind::Unsupported,
                 false,
                 false,
@@ -3310,6 +3355,7 @@ mod tests {
                 O::SeamOpened { .. } => "SeamOpened",
                 O::SectionOrderLost { .. } => "SectionOrderLost",
                 O::SheetClosedBesideOpen { .. } => "SheetClosedBesideOpen",
+                O::SheetNotJoined { .. } => "SheetNotJoined",
                 O::SheetFaceVanishes { .. } => "SheetFaceVanishes",
                 O::SheetNonManifold { .. } => "SheetNonManifold",
                 O::SheetOffsetEmpty { .. } => "SheetOffsetEmpty",

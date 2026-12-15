@@ -745,10 +745,52 @@ fn unmoved_face_reach(
     Ok(max_reach)
 }
 
+/// The reach of a face's sheet moved by `d`: as far past the face as the neighbours' offsets
+/// meet it ([`reach::extension_reach`], the `unmoved` faces held where they are), plus `|d|`.
+///
+/// # Errors
+///
+/// Those of [`reach::extension_reach`].
+fn moved_face_reach(
+    k: &Kernel,
+    brep: &mut Brep,
+    fu: FaceuseId,
+    d: f64,
+    unmoved: &[FaceId],
+    tangency_tol_rad: f64,
+) -> Result<f64> {
+    let r = reach::extension_reach(k, brep, fu, d, unmoved, tangency_tol_rad)?;
+    Ok(r.unwrap_or(0.0) + d.abs())
+}
+
+/// The other side of a thicken's sheets.
+const fn side_across(side: SheetSide) -> SheetSide {
+    match side {
+        SheetSide::Forward => SheetSide::Reversed,
+        SheetSide::Reversed => SheetSide::Forward,
+    }
+}
+
+/// How far a sheet with nothing to reach (or a step wall, whose rails are its bounds) is
+/// extended past its boundary edges so each lies inside its surface's domain, not on its
+/// bound: the floor S2 already extends its rails and mitre candidates by (`100 tol`, four times
+/// over). On the bound, the incidence proof (`curve_on_surfaces`) charges the domain clamp's
+/// slack wherever an enclosure of the edge reaches past it, which rounding and interval width
+/// always do; `400 tol` clears that once a segment is halved a few times, and stays far
+/// below any feature of the model. It is an aid to the proof and the trims only: every edge
+/// and face of `Σ` is where it was.
+pub(super) fn boundary_margin(tol: f64) -> f64 {
+    tol * 100.0 * 4.0
+}
+
 /// Extends an exact analytic surface (`Plane`, `Cone`, `Sphere`, `Torus`) along each valid
 /// domain side via [`Surface::continued`] so it keeps its exact analytic kind (`SurfaceKind`),
 /// rather than demoting into a bounded B-spline via `extended_sides_keeping_parameters`.
-fn extend_analytic_surface(k: &Kernel, base: &Surface, reach_dist: f64) -> Result<Surface> {
+pub(super) fn extend_analytic_surface(
+    k: &Kernel,
+    base: &Surface,
+    reach_dist: f64,
+) -> Result<Surface> {
     if !(reach_dist.is_finite() && reach_dist > 0.0) {
         return Ok(base.clone());
     }
@@ -853,18 +895,40 @@ pub fn build_offset_sheets(
         // Derived reach past the face for sharp-edge mitres (§5.2 of offset-and-shell.md).
         let unmoved_slice = unmoved_by_side.get(&side).map_or(&[][..], Vec::as_slice);
         let reach_dist = if d == 0.0 {
-            unmoved_face_reach(
+            let own = unmoved_face_reach(
                 k,
                 brep,
                 fu,
                 side,
                 &plan.displacements,
                 options.tangency_tol_rad,
-            )?
+            )?;
+            // A thicken's unmoved side (`Thicken { d1: 0, d2: d }`, #32027): its neighbours on
+            // that side are unmoved too, so `own` is 0 and the sheet would keep its face's own
+            // domain, every boundary edge on its bound, where the incidence proof's slack is
+            // not 0 (`curve_on_surfaces`' domain clamp). It reaches as far as its own face's
+            // sheet on the other side does (that sheet's |d| and mitre reach), which its step
+            // walls' rails run to.
+            let other = side_across(side);
+            let across = match plan.displacements.get(&(face, other)).copied() {
+                Some(other_d) if plan.is_thicken && other_d != 0.0 => moved_face_reach(
+                    k,
+                    brep,
+                    fu,
+                    other_d,
+                    unmoved_by_side.get(&other).map_or(&[][..], Vec::as_slice),
+                    options.tangency_tol_rad,
+                )?,
+                _ => 0.0,
+            };
+            let derived = own.max(across);
+            if derived > 0.0 {
+                derived
+            } else {
+                boundary_margin(tol)
+            }
         } else {
-            let r =
-                reach::extension_reach(k, brep, fu, d, unmoved_slice, options.tangency_tol_rad)?;
-            r.unwrap_or(0.0) + d.abs()
+            moved_face_reach(k, brep, fu, d, unmoved_slice, options.tangency_tol_rad)?
         };
 
         let is_pure_analytic = matches!(

@@ -19,6 +19,13 @@
 //! ([`OffsetFailure::SheetFaceVanishes`]); every face failing refuses as
 //! [`OffsetFailure::SheetOffsetEmpty`]. A body is never built without a face that was picked.
 //!
+//! **Not joined.** Where Stage S2 cannot build or certify `Σ` closed (a gap its closedness
+//! check finds, or a step of its own failing as the kernel's fault), the faces are not joined:
+//! [`OffsetFailure::SheetNotJoined`] names what S2 found and the input face and edge beside it.
+//! The kernel's caller moves those faces apart (each on its own offset, as corners "apart"
+//! moves them) and says so, never silently; no refusal is made of input the face-by-face offset
+//! builds.
+//!
 //! **Provenance.** Each face of the result is given its source face's attributes (all but
 //! temporary ones), as a kernel edit hands an entity's attributes to what it makes of it:
 //! an application's provenance (SolidCraft's history tags) rides from each picked face to its
@@ -53,7 +60,8 @@ use super::extract::{
 };
 use super::labels::{label_arrangement, LabelledArrangement};
 use super::mitres::{
-    build_raw_offset_surface, OffsetSpec, RawOffsetSurface, SheetId, SheetRole, SheetSide,
+    assemble_raw_offset_surface, ClosednessDefect, MitreEdgeId, OffsetSpec, RawOffsetSurface,
+    SheetId, SheetRole, SheetSide,
 };
 
 const OP: &str = "offset::construction::extract_sheet";
@@ -155,6 +163,8 @@ fn closed_beside_open(brep: &Brep) -> Result<Option<FaceId>> {
 /// model tolerance of zero (the two sides of the thicken would not part);
 /// [`OffsetFailure::SheetNonManifold`] for an edge three or more faces share;
 /// [`OffsetFailure::SheetClosedBesideOpen`] for a closed set of the faces beside an open sheet;
+/// [`OffsetFailure::SheetNotJoined`] where S2 cannot close the boundary the offset is cut from
+/// (what it found and where named; the caller moves the faces apart instead, saying so);
 /// [`OffsetFailure::SheetFaceVanishes`] or [`OffsetFailure::SheetOffsetEmpty`] as
 /// [`extract_sheet`] (an empty material is the latter); the construction's refusals
 /// (`Folds`, `Collapses`, `NotCertified`, ...) and kernel errors.
@@ -200,7 +210,10 @@ pub fn construct_offset_sheet(
     })
 }
 
-/// S1 to S4 of `spec` on `source`, then [`extract_sheet`] at `distance`.
+/// S1 to S4 of `spec` on `source`, then [`extract_sheet`] at `distance`. Where S2 cannot
+/// close `Σ` (its closedness report has a defect, or a step of its own fails as the kernel's
+/// fault), [`OffsetFailure::SheetNotJoined`] says what it found and where: the faces are not
+/// joined, and a caller moves them apart instead (#32027's fallback), never without saying so.
 fn thicken_and_extract(
     k: &mut Kernel,
     source: &mut Brep,
@@ -208,7 +221,39 @@ fn thicken_and_extract(
     distance: f64,
     options: &ConstructionOptions,
 ) -> Result<Brep> {
-    let raw = build_raw_offset_surface(k, source, spec, &options.mitre)?;
+    let raw = match assemble_raw_offset_surface(k, source, spec, &options.mitre) {
+        Ok(raw) => raw,
+        Err(e) if e.offset_failure().is_some_and(OffsetFailure::is_defect) => {
+            let (face, edge) = match e.entity() {
+                Some(EntityRef::Face(f)) => (Some(f), None),
+                Some(EntityRef::Edge(x)) => {
+                    (edge::faces(source, x, None)?.first().copied(), Some(x))
+                }
+                _ => (None, None),
+            };
+            let defect = match e.offset_failure() {
+                Some(OffsetFailure::Defect { why }) => *why,
+                _ => "a step of the construction failed",
+            };
+            let status = e.sm_status().unwrap_or(SM_ERR);
+            return Err(
+                Failure::new(OP, OffsetFailure::SheetNotJoined { defect, face, edge })
+                    .with_status(status)
+                    .caused_by(e)
+                    .into_error(),
+            );
+        }
+        Err(e) => return Err(e),
+    };
+    let report = raw.verify_closed(k)?;
+    if let Some(defect) = report.defects.first() {
+        let (face, edge) = defect_place(source, &raw, defect)?;
+        return Err(failed(OffsetFailure::SheetNotJoined {
+            defect: defect_kind(defect),
+            face,
+            edge,
+        }));
+    }
     let arrangement = build_arrangement(k, None, &raw, &options.arrangement)?;
     let labelled = label_arrangement(k, &arrangement, Some(&raw), spec)?;
     extract_sheet(
@@ -220,6 +265,84 @@ fn thicken_and_extract(
         distance,
         &options.extract,
     )
+}
+
+/// The kind of an S2 closedness defect, as the joined offset names it
+/// ([`OffsetFailure::SheetNotJoined`]).
+const fn defect_kind(defect: &ClosednessDefect) -> &'static str {
+    match defect {
+        ClosednessDefect::EmptySheet { .. } => "EmptySheet",
+        ClosednessDefect::EmptyLoop { .. } => "EmptyLoop",
+        ClosednessDefect::DanglingEdgeRef { .. } => "DanglingEdgeRef",
+        ClosednessDefect::DanglingVertexRef { .. } => "DanglingVertexRef",
+        ClosednessDefect::BrokenLoopChain { .. } => "BrokenLoopChain",
+        ClosednessDefect::UnbalancedEdgeUse { .. } => "UnbalancedEdgeUse",
+        ClosednessDefect::EndpointMismatch { .. } => "EndpointMismatch",
+        ClosednessDefect::CurveOffSheet { .. } => "CurveOffSheet",
+    }
+}
+
+/// Where in `source` an S2 closedness defect of `raw` lies: a face beside it (an offset
+/// sheet's source, else a face of a step wall's edge) and the input edge at it (a step wall's
+/// edge, else the edge two offset sheets' source faces share), each where the sheets the
+/// defect touches name one.
+///
+/// # Errors
+///
+/// Kernel topology errors.
+fn defect_place(
+    source: &Brep,
+    raw: &RawOffsetSurface,
+    defect: &ClosednessDefect,
+) -> Result<(Option<FaceId>, Option<EdgeId>)> {
+    let on_edge = |id: MitreEdgeId| -> Vec<SheetId> {
+        raw.sheets
+            .iter()
+            .filter(|s| {
+                s.loops
+                    .iter()
+                    .flat_map(|l| &l.edges)
+                    .any(|oe| oe.edge == id)
+            })
+            .map(|s| s.id)
+            .collect()
+    };
+    let sheets: Vec<SheetId> = match defect {
+        ClosednessDefect::EmptySheet { sheet }
+        | ClosednessDefect::EmptyLoop { sheet, .. }
+        | ClosednessDefect::DanglingEdgeRef { sheet, .. }
+        | ClosednessDefect::BrokenLoopChain { sheet, .. } => vec![*sheet],
+        ClosednessDefect::CurveOffSheet { sheets, .. } => sheets.clone(),
+        ClosednessDefect::DanglingVertexRef { edge, .. }
+        | ClosednessDefect::UnbalancedEdgeUse { edge, .. }
+        | ClosednessDefect::EndpointMismatch { edge, .. } => on_edge(*edge),
+    };
+    let mut faces: Vec<FaceId> = Vec::new();
+    let mut edge = None;
+    for sid in &sheets {
+        match raw.sheets.get(sid.0).map(|s| &s.role) {
+            Some(SheetRole::OffsetFace { source: f, .. }) if !faces.contains(f) => faces.push(*f),
+            Some(SheetRole::StepWall { edge: e, .. }) => edge = edge.or(Some(*e)),
+            _ => {}
+        }
+    }
+    if edge.is_none() {
+        if let [a, b, ..] = faces.as_slice() {
+            for e in bp1::edges(source, None)? {
+                let on = edge::faces(source, e, None)?;
+                if on.contains(a) && on.contains(b) {
+                    edge = Some(e);
+                    break;
+                }
+            }
+        }
+    }
+    let face = match (faces.first(), edge) {
+        (Some(f), _) => Some(*f),
+        (None, Some(e)) => edge::faces(source, e, None)?.first().copied(),
+        (None, None) => None,
+    };
+    Ok((face, edge))
 }
 
 /// The source face of `sheet` when it is an offset sheet on the `d` side of the thicken from

@@ -230,6 +230,37 @@ pub enum OffsetCorners {
     Apart,
 }
 
+/// Picked faces Surface Offset moved apart though [`OffsetCorners::Extended`] asked them
+/// joined (tangency-labs/solidcraft#32027): the kernel could not close the joined offset, so
+/// these faces are offset each on its own, as [`OffsetCorners::Apart`] moves them. Said with
+/// the result, never silently.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OffsetKeptApart {
+    /// The picked faces moved apart, by index in the body's face order.
+    pub faces: Vec<usize>,
+    /// What the joined construction found: a gap's kind (`CurveOffSheet`, `EndpointMismatch`,
+    /// ...) or the words of a step of it that failed.
+    pub defect: String,
+    /// A face of the body beside the gap, where the construction names one.
+    pub face: Option<usize>,
+    /// The body's edge at the gap, where the construction names one.
+    pub edge: Option<usize>,
+}
+
+impl std::fmt::Display for OffsetKeptApart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let faces: Vec<String> = self.faces.iter().map(ToString::to_string).collect();
+        write!(f, "faces {} kept apart: the joined offset could not be closed", faces.join(", "))?;
+        match (self.face, self.edge) {
+            (Some(face), Some(edge)) => write!(f, " at edge {edge} of face {face}")?,
+            (Some(face), None) => write!(f, " at face {face}")?,
+            (None, Some(edge)) => write!(f, " at edge {edge}")?,
+            (None, None) => {}
+        }
+        write!(f, " ({})", self.defect)
+    }
+}
+
 /// The inner loops (holes) Untrim takes away from a face.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UntrimHoles<'a> {

@@ -376,6 +376,10 @@ fn offset_refused(
             edge: edge_index(index(EntityRef::Edge(edge))),
         },
         OffsetFailure::SheetClosedBesideOpen { .. } => OffsetRefusal::SheetClosedBesideOpen,
+        OffsetFailure::SheetNotJoined { defect, edge, .. } => OffsetRefusal::SheetNotJoined {
+            defect,
+            edge: edge.and_then(|e| edge_index(index(EntityRef::Edge(e)))),
+        },
         OffsetFailure::Unsound { what } => match unsound(what, index) {
             Some(what) => OffsetRefusal::Unsound { what },
             None => unnamed(&o),
@@ -1063,8 +1067,10 @@ pub fn offset_sheet_with(body: &Body, distance: f64, contract: Contract) -> Resu
 /// # Errors
 /// [`Error::Argument`] for a distance not finite, zero or past 1e6; [`Error::OffsetRefused`]
 /// with [`OffsetRefusal::SheetFaceVanishes`] (the face named), [`OffsetRefusal::SheetOffsetEmpty`]
-/// [`OffsetRefusal::SheetNonManifold`] (the edge named) or
-/// [`OffsetRefusal::SheetClosedBesideOpen`] (a face of the closed set named); the
+/// [`OffsetRefusal::SheetNonManifold`] (the edge named),
+/// [`OffsetRefusal::SheetClosedBesideOpen`] (a face of the closed set named) or
+/// [`OffsetRefusal::SheetNotJoined`] (the construction could not close the joined offset: what it
+/// found, the face and edge beside it named; a caller moves the faces apart); the
 /// construction's other refusals.
 pub fn offset_sheet_joined(body: &Body, distance: f64, contract: Contract) -> Result<()> {
     if !distance_ok(distance) {

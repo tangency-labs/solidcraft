@@ -6783,9 +6783,11 @@ fn s6_sheet_l_sheets_extend_or_trim_to_their_mitre() {
     }
 }
 
-/// Rows 14′, 14″ and 15′: an inward offset that trims a face away is refused naming it, at
-/// the vanishing distance and past it: the L at 45° by -20.7107 (a tan 22.5°) and -21, the L
-/// at 90° by -60 (leg a, 50 long). The U channel (walls 40, bottom 6, 20 high) moved into the
+/// Rows 14′, 14″ and 15′: an inward offset that trims a face away is refused naming it past
+/// the vanishing distance: the L at 45° by -21, the L at 90° by -60 (leg a, 50 long). At the
+/// vanishing distance itself (45° by -20.7107, a tan 22.5°) leg a's mitre line collapses in S2,
+/// so the faces are not joined, the collapse named (`SheetNotJoined`): the kernel's caller
+/// moves them apart, saying so. The U channel (walls 40, bottom 6, 20 high) moved into the
 /// channel by 2 keeps its bottom (20 (38 + 2 + 38) = 1560); by 4 the bottom (limit 3) vanishes.
 #[test]
 fn s6_sheet_a_face_trimmed_away_is_refused_naming_it() {
@@ -6800,7 +6802,15 @@ fn s6_sheet_a_face_trimmed_away_is_refused_naming_it() {
             .unwrap()
     };
     let limit = 50.0 * det::tan(22.5f64.to_radians());
-    for (theta, d) in [(45.0, -limit), (45.0, -21.0), (90.0, -60.0)] {
+    let mut k = Kernel::default();
+    let mut l = s6_l(&mut k, 45.0);
+    let e = s6_offset(&mut k, &mut l, -limit).unwrap_err();
+    assert!(
+        matches!(e.offset_failure(), Some(OffsetFailure::SheetNotJoined { defect, .. }) if defect.contains("collapsed")),
+        "L 45° by {}: {e:?}",
+        -limit
+    );
+    for (theta, d) in [(45.0, -21.0), (90.0, -60.0)] {
         let mut k = Kernel::default();
         let mut l = s6_l(&mut k, theta);
         let a = leg_a(&k, &l);
@@ -6930,16 +6940,25 @@ fn s6_sheet_a_closed_set_offsets_to_its_offset_solid() {
             "{what}: volume {got} vs {vol}"
         );
     }
-    for d in [-10.0, -30.0] {
-        let mut k = Kernel::default();
-        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 60.0, 20.0).unwrap();
-        b.refresh_cached_topology();
-        let e = s6_offset(&mut k, &mut b, d).unwrap_err();
-        assert!(
-            matches!(e.offset_failure(), Some(OffsetFailure::SheetOffsetEmpty { distance }) if *distance == d),
-            "block by {d}: {e:?}"
-        );
-    }
+    // By -10 the block's 20 high sides close to nothing, a mitre line collapsing in S2: the
+    // faces are not joined (`SheetNotJoined`, the collapse named), which the kernel's caller
+    // moves apart, saying so. By -30 nothing is left.
+    let mut k = Kernel::default();
+    let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 60.0, 20.0).unwrap();
+    b.refresh_cached_topology();
+    let e = s6_offset(&mut k, &mut b, -10.0).unwrap_err();
+    assert!(
+        matches!(e.offset_failure(), Some(OffsetFailure::SheetNotJoined { defect, .. }) if defect.contains("collapsed")),
+        "block by -10: {e:?}"
+    );
+    let mut k = Kernel::default();
+    let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 60.0, 20.0).unwrap();
+    b.refresh_cached_topology();
+    let e = s6_offset(&mut k, &mut b, -30.0).unwrap_err();
+    assert!(
+        matches!(e.offset_failure(), Some(OffsetFailure::SheetOffsetEmpty { distance }) if *distance == -30.0),
+        "block by -30: {e:?}"
+    );
 }
 
 /// Rows 6 to 6″ and 19: an open block (no top) offset out by 5 keeps one sheet of 5 faces and

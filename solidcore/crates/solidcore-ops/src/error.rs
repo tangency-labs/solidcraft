@@ -913,6 +913,7 @@ impl Error {
                 | OffsetRefusal::SeamIncidence { .. }
                 | OffsetRefusal::SheetNonManifold { .. }
                 | OffsetRefusal::SheetClosedBesideOpen
+                | OffsetRefusal::SheetNotJoined { .. }
                 | OffsetRefusal::EdgeVanishes => Some(Remedy::Unsupported),
                 OffsetRefusal::DistanceUnresolved { resolution, .. } => {
                     resize(*resolution, Wall, Bound::AtLeast, true, None)
@@ -1224,6 +1225,18 @@ pub enum OffsetRefusal {
     /// form an open sheet apart from it, so they are offset one set at a time (the face is the
     /// error's).
     SheetClosedBesideOpen,
+    /// A sheet's faces offset as one sheet: the construction could not close the boundary the
+    /// joined offset is cut from, so the faces are not joined (a caller moves them apart
+    /// instead, saying so). `defect` is what it found there (a gap's kind, or a failed step's
+    /// words); `edge` the edge at the gap by its record index, where the call's order holds it
+    /// (the face beside it is the error's).
+    SheetNotJoined {
+        /// What the construction found: a gap's kind (`CurveOffSheet`, `EndpointMismatch`,
+        /// ...) or a failed step's words.
+        defect: &'static str,
+        /// The edge at the gap, by its record index.
+        edge: Option<usize>,
+    },
     /// A face's surface cannot be extended past its edges as far as the faces beside it need
     /// to meet it: the kernel's `SolidError::ExtendRefused`, not an `OffsetFailure` (a
     /// B-spline's weight would not stay positive within the distance, a sphere would run past
@@ -1436,6 +1449,12 @@ impl std::fmt::Display for OffsetRefusal {
                 f,
                 "it is in a closed set of the faces, offset with an open sheet apart from it; \
                  offset the closed set and the open sheet one at a time"
+            ),
+            OffsetRefusal::SheetNotJoined { defect, edge } => write!(
+                f,
+                "the joined offset could not be closed beside it{} ({defect}), so the faces are \
+                 not joined; corners \"apart\" moves each face on its own",
+                edge.map_or_else(String::new, |e| format!(" at edge {e}"))
             ),
             OffsetRefusal::NotExtended { refusal, largest } => {
                 let why = match refusal {
@@ -3543,6 +3562,13 @@ mod remedy_tests {
                 UNSUPPORTED,
             ),
             (offset(OffsetRefusal::SheetClosedBesideOpen), UNSUPPORTED),
+            (
+                offset(OffsetRefusal::SheetNotJoined {
+                    defect: "CurveOffSheet",
+                    edge: Some(2),
+                }),
+                UNSUPPORTED,
+            ),
             // the extension is the kernel's, not a size the caller asks
             (
                 offset(OffsetRefusal::NotExtended {

@@ -45,11 +45,13 @@ use solidcore_kernel::error::offset::OffsetFailure;
 use solidcore_kernel::error::{Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT};
 use solidcore_kernel::geom::extent1d::Extent1d;
 use solidcore_kernel::geom::extent2d::Extent2d;
+use solidcore_kernel::geom::geom_utility::p2::ContinuityType;
 use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
 use solidcore_kernel::geom::vector2d::Point2;
 use solidcore_kernel::geom::vector3d::{Point3, Vec3};
 use solidcore_kernel::kernel::Kernel;
 use solidcore_kernel::math::{EFF_ZERO_SQRT, PI};
+use solidcore_kernel::nurbs::crv_adv::p1::CurveEnd;
 use solidcore_kernel::nurbs::knots::Side;
 use solidcore_kernel::offset::construction::sheets::SheetClass;
 use solidcore_kernel::surface::surface::p2::{Surface, SurfaceKind};
@@ -405,6 +407,52 @@ fn extend_offset_candidate(
             Ok((full, full_ivl))
         }
         _ => Ok((curve.clone(), ivl)),
+    }
+}
+
+/// A step wall's rail, `curve` over `ivl`, reaching `reach` past each end so it reaches the
+/// mitre vertices it is trimmed to (taken as S2 solved them, never solved again here):
+/// [`extend_offset_candidate`]'s lines and circles, and an open B-spline rail (a curved face's
+/// free edge, #32027) continued along its end tangents (G1). The sheet the rail lies on is
+/// extended ruled, along the same tangents where the rail crosses its domain's edge, so the
+/// continued rail runs on into the extension where the mitre meets it. A closed rail (ends
+/// within `tol`) has no end to reach past; an extension the B-spline refuses leaves the rail
+/// as it was, which the closedness check then reports if the rail falls short.
+///
+/// # Errors
+///
+/// Those of [`extend_offset_candidate`] and of evaluating the rail.
+fn extend_step_rail(
+    k: &Kernel,
+    curve: &Curve,
+    ivl: Extent1d,
+    reach: f64,
+    tol: f64,
+) -> Result<(Curve, Extent1d)> {
+    let CurveKind::BSpline(bsp) = curve.kind() else {
+        return extend_offset_candidate(k, curve, ivl, reach);
+    };
+    let natural = curve.natural_interval();
+    let start = curve.evaluate_point(k, natural.min())?;
+    let end = curve.evaluate_point(k, natural.max())?;
+    if !(reach.is_finite() && reach > 0.0) || start.distance(end) <= tol {
+        return Ok((curve.clone(), ivl));
+    }
+    let both = bsp
+        .create_extended_curve_by_distance(reach, CurveEnd::Start, ContinuityType::G1)
+        .and_then(|grown| match grown {
+            Some(grown) => {
+                grown.create_extended_curve_by_distance(reach, CurveEnd::End, ContinuityType::G1)
+            }
+            None => Ok(None),
+        });
+    match both {
+        Ok(Some(grown)) => {
+            let grown = Curve::from(grown);
+            let grown_ivl = grown.natural_interval();
+            Ok((grown, grown_ivl))
+        }
+        Ok(None) | Err(_) => Ok((curve.clone(), ivl)),
     }
 }
 
@@ -860,6 +908,33 @@ pub fn build_raw_offset_surface(
     spec: &OffsetSpec,
     options: &MitreOptions,
 ) -> Result<RawOffsetSurface> {
+    let raw = assemble_raw_offset_surface(k, brep, spec, options)?;
+
+    // 10. Self-certify before returning: never return an unclosed or uncertified `Σ`.
+    let report = raw.verify_closed(k)?;
+    if !report.is_closed() {
+        return Err(failed(OffsetFailure::Defect {
+            why: "built raw offset surface failed certified closedness verification",
+        }));
+    }
+
+    Ok(raw)
+}
+
+/// Steps 1 to 9 of [`build_raw_offset_surface`]: `Σ` as built, not yet certified closed. A
+/// caller that reads the [`RawOffsetSurface::verify_closed`] report itself (the joined sheet
+/// offset, #32027, which says where `Σ` is open) takes it from here; every other caller takes
+/// [`build_raw_offset_surface`].
+///
+/// # Errors
+///
+/// Those of [`build_raw_offset_surface`] but the closedness check's.
+pub(crate) fn assemble_raw_offset_surface(
+    k: &Kernel,
+    brep: &mut Brep,
+    spec: &OffsetSpec,
+    options: &MitreOptions,
+) -> Result<RawOffsetSurface> {
     let tol = brep.tolerance();
 
     // 1. Stage S1: exact analytic & certified B-spline offset sheets.
@@ -1024,9 +1099,9 @@ pub fn build_raw_offset_surface(
                     .max(tol * 100.0)
                     * 4.0;
                 let (rail_a_curve, rail_a_ivl) =
-                    extend_offset_candidate(k, &off_top.curve, off_top.interval, step_reach)?;
+                    extend_step_rail(k, &off_top.curve, off_top.interval, step_reach, tol)?;
                 let (rail_b_curve, rail_b_ivl) =
-                    extend_offset_candidate(k, &off_bot.curve, off_bot.interval, step_reach)?;
+                    extend_step_rail(k, &off_bot.curve, off_bot.interval, step_reach, tol)?;
 
                 let rail_top_id = MitreEdgeId(next_edge_idx);
                 next_edge_idx += 1;
@@ -1163,9 +1238,9 @@ pub fn build_raw_offset_surface(
                     .max(tol * 100.0)
                     * 4.0;
                 let (rail_a_curve, rail_a_ivl) =
-                    extend_offset_candidate(k, &off_a.curve, off_a.interval, step_reach)?;
+                    extend_step_rail(k, &off_a.curve, off_a.interval, step_reach, tol)?;
                 let (rail_b_curve, rail_b_ivl) =
-                    extend_offset_candidate(k, &rail_b_raw, rail_b_raw_ivl, step_reach)?;
+                    extend_step_rail(k, &rail_b_raw, rail_b_raw_ivl, step_reach, tol)?;
 
                 let rail_a_id = MitreEdgeId(next_edge_idx);
                 next_edge_idx += 1;
@@ -1946,7 +2021,13 @@ pub fn build_raw_offset_surface(
             },
         );
 
-        let wall_surf = build_step_wall_surface(k, &ra_c, ra_ivl, &rb_c, rb_ivl, tol)?;
+        // The wall runs past its rails by the boundary margin, so each rail and end ruling
+        // lies inside its domain for the incidence proof (#32027); the wall is its rails' own.
+        let wall_surf = sheets::extend_analytic_surface(
+            k,
+            &build_step_wall_surface(k, &ra_c, ra_ivl, &rb_c, rb_ivl, tol)?,
+            sheets::boundary_margin(tol),
+        )?;
         let wall_dom = wall_surf.natural_uv_domain_with_nurb(k)?;
         let outward_reversed = step_wall_outward_reversed(
             k, &wall_surf, &wall_dom, &ra_c, ra_ivl, &rb_c, rb_ivl, tol,
@@ -2141,22 +2222,12 @@ pub fn build_raw_offset_surface(
         }
     }
 
-    let raw = RawOffsetSurface {
+    Ok(RawOffsetSurface {
         tolerance: tol,
         sheets: out_sheets,
         edges: out_edges,
         vertices: out_vertices,
         dropped_spines: plan.spine_faces.into_iter().collect(),
         vertex_graph_corners,
-    };
-
-    // 10. Self-certify before returning: never return an unclosed or uncertified `Σ`.
-    let report = raw.verify_closed(k)?;
-    if !report.is_closed() {
-        return Err(failed(OffsetFailure::Defect {
-            why: "built raw offset surface failed certified closedness verification",
-        }));
-    }
-
-    Ok(raw)
+    })
 }

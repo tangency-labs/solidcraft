@@ -10,7 +10,7 @@
 //! error, never a fitted surface.
 
 use crate::body::Body;
-use crate::{KernelError, OffsetCorners, Result};
+use crate::{KernelError, OffsetCorners, OffsetKeptApart, Result};
 
 /// The picked faces of `body` (indices in its face order) offset by `distance` along their
 /// outward normals (negative: against them) into one surface body, each on its own: across a
@@ -24,11 +24,19 @@ pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f6
 
 /// [`offset_surface`] with the picked faces' sharp edges as `corners` says: kept, each face
 /// extended or trimmed to meet its neighbour ([`OffsetCorners::Extended`]), or opened, each face
-/// on its own ([`OffsetCorners::Apart`], [`offset_surface`] itself).
-pub fn offset_surface_with(body: &Body, faces: &[usize], distance: f64, tolerance: f64, corners: OffsetCorners) -> Result<Body> {
+/// on its own ([`OffsetCorners::Apart`], [`offset_surface`] itself). With the body, the faces
+/// extended corners could not join and moved apart instead, each said by an
+/// [`OffsetKeptApart`] (none for [`OffsetCorners::Apart`]).
+pub fn offset_surface_with(
+    body: &Body,
+    faces: &[usize],
+    distance: f64,
+    tolerance: f64,
+    corners: OffsetCorners,
+) -> Result<(Body, Vec<OffsetKeptApart>)> {
     let picked = picked(body, faces, distance, tolerance)?;
     match corners {
-        OffsetCorners::Apart => crate::surfaces::offset_faces(body, &picked, distance, tolerance),
+        OffsetCorners::Apart => Ok((crate::surfaces::offset_faces(body, &picked, distance, tolerance)?, Vec::new())),
         OffsetCorners::Extended => crate::surfaces::offset_faces_joined(body, &picked, distance, tolerance),
     }
 }
@@ -236,16 +244,17 @@ mod tests {
     fn extended_corners_join_an_l_across_its_sharp_edge() {
         let l = l_sheet(90.0);
         for (d, want) in [(5.0, 5600.0), (-5.0, 4800.0), (2.0, 5360.0), (-2.0, 5040.0)] {
-            let out = offset_surface_with(&l, &[0, 1], d, 0.01, OffsetCorners::Extended).unwrap();
+            let (out, kept_apart) = offset_surface_with(&l, &[0, 1], d, 0.01, OffsetCorners::Extended).unwrap();
+            assert!(kept_apart.is_empty(), "d {d}: {kept_apart:?}");
             let m = measure(&out).unwrap();
             assert!(out.is_surface() && rel(m.area, want) < 1e-9, "d {d}: {m:?}");
             assert_eq!((out.face_count(), edges(&out)), (2, 7), "d {d}");
             offsets_of(&out, &[0, 1]);
         }
-        let out = offset_surface_with(&l, &[0, 1], 5.0, 0.01, OffsetCorners::Extended).unwrap();
+        let out = offset_surface_with(&l, &[0, 1], 5.0, 0.01, OffsetCorners::Extended).unwrap().0;
         let m = measure(&out).unwrap();
         assert!((m.bbox.min.x + 5.0).abs() < 1e-9 && (m.bbox.min.y + 5.0).abs() < 1e-9, "{m:?}");
-        let apart = offset_surface_with(&l, &[0, 1], 5.0, 0.01, OffsetCorners::Apart).unwrap();
+        let apart = offset_surface_with(&l, &[0, 1], 5.0, 0.01, OffsetCorners::Apart).unwrap().0;
         assert!(rel(measure(&apart).unwrap().area, 5200.0) < 1e-9 && edges(&apart) == 8);
     }
 
@@ -255,7 +264,7 @@ mod tests {
     fn extended_corners_extend_and_trim_at_other_angles_and_refuse_a_vanishing_face() {
         let cot = |deg: f64| 1.0 / (deg.to_radians() / 2.0).det_tan();
         for (theta, d) in [(45.0, 5.0), (45.0, -5.0), (135.0, 5.0), (135.0, -5.0), (45.0, -20.0)] {
-            let out = offset_surface_with(&l_sheet(theta), &[0, 1], d, 0.01, OffsetCorners::Extended).unwrap();
+            let out = offset_surface_with(&l_sheet(theta), &[0, 1], d, 0.01, OffsetCorners::Extended).unwrap().0;
             let want = 40.0 * (130.0 + 2.0 * d * cot(theta));
             assert!(rel(measure(&out).unwrap().area, want) < 1e-9, "{theta}° by {d}");
             assert_eq!((out.face_count(), edges(&out)), (2, 7));
@@ -299,7 +308,7 @@ mod tests {
             (&b, vec![top, bottom], 5.0),
             (&apart, vec![0, 1, 2], 2.0),
         ] {
-            let joined = offset_surface_with(body, &faces, d, 0.01, OffsetCorners::Extended).unwrap();
+            let joined = offset_surface_with(body, &faces, d, 0.01, OffsetCorners::Extended).unwrap().0;
             let apart = offset_surface(body, &faces, d, 0.01).unwrap();
             assert_eq!(format!("{:?}", joined.record()), format!("{:?}", apart.record()), "{faces:?} by {d}");
         }
@@ -313,17 +322,34 @@ mod tests {
         let (s, c) = (30f64.to_radians().det_sin(), 30f64.to_radians().det_cos());
         let m = [[1.0, 0.0, 0.0, 10.0], [0.0, c, -s, 20.0], [0.0, s, c, 30.0], [0.0, 0.0, 0.0, 1.0]];
         let moved = crate::transform_matrix(&l_sheet(90.0), m).unwrap();
-        let out = offset_surface_with(&moved, &[0, 1], 5.0, 0.01, OffsetCorners::Extended).unwrap();
+        let out = offset_surface_with(&moved, &[0, 1], 5.0, 0.01, OffsetCorners::Extended).unwrap().0;
         assert!(rel(measure(&out).unwrap().area, 5600.0) < 1e-9);
         assert_eq!((out.face_count(), edges(&out)), (2, 7));
 
         let two = extruded(&[vec![(0.0, 50.0), (0.0, 0.0), (80.0, 0.0)], vec![(200.0, 0.0), (300.0, 0.0)]]);
         let all: Vec<usize> = (0..two.face_count()).collect();
-        let out = offset_surface_with(&two, &all, 5.0, 0.01, OffsetCorners::Extended).unwrap();
+        let out = offset_surface_with(&two, &all, 5.0, 0.01, OffsetCorners::Extended).unwrap().0;
         assert!(rel(measure(&out).unwrap().area, 9600.0) < 1e-9);
         assert_eq!(out.face_count(), 3);
         assert_eq!(out.shell_count(), 2);
         offsets_of(&out, &all);
+    }
+
+    /// Row 5′ (#33025's block): the block 100 × 60 × 20's six faces moved in by 10 close its
+    /// 20 high sides to nothing, which the joined construction cannot close (a mitre line
+    /// collapses): the faces move apart, as corners "apart" moves them, and the note says so,
+    /// naming the faces and what the construction found. Never a refusal apart does not make.
+    #[test]
+    fn extended_corners_that_cannot_close_move_the_faces_apart_saying_so() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 20.0)).unwrap();
+        let all: Vec<usize> = (0..b.face_count()).collect();
+        let (joined, kept_apart) = offset_surface_with(&b, &all, -10.0, 0.01, OffsetCorners::Extended).unwrap();
+        let apart = offset_surface(&b, &all, -10.0, 0.01).unwrap();
+        assert_eq!(format!("{:?}", joined.record()), format!("{:?}", apart.record()));
+        let [note] = kept_apart.as_slice() else { panic!("one note: {kept_apart:?}") };
+        assert_eq!(note.faces, all, "{note}");
+        assert!(note.defect.contains("collapsed"), "{note}");
+        assert!(note.to_string().starts_with("faces 0, 1, 2, 3, 4, 5 kept apart: the joined offset could not be closed"), "{note}");
     }
 
     /// Row 22: an L whose legs face different ways is refused as a thicken refuses it, naming
