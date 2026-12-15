@@ -82,9 +82,9 @@ pub struct Material {
 
 /// A part or assembly: its own bodies and placed child products.
 pub struct ExportProduct<'a> {
-    /// PRODUCT.id; empty uses the product name.
+    /// `PRODUCT.id`; empty uses the product name.
     pub part_number: String,
-    /// PRODUCT_DEFINITION_FORMATION.id.
+    /// `PRODUCT_DEFINITION_FORMATION.id`.
     pub revision: String,
     /// The product's name; `Part` when blank.
     pub name: String,
@@ -113,8 +113,9 @@ pub struct Exported {
 /// Header fields. Each is written as given; an empty field is written as an empty string.
 #[derive(Clone, Debug, Default)]
 pub struct Header {
-    /// Part number and revision for a single-part export.
+    /// Part number for a single-part export; empty uses the product name.
     pub part_number: String,
+    /// Revision for a single-part export; empty means unspecified.
     pub revision: String,
     /// FILE_NAME name (the file's own name).
     pub file_name: String,

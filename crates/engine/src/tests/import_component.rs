@@ -1641,12 +1641,16 @@ fn four_parts_file(dir: &std::path::Path) -> String {
     let peg = box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 8.0)).unwrap();
     let cap = box_solid(Vec3::ZERO, Vec3::new(6.0, 6.0, 5.0)).unwrap();
     let part = |name: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: vec![ExportBody { name: "Part".into(), body, color: None }],
         children: Vec::new(),
     };
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "FourParts".into(),
             bodies: Vec::new(),
             children: vec![
@@ -2336,12 +2340,16 @@ fn split_to_files_keeps_names_that_differ_by_accent_case_or_form_distinct() {
     // Composed capital, composed small, and the small letter as `e` plus an accent mark.
     let names = ["\u{c9}tag\u{e8}re", "\u{e9}tag\u{e8}re", "e\u{301}tag\u{e8}re"];
     let mut products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: "Asm".into(),
         bodies: Vec::new(),
         children: vec![(1, at(0.0, 0.0, 0.0), "p1".into()), (2, at(10.0, 0.0, 0.0), "p2".into()), (3, at(20.0, 0.0, 0.0), "p3".into())],
     }];
     for (name, body) in names.iter().zip(&boxes) {
         products.push(ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: (*name).into(),
             bodies: vec![ExportBody { name: (*name).into(), body, color: None }],
             children: Vec::new(),
@@ -2387,6 +2395,8 @@ fn split_to_files_does_not_replace_a_file_that_differs_by_accent_case_or_form() 
         let dir = temp_dir("split-accent-disk");
         let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).unwrap();
         let products = vec![ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Pin".into(),
             bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }],
             children: Vec::new(),
@@ -2783,8 +2793,14 @@ fn old_design_cut_at_ten_thousand_step_bodies_keeps_cut_warning_on_open_and_resa
         children.push((1, m, format!("P:{k}")));
     }
     let products = vec![
-        ExportProduct { name: "Assembly".into(), bodies: Vec::new(), children },
-        ExportProduct { name: "Block".into(), bodies: vec![ExportBody { name: "Block".into(), body: &cube, color: None }], children: Vec::new() },
+        ExportProduct { part_number: String::new(), revision: String::new(), name: "Assembly".into(), bodies: Vec::new(), children },
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Block".into(),
+            bodies: vec![ExportBody { name: "Block".into(), body: &cube, color: None }],
+            children: Vec::new(),
+        },
     ];
     let step_path = dir.path().join("twelve-thousand.step");
     std::fs::write(&step_path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();

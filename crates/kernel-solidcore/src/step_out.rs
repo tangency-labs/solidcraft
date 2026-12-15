@@ -24,9 +24,9 @@ pub struct ExportBody<'a> {
 
 /// A part or assembly: its own bodies and placed child products.
 pub struct ExportProduct<'a> {
-    /// PRODUCT.id; empty uses the product name.
+    /// `PRODUCT.id`; empty uses the product name.
     pub part_number: String,
-    /// PRODUCT_DEFINITION_FORMATION.id.
+    /// `PRODUCT_DEFINITION_FORMATION.id`.
     pub revision: String,
     pub name: String,
     pub bodies: Vec<ExportBody<'a>>,
@@ -37,8 +37,9 @@ pub struct ExportProduct<'a> {
 /// Header fields.
 #[derive(Clone, Debug, Default)]
 pub struct StepHeader {
-    /// Part number and revision for a single-part export.
+    /// Part number for a single-part export; empty uses the product name.
     pub part_number: String,
+    /// Revision for a single-part export; empty means unspecified.
     pub revision: String,
     /// FILE_NAME name (the file's own name).
     pub file_name: String,

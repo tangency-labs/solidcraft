@@ -2002,11 +2002,15 @@ pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, m
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let (bodies, notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
     let mut products = vec![ExportProduct {
+        part_number: meta.part_number().unwrap_or_default().into(),
+        revision: meta.revision().unwrap_or_default().into(),
         name: name.to_string(),
         bodies: Vec::new(),
         children: bodies.iter().enumerate().map(|(i, b)| (i + 1, solidcraft_doc::IDENTITY, b.name.clone())).collect(),
     }];
     products.extend(bodies.into_iter().map(|b| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: b.name.clone(),
         bodies: vec![ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }],
         children: Vec::new(),
