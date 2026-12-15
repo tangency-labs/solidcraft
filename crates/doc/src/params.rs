@@ -647,6 +647,25 @@ impl Document {
         }
     }
 
+    /// A sheet metal or plastic rule's expression `e` read as a feature reads its own (#9015): a
+    /// bare number beside a parameter or the rule's `Thickness` is in the rule's `units` (the
+    /// design's when it was typed; mm when empty), so `w - 0.15` typed in an inch design is
+    /// 0.15 in less than `w`. A bare number on its own keeps its saved reading.
+    pub(crate) fn rule_expr(units: &str, e: &str, lookup: &dyn Fn(&str) -> Result<Value>, kind: Kind) -> Result<f64> {
+        let scale = doc_len(units.trim());
+        if kind == Kind::Length && scale != 1.0 && !expr::is_literal(e) {
+            let defaults = expr::Defaults { len: scale, ..expr::Defaults::default() };
+            return expr::eval_with_defaults(e, lookup, defaults)?.to_kind_in(kind, defaults);
+        }
+        expr::eval_with(e, lookup)?.to_kind(kind)
+    }
+
+    /// The `units` a sheet metal or plastic rule typed in this design reads its bare numbers in:
+    /// the design's length unit, kept empty for mm (as a rule saved before reads them).
+    pub fn rule_units(&self) -> String {
+        if doc_len(self.units.trim()) == 1.0 { String::new() } else { self.units.trim().to_string() }
+    }
+
     /// A measured length (mm) written as a value in the design's units, with its unit: `1 in`
     /// for 25.4 mm in an inch design. Kept to the micrometre, as a millimetre value would be, so
     /// a dimension that restates the geometry moves nothing. Returns (unit, expression).
@@ -1241,7 +1260,7 @@ pub enum ParamUser {
     /// A sheet metal or plastic rule's value (`kind` says which, `field` which value).
     Rule { kind: String, name: String, field: String },
     /// The plane a canvas lies on (`input` is its label, e.g. `Offset`).
-    Canvas { canvas: u64, name: String, input: String },
+    Canvas { canvas: crate::ids::ObjectId, name: String, input: String },
     /// The plane a mirrored occurrence is placed across (`input` is its label, e.g. `Offset`).
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
@@ -1989,7 +2008,7 @@ impl Document {
             }
         }
         for e in self.occurrences.iter_mut().flat_map(|o| &mut o.expressed_moves).flat_map(|m| m.exprs_mut()) {
-            let r = expr::rename_reference(e, old, new);
+            let r = rename(e, old, new);
             if r != *e {
                 *e = r;
                 n += 1;
@@ -2029,7 +2048,7 @@ impl Document {
         }
         for c in &mut self.components {
             let Some(e) = c.metadata.bom_quantity() else { continue };
-            let r = expr::rename_reference(e, old, new);
+            let r = rename(e, old, new);
             if r != e && c.metadata.set(crate::metadata::Owner::Component, crate::metadata::BOM_QUANTITY, r.into()).is_ok() {
                 n += 1;
             }
