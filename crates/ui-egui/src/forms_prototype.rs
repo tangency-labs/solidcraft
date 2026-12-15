@@ -1,7 +1,7 @@
 //! Opt-in local Forms editing experiment, inside SolidCraft's normal viewport shell.
 use crate::gpu::GpuScene;
 use crate::{SolveApp, viewport::Proj};
-use egui::{Pos2, Sense, Stroke};
+use egui::{Pos2, Stroke};
 use serde_json::json;
 use solidcraft_engine::forms_prototype::{FormTargetSpace, FormTransformStamp};
 use solidcraft_engine::geom::Mesh;
@@ -11,7 +11,7 @@ use solidcraft_theme::Tokens;
 use solidcraft_viewport::Camera;
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 #[cfg(any(target_arch = "wasm32", test))]
 mod browser_transform;
 mod combine_preview;
@@ -1637,12 +1637,12 @@ mod tests {
         let guide = h.app.session.doc.canvases[0].id;
         h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
         h.frames(3);
-        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-        let frame = viewport_frame(&h.app, &proj, 1.0, 0);
-        assert_eq!(frame.images.len(), 1);
-        assert_eq!(frame.images[0].id, crate::ref_images::gpu_key(guide));
-        assert_eq!(frame.images[0].opacity, 0.5);
-        assert_eq!(frame.images[0].corners[0], [-8.0, -4.0, 0.0]);
+        // The main view draws the design's guides around the cage, on the GPU and on the CPU.
+        let images = crate::ref_images::gpu_images(&h.app);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].id, crate::ref_images::gpu_key(guide));
+        assert_eq!(images[0].opacity, 0.5);
+        assert_eq!(images[0].corners[0], [-8.0, -4.0, 0.0]);
 
         let textures = h.ctx.tex_manager();
         let textures = textures.read();
