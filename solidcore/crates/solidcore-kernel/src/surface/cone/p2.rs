@@ -3104,13 +3104,27 @@ mod tests {
         use crate::surface::surface::{Surface, SurfaceKind};
         let k = kernel();
         let (bot, top, height) = (3.760_021e-6, 3.175, 1.907_730_211);
-        for at in [0.0, 100.0, 1000.0] {
+        // each orientation of the net, its parameters as made and stretched to [0, 1e9]
+        let forms = [false, true].into_iter().flat_map(|swap| {
+            [false, true]
+                .into_iter()
+                .flat_map(move |inside| [false, true].map(|stretched| (swap, inside, stretched)))
+        });
+        for (at, (swap, inside, stretched)) in [0.0, 100.0, 1000.0]
+            .into_iter()
+            .flat_map(|at| forms.clone().map(move |form| (at, form)))
+        {
             let place = Axis2Placement::new(
                 Point3::new(-at, -1.05 * at, 0.76 * at),
                 Vec3::new(0.0, 0.0, 1.0),
                 Vec3::new(1.0, 0.0, 0.0),
             );
-            let cone = Cone::create_canonical(&k, &place, bot, top, height, false, false).unwrap();
+            let mut cone =
+                Cone::create_canonical(&k, &place, bot, top, height, swap, inside).unwrap();
+            if stretched {
+                cone.reparameterize(&k, &Extent2d::from_bounds(0.0, 0.0, 1.0e9, 1.0e9))
+                    .unwrap();
+            }
             let net = cone.rev().base();
             let found = Cone::is_nurb_surface_cone(&k, net, 1.0).unwrap().unwrap();
             let s = Surface::new(SurfaceKind::Cone(Box::new(found)));
@@ -3125,15 +3139,38 @@ mod tests {
                 let gate = EFF_ZERO * 10.0 * (1.0 + p.max_dimension());
                 let own = p.distance(s.evaluate_point(&k, nurb_uv).unwrap());
                 let form = p.distance(net.evaluate_point(nurb_uv).unwrap());
-                assert!(
-                    own <= gate,
-                    "{at} mm ({fu}, {fv}): {own:e} from its NURB, gate {gate:e}"
-                );
+                let case = format!("{at} mm {swap} {inside} {stretched} ({fu}, {fv})");
+                assert!(own <= gate, "{case}: {own:e} from its NURB, gate {gate:e}");
                 assert!(
                     form <= gate,
-                    "{at} mm ({fu}, {fv}): {form:e} from the input, gate {gate:e}"
+                    "{case}: {form:e} from the input, gate {gate:e}"
                 );
             }
+        }
+    }
+
+    /// A line through the axis sweeps a double cone: its end circles start half a turn apart,
+    /// which `twisted` refuses before either one's x-axis is taken, however narrow the near one.
+    #[test]
+    fn a_double_cone_through_its_apex_is_not_recognised_as_a_cone() {
+        use crate::curve::line::Line;
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        let k = kernel();
+        let origin = Vec3::new(128.0, 0.0, 0.0);
+        for near in [1.0 / 262_144.0, 1.0] {
+            let mut l = Line::from_points(
+                origin + Vec3::new(near, 0.0, 0.0),
+                origin + Vec3::new(-4.0, 0.0, 2.0),
+                3,
+            );
+            l.make_nurb().unwrap();
+            let domain = Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0);
+            let mut s =
+                SurfOfRevolution::new(&k, Curve::from(l), origin, Vec3::X, Vec3::Y, domain, false)
+                    .unwrap();
+            s.make_nurb(&k).unwrap();
+            let found = Cone::is_nurb_surface_cone(&k, s.base(), 1.0).unwrap();
+            assert!(found.is_none(), "near radius {near}");
         }
     }
 
