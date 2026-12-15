@@ -48,8 +48,10 @@
 //! (not upstream, #22804) Before the extended offset runs, a kept torus face beside a moved
 //! face whose tube direction is closed (`360°`) yet whose boundary leaves a gap around the
 //! tube gets its torus re-parameterised with its tube seam in the middle of that gap
-//! (`clear_torus_tube_seams`), so extending the torus past its trimmed rims never crosses
-//! the tube's periodic seam. (not upstream, tangency-labs/solidcore#3478) A kept sphere
+//! (`clear_torus_gap_seams`), so extending the torus past its trimmed rims never crosses
+//! the tube's periodic seam; a refused operation is tried again with the same done round the
+//! torus's axis (an elbow's end face on that seam).
+//! (not upstream, tangency-labs/solidcore#3478) A kept sphere
 //! face whose pole is a vertex it shares with a moved face gets its sphere placed again
 //! about the axis through the face's middle (`clear_sphere_poles`), so the moved face's
 //! rim, which leaves the pole, does not change the kept face's loops round it.
@@ -1461,7 +1463,7 @@ pub(crate) fn local_operation_for_thread(
             },
         ));
     }
-    // Try the input's own cone/cylinder seam parameterisations first, as `shell_brep_simple_reporting`
+    // Try the input's own cone/cylinder/torus seam parameterisations first, as `shell_brep_simple_reporting`
     // tries `Clearance::Features` only after the unturned attempt is refused: a seam turned clear
     // of a feature can meet another of the offset's limits where the input's seam did not, so
     // every operation that already builds keeps its parameterisation and result unchanged.
@@ -1474,7 +1476,7 @@ pub(crate) fn local_operation_for_thread(
             b.face(f)
                 .ok()
                 .and_then(|face| face.surface.as_ref())
-                .is_some_and(|s| matches!(s.kind(), SurfaceKind::Cone(_)))
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::Cone(_) | SurfaceKind::Torus(_)))
         })
         .then(|| surfaces.clone());
     let refused = match attempted(
@@ -1529,7 +1531,9 @@ pub(crate) fn local_operation_for_thread(
 enum Attempt {
     /// The faces' surfaces and seams as they came in.
     AsGiven,
-    /// Periodic cone and cylinder seams turned clear of features first ([`clear_cone_seams`]).
+    /// Periodic cone and cylinder seams turned clear of features first ([`clear_cone_seams`]),
+    /// and a torus's seam round its axis moved off the edges that move
+    /// ([`clear_torus_gap_seams`]).
     SeamsTurnedClear,
     /// As given, a cone's or cylinder's trims taken off their seam by up to the seam edge's
     /// tolerance ([`seams_kept`]).
@@ -1579,8 +1583,8 @@ fn attempted(
 }
 
 /// [`local_operation`] on the copy of `b` it edits. [`Attempt::SeamsTurnedClear`] turns
-/// periodic cone/cylinder seams clear first and returns `Ok(None)` without running the
-/// executive if no seam was turned.
+/// periodic cone, cylinder and torus seams clear first and returns `Ok(None)` without running
+/// the executive if no seam was turned.
 fn local_operation_on(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1614,11 +1618,13 @@ fn local_operation_on(
             }
         }
     }
-    clear_torus_tube_seams(k, b, &all_faces, &moving)?;
-    if attempt == Attempt::SeamsTurnedClear
-        && !clear_cone_seams(k, b, &all_faces, &moving, faces, &mut given)?
-    {
-        return Ok(None);
+    clear_torus_gap_seams(k, b, &all_faces, &moving, TorusWay::Tube)?;
+    if attempt == Attempt::SeamsTurnedClear {
+        let cones = clear_cone_seams(k, b, &all_faces, &moving, faces, &mut given)?;
+        let rings = clear_torus_gap_seams(k, b, &all_faces, &moving, TorusWay::Axis)?;
+        if !(cones || rings) {
+            return Ok(None);
+        }
     }
     clear_sphere_poles(k, b, &all_faces, &moving, (faces, &given))?;
     // (not upstream) a sphere placed again can have a face split at its new seam: the list
@@ -2455,9 +2461,19 @@ pub(crate) fn band_pairs(
     Ok(Some(pairs))
 }
 
+/// The way round a torus [`clear_torus_gap_seams`] moves the seam of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TorusWay {
+    /// Round the tube: `v`, its seam along the outer equator.
+    Tube,
+    /// Round the axis: `u`, its seam a circle of the tube.
+    Axis,
+}
+
 /// (not upstream, #22804) Moves the tube seam (`v` seam) of every kept closed-tube torus
 /// face that borders a moved face into the middle of the widest gap its boundary leaves
-/// around the tube.
+/// around the tube. With [`TorusWay::Axis`], the same for the seam round the axis (`u`).
+/// Returns whether a seam was moved.
 ///
 /// A torus primitive is doubly periodic (`[0°, 360°] × [0°, 360°]`), with its tube seam
 /// along the outer equator `v = 0° / 360°`. Cutting a half-torus at `z = 0` leaves that
@@ -2473,12 +2489,16 @@ pub(crate) fn band_pairs(
 /// `v_seam = 270°` at the bottom of the tube) moves no point of the surface, preserves its
 /// orientation and topology, keeps the tube seam strictly off the face, and gives equal
 /// clearance on both rims for any outward move up to the tube's full room.
-fn clear_torus_tube_seams(
+///
+/// Round the axis the same happens to an elbow whose end face lies in the half plane of the
+/// `u` seam: moved outward, the end's circle leaves the surface's `u` range.
+fn clear_torus_gap_seams(
     k: &Kernel,
     b: &mut Brep,
     all_faces: &[FaceId],
     moving: &[FaceId],
-) -> Result<()> {
+    way: TorusWay,
+) -> Result<bool> {
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector2d::Point2;
     use crate::math::EFF_ZERO_DEG;
@@ -2486,6 +2506,7 @@ fn clear_torus_tube_seams(
     use crate::topology::edge;
     use crate::topology::face::p1 as face1;
 
+    let mut moved_any = false;
     for &face in all_faces {
         if moving.contains(&face) {
             continue;
@@ -2516,8 +2537,12 @@ fn clear_torus_tube_seams(
             continue;
         }
         let anal = torus.base().step_uv_domain();
-        let v_ivl = anal.v_interval();
-        if (v_ivl.length() - 360.0).abs() > EFF_ZERO_DEG {
+        let (u_ivl, v_ivl) = (anal.u_interval(), anal.v_interval());
+        let round = match way {
+            TorusWay::Tube => v_ivl,
+            TorusWay::Axis => u_ivl,
+        };
+        if (round.length() - 360.0).abs() > EFF_ZERO_DEG {
             continue;
         }
         let position = *torus.base().position();
@@ -2525,8 +2550,11 @@ fn clear_torus_tube_seams(
         let minor = torus.minor_radius();
         let swap_uv = torus.base().swap_uv();
         let inside_out = torus.inside_out();
-        let u_ivl = anal.u_interval();
-        let cur_seam = v_ivl.min().rem_euclid(360.0);
+        // the way's parameter is the NURBS form's first, and it runs against the angle (the
+        // inside-out tube; the angle round the axis never does)
+        let first = swap_uv == (way == TorusWay::Tube);
+        let against = inside_out && way == TorusWay::Tube;
+        let cur_seam = round.min().rem_euclid(360.0);
 
         let uv_box =
             face1::calculate_uv_domain_from_uv_trim_curves(k, b, face, true, false, false)?.domain;
@@ -2537,7 +2565,7 @@ fn clear_torus_tube_seams(
         let SurfaceKind::Torus(torus) = surface.kind() else {
             continue;
         };
-        let (gen_face, gen_surf, mid_other) = if swap_uv {
+        let (gen_face, gen_surf, mid_other) = if first {
             (
                 uv_box.u_interval(),
                 nurb_dom.u_interval(),
@@ -2560,25 +2588,23 @@ fn clear_torus_tube_seams(
             continue;
         }
         let pt = |g: f64| {
-            if swap_uv {
+            if first {
                 Point2::new(g, mid_other)
             } else {
                 Point2::new(mid_other, g)
             }
         };
-        let a_lo = torus
-            .convert_uv_from_nurbs_to_step(k, pt(gen_face.min()))?
-            .y;
-        let a_mid = torus
-            .convert_uv_from_nurbs_to_step(k, pt(gen_face.mid()))?
-            .y;
-        let a_hi = torus
-            .convert_uv_from_nurbs_to_step(k, pt(gen_face.max()))?
-            .y;
+        let angle = |step: Point2| match way {
+            TorusWay::Tube => step.y,
+            TorusWay::Axis => step.x,
+        };
+        let a_lo = angle(torus.convert_uv_from_nurbs_to_step(k, pt(gen_face.min()))?);
+        let a_mid = angle(torus.convert_uv_from_nurbs_to_step(k, pt(gen_face.mid()))?);
+        let a_hi = angle(torus.convert_uv_from_nurbs_to_step(k, pt(gen_face.max()))?);
         if !(a_lo.is_finite() && a_mid.is_finite() && a_hi.is_finite()) {
             continue;
         }
-        let (d_lo, d_hi) = if inside_out {
+        let (d_lo, d_hi) = if against {
             (
                 (a_lo - a_mid).rem_euclid(360.0),
                 (a_mid - a_hi).rem_euclid(360.0),
@@ -2594,19 +2620,17 @@ fn clear_torus_tube_seams(
         if !(d_lo > 0.0 && d_hi > 0.0 && gap > 1.0) {
             continue;
         }
-        let v_hi = if inside_out {
-            a_mid + d_lo
-        } else {
-            a_mid + d_hi
-        };
-        let v_seam = (v_hi + 0.5 * gap).rem_euclid(360.0);
-        let diff = (v_seam - cur_seam).rem_euclid(360.0);
+        let past = if against { a_mid + d_lo } else { a_mid + d_hi };
+        let seam = (past + 0.5 * gap).rem_euclid(360.0);
+        let diff = (seam - cur_seam).rem_euclid(360.0);
         if diff.min(360.0 - diff) <= 0.36 {
             continue;
         }
 
-        let new_step_domain =
-            Extent2d::from_bounds(u_ivl.min(), v_seam, u_ivl.max(), v_seam + 360.0);
+        let new_step_domain = match way {
+            TorusWay::Tube => Extent2d::from_bounds(u_ivl.min(), seam, u_ivl.max(), seam + 360.0),
+            TorusWay::Axis => Extent2d::from_bounds(seam, v_ivl.min(), seam + 360.0, v_ivl.max()),
+        };
         let new_torus = Surface::from(Torus::create_canonical(
             k,
             &position,
@@ -2649,8 +2673,9 @@ fn clear_torus_tube_seams(
         })();
         b.set_editing_enabled(editing);
         replaced?;
+        moved_any = true;
     }
-    Ok(())
+    Ok(moved_any)
 }
 
 /// (not upstream, solidcraft#26100) Turns the periodic seam of a closed cone or cylinder face
