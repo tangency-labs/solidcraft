@@ -447,14 +447,24 @@ mod box_index_tests {
 
     #[test]
     fn a_row_of_copies_is_partitioned_by_position_on_each_axis() {
+        fn visits(node: &super::BoxNode, p: [f64; 3]) -> usize {
+            if super::box_distance_lower_bound(node.lo, node.hi, p, 1e-9) > 0.0 {
+                return 1;
+            }
+            1 + node
+                .children
+                .as_ref()
+                .map_or(0, |(a, b)| visits(a, p) + visits(b, p))
+        }
+
         for axis in 0..3 {
             let boxes: Vec<_> = (0..40)
                 .map(|i| {
                     let mut lo = [0.0; 3];
                     let mut hi = [1.0; 3];
                     if let (Some(l), Some(h)) = (lo.get_mut(axis), hi.get_mut(axis)) {
-                        *l += 16.0 * i as f64;
-                        *h += 16.0 * i as f64;
+                        *l += 16.0 * f64::from(i);
+                        *h += 16.0 * f64::from(i);
                     }
                     Some((lo, hi))
                 })
@@ -462,15 +472,6 @@ mod box_index_tests {
             let index = BoxIndex::new(&boxes);
             // Every node on a query path has at most two children. Spatial median
             // splits isolate this row in logarithmic depth, rather than scanning it.
-            fn visits(node: &super::BoxNode, p: [f64; 3]) -> usize {
-                if super::box_distance_lower_bound(node.lo, node.hi, p, 1e-9) > 0.0 {
-                    return 1;
-                }
-                1 + node
-                    .children
-                    .as_ref()
-                    .map_or(0, |(a, b)| visits(a, p) + visits(b, p))
-            }
             for (i, bounds) in boxes.iter().enumerate() {
                 let (lo, hi) = bounds.unwrap();
                 let p = std::array::from_fn(|j| (lo[j] + hi[j]) * 0.5);

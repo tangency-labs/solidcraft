@@ -10817,6 +10817,29 @@ fn chamfer_pattern_fractional_pitch_skips_before_fitting() {
     assert!((volume(&mut s) - before).abs() < 1e-8, "only the original chamfer is kept");
 }
 
+/// Ten copies reach the batch path. The nine translated picks miss their slot edges
+/// by 0.05 through 0.45 mm (copy index times the 0.05 mm pitch difference).
+#[test]
+fn chamfer_pattern_batch_skips_mismatched_copies_before_blending() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":180,"width":40,"height":4,"corner":[0,0,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Cut"],"dir1":[1,0,0],"count1":10,"spacing1":16}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+    let before = volume(&mut s);
+    let result = s.execute("solid.pattern.rectangular", &json!({"features":["Lip"],"dir1":[1,0,0],"count1":10,"spacing1":16.05})).unwrap();
+    let warning = result["warning"].as_str().expect("edge preflight warning");
+    // This reason is emitted only by preflight, before either blend or radius fitting.
+    assert_eq!(warning.matches("skipped: copied edges do not match").count(), 9);
+    for copy in 2..=10 {
+        assert!(warning.contains(&format!("Lip copy {copy} skipped: copied edges do not match")), "{warning}");
+    }
+    assert!((volume(&mut s) - before).abs() < 1e-8, "only the original chamfer is kept");
+}
+
 #[test]
 fn chamfer_pattern_preserves_nearby_source_picks() {
     for offset in [0.0, 0.05] {
