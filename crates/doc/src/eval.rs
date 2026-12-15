@@ -5342,7 +5342,9 @@ fn mirror_source_holds_torus(doc: &Document, f: &Feature, st: &ModelState) -> bo
     let (made, tools): (Vec<u64>, bool) = if bodies.is_empty() {
         let sources = replayed_sources(doc, features);
         let tools = sources.iter().any(|g| {
-            matches!(g.kind, FeatureKind::Revolve { .. }
+            matches!(
+                g.kind,
+                FeatureKind::Revolve { .. }
                     | FeatureKind::Torus { .. }
                     | FeatureKind::Sweep { .. }
                     | FeatureKind::Pipe { .. }

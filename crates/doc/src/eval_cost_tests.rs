@@ -12824,12 +12824,8 @@ fn a_mirror_of_a_torus_cut_is_salted_and_one_of_a_box_cut_is_not() {
 fn a_mirror_of_a_combine_with_a_torus_tool_is_salted() {
     let mut doc = Document::new("mirror of a combine");
     block(&mut doc, "Plate", Vec3::new(-40.0, -40.0, 0.0), [80.0, 80.0, 10.0]);
-    let torus = FeatureKind::Torus {
-        center: point_expr(Vec3::new(15.0, 0.0, 5.0)),
-        major: "10".into(),
-        minor: "3".into(),
-        operation: Operation::NewBody,
-    };
+    let torus =
+        FeatureKind::Torus { center: point_expr(Vec3::new(15.0, 0.0, 5.0)), major: "10".into(), minor: "3".into(), operation: Operation::NewBody };
     doc.add_feature(torus, None).unwrap();
     let st = built(&doc).state();
     let (plate, ring) = (st.bodies[0].name.clone(), st.bodies[1].name.clone());
