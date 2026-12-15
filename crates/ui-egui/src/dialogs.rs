@@ -7321,6 +7321,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     sync_reach(app, &mut d);
     auto_operation(app, &mut d);
+    // Target Bodies as they stand for the operation before it is chosen, so the check below runs
+    // the inputs OK sends: a box the window's first pass adds after it would change the check's
+    // inputs on its next pass (a first frame run again, #32529), setting that check aside.
+    targets::sync(&app.session, &mut d);
     crate::op_auto::update(app, &mut d);
     // A check running beside the window, or waiting for its inputs to stand still, is taken in
     // (and started) on a later frame.
@@ -10974,7 +10978,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             // An edited plane made from a fixed plane keeps it until another Plane is picked (#29494).
             let saved_base = d.extra.get("base").filter(|_| sels(d, 0).is_empty()).cloned();
             let edge_only = saved_base.is_none() && sels(d, 0).is_empty() && matches!(sels(d, 1).first(), Some(Sel::Edge { .. }));
-            if !edge_only && saved_base.is_none() {
+            let axis_only = one_axis_angle_plane(s, d).is_some();
+            if axis_only && *direction_only {
+                return Err("pick a plane: Use axis direction only projects the axis onto it".into());
+            }
+            let needs_base = !edge_only && !axis_only;
+            if needs_base && saved_base.is_none() {
                 need(0, "a plane")?;
             }
             let axis = match sels(d, 1).first() {
@@ -10989,7 +10998,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 None => d.extra.get("axis").cloned().ok_or("pick an axis")?,
             };
             let mut p = json!({"axis": axis, "direction_only": direction_only});
-            if !edge_only {
+            if needs_base {
                 p["base"] = match saved_base {
                     Some(saved) => saved,
                     None => plane_arg(app, sels(d, 0).first())?,
@@ -11000,10 +11009,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 {
                     face.insert("fixed".into(), json!(true));
                 }
-            }
-            // Sent only when it applies: direction only wins, as in the dense form (#6180).
-            if *through_axis && !*direction_only && !edge_only {
-                p["through_axis"] = json!(true);
+                // Sent only when it applies: direction only wins, as in the dense form (#6180).
+                if *through_axis && !*direction_only {
+                    p["through_axis"] = json!(true);
+                }
             }
             if *direction_only && let Some(pivot) = angle_pivot(d) {
                 p["pivot"] = construct_ref(app, pivot)?;
@@ -12870,6 +12879,27 @@ fn sketch_point_at(app: &SolveApp, sketch: u64, at: Vec3) -> Option<String> {
         .map(|(_, p)| p.id.clone())
 }
 
+/// The authoring XY frame for a plane made with only an axis. A missing picked base
+/// is not an automatic one. An edited numeric axis may have no pick to display.
+pub(crate) fn one_axis_angle_plane(s: &Session, d: &Dialog) -> Option<cad_values::Plane> {
+    if !matches!(d.kind, Kind::AnglePlane { .. }) || d.extra.contains_key("base") || !sels(d, 0).is_empty() {
+        return None;
+    }
+    match sels(d, 1).first() {
+        Some(Sel::Axis { .. }) => {}
+        None if d.extra.contains_key("axis") && d.editing.is_some() => {}
+        _ => return None,
+    }
+    let Some((id, _)) = d.editing else { return Some(cad_values::Plane::XY) };
+    let f = s.doc.feature(id)?;
+    let FeatureKind::ConstructionPlane { plane: PlaneRef::AtAngle { base, auto_base: true, .. } } = &f.kind else { return None };
+    let xy = match &**base {
+        PlaneRef::Custom { plane } => *plane,
+        _ => cad_values::Plane::XY,
+    };
+    if f.component == 0 { Some(xy) } else { solidcraft_engine::doc::map_plane(&feature_frame(s, f.component), &xy) }
+}
+
 /// Whether a Plane at Angle dialog builds from one sketch line (#17274): no plane is picked, so
 /// the sketch line in Axis places the plane by itself. (A body edge alone is the AnglePlane arm's
 /// own `edge_only` form, #20233.) Only a new plane, or one saved from one sketch line: a plane
@@ -13039,7 +13069,7 @@ pub(crate) fn angle_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
         if matches!(sel, Sel::SketchCurve { .. }) && round_axis(&app.session, sel).is_none() {
             return axis_of(app, sel).map(|(origin, dir)| (origin, solidcraft_engine::doc::construct::canonical_dir(dir)));
         }
-        return axis_of(app, sel);
+        return picked_axis(app, sel);
     }
     let stored = d.extra.get("axis")?;
     // The numbers an edited feature stored: an origin and a direction.
@@ -13061,7 +13091,7 @@ pub(crate) fn angle_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
             }
         }
     }?;
-    axis_of(app, &sel)
+    picked_axis(app, &sel)
 }
 
 /// A stored point reference back into a dialog pick: a body vertex, sketch point or construction point.
@@ -14841,10 +14871,11 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::ConstructionPlane { plane: PlaneRef::AtAngle { base, axis_origin, axis_dir, line, direction_only, pivot, .. } } => {
+        FeatureKind::ConstructionPlane { plane: PlaneRef::AtAngle { base, axis_origin, axis_dir, line, direction_only, pivot, auto_base, .. } } => {
             let mut d = start("construct.plane.at_angle")?;
             d.kind = Kind::simple_restore(&f.kind)?;
             match &**base {
+                _ if *auto_base => d.inputs[0].items.clear(),
                 // A fixed plane ("Use fixed plane", #29494) stays as saved until another Plane is
                 // picked: a face that happens to lie at its origin is not what it was made from.
                 // It goes back in the component's own frame, as the axis below does: an edit reads
@@ -14866,15 +14897,12 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             let at_zero = axis_origin.iter().all(|e| e.trim().parse::<f64>().is_ok_and(|v| v.abs() < 1e-9));
             let origin: Vec<Value> =
                 axis_origin.iter().map(|e| e.trim().parse::<f64>().map_or_else(|_| json!(e.to_string()), |v| json!(v))).collect();
+            use solidcraft_engine::doc::construct::GeoRef;
             let pick = match line.as_deref() {
                 // A plane from one sketch line shows that line (#17274).
-                Some(solidcraft_engine::doc::construct::GeoRef::SketchCurve { sketch, curve }) => {
-                    Some(crate::selection::curve_pick(curve, *sketch, s.active_sketch))
-                }
-                // A construction or origin axis shows as that axis (#32840).
-                Some(solidcraft_engine::doc::construct::GeoRef::Axis { feature }) => construction_pick(s, feature.0, gone_axis),
-                Some(solidcraft_engine::doc::construct::GeoRef::Datum { datum }) => Some(Sel::Axis { name: datum.key(), feature: None }),
-                Some(g) => model_axis_sel(s, g),
+                Some(GeoRef::SketchCurve { sketch, curve }) => Some(crate::selection::curve_pick(curve, *sketch, s.active_sketch)),
+                Some(GeoRef::Datum { datum }) => Some(Sel::Axis { name: datum.key(), feature: None }),
+                Some(g) => saved_pick(s, g),
                 None => world_axis(*axis_dir).filter(|_| at_zero).map(|name| Sel::Axis { name, feature: None }),
             };
             match (pick, line) {
@@ -15893,8 +15921,24 @@ mod refused_ok_tests {
         assert!(params.get("base").is_none(), "{params}");
         let mut session = app.session.scratch();
         session.execute(id, params).expect("the command makes the plane from the edge");
-        dialog.inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+        dialog.inputs[1].items.clear();
         assert_eq!(preview_commands(&app, &dialog).err().as_deref(), Some("select a plane first"));
+    }
+
+    #[test]
+    fn one_axis_keeps_a_saved_fixed_base_and_never_replaces_a_missing_edit_base() {
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), Default::default());
+        let base = json!({"origin": [0.0, 0.0, 7.0], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 1.0, 0.0]});
+        let id = app.session.execute("construct.plane.at_angle", &json!({"base": base, "axis": "X", "angle": "30 deg"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let mut dialog = for_feature(&app, id, None).expect("the fixed-base plane opens for editing");
+        assert!(dialog.inputs[0].items.is_empty(), "a fixed base is not a picked face");
+        let commands = preview_commands(&app, &dialog).expect("the saved fixed base is kept");
+        assert_eq!(commands[0].1["params"]["base"], base);
+        assert!(commands[0].1["params"].get("through_axis").is_none(), "the fixed base is not moved onto the axis");
+        dialog.extra.remove("base");
+        assert_eq!(preview_commands(&app, &dialog).err().as_deref(), Some("select a plane first"), "a missing saved base needs replacing");
     }
 
     /// #28545: with a plane picked too, a sketch line as the axis goes to the command by

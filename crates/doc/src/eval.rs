@@ -2371,7 +2371,7 @@ fn split_wires(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<kernel::Path
                 let c = w.control_curve().ok_or_else(|| DocError::Invalid(format!("3D control point spline `{}` has no curve", w.id)))?;
                 kernel::curve_path(&c.curve, c.interval)?
             }
-            w if w.fit.len() >= 3 => kernel::PathPiece::Spline { fit: w.fit.clone(), reversed: false }.spans()?.unwrap_or_default(),
+            w if w.fit.len() >= 3 => kernel::piece_spans(&kernel::PathPiece::Spline { fit: w.fit.clone(), reversed: false })?.unwrap_or_default(),
             solidcraft_sketch::Wire { fit, .. } if fit.len() == 2 => match fit.as_slice() {
                 [a, b] => vec![kernel::PathSeg::Line { a: *a, b: *b }],
                 _ => Vec::new(),
@@ -14366,6 +14366,20 @@ fn empty_boolean_targets(doc: &Document, state: &ModelState, f: &Feature, tools:
     if !default_targets {
         return DocError::Invalid(plain.into());
     }
+    // `body_names` names the bodies a feature makes; a body that is there already, named in it,
+    // was meant as the body to work on (#32655). `targets` reaches it in any component.
+    let meant = f
+        .requested_body_names
+        .iter()
+        .chain(&f.body_names)
+        .take(256)
+        .map(|n| n.trim())
+        .find(|n| !n.is_empty() && state.bodies.iter().any(|b| b.name == *n));
+    if let Some(name) = meant {
+        return DocError::Invalid(format!(
+            "{plain}: `body_names` names the bodies a feature makes, and '{name}' is a body already; to cut or intersect it, name it in `targets`"
+        ));
+    }
     let component_name = |id| {
         if id == 0 {
             doc.name.clone()
@@ -22280,8 +22294,11 @@ fn feature_tools_with_constructor(
                 Some(_) => Vec::new(),
                 None => path_segments_at(&curves, start, Some(&ss.plane))?,
             };
-            let path_start =
-                points.as_ref().and_then(|p| p.points().first().copied()).or_else(|| segs.first().map(kernel::PathSeg::start)).unwrap_or(start);
+            let path_start = points
+                .as_ref()
+                .and_then(|p| kernel::point_path_points(p).first().copied())
+                .or_else(|| segs.first().map(kernel::PathSeg::start))
+                .unwrap_or(start);
             let rails = rail_polylines(doc, st, rails, f.component, path_start)?;
             let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
             // A path through 3D sketch curves: its drawn splines exactly, the rest as points.
@@ -22314,7 +22331,7 @@ fn feature_tools_with_constructor(
                     let mapped = path_with_frame(ps, &frames.relative(doc, owner)?, &inverse)?;
                     let ps = mapped.as_ref();
                     if let Some(along) = path_points(&curves_in(ps, path), Vec3::new(f64::NAN, f64::NAN, f64::NAN))? {
-                        let pts = along.points();
+                        let pts = kernel::point_path_points(&along);
                         let (Some(a), Some(b)) = (pts.first().copied(), pts.get(1).copied()) else {
                             return Err(DocError::Invalid("empty path".into()));
                         };
@@ -22446,7 +22463,7 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
                 curves.push(PathCurve { ss: ss.clone(), id: id.to_string() });
             }
             match path_points(&curves, start)? {
-                Some(path) => Ok(path.points()),
+                Some(path) => Ok(kernel::point_path_points(&path)),
                 None => Ok(kernel::path_polyline(&path_segments_at(&curves, start, None)?)?),
             }
         })
@@ -22705,13 +22722,13 @@ fn path_points(curves: &[PathCurve], start: Vec3) -> Result<Option<kernel::Point
                     let y = arc.normal.cross(x);
                     let frame = solidcraft_kernel::api::record::brep::Frame { origin: arc.center.into(), x_axis: x.into(), y_axis: y.into() };
                     let circle = solidcraft_kernel::api::record::brep::Curve::Circle { frame, radius: arc.radius };
-                    kernel::PathPiece::Segs(kernel::curve_path(&circle, [0.0, solidcraft_sketch::arc_sweep(arc)])?)
+                    kernel::PathPiece::Spans(kernel::curve_path(&circle, [0.0, solidcraft_sketch::arc_sweep(arc)])?)
                 }
                 // A drawn control point spline is its B-spline, as its Bézier spans (a spline
                 // through its control points is another curve).
                 Some(w) if w.control.is_some() => {
                     let c = w.control_curve().ok_or_else(|| DocError::Invalid(format!("3D control point spline `{}` has no curve", w.id)))?;
-                    kernel::PathPiece::Segs(kernel::curve_path(&c.curve, c.interval)?)
+                    kernel::PathPiece::Spans(kernel::curve_path(&c.curve, c.interval)?)
                 }
                 Some(w) if w.fit.len() >= 3 => kernel::PathPiece::Spline { fit: w.fit.clone(), reversed: false },
                 Some(w) if !w.exact.is_empty() => {
@@ -22719,14 +22736,14 @@ fn path_points(curves: &[PathCurve], start: Vec3) -> Result<Option<kernel::Point
                     for c in &w.exact {
                         segs.extend(kernel::curve_path(&c.curve, c.interval)?);
                     }
-                    kernel::PathPiece::Segs(segs)
+                    kernel::PathPiece::Spans(segs)
                 }
                 w => kernel::PathPiece::Polyline(w.map(|w| w.pts.clone()).unwrap_or_default()),
             });
         } else {
             let ci = c.ss.sketch.curve_index(&c.id).ok_or_else(|| DocError::Unknown(format!("path curve `{}`", c.id)))?;
             let segs = c.ss.sketch.exact_segs(ci).unwrap_or_else(|| c.ss.sketch.segs(ci));
-            pieces.push(kernel::PathPiece::Segs(segs.iter().map(|s| kernel::PathSeg::of_sketch(&c.ss.plane, s)).collect()));
+            pieces.push(kernel::PathPiece::Spans(segs.iter().map(|s| kernel::PathSeg::of_sketch(&c.ss.plane, s)).collect()));
         }
     }
     // Pieces are put end to end from the end nearest `start`, whatever order they were picked
@@ -22734,7 +22751,7 @@ fn path_points(curves: &[PathCurve], start: Vec3) -> Result<Option<kernel::Point
     // that close).
     let tol = 1e-3;
     let ends = |p: &kernel::PathPiece| {
-        let pts = p.points();
+        let pts = kernel::piece_points(p);
         (pts.first().copied().unwrap_or_default(), pts.last().copied().unwrap_or_default())
     };
     let mut rest: Vec<kernel::PathPiece> = pieces;
@@ -22995,7 +23012,7 @@ pub(crate) fn path_segments_at(curves: &[PathCurve], start: Vec3, profile: Optio
     }
     // A path through 3D sketch curves is followed as a 3D polyline.
     if let Some(path) = path_points(curves, start)? {
-        return Ok(path.points().windows(2).map(|w| kernel::PathSeg::Line { a: w[0], b: w[1] }).collect());
+        return Ok(kernel::point_path_points(&path).windows(2).map(|w| kernel::PathSeg::Line { a: w[0], b: w[1] }).collect());
     }
     // Each curve as its exact pieces (Béziers, conics) where it has them, on the plane of the
     // sketch it is in: the path may join curves of several sketches, whose planes differ
@@ -26285,6 +26302,59 @@ fn warn_inactive_pattern_skips(doc: &Document, st: &ModelState, f: &Feature, war
         append_warning(warning, format!("{inactive} saved {noun} outside the current pattern."));
     }
     Ok(())
+}
+
+/// The note on pattern or mirror `f` of `features` that lists a pattern of features without that
+/// pattern's own sources (#6508): it copies only the copies that pattern made (#395), so the
+/// feature the pattern repeats is not copied with them unless it is listed too. A suppressed
+/// pattern, a pattern of bodies or components, and sketches and suppressed features among its
+/// sources (which it does not copy) are left out. A mirror listed stands only for its copy and
+/// gets no note. One note names every such pattern and source, the first few by name.
+fn warn_unlisted_pattern_sources(doc: &Document, f: &Feature, features: &[FeatureId], warning: &mut Option<String>) {
+    fn names(list: &[&str]) -> String {
+        const SHOWN: usize = 3;
+        let mut named: Vec<String> = list.iter().take(SHOWN).map(|n| format!("`{n}`")).collect();
+        if list.len() > SHOWN {
+            named.push(format!("{} more", list.len() - SHOWN));
+        }
+        match named.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => named.concat(),
+        }
+    }
+    let mut patterns: Vec<&str> = Vec::new();
+    let mut missing: Vec<&Feature> = Vec::new();
+    for g in features.iter().filter_map(|id| doc.feature(id.0)).filter(|g| !g.suppressed) {
+        let FeatureKind::Pattern { features: inner, bodies, components, .. } = &g.kind else { continue };
+        if !bodies.is_empty() || !components.is_empty() || doc.is_component_pattern(g.id) {
+            continue;
+        }
+        let mut omits = false;
+        for src in inner.iter().filter(|id| !features.contains(*id)).filter_map(|id| doc.feature(id.0)) {
+            if src.suppressed || matches!(src.kind, FeatureKind::Sketch { .. }) {
+                continue;
+            }
+            omits = true;
+            if !missing.iter().any(|x| x.id == src.id) {
+                missing.push(src);
+            }
+        }
+        if omits && !patterns.contains(&g.name.as_str()) {
+            patterns.push(&g.name);
+        }
+    }
+    if missing.is_empty() {
+        return;
+    }
+    missing.sort_by_key(|g| doc.features.iter().position(|x| x.id == g.id).unwrap_or(usize::MAX));
+    let sources: Vec<&str> = missing.iter().map(|g| g.name.as_str()).collect();
+    let verb = if matches!(f.kind, FeatureKind::Mirror { .. }) { "mirror" } else { "repeat" };
+    let made = names(&patterns);
+    let note = match sources.as_slice() {
+        [one] => format!("copies only the copies {made} made, not `{one}` itself: add `{one}` to {verb} it too"),
+        _ => format!("copies only the copies {made} made, not {} themselves: add them to {verb} them too", names(&sources)),
+    };
+    append_warning(warning, note);
 }
 
 impl PatternSlot {
@@ -32440,8 +32510,11 @@ fn eval_feature_kind(
                         }
                         let (out, inn) = if direction == "outside" { (t, 0.0) } else { (t / 2.0, t / 2.0) };
                         let samples = face_samples(&mb);
-                        let opened =
-                            |p: &Vec3| open.iter().any(|q| crate::appearance::face_index_at(&mb, *q) == crate::appearance::face_index_at(&mb, *p));
+                        // Each pick's face found once, not again for every sample (#28161: up to
+                        // 4096 picks); a pick on no face still matches a sample on none.
+                        let open_faces: std::collections::HashSet<Option<usize>> =
+                            open.iter().map(|q| crate::appearance::face_index_at(&mb, *q)).collect();
+                        let opened = |p: &Vec3| open_faces.contains(&crate::appearance::face_index_at(&mb, *p));
                         let walls: Vec<Vec3> = samples.iter().filter(|p| !opened(p)).copied().collect();
                         let outer = Traced::step(kernel::offset_faces(&mb.body, &walls, out)?, &[&input]);
                         // The cavity's faces are the shell's inner walls, named after the faces they offset.
@@ -33086,6 +33159,7 @@ fn eval_feature_kind(
                 } else {
                     replay(doc, vals, f, st, features, &mats, Some(pattern), history, warning, sources)?;
                 }
+                warn_unlisted_pattern_sources(doc, f, features, warning);
                 return if *join { join_pattern_copies(doc, st, f, features, bodies, before) } else { Ok(()) };
             }
             // Bodies: each copy is a new body named after its source. Unresolved/missing bodies
@@ -33100,7 +33174,9 @@ fn eval_feature_kind(
         FeatureKind::Mirror { features, plane, bodies, combine, placements } => {
             let m = mirror_copy(doc, vals, st, f, plane)?;
             if bodies.is_empty() {
-                return replay(doc, vals, f, st, features, &[m], None, history, warning, sources);
+                replay(doc, vals, f, st, features, &[m], None, history, warning, sources)?;
+                warn_unlisted_pattern_sources(doc, f, features, warning);
+                return Ok(());
             }
             let mut output = 0;
             // Copies evaluated on each frame a placement is dragged, which nothing cuts or joins:
@@ -34110,7 +34186,7 @@ fn eval_feature_kind(
             if target >= original {
                 return Err(DocError::Invalid(format!("target {target} must be less than the original {original} triangles")));
             }
-            let (result, achieved) = kernel::reduce_mesh(&source.body, target)?;
+            let (result, achieved, removed_degenerate) = kernel::reduce_mesh_with_cleanup(&source.body, target)?;
             if achieved >= original {
                 return Err(DocError::Invalid("mesh reduction could not remove any triangles under its geometric and topology constraints".into()));
             }
@@ -34118,6 +34194,13 @@ fn eval_feature_kind(
                 *warning = Some(format!(
                     "reduction stopped at {achieved} triangles; requested {target}; geometric or topology constraints prevented further reduction"
                 ));
+            }
+            if removed_degenerate > 0 {
+                let cleanup = format!("mesh reduction removed {removed_degenerate} zero-area triangle(s) from the copy");
+                *warning = Some(match warning.take() {
+                    Some(other) => format!("{cleanup}; {other}"),
+                    None => cleanup,
+                });
             }
             let source_offset = doc.model_body_offset(source).copied();
             let name = copy_body_name(st, f, 0, &format!("{body} Reduced"));
@@ -34321,7 +34404,7 @@ fn repair_outcome_notes(name: &str, repaired: &Body, report: &kernel::RepairRepo
         report.refused.iter().map(|r| format!("SMLib still refuses face {} ({:?}): {}", r.face + 1, r.surface, r.why)).collect();
     if !report.modelling && refusal_notes.is_empty() {
         refusal_notes
-            .push(repaired.smlib_refused().map_or_else(|| "SMLib still refuses it".to_string(), |r| format!("SMLib still refuses it: {}", r.why)));
+            .push(repaired.native_refusal_why().map_or_else(|| "SMLib still refuses it".to_string(), |why| format!("SMLib still refuses it: {why}")));
     }
     let kind_word = if repaired.is_surface() { "surface" } else { "solid" };
     let issue = if let Some(check) = &report.check {
@@ -37836,7 +37919,7 @@ mod cache_retention_tests {
         model.evaluate(&doc);
         for r in &model.results {
             for b in &r.state.bodies {
-                b.body.smlib().unwrap();
+                b.body.native_form_check().unwrap();
             }
         }
         model.release_left();

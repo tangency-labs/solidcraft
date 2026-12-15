@@ -102,6 +102,22 @@ fn select_geometry_curved_picks_round_trip_and_add_without_duplicates() {
     }
 }
 
+/// An edge picked by its index is given the middle of its exact curve, and a point on the exact
+/// curve between the display mesh's vertices picks it: a cylinder of radius 5 and height 10 has
+/// its top rim on x² + y² = 25 at z = 10; 7° round is on the rim, where a chord of the display
+/// mesh cuts inside it.
+#[test]
+fn select_edge_reads_the_exact_curve() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"body_name":"Round", "radius":5, "height":10}));
+    let a = 7.0_f64.to_radians();
+    run(&mut s, "select.set", json!({"items":[{"type":"edge","body":"Round","point":[5.0 * a.det_cos(), 5.0 * a.det_sin(), 10.0]}]}));
+    let Some(Sel::Edge { index, .. }) = s.selection.first().cloned() else { panic!("no edge selected: {:?}", s.selection) };
+    run(&mut s, "select.set", json!({"items":[{"type":"edge","body":"Round","index":index}]}));
+    let Some(Sel::Edge { point, .. }) = s.selection.first().cloned() else { panic!("no edge selected: {:?}", s.selection) };
+    assert!((point.x.det_hypot(point.y) - 5.0).abs() < 1e-9 && (point.z - 10.0).abs() < 1e-9, "on the rim: {point:?}");
+}
+
 #[test]
 fn select_geometry_uses_the_placed_body_in_world_coordinates() {
     let mut s = Session::default();
@@ -5890,4 +5906,44 @@ fn timeline_rename_renames_the_feature_in_the_flat_pattern_refusal() {
     run(&mut s, "timeline.rename", json!({"feature": "Pad", "name": "Lug"}));
     run(&mut s, "timeline.suppress", json!({"feature": "Lug", "suppressed": false}));
     check(&mut s, "Lug");
+}
+
+/// #32654: `timeline.edit` accepts `center` (and `centre`) on a `BoxFeature`, matching `solid.box`,
+/// and refuses an ambiguous `corner` edit on a centred box unless `centred: false` is passed.
+#[test]
+fn timeline_edit_box_accepts_center_and_guards_centred_corner() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"name": "Foot", "length": 4, "width": 2, "height": 1, "center": [0, 0, 0]}));
+
+    // Exact repro from #32654: editing a centred box via `center` succeeds and keeps it centred.
+    run(&mut s, "timeline.edit", json!({"feature": "Foot", "set": {"length": 2, "width": 1.8, "height": 0.4, "center": [5.5, 0, 7.8]}}));
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    let m = s.world_state().unwrap().bodies[0].mesh_bounds();
+    assert!(near(m.min.x, 4.5) && near(m.max.x, 6.5), "{m:?}");
+    assert!(near(m.min.y, -0.9) && near(m.max.y, 0.9), "{m:?}");
+    assert!(near(m.min.z, 7.6) && near(m.max.z, 8.0), "{m:?}");
+
+    // Passing `corner` on a centred box without `centred: false` is refused with guidance.
+    let err = s.execute("timeline.edit", &json!({"feature": "Foot", "set": {"corner": [1, 2, 3]}})).unwrap_err().to_string();
+    assert!(err.contains("centred") && err.contains("center"), "{err}");
+
+    // Passing `corner` AND `center` together is refused.
+    let both = s.execute("timeline.edit", &json!({"feature": "Foot", "set": {"corner": [1, 2, 3], "center": [1, 2, 3]}})).unwrap_err().to_string();
+    assert!(both.contains("not both"), "{both}");
+
+    // Passing `corner` with `centred: false` switches cleanly to a corner-anchored box.
+    run(&mut s, "timeline.edit", json!({"feature": "Foot", "set": {"corner": [10, 20, 30], "centred": false}}));
+    let m2 = s.world_state().unwrap().bodies[0].mesh_bounds();
+    assert!(near(m2.min.x, 10.0) && near(m2.max.x, 12.0), "{m2:?}");
+    assert!(near(m2.min.z, 30.0) && near(m2.max.z, 30.4), "{m2:?}");
+
+    // Passing `centre` on a corner-anchored box switches cleanly back to a centred box.
+    run(&mut s, "timeline.edit", json!({"feature": "Foot", "set": {"centre": {"x": 0, "y": 0, "z": 0}}}));
+    let m3 = s.world_state().unwrap().bodies[0].mesh_bounds();
+    assert!(near(m3.min.x, -1.0) && near(m3.max.x, 1.0), "{m3:?}");
+    assert!(near(m3.min.z, -0.2) && near(m3.max.z, 0.2), "{m3:?}");
+
+    // Non-boolean `centred` alongside `center` is rejected instead of being overwritten.
+    let bad_flag = s.execute("timeline.edit", &json!({"feature": "Foot", "set": {"center": [0, 0, 0], "centred": "false"}})).unwrap_err().to_string();
+    assert!(bad_flag.contains("true or false"), "{bad_flag}");
 }

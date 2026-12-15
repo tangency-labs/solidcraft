@@ -1,1 +1,0 @@
-blend: a fillet whose blended edges all meet where a face between two of them closes to a point (a pocket's rim touching the plate's side) is refused, instead of built folded over itself (#32171)
