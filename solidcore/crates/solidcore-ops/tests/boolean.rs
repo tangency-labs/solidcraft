@@ -3646,6 +3646,156 @@ fn a_ball_with_its_poles_within_tolerance_and_its_seam_turned_off_the_line_is_cu
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// The volume the r `big` ball about (0, ±`r`, `z`) shares with the r `r` post about the z axis
+/// from z = 0 to `h`: the lens areas of the ball's section and the post's circle, whose centres
+/// are `r` apart, integrated over z by tanh-sinh quadrature between the heights where the ball
+/// begins and ends (its poles) and where its section's radius is the post's diameter.
+#[allow(clippy::disallowed_methods)] // the test's reference, not ops computing geometry
+fn ball_on_wall_inside(r: f64, h: f64, big: f64, z: f64) -> f64 {
+    let wide = (big * big - 4.0 * r * r).max(0.0).sqrt();
+    let cuts = [z - big, z - wide, z + wide, z + big].map(|c| c.clamp(0.0, h));
+    cuts.windows(2)
+        .filter(|w| w[1] > w[0])
+        .map(|w| {
+            let section = |at: f64| (big * big - (at - z) * (at - z)).max(0.0).sqrt();
+            tanh_sinh(|at| lens(r, section(at), r), w[0], w[1], 1.0 / 64.0)
+        })
+        .sum()
+}
+
+/// The cases of the r `r` post of height `h` about the z axis, extruded from a whole circle that
+/// starts 0.6131 rad past +x (as SolidCraft makes a cylinder), with the r `big` ball about
+/// (0, `y`, `big` + 1), for each of `ops` (with `true`, the ball first), that do not give a
+/// valid solid of their volume within 1e-9 relative, or, where `counts` are given, not of that
+/// many faces, edges and vertices.
+fn ball_on_wall_failures(
+    r: f64,
+    h: f64,
+    big: f64,
+    y: f64,
+    ops: &[(BooleanOp, bool)],
+    counts: Option<[usize; 3]>,
+) -> Vec<String> {
+    let z = big + 1.0;
+    let post = || {
+        let circle = [Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: 0.6131,
+            end: 0.6131 + TAU,
+        }];
+        let up = [0.0, 0.0, 1.0];
+        extrude(&circle, up, h, 0.0, DraftCorner::Curvature, true).unwrap()
+    };
+    let shared = ball_on_wall_inside(r, h, big, z);
+    let (post_volume, ball_volume) = (PI * r * r * h, 4.0 / 3.0 * PI * big * big * big);
+    ops.iter()
+        .filter_map(|&(op, ball_first)| {
+            let ball = make_sphere([0.0, y, z], big).unwrap();
+            let (a, b) = if ball_first {
+                (ball, post())
+            } else {
+                (post(), ball)
+            };
+            let want = match op {
+                BooleanOp::Union => post_volume + ball_volume - shared,
+                BooleanOp::Intersect => shared,
+                BooleanOp::Subtract if ball_first => ball_volume - shared,
+                BooleanOp::Subtract => post_volume - shared,
+            };
+            let what = format!("post r {r} h {h}, ball r {big} at y {y}, {op:?} {ball_first}");
+            match boolean(a, b, op) {
+                Ok(Some(body)) => {
+                    let report = body.check(CheckLevel::All).unwrap();
+                    let v = body.volume(1e-11).unwrap();
+                    let off = (v - want).abs() / want;
+                    let got = body.counts().unwrap();
+                    let other = counts.is_some_and(|counts| counts != got);
+                    (!report.is_valid() || off.is_nan() || off > 1e-9 || other).then(|| {
+                        format!(
+                            "{what}: {v} mm³ ({off:e} off {want}), {got:?} of {counts:?}, {}",
+                            report.text
+                        )
+                    })
+                }
+                other => Some(format!("{what}: {other:?}")),
+            }
+        })
+        .collect()
+}
+
+/// #31802: a ball joined to a round post whose wall runs through the ball's lower pole, square
+/// to the line between their axes, so along the ball's seam there. The last few thousandths of
+/// a millimetre of the curve where they meet lie within tolerance of the seam, and the ball's
+/// edge there is a piece of the seam. The joined edge keeps the curve on the post, up to 1e-5
+/// mm beside the seam and across it from the ball's outside, so its trim on the ball went to
+/// the far end of the period: refused ("Edge endpoints within face domain") at eleven of
+/// these sizes, while the others met the pole in one piece.
+#[test]
+fn a_ball_whose_pole_lies_on_a_posts_wall_joins_it_at_every_size() {
+    all_fixes();
+    let join = [(BooleanOp::Union, false)];
+    let mut failed = Vec::new();
+    // the post's floor and wall and the ball, and the post's top where the ball leaves some of it
+    // bare (the r 1.5 post's wall, touched by the r 3 ball on its far side, is in two faces); the
+    // edges and vertices go by where the ball's own seam lies
+    for (big, r, counts) in [
+        (3.0, 1.0, [3, 5, 4]),
+        (3.0, 1.5, [5, 10, 7]),
+        (3.0, 2.0, [4, 9, 7]),
+        (3.0, 2.5, [4, 8, 6]),
+        (4.0, 1.0, [3, 5, 4]),
+        (4.0, 1.5, [3, 5, 4]),
+        (4.0, 2.0, [3, 6, 5]),
+        (4.0, 2.5, [4, 9, 7]),
+        (4.0, 3.0, [4, 9, 7]),
+        (5.0, 1.0, [3, 6, 5]),
+        (5.0, 1.5, [3, 6, 5]),
+        (5.0, 2.0, [3, 6, 5]),
+        (5.0, 2.5, [4, 8, 6]),
+        (5.0, 3.0, [4, 8, 6]),
+        (6.0, 1.0, [3, 6, 5]),
+        (6.0, 1.5, [3, 5, 4]),
+        (6.0, 2.0, [3, 6, 5]),
+        (6.0, 2.5, [3, 5, 4]),
+        (6.0, 3.0, [4, 9, 7]),
+        (8.0, 1.0, [3, 5, 4]),
+        (8.0, 1.5, [3, 6, 5]),
+        (8.0, 2.0, [3, 6, 5]),
+        (8.0, 2.5, [3, 5, 4]),
+        (8.0, 3.0, [3, 5, 4]),
+    ] {
+        failed.extend(ball_on_wall_failures(r, 5.0, big, r, &join, Some(counts)));
+    }
+    assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
+}
+
+/// The post and ball of #31802 on either side of the post, the wall running through one pole or
+/// (the taller post) through both: joined, cut and intersected, each either way round.
+#[test]
+fn a_ball_with_one_or_both_poles_on_a_posts_wall_is_joined_cut_and_intersected() {
+    all_fixes();
+    let ops = [
+        (BooleanOp::Union, false),
+        (BooleanOp::Union, true),
+        (BooleanOp::Subtract, false),
+        (BooleanOp::Subtract, true),
+        (BooleanOp::Intersect, false),
+        (BooleanOp::Intersect, true),
+    ];
+    let mut failed = Vec::new();
+    for (r, big) in [(2.0, 5.0), (2.5, 4.0), (1.5, 8.0)] {
+        for h in [big, 2.0 * big + 2.0] {
+            for y in [r, -r] {
+                failed.extend(ball_on_wall_failures(r, h, big, y, &ops, None));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
+}
+
 /// The controls of the cut above, valid before and after #16637: the seam turned ±1e-3 rad
 /// (the crossing 1e-3 from the pole, beyond the combine radius) and ±0.1 rad (1e-5, within
 /// the summed tolerances) with the poles 1e-6 inside the roll's outside, and every turn of the
