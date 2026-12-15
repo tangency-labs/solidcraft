@@ -12,6 +12,7 @@ The document's own changes, newest first; each commit is on SolidCraft's `dock` 
 
 | Date | Commit | Change |
 |---|---|---|
+| 2026-12-14 | | `keys`: the host's keyboard shortcuts for the actions both apps have, which the guest follows while docked; `look` carries every table a theme file sets (radii, borders, icon palette besides the colours) |
 | 2026-12-14 | | `commands` version 2 built: catalogues both ways (`commands.list`, `commands.changed`), runs both ways, long commands with `core.progress` and `core.cancel`; `commands.unknown`, `commands.disabled`, `commands.failed` |
 | 2026-12-14 | | `clipboard` built (paste into the guest, its copies to the host); `session.presentation` and `session.ended`; `layer3d` version 1 has no depth texture, version 2 adds it; `look.refused`, `look.replaced` |
 | 2026-12-14 | | Version 2's transport, envelope and session built on the desktop; version 1's messages moved onto their version 2 methods and notes (`commands` at version 1: `commands.run` without the catalogue); the version 2 session is the one the test reads |
@@ -390,6 +391,7 @@ guest  note     undock.closed  {}
 | `view` | 1 | no | features | `view.set`, `view.changed` |
 | `look` | 1 | no | features | `look.set` |
 | `preferences` | 1 | no | features | `preferences.set` |
+| `keys` | 1 | no | features | `keys.set` |
 | `settings` | 1 | no | features | `settings.*` |
 | `notices` | 1 | no | features | `notices.show` |
 | `clipboard` | 1 | no | features | `clipboard.copied`, `clipboard.paste` |
@@ -565,7 +567,8 @@ guest  note  input.cursor   { shape: String }
   `wp_cursor_shape_v1`. The host shows that cursor while the pointer is over a guest surface.
 
 The host does not act on a key it sends to a focused guest. Keys the host keeps for itself (its
-window's close and quit shortcuts) are not sent.
+window's close and quit shortcuts) are not sent. With `keys`, the guest's shortcuts for the actions both apps
+have are the host's ([Keys](#keys)).
 
 #### Input methods
 
@@ -957,9 +960,10 @@ it takes over the view (SolidCraft's Simulation workspace), and the style the la
 
 Rule 5: inside the host the guest takes the host's look and the preferences both apps have, so the
 user sees one app. While docked the host's values win; when the guest runs on its own again, its
-own come back. Four features: `look` (what things look like), `preferences` (how things behave and
-read, for what both apps have), `settings` (the guest's own settings, shown in the host's settings
-window), `notices` (where messages show). There is one settings window: the host's.
+own come back. Five features: `look` (what things look like), `preferences` (how things behave and
+read, for what both apps have), `keys` (the keyboard shortcuts of the actions both apps have),
+`settings` (the guest's own settings, shown in the host's settings window), `notices` (where
+messages show). There is one settings window: the host's.
 
 - The host sends the whole current state once after the handshake, and again whenever any part of
   it changes. There are no deltas: each message replaces the last.
@@ -977,21 +981,28 @@ host  request  look.set  { look: Look }   → {}
 ```
 
 `Look` is the host's look as it resolved it, never a theme name the guest would have to resolve on
-its own:
+its own. It holds every table a theme file sets, in the theme file's own form
+(`solidcraft_ui_kit::theme_files`), so whatever the user's theme sets reaches the guest: a built-in
+theme, one the user imported or follows on disk, a plugin's, a settings profile's.
 
 | Field | What |
 |---|---|
 | `dark` | whether the interface is dark |
 | `colors` | every colour of the shared kit's tokens (`solidcraft_theme::Tokens`) by the name a theme file gives it (`accent`, `panel`, `text`, `grid`, …), each `#rrggbbaa` with its alpha not premultiplied, a list for the tokens that hold several: the host's tokens after its theme file, the user's accent and the colour vision mode |
+| `radii` | every corner radius a theme file may set, by its name (`radius_sm`, `radius_md`, `radius_lg`, `radius_xl`, `control_radius`, `sketch_mode_radius`), in points |
+| `borders` | the border roles the theme draws (`primary`, `secondary`, `tertiary`, `container`, `control`, `primary_inset`, `bevel`), each as a theme file writes it; a role absent is not drawn |
+| `icon_palette` | the theme's icon colours (its SVG roles and semantic ramps) as a theme file writes them; empty for the built-in icon colours |
 
-- The host sends it once the guest has said hello and whenever its colours change, never the same
+- The host sends it once the guest has said hello and whenever any of it changes, never the same
   look twice. The guest installs it as its own look the way it installs a theme file, and answers;
   a `Failure` says why it could not: `look.refused`, or `look.replaced` when a newer look arrived
   before it took this one (it takes the newer).
-- Colours travel by name, so neither side needs the other's build of the token set: a guest takes
-  the names it knows and keeps its own colour for a token it was not sent, and ignores a name it
-  does not know. Sizes (spacing, radii, fonts) are not sent: both apps take them from the same
-  theme crate.
+- Everything travels by name, so neither side needs the other's build of the token set: a guest
+  takes the names it knows, keeps its own value for one it was not sent, and ignores a name it does
+  not know. A value it knows that does not read (a colour that is not one, a radius past the kit's
+  largest, a border without its width) refuses the whole look, which the guest then does not take.
+- The other sizes (spacing, fonts) are not sent: a theme file cannot set them, and both apps take
+  them from the same theme crate.
 - Colours a guest has of its own and the kit has no token for (FieldCraft's result scale) stay the
   guest's.
 - `scale` is not in `Look`: it belongs to where a surface is shown.
@@ -1021,6 +1032,53 @@ rest in `refused` with why. New keys are added here, never renamed:
 | `tooltips` | bool | whether hover help shows |
 | `space_mouse` | the host's 3D mouse settings | the host owns the device; the guest takes its settings for what the host forwards |
 | `expertise` | once both apps have one: how much guidance and how many tools are shown | its workspace mode |
+
+### Keys
+
+Feature `keys`. Wayland: none; the nearest is a desktop's global shortcuts portal, which goes the
+other way.
+
+```
+host  request  keys.set  { bindings: {String: [Chord]} }   → { applied: [String], refused: {String: String} }
+```
+
+The host's keyboard shortcuts for the actions both apps have, so a key does the same thing in
+whichever app has the keyboard, with the user's own keys and keyboard profile included. An action
+is a well-known id; the host sends the keys it gives each action it has, and the guest binds its
+own command for that action to them, listing in `refused`, with why, the actions it has no command
+for. New actions are added here, never renamed:
+
+| Action | What it does |
+|---|---|
+| `edit.undo`, `edit.redo` | undo, redo |
+| `edit.delete` | delete the selection |
+| `edit.select_all` | select everything |
+| `edit.copy`, `edit.cut`, `edit.paste` | the clipboard |
+| `file.new`, `file.open`, `file.save`, `file.save_as` | the document's file |
+| `view.fit` | fit the model in the view |
+| `view.home` | the home view |
+| `view.front`, `view.back`, `view.left`, `view.right`, `view.top`, `view.bottom`, `view.isometric` | the standard views |
+| `commands.search` | open the command search |
+
+- `Chord` is `{ key: String, command?: bool, ctrl?: bool, alt?: bool, shift?: bool }`. `key` is
+  the W3C [KeyboardEvent.key](https://www.w3.org/TR/uievents-key/) value of the key pressed with
+  no modifier (`"z"`, `"1"`, `"Delete"`, `"F2"`, `"ArrowLeft"`, `"+"`), as `input.key` writes it.
+  `command` is the platform's command key: Command on macOS, Control elsewhere. `ctrl` is the
+  Control key where it is not the command key (macOS), held with Command or without it. A modifier
+  left out is not held, and a chord is taken only with exactly its modifiers. A shortcut names the command key, never `meta`: the two apps read it alike on every
+  platform, and on the web, where the guest may not know the platform as the host does.
+- An action's list is all its keys, the first the one menus and tooltips show; an empty list means
+  the user took its key away.
+- The host sends every action it has once after the handshake, and the whole set again whenever a
+  key changes (the user rebinds or resets one, picks another keyboard profile or settings profile).
+  There are no deltas.
+- While docked, an action the guest applied runs from the host's keys only: its own keys for it no
+  longer do it. An action the host did not send keeps the guest's own keys. On its own again the
+  guest's own keys come back; it never saves the host's.
+- The feature changes what a key does, never where it goes: on the desktop the keys reach the
+  guest as `input.key` while it has the keyboard ([Input](#input)), and on the web the browser
+  gives them to the `iframe`. A command whose role the host owns ([Commands the host
+  owns](#commands-the-host-owns)) stays out of the guest's interface with its keys.
 
 ### Settings
 
@@ -1249,8 +1307,8 @@ The agents' messages join it when they are built.
 
 <!-- wire-examples -->
 ```
-guest {"req":1,"method":"session.hello","params":{"protocol":2,"app":{"id":"fieldcraft","name":"FieldCraft","version":"0.10.1"},"features":{"core":2,"frames":1,"tool_sets":1,"clipboard":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":2,"view":1,"look":1,"undock":1},"tool_sets":[{"id":"mesh","name":"Mesh","description":"Mesh the geometry"},{"id":"model","name":"Model","description":"Materials, loads, steps"},{"id":"results","name":"Results","description":"Solve and see the results"}],"parts":[{"role":"Ribbon","name":"The tools of the workspace shown: its tabs and buttons"},{"role":"Layer3d","name":"The results, drawn over the host's view of the design"}]}}
-host  {"res":1,"result":{"app":{"id":"solidcraft","name":"SolidCraft","version":"0.64.0"},"features":{"core":2,"frames":1,"tool_sets":1,"clipboard":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":2,"view":1,"look":1,"undock":1},"display":{"size":{"width":3200,"height":1840},"scale":2.0,"dark":true,"shown":true,"adapter":{"backend":"Vulkan","vendor":4318,"device":8708,"name":"the host's GPU"}}}}
+guest {"req":1,"method":"session.hello","params":{"protocol":2,"app":{"id":"fieldcraft","name":"FieldCraft","version":"0.10.1"},"features":{"core":2,"frames":1,"tool_sets":1,"clipboard":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":2,"view":1,"look":1,"undock":1,"keys":1},"tool_sets":[{"id":"mesh","name":"Mesh","description":"Mesh the geometry"},{"id":"model","name":"Model","description":"Materials, loads, steps"},{"id":"results","name":"Results","description":"Solve and see the results"}],"parts":[{"role":"Ribbon","name":"The tools of the workspace shown: its tabs and buttons"},{"role":"Layer3d","name":"The results, drawn over the host's view of the design"}]}}
+host  {"res":1,"result":{"app":{"id":"solidcraft","name":"SolidCraft","version":"0.64.0"},"features":{"core":2,"frames":1,"tool_sets":1,"clipboard":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":2,"view":1,"look":1,"undock":1,"keys":1},"display":{"size":{"width":3200,"height":1840},"scale":2.0,"dark":true,"shown":true,"adapter":{"backend":"Vulkan","vendor":4318,"device":8708,"name":"the host's GPU"}}}}
 host  {"note":"tool_sets.set","params":{"enabled":["mesh","model","results"]}}
 host  {"note":"part.placed","params":{"role":"Ribbon","serial":1,"size":{"width":2780,"height":176},"scale":2.0,"room":{"x":-52.0,"y":-30.0,"width":1600.0,"height":1000.0}}}
 host  {"note":"surface.resize","params":{"serial":1,"size":{"width":3200,"height":1840},"scale":2.0,"clear":{"x":0.0,"y":96.0,"width":1600.0,"height":824.0}}}
@@ -1288,10 +1346,14 @@ guest {"res":7,"result":{}}
 guest {"note":"undock.closed","params":{}}
 host  {"req":8,"method":"undock.in","params":{}}
 guest {"res":8,"result":{}}
-host  {"req":9,"method":"document.save","params":{}}
-guest {"res":9,"result":{"Saved":{"path":"/home/me/bracket.fieldcraft"}}}
-host  {"req":10,"method":"session.close","params":{}}
-guest {"res":10,"result":{}}
+host  {"req":9,"method":"look.set","params":{"look":{"dark":false,"colors":{"accent":["#c0562fff"],"panel":["#f4efe6ff"]},"radii":{"control_radius":2,"radius_md":3},"borders":{"control":{"width":1.0,"color":"#8a7f70"}},"icon_palette":{"solid":["#c0562f","#a8461f","#e08a63"]}}}}
+guest {"res":9,"result":{}}
+host  {"req":10,"method":"keys.set","params":{"bindings":{"edit.undo":[{"key":"u","alt":true}],"edit.redo":[{"key":"y","command":true},{"key":"z","command":true,"shift":true}],"edit.select_all":[{"key":"a","command":true}],"commands.search":[{"key":"s"}]}}}
+guest {"res":10,"result":{"applied":["commands.search","edit.redo","edit.undo"],"refused":{"edit.select_all":"FieldCraft has no command for it"}}}
+host  {"req":11,"method":"document.save","params":{}}
+guest {"res":11,"result":{"Saved":{"path":"/home/me/bracket.fieldcraft"}}}
+host  {"req":12,"method":"session.close","params":{}}
+guest {"res":12,"result":{}}
 ```
 
 ## Version 1, the prototype
