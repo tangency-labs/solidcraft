@@ -4080,6 +4080,7 @@ fn has_edge_within_merge_reach(kernel: &Kernel, body: &Brep) -> Result<bool> {
 
 /// Build the lazy planar trims on a private copy. Only a proved no-cut assembly uses
 /// that copy, so partial trim construction cannot change the inputs to piecewise merge.
+/// A failed trim build propagates to the caller. `None` means direct stitching does not apply.
 fn planar_inset_ready_for_stitch(
     kernel: &Kernel,
     body: &Brep,
@@ -4108,11 +4109,7 @@ fn planar_inset_ready_for_stitch(
     let mut trimmed = body.clone_for_trial()?;
     for &face in body.face_list() {
         kernel.check_cancelled(OP)?;
-        match create_uv_trim_curves(kernel, &mut trimmed, face, false, None) {
-            Ok(_) => {}
-            Err(error) if error.is_operation_failure() => return Ok(None),
-            Err(error) => return Err(error),
-        }
+        create_uv_trim_curves(kernel, &mut trimmed, face, false, None)?;
     }
     Ok(planar_patches_need_no_cuts(kernel, &trimmed, mated)?.then_some(trimmed))
 }
