@@ -108,3 +108,45 @@ fn bold_regular_fallback_keeps_requested_font_and_missing_font_reports_liberatio
     assert!(builtin_warnings[0].contains("NoSuchFamily") && builtin_warnings[0].contains("built-in font"), "{builtin_warnings:?}");
     assert!(builtin_warnings[1].contains("Liberation Sans") && builtin_warnings[1].contains("'Ⅱ'"), "{builtin_warnings:?}");
 }
+
+#[test]
+fn missing_font_static_with_curves_keeps_saved_outlines_while_expr_and_path_warn_once() {
+    // Static saved text with existing curves and a missing font preserves its saved outlines and
+    // does not emit a spurious Liberation Sans missing-glyph warning.
+    let mut static_saved = saved_with_text("A \u{2161} B", Some("NoSuchFamily"), false);
+    let [a, b, c, d] = [Vec2::ZERO, Vec2::new(2.0, 0.0), Vec2::new(2.0, 6.0), Vec2::new(0.0, 6.0)];
+    static_saved.update_link("j1", &[LinkGeom::Line(a, b), LinkGeom::Line(b, c), LinkGeom::Line(c, d), LinkGeom::Line(d, a)]).unwrap();
+    let static_warnings = refresh(&mut static_saved);
+    assert_eq!(static_warnings.len(), 1, "{static_warnings:?}");
+    assert!(static_warnings[0].contains("kept saved outlines"), "{static_warnings:?}");
+
+    // Dynamic text_expression with a missing font and existing curves rebuilds in the built-in
+    // font and warns about both the font substitution and the missing glyph in Liberation Sans.
+    let expr_json = r#"{"points": [], "curves": [], "constraints": [], "links": [{"id": "j1", "kind": "text", "source": {"type": "text", "text": "A \u2161 B", "at": [0, 0], "height": 6, "angle": 0, "font": "NoSuchFamily", "exprs": {"text": "lbl"}}}]}"#;
+    let mut expr_saved: Sketch = serde_json::from_str(expr_json).unwrap();
+    expr_saved.update_link("j1", &[LinkGeom::Line(a, b), LinkGeom::Line(b, c), LinkGeom::Line(c, d), LinkGeom::Line(d, a)]).unwrap();
+    let expr_warnings = refresh(&mut expr_saved);
+    assert_eq!(expr_warnings.len(), 2, "{expr_warnings:?}");
+    assert!(expr_warnings[0].contains("NoSuchFamily") && expr_warnings[0].contains("built-in font"), "{expr_warnings:?}");
+    assert!(expr_warnings[1].contains("Liberation Sans") && expr_warnings[1].contains("'Ⅱ'"), "{expr_warnings:?}");
+
+    // Path text rebuilt via refresh_links + relay_path_texts reports the missing glyph only once.
+    let mut pathed = Sketch::new();
+    let ci = pathed.add_line(Vec2::ZERO, Vec2::new(80.0, 0.0), None, None, Some("p1")).unwrap();
+    let path_id = pathed.curves[ci].id.clone();
+    let path_src = LinkSource::Text {
+        text: "A \u{2161} B".into(),
+        at: Vec2::ZERO,
+        height: 6.0,
+        angle: 0.0,
+        font: None,
+        style: solidcraft_sketch::TextStyle { path: Some(path_id), ..Default::default() },
+        exprs: Default::default(),
+    };
+    let geom = pathed.text_source_geometry(&path_src).unwrap();
+    pathed.add_link(solidcraft_sketch::LinkKind::Text, path_src, &geom).unwrap();
+    let mut total_warnings = refresh(&mut pathed);
+    total_warnings.extend(crate::project::relay_path_texts(&mut pathed));
+    assert_eq!(total_warnings.len(), 1, "{total_warnings:?}");
+    assert!(total_warnings[0].contains("Liberation Sans") && total_warnings[0].contains("'Ⅱ'"), "{total_warnings:?}");
+}

@@ -10538,3 +10538,39 @@ fn text_expression_parameter_change_to_missing_glyph_surfaces_model_warning() {
     run(&mut s, "parameters.change", json!({"name": "lbl", "expression": "AB"}));
     assert_eq!(s.model.result(sketch_id).and_then(|res| res.warning.as_deref()), None);
 }
+
+#[test]
+fn only_missing_glyphs_path_text_and_whitespace_font_warn_once_through_roundtrip() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "px", "unit": "mm", "expression": "80 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let sketch_id = s.active_sketch.unwrap();
+
+    // Only-missing characters ('Ⅱ' rendered via '?', U+FFFF rendered via .notdef) still produce
+    // outlines and emit missing-glyph warnings; whitespace font resolves to Liberation Sans.
+    let only_roman = run(&mut s, "sketch.text", json!({"text": "\u{2161}", "at": [0, 0], "height": 10, "font": "   "}));
+    assert!(!ids(&only_roman["curves"]).is_empty(), "{only_roman}");
+    assert_eq!(only_roman["warnings"], json!(["the font Liberation Sans has no glyph for 'Ⅱ'; missing glyphs render as '?' or placeholder"]));
+
+    let only_notdef = run(&mut s, "sketch.text", json!({"text": "\u{ffff}", "at": [20, 0], "height": 10}));
+    assert!(!ids(&only_notdef["curves"]).is_empty(), "{only_notdef}");
+    assert_eq!(
+        only_notdef["warnings"],
+        json!(["the font Liberation Sans has no glyph for '\\u{ffff}'; missing glyphs render as '?' or placeholder"])
+    );
+
+    // Path text with missing glyph warns on creation, and does not duplicate on rebuild or JSON roundtrip.
+    run(&mut s, "sketch.line", json!({"points": [[0, 30], ["px", 30]], "ids": ["path_line"]}));
+    let pathed = run(&mut s, "sketch.text", json!({"text": "A \u{2161} B", "at": [0, 0], "height": 10, "path": "path_line"}));
+    assert_eq!(pathed["guide"], json!("path_line"));
+    assert_eq!(pathed["warnings"], json!(["the font Liberation Sans has no glyph for 'Ⅱ'; missing glyphs render as '?' or placeholder"]));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "parameters.change", json!({"name": "px", "expression": "110 mm"}));
+    let warn = s.model.result(sketch_id).and_then(|res| res.warning.as_deref()).unwrap_or_default().to_string();
+    assert_eq!(warn.matches("text \"A \u{2161} B\"").count(), 1, "{warn}");
+
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened_warn = reopened.model.result(sketch_id).and_then(|res| res.warning.as_deref()).unwrap_or_default();
+    assert_eq!(reopened_warn, warn);
+}
