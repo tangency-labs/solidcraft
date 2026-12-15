@@ -4684,6 +4684,104 @@ fn a_bores_wall_moved_through_a_side_leaves_a_slot() {
     }
 }
 
+/// #32076 (cads-last-stand `edit.move_face`): the block and bore of
+/// [`a_bores_wall_moved_through_a_side_leaves_a_slot`] at scale 1000, a 60000 x 40000 x 25000
+/// block with a through bore r 5000 about (30000, 20000), its wall moved `m` along -x and
+/// staying inside the block (by 0.00002 at the largest move): its axis to x = 30000 - m. From
+/// a move of 6000 on, past the radius, the old wall's middle lies across the new axis. Only
+/// the bore's place changes, so the body is the block less the bore,
+/// 6e13 - 25000 * pi * 5000^2, with the bored block's 7 faces, 15 edges and 10 vertices, and
+/// the material is outside the bore's new place and inside its old one. The moved wall keeps
+/// its seam, used on both ends of its period: the body passes the check.
+#[test]
+#[allow(clippy::disallowed_methods)] // placement and closed-form oracle, not ops geometry
+fn a_large_bores_wall_moved_sideways_keeps_its_seam() {
+    all_fixes();
+    // at the origin, and turned 30 degrees about z and moved far off it (the corpus's poses)
+    for (turn, far) in [(0.0, [0.0; 3]), (PI / 6.0, [1.0e6, -7.0e5, 3.0e5])] {
+        let (c, s) = (det::cos(turn), det::sin(turn));
+        let turned = |[x, y, z]: [f64; 3]| [c * x - s * y, s * x + c * y, z];
+        let placed = |p: [f64; 3]| {
+            let [x, y, z] = turned(p);
+            [x + far[0], y + far[1], z + far[2]]
+        };
+        for m in [6000.0, 8000.0, 10000.0, 24999.99998] {
+            let drill = make_cylinder([30000.0, 20000.0, 0.0], 5000.0, 25000.0).unwrap();
+            let b = crate::boolean::boolean(
+                make_box([0.0; 3], [60000.0, 40000.0, 25000.0]).unwrap(),
+                drill,
+                crate::BooleanOp::Subtract,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(b.counts().unwrap(), [7, 15, 10]);
+            b.transform(&[
+                [c, s, 0.0, 0.0],
+                [-s, c, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [far[0], far[1], far[2], 1.0],
+            ])
+            .unwrap();
+            let o = order(&b);
+            let wall = through(&b, &o, placed([35000.0, 20000.0, 12500.0]));
+            let delta = turned([-m, 0.0, 0.0]);
+            transform_face(&b, &o, wall, delta, [0.0; 3], [0.0, 0.0, 1.0], 0.0)
+                .unwrap_or_else(|e| panic!("turn {turn} m {m}: {e:?}"));
+            let want = 60000.0 * 40000.0 * 25000.0 - 25000.0 * PI * 5000.0 * 5000.0;
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "turn {turn} m {m}: {got} vs {want}");
+            assert_eq!(b.counts().unwrap(), [7, 15, 10], "turn {turn} m {m}");
+            let axis = 30000.0 - m;
+            for ([x, y, z], wanted) in [
+                // on the bore's new axis, and just inside its new wall
+                ([axis, 20000.0, 12500.0], crate::PointClass::Outside),
+                (
+                    [axis + 4999.0, 20000.0, 12500.0],
+                    crate::PointClass::Outside,
+                ),
+                // on its old axis, and just outside its new wall
+                ([30000.0, 20000.0, 12500.0], crate::PointClass::Inside),
+                ([axis + 5001.0, 20000.0, 12500.0], crate::PointClass::Inside),
+            ] {
+                let point = placed([x, y, z]);
+                assert_eq!(
+                    b.classify_point(point).unwrap(),
+                    wanted,
+                    "turn {turn} m {m}: {point:?}"
+                );
+            }
+            assert!(b.is_manifold_solid().unwrap());
+            b.check_solid().unwrap();
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "turn {turn} m {m}: {}", report.text);
+            // one shell, and the moved wall is still the one round face among the block's
+            // planes, written as a cylinder or (at the largest move) a cone of a half angle
+            // the volume above already holds under 3e-9
+            let (record, _) = b.to_record().unwrap();
+            assert_eq!(record.shells.len(), 1, "turn {turn} m {m}");
+            let round = record
+                .faces
+                .iter()
+                .filter(|f| match f.surface {
+                    solidcore_record::brep::Surface::Cylinder { radius, .. } => {
+                        (radius - 5000.0).abs() < 1e-6
+                    }
+                    solidcore_record::brep::Surface::Cone { half_angle, .. } => {
+                        half_angle.abs() < 1e-9
+                    }
+                    _ => false,
+                })
+                .count();
+            let planes = record
+                .faces
+                .iter()
+                .filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Plane { .. }))
+                .count();
+            assert_eq!([round, planes], [1, 6], "turn {turn} m {m}");
+        }
+    }
+}
+
 #[test]
 #[allow(clippy::disallowed_methods)] // placement and closed-form oracle, not ops geometry
 fn transform_face_retrims_two_tangent_step_rounds() {
