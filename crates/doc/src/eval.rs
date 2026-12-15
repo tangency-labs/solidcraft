@@ -4188,6 +4188,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // design that comes out differently says so.
         "rib-end-fill-31260".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Rib { symmetric: true, .. }) {
+        // Saved symmetric ribs predating #32930 had a face for every sample along a side that
+        // faces no body: they rebuild once.
+        "rib-symmetric-open-side-32930".hash(&mut h);
+    }
     if matches!(&f.kind, FeatureKind::Dogbone { edges, .. } if !edges.is_empty()) {
         // Saved dogbones on picked edges predating #32693 could sit on an edge beside the one
         // picked (a pick at an edge's end, the body's box as it was): they rebuild once. A
