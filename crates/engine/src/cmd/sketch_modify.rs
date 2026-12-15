@@ -4050,6 +4050,7 @@ fn open_circle_corner(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &str) -> R
     let ccw = p.get("at").and_then(vec2).is_none_or(|pick| (sa.param(sa.project(pick)) - sa.param(hit)).rem_euclid(TAU) <= PI);
     let start = sk.add_point(hit, None)?;
     let end = sk.add_point(hit, None)?;
+    sk.release_pattern_radius(circle);
     if let Some(cv) = sk.curves.get_mut(circle) {
         cv.kind = CurveKind::Arc { c, a: start, b: end };
     }
@@ -4106,13 +4107,24 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -
         json!({ "a": a, "b": b })
     });
     let p = resolved.as_ref().unwrap_or(p);
-    // Meeting the curves attaches the first coincident end. For a clockwise pick,
-    // that attached end must instead be the arc's end (arcs run anticlockwise).
-    if let Some((circle, false)) = opened
-        && let Some(cv) = sk.curves.get_mut(circle)
-        && let CurveKind::Arc { a, b, .. } = &mut cv.kind
-    {
-        std::mem::swap(a, b);
+    // Either end can be attached by the meeting step. Anticlockwise picks
+    // need the shared corner at the start; clockwise picks need it at the end.
+    if let Some((circle, ccw)) = opened {
+        let other_ends = ["a", "b"]
+            .into_iter()
+            .filter_map(|key| str_(p, key).and_then(|id| sk.curve_index(id)))
+            .find(|&ci| ci != circle)
+            .and_then(|ci| sk.curves.get(ci)?.kind.ends());
+        if let Some((u, v)) = other_ends
+            && let Some(cv) = sk.curves.get_mut(circle)
+            && let CurveKind::Arc { a, b, .. } = &mut cv.kind
+        {
+            let start_shared = *a == u || *a == v;
+            let end_shared = *b == u || *b == v;
+            if (ccw && end_shared) || (!ccw && start_shared) {
+                std::mem::swap(a, b);
+            }
+        }
     }
     meet_lines(sk, p, cmd)?;
     let (la, lb, c, fa, fb) = match corner(sk, p, cmd) {

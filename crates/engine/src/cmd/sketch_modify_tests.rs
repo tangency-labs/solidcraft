@@ -4279,6 +4279,33 @@ fn fillet_circle_and_radial_line() {
 }
 
 #[test]
+fn fillet_patterned_circle_and_radial_line_round_trips() {
+    let mut s = new_sketch();
+    let seed = ids(&run(&mut s, "sketch.circle.center", json!({"center":[-40,0],"radius":10}))["curves"])[0].clone();
+    let copies = run(&mut s, "sketch.pattern.rectangular", json!({"entities":[seed],"count":2,"spacing":40}));
+    let circle = ids(&copies["curves"])[0].clone();
+    let ci = sketch(&s).curve_index(&circle).unwrap();
+    assert!(sketch(&s).constraints.iter().any(|k| matches!(k.kind, ConstraintKind::PatternRadius { a, b } if a == ci || b == ci)));
+    let line = ids(&run(&mut s, "sketch.line", json!({"points":[[5,0],[20,0]]}))["curves"])[0].clone();
+    let f = run(&mut s, "sketch.fillet", json!({"a":circle,"b":line,"radius":2}));
+    let check = |session: &Session| {
+        let sk = sketch(session);
+        let ci = sk.curve_index(&circle).unwrap();
+        assert!(matches!(sk.curves[ci].kind, CurveKind::Arc { .. }));
+        for constraint in &sk.constraints {
+            sk.validate(&constraint.kind).unwrap();
+            assert!(!matches!(constraint.kind, ConstraintKind::PatternRadius { a, b } if a == ci || b == ci));
+        }
+        // External tangency gives |C| = 12 and Cy = 2, hence Cx² = 140.
+        let fi = sk.curve_index(f["curves"][0].as_str().unwrap()).unwrap();
+        assert!(sk.center(fi).unwrap().dist(Vec2::new(140.0_f64.sqrt(), 2.0)) < 1e-6);
+    };
+    check(&s);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    check(&reopened);
+}
+
+#[test]
 fn fillet_circle_and_non_meeting_line_is_refused() {
     // Both supporting-line crossings, x = ±10, lie outside [15,20].
     let mut s = new_sketch();
@@ -4302,25 +4329,27 @@ fn fillet_circle_and_radial_line_keeps_picked_side() {
     let alpha = (1.0_f64 / 6.0).det_asin();
     for sign in [1.0, -1.0] {
         for reverse in [false, true] {
-            let mut s = new_sketch();
-            let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}))["curves"])[0].clone();
-            let line = ids(&run(&mut s, "sketch.line", json!({"points":[[5,0],[20,0]]}))["curves"])[0].clone();
-            let (a, b) = if reverse { (&line, &circle) } else { (&circle, &line) };
-            let f = run(&mut s, "sketch.fillet", json!({"a":a,"b":b,"at":[0,sign*10.0],"radius":2}));
-            let sk = sketch(&s);
-            let ci = sk.curve_index(&circle).unwrap();
-            let fi = sk.curve_index(f["curves"][0].as_str().unwrap()).unwrap();
-            assert!(sk.center(fi).unwrap().dist(Vec2::new(x, sign * 2.0)) < 1e-6);
-            let Some(Shape::Round { start, sweep, .. }) = sk.shape(ci) else { panic!("circle was not opened") };
-            let expected_start = if sign > 0.0 { alpha } else { 0.0 };
-            assert!((start - expected_start).rem_euclid(TAU).min((expected_start - start).rem_euclid(TAU)) < 1e-6);
-            assert!((sweep - (TAU - alpha)).abs() < 1e-6, "{sweep}");
-            let Some(Shape::Round { sweep, .. }) = sk.shape(fi) else { panic!("missing fillet") };
-            assert!((sweep - (FRAC_PI_2 - alpha)).abs() < 1e-6);
-            run(&mut s, "edit.undo", json!({}));
-            let sk = sketch(&s);
-            assert!(matches!(sk.curves[sk.curve_index(&circle).unwrap()].kind, CurveKind::Circle { .. }));
-            assert!((sk.radius(sk.curve_index(&circle).unwrap()).unwrap() - 10.0).abs() < 1e-9);
+            for (end, line_start) in [("start", 5), ("end", 10)] {
+                let mut s = new_sketch();
+                let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}))["curves"])[0].clone();
+                let line = ids(&run(&mut s, "sketch.line", json!({"points":[[line_start,0],[20,0]]}))["curves"])[0].clone();
+                let (a, b) = if reverse { (&line, &circle) } else { (&circle, &line) };
+                let f = run(&mut s, "sketch.fillet", json!({"a":a,"b":b,"at":[0,sign*10.0],"radius":2,"end":end}));
+                let sk = sketch(&s);
+                let ci = sk.curve_index(&circle).unwrap();
+                let fi = sk.curve_index(f["curves"][0].as_str().unwrap()).unwrap();
+                assert!(sk.center(fi).unwrap().dist(Vec2::new(x, sign * 2.0)) < 1e-6);
+                let Some(Shape::Round { start, sweep, .. }) = sk.shape(ci) else { panic!("circle was not opened") };
+                let expected_start = if sign > 0.0 { alpha } else { 0.0 };
+                assert!((start - expected_start).rem_euclid(TAU).min((expected_start - start).rem_euclid(TAU)) < 1e-6);
+                assert!((sweep - (TAU - alpha)).abs() < 1e-6, "{sweep}");
+                let Some(Shape::Round { sweep, .. }) = sk.shape(fi) else { panic!("missing fillet") };
+                assert!((sweep - (FRAC_PI_2 - alpha)).abs() < 1e-6);
+                run(&mut s, "edit.undo", json!({}));
+                let sk = sketch(&s);
+                assert!(matches!(sk.curves[sk.curve_index(&circle).unwrap()].kind, CurveKind::Circle { .. }));
+                assert!((sk.radius(sk.curve_index(&circle).unwrap()).unwrap() - 10.0).abs() < 1e-9);
+            }
         }
     }
 }
