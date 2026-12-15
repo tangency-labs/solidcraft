@@ -144,18 +144,17 @@ fn ends(knots: &[f64]) -> Result<[f64; 2]> {
     }
 }
 
-/// The control points of the Bézier patches the certified bound of `s` against its refit to
-/// `degree` with `spans` cuts each surface into ([`patch_points`]), from the knots alone, before
-/// any fit: a caller bounds the certificate by it as it bounds the fit by [`refit_budget`].
-/// `None` where [`refit_count`] refuses, or past `usize`.
+/// The knots a refit of `s` to `degree` with `spans` spans is made on ([`refit`]): each way,
+/// spans of one length over `s`'s own domain ([`uniform_on`]). `None` where [`refit_count`]
+/// refuses either way.
 ///
 /// # Errors
 /// `InvalidInput` for knots not clamped; those of [`uniform_on`].
-pub fn refit_certificate(
+pub fn refit_knots(
     s: &Surface,
     degree: [usize; 2],
     spans: [usize; 2],
-) -> Result<Option<usize>> {
+) -> Result<Option<[Vec<f64>; 2]>> {
     if !(clamped(s.u_knots(), s.p()) && clamped(s.v_knots(), s.q())) {
         return Err(SolidError::invalid_input(OP, "knots not clamped"));
     }
@@ -164,13 +163,41 @@ pub fn refit_certificate(
     let (Some(nu), Some(nv)) = (refit_count(du, su), refit_count(dv, sv)) else {
         return Ok(None);
     };
-    let uk = uniform_on(nu, du, ends(s.u_knots())?)?;
-    let vk = uniform_on(nv, dv, ends(s.v_knots())?)?;
-    Ok(patch_points(
-        [s.u_knots(), &uk],
-        [s.v_knots(), &vk],
+    Ok(Some([
+        uniform_on(nu, du, ends(s.u_knots())?)?,
+        uniform_on(nv, dv, ends(s.v_knots())?)?,
+    ]))
+}
+
+/// The control points of the Bézier patches the certified bound of `s` against a surface of
+/// `degree` on `knots` (u, v; on `s`'s domain) cuts each surface into ([`patch_points`]), from
+/// the knots alone. A caller sizes a certificate by it before any fit, on the knots the fit will
+/// have; `None` past `usize`.
+#[must_use]
+pub fn certificate_points(s: &Surface, degree: [usize; 2], knots: [&[f64]; 2]) -> Option<usize> {
+    let [du, dv] = degree;
+    let [uk, vk] = knots;
+    patch_points(
+        [s.u_knots(), uk],
+        [s.v_knots(), vk],
         (s.p().max(du), s.q().max(dv)),
-    ))
+    )
+}
+
+/// The control points of the Bézier patches the certified bound of `s` against its refit to
+/// `degree` with `spans` cuts each surface into ([`certificate_points`] on [`refit_knots`]),
+/// before any fit: a caller bounds the certificate by it as it bounds the fit by
+/// [`refit_budget`]. `None` where [`refit_count`] refuses, or past `usize`.
+///
+/// # Errors
+/// Those of [`refit_knots`].
+pub fn refit_certificate(
+    s: &Surface,
+    degree: [usize; 2],
+    spans: [usize; 2],
+) -> Result<Option<usize>> {
+    Ok(refit_knots(s, degree, spans)?
+        .and_then(|[uk, vk]| certificate_points(s, degree, [&uk, &vk])))
 }
 
 /// `s` refitted to `degree` (u, v) with `spans` (u, v) spans of one length each way over its own
@@ -220,8 +247,8 @@ pub fn refit(
             .ok_or_else(|| SolidError::invalid_input(OP, "a sample count past its knots"))
     };
     let (pu, pv) = (steps(mu, u_domain)?, steps(mv, v_domain)?);
-    let uk = uniform_on(nu, du, u_domain)?;
-    let vk = uniform_on(nv, dv, v_domain)?;
+    let [uk, vk] = refit_knots(s, degree, spans)?
+        .ok_or_else(|| SolidError::invalid_input(OP, "a degree or span count out of range"))?;
     // the samples, row a at u = pu[a], column b at v = pv[b]
     let mut grid: Vec<Vec<Vec3>> = Vec::new();
     for &a in &pu {
@@ -297,6 +324,14 @@ fn inner(knots: &[f64]) -> Vec<(f64, usize)> {
     out
 }
 
+/// The rounding allowed in placing a knot on the domain from `a` to `b`: eight units in the last
+/// place of its largest end, or of its length where that is larger. A knot within it of another
+/// is the same knot placed twice ([`held_row`] keeps a surface's own knot within it of a
+/// target's), so one value stands for both.
+fn placement_slack(a: f64, b: f64) -> f64 {
+    8.0 * f64::EPSILON * a.abs().max(b.abs()).max(b - a)
+}
+
 /// A boundary row of a surface in a refit's space ([`held_row`]): its control points and the
 /// knots they are on.
 #[derive(Clone, Debug, PartialEq)]
@@ -336,7 +371,8 @@ pub fn held_row(
         Direction::V => (s.q(), s.v_knots()),
         _ => (s.p(), s.u_knots()),
     };
-    if !(clamped(own_knots, own_degree) && clamped(knots, degree)) {
+    // clamped both ways: across the side too, or its first or last row is not its boundary
+    if !(clamped(s.u_knots(), s.p()) && clamped(s.v_knots(), s.q()) && clamped(knots, degree)) {
         return Err(SolidError::invalid_input(OP, "knots not clamped"));
     }
     if own_degree > degree {
@@ -355,22 +391,56 @@ pub fn held_row(
     if ends(raised_knots)? != [a, b] {
         return Ok(None);
     }
-    let slack = 8.0 * f64::EPSILON * a.abs().max(b.abs()).max(b - a);
+    let slack = placement_slack(a, b);
     let own = inner(raised_knots);
     let target = inner(knots);
-    // each own knot must be a target knot at least as often
+    // each own knot must be a target knot at least as often: an exact match first, then one
+    // within the slack in knot order, each target knot taken by one own knot only
     let mut matched: Vec<Option<(f64, usize)>> = target.iter().map(|_| None).collect();
+    let mut rounded: Vec<(f64, usize)> = Vec::new();
     for &(x, m) in &own {
-        let Some(at) = target.iter().position(|&(y, _)| (x - y).abs() <= slack) else {
+        match target.iter().position(|&(y, _)| y == x) {
+            Some(at) => {
+                let (Some(&(_, wanted)), Some(slot)) = (target.get(at), matched.get_mut(at)) else {
+                    return Ok(None);
+                };
+                if m > wanted {
+                    return Ok(None);
+                }
+                *slot = Some((x, m));
+            }
+            None => rounded.push((x, m)),
+        }
+    }
+    let mut from = 0_usize;
+    for (x, m) in rounded {
+        let Some(at) = target
+            .iter()
+            .zip(&matched)
+            .enumerate()
+            .skip(from)
+            .find(|&(_, (&(y, _), slot))| slot.is_none() && (x - y).abs() <= slack)
+            .map(|(at, _)| at)
+        else {
             return Ok(None);
         };
         let (Some(&(_, wanted)), Some(slot)) = (target.get(at), matched.get_mut(at)) else {
             return Ok(None);
         };
-        if m > wanted || slot.is_some() {
+        if m > wanted {
             return Ok(None);
         }
         *slot = Some((x, m));
+        from = at.saturating_add(1);
+    }
+    // the own values kept in place must still rise with the target's
+    let placed: Vec<f64> = target
+        .iter()
+        .zip(&matched)
+        .map(|(&(y, _), found)| found.map_or(y, |(x, _)| x))
+        .collect();
+    if placed.windows(2).any(|w| matches!(w, [p, q] if p >= q)) {
+        return Ok(None);
     }
     // the knots to insert: what each target knot lacks, at the own value where there is one
     let mut insert: Vec<f64> = Vec::new();
@@ -415,11 +485,13 @@ pub fn held_row(
 /// measured from its end for `reversed`, the result rising. A row on `knots` and the same row
 /// on the result (reversed for `reversed`) are one curve. Each end knot is `onto`'s end exactly,
 /// and an interior knot is within rounding of its place. Where the domains are the same and
-/// `reversed` is not set, it is `knots` itself, exactly.
+/// `reversed` is not set, it is `knots` itself, exactly. `None` where the new domain cannot hold
+/// them: a knot not finite there, or rounding that merges two distinct knots (a span lost) or
+/// splits a repeated one, so the knots would no longer describe the same spans.
 ///
 /// # Errors
 /// `InvalidInput` for knot vectors of different lengths, or a domain with no length.
-pub fn knots_onto(knots: &[f64], onto: &[f64], reversed: bool) -> Result<Vec<f64>> {
+pub fn knots_onto(knots: &[f64], onto: &[f64], reversed: bool) -> Result<Option<Vec<f64>>> {
     if knots.len() != onto.len() {
         return Err(SolidError::invalid_input(
             OP,
@@ -432,7 +504,7 @@ pub fn knots_onto(knots: &[f64], onto: &[f64], reversed: bool) -> Result<Vec<f64
         return Err(SolidError::invalid_input(OP, "a domain with no length"));
     }
     if !reversed && first == a && last == b {
-        return Ok(knots.to_vec());
+        return Ok(Some(knots.to_vec()));
     }
     let (span, to) = (last - first, b - a);
     let place = |k: f64| {
@@ -454,23 +526,40 @@ pub fn knots_onto(knots: &[f64], onto: &[f64], reversed: bool) -> Result<Vec<f64
             a + to * ((k - first) / span)
         }
     };
-    Ok(if reversed {
+    // the source in the order the result reads it, and the result
+    let source: Vec<f64> = if reversed {
+        knots.iter().rev().map(|&k| -k).collect()
+    } else {
+        knots.to_vec()
+    };
+    let out: Vec<f64> = if reversed {
         knots.iter().rev().map(|&k| place(k)).collect()
     } else {
         knots.iter().map(|&k| place(k)).collect()
-    })
+    };
+    // every step kept: a rise stays a rise, a repeat stays a repeat
+    let kept = out.iter().all(|k| k.is_finite())
+        && source
+            .windows(2)
+            .zip(out.windows(2))
+            .all(|(s, o)| matches!((s, o), ([s0, s1], [o0, o1]) if (s0 < s1) == (o0 < o1) && (s0 == s1) == (o0 == o1)));
+    Ok(kept.then_some(out))
 }
 
 /// Whether knot vectors `a` and `b` are one up to an affine map (`b` reversed for `reversed`):
 /// each knot's place along its domain is the same on both to the kernel's zero for parameters
 /// ([`EFF_ZERO_PARAM`]), as the seam check asks of two rows that are one curve.
 ///
+/// `false` where `b` cannot be carried onto `a`'s domain ([`knots_onto`]).
+///
 /// # Errors
 /// Those of [`knots_onto`].
 pub fn knots_match(a: &[f64], b: &[f64], reversed: bool) -> Result<bool> {
     let [first, last] = ends(a)?;
     let span = last - first;
-    let mapped = knots_onto(b, a, reversed)?;
+    let Some(mapped) = knots_onto(b, a, reversed)? else {
+        return Ok(false);
+    };
     Ok(a.iter()
         .zip(&mapped)
         .all(|(&x, &y)| (x - y).abs() <= EFF_ZERO_PARAM * span))
@@ -689,14 +778,14 @@ mod tests {
     #[test]
     fn knots_carried_onto_a_domain_keep_their_places() {
         let own = [0.0, 0.0, 0.0, 0.25, 0.5, 1.0, 1.0, 1.0];
-        assert_eq!(knots_onto(&own, &own, false).unwrap(), own.to_vec());
+        assert_eq!(knots_onto(&own, &own, false).unwrap(), Some(own.to_vec()));
         let onto = [2.0, 2.0, 2.0, 2.5, 3.0, 6.0, 6.0, 6.0];
-        let carried = knots_onto(&own, &onto, false).unwrap();
+        let carried = knots_onto(&own, &onto, false).unwrap().unwrap();
         assert_eq!(carried.first(), Some(&2.0));
         assert_eq!(carried.last(), Some(&6.0));
         assert!((carried[3] - 3.0).abs() <= 1e-15 && (carried[4] - 4.0).abs() <= 1e-14);
         assert!(knots_match(&carried, &own, false).unwrap());
-        let back = knots_onto(&own, &onto, true).unwrap();
+        let back = knots_onto(&own, &onto, true).unwrap().unwrap();
         assert_eq!(back.first(), Some(&2.0));
         assert_eq!(back.last(), Some(&6.0));
         assert!((back[3] - 4.0).abs() <= 1e-14 && (back[4] - 5.0).abs() <= 1e-14);
@@ -706,6 +795,68 @@ mod tests {
         moved[3] += 1e-6;
         assert!(!knots_match(&moved, &own, false).unwrap());
         assert!(knots_onto(&own, &onto[1..], false).is_err());
+    }
+
+    /// solidcraft#32946's review: a domain too short to hold the knots' spans is refused, not
+    /// rounded into other spans. A knot at a quarter of `[0, 1]` carried onto `[1, 1 + 2 ulp]`
+    /// rounds onto the domain's start, losing its span, either way round; onto `[0, 1]` it stays.
+    #[test]
+    fn knots_a_domain_cannot_hold_are_not_carried() {
+        let own = [0.0, 0.0, 0.25, 1.0, 1.0];
+        let tiny = 1.0_f64.next_up().next_up();
+        let onto = [1.0, 1.0, 1.0_f64.next_up(), tiny, tiny];
+        assert_eq!(knots_onto(&own, &onto, false).unwrap(), None);
+        assert_eq!(knots_onto(&own, &onto, true).unwrap(), None);
+        assert!(!knots_match(&onto, &own, false).unwrap());
+        let unit = [0.0, 0.0, 0.5, 1.0, 1.0];
+        assert_eq!(knots_onto(&own, &unit, false).unwrap(), Some(own.to_vec()));
+    }
+
+    /// solidcraft#32946's review: a surface not clamped across a side does not give that side's
+    /// boundary as its first row, so `held_row` refuses it, though the knots along the side are
+    /// clamped. A degree-2 u direction on `[-2, 4]` whose rows stand at x = 0, 2, 4, 6 has its
+    /// boundary at u = 0 at x = 1, not at the first row.
+    #[test]
+    fn a_surface_not_clamped_across_a_side_is_refused() {
+        let net: Vec<Vec<CPoint>> = (0..4)
+            .map(|i| {
+                (0..2)
+                    .map(|j| CPoint::new(2.0 * f64::from(i), f64::from(j), 0.0, NOW))
+                    .collect()
+            })
+            .collect();
+        let s = Surface::new(
+            net,
+            2,
+            1,
+            vec![-2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        assert!(held_row(&s, Boundary::Left, 1, &[0.0, 0.0, 1.0, 1.0]).is_err());
+    }
+
+    /// solidcraft#32946's review: a surface's own knots that are the target's exactly match
+    /// those, even where two of them lie within the placement rounding of each other: on a
+    /// degree-1 direction from 1 to 1 + 3 ulp with knots at 1 + 1 ulp and 1 + 2 ulp, the row
+    /// on the same knots is held, as it is, on those knots.
+    #[test]
+    fn own_knots_equal_to_the_target_s_are_matched_exactly_first() {
+        let up = |k: usize| (0..k).fold(1.0_f64, |x, _| x.next_up());
+        let v = vec![1.0, 1.0, up(1), up(2), up(3), up(3)];
+        let net: Vec<Vec<CPoint>> = (0..2)
+            .map(|i| {
+                (0..4)
+                    .map(|j| CPoint::new(f64::from(i), f64::from(j), f64::from(i * j), NOW))
+                    .collect()
+            })
+            .collect();
+        let s = Surface::new(net, 1, 1, vec![0.0, 0.0, 1.0, 1.0], v.clone()).unwrap();
+        let held = held_row(&s, Boundary::Left, 1, &v)
+            .unwrap()
+            .expect("the row on its own knots");
+        assert_eq!(held.knots, v);
+        assert_eq!(held.points.as_slice(), s.row(0).unwrap());
     }
 
     /// A row with an inner knot the space lacks is not held; one whose knot the space has is.

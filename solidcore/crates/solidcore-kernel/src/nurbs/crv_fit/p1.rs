@@ -841,20 +841,17 @@ pub fn approx_knots<P: FitPoint>(
     let uc = copy_knots(knt, mc, OP)?;
     let mut pw = alloc(n, CPoint::default(), OP)?;
 
+    // Check error, before either branch: a two-point fit of one sample is refused too.
+    if mk != mc || p > n || m < n {
+        return Err(SolidError::nurbs(OP, NurbsFailure::Input));
+    }
+
     if n < 2 {
         // The line through the first and the last point: with two control points, the
         // end interpolation fixes both.
         put(&mut pw, 0, at(a, 0, OP)?.to_cpoint(), OP)?;
         put(&mut pw, 1, at(a, m, OP)?.to_cpoint(), OP)?;
         return curve(pw, p, uc, OP);
-    }
-
-    // Check error.
-    if mk != mc {
-        return Err(SolidError::nurbs(OP, NurbsFailure::Input));
-    }
-    if n < 2 || p > n || m < n {
-        return Err(SolidError::nurbs(OP, NurbsFailure::Input));
     }
 
     // Compute coefficient matrix.
@@ -1203,6 +1200,20 @@ mod tests {
         assert_eq!(
             ends.cpts(),
             &[CPoint::from_point(bent[0]), CPoint::from_point(bent[4])][..]
+        );
+    }
+
+    /// solidcraft#32946's review: one sample is fewer than a two-point fit takes (`m < n`), and
+    /// is refused as the contract says, not fitted as a constant curve.
+    #[test]
+    fn a_two_point_fit_of_one_sample_is_refused() {
+        let one = [Vec3::new(1.0, 2.0, 3.0)];
+        let knt = KnotVector::from_slice(&[0.0, 0.0, 1.0, 1.0]).unwrap();
+        let refused = approx_knots(&one, &[0.0], &knt, 1, 1);
+        assert!(
+            matches!(refused, Err(ref e) if matches!(e.nurbs_failure(), Some(NurbsFailure::Input))),
+            "{:?}",
+            refused.map(|c| c.cpts().to_vec())
         );
     }
 

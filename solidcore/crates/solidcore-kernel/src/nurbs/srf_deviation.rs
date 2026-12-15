@@ -27,8 +27,8 @@
 //!
 //! The patches are made all at once, so their size is known from the knots before any is made
 //! ([`patch_points`]): a caller that takes surfaces it did not make bounds it first. Under a
-//! kernel ([`certified_distance_in`]) the work polls the kernel's cancel token at each row of
-//! patches.
+//! kernel ([`certified_distance_in`]) the work polls the kernel's cancel token before each stage
+//! of cutting a surface into patches and at each row of patches.
 //!
 //! Deviations: none (no upstream counterpart). Non-rational 3D surfaces only, of degrees 1 to
 //! [`MAX_DEGREE`], their knot vectors clamped on one domain.
@@ -219,14 +219,20 @@ fn largest_coordinate(s: &Surface) -> f64 {
     })
 }
 
-/// The interior knots of `other` that `knots` lacks, once each, in order.
+/// The interior knots of `other` that `knots` lacks, once each, in order: one pass over both
+/// (each rising), so the work is the two lengths together, not their product.
 fn missing(knots: &[f64], other: &[f64]) -> Vec<f64> {
     let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else {
         return Vec::new();
     };
     let mut out: Vec<f64> = Vec::new();
+    let mut own = knots.iter().peekable();
     for &u in other {
-        if u > lo && u < hi && !knots.contains(&u) && out.last() != Some(&u) {
+        if !(u > lo && u < hi) || out.last() == Some(&u) {
+            continue;
+        }
+        while own.next_if(|&&k| k < u).is_some() {}
+        if own.peek() != Some(&&u) {
             out.push(u);
         }
     }
@@ -235,7 +241,8 @@ fn missing(knots: &[f64], other: &[f64]) -> Vec<f64> {
 
 /// The Bézier patches of `s` over the union of its breakpoints and `other`'s, each raised to
 /// `degrees`, and the error each of their coordinates may carry (module docs), `size` the
-/// largest coordinate of both nets; `poll` run at each row raised.
+/// largest coordinate of both nets; `poll` run before each stage of the cutting and at each row
+/// raised.
 fn patches(
     s: &Surface,
     other: &Surface,
@@ -243,16 +250,22 @@ fn patches(
     size: f64,
     poll: &dyn Fn() -> Result<()>,
 ) -> Result<(Vec<Vec<Surface>>, f64)> {
+    // polled before each stage of the cutting, as at each row raised: a caller's budget on the
+    // patch points bounds each stage's work
+    poll()?;
     let mut refined = s.clone();
     let in_u = missing(s.u_knots(), other.u_knots());
     if !in_u.is_empty() {
+        poll()?;
         refined = insert_knots(&refined, &in_u, Direction::U)?;
     }
     let in_v = missing(s.v_knots(), other.v_knots());
     if !in_v.is_empty() {
+        poll()?;
         refined = insert_knots(&refined, &in_v, Direction::V)?;
     }
     let (p, q) = s.degrees();
+    poll()?;
     let pieces = decompose_to_bez(&refined)?;
     // knots inserted: those of the patches' joined knot vectors, 2 (p + 1) + (k - 1) p for k
     // patches along a direction, past s's own
@@ -439,5 +452,44 @@ mod tests {
             Err(SolidError::Cancelled { .. })
         ));
         assert!(certified_distance_in(&Kernel::default(), &s, &s).is_ok());
+    }
+
+    /// solidcraft#32946's review: the cutting polls before any refinement, so a cancelled
+    /// kernel stops it at the first poll, before a knot is inserted; and the knots a surface
+    /// lacks are found in one pass over both vectors, the same knots as a scan of each.
+    #[test]
+    fn the_cutting_polls_before_it_refines() {
+        let s = hill();
+        let other = insert_knots(&s, &[0.3, 0.6, 0.6], Direction::U).unwrap();
+        let mut k = Kernel::default();
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(token);
+        let calls = core::cell::Cell::new(0_usize);
+        let poll = || {
+            calls.set(calls.get() + 1);
+            k.check_cancelled(OP)
+        };
+        assert!(matches!(
+            patches(&s, &other, (3, 3), 1.0, &poll),
+            Err(SolidError::Cancelled { .. })
+        ));
+        assert_eq!(calls.get(), 1);
+        let scan = |knots: &[f64], other: &[f64]| {
+            let (lo, hi) = (knots[0], knots[knots.len() - 1]);
+            let mut out: Vec<f64> = Vec::new();
+            for &u in other {
+                if u > lo && u < hi && !knots.contains(&u) && out.last() != Some(&u) {
+                    out.push(u);
+                }
+            }
+            out
+        };
+        let a = [0.0, 0.0, 0.1, 0.3, 0.3, 0.5, 0.9, 1.0, 1.0];
+        let b = [0.0, 0.0, 0.2, 0.3, 0.4, 0.4, 0.5, 0.7, 0.9, 0.95, 1.0, 1.0];
+        assert_eq!(missing(&a, &b), scan(&a, &b));
+        assert_eq!(missing(&b, &a), scan(&b, &a));
+        assert_eq!(missing(&a, &b), vec![0.2, 0.4, 0.7, 0.95]);
+        assert!(missing(&a, &a).is_empty());
     }
 }
