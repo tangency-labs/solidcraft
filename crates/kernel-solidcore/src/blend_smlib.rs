@@ -1399,7 +1399,8 @@ mod tests {
             let place = |p: Vec3| if turned { turn(p) } else { p };
             assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (6, 12, 8), "{what}");
             let vertices: Vec<Vec3> = (0..8).map(|v| body.vertex_point(v).unwrap()).collect();
-            // Each corner's own vertex, where the box puts it, and a pick 0.75 mm in from it.
+            // Each corner's own vertex, where the box puts it, and a pick 0.935 mm in from it
+            // (a fortieth of the way to the middle).
             let want: Vec<[f64; 3]> = corners
                 .iter()
                 .map(|c| {
@@ -1414,6 +1415,28 @@ mod tests {
             assert_eq!(bits(&got), bits(&want), "{what}: each corner at its vertex's own position");
             let far = imp::corner_vertices(&body, std::iter::once(place(middle)));
             assert!(far.as_ref().is_err_and(|e| e.to_string().contains("no corner near the setback point")), "{what}: {far:?}");
+        }
+    }
+
+    /// A vertex that ends no edge, as a sphere's pole in its face's one-vertex loop, names no
+    /// setback corner ([`imp::corner_vertices`] takes the vertices its edges end at): a pick at
+    /// the pole takes the nearest edge's end within the pick tolerance, or none.
+    #[test]
+    fn a_vertex_that_ends_no_edge_names_no_setback_corner() {
+        let ball = crate::sphere(Vec3::new(0.0, 0.0, 0.0), 10.0).unwrap();
+        let topology = ball.topology();
+        let ends: std::collections::BTreeSet<u32> = (0..topology.edge_count()).filter_map(|e| topology.edge_vertices(e)).flatten().collect();
+        let lone: Vec<u32> = (0..topology.vertex_count() as u32).filter(|v| !ends.contains(v)).collect();
+        assert!(!lone.is_empty(), "the sphere has a pole that ends no edge: {} vertices, edge ends {ends:?}", topology.vertex_count());
+        for v in lone {
+            let pole = ball.vertex_point(v as usize).unwrap();
+            let named = imp::corner_vertices(&ball, std::iter::once(pole));
+            let at_end = |p: &[f64; 3]| ends.iter().any(|&e| ball.vertex_point(e as usize).is_some_and(|q| [q.x, q.y, q.z] == *p));
+            let kept = match &named {
+                Ok(c) => c.iter().all(at_end),
+                Err(_) => true,
+            };
+            assert!(kept, "the pole {pole:?} named {named:?}");
         }
     }
 
