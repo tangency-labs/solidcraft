@@ -1835,7 +1835,7 @@ impl Marks {
         if let Some(picture) = &ink.picture {
             let mut mesh = egui::Mesh::with_texture(picture.texture.id());
             let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            mesh.add_rect_with_uv(picture_area(picture.origin, picture.size, ppp).translate(by), uv, Color32::WHITE);
+            mesh.add_rect_with_uv(picture_area(picture.origin, picture.size, ppp).translate(by), uv, WHITE);
             painter.add(egui::Shape::mesh(mesh));
         }
         true
