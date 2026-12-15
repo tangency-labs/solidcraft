@@ -259,20 +259,11 @@ mod imp {
         Ok(out)
     }
 
-    /// How far `p` is from edge `i` itself, sampled along its curve; `None` for an edge with no
-    /// curve to sample.
+    /// How far `p` is from edge `i` itself, on its exact curve; `None` for an edge with no curve
+    /// to evaluate.
     pub(super) fn exact_distance(body: &Body, i: usize, p: Vec3) -> Option<f64> {
-        const SAMPLES: usize = 512;
-        let (eval, [t0, t1]) = edge_curve(body, i)?;
-        let at = |k: usize| eval.point(t0 + (t1 - t0) * k as f64 / SAMPLES as f64);
-        let mut best = f64::INFINITY;
-        let mut last = at(0)?;
-        for k in 1..=SAMPLES {
-            let next = at(k)?;
-            best = best.min(p.dist_to_segment(last, next));
-            last = next;
-        }
-        Some(best)
+        let (eval, range) = edge_curve(body, i)?;
+        eval.closest_point(range, p).map(|(d, _)| d)
     }
 
     /// The point of edge `i` halfway through its parameter interval, on its curve: the point
@@ -1640,5 +1631,35 @@ mod tests {
             assert!(!text.contains("equally near to two edges"), "spatial midpoint re-pick refusal: {text}");
             assert!(!text.contains("selection point"), "spatial midpoint re-pick refusal: {text}");
         }
+    }
+
+    /// Two concentric circular rims of radius 20.0 mm and 20.00025 mm (0.25 µm apart) picked at
+    /// the half-step angle π/512 of a 512-chord sampling (where chord sag is ~0.38 µm > 0.25 µm):
+    /// `imp::resolve` measures exact curve distance, so a pick on the inner rim selects the inner
+    /// rim rather than jumping to the outer rim (#32929).
+    #[test]
+    fn concentric_curved_rims_sub_micrometre_apart_pick_exact_rim() {
+        use std::f64::consts::PI;
+        let outer = crate::cylinder(Vec3::ZERO, Vec3::Z, 20.00025, 10.0).unwrap();
+        let inner = crate::cylinder(Vec3::ZERO, Vec3::Z, 20.0, 15.0).unwrap();
+        let stepped = crate::boolean(&outer, &inner, crate::BoolOp::Union).unwrap().unwrap();
+        let theta = PI / 512.0;
+        let (s, c) = cad_geom::det::sin_cos(theta);
+        let pick_inner = Vec3::new(20.0 * c, 20.0 * s, 10.0);
+        let pick_outer = Vec3::new(20.00025 * c, 20.00025 * s, 10.0);
+        let res_inner = imp::resolve(&stepped, &[pick_inner]).unwrap();
+        let res_outer = imp::resolve(&stepped, &[pick_outer]).unwrap();
+        let e_inner = res_inner.edges[0];
+        let e_outer = res_outer.edges[0];
+        assert_ne!(e_inner, e_outer, "inner and outer concentric rims must resolve to distinct edges");
+        let d_in = imp::exact_distance(&stepped, e_inner, pick_inner).unwrap();
+        let d_out = imp::exact_distance(&stepped, e_outer, pick_outer).unwrap();
+        assert!(d_in < 1e-9, "inner pick must resolve to the R=20.0 rim: d_in={d_in:e}");
+        assert!(d_out < 1e-9, "outer pick must resolve to the R=20.00025 rim: d_out={d_out:e}");
+        // Check exact midpoint radii confirm inner vs outer edge identity.
+        let r_inner = Vec3::from(res_inner.points[0]);
+        let r_outer = Vec3::from(res_outer.points[0]);
+        assert!((cad_geom::det::hypot(r_inner.x, r_inner.y) - 20.0).abs() < 1e-9, "inner rim radius: {r_inner:?}");
+        assert!((cad_geom::det::hypot(r_outer.x, r_outer.y) - 20.00025).abs() < 1e-9, "outer rim radius: {r_outer:?}");
     }
 }

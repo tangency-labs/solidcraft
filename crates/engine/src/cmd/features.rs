@@ -3598,20 +3598,22 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
                 Some([*pts.first()?, *pts.last()?])
             })
         };
+        let end_near_pick = |p: &Vec3| solidcraft_kernel::points::points_meet((*p).into(), hit.q.into(), 1e-3).unwrap_or(false);
+        let ends_share_vertex = |a: Vec3, b: Vec3| solidcraft_kernel::points::points_meet(a.into(), b.into(), VTX_TOL).unwrap_or(false);
         let nearest_ends: Vec<Vec3> = hit
             .near
             .iter()
             .filter(|(d, seam, ..)| !seam && *d <= nearest + eq_margin)
             .filter_map(|(_, _, _, i)| ends_of(*i))
             .flatten()
-            .filter(|p| p.dist(hit.q) <= 1e-3)
+            .filter(end_near_pick)
             .collect();
         let mut meeting: Vec<Option<Vec3>> = Vec::new();
         let mut wholes: Vec<Vec<usize>> = Vec::new();
         let mut whole_near_ends: Vec<Vec<Vec3>> = Vec::new();
         for (d, _, dir, i) in hit.near.iter().filter(|(d, seam, ..)| !seam && *d <= nearest + 1e-3) {
-            let near_ends: Vec<Vec3> = ends_of(*i).into_iter().flatten().filter(|p| p.dist(hit.q) <= 1e-3).collect();
-            let meets_nearest = near_ends.iter().any(|p| nearest_ends.iter().any(|np| p.dist(*np) <= VTX_TOL));
+            let near_ends: Vec<Vec3> = ends_of(*i).into_iter().flatten().filter(end_near_pick).collect();
+            let meets_nearest = near_ends.iter().any(|p| nearest_ends.iter().any(|np| ends_share_vertex(*p, *np)));
             if *d > nearest + eq_margin && !meets_nearest {
                 continue;
             }
@@ -3628,7 +3630,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             whole_near_ends.push(near_ends);
         }
         let edges_meet = whole_near_ends.iter().enumerate().any(|(a, ends_a)| {
-            whole_near_ends.iter().skip(a + 1).any(|ends_b| ends_a.iter().any(|pa| ends_b.iter().any(|pb| pa.dist(*pb) <= VTX_TOL)))
+            whole_near_ends.iter().skip(a + 1).any(|ends_b| ends_a.iter().any(|pa| ends_b.iter().any(|pb| ends_share_vertex(*pa, *pb))))
         });
         let mut chains = 0usize;
         while let Some(dir) = meeting.pop() {

@@ -81,4 +81,12 @@ impl ExactCurve {
             curvature: record_vec3(j.curvature),
         })
     }
+
+    /// The nearest point on the curve over `range` to `q` and its 3D distance
+    /// ([`CurveEval::closest_point`]).
+    pub fn closest_point(&self, range: [f64; 2], q: Vec3) -> Option<(f64, Vec3)> {
+        self.0
+            .closest_point(range, solidcore_convert::vec3(q))
+            .map(|(d, p)| (d, record_vec3(p)))
+    }
 }

@@ -1395,7 +1395,7 @@ fn issue_32929_pick_on_edge_near_sub_micrometre_parallel_edge() {
                 let picks = super::edge_points(&s, &json!({"body": "Body1", "edges": [pt], size: 1, "tangent_chain": tangent_chain}), cmd)
                     .unwrap_or_else(|e| panic!("{cmd} {pt:?} chain={tangent_chain}: {e}"));
                 assert_eq!(picks.points.len(), 1, "{cmd} {pt:?}");
-                assert!(picks.points[0].dist(Vec3::new(pt[0], pt[1], pt[2])) < 1e-12, "{cmd} {pt:?}: {:?}", picks.points[0]);
+                assert_eq!(picks.points[0], Vec3::new(pt[0], pt[1], pt[2]), "{cmd} {pt:?}");
             }
         }
         // A point halfway between the two parallel edges is genuinely tied, and says how far they
@@ -1428,4 +1428,30 @@ fn issue_32929_pick_on_edge_near_sub_micrometre_parallel_edge() {
             assert!(!msg.contains("invalid parameters"), "end-to-end fillet at {pt:?} must reach the kernel: {msg}");
         }
     }
+
+    // Concentric curved rims 0.25 µm apart at radius 20 mm, picked at the half-step angle π/512
+    // where 512 straight chords have ~0.38 µm sag: both edge_points and downstream blend_edges
+    // resolve to the exact picked rim rather than jumping to the neighbouring rim.
+    let mut stepped = Session::default();
+    run(&mut stepped, "solid.cylinder", json!({"radius": 20.00025, "height": 10, "operation": "new"}));
+    run(&mut stepped, "solid.cylinder", json!({"radius": 20.0, "height": 15, "operation": "join"}));
+    let theta = std::f64::consts::PI / 512.0;
+    let (sn, cs) = theta.det_sin_cos();
+    let inner_rim = [20.0 * cs, 20.0 * sn, 10.0];
+    let outer_rim = [20.00025 * cs, 20.00025 * sn, 10.0];
+    let state = stepped.model.state();
+    let body = &state.body("Body1").unwrap().body;
+    let picks_in = super::edge_points(&stepped, &json!({"body": "Body1", "edges": [inner_rim], "radius": 1}), "solid.fillet")
+        .expect("inner rim pick must be accepted");
+    let picks_out = super::edge_points(&stepped, &json!({"body": "Body1", "edges": [outer_rim], "radius": 1}), "solid.fillet")
+        .expect("outer rim pick must be accepted");
+    assert_eq!(picks_in.points, vec![Vec3::new(inner_rim[0], inner_rim[1], inner_rim[2])]);
+    assert_eq!(picks_out.points, vec![Vec3::new(outer_rim[0], outer_rim[1], outer_rim[2])]);
+    let e_in = solidcraft_kernel::blend_edges(body, &picks_in.points).unwrap()[0];
+    let e_out = solidcraft_kernel::blend_edges(body, &picks_out.points).unwrap()[0];
+    assert_ne!(e_in, e_out, "inner and outer concentric rims must resolve to distinct blend edges");
+    let d_in = solidcraft_kernel::picks::edge_distance(body, e_in, Vec3::from(inner_rim)).unwrap().unwrap();
+    let d_out = solidcraft_kernel::picks::edge_distance(body, e_out, Vec3::from(outer_rim)).unwrap().unwrap();
+    assert!(d_in < 1e-9, "inner rim blend_edges picked wrong edge (dist {d_in:e})");
+    assert!(d_out < 1e-9, "outer rim blend_edges picked wrong edge (dist {d_out:e})");
 }
