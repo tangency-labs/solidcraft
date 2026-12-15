@@ -2702,7 +2702,7 @@ fn bisect_core_with(
 /// (it stops early, or a piece closes whose halves were worked out) are dropped.
 ///
 /// The pieces worked out together are the one the bisection needs now, those next on its
-/// stack not yet worked out, and, while that is fewer than [`AHEAD_LEAST`], the halves of
+/// stack not yet worked out, and, while that is fewer than [`ahead_least`], the halves of
 /// those (the pieces it reaches next where they do not close). Halves are only a guess: they
 /// are added while at least a third of those worked out so far were taken, as a bisection
 /// that closes most of its pieces would only wait for halves it throws away. The first
@@ -2737,8 +2737,11 @@ pub(crate) struct Ahead<'a> {
 type AheadPiece<'p> = dyn Fn(&Kernel, f64, f64) -> Option<Result<Option<PieceBound>>> + Sync + 'p;
 
 /// The fewest pieces [`Ahead`] works out together where the stack holds fewer (halves added):
-/// one piece for each of the side-by-side workers, so a batch is one round of them.
-const AHEAD_LEAST: usize = 8;
+/// one piece for each of the side-by-side workers, so a batch is one round of them
+/// ([`crate::beside::one_round`]), at most [`AHEAD_MOST`].
+fn ahead_least() -> usize {
+    crate::beside::one_round().min(AHEAD_MOST)
+}
 
 /// The most pieces [`Ahead`] works out together.
 const AHEAD_MOST: usize = 64;
@@ -2801,8 +2804,9 @@ impl<'a> Ahead<'a> {
         // (halves only while at least a third of the halves worked out ahead were taken:
         // where the bisection closes most pieces, their halves are work thrown away that it
         // waits for)
-        let guess = self.guesses < AHEAD_LEAST || 3 * self.guessed_taken >= self.guesses;
-        while guess && batch.len() < AHEAD_LEAST {
+        let least = ahead_least();
+        let guess = self.guesses < least || 3 * self.guessed_taken >= self.guesses;
+        while guess && batch.len() < least {
             let Some(&(x, y, d)) = batch.get(next) else {
                 break;
             };
