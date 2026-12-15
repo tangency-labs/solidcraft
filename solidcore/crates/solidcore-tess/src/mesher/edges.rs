@@ -438,7 +438,11 @@ mod tests {
         let cyl = crate::fixtures::fixture("cylinder_r10_h5");
         for tol in [0.1, 0.01, 0.001] {
             for (ei, e) in cyl.edges.iter().enumerate() {
-                let pts = sample(&cyl, ei, &Rules { tol, max_len: f64::INFINITY, turn: None }, f64::INFINITY).points;
+                let pts: Vec<_> = crate::edge_curve_points(&cyl, ei, crate::MeshTolerance::chord(tol), 0.0)
+                    .unwrap()
+                    .into_iter()
+                    .map(|[x, y, z]| Vec3::new(x, y, z))
+                    .collect();
                 assert!(pts.len() >= 2);
                 let [front, back] = ends(&cyl, ei);
                 assert_eq!(pts.first().copied(), Some(front));
