@@ -317,6 +317,14 @@ opt-level = 2
 # downloads. Our own crates keep theirs, so a backtrace still names file:line in them.
 debug = false
 
+# egui checks with a debug assertion that a frame's texture changes were handled before they are
+# dropped. A UI test that drops them uncleared fails under plain `cargo test` only, and without the
+# assertion here CI let such tests in (#25539, #26296, #32735). epaint keeps it in CI.
+[profile.ci.package.epaint]
+opt-level = 2
+debug = false
+debug-assertions = true
+
 # The `ci` profile inherits dev's per-crate settings; CI keeps cadmpeg at opt-level 2, as before.
 [profile.ci.package.cadmpeg-ir]
 opt-level = 2
