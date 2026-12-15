@@ -137,6 +137,7 @@ pub mod edit_clipboard;
 pub mod edit_in_place;
 pub mod end_plate_canvas;
 mod end_plate_geom;
+mod environment;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod export_held_tests;
 mod feature_edit;
@@ -4534,8 +4535,9 @@ impl SolveApp {
             forms_prototype::enter(self, id);
             return;
         }
-        if matches!(f.kind, FeatureKind::Sketch { .. }) {
-            self.edit_sketch(id);
+        // A feature edited in a contextual environment (a sketch) opens it.
+        if let Some(env) = environment::for_feature(&f.kind) {
+            env.enter_feature(self, id);
             return;
         }
         // Nothing here knows what it holds: it says so, and waits for the build that does.
