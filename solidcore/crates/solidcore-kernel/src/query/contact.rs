@@ -844,9 +844,15 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
             }
         }
     }
-    // Evaluate the faces on private copies about the common box centre, so
-    // rounding in the distance proof follows the size of the parts.
-    let centre = common_origin(k, a, b)?;
+    // Move an axis only where both bodies lie within a factor of two of
+    // the chosen origin. Subtraction is then exact on that range (Sterbenz).
+    let ((al, ah), (bl, bh)) = (body_box(k, a)?, body_box(k, b)?);
+    let shift = |lo: f64, hi: f64| {
+        if lo > 0.0 && lo >= 0.5 * hi { lo }
+        else if hi < 0.0 && hi <= 0.5 * lo { hi }
+        else { 0.0 }
+    };
+    let centre = Point3::new(shift(al.x.min(bl.x), ah.x.max(bh.x)), shift(al.y.min(bl.y), ah.y.max(bh.y)), shift(al.z.min(bl.z), ah.z.max(bh.z)));
     let origin = Point3::new(0.0, 0.0, 0.0);
     let mut placement = Axis2Placement::IDENTITY;
     placement.translate(origin - centre);
