@@ -2971,7 +2971,12 @@ fn blend_impl(
                 class: solidcore::error::ErrorKind::Failed,
                 ..
             },
-        ) => match chain_runs_on(body, order, edges) {
+        ) => match chain_runs_on(
+            body,
+            order,
+            edges,
+            options.chain_turn.unwrap_or(BAND_CHAIN_TANGENCY),
+        ) {
             Some((edge, continues_into)) => Err(Error::ContinuesInto {
                 edge,
                 continues_into,
@@ -3069,7 +3074,8 @@ fn blend_impl(
 /// Not the kernel's: where one of the edges of `body` at record indices `edges` (through
 /// `order`, or the body's own edge order) runs on tangentially at its end into an edge with a
 /// blend that is not among them, as a tangent chain takes it on
-/// ([`chain_continuation`], at [`BAND_CHAIN_TANGENCY`], the executive's 10 degrees): that edge's
+/// ([`chain_continuation`], at the caller's chain turn, or [`BAND_CHAIN_TANGENCY`]
+/// when none is supplied): that edge's
 /// index and the index of the edge it runs on into. `None` where none does, or where the
 /// question cannot be asked (a copy the kernel cannot make, a query that fails): asked only of a
 /// blend that has failed, it decides nothing but the refusal's reason.
@@ -3077,6 +3083,7 @@ fn chain_runs_on(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],
+    turn: f64,
 ) -> Option<(usize, usize)> {
     let run = |k: &mut Kernel, b: &mut Brep, list: &[EdgeId]| {
         let mut picked = Vec::new();
@@ -3086,7 +3093,7 @@ fn chain_runs_on(
                 None => return Ok(None),
             }
         }
-        let Some((e, _, f)) = chain_continuation(k, b, &picked, BAND_CHAIN_TANGENCY)? else {
+        let Some((e, _, f)) = chain_continuation(k, b, &picked, turn)? else {
             return Ok(None);
         };
         let at = |x: EdgeId| list.iter().position(|&y| y == x);
