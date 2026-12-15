@@ -71,9 +71,9 @@ pub(crate) fn owned(dir: &Path, approval: &str) -> bool {
         .is_ok_and(|bytes| bytes.split(|b| *b == b'\n').next() == Some(approval.as_bytes()))
 }
 
-type Fetch = dyn Fn(&str, &str, usize) -> Result<Vec<u8>, String>;
+type Fetch<'a> = dyn Fn(&str, &str, usize) -> Result<Vec<u8>, String> + 'a;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn reconcile(session: &mut Session, section: &Value, fetch: &Fetch) -> Result<(), String> {
+pub(crate) fn reconcile(session: &mut Session, section: &Value, fetch: &Fetch<'_>) -> Result<(), String> {
     let entries = section.as_array().ok_or("Plugins must be a list")?;
     if entries.len() > MAX_PLUGINS {
         return Err("too many managed plugins".into());
@@ -173,6 +173,6 @@ pub(crate) fn reconcile(session: &mut Session, section: &Value, fetch: &Fetch) -
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn reconcile(_session: &mut Session, _section: &Value, _fetch: &Fetch) -> Result<(), String> {
+pub(crate) fn reconcile(_session: &mut Session, _section: &Value, _fetch: &Fetch<'_>) -> Result<(), String> {
     Err("managed plugins require the desktop app".into())
 }

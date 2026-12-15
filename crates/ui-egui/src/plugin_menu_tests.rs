@@ -2710,6 +2710,7 @@ pub(crate) fn listed(id: &str, entries: Vec<solidcraft_engine::plugin::Entry>) -
         description: String::new(),
         path: String::new(),
         disabled: false,
+        managed: false,
         approval: String::new(),
         groups: BTreeSet::new(),
         entries,
