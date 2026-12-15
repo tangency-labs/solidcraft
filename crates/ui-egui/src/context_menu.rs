@@ -1207,8 +1207,9 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         zoom_item(vec![Sel::Feature { id }], exists),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(find).on(exists),
     ]);
-    // A body transfer leads back to where its bodies came from (#26732).
+    // In-place Fillet <-> Chamfer conversion (#31985) and body transfer links (#26732).
     if let Some(f) = feature.filter(|_| !rule.many) {
+        items.extend(crate::timeline::convert_blend_items(&f.kind, id));
         items.extend(crate::timeline::transfer_items(&f.kind, id));
     }
     // With the history in the browser its rows put features in timeline folders, as the

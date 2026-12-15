@@ -14,13 +14,14 @@ use solidcraft_kernel::api::topology::TopoLoop;
 use super::CommandSpec;
 use crate::params::{bad, bool_, name_or_id_values, num, str_};
 use crate::schema::edit::{
-    BrokenFeature, FeatureInfo, FeatureInput, Inspected, OmittedField, PickNames, SelectModeParams, SelectModeResult, SuppressChanged,
-    TimelineComputeAllParams, TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams,
-    TimelineDependentsResult, TimelineEditParams, TimelineEditResult, TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed,
-    TimelineInspectParams, TimelineInspectResult, TimelineMarkerResult, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved,
-    TimelineMovedToGroup, TimelineRedefineParams, TimelineRedefined, TimelineRenameGroupParams, TimelineRenameParams, TimelineRenameResult,
-    TimelineReorderManyParams, TimelineReorderParams, TimelineReordered, TimelineReorderedMany, TimelineRollToParams, TimelineRollbackParams,
-    TimelineStepParams, TimelineSuppressParams, TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
+    BlendTarget, BrokenFeature, ConvertBlendParams, ConvertBlendResult, FeatureInfo, FeatureInput, Inspected, OmittedField, PickNames,
+    SelectModeParams, SelectModeResult, SuppressChanged, TimelineComputeAllParams, TimelineComputeAllResult, TimelineDeleteParams,
+    TimelineDeleteResult, TimelineDependentsParams, TimelineDependentsResult, TimelineEditParams, TimelineEditResult, TimelineGroupMade,
+    TimelineGroupParams, TimelineGroupRenamed, TimelineInspectParams, TimelineInspectResult, TimelineMarkerResult, TimelineMoveManyParams,
+    TimelineMoveToGroupParams, TimelineMoved, TimelineMovedToGroup, TimelineRedefineParams, TimelineRedefined, TimelineRenameGroupParams,
+    TimelineRenameParams, TimelineRenameResult, TimelineReorderManyParams, TimelineReorderParams, TimelineReordered, TimelineReorderedMany,
+    TimelineRollToParams, TimelineRollbackParams, TimelineStepParams, TimelineSuppressParams, TimelineSuppressResult, TimelineUngroupParams,
+    TimelineUngrouped,
 };
 use crate::schema::select::{
     EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SelectAllParams, SelectClearParams, SelectClearResult,
@@ -247,6 +248,15 @@ pub static COMMANDS: &[CommandSpec] = &[
          expressions are text, or a number in mm or degrees; a hole's `direction: null` clears its direction: it drills along the normal of the face its position lies on again, as a hole made without `direction`; a change to `name`, `suppressed` or `component` is refused: timeline.rename, timeline.suppress and component.move_features make it} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
          failing?: [{feature, error}] lists features that worked before the change and now fail",
     ),
+    CommandSpec::new("solid.convert_blend", "Convert Fillet / Chamfer", crate::checked!("solid.convert_blend", convert_blend))
+        .icon("fillet")
+        .contract(&CONVERT_BLEND_CONTRACT)
+        .output(crate::schema::output_schema_for::<ConvertBlendResult>)
+        .params(
+            "feature: id|name, target?: fillet|chamfer (default: the opposite blend type) → feature, name, from, to, recomputed, restored, \
+             failing?: converts a Fillet to a Chamfer or a Chamfer to a Fillet in place on the timeline, keeping its position, id, name, edges, \
+             body, tangent_chain and size expression(s); refuses features that do not map one-to-one",
+        ),
     CommandSpec::new("timeline.inspect", "Inspect Feature", crate::checked!("timeline.inspect", inspect_feature))
         .icon("inspect")
         .noundo().read_only()
@@ -354,6 +364,7 @@ const ROLL_TO_END_CONTRACT: TypedContract<TimelineStepParams> = TypedContract::n
 const DEPENDENTS_CONTRACT: TypedContract<TimelineDependentsParams> = TypedContract::new();
 const SUPPRESS_CONTRACT: TypedContract<TimelineSuppressParams> = TypedContract::new();
 const EDIT_CONTRACT: TypedContract<TimelineEditParams> = TypedContract::new();
+const CONVERT_BLEND_CONTRACT: TypedContract<ConvertBlendParams> = TypedContract::new();
 const INSPECT_CONTRACT: TypedContract<TimelineInspectParams> = TypedContract::new();
 const GROUP_CONTRACT: TypedContract<TimelineGroupParams> = TypedContract::new();
 const UNGROUP_CONTRACT: TypedContract<TimelineUngroupParams> = TypedContract::new();
@@ -2685,6 +2696,137 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         cmd,
         TimelineEditResult {
             feature: id,
+            recomputed: s.model.last_recomputed,
+            restored: s.model.last_restored,
+            failing: super::newly_failing_features(s, &worked),
+            param_warnings: Vec::new(),
+        },
+    )
+}
+
+/// Convert a Fillet or Chamfer `FeatureKind` into the requested (or opposite) blend kind, or
+/// return the plain-English reason why the conversion is refused.
+fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::result::Result<(BlendTarget, BlendTarget, FeatureKind), String> {
+    use solidcraft_doc::{FilletCorner, FilletFit, FilletOverflow, FilletStyle, FilletTurn};
+    match kind {
+        FeatureKind::Fillet { faces, edges, radius, body, style, fit, corner, setbacks, tangent_chain, edge_radii, .. } => {
+            let to = target.unwrap_or(BlendTarget::Chamfer);
+            if to == BlendTarget::Fillet {
+                return Err("feature is already a fillet".into());
+            }
+            if !faces.is_empty() {
+                return Err("cannot convert a fillet picked by faces to a chamfer".into());
+            }
+            if !edge_radii.is_empty() {
+                return Err("cannot convert a fillet with per-edge radii to a chamfer".into());
+            }
+            if !setbacks.is_empty() {
+                return Err("cannot convert a fillet with corner setbacks to a chamfer".into());
+            }
+            if !fit.is_exact() {
+                return Err("cannot convert a reduced or tapered fillet to a chamfer".into());
+            }
+            if !corner.is_rolling() {
+                return Err("cannot convert a fillet with G2 corners to a chamfer".into());
+            }
+            let (distance2, flip) = match style {
+                FilletStyle::Constant => (None, false),
+                FilletStyle::TwoDistance { distance2, flip } => (Some(distance2.clone()), *flip),
+                FilletStyle::Chord => return Err("cannot convert a chord-length fillet to a chamfer".into()),
+                FilletStyle::Curvature => return Err("cannot convert a curvature (G2) fillet to a chamfer".into()),
+                FilletStyle::Variable { .. } => return Err("cannot convert a variable-radius fillet to a chamfer".into()),
+                FilletStyle::Spline { .. } => return Err("cannot convert a spline-radius fillet to a chamfer".into()),
+            };
+            Ok((
+                BlendTarget::Fillet,
+                BlendTarget::Chamfer,
+                FeatureKind::Chamfer {
+                    edges: edges.clone(),
+                    distance: radius.clone(),
+                    distance2,
+                    angle: None,
+                    flip,
+                    body: body.clone(),
+                    tangent_chain: *tangent_chain,
+                },
+            ))
+        }
+        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain } => {
+            let to = target.unwrap_or(BlendTarget::Fillet);
+            if to == BlendTarget::Chamfer {
+                return Err("feature is already a chamfer".into());
+            }
+            if angle.is_some() {
+                return Err("cannot convert a distance-and-angle chamfer to a fillet".into());
+            }
+            let style = match distance2 {
+                Some(d2) => FilletStyle::TwoDistance { distance2: d2.clone(), flip: *flip },
+                None => FilletStyle::Constant,
+            };
+            Ok((
+                BlendTarget::Chamfer,
+                BlendTarget::Fillet,
+                FeatureKind::Fillet {
+                    faces: Vec::new(),
+                    edges: edges.clone(),
+                    radius: distance.clone(),
+                    body: body.clone(),
+                    style,
+                    fit: FilletFit::Exact,
+                    corner: FilletCorner::Rolling,
+                    setbacks: Vec::new(),
+                    turn: FilletTurn::Auto,
+                    tangent_chain: *tangent_chain,
+                    edge_radii: Vec::new(),
+                    overflow: FilletOverflow::NEW,
+                },
+            ))
+        }
+        _ => Err("only Fillet and Chamfer features can be converted".into()),
+    }
+}
+
+/// If `kind` is a Fillet or Chamfer that cannot be converted in place to the opposite blend type,
+/// returns the user-facing refusal reason (shared by `solid.convert_blend` and UI context menus).
+pub fn convert_blend_refusal(kind: &FeatureKind) -> Option<String> {
+    match kind {
+        FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } => convert_blend_kind(kind, None).err(),
+        _ => None,
+    }
+}
+
+fn convert_blend(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "solid.convert_blend";
+    let id = feature_id(s, p.get("feature"), cmd)?;
+    let target = match p.get("target") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => match text.to_ascii_lowercase().as_str() {
+            "fillet" => Some(BlendTarget::Fillet),
+            "chamfer" => Some(BlendTarget::Chamfer),
+            _ => return Err(bad(cmd, format!("`target` must be `fillet` or `chamfer`, not `{text}`"))),
+        },
+        Some(_) => return Err(bad(cmd, "`target` must be `fillet` or `chamfer`")),
+    };
+    let f = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, format!("no feature {id}")))?;
+    let (from, to, new_kind) = convert_blend_kind(&f.kind, target).map_err(|why| bad(cmd, why))?;
+    s.flush_deferred_edits();
+    let worked = super::working_features(s);
+    let mut nf = f.clone();
+    nf.kind = new_kind;
+    if let Some(slot) = s.doc_mut().feature_mut(id) {
+        *slot = nf;
+    }
+    s.refresh();
+    if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
+        return Err(EngineError::Other(e));
+    }
+    reply(
+        cmd,
+        ConvertBlendResult {
+            feature: id,
+            name: f.name,
+            from,
+            to,
             recomputed: s.model.last_recomputed,
             restored: s.model.last_restored,
             failing: super::newly_failing_features(s, &worked),

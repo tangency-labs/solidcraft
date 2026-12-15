@@ -1,0 +1,34 @@
+{
+  "en": {
+    "timeline.convert_to_chamfer": "Convert to Chamfer",
+    "timeline.convert_to_fillet": "Convert to Fillet"
+  },
+  "ar": {
+    "timeline.convert_to_chamfer": "تحويل إلى شطف",
+    "timeline.convert_to_fillet": "تحويل إلى استدارة"
+  },
+  "de": {
+    "timeline.convert_to_chamfer": "In Fase umwandeln",
+    "timeline.convert_to_fillet": "In Verrundung umwandeln"
+  },
+  "he": {
+    "timeline.convert_to_chamfer": "המר לפאזה",
+    "timeline.convert_to_fillet": "המר לעיגול"
+  },
+  "ja": {
+    "timeline.convert_to_chamfer": "面取りに変換",
+    "timeline.convert_to_fillet": "フィレットに変換"
+  },
+  "ko": {
+    "timeline.convert_to_chamfer": "모따기로 변환",
+    "timeline.convert_to_fillet": "필렛으로 변환"
+  },
+  "vi": {
+    "timeline.convert_to_chamfer": "Chuyển thành vát mép",
+    "timeline.convert_to_fillet": "Chuyển thành bo tròn"
+  },
+  "zh": {
+    "timeline.convert_to_chamfer": "转换为倒角",
+    "timeline.convert_to_fillet": "转换为圆角"
+  }
+}

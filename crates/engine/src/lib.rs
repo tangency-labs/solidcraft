@@ -101,6 +101,7 @@ pub use cmd::annotation_plane_now;
 pub use cmd::annotation_view_plane;
 pub use cmd::auto_operation;
 pub use cmd::command_specs;
+pub use cmd::convert_blend_refusal;
 pub use cmd::dimension_operands;
 pub use cmd::dimension_roles;
 pub use cmd::drawing_export::{PrintedPdf, print_pdf};

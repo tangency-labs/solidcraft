@@ -5996,3 +5996,118 @@ fn a_new_body_takes_nothing_recorded_for_a_deleted_body() {
         assert_eq!(records(&s), before, "{command}: undo gives the deleted body its records back");
     }
 }
+
+#[test]
+fn convert_blend_switches_fillet_and_chamfer_in_place_preserving_picks_expressions_and_undo() {
+    use solidcraft_doc::{Expr, FeatureKind, FilletStyle};
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "edge_r", "expression": "3 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+    let id_of = |v: Value| v["feature"].as_u64().unwrap();
+    let blend_id = id_of(run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[20, 0, 20]], "radius": "edge_r", "body": "Block", "tangent_chain": false, "name": "EdgeTreat"}),
+    ));
+    let after_id = id_of(run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "body_name": "After"})));
+    let block_vol =
+        |s: &Session| s.model.state().body("Block").unwrap().body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.0001)).unwrap().measure().volume;
+    let fillet_vol = block_vol(&s);
+    let expected_fillet_vol = 40.0 * 30.0 * 20.0 - (9.0 - 0.25 * std::f64::consts::PI * 9.0) * 40.0;
+    assert!((fillet_vol - expected_fillet_vol).abs() < 1e-2, "fillet_vol={fillet_vol}");
+
+    // Fillet -> Chamfer in place, keeping id, name, position, picks, tangent_chain, and expression.
+    let res = run(&mut s, "solid.convert_blend", json!({"feature": "EdgeTreat", "target": "chamfer"}));
+    assert_eq!(
+        (res["feature"].as_u64(), res["name"].as_str(), res["from"].as_str(), res["to"].as_str()),
+        (Some(blend_id), Some("EdgeTreat"), Some("fillet"), Some("chamfer"))
+    );
+    let order: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    assert_eq!(order[1], blend_id, "stays in place before downstream feature");
+    assert_eq!(order[2], after_id);
+    match &s.doc.feature(blend_id).unwrap().kind {
+        FeatureKind::Chamfer { distance, distance2, angle, body, tangent_chain, edges, .. } => {
+            assert_eq!(distance, &Expr::from("edge_r"));
+            assert_eq!(*distance2, None);
+            assert_eq!(*angle, None);
+            assert_eq!(body.as_ref().map(|b| b.0.as_str()), Some("Block"));
+            assert!(!tangent_chain);
+            assert_eq!(edges.len(), 1);
+        }
+        other => panic!("expected Chamfer, got {other:?}"),
+    }
+    let chamfer_vol = block_vol(&s);
+    let expected_chamfer_vol = 40.0 * 30.0 * 20.0 - 0.5 * 3.0 * 3.0 * 40.0;
+    assert!((chamfer_vol - expected_chamfer_vol).abs() < 1e-2, "chamfer_vol={chamfer_vol}");
+
+    // Undo restores the original Fillet in one step.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(matches!(&s.doc.feature(blend_id).unwrap().kind, FeatureKind::Fillet { radius, .. } if *radius == Expr::from("edge_r")));
+    assert!((block_vol(&s) - fillet_vol).abs() < 1e-2);
+
+    // Omitting `target` toggles Fillet -> Chamfer -> Fillet.
+    let res2 = run(&mut s, "solid.convert_blend", json!({"feature": blend_id}));
+    assert_eq!((res2["from"].as_str(), res2["to"].as_str()), (Some("fillet"), Some("chamfer")));
+    let res3 = run(&mut s, "solid.convert_blend", json!({"feature": blend_id}));
+    assert_eq!((res3["from"].as_str(), res3["to"].as_str()), (Some("chamfer"), Some("fillet")));
+    match &s.doc.feature(blend_id).unwrap().kind {
+        FeatureKind::Fillet { radius, body, tangent_chain, style, .. } => {
+            assert_eq!(radius, &Expr::from("edge_r"));
+            assert_eq!(body.as_ref().map(|b| b.0.as_str()), Some("Block"));
+            assert!(!tangent_chain);
+            assert!(matches!(style, FilletStyle::Constant));
+        }
+        other => panic!("expected Fillet, got {other:?}"),
+    }
+
+    // Two-distance Chamfer <-> Two-distance Fillet preserves both distance expressions and flip.
+    run(&mut s, "parameters.add", json!({"name": "d_two", "expression": "4 mm"}));
+    let two_d = id_of(run(
+        &mut s,
+        "solid.chamfer",
+        json!({"edges": [[20, 30, 20]], "distance": "edge_r", "distance2": "d_two", "flip": true, "body": "Block", "name": "TwoD"}),
+    ));
+    run(&mut s, "solid.convert_blend", json!({"feature": two_d, "target": "fillet"}));
+    match &s.doc.feature(two_d).unwrap().kind {
+        FeatureKind::Fillet { radius, style: FilletStyle::TwoDistance { distance2, flip }, .. } => {
+            assert_eq!(radius, &Expr::from("edge_r"));
+            assert_eq!(distance2, &Expr::from("d_two"));
+            assert!(*flip);
+        }
+        other => panic!("expected two-distance Fillet, got {other:?}"),
+    }
+    run(&mut s, "solid.convert_blend", json!({"feature": two_d, "target": "chamfer"}));
+    match &s.doc.feature(two_d).unwrap().kind {
+        FeatureKind::Chamfer { distance, distance2, flip, .. } => {
+            assert_eq!(distance, &Expr::from("edge_r"));
+            assert_eq!(*distance2, Some(Expr::from("d_two")));
+            assert!(*flip);
+        }
+        other => panic!("expected two-distance Chamfer, got {other:?}"),
+    }
+
+    // Refusals: already target type, non-blend feature, variable/chord/curvature/per-edge/setback/face fillets, distance-and-angle chamfer.
+    let err = s.execute("solid.convert_blend", &json!({"feature": blend_id, "target": "fillet"})).unwrap_err().to_string();
+    assert!(err.contains("already a fillet"), "{err}");
+    let err = s.execute("solid.convert_blend", &json!({"feature": after_id})).unwrap_err().to_string();
+    assert!(err.contains("only Fillet and Chamfer"), "{err}");
+
+    let angled =
+        id_of(run(&mut s, "solid.chamfer", json!({"edges": [[65, 0, 10]], "distance": 2, "angle": "30 deg", "body": "After", "name": "Angled"})));
+    let err = s.execute("solid.convert_blend", &json!({"feature": angled})).unwrap_err().to_string();
+    assert!(err.contains("distance-and-angle"), "{err}");
+
+    let var = id_of(run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[65, 10, 10]], "type": "variable", "radius": 1, "radius2": 2, "start": [60, 10, 10], "body": "After", "name": "Var"}),
+    ));
+    let err = s.execute("solid.convert_blend", &json!({"feature": var})).unwrap_err().to_string();
+    assert!(err.contains("variable-radius"), "{err}");
+
+    let chord_cmd = json!({"edges": [[65, 0, 0]], "type": "chord", "radius": 2, "tangent_chain": false, "body": "After", "name": "ChordF"});
+    let chord = id_of(run(&mut s, "solid.fillet", chord_cmd));
+    let err = s.execute("solid.convert_blend", &json!({"feature": chord})).unwrap_err().to_string();
+    assert!(err.contains("chord-length"), "{err}");
+}
