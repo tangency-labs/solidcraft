@@ -1450,6 +1450,7 @@ fn member_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member, inputs:
             }
         }
         SectionSource::Sketch | SectionSource::File => {
+            let mut whole_row_shown = false;
             if m.section_source == SectionSource::Sketch
                 && let Some(sketch) = m.whole.filter(|_| !picked)
             {
@@ -1462,6 +1463,7 @@ fn member_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member, inputs:
                         crate::tool_form::Accessory::LabeledToggle { label: "Section", caption: &name, value: &mut on },
                     )],
                 );
+                whole_row_shown = true;
                 if !on {
                     m.whole = None;
                     m.section_source = SectionSource::Builtin;
@@ -1477,7 +1479,11 @@ fn member_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member, inputs:
             } else {
                 tr!(app, "ui.frame_section.none_selected").to_string()
             };
-            render(host, [Field::value("frame_section_summary", "Section", &title), Field::hint("frame_section_dims", &readout)]);
+            if whole_row_shown {
+                render(host, [Field::hint("frame_section_dims", &readout)]);
+            } else {
+                render(host, [Field::value("frame_section_summary", "Section", &title), Field::hint("frame_section_dims", &readout)]);
+            }
             let mut toggle_sheet = false;
             let mut pick_file = false;
             let sheet_label = if m.picker.open {

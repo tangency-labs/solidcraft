@@ -1109,7 +1109,11 @@ fn cut_members(
                             let Some(fp) = region.face_plane(fi) else { return Vec::new() };
                             let mut names = Vec::new();
                             for (cut_plane, role) in [(&ps_neg, "corner_start"), (&pe_neg, "corner_end")] {
-                                if fp.normal().dot(cut_plane.normal()) > 1.0 - 1e-4 && cut_plane.height(fp.origin).abs() <= 1e-4 {
+                                if matches!(
+                                    cad_geom::plane_geom::face_onto_plane(fp.origin, fp.normal(), cut_plane),
+                                    Some(cad_geom::plane_geom::FaceOntoPlane::Offset(d)) if d.abs() <= 1e-4
+                                ) && fp.normal().dist(cut_plane.normal()) <= 1e-2
+                                {
                                     names.push((*role).to_string());
                                 }
                             }
@@ -1655,7 +1659,7 @@ fn extrude_section(plane: &Plane, regions: &[Region2], lo: f64, hi: f64) -> Resu
         return kernel::extrude(plane, regions, lo, hi).map_err(Into::into);
     }
     let smooth_free_form = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
-        !s.is_line_or_arc() && !t.is_line_or_arc() && s.end().dist(t.start()) <= 1e-4 && s.end_tangent().dot(t.start_tangent()) >= 1.0 - 1e-4
+        !s.is_line_or_arc() && !t.is_line_or_arc() && s.end().dist(t.start()) <= 1e-4 && s.end_tangent().angle_between(t.start_tangent()) <= 0.015
     };
     kernel::extrude_whole_sides(plane, regions, lo, hi, &smooth_free_form).map_err(Into::into)
 }

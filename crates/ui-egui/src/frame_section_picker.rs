@@ -294,7 +294,13 @@ impl SectionPicker {
                     .sketch(sk_id)
                     .map(|ss| {
                         if picks.is_empty() && whole == Some(sk_id) {
-                            ss.profiles.iter().map(|p| p.region.clone()).collect()
+                            let depths = frame_profile_file::profile_depths(&ss.profiles);
+                            ss.profiles
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, _)| depths.get(*i).copied().unwrap_or(0) % 2 == 0)
+                                .map(|(_, p)| p.region.clone())
+                                .collect()
                         } else {
                             picks.iter().filter(|(s, _)| *s == sk_id).filter_map(|(_, idx)| ss.profiles.get(*idx).map(|p| p.region.clone())).collect()
                         }
