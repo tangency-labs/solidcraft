@@ -150,7 +150,6 @@ fn changing_package_refreshes_the_resolution_in_the_selection_frame() {
         assert!(g.reading.as_ref().unwrap().2.is_err());
     });
 }
-<<<<<<< HEAD
 
 #[test]
 fn installed_library_generators_are_available_without_restart() {
@@ -209,6 +208,39 @@ fn installed_library_generators_are_available_without_restart() {
     let listing = session.execute("generator.list", &json!({})).unwrap();
     assert_eq!(listing["generators"][0]["id"], "metric-t-nut");
     assert_eq!(listing["generators"][0]["library"], "test.parts");
+    // Prefix lookup must discover the library package without an explicit generator id.
+    assert_eq!(installed::find_by_code(None, "TN-40").unwrap().id, "metric-t-nut");
+    assert_eq!(installed::find_by_code(installed::dir().as_deref(), "TN-40").unwrap().id, "metric-t-nut");
+    // A standalone package comes first, so selecting the library cannot pass by default.
+    let unrelated = installed::dir().unwrap().join("unrelated");
+    std::fs::create_dir_all(&unrelated).unwrap();
+    std::fs::copy(fixture.join("tnut.sc"), unrelated.join("tnut.sc")).unwrap();
+    let manifest = std::fs::read_to_string(fixture.join("generator.toml")).unwrap();
+    std::fs::write(unrelated.join("generator.toml"), manifest.replace("metric-t-nut", "unrelated").replace("TN-", "OTHER-")).unwrap();
+    // Draw the real dialog with discovery enabled, then type the library's ordering code.
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.start("generator.insert");
+    let mut d = app.dialog.clone().unwrap();
+    let Kind::Generator(g) = &mut d.kind else { panic!("wrong dialog") };
+    let ctx = egui::Context::default();
+    let frame = |g: &mut Gen| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            rows(&app, ui, g);
+        })
+        .textures_delta
+        .clear();
+    };
+    frame(g);
+    assert_eq!(g.package, 0);
+    g.code = "TN-40".into();
+    frame(g);
+    assert_eq!(g.package, 1, "standalone packages precede libraries");
+    let selected = &g.packages.as_ref().unwrap()[g.package];
+    assert_eq!(selected.package.id, "metric-t-nut");
+    assert!(selected.path.starts_with(&root));
+    assert!(g.reading.as_ref().unwrap().2.is_ok());
+    assert_eq!(commands(&app, g).unwrap()[0].1["code"], "TN-40");
+    std::fs::remove_dir_all(unrelated).unwrap();
     session.execute("generator.insert", &json!({"generator": "metric-t-nut", "code": "TN-40"})).unwrap();
     assert_eq!(session.model.state().bodies.len(), 1);
     // The override still supplies standalone packages, which win a duplicate id.
@@ -228,8 +260,6 @@ fn installed_library_generators_are_available_without_restart() {
     assert!(session.execute("generator.insert", &json!({"generator": "metric-t-nut", "code": "TN-40"})).is_err());
     let _ = std::fs::remove_dir_all(fixture);
 }
-||||||| 860ba9eb00
-=======
 
 #[test]
 fn typing_a_code_chooses_matching_generator_and_filters_multiple_matches() {
@@ -288,4 +318,3 @@ fn typing_a_code_chooses_matching_generator_and_filters_multiple_matches() {
         assert!(solidcraft_ui_registry::handle_at(&format!("dialog:{label}:HIWIN MGN")).is_none());
     });
 }
->>>>>>> origin/main

@@ -48,15 +48,11 @@ pub fn locate_in(base: Option<&Path>, given: &str) -> Result<PathBuf, String> {
     if given.is_empty() || given.len() > 64 || !given.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
         return Err(format!("`{given}` is neither a package folder nor an installed package id"));
     }
-<<<<<<< HEAD
-    list().0.into_iter().find(|p| p.package.id == given).map(|p| p.path).ok_or_else(|| format!("generator `{given}` is not installed"))
-||||||| 860ba9eb00
-    let base = dir().ok_or_else(|| "there is no folder for installed generators on this system".to_string())?;
-    Ok(base.join(given))
-=======
-    let base = base.ok_or_else(|| "there is no folder for installed generators on this system".to_string())?;
-    Ok(base.join(given))
->>>>>>> origin/main
+    let (packages, _) = match base {
+        Some(base) => loaded_in(base),
+        None => list(),
+    };
+    packages.into_iter().find(|p| p.package.id == given).map(|p| p.path).ok_or_else(|| format!("generator `{given}` is not installed"))
 }
 
 /// Load the package `given` names.
@@ -87,7 +83,7 @@ pub fn find_by_code(base: Option<&Path>, code: &str) -> Result<Package, String> 
             }
             loaded_in(&folder).0
         }
-        None => Vec::new(),
+        None => list().0,
     };
     let matches = matching_indices(&packages, code);
     match matches.as_slice() {
@@ -100,12 +96,21 @@ pub fn find_by_code(base: Option<&Path>, code: &str) -> Result<Package, String> 
     }
 }
 
-/// The packages in the folder, by name, and a line for each folder that is not a valid one.
+/// The packages in the search roots, and a line for each invalid package.
 pub fn list() -> (Vec<Installed>, Vec<String>) {
+    load_roots(search_roots())
+}
+
+/// Load packages from `base` and installed libraries for the dialog and prefix lookup.
+pub fn loaded_in(base: &Path) -> (Vec<Installed>, Vec<String>) {
+    load_roots(roots_in(Some(base), crate::recovery::data_dir().map(|d| d.join("parts-libraries")).as_deref()))
+}
+
+fn load_roots(roots: Vec<(PathBuf, Option<String>)>) -> (Vec<Installed>, Vec<String>) {
     let mut found = Vec::new();
     let mut skipped = Vec::new();
     let mut ids = std::collections::BTreeSet::new();
-    for (path, _) in search_roots() {
+    for (path, _) in roots {
         match Package::load(&path) {
             Ok(p) if ids.insert(p.id.clone()) => found.push(Installed { path, package: Arc::new(p) }),
             Ok(_) => {}
@@ -135,7 +140,6 @@ fn packages_under(base: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-<<<<<<< HEAD
 fn folders(base: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<_> = std::fs::read_dir(base)
         .into_iter()
@@ -154,21 +158,6 @@ pub fn roots_in(standalone: Option<&Path>, libraries: Option<&Path>) -> Vec<(Pat
     let mut out = Vec::new();
     if let Some(base) = standalone {
         out.extend(folders(base).into_iter().filter(|p| p.join("generator.toml").is_file()).take(MAX_LISTED).map(|p| (p, None)));
-||||||| 860ba9eb00
-/// Load packages for the dialog, which needs to resolve codes interactively.
-fn loaded_in(base: &Path) -> (Vec<Installed>, Vec<String>) {
-    let mut folders: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(base) {
-        folders = entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.join("generator.toml").is_file()).take(MAX_LISTED).collect();
-        folders.sort();
-=======
-/// Load packages from `base`, which the dialog and prefix lookup use to resolve codes.
-pub fn loaded_in(base: &Path) -> (Vec<Installed>, Vec<String>) {
-    let mut folders: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(base) {
-        folders = entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.join("generator.toml").is_file()).take(MAX_LISTED).collect();
-        folders.sort();
->>>>>>> origin/main
     }
     if let Some(base) = libraries {
         for library in folders(base) {
@@ -215,7 +204,7 @@ pub fn summaries() -> (Vec<GeneratorSummary>, Vec<String>) {
                 library: libraries.get(&p.path).cloned().flatten(),
                 path: p.path.to_string_lossy().into_owned(),
                 templates: g.templates.iter().map(|t| t.template.source().to_string()).collect(),
-                prefixes: g.templates.iter().flat_map(|t| t.template.prefixes()).collect(),
+                prefixes: g.prefixes(),
             }
         })
         .collect();
@@ -233,33 +222,10 @@ pub fn list_in(base: &Path) -> (Vec<GeneratorSummary>, Vec<String>) {
     let mut skipped = Vec::new();
     for path in folders {
         match Package::load(&path) {
-<<<<<<< HEAD
-            Ok(g) => found.push(GeneratorSummary {
-                library: None,
-                id: g.id,
-                name: g.name,
-                description: g.description,
-                license: g.license,
-                author: g.author,
-                path: path.to_string_lossy().into_owned(),
-                templates: g.templates.iter().map(|t| t.template.source().to_string()).collect(),
-                prefixes: g.templates.iter().flat_map(|t| t.template.prefixes()).collect(),
-            }),
-||||||| 860ba9eb00
-            Ok(g) => found.push(GeneratorSummary {
-                id: g.id,
-                name: g.name,
-                description: g.description,
-                license: g.license,
-                author: g.author,
-                path: path.to_string_lossy().into_owned(),
-                templates: g.templates.iter().map(|t| t.template.source().to_string()).collect(),
-                prefixes: g.templates.iter().flat_map(|t| t.template.prefixes()).collect(),
-            }),
-=======
             Ok(g) => {
                 let prefixes = g.prefixes();
                 found.push(GeneratorSummary {
+                    library: None,
                     id: g.id,
                     name: g.name,
                     description: g.description,
@@ -270,7 +236,6 @@ pub fn list_in(base: &Path) -> (Vec<GeneratorSummary>, Vec<String>) {
                     prefixes,
                 });
             }
->>>>>>> origin/main
             Err(e) => skipped.push(format!("{}: {e}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
         }
     }
