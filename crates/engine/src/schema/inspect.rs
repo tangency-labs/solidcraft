@@ -60,7 +60,7 @@ pub struct BodyListParams {
     pub body: String,
 }
 
-/// Maximum points in one exact classification request.
+/// Maximum points in one exact classification or distance request.
 pub const MAX_CLASSIFY_POINTS: usize = 256;
 
 /// Classify world-space points against an exact body at its modelling tolerance.
@@ -71,7 +71,7 @@ pub struct ClassifyPointsParams {
     #[schemars(length(min = 1, max = 512))]
     pub body: String,
     /// One to 256 world-space points in mm. Coordinates must be finite and below 1e9 in size.
-    #[serde(deserialize_with = "classification_points")]
+    #[serde(deserialize_with = "body_points")]
     #[schemars(length(min = 1, max = 256))]
     pub points: Vec<super::types::Point3>,
     /// A face name from model.faces or a point on the face, in world coordinates.
@@ -82,13 +82,49 @@ pub struct ClassifyPointsParams {
     pub face: Option<super::types::FaceRef>,
 }
 
-fn classification_points<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<super::types::Point3>, D::Error> {
+fn body_points<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<super::types::Point3>, D::Error> {
     let value = Value::deserialize(d)?;
     let points = value.as_array().ok_or_else(|| D::Error::custom("must be a list of points"))?;
     if points.is_empty() || points.len() > MAX_CLASSIFY_POINTS {
         return Err(D::Error::custom("must contain 1 to 256 points"));
     }
     points.iter().map(|p| serde_json::from_value(p.clone()).map_err(D::Error::custom)).collect()
+}
+
+/// Measure signed distances from world-space points to a closed, exact body.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DistanceToBodyParams {
+    /// The body's name (1–512 UTF-8 bytes), including a placed copy's name for an occurrence.
+    #[schemars(length(min = 1, max = 512))]
+    pub body: String,
+    /// One to 256 world-space points in mm. Coordinates must be finite and below 1e9 in size.
+    #[serde(deserialize_with = "body_points")]
+    #[schemars(length(min = 1, max = 256))]
+    pub points: Vec<super::types::Point3>,
+}
+
+/// Exact distances to the body's trimmed faces, in input order.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DistanceToBodyResult {
+    /// The body's world-space name.
+    pub body: String,
+    /// One answer per input point.
+    pub results: Vec<BodyDistance>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Signed distance to the material boundary and a point attaining it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyDistance {
+    /// Negative in material, positive outside (including cavities), zero on the boundary at modelling tolerance.
+    pub distance_mm: f64,
+    /// Closest point on the trimmed surface, in world-space mm.
+    pub closest: [f64; 3],
+    /// Persistent name from model.faces of a face containing the closest point.
+    pub face: String,
 }
 
 /// Exact point classes, in input order.

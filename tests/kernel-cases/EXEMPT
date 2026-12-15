@@ -357,6 +357,7 @@ inspect.compare_picture           display analysis: a picture compared with the 
 inspect.control_net               display of a read query: crates/engine/tests/unit/cmd/control_net_tests.rs
 inspect.control_net_check         exact read query: crates/engine/tests/unit/cmd/control_net_tests.rs, crates/engine/tests/unit/schema/control_net_tests.rs, solidcore-kernel nurbs::net_check and solidcore-ops surface_cvs tests
 inspect.curvature_map             display analysis: shading
+inspect.distance_to_body          exact read query: crates/engine/src/schema/inspect_tests.rs signed distances, trimmed rims, placements, tolerance and invalid inputs
 inspect.environment_map           display analysis: shading
 inspect.face_kernel_info          read-only query: tested in crates/engine/src/tests.rs and crates/kernel-solidcore/src/face_debug_tests.rs
 inspect.fastener_rationalize      read-only query: tested in crates/engine/tests/unit/cmd/fastener_rationalize_tests.rs
