@@ -3372,12 +3372,8 @@ fn missing_save_cache(
     } else if s.moved_uncaptured() {
         "a component was moved and its position not captured yet".into()
     } else if s.model.state().bodies.is_empty() {
-        if let Some(reason) = first_error() {
-            reason
-        } else {
-            // A successful bodyless design has nothing to cache, including ordinary sketches.
-            return None;
-        }
+        // A successful bodyless design has nothing to cache, including ordinary sketches.
+        first_error()?
     } else if let Some(refusal) = solidcraft_io::take_last_cache_refusal() {
         refusal
     } else if let Some(reason) = skip_reason.or_else(|| s.model.cache_skip_reason(&s.doc)) {
