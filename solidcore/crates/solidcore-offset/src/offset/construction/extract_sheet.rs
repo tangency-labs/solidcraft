@@ -468,16 +468,12 @@ fn turned_over(source: &Brep, raw: &RawOffsetSurface, distance: f64) -> Result<O
                 break;
             };
             let (start, _) = e.ends(oe.direction);
-            match input_vertex(start) {
-                Some((of, at)) => {
-                    images.push(at);
-                    inputs.push(source.vertex(of)?.point);
-                }
-                None => {
-                    decided = false;
-                    break;
-                }
-            }
+            let Some((of, at)) = input_vertex(start) else {
+                decided = false;
+                break;
+            };
+            images.push(at);
+            inputs.push(source.vertex(of)?.point);
         }
         let (now, was) = (vector_area(&images), vector_area(&inputs));
         let tol = raw.tolerance;
