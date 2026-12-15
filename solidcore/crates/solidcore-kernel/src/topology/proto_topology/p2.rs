@@ -3109,7 +3109,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             };
             Some((axis, trim_curve, trim_interval))
         };
-        if !self.points_not_proved_apart_at(k, pv, pt0, vd_tol, pt1, vd_tol) {
+        if !self.points_not_proved_apart_at(k, pv, pt0, vd_tol, pt1, vd_tol)? {
             return Ok(None);
         }
         let end_dist = pt0.distance(pt1);
@@ -3118,6 +3118,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let mut hull = Vec::new();
         let mut max_cover = vd_tol;
         for &ed in eds {
+            k.check_cancelled(OP_RESOLVE_PE)?;
             let d = self.ed_ref(ed)?;
             let ivl = d.xsect_interval();
             let curve = curve_of(brep, d.xsect_curve_3d())?;
@@ -3125,6 +3126,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 return Ok(None);
             };
             for (hp, err) in pts {
+                k.check_cancelled(OP_RESOLVE_PE)?;
                 let r = centre.distance(hp) + err;
                 let from_ends = max2(pt0.distance(hp), pt1.distance(hp)) + err;
                 let needed = hp.distance(centre) * (1.0 + gamma(8)) + 2.0 * err;
@@ -4522,7 +4524,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                             v1.tolerance(k),
                             v2.position(),
                             v2.tolerance(k),
-                        )
+                        )?
                     }
                     _ => false,
                 }
@@ -4647,6 +4649,32 @@ mod tests {
             let offset = seam_projection_offset(axis, Vec3::ZERO, Vec3::new(1.0, -1.0, 0.0), 0.0);
             assert!(offset < 1e-14);
         }
+    }
+
+    #[test]
+    fn grazing_region_search_polls_during_the_overlap_walk() {
+        use super::super::p1::DeclaredContact;
+        use crate::kernel::CancelToken;
+
+        let mut k = Kernel::default();
+        let mut m = manager();
+        let origin = Vec3::ZERO;
+        let far = Vec3::new(1.0, 0.0, 0.0);
+        let pv = m.new_proto_vertex(origin, 1e-5).unwrap();
+        m.add_proto_vertex(pv);
+        for point in [origin, Vec3::new(0.05, 0.0, 0.0), far] {
+            m.note_region(pv, DeclaredContact::of_point(point, 0.1));
+        }
+        assert!(!m
+            .points_not_proved_apart_at(&k, pv, origin, 1e-5, far, 1e-5)
+            .unwrap());
+        // Three polls collect the regions and three initialise the walk. The
+        // seventh poll is inside the overlap walk, before it can return false.
+        k.set_cancel_token(CancelToken::after_polls(7));
+        let err = m
+            .points_not_proved_apart_at(&k, pv, origin, 1e-5, far, 1e-5)
+            .unwrap_err();
+        assert!(err.is_cancelled());
     }
 
     /// #16640: the contract's `edge_tol + vertex_tol` at each end makes a closed edge's ends
