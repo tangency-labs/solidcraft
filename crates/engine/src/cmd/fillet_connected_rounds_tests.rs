@@ -1128,14 +1128,16 @@ fn opposite_curvature_tangent_rounds_draft_as_one_chain() {
     assert_eq!(measured["body_count"], 1, "{measured}");
     // Before the draft the body is 4500 mm³: the concave R5 round adds
     // (1 - π/4)·25·10 and the convex one takes the same away. The drafted chain
-    // is 10 + 2·(π/2)·5 + 10 mm long, and each wall moves z·tan(1°) at height z,
-    // so the draft changes the volume by the chain length times
+    // is 10 + 2·(π/2)·5 + 10 mm long, and each wall moves z·tan(1°) at height z.
+    // Positive draft about XY tilts the outward normal towards +Z: on the
+    // flat walls y = y₀ - z·tan(1°), so the body loses volume. The loss is
+    // the chain length times
     // ∫₀¹⁰ z·tan(1°) dz = 50·tan(1°), to first order. The rounds' second-order
     // terms, ±(π/4)·tan²(1°)·1000/3 each, stay below 0.08 mm³.
     let volume = measured["bodies"][0]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
     let chain = 20.0 + 5.0 * std::f64::consts::PI;
     let first_order = chain * 50.0 * 1f64.to_radians().det_tan();
-    assert!(((volume - 4500.0).abs() - first_order).abs() < 0.2, "volume {volume}, expected 4500 ± {first_order}");
+    assert!((volume - 4500.0 + first_order).abs() < 0.2, "volume {volume}, expected 4500 - {first_order}");
 }
 
 /// A 0.5 mm round with the tangent chain on, on the rim where a flat cut meets a revolved collar
