@@ -1395,6 +1395,28 @@ fn a_ring_joins_a_domed_floor_with_holes_tangent_to_the_bore() {
         let check = joined.check(CheckLevel::All).unwrap();
         assert!(check.is_valid(), "seam {seam}: {}", check.text);
         assert_eq!(joined.solid_count().unwrap(), 1);
+        // The three hole walls, the outer wall, the bore and the ring top give six
+        // faces. The seam crosses the same hole in every case and splits the lower
+        // dome into two faces, beside the upper dome. The shell's 12 loops include
+        // the inner ring rim and the two holes away from the seam on the upper dome.
+        // Edges: three on the outer wall, two from the bore's top rim and seam,
+        // four along the dome seams, four arcs along the bore's lower rim and
+        // sixteen around the three holes (eight at the seam, four at each other
+        // hole). With three through holes, V - E + 2F - L = -4 gives 19 vertices.
+        assert_eq!(joined.counts().unwrap(), [9, 29, 19], "seam {seam}");
+        assert_eq!(joined.to_record().unwrap().0.shells.len(), 1, "seam {seam}");
+        // The missing arc ran from the contact at -120 degrees to the seam.
+        // Its interior at -60 degrees is on the intersection of the bore and
+        // the lower sphere, away from the hole walls and all three seam positions.
+        let (s, c) = det::sin_cos(-TAU / 6.0);
+        let on_arc = [38.0 * c, 38.0 * s, centre + height(38.0)];
+        assert!(
+            joined
+                .circle_edge_at(&joined.own_order(), on_arc, 1e-5, &[])
+                .unwrap()
+                .is_some(),
+            "seam {seam}: the bore must meet the lower dome at {on_arc:?}"
+        );
         let v = joined.volume(1e-11).unwrap();
         assert!(
             (v - (floor_volume + added)).abs() < 1e-6,
