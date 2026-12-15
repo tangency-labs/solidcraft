@@ -142,8 +142,12 @@ impl Fans {
         let Some(&v) = self.vertex.get(t) else {
             return &[];
         };
-        let (Some(&a), Some(&b)) = (self.start.get(v as usize), self.start.get(v as usize + 1))
-        else {
+        // `v` is u32::MAX when the triangle went nowhere: `v + 1` would overflow a 32-bit usize.
+        let i = v as usize;
+        let (Some(&a), Some(&b)) = (
+            self.start.get(i),
+            i.checked_add(1).and_then(|j| self.start.get(j)),
+        ) else {
             return &[];
         };
         self.around.get(a as usize..b as usize).unwrap_or(&[])
@@ -867,8 +871,10 @@ impl Collapser {
                 *n += 1;
             }
         }
-        for k in 1..start.len() {
-            start[k] += start[k - 1];
+        let mut sum = 0u32;
+        for n in &mut start {
+            sum = sum.saturating_add(*n);
+            *n = sum;
         }
         let mut fill = start.clone();
         let mut around = vec![0u32; start.last().copied().unwrap_or(0) as usize];

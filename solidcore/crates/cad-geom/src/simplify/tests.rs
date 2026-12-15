@@ -257,6 +257,17 @@ fn hostile_meshes_never_panic() {
             .flatten()
             .all(|i| (*i as usize) < l.positions.len())
     }));
+    // A triangle that went nowhere in a level (u32::MAX) or past the level's vertices has no
+    // fan: on a 32-bit target, u32::MAX + 1 overflows usize.
+    let fans = Fans {
+        vertex: vec![u32::MAX, 5, 0],
+        start: vec![0, 1],
+        around: vec![0],
+    };
+    assert!(fans.of(0).is_empty());
+    assert!(fans.of(1).is_empty());
+    assert_eq!(fans.of(2), &[0]);
+    assert!(fans.of(usize::MAX).is_empty());
 }
 
 #[test]
