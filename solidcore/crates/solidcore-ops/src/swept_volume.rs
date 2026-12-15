@@ -868,9 +868,14 @@ pub fn swept_volume_along(body: &Body, path: &[PathPiece]) -> Result<Body> {
     crate::boolean::union_all(swept)
 }
 
-/// The ball a body is, if it is one: every face on one sphere (the same centre and radius in
-/// the record), as its `(centre, radius)`.
+/// The ball a body is, if it is one: a solid (one bounded region of material) whose every face
+/// is on one sphere (the same centre and radius in the record), as its `(centre, radius)`.
 fn ball_of(record: &Record) -> Option<([f64; 3], f64)> {
+    // a solid: one bounded region of material (a spherical sheet bounds none)
+    let material = record.regions.iter().skip(1).filter(|r| !r.void).count();
+    if material != 1 {
+        return None;
+    }
     let mut found: Option<([f64; 3], f64)> = None;
     for face in &record.faces {
         let Surface::Sphere { frame, radius } = &face.surface else {
@@ -1155,6 +1160,29 @@ fn upright_along(
         return Err(Error::Unsupported(
             "swept volume along a curve: a solid of revolution along a path that leaves the plane square to its axis (a ramp) is not swept yet",
         ));
+    }
+    // every slice square to the axis must be a whole disc: a tool with a bore has slices that
+    // are rings, and its section swept along would leave the bore's track uncut
+    let (whole, order) = body.to_record()?;
+    let inside = body.face_internal_points(&order)?;
+    for (i, (face, at)) in whole.faces.iter().zip(&inside).enumerate() {
+        let Some(normal) = body.face_normal_at_point(&order, i, *at)? else {
+            return Err(Error::Unsupported(
+                "swept volume along a curve: a face of the tool has no normal inside it to judge",
+            ));
+        };
+        if !kernel::faces_off_axis(
+            &surface_of(&face.surface)?,
+            face.domain,
+            *at,
+            normal.value,
+            point,
+            axis,
+        ) {
+            return Err(Error::Unsupported(
+                "swept volume along a curve: a tool with a bore (its slices rings, not discs) is not swept yet",
+            ));
+        }
     }
     // the tool moved across, so its axis runs through the path's start
     let foot = kernel::axis_foot(point, axis, start);

@@ -1587,6 +1587,82 @@ pub fn shadow_stations(n: usize, reversed: bool, range: [f64; 2]) -> (Vec<f64>, 
     )
 }
 
+/// Whether a face of a solid of revolution about the line through `point` along the unit `axis`
+/// faces nowhere toward the axis: its outward normal has no part pointing at the axis anywhere on
+/// it. `normal` is its outward normal at `at`, a point inside it, and `domain` its parameter box.
+/// Every slice of the solid square to its axis is a whole disc exactly when all its faces do:
+/// a slice's inner circle, a bore's, is the only boundary whose outward normal points at the
+/// axis.
+///
+/// - A plane (square to the axis on such a solid) has no part along the radius.
+/// - A cylinder, cone or sphere about the axis keeps one sign along the radius over the whole
+///   face, so its sign at `at` is its sign everywhere.
+/// - A torus about the axis turns its normal round its tube: along the radius it is the cosine
+///   of the tube angle, with the face's sense, checked over the face's range of that angle.
+///
+/// Any other surface is not judged (false).
+#[must_use]
+pub fn faces_off_axis(
+    surface: &Surface,
+    domain: [[f64; 2]; 2],
+    at: V,
+    normal: V,
+    point: V,
+    axis: V,
+) -> bool {
+    let radial = |p: V| {
+        let d = sub(p, point);
+        unit(sub(d, mul(axis, dot(d, axis))))
+    };
+    match surface {
+        Surface::Plane { u_axis, v_axis, .. } => {
+            unit(cross(*u_axis, *v_axis)).is_some_and(|n| norm(cross(n, axis)) <= 1e-9)
+        }
+        Surface::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => unit(cross(sub(*u_point, *origin), sub(*v_point, *origin)))
+            .is_some_and(|n| norm(cross(n, axis)) <= 1e-9),
+        Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } => {
+            radial(at).is_some_and(|r| dot(normal, r) >= 0.0)
+        }
+        Surface::Torus {
+            frame,
+            major_radius,
+            tube_start,
+            ..
+        } => {
+            let Some(r) = radial(at) else {
+                return false;
+            };
+            // the face's sense: its outward normal against the tube's own at `at`
+            let tube_centre = add(frame.origin, mul(r, *major_radius));
+            let Some(own) = unit(sub(at, tube_centre)) else {
+                return false;
+            };
+            let sense = dot(normal, own);
+            let [_, [v0, v1]] = domain;
+            let (a, b) = (v0.min(v1) + tube_start, v0.max(v1) + tube_start);
+            let tau = core::f64::consts::TAU;
+            // whether the range holds an angle `c` plus whole turns
+            let holds = |c: f64| {
+                let k = ((a - c) / tau).ceil();
+                c + k * tau <= b
+            };
+            if sense > 0.0 {
+                // the cosine stays at least 0: no angle of the range at π
+                !holds(core::f64::consts::PI) && det::cos(a) >= -1e-12 && det::cos(b) >= -1e-12
+            } else if sense < 0.0 {
+                !holds(0.0) && det::cos(a) <= 1e-12 && det::cos(b) <= 1e-12
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 /// How far a solid of revolution about the line through `point` along the unit `axis` reaches
 /// from it: the farthest of its corners `points`, of its edges `curves` (a circle by its centre's
 /// distance and its radius, a spline by its control points, which hold it with positive weights,

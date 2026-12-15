@@ -60,13 +60,16 @@ pub enum Refusal {
     /// The path comes back within the ball's diameter of itself: its pipe would pass through
     /// itself.
     ComesBack,
-    /// Two pieces of the path do not meet end to end and tangent.
+    /// Two pieces of the path, two curves or two Bézier pieces of one curve, do not meet end to
+    /// end and tangent.
     Corner,
     /// A curve kind with no Bézier form here, a weight that is not positive, or a degenerate
     /// tangent.
     Kind,
     /// The enclosures did not settle it within the work bounds.
     Unproved,
+    /// A tolerance that is not a finite number at least 0.
+    Tolerance,
 }
 
 impl Refusal {
@@ -76,8 +79,9 @@ impl Refusal {
         match self {
             Self::Bends => "swept volume along a curve: the path bends tighter than the tool reaches, so its canal would fold through itself",
             Self::ComesBack => "swept volume along a curve: the path comes back within the tool's diameter of itself, so its canal would pass through itself; not swept yet",
-            Self::Corner => "swept volume along a curve: the path's pieces do not meet end to end and tangent",
+            Self::Corner => "swept volume along a curve: the path's pieces do not meet end to end and tangent (a corner, between curves or inside one), so its canal would fold there",
             Self::Kind => "swept volume along a curve: a path piece that is not a line, an arc or a spline with positive weights",
+            Self::Tolerance => "swept volume along a curve: the tolerance is not a finite number at least 0",
             Self::Unproved => "swept volume along a curve: the path could not be proved clear of itself by the tool's diameter",
         }
     }
@@ -529,25 +533,34 @@ pub fn canal_clear(
     if radius.is_nan() || radius <= 0.0 || path.is_empty() {
         return Err(Refusal::Kind);
     }
-    // the pieces, end to end and tangent
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err(Refusal::Tolerance);
+    }
+    // the pieces, end to end and tangent: every pair of neighbouring cells, between two curves
+    // and between the Bézier pieces of one curve at its knots alike (a degree-1 spline's corner
+    // is a knot of one curve)
     let mut roots: Vec<Cell> = Vec::new();
     for (curve, interval) in path {
-        let cs = cells(curve, *interval)?;
-        if let (Some(last), Some(first)) = (roots.last(), cs.first()) {
-            let (Some((p, s)), Some((q, t))) = (end_of(last, false), end_of(first, true)) else {
-                return Err(Refusal::Kind);
-            };
-            let gap = norm(sub(q, p));
-            let turn = {
-                let ([s0, s1, s2], [t0, t1, t2]) = (s, t);
-                let sine = norm([s1 * t2 - s2 * t1, s2 * t0 - s0 * t2, s0 * t1 - s1 * t0]);
-                crate::math::det::atan2(sine, s0 * t0 + s1 * t1 + s2 * t2)
-            };
-            if gap > tolerance || radius * turn > tolerance {
-                return Err(Refusal::Corner);
-            }
+        roots.extend(cells(curve, *interval)?);
+    }
+    for pair in roots.windows(2) {
+        let [last, first] = pair else {
+            continue;
+        };
+        let (Some((p, s)), Some((q, t))) = (end_of(last, false), end_of(first, true)) else {
+            return Err(Refusal::Kind);
+        };
+        let gap = norm(sub(q, p));
+        let turn = {
+            let ([s0, s1, s2], [t0, t1, t2]) = (s, t);
+            let sine = norm([s1 * t2 - s2 * t1, s2 * t0 - s0 * t2, s0 * t1 - s1 * t0]);
+            crate::math::det::atan2(sine, s0 * t0 + s1 * t1 + s2 * t2)
+        };
+        // a gap or a turn that is not a number is no join either
+        let joined = gap <= tolerance && radius * turn <= tolerance;
+        if !joined {
+            return Err(Refusal::Corner);
         }
-        roots.extend(cs);
     }
     // the fold: halve until each leaf's curvature bound is below 1/r
     let mut leaves: Vec<(Cell, Bounds)> = Vec::new();
@@ -826,5 +839,54 @@ mod tests {
             line([5.0, 0.0, 0.0], [5.0, 5.0, 0.0]),
         ];
         assert_eq!(canal_clear(&path, 1.0, 1e-7), Err(Refusal::Corner));
+    }
+
+    /// A degree-1 spline through (0, 0, 0), (5, 0, 0) and (5, 5, 0): two straight pieces of one
+    /// curve with a right-angle corner at its inner knot, where the pipe would fold. Each piece
+    /// is straight, so only the join between them shows it: refused as a corner.
+    #[test]
+    fn a_corner_inside_one_curve_is_refused() {
+        let path = vec![(
+            Curve::Spline {
+                knots: vec![0.0, 0.0, 1.0, 2.0, 2.0],
+                points: vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [5.0, 5.0, 0.0]],
+            },
+            [0.0, 2.0],
+        )];
+        assert_eq!(canal_clear(&path, 1.0, 1e-7), Err(Refusal::Corner));
+        // the same path's two pieces as two curves are refused alike
+        let split = vec![
+            (
+                Curve::Line {
+                    start: [0.0, 0.0, 0.0],
+                    end: [5.0, 0.0, 0.0],
+                },
+                [0.0, 1.0],
+            ),
+            (
+                Curve::Line {
+                    start: [5.0, 0.0, 0.0],
+                    end: [5.0, 5.0, 0.0],
+                },
+                [0.0, 1.0],
+            ),
+        ];
+        assert_eq!(canal_clear(&split, 1.0, 1e-7), Err(Refusal::Corner));
+    }
+
+    /// A tolerance that is not a number, or below 0, is refused before any join is judged by it
+    /// (a NaN would let every corner through).
+    #[test]
+    fn a_tolerance_that_is_not_a_number_is_refused() {
+        let path = vec![(
+            Curve::Spline {
+                knots: vec![0.0, 0.0, 1.0, 2.0, 2.0],
+                points: vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [5.0, 5.0, 0.0]],
+            },
+            [0.0, 2.0],
+        )];
+        for tolerance in [f64::NAN, -1.0, f64::INFINITY] {
+            assert_eq!(canal_clear(&path, 1.0, tolerance), Err(Refusal::Tolerance));
+        }
     }
 }

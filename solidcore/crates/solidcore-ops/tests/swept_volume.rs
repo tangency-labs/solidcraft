@@ -1376,3 +1376,66 @@ fn a_v_bit_along_a_looping_path_is_refused_by_name() {
         "{r:?}"
     );
 }
+
+/// A spherical sheet (half a sphere's surface, bounding no material) is no ball: refused by
+/// name, never carried as one.
+#[test]
+fn a_spherical_sheet_is_not_carried_as_a_ball() {
+    let half = Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, -1.0, 0.0],
+        reference: [0.0, 0.0, -1.0],
+        radius: 2.0,
+        start: 0.0,
+        end: FRAC_PI_2,
+    };
+    let sheet = revolve(&[half], [0.0; 3], [0.0, 0.0, 1.0], TAU, false).unwrap();
+    let r = swept_volume_along_curve(&sheet, &[spline_groove_path()]);
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.contains("only a ball")),
+        "{r:?}"
+    );
+}
+
+/// Tools with a bore, whose slices square to the axis are rings: a tube (a bore right through)
+/// and a cup (a bore into its top). Their sections swept along a path would leave the bore's
+/// track uncut, so both are refused by name.
+#[test]
+fn a_hollow_tool_is_refused_by_name() {
+    let tube = revolve(
+        &polygon(&[
+            [1.0, 0.0, -1.5],
+            [2.0, 0.0, -1.5],
+            [2.0, 0.0, 5.0],
+            [1.0, 0.0, 5.0],
+        ]),
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        TAU,
+        true,
+    )
+    .unwrap();
+    let cup = revolve(
+        &polygon(&[
+            [0.0, 0.0, -1.5],
+            [2.0, 0.0, -1.5],
+            [2.0, 0.0, 5.0],
+            [1.0, 0.0, 5.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ]),
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        TAU,
+        true,
+    )
+    .unwrap();
+    let (path, _) = corner_path();
+    for (name, tool) in [("tube", tube), ("cup", cup)] {
+        let r = swept_volume_along_curve(&tool, &path);
+        assert!(
+            matches!(&r, Err(Error::Unsupported(why)) if why.contains("bore")),
+            "{name}: {r:?}"
+        );
+    }
+}
