@@ -3849,21 +3849,62 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
             let f = fid.and_then(|id| s.doc.feature(id)).cloned().ok_or_else(|| bad(cmd, "the blend's feature is gone"))?;
             let (key, old) = match &f.kind {
                 FeatureKind::Fillet { radius, .. } => ("radius", radius.clone()),
-                FeatureKind::Chamfer { distance, .. } => ("distance", distance.clone()),
+                FeatureKind::Chamfer { distance, .. } | FeatureKind::VertexChamfer { distance, .. } => ("distance", distance.clone()),
                 _ => return Err(bad(cmd, "that face is not a fillet's or a chamfer's")),
             };
             // A bare number stored in the feature is millimetres; the distance's, the design's units.
             // The stored one says so here: beside a unit-less formula `length_operands` writes no
             // unit, and an inch design would read a stored 4 as 4 in.
-            let old = if solidcraft_doc::expr::is_bare_number(&old) && typed_length_unit(s) != "mm" {
-                Expr::new(format!("{} mm", solidcraft_doc::expr::without_formula_marker(&old).trim()))
-            } else {
-                old
+            let grown = |s: &Session, old: &Expr| {
+                let old = if solidcraft_doc::expr::is_bare_number(old) && typed_length_unit(s) != "mm" {
+                    Expr::new(format!("{} mm", solidcraft_doc::expr::without_formula_marker(old).trim()))
+                } else {
+                    old.clone()
+                };
+                let [old, more] = length_operands(s, [(&old, "mm"), (&distance, &typed_length_unit(s))]);
+                format!("({old}) + ({more})")
             };
-            let [old, more] = length_operands(s, [(&old, "mm"), (&distance, &typed_length_unit(s))]);
-            let new = format!("({old}) + ({more})");
+            // A fillet with a radius per edge is built from those: only the pressed round's one
+            // changes. `radius` stays the first edge's.
+            let mut set = json!({});
+            let new = match &f.kind {
+                FeatureKind::Fillet { edge_radii, .. } if !edge_radii.is_empty() => {
+                    let mut radii = edge_radii.clone();
+                    let pressed = {
+                        let st = s.model.state();
+                        st.bodies
+                            .iter()
+                            .filter(|b| target_body.is_none_or(|t| b.name == t))
+                            .filter(|b| solidcraft_doc::naming::face_name_at_body(b, fp).as_deref() == Some(name.as_str()))
+                            .find_map(|b| solidcraft_doc::naming::blend_face_pick(b, fp, &f.edge_names))
+                    };
+                    let Some((i, radius)) = pressed.and_then(|i| Some((i, radii.get_mut(i)?))) else {
+                        return Err(bad(cmd, "which edge's round this is cannot be told: change the fillet's radii in the fillet itself"));
+                    };
+                    let new = grown(s, radius);
+                    *radius = Expr::new(new.clone());
+                    set["edge_radii"] = json!(radii);
+                    if i == 0 {
+                        set[key] = json!(new);
+                    }
+                    new
+                }
+                _ => {
+                    let new = grown(s, &old);
+                    set[key] = json!(new);
+                    new
+                }
+            };
+            // A vertex chamfer's own distances along its other edges: its face moves with all three.
+            if let FeatureKind::VertexChamfer { distance2, distance3, .. } = &f.kind {
+                for (key, old) in [("distance2", distance2), ("distance3", distance3)] {
+                    if let Some(old) = old {
+                        set[key] = json!(grown(s, old));
+                    }
+                }
+            }
             let r = super::find_command("timeline.edit").ok_or_else(|| bad(cmd, "timeline.edit"))?;
-            let out = (r.run)(s, &json!({"feature": f.id, "set": {key: new}}))?;
+            let out = (r.run)(s, &json!({"feature": f.id, "set": set}))?;
             return Ok(json!({"feature": f.id, "edited": f.name, key: new, "recomputed": out.get("recomputed"), "restored": out.get("restored")}));
         }
         // Another curved face moves along its normal.

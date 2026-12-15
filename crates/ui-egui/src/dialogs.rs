@@ -4633,7 +4633,7 @@ fn sketch_plane(b: &solidcraft_engine::doc::ModelBody, face: usize) -> Option<Op
     }
 }
 
-/// The fillet or chamfer feature whose blend a body face is (a piece or copy of one too).
+/// The fillet, chamfer or vertex chamfer feature whose blend a body face is (a piece or copy of one too).
 pub fn blend_feature(s: &Session, body: &str, face: usize) -> Option<u64> {
     use solidcraft_engine::doc::persistent_name;
     let st = crate::open_meshing::session_world(s);
@@ -4641,7 +4641,7 @@ pub fn blend_feature(s: &Session, body: &str, face: usize) -> Option<u64> {
     let names = solidcraft_engine::doc::naming::face_names(b);
     let name = names.get(face).filter(|n| persistent_name::is_blend(n))?;
     let f = s.doc.feature(persistent_name::made_by(name)?)?;
-    matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }).then_some(f.id)
+    matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::VertexChamfer { .. }).then_some(f.id)
 }
 
 thread_local! {
