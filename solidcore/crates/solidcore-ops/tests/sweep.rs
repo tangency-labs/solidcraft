@@ -5493,4 +5493,30 @@ fn loft_piece_parts_of_different_degrees_join_into_one_curve() {
         panic!("a NURBS curve")
     };
     assert_eq!(points, vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]]);
+    // Three lines through (0,0,0), (1,0,0), (L,0,0), (L,1,0): the last spans a width of 1
+    // after the knot at L. At L = 1e17 that width is lost in rounding (L + 1 is L), leaving
+    // the last line no knot span, and the join is refused; at L = 1e9 every knot stands apart.
+    let lines = |l: f64| {
+        let p = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [l, 0.0, 0.0],
+            [l, 1.0, 0.0],
+        ];
+        (0..3)
+            .map(|i| {
+                vec![
+                    [p[i][0], p[i][1], p[i][2], 1.0],
+                    [p[i + 1][0], p[i + 1][1], p[i + 1][2], 1.0],
+                ]
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(join_loft_piece_parts(&lines(1e17)).is_err());
+    let Curve::Nurbs { knots, .. } = join_loft_piece_parts(&lines(1e9)).unwrap() else {
+        panic!("a NURBS curve")
+    };
+    let mut breaks = knots.clone();
+    breaks.dedup();
+    assert_eq!(breaks.len(), 4, "{knots:?}");
 }

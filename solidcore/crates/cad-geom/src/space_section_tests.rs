@@ -579,3 +579,169 @@ fn a_sections_area_does_not_hang_on_its_spans_weights() {
     let frame = section_frame(&square).unwrap();
     assert!(plane_normal(&frame).dist(Vec3::new(0.0, 0.0, 1.0)) < 1e-12);
 }
+
+fn xy() -> Plane {
+    Plane {
+        origin: Vec3::ZERO,
+        x: Vec3::X,
+        y: Vec3::Y,
+    }
+}
+
+/// A cubic closed at a corner, (0,0) (3,4) (−3,4) (0,0) in the frame, run backwards is its part
+/// backwards: at its seam its two ends leave different ways, so each end of the part is compared
+/// with the side of the seam it leaves or reaches (CodeRabbit on #33026). Run forwards it is
+/// itself.
+#[test]
+fn a_cubic_closed_at_a_corner_runs_the_way_its_part_does() {
+    let span = PathSpan::Bezier(
+        SpaceBezier::cubic([
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(3.0, 4.0, 1.0),
+            Vec3::new(-3.0, 4.0, 1.0),
+            Vec3::new(0.0, 0.0, 0.0),
+        ])
+        .unwrap(),
+    );
+    let given = span_in_frame(&span, &xy()).unwrap();
+    let forward = span_part(&span, &given, &given).unwrap();
+    let back = span_part(&span, &given, &given.reversed()).unwrap();
+    for t in [0.25, 0.5, 0.75] {
+        assert!(
+            at(&forward, t).dist(at(&span, t)) < 1e-9,
+            "forward at {t}: {forward:?}"
+        );
+        assert!(
+            at(&back, t).dist(at(&span, 1.0 - t)) < 1e-9,
+            "back at {t}: {back:?}"
+        );
+    }
+}
+
+/// A whole turn that sets off inside a span comes round to it again (CodeRabbit on #33026): the
+/// circle of radius 5 as two half circles, from the top of the first round to the top again, is
+/// the first's tail, the whole second, and the first's head; the other way round, the same
+/// three backwards.
+#[test]
+fn a_whole_turn_from_inside_a_span_comes_round_to_it_again() {
+    let half = |a: Vec3| PathSpan::Arc {
+        a,
+        center: Vec3::ZERO,
+        axis: Vec3::Z,
+        angle: PI,
+    };
+    let sources: Vec<(PathSpan, Seg2)> = [
+        half(Vec3::new(5.0, 0.0, 0.0)),
+        half(Vec3::new(-5.0, 0.0, 0.0)),
+    ]
+    .iter()
+    .map(|s| (*s, span_in_frame(s, &xy()).unwrap()))
+    .collect();
+    let whole = Seg2::Arc {
+        center: Vec2::ZERO,
+        radius: 5.0,
+        start: FRAC_PI_2,
+        sweep: TAU,
+    };
+    let (top, left, right) = (
+        Vec3::new(0.0, 5.0, 0.0),
+        Vec3::new(-5.0, 0.0, 0.0),
+        Vec3::new(5.0, 0.0, 0.0),
+    );
+    for (what, piece, ends) in [
+        ("round", whole, [(top, left), (left, right), (right, top)]),
+        (
+            "back",
+            whole.reversed(),
+            [(top, right), (right, left), (left, top)],
+        ),
+    ] {
+        let parts = span_parts(&sources, &piece, true).unwrap();
+        assert_eq!(parts.len(), 3, "{what}: {parts:?}");
+        for (p, (a, b)) in parts.iter().zip(ends) {
+            assert!(
+                at(p, 0.0).dist(a) < 1e-9 && at(p, 1.0).dist(b) < 1e-9,
+                "{what}: {p:?}"
+            );
+            assert!((at(p, 0.5).length() - 5.0).abs() < 1e-9, "{what}: {p:?}");
+        }
+    }
+}
+
+/// A conic's part is in standard form, its parameter not a linear one of the conic's, so a point
+/// found on an eighth of it is placed back on the conic through that form (CodeRabbit on
+/// #33026). The conic (0,0,0) (10,0,4) (−1,0,8), weights 1, 2, 1, projects onto the frame's x
+/// axis out to x ≈ 6.5 and back: x = 1 at t ≈ 0.027 going out and t ≈ 0.947 coming back. The
+/// piece from x = 1 to x = −1 is the coming back one, from z ≈ 7.2534 to the end.
+#[test]
+fn a_part_on_a_conics_returning_branch_is_found() {
+    let span = PathSpan::Bezier(
+        SpaceBezier::new(&[
+            HPoint::weighted(Vec3::new(0.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(10.0, 0.0, 4.0), 2.0),
+            HPoint::weighted(Vec3::new(-1.0, 0.0, 8.0), 1.0),
+        ])
+        .unwrap(),
+    );
+    let given = span_in_frame(&span, &xy()).unwrap();
+    assert!(matches!(given, Seg2::Conic { .. }), "{given:?}");
+    let back = Seg2::Line {
+        a: Vec2::new(1.0, 0.0),
+        b: Vec2::new(-1.0, 0.0),
+    };
+    let got = span_part(&span, &given, &back).unwrap();
+    assert!(
+        at(&got, 0.0).dist(Vec3::new(1.0, 0.0, 7.253_438_067_856_478)) < 1e-6,
+        "{got:?}"
+    );
+    assert!(
+        at(&got, 1.0).dist(Vec3::new(-1.0, 0.0, 8.0)) < 1e-9,
+        "{got:?}"
+    );
+}
+
+/// An arc may turn either way: −2π about z is 2π about −z, as Bézier spans too, and frames as a
+/// section; a quarter turn back ends a quarter turn back (CodeRabbit on #33026).
+#[test]
+fn an_arc_turning_back_is_the_arc_about_its_axis_turned_over() {
+    let a = Vec3::new(5.0, 0.0, 0.0);
+    let back = PathSpan::Arc {
+        a,
+        center: Vec3::ZERO,
+        axis: Vec3::Z,
+        angle: -TAU,
+    };
+    let over = PathSpan::Arc {
+        a,
+        center: Vec3::ZERO,
+        axis: Vec3::Z * -1.0,
+        angle: TAU,
+    };
+    let (b, o) = (span_beziers(&back).unwrap(), span_beziers(&over).unwrap());
+    assert_eq!(b.len(), o.len());
+    for (x, y) in b.iter().zip(&o) {
+        for t in [0.0, 0.3, 0.5, 1.0] {
+            assert!(x.point(t).unwrap().dist(y.point(t).unwrap()) < 1e-12);
+        }
+    }
+    let frame = section_frame(&[back]).unwrap();
+    assert!(
+        plane_normal(&frame).dist(Vec3::Z * -1.0) < 1e-12,
+        "{frame:?}"
+    );
+    let quarter = PathSpan::Arc {
+        a,
+        center: Vec3::ZERO,
+        axis: Vec3::Z,
+        angle: -FRAC_PI_2,
+    };
+    let q = span_beziers(&quarter).unwrap();
+    assert!(
+        q.last()
+            .unwrap()
+            .point(1.0)
+            .unwrap()
+            .dist(Vec3::new(0.0, -5.0, 0.0))
+            < 1e-12
+    );
+}

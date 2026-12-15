@@ -2250,7 +2250,8 @@ pub fn join_profile_pieces(pieces: &[Curve]) -> Result<Curve> {
 ///
 /// # Errors
 /// [`Error::Argument`] for no pieces, a piece of no degree or too high a degree, a weight that
-/// is not positive and finite, or a joint whose weights do not meet at a positive finite ratio.
+/// is not positive and finite, a joint whose weights do not meet at a positive finite ratio, or
+/// a piece left with no knot span of its own (a short piece after a very long one).
 pub fn join_loft_piece_parts(pieces: &[Vec<[f64; 4]>]) -> Result<Curve> {
     let c = solidcore::sweep::loft_sections::runs::joined_any_degree(pieces)
         .map_err(argument_or_status)?;
