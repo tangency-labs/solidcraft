@@ -568,11 +568,12 @@ fn recover_edge_past_coplanar_strip(b: &ModelBody, name: &str, near: Vec3) -> Op
     let parts = split_top_level_bars(name);
     let [x, y] = parts.as_slice() else { return None };
     // The exact edge nearest the point, within a pick's reach and clear of its ends, as
-    // [`edge_through`] finds it, read from the B-rep alone.
+    // [`edge_through`] finds it, read from the B-rep alone; the kernel measures every distance.
     let reach = pick_reach(b);
     let (d, edge) = solidcraft_kernel::comb_edge_near(&b.body, near).ok().flatten()?;
     let topology = b.body.topology();
-    let clear_of_ends = topology.edge_vertices(edge)?.iter().all(|v| b.body.vertex_point(*v as usize).is_some_and(|p| p.dist(near) > reach));
+    let away = |p: Vec3| solidcraft_kernel::points::point_distance(p.into(), near.into()).is_ok_and(|d| d.value > reach);
+    let clear_of_ends = topology.edge_vertices(edge)?.iter().all(|v| b.body.vertex_point(*v as usize).is_some_and(away));
     if d > reach || !clear_of_ends {
         return None;
     }
