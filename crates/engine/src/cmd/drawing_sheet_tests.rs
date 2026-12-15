@@ -108,7 +108,7 @@ fn a_sheet_sets_the_scale_its_views_follow() {
     assert_eq!(sheets(&s)[0].scale, Some("1:10".parse().unwrap()));
     for bad in [json!("big"), json!(0), json!([]), json!("0:1"), json!("")] {
         let why = refused(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": bad}));
-        assert!(why.contains("`scale` is \"paper:model\" or null"), "{bad}: {why}");
+        assert!(why.contains("`drawing.sheet.set`: `scale`: "), "{bad}: {why}");
     }
 }
 

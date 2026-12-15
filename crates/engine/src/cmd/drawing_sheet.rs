@@ -179,7 +179,7 @@ fn apply(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<Vec<String>> {
         None => {}
         Some(Value::Null) => sheet.scale = None,
         Some(scale) => {
-            let scale = serde_json::from_value::<Scale>(scale.clone()).map_err(|e| bad(cmd, format!("`scale` is \"paper:model\" or null: {e}")))?;
+            let scale = serde_json::from_value::<Scale>(scale.clone()).map_err(|e| bad(cmd, format!("`scale`: {e}")))?;
             sheet.scale = Some(scale);
         }
     }
