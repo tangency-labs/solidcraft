@@ -941,6 +941,41 @@ pub fn between_round_axis(doc: &Document, st: &ModelState, component: u64, a: &F
     Some(Snap::CircleCenter { pick: a.pick, face: Some(face), end: Some(a.face.clone()), x: None })
 }
 
+/// The centre of the first wall (in the order the frame is built from) when between-faces walls
+/// `a` and `b` of `component` are the two flat ends of one prism, an extruded profile of lines
+/// and arcs (#32214): a face-centre snap there, so the origin between them sits at the ends'
+/// centre, halfway along, wherever the walls were picked. The ends are told by their faces alone:
+/// on one body, facing each other across material ([`solidcraft_kernel::midsurface::facing_planes`],
+/// as the record has their sides), each with no hole in it, and bordered by the same faces, every
+/// one of them running from one end to the other. `None` (the picks' midpoint stays) otherwise: a
+/// slot's walls face each other across no material, a plate's faces around a hole have a hole in
+/// them.
+pub fn between_prism_ends(doc: &Document, st: &ModelState, component: u64, a: &FacePick, b: &FacePick) -> Option<Snap> {
+    let (a, b) = super::walls_in_order(a, b);
+    let fa = between_face(doc, st, component, a).ok()?;
+    let fb = between_face(doc, st, component, b).ok()?;
+    if !std::ptr::eq(fa.body, fb.body) || fa.face == fb.face || fa.body.body.is_mesh() {
+        return None;
+    }
+    let body = fa.body;
+    let topology = body.body.topology();
+    let sides = |wall: usize| -> Option<std::collections::BTreeSet<usize>> {
+        // One loop: no hole in the end.
+        (topology.face_edge_loops(wall)?.len() == 1).then(|| adjacent_faces(body, wall).into_iter().map(|(f, _)| f).collect())
+    };
+    let (sa, sb) = (sides(fa.face)?, sides(fb.face)?);
+    if sa.is_empty() || sa != sb || sa.contains(&fa.face) || sa.contains(&fb.face) {
+        return None;
+    }
+    let outward = |f: &NamedFace| -> Option<solidcraft_kernel::midsurface::OutwardPlane> {
+        let at = body.body.closest_to_point(&[f.face], &[], f.local(f.point).into()).ok()??.to;
+        let out = body.body.face_normal_at(f.face, at.into()).ok()??;
+        Some(solidcraft_kernel::midsurface::OutwardPlane { point: at, outward: [out.x, out.y, out.z] })
+    };
+    solidcraft_kernel::midsurface::facing_planes(&outward(&fa)?, &outward(&fb)?).ok()??;
+    Some(Snap::FaceCenter { pick: a.pick, face: Some(a.face.clone()), x: None })
+}
+
 /// The valid round end `(centre, outward_axis)` of cylindrical or conical face `face` of `body`
 /// nearest `pick` (body coordinates): a pointed cone uses its base rim (never its zero-radius
 /// apex), while a cylinder or frustum uses whichever valid rim is nearer `pick`.

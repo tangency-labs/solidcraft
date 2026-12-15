@@ -2667,6 +2667,9 @@ fn resolve_insert_pick(
         let origin = named_bore_origin(s, placed, st, source, *component, path, &wall, face, cmd).map_or(SeatOrigin::At(None), SeatOrigin::Named);
         return Ok((wall, path.clone(), origin));
     }
+    if let Some((wall, outward)) = curved_mouth(body, pick) {
+        return Ok((wall, path.clone(), SeatOrigin::At(Some(outward))));
+    }
     let planar_faces: Vec<usize> = match pick.kind {
         BorePickKind::Face => vec![pick.index],
         BorePickKind::Edge => {
@@ -2975,6 +2978,72 @@ fn picked_wall(body: &solidcraft_doc::ModelBody, pick: &BorePick, require_intern
     let inset = (c.end - c.start).min(1.0) * 0.1;
     let q = on + c.axis * (along.clamp(c.start + inset, c.end - inset) - along);
     Some((wall_from_cylinder(&body.body, c, q), face))
+}
+
+/// A hole drilled into a curved surface has no circle at its mouth, so its wall is not one
+/// "between rims". A wall all round the axis is still a hole: a flat head comes to rest on the
+/// outermost points of the mouth's edge (#30194). The second value is the way out of the hole.
+fn curved_mouth(body: &solidcraft_doc::ModelBody, pick: &BorePick) -> Option<(HoleWall, Vec3)> {
+    let tol = body.display_tol().max(1e-6);
+    let faces = match pick.kind {
+        BorePickKind::Face => vec![pick.index],
+        BorePickKind::Edge => body.body.topology().edge_faces(pick.index),
+    };
+    let query = solidcraft_kernel::query::Query::of(&body.body);
+    faces.into_iter().find_map(|face| {
+        let Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius }) = solidcraft_kernel::face_surface(&body.body, face) else {
+            return None;
+        };
+        body.body.point_lies_on_face(face, pick.point.0, tol).ok().flatten()?;
+        let axis = axis.vec();
+        // How far along the axis the face's own edges reach: the curved mouth's outermost points.
+        let (start, end) = solidcraft_kernel::face_edge_indices(&body.body, face)
+            .into_iter()
+            .filter_map(|edge| query.edge_points(edge, 1e-3))
+            .flatten()
+            .map(|(_, p)| cad_geom::cylinder::station(p.into(), origin.into(), axis.into()))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), s| (low.min(s), high.max(s)));
+        if end <= start {
+            return None;
+        }
+        let radials = cad_geom::cylinder::quarter_radials(axis.into(), radius).map(Vec3::from);
+        let [u, ..] = radials;
+        let middle = origin + axis * ((start + end) / 2.0);
+        // A straight edge shared with another face: the wall is opened along its length.
+        let opened = solidcraft_kernel::face_edge_indices(&body.body, face)
+            .into_iter()
+            .any(|edge| query.edge_is_line(edge) && query.edge_faces(edge).into_iter().any(|other| other != face));
+        if opened {
+            return None;
+        }
+        // A slot's end or a rounded corner goes only part of the way round, and a hole has air
+        // inside its wall and material behind it (a boss the other way about).
+        if radials.into_iter().any(|r| body.body.point_lies_on_face(face, middle + r, tol).ok().flatten().is_none()) {
+            return None;
+        }
+        let at = |scale: f64| body.body.classify_point(middle + u * scale);
+        let behind = (0.05 / radius).min(0.01);
+        if !matches!(at(1.0 - behind), Ok(solidcraft_kernel::PointClass::Outside))
+            || !matches!(at(1.0 + behind), Ok(solidcraft_kernel::PointClass::Inside))
+        {
+            return None;
+        }
+        let along = cad_geom::cylinder::station(pick.point.0.into(), origin.into(), axis.into());
+        let (end_at, outward) = [(start, axis * -1.0), (end, axis)]
+            .into_iter()
+            // A mouth has air beyond it. A drill point also leaves the centre of its rim in air,
+            // with material a little further on.
+            .filter(|(end_at, outward)| {
+                [0.0, 0.75, 1.1, 1.5].into_iter().all(|radii| {
+                    let beyond = origin + axis * *end_at + *outward * (radius * radii);
+                    matches!(body.body.classify_point(beyond), Ok(solidcraft_kernel::PointClass::Outside))
+                })
+            })
+            .min_by(|a, b| (a.0 - along).abs().total_cmp(&(b.0 - along).abs()))?;
+        let seat = origin + axis * end_at;
+        let ends = Some([origin + axis * start, origin + axis * end]);
+        Some((HoleWall { at: seat, seat, axis: Some(axis), ends, open: true, radius }, outward))
+    })
 }
 
 fn resolve_seats(s: &mut Session, p: &Value) -> Result<Value> {

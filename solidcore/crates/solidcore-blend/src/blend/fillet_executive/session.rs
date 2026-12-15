@@ -2829,7 +2829,7 @@ impl<'target> FilletSession<'target> {
                         _ => None,
                     })
                     .collect();
-                let made = FilletCorner::create_noting_roll_overs(
+                let mut made = FilletCorner::create_noting_roll_overs(
                     k,
                     target,
                     vertex,
@@ -2890,13 +2890,28 @@ impl<'target> FilletSession<'target> {
                 // other reason is given as it (the boss's base circle touching the rim of the
                 // face it stands on, whose corner builds and then fails to make its topology; a
                 // chamfer's tangent chain from a hole's rim on to the bottom edge the hole
-                // touches, #1390, whose corner is unsupported). Nothing is refused here, so a
-                // blend that builds is never refused. A round that runs out at the vertex (the
-                // degenerate corner) has no width there and builds, so it is not read.
-                if narrowing_vertex.is_none()
-                    && !made
-                        .as_ref()
-                        .is_some_and(|c| c.kind == FilletCornerKind::Degenerate)
+                // touches, #1390, whose corner is unsupported). Nothing is refused for the note,
+                // so a blend that builds is not refused for it. A round that runs out at the
+                // vertex (the degenerate corner) has no width there and builds, so it is not
+                // read.
+                // Where every edge of the vertex is blended, the corner is the NxN patch
+                // between the blends' crossings on its faces (#32171: a pocket's rim touching
+                // the plate's side edge, both rounded). On a face that closes to a point the
+                // two blends overlap from the vertex to their crossing, so the patch, where the
+                // crossing is found, folds back over both: there is no corner.
+                let every_edge_blended = made.as_ref().is_some_and(|c| {
+                    matches!(
+                        c.kind,
+                        FilletCornerKind::ConvexNByN | FilletCornerKind::ConcaveNByN
+                    )
+                });
+                // why that vertex has no corner, for the callers that read the refusal's cause
+                let mut closed = None;
+                if every_edge_blended
+                    || (narrowing_vertex.is_none()
+                        && !made
+                            .as_ref()
+                            .is_some_and(|c| c.kind == FilletCornerKind::Degenerate))
                 {
                     // the tightest tangency tolerance of the vertex's solvers, as the corner
                     // takes it
@@ -2928,6 +2943,12 @@ impl<'target> FilletSession<'target> {
                         };
                     if closes {
                         *narrowing_vertex = crate::topology::vertex::point(target, vertex).ok();
+                        if every_edge_blended {
+                            made = None;
+                            let step = crate::error::blend::CornerStep::EndFaceMitreEdgesTurnBack;
+                            let failure = crate::error::blend::BlendFailure::CornerUnbuildable(step);
+                            closed = Some(SolidError::blend(OP, failure));
+                        }
                     }
                 }
                 let Some(mut corner) = made else {
@@ -2936,7 +2957,7 @@ impl<'target> FilletSession<'target> {
                     let location = crate::topology::vertex::point(target, vertex).ok();
                     return Ok(CornerCreation::Unsupported {
                         location,
-                        cause: None,
+                        cause: closed,
                     });
                 };
                 // the Roll-over's second pass (#10876): its corner at V, where the concave
