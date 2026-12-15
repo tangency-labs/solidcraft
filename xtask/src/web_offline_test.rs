@@ -1929,7 +1929,7 @@ mod tests {
     fn startup_failure_reports_the_loading_error() {
         let text = "SolidCraft failed to start: failed to create wgpu surface: webgl2 not available. A browser with WebGPU or WebGL2 is required.";
         assert_eq!(startup_failure(Some(text)), Some(format!("web-api-test smoke: startup: {text}")));
-        assert_eq!(startup_failure(Some("Downloading 23.4 / 61.2 MB (38%)")), None);
+        assert_eq!(startup_failure(Some("Loading 23.4 / 61.2 MB (38%)")), None);
         assert_eq!(startup_failure(Some("Starting…")), None);
         assert_eq!(startup_failure(None), None);
     }

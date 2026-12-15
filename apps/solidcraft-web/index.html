@@ -64,8 +64,8 @@
   <canvas id="solidcraft_canvas"></canvas>
   <div id="solidcraft_loading">
     <img src="solidcraft-mark.svg" alt="SolidCraft" width="160" height="183">
-    <div id="solidcraft_progress" role="progressbar" aria-label="Downloading SolidCraft" aria-valuemin="0" aria-valuemax="100"><div></div></div>
-    <p id="solidcraft_progress_text" role="status">Downloading&hellip;</p>
+    <div id="solidcraft_progress" role="progressbar" aria-label="Loading SolidCraft" aria-valuemin="0" aria-valuemax="100"><div></div></div>
+    <p id="solidcraft_progress_text" role="status">Loading&hellip;</p>
   </div>
   <script>
     // Offline use and updates (sw.js; written into release builds by `cargo xtask web-offline`).
@@ -119,7 +119,7 @@
         bar.classList.toggle("unknown", !known && !done);
         bar.firstElementChild.style.width = `${percent}%`;
         bar.setAttribute("aria-valuenow", String(percent));
-        text.textContent = done ? "Starting\u2026" : known ? `Downloading ${mb(size)} / ${mb(total)} MB (${percent}%)` : `Downloading ${mb(size)} MB`;
+        text.textContent = done ? "Starting\u2026" : known ? `Loading ${mb(size)} / ${mb(total)} MB (${percent}%)` : `Loading ${mb(size)} MB`;
       };
       const show = () => { if (!drawn) { drawn = true; requestAnimationFrame(draw); } };
       window.fetch = (...args) => {
