@@ -177,9 +177,15 @@ fn a_fast_spline_offset_is_sampled_and_unchecked() {
     let solidcore_record::brep::Surface::Blend { definition } = &mut record.faces[0].surface else { panic!("an offset face's record is a blend") };
     let solidcore_record::brep::blend::BlendDefinition::Offset(stated) = definition.as_mut() else { panic!("its definition is an offset") };
     stated.bound = 1e-300;
-    let understated = Body::from_record(record).unwrap();
+    let understated = Body::from_record(record.clone()).unwrap();
     assert!(understated.unchecked_faces().is_empty());
     assert_eq!(face_debug(&understated, 0).unwrap().proved, Some(false), "a bound no proof keeps");
+    // nor once a clone marked unchecked has made its own form first: that form took the face as
+    // stated, and the unmarked body does not read it as its own proof
+    let unmarked = Body::from_record(record).unwrap();
+    let marked = unmarked.clone().with_unchecked_faces(vec![0]);
+    assert!(marked.smlib().is_ok(), "taken as stated: {:?}", marked.smlib_refusal());
+    assert_eq!(face_debug(&unmarked, 0).unwrap().proved, Some(false), "a clone's unchecked form");
     // offset again from the unchecked face: it goes in as stated, never refused for want of a proof
     let twice = with_rigor(Rigor::Fast, || offset_surface(&off, &[0], 1.0, 0.01)).unwrap();
     assert_eq!(twice.face_count(), 1);

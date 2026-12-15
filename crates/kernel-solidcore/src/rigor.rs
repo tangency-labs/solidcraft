@@ -118,8 +118,20 @@ impl crate::Body {
         if faces == self.placing.fast {
             return self;
         }
+        // A kernel form is made with its body's unchecked faces taken as built, so a body marked
+        // otherwise keeps forms of its own rather than share its clones': else a form one of them
+        // made would answer for the other, and a face this body leaves unmarked would read as
+        // proved by an import that never proved it. A form made already goes with it where every
+        // face that form took as built is marked here too (#32919).
+        let keeps = self.placing.fast.iter().all(|f| faces.binary_search(f).is_ok());
+        let (smlib, ops) = if keeps { (self.smlib.get(), self.ops.get()) } else { (None, None) };
         let fitted = self.placing.fitted.clone();
-        crate::Body { placing: std::sync::Arc::new(crate::body::Placing::marked(faces, fitted)), ..self }
+        crate::Body {
+            placing: std::sync::Arc::new(crate::body::Placing::marked(faces, fitted)),
+            smlib: std::sync::Arc::new(crate::form_cell::FormCell::seeded(smlib)),
+            ops: std::sync::Arc::new(crate::form_cell::FormCell::seeded(ops)),
+            ..self
+        }
     }
 
     /// The faces (indices in the body's face order, sorted) its record holds as a net fitted to a
