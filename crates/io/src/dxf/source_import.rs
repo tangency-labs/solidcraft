@@ -515,7 +515,9 @@ fn knotted_pieces(
     let weights_ok = (weights.is_empty() || weights.len() == n) && weights.iter().all(|w| w.is_finite() && *w > 0.0);
     let even: Vec<f64>;
     let mut weights = weights;
-    let knots = if knots.len() == n + p + 1 && knots.iter().all(|k| k.is_finite()) && knots.windows(2).all(|w| w[0] <= w[1]) {
+    // Knots that never rise over the domain are no more a curve than decreasing ones.
+    let rising = knots.get(p).zip(knots.get(n)).is_some_and(|(lo, hi)| hi > lo);
+    let knots = if knots.len() == n + p + 1 && knots.iter().all(|k| k.is_finite()) && knots.windows(2).all(|w| w[0] <= w[1]) && rising {
         if !weights_ok {
             return None;
         }
@@ -547,12 +549,13 @@ fn knotted_pieces(
     if !(hi > lo) || (hi - lo).is_infinite() {
         return None;
     }
-    // Already what the old import draws: clamped, evenly spaced, unweighted.
+    // Already what the old import draws: clamped, evenly spaced, unweighted. Past the cap it is
+    // split all the same, unless the file gives fit points: the caller draws those, as before.
     let spans = n - p;
     let uniform = knots[..=p].iter().all(|k| *k == lo)
         && knots[n..].iter().all(|k| *k == hi)
         && (0..=spans).all(|i| (knots[p + i] - (lo + (hi - lo) * i as f64 / spans as f64)).abs() <= 1e-9 * (hi - lo));
-    if uniform && !rational && (n <= cap || !split_long) {
+    if uniform && !rational && (n <= cap || !split_long || !no_fit) {
         return None;
     }
     visit(work, knots.len() + n).ok()?;

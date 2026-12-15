@@ -267,10 +267,15 @@ pub(super) fn add_geometry(sk: &mut Sketch, geom: &[Geom2], f: &dyn Fn(Vec2) -> 
                 None
             }
         };
-        if let Some(kind) = made
-            && let Ok(c) = sk.add_curve(kind, None)
-        {
-            curves.push(c);
+        if let Some(kind) = made {
+            match sk.add_curve(kind, None) {
+                Ok(c) => curves.push(c),
+                // A full sketch is an error, so the insert is undone: carrying on would leave a
+                // part of the drawing with no word of the rest (#32879).
+                Err(e @ solidcraft_sketch::SketchError::TooLarge) => return Err(e.into()),
+                // An entity that is no curve (a radius of 0, a flat conic) is left out.
+                Err(_) => {}
+            }
         }
     }
     Ok((curves, texts))
@@ -344,7 +349,11 @@ fn read_drawing(p: &Value, cmd: &str, svg: bool) -> Result<Drawing> {
     let (geom, warnings) = if svg {
         solidcraft_io::read_svg_drawing_at(&text, dpi).map(|d| (d.geometry, d.warnings.iter().map(ToString::to_string).collect()))
     } else {
-        solidcraft_io::read_dxf(&text).map(|g| (g, Vec::new()))
+        solidcraft_io::read_dxf(&text).map(|g| (g, Vec::new())).or_else(|e| {
+            // Long splines kept whole carry more than thinned ones, and an INSERT array repeats
+            // it, so a drawing can pass the reader's work limit only for that: read it thinned.
+            solidcraft_io::read_dxf_thinned(&text).map(|g| (g, vec![thinned_note("read", &e.to_string())])).map_err(|_| e)
+        })
     }
     .map_err(|e| drawing_error(p, svg, e.to_string()))?;
     let Some(bounds) = bounds_of(&geom) else {
@@ -352,6 +361,14 @@ fn read_drawing(p: &Value, cmd: &str, svg: bool) -> Result<Drawing> {
         return Err(drawing_error(p, svg, why));
     };
     Ok((geom, bounds, text, warnings))
+}
+
+/// The warning for a DXF whose long splines were thinned because it could not be `done` ("read",
+/// "added") with them whole, and `why`.
+fn thinned_note(done: &str, why: &str) -> String {
+    format!(
+        "the drawing could not be {done} with its long SPLINEs kept whole ({why}), so each SPLINE with more than 500 control points was thinned to 500, as before"
+    )
 }
 
 /// The box around a drawing, as the reply describes it: `min`, `max` and the span between them.
@@ -773,9 +790,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             match thin.filter(|g| *g != geom) {
                 Some(g) => {
                     let done = place(s, &g)?;
-                    warnings.push(format!(
-                        "the drawing could not be added with its long SPLINEs kept whole ({e}), so each SPLINE with more than 500 control points was thinned to 500, as before"
-                    ));
+                    warnings.push(thinned_note("added", &e.to_string()));
                     done
                 }
                 None => return Err(e),
@@ -2010,6 +2025,101 @@ EOF
                 assert_eq!(reply["group"].is_object(), group, "group {group}, {m} points");
             }
         }
+    }
+
+    /// #32879: a sketch with room for one more curve takes a long spline thinned to one, with the
+    /// warning; it does not keep the first of its pieces and drop the others. With no room at all the
+    /// insert is refused and the sketch stays as it was.
+    #[test]
+    fn a_long_spline_into_a_nearly_full_sketch_comes_in_whole_or_not_at_all() {
+        let _turn = SKETCH_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ctrl: Vec<(f64, f64)> = (0..1200).map(|i| (f64::from(i), f64::from(i % 7) * 3.0)).collect();
+        let dxf = format!("0\nSECTION\n2\nENTITIES\n{}0\nENDSEC\n0\nEOF\n", spline_dxf(8, 3, &ctrl, &[], &[]));
+        for room in [0usize, 1, 2, 3] {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+            let id = s.active_sketch.unwrap();
+            let full = solidcraft_sketch::limits::max_curves();
+            {
+                let sk = s.doc_mut().sketch_mut(id).unwrap();
+                let c = sk.add_point(Vec2::new(-50.0, -50.0), None).unwrap();
+                let mut batch = sk.batch();
+                while batch.sketch().curves.len() + room < full {
+                    batch.add_curve(solidcraft_sketch::CurveKind::Circle { c, r: 1.0 }, None).unwrap();
+                }
+            }
+            let before = super::sketch_store::read(&s.doc, id).unwrap().points.len();
+            let r = s.execute("sketch.insert_dxf", &json!({"text": dxf}));
+            let sk = super::sketch_store::read(&s.doc, id).unwrap();
+            let splines: Vec<usize> = sk
+                .curves
+                .iter()
+                .filter_map(|c| if let solidcraft_sketch::CurveKind::Spline { pts, .. } = &c.kind { Some(pts.len()) } else { None })
+                .collect();
+            if room == 0 {
+                let e = r.unwrap_err().to_string();
+                assert!(e.contains("sketch is too large"), "{e}");
+                assert_eq!((splines.len(), sk.points.len()), (0, before), "nothing is left of a refused insert");
+                continue;
+            }
+            let reply = r.unwrap();
+            let warned = reply.get("warnings").is_some_and(|w| w.to_string().contains("thinned to 500"));
+            if room < 3 {
+                assert!(warned, "room for {room}: {reply}");
+                assert_eq!(splines, vec![solidcraft_sketch::MAX_SPLINE_POINTS], "room for {room}: one spline over the whole drawing");
+            } else {
+                assert!(!warned && splines.len() == 3, "room for {room}: {} splines, {reply}", splines.len());
+            }
+        }
+    }
+
+    /// #32879: a long spline with evenly spaced knots and fit points is drawn through its fit points,
+    /// as a short one is. Knots that never rise are no knots: without fit points the spline is the
+    /// evenly spaced one, split, not thinned.
+    #[test]
+    fn a_long_spline_with_fit_points_uses_them_and_flat_knots_count_as_none() {
+        let n = 601usize;
+        let ctrl: Vec<(f64, f64)> = (0..n).map(|i| (i as f64, f64::from((i % 5) as u32))).collect();
+        let mut even = vec![0.0; 4];
+        even.extend((1..n - 3).map(|i| i as f64));
+        even.extend([(n - 3) as f64; 4]);
+        let fit = "11\n0\n21\n0\n11\n300\n21\n40\n11\n600\n21\n0\n";
+        for knots in [&even[..], &[], &[0.0; 605]] {
+            let entity = format!("{}{fit}", spline_dxf(8, 3, &ctrl, knots, &[]));
+            let mut s = Session::default();
+            s.execute("sketch.insert_dxf", &json!({"text": format!("0\nSECTION\n2\nENTITIES\n{entity}0\nENDSEC\n0\nEOF\n")})).unwrap();
+            let sk = super::sketch_store::read(&s.doc, s.active_sketch.unwrap()).unwrap();
+            let drawn: Vec<(usize, bool)> = sk
+                .curves
+                .iter()
+                .filter_map(
+                    |c| if let solidcraft_sketch::CurveKind::Spline { pts, control, .. } = &c.kind { Some((pts.len(), *control)) } else { None },
+                )
+                .collect();
+            assert_eq!(drawn, vec![(3, false)], "{} knots, the first {:?}: through its 3 fit points", knots.len(), knots.get(4));
+        }
+        let flat = imported_splines(&spline_dxf(8, 3, &ctrl, &[0.0; 605], &[]));
+        assert!(flat.len() >= 2 && flat.iter().all(|sp| sp.2.is_some()), "{} splines", flat.len());
+        assert_eq!(flat.len(), imported_splines(&spline_dxf(8, 3, &ctrl, &[], &[])).len());
+    }
+
+    /// #32879: an INSERT array of a block with a long spline can pass the reader's work limit with
+    /// the spline kept whole and not with it thinned: it is read thinned, with the warning. `zero`
+    /// spacing puts every copy on the same points, so the sketch takes them.
+    #[test]
+    fn a_drawing_only_readable_thinned_is_read_thinned() {
+        let _turn = SKETCH_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ctrl: Vec<(f64, f64)> = (0..1200).map(|i| (f64::from(i), f64::from(i % 7) * 3.0)).collect();
+        let dxf = format!(
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n{}0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nB\n10\n0\n20\n0\n70\n2000\n71\n1\n44\n0\n45\n0\n0\nENDSEC\n0\nEOF\n",
+            spline_dxf(8, 3, &ctrl, &[], &[])
+        );
+        assert!(solidcraft_io::read_dxf(&dxf).is_err() && solidcraft_io::read_dxf_thinned(&dxf).is_ok(), "the case this test is about");
+        let mut s = Session::default();
+        let reply = s.execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap();
+        let warnings = reply["warnings"].to_string();
+        assert!(warnings.contains("could not be read") && warnings.contains("thinned to 500"), "{warnings}");
+        assert!(s.execute("sketch.drawing_bounds", &json!({"text": dxf, "format": "dxf"})).is_ok());
     }
 
     /// #10875: valid knots with weights that are wrong (the wrong count, a zero, a negative one) are no
