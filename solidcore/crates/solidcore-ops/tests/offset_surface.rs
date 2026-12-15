@@ -823,11 +823,10 @@ fn issue_32412_offset_face_ball_pocket_and_cavity_breakthrough() {
         // Direct boolean at the final radius gives the exact target volume (and for
         // non-overlapping caps R <= sqrt(20), verify against the closed form too).
         let want = if r_final * r_final <= 20.0 {
-            let v = 45.0 * 28.0 * 22.0
+            45.0 * 28.0 * 22.0
                 - (4.0 / 3.0 * PI * r_final.powi(3)
                     - cap_vol(r_final, r_final - 2.0)
-                    - cap_vol(r_final, r_final - 4.0));
-            v
+                    - cap_vol(r_final, r_final - 4.0))
         } else {
             let b_ref = make_box([-22.5, -14.0, 0.0], [45.0, 28.0, 22.0]).unwrap();
             let s_ref = make_sphere([9.0, 10.0, 20.0], r_final).unwrap();
@@ -898,6 +897,158 @@ fn issue_32412_offset_face_ball_pocket_and_cavity_breakthrough() {
         let order = body.own_order();
 
         match offset_faces(&body, &order, &cavity_faces, d) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = body.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-4 {
+                        failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: offset_faces failed: {e:?}")),
+        }
+    }
+
+    // Part 3: Additional poses and geometry:
+    // - Pocket breaking out through -Y, +X, and -X sides of the block;
+    // - Asymmetric closed cavity breaking out through only the top face (z = 10);
+    // - Simultaneous untouched closed cavity + breakthrough pocket on the same solid;
+    // - Ball pocket breaking out through a curved cylindrical wall.
+    for (label, center, r0, d) in [
+        ("pocket -Y side", [9.0, -10.0, 20.0], 3.8_f64, -0.4_f64),
+        ("pocket +X side", [18.5, 0.0, 20.0], 3.8_f64, -0.4_f64),
+        ("pocket -X side", [-18.5, 0.0, 20.0], 3.8_f64, -0.4_f64),
+    ] {
+        let r_final = r0 - d;
+        let want = 45.0 * 28.0 * 22.0
+            - (4.0 / 3.0 * PI * r_final.powi(3)
+                - cap_vol(r_final, r_final - 2.0)
+                - cap_vol(r_final, r_final - 4.0));
+        let box_body = make_box([-22.5, -14.0, 0.0], [45.0, 28.0, 22.0]).unwrap();
+        let sphere = make_sphere(center, r0).unwrap();
+        let body = boolean(box_body, sphere, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let body = rt(&body);
+        let pocket_faces = pick::faces(&body, &[[center[0], center[1], center[2] - r0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        match offset_faces(&body, &order, &pocket_faces, d) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = body.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-4 {
+                        failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: offset_faces failed: {e:?}")),
+        }
+    }
+
+    // Single-side asymmetric cavity breakthrough (top z = 10 only; center at z = 6, R 3.8 -> 4.3).
+    {
+        let label = "cavity single-side top";
+        let (r0, d) = (3.8_f64, -0.5_f64);
+        let r_final = r0 - d;
+        let want = 30.0 * 30.0 * 10.0
+            - (4.0 / 3.0 * PI * r_final.powi(3) - cap_vol(r_final, r_final - 4.0));
+        let box_body = make_box([-15.0, -15.0, 0.0], [30.0, 30.0, 10.0]).unwrap();
+        let sphere = make_sphere([0.0, 0.0, 6.0], r0).unwrap();
+        let body = boolean(box_body, sphere, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let body = rt(&body);
+        let cavity_faces = pick::faces(&body, &[[0.0, 0.0, 6.0 - r0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        match offset_faces(&body, &order, &cavity_faces, d) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = body.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-4 {
+                        failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: offset_faces failed: {e:?}")),
+        }
+    }
+
+    // Simultaneous untouched internal closed cavity + breakthrough pocket on the same block.
+    {
+        let label = "untouched cavity + breakthrough pocket";
+        let (r0, d, r_cav) = (3.8_f64, -0.4_f64, 3.0_f64);
+        let r_final = r0 - d;
+        let want = 45.0 * 28.0 * 22.0
+            - (4.0 / 3.0 * PI * r_final.powi(3)
+                - cap_vol(r_final, r_final - 2.0)
+                - cap_vol(r_final, r_final - 4.0))
+            - 4.0 / 3.0 * PI * r_cav.powi(3);
+        let box_body = make_box([-22.5, -14.0, 0.0], [45.0, 28.0, 22.0]).unwrap();
+        let pocket = make_sphere([9.0, 10.0, 20.0], r0).unwrap();
+        let body = boolean(box_body, pocket, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let cav = make_sphere([-10.0, -4.0, 10.0], r_cav).unwrap();
+        let body = boolean(body, cav, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+        let pocket_faces = pick::faces(&body, &[[9.0, 10.0, 20.0 - r0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        match offset_faces(&body, &order, &pocket_faces, d) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = body.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-4 {
+                        failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: offset_faces failed: {e:?}")),
+        }
+    }
+
+    // Ball pocket breaking out through a curved cylindrical wall (R_cyl = 15, H = 20).
+    {
+        let label = "pocket through curved cylinder wall";
+        let (r0, d) = (3.8_f64, -0.4_f64);
+        let r_final = r0 - d;
+        let cyl = make_cylinder([0.0, 0.0, 0.0], 15.0, 20.0).unwrap();
+        let sphere = make_sphere([11.0, 0.0, 18.0], r0).unwrap();
+        let body = boolean(cyl, sphere, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+        let cyl_ref = make_cylinder([0.0, 0.0, 0.0], 15.0, 20.0).unwrap();
+        let sphere_ref = make_sphere([11.0, 0.0, 18.0], r_final).unwrap();
+        let want = boolean(cyl_ref, sphere_ref, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+            .volume(1e-7)
+            .unwrap();
+        let pocket_faces = pick::faces(&body, &[[11.0, 0.0, 18.0 - r0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        match offset_faces(&body, &order, &pocket_faces, d) {
             Ok(()) => {
                 let body = rt(&body);
                 let report = body.check(CheckLevel::All).unwrap();
