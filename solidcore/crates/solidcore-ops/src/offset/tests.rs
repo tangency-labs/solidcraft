@@ -3419,6 +3419,7 @@ fn a_closed_shell_keeps_a_thin_cavity_across_scales_and_away_from_origin() {
         ),
     ] {
         let body = make_box(corner, [a, b, c]).unwrap();
+        let position_bound = 0.25 * body.tolerance().unwrap();
         let wall = c / 2.0 - half_gap;
         let cavity = (a - 2.0 * wall) * (b - 2.0 * wall) * (2.0 * half_gap);
         shelled_closed(&body, wall, a * b * c, cavity, label);
@@ -3433,6 +3434,23 @@ fn a_closed_shell_keeps_a_thin_cavity_across_scales_and_away_from_origin() {
                 .all(|face| matches!(face.surface, solidcore_record::brep::Surface::Plane { .. })),
             "{label}"
         );
+        for x in [wall, a - wall] {
+            for y in [wall, b - wall] {
+                for z in [wall, c - wall] {
+                    let expected = [corner[0] + x, corner[1] + y, corner[2] + z];
+                    assert!(
+                        record.vertices.iter().any(|vertex| {
+                            vertex
+                                .point
+                                .into_iter()
+                                .zip(expected)
+                                .all(|(actual, want)| (actual - want).abs() <= position_bound)
+                        }),
+                        "{label}: no inset vertex at {expected:?}"
+                    );
+                }
+            }
+        }
     }
 }
 
