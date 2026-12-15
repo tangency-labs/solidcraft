@@ -1416,3 +1416,22 @@ fn fillet_preview_retries_certified_after_unretried_fast_refusal() {
         assert!((ok_vol - preview_measure.volume).abs() < 1e-4, "OK {ok_vol} vs preview {}", preview_measure.volume);
     });
 }
+
+/// The cursor is 1.3 mm from B, outside A's 2 * 0.5 + 0.001 mm window.
+/// Its projected foot is only 0.8 mm from B and must not set the ghost observation.
+#[test]
+fn projected_edge_picks_keep_two_body_cursor_ghost_window() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":100,"width":100,"height":100,"corner":[0,0,0],"body_name":"A"}));
+    run(&mut s, "solid.box", json!({"length":100,"width":100,"height":100,"corner":[0.8,-100,0],"body_name":"B","operation":"new"}));
+    let p = json!({"edges":[[-0.5,0,50],[100.8,-100,50]],"radius":1,"distance":1});
+    for cmd in ["solid.fillet", "solid.chamfer", "solid.dogbone"] {
+        assert!(edge_points_before(&s, &p, cmd).is_ok(), "main accepts {cmd}");
+        let picks = super::edge_points(&s, &p, cmd).unwrap();
+        assert_eq!(picks.body, None);
+        assert_eq!(picks.points.len(), 2);
+        // A's vertical edge has x=y=0; B's pick is already on its vertical edge.
+        assert!(picks.points[0].dist(Vec3::new(0.0, 0.0, 50.0)) < 1e-6);
+        assert_eq!(picks.points[1], Vec3::new(100.8, -100.0, 50.0));
+    }
+}

@@ -3682,7 +3682,8 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
                 (resolved.edge == edge && resolved.verified && resolved.on_point).then_some(foot)
             })
             .unwrap_or(hit.q);
-        found.push((row.body, row.name.clone(), point, shown, hit.d));
+        // The ghost window comes from the cursor distance, so test that same cursor.
+        found.push((row.body, row.name.clone(), hit.q, shown, hit.d));
         out.push(point);
     }
     if given.is_some() {
