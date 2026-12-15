@@ -834,10 +834,11 @@ stitch:
    offset minus the input, by the manifold boolean configured with the input's tolerance and 20°
    (`configure_operands`).
 
-When a sealed planar inset has a short edge within its ends' combined tolerances, the piecewise
-merge can identify two corners on opposite sides of the cavity. `piecewise_merge` stitches the
-inset directly if it has one planar patch per original face. It builds any missing UV trims on a
-private copy of the inset. Lifting the straight UV trims onto each plane gives a boundary hull.
+When a sealed planar inset has a short edge within the combined tolerances of the edge and its
+ends, the piecewise merge can identify two corners on opposite sides of the cavity.
+`piecewise_merge` stitches the inset directly if it has one planar patch per original face. It
+builds any missing UV trims on a private copy of the inset. Lifting the straight UV trims onto
+each plane gives a boundary hull.
 Each pair is disjoint at the body's tolerance or has one matching mated edge with the rest of each
 loop clear of the intersection. The stitch uses the certified copy and keeps the established edge
 ends when their separation exceeds its stitch tolerance.
