@@ -1682,12 +1682,9 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
             frames.placed_move(&target, &tool, p.model.combine_tool_move(&p.doc, id)?)
         });
     }
-    // A plugin run's new bodies in the colours Run gives them (#19707).
-    let plugin = cmds.iter().all(|(command, _)| command == "plugin.run");
-    let mut looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
-    for name in lit.iter().filter(|name| p.before.body(name).is_some()) {
-        looks.insert(name.clone(), colors.selected);
-    }
+    // (A plugin run never comes here: `world_preview` draws it, [`build_plugin_run`].)
+    let looks: HashMap<String, [u8; 4]> =
+        lit.iter().filter(|name| p.before.body(name).is_some()).map(|name| (name.clone(), colors.selected)).collect();
     let kept = kept_template(cmds);
     let mut b = match guard(&|| {
         let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks);
@@ -2218,6 +2215,12 @@ pub fn build(before: &ModelState, after: &ModelState, c: Colors) -> Built {
     build_as(before, after, c, None, &HashMap::new())
 }
 
+/// [`build`] of a plugin run's preview: the bodies the run makes are drawn as Run leaves them,
+/// in their own colours and see-through where they are ([`new_body_looks`]).
+pub(crate) fn build_plugin_run(p: &solidcraft_engine::Preview, c: Colors) -> Built {
+    build_as(&p.before, &p.after, c, None, &new_body_looks(p))
+}
+
 /// [`build`], or as a combine shows its result: in the selected colour (with any piece a cut or
 /// intersect splits off its target), never tinted, and nothing drawn through the bodies. A join
 /// shows the joined body alone; a cut, its tools whole as red ghosts (a kept tool too, the
@@ -2226,21 +2229,26 @@ fn build_as(before: &ModelState, after: &ModelState, c: Colors, combine: Option<
     build_scene(before, after, c, combine, false, looks)
 }
 
-/// The colour each body the previewed commands make has once they are applied (its look,
+/// The colour and opacity each new body has once the previewed commands are applied (its look,
 /// material or imported colour), by name: a plugin's live preview shows them as Run will
-/// (#19707). Bodies without one keep the New Body colour.
+/// (#19707), a see-through one at the alpha the viewport draws it with (#33150). Bodies without
+/// a colour keep the New Body colour.
 fn new_body_looks(p: &solidcraft_engine::Preview) -> HashMap<String, [u8; 4]> {
-    let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
     p.after
         .bodies
         .iter()
         .filter(|b| p.before.body(&b.name).is_none())
-        .filter_map(|b| p.doc.body_color(b).map(|[r, g, bl]| (b.name.clone(), [to8(r), to8(g), to8(bl), 255])))
+        .filter_map(|b| {
+            let look = p.doc.model_display_look(b)?;
+            let [r, g, blue] = look.color;
+            Some((b.name.clone(), [r, g, blue, crate::viewport::glass_alpha(look.opacity, 1.0)]))
+        })
         .collect()
 }
 
 /// `looks`: a body's colour by name, in place of the New Body colour for a body the commands
-/// make, or of the body colour for one they change.
+/// make, or of the body colour for one they change. A new body whose colour is not opaque is
+/// drawn see-through.
 fn build_scene(
     before: &ModelState,
     after: &ModelState,
@@ -2353,17 +2361,17 @@ fn build_scene(
         {
             outlines.push((k.target.clone(), am.clone()));
         }
-        let kept = if picked.is_some() {
-            selected
+        // See-through: a new body in a look of its own that is (a plugin's translucent stock
+        // around the part, #33150), and with Ghost Frame Members the ones in the New Body colour.
+        let (kept, glass) = if picked.is_some() {
+            (selected, false)
         } else if let Some(look) = looks.get(&a.name) {
-            sc.color(*look)
+            (sc.color(*look), old.is_none() && look[3] < 255)
         } else if old.is_some() {
-            body_color
+            (body_color, false)
         } else {
-            new_body
+            (new_body, c.glass_new)
         };
-        // See-through (Ghost Frame Members) only where the body is drawn in the New Body colour.
-        let glass = picked.is_none() && old.is_none() && c.glass_new;
         for (t, f) in am.triangles.iter().zip(&am.tri_face) {
             let new = new_face.get(*f as usize).copied().unwrap_or(false);
             let col = if new && cut {
@@ -4368,6 +4376,34 @@ mod tests {
         assert!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, colors().new_body) > 0, "the text in the New Body colour");
         let b = compute(&s, &cmds, colors()).unwrap();
         assert_eq!(count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, green), 0, "not a plugin run: the New Body colour");
+    }
+
+    /// A new body with a see-through look is drawn see-through, at the alpha the viewport gives
+    /// that opacity (#33150: translucent stock around a part hid the part). The opaque new body
+    /// beside it stays opaque, and the part inside is left to the model scene.
+    #[test]
+    fn a_see_through_new_body_is_drawn_see_through_beside_opaque_ones() {
+        let s = session_of(&[("solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Part"}))]);
+        let cmds = [
+            ("solid.box".to_owned(), json!({"corner": [-3, -3, -3], "length": 36, "width": 26, "height": 16, "body_name": "Stock"})),
+            ("appearance.assign".to_owned(), json!({"bodies": ["Stock"], "color": "#f59e0b", "opacity": 0.35})),
+            ("solid.box".to_owned(), json!({"corner": [40, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Stop"})),
+            ("appearance.assign".to_owned(), json!({"bodies": ["Stop"], "color": "#228b22"})),
+        ];
+        let p = s.preview_world(&cmds).unwrap();
+        let looks = new_body_looks(&p);
+        let b = build_as(&p.before, &p.after, colors(), None, &looks);
+        assert!(b.replaced.is_empty(), "the part inside the stock remains in the model scene");
+        assert!(!looks.contains_key("Part"));
+        let vertices = |bytes: &[u8], color| count(&b.scene, bytes, crate::gpu::TRI_SIZE, color);
+        let stock = [245, 158, 11, 89]; // 0.35 × 255 = 89.25, rounded as the viewport does.
+        let stop = [34, 139, 34, 255];
+        assert_eq!(looks["Stock"], stock);
+        assert!(vertices(&b.scene.glass, stock) > 0);
+        assert_eq!(vertices(&b.scene.tris, stock), 0);
+        assert!(vertices(&b.scene.tris, stop) > 0);
+        assert_eq!(vertices(&b.scene.glass, stop), 0);
+        assert!(b.scene.ghost.is_empty() && b.scene.xray.is_empty());
     }
 
     fn session_of(cmds: &[(&str, Value)]) -> Session {
