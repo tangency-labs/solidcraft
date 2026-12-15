@@ -24,7 +24,7 @@ use crate::math::det;
 use std::collections::BinaryHeap;
 
 use crate::blend::fillet_section::certificate::{
-    curve_derivs_over, nurbs_partials_over_box, NurbsCurve,
+    curve_derivs_over, nurbs_partials_over_box_about, nurbs_partials_over_box_centred, NurbsCurve,
 };
 use crate::blend::fillet_section::interval::{round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
@@ -411,15 +411,24 @@ impl Side {
             .ok_or_else(|| invalid("a trim curve has no point"))?;
         let (u, v) = (clamped(p.x, self.u), clamped(p.y, self.v));
         let n = if let Some(c) = self.centre {
-            let partials = nurbs_partials_over_box(&self.net, u.lo, u.hi, v.lo, v.hi, 0, 0)?;
-            let s = partials.at(0, 0);
-            V3 {
-                x: s.x - Ivl::from(c.x),
-                y: s.y - Ivl::from(c.y),
-                z: s.z - Ivl::from(c.z),
-            }
+            // `S - c` taken about `c` before the rational quotient avoids coordinate
+            // amplification on a sphere far from the origin.
+            let partials = nurbs_partials_over_box_about(
+                &self.net,
+                u.lo,
+                u.hi,
+                v.lo,
+                v.hi,
+                0,
+                0,
+                [c.x, c.y, c.z],
+            )?;
+            partials.at(0, 0)
         } else {
-            let partials = nurbs_partials_over_box(&self.net, u.lo, u.hi, v.lo, v.hi, 1, 0)?;
+            // Centre each rational piece about its own middle before the quotient so
+            // `S_u` and `S_v` stay narrow far from the origin (#29954).
+            let partials =
+                nurbs_partials_over_box_centred(&self.net, u.lo, u.hi, v.lo, v.hi, 1, 0)?;
             cross(partials.at(1, 0), partials.at(0, 1))
         };
         let s = Ivl::from(self.sign);
@@ -913,6 +922,32 @@ mod tests {
             }
             rims += 1;
             assert!(w.wedge >= right && w.wedge - right < 1e-6, "{e:?}: {w:?}");
+        }
+        assert_eq!(rims, 2);
+    }
+
+    /// #29954: a cylinder standing far from the origin in both X and Y (`(100000, -200000, 50000)`)
+    /// keeps a tight right-angle `widest_wedge_bound` on both rims instead of blowing up to `PI`
+    /// from unshifted rational-quotient interval width.
+    #[test]
+    fn a_cylinder_far_from_origin_in_x_and_y_keeps_a_right_angle_widest_wedge() {
+        let mut k = Kernel::default();
+        let mut b =
+            create_cylinder(&mut k, Vec3::new(100000.0, -200000.0, 50000.0), 20.0, 30.0).unwrap();
+        let right = 0.5 * crate::math::PI;
+        let mut rims = 0;
+        for e in b.edge_list().to_vec() {
+            let Ok(w) = widest_wedge_bound(&k, &mut b, e, 1e-6) else {
+                continue;
+            };
+            if (wedge_at_middle(&k, &mut b, e).unwrap() - right).abs() > 1e-9 {
+                continue;
+            }
+            rims += 1;
+            assert!(
+                w.wedge >= right && w.wedge - right < 1e-5,
+                "{e:?}: widest_wedge_bound blew up: {w:?}"
+            );
         }
         assert_eq!(rims, 2);
     }

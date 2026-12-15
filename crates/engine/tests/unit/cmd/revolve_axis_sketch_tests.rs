@@ -3,6 +3,7 @@
 //! `{sketch, curve}` names the owning sketch; the axis is resolved there and follows it when that
 //! sketch is edited. A bare id keeps resolving in the profile sketch, as saved designs replay.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -189,7 +190,7 @@ fn revolve_axis_follows_the_owning_sketch_when_it_is_edited() {
     // Move AxisSketch's line to x = 5: the profile spans x 10…20, so the ring becomes
     // π · (15² − 5²) · 10 about the moved axis.
     run(&mut s, "parameters.change", json!({"name": "ax", "expression": "5 mm"}));
-    let expected = PI * (15.0f64.powi(2) - 5.0f64.powi(2)) * 10.0;
+    let expected = PI * (15.0f64.det_powi(2) - 5.0f64.det_powi(2)) * 10.0;
     assert!(rel(volume(&mut s), expected) < 1e-4, "followed the moved axis: {} want {expected}", volume(&mut s));
 }
 

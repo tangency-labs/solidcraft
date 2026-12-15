@@ -16,12 +16,15 @@ The skills for working on SolidCraft's code (contributing, PRs, tests, layers, U
 | [`solidcraft-modeling`](solidcraft-modeling/SKILL.md) | builds a new part (enclosure, bracket, plate, flange, …) |
 | [`solidcraft-sheetmetal`](solidcraft-sheetmetal/SKILL.md) | builds or changes a sheet metal part: base, edge and contour flanges, segments, hem, fold, unfold, flat pattern, DXF and bend table, and turns a request in words into flange parameters |
 | [`solidcraft-editing`](solidcraft-editing/SKILL.md) | changes, fixes or extends an existing design |
-| [`solidcraft-checking`](solidcraft-checking/SKILL.md) | builds, changes or ports a design, next to the two above: parameter ranges, every allowed value, exact STEP comparison, regression tests, designs kept in git |
+| [`solidcraft-checking`](solidcraft-checking/SKILL.md) | builds, changes or ports a design, next to the two above: the build, check, fix loop (checks written first, the analysis command for each, a worked engine and robot arm in `reference/check-loop.md`), parameter ranges, every allowed value, exact STEP comparison, regression tests, designs kept in git |
 | [`solidcraft-mechanisms`](solidcraft-mechanisms/SKILL.md) | builds, drives or animates an assembly: components, joints, motion links, closed loops such as actuators, contact sets, motion studies |
 | [`solidcraft-plugins`](solidcraft-plugins/SKILL.md) | authors, packages or tests a command plugin or importer, including its manifest, permissions and budgets |
 | [`solidcraft-reporting`](solidcraft-reporting/SKILL.md) | hears that something went wrong (a crash, a failed command, a wrong shape or number, a hang): reproduces it in a fresh design, shrinks it to a minimal script and writes the bug report |
 
+Tool names: by default `solidcraft-cli mcp` lists `find_commands`, `call_command`, `batch`, `inspect_design`, `measure`, `body_topology`, `screenshot`, `pending` and `skill_reference` (`--all-tools` or `SOLIDCRAFT_MCP_ALL_TOOLS=1` also lists `list_commands`, `describe_command`, `execute`, `new_design`, `open`, `save`, `export` and the others, and they answer by name either way). The skills use the default names: `call_command {"id":"file.new"}`, `doc.open`, `file.save` and `file.export` stand in for the tools `new_design`, `open`, `save` and `export`. Servers older than the one that added `call_command` and `find_commands` list only the tools by name (`open`, `save`, `execute` and so on): use those names there. Checked against `crates/mcp/src/tools.rs` (`CORE_TOOLS`) and `crates/mcp/src/options.rs`.
+
 The modelling skills teach the agent to:
+- write down the checks the result must pass before building, then build, check, fix and repeat until they pass
 - plan the part as numbers
 - build it in a few `batch` calls with parametric positions
 - verify every stage with `measure` against values it computed itself

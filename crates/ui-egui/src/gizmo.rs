@@ -8,6 +8,7 @@
 //! applies it to the values it had when the drag started: [`ring_order`] says how a turn goes on
 //! top of the angles.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
@@ -160,7 +161,7 @@ pub fn handle_point(name: &str, by: Vec3, turn: f64) -> Option<Vec3> {
             let i = axis(&r[1..])?;
             let (e1, e2) = Triad { center: c, translate: true, rotate: true, frame, axes: [true; 3], rings: [true; 3] }.basis(i);
             let th = turn.to_radians();
-            return Some(c + (e1 * th.cos() + e2 * th.sin()) * (RING * l) + by);
+            return Some(c + (e1 * th.det_cos() + e2 * th.det_sin()) * (RING * l) + by);
         }
         a => c + frame[axis(a)?] * (0.75 * l),
     };
@@ -178,7 +179,7 @@ pub(crate) fn ring_grip(proj: &Proj, t: &Triad, ring: usize) -> Option<f64> {
     let (e1, e2) = t.basis(ring);
     (0..72).map(|k| f64::from(k) * 5.0).find(|a| {
         let th = a.to_radians();
-        proj.to_screen(t.center + (e1 * th.cos() + e2 * th.sin()) * (RING * l)).is_some_and(|p| hit(&sh, p) == Some(Handle::Ring(ring)))
+        proj.to_screen(t.center + (e1 * th.det_cos() + e2 * th.det_sin()) * (RING * l)).is_some_and(|p| hit(&sh, p) == Some(Handle::Ring(ring)))
     })
 }
 
@@ -274,7 +275,7 @@ fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
             let (e1, e2) = t.basis(i);
             let pts: Vec<Pos2> = (0..=64)
                 .map(|k| k as f64 / 64.0 * std::f64::consts::TAU)
-                .filter_map(|th| proj.to_screen(c + (e1 * th.cos() + e2 * th.sin()) * (RING * l)))
+                .filter_map(|th| proj.to_screen(c + (e1 * th.det_cos() + e2 * th.det_sin()) * (RING * l)))
                 .collect();
             if pts.len() > 2 {
                 s.rings.push((i, pts));
@@ -606,7 +607,7 @@ fn arrow(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32, hot: bool) {
 
 /// A 3×3 rotation (rows) about a unit axis.
 pub fn rotation(axis: Vec3, angle: f64) -> [[f64; 3]; 3] {
-    let (c, s) = (angle.cos(), angle.sin());
+    let (c, s) = (angle.det_cos(), angle.det_sin());
     let t = 1.0 - c;
     let (x, y, z) = (axis.x, axis.y, axis.z);
     [
@@ -669,7 +670,7 @@ pub fn ring_order(angles: [f64; 3], order: [usize; 3], ring: usize) -> Option<[u
 /// The axis and angle of a rotation (angle 0 for none).
 pub fn axis_angle(m: &[[f64; 3]; 3]) -> (Vec3, f64) {
     let tr = m[0][0] + m[1][1] + m[2][2];
-    let angle = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
+    let angle = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).det_acos();
     if angle < 1e-12 {
         return (Vec3::Z, 0.0);
     }

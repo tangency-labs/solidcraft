@@ -1,5 +1,6 @@
 //! Overhang measurements from a body's trimmed CAD surfaces.
 
+use cad_geom::det::DetMath;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -101,12 +102,12 @@ struct Cut {
 impl Cut {
     fn angle(self, normal: [f64; 3]) -> f64 {
         let n = Vec3::new(normal[0], normal[1], normal[2]);
-        (-n.dot(self.direction)).atan2(n.cross(self.direction).len())
+        (-n.dot(self.direction)).det_atan2(n.cross(self.direction).len())
     }
 }
 
 fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option<FaceReport>, ()> {
-    let bounds = body.face_normal_angle_interval(face, cut.direction).ok().flatten();
+    let bounds = body.face_normal_angle_interval_on_rounds(face, cut.direction).ok().flatten();
     if bounds.is_some_and(|[_, high]| high <= std::f64::consts::FRAC_PI_2 + cut.limit + ANGLE_ROUNDOFF) {
         return Ok(None);
     }
@@ -120,7 +121,7 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
         && let Some(FaceSurface::Cylinder { axis, .. }) = face_surface(body, face)
     {
         let axis = axis.vec();
-        let tilt = axis.cross(cut.direction).len().atan2(axis.dot(cut.direction).abs());
+        let tilt = axis.cross(cut.direction).len().det_atan2(axis.dot(cut.direction).abs());
         if tilt <= cut.limit + ANGLE_ROUNDOFF {
             return Ok(None);
         }
@@ -166,7 +167,7 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
                 Some(line_area)
             })?
         };
-        // A face reaches here only when `face_normal_angle_interval` did not prove it
+        // A face reaches here only when `face_normal_angle_interval_on_rounds` did not prove it
         // overhang-free. Keep a zero quadrature estimate in `unchecked_faces` rather than
         // classifying an unproved face as clean.
         if !(area.is_finite() && area > 0.0) {
@@ -627,6 +628,7 @@ fn find_v_crossing(eval_at: &mut impl FnMut(f64) -> Option<Eval>, mut a: (f64, E
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use solidcraft_kernel::{BoolOp, boolean, box_solid, cylinder, extrude, fillet, transform_matrix};
     use solidcraft_math::{Loop2, Plane, Region2, Seg2, Vec2, Vec2Geom};
 
@@ -638,7 +640,7 @@ mod tests {
     fn angle_limit_and_optional_allowance_are_inclusive() -> Result<()> {
         let base = box_solid(Vec3::ZERO, Vec3::new(12.0, 10.0, 8.0))?;
         for (slope, tolerance, expected) in [(45.0_f64, 0.0, 0), (45.01, 0.0, 1), (45.01, 0.05, 0), (45.05, 0.05, 0), (45.06, 0.05, 1)] {
-            let (s, c) = slope.to_radians().sin_cos();
+            let (s, c) = slope.to_radians().det_sin_cos();
             let body = transform_matrix(&base, [[1.0, 0.0, 0.0, 0.0], [0.0, c, s, 0.0], [0.0, -s, c, 0.0], [0.0, 0.0, 5.0, 1.0]])?;
             let report = report_body(&body, Settings { angle_tolerance_deg: tolerance, ..DEFAULTS }, 0.0)?;
             assert!(report.unchecked_faces.is_empty(), "{report:?}");
@@ -675,13 +677,31 @@ mod tests {
         assert!(block.face_plane_normal(row.face)?.is_none(), "expected a curved face: {row:?}");
         // Half the quarter-round is steeper than 45°. The plate band removes the arc
         // within radius * (1 - cos(angle)) of the contact point.
-        let plate_angle = (1.0 - PLATE_TOLERANCE_MM / radius).acos();
+        let plate_angle = (1.0 - PLATE_TOLERANCE_MM / radius).det_acos();
         let expected = width * radius * (std::f64::consts::FRAC_PI_4 - plate_angle);
         assert!((row.area_mm2 - expected).abs() < 0.1, "{row:?}, expected {expected}");
 
         let up = report_body(&block, DEFAULTS, bounds.min.z)?;
         assert!(up.faces.is_empty(), "{up:?}");
         assert!(up.unchecked_faces.is_empty(), "{up:?}");
+        Ok(())
+    }
+
+    /// #31821: the round on a cylinder's top rim is a whole turn of a torus, whose normals all
+    /// point level or up. It is checked and clear; the same round on the bottom rim is measured.
+    #[test]
+    fn a_round_on_a_cylinders_top_rim_is_checked_and_the_bottom_rims_is_measured() -> Result<()> {
+        let disc = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 10.0)?;
+        let top = fillet(&disc, &[Vec3::new(10.0, 0.0, 10.0)], 2.0)?;
+        let up = report_body(&top, Settings { angle_tolerance_deg: 0.05, ..DEFAULTS }, 0.0)?;
+        assert!(up.unchecked_faces.is_empty(), "{up:?}");
+        assert!(up.faces.is_empty(), "{up:?}");
+
+        let bottom = fillet(&disc, &[Vec3::new(10.0, 0.0, 0.0)], 2.0)?;
+        let under = report_body(&bottom, Settings { angle_tolerance_deg: 0.05, ..DEFAULTS }, 0.0)?;
+        assert!(under.unchecked_faces.is_empty(), "{under:?}");
+        let [row] = under.faces.as_slice() else { panic!("expected the round alone in {under:?}") };
+        assert!((row.area_mm2 - 85.208).abs() < 0.01, "{row:?}");
         Ok(())
     }
 
@@ -697,7 +717,7 @@ mod tests {
         let bend = boolean(&tube, &quadrant, BoolOp::Intersect)?.expect("quarter tube");
 
         let inner_area = inner_radius * length * std::f64::consts::FRAC_PI_4;
-        let plate_angle = (1.0 - PLATE_TOLERANCE_MM / outer_radius).acos();
+        let plate_angle = (1.0 - PLATE_TOLERANCE_MM / outer_radius).det_acos();
         let outer_area = outer_radius * length * (std::f64::consts::FRAC_PI_4 - plate_angle);
         for (direction, plate_level, count, expected_area) in
             [(Vec3::Z, 0.0, 1, inner_area), (Vec3::Y, 0.0, 2, inner_area), (-Vec3::Z, -outer_radius, 1, outer_area)]
@@ -713,7 +733,7 @@ mod tests {
 
     #[test]
     fn area_integration_excludes_a_hole_in_a_tilted_face() -> Result<()> {
-        let (s, c) = 30.0_f64.to_radians().sin_cos();
+        let (s, c) = 30.0_f64.to_radians().det_sin_cos();
         let plane = Plane { origin: Vec3::new(0.0, 0.0, 5.0), x: Vec3::X, y: Vec3::new(0.0, c, s) };
         let corners = [Vec2::new(-5.0, -5.0), Vec2::new(5.0, -5.0), Vec2::new(5.0, 5.0), Vec2::new(-5.0, 5.0)];
         let region = Region2 {
@@ -779,16 +799,16 @@ mod tests {
         let k = ripples * std::f64::consts::PI / 40.0;
         for iy in 0..n_sec {
             let y = -5.0 + 50.0 * (iy as f64 / (n_sec - 1) as f64);
-            let sy = (k * y).sin();
+            let sy = (k * y).det_sin();
             let mut segs = Vec::new();
             let dx = 50.0 / n_spans as f64;
             for ix in 0..n_spans {
                 let x0 = -5.0 + dx * ix as f64;
                 let x1 = x0 + dx;
-                let z0 = 12.0 + amplitude * (k * x0).sin() * sy;
-                let z1 = 12.0 + amplitude * (k * x1).sin() * sy;
-                let dz0 = amplitude * k * (k * x0).cos() * sy;
-                let dz1 = amplitude * k * (k * x1).cos() * sy;
+                let z0 = 12.0 + amplitude * (k * x0).det_sin() * sy;
+                let z1 = 12.0 + amplitude * (k * x1).det_sin() * sy;
+                let dz0 = amplitude * k * (k * x0).det_cos() * sy;
+                let dz1 = amplitude * k * (k * x1).det_cos() * sy;
                 segs.push(Seg2::Cubic {
                     p0: Vec2::new(x0, z0),
                     p1: Vec2::new(x0 + dx / 3.0, z0 + dz0 * dx / 3.0),

@@ -8,6 +8,7 @@
 //! A unit-less final result takes the expected unit (`2` for an inch parameter is 2 in).
 //! Trigonometric functions take an angle; a unit-less argument is read as degrees.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use crate::DocError;
@@ -915,10 +916,79 @@ pub fn is_literal(s: &str) -> bool {
 
 /// Is the expression a bare number without a unit, like `20`, `-1.5` or `2,5`? A leading `=` only marks
 /// a formula (#4681), so `=20` is the same bare number.
+/// Whether `e` reads a bare number as a length (`w - 0.15`, not `0.5 * Thickness`): its value
+/// changes with the unit such numbers are read in. One that doesn't evaluate (an empty one) reads none.
+pub fn reads_bare_length(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> bool {
+    if is_literal(e) {
+        return false;
+    }
+    let at = |len: f64| eval_with_defaults(e, lookup, Defaults { len, ..Defaults::default() }).map(|v| v.v);
+    matches!((at(1.0), at(2.0)), (Ok(a), Ok(b)) if a != b)
+}
+
 pub fn is_bare_number(s: &str) -> bool {
     // One number token, as the lexer reads it, so a decimal comma (`2,5`) and a mixed number
     // (`2 1/8`) count like `2.5` and `2.125`.
     is_literal(s) && lex(s).is_ok_and(|toks| matches!(toks.as_slice(), [Tok::Num(_)] | [Tok::Op('-' | '+'), Tok::Num(_)]))
+}
+
+/// The millimetres a bare length is in each unit a design can be in (`document.units`).
+const DESIGN_UNIT_SCALES: [f64; 5] = [1.0, 10.0, 1000.0, INCH_MM, FOOT_MM];
+
+/// `s` with `unit` written after each bare number that is added to or taken from something
+/// (`w + 1` as `w + 1 mm`), so that it keeps the length it has when a design's units read a bare
+/// number as another unit. A number that scales (`2 * w`, `w * -2`) is left alone. `None` when
+/// a bare number would stay that neither scales nor got the unit (`max(w, 1)`), and unless the
+/// result reads the same in every unit a design can be in, as `s` does with a bare number read
+/// as `scale` millimetres.
+pub fn with_unit_on_added_numbers(s: &str, unit: &str, scale: f64, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<String> {
+    let spans = lex_spans(s).ok()?;
+    let token = |k: usize| spans.get(k).map(|x| &x.0);
+    let additive = |t: Option<&Tok>| matches!(t, Some(Tok::Op('+' | '-')));
+    let scaling = |t: Option<&Tok>| matches!(t, Some(Tok::Op('*' | '/' | '^')));
+    let edge = |t: Option<&Tok>, close: bool| match t {
+        None => true,
+        Some(Tok::Op('+' | '-')) => true,
+        Some(Tok::Op(c)) => *c == if close { ')' } else { '(' },
+        _ => false,
+    };
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut last = 0;
+    for (i, (t, _, end)) in spans.iter().enumerate() {
+        // A number with its unit (`1 mm`) keeps it.
+        if !matches!(t, Tok::Num(_)) || matches!(token(i + 1), Some(Tok::Id(id)) if unit_info(id).is_some()) {
+            continue;
+        }
+        // The token before the number, past a sign of its own (`w * -2`).
+        let mut k = i.checked_sub(1);
+        while let Some(j) = k
+            && additive(token(j))
+            && j.checked_sub(1).is_some_and(|b| scaling(token(b)))
+        {
+            k = j.checked_sub(1);
+        }
+        let prev = k.and_then(token);
+        let next = token(i + 1);
+        if (additive(prev) || additive(next)) && edge(prev, false) && edge(next, true) {
+            out.push_str(s.get(last..*end)?);
+            out.push(' ');
+            out.push_str(unit);
+            last = *end;
+        } else if !(scaling(prev) || scaling(next)) {
+            return None;
+        }
+    }
+    if last == 0 {
+        return None;
+    }
+    out.push_str(s.get(last..)?);
+    let read = |e: &str, len: f64| {
+        let d = Defaults { len, ..Defaults::default() };
+        eval_with_defaults(e, lookup, d).and_then(|v| v.to_kind_in(Kind::Length, d)).ok()
+    };
+    let was = read(s, scale)?;
+    let same = |x: f64| x.is_finite() && (x - was).abs() <= 1e-9 * was.abs().max(1.0);
+    DESIGN_UNIT_SCALES.iter().all(|len| read(&out, *len).is_some_and(same)).then_some(out)
 }
 
 /// Is `s` shaped like a parameter name: a letter or `_`, then letters, digits and `_`? The shape
@@ -940,6 +1010,13 @@ pub fn definition(s: &str) -> Option<(&str, &str)> {
     let name = name.strip_prefix('#').unwrap_or(name);
     // `w == 3` is not a definition: a second `=` would read as a formula marker (#4681).
     (is_name_shaped(name) && !rhs.starts_with('=')).then_some((name, rhs))
+}
+
+/// The expression without the `=` that may mark it as a formula (#4681): `=w / 2` is `w / 2`.
+/// The marker is read only at the start, so text that puts an expression inside a larger one
+/// (`-(…)`, `(…) / 2`) puts this in.
+pub fn without_formula_marker(s: &str) -> &str {
+    s.trim_start().strip_prefix('=').unwrap_or(s)
 }
 
 /// The length unit of a design with these units: `mm` unless they name another length unit.
@@ -1261,7 +1338,7 @@ fn pow(base: Value, e: Value) -> Result<Value, DocError> {
     if !base.unitless() && k == 0 && n != 0.0 {
         return Err(DocError::Expr("a value with units needs a small whole-number exponent".into()));
     }
-    Ok(Value::with_dims(base.v.powf(n), combine(base.dims(), [k; 3], i8::checked_mul)?))
+    Ok(Value::with_dims(base.v.det_powf(n), combine(base.dims(), [k; 3], i8::checked_mul)?))
 }
 
 /// The whole number of quarter turns an angle in radians is, if it is one up to rounding: `90 deg`
@@ -1301,14 +1378,14 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             let a = rad(one()?)?;
             Value::num(match quarter_turns(a) {
                 Some(n) => [0.0, 1.0, 0.0, -1.0][n.rem_euclid(4) as usize],
-                None => a.sin(),
+                None => a.det_sin(),
             })
         }
         "cos" => {
             let a = rad(one()?)?;
             Value::num(match quarter_turns(a) {
                 Some(n) => [1.0, 0.0, -1.0, 0.0][n.rem_euclid(4) as usize],
-                None => a.cos(),
+                None => a.det_cos(),
             })
         }
         "tan" => {
@@ -1316,7 +1393,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             // Only a half turn is exact: the tangent of an odd quarter turn is not a number.
             Value::num(match quarter_turns(a) {
                 Some(n) if n % 2 == 0 => 0.0,
-                _ => a.tan(),
+                _ => a.det_tan(),
             })
         }
         "asin" | "acos" => {
@@ -1324,16 +1401,16 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             if !(-1.0..=1.0).contains(&x) {
                 return Err(DocError::Expr(format!("`{f}` needs a number between -1 and 1")));
             }
-            Value::angle(if f == "asin" { x.asin() } else { x.acos() })
+            Value::angle(if f == "asin" { x.det_asin() } else { x.det_acos() })
         }
-        "atan" => Value::angle(num(one()?)?.atan()),
+        "atan" => Value::angle(num(one()?)?.det_atan()),
         "atan2" => {
             let (y, x) = two()?;
             let (y, x) = same(y, x)?;
             if !y.same_dims(&x) {
                 return Err(DocError::Expr("`atan2` needs two values with the same units".into()));
             }
-            Value::angle(y.v.atan2(x.v))
+            Value::angle(y.v.det_atan2(x.v))
         }
         "sqrt" => {
             let a = one()?;
@@ -1373,31 +1450,31 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             };
             unit_fn(r * if scale != 0.0 { scale } else { 1.0 }, a)
         }
-        "exp" => Value::num(num(one()?)?.exp()),
-        "sinh" => Value::num(num(one()?)?.sinh()),
-        "cosh" => Value::num(num(one()?)?.cosh()),
-        "tanh" => Value::num(num(one()?)?.tanh()),
-        "asinh" => Value::num(num(one()?)?.asinh()),
+        "exp" => Value::num(num(one()?)?.det_exp()),
+        "sinh" => Value::num(num(one()?)?.det_sinh()),
+        "cosh" => Value::num(num(one()?)?.det_cosh()),
+        "tanh" => Value::num(num(one()?)?.det_tanh()),
+        "asinh" => Value::num(num(one()?)?.det_asinh()),
         "acosh" => {
             let x = num(one()?)?;
             if !(x >= 1.0) {
                 return Err(DocError::Expr("`acosh` needs a number of at least 1".into()));
             }
-            Value::num(x.acosh())
+            Value::num(x.det_acosh())
         }
         "atanh" => {
             let x = num(one()?)?;
             if !(x > -1.0 && x < 1.0) {
                 return Err(DocError::Expr("`atanh` needs a number between -1 and 1, both excluded".into()));
             }
-            Value::num(x.atanh())
+            Value::num(x.det_atanh())
         }
         "ln" | "log" | "log10" => {
             let x = num(one()?)?;
             if x <= 0.0 {
                 return Err(DocError::Expr(format!("`{f}` needs a positive number")));
             }
-            Value::num(if f == "ln" { x.ln() } else { x.log10() })
+            Value::num(if f == "ln" { x.det_ln() } else { x.det_log10() })
         }
         "hypot" => {
             let (a, b) = two()?;
@@ -1405,7 +1482,7 @@ fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
             if !a.same_dims(&b) {
                 return Err(DocError::Expr("`hypot` needs two values with the same units".into()));
             }
-            unit_fn(a.v.hypot(b.v), a)
+            unit_fn(a.v.det_hypot(b.v), a)
         }
         "pow" => {
             let (a, b) = two()?;
@@ -1544,6 +1621,8 @@ pub struct ParamDef {
 /// name. Circular references are reported with their path (`a → b → a`). `doc_len` is the
 /// document's length unit in mm (bare numbers of unit-less-unit parameters next to lengths).
 pub fn eval_params(params: &[ParamDef], doc_len: f64) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
+    #[cfg(test)]
+    crate::param_lookup_tests::count_definitions(params.len());
     // Each command evaluates the design's parameters (every named feature input is one) several
     // times over, mostly unchanged: the last few results are kept (per thread) for the same
     // definitions, compared in full.
@@ -1627,12 +1706,53 @@ fn eval_params_uncached(params: &[ParamDef], doc_len: f64) -> (BTreeMap<String, 
     eval_params_uncached_with(params, BTreeMap::new(), BTreeMap::new(), doc_len)
 }
 
-fn eval_params_uncached_with(
+/// The error `e` of a parameter, as the error of a parameter that reads it quotes it
+/// (`` `a` has an error: e ``). `e` may quote the error of what its own parameter reads, and so on
+/// down a chain of parameters. Quoted whole each time, the errors of a chain behind one parameter
+/// with an error grow with the square of its length: 172 MB for 4,000 parameters. So an error
+/// quotes at most [`MAX_QUOTED`] parameters: the nearest ones, `…` for the ones left out, and
+/// the last one with its error, which is the one to fix.
+fn quoted_error(e: &str) -> std::borrow::Cow<'_, str> {
+    const QUOTE: &str = "` has an error: ";
+    const LEFT_OUT: &str = "… ";
+    // Where each parameter that `e` quotes starts in it, nearest first, and where they end.
+    let mut starts = Vec::new();
+    let mut at = 0;
+    while starts.len() <= MAX_QUOTED
+        && let Some(name) = e.get(at..).and_then(|rest| rest.strip_prefix('`'))
+        && let Some(end) = name.find(QUOTE)
+        && !name.get(..end).is_some_and(|name| name.contains('`'))
+    {
+        starts.push(at);
+        at += 1 + end + QUOTE.len();
+    }
+    let rest = e.get(at..).unwrap_or_default();
+    // The nearest ones that stay: one place is the quoting parameter's, one the last one's.
+    let keep = MAX_QUOTED - 2;
+    let nearest = e.get(..starts.get(keep).copied().unwrap_or(at)).unwrap_or_default();
+    if rest.starts_with(LEFT_OUT) && starts.len() > keep {
+        format!("{nearest}{rest}").into()
+    } else if !rest.starts_with(LEFT_OUT) && starts.len() >= MAX_QUOTED {
+        let last = starts.last().and_then(|last| e.get(*last..)).unwrap_or_default();
+        format!("{nearest}{LEFT_OUT}{last}").into()
+    } else {
+        e.into()
+    }
+}
+
+/// Most parameters that one parameter's error quotes (`` `a` has an error: `b` has an error: … ``).
+const MAX_QUOTED: usize = 8;
+
+/// Evaluate `params` in dependency order, starting from the values `done` and the errors
+/// `errors` of names they may read, without the kept results of [`eval_params`].
+pub(crate) fn eval_params_uncached_with(
     params: &[ParamDef],
     mut done: BTreeMap<String, Value>,
     mut errors: BTreeMap<String, String>,
     doc_len: f64,
 ) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
+    #[cfg(test)]
+    crate::param_lookup_tests::count_definitions(params.len());
     let index: BTreeMap<&str, &ParamDef> = params.iter().map(|p| (p.name.as_str(), p)).collect();
     /// A parameter being worked out: the parameters its expression reads that are still to be
     /// read, the one being read, and the values of the ones read.
@@ -1710,7 +1830,7 @@ fn eval_params_uncached_with(
             let next = if let Some(v) = done.get(&name) {
                 Read::Known(Ok(*v))
             } else if let Some(e) = errors.get(&name) {
-                Read::Known(Err(DocError::Expr(format!("`{name}` has an error: {e}"))))
+                Read::Known(Err(DocError::Expr(format!("`{name}` has an error: {}", quoted_error(e)))))
             } else if let Some(def) = index.get(name.as_str()).copied() {
                 place.get(name.as_str()).map_or(Read::Open(def), |at| Read::Loop(*at))
             } else {
@@ -1799,6 +1919,7 @@ pub fn param_edges(params: &[ParamDef]) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn ev(s: &str, k: Kind) -> Result<f64, DocError> {
         let look = |n: &str| match n {
@@ -2468,6 +2589,27 @@ mod tests {
         assert!(e["s"].contains("s → s"));
     }
 
+    /// A parameter that reads one with an error quotes that error, and so on down a chain. A long
+    /// chain's errors name the nearest parameters and the last one, not every parameter between:
+    /// quoted whole each time, the errors of these 4,000 parameters took 172 MB.
+    #[test]
+    fn a_long_chain_behind_an_error_names_its_nearest_parameters_and_the_last() {
+        let chain = |n: u32| -> Vec<ParamDef> {
+            (0..n).map(|i| def(&format!("p{i}"), &i.checked_sub(1).map_or("nosuch".to_string(), |d| format!("p{d}")), "mm")).collect()
+        };
+        let cause = "`p0` has an error: unknown parameter `nosuch`";
+        let quoted = |from: u32, to: u32| (to..=from).rev().map(|i| format!("`p{i}` has an error: ")).collect::<String>();
+        let (_, errors) = eval_params(&chain(9), 1.0);
+        assert_eq!(errors["p0"], "unknown parameter `nosuch`");
+        assert_eq!(errors["p3"], format!("{}{cause}", quoted(2, 1)));
+        assert_eq!(errors["p8"], format!("{}{cause}", quoted(7, 1)), "eight parameters are quoted whole");
+        let (values, errors) = eval_params(&chain(4000), 1.0);
+        assert!(values.is_empty());
+        assert_eq!(errors["p9"], format!("{}… {cause}", quoted(8, 2)));
+        assert_eq!(errors["p3999"], format!("{}… {cause}", quoted(3998, 3992)));
+        assert!(errors.values().all(|e| e.len() < 250), "{:?}", errors.values().map(String::len).max());
+    }
+
     /// A chain of parameters comes to the same values whichever end of it is listed first, however
     /// long it is (#23823): listed from the end that reads the rest, it stopped 512 parameters
     /// deep with "parameters nested too deeply". A loop that long says so in a short message.
@@ -2789,15 +2931,15 @@ mod tests {
         // Any other angle keeps the library result, including one a hair off a quarter turn and
         // an angle too large for a quarter turn to be told from its neighbours.
         for (e, x) in [
-            ("sin(30 deg)", 30f64.to_radians().sin()),
-            ("cos(60 deg)", 60f64.to_radians().cos()),
-            ("tan(45 deg)", 45f64.to_radians().tan()),
-            ("sin(180.0000001 deg)", 180.0000001f64.to_radians().sin()),
-            ("cos(89.9999 deg)", 89.9999f64.to_radians().cos()),
-            ("sin(1e-20 deg)", 1e-20f64.to_radians().sin()),
-            ("tan(90 deg)", 90f64.to_radians().tan()),
-            ("tan(270 deg)", 270f64.to_radians().tan()),
-            ("sin(1e15 deg)", 1e15f64.to_radians().sin()),
+            ("sin(30 deg)", 30f64.to_radians().det_sin()),
+            ("cos(60 deg)", 60f64.to_radians().det_cos()),
+            ("tan(45 deg)", 45f64.to_radians().det_tan()),
+            ("sin(180.0000001 deg)", 180.0000001f64.to_radians().det_sin()),
+            ("cos(89.9999 deg)", 89.9999f64.to_radians().det_cos()),
+            ("sin(1e-20 deg)", 1e-20f64.to_radians().det_sin()),
+            ("tan(90 deg)", 90f64.to_radians().det_tan()),
+            ("tan(270 deg)", 270f64.to_radians().det_tan()),
+            ("sin(1e15 deg)", 1e15f64.to_radians().det_sin()),
         ] {
             assert_eq!(val(e), x, "{e}");
         }

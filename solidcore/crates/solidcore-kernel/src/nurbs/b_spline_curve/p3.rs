@@ -19,7 +19,7 @@
 //! | [`BSplineCurve::trim_gap_intersection`], [`GapIntersection`], [`GapCurves`] | the first half of `TrimGap` |
 //! | [`BSplineCurve::assert_valid`]                    | `AssertValid`                          |
 //! | [`BSplineCurve::assert_no_periodic_jump`], [`assert_no_periodic_jump_of`] | `AssertNoPeriodicJump` |
-//! | `is_zero_speed_tangent_end`, `zero_speed_radius_stretch` (private; fork, WR-668) | `sm_IsZeroSpeedTangentEnd`, `sm_ZeroSpeedRadiusStretch` |
+//! | `is_zero_speed_tangent_end`, `zero_speed_radius_stretch` (private; fork, WR-668; planar faces not in the fork, #26442) | `sm_IsZeroSpeedTangentEnd`, `sm_ZeroSpeedRadiusStretch` |
 //! | `span_bounds`, `SpanBounds` (crate; not upstream, tangency-labs/solidcraft#11574) | none |
 //! | `enclosed_bounds` (private; not upstream, #11574 for every degree) | none |
 //!
@@ -614,12 +614,31 @@ pub(crate) struct EdgeEnds {
     /// evaluation fails, as the fork; an [`SolidError::Unported`] is kept and passed on
     /// only when the end is consulted).
     pub faces_tangent: [Result<bool>; 2],
+    /// Not in the fork (tangency-labs/solidcraft#26442): whether a face of the edge's
+    /// uses lies on a plane, excluding edges supported entirely by multiple planes
+    /// (whose intersection is a line; coplanar faces use `faces_tangent`).
+    pub bounds_plane: bool,
 }
 
 /// Whether end `end` (0: the start, 1: the end) of `curve` is a zero-speed tangent
 /// end (the fork's `sm_IsZeroSpeedTangentEnd`, WR-668): its two end control points
 /// coincide to `scaled_zero` and its second derivative there does not vanish, and
 /// the end is a vertex of its edge at which the edge's faces are tangent.
+///
+/// Not in the fork (tangency-labs/solidcraft#26442): at a vertex of an edge that bounds
+/// a planar outline ([`EdgeEnds::bounds_plane`]), except at an intersection of
+/// planes, whatever the angle between its faces. A
+/// planar outline drawn with cubics whose handle on a shared point is collapsed (as
+/// fonts draw letters) has that point for a zero-speed end, and no polynomial or
+/// rational curve traces the same points with a non-zero speed there: near the end the
+/// curve is `P + 3 u^2 a + u^3 b` (`u` the parameter's distance from the end), its
+/// tangent `a` (the second derivative's direction, which must not vanish) and its
+/// radius of curvature growing as `u`, so as the square root of the arc length, where
+/// a regular curve's radius tends to a positive limit. The exact outline is the
+/// planar face's boundary; the radius test still reads it past the stretch that growth
+/// puts below the tolerance ([`zero_speed_radius_stretch`]), and a curve whose second
+/// derivative vanishes there as well (coincident points that stop the curve) stays a
+/// fault.
 ///
 /// # Errors
 ///
@@ -654,7 +673,7 @@ pub(crate) fn is_zero_speed_tangent_end(
     match curve.evaluate(param, 2, end == 0, false) {
         Ok(pv) => match pv.get(2).map(|d2| d2.length().partial_cmp(&scaled_zero)) {
             Some(Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)) | None => {
-                return Ok(false)
+                return Ok(false);
             }
             Some(_) => {}
         },
@@ -673,6 +692,11 @@ pub(crate) fn is_zero_speed_tangent_end(
     };
     if (edge_end - param).abs() > EFF_ZERO * (1.0 + ivl.length()) {
         return Ok(false);
+    }
+
+    // A planar boundary permits zero speed; UV radius exemptions still require a surface certificate.
+    if edge.bounds_plane {
+        return Ok(true);
     }
 
     // the edge's faces tangent there
@@ -823,6 +847,18 @@ fn stretch_clears_on_surface(
     stretch: f64,
     radius_tol: f64,
 ) -> Result<bool> {
+    stretch_clears(k, trim, Some(surface), domain, end, stretch, radius_tol)
+}
+
+fn stretch_clears(
+    k: &Kernel,
+    trim: &BSplineCurve,
+    surface: Option<&Surface>,
+    domain: &Extent1d,
+    end: usize,
+    stretch: f64,
+    radius_tol: f64,
+) -> Result<bool> {
     let t_end = if end == 0 { domain.min() } else { domain.max() };
     // the spacing of doubles above |t_end| (`next_up` is past the MSRV)
     let mag = t_end.abs();
@@ -861,7 +897,7 @@ fn stretch_clears_on_surface(
     // the positive root of `|c''| t² / 2 + |c'| t = L / 4`, in the form that does not cancel
     let length = STRETCH_SLIVER_ULPS * f64::EPSILON * p_max;
     let quarter = 0.25 * length;
-    let sliver = 2.0 * quarter / (speed + (speed * speed + 2.0 * accel * quarter).sqrt());
+    let sliver = 2.0 * quarter / (speed + det::sqrt(speed * speed + 2.0 * accel * quarter));
     let wanted = max3(ulp, stretch * det::powi(2f64, -STRETCH_PIECES), sliver);
     // (written to accept: a NaN or infinite stretch, end, sliver or knot certifies nothing)
     let finite = stretch > 0.0
@@ -887,7 +923,10 @@ fn stretch_clears_on_surface(
     } else {
         (edge, t_end)
     };
-    if !sliver_within(k, trim, surface, slo, shi, length)? {
+    if !match surface {
+        Some(surface) => sliver_within(k, trim, surface, slo, shi, length)?,
+        None => super::trim_image::sliver_within_space(k, trim, slo, shi, length)?,
+    } {
         return Ok(false);
     }
     for j in 0..STRETCH_PIECES {
@@ -910,7 +949,10 @@ fn stretch_clears_on_surface(
             (far_t, near_t)
         };
         let tol = radius_tol * (near / stretch) * 0.5;
-        if !radius_clears_on_surface(k, trim, surface, lo, hi, tol)? {
+        if !match surface {
+            Some(surface) => radius_clears_on_surface(k, trim, surface, lo, hi, tol)?,
+            None => super::trim_image::radius_clears_in_space(k, trim, lo, hi, tol)?,
+        } {
             return Ok(false);
         }
         if last {
@@ -2941,7 +2983,26 @@ impl BSplineCurve {
                     let scaled_zero = EFF_ZERO * (1.0 + end_cpt.max_dimension());
                     if is_zero_speed_tangent_end(self, end, scaled_zero, ovr.edge_ends)? {
                         if let Some(s) = zero_speed_radius_stretch(copy_curve, end, radius_tol)? {
-                            *slot = s;
+                            // Preserve WR-668 for tangent supports: their endpoint
+                            // stretch is the existing contract, including singular UV
+                            // trims of tangent end ribs. Only the new planar-outline
+                            // exemption needs the additional whole-stretch certificate.
+                            let tangent = ovr
+                                .edge_ends
+                                .and_then(|edge| edge.faces_tangent.get(end))
+                                .is_some_and(|t| matches!(t, Ok(true)));
+                            let certified = tangent
+                                || match ovr.trim_surface {
+                                    Some(surface) => stretch_clears_on_surface(
+                                        k, self, surface, &domain, end, s, radius_tol,
+                                    )?,
+                                    None => stretch_clears(
+                                        k, copy_curve, None, &domain, end, s, radius_tol,
+                                    )?,
+                                };
+                            if certified {
+                                *slot = s;
+                            }
                         }
                     }
                 }
@@ -3146,7 +3207,7 @@ pub fn assert_no_periodic_jump_of(
             return Err(SolidError::invalid_input(
                 "nurbs::b_spline_curve::p3::assert_no_periodic_jump",
                 "the curve is not an SmBSplineCurve",
-            ))
+            ));
         }
     };
     base.assert_no_periodic_jump(surface_closed_u, surface_closed_v, surface_uv_domain)
@@ -4843,6 +4904,7 @@ mod tests {
         EdgeEnds {
             interval: Extent1d::from_raw(interval.0, interval.1),
             faces_tangent: [Ok(faces_tangent), Ok(faces_tangent)],
+            bounds_plane: false,
         }
     }
 
@@ -4888,6 +4950,7 @@ mod tests {
                 }),
                 Ok(true),
             ],
+            bounds_plane: false,
         };
         assert!(c
             .assert_valid_on_edge(&k, None, true, ObjectKey(7), None, Some(&unported))
@@ -4990,6 +5053,145 @@ mod tests {
         let on_edge = edge_failed_tests(&k, &c, Some(&tangent));
         assert!(on_edge.contains(&3), "{on_edge:?}");
         assert_eq!(edge_failed_tests(&k, &c, None), on_edge);
+        // nor on a planar face's boundary
+        let planar = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.0, 1.0), false)
+        };
+        assert!(!is_zero_speed_tangent_end(&c, 0, EFF_ZERO, Some(&planar)).unwrap());
+        assert_eq!(edge_failed_tests(&k, &c, Some(&planar)), on_edge);
+    }
+
+    /// tangency-labs/solidcraft#26442: a zero-speed end at a vertex of an edge bounding a
+    /// planar face is no kink whatever the angle between the edge's faces (a letter's
+    /// outline whose cubics have the handle on a shared point collapsed, extruded: the
+    /// cap and the wall meet square). [`zero_speed_end_curve`] and its reverse, as a 3D
+    /// curve (test 14) and a UV trim (test 13): tests 3 and 14 at its start pass, and
+    /// the radius test at its end. At no end of the edge, or on an edge bounding no
+    /// plane with its faces at an angle, they still fail, as
+    /// `wr_668_zero_speed_tangent_end_is_no_kink` has it.
+    #[test]
+    fn a_translated_collapsed_glyph_handle_clears_its_stretch() {
+        let k = Kernel::default();
+        for z in [0.0, 3.0] {
+            let c = curve(
+                3,
+                &[
+                    [0.0, 0.0, z],
+                    [6.0, 0.0, z],
+                    [10.0, 10.0, z],
+                    [10.0, 10.0, z],
+                ],
+                &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            );
+            let tol = 1e-4;
+            let len = zero_speed_radius_stretch(&c, 1, tol).unwrap().unwrap();
+            assert!(stretch_clears(&k, &c, None, &c.natural_interval(), 1, len, tol).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_planar_boundary_reports_a_turn_inside_its_zero_speed_stretch() {
+        // Power coefficients (t², t³ - 2500t⁴ + 1995t⁵, 0), converted
+        // to degree-five Bernstein coefficients using binomial ratios.
+        let c = curve(
+            5,
+            &[
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.1, 0.0, 0.0],
+                [0.3, 0.1, 0.0],
+                [0.6, -499.6, 0.0],
+                [1.0, -504.0, 0.0],
+            ],
+            &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        );
+        let planar = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.0, 1.0), false)
+        };
+        let failures = edge_failed_tests(&Kernel::default(), &c, Some(&planar));
+        assert!(failures.contains(&14), "{failures:?}");
+    }
+
+    #[test]
+    fn a_surface_trim_reports_a_turn_inside_its_zero_speed_stretch() {
+        let k = Kernel::default();
+        let plane = Surface::from(
+            crate::nurbs::b_spline_surface::BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        );
+        // The plane is isometric: the image is exactly (t², t³-2500t⁴+1995t⁵).
+        let sharp = uv_bezier(&[
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [0.1, 0.0],
+            [0.3, 0.1],
+            [0.6, -499.6],
+            [1.0, -504.0],
+        ]);
+        let planar = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.0, 1.0), false)
+        };
+        let failures = |trim: &BSplineCurve| {
+            let mut list = AssertArray::new();
+            trim.assert_valid_on_edge(
+                &k,
+                Some(&mut list),
+                true,
+                ObjectKey(7),
+                Some(&plane),
+                Some(&planar),
+            )
+            .unwrap();
+            (0..list.len())
+                .filter_map(|i| list.get(i).map(|r| r.test_index))
+                .collect::<Vec<_>>()
+        };
+        let bad = failures(&sharp);
+        assert!(bad.contains(&13), "{bad:?}");
+        // Genuine collapsed cubic: its vanishing endpoint radius is legitimate.
+        let trim = uv_bezier(&[[0.0, 0.0], [0.0, 0.0], [1.0 / 3.0, 0.0], [1.0, 1.0]]);
+        let good = failures(&trim);
+        assert!(good.is_empty(), "{good:?}");
+    }
+
+    #[test]
+    fn a_zero_speed_end_bounding_a_plane_is_no_kink() {
+        let k = Kernel::default();
+        let planar = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.0, 1.0), false)
+        };
+        let c = zero_speed_end_curve();
+        assert!(is_zero_speed_tangent_end(&c, 0, 1e-15, Some(&planar)).unwrap());
+        assert!(!is_zero_speed_tangent_end(&c, 1, 1e-15, Some(&planar)).unwrap());
+        assert!(edge_failed_tests(&k, &c, Some(&planar)).is_empty());
+        let inner = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.25, 1.0), false)
+        };
+        assert_eq!(edge_failed_tests(&k, &c, Some(&inner)), vec![3, 14]);
+        assert_eq!(
+            edge_failed_tests(&k, &c, Some(&ends((0.0, 1.0), false))),
+            vec![3, 14]
+        );
+        for (dim, radius_test) in [(3, 14), (2, 13)] {
+            let c = zero_speed_at_end_curve(dim);
+            assert!(is_zero_speed_tangent_end(&c, 1, 1e-15, Some(&planar)).unwrap());
+            assert!(edge_failed_tests(&k, &c, Some(&planar)).is_empty());
+            let longer = EdgeEnds {
+                bounds_plane: true,
+                ..ends((0.0, 1.25), false)
+            };
+            assert_eq!(edge_failed_tests(&k, &c, Some(&longer)), vec![radius_test]);
+        }
     }
 
     #[test]

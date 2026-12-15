@@ -12,6 +12,7 @@
 //! with their notices and the marks on the real faces; a round projection on curved shells as
 //! found, touching (built) and apart (refused with the gap and the fix).
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use solidcraft_kernel::api::record::Vec3;
@@ -58,14 +59,14 @@ impl Dish {
 
     /// The area under the dish from `a` to `b` across (`0 <= a < b <= ro`).
     fn area(&self, a: f64, b: f64) -> f64 {
-        let f = |s: f64| s / 2.0 * (self.rs * self.rs - s * s).sqrt() + self.rs * self.rs / 2.0 * (s / self.rs).asin();
+        let f = |s: f64| s / 2.0 * (self.rs * self.rs - s * s).sqrt() + self.rs * self.rs / 2.0 * (s / self.rs).det_asin();
         self.zc * (b - a) - (f(b) - f(a))
     }
 
     /// The volume under the dish turned a whole turn about its centre, between radii `a` and `b`.
     fn turned(&self, a: f64, b: f64) -> f64 {
         let (rs, zc) = (self.rs, self.zc);
-        PI * zc * (b * b - a * a) + 2.0 * PI / 3.0 * ((rs * rs - b * b).powf(1.5) - (rs * rs - a * a).powf(1.5))
+        PI * zc * (b * b - a * a) + 2.0 * PI / 3.0 * ((rs * rs - b * b).det_powf(1.5) - (rs * rs - a * a).det_powf(1.5))
     }
 }
 
@@ -474,7 +475,7 @@ fn a_ring_and_an_oval_on_a_tilted_sheet_build_as_found_on_its_face() {
     let got = projection_weld_as_found(&[&lower, &tilted], 0, face, &[ring, oval], None).unwrap();
     for (i, x) in [(0, 5.0_f64), (1, -5.0)] {
         let told: Vec<SpotNotice> = got.notices.iter().filter(|n| n.projection == i).map(|n| n.notice).collect();
-        let off = x.abs() * 5f64.to_radians().tan();
+        let off = x.abs() * 5f64.to_radians().det_tan();
         assert_eq!(told.len(), 3, "{told:?}");
         for notice in told {
             match notice {
@@ -487,7 +488,7 @@ fn a_ring_and_an_oval_on_a_tilted_sheet_build_as_found_on_its_face() {
     }
     assert_eq!(got.pieces.len(), 2);
     for pieces in &got.pieces {
-        let n = [5f64.to_radians().sin(), 0.0, 5f64.to_radians().cos()];
+        let n = [5f64.to_radians().det_sin(), 0.0, 5f64.to_radians().det_cos()];
         for piece in pieces {
             check(&piece.body, "a ring or an oval on a tilted face");
             let (sheet, out) = if piece.side == SpotSide::Upper { (&tilted, n) } else { (&lower, [0.0, 0.0, -1.0]) };
@@ -495,7 +496,7 @@ fn a_ring_and_an_oval_on_a_tilted_sheet_build_as_found_on_its_face() {
         }
         for zone in [SpotZone::Core, SpotZone::Band, SpotZone::Edge] {
             let (up, down) = (zone_volume(pieces, SpotSide::Upper, zone), zone_volume(pieces, SpotSide::Lower, zone));
-            close(up, down / 5f64.to_radians().cos(), "a zone on the tilted face");
+            close(up, down / 5f64.to_radians().det_cos(), "a zone on the tilted face");
         }
     }
     let dimpled = projection_weld_as_found(&[&lower, &tilted], 0, face, &[oval], Some(SpotSide::Upper));
@@ -597,6 +598,35 @@ fn an_edge_zone_held_to_a_hair_past_the_band_on_curved_sheets_is_left_out() {
         assert_ne!(a.zone, SpotZone::Edge);
         check(&a.body, "a mark beside the shells' edge");
     }
+}
+
+/// W14 (#24180): the edge zone of a ring and of an oval on the curved shells, held by the room to
+/// the shells' edge at z = 15. A ring (4 across, 2 inside) whose outer edge lies a hair (1e-10)
+/// inside it leaves its edge zone out, as the oval does: core and band on both faces. An oval whose
+/// edge zone is half the zone tolerance wide leaves it out too; one twice the zone tolerance wide
+/// draws it, a valid mark on each face.
+#[test]
+fn an_edge_zone_held_to_within_the_zone_tolerance_is_left_out_and_one_past_it_is_drawn() {
+    let (inner, outer) = (shell(50.0, 51.5), shell(51.5, 52.5));
+    let both: &[&Body] = &[&inner, &outer];
+    let face = outer_face(&outer);
+    let zones = |got: &[SpotPiece], what: &str| {
+        for a in got {
+            check(&a.body, what);
+        }
+        got.iter().filter(|a| a.zone == SpotZone::Edge).count()
+    };
+    let ring = Projection { at: on_shell(52.5, 13.0 - 1e-10), shape: ProjectionShape::Ring { d1: 4.0, di: 2.0 } };
+    let got = projection_weld_on(both, 1, face, &[ring], None).unwrap().remove(0);
+    assert_eq!((got.len(), zones(&got, "a ring's mark beside the shells' edge")), (4, 0), "a ring's core and band on both faces");
+    let tol = solidcraft_kernel::profiles::zone_tolerance().unwrap();
+    // the oval's end, 5 past its centre, lies `room` inside the edge, its edge zone `room` wide
+    let oval =
+        |room: f64| Projection { at: on_shell(52.5, 10.0 - room), shape: ProjectionShape::Elongated { b1: 4.0, l1: 10.0, along: [0.0, 0.0, 1.0] } };
+    let got = projection_weld_on(both, 1, face, &[oval(0.5 * tol)], None).unwrap().remove(0);
+    assert_eq!((got.len(), zones(&got, "an oval's mark within the tolerance of the edge")), (14, 0), "left out");
+    let got = projection_weld_on(both, 1, face, &[oval(2.0 * tol)], None).unwrap().remove(0);
+    assert_eq!((got.len(), zones(&got, "an oval's mark past the tolerance from the edge")), (22, 8), "drawn on both faces");
 }
 
 /// T216: a ring and an oval on the curved shells follow both shells turned 37° about (1, 2, 3),

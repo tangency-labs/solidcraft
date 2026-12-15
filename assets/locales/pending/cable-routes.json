@@ -1,38 +1,44 @@
 {
   "en": {
+    "cmd.route_accept": "Accept Cable Installation",
     "cmd.route_create": "New Cable Route",
-    "cmd.route_list": "List Cable Routes",
+    "cmd.route_delete": "Delete Cable Route",
     "cmd.route_edit": "Edit Cable Route",
-    "cmd.route_delete": "Delete Cable Route"
+    "cmd.route_list": "List Cable Routes"
   },
   "ar": {
+    "cmd.route_accept": "قبول تثبيت الكابل",
     "cmd.route_create": "مسار كابل جديد",
-    "cmd.route_list": "قائمة مسارات الكابل",
+    "cmd.route_delete": "حذف مسار الكابل",
     "cmd.route_edit": "تعديل مسار الكابل",
-    "cmd.route_delete": "حذف مسار الكابل"
+    "cmd.route_list": "قائمة مسارات الكابل"
   },
   "he": {
+    "cmd.route_accept": "קבלת התקנת כבל",
     "cmd.route_create": "מסלול כבל חדש",
-    "cmd.route_list": "רשימת מסלולי כבל",
+    "cmd.route_delete": "מחיקת מסלול כבל",
     "cmd.route_edit": "עריכת מסלול כבל",
-    "cmd.route_delete": "מחיקת מסלול כבל"
+    "cmd.route_list": "רשימת מסלולי כבל"
   },
   "ja": {
+    "cmd.route_accept": "ケーブル配置を確定",
     "cmd.route_create": "新しいケーブル経路",
-    "cmd.route_list": "ケーブル経路の一覧",
+    "cmd.route_delete": "ケーブル経路の削除",
     "cmd.route_edit": "ケーブル経路の編集",
-    "cmd.route_delete": "ケーブル経路の削除"
+    "cmd.route_list": "ケーブル経路の一覧"
   },
   "vi": {
+    "cmd.route_accept": "Chấp nhận lắp đặt cáp",
     "cmd.route_create": "Tuyến cáp mới",
-    "cmd.route_list": "Danh sách tuyến cáp",
+    "cmd.route_delete": "Xóa tuyến cáp",
     "cmd.route_edit": "Chỉnh sửa tuyến cáp",
-    "cmd.route_delete": "Xóa tuyến cáp"
+    "cmd.route_list": "Danh sách tuyến cáp"
   },
   "zh": {
+    "cmd.route_accept": "接受线缆安装",
     "cmd.route_create": "新建线缆路线",
-    "cmd.route_list": "列出线缆路线",
+    "cmd.route_delete": "删除线缆路线",
     "cmd.route_edit": "编辑线缆路线",
-    "cmd.route_delete": "删除线缆路线"
+    "cmd.route_list": "列出线缆路线"
   }
 }

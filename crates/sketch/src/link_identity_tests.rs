@@ -645,7 +645,7 @@ fn intersected_face_with_a_hole_keeps_both_pieces_on_one_line() {
     assert_eq!(ends(&sk, &link), pieces);
     assert!(!sk.link(&link).unwrap().lost);
     // Intersecting the same face again finds both pieces already there, so nothing is added.
-    assert!(sk.link_geometry_or_points_present(&section), "the section is already linked");
+    assert!(sk.link_geometry_or_points_present(&section, &face(), None), "the section is already linked");
     // Projected, the same ring seen edge-on is still one line end to end.
     let projected = sk.add_link(LinkKind::Project, face(), &section).unwrap();
     let [[a, b]] = ends(&sk, &projected)[..] else { panic!("one line") };
@@ -1821,6 +1821,124 @@ fn a_saved_face_arc_keeps_its_two_curve_ids_when_read_whole() {
     assert!((profiles[0].area - minor_area).abs() < 1e-9);
 }
 
+/// `build_link` before #28863, to compare with: each new point and curve id searched the whole
+/// sketch (`add_point`, `fresh`).
+fn build_link_one_id_at_a_time(sk: &mut Sketch, id: &str, lay: &Layout) -> Result<Vec<Option<usize>>> {
+    if sk.curves.len().saturating_add(lay.curves.len()) > crate::limits::max_curves() {
+        return Err(SketchError::TooLarge);
+    }
+    let mut idx: Vec<Option<usize>> = vec![None; lay.pts.len()];
+    let mut point = |sk: &mut Sketch, li: usize| -> Result<usize> {
+        if let Some(Some(i)) = idx.get(li) {
+            return Ok(*i);
+        }
+        let p = lay.pts.get(li).copied().ok_or_else(|| SketchError::Invalid("link point".into()))?;
+        let i = sk.add_point(p, None)?;
+        if let Some(sp) = sk.points.get_mut(i) {
+            sp.fixed = true;
+            sp.link = Some(id.to_string());
+        }
+        if let Some(slot) = idx.get_mut(li) {
+            *slot = Some(i);
+        }
+        Ok(i)
+    };
+    for c in &lay.curves {
+        let (kind, prefix) = match *c {
+            LCurve::Line(a, b) => (CurveKind::Line { a: point(sk, a)?, b: point(sk, b)? }, "l"),
+            LCurve::Circle(c, r) => (CurveKind::Circle { c: point(sk, c)?, r }, "c"),
+            LCurve::Arc(c, a, b) => (CurveKind::Arc { c: point(sk, c)?, a: point(sk, a)?, b: point(sk, b)? }, "a"),
+            LCurve::Conic(a, b, x, rho) => (CurveKind::Conic { a: point(sk, a)?, b: point(sk, b)?, apex: point(sk, x)?, rho }, "n"),
+            LCurve::Ellipse(c, m, r) => (CurveKind::Ellipse { c: point(sk, c)?, m: point(sk, m)?, r }, "e"),
+            LCurve::Spline(a, b, f, n, control, degree, periodic, ref nurbs) => {
+                let mut pts = vec![point(sk, a)?];
+                for i in f..f + n {
+                    pts.push(point(sk, i)?);
+                }
+                pts.push(point(sk, b)?);
+                (CurveKind::Spline { pts, control, degree, periodic, nurbs: nurbs.clone(), handles: Vec::new() }, "s")
+            }
+        };
+        let cid = sk.fresh(prefix)?;
+        sk.curves.push(Curve {
+            id: cid,
+            kind,
+            construction: false,
+            reversed: false,
+            link: Some(id.to_string()),
+            centerline: false,
+            fixed: false,
+            infinite: false,
+            spline_handle_of: None,
+            spline_control_polygon_of: None,
+            cut_from: None,
+        });
+    }
+    for li in &lay.lone {
+        point(sk, *li)?;
+    }
+    Ok(idx)
+}
+
+/// #28863: building a link searched the whole sketch for each new point and curve id, so a long
+/// text took time in proportion to its size times the sketch's. A batch searches it for none and
+/// gives the same entities, ids and counters as before, past ids the counters would reuse too.
+#[test]
+fn a_link_gets_the_ids_one_at_a_time_gave_without_searching_the_sketch_for_them() {
+    let mut base = Sketch::new();
+    for id in ["p1", "p2", "l1", "c1", "a1", "n1", "e1", "s1"] {
+        base.add_point(Vec2::ZERO, Some(id)).unwrap();
+    }
+    let mut geom = crate::text_geometry("Ag8", Vec2::ZERO, 10.0, 0.0).unwrap();
+    geom.extend([
+        LinkGeom::Circle(Vec2::new(40.0, 0.0), 3.0),
+        LinkGeom::Arc { c: Vec2::new(50.0, 0.0), a: Vec2::new(53.0, 0.0), b: Vec2::new(50.0, 3.0) },
+        LinkGeom::Conic { a: Vec2::new(60.0, 0.0), apex: Vec2::new(62.0, 4.0), b: Vec2::new(64.0, 0.0), rho: 0.5 },
+        LinkGeom::Ellipse { c: Vec2::new(70.0, 0.0), major: Vec2::new(74.0, 0.0), minor: 2.0 },
+        LinkGeom::Spline {
+            pts: vec![Vec2::new(80.0, 0.0), Vec2::new(82.0, 3.0), Vec2::new(84.0, 0.0)],
+            control: false,
+            degree: 3,
+            periodic: false,
+            nurbs: None,
+        },
+        LinkGeom::Point(Vec2::new(90.0, 5.0)),
+    ]);
+    let lay = layout(&geom, LinkKind::Project).unwrap();
+    let (mut batched, mut one_by_one) = (base.clone(), base);
+    crate::tests::take_id_scans();
+    let made = batched.build_link("j1", &lay).unwrap();
+    assert_eq!(crate::tests::take_id_scans(), 0, "searches of the whole sketch for an id");
+    let before = build_link_one_id_at_a_time(&mut one_by_one, "j1", &lay).unwrap();
+    assert!(crate::tests::take_id_scans() >= lay.curves.len() + lay.pts.len(), "one search per entity before");
+    assert_eq!(made, before);
+    assert_eq!(batched, one_by_one, "the same entities and ids");
+    for prefix in ["p", "l", "c", "a", "n", "e", "s"] {
+        assert_eq!(batched.fresh(prefix).unwrap(), one_by_one.fresh(prefix).unwrap(), "the counters carry on alike");
+    }
+}
+
+/// The batch refuses the same point at the point limit, after the same entities.
+#[test]
+fn a_link_past_the_point_limit_is_refused_at_the_same_point_as_before() {
+    let max = crate::limits::max_points();
+    // With the origin, three points short of the limit: the square's first two sides fit, the
+    // third side's new corner is refused.
+    let mut base = Sketch::new();
+    {
+        let mut batch = base.batch();
+        for _ in 4..max {
+            batch.add_point(Vec2::ZERO, None).unwrap();
+        }
+    }
+    let lay = layout(&square(1.0), LinkKind::Project).unwrap();
+    let (mut batched, mut one_by_one) = (base.clone(), base);
+    assert!(matches!(batched.build_link("j1", &lay), Err(SketchError::TooLarge)));
+    assert!(matches!(build_link_one_id_at_a_time(&mut one_by_one, "j1", &lay), Err(SketchError::TooLarge)));
+    assert_eq!((batched.points.len(), batched.curves.len()), (max, 2));
+    assert_eq!(batched, one_by_one, "the same entities before the refusal");
+}
+
 /// #28652: `update_link_read` numbers the fresh layout's points with a table and finds the held
 /// points by binary search, where it scanned `order` and the link's points for each use.
 mod first_use {
@@ -2042,12 +2160,12 @@ fn partially_named_face_keeps_arc_ids_and_constraints_across_resize_and_rebuild(
     // Tie 4 user points onto the two big projected arcs via PointOnCurve.
     let mut held_pts = Vec::new();
     for (arc_idx, r, ang) in [
-        (outer_arc, 80.0_f64.hypot(10.0), 0.5_f64),
-        (outer_arc, 80.0_f64.hypot(10.0), 1.0_f64),
+        (outer_arc, 80.0_f64.det_hypot(10.0), 0.5_f64),
+        (outer_arc, 80.0_f64.det_hypot(10.0), 1.0_f64),
         (inner_arc, 60.0_f64, 0.5_f64),
         (inner_arc, 60.0_f64, 1.0_f64),
     ] {
-        let p = sk.add_point(Vec2::new(r * ang.cos(), r * ang.sin()), None).unwrap();
+        let p = sk.add_point(Vec2::new(r * ang.det_cos(), r * ang.det_sin()), None).unwrap();
         sk.add_constraint(ConstraintKind::PointOnCurve { p, c: arc_idx }, None).unwrap();
         held_pts.push((sk.points[p].id.clone(), arc_idx == outer_arc));
     }
@@ -2068,7 +2186,7 @@ fn partially_named_face_keeps_arc_ids_and_constraints_across_resize_and_rebuild(
     assert_eq!(sk_resize.link(&link).unwrap().curve_edges, initial_names);
     assert_eq!(sk_resize.constraints.len(), 4);
     assert!(solve(&mut sk_resize).ok());
-    let new_r_out = 45.0_f64.hypot(10.0);
+    let new_r_out = 45.0_f64.det_hypot(10.0);
     for (pid, is_outer) in &held_pts {
         let pos = sk_resize.points[sk_resize.point_index(pid).unwrap()].pos;
         let want = if *is_outer { new_r_out } else { 25.0 };
@@ -2260,4 +2378,36 @@ fn partially_named_face_keeps_arc_ids_and_constraints_across_resize_and_rebuild(
     assert!(fsk.update_link_named(&flink, &f1, &partial_hole_names).is_err(), "0.9 mm shift at x=1e6 must not match as stationary");
     assert_eq!(fsk.points, saved_fsk.points);
     assert_eq!(fsk.curves, saved_fsk.curves);
+}
+
+#[test]
+fn circular_face_repartition_keeps_saved_profile_curve_ids() {
+    let c = Vec2::ZERO;
+    let points = [Vec2::new(2., 0.), Vec2::new(0., 2.), Vec2::new(-2., 0.), Vec2::new(0., -2.)];
+    let held: Vec<_> = (0..4).map(|i| LinkGeom::Arc { c, a: points[i], b: points[(i + 1) % 4] }).collect();
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &held).unwrap();
+    let ids: Vec<_> = sk.link_curves(&link).iter().map(|&i| sk.curves[i].id.clone()).collect();
+    // An arbitrary new seam, neither a saved vertex nor a half-turn split.
+    let seam = Vec2::new(1.2, 1.6);
+    let fresh = [LinkGeom::Arc { c, a: points[2], b: seam }, LinkGeom::Arc { c, a: seam, b: points[2] }];
+    sk.update_link(&link, &fresh).unwrap();
+    assert_eq!(sk.link_curves(&link).iter().map(|&i| sk.curves[i].id.clone()).collect::<Vec<_>>(), ids);
+    for (index, expected) in sk.link_curves(&link).into_iter().zip(&held) {
+        assert_eq!(sk.curve_link_geom(index).as_ref(), Some(expected));
+    }
+    let profiles = crate::find_profiles(&sk);
+    assert_eq!(profiles.len(), 1);
+    assert!((profiles[0].region.area() - 4. * std::f64::consts::PI).abs() < 1e-10);
+    // Partial circles, duplicate coverage and a changed radius are not this recovery.
+    assert!(sk.saved_circle_partition(&link, &fresh[..1]).is_none());
+    assert!(sk.saved_circle_partition(&link, &[fresh[0].clone(), fresh[0].clone()]).is_none());
+    let shifted: Vec<_> = fresh
+        .iter()
+        .map(|g| match *g {
+            LinkGeom::Arc { c, a, b } => LinkGeom::Arc { c, a: a * 2., b: b * 2. },
+            _ => panic!("arc fixture"),
+        })
+        .collect();
+    assert!(sk.saved_circle_partition(&link, &shifted).is_none());
 }

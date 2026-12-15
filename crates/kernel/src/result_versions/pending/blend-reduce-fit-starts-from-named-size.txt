@@ -1,1 +1,0 @@
-blend: a fillet reduced to fit starts its search from the size its refusal names, so it can settle on another size where building is not monotone (T-5606)

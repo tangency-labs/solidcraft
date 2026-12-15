@@ -1,1 +1,0 @@
-offset: finished Forms can be hollowed with Shell (Inside) and thickened to one side (#24961)

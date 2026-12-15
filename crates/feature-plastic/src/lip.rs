@@ -3,16 +3,17 @@
 //! directly on the body's schema 4 record (the band's walls continue the walls below, which a
 //! boolean union can't join: their faces would coincide).
 
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec3};
-use solidcore_record::brep::{Curve, Frame, Surface};
 use solidcraft_geom::Ring;
 use solidcraft_kernel::affine::loop_crosses_itself;
 pub use solidcraft_kernel::api::LipRefusal;
+use solidcraft_kernel::api::record::brep::{Curve, Frame, Surface};
 use solidcraft_math::prelude::*;
 
-use solidcore_record::brep::history::{Change, FaceOrigin, FaceProv};
 use solidcraft_kernel::Body;
 use solidcraft_kernel::affine::{LoopPlacement, loop_placement};
+use solidcraft_kernel::api::record::brep::history::{Change, FaceOrigin, FaceProv};
 use solidcraft_kernel::api::topology::{TopoLoop, TopoShell};
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly, AssemblyError};
 use solidcraft_kernel::offset::Surf;
@@ -49,7 +50,7 @@ impl Piece {
             None => self.a + (self.b - self.a) * f,
             Some(Arc { centre, sweep }) => {
                 let x = self.a - centre;
-                let (s, c) = (f * sweep).sin_cos();
+                let (s, c) = (f * sweep).det_sin_cos();
                 centre + x * c + n.cross(x) * s
             }
         }
@@ -444,8 +445,19 @@ fn wall(p: &Piece, n: Vec3, bottom: &AUse, top: &AUse, up_a: u32, up_b: u32, rig
 /// Raise the band of the planar face at `at` that runs `width` wide along its outer loop
 /// (`outside`) or its inner loop, by `height` along the face's normal.
 pub fn raise_band(body: &Body, at: Vec3, width: f64, height: f64, outside: bool) -> Result<Body> {
+    let sized = width > 1e-6 && height > 1e-6 && width.is_finite() && height.is_finite();
+    // A kernel holding the body that raises bands itself: its band, the body never taken apart.
+    // Checked as solidcore's band is, before it becomes the lip.
+    if sized && let Some(made) = solidcraft_kernel::assemble::held_raise_band(body, at, width, height, outside) {
+        let made = made?;
+        let problems = made.validity();
+        if !problems.is_empty() {
+            return Err(fail(&problems.join("; ")));
+        }
+        return Ok(made);
+    }
     body.require_brep("a lip")?;
-    if !(width > 1e-6 && height > 1e-6 && width.is_finite() && height.is_finite()) {
+    if !sized {
         return Err(KernelError::Invalid("the band's width and height must be positive".into()));
     }
     // Solidcore's operation, on its own form of the body.

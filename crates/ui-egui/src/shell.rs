@@ -67,7 +67,8 @@ pub(crate) fn host_usable_in(
 }
 
 /// The same region without the floating dialogs: the view's own controls keep their place
-/// under a dialog, which covers them as it covers the rest of the view (#24928).
+/// under a dialog, which covers them as it covers the rest of the view (#24928). The dialogs
+/// that take the view's full height ([`navigator_clears`]) still move them aside.
 pub(crate) fn host_usable_under_windows(
     app: &SolveApp,
     viewport: Option<Rect>,
@@ -85,8 +86,12 @@ fn host_usable_with(
     let frame = app.universal_panel_frame().ok_or_else(|| error(Rule::Lifecycle, "universal host geometry is unavailable"))?;
     let windows = app.viewport.host_windows.as_ref().ok_or_else(|| error(Rule::CollectionLimit, "persistent window footprint limit"))?;
     let mut obstacles = frame.layout.usable.obstacles.clone();
-    for bounds in
-        occluding_rects(app, true, false, false).into_iter().chain(windows.iter().copied().filter(|_| with_windows)).chain(app.viewport.host_confirm)
+    let clears = if with_windows { Vec::new() } else { navigator_clears(app) };
+    for bounds in occluding_rects(app, true, false, false)
+        .into_iter()
+        .chain(windows.iter().copied().filter(|_| with_windows))
+        .chain(clears)
+        .chain(app.viewport.host_confirm)
     {
         if !bounds.is_positive() || !bounds.is_finite() || !bounds.intersect(egui_rect(frame.layout.render_domain)).is_positive() {
             continue;
@@ -102,6 +107,16 @@ fn host_usable_with(
     }
     let domain = viewport.map_or(frame.layout.render_domain, |rect| logical_rect(rect.intersect(egui_rect(frame.layout.render_domain))));
     resolve_usable_region(domain, &obstacles)
+}
+
+/// The open dialog the view's axis view and controls move left of rather than sit under, with
+/// the Endplate Connector's Edit Plate window: one that takes the view's full height
+/// ([`crate::dialogs::takes_full_height`]). Nothing for any other dialog.
+pub(crate) fn navigator_clears(app: &SolveApp) -> Vec<Rect> {
+    if !app.dialog.as_ref().is_some_and(|d| crate::dialogs::takes_full_height(&d.kind)) {
+        return Vec::new();
+    }
+    app.viewport.dialog_rect.into_iter().chain(crate::end_plate_canvas::window_rect(app)).collect()
 }
 
 fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: bool) -> Vec<Rect> {

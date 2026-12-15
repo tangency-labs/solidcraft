@@ -2,6 +2,7 @@
 //! dimensions}` with the real ids of what it added, so a script can dimension and constrain the
 //! new geometry right away; ids are never reused after a delete.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_sketch::{CurveKind, Sketch};
@@ -453,7 +454,7 @@ fn a_curve_id_that_cannot_be_written_into_a_name_is_refused() {
                 assert!(side.starts_with("F2:side:c1"), "only the side has a seam: {name}");
                 let (Some(a), Some(b)) = (points.first(), points.last()) else { panic!("an empty edge: {name}") };
                 assert!(
-                    (a.z - b.z).abs() > 9.999 && (a.x - b.x).hypot(a.y - b.y) < 1e-6 && (a.x.hypot(a.y) - 5.).abs() < 1e-6,
+                    (a.z - b.z).abs() > 9.999 && (a.x - b.x).det_hypot(a.y - b.y) < 1e-6 && (a.x.det_hypot(a.y) - 5.).abs() < 1e-6,
                     "{name}: {a:?} {b:?}"
                 );
             }
