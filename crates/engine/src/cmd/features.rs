@@ -1596,10 +1596,16 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // them here would give a skipped copy the next copy's name on a fresh evaluation.
     if names.first().is_some_and(|n| !n.trim().is_empty()) && !keep_removed && s.model.state().pattern_body_layout(id).is_none() {
         let made: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
-        if made.len() > names.len()
-            && let Some(f) = s.doc_mut().feature_mut(id)
-        {
-            f.body_names = made;
+        if made.len() > names.len() {
+            // The names stored are the ones the evaluation just gave the bodies: no result
+            // changes, so the results keep their fingerprints and the refresh after the command
+            // builds nothing again (as `Session::pin_body_names` stores names). A multi-profile
+            // extrude used to be built, and its bodies checked, twice.
+            let keep = s.model.pinned_prefix(&s.doc, &[id]);
+            if let Some(f) = s.doc_mut().feature_mut(id) {
+                f.body_names = made;
+            }
+            s.model.refingerprint_shared(&s.doc, keep);
         }
     }
     feature_reply(s, id, &before, false)
