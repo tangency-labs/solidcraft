@@ -1459,7 +1459,7 @@ fn issue_32352_equal_radius_corner_rounds_far_from_origin() {
             // from its corner (Pappus: its area times the turn of its centroid).
             let t = r_top;
             let straight = pi4 * t * t * (2.0 * (a + b) - 8.0 * r);
-            let turned = 2.0 * pi * ((r - rt_) * pi4 * t * t + t * t * t / 6.0);
+            let turned = 2.0 * pi * ((r - t) * pi4 * t * t + t * t * t / 6.0);
             let want = a * b * c - c * (4.0 - pi) * r * r - straight - turned;
             let got = body.volume(1e-7).unwrap();
             eprintln!(
