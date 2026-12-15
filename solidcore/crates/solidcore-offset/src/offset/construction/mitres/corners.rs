@@ -65,7 +65,7 @@ pub(super) struct RailEnd {
 
 impl RailEnd {
     /// The wall end this rail end belongs to: `(wall, start)`, the same for both sides.
-    const fn wall_end(self) -> (usize, bool) {
+    const fn wall_end(self) -> WallEnd {
         (self.wall, self.start)
     }
 }
@@ -122,6 +122,9 @@ impl CornerSplit {
     }
 }
 
+/// A step wall's end: the wall's index and whether it is the wall's start.
+pub(super) type WallEnd = (usize, bool);
+
 /// Where a lamina corner's two rails meet the shared mitre (convention α): at one point, the
 /// corner's one vertex on both faces, or at two, a [`CornerSplit`].
 #[derive(Debug, Clone)]
@@ -138,7 +141,7 @@ pub(super) enum CornerMeet {
         tolerance: f64,
     },
     /// The rails cross the mitre at two points.
-    Split(CornerSplit),
+    Split(Box<CornerSplit>),
 }
 
 impl CornerMeet {
@@ -162,10 +165,10 @@ impl CornerMeet {
     }
 
     /// The split, where the rails cross the mitre at two points.
-    pub const fn split(&self) -> Option<&CornerSplit> {
+    pub fn split(&self) -> Option<&CornerSplit> {
         match self {
             Self::Joined { .. } => None,
-            Self::Split(split) => Some(split),
+            Self::Split(split) => Some(split.as_ref()),
         }
     }
 }
@@ -392,7 +395,7 @@ pub(super) fn split_lamina_corner(
         None,
         se.edge_tol.max(tol),
     )?;
-    Ok(Ok(CornerMeet::Split(CornerSplit {
+    Ok(Ok(CornerMeet::Split(Box::new(CornerSplit {
         near,
         far,
         near_point,
@@ -401,7 +404,7 @@ pub(super) fn split_lamina_corner(
         segment,
         segment_ivl,
         segment_tol: se.edge_tol.max(tol),
-    })))
+    }))))
 }
 
 /// A free mitre segment allocated for a split corner.
@@ -446,7 +449,7 @@ pub(super) struct WallEndRuling {
 /// corner's two sides name the same pair): one corner step, or two, per pair.
 pub(super) fn step_pairs(
     corners: &BTreeMap<CornerKey, LaminaCorner>,
-) -> BTreeMap<((usize, bool), (usize, bool)), CornerKey> {
+) -> BTreeMap<(WallEnd, WallEnd), CornerKey> {
     let mut pairs = BTreeMap::new();
     for (key, corner) in corners {
         let [a, b] = corner.rails;
@@ -577,7 +580,10 @@ fn step_side(
         .ok_or_else(|| defect("a split lamina corner has no free mitre segment"))?;
     let (curve, interval) =
         orient_trimmed_curve(k, edge.curve_3d.clone(), edge.interval, edge.start != from)?;
-    Ok(CornerStepRail::Segment { curve, interval })
+    Ok(CornerStepRail::Segment {
+        curve: Box::new(curve),
+        interval,
+    })
 }
 
 /// The corner step sheets closing `Σ` at every split lamina corner (module docs).

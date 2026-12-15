@@ -6114,7 +6114,7 @@ fn s2c_corner_step_from_a_straight_segment_to_an_apex_is_a_plane() {
     let curve = Curve::from(Line::from_points(p0, p1, 3));
     let segment = CornerStepRail::Segment {
         interval: curve.natural_interval(),
-        curve,
+        curve: Box::new(curve),
     };
     for (one, two) in [
         (segment.clone(), CornerStepRail::Apex(apex)),
@@ -6139,6 +6139,102 @@ fn s2c_corner_step_from_a_straight_segment_to_an_apex_is_a_plane() {
             );
         }
     }
+}
+
+/// A step wall whose rails' nets lie in one plane is that plane though not a rectangle (a
+/// slanted lamina corner's trapezoid, tangency-labs/solidcraft#32027), and one whose nets
+/// twist is not, near the origin or far from it: flatness is judged in the net's own frame, to
+/// rounding, as a step wall records 0 for a plane.
+#[test]
+fn s2c_a_flat_trapezoid_step_wall_is_a_plane_and_a_twisted_one_is_not() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::line::Line;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::mitres::edges::build_step_wall_surface;
+    use solidcore::surface::surface::p2::SurfaceKind;
+    let k = Kernel::default();
+    let tol = 1e-6;
+    let wall = |a0: Point3, a1: Point3, b0: Point3, b1: Point3| {
+        let (ra, rb) = (
+            Curve::from(Line::from_points(a0, a1, 3)),
+            Curve::from(Line::from_points(b0, b1, 3)),
+        );
+        build_step_wall_surface(
+            &k,
+            &ra,
+            ra.natural_interval(),
+            &rb,
+            rb.natural_interval(),
+            tol,
+        )
+        .unwrap()
+    };
+    let p = Point3::new;
+    let trapezoid = wall(
+        p(0.0, 0.0, 10.0),
+        p(0.0, 50.0, 10.0),
+        p(-2.0, -2.0, 10.0),
+        p(-2.0, 50.0, 10.0),
+    );
+    assert!(
+        matches!(trapezoid.kind(), SurfaceKind::Plane(_)),
+        "{:?}",
+        trapezoid.kind()
+    );
+    for x in [0.0, 1e12] {
+        let twisted = wall(
+            p(x, 0.0, 0.0),
+            p(x + 10.0, 0.0, 0.0),
+            p(x, 4.0, 0.0),
+            p(x + 10.0, 4.0, 0.001),
+        );
+        assert!(
+            !matches!(twisted.kind(), SurfaceKind::Plane(_)),
+            "at x = {x}"
+        );
+    }
+}
+
+/// A corner step whose rail has a negative weight keeps its ruled surface: the curve need not
+/// lie in its control points' hull, so their lying within `tol` of a plane proves nothing (the
+/// rail's middle is 4.5 `tol` off it here).
+#[test]
+fn s2c_a_corner_step_rail_with_a_negative_weight_is_not_taken_flat() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::line::Line;
+    use solidcore::math::Point3;
+    use solidcore::nurbs::b_spline_curve::p1::BSplineCurve;
+    use solidcore::offset::construction::mitres::edges::{
+        build_corner_step_surface, CornerStepRail,
+    };
+    use solidcore::surface::surface::p2::SurfaceKind;
+    let k = Kernel::default();
+    let tol = 1e-6;
+    // (0, 0, 0), (5, 0, 0.5e-6), (10, 0, 0) with weights 1, -0.9, 1, stored homogeneous
+    let w = -0.9;
+    let cpw = [
+        CPoint::new(0.0, 0.0, 0.0, 1.0),
+        CPoint::new(5.0 * w, 0.0, 0.5e-6 * w, w),
+        CPoint::new(10.0, 0.0, 0.0, 1.0),
+    ];
+    let bent = Curve::from(
+        BSplineCurve::from_data(3, 2, 5, 2, &cpw, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+    );
+    let straight = Curve::from(Line::from_points(
+        Point3::new(0.0, 4.0, 0.0),
+        Point3::new(10.0, 4.0, 0.0),
+        3,
+    ));
+    let side = |c: Curve| CornerStepRail::Segment {
+        interval: c.natural_interval(),
+        curve: Box::new(c),
+    };
+    let surface = build_corner_step_surface(&k, &side(bent), &side(straight), tol).unwrap();
+    assert!(
+        !matches!(surface.kind(), SurfaceKind::Plane(_)),
+        "{:?}",
+        surface.kind()
+    );
 }
 
 #[test]
@@ -6230,7 +6326,7 @@ fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
             "({d1}, {d2}): one free mitre segment"
         );
         let pts = step_points(&raw);
-        let c = if same_points(&pts, &tri(2.0)) {
+        let c: f64 = if same_points(&pts, &tri(2.0)) {
             2.0
         } else if same_points(&pts, &tri(-2.0)) {
             -2.0
