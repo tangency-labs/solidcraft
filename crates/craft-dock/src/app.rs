@@ -143,20 +143,10 @@ fn run_standalone(app: impl DockableApp, partner: Option<Partner>) -> Result<()>
     // (it is also the one SolidCraft picks by default on each).
     let mut options = eframe::NativeOptions::default();
     if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
-        setup.instance_descriptor.backends = required_backend();
+        setup.instance_descriptor.backends = crate::surface::BACKEND;
     }
     eframe::run_native(title, options, Box::new(move |_creation| Ok(Box::new(shell) as Box<dyn eframe::App>)))
         .map_err(|e| Error(format!("the window could not start: {e}")))
-}
-
-fn required_backend() -> egui_wgpu::wgpu::Backends {
-    if cfg!(windows) {
-        egui_wgpu::wgpu::Backends::DX12
-    } else if cfg!(target_vendor = "apple") {
-        egui_wgpu::wgpu::Backends::METAL
-    } else {
-        egui_wgpu::wgpu::Backends::VULKAN
-    }
 }
 
 /// A partner running in a panel.
