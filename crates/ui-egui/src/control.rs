@@ -1070,7 +1070,8 @@ pub(crate) fn host_save(app: &mut SolveApp, req: &ControlRequest) -> bool {
     true
 }
 
-/// A request for the app docked in this window (`app.dock.run`, `app.dock.commands`): answered
+/// A request for the app docked in this window (`app.dock.run`, `app.dock.commands`, and its moves
+/// `app.dock.undock`, `app.dock.dock`): answered
 /// when the app answers, on a later frame, so the window goes on meanwhile
 /// ([`crate::dock_workspace::start_control`]). Returns whether `req` was one; a refused one is
 /// answered here.
@@ -1079,7 +1080,7 @@ pub(crate) fn dock_inside(app: &mut SolveApp, req: &ControlRequest) -> bool {
         return false;
     }
     let Some(id) = command(&req.params).and_then(solidcraft_engine::find_command).map(|spec| spec.id) else { return false };
-    if !matches!(id, "app.dock.run" | "app.dock.commands") {
+    if !matches!(id, "app.dock.run" | "app.dock.commands" | "app.dock.undock" | "app.dock.dock") {
         return false;
     }
     let start = |app: &mut SolveApp| {

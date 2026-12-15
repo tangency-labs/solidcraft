@@ -164,8 +164,9 @@ pub(crate) fn command(app: &mut SolveApp, command: &str, v: Value) -> Result<Val
     }
 }
 
-/// Take a control request for the app inside (`app.dock.run`, `app.dock.commands`), with its
-/// checked `params`: it is answered when the app answers, on a later frame, so the window goes on
+/// Take a control request for the app inside (`app.dock.run`, `app.dock.commands`, and its moves
+/// `app.dock.undock`, `app.dock.dock`), with its checked `params`: it is answered when the app
+/// answers (a move: once the app has drawn in its new place), on a later frame, so the window goes on
 /// meanwhile ([`solidcraft_control::Delegations`]): its cancel reaches the app as `core.cancel`,
 /// and the app's progress shows in `control.pending` and the operations.
 pub(crate) fn start_control(app: &mut SolveApp, id: &'static str, params: Value, req: &crate::control::ControlRequest) -> Result<(), String> {
@@ -288,14 +289,8 @@ mod desktop {
     impl Hosted {
         /// Move the app into a window of its own, where its panel was, or back into this window
         /// (feature `undock`). Returns the request, whose answer comes as an event.
-        fn place(&mut self, docked: bool) -> Result<u64, String> {
-            let label = self.known.label;
-            let moved = if docked {
-                self.host.dock()
-            } else {
-                self.host.undock(self.panel_at.map(|rect| [rect.min.x, rect.min.y, rect.width(), rect.height()]))
-            };
-            moved.map_err(|e| format!("{label}: {e}"))
+        fn place(&mut self, docked: bool) -> craft_dock::Result<u64> {
+            if docked { self.host.dock() } else { self.host.undock(self.panel_at.map(|rect| [rect.min.x, rect.min.y, rect.width(), rect.height()])) }
         }
     }
 
@@ -370,9 +365,14 @@ mod desktop {
                 close(app);
                 Ok(v)
             }
+            // The window's own move (its menu, the app's ask): its answer, or refusal, comes as an
+            // event. A control request waits for it instead (`start_control`).
             "app.dock.undock" | "app.dock.dock" => {
-                let docked = command == "app.dock.dock";
-                move_inside(app, docked).map_err(|e| format!("{command}: {e}"))?;
+                let Some(hosted) = &mut app.dock_workspace.desktop.hosted else {
+                    return Err(format!("{command}: no app is open inside SolidCraft (app.dock.open first)"));
+                };
+                let label = hosted.known.label;
+                hosted.place(command == "app.dock.dock").map_err(|e| format!("{command}: {label}: {e}"))?;
                 Ok(v)
             }
             // Answered when the app answers, so the window does not wait for it
@@ -462,6 +462,7 @@ mod desktop {
         let label = hosted.known.label;
         // Every control request is an agent's or a script's; SolidCraft counts them as an agent's.
         let asked = match id {
+            "app.dock.undock" | "app.dock.dock" => hosted.place(id == "app.dock.dock"),
             "app.dock.run" => {
                 let name = echo.get("command").and_then(Value::as_str).unwrap_or_default().to_owned();
                 let params = echo.get("params").cloned().unwrap_or(Value::Null);
@@ -492,13 +493,31 @@ mod desktop {
 
     /// Tell the app to stop each request the control channel or the operations panel cancelled;
     /// one it does not stop within [`craft_dock::session::CANCEL_GRACE`] is answered as cancelled.
-    fn cancel_stopped(delegated: &solidcraft_control::Delegations, hosted: &mut Hosted, ctx: &egui::Context) {
-        for asking in hosted.asking.iter().filter(|asking| delegated.take_stop(asking.key)) {
-            match hosted.host.cancel_within(asking.req, craft_dock::session::CANCEL_GRACE) {
-                // The frame after the grace settles it, should nothing else wake the window.
-                Ok(_) => ctx.request_repaint_after(craft_dock::session::CANCEL_GRACE),
-                Err(e) => log::warn!("dock: {}'s {} was not cancelled: {e}", hosted.known.label, asking.command),
+    /// A move into the app's own window that is stopped is undone, as one that times out is: the
+    /// app is docked back, and the request answered as stopped.
+    fn cancel_stopped(delegated: &mut solidcraft_control::Delegations, hosted: &mut Hosted, ctx: &egui::Context) {
+        let mut at = 0;
+        while let Some(asking) = hosted.asking.get(at) {
+            if !delegated.take_stop(asking.key) {
+                at += 1;
+                continue;
             }
+            match asking.command {
+                "app.dock.undock" => {
+                    let Asking { key, command, .. } = hosted.asking.remove(at);
+                    let undone = hosted.place(true).map_or_else(|e| format!("; it was not docked back: {e}"), |_| String::new());
+                    delegated.answer(key, json!({"ok": false, "error": format!("{command}: stopped{undone}")}));
+                    continue;
+                }
+                // A move back has nothing to undo: it is answered once it is done.
+                "app.dock.dock" => {}
+                _ => match hosted.host.cancel_within(asking.req, craft_dock::session::CANCEL_GRACE) {
+                    // The frame after the grace settles it, should nothing else wake the window.
+                    Ok(_) => ctx.request_repaint_after(craft_dock::session::CANCEL_GRACE),
+                    Err(e) => log::warn!("dock: {}'s {} was not cancelled: {e}", hosted.known.label, asking.command),
+                },
+            }
+            at += 1;
         }
     }
 
@@ -603,24 +622,6 @@ mod desktop {
         }
     }
 
-    /// Move the app into a window of its own or back (feature `undock`) and wait for its answer: it
-    /// answers once it has drawn in the new place, or refuses (no window can open here).
-    fn move_inside(app: &mut SolveApp, docked: bool) -> Result<(), String> {
-        let Some(hosted) = &mut app.dock_workspace.desktop.hosted else {
-            return Err("no app is open inside SolidCraft (app.dock.open first)".to_owned());
-        };
-        let req = hosted.place(docked)?;
-        let mut said = Vec::new();
-        let result = loop {
-            if let Some(result) = take_events_until(hosted, &mut said, Some(req)) {
-                break result;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        };
-        tell(app, said);
-        result.map(|_| ())
-    }
-
     /// How long a frame waits for the app's layer drawn from a moved camera (lock-step) before it
     /// shows the newest layer it has.
     const LOCKSTEP_WAIT: std::time::Duration = std::time::Duration::from_millis(30);
@@ -658,7 +659,7 @@ mod desktop {
         offer_commands(app);
         run_for_guest(app);
         if let Some(hosted) = &mut app.dock_workspace.desktop.hosted {
-            cancel_stopped(&app.delegated, hosted, ctx);
+            cancel_stopped(&mut app.delegated, hosted, ctx);
         }
         share_look(app);
         if !shown {
@@ -861,24 +862,26 @@ mod desktop {
                 HostEvent::Copied(text) => hosted.copied = Some(text),
                 // The user's ask from inside the app, or its own window closed: SolidCraft agrees.
                 HostEvent::UndockWanted { docked } => {
-                    if let Err(reason) = hosted.place(docked).map(|_| ()) {
-                        said.push((tr!("ui.dock_move_failed", app = label, reason = &reason).to_string(), true));
+                    if let Err(e) = hosted.place(docked) {
+                        said.push((tr!("ui.dock_move_failed", app = label, reason = &e.to_string()).to_string(), true));
                     }
                 }
                 HostEvent::UndockClosed => {
-                    if let Err(reason) = hosted.place(true).map(|_| ()) {
-                        said.push((tr!("ui.dock_move_failed", app = label, reason = &reason).to_string(), true));
+                    if let Err(e) = hosted.place(true) {
+                        said.push((tr!("ui.dock_move_failed", app = label, reason = &e.to_string()).to_string(), true));
                     }
                 }
-                HostEvent::Undocked { req, result } | HostEvent::Docked { req, result } if Some(req) == awaited => {
-                    answer = Some(result.map(|()| Value::Null).map_err(|failure| failure.to_string()));
+                // The answer to a control request's move completes its reply; one the window made
+                // itself says only a refusal.
+                HostEvent::Undocked { req, result } | HostEvent::Docked { req, result } => {
+                    if hosted.asking.iter().any(|asking| asking.req == req) {
+                        let undocked = hosted.host.is_undocked();
+                        answer_asking(delegated, hosted, req, result.map(|()| ("undocked", json!(undocked))));
+                    } else if let Err(failure) = result {
+                        log::warn!("dock: {label} did not move: {failure}");
+                        said.push((tr!("ui.dock_move_failed", app = label, reason = &failure.to_string()).to_string(), true));
+                    }
                 }
-                HostEvent::Undocked { result: Err(failure), .. } | HostEvent::Docked { result: Err(failure), .. } => {
-                    log::warn!("dock: {label} did not move: {failure}");
-                    said.push((tr!("ui.dock_move_failed", app = label, reason = &failure.to_string()).to_string(), true));
-                }
-                HostEvent::Undocked { result: Ok(()), .. } => log::info!("dock: {label} is in its own window"),
-                HostEvent::Docked { result: Ok(()), .. } => log::info!("dock: {label} is back inside SolidCraft"),
                 HostEvent::Catalogue { req, result } => {
                     if !answer_asking(delegated, hosted, req, result.map(|catalogue| ("commands", json!(catalogue.commands)))) {
                         log::warn!("dock: {label} sent its catalogue for request {req}, which nobody waits for");
