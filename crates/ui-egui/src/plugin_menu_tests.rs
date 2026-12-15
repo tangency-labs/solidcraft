@@ -3587,6 +3587,48 @@ fn the_selection_fills_only_the_first_field_and_a_design_change_clears_the_picks
     assert!(!h.app.plugin_menu.dialog().unwrap().picks_cleared);
 }
 
+/// #29075: drawing a sketch on the selected face should not cost the plugin
+/// its selection. A different body under the same name must still lose it.
+#[test]
+fn plugin_face_pick_waits_for_a_sketch_and_checks_the_body_before_returning() {
+    for move_body in [false, true] {
+        let mut h = box_and_pick_plugin();
+        h.app.plugin_menu.listed[0].entries[0].input_schema = json!({
+            "type":"object","required":["face"],"properties":{
+                "face":{"type":"array","title":"Face","minItems":1,"maxItems":1,
+                    "x-solidcraft-selection":{"version":1,"accept":["face"]}}
+            }
+        });
+        open_dialog(&mut h);
+        h.step(&json!({"click":{"world":[20,10,5]}})).unwrap();
+        h.frames(2);
+        let before = picks(&h);
+        let [Sel::Face { body, .. }] = &before[0][..] else { panic!("{before:?}") };
+        h.app.run("sketch.create", json!({"plane":{"face":[20,10,5]},"project_edges":false})).unwrap();
+        h.frames(2);
+        assert!(picking(&h.app).is_none());
+        assert!(crate::scenario::handle_at("plugin_dialog:field:face").is_none());
+        assert!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).is_err());
+        h.app.run("sketch.circle.center", json!({"center":[3,3],"radius":1})).unwrap();
+        h.frames(2);
+        h.app.run("sketch.finish", json!({})).unwrap();
+        if move_body {
+            h.app.run("solid.move", json!({"bodies":[body],"axis":[0,1,0],"angle":"30 deg"})).unwrap();
+        }
+        h.settle();
+        let dialog = h.app.plugin_menu.dialog().unwrap();
+        assert!(crate::scenario::handle_at("plugin_dialog:field:face").is_some());
+        assert_eq!(dialog.picks_cleared, move_body);
+        if move_body {
+            assert!(picks(&h)[0].is_empty());
+            assert!(dialog.ready(&h.app).is_err());
+        } else {
+            assert_eq!(picks(&h), before);
+            assert_eq!(dialog.ready(&h.app).unwrap()["face"][0]["type"], "face");
+        }
+    }
+}
+
 #[test]
 fn a_profile_field_keeps_profiles_from_several_sketches() {
     let mut h = crate::scenario::Harness::new();
