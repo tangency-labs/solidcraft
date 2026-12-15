@@ -578,3 +578,32 @@ fn a_trace_or_study_of_a_linked_value_says_a_motion_link_sets_it() {
     assert_eq!(r["moved"], true, "{r}");
     assert!(r["unmoved"].as_array().is_none_or(Vec::is_empty), "{r}");
 }
+
+/// G1 turns G3 through G2: keying the two ends moves G3, though G2's angle is not keyed. Keying
+/// G2 and G3 without G1 moves neither, and both are said to stand still.
+#[test]
+fn a_study_keying_the_ends_of_a_gear_chain_moves_the_far_gear() {
+    let mut s = gear_train();
+    let keys =
+        |joints: &[&str]| json!({"steps": 10, "keys": joints.iter().map(|j| json!({"joint": j, "points": [[0, 0], [10, 30]]})).collect::<Vec<_>>()});
+    let mut study = |name: &str, joints: &[&str]| {
+        let mut k = keys(joints);
+        k["name"] = json!(name);
+        run(&mut s, "motion.study", k);
+    };
+    study("Ends", &["G1", "G3"]);
+    study("Followers", &["G2", "G3"]);
+    // Played for real the discs turn; the preview after it starts from that pose, so it shows no
+    // further move.
+    for (preview, turns) in [(false, true), (true, false)] {
+        let r = run(&mut s, "motion.play", json!({"study": "Ends", "step": 10, "preview": preview}));
+        assert_eq!(r["moved"], turns, "{r}");
+        assert!(r["unmoved"].as_array().is_none_or(Vec::is_empty), "{r}");
+    }
+    let r = run(&mut s, "motion.export", json!({"study": "Ends", "samples": 2}));
+    assert!(r["unmoved"].as_array().is_none_or(Vec::is_empty), "{r}");
+    let r = run(&mut s, "motion.play", json!({"study": "Followers", "step": 10}));
+    assert_eq!(r["moved"], false, "{r}");
+    let named: Vec<&str> = r["unmoved"].as_array().into_iter().flatten().filter_map(|u| u["name"].as_str()).collect();
+    assert_eq!(named, ["G2", "G3"], "{r}");
+}

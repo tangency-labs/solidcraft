@@ -1884,7 +1884,9 @@ fn unmoved_joints(t: &Session, sol: &joints::Solution, given: &BTreeSet<(u64, us
                 let mut why = None;
                 for &(_, i) in given.iter().filter(|(g, _)| *g == id) {
                     let (said, from) = link_sets(t, j, i)?;
-                    if given.contains(&from) {
+                    // The root of the chain drives it, through any links between: G1 turns G3
+                    // through G2 when G1 and G3 are keyed and G2 is not.
+                    if link_root(t, from).is_none_or(|root| given.contains(&root)) {
                         return None;
                     }
                     why.get_or_insert_with(|| format!("{}'s {said}", j.name));
@@ -1895,6 +1897,24 @@ fn unmoved_joints(t: &Session, sol: &joints::Solution, given: &BTreeSet<(u64, us
             Some(UnmovedJoint { joint: id, name: j.map(|j| j.name.clone()), reason })
         })
         .collect()
+}
+
+/// The value that drives `from` at the top of a chain of motion links: `from` itself when no link
+/// sets it, else the source of the link that does, followed upstream. `None` when the links run
+/// round in a circle (nothing then drives them from outside).
+fn link_root(t: &Session, from: (u64, usize)) -> Option<(u64, usize)> {
+    let mut at = from;
+    let mut seen = BTreeSet::new();
+    loop {
+        if !seen.insert(at) {
+            return None;
+        }
+        let Some(j) = t.doc.assembly.joints.iter().find(|j| j.id == at.0) else { return Some(at) };
+        match link_sets(t, j, at.1) {
+            Some((_, up)) => at = up,
+            None => return Some(at),
+        }
+    }
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
