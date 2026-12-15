@@ -658,12 +658,12 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     let mut started_on = None;
     let mut hidden_face = None;
     let (base, n) = if let Some(point) = grouped {
-        let (mesh, index, distance, name) = super::face::face_at_state(st, point, str_(p, "face_body")).ok().flatten()?;
-        if distance > (mesh.bounds().diagonal() * 1e-3).max(1e-3) * 10.0 {
+        let hit = super::face::face_at_state(st, point, str_(p, "face_body")).ok().flatten()?;
+        if !hit.near() {
             return None;
         }
-        let normal = st.body(&name)?.body.planar_face(index as usize)?.normal();
-        started_on = Some(name);
+        let normal = st.body(&hit.body)?.body.planar_face(hit.face as usize)?.normal();
+        started_on = Some(hit.body);
         (point, normal)
     } else {
         if p.get("face").is_none()
@@ -8032,9 +8032,8 @@ fn body_with_face_at(
 /// The nearest point `nearest_face` measures each triangle to lies in its corners' box up to a
 /// few eps of the scale; the margin, 1e-9 of the scale and of the tolerance, dwarfs that rounding.
 ///
-/// `face::face_at_state` measures with `point_triangle_dist`, whose inside test is absolute: a
-/// sliver triangle can call a point far past its ends inside it, so nearer than its box. A body
-/// skipped here gives no such distance.
+/// `face::face_at_state` passes a body's exact box ([`solidcraft_kernel::Body::exact_bounds`]),
+/// which holds every face, so a body skipped here has no face as near.
 pub(super) fn out_of_pick_reach(bounds: &solidcraft_geom::Aabb3, p: Vec3, tolerance: f64) -> bool {
     const LARGEST: f64 = 1e60;
     if bounds.is_empty() || !tolerance.is_finite() || !p.is_finite() || !bounds.min.is_finite() || !bounds.max.is_finite() {

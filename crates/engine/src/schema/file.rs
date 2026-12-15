@@ -119,8 +119,16 @@ pub(crate) fn export_writer(value: Option<&Value>, format: Format) -> Result<Opt
     Ok(Some(writer))
 }
 
-/// Export bodies as a STEP file. With no `bodies`, a design with components exports as a STEP
-/// assembly, otherwise its bodies as placed. The file is STEP whatever the path's extension.
+/// How to group the bodies of a STEP export.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum StepStructureParam {
+    /// One product per placed body under a single assembly.
+    Products,
+}
+
+/// Export bodies as a STEP file. By default a design with components and no `bodies` selection
+/// exports as an assembly, otherwise as one product. The file is STEP whatever the path's extension.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportStepParams {
@@ -145,6 +153,10 @@ pub struct ExportStepParams {
     /// listed in the reply's `pmi.not_written`. Default: false, no PMI.
     #[serde(default)]
     pub pmi: Option<bool>,
+    /// `products` writes each placed body as a separate product named after it under one assembly.
+    /// Face names and PMI need a flat export, so omit them with `products`.
+    #[serde(default)]
+    pub structure: Option<StepStructureParam>,
 }
 
 /// What `file.export_step` with `pmi: true` wrote as semantic PMI.
