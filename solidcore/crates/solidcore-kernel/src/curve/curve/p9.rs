@@ -1744,6 +1744,63 @@ impl Curve {
         Ok(())
     }
 
+    /// Points where the trimmed curve's projection onto `direction` reaches its minimum and
+    /// maximum. A constant projection can return the same endpoint twice.
+    ///
+    /// # Errors
+    /// A direction with no length, or a refusal of the curve's evaluation or extrema solve.
+    pub fn directional_ends(
+        &self,
+        k: &Kernel,
+        interval: &Extent1d,
+        direction: Vec3,
+    ) -> Result<[Point3; 2]> {
+        let [axis, across, _] = direction.make_unit_ortho_vectors(None)?;
+        let first = self.evaluate_point(k, interval.min())?;
+        let mut low = first;
+        let mut high = first;
+        let mut include = |p: Point3| {
+            if axis.dot(p - low) < 0.0 {
+                low = p;
+            }
+            if axis.dot(p - high) > 0.0 {
+                high = p;
+            }
+        };
+        include(self.evaluate_point(k, interval.max())?);
+        match self.kind() {
+            CurveKind::Line(_) => {}
+            CurveKind::BSpline(_) => {
+                let (knots, _) = self.knots(k, None)?;
+                for t in knots
+                    .into_iter()
+                    .filter(|t| *t > interval.min() && *t < interval.max())
+                {
+                    include(self.evaluate_point(k, t)?);
+                }
+                // Isolate the zeros of the projected derivative, including stationary points.
+                // Rotation leaves the parameter unchanged, so return points of the original curve.
+                let frame = crate::geom::axis2_placement::Axis2Placement::from_stored(
+                    Vec3::ZERO,
+                    axis,
+                    across,
+                );
+                let mut local = self.copy(k)?;
+                local.transform(k, &frame.invert(), None)?;
+                for (a, b) in local.turning_ranges(k, interval, 0..1)? {
+                    for t in [a, b] {
+                        include(self.evaluate_point(k, t)?);
+                    }
+                }
+            }
+            _ => {
+                let mut point = first;
+                self.add_perpendicular_points(k, interval, axis, &mut point, &mut include)?;
+            }
+        }
+        Ok([low, high])
+    }
+
     /// `CalculateTightBoundingBox`: the axis aligned box of the curve over `interval`
     /// from its end points, (for B-splines) its tangent discontinuous knots and last
     /// knot, and the points where its tangent is perpendicular to x, y and z. The

@@ -2160,6 +2160,102 @@ impl Body {
         })?
     }
 
+    /// Points of the selected faces' trim curves that reach farthest in either direction along
+    /// `axis`. For a planar face and an in-plane direction the boundary contains both extrema.
+    ///
+    /// # Errors
+    /// An invalid face or axis, a missing trim curve, or a refused extrema solve.
+    pub fn face_boundary_ends(
+        &self,
+        order: &Order,
+        faces: &[usize],
+        axis: [f64; 3],
+    ) -> Result<Option<[[f64; 3]; 2]>> {
+        let axis = cad_geom::affine::directed_unit(axis).ok_or(Error::Argument)?;
+        let way = point(axis)?;
+        let faces = faces
+            .iter()
+            .map(|&f| order::face(order, f))
+            .collect::<Result<Vec<_>>>()?;
+        read_body("face_boundary_ends", self, |k, b| {
+            let mut edges = std::collections::BTreeSet::new();
+            for f in faces {
+                edges.extend(q::face_get_boundary_loops(b, f)?.edges);
+            }
+            let mut span: Option<[Point3; 2]> = None;
+            for e in edges {
+                let edge = b.edge(e)?;
+                let Some(curve) = edge.curve.as_ref() else {
+                    return Ok(Err(Error::Unsupported("a face trim has no curve")));
+                };
+                let [lo, hi] = curve.directional_ends(k, &edge.interval, way)?;
+                let [low, high] = span.get_or_insert([lo, hi]);
+                if cad_geom::affine::distance_along(array(*low), axis, array(lo)) < 0.0 {
+                    *low = lo;
+                }
+                if cad_geom::affine::distance_along(array(*high), axis, array(hi)) > 0.0 {
+                    *high = hi;
+                }
+            }
+            Ok(Ok(span.map(|ends| ends.map(array))))
+        })?
+    }
+
+    /// Whether a line on the surfaces of `faces` reaches their trimmed area.
+    /// The line runs through `through` along `axis` in the plane normal to `plane_normal`.
+    /// Intersect the rims before classifying each interval, so short or disconnected stretches
+    /// are included without looking for them at regular sample points.
+    ///
+    /// # Errors
+    /// Invalid line or plane geometry, or a refused trim intersection or classification.
+    pub fn line_meets_faces(
+        &self,
+        order: &Order,
+        faces: &[usize],
+        through: [f64; 3],
+        axis: [f64; 3],
+        plane_normal: [f64; 3],
+        tolerance: f64,
+    ) -> Result<bool> {
+        let (min, max) = self.loose_bounds()?;
+        let [start, middle, end] =
+            cad_geom::affine::line_covering_box(through, axis, min, max).ok_or(Error::Argument)?;
+        let line = solidcore_record::brep::Curve::Line { start, end };
+        let segment =
+            solidcore::curve::line::Line::create_line_segment(3, point(start)?, point(end)?, None)
+                .map_err(status)?;
+        let mut cuts = self.outline_cuts_in_plane(
+            order,
+            faces,
+            &line,
+            [0.0, 1.0],
+            [middle, plane_normal],
+            true,
+        )?;
+        cuts.dedup();
+        let on_trim = |t| {
+            let p = array(segment.evaluate_point(t));
+            for &f in faces {
+                if self.point_on_face(order, f, p, tolerance)?.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok::<_, Error>(false)
+        };
+        for (&a, &b) in cuts.iter().zip(cuts.iter().skip(1)) {
+            if on_trim(a + (b - a) * 0.5)? {
+                return Ok(true);
+            }
+        }
+        // A generator can just touch a trim where its angle is an extremum of the face.
+        for t in cuts {
+            if on_trim(t)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Where the rim of record faces `faces` cuts `outline`, a curve over `interval` (the record's
     /// parameter) that lies in the plane through `point` with normal `normal`: the outline's
     /// parameters, in order. The rim is [`Body::rim_edges`]: the edges with a face of the set on
@@ -2192,6 +2288,18 @@ impl Body {
         interval: [f64; 2],
         point_on: [f64; 3],
         normal: [f64; 3],
+    ) -> Result<Vec<f64>> {
+        self.outline_cuts_in_plane(order, faces, outline, interval, [point_on, normal], false)
+    }
+
+    fn outline_cuts_in_plane(
+        &self,
+        order: &Order,
+        faces: &[usize],
+        outline: &solidcore_record::brep::Curve,
+        interval: [f64; 2],
+        [point_on, normal]: [[f64; 3]; 2],
+        allow_free_edges: bool,
     ) -> Result<Vec<f64>> {
         let set = faces
             .iter()
@@ -2230,19 +2338,20 @@ impl Body {
                         let at = if stretch || end.vertex.is_some() {
                             near.parameter
                         } else {
-                            let face = match across(b, e, &set)? {
-                                Ok(face) => face,
+                            match across(b, e, &set, allow_free_edges)? {
+                                Ok(Some(face)) => q::edge_crossing_on_face(
+                                    k,
+                                    b,
+                                    e,
+                                    face,
+                                    &made.curve,
+                                    &made.interval,
+                                    near.parameter,
+                                )?,
+                                // On a free rim the trim curve itself bounds the sheet.
+                                Ok(None) => near.parameter,
                                 Err(refusal) => return Ok(Err(refusal)),
-                            };
-                            q::edge_crossing_on_face(
-                                k,
-                                b,
-                                e,
-                                face,
-                                &made.curve,
-                                &made.interval,
-                                near.parameter,
-                            )?
+                            }
                         };
                         let t = from_parameters::record_parameter(
                             &record,
@@ -3714,7 +3823,12 @@ fn material_sides_in_body(
 /// # Errors
 /// [`Error::Unsupported`] (inner) for an edge with no face across it (a sheet's free edge) or
 /// more than one (an edge of three faces or more); the kernel's errors (outer).
-fn across(b: &Brep, e: EdgeId, set: &[FaceId]) -> solidcore::Result<Result<FaceId>> {
+fn across(
+    b: &Brep,
+    e: EdgeId,
+    set: &[FaceId],
+    allow_free_edges: bool,
+) -> solidcore::Result<Result<Option<FaceId>>> {
     let mut faces = Vec::new();
     for u in edge::edgeuses(b, e, None, None)? {
         let face = match eu1::faceuse(b, u)? {
@@ -3726,7 +3840,8 @@ fn across(b: &Brep, e: EdgeId, set: &[FaceId]) -> solidcore::Result<Result<FaceI
         }
     }
     Ok(match faces.as_slice() {
-        [f] => Ok(*f),
+        [f] => Ok(Some(*f)),
+        [] if allow_free_edges => Ok(None),
         _ => Err(Error::Unsupported(
             "a rim edge without exactly one face across it",
         )),

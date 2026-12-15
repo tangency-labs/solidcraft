@@ -2752,6 +2752,23 @@ impl Body {
         })
     }
 
+    /// Two extreme points of the exact trim curves of `faces` in the direction `axis`.
+    pub fn face_boundary_ends(&self, faces: &[usize], axis: Vec3) -> Result<Option<[Vec3; 2]>> {
+        let form = self.ops_body_result("face boundary ends", || KernelError::Invalid("face boundary ends need an exact body".into()))?;
+        let (body, order) = &*form;
+        body.face_boundary_ends(order, faces, axis.into())
+            .map(|ends| ends.map(|ends| ends.map(Vec3::from)))
+            .map_err(|why| ops_failure("face boundary ends", why))
+    }
+
+    /// Whether a line that runs on the selected faces' surfaces also meets their trims.
+    pub fn line_meets_faces(&self, faces: &[usize], through: Vec3, axis: Vec3, plane_normal: Vec3, tolerance: f64) -> Result<bool> {
+        let form = self.ops_body_result("line on faces", || KernelError::Invalid("line on faces needs an exact body".into()))?;
+        let (body, order) = &*form;
+        body.line_meets_faces(order, faces, through.into(), axis.into(), plane_normal.into(), tolerance)
+            .map_err(|why| ops_failure("line on faces", why))
+    }
+
     /// Exact polyline samples for each non-seam edge bordering `face` of `self`.
     pub fn face_edge_polylines(&self, face: usize) -> Vec<Vec<Vec3>> {
         if self.is_mesh() {

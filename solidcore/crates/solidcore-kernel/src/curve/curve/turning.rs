@@ -760,15 +760,30 @@ impl Curve {
         pt: &mut Point3,
         add: &mut dyn FnMut(Point3),
     ) -> Result<()> {
+        for (a, b) in self.turning_ranges(k, interval, 0..3)? {
+            for t in [a, b] {
+                *pt = self.evaluate_point(k, t)?;
+                add(*pt);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn turning_ranges(
+        &self,
+        k: &Kernel,
+        interval: &Extent1d,
+        axes: std::ops::Range<usize>,
+    ) -> Result<Vec<(f64, f64)>> {
         let (lo, hi) = (interval.min(), interval.max());
         if !(lo.is_finite() && hi.is_finite()) {
             return Err(SolidError::invalid_input(OP, "the interval is not finite"));
         }
         if lo > hi {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut ranges = Vec::new();
-        for axis in 0..3 {
+        for axis in axes {
             let pieces = match self.kind() {
                 CurveKind::Hermite(h) => {
                     let (c, d) = h.power_basis();
@@ -796,13 +811,7 @@ impl Curve {
                 isolate(k, piece, lo, hi, &mut nodes, &mut ranges)?;
             }
         }
-        for (a, b) in ranges {
-            for t in [a, b] {
-                *pt = self.evaluate_point(k, t)?;
-                add(*pt);
-            }
-        }
-        Ok(())
+        Ok(ranges)
     }
 }
 

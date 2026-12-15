@@ -1122,15 +1122,15 @@ impl Document {
             let on = OnCylinder {
                 cylinder: Cylinder { origin: round.origin, axis, radius: c.radius },
                 body: 0,
-                corners: face_corners(b, frame, faces),
+                frame: *frame,
                 faces: faces.clone(),
                 tol,
                 exact: true,
             };
-            if low.is_none_or(|(_, at, _)| from < at - tol) && on.covers(-along) {
+            if low.is_none_or(|(_, at, _)| from < at - tol) && on.covers(b, -along).unwrap_or(false) {
                 low = Some((faces[0], from, Some(i)));
             }
-            if high.is_none_or(|(_, at, _)| to > at + tol) && on.covers(along) {
+            if high.is_none_or(|(_, at, _)| to > at + tol) && on.covers(b, along).unwrap_or(false) {
                 high = Some((faces[0], to, Some(i)));
             }
         }
@@ -1297,9 +1297,11 @@ impl Document {
     /// which of them lie on the body's faces on that cylinder, as a `cylinder` or `silhouettes`
     /// dimension reads them. A whole cylinder has both; a fillet's quarter round only one.
     pub fn seen_cylinder(&self, model: &Model, face: &ModelFace, basis: &Plane) -> std::result::Result<SeenCylinder, Status> {
-        let on = Lookup::new(self, model).on_cylinder(face)?;
+        let mut lookup = Lookup::new(self, model);
+        let on = lookup.on_cylinder(face)?;
         let way = measure::silhouette_side(basis, on.cylinder.axis).map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
-        Ok(SeenCylinder { cylinder: on.cylinder, way, on: [on.covers(way), on.covers(-way)] })
+        let b = lookup.state.bodies.get(on.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+        Ok(SeenCylinder { cylinder: on.cylinder, way, on: [on.covers(b, way)?, on.covers(b, -way)?] })
     }
 
     /// The cylinder `face` lies on (the pieces it was cut into, all on one), in the design's frame
@@ -1595,10 +1597,9 @@ pub struct SeenCylinder {
 struct OnCylinder {
     /// In the design's frame, its axis a unit vector.
     cylinder: Cylinder,
-    /// The body's index, and the corners of its faces' triangles on the cylinder, in the design's
-    /// frame.
+    /// The body's index and the frame its geometry is in.
     body: usize,
-    corners: Vec<[Vec3; 3]>,
+    frame: Mat,
     /// Every face of the body on the cylinder.
     faces: Vec<usize>,
     /// The kernel's tolerance for faces on one cylinder of the body.
@@ -1607,39 +1608,59 @@ struct OnCylinder {
 }
 
 impl OnCylinder {
-    /// Whether the silhouette `way` from the axis (a unit vector square to it) lies on the faces:
-    /// a triangle of them lies across it.
-    fn covers(&self, way: Vec3) -> bool {
+    /// Whether the silhouette `way` from the axis reaches the trimmed faces.
+    fn covers(&self, b: &ModelBody, way: Vec3) -> std::result::Result<bool, Status> {
         let Cylinder { origin, axis, radius } = self.cylinder;
-        let round = |p: Vec3| (p - origin).dot(axis.cross(way)).det_atan2((p - origin).dot(way));
-        self.corners.iter().any(|t| straddles(t.map(round), self.tol / radius.max(self.tol)))
+        let local = mat_inverse(&self.frame).ok_or_else(|| Status::lost("its occurrence flattens it"))?;
+        let through = apply_point(&local, origin + way * radius);
+        let direction = apply_vector(&local, axis);
+        let normal = apply_vector(&local, axis.cross(way));
+        b.body.line_meets_faces(&self.faces, through, direction, normal, self.tol).map_err(|e| Status::Unmeasurable(e.to_string()))
     }
 
-    /// That silhouette's ends, from the faces' one end along the axis to the other.
-    fn ends(&self, way: Vec3) -> [Vec3; 2] {
+    /// The full span of the trimmed faces along the cylinder axis, for the extension lines.
+    fn axial_span(&self, b: &ModelBody) -> std::result::Result<[f64; 2], Status> {
+        let local = mat_inverse(&self.frame).ok_or_else(|| Status::lost("its occurrence flattens it"))?;
+        let axis = apply_vector(&local, self.cylinder.axis);
+        let origin = apply_point(&local, self.cylinder.origin);
+        let ends = b
+            .body
+            .face_boundary_ends(&self.faces, axis)
+            .map_err(|e| Status::Unmeasurable(e.to_string()))?
+            .ok_or_else(|| Status::Unmeasurable("the cylinder's faces have no boundary curves".into()))?;
+        Ok(ends.map(|p| solidcraft_kernel::affine::distance_along(origin.into(), axis.into(), p.into())))
+    }
+
+    /// Put the extension points at the full axial span, on this side of the cylinder.
+    fn ends(&self, way: Vec3, span: [f64; 2]) -> [Vec3; 2] {
         let Cylinder { origin, axis, radius } = self.cylinder;
-        let along = |p: &Vec3| (*p - origin).dot(axis);
-        let (low, high) = self.corners.iter().flatten().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(along(p)), hi.max(along(p))));
-        [origin + axis * low + way * radius, origin + axis * high + way * radius]
+        span.map(|at| origin + axis * at + way * radius)
     }
 }
 
 /// A flat face as the model has it now ([`Lookup::on_plane`]), in the design's frame: a point on it,
-/// its normal, and the corners of its triangles.
+/// and its normal. Its boundary is read on the body.
 struct OnPlane {
     origin: Vec3,
     normal: Vec3,
-    corners: Vec<[Vec3; 3]>,
+    body: usize,
+    frame: Mat,
+    faces: Vec<usize>,
     exact: bool,
 }
 
 impl OnPlane {
     /// The face's two ends as the view through `basis` sees it, edge-on: a line on paper.
-    fn ends(&self, basis: &Plane) -> Option<[Vec3; 2]> {
+    fn ends(&self, b: &ModelBody, basis: &Plane) -> std::result::Result<Option<[Vec3; 2]>, Status> {
         let across = basis.normal().cross(self.normal);
-        let order = |p: &&Vec3, q: &&Vec3| p.dot(across).total_cmp(&q.dot(across));
-        let points = || self.corners.iter().flatten();
-        Some([*points().min_by(order)?, *points().max_by(order)?])
+        let across = solidcraft_kernel::affine::directed_unit(across.into())
+            .map(Vec3::from)
+            .ok_or_else(|| Status::Unmeasurable("a face isn't edge-on in this view".into()))?;
+        let local = mat_inverse(&self.frame).ok_or_else(|| Status::lost("its occurrence flattens it"))?;
+        b.body
+            .face_boundary_ends(&self.faces, apply_vector(&local, across))
+            .map(|ends| ends.map(|ends| ends.map(|p| apply_point(&self.frame, p))))
+            .map_err(|e| Status::Unmeasurable(e.to_string()))
     }
 }
 
@@ -1691,17 +1712,19 @@ impl Bound {
     ) -> std::result::Result<((Vec3, Vec3), [Vec3; 2]), Status> {
         match self {
             Bound::Flat(flat) => {
-                let ends = flat.ends(basis).ok_or_else(|| Status::Unmeasurable(format!("face `{}` has no mesh", face.name)))?;
+                let b = state.bodies.get(flat.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+                let ends = flat.ends(b, basis)?.ok_or_else(|| Status::Unmeasurable(format!("face `{}` has no boundary curves", face.name)))?;
                 Ok(((flat.origin, flat.normal), ends))
             }
             Bound::Round(on) => {
                 let Cylinder { origin, axis, radius } = on.cylinder;
                 let round = solidcraft_feature_drawing::round_reach::Round { origin, axis, radius };
                 let (way, point) = round.tangent_away(along, other.origin(), on.tol).map_err(|e| Status::Unmeasurable(e.reason.to_string()))?;
-                if !on.covers(way) {
+                let b = state.bodies.get(on.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+                if !on.covers(b, way)? {
                     return Err(Status::Unmeasurable(format!("face `{}`'s tangent square to the direction in this view isn't on it", face.name)));
                 }
-                Ok(((point, way), on.ends(way)))
+                Ok(((point, way), on.ends(way, on.axial_span(b)?)))
             }
             Bound::Sphere(on, sphere) => {
                 let b = state.bodies.get(on.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
@@ -2395,8 +2418,7 @@ impl<'a> Lookup<'a> {
         let b = state.bodies.get(on.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
         let axis = apply_vector(&on.frame, first.axis).normalized().ok_or_else(|| Status::lost("its occurrence flattens it"))?;
         let cylinder = Cylinder { origin: apply_point(&on.frame, first.origin), axis, radius: first.radius };
-        let corners = face_corners(b, &on.frame, &on.faces);
-        Ok(OnCylinder { cylinder, body: on.body, corners, faces: on.faces, tol: on.tol, exact: on.exact })
+        Ok(OnCylinder { cylinder, body: on.body, frame: on.frame, faces: on.faces, tol: on.tol, exact: on.exact })
     }
 
     /// The curved surface `face` lies on (or the pieces it was cut into, all on one), with every
@@ -2517,14 +2539,16 @@ impl<'a> Lookup<'a> {
     fn cylinder(&mut self, face: &ModelFace, basis: &Plane) -> std::result::Result<Found, Status> {
         let on = self.on_cylinder(face)?;
         let side = measure::silhouette_side(basis, on.cylinder.axis).map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
-        if !(on.covers(side) && on.covers(-side)) {
+        let b = self.state.bodies.get(on.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+        if !(on.covers(b, side)? && on.covers(b, -side)?) {
             return Err(Status::Unmeasurable(format!(
                 "face `{}` isn't a whole cylinder in this view: one of its silhouettes isn't on it (give an arc's radius)",
                 face.name
             )));
         }
         let measured = Measured { value: 2.0 * on.cylinder.radius, foreshortened: false };
-        Ok(Found::new(measured, [on.ends(side), on.ends(-side)].concat(), on.exact))
+        let span = on.axial_span(b)?;
+        Ok(Found::new(measured, [on.ends(side, span), on.ends(-side, span)].concat(), on.exact))
     }
 
     /// The distance between silhouettes `a` and `b` on the view through `basis`, each on its
@@ -2533,13 +2557,15 @@ impl<'a> Lookup<'a> {
         let (on_a, on_b) = (self.on_cylinder(&a.face)?, self.on_cylinder(&b.face)?);
         let between = measure::between_silhouettes(basis, &on_a.cylinder, a.side, &on_b.cylinder, b.side, direction);
         let (measured, [way_a, way_b]) = between.map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
+        let mut points = Vec::with_capacity(4);
         for (on, way, s) in [(&on_a, way_a, a), (&on_b, way_b, b)] {
-            if !on.covers(way) {
+            let body = self.state.bodies.get(on.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+            if !on.covers(body, way)? {
                 let side = if s.side == SilhouetteSide::Near { "near" } else { "far" };
                 return Err(Status::Unmeasurable(format!("face `{}`'s {side} silhouette in this view isn't on it", s.face.name)));
             }
+            points.extend(on.ends(way, on.axial_span(body)?));
         }
-        let points = [on_a.ends(way_a), on_b.ends(way_b)].concat();
         Ok(Found::new(measured, points, on_a.exact && on_b.exact))
     }
 
@@ -2556,7 +2582,7 @@ impl<'a> Lookup<'a> {
             return Err(Status::Ambiguous(face_candidates(b, &found)));
         }
         let normal = apply_vector(&frame, plane.normal()).normalized().ok_or_else(|| Status::lost("its occurrence flattens it"))?;
-        Ok(OnPlane { origin: apply_point(&frame, plane.origin), normal, corners: face_corners(b, &frame, &found), exact })
+        Ok(OnPlane { origin: apply_point(&frame, plane.origin), normal, body: i, frame, faces: found, exact })
     }
 
     /// The distance between faces `a` and `b` on the view through `basis`. A round bounds it at a
@@ -3048,21 +3074,6 @@ const SAME_WAY: f64 = 1.0 - 1e-9;
 fn same_cylinder(a: &Cylinder, b: &Cylinder, tol: f64) -> bool {
     let off = b.origin - a.origin;
     a.axis.dot(b.axis).abs() > SAME_WAY && (a.radius - b.radius).abs() < tol && (off - a.axis * off.dot(a.axis)).len() < tol
-}
-
-/// The corners of the triangles of `faces` of `b`'s mesh, in the design's frame through `frame`.
-fn face_corners(b: &ModelBody, frame: &Mat, faces: &[usize]) -> Vec<[Vec3; 3]> {
-    let mesh = b.mesh();
-    let on = mesh.triangles.iter().zip(&mesh.tri_face).filter(|(_, f)| faces.contains(&(**f as usize)));
-    on.filter_map(|(t, _)| mesh.tri(t)).map(|corners| corners.map(|p| apply_point(frame, p))).collect()
-}
-
-/// Whether a triangle whose corners lie at `angles` round a cylinder's axis (from the way a
-/// silhouette is, each from −π to π) lies across the silhouette: its corners round it, to `slack`,
-/// and less than half a turn apart (so not round the far side).
-fn straddles(angles: [f64; 3], slack: f64) -> bool {
-    let (low, high) = angles.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), a| (lo.min(*a), hi.max(*a)));
-    low <= slack && high >= -slack && high - low < PI
 }
 
 /// The edges of `body` that meet at the vertex at `p` (in the body's own frame), read from the
