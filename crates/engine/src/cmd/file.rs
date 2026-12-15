@@ -2680,6 +2680,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // Nor with a model saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
     linked.extend(solidcraft_doc::occurrence_mirror::moving_after_open(&opened.doc, Some(&opened.model.state())));
     let reply = opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref().filter(|m| compare && !m.is_unchecked()))?;
+    super::component_link::settle_old_links(s);
     if let Some(keep) = keep {
         keep.write(s);
     }
