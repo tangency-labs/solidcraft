@@ -2021,10 +2021,9 @@ fn closed_back_across(
     Ok((once && back_edge == edge && back == this_orig).then_some(other))
 }
 
-/// Whether offset face `f` closed to nothing: `IsDegenerate`, or (not upstream, #32548)
-/// `IsDegenerate` with the least of its edges' tolerances as [`contact_reach`] reads it. A
-/// square top or a strip exactly as wide as the tolerance has sides that measure either side of
-/// it by rounding, which `IsDegenerate` alone reads sharply.
+/// Whether offset face `f` closed to nothing: `IsDegenerate`, or (not upstream, #32548) a
+/// flat face each of whose edges is within its tolerance as [`contact_reach`] reads it, which
+/// `IsDegenerate` reads sharply.
 ///
 /// # Errors
 ///
@@ -2033,17 +2032,25 @@ fn closes_to_nothing(kernel: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
     if face3::is_degenerate(kernel, b, f, false, None)? {
         return Ok(true);
     }
-    let (mut tol, mut size) = (f64::INFINITY, 0.0);
-    for e in face4::edges(b, f, None, false, None)? {
-        tol = tol.min(b.edge(e)?.tolerance);
-        for v in edge::vertices(b, e, None)?.into_iter().flatten() {
-            size = max2(size, b.vertex(v)?.point.max_dimension());
-        }
-    }
-    if !tol.is_finite() {
+    let flat = b
+        .face(f)?
+        .surface
+        .as_ref()
+        .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+    let edges = face4::edges(b, f, None, false, None)?;
+    if !flat || edges.is_empty() {
         return Ok(false);
     }
-    face3::is_degenerate(kernel, b, f, false, Some(contact_reach(tol, size)))
+    for e in edges {
+        let (Some(curve), Some(v)) = (edge::curve(b, e)?, edge::start_vertex(b, e)?) else {
+            return Ok(false);
+        };
+        let reach = contact_reach(b.edge(e)?.tolerance, b.vertex(v)?.point.max_dimension());
+        if !curve.is_degenerate(kernel, reach, Some(&edge::interval(b, e)?))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// (#1126) Whether an edge on `curve` whose two vertices met at a gap may be squeezed into

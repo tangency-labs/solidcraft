@@ -442,8 +442,8 @@ pub struct SplitEdges {
 }
 
 /// Not upstream: whether an edge of the body runs from `v`, or from a vertex standing on it,
-/// to `other` or a vertex standing on it, the edge longer than its own tolerance; or two edges
-/// meeting at a vertex between the two, at least one of them longer than its own (#32548).
+/// to `other` or a vertex standing on it, the edge as long as its own tolerance or longer; or two edges
+/// meeting at a vertex between the two, at least one of them that long (#32548).
 /// Between them is no farther from either than they are from each other. `gap` is the
 /// distance from `v` to `other`, and `near` the vertices the stitch found within its tolerance
 /// of `v` with their distances from it; a vertex stands on `v` (on `other`) within a quarter of
@@ -459,7 +459,9 @@ pub struct SplitEdges {
 /// apart: with its sides past the tolerance and its diagonal within the two corners' added,
 /// they were glued and the sides left open. Where one of the two edges is within its
 /// tolerance, its ends are one vertex and the other edge still parts that one from the third
-/// corner. An edge as long as its tolerance, to rounding, is within it ([`within_contact_tol`]).
+/// corner. An edge as long as its tolerance, to rounding ([`within_contact_tol`]), counts as
+/// longer: the offset has already dropped a face whose sides are under it, and one that came
+/// this far has four sides that rounding alone would read differently.
 ///
 /// # Errors
 ///
@@ -490,7 +492,7 @@ fn edge_joins(
             }
             let p = vertex::point(b, c)?;
             let step = here.distance(p);
-            let parts = !within_contact_tol(step, edge::tolerance(b, e)?, size);
+            let parts = within_contact_tol(edge::tolerance(b, e)?, step, size);
             if p.distance(there) < stands {
                 if parts {
                     return Ok(true);
@@ -512,7 +514,7 @@ fn edge_joins(
                 let step = p.distance(q);
                 if q.distance(there) < stands
                     && within_contact_tol(step, gap, size)
-                    && (parts || !within_contact_tol(step, edge::tolerance(b, next)?, size))
+                    && (parts || within_contact_tol(edge::tolerance(b, next)?, step, size))
                 {
                     return Ok(true);
                 }
