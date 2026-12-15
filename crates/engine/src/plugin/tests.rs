@@ -2842,13 +2842,13 @@ mod native {
     }
 
     #[test]
-    fn dialog_hook_general_context_preserves_values_and_overrides_locale() {
+    fn dialog_hook_general_context_preserves_locale_input() {
         install_dialog_hook_catalogs();
         let values = json!({"mode":"parts", "count":3, "locale":"caller-value"});
         for language in ["de", "en-GB", "en"] {
             let _language = solidcraft_ui_text::scope(language);
             let context = super::dialog_context(&values, None);
-            assert_eq!(context, json!({"mode":"parts", "count":3, "locale":language}));
+            assert_eq!(context, json!({"mode":"parts", "count":3, "locale":"caller-value", "$ui_locale":language}));
             assert_eq!(values["locale"], "caller-value", "hook context must not mutate command arguments");
         }
     }
@@ -2859,15 +2859,16 @@ mod native {
         for language in ["de", "en"] {
             let _language = solidcraft_ui_text::scope(language);
             // The guest checks the actual JSON string delivered across the WIT boundary.
-            let expected = json!({"locale": language}).to_string();
+            let expected = json!({"$ui_locale": language, "locale":"fr"}).to_string();
             let mut code = format!("local.get 3 i32.const {} i32.ne if unreachable end\n", expected.len());
             for (offset, byte) in expected.bytes().enumerate() {
                 code.push_str(&format!("local.get 2 i32.const {offset} i32.add i32.load8_u i32.const {byte} i32.ne if unreachable end\n"));
             }
             let f = dialog_fixture(&code);
             let s = Session::default();
-            let package = read_package(&f.path()).unwrap();
-            super::update_dialog(&s, &package, "make", &json!({}), &BTreeSet::new(), true).unwrap();
+            let mut package = read_package(&f.path()).unwrap();
+            package.manifest.runtime.as_mut().unwrap().entries[0].input_schema["properties"]["locale"] = json!({"type":"string"});
+            super::update_dialog(&s, &package, "make", &json!({"locale":"fr"}), &BTreeSet::new(), true).unwrap();
         }
     }
 

@@ -2749,3 +2749,14 @@ fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
     assert!(screen::Frame { width: 2, height: 2, rgba: vec![0; 15] }.check(&spec).is_err());
     assert!(screen::Frame { width: 0, height: 2, rgba: Vec::new() }.check(&spec).is_err());
 }
+
+#[test]
+fn dialog_hook_metadata_key_is_reserved() {
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":{
+        "type":"object","properties":{"$ui_locale":{"type":"string"}}
+    }}]);
+    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. }) if field.ends_with(".properties.$ui_locale")));
+    value["runtime"]["entries"][0]["input_schema"]["properties"] = json!({"locale":{"type":"string"}});
+    assert!(parse(&value).is_ok());
+}

@@ -1140,9 +1140,10 @@ the host binds its file conditions before validating patches. Changing the file 
 patch replies, and the file reader and field hook share one worker slot per dialog.
 
 The general hook still receives the current values directly, with an additive host-supplied
-`locale` key: for example `{"size":"metric","locale":"de"}`. It uses the same UI catalog
-language and windowless English fallback as the importer context above. The host overrides
-any input named `locale` in the hook request only; command arguments are unchanged. General
+`$ui_locale` key: for example `{"size":"metric","locale":"fr","$ui_locale":"de"}`.
+The schema validator reserves `$ui_locale`; plugins cannot declare a property with that name.
+The user's `locale` input stays unchanged. The metadata uses the same UI catalog language
+and windowless English fallback as the importer context above. General
 patches can translate `hint`; translated titles, descriptions and `oneOf` titles are supported
 by the file-aware importer reply described above.
 

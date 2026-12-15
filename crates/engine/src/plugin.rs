@@ -719,7 +719,7 @@ fn dialog_context(values: &Value, file: Option<&dialog::FileFacts>) -> Value {
         None => values.clone(),
     };
     if let Some(object) = context.as_object_mut() {
-        object.insert("locale".into(), json!(solidcraft_ui_text::language()));
+        object.insert(if file.is_some() { "locale" } else { "$ui_locale" }.into(), json!(solidcraft_ui_text::language()));
     }
     context
 }
