@@ -2695,6 +2695,55 @@ pub(crate) mod follow_override {
     pub(crate) fn take_fallbacks() -> Vec<(Option<usize>, Option<usize>)> {
         FALLBACKS.with(|c| c.take())
     }
+
+    thread_local! {
+        static PROOF: Cell<Option<usize>> = const { Cell::new(None) };
+        static PROOFS: Cell<Vec<usize>> = const { Cell::new(Vec::new()) };
+        static SCANS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Sets the iterations the proof (the reach tests and the halving through zero) of one walk
+    /// may spend.
+    pub(crate) fn set_proof(limit: Option<usize>) {
+        PROOF.with(|c| c.set(limit));
+    }
+
+    pub(super) fn proof() -> Option<usize> {
+        PROOF.with(|c| c.get())
+    }
+
+    /// What the proof of a walk spent, as the walk ended.
+    pub(super) fn note_proof(spent: usize) {
+        PROOFS.with(|c| {
+            let mut all = c.take();
+            all.push(spent);
+            c.set(all);
+        });
+    }
+
+    /// The proofs of the walks since the last call.
+    pub(crate) fn take_proofs() -> Vec<usize> {
+        PROOFS.with(|c| c.take())
+    }
+
+    /// One look at a pair of conditions while the sides were listed.
+    pub(super) fn note_scan() {
+        SCANS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The looks since the last call.
+    pub(crate) fn take_scans() -> usize {
+        SCANS.with(|c| c.take())
+    }
+}
+
+/// What the proof of one walk may spend: [`CONTINUATION_ITERS`], or a test's override of it.
+fn proof_cap() -> usize {
+    #[cfg(test)]
+    if let Some(n) = follow_override::proof() {
+        return n;
+    }
+    CONTINUATION_ITERS
 }
 
 /// [`FOLLOW_ITERS`], or a test's override of it.
@@ -4318,38 +4367,51 @@ fn soft_sides(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>
             _ => {}
         }
     }
+    // Looked up by point (and offsets by line), and left as soon as the list is full: the scan is
+    // bounded by what it may record, not by the pairs the constraints make.
+    let mut on_at: std::collections::BTreeMap<usize, Vec<(usize, f64)>> = std::collections::BTreeMap::new();
+    for &(p, centre, r) in &on {
+        on_at.entry(p).or_default().push((centre, r));
+    }
+    let mut dists_at: std::collections::BTreeMap<usize, Vec<(usize, f64)>> = std::collections::BTreeMap::new();
+    for &(p, other, v) in &dists {
+        dists_at.entry(p).or_default().push((other, v));
+    }
+    let mut offsets_on: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for &(p, l) in &offsets {
+        offsets_on.entry(l).or_default().push(p);
+    }
     let mut out: Vec<(Orient, Vec<usize>)> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    let mut add = |out: &mut Vec<(Orient, Vec<usize>)>, centre: usize, p: usize, l: usize, size: f64| {
-        if out.len() < CAP && seen.insert((centre, p, l)) {
-            out.push((Orient::Along(centre, p, l, size), Vec::new()));
-        }
-    };
-    for (l, c) in s.sk.curves.iter().enumerate() {
+    'lines: for (l, c) in s.sk.curves.iter().enumerate() {
         let CurveKind::Line { a, b } = c.kind else { continue };
-        let points = [a, b].into_iter().chain(offsets.iter().filter(|(_, ol)| *ol == l).map(|(p, _)| *p));
+        let points = [a, b].into_iter().chain(offsets_on.get(&l).into_iter().flatten().copied());
         for p in points {
-            for &(op, centre, r) in &on {
-                if op == p && centre != a && centre != b {
-                    add(&mut out, centre, p, l, r);
+            let centres = on_at.get(&p).into_iter().flatten().filter(|(centre, _)| *centre != a && *centre != b);
+            let others = dists_at.get(&p).into_iter().flatten().filter(|(other, _)| *other != a && *other != b);
+            for &(centre, size) in centres.chain(others) {
+                #[cfg(test)]
+                follow_override::note_scan();
+                if out.len() >= CAP {
+                    break 'lines;
                 }
-            }
-            for &(dp, other, v) in &dists {
-                if dp == p && other != a && other != b {
-                    add(&mut out, other, p, l, v);
+                if seen.insert((centre, p, l)) {
+                    out.push((Orient::Along(centre, p, l, size), Vec::new()));
                 }
             }
         }
     }
     // A point at two distances from two points that have none between them.
-    let mut at: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
-    for &(p, q, _) in &dists {
-        at.entry(p).or_default().push(q);
-    }
-    for (p, centres) in &at {
-        for (i, &a) in centres.iter().enumerate() {
-            for &b in centres.iter().skip(i + 1) {
-                if a != b && out.len() < CAP && !edges.iter().any(|&(x, y)| (x == a && y == b) || (x == b && y == a)) {
+    let edges: std::collections::BTreeSet<(usize, usize)> = edges.iter().flat_map(|&(x, y)| [(x, y), (y, x)]).collect();
+    'turns: for (p, centres) in &dists_at {
+        for (i, &(a, _)) in centres.iter().enumerate() {
+            for &(b, _) in centres.iter().skip(i + 1) {
+                #[cfg(test)]
+                follow_override::note_scan();
+                if out.len() >= CAP {
+                    break 'turns;
+                }
+                if a != b && !edges.contains(&(a, b)) {
                     out.push((Orient::Turn([a, b, *p]), Vec::new()));
                 }
             }
@@ -4848,7 +4910,7 @@ fn continue_values(
     let mut over = false;
     let mut trial = x.to_vec();
     let stops = budget.numeric_stops();
-    while t < steps && spent < limit && proof < CONTINUATION_ITERS && !(stops && budget.numeric_exhausted()) {
+    while t < steps && spent < limit && proof < proof_cap() && !(stops && budget.numeric_exhausted()) {
         let next = (t + h).min(steps);
         if let Some(kinds) = arena.get(next) {
             edit.point_at(&mut blocks, kinds);
@@ -4876,7 +4938,7 @@ fn continue_values(
             let share = (next - t) as f64 / (t - at) as f64;
             let ahead: Vec<f64> = x.iter().zip(before).map(|(now, then)| now + share * (now - then)).collect();
             let mut try_ahead = ahead;
-            let (more, r) = lm_capped(sk, lay, &blocks, vars, &mut try_ahead, col, 100);
+            let (more, r) = lm_capped(sk, lay, &blocks, vars, &mut try_ahead, col, 100.min(limit.saturating_sub(spent)));
             spent += more.max(1);
             if r < ACCEPT || residual >= ACCEPT {
                 trial = try_ahead;
@@ -4892,16 +4954,13 @@ fn continue_values(
         let mut through = vec![false; edit.orients.len()];
         if lines && ok {
             // A step on which no line turned must have reached its middle: see `reach_ok`.
-            let mut runs = 0;
-            ok = reach_ok(sk, lay, sub, vars, col, edit, (x, t as f64 / steps as f64), (&trial, next as f64 / steps as f64), &mut runs);
-            proof += runs;
+            ok = reach_ok(sk, lay, sub, vars, col, edit, (x, t as f64 / steps as f64), (&trial, next as f64 / steps as f64), &mut proof);
         }
         if follow
             && !ok
             && let Some((_, _, after)) = since
         {
             // Through zero, or jumped? Halve until what changed sign is short.
-            let mut runs = 0;
             let ends = (t as f64 / steps as f64, next as f64 / steps as f64);
             let from = State { sk, lay, x };
             let first: Vec<(f64, f64)> = edit
@@ -4914,12 +4973,11 @@ fn continue_values(
             // The halves must find the turn themselves: a line the halves turned an odd number of
             // times is one the whole step turned, and the other way round.
             let whole = turned_lines(&dirs, &seen);
-            let counts = through_zero(sk, lay, sub, vars, col, edit, (x, &signs, &dirs, ends.0), (&trial.clone(), ends.1), &first, 0, &mut runs);
+            let counts = through_zero(sk, lay, sub, vars, col, edit, (x, &signs, &dirs, ends.0), (&trial.clone(), ends.1), &first, 0, &mut proof);
             ok = counts.as_ref().is_some_and(|counts| counts.iter().zip(&whole).all(|(c, w)| (c % 2 == 1) == *w));
             for (t, c) in through.iter_mut().zip(counts.iter().flatten()) {
                 *t = *c > 0;
             }
-            proof += runs;
             if ok {
                 signs = after;
             }
@@ -4956,6 +5014,10 @@ fn continue_values(
             *s = now;
         }
     }
+    #[cfg(test)]
+    if follow {
+        follow_override::note_proof(proof);
+    }
     (spent + proof, t >= steps)
 }
 
@@ -4964,7 +5026,8 @@ fn continue_values(
 /// the two ends; for each line it may lie off the straight way from start to end by at most a
 /// quarter of the shortest length on the way from the start to the middle and from the middle to
 /// the end. A line of no length at one of the three has no way to test. A middle that does not
-/// solve fails the test.
+/// solve fails the test, and so does one the walk's proof has no allowance left for (`runs` is
+/// what the proof has spent: [`proof_cap`]).
 #[allow(clippy::too_many_arguments)]
 fn reach_ok(
     sk: &Sketch,
@@ -4985,7 +5048,11 @@ fn reach_ok(
     let mut blocks: Vec<(Block, Vec<usize>)> = sub.iter().map(|(b, v)| (copy_block(b), v.clone())).collect();
     edit.point_at(&mut blocks, &kinds);
     let mut mid: Vec<f64> = from.0.iter().zip(to.0).map(|(a, b)| (a + b) / 2.0).collect();
-    let (its, residual) = lm_capped(sk, lay, &blocks, vars, &mut mid, col, MAX_ITERS);
+    let left = proof_cap().saturating_sub(*runs);
+    if left == 0 || cancelled() {
+        return false;
+    }
+    let (its, residual) = lm_capped(sk, lay, &blocks, vars, &mut mid, col, MAX_ITERS.min(left));
     *runs += its.max(1);
     if residual >= ACCEPT {
         return false;
@@ -5019,6 +5086,17 @@ fn root_of(root: &[usize], mut i: usize) -> usize {
         }
     }
     i
+}
+
+/// The two-way choices [`soft_sides`] lists for `sk` as it stands, for tests of how far it looks.
+#[cfg(test)]
+pub(crate) fn soft_sides_of(sk: &Sketch) -> usize {
+    let lay = layout(sk, &Hold::default());
+    let x = initial_x(sk, &lay);
+    let state = State { sk, lay: &lay, x: &x };
+    let sub: Vec<(Block, Vec<usize>)> =
+        sk.constraints.iter().enumerate().filter(|(_, c)| !c.driven).map(|(i, c)| (Block::User(i, &c.kind), Vec::new())).collect();
+    soft_sides(&state, &sub).len()
 }
 
 /// The points the walk would follow in `sk` as it stands (those `covered_points` finds, with the
@@ -5321,6 +5399,8 @@ const TOO_SHORT: f64 = 1e-4;
 
 /// Whether every line that points the other way at `hi` than at `lo` got there by shrinking
 /// through zero length: the step is halved until each is short where it turns.
+/// `runs` is what the proof of the walk has spent; with none left of [`proof_cap`] (or when the
+/// work is cancelled) there is no answer.
 #[allow(clippy::too_many_arguments)]
 fn through_zero(
     sk: &Sketch,
@@ -5366,7 +5446,11 @@ fn through_zero(
         edit.point_at(&mut blocks, &kinds);
         for between in [true, false] {
             let mut x: Vec<f64> = if between { lo.0.iter().zip(hi.0).map(|(a, b)| a + share * (b - a)).collect() } else { lo.0.to_vec() };
-            let (its, residual) = lm_capped(sk, lay, &blocks, vars, &mut x, col, 40);
+            let left = proof_cap().saturating_sub(*runs);
+            if left == 0 || cancelled() {
+                return None;
+            }
+            let (its, residual) = lm_capped(sk, lay, &blocks, vars, &mut x, col, 40.min(left));
             *runs += its.max(1);
             if residual < ACCEPT && !edit.lens(&State { sk, lay, x: &x }).iter().any(|l| *l < TOO_SHORT) {
                 found = Some((x, t));

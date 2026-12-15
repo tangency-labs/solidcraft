@@ -9,7 +9,7 @@ use solidcraft_geom::prelude::*;
 
 use crate::construct::switch;
 use crate::model::{ConstraintKind, CurveKind, Sketch};
-use crate::solver::{DrivingValues, edit_work_override, follow_override, followed_points, lm_work, solve, solve_after_value_edit};
+use crate::solver::{DrivingValues, edit_work_override, follow_override, followed_points, lm_work, soft_sides_of, solve, solve_after_value_edit};
 
 struct Lcg(u64);
 impl Lcg {
@@ -998,4 +998,44 @@ fn a_walk_that_does_not_arrive_leaves_the_way_before_it_its_whole_budget() {
     for (before, start) in falls {
         assert!(before.is_some() && before == start, "the way before the walk started with {start:?} of the {before:?} it had");
     }
+}
+
+/// Rule 6: the proof (the reach tests and the halving through zero) has an allowance of its own for
+/// the whole walk, and each of its solves is cut to what is left of it.
+#[test]
+fn the_proof_of_a_walk_never_spends_more_than_its_allowance() {
+    let (mut sk, _, k) = tangent_through_zero(10.0);
+    assert!(solve(&mut sk).ok());
+    let old = sk.driving_values();
+    sk.constraints[k].kind.set_value(30.0);
+    follow_override::take_proofs();
+    follow_override::set_proof(Some(30));
+    edit_work_override::set(Some(4_000_000_000));
+    let report = switch::without_differential(|| solve_after_value_edit(&mut sk, &old));
+    edit_work_override::set(None);
+    follow_override::set_proof(None);
+    let spent = follow_override::take_proofs();
+    assert!(report.ok(), "{report:?}");
+    assert!(!spent.is_empty(), "the walk was to be asked for");
+    for s in spent {
+        assert!(s <= 30, "the proof spent {s} of the 30 it had");
+    }
+}
+
+/// A point with a distance to every end of a great many lines has more sides than may be recorded;
+/// the listing stops at the cap and does not look at every pair the constraints make.
+#[test]
+fn listing_the_sides_stops_at_its_cap_and_does_not_scan_every_pair() {
+    let mut sk = Sketch::new();
+    let hub = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    for i in 0..400 {
+        let far = sk.add_point(Vec2::new(10.0 + i as f64, 3.0), None).unwrap();
+        sk.add_line_pts(hub, far, None).unwrap();
+        sk.add_constraint(ConstraintKind::Distance { p: hub, q: far, value: 10.0 + i as f64 }, None).unwrap();
+    }
+    follow_override::take_scans();
+    let sides = soft_sides_of(&sk);
+    let scans = follow_override::take_scans();
+    assert_eq!(sides, 256, "the listing is capped at 256");
+    assert!(scans <= 4 * 256, "{scans} looks to list 256 sides of 400 lines");
 }
