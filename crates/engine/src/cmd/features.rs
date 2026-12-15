@@ -783,7 +783,10 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     if to_next_given(p) {
         return Some(if inside(base + n * near(d)) { "cut" } else { "join" });
     }
-    if into(d) {
+    // Two Sides: the second side runs the other way from the profile, and goes into a body as
+    // well (#27060).
+    let second = second_reach(s, p, st, base, n, frame, d);
+    if into(d) || second.is_some_and(into) {
         Some("cut")
     } else {
         // A profile can meet material along its side, or only around part of a
@@ -791,6 +794,35 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
         // Default additions to Join and let the boolean merge the actual geometry.
         Some("join")
     }
+}
+
+/// How far a Two Sides extrude's second side goes from `base` along `n`, signed: it runs the way
+/// the first side (reaching `first`) does not. Its Distance 2, To Object 2 or Through All 2;
+/// `None` for a one-sided extrude.
+fn second_reach(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, base: Vec3, n: Vec3, frame: u64, first: f64) -> Option<f64> {
+    let away = if first < 0.0 { 1.0 } else { -1.0 };
+    let reach = if let Some(to2) = p.get("to2") {
+        match object_target(s, to2, base, n, frame)? {
+            ObjectTarget::Point(t) => (t - base).dot(n),
+            ObjectTarget::Level(h) => h,
+        }
+    } else if bool_(p, "through_all2").unwrap_or(false) {
+        away * all_reach(st, base)
+    } else {
+        away * built_length(s, &expr(p, "distance2")?).ok()?.abs()
+    };
+    Some(reach).filter(|r| r.is_finite() && r.abs() > 1e-9)
+}
+
+/// How far from `base` the model's bodies reach: past every one of them.
+fn all_reach(st: &solidcraft_doc::ModelState, base: Vec3) -> f64 {
+    st.bodies
+        .iter()
+        .filter_map(|b| b.body.exact_bounds().ok())
+        .filter(|bb| !bb.is_empty())
+        .map(|bb| bb.center().dist(base) + bb.diagonal())
+        .filter(|r| r.is_finite())
+        .fold(1.0, f64::max)
 }
 
 /// The box outside which [`solidcraft_kernel::Body::classify_point`] never finds `body`'s
@@ -826,14 +858,7 @@ fn through_all_reach(st: &solidcraft_doc::ModelState, p: &Value, base: Vec3) -> 
     if !through_all && !to_next_given(p) {
         return None;
     }
-    let reach = st
-        .bodies
-        .iter()
-        .filter_map(|b| b.body.exact_bounds().ok())
-        .filter(|bb| !bb.is_empty())
-        .map(|bb| bb.center().dist(base) + bb.diagonal())
-        .filter(|r| r.is_finite())
-        .fold(1.0, f64::max);
+    let reach = all_reach(st, base);
     let dir = str_(p, "direction").map(str::to_ascii_lowercase);
     Some(if matches!(dir.as_deref(), Some("negative" | "reverse" | "flip")) { -reach } else { reach })
 }
