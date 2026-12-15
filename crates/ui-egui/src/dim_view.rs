@@ -64,6 +64,18 @@ impl DimensionOrientation {
         }
     }
 
+    /// The axis a linear dimension measures along under this choice: Auto's is `auto`'s, which reads
+    /// where the text is; the others are the one chosen. The sketch's and the drawing's Dimension
+    /// tools share it, so a choice means the same in both (#32740).
+    pub fn axis(self, auto: impl FnOnce() -> LinearAxis) -> LinearAxis {
+        match self {
+            Self::Auto => auto(),
+            Self::Aligned => LinearAxis::Aligned,
+            Self::Horizontal => LinearAxis::Horizontal,
+            Self::Vertical => LinearAxis::Vertical,
+        }
+    }
+
     /// The message id of the choice's label.
     pub fn label_id(self) -> &'static str {
         match self {
@@ -2992,16 +3004,13 @@ fn point_circle_choice(
     let circle = picks.curve(sk, c);
     let click = circle.and_then(|pick| pick.at);
     let far_along = |axis| click.is_some_and(|click| solidcraft_engine::sketch::picked_far_edge_from_point(sk, c, p, click, axis));
-    let axis = match (orientation, at) {
-        (DimensionOrientation::Horizontal, _) => LinearAxis::Horizontal,
-        (DimensionOrientation::Vertical, _) => LinearAxis::Vertical,
-        (DimensionOrientation::Auto, Some(at)) => {
+    let axis = orientation.axis(|| {
+        at.map_or(LinearAxis::Aligned, |at| {
             let far = far_along(LinearAxis::Aligned);
             let aligned = ConstraintKind::PointCircleDistance { p, c, value: 0.0, inside: false, far, axis: LinearAxis::Aligned };
             solidcraft_engine::sketch::circles_axis(sk, &aligned, at)
-        }
-        _ => LinearAxis::Aligned,
-    };
+        })
+    });
     let far = far_along(axis);
     (far || axis != tried).then(|| (circle.filter(|_| far).map(|pick| pick.entity.clone()).into_iter().collect(), axis))
 }
