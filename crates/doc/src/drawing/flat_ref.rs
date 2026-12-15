@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 
 use super::require;
-use crate::format::MAX_REAL;
 use crate::config::MAX_REFERENCE_NAME_BYTES;
+use crate::format::MAX_REAL;
 use crate::model_ref::Status;
 use crate::sheet_surface_convert::SheetPart;
 use crate::{Result, SurfaceSheet};
@@ -346,7 +346,12 @@ impl FlatFeatures {
     /// sheet records it (see `HoleRecord`): the one cut every recorded piece of whose loop lies on
     /// the circle, the hole's panel's chart moved into the flat ([`SurfaceSheet::develop`]). None
     /// where no record or two disagree.
-    fn hole_maker(sheet: &SurfaceSheet, placements: &[Option<solidcraft_feature_sheet_metal::Rigid2>], centre: Vec2, radius: f64) -> Option<SheetPart> {
+    fn hole_maker(
+        sheet: &SurfaceSheet,
+        placements: &[Option<solidcraft_feature_sheet_metal::Rigid2>],
+        centre: Vec2,
+        radius: f64,
+    ) -> Option<SheetPart> {
         let small = (sheet.sheet.thickness * 1e-3).max(1e-6);
         let mut found: Option<SheetPart> = None;
         for h in &sheet.holes {
@@ -416,7 +421,9 @@ impl FlatFeatures {
             out.extend(self.corners.iter().map(|c| (FlatRef::Corner { at: a(c.at), away: [a(c.away[0]), a(c.away[1])] }, FlatShape::Point(c.at))));
         }
         if kinds.contains(&FlatKind::Hole) {
-            out.extend((0..self.holes.len()).filter_map(|k| Some((self.hole_ref(k)?, FlatShape::Circle(self.holes.get(k)?.0, self.holes.get(k)?.1)))));
+            out.extend(
+                (0..self.holes.len()).filter_map(|k| Some((self.hole_ref(k)?, FlatShape::Circle(self.holes.get(k)?.0, self.holes.get(k)?.1)))),
+            );
         }
         out
     }
@@ -577,7 +584,11 @@ mod tests {
     #[test]
     fn a_removed_bend_of_a_close_pair_is_never_taken_for_the_other() {
         let line = |y: f64| [Vec2::new(0.0, y), Vec2::new(100.0, y)];
-        let bends = |ys: &[f64]| FlatFeatures { bends: ys.iter().enumerate().map(|(n, y)| (n + 1, line(*y))).collect(), thickness: 2.0, ..FlatFeatures::default() };
+        let bends = |ys: &[f64]| FlatFeatures {
+            bends: ys.iter().enumerate().map(|(n, y)| (n + 1, line(*y))).collect(),
+            thickness: 2.0,
+            ..FlatFeatures::default()
+        };
         let pair = bends(&[20.0, 26.0]);
         let second = pair.bend(2).unwrap();
         assert_eq!(second.apart(), Some(6.0));

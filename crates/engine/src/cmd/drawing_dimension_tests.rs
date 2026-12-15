@@ -6220,7 +6220,11 @@ fn cut_plate() -> (Session, u64, [Value; 2]) {
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
         run(&mut s, "sketch.circle.center", json!({"center": [x, 35], "radius": r}));
         run(&mut s, "sketch.finish", json!({}));
-        let cut = run(&mut s, "solid.extrude", json!({"sketch": name, "profiles": "all", "distance": "6 mm", "direction": "symmetric", "operation": "cut"}));
+        let cut = run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": name, "profiles": "all", "distance": "6 mm", "direction": "symmetric", "operation": "cut"}),
+        );
         cuts.push(cut["feature"].clone());
     }
     run(&mut s, "drawing.create", json!({}));

@@ -642,12 +642,14 @@ pub(crate) fn dragged(
             })
         }
         // Its text is the offset past the rim, towards its place.
-        (DimensionKind::Radial { .. } | DimensionKind::FlatRadial { .. } | DimensionKind::Sphere { .. } | DimensionKind::Torus { .. }, &[centre, start, _, _], _) => {
-            Ok(match drag {
-                Drag::Text(p) => (p.dist(centre) - centre.dist(start), TextPlace::At([p.x, p.y])),
-                Drag::Line(p) => (offset, TextPlace::At([p.x, p.y])),
-            })
-        }
+        (
+            DimensionKind::Radial { .. } | DimensionKind::FlatRadial { .. } | DimensionKind::Sphere { .. } | DimensionKind::Torus { .. },
+            &[centre, start, _, _],
+            _,
+        ) => Ok(match drag {
+            Drag::Text(p) => (p.dist(centre) - centre.dist(start), TextPlace::At([p.x, p.y])),
+            Drag::Line(p) => (offset, TextPlace::At([p.x, p.y])),
+        }),
         // Its nearest line is the offset past the outermost point on the offset's side: on the side
         // whose outermost point gives that sign.
         (DimensionKind::Baseline { direction, .. }, points, Drag::Line(p)) => {
