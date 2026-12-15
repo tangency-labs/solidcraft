@@ -8,6 +8,7 @@
 //! ordinate set has no dimension lines: [`ordinate`] lays out its leaders and numbers itself, clear of
 //! what its view draws ([`ViewShape`]).
 
+use cad_geom::circle_points;
 use cad_geom::det::DetMath;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -1103,12 +1104,12 @@ fn angular(a: [Vec2; 2], b: [Vec2; 2], other_side: bool, offset: f64, place: &Te
 /// the side the holes are on, as a cone's, or with `reflex` the rest of the turn round the centre,
 /// from the other hole's ray on.
 fn at_centre(a: [Vec2; 2], b: [Vec2; 2], reflex: bool, offset: f64, place: &TextPlace, text: Text) -> Option<Piece> {
-    let piece = angular(a, b, (a[1] - a[0]).dot(b[1] - b[0]) < 0.0, offset, place, text)?;
+    let piece = angular(a, b, circle_points::run_apart(a, b), offset, place, text)?;
     let DimFrame::Angular { vertex, d0, sweep } = piece.frame else { return Some(piece) };
     if !reflex {
         return Some(piece);
     }
-    let ray = |[p, q]: [Vec2; 2]| (if p.dist(vertex) >= q.dist(vertex) { p } else { q } - vertex).normalized();
+    let ray = |radius: [Vec2; 2]| circle_points::ray_out(vertex, radius);
     let (from_a, from_b) = (ray(a)?, ray(b)?);
     // The holes' sweep starts on one ray and ends on the other: the reflex one starts where it ends.
     let start = if d0.dist(from_a) <= d0.dist(from_b) { from_b } else { from_a };
