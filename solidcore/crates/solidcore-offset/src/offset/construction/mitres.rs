@@ -330,6 +330,23 @@ pub struct RawOffsetSurface {
     /// Input `(face, side)` pairs classified as [`SheetClass::Spine`] (`|r + d| < tol`) and
     /// omitted from `Σ`.
     pub dropped_spines: Vec<(FaceId, SheetSide)>,
+    /// Lamina corners (tangency-labs/solidcraft#32027) the convention (α) could not solve,
+    /// solved by the vertex graph instead (the construction's path before the convention), each
+    /// with its cause. Empty where every lamina corner was solved by the convention.
+    pub vertex_graph_corners: Vec<VertexGraphCorner>,
+}
+
+/// A lamina corner solved by the vertex graph because the convention (α) could not solve it
+/// (tangency-labs/solidcraft#32027).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VertexGraphCorner {
+    /// The input vertex at the corner.
+    pub vertex: VertexId,
+    /// Why the convention did not solve it: a rail that misses the other face's offset
+    /// ([`OffsetFailure::FacesApart`]), crossings no one mitre branch holds or that cannot be
+    /// ordered ([`OffsetFailure::NotCertified`]), or the corner's parts missing
+    /// ([`OffsetFailure::Defect`]).
+    pub cause: OffsetFailure,
 }
 
 impl RawOffsetSurface {
@@ -1403,6 +1420,7 @@ pub fn build_raw_offset_surface(
     };
     let mut split_segments: BTreeMap<(MitreVertexId, MitreVertexId), corners::SplitSegment> =
         BTreeMap::new();
+    let mut vertex_graph_corners = Vec::new();
 
     for (ckey, sids) in &vertex_sheets {
         k.check_cancelled(OP)?;
@@ -1429,7 +1447,7 @@ pub fn build_raw_offset_surface(
         }
 
         let meet = match lamina_corners.get(ckey) {
-            Some(corner) => Some(corners::split_lamina_corner(
+            Some(corner) => match corners::split_lamina_corner(
                 k,
                 corner,
                 &plan.sheets,
@@ -1437,7 +1455,19 @@ pub fn build_raw_offset_surface(
                 &shared_edges,
                 orig_pt,
                 tol,
-            )?),
+            )? {
+                Ok(meet) => Some(meet),
+                // Deliberate: the vertex graph is the construction's path for this corner
+                // before the convention (main's result), so a corner the convention cannot
+                // solve still builds as it did; the cause is recorded, not dropped.
+                Err(cause) => {
+                    vertex_graph_corners.push(VertexGraphCorner {
+                        vertex: ckey.vertex,
+                        cause,
+                    });
+                    None
+                }
+            },
             None => None,
         };
         let sol = match &meet {
@@ -2123,6 +2153,7 @@ pub fn build_raw_offset_surface(
         edges: out_edges,
         vertices: out_vertices,
         dropped_spines: plan.spine_faces.into_iter().collect(),
+        vertex_graph_corners,
     };
 
     // 10. Self-certify before returning: never return an unclosed or uncertified `Σ`.
