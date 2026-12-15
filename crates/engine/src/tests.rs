@@ -12170,13 +12170,15 @@ fn an_unequal_chamfer_beside_a_notch_at_a_spline_s_seam_builds() {
 /// take before the notch is cut, less what the notch removes of it: the two orders give one part.
 #[test]
 fn two_spline_edges_cut_short_by_a_wide_notch_are_rounded() {
-    let build = |from: f64, to: f64, round_first: bool| {
+    let build = |from: f64, to: f64, kink: f64, round_first: bool| {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-200, -80], "p1": [200, 100]}));
         for side in [1.0, -1.0] {
-            let points: Vec<[f64; 2]> =
-                [[0.0, -45.0], [90.0, -45.0], [175.0, -45.0], [175.0, 80.0], [90.0, 80.0], [0.0, 80.0]].iter().map(|p| [side * p[0], p[1]]).collect();
+            let points: Vec<[f64; 2]> = [[0.0, -45.0], [90.0, -45.0], [175.0, -45.0], [175.0, 80.0], [90.0, 80.0 + kink], [0.0, 80.0]]
+                .iter()
+                .map(|p| [side * p[0], p[1]])
+                .collect();
             run(&mut s, "sketch.spline.control_point", json!({"points": points}));
         }
         run(&mut s, "sketch.finish", json!({}));
@@ -12192,9 +12194,10 @@ fn two_spline_edges_cut_short_by_a_wide_notch_are_rounded() {
         }
         volume(&mut s)
     };
-    for (from, to) in [(-90.0, 90.0), (-90.0, 45.0)] {
-        let (after, before) = (build(from, to, false), build(from, to, true));
-        assert!((after - before).abs() <= 1e-6 * before, "notch {from} to {to}: {after} against {before}");
+    // the last two: the halves meet at the back with a kink, up or down, not tangent
+    for (from, to, kink) in [(-90.0, 90.0, 0.0), (-90.0, 45.0, 0.0), (-90.0, 90.0, 10.0), (-90.0, 90.0, -10.0)] {
+        let (after, before) = (build(from, to, kink, false), build(from, to, kink, true));
+        assert!((after - before).abs() <= 1e-6 * before, "notch {from} to {to}, kink {kink}: {after} against {before}");
     }
 }
 
