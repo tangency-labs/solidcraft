@@ -2716,13 +2716,8 @@ pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
             let point = if face {
                 solidcraft_doc::naming::face_spot(b, index).map(|spot| spot.point)
             } else {
-                let mesh = b.mesh();
-                mesh.edges.get(index).and_then(|edge| match edge.as_slice() {
-                    [a, b] => Some(a.lerp(*b, 0.5)),
-                    // Use a sample on the curve, not the midpoint of a chord inside it.
-                    points if points.len() > 2 => points.get(points.len() / 2).copied(),
-                    _ => None,
-                })
+                // The middle of the edge's exact curve (a mesh body's edge: of its polyline).
+                b.body.edges(edge_chord(b)).ok().and_then(|edges| edges.into_iter().find(|e| e.index == index)).map(|e| e.mid)
             };
             (index, point.filter(|p| p.is_finite()).ok_or_else(missing)?)
         }
@@ -2730,8 +2725,9 @@ pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
             let index = if face {
                 solidcraft_doc::appearance::face_index_at(b, point)
             } else {
-                let mesh = b.mesh();
-                mesh.edges
+                // Each edge drawn within its chord of the exact curve (a mesh body's: its polyline).
+                let edges = b.body.edge_polylines(edge_chord(b)).map_err(|e| bad("select.set", e.to_string()))?;
+                edges
                     .iter()
                     .enumerate()
                     .filter_map(|(index, edge)| {
@@ -2747,6 +2743,12 @@ pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
         _ => return Err(bad("select.set", "a face or edge needs an index or a finite point")),
     };
     Ok(if face { Sel::Face { body, index, point } } else { Sel::Edge { body, index, point } })
+}
+
+/// The chord an edge pick reads a body's edges at: two thousandths of its size, at least 1 µm, as
+/// Fillet's edge picks read them.
+fn edge_chord(b: &solidcraft_doc::ModelBody) -> f64 {
+    (b.body.size() * 2e-3).max(1e-3)
 }
 
 /// The most items a selection lists: `select.set` refuses more, and Select All lists the shown

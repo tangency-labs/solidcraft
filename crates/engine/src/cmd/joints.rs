@@ -3772,21 +3772,25 @@ fn cam_profile(s: &Session, p: &Value, cmd: &str) -> Result<CamProfile> {
     let comp = s.doc.occurrences.iter().find(|o| o.id == occurrence).map(|o| o.component).unwrap_or(0);
     let st = s.model.state();
     let bodies: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|b| s.doc.model_body_component(b) == comp).collect();
+    // Each body's edges drawn within a chord of their exact curves (a mesh body's: its polylines),
+    // read once for every pick; a body the kernel cannot draw passes no edge near.
+    let edges: Vec<Vec<Vec<Vec3>>> = bodies.iter().map(|b| b.body.edge_polylines((b.body.size() * 2e-3).max(1e-3)).unwrap_or_default()).collect();
     // Each pick's edge name on the body whose edges pass nearest it.
     let names = picks
         .iter()
         .map(|q| {
-            let near = |b: &&solidcraft_doc::ModelBody| {
-                b.mesh()
-                    .edges
-                    .iter()
+            let near = |i: usize| {
+                edges
+                    .get(i)
+                    .into_iter()
+                    .flatten()
                     .flat_map(|e| e.windows(2))
                     .filter_map(|w| Some(q.dist_to_segment(*w.first()?, *w.get(1)?)))
                     .fold(f64::MAX, f64::min)
             };
-            bodies
-                .iter()
-                .min_by(|x, y| near(x).total_cmp(&near(y)))
+            (0..bodies.len())
+                .min_by(|x, y| near(*x).total_cmp(&near(*y)))
+                .and_then(|i| bodies.get(i))
                 .and_then(|b| solidcraft_doc::naming::edge_names_at(b, &[*q]).into_iter().next())
                 .unwrap_or_default()
         })
