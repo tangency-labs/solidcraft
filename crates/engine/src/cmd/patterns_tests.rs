@@ -11947,12 +11947,12 @@ fn rectangular_pattern_total_length_invalid_component_does_not_block_others() {
     let bad_id = s.doc.features.last().unwrap().id;
     run(&mut s, "solid.pattern.rectangular", json!({"components":["Part"],"dir1":[1,0,0],"count1":3,"spacing1":30}));
     if let solidcraft_doc::FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Rectangular { distance1, extent1, .. }, .. } =
-        &mut s.doc.features.iter_mut().find(|f| f.id == bad_id).unwrap().kind
+        &mut Arc::make_mut(&mut s.doc).features.iter_mut().find(|f| f.id == bad_id).unwrap().kind
     {
         *distance1 = solidcraft_doc::PatternDistance::CountTotal;
         *extent1 = Some("59.74 mm".into());
     }
-    solidcraft_doc::reconcile_component_patterns(&mut s.doc, &s.model.state()).unwrap();
+    solidcraft_doc::reconcile_component_patterns(Arc::make_mut(&mut s.doc), &s.model.state()).unwrap();
     let boxes = body_boxes(&mut s);
     assert!((boxes.iter().map(|b| b[1][0]).fold(f64::NEG_INFINITY, f64::max) - 70.0).abs() < 1e-6, "{boxes:?}");
 }
