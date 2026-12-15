@@ -14773,7 +14773,7 @@ fn old_single_flange_panel_attachment_reopens_only_on_its_verified_cap() {
     assert!(matches!(moved.doc.sketch_face_attachment(id, &moved.model), solidcraft_doc::FaceAttachmentStatus::Legacy { plane: Some(_) }));
     // A root sketch reads that moved sheet at world x + 200. Its saved frame and
     // point translate by exactly 200 mm; the unframed body is still at local x.
-    let mut cross_component = moved.doc.clone();
+    let mut cross_component = (*moved.doc).clone();
     let feature = cross_component.feature_mut(id).unwrap();
     feature.component = 0;
     if let solidcraft_doc::FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Face { at, plane, .. }, .. } = &mut feature.kind {
