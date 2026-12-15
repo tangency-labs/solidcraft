@@ -1,10 +1,11 @@
 //! Plain CAD values that belong to no kernel (docs/layers.md, "Neutral values"): vectors and
 //! points ([`Vec2`], [`Vec3`]), sketch planes ([`Plane`]) and planar profiles ([`Seg2`],
 //! [`Loop2`], [`Region2`]), how exactly a drawn curve stands for its source ([`CurveAccuracy`]),
-//! a body's face and edge history ([`history`]), a blend face's definition ([`blend`]) and the
-//! portable B-rep record with its structural validation ([`brep`]). A kernel and the applications
-//! built on it name the same types, so an application that talks to its kernel through an
-//! interface needs no kernel crate for them.
+//! a body's face and edge history ([`history`]), a blend face's definition ([`blend`]), the
+//! portable B-rep record with its structural validation ([`brep`]), curve queries' answers
+//! ([`curve_query`]), planar projections and outlines ([`projection`]) and screw threads of the
+//! catalogue ([`threads`]). A kernel and the applications built on it name the same types, so an
+//! application that talks to its kernel through an interface needs no kernel crate for them.
 //! `solidcore-record` re-exports them under its own paths.
 //!
 //! Like the record, this crate computes no geometric quantity: no square roots, trigonometry,
@@ -19,6 +20,7 @@ pub mod accuracy;
 // and variants are not documented one by one, as in the record.
 #[allow(missing_docs)]
 pub mod brep;
+pub mod curve_query;
 // The blend definitions are the record's wire format, moved as they are (solidcore-record
 // re-exports them as `brep::blend`); as in the record, fields are not documented one by one.
 #[allow(missing_docs)]
@@ -33,6 +35,8 @@ pub mod plane;
 // is and its fields are the names in its formula.
 #[allow(missing_docs)]
 pub mod profile;
+pub mod projection;
+pub mod threads;
 pub mod vec;
 
 pub use accuracy::CurveAccuracy;

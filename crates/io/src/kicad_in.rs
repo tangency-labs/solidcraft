@@ -68,6 +68,9 @@ const CURVE_TOLERANCE: f64 = 0.02;
 const MAX_CURVE_SEGMENTS: usize = 4_096;
 /// Copper foil thickness (1 oz) in millimetres.
 const COPPER_THICKNESS: f64 = 0.035;
+/// The copper plated on the wall of a via's hole (mm), for its barrel. KiCad's board file states
+/// no plating thickness (its stackup has none), so this is the usual 25 µm of a finished board.
+const PLATING_THICKNESS: f64 = 0.025;
 /// How far (mm) the flat copper overlay floats above (or below) the board's own surface: far
 /// enough not to fight the substrate for the pixel, with no volume of its own.
 const OVERLAY_THICKNESS: f64 = 0.001;
@@ -4009,6 +4012,9 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
     let thin = thickness < COPPER_THICKNESS;
     let modelled = mode == KicadCopper::Mesh && !thin;
     let mut inner: BTreeMap<u32, Plate> = BTreeMap::new();
+    // The barrels of the vias through the board, apart from the faces' copper: a barrel meets its
+    // rings only along a circle, which one body cannot do and stay manifold.
+    let mut barrels = Plate::default();
     let inner_skipped = std::cell::Cell::new(false);
     let inner_depth: HashMap<u32, f64> = board.inner_layers.iter().copied().collect();
     let heights = |layer: CopperLayer| -> (f64, f64) {
@@ -4101,6 +4107,10 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
         // mask leaves it open, it is bare plating, as a pad is.
         let hole = if via_drill(via).is_some() { via.drill * 0.5 } else { 0.0 };
         let [on_front, on_back] = via.faces();
+        // Modelled copper through a hole also lines it, from one face of the board to the other.
+        if mode == KicadCopper::Mesh && hole > 0.0 {
+            add(&mut barrels, &|p| p.add_ring(center, hole, hole - PLATING_THICKNESS, 0.0, thickness));
+        }
         if on_front {
             let (plate, z1) = if via.tented[0] { (&mut front, bottom) } else { (&mut front_pads, bottom + PAD_PROUD) };
             add(plate, &|p| p.add_ring(center, radius, hole, top, z1));
@@ -4234,7 +4244,10 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
     if !back_pads.is_empty() {
         out.push((back_pads, "Copper B.Cu pads".to_string(), PAD_COLOR));
     }
-    // Inner copper has no solder mask over it: it keeps the foil's own colour.
+    // Inner copper and the barrels have no solder mask over them: they keep the foil's own colour.
+    if !barrels.is_empty() {
+        out.push((barrels, "Copper vias".to_string(), COPPER_COLOR));
+    }
     for (n, plate) in inner {
         if !plate.is_empty() {
             out.push((plate, format!("Copper In{n}.Cu"), COPPER_COLOR));

@@ -45,7 +45,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&LIST)
         .output(output_schema_for::<contract::SectionListResult>)
-        .doc_only(),
+        .doc_only()
+        .params(
+            "no parameters → sections: [{name, planes: [{id, origin, normal, hidden, slice?}], hatch}], the saved sections in the order they were made; \
+             shown: the name of the saved section that is on show exactly as saved (its planes shown and hidden, their slices and its hatch), \
+             or null, which it is also while the Analysis folder is hidden",
+        ),
     CommandSpec::new("inspect.section", "Section Analysis", crate::checked!("inspect.section", section))
     .contract(&SECTION).output(output_schema_for::<contract::SectionResult>)
     .at("SOLID", "INSPECT").icon("section").params(
