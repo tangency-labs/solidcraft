@@ -1217,6 +1217,7 @@ fn wire_constraint_names_and_point_ref_helpers() {
 
 #[test]
 fn wire_curve_mid_world_at_uses_kernel_arc_length_for_3d_and_2d_curves() {
+    use cad_geom::det::DetMath;
     use cad_values::Vec2;
     use solidcraft_kernel::api::record::Plane;
 
@@ -1225,11 +1226,12 @@ fn wire_curve_mid_world_at_uses_kernel_arc_length_for_3d_and_2d_curves() {
 
     // 3D quarter-circle arc of radius 10 at z = 5.
     let s = std::f64::consts::FRAC_PI_4;
-    let arc3d = sk.add_drawn_arc_in(&[v(10.0, 0.0, 5.0), v(10.0 * s.cos(), 10.0 * s.sin(), 5.0), v(0.0, 10.0, 5.0)], WireSpace::World).unwrap();
+    let (sin_s, cos_s) = (s.det_sin(), s.det_cos());
+    let arc3d = sk.add_drawn_arc_in(&[v(10.0, 0.0, 5.0), v(10.0 * cos_s, 10.0 * sin_s, 5.0), v(0.0, 10.0, 5.0)], WireSpace::World).unwrap();
     let (mid, dir) = sk.wire_curve_mid_world_at(&arc3d, &plane).expect("3D arc midpoint");
-    assert!((mid - v(10.0 * s.cos(), 10.0 * s.sin(), 5.0)).len() < 1e-6, "mid={mid:?}");
+    assert!((mid - v(10.0 * cos_s, 10.0 * sin_s, 5.0)).len() < 1e-6, "mid={mid:?}");
     let dir = dir.expect("3D arc tangent");
-    assert!((dir - v(-s.sin(), s.cos(), 0.0)).len() < 1e-6, "dir={dir:?}");
+    assert!((dir - v(-sin_s, cos_s, 0.0)).len() < 1e-6, "dir={dir:?}");
 
     // 3D control spline.
     let ctrl = sk.add_drawn_control_in(&[v(0.0, 0.0, 0.0), v(5.0, 10.0, 0.0), v(15.0, 10.0, 0.0), v(20.0, 0.0, 0.0)], 3, WireSpace::World).unwrap();
@@ -1249,8 +1251,8 @@ fn wire_curve_mid_world_at_uses_kernel_arc_length_for_3d_and_2d_curves() {
     assert!((lmid - v(15.0, 20.0, 30.0)).len() < 1e-9);
     assert!((ldir.unwrap() - v(1.0, 0.0, 0.0)).len() < 1e-9);
     let (amid, adir) = sk.wire_curve_mid_world_at(&a2d, &plane).expect("2D arc midpoint");
-    assert!((amid - v(10.0 + 10.0 * s.cos(), 20.0 + 10.0 * s.sin(), 30.0)).len() < 1e-6, "amid={amid:?}");
-    assert!((adir.unwrap() - v(-s.sin(), s.cos(), 0.0)).len() < 1e-6);
+    assert!((amid - v(10.0 + 10.0 * cos_s, 20.0 + 10.0 * sin_s, 30.0)).len() < 1e-6, "amid={amid:?}");
+    assert!((adir.unwrap() - v(-sin_s, cos_s, 0.0)).len() < 1e-6);
 }
 
 #[test]

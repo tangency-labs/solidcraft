@@ -4477,11 +4477,19 @@ fn three_d_selection_rules_and_2d_boundary() {
         Some(json!({"lines": [w1, w2]}))
     );
     assert_eq!(
-        params(&mut s, "sketch.constraint.along_axis", vec![Sel::SketchCurve { id: w1.clone(), sketch: None }, Sel::Axis { name: "Z".into(), feature: None }]),
+        params(
+            &mut s,
+            "sketch.constraint.along_axis",
+            vec![Sel::SketchCurve { id: w1.clone(), sketch: None }, Sel::Axis { name: "Z".into(), feature: None }]
+        ),
         Some(json!({"line": w1, "axis": "z"}))
     );
     assert_eq!(
-        params(&mut s, "sketch.constraint.on_plane", vec![Sel::SketchPoint { id: format!("{sid}:{w1}:0") }, Sel::Plane { name: "XY".into(), feature: None }]),
+        params(
+            &mut s,
+            "sketch.constraint.on_plane",
+            vec![Sel::SketchPoint { id: format!("{sid}:{w1}:0") }, Sel::Plane { name: "XY".into(), feature: None }]
+        ),
         Some(json!({"point": format!("{w1}.0"), "plane": "xy"}))
     );
     assert_eq!(
@@ -4497,7 +4505,11 @@ fn three_d_selection_rules_and_2d_boundary() {
         Some(json!({"points": [format!("{w1}.0"), format!("{w1}.1")], "plane": "yz"}))
     );
     assert_eq!(
-        params(&mut s, "sketch.constraint.parallel", vec![Sel::SketchCurve { id: w1.clone(), sketch: None }, Sel::Plane { name: "XY".into(), feature: None }]),
+        params(
+            &mut s,
+            "sketch.constraint.parallel",
+            vec![Sel::SketchCurve { id: w1.clone(), sketch: None }, Sel::Plane { name: "XY".into(), feature: None }]
+        ),
         Some(json!({"a": w1, "b": "xy"}))
     );
     assert_eq!(

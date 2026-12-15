@@ -493,9 +493,7 @@ impl WireConstraintKind {
             WireConstraintKind::Perpendicular { .. } | WireConstraintKind::PerpendicularToPlane { .. } => "Perpendicular",
             WireConstraintKind::Collinear { .. } => "Collinear",
             WireConstraintKind::Equal { .. } => "Equal",
-            WireConstraintKind::Tangent { .. }
-            | WireConstraintKind::TangentCurve { .. }
-            | WireConstraintKind::TangentToPlane { .. } => "Tangent",
+            WireConstraintKind::Tangent { .. } | WireConstraintKind::TangentCurve { .. } | WireConstraintKind::TangentToPlane { .. } => "Tangent",
             WireConstraintKind::OnPlane { .. } => "On Plane",
             WireConstraintKind::PlaneDistance { .. } => "Plane Distance",
             WireConstraintKind::PlaneAngle { .. } => "Plane Angle",

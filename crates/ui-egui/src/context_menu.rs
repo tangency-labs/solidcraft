@@ -6441,7 +6441,7 @@ mod workspace_menu_tests {
         assert!(!two_lines.iter().any(|id| id == "sketch.constraint.coincident"), "unexpected Coincident for two lines: {two_lines:?}");
 
         // 3D wire point + origin plane: offers On Plane.
-        h.app.session.selection = vec![Sel::SketchPoint { id: format!("{sid}:{w1}:0") }, Sel::Plane { name: "XY".into() }];
+        h.app.session.selection = vec![Sel::SketchPoint { id: format!("{sid}:{w1}:0") }, Sel::Plane { name: "XY".into(), feature: None }];
         let point_plane = ids_of(&sketch_entity_items(&h.app));
         assert!(point_plane.iter().any(|id| id == "sketch.constraint.on_plane"), "expected On Plane in {point_plane:?}");
 

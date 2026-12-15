@@ -670,7 +670,7 @@ pub fn sync_selection(app: &mut SolveApp, clicked_hit: Option<&crate::viewport::
             Some((sid, id.clone(), wp.wire, wp.index, at))
         })
     });
-    SELECTED.with(|t| *t.borrow_mut() = next.as_ref().map(|(_, _, w, i, _)| (w.clone(), *i)));
+    pick(app, next.as_ref().map(|(_, _, w, i, _)| (w.clone(), *i)));
     if let (Some((sid, _, w, _, at)), Some(crate::viewport::Hit::SketchPoint3d { sketch, id: hit_id, .. })) = (&next, clicked_hit)
         && sid == sketch
         && let Some((wire, idx)) = hit_id.rsplit_once(':')
@@ -686,7 +686,7 @@ pub fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> bool {
         return true;
     }
     let hit = if active(app) { drawn_at(app, proj, pos) } else { None };
-    SELECTED.with(|t| *t.borrow_mut() = hit.as_ref().map(|(w, i, _)| (w.clone(), *i)));
+    pick(app, hit.as_ref().map(|(w, i, _)| (w.clone(), *i)));
     let Some((w, _, p)) = hit else { return false };
     set_point_hint(app, &w, p);
     true

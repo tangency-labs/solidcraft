@@ -1134,11 +1134,9 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
     // the drawn line (#27810) is included first, at its true height, as 3D Coincident takes it.
     // Equal takes drawn curves only.
     let takes_fixed_line = matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.collinear");
-    let takes_fixed_edge =
-        takes_fixed_line || cmd == "sketch.constraint.tangent";
+    let takes_fixed_edge = takes_fixed_line || cmd == "sketch.constraint.tangent";
     let is_line_ext = |v: &Value| {
-        (v.get("sketch").is_some() && v.get("curve").is_some())
-            || v.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"))
+        (v.get("sketch").is_some() && v.get("curve").is_some()) || v.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"))
     };
     let included;
     let p = if plane.is_none()

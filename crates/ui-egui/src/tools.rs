@@ -1393,7 +1393,7 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
             }
             Vertex { body, point } if takes_external_points => Some(json!({"vertex": [point.x, point.y, point.z], "body": body}).to_string()),
             ExternalSketchPoint { sketch, id } if takes_external_points => Some(json!({"sketch": sketch, "point": id}).to_string()),
-            Plane { name } if takes_planes => Some(
+            Plane { name, .. } if takes_planes => Some(
                 solidcraft_engine::sketch::OriginPlane::from_name(name)
                     .map(|o| {
                         match o {
