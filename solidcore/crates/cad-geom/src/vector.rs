@@ -85,11 +85,7 @@ pub const EFF_ZERO_SQ: f64 = 1.0e-24;
 #[must_use]
 #[inline]
 pub fn non_negative_sqrt(x: f64) -> f64 {
-    if x <= 0.0 {
-        0.0
-    } else {
-        crate::det::sqrt(x)
-    }
+    if x <= 0.0 { 0.0 } else { crate::det::sqrt(x) }
 }
 
 /// How far `p` is from the axis-aligned box `lo`..`hi` (0 inside or on it), less `margin` for the
@@ -613,7 +609,7 @@ pub fn arc_reach_along(
 
 #[cfg(test)]
 mod select_tests {
-    use super::{arc_reach_along, direction_between, reach_along, Reach};
+    use super::{Reach, arc_reach_along, direction_between, reach_along};
 
     const X: [f64; 3] = [1.0, 0.0, 0.0];
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
