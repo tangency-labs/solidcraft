@@ -2289,6 +2289,162 @@ fn fold_positions_fixed_side_and_flip() {
     assert!(b["max"][2].as_f64().unwrap_or(0.0) < t + r + 40.0 - ba / 2.0);
 }
 
+/// A 10 x 60 x 1 strip, bend radius 0.5 and K-factor 0.45, its top face at z = 1.
+fn strip(s: &mut Session) {
+    run(s, "sheet.manage_rules", json!({"name": "Strip", "thickness": "1 mm", "k_factor": 0.45, "bend_radius": "0.5 mm", "active": true}));
+    base(s, 10.0, 60.0);
+}
+
+/// The strip folded across y = 20 by `angle`, the side at y < 20 staying, with `extra`'s
+/// parameters on top: its box, or the fold's refusal.
+fn fold_strip(angle: &str, extra: Value) -> Result<Value, String> {
+    let mut s = Session::default();
+    strip(&mut s);
+    let mut q = json!({"points": [[0, 20, 1], [10, 20, 1]], "angle": angle, "fixed": [5, 5, 1]});
+    for (key, v) in extra.as_object().into_iter().flatten() {
+        q[key] = v.clone();
+    }
+    s.execute("sheet.fold", &q).map_err(|e| e.to_string())?;
+    Ok(bbox(&mut s))
+}
+
+/// A fold of 180° lays the side that moves back over the side that stays, parallel to it, two
+/// inner radii above its top face: a half turn of bend whose zone takes the K-factor's allowance
+/// out of the flat, as at any other angle. Unfolded, and in the flat pattern, it is the strip.
+#[test]
+fn a_fold_of_180_degrees_lays_the_moving_side_back_over_the_sheet() {
+    let (t, r, k, w) = (1.0, 0.5, 0.45, 10.0);
+    let ba = PI * (r + k * t);
+    let mut s = Session::default();
+    strip(&mut s);
+    run(&mut s, "sheet.fold", json!({"points": [[0, 20, 1], [10, 20, 1]], "angle": "180 deg", "fixed": [5, 5, 1]}));
+    // The zone's flat volume BA·T·w becomes the half turn's π·T·(R + T/2)·w: 601.5708.
+    let folded = 600.0 - ba * t * w + PI * t * (r + t / 2.0) * w;
+    assert!(rel(volume(&mut s), folded) < 1e-6, "{} vs {folded}", volume(&mut s));
+    // The zone runs from 20 − BA/2; the bend's outside reaches R + T past its start, and the
+    // 40 − BA/2 leg lies back from there, from z = T + 2R to 2T + 2R.
+    let b = bbox(&mut s);
+    let at = |v: &Value| v.as_f64().unwrap_or(f64::NAN);
+    assert!((at(&b["min"][1]) - (20.0 - ba / 2.0 - (40.0 - ba / 2.0))).abs() < 1e-6, "{b}");
+    assert!((at(&b["max"][1]) - (20.0 - ba / 2.0 + r + t)).abs() < 1e-6, "{b}");
+    assert!(at(&b["min"][2]).abs() < 1e-6 && (at(&b["max"][2]) - (2.0 * t + 2.0 * r)).abs() < 1e-6, "{b}");
+    // 8 planes and 2 half cylinders, the inner of radius R and the outer of R + T: their ends are
+    // half circles, 2 of each radius, however the kernel splits them.
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!((m["bodies"][0]["face_types"]["plane"].as_u64(), m["bodies"][0]["face_types"]["cylinder"].as_u64()), (Some(8), Some(2)), "{m}");
+    let body = &s.model.state().bodies[0].body;
+    let arcs: Vec<(f64, f64)> = (0..body.edge_count())
+        .filter_map(|e| match body.edge_curve_kind(e) {
+            solidcraft_kernel::EdgeCurveKind::Circle { radius, span, .. } => Some((radius, span)),
+            _ => None,
+        })
+        .collect();
+    let turn_at = |radius: f64| arcs.iter().filter(|a| (a.0 - radius).abs() < 1e-9).map(|a| a.1).sum::<f64>();
+    assert!((turn_at(r) - 2.0 * PI).abs() < 1e-6 && (turn_at(r + t) - 2.0 * PI).abs() < 1e-6, "{arcs:?}");
+    assert!(arcs.iter().all(|a| (a.0 - r).abs() < 1e-9 || (a.0 - r - t).abs() < 1e-9), "{arcs:?}");
+    // The flat pattern is the strip, with one bend of 180°.
+    let f = flat(&mut s);
+    assert!((at(&f["flat_size_mm"][0]) - 10.0).abs() < 1e-6 && (at(&f["flat_size_mm"][1]) - 60.0).abs() < 1e-6, "{f}");
+    assert_eq!(f["bends"].as_array().map(Vec::len), Some(1), "{f}");
+    assert!((at(&f["bends"][0]["angle_deg"]) - 180.0).abs() < 1e-9 && at(&f["bends"][0]["included_angle_deg"]).abs() < 1e-9, "{f}");
+    assert!((at(&f["bends"][0]["allowance"]) - ba).abs() < 1e-9, "{f}");
+    // Unfolded it is the strip; refolded, the fold again.
+    run(&mut s, "sheet.unfold", json!({}));
+    assert!(rel(volume(&mut s), 600.0) < 1e-6, "{}", volume(&mut s));
+    let b = bbox(&mut s);
+    assert!([10.0, 60.0, 1.0].iter().enumerate().all(|(i, v)| (at(&b["max"][i]) - at(&b["min"][i]) - v).abs() < 1e-6), "{b}");
+    run(&mut s, "sheet.refold", json!({}));
+    assert!(rel(volume(&mut s), folded) < 1e-6, "{}", volume(&mut s));
+}
+
+/// A fold of 180° takes its line's position, its fixed side, flip and its own radius as a fold
+/// of any angle does. An angle past 180° is refused, but one a rounding past it is 180°. Its
+/// outer faces are parallel, so it has no mould line, and a mould fold near 180°, whose bend
+/// starts (R + T)·tan(θ/2) back from its line, is refused where that start is off the panel.
+#[test]
+fn a_fold_of_180_degrees_takes_its_options_and_has_no_mould_line() {
+    let (t, r, k) = (1.0, 0.5, 0.45);
+    let ba = PI * (r + k * t);
+    let at = |b: &Value, end: &str, i: usize| b[end][i].as_f64().unwrap_or(f64::NAN);
+    let near = |x: f64, want: f64| (x - want).abs() < 1e-6;
+    let folded = |extra: Value| fold_strip("180 deg", extra).unwrap_or_else(|e| panic!("{e}"));
+    // Start: the zone starts at the line; end: it ends there. The leg is what lies past the zone.
+    let b = folded(json!({"position": "start"}));
+    assert!(near(at(&b, "max", 1), 20.0 + r + t) && near(at(&b, "min", 1), 20.0 - (40.0 - ba)), "{b}");
+    let b = folded(json!({"position": "end"}));
+    assert!(near(at(&b, "max", 1), 20.0 - ba + r + t) && near(at(&b, "min", 1), 20.0 - ba - 40.0), "{b}");
+    // Flipped: the leg lies under the sheet, from z = −2R − T to −2R.
+    let b = folded(json!({"flip": true}));
+    assert!(near(at(&b, "min", 2), -2.0 * r - t) && near(at(&b, "max", 2), t), "{b}");
+    // Radius 1: a wider zone and a leg 2R above the top face.
+    let ba1 = PI * (1.0 + k * t);
+    let b = folded(json!({"radius": "1 mm"}));
+    assert!(near(at(&b, "max", 1), 20.0 - ba1 / 2.0 + 1.0 + t) && near(at(&b, "max", 2), 2.0 * t + 2.0), "{b}");
+    // Fixed on the far side: the 20 mm side lies back over the 40 mm one.
+    let b = folded(json!({"fixed": [5, 50, 1]}));
+    assert!(near(at(&b, "min", 1), 20.0 + ba / 2.0 - r - t) && near(at(&b, "max", 1), 60.0) && near(at(&b, "max", 2), 2.0 * t + 2.0 * r), "{b}");
+    // A rounding past 180° is 180°; past that, refused.
+    assert_eq!(fold_strip("180.0000000001 deg", json!({})), fold_strip("180 deg", json!({})));
+    let e = fold_strip("180.001 deg", json!({})).err().unwrap_or_default();
+    assert!(e.contains("the fold angle must be more than 0° and at most 180°"), "{e}");
+    // No mould line at 180°; near it, the bend would start 1.5·tan(89.99995°) = 1718873 mm back.
+    let e = fold_strip("180 deg", json!({"position": "mould"})).err().unwrap_or_default();
+    assert!(e.contains("a fold of 180° has no mould line"), "{e}");
+    let e = fold_strip("179.9999 deg", json!({"position": "mould"})).err().unwrap_or_default();
+    assert!(e.contains("at its mould line the fold's bend starts 1718873.") && e.contains("past the panel's edge"), "{e}");
+}
+
+/// A hem on the side edge of the panel a fold of 180° keeps, over the face the fold's leg doesn't
+/// lie over: the two legs lie apart, one above the strip and one below, and close no corner.
+/// The hem runs the panel's edge up to the fold's zone, 20 − BA/2; its bend is a half turn of
+/// radius 0.5, its leg 3 − 1.5 long.
+#[test]
+fn a_hem_beside_a_fold_of_180_degrees_over_the_other_face() {
+    let (t, r, k, w) = (1.0, 0.5, 0.45, 10.0);
+    let ba = PI * (r + k * t);
+    let mut s = Session::default();
+    strip(&mut s);
+    run(&mut s, "sheet.fold", json!({"points": [[0, 20, 1], [10, 20, 1]], "angle": "180 deg", "fixed": [5, 5, 1]}));
+    run(&mut s, "sheet.hem", json!({"edges": [[0, 9, 1]], "length": 3, "gap": 1}));
+    let (len, leg) = (20.0 - ba / 2.0, 3.0 - r - t);
+    let folded = 600.0 - ba * t * w + PI * t * (r + t / 2.0) * w;
+    let want = folded + leg * t * len + PI * t * (r + t / 2.0) * len;
+    assert!(rel(volume(&mut s), want) < 1e-6, "{} vs {want}", volume(&mut s));
+    let b = bbox(&mut s);
+    let at = |end: &str, i: usize| b[end][i].as_f64().unwrap_or(f64::NAN);
+    assert!((at("min", 0) + r + t).abs() < 1e-6 && (at("min", 2) + 2.0 * r + t).abs() < 1e-6 && (at("max", 2) - 2.0 * (r + t)).abs() < 1e-6, "{b}");
+    let f = flat(&mut s);
+    assert!((f["flat_size_mm"][0].as_f64().unwrap_or(0.0) - (10.0 + ba + leg)).abs() < 1e-6, "{f}");
+    assert!((f["flat_size_mm"][1].as_f64().unwrap_or(0.0) - 60.0).abs() < 1e-6, "{f}");
+}
+
+/// The same hem over the face the fold's leg lies over would lie inside that leg. A fold of 180°
+/// is a hem there: the side hem closes the corner with it as with another hem, and is refused as
+/// a hem whose leg overlaps another hem's is. The sheet keeps its fold.
+#[test]
+fn a_hem_beside_a_fold_of_180_degrees_over_the_same_face_is_refused() {
+    let mut s = Session::default();
+    strip(&mut s);
+    run(&mut s, "sheet.fold", json!({"points": [[0, 20, 1], [10, 20, 1]], "angle": "180 deg", "fixed": [5, 5, 1]}));
+    let folded = volume(&mut s);
+    assert!(s.execute("sheet.hem", &json!({"edges": [[0, 9, 0]], "length": 3, "gap": 1})).is_err());
+    assert!(rel(volume(&mut s), folded) < 1e-12, "{} vs {folded}", volume(&mut s));
+}
+
+/// A jog's two bends and an edge flange's bend stay below 180°: a jog of 180° has no wall to run
+/// between them, and a flange of 180° is a hem.
+#[test]
+fn a_jog_or_flange_of_180_degrees_is_refused() {
+    let mut s = Session::default();
+    strip(&mut s);
+    let jog = json!({"points": [[0, 20, 1], [10, 20, 1]], "offset": 5, "angle": "180 deg", "fixed": [5, 5, 1]});
+    let e = s.execute("sheet.jog", &jog).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("the fold angle must be between 0 and 180°"), "{e}");
+    let e =
+        s.execute("sheet.flange", &json!({"edges": [[5, 0, 1]], "height": 10, "angle": "180 deg"})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("the flange angle must be between 0 and 180°"), "{e}");
+}
+
 /// A fold line across the 100 x 60 plate's top face at x = `x_fold`, a parameter now `x` mm.
 fn fold_line_at(s: &mut Session, x: f64) {
     run(s, "parameters.add", json!({"name": "x_fold", "expression": format!("{x} mm")}));
@@ -12871,24 +13027,33 @@ fn hems_at_a_corner_whose_metal_cant_meet_keep_their_square_ends() {
 /// A hem beside an edge flange at a corner, made before the flange or after it: corners close
 /// only between two hems, so the two keep their ends as they are, and the order they are made in
 /// doesn't change the part. Both orders build one valid shell, with no panel's metal in another's,
-/// and hold the same volume.
+/// and hold the same volume. A flange flipped toward the material, whose sharp lies on the hem's
+/// edge's line, gives the same volume in either order too: only a contour flange's own bends stop
+/// a hem short (#29606).
 #[test]
 fn a_hem_beside_an_edge_flange_builds_alike_in_either_order() {
-    let flange = ("sheet.flange", json!({"edges": [[200, 0, 0.7]], "height": 20}));
-    let hem = ("sheet.hem", json!({"edges": [[0, 150, 0.7]], "length": 12}));
-    let mut volumes = Vec::new();
-    for (name, steps) in [("flange, then hem", [&flange, &hem]), ("hem, then flange", [&hem, &flange])] {
-        let mut s = Session::default();
-        hem_panel(&mut s);
-        for (id, p) in steps {
-            run(&mut s, id, p.clone());
+    for flip in [false, true] {
+        let flange = ("sheet.flange", json!({"edges": [[200, 0, 0.7]], "height": 20, "flip": flip}));
+        let hem = ("sheet.hem", json!({"edges": [[0, 150, 0.7]], "length": 12}));
+        let mut volumes = Vec::new();
+        for (name, steps) in [("flange, then hem", [&flange, &hem]), ("hem, then flange", [&hem, &flange])] {
+            let mut s = Session::default();
+            hem_panel(&mut s);
+            for (id, p) in steps {
+                run(&mut s, id, p.clone());
+            }
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name}, flip {flip}: {:?}", s.model.results);
+            assert!(one_valid_shell(&s), "{name}, flip {flip}: one valid shell");
+            // With a flange flipped toward the material, the base, the flange and the hem share
+            // metal at the corner as the sheet holds them, in either order (the hem is not
+            // shortened, as before #29606): only that the order doesn't matter is checked here.
+            if !flip {
+                assert_eq!(panel_overlaps(&s, &HEM_PANEL_CORNERS, 15.0, 0.25), Vec::<String>::new(), "{name}");
+            }
+            volumes.push(volume(&mut s));
         }
-        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name}: {:?}", s.model.results);
-        assert!(one_valid_shell(&s), "{name}: one valid shell");
-        assert_eq!(panel_overlaps(&s, &HEM_PANEL_CORNERS, 15.0, 0.25), Vec::<String>::new(), "{name}");
-        volumes.push(volume(&mut s));
+        assert!(rel(volumes[0], volumes[1]) < 1e-9, "flip {flip}: {volumes:?}");
     }
-    assert!(rel(volumes[0], volumes[1]) < 1e-9, "{volumes:?}");
 }
 
 /// solidcore#3455, as reported: on the default rule (T 2.5, R = T, K 0.44, hem gap 0.01, so each
@@ -14291,6 +14456,106 @@ fn a_ninety_degree_flange_beside_a_shallow_one_is_not_run_out_into_a_wedge() {
         let both = max_x(vec![wall, shallow]);
         assert!(both <= alone + 1e-6, "{angle} deg: the corner ran a flange out to x = {both}, the shallow flange alone ends at {alone}");
     }
+}
+
+/// #29606's model (T-5707): a contour flange makes a U of walls 400 high joined by R30 bends, on a
+/// rule of T 1.5 and R = T, with a hem (length 15, flipped) on `edges`.
+fn contour_u_with_hems(edges: &Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1.5 mm", "bend_radius": "1.5 mm", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "U"}));
+    run(&mut s, "sketch.line", json!({"points": [[-400, 0], [-400, -350], [400, -350], [400, 0]], "ids": ["l1", "l2", "l3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "U", "curves": ["l1", "l2", "l3"], "distance": 400, "radius": 30}));
+    run(&mut s, "sheet.hem", json!({"edges": edges, "length": 15, "flip": true}));
+    s
+}
+
+/// Where each hem of [`contour_u_with_hems`] ends beside the bend the left and back walls share, in
+/// the body's coordinates: the left wall's hem runs along y, the back wall's along x.
+fn contour_u_hem_ends(s: &Session) -> Vec<(&'static str, f64)> {
+    let sh = &s.model.state().surface_sheets[0];
+    let places = sh.folded_places().expect("the sheet folds");
+    // The contour flange's three walls come first.
+    let hems = sh.sheet.panels.iter().enumerate().skip(3);
+    hems.map(|(i, p)| {
+        let place = places.get(i).copied().flatten().unwrap_or_else(|| panic!("hem panel {i} is placed"));
+        let w: Vec<_> = p.region.outer.segs.iter().map(|g| g.start()).map(|v| place.point([v.x, v.y, 0.0].into())).collect();
+        let min = |f: fn(&cad_values::Vec3) -> f64| w.iter().map(f).fold(f64::INFINITY, f64::min);
+        let max = |f: fn(&cad_values::Vec3) -> f64| w.iter().map(f).fold(f64::NEG_INFINITY, f64::max);
+        if max(|v| v.x) - min(|v| v.x) < 20.0 { ("left", min(|v| v.y)) } else { ("back", min(|v| v.x)) }
+    })
+    .collect()
+}
+
+/// Asserts that the hems end where `want` says, in order.
+#[track_caller]
+fn assert_hem_ends(s: &Session, want: &[(&str, f64)], what: &str) {
+    let got = contour_u_hem_ends(s);
+    let same = got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && (g.1 - w.1).abs() < 1e-6);
+    assert!(same, "{what}: the hems end at {got:?}, not {want:?}");
+}
+
+/// #29606, as reported: a hem on the walls' top edges beside one bend, on both edges at once or on
+/// one alone, built straight on to the bend's sharp, 30 mm (R·tan 45°, the sheet's surface lying
+/// on the bend's inside) past where the bend starts, hanging off the part beside the bend, with no
+/// error or warning. The wall's edge as the sheet holds it runs to the sharp. Each hem ends at the
+/// bend's tangent line (y = -320 on the left wall, x = -370 on the back wall), one hem panel per
+/// edge, and the feature warns that it stops there.
+#[test]
+fn a_hem_beside_a_contour_flanges_bend_stops_where_the_bend_starts() {
+    let (left, back) = (json!([-398.5, -159.25, 400]), json!([0, -348.5, 400]));
+    let cases = [
+        ("both edges", json!([left, back]), vec![("left", -320.0), ("back", -370.0)]),
+        ("left edge", json!([left]), vec![("left", -320.0)]),
+        ("back edge", json!([back]), vec![("back", -370.0)]),
+    ];
+    for (name, edges, want) in cases {
+        let s = contour_u_with_hems(&edges);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name}: {:?}", s.model.results);
+        assert_hem_ends(&s, &want, name);
+        // And it says so: the hem stops short of its edge's end.
+        let warning = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(warning.contains(solidcraft_doc::HEM_STOPS_AT_BEND), "{name}: {warning:?}");
+    }
+}
+
+/// Opens `fixture`, [`contour_u_with_hems`] on both edges as a build from before #29606 saved it
+/// with its model, in a window: the hems run on to the bends' sharps, 30 mm past a bend at three
+/// ends (the left wall's at one, the back wall's at both).
+/// A window shows the saved bodies at once and evaluates again only the features whose
+/// fingerprints changed (a script's open evaluates them all). The rebuild beside it says the body
+/// came out differently and keeps it as saved, and Undo shows the rebuilt one, each hem ending
+/// where the bend starts.
+fn opens_hems_saved_past_a_bend(fixture: &str) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let fresh = volume(&mut contour_u_with_hems(&json!([[-398.5, -159.25, 400], [0, -348.5, 400]])));
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s);
+    // 90 mm of hem at 23.8 mm³ a mm is 2142 mm³, less what the two share where they cross.
+    assert!((2000.0..2142.0).contains(&(saved - fresh)), "shown as saved at first: {} mm³ more than rebuilt", saved - fresh);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), fresh) < 1e-9, "rebuilt: {} mm³, not {fresh}", volume(&mut s));
+    assert_hem_ends(&s, &[("left", -320.0), ("back", -370.0)], "rebuilt");
+}
+
+/// `sheet-hem-at-bend-0.63.0.sc`, written by the 0.63.0 release CLI. That release is from before
+/// every sheet metal feature was made to rebuild once (#28481), so its hems are evaluated again
+/// whatever the hem's own salt.
+#[test]
+fn hems_saved_past_a_bend_by_0_63_0_say_they_came_out_differently() {
+    opens_hems_saved_past_a_bend("sheet-hem-at-bend-0.63.0.sc");
+}
+
+/// `sheet-hem-at-bend-before-29606.sc`, saved by a 0.64.0 build with main's `crates/doc` from just
+/// before the change: only the salt in the hem's fingerprint has it evaluated again.
+#[test]
+fn hems_saved_past_a_bend_before_29606_say_they_came_out_differently() {
+    opens_hems_saved_past_a_bend("sheet-hem-at-bend-before-29606.sc");
 }
 
 fn u_channel_with_returns(first_pos: &str, second_pos: &str, reverse_returns: bool) -> Session {
