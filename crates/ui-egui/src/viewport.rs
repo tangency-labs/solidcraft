@@ -11820,6 +11820,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         drag_layer::follow(app)
     };
     refresh_layout(app, ui.ctx());
+    // Form mode edits its cage in this view, as a sketch is edited here: the Form's transform
+    // gizmo takes its drag before the view's camera does, and the view's picks are the cage's.
+    let form = crate::forms_prototype::open(app).then(|| crate::forms_prototype::view_pre(app, ui, rect));
     let resp = ui.interact(rect, ui.scope_id().with("viewport"), Sense::click_and_drag());
     let design_dragged = egui::DragAndDrop::has_payload_of_type::<crate::parts_library::Dragged>(ui.ctx());
     let flat = crate::dialogs_sheet::flat_active(app);
@@ -11954,6 +11957,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // empty `hits` means empty space only where it ran (`picked`).
     let picked = hover.filter(|_| {
         !brush_pointer
+            && form.is_none()
             && inside
             && app.viewport.boxsel.is_none()
             && !sketch_dragging(app)
@@ -12055,6 +12059,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         rotating,
         app.tool.is_none()
             && app.dialog.is_none()
+            && form.is_none()
             && !joint_handle_pointer
             && ui.is_enabled()
             && !held
@@ -12080,6 +12085,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     app.viewport.quiet_motion = still.then(|| QuietMotion::record(app, ui, &resp, rect, axes, proj)).flatten();
     // A part dragged in from the parts library: where it lands, and the insert on release.
     let drop_at = crate::parts_library::view_drop(app, ui, rect, &proj);
+    // The Form's cage goes in this frame's preview scene.
+    if form.is_some() {
+        crate::forms_prototype::view_scene(app, &proj);
+    }
     // The picture may run past the view's own rectangle (the focused view of a tiled window).
     let paint = app.viewport.bleed.take().unwrap_or(rect);
     let layer = ui.layer_id();
@@ -12257,6 +12266,14 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 
     // ---- interaction ----
+    // Form mode: the cage takes the pointer, as it did in the Form's own view; the design's
+    // picking, selection and menus wait for Finish or Cancel.
+    if let Some(pre) = form {
+        let input =
+            CameraInput { hover, scroll, mods, middle, secondary_down, primary_down, primary_pressed, inside, axes, pinch, pan, primary_nav, mode };
+        crate::forms_prototype::view_post(app, ui, &proj, &input, pre);
+        return;
+    }
     if ui.input(|i| i.pointer.primary_pressed()) {
         app.viewport.menu_press = app.viewport.context_menu.is_some() && app.tool.as_ref().and_then(crate::sketch_dims::radial_box).is_some();
     }
