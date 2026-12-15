@@ -538,6 +538,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.ctx().request_repaint();
         return;
     }
+    // The ribbon is not drawn while a form is open, so its Search commands slot would stay at the
+    // last place and paint the closed box over the panel title (#32734). A search field in the
+    // application bar publishes its own slot every frame, so it is left alone.
+    if !crate::toolbar::search_in_header(app) {
+        ui.ctx().data_mut(|d| d.remove::<egui::Rect>(egui::Id::unique("sc_ribbon_search")));
+    }
     tool_panel::tick(app);
     live_cad::tick(app, ui.ctx());
     if !app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some()) {
@@ -1457,7 +1463,7 @@ fn viewport_frame(app: &SolveApp, proj: &Proj, ppp: f32, key: u64) -> Frame {
         images: crate::ref_images::gpu_images(app),
         clouds: Vec::new(),
         analysis: [0.0; 8],
-        analysis_colors: [0.0; 36],
+        analysis_colors: [0.0; 44],
         access: None,
         outline: false,
         edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
@@ -1536,6 +1542,16 @@ mod tests {
     }
 
     #[test]
+    fn an_open_form_leaves_no_search_commands_box_over_its_panel() {
+        let mut h = crate::scenario::Harness::new();
+        let slot = egui::Id::unique("sc_ribbon_search");
+        h.ctx.data_mut(|d| d.insert_temp(slot, egui::Rect::from_min_size(egui::pos2(900.0, 4.0), egui::vec2(200.0, 24.0))));
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
+        h.frames(3);
+        assert!(h.ctx.data(|d| d.get_temp::<egui::Rect>(slot)).is_none(), "the ribbon's search slot is cleared while a form is open");
+    }
+
+    #[test]
     fn forms_viewport_axis_click_switches_to_top() {
         let mut h = crate::scenario::Harness::new();
         h.app.preferences.look_at_anim = false;
@@ -1584,7 +1600,7 @@ mod tests {
         live_cad::install_for_test(&mut h.app);
         let exact = live_cad::selection_geometry(&h.app).unwrap();
         let native = exact.faces.iter().position(|owner| *owner == live_cad::ExactFaceOwner::Face(cap)).unwrap();
-        let face = &exact.body.record().faces[native];
+        let face = &exact.body.try_record().unwrap().faces[native];
         let [[a, b], [c, d]] = face.domain;
         let chart = solidcraft_kernel::record_surface(face.parameters()).unwrap();
         let point = chart.point([(a + b) * 0.5, (c + d) * 0.5]).unwrap();
@@ -3198,7 +3214,7 @@ mod tests {
         let projection = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
         let exact = live_cad::selection_geometry(&h.app).unwrap();
         let native = exact.faces.iter().position(|owner| matches!(owner, live_cad::ExactFaceOwner::Face(0))).unwrap();
-        let face = &exact.body.record().faces[native];
+        let face = &exact.body.try_record().unwrap().faces[native];
         let [[a, b], [c, d]] = face.domain;
         let chart = solidcraft_kernel::record_surface(face.parameters()).unwrap();
         let point = chart.point([a + 0.37 * (b - a), c + 0.63 * (d - c)]).unwrap();
@@ -3266,7 +3282,7 @@ mod tests {
         let (mut h, first, projection) = exact_face_press_fixture_with_segments([2, 1, 1]);
         let exact = live_cad::selection_geometry(&h.app).unwrap();
         let native = exact.faces.iter().position(|owner| matches!(owner, live_cad::ExactFaceOwner::Face(1))).unwrap();
-        let face = &exact.body.record().faces[native];
+        let face = &exact.body.try_record().unwrap().faces[native];
         let [[a, b], [c, d]] = face.domain;
         let chart = solidcraft_kernel::record_surface(face.parameters()).unwrap();
         let second = chart.point([a + 0.37 * (b - a), c + 0.63 * (d - c)]).unwrap();

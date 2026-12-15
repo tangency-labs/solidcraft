@@ -571,6 +571,9 @@ pub use point_path::directions_parallel;
 pub use point_path::edge_line;
 pub use point_path::edge_path;
 pub use point_path::face_section_along;
+pub use point_path::piece_points;
+pub use point_path::piece_spans;
+pub use point_path::point_path_points;
 pub use point_path::polyline_fraction_at;
 pub use point_path::polyline_point_at;
 pub use point_path::project_onto_face;
@@ -612,7 +615,7 @@ pub use sew::sew;
 pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 pub use solidcore_ops::affine::direction_cosine;
-pub use solidcore_ops::edge_contacts::{Contact, ContactKind, EdgeOnFace, FlushEdges, OpenStretch, RunArc, SideEdges, flush_edges};
+pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::angle_between_deg;
@@ -637,6 +640,7 @@ pub use solidcraft_kernel_api::body_values::EdgeCurveKind;
 pub use solidcraft_kernel_api::body_values::EdgeLines;
 pub use solidcraft_kernel_api::body_values::MaterialSides;
 pub use solidcraft_kernel_api::body_values::{SeamExtreme, SeamExtremes};
+pub use solidcraft_kernel_api::op_values::{Contact, ContactKind, OpenStretch, RunArc};
 /// What [`fillet_overflow_scope`] holds.
 pub use solidcraft_smlib::OverflowScope as OverflowScopeHandle;
 pub use solidcraft_smlib::hold_a_kernel;
@@ -985,14 +989,28 @@ impl<T: Cause + ?Sized> Cause for &T {
     }
 }
 
+/// Whether the wrapper's error `e` is work that was stopped (cancelled, or out of fuel) rather
+/// than an answer about the input; a call made inside another stays a failure
+/// ([`crate::body::ops_stopped`]).
+pub(crate) fn smlib_stopped(e: &solidcraft_smlib::Error) -> bool {
+    match e {
+        solidcraft_smlib::Error::Cancelled(_) => true,
+        solidcraft_smlib::Error::Refused(ops) | solidcraft_smlib::Error::RefusedWithDiagnostic { refusal: ops, .. } => crate::body::ops_stopped(ops),
+        _ => false,
+    }
+}
+
 /// A kernel step's failure, `context` before its cause: a panic the solidcore wrapper caught
 /// (its kernel replaced by a fresh one) stays an internal error ([`KernelError::Internal`]),
-/// so the engine reports it as one; any other error of the wrapper is the operation's failure
-/// with that error kept whole ([`KernelError::Wrapper`]), and any other cause the operation's
-/// failure in its words.
+/// so the engine reports it as one; work that was stopped ([`smlib_stopped`]) is
+/// [`KernelError::Stopped`], so the caller passes it on; any other error of the wrapper is the
+/// operation's failure with that error kept whole ([`KernelError::Wrapper`]), and any other
+/// cause the operation's failure in its words.
 pub(crate) fn smlib_error(context: impl std::fmt::Display, e: impl Cause) -> KernelError {
     match (e.panic(), e.wrapper()) {
         (Some(m), _) => KernelError::Internal(format!("{context}: {m}")),
+        // Stopped work is no answer: passed on as a stop, in the words the wrapper's error had.
+        (None, Some(error)) if smlib_stopped(error) => KernelError::Stopped(format!("{context}: {error}")),
         (None, Some(error)) => KernelError::Wrapper { call: context.to_string(), error: call_error(error), note: String::new() },
         (None, None) => KernelError::Failed(format!("{context}: {e}")),
     }

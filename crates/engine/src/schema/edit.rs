@@ -6,6 +6,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
+use solidcraft_doc::ids::ObjectId;
 
 use super::check::{located, whole};
 use super::types::{not_blank_pattern, present};
@@ -547,7 +548,8 @@ pub struct TimelineDeleteResult {
     pub joints: Option<Vec<u64>>,
     /// The folders deleted, by id, nested ones included. Absent when there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub groups: Option<Vec<u64>>,
+    #[schemars(with = "Option<Vec<u64>>")]
+    pub groups: Option<Vec<ObjectId>>,
     /// Later features that worked before and fail now. Absent when there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failing: Option<Vec<FailingFeature>>,
@@ -772,7 +774,8 @@ pub enum SuppressChanged {
         /// The joints changed, by id.
         joints: Vec<u64>,
         /// The folders given, by id.
-        groups: Vec<u64>,
+        #[schemars(with = "Vec<u64>")]
+        groups: Vec<ObjectId>,
         /// Whether they are suppressed now.
         suppressed: bool,
     },
@@ -871,11 +874,13 @@ pub enum Inspected {
     /// A timeline folder, for `group`.
     Group {
         /// The folder, by id.
-        group: u64,
+        #[schemars(with = "u64")]
+        group: ObjectId,
         /// Its name.
         name: String,
         /// The folder that holds it; null at the timeline root.
-        parent: Option<u64>,
+        #[schemars(with = "Option<u64>")]
+        parent: Option<ObjectId>,
         /// Its features, by id.
         features: Vec<u64>,
         /// Its joints, by id.
@@ -1298,13 +1303,16 @@ pub struct TimelineGroupParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TimelineGroupMade {
     /// The new folder, by id.
-    pub group: u64,
+    #[schemars(with = "u64")]
+    pub group: ObjectId,
     /// Its name, without the whitespace around it.
     pub name: String,
     /// The folder it is in, by id; `null` at the top level.
-    pub parent: Option<u64>,
+    #[schemars(with = "Option<u64>")]
+    pub parent: Option<ObjectId>,
     /// The folders moved into it, by id.
-    pub groups: Vec<u64>,
+    #[schemars(with = "Vec<u64>")]
+    pub groups: Vec<ObjectId>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1360,7 +1368,8 @@ impl JsonSchema for TimelineUngroupParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TimelineUngrouped {
     /// The folders removed, by id, each once.
-    pub groups: Vec<u64>,
+    #[schemars(with = "Vec<u64>")]
+    pub groups: Vec<ObjectId>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1385,7 +1394,8 @@ pub struct TimelineRenameGroupParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TimelineGroupRenamed {
     /// The folder, by id.
-    pub group: u64,
+    #[schemars(with = "u64")]
+    pub group: ObjectId,
     /// Its name now, without the whitespace around it.
     pub name: String,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -1425,9 +1435,11 @@ pub struct TimelineMovedToGroup {
     /// The joints moved, by id.
     pub joints: Vec<u64>,
     /// The folders moved, by id.
-    pub groups: Vec<u64>,
+    #[schemars(with = "Vec<u64>")]
+    pub groups: Vec<ObjectId>,
     /// The folder they are in now, by id; `null` at the top level.
-    pub group: Option<u64>,
+    #[schemars(with = "Option<u64>")]
+    pub group: Option<ObjectId>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1479,9 +1491,11 @@ pub struct TimelineMoved {
     /// folders, each once.
     pub features: Vec<u64>,
     /// The folders moved, by id.
-    pub groups: Vec<u64>,
+    #[schemars(with = "Vec<u64>")]
+    pub groups: Vec<ObjectId>,
     /// The folder they are in now, by id; `null` at the top level.
-    pub group: Option<u64>,
+    #[schemars(with = "Option<u64>")]
+    pub group: Option<ObjectId>,
     /// The slot asked for, as a whole number of at least 0.
     pub position: usize,
     /// With `allow_errors`: the features the move broke; empty when it broke none. Absent

@@ -459,7 +459,7 @@ fn omit_short_stroke(raw: &[Seg2], path: &[Seg2]) -> bool {
 
 /// `lengths_mm` started where a line `length_mm` long has its first, long dash at its middle. A
 /// length that isn't a finite number of 0 or more is taken as a line with no length.
-fn centred(lengths_mm: Vec<f64>, length_mm: f64) -> Dashes {
+pub(crate) fn centred(lengths_mm: Vec<f64>, length_mm: f64) -> Dashes {
     let period: f64 = lengths_mm.iter().sum();
     let long = lengths_mm.first().copied().unwrap_or_default();
     let length = if length_mm.is_finite() { length_mm.max(0.0) } else { 0.0 };
