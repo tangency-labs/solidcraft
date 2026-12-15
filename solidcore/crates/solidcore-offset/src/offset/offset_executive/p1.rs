@@ -1507,16 +1507,14 @@ impl OffsetExecutive {
             // ([`first_base_offset`]; docs/offset-and-shell.md §8, invariant 1)
             let keep_implicit = uncertifiable == Uncertifiable::KeepImplicit;
             let composed = match first_base_offset(kernel, implicit) {
-                Ok(FirstBase::Own) => None,
                 Ok(FirstBase::Composed(composed)) => Some(composed),
-                // a definition the face can't be put on: left for the writer to fit, with no
-                // definition stated of a net; the shell's and the thicken's take the sheet's own
-                // offset, as they always have (the composition never refuses a body that built)
-                Ok(FirstBase::Intermediate) if keep_implicit => continue,
-                Ok(FirstBase::Intermediate) => None,
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) if keep_implicit => continue,
-                Err(_) => None,
+                // a definition the face can't be put on (or a composition that can't be made):
+                // left for the writer to fit, with no definition stated of a net; the shell's and
+                // the thicken's take the sheet's own offset, as they always have (the composition
+                // never refuses a body that built)
+                Ok(FirstBase::Intermediate) | Err(_) if keep_implicit => continue,
+                Ok(FirstBase::Own | FirstBase::Intermediate) | Err(_) => None,
             };
             let offset = composed.as_ref().unwrap_or(implicit);
             // a base only C0 at a knot gives a net that keeps that knot (its parametrisation is the
