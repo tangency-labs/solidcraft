@@ -1961,9 +1961,11 @@ impl SurfaceSheet {
 
     /// What a fold works on, whichever side stays (see [`SurfaceSheet::add_fold`]).
     fn fold_setup(&self, a: Vec3, b: Vec3, angle: f64, radius: f64, flip: bool) -> Result<FoldSetup> {
-        if !(angle > 1e-6 && angle <= std::f64::consts::PI - 1e-6) {
-            return err("the fold angle must be between 0 and 180°");
+        let half_turn = std::f64::consts::PI;
+        if !(angle > 1e-6 && angle <= half_turn + HALF_TURN_ROUNDING) {
+            return err("the fold angle must be more than 0° and at most 180°");
         }
+        let angle = angle.min(half_turn);
         if !(radius >= 0.0) {
             return err("the bend radius must not be negative");
         }
@@ -2101,14 +2103,7 @@ impl SurfaceSheet {
             return planned;
         }
         let ba = bend.allowance(self.sheet.thickness, self.sheet.k_factor);
-        let l = line[0].dot(n);
-        let s0 = match position {
-            "centerline" | "center" | "centre" => l - ba / 2.0,
-            "start" => l,
-            "end" => l - ba,
-            "mould" | "mold" => l - (bend.radius + self.sheet.thickness) * (bend.angle / 2.0).det_tan(),
-            _ => return planned,
-        };
+        let Some(s0) = zone_start(position, (line[0].dot(n), n), ba, bend, self.sheet.thickness, region)? else { return planned };
         let Some((outer, origins, notches)) = notches_across(&region.outer, self.panel_origins(i), n, s0, ba) else { return planned };
         // Closing a notch must not also fold tabs the drawn line did not reach.
         let parts = band(&Region2 { outer: region.outer.clone(), holes: Vec::new() }, n, s0, s0 + ba)?;
@@ -2179,12 +2174,8 @@ impl SurfaceSheet {
         let t = self.sheet.thickness;
         let ba = bend.allowance(t, self.sheet.k_factor);
         let l = line[0].dot(n);
-        let s0 = match position {
-            "centerline" | "center" | "centre" => l - ba / 2.0,
-            "start" => l,
-            "end" => l - ba,
-            "mould" | "mold" => l - (bend.radius + t) * (bend.angle / 2.0).det_tan(),
-            o => return err(format!("unknown fold position `{o}` (centerline, start, end or mould)")),
+        let Some(s0) = zone_start(position, (l, n), ba, bend, t, region)? else {
+            return err(format!("unknown fold position `{position}` (centerline, start, end or mould)"));
         };
         // The zone runs from the line `x · n = s0` (on the side that stays) to `s0 + ba`; its
         // anchors run along `u`, the side that stays on their left.
@@ -4357,6 +4348,12 @@ const FOLD_ROUND_MATERIAL: &str = "not supported yet: a fold whose folding piece
 /// keep it still.
 const FOLD_FIXED_ON_FREED: &str = "the fold's fixed point lies on a piece the fold frees: put it on the material that stays";
 
+/// How far past a half turn a fold's angle may come by rounding and still be a half turn.
+const HALF_TURN_ROUNDING: f64 = 1e-9;
+
+/// A half turn's outer faces are parallel: the lines of the two never meet.
+const FOLD_MOULD_HALF_TURN: &str = "a fold of 180° has no mould line, as its outer faces never meet: use position centerline, start or end";
+
 /// How many chords past the ones a fold's line is drawn across are tried in every combination for
 /// the fewest that part the panel (see [`SurfaceSheet::plan_fold`]), each try a walk over the
 /// pieces the chords leave; past them, the nearest one, two, and so on, less each of those the
@@ -4533,6 +4530,32 @@ fn band(region: &Region2, n: Vec2, from: f64, to: f64) -> Result<Vec<Region2>> {
 fn extent(r: &Region2, w: Vec2) -> (f64, f64) {
     let pts = r.outer.segs.iter().flat_map(|s| crate::sheet_surface_cuts::extremes(s, &[w]));
     pts.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| (lo.min(q.dot(w)), hi.max(q.dot(w))))
+}
+
+/// Where a fold's bend zone starts across its line, the line at `l` along `n` (toward the side
+/// that moves), for `position`; the zone is `ba` wide, on the panel `region` of a sheet `t` thick.
+/// `None` for a position no fold has. At the mould line the zone starts (R + T)·tan(θ/2) back
+/// from the line: a half turn has no mould line, and one whose zone would start past the panel's
+/// edge on the side that stays is refused for that.
+fn zone_start(position: &str, (l, n): (f64, Vec2), ba: f64, bend: &Bend, t: f64, region: &Region2) -> Result<Option<f64>> {
+    Ok(Some(match position {
+        "centerline" | "center" | "centre" => l - ba / 2.0,
+        "start" => l,
+        "end" => l - ba,
+        "mould" | "mold" => {
+            if bend.angle >= std::f64::consts::PI - 1e-6 {
+                return err(FOLD_MOULD_HALF_TURN);
+            }
+            let back = (bend.radius + t) * (bend.angle / 2.0).det_tan();
+            if l - back < extent(region, n).0 - (ba.max(t) * 1e-6).max(1e-9) {
+                return err(format!(
+                    "at its mould line the fold's bend starts {back:.3} mm from the line, past the panel's edge on the side that stays: use position centerline, start or end"
+                ));
+            }
+            l - back
+        }
+        _ => return Ok(None),
+    }))
 }
 
 /// Where the straight edges of a region's outline run along the line `x · n = level`, within

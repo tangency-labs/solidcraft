@@ -7274,7 +7274,7 @@ fn drag_end(s: &mut Session, p: &Value) -> Result<Value> {
         let spec = super::find_command(name)
             .filter(|spec| spec.id.starts_with("sketch.constraint."))
             .ok_or_else(|| bad(cmd, "`constraint.command` must be a sketch.constraint.* command"))?;
-        let params = c.get("params").cloned().unwrap_or(Value::Null);
+        let params = crate::step_params(c)?;
         // A constraint that cannot be added (it would over-constrain the sketch) is not kept.
         constraint = spec.run_nested(s, &params).unwrap_or_else(|e| {
             s.doc = start.clone();
