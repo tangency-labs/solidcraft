@@ -1129,25 +1129,47 @@ impl<O: ClassObject> CurveClassification<O> {
                 // contact only inside the curve's region: the reach counts across the
                 // curve, its own tolerance along it (a curve ending just short of the seam
                 // is short of it by its own tolerance, whatever the surfaces' angle).
-                // Localize the crossing reach at `on_seam` so a curve that bends toward
-                // tangency elsewhere (e.g. a Viviani equator) does not widen seam contacts
-                // where the two surfaces cross transversely (e.g. near a sphere pole).
+                // Near a non-material seam endpoint (a pole, where `SeamEnds` has `None`),
+                // localize the crossing reach at `on_seam` to match `intersect_vertices_in`
+                // and `edge_end_vertex_snap`, so a curve that bends toward tangency
+                // elsewhere (e.g. a Viviani equator) does not widen seam contacts at an
+                // orthogonal pole while smooth interior seams keep the whole-curve reach.
                 let own = xsect_tol3d(k, source_zone);
+                let mut pole_ends = [None; 2];
+                if let Some(seam_ends) = edge.seam {
+                    for ((slot, end), param) in pole_ends
+                        .iter_mut()
+                        .zip(seam_ends)
+                        .zip([edge.interval.min(), edge.interval.max()])
+                    {
+                        if end.is_none() {
+                            *slot = Some(target.evaluate_point(k, param)?);
+                        }
+                    }
+                }
                 let mut kept = Vec::new();
                 for s in solutions {
                     let inside = s.solution_type != SolutionType::SingleValue || {
                         let on_seam = target.evaluate_point(k, s.start.param(1)?)?;
-                        let local_reach =
-                            self.source_reach_at_point(k, geometry, working, on_seam)?;
-                        let mut local_tol = local_reach.contact_tolerance(own, summed);
-                        if options.has_big_gaps {
-                            if let Some(gap) = edge.face_gap {
-                                if gap > local_tol {
-                                    local_tol = gap * 1.1;
+                        let near_pole = pole_ends
+                            .iter()
+                            .flatten()
+                            .any(|pole| pole.distance(on_seam) <= tolerance);
+                        let across = if near_pole {
+                            let local_reach =
+                                self.source_reach_at_point(k, geometry, working, on_seam)?;
+                            let mut local_tol = local_reach.contact_tolerance(own, summed);
+                            if options.has_big_gaps {
+                                if let Some(gap) = edge.face_gap {
+                                    if gap > local_tol {
+                                        local_tol = gap * 1.1;
+                                    }
                                 }
                             }
-                        }
-                        let across = min2(tolerance, local_tol);
+                            min2(tolerance, local_tol)
+                        } else {
+                            tolerance
+                        };
                         in_reach_region(k, working, s.start.param(0)?, on_seam, own, across)?
                     };
                     if inside {
