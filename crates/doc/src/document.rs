@@ -7478,7 +7478,7 @@ impl Document {
             .filter_map(|g| g.id.number())
             .chain(self.timeline_groups.iter().filter_map(|g| g.id.number()))
             .chain(self.canvases.iter().filter_map(|c| c.id.number()))
-            .chain(self.point_clouds.iter().map(|c| c.id))
+            .chain(self.point_clouds.iter().filter_map(|c| c.id.number()))
             .chain(self.notes.iter().map(|n| n.id))
             .chain(self.annotations.ids())
             .chain(self.welds.iter().map(|w| w.id))
