@@ -2008,7 +2008,7 @@ impl Document {
             }
         }
         for e in self.occurrences.iter_mut().flat_map(|o| &mut o.expressed_moves).flat_map(|m| m.exprs_mut()) {
-            let r = expr::rename_reference(e, old, new);
+            let r = rename(e, old, new);
             if r != *e {
                 *e = r;
                 n += 1;
@@ -2048,7 +2048,7 @@ impl Document {
         }
         for c in &mut self.components {
             let Some(e) = c.metadata.bom_quantity() else { continue };
-            let r = expr::rename_reference(e, old, new);
+            let r = rename(e, old, new);
             if r != e && c.metadata.set(crate::metadata::Owner::Component, crate::metadata::BOM_QUANTITY, r.into()).is_ok() {
                 n += 1;
             }

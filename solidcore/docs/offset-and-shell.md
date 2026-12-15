@@ -675,7 +675,12 @@ comparing the two normals. Upstream reads the new normal at the middle of the ne
 domain; for a full cylinder given to a round that point is across the axis, where the normal
 opposes the old round's though both face out, and the round came back inside out. The new normal
 is read where the new surface passes nearest the old face's middle (the domain middle when that
-drop fails or there is no normal at the nearest point, as at a cone's apex).
+drop fails or there is no normal at the nearest point, as at a cone's apex). An old and a new
+cylinder (analytic, or a cone of semi-angle 0) are compared without a shared point, by whether each
+normal points away from its own axis: once a bore moves sideways toward the old face's middle by
+more than its radius, that middle lies across the new axis and the normal at the nearest point
+opposes the old one though both face their axes. Where that sign is not clear (its product with the
+radial offset under half the radius) or a point does not evaluate, the nearest-point rule decides.
 
 **Moving faces** (`offset/offset_faces.rs`, `OffsetFacesExecutive`): the tangent blends on the
 named faces are taken off, the faces moved by a local operation onto their offset surfaces, and the
