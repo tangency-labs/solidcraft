@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::commands::{self, Catalogue, CommandSpec, Origin, Taken};
+use crate::document::GuestWork;
 use crate::envelope::{Class, Envelope, Failure, Progress};
 use crate::mcp;
 use crate::protocol::{
@@ -274,6 +275,8 @@ pub struct Host {
     /// The design file last named to the guest (feature `design`), and the last `design.change`
     /// request, which a newer one cancels.
     design: Option<String>,
+    /// The guest's unsaved work (feature `document`).
+    work: GuestWork,
     design_change: Option<u64>,
     /// The camera last sent (feature `layer3d`), and its serial.
     camera: Option<Camera>,
@@ -353,6 +356,7 @@ impl Host {
             started: Instant::now(),
             exited: None,
             design: None,
+            work: GuestWork::default(),
             design_change: None,
             camera: None,
             camera_serial: 0,
@@ -390,7 +394,19 @@ impl Host {
                 self.take(&mut events, inbound);
             }
         }
+        for event in &events {
+            match event {
+                HostEvent::Modified(modified) => self.work.noted(*modified),
+                HostEvent::Saved { req, outcome } => self.work.answered(*req, outcome),
+                _ => {}
+            }
+        }
         events
+    }
+
+    /// The guest's unsaved work, as it said and as the host's saves left it (feature `document`).
+    pub fn work(&self) -> &GuestWork {
+        &self.work
     }
 
     fn take(&mut self, events: &mut Vec<HostEvent>, inbound: Inbound<AnyGuestRequest, AnyGuestNote, Asked, Fd>) {
@@ -852,7 +868,9 @@ impl Host {
         if self.is_connected() && !self.speaks(DOCUMENT) {
             return Err(Error("this version of the guest cannot save from the host".into()));
         }
-        self.peer.request(Asked::Save, &HostRequest::Save(Empty {}), None)
+        let req = self.peer.request(Asked::Save, &HostRequest::Save(Empty {}), None)?;
+        self.work.asked(req);
+        Ok(req)
     }
 
     /// Run the guest's command `run.name`, as its own control channel would. Returns the request's

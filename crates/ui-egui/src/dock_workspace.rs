@@ -132,6 +132,34 @@ pub(crate) fn hide(app: &mut SolveApp) {
     let _ = app;
 }
 
+/// Whether the app running inside has work neither saved nor being saved, for the design `uid`
+/// (the one it was given, else the one in front): its close and quit prompts ask about it with the
+/// design's own changes, and Save saves both.
+pub(crate) fn unsaved(app: &SolveApp, uid: u64) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        desktop::unsaved(app, uid)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (app, uid);
+        false
+    }
+}
+
+/// Whether a save of the app running inside is still under way: quitting waits for it.
+pub(crate) fn saving(app: &SolveApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        desktop::saving(app)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        false
+    }
+}
+
 /// The user saved: the app running inside saves its own work too.
 pub(crate) fn save_too(app: &mut SolveApp) {
     #[cfg(not(target_arch = "wasm32"))]
@@ -824,6 +852,16 @@ mod desktop {
 
     /// Metres per millimetre: SolidCraft's designs and camera are in millimetres.
     const MILLIMETRE: f64 = 0.001;
+
+    pub(super) fn saving(app: &SolveApp) -> bool {
+        app.dock_workspace.desktop.hosted.as_ref().is_some_and(|hosted| hosted.host.work().saving())
+    }
+
+    pub(super) fn unsaved(app: &SolveApp, uid: u64) -> bool {
+        let Some(hosted) = &app.dock_workspace.desktop.hosted else { return false };
+        let given = hosted.design.as_ref().map_or(app.session.uid, |design| design.0);
+        given == uid && hosted.host.work().unsaved()
+    }
 
     pub(super) fn save_too(app: &mut SolveApp) {
         let Some(hosted) = &mut app.dock_workspace.desktop.hosted else { return };
