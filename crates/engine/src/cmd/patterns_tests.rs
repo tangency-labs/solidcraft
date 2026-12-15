@@ -11760,3 +11760,17 @@ fn copies_of_a_closed_surface_loft_stay_surface_bodies() {
         check(&mut reopened, "reopened");
     }
 }
+
+/// #3612: a line contact separates the hub but must keep every patterned spoke.
+#[test]
+fn circular_pattern_of_spoke_tangent_to_hub() {
+    let mut s = Session::default();
+    let recipe: Value =
+        serde_json::from_str(include_str!("../../../../tests/kernel-cases/booleans/3612-circular-pattern-of-spoke-tangent-to-hub/recipe.json"))
+            .unwrap();
+    for command in recipe["commands"].as_array().unwrap() {
+        run(&mut s, command["command"].as_str().unwrap(), command["params"].clone());
+    }
+    // The rig derives 6279.4538 mm³ from the annulus, hub, and five disjoint spokes.
+    assert!(rel(volume(&mut s), 6279.4538) < 1e-3, "{}", volume(&mut s));
+}
