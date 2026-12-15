@@ -2897,9 +2897,8 @@ fn project_to_surface_from_a_pocket_floor_reaches_the_face_beyond_it() {
 #[test]
 fn a_projection_from_inside_the_body_saved_by_0_65_0_says_it_came_out_differently() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/project-to-surface-inside-body-0.65.0.sc");
-    let mut opened = Session::default();
     // Opened in a window: the rebuild runs beside it and is taken by `settle_recheck`.
-    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
     // The Rib's extent along Y.
     let rib_y = |s: &mut Session| {
