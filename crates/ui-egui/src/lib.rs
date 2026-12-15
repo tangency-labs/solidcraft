@@ -98,6 +98,7 @@ pub mod dialogs_insert_airfoil;
 pub mod dialogs_insert_design;
 pub mod dialogs_insert_drawing;
 pub mod dialogs_library;
+pub mod dialogs_living_hinge;
 pub mod dialogs_midsurface;
 pub mod dialogs_motion;
 pub mod dialogs_move;
@@ -4292,7 +4293,7 @@ impl SolveApp {
                 && {
                     let state = crate::open_meshing::session_world(&self.session);
                     let sketch = active.and_then(|sid| state.sketch(sid)).map(|ss| &ss.sketch);
-                    tools::curve_compatible_with_constraint(id, sketch, curve)
+                    sketch.is_none_or(|sk| sk.wire_index(curve).is_none()) && tools::curve_compatible_with_constraint(id, sketch, curve)
                 }
                 && let Some(axis) = tools::axis_operand(self, axis)
                 && axis != json!(curve)

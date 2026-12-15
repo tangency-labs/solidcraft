@@ -6684,6 +6684,14 @@ impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
             extended_surfaces,
             ..
         } = self;
+        // Not the fork's (#32020): an End that ends on the blend facing it has no patch
+        if corners
+            .get(id.0 as usize)
+            .and_then(|corner| corner.blend)
+            .is_some_and(crate::blend::blend_corner::BlendCorner::is_met_end)
+        {
+            crate::blend::blend_corner::end::blends_meet(corners, id)?;
+        }
         let corner = corners
             .get_mut(id.0 as usize)
             .ok_or_else(|| invalid("corner patch is not live"))?;
