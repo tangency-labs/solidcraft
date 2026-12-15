@@ -2065,7 +2065,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                     Some(body) => vec![Sel::Body { name: body.to_string() }],
                     None => match plane {
                         PlaneRef::Custom { plane } if tool.is_none() => {
-                            kept.insert("plane".into(), crate::dialogs::fixed_plane_value(frame, plane));
+                            // Surface Trim evaluates a fixed plane in the sheet's own frame,
+                            // even when a different component owns the trim (#32940).
+                            let frames = s.doc.body_frames_with_source(&s.model.state());
+                            let sheet =
+                                frames.iter().find(|(world, ..)| world == body).or_else(|| frames.iter().find(|(_, source, ..)| source == body));
+                            let placed = sheet.map_or(frame, |(.., m)| m);
+                            kept.insert("plane".into(), crate::dialogs::fixed_plane_value(placed, plane));
                             Vec::new()
                         }
                         _ => tool_sel(app, plane, tool.as_ref()).into_iter().collect(),
