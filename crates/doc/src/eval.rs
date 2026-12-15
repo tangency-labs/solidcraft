@@ -15735,7 +15735,7 @@ pub(crate) fn body_at(st: &ModelState, body: &Option<crate::BodyName>, points: &
         // A saved face pick may now belong to a piece separated from its named body.
         // Follow only exact hits on that body's descendants, never unrelated bodies.
         if !points.is_empty() {
-            for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| b.split_from.as_deref() == Some(n.as_str())) {
+            for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| b.split_from.as_deref() == Some(n.as_ref())) {
                 if points.iter().all(|p| matches!(b.body.face_at_point(*p), Ok(Some(_)))) {
                     return Ok(i);
                 }
