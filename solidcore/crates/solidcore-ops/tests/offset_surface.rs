@@ -584,6 +584,267 @@ fn issue_32347_shell_chamfered_cylinder_far_from_origin() {
     );
 }
 
+/// SolidCraft #32528: moving the flat face of a cut sphere (by +1 or -1) must succeed with
+/// the exact closed-form cut-sphere volume regardless of which axis direction the flat face
+/// points along (`±X`, `±Y`, `±Z`) and whether less or more than a hemisphere remains.
+#[test]
+fn issue_32528_offset_flat_face_of_cut_ball_every_orientation() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{offset_faces, pick, BooleanOp, CheckLevel};
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+
+    let r = 10.0_f64;
+    let exact_vol = |h: f64| -> f64 { PI * (2.0 * r * r * r / 3.0 + r * r * h - h * h * h / 3.0) };
+
+    // Each axis `(label, axis_idx, sign)`: the flat face lies at `coord = sign * h`,
+    // facing outward along `sign * e_axis`, so the cut box removes the half-space beyond it.
+    let axes: &[(&str, usize, f64)] = &[
+        ("+X", 0, 1.0),
+        ("-X", 0, -1.0),
+        ("+Y", 1, 1.0),
+        ("-Y", 1, -1.0),
+        ("+Z", 2, 1.0),
+        ("-Z", 2, -1.0),
+    ];
+
+    let mut failures = Vec::new();
+    for &(label, axis, sign) in axes {
+        for &h in &[-3.0_f64, 0.0, 3.0, 5.0] {
+            for &d in &[1.0_f64, -1.0] {
+                let mut corner = [-20.0_f64; 3];
+                corner[axis] = if sign > 0.0 { h } else { -h - 40.0 };
+                let ball = make_sphere([0.0, 0.0, 0.0], r).unwrap();
+                let cutter = make_box(corner, [40.0, 40.0, 40.0]).unwrap();
+                let body = boolean(ball, cutter, BooleanOp::Subtract).unwrap().unwrap();
+                let body = rt(&body);
+                let [faces_before, _, _] = body.counts().unwrap();
+
+                let mut pick_pt = [0.0_f64; 3];
+                pick_pt[axis] = sign * h;
+                let flat = pick::faces(&body, &[pick_pt], 1e-2).unwrap().unwrap();
+                let order = body.own_order();
+                let h_new = h + d;
+                let want = exact_vol(h_new);
+                match offset_faces(&body, &order, &flat, d) {
+                    Ok(()) => {
+                        let body = rt(&body);
+                        let report = body.check(CheckLevel::All).unwrap();
+                        let [faces, _, _] = body.counts().unwrap();
+                        let got = body.volume(1e-7).unwrap();
+                        if !report.is_valid() {
+                            failures.push(format!("{label} h={h} d={d}: invalid: {}", report.text));
+                        } else if faces != faces_before {
+                            failures.push(format!(
+                                "{label} h={h} d={d}: faces={faces} vs before={faces_before}"
+                            ));
+                        } else if !got.is_finite() || (got - want).abs() > 1e-6 * want {
+                            failures.push(format!(
+                                "{label} h={h} d={d}: vol={got:.6} vs want={want:.6}"
+                            ));
+                        }
+                    }
+                    Err(e) => failures.push(format!("{label} h={h} d={d}: failed: {e:?}")),
+                }
+            }
+        }
+    }
+
+    // Off-origin ball cut on +Y (one of the failing orientations) with smaller radius.
+    {
+        let r2 = 7.5_f64;
+        let h2 = 2.5_f64;
+        let d2 = 1.0_f64;
+        let ball = make_sphere([17.0, -23.0, 9.0], r2).unwrap();
+        let cutter = make_box([0.0, -23.0 + h2, -10.0], [40.0, 40.0, 40.0]).unwrap();
+        let body = boolean(ball, cutter, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+        let flat = pick::faces(&body, &[[17.0, -23.0 + h2, 9.0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        let h_new = h2 + d2;
+        let want = PI * (2.0 * r2 * r2 * r2 / 3.0 + r2 * r2 * h_new - h_new * h_new * h_new / 3.0);
+        match offset_faces(&body, &order, &flat, d2) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                let got = body.volume(1e-7).unwrap();
+                if !report.is_valid() || !got.is_finite() || (got - want).abs() > 1e-6 * want {
+                    failures.push(format!(
+                        "off-origin +Y: valid={} vol={got:.6} vs want={want:.6}",
+                        report.is_valid()
+                    ));
+                }
+            }
+            Err(e) => failures.push(format!("off-origin +Y failed: {e:?}")),
+        }
+    }
+
+    // Refusal controls: moving the flat face completely past the sphere's bounds must refuse.
+    for &(label, h, d) in &[
+        ("+Y past top", 5.0_f64, 6.0_f64),
+        ("+Y past bottom", -3.0_f64, -8.0_f64),
+    ] {
+        let ball = make_sphere([0.0, 0.0, 0.0], r).unwrap();
+        let cutter = make_box([-20.0, h, -20.0], [40.0, 40.0, 40.0]).unwrap();
+        let body = boolean(ball, cutter, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+        let flat = pick::faces(&body, &[[0.0, h, 0.0]], 1e-2).unwrap().unwrap();
+        let order = body.own_order();
+        if offset_faces(&body, &order, &flat, d).is_ok() {
+            failures.push(format!("{label}: expected refusal, got Ok"));
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#32528 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// SolidCraft #32413: moving a top face down beside a bore's round torus groove whose top
+/// circle touches the top face must trim the moved top face at the groove's outer
+/// intersection circle (`R + sqrt(r^2 - (r - d)^2)`), not the inner circle inside the bore.
+#[test]
+fn issue_32413_offset_face_beside_tangent_torus_groove() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_torus, offset_faces, pick, BooleanOp, CheckLevel};
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+
+    // Exact closed-form volume of an `lx x ly x (h0 - d)` block minus a vertical bore of
+    // radius `big_r` minus the outer half of a torus `(major = big_r, minor = small_r)`
+    // centred at `z = zc` below `z = h0 - d`.
+    let exact_vol = |lx: f64, ly: f64, h0: f64, big_r: f64, small_r: f64, zc: f64, d: f64| -> f64 {
+        let h_top = h0 - d;
+        let v_box = lx * ly * h_top;
+        let v_bore = PI * big_r * big_r * h_top;
+        let u_hi = (h_top - zc).min(small_r);
+        let theta = (u_hi / small_r).asin();
+        let int_sqrt = 0.5 * small_r * small_r * (theta + 0.5 * PI)
+            + 0.5 * u_hi * (small_r * small_r - u_hi * u_hi).sqrt();
+        let int_quad = small_r * small_r * (u_hi + small_r)
+            - (u_hi * u_hi * u_hi + small_r * small_r * small_r) / 3.0;
+        let v_groove = PI * (2.0 * big_r * int_sqrt + int_quad);
+        v_box - v_bore - v_groove
+    };
+
+    let cases: &[(&str, f64, f64, f64)] = &[
+        ("R=4.5 r=1 d=0.5", 4.5, 1.0, 0.5),
+        ("R=6 r=1 d=0.5", 6.0, 1.0, 0.5),
+        ("R=6 r=2 d=1.0", 6.0, 2.0, 1.0),
+        ("R=6 r=2 d=0.5", 6.0, 2.0, 0.5),
+        ("R=10 r=4 d=1.5", 10.0, 4.0, 1.5),
+    ];
+
+    let mut failures = Vec::new();
+    for &(label, big_r, small_r, d) in cases {
+        let zc = 14.0 - small_r;
+        let want = exact_vol(40.0, 40.0, 14.0, big_r, small_r, zc, d);
+        let plate = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 14.0]).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -1.0], big_r, 40.0).unwrap();
+        let body = boolean(plate, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+        let groove = make_torus([0.0, 0.0, zc], big_r, small_r).unwrap();
+        let body = boolean(body, groove, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+        let [faces_before, _, _] = body.counts().unwrap();
+
+        let top = pick::faces(&body, &[[18.0, 18.0, 14.0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        match offset_faces(&body, &order, &top, -d) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                let [faces_after, _, _] = body.counts().unwrap();
+                if !report.is_valid() {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                } else if faces_after != faces_before {
+                    failures.push(format!("{label}: faces {faces_after} != {faces_before}"));
+                } else {
+                    let got = body.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-5 * want {
+                        failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                    }
+                }
+            }
+            Err(e) => failures.push(format!("{label}: offset_faces failed: {e:?}")),
+        }
+    }
+
+    // Neighbouring control (groove 0.1 mm higher on off-centre 35 x 38 x 14 block):
+    // must keep building the exact trimmed volume.
+    {
+        let plate = make_box([-17.5, -19.0, 0.0], [35.0, 38.0, 14.0]).unwrap();
+        let bore = make_cylinder([-2.0, 7.0, -1.0], 4.5, 40.0).unwrap();
+        let body = boolean(plate, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+        let groove = make_torus([-2.0, 7.0, 13.1], 4.5, 1.0).unwrap();
+        let body = boolean(body, groove, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+        let top = pick::faces(&body, &[[15.0, -15.0, 14.0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        let want = exact_vol(35.0, 38.0, 14.0, 4.5, 1.0, 13.1, 0.5);
+        match offset_faces(&body, &order, &top, -0.5) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                let got = body.volume(1e-7).unwrap();
+                if !report.is_valid() || !got.is_finite() || (got - want).abs() > 1e-5 * want {
+                    failures.push(format!(
+                        "neighbour z=13.1: valid={} vol={got:.6} vs want={want:.6}",
+                        report.is_valid()
+                    ));
+                }
+            }
+            Err(e) => failures.push(format!("neighbour z=13.1 failed: {e:?}")),
+        }
+    }
+
+    // Neighbouring controls that cannot intersect the torus (groove 0.1 mm below top face, or
+    // moving the top face upward away from the tangent groove) must be refused cleanly rather
+    // than silently producing a wrong volume.
+    for (label, zc, dist) in [
+        ("neighbour z=12.9 down", 12.9, -0.5),
+        ("tangent groove upward", 13.0, 0.5),
+    ] {
+        let plate = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 14.0]).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -1.0], 4.5, 40.0).unwrap();
+        let body = boolean(plate, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+        let groove = make_torus([0.0, 0.0, zc], 4.5, 1.0).unwrap();
+        let body = boolean(body, groove, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+        let top = pick::faces(&body, &[[18.0, 18.0, 14.0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        if offset_faces(&body, &order, &top, dist).is_ok() {
+            failures.push(format!("{label}: expected refusal, got Ok"));
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#32413 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// SolidCraft #32442: shelling a plate with a chamfered hemispherical ball pocket when the
 /// wall consumes the chamfer must build consistently across pocket positions, wall
 /// thicknesses, and both open-bottom and closed shells, with exact cavity volume.

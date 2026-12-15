@@ -511,6 +511,7 @@ mod tests {
             motions: Default::default(),
             ground: None,
             occlusion: false,
+            coarse_lod_px: None,
             edge_px: crate::view::EDGE_PX,
         };
         let centre = std::cell::Cell::new(0.0);

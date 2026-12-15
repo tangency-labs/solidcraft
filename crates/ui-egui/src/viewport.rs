@@ -2075,11 +2075,36 @@ pub(crate) fn body_out_of_scope(app: &SolveApp, b: &solidcraft_engine::doc::Mode
     body_outside_work(app, b, active_bodies)
 }
 
+/// Moving frames can use a coarser level of a shared mesh, chosen independently for
+/// each placement by its projected error. Higher qualities keep their full resolution
+/// and the original settled path. Coarse also partitions and culls the still frame.
+fn spatial_lod_px(quality: &str, moving: bool, adaptive: bool) -> Option<f32> {
+    match quality {
+        "coarse" => Some(if moving && adaptive { 4.0 } else { 2.0 }),
+        "normal" if moving && adaptive => Some(2.0),
+        "fine" if moving && adaptive => Some(1.5),
+        "ultra" if moving && adaptive => Some(1.0),
+        _ => None,
+    }
+}
+
+/// Large assemblies in adaptive Coarse mode spend fewer pixels on moving frames. Count the
+/// document's placements in constant time, without placing the assembly again during a drag.
+fn coarse_motion_scale(app: &SolveApp) -> bool {
+    app.preferences.display_quality == "coarse"
+        && app.preferences.adaptive_mesh_detail
+        && app.preferences.supersampling_adaptive
+        && app.session.doc.occurrences.len() >= 128
+}
+
 /// How many times the viewport's pixels to draw this frame each way (#1288; 1: off): the
 /// preference, and with adaptive supersampling only once the view has held still for a moment,
 /// so orbiting and zooming stay as quick as without it.
 fn supersampling(app: &mut SolveApp, ctx: &egui::Context, view_proj: [[f32; 4]; 4], size_px: [f32; 2]) -> f32 {
     let factor = app.preferences.supersampling;
+    if coarse_motion_scale(app) && !view_settled(app, ctx, view_proj, size_px) {
+        return 0.75;
+    }
     if !(factor > 1.0) {
         return 1.0;
     }
@@ -2125,12 +2150,18 @@ fn edge_px(app: &mut SolveApp, ctx: &egui::Context, view_proj: [[f32; 4]; 4], si
     }
 }
 
-/// Whether the frame on screen is the full-quality one a screenshot should wait for: the view
-/// has held still for [`SS_SETTLE`], so the picture has all its ambient occlusion samples
-/// (#7165) and its fine edges ([`edge_px`]); with neither drawn (no AO and no instanced edges:
-/// Shaded, or wireframe) any frame is. Reads the state the last painted frame left.
+/// A screenshot waits for the still frame whenever motion can reduce mesh detail,
+/// resolution, ambient occlusion samples or edge detail. WebGL restores full mesh
+/// detail at rest even for fixed Coarse. Reads the last painted view.
 pub(crate) fn ao_settled(app: &SolveApp, ctx: &egui::Context) -> bool {
-    let fine_already = (!crate::safe_graphics::ambient_occlusion(app) || app.ui.visual_style == 2) && !draws_instanced_edges(app);
+    let quality = &app.preferences.display_quality;
+    let adaptive = app.preferences.adaptive_mesh_detail;
+    let mesh_changes =
+        spatial_lod_px(quality, true, adaptive) != spatial_lod_px(quality, false, adaptive) || (cfg!(target_arch = "wasm32") && quality == "coarse");
+    let fine_already = !mesh_changes
+        && !coarse_motion_scale(app)
+        && (!crate::safe_graphics::ambient_occlusion(app) || app.ui.visual_style == 2)
+        && !draws_instanced_edges(app);
     // Sketches kept from an earlier view while the camera moved are drawn for this one first.
     !sketch_scene_held(app) && (fine_already || ctx.input(|i| i.time) - app.viewport.ss_view.1 >= SS_SETTLE)
 }
@@ -3556,6 +3587,10 @@ impl Instances {
         }
         // A whole scene's meshes waiting for levels: filled in when made ([`publish_levels`]).
         if whole && let Ok(mut w) = app.viewport.lod_waiting.lock() {
+            if cfg!(target_arch = "wasm32") {
+                // Only now is the number of copies known. Avoid scheduling work for individual parts.
+                self.waiting.retain(|(at, mesh)| self.meshes.get(*at).is_some_and(|(_, inst)| self.lods.queue_repeated(mesh, inst.count())));
+            }
             w.clone_from(&self.waiting);
         }
         let kept: InstancedTris =
@@ -4339,6 +4374,9 @@ fn body_scene(
     let mut instances = Instances::new(app, &shown, shaded, whole, edges);
     let mut edge_placements = std::collections::HashMap::new();
     sc.instanced_hidden_edges = hidden_edges && instances.edges.is_some();
+    // Shared edges already have moving levels. Only defer ordinary shaded outlines
+    // on the fallback path, keeping wireframe and explicit inspection styles intact.
+    sc.defer_block_edges = shaded && edges && !hidden_edges && !markers && instances.edges.is_none();
     let mut thread_budget = solidcraft_engine::cosmetic_threads::Budget::default();
     for (b, (faded, identity, slots, copy, triangle_edge)) in shown.into_iter().zip(keyed) {
         // What an Isolate hid, shown as its edges: faint edges, no faces, never from a plan or an
@@ -4580,6 +4618,7 @@ fn body_scene(
                 triangle_edge,
             },
         };
+        sc.defer_block_edges &= !wire && triangle_edge.is_none() && body.mesh.triangle_count() > 0;
         let key = body.key(shaded, edges, hidden_edges, markers);
         key.hash(&mut run_key);
         // The edges' tolerance changes the block's bytes but not where blocks end.
@@ -12054,12 +12093,21 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
 
     // ---- model ----
     crate::frame_watch::step(app, "viewport before the model");
+    // Decide before looking up any model scene key. A still frame recomputes the
+    // outline mask for the final view, even with supersampling and AO disabled.
+    let ppp = ui.ctx().pixels_per_point();
+    let size_px = [paint.width() * ppp, paint.height() * ppp];
+    let paint_vp = framed_in_paint(&proj.vp, rect, paint);
+    let occlusion = app.viewport.gpu.is_some() && !view_settled(app, ui.ctx(), paint_vp.to_f32(), size_px);
     // A drag drawn as a layer keeps the refinements it began with.
     if !layered {
         let _ = follow_body_rename(app);
         update_refinement(app, ui.ctx(), &proj);
     }
     // Levels of detail being made: keep frames coming to draw them when they are.
+    if cfg!(target_arch = "wasm32") && !layered && !occlusion {
+        app.viewport.mesh_lods.step_repeated();
+    }
     if app.viewport.mesh_lods.busy() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     }
@@ -12104,13 +12152,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.viewport.hl_key = hk;
         }
         crate::frame_watch::step(app, "highlight scene");
-        let ppp = ui.ctx().pixels_per_point();
-        let size_px = [paint.width() * ppp, paint.height() * ppp];
-        let paint_vp = framed_in_paint(&proj.vp, rect, paint);
         let ssaa = supersampling(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let ao_samples = ao_samples(app, ui.ctx(), paint_vp.to_f32(), size_px);
-        // While the view moves, placements the last frame hid are left out; a still view draws them.
-        let occlusion = !view_settled(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let edge_px = edge_px(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let (clip, clip_hatch) = section_clip(app);
         let mut images = crate::ref_images::gpu_images(app);
@@ -12122,6 +12165,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             ssaa,
             ao_samples,
             occlusion,
+            coarse_lod_px: if crate::file_load::browser_preview(app) {
+                Some(4.0)
+            } else {
+                spatial_lod_px(&app.preferences.display_quality, occlusion, app.preferences.adaptive_mesh_detail)
+            },
             edge_px,
             product: false,
             upload_error: None,
@@ -18582,6 +18630,51 @@ mod tests {
         assert_eq!(at(&mut app, 1.45, 3.0), (AO_SAMPLES, false), "wireframe draws no AO");
     }
 
+    #[test]
+    fn spatial_lod_respects_quality_and_adaptive_motion() {
+        for (quality, tolerance) in [("normal", 2.0), ("fine", 1.5), ("ultra", 1.0)] {
+            assert_eq!(spatial_lod_px(quality, true, true), Some(tolerance));
+            assert_eq!(spatial_lod_px(quality, false, true), None);
+            assert_eq!(spatial_lod_px(quality, true, false), None);
+        }
+        assert_eq!(spatial_lod_px("coarse", true, true), Some(4.0));
+        assert_eq!(spatial_lod_px("coarse", true, false), Some(2.0));
+        assert_eq!(spatial_lod_px("coarse", false, true), Some(2.0));
+    }
+
+    #[test]
+    fn coarse_assembly_motion_restores_the_settled_resolution() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.preferences.display_quality = "coarse".into();
+        app.preferences.supersampling_adaptive = true;
+        app.preferences.supersampling = 1.5;
+        app.preferences.ambient_occlusion = false;
+        app.ui.visual_style = 1;
+        let ctx = egui::Context::default();
+        let draw = |app: &mut SolveApp, time, yaw: f32| {
+            let mut scale = 0.0;
+            let mut settled = false;
+            ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
+                scale = supersampling(app, ui.ctx(), [[yaw; 4]; 4], [800.0, 600.0]);
+                settled = ao_settled(app, ui.ctx());
+            })
+            .textures_delta
+            .clear();
+            (scale, settled)
+        };
+        assert_eq!(draw(&mut app, 1.0, 0.0).0, 1.0);
+        let doc = std::sync::Arc::make_mut(&mut app.session.doc);
+        doc.occurrences =
+            (1..=128).map(|id| serde_json::from_value(serde_json::json!({"id": id, "component": 1, "name": "part"})).unwrap()).collect();
+        assert_eq!(draw(&mut app, 2.0, 0.1), (0.75, false));
+        assert_eq!(draw(&mut app, 2.0 + SS_SETTLE + 0.1, 0.1), (1.5, true));
+        app.preferences.adaptive_mesh_detail = false;
+        assert_eq!(draw(&mut app, 2.8, 0.15).0, 1.0);
+        app.preferences.adaptive_mesh_detail = true;
+        app.preferences.supersampling_adaptive = false;
+        assert_eq!(draw(&mut app, 3.0, 0.2).0, 1.5);
+    }
+
     /// A placement's edges are drawn coarser while the view moves and at full detail once it
     /// has held still, the moving frame asking for the still one; a screenshot waits for the
     /// still frame even without ambient occlusion, as long as the style draws edges.
@@ -18618,9 +18711,14 @@ mod tests {
         assert_eq!(at(&mut app, 1.0 + SS_SETTLE + 0.01, 1.0), (EDGE_PX, false, true), "settled: the fine edges, and a screenshot takes them");
         assert_eq!(at(&mut app, 1.4, 2.0), (EDGE_PX_MOVING, true, false), "moved again");
         app.ui.visual_style = 1;
-        assert_eq!(at(&mut app, 1.45, 3.0), (EDGE_PX, false, true), "shaded without edges or AO: any frame is the full one");
+        app.preferences.display_quality = "normal".into();
+        app.preferences.adaptive_mesh_detail = true;
+        assert!(!at(&mut app, 1.42, 2.0).2, "shaded still waits for the moving mesh to settle");
+        assert!(at(&mut app, 1.4 + SS_SETTLE + 0.01, 2.0).2);
+        app.preferences.adaptive_mesh_detail = false;
+        assert_eq!(at(&mut app, 2.0, 3.0), (EDGE_PX, false, true), "shaded without edges or AO: any frame is the full one");
         app.ui.visual_style = 2;
-        assert_eq!(at(&mut app, 1.5, 4.0), (EDGE_PX, false, true), "wireframe draws no instanced edges: any frame is the full one");
+        assert_eq!(at(&mut app, 2.1, 4.0), (EDGE_PX, false, true), "wireframe draws no instanced edges: any frame is the full one");
     }
 
     #[test]
@@ -20610,6 +20708,7 @@ mod tests {
                     ao_radius: 0.0,
                     ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
                     occlusion: false,
+                    coarse_lod_px: None,
                     edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
                     sky: [0.0; 4],
                     ssaa: 1.0,
