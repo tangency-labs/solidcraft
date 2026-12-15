@@ -16810,3 +16810,107 @@ fn issue_32126_shell_open_narrow_cavity_on_large_block() {
         failures.join("\n")
     );
 }
+
+/// C33 prototype (ported from SolidCraft 8e8329994e): a full-round end whose flat walls are
+/// drafted gets a new cylinder at the same time, tangent to both drafted walls and keeping its
+/// tip, in one local operation with the walls.
+mod full_round_follow {
+    use super::*;
+    use crate::prism::extrude_planar_regions;
+    use crate::session::with_body;
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::offset::draft::{draft_surface, Draft};
+    use solidcore::offset::offset_executive::p2::local_operation_simple;
+    use solidcore::surface::surface::Surface;
+    use solidcore::{FaceId, Vec3};
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+
+    /// 1 degree, radians (ops computes no trigonometry).
+    const ONE: f64 = 0.017_453_292_519_943_295;
+    /// The round's new radius, 6 / (sec 1° − tan 1°): tangent to both walls drafted 1° about
+    /// x = 15, through the tip (15, 0). Its axis moves back by the same amount, from x = 9 to
+    /// x = 15 − r'.
+    const GROWN: f64 = 0.105_644_357_832_750_83;
+    /// The drafted body's volume: ∫ w(x) h(x) dx over x 0..15, h = 8 + 2 (15 − x) tan 1° (top and
+    /// bottom drafted out), w the walls' 2 (6 + (15 − x) tan 1°) up to the tangent line
+    /// (x = 9.000914) and the new circle's chord beyond (Simpson, 200000 steps, in Python).
+    const DRAFTED: f64 = 1_396.315_515_893_506_7;
+
+    /// Half a pad 8 thick (z 0 to 8): the flats y = ±6 from x = 0 to 9, a round end r 6 about
+    /// (9, 0) out to the tip at x = 15, the flat back on x = 0.
+    fn half_pad() -> Body {
+        let v = Vec2::new;
+        let region = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Line { a: v(0.0, -6.0), b: v(9.0, -6.0) },
+                    Seg2::Arc { center: v(9.0, 0.0), radius: 6.0, start: -PI / 2.0, sweep: PI },
+                    Seg2::Line { a: v(9.0, 6.0), b: v(0.0, 6.0) },
+                    Seg2::Line { a: v(0.0, 6.0), b: v(0.0, -6.0) },
+                ],
+            },
+            holes: vec![],
+        };
+        extrude_planar_regions(&Plane::XY, &[region], 0.0, 8.0).unwrap()
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the experiment's own surfaces
+    fn a_full_round_end_follows_its_drafted_walls_keeping_its_tip() {
+        all_fixes();
+        let b = half_pad();
+        let o = order(&b);
+        let walls: Vec<FaceId> = [[4.5, 6.0, 4.0], [4.5, -6.0, 4.0], [4.5, 0.0, 8.0], [4.5, 0.0, 0.0]]
+            .iter()
+            .map(|&p| o.faces[through(&b, &o, p)])
+            .collect();
+        let round = o.faces[through(&b, &o, [15.0, 0.0, 4.0])];
+        let draft = Draft::new(Vec3::new(15.0, 0.0, 0.0), Vec3::X, Vec3::X, ONE).unwrap();
+        let mut refusal = None;
+        with_body("LocalOperation", &b, |k, brep| {
+            let mut faces = walls.clone();
+            let mut surfaces: Vec<Surface> = walls
+                .iter()
+                .map(|&f| draft_surface(k, brep, f, &draft).unwrap().unwrap())
+                .collect();
+            let own = brep.face(round).unwrap().surface.as_ref().unwrap();
+            let mut grown = own.create_offset_surface(k, GROWN, 1e-9).unwrap().unwrap();
+            let mut back = Axis2Placement::IDENTITY;
+            back.translate(Vec3::new(-GROWN, 0.0, 0.0));
+            grown.transform(k, &back, None).unwrap();
+            faces.push(round);
+            surfaces.push(grown);
+            if let Err(e) = local_operation_simple(k, brep, &faces, surfaces) {
+                refusal = Some(e);
+            }
+            Ok(refusal.is_none())
+        })
+        .unwrap();
+        assert!(refusal.is_none(), "{refusal:?}");
+        let got = volume(&b);
+        assert!(rel(got, DRAFTED) < 1e-9, "{got} vs {DRAFTED}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{}", report.text);
+        assert_eq!(b.counts().unwrap()[0], 6);
+    }
+
+    /// The same through the draft itself: the four walls picked, the round end found and given
+    /// its new cylinder by the draft (`full_round_followers`), the same body.
+    #[test]
+    fn the_draft_finds_the_full_round_end_and_it_follows() {
+        all_fixes();
+        let b = half_pad();
+        let o = order(&b);
+        let walls: Vec<usize> = [[4.5, 6.0, 4.0], [4.5, -6.0, 4.0], [4.5, 0.0, 8.0], [4.5, 0.0, 0.0]]
+            .iter()
+            .map(|&p| through(&b, &o, p))
+            .collect();
+        crate::offset::draft(&b, &o, &walls, [15.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], ONE)
+            .unwrap();
+        let got = volume(&b);
+        assert!(rel(got, DRAFTED) < 1e-9, "{got} vs {DRAFTED}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{}", report.text);
+        assert_eq!(b.counts().unwrap()[0], 6);
+    }
+}

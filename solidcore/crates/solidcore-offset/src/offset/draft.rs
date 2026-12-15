@@ -793,6 +793,140 @@ pub fn drafted_through(
     Ok(None)
 }
 
+/// (C33 prototype) An axis within this of square to the pull: `definition`'s
+/// `AXIS_ALONG_PULL`, which is private there.
+const FULL_ROUND_AXIS_ACROSS: f64 = 1e-9;
+
+/// (C33 prototype, ported from SolidCraft 8e8329994e) The full-round ends that follow drafted
+/// walls: each face of `b` not in `picked` that is a cylinder whose axis runs across the pull,
+/// tangent along shared edges to exactly two picked planes, with the surface it takes. The new
+/// cylinder keeps the old one's axis direction and is tangent to both walls' drafted planes
+/// (`drafted[i]` is `picked[i]`'s), and its tip (its farthest point along the pull, away from the
+/// walls) keeps its height: with the axis origin moved by x along the tip direction e1 and y
+/// across it (e2 = axis × e1), and the radius r', each wall's plane (o, n, n facing out of the
+/// body) gives x (e1·n) + y (e2·n) + r' = (o − a)·n, and the tip x + r' = r: three linear
+/// equations. A face whose walls are not two such planes, or whose equations have no positive
+/// radius, is not a follower (and stays as the draft found it).
+///
+/// # Errors
+///
+/// Those of the topology reads, the bounding boxes and the offset surface.
+pub fn full_round_followers(
+    k: &Kernel,
+    b: &Brep,
+    picked: &[FaceId],
+    drafted: &[Surface],
+    draft: &Draft,
+) -> Result<Vec<(FaceId, Surface)>> {
+    use crate::surface::implicit::AnalyticSupport;
+    use crate::topology::topology_traverser::face_edges;
+    let dir = |v: Vec3| {
+        let l = v.length();
+        (l > 0.0).then(|| v * (1.0 / l))
+    };
+    let plane_of = |s: &Surface| match AnalyticSupport::of(s) {
+        Some(AnalyticSupport::Plane { placement, .. }) => {
+            dir(placement.x_axis().cross(placement.y_axis())).map(|n| (placement.origin(), n))
+        }
+        _ => None,
+    };
+    let Some(pull) = dir(draft.pull()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for &f in b.face_list() {
+        if picked.contains(&f) {
+            continue;
+        }
+        let Some(own) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        let Some(AnalyticSupport::Cylinder { placement, radius }) = AnalyticSupport::of(own) else {
+            continue;
+        };
+        let Some(axis) = dir(placement.x_axis().cross(placement.y_axis())) else {
+            continue;
+        };
+        if axis.dot(pull).abs() > FULL_ROUND_AXIS_ACROSS {
+            continue;
+        }
+        let a0 = placement.origin();
+        let edges = face_edges(b, f)?;
+        // (the side of the axis the walls lie on, the new plane)
+        let mut walls: Vec<(f64, Point3, Vec3)> = Vec::new();
+        for (i, &p) in picked.iter().enumerate() {
+            let Some((o, n)) = b.face(p)?.surface.as_ref().and_then(plane_of) else {
+                continue;
+            };
+            if n.dot(axis).abs() > FULL_ROUND_AXIS_ACROSS
+                || ((a0 - o).dot(n).abs() - radius).abs() > 1e-7 * radius.max(1.0)
+                || !face_edges(b, p)?.iter().any(|e| edges.contains(e))
+            {
+                continue;
+            }
+            let Some((no, nn)) = drafted.get(i).and_then(plane_of) else {
+                continue;
+            };
+            let bx = crate::query::api_queries::face_bounding_box(k, b, p, true)?;
+            let (lo, hi) = (bx.min(), bx.max());
+            let centre = Vec3::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0, (lo.z + hi.z) / 2.0);
+            walls.push(((centre - a0).dot(pull), no, nn));
+        }
+        let [(s1, o1, n1), (s2, o2, n2)] = walls[..] else {
+            continue;
+        };
+        // the tip faces away from the walls
+        let e1 = if s1 + s2 < 0.0 { pull } else { pull * -1.0 };
+        let e2 = axis.cross(e1);
+        let row = |o: Point3, n: Vec3| {
+            let n = if (a0 - o).dot(n) > 0.0 { n * -1.0 } else { n };
+            ([e1.dot(n), e2.dot(n), 1.0], (o - a0).dot(n))
+        };
+        let (r1, b1) = row(o1, n1);
+        let (r2, b2) = row(o2, n2);
+        let m = [r1, r2, [1.0, 0.0, 1.0]];
+        let rhs = [b1, b2, radius];
+        let det3 = |m: &[[f64; 3]; 3]| {
+            m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+                - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+        };
+        let d = det3(&m);
+        if d.abs() < 1e-12 {
+            continue;
+        }
+        let solve = |c: usize| {
+            let mut mc = m;
+            for (row, value) in mc.iter_mut().zip(rhs) {
+                row[c] = value;
+            }
+            det3(&mc) / d
+        };
+        let (x, y, grown_radius) = (solve(0), solve(1), solve(2));
+        if !(grown_radius > 0.0 && grown_radius.is_finite()) {
+            continue;
+        }
+        let mut grown = match own.create_offset_surface(k, grown_radius - radius, 1e-9)? {
+            Some(s) => s,
+            None => continue,
+        };
+        // an offset along normals that face the axis shrinks it instead: the other way
+        if let Some(AnalyticSupport::Cylinder { radius: got, .. }) = AnalyticSupport::of(&grown) {
+            if (got - grown_radius).abs() > 1e-9 * grown_radius.max(1.0) {
+                match own.create_offset_surface(k, radius - grown_radius, 1e-9)? {
+                    Some(s) => grown = s,
+                    None => continue,
+                }
+            }
+        }
+        let mut moved = Axis2Placement::IDENTITY;
+        moved.translate(e1 * x + e2 * y);
+        grown.transform(k, &moved, None)?;
+        out.push((f, grown));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
