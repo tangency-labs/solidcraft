@@ -652,6 +652,17 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::trim_keep(Self::own(body)?, &Self::tool(tool)?, keep))
     }
 
+    fn untrim(
+        &self,
+        body: &dyn HeldBody,
+        face: u64,
+        holes: solidcraft_kernel_api::UntrimHoles<'_>,
+        outer: bool,
+        in_place: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::untrim(Self::own(body)?, usize::try_from(face).ok()?, holes, outer, in_place))
+    }
+
     fn offset_surface(&self, body: &dyn HeldBody, faces: &[u64], distance: f64, tolerance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::surfaces::offset_faces(Self::own(body)?, &Self::indices(faces)?, distance, tolerance))
     }
@@ -974,6 +985,37 @@ impl solidcraft_kernel_api::HeldQueries for LoopbackQueries<'_> {
     fn ray_known(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>) {
         let (hits, untested) = self.0.ray_known(v3(origin), v3(direction), accept, reach);
         (hits.into_iter().map(|(t, f, p)| (t, f as u64, arr3(p))).collect(), untested.map(|f| f as u64))
+    }
+
+    fn cylinder_angle_in_v(&self, face: u64) -> Option<bool> {
+        self.0.cylinder_angle_in_v(usize::try_from(face).ok()?)
+    }
+
+    fn cylinder_axial_extent(&self, face: u64, tolerance: f64) -> Option<solidcraft_kernel_api::query::AxialExtent> {
+        self.0
+            .cylinder_axial_extent(usize::try_from(face).ok()?, tolerance)
+            .map(|e| solidcraft_kernel_api::query::AxialExtent { range: e.range, within_tolerance: e.within_tolerance })
+    }
+
+    fn face_point(&self, face: u64, uv: [f64; 2]) -> Option<[f64; 3]> {
+        self.0.face_point(usize::try_from(face).ok()?, uv).map(arr3)
+    }
+
+    fn closest_in_ball_known(&self, center: [f64; 3], radius: f64, accept: f64) -> (Option<(f64, u64, [f64; 3])>, Vec<u64>) {
+        let (closest, untested) = self.0.closest_in_ball_known(v3(center), radius, accept);
+        (closest.map(|(d, f, p)| (d, f as u64, arr3(p))), untested.into_iter().map(|f| f as u64).collect())
+    }
+
+    fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(u64, [f64; 2])> {
+        self.0.sharp_convex_edges(min_angle_rad, accept).into_iter().map(|(e, span)| (e as u64, span)).collect()
+    }
+
+    fn point_near_edges(&self, edges: &[(u64, [f64; 2])], p: [f64; 3], margin: f64) -> bool {
+        let mapped: Vec<(usize, [f64; 2])> = edges.iter().filter_map(|&(e, span)| Some((usize::try_from(e).ok()?, span))).collect();
+        if mapped.is_empty() {
+            return false;
+        }
+        self.0.point_near_edges(&mapped, v3(p), margin)
     }
 }
 

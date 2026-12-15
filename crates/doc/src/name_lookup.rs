@@ -250,10 +250,12 @@ fn named_now<'a>(faces: &'a Names, part: &'a str) -> &'a str {
 /// name (`F2:side:l1|F2:top#1` is `F2:side:l1|F2:top`): `None` when none of its faces has one, or
 /// it does not read as an edge name.
 fn without_face_ties(name: &str) -> Option<crate::persistent_name::EdgeName> {
-    use crate::persistent_name::{EdgeName, Suffix};
-    let mut e = EdgeName::parse(name).ok()?;
-    let mut tied = false;
-    for f in &mut e.faces {
+    use crate::persistent_name::{Base, EdgeName, FaceName, Suffix};
+    fn untie(f: &mut FaceName) -> bool {
+        let mut tied = false;
+        if let Base::Inner { offsets, .. } = &mut f.base {
+            tied |= untie(offsets);
+        }
         match f.suffixes.last_mut() {
             Some(Suffix::Numbered(_)) => {
                 f.suffixes.pop();
@@ -265,6 +267,12 @@ fn without_face_ties(name: &str) -> Option<crate::persistent_name::EdgeName> {
             }
             _ => {}
         }
+        tied
+    }
+    let mut e = EdgeName::parse(name).ok()?;
+    let mut tied = false;
+    for f in &mut e.faces {
+        tied |= untie(f);
     }
     tied.then_some(e)
 }
@@ -288,7 +296,18 @@ pub(crate) fn retied_edge(b: &ModelBody, m: &Mesh, name: &str, found: Option<usi
     }
     let wanted = without_face_ties(name)?;
     let j = edge_through(b, m, near).filter(|j| Some(*j) != found)?;
-    (without_face_ties(naming::edge_name_index(b).names.get(j)?)? == wanted).then_some(j)
+    let names = naming::edge_name_index(b);
+    let current = names.names.get(j)?;
+    if let Some(current) = without_face_ties(current) {
+        // Retied pieces are identified by the exact pick and their unchanged face
+        // roles. Their positional numbers need not be verified history names.
+        return (current == wanted).then_some(j);
+    }
+    // Recovering an obsolete piece as a whole wall additionally requires verified
+    // faces: unlike retied pieces, the current name carries no piece numbers.
+    let current = crate::persistent_name::EdgeName::parse(current).ok()?;
+    let faces = naming::names(b);
+    (current == wanted && m.edge_faces.get(j)?.iter().all(|f| faces.verified(*f as usize))).then_some(j)
 }
 
 /// The edge a blend's stored edge name `name` meant when it names two faces of body `b` by their
@@ -1845,6 +1864,23 @@ impl EdgeHit {
     }
 }
 
+/// An axis depends on the supporting round surface, not on a former trimmed piece.
+/// Reuse the exact, unique round-face recovery used for threads.
+pub(crate) fn locate_axis_face(st: &ModelState, body: Option<&str>, name: &str, p: Vec3) -> Option<FaceHit> {
+    if let Some(hit) = locate_face_on_body(st, body, name, p) {
+        return Some(hit);
+    }
+    // In the colon spelling the ordinal belongs to the source cylinder side:
+    // F4:inner:F3:side#1. Remove it before parsing the nested name. For an axis
+    // either old half has the same supporting cylinder as the unique whole wall.
+    let normalized = name
+        .rsplit_once('#')
+        .filter(|(stem, _)| crate::persistent_name::in_old_form(stem))
+        .map(|(stem, number)| format!("{}#{number}", crate::persistent_name::written_now(stem)));
+    let name = normalized.as_deref().unwrap_or(name);
+    locate_thread_face_on_body(st, body, name, p)
+}
+
 /// The face a stored face name finds, on any body: the face with that name, or the named piece
 /// told apart by the faces around it, or a numbered piece of a face that is whole now (see
 /// [`recover_numbered_face_in`]). `None` when no face does, or several do.
@@ -2199,6 +2235,41 @@ pub fn locate_thread_face_on_body(st: &ModelState, body: Option<&str>, name: &st
     locate_face_on_body_with(st, body, name, p, true)
 }
 
+/// A groove can split a shaft's wall into many crests and leave the other end intact.
+/// A thread picked on the whole wall can still use the one verified piece at its pick,
+/// but only if every piece belongs to the same cylinder on one body.
+pub(crate) fn split_thread_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    let (core, _) = crate::history_names::instance_suffix(name);
+    if !p.is_finite() || strip_piece(core) != core {
+        return None;
+    }
+    let (body, pieces) = split_face_pieces(st, name)?;
+    let b = st.bodies.get(body)?;
+    let cylinder = |face| solidcraft_kernel::face_surface(&b.body, face).filter(|s| matches!(s, solidcraft_kernel::FaceSurface::Cylinder { .. }));
+    let wall = cylinder(*pieces.first()?)?;
+    // A click on a display chord can lie just inside the cylinder. Allow that deviation
+    // only towards the wall, never past the trimmed edges of a piece.
+    let (foot, _) = solidcraft_kernel::datum::surface_foot_and_normal(wall, p).ok()?;
+    let tol = on_tolerance(b);
+    if p.dist(foot) > b.display_tol().max(tol) {
+        return None;
+    }
+    let region = b.body.exact_bounds().ok()?;
+    let mut hit = None;
+    for face in pieces {
+        if !solidcraft_kernel::same_surface(&wall, &cylinder(face)?, tol, &region) {
+            return None;
+        }
+        if let Some(point) = b.body.point_lies_on_face(face, foot, tol).ok()? {
+            if hit.is_some() || !naming::names(b).verified(face) {
+                return None;
+            }
+            hit = Some(FaceHit { body, face, point, verified: true, on_point: true });
+        }
+    }
+    hit
+}
+
 /// Whether [`locate_face_on_body`] resolves `name` directly on `st.bodies[body_index]` without
 /// falling back to scanning other bodies in `st`.
 pub(crate) fn face_resolved_on_body(st: &ModelState, body_index: usize, name: &str, p: Vec3) -> bool {
@@ -2374,6 +2445,32 @@ fn numbered_level_face(st: &ModelState, body: Option<&str>, name: &str, p: Vec3)
     }
     let solids: Vec<(usize, &ModelBody)> = st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()).collect();
     search(&solids)
+}
+
+/// A tangent plane reads a surface, not the material bounded by a face. A boolean may
+/// merge its picked face into another face on that same surface (#4361). Accept only an
+/// exact history alias on a verified analytic face containing the saved pick, uniquely
+/// across all bodies. Material-changing features must continue to refuse these aliases.
+pub fn merged_surface_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    if !p.is_finite() || name.is_empty() || legacy_name(name).is_some() {
+        return None;
+    }
+    let mut found = None;
+    for (body, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
+        let names = naming::names(b);
+        for face in 0..names.faces.len() {
+            if !names.verified(face) || !matches!(crate::history_names::matches(&names, face, name), Some(crate::history_names::Match::Alias)) {
+                continue;
+            }
+            solidcraft_kernel::face_surface(&b.body, face)?;
+            let Some((_, point)) = on_face(b, face, p) else { continue };
+            if found.is_some() {
+                return None;
+            }
+            found = Some(FaceHit { body, face, point, verified: true, on_point: true });
+        }
+    }
+    found
 }
 
 /// For a reference that reads only a face's surface (a tangent plane), saved under a piece name
@@ -3633,6 +3730,16 @@ mod tests {
         for p in [Some(Vec3::new(10., 3., 4.)), Some(Vec3::new(-10., 0., 0.)), None] {
             assert!(locate("F1:side", p).is_none(), "no piece or two pieces still ask: {p:?}");
         }
+    }
+
+    #[test]
+    fn inner_face_piece_numbers_are_normalized_without_changing_roles_or_edge_ties() {
+        let saved = "F5:inner:F4:bottom|F5:inner:F4:side:c1#2";
+        let whole = crate::persistent_name::EdgeName::parse("F5:inner(F4:bottom)|F5:inner(F4:side:c1)").unwrap();
+        assert_eq!(without_face_ties(saved), Some(whole.clone()));
+        assert_eq!(without_face_ties("F5:inner:F4:bottom|F5:inner:F4:side:c1#1"), Some(whole));
+        assert_ne!(without_face_ties(saved), without_face_ties("F5:inner:F4:top|F5:inner:F4:side:c1#2"));
+        assert_ne!(without_face_ties(saved), without_face_ties("F5:inner:F4:bottom|F5:inner:F4:side:c1#2~1"));
     }
 
     #[test]
