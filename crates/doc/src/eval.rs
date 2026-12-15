@@ -8989,16 +8989,37 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             reads.placed_body(st, &from.body);
             reads.placed_body(st, &to.body);
         }
-        // An extension up to a body or face reads that body where it is shown from the sheet
-        // (#32918): moving the sheet's part or the target's extends it again.
-        FeatureKind::SurfaceExtend {
-            body,
-            up_to: Some(crate::ExtendTo::Body(target) | crate::ExtendTo::Face(crate::FaceAt { body: target, .. })),
-            ..
-        } => {
-            frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
-            reads.placed_body(st, body);
-            reads.placed_body(st, target);
+        // An extension keeps its points on the bodies they lie on (#32918) and reads a body or
+        // face it extends up to where it is shown from the sheet: moving the sheet's part or the
+        // target's extends it again. One saved before it keeps its points in the frame of its
+        // component, and a plane the design names is found there: each is taken into the frame of
+        // its body, so moving a body that lies outside that component, relative to it, extends it
+        // again (one in it is read in its own frame, wherever the component goes).
+        FeatureKind::SurfaceExtend { body, up_to, picks_on_bodies, .. } => {
+            let target = match up_to {
+                Some(crate::ExtendTo::Body(t) | crate::ExtendTo::Face(crate::FaceAt { body: t, .. })) => Some(t),
+                _ => None,
+            };
+            let named_plane = matches!(up_to, Some(crate::ExtendTo::Plane(p)) if p.found_in_component());
+            if !*picks_on_bodies || named_plane {
+                // A body outside the feature's component (or moved into it with an offset), or
+                // not found: its placement relative to the feature's frame is read.
+                let outside = |name: &str| match st.and_then(|st| st.body(name)) {
+                    Some(b) => {
+                        doc.model_body_component_with(b, |id| components.component(doc, id)) != f.component || doc.model_body_offset(b).is_some()
+                    }
+                    None => true,
+                };
+                for name in std::iter::once(&**body).chain(target.map(|t| &**t)) {
+                    if outside(name) {
+                        reads.placed_body(st, name);
+                    }
+                }
+            } else if let Some(target) = target {
+                frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
+                reads.placed_body(st, body);
+                reads.placed_body(st, target);
+            }
         }
         // A mutual trim, and a fillet or chamfer of two surfaces, cut the second body where it is
         // shown from the first.

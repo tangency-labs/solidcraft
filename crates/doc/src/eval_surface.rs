@@ -459,17 +459,15 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // The sheet is extended in its own frame, where its edges are picked (#32918), so the
             // picks follow it when its part moves and the source keeps its net bit for bit. A body
             // or face it extends up to is read where it is shown from the sheet: moved into the
-            // sheet's frame, as a mutual trim's other surface is (`shown_from`), its face picked in
-            // its own frame. A plane is already in the sheet's frame, as Trim's cutting plane is.
+            // sheet's frame, as a mutual trim's other surface is (`shown_from`), its face picked on
+            // it there. A plane given by its place is already in the sheet's frame, as Trim's
+            // cutting plane is; one the design names is found in the feature's component and taken
+            // into the sheet's frame.
             let sheet = &mb.body;
-            // Saved before #32918, the points are kept in the frame of the feature's component:
-            // each is taken from there into the frame of the body it lies on, so the design reads
-            // them where they were picked. The matrix that does it; none where the two frames are
-            // one.
-            let saved_in = |b: &ModelBody| -> Result<Option<crate::Mat>> {
-                if *picks_on_bodies {
-                    return Ok(None);
-                }
+            // What is kept in the frame of the feature's component is taken from there into the
+            // frame of body `b`, so the design reads it where it was given. The matrix that does
+            // it; none where the two frames are one.
+            let from_feature = |b: &ModelBody| -> Result<Option<crate::Mat>> {
                 let frame = doc.component_transform(f.component);
                 let inverse =
                     crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
@@ -479,6 +477,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 crate::mat_inverse(&placed).map(Some).ok_or_else(|| DocError::Invalid(format!("body `{}`'s placement cannot be inverted", b.name)))
             };
+            // Saved before #32918, every point is kept in the frame of the feature's component.
+            let saved_in = |b: &ModelBody| -> Result<Option<crate::Mat>> { if *picks_on_bodies { Ok(None) } else { from_feature(b) } };
             let into_sheet = saved_in(&mb)?;
             let edges: Vec<Vec3> = match into_sheet {
                 Some(m) => edges.iter().map(|p| crate::apply_point(&m, p.0)).collect(),
@@ -498,6 +498,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 Some(crate::ExtendTo::Bounds) => kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::Bounds))?,
                 Some(crate::ExtendTo::EachOther) => kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::EachOther))?,
                 Some(crate::ExtendTo::Plane(plane)) => {
+                    // A plane given by its place is kept in the sheet's frame; one the design
+                    // names (a construction plane, an origin plane, a datum: [`crate::PlaneRef::found_in_component`])
+                    // is found again in the feature's component, so it follows its edits, and
+                    // taken from there into the sheet's frame.
+                    let into_sheet = if plane.found_in_component() { from_feature(&mb)? } else { into_sheet };
                     let plane = doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?;
                     let plane = match into_sheet {
                         Some(m) => crate::map_plane(&m, &plane)
@@ -538,14 +543,20 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     }
                 }
                 Some(crate::ExtendTo::Face(t)) => {
-                    let (own, shown, _) = target(&t.body)?;
-                    // The face is picked on the target in its own frame; moved into the sheet's, it
-                    // keeps its index.
+                    let (own, shown, placed) = target(&t.body)?;
+                    // The face is picked on the target as it is cut with, moved into the sheet's
+                    // frame, at its point taken there from the target's own frame: a move that
+                    // builds the body again (a blend's or sweep's surface turned) may number its
+                    // faces differently.
                     let point = match saved_in(&own)? {
                         Some(m) => crate::apply_point(&m, t.point.0),
                         None => t.point.0,
                     };
-                    let face = crate::appearance::face_index_at(&own, point)
+                    let point = match placed {
+                        Some(m) => crate::apply_point(&m, point),
+                        None => point,
+                    };
+                    let face = crate::appearance::face_index_at(&shown, point)
                         .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at the target point", t.body)))?;
                     let tool = kernel::SplitTool::Face { body: &shown.body, face };
                     kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?

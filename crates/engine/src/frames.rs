@@ -70,8 +70,10 @@ enum K {
     /// plane origin off the surface has no body under it to find the frame by.
     Plane,
     /// What a surface extension runs up to (`surface.extend`'s `up_to`), which it reads in its
-    /// sheet's frame (#32918): a plane, as [`K::Plane`] (into the frame of the first pick, the
-    /// sheet's edge); a face `{body, point}`, the point a pick on that body, into its own frame
+    /// sheet's frame (#32918): a plane given by its place, as [`K::Plane`] (into the frame of the
+    /// first pick, the sheet's edge); a plane the design names, by its name (the extension finds
+    /// it again each time in its component, following its edits, and takes it into the sheet's
+    /// frame); a face `{body, point}`, the point a pick on that body, into its own frame
     /// (the extension moves the body into the sheet's frame itself); a whole body `{body}`, by its
     /// own name, neither of them a further placement of its part (refused: it would be read at
     /// the first). `"bounds"` and `"each_other"` stay: they are no plane names.
@@ -1181,6 +1183,8 @@ impl Mapper<'_> {
     fn up_to(&mut self, v: &Value, body: Option<&str>) -> Option<Value> {
         let o = match v {
             Value::String(word) if matches!(word.trim(), "bounds" | "each_other") => return None,
+            // A plane the design names stays its name: a copy of where it is now would not follow it.
+            Value::String(_) | Value::Number(_) => return None,
             Value::Object(o) if o.contains_key("body") => o,
             _ => return self.limit(v, body),
         };
