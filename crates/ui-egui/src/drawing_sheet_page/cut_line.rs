@@ -81,7 +81,7 @@ impl Cut {
     /// The point `i` moved by `by`, if there is one.
     fn shift(&mut self, i: usize, by: Vec2) {
         if let Some(p) = self.points.get_mut(i) {
-            *p = *p + by;
+            *p += by;
         }
     }
 
@@ -153,7 +153,7 @@ impl GripSet for Cut {
         let mut cut = self.clone();
         let last = self.points.len().saturating_sub(1);
         match grip {
-            Grip::Whole => cut.points.iter_mut().for_each(|p| *p = *p + by),
+            Grip::Whole => cut.points.iter_mut().for_each(|p| *p += by),
             Grip::Leg(i) => {
                 let slide = self.across(i, by);
                 cut.shift(i, slide);
