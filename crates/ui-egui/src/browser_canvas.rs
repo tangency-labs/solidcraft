@@ -81,6 +81,7 @@ struct SelectionRequest {
     active: Option<usize>,
     resolution: u32,
     added_tolerance: f64,
+    independent_tolerances: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -240,6 +241,7 @@ fn selection_key(panel: &crate::browser::CanvasPanel, c: &Canvas, frame: Option<
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     base.hash(&mut hash);
     added_tolerance(panel).to_bits().hash(&mut hash);
+    panel.trace_state.independent_tolerances.hash(&mut hash);
     for pick in &panel.trace_state.picks {
         pick.serial.hash(&mut hash);
         pick.toggle.hash(&mut hash);
@@ -253,7 +255,8 @@ fn selection_key(panel: &crate::browser::CanvasPanel, c: &Canvas, frame: Option<
 
 fn compute_selection(request: SelectionRequest) -> TraceResult {
     let started = web_time::Instant::now();
-    let SelectionRequest { canvas, frame, regions, prepared, old, picks, mut active, resolution, added_tolerance } = request;
+    let SelectionRequest { canvas, frame, regions, prepared, old, picks, mut active, resolution, added_tolerance, independent_tolerances } = request;
+    let mut next_tolerance = added_tolerance;
     // Accepted regions retain their identity even if later tolerance changes make masks overlap.
     let confirmed = regions.iter().map(|region| region.0).collect();
     let mut result = compute_trace(canvas.clone(), frame, regions.clone(), prepared, old, confirmed, resolution);
@@ -307,7 +310,10 @@ fn compute_selection(request: SelectionRequest) -> TraceResult {
                 active = Some(index);
             }
         } else if selected.len() < MAX_TRACE_POINTS {
-            selected.push((pick.point, added_tolerance, mask, None));
+            selected.push((pick.point, next_tolerance, mask, None));
+            if independent_tolerances {
+                next_tolerance = 20.0;
+            }
             active = Some(selected.len() - 1);
         } else {
             result.limit_reached = true;
@@ -496,6 +502,7 @@ fn update_trace(app: &SolveApp, ctx: &egui::Context, panel: &mut crate::browser:
         active: panel.trace_state.active,
         resolution,
         added_tolerance: added_tolerance(panel),
+        independent_tolerances: panel.trace_state.independent_tolerances,
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -2404,6 +2411,7 @@ mod tests {
             active: panel.trace_state.active,
             resolution: panel.trace_state.resolution,
             added_tolerance: super::added_tolerance(&panel),
+            independent_tolerances: panel.trace_state.independent_tolerances,
         });
         assert!(!result.error);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2531,7 +2539,25 @@ mod tests {
             active: panel.trace_state.active,
             resolution: panel.trace_state.resolution,
             added_tolerance: super::added_tolerance(panel),
+            independent_tolerances: panel.trace_state.independent_tolerances,
         })
+    }
+
+    #[test]
+    fn trace_queued_additions_from_empty_use_the_initial_tolerance_only_for_the_first_independent_region() {
+        let mut h = crate::scenario::Harness::new();
+        let c = colored_canvas(&mut h);
+        let first = trace_point(&c, 20.0, 20.0);
+        let second = trace_point(&c, 60.0, 20.0);
+        for (independent, second_tolerance) in [(true, 20.0), (false, 7.0)] {
+            let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
+            panel.tolerance = 7.0;
+            panel.trace_state.independent_tolerances = independent;
+            pending_pick(&mut panel, &c, first, true);
+            pending_pick(&mut panel, &c, second, true);
+            let result = selection_result(&panel, &c, vec![]);
+            assert_eq!(result.selection.unwrap().regions, vec![(first, 7.0), (second, second_tolerance)]);
+        }
     }
 
     #[test]
