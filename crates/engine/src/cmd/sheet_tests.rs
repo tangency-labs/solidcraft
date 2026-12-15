@@ -14503,9 +14503,8 @@ fn obsolete_sheet_face_construction_plane_recovers_in_the_shown_component_frame(
     run(&mut s, "component.create", json!({"name": "SheetPart", "grounded": false}));
     base(&mut s, 100.0, 60.0);
     run(&mut s, "component.activate", json!({"component": "root"}));
-    let id = run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 20, 2.5]}, "offset": 3, "name": "Above"}))["feature"]
-        .as_u64()
-        .unwrap();
+    let id =
+        run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 20, 2.5]}, "offset": 3, "name": "Above"}))["feature"].as_u64().unwrap();
     let original = s.model.state().construct.iter().find(|c| c.feature == id).unwrap();
     let solidcraft_doc::construct::ConstructGeom::Plane(original) = &original.geom else { panic!("plane") };
     let original = *original;
