@@ -4613,7 +4613,7 @@ pub(crate) const FOLDER_JOINTS_KEY: &str = "timeline_joints:";
 #[derive(Clone, Copy)]
 pub(crate) enum JointRun<'a> {
     Loose,
-    Folder { id: u64, name: &'a str },
+    Folder { id: solidcraft_engine::doc::ids::ObjectId, name: &'a str },
 }
 
 impl JointRun<'_> {

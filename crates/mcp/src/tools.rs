@@ -285,6 +285,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 json!({
                     "body": string("Body name (default: all bodies)"),
                     "names_only": {"type": "boolean", "description": "Only each body's name (assembly occurrences included) and its definition's, without measuring (default false)"},
+                    "count_only": {"type": "boolean"},
+                    "limit": {"type": "integer"},
+                    "offset": {"type": "integer"},
                     "items": {"type": "array", "items": {"type": "object"}, "description": "One or two selections to measure instead of bodies, e.g. {\"type\": \"face\", \"body\": \"Body1\", \"index\": 3, \"point\": [x,y,z]}; or 3 to 64 round edges or hole faces with parallel axes, for the spacing along a row or round a bolt circle (gaps, span, pitch, pitch-circle diameter)"},
                     "summary": {"type": "boolean", "description": "Per body only name, volume_mm3, bbox {min, max}, faces and closed, and total.volume_mm3 (default false: the full reply)"},
                     "within": {"type": "object", "properties": {
@@ -874,7 +877,8 @@ fn inspect_design_tool(opts: Options) -> Value {
          `joints: \"summary\"` the rigid joints holding an imported assembly's contents are only counted, per component, in \
          `joint_summary`), \
          the active sketch, selection and undo depth. On a large design keep the reply small with `timeline: \"summary\"` \
-         (each feature as id, name, type, and error or warning only when it has one) or false, and `bodies: \"names\"` or false.",
+         (each feature as id, name, type, and error or warning only when it has one) or false, `bodies: \"names\"` or false, \
+         and `limit`/`offset`.",
             object(
                 json!({
                     "measure": {"type": "boolean", "description": "Measure bodies (default true)"},
@@ -882,6 +886,8 @@ fn inspect_design_tool(opts: Options) -> Value {
                     "joints": {"anyOf": [{"type": "boolean"}, {"type": "string"}], "description": JOINTS_ARG},
                     "timeline": timeline_arg(),
                     "bodies": {"anyOf": [{"type": "boolean"}, {"type": "string"}], "description": BODIES_ARG},
+                    "limit": {"type": "integer"},
+                    "offset": {"type": "integer"},
                 }),
                 &[],
             ),
@@ -899,8 +905,8 @@ fn inspect_design_tool(opts: Options) -> Value {
          all with `sketches: true` (large: a 720-point sketch is some 200 KB). Assembly joints: what each origin is \
          attached to (`execute` `joint.inspect {joint}` gives one; the rigid joints holding an imported assembly's \
          contents are only counted, per component, in `joint_summary`). On a large design keep the reply small with \
-         `timeline: \"summary\"` (each feature as id, name, type, and error or warning only when it has one) or false, and \
-         `bodies: \"names\"` or false. Arguments: measure, sketches, bodies, timeline, joints.",
+         `timeline: \"summary\"` (each feature as id, name, type, and error or warning only when it has one) or false, \
+         `bodies: \"names\"` or false, and `limit`/`offset`. Arguments: measure, sketches, bodies, timeline, joints, limit, offset.",
         object(
             json!({
                 "measure": {"type": "boolean", "description": "Measure bodies (default true)"},
@@ -918,6 +924,8 @@ fn inspect_design_tool(opts: Options) -> Value {
                 },
                 "joints": {"anyOf": [{"type": "boolean"}, {"type": "string"}], "description": JOINTS_ARG},
                 "timeline": timeline_arg(),
+                "limit": {"type": "integer"},
+                "offset": {"type": "integer"},
             }),
             &[],
         ),
@@ -1048,6 +1056,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "inspect.measure",
     "model.edges",
     "model.faces",
+    "model.select",
     "sketch.inspect",
 ];
 
@@ -1659,11 +1668,25 @@ fn measure_region_params(a: &Map<String, Value>) -> Value {
     Value::Object(["within", "mode"].iter().filter_map(|k| a.get(*k).map(|v| (k.to_string(), v.clone()))).collect())
 }
 
+/// `measure`'s arguments with `items`; counting and paging go along for the engine to refuse.
+fn measure_items_params(a: &Map<String, Value>, items: &Value) -> Value {
+    let mut p = measure_region_params(a);
+    for key in ["count_only", "limit", "offset"] {
+        if let Some(v) = a.get(key).filter(|v| !v.is_null()) {
+            p[key] = v.clone();
+        }
+    }
+    p["items"] = items.clone();
+    p
+}
+
 /// `measure`'s arguments (without `items`) as `inspect.measure` takes them.
 fn measure_params(a: &Map<String, Value>) -> Value {
     let mut p = measure_region_params(a);
-    if let Some(v) = a.get("names_only").filter(|v| !v.is_null()) {
-        p["names_only"] = v.clone();
+    for key in ["names_only", "count_only", "limit", "offset"] {
+        if let Some(v) = a.get(key).filter(|v| !v.is_null()) {
+            p[key] = v.clone();
+        }
     }
     if let Some(body) = str_arg(a, "body") {
         p["bodies"] = json!([body]);
@@ -1679,10 +1702,10 @@ fn inspect_params(a: &Map<String, Value>, measure: bool, keys: &[&str]) -> Value
     p
 }
 
-/// `summary` narrows measured bodies; a `names_only` list has nothing to narrow.
+/// `summary` narrows measured bodies; a `names_only` or `count_only` reply has nothing to narrow.
 fn measure_summary_wanted(a: &Map<String, Value>) -> bool {
     let flag = |k: &str| a.get(k).and_then(Value::as_bool).unwrap_or(false);
-    flag("summary") && !flag("names_only")
+    flag("summary") && !flag("names_only") && !flag("count_only")
 }
 
 fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<Value, String> {
@@ -1716,7 +1739,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         }
         "inspect_design" => {
             let measure = a.get("measure").and_then(Value::as_bool).unwrap_or(true);
-            let params = inspect_params(a, measure, &["timeline", "bodies"]);
+            let params = inspect_params(a, measure, &["timeline", "bodies", "limit", "offset"]);
             inspect_words(&params, false)?;
             joints_word(a)?;
             let mut d = b.call("document.inspect", params)?;
@@ -1734,9 +1757,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         "pending" => pending(b),
         "measure" => {
             if let Some(items) = a.get("items") {
-                let mut p = measure_region_params(a);
-                p["items"] = items.clone();
-                return exec(b, "inspect.measure", p);
+                return exec(b, "inspect.measure", measure_items_params(a, items));
             }
             let m = exec(b, "inspect.measure", measure_params(a))?;
             Ok(if measure_summary_wanted(a) { measure_summary(m) } else { m })
@@ -2174,11 +2195,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         }
         "find_commands" => Err("`find_commands` is a tool, not a command: call it on its own".into()),
         "measure" => match a.get("items") {
-            Some(items) => {
-                let mut p = measure_region_params(a);
-                p["items"] = items.clone();
-                mapped("inspect.measure", p)
-            }
+            Some(items) => mapped("inspect.measure", measure_items_params(a, items)),
             None => Ok(("inspect.measure".into(), measure_params(a), measure_summary_wanted(a).then_some(Narrow::MeasureSummary))),
         },
         // A batch step gets the numbers; the overlay picture is the `compare_picture` tool's.
@@ -2187,7 +2204,8 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
             pick(a, &["reference", "view", "camera", "bodies", "crop_px", "crop_fraction", "part_fills_crop", "fit", "rows"]),
         ),
         "inspect_design" => {
-            let keys: &[&str] = if a.get("bodies").is_some_and(Value::is_array) { &["timeline"] } else { &["timeline", "bodies"] };
+            // A step leaves a `bodies` list out, and with it the paging inside that list.
+            let keys: &[&str] = if a.get("bodies").is_some_and(Value::is_array) { &["timeline"] } else { &["timeline", "bodies", "limit", "offset"] };
             mapped("document.inspect", inspect_params(a, a.get("measure").and_then(Value::as_bool).unwrap_or(true), keys))
         }
         "undo" => mapped("edit.undo", json!({})),
@@ -2347,22 +2365,51 @@ fn inspect_design_compact(b: &mut dyn Backend, a: &Map<String, Value>) -> Result
                 .ok_or("inspect_design: `bodies` must be a list of body names")?,
         ),
     };
-    // With `bodies`, only those are measured.
-    let keys: &[&str] = if bodies.is_some() { &["timeline"] } else { &["timeline", "bodies"] };
+    // With `bodies` as an explicit name list, validate every name before paging and measuring.
+    let keys: &[&str] = if bodies.is_some() { &["timeline"] } else { &["timeline", "bodies", "limit", "offset"] };
     let mut p = inspect_params(a, measure && bodies.is_none(), keys);
     inspect_words(&p, true)?;
     joints_word(a)?;
     p["sketch_counts"] = json!(true);
     let mut d = b.call("document.inspect", p)?;
     if let Some(want) = bodies {
+        let page_limit = match a.get("limit") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .filter(|&n| n >= 1)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| "inspect_design: `limit` must be a whole number of at least 1".to_string())?,
+            ),
+        };
+        let page_offset = match a.get("offset") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| "inspect_design: `offset` must be a whole number of at least 0".to_string())?,
+            ),
+        };
         let all: Vec<Value> = d["bodies"].as_array().cloned().unwrap_or_default();
         let names: Vec<String> = all.iter().filter_map(|x| x["name"].as_str().map(str::to_string)).collect();
         if let Some(missing) = want.iter().find(|n| !names.contains(n)) {
             return Err(format!("inspect_design: no body `{missing}` (bodies: {})", name_list(&names)));
         }
         let mut kept: Vec<Value> = all.into_iter().filter(|x| x["name"].as_str().is_some_and(|n| want.iter().any(|w| w == n))).collect();
-        if measure && !want.is_empty() {
-            let m = exec(b, "inspect.measure", json!({"bodies": want}))?;
+        let paged = page_limit.is_some() || page_offset.is_some();
+        let req_offset = page_offset.unwrap_or(0);
+        let bodies_total = kept.len();
+        let bodies_truncated = if paged {
+            let start = req_offset.min(bodies_total);
+            let end = page_limit.map_or(bodies_total, |n| start.saturating_add(n).min(bodies_total));
+            kept = kept.into_iter().skip(start).take(end - start).collect();
+            end < bodies_total
+        } else {
+            false
+        };
+        let measure_names: Vec<String> = kept.iter().filter_map(|x| x["name"].as_str().map(str::to_string)).collect();
+        if measure && !measure_names.is_empty() {
+            let m = exec(b, "inspect.measure", json!({"bodies": measure_names}))?;
             for body in &mut kept {
                 let measured = m["bodies"].as_array().and_then(|l| l.iter().find(|x| x["name"] == body["name"])).cloned();
                 if let (Some(Value::Object(fields)), Some(o)) = (measured, body.as_object_mut()) {
@@ -2373,6 +2420,22 @@ fn inspect_design_compact(b: &mut dyn Backend, a: &Map<String, Value>) -> Result
             }
         }
         d["bodies"] = Value::Array(kept);
+        if paged {
+            d["bodies_total"] = json!(bodies_total);
+            d["bodies_truncated"] = json!(bodies_truncated);
+            let mut timeline_truncated = false;
+            if let Some(tl) = d.get("timeline").and_then(Value::as_array).cloned() {
+                let tl_total = tl.len();
+                let start = req_offset.min(tl_total);
+                let end = page_limit.map_or(tl_total, |n| start.saturating_add(n).min(tl_total));
+                d["timeline"] = Value::Array(tl.into_iter().skip(start).take(end - start).collect());
+                d["timeline_total"] = json!(tl_total);
+                timeline_truncated = end < tl_total;
+                d["timeline_truncated"] = json!(timeline_truncated);
+            }
+            d["offset"] = json!(req_offset);
+            d["truncated"] = json!(bodies_truncated || timeline_truncated);
+        }
     }
     let mut sketches: Vec<Value> = d["sketches"].as_array().cloned().unwrap_or_default();
     // An app from before `sketch_counts` leaves out the counts: take them from each sketch.
@@ -3482,11 +3545,17 @@ fn measure_summary(v: Value) -> Value {
             Value::Object(s)
         })
         .collect();
-    json!({
+    let mut out = json!({
         "body_count": o.get("body_count").cloned().unwrap_or_else(|| json!(bodies.len())),
         "bodies": bodies,
         "total": {"volume_mm3": o.get("total").and_then(|t| t.get("volume_mm3")).cloned().unwrap_or(Value::Null)},
-    })
+    });
+    for key in ["offset", "truncated"] {
+        if let Some(val) = o.get(key) {
+            out[key] = val.clone();
+        }
+    }
+    out
 }
 
 /// A `[x, y, z]` JSON array as numbers.
