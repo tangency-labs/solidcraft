@@ -108,6 +108,7 @@ pub use cmd::extrude_reach;
 pub use cmd::feature_to_object_target;
 pub use cmd::find_command;
 pub use cmd::joinable_body;
+pub use cmd::marked_body;
 pub use cmd::motion::AutomaticExplode;
 pub use cmd::motion_warm::{WarmStart, study_step_copy, warm_start_after};
 pub use cmd::named_view_camera;
@@ -221,14 +222,18 @@ impl EngineError {
         }
     }
     /// The error a failed feature's result reports: internal when the kernel caught a panic,
-    /// with the kernel call's code when the result has one.
+    /// with the kernel call's code when the result has one and whether a fast preview skipped
+    /// its certified retry (#29568).
     pub(crate) fn of_feature(r: &solidcraft_doc::FeatureResult, error: String) -> EngineError {
+        if r.internal {
+            return EngineError::Internal(String::new(), error);
+        }
         match &r.error_code {
-            _ if r.internal => EngineError::Internal(String::new(), error),
             Some(code) => {
                 failure_codes::note(&error, code);
-                EngineError::Feature(Box::new(FeatureFailure { error, code: code.clone() }))
+                EngineError::Feature(Box::new(FeatureFailure { error, code: Some(code.clone()), unretried: r.unretried }))
             }
+            None if r.unretried => EngineError::Feature(Box::new(FeatureFailure { error, code: None, unretried: true })),
             None => EngineError::Other(error),
         }
     }
@@ -236,9 +241,13 @@ impl EngineError {
     /// failed feature's ([`EngineError::Feature`]).
     pub fn error_code(&self) -> Option<&solidcraft_kernel::ErrorCode> {
         match self {
-            EngineError::Feature(f) => Some(&f.code),
+            EngineError::Feature(f) => f.code.as_ref(),
             _ => None,
         }
+    }
+    /// Whether this failure came from a live preview's fast pass that was not retried certified (#29568).
+    pub fn is_unretried(&self) -> bool {
+        matches!(self, EngineError::Feature(f) if f.unretried)
     }
     /// The largest fitting size reported by the kernel when a blend is refused as too large, if
     /// the backend reported one (#10849).
@@ -252,13 +261,15 @@ impl EngineError {
     }
 }
 
-/// A feature that failed with a kernel call's error ([`EngineError::Feature`]).
+/// A feature that failed with a kernel call's error or an unretried fast preview refusal ([`EngineError::Feature`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FeatureFailure {
     /// The feature's error, as its result words it.
     pub error: String,
-    /// The kernel call's stable code.
-    pub code: solidcraft_kernel::ErrorCode,
+    /// The kernel call's stable code, when the failure came from a kernel call.
+    pub code: Option<solidcraft_kernel::ErrorCode>,
+    /// Whether this refusal came from a fast preview run that was not retried certified (#29568).
+    pub unretried: bool,
 }
 impl From<serde_json::Error> for EngineError {
     fn from(e: serde_json::Error) -> Self {
@@ -962,6 +973,8 @@ pub struct Snapshot {
     /// Explicitly owned sheet edit, independent of the model sketch being edited.
     pub active_sheet_sketch: Option<Arc<SheetSketchEdit>>,
     pub pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    /// Which of `pending_moves` an exploded view put there ([`Session::exploded`]).
+    pub(crate) exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
     pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
     pub(crate) last_capture_state:
@@ -996,6 +1009,7 @@ impl Snapshot {
             sketch_entry: s.sketch_entry.clone(),
             active_sheet_sketch: s.active_sheet_sketch.clone(),
             pending_moves: s.pending_moves.clone(),
+            exploded: s.exploded.clone(),
             pending_move_records: s.pending_move_records.clone(),
             pending_joint_bases: s.pending_joint_bases.clone(),
             last_capture_state: s.last_capture_state.clone(),
@@ -1018,6 +1032,7 @@ impl Snapshot {
             sketch_entry: None,
             active_sheet_sketch: None,
             pending_moves: Default::default(),
+            exploded: Default::default(),
             pending_move_records: Vec::new(),
             pending_joint_bases: Default::default(),
             last_capture_state: None,
@@ -1041,6 +1056,7 @@ impl Snapshot {
             sketch_entry: self.sketch_entry.clone(),
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             pending_moves: self.pending_moves.clone(),
+            exploded: self.exploded.clone(),
             pending_move_records: self.pending_move_records.clone(),
             pending_joint_bases: self.pending_joint_bases.clone(),
             last_capture_state: self.last_capture_state.clone(),
@@ -1113,6 +1129,7 @@ pub(crate) struct SketchEntry {
     /// A temporary editor rollback, restored by the engine even without a window.
     pub(crate) restore_marker: Option<Option<usize>>,
     pub(crate) pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    pub(crate) exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
     pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
     pub(crate) last_capture_state:
@@ -1120,8 +1137,9 @@ pub(crate) struct SketchEntry {
     pub(crate) visibility: Visibility,
 }
 
-/// A copy of a session that evaluates commands ahead of it ([`Session::ahead`]).
-pub struct Ahead(Session);
+/// A copy of a session that evaluates commands ahead of it ([`Session::ahead`]), and the
+/// checkpoint it goes back to when one of them fails, if any ([`Session::ahead_for_batch`]).
+pub struct Ahead(Session, Option<u64>);
 
 impl Ahead {
     /// What the evaluation computes, kept for the run that follows here whatever the evaluation
@@ -1142,14 +1160,24 @@ impl Ahead {
     /// [`Ahead::evaluate`], setting `step` to the number of the command running (from 1), so a
     /// front end can say how far a batch has got.
     pub fn evaluate_counting(self, commands: &[(String, Value)], step: &std::sync::atomic::AtomicUsize) -> Result<Evaluated> {
-        let stop = self.0.stop.clone();
+        let Ahead(mut copy, rollback) = self;
+        let stop = copy.stop.clone();
         stop.within(|| {
-            let (after, _) = self.0.preview_in_place(commands, Some(step))?;
+            if let Err(e) = copy.run_in_place(commands, Some(step)) {
+                // A batch goes back to its checkpoint when a step fails: the copy too, so the
+                // design it goes back to is evaluated here and kept for that restore.
+                if let Some(id) = rollback
+                    && !solidcraft_doc::progress::cancelled()
+                {
+                    let _ = copy.restore_checkpoint(id);
+                }
+                return Err(e);
+            }
             // Stopped by its watcher: nothing it ends with will be shown.
             if !solidcraft_doc::progress::cancelled() {
-                after.world_state()?.warm_display();
+                copy.world_state()?.warm_display();
             }
-            Ok(Evaluated(after.model))
+            Ok(Evaluated(copy.model))
         })
     }
 
@@ -1603,6 +1631,8 @@ pub struct Session {
     pub plugin_limits: plugin::HostLimits,
     /// Trusted package locations and folder grants, kept outside the design.
     pub plugin_state: plugin::AppState,
+    /// Installed generator packages folder override; `None` reads `installed::dir()`.
+    pub generators_dir: Option<std::path::PathBuf>,
     /// Trusted UI invocation context; never a command parameter or a saved preference.
     pub plugin_forms_interactive: bool,
     /// The library places this session reads from and what their scans found, shared with every copy
@@ -1780,6 +1810,8 @@ pub struct Session {
     contact_meshes: std::sync::Arc<std::sync::Mutex<cmd::motion::contact_sweep::ContactMeshes>>,
     /// Monotonic counter bumped whenever `self.doc` is mutated or replaced (#24011).
     doc_generation: u64,
+    /// Successful undo and redo steps, including steps that only change visibility.
+    history_traversals: u64,
     /// Features copied with `timeline.copy` (pasted by `timeline.paste`).
     pub clipboard: Vec<solidcraft_doc::Feature>,
     /// Sketch geometry copied with `sketch.copy` (pasted by `sketch.paste`).
@@ -1832,10 +1864,10 @@ pub struct Session {
     /// Counts the times `inspect.thickness` was run: a measurement a stopped worker keeps for an
     /// earlier run no longer stands for one ([`ThicknessMap::request`]).
     pub(crate) thickness_request: u64,
-    /// A Thickness analysis's minimum and maximum as given when they were expressions (text), so
-    /// they follow the parameters they name ([`Session::follow_thickness_limits`]); `None` for a
-    /// number or no limit.
-    pub(crate) thickness_limits: [Option<String>; 2],
+    /// A Thickness analysis's minimum, maximum and edge margin as given when they were
+    /// expressions (text), so they follow the parameters they name
+    /// ([`Session::follow_thickness_limits`]); `None` for a number or no limit.
+    pub(crate) thickness_limits: [Option<String>; 3],
     /// Oldest active slot first; replacing an effect retains its row position.
     status_order: Vec<status_items::StatusId>,
     /// Successful source activations, independently of row order and sharing policy.
@@ -1939,6 +1971,7 @@ pub(crate) struct Checkpoint {
     pub active_sheet_sketch: Option<Arc<SheetSketchEdit>>,
     pub open_drawing: Option<u64>,
     pub pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
     pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
     pub(crate) last_capture_state:
@@ -1979,6 +2012,17 @@ impl std::fmt::Debug for Checkpoint {
     }
 }
 
+/// How Thickness Analysis measures wall thickness behind each face point.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ThicknessMethod {
+    /// Ray along the face's inward normal to the opposite face (default).
+    #[default]
+    Ray,
+    /// Diameter of the largest inscribed sphere touching the face at the point (shrinking ball).
+    Ball,
+}
+
 /// A way of shading the model's faces to judge their shape (view state, not part of the design).
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1996,11 +2040,20 @@ pub enum SurfaceAnalysis {
     /// Green where a tool coming along `dir` reaches the face (facing it, nothing above), red
     /// elsewhere.
     Access { dir: Vec3 },
-    /// Colour each solid body by the thickness of material behind its faces, measured into the
-    /// body along each face's inward normal to the face across ([`Session::thickness_map`]), on
-    /// the curvature colours' ramp: its tight colour (yellow) at `min` mm and thinner, through its
-    /// middle (tan), to its flat colour (navy) at `max` mm and thicker (twice `min` without a `max`).
-    Thickness { min: f64, max: Option<f64> },
+    /// Colour each solid body by the thickness of material behind its faces
+    /// ([`Session::thickness_map`]), on the curvature colours' ramp from `min` (light yellow) to
+    /// `max` (dark blue; twice `min` without a `max`), with out-of-range regions clipped and
+    /// hatched (`< min` black, `> max` white when `max` is set).
+    Thickness {
+        min: f64,
+        max: Option<f64>,
+        #[serde(default)]
+        method: ThicknessMethod,
+        #[serde(default)]
+        focus: bool,
+        #[serde(default)]
+        edge_margin: f64,
+    },
 }
 
 /// One plane of a Section Analysis: what lies on its normal's side is hidden, whatever the other
@@ -2051,6 +2104,10 @@ impl SectionPlane {
         self.normal.dot(p - self.origin) <= eps
     }
 }
+
+/// Commands that only set values: given the values already there, they add no undo step.
+const SETS_A_VALUE: [&str; 6] =
+    ["parameters.change", "appearance.assign", "material.assign", "occurrence.ground", "body.collision", "component.physical_override"];
 
 impl Session {
     /// The Section Analysis as an undo step keeps it.
@@ -2107,7 +2164,11 @@ pub struct ContinuitySeam {
 pub struct ThicknessMap {
     /// The body measured.
     pub body: String,
-    /// The display mesh measured at, kept so that its address names this map while it lives.
+    /// Weak key to the body's original display mesh that keys this measurement in the cache.
+    pub source_mesh: std::sync::Weak<solidcraft_geom::Mesh>,
+    /// The mesh whose positions are measured and drawn (equal to `source_mesh` in ray mode; may
+    /// subdivide coarse planar triangles in rolling-ball mode so interior thick spots are sampled
+    /// and rendered cleanly).
     pub mesh: Arc<solidcraft_geom::Mesh>,
     /// At each of the mesh's positions, in order: the thickness (mm), measured from the position
     /// into the body along its face's inward normal to the face across; NaN where it could not
@@ -2121,6 +2182,17 @@ pub struct ThicknessMap {
     /// of the measured one nearest it on its own face, so a face measured at a few points is
     /// coloured whole (display only); NaN on a face with none measured.
     pub values: Arc<Vec<f32>>,
+    /// The measurement method used to compute this map.
+    pub method: ThicknessMethod,
+    /// Sharp convex edge exclusion margin (mm) used when computing this map.
+    pub edge_margin: f64,
+    /// At each position, the inscribed sphere centre (mm) when `method == ThicknessMethod::Ball`;
+    /// `None` in ray mode or where the position was not measured.
+    pub centers: Vec<Option<[f64; 3]>>,
+    /// Positions excluded because they lie within `edge_margin` of a sharp convex edge.
+    pub near_edge: usize,
+    /// Positions where the shrinking-ball iteration did not settle within its iteration cap.
+    pub unsettled: usize,
     /// Why the body has no thicknesses at all, if it has none: a surface body, a mesh body, too
     /// many positions.
     pub skipped: Option<&'static str>,
@@ -2145,6 +2217,15 @@ impl ThicknessMap {
     pub fn not_measured(&self) -> Option<String> {
         if self.stopped {
             return Some("stopped before it was done; run Thickness Analysis again to measure the rest".to_string());
+        }
+        if self.over_budget > 0 && self.unsettled > 0 {
+            return Some(format!(
+                "{} points were not measured to keep the analysis to about a second, and {} rolling-ball points did not settle within the iteration cap",
+                self.over_budget, self.unsettled
+            ));
+        }
+        if self.unsettled > 0 {
+            return Some(format!("{} rolling-ball points did not settle within the iteration cap", self.unsettled));
         }
         (self.over_budget > 0).then(|| {
             format!(
@@ -2299,7 +2380,9 @@ impl SurfaceAnalysis {
             SurfaceAnalysis::Access { dir } => M::Access { dir },
             // The values are the thickness negated ([`Session::thickness_map`]), so the thinnest
             // reads as the ramp's tight end (yellow) and the thickest as its flat end (navy).
-            SurfaceAnalysis::Thickness { min, max } => M::Values { low: -thickness_far(min, max), high: -min },
+            SurfaceAnalysis::Thickness { min, max, focus, .. } => {
+                M::Thickness { low: -thickness_far(min, max), high: -min, clip_low: max.is_some(), focus }
+            }
         }
     }
 }
@@ -2663,6 +2746,7 @@ impl Session {
             disabled_plugins: Default::default(),
             plugin_limits: plugin::default_host_limits(),
             plugin_state: plugin::AppState::for_process(),
+            generators_dir: None,
             plugin_forms_interactive: false,
             libraries: built_in_libraries(),
             param_check: schema::ParamCheck::Off,
@@ -2714,6 +2798,7 @@ impl Session {
             body_name_change: None,
             contact_meshes: Default::default(),
             doc_generation: 0,
+            history_traversals: 0,
             clipboard: Vec::new(),
             sketch_clipboard: None,
             appearance_clipboard: None,
@@ -2733,7 +2818,7 @@ impl Session {
             thickness: Default::default(),
             thickness_kept_count: Default::default(),
             thickness_request: 0,
-            thickness_limits: [None, None],
+            thickness_limits: [None, None, None],
             status_order: Vec::new(),
             status_activation: Vec::new(),
             single_surface_analysis: true,
@@ -3266,6 +3351,11 @@ impl Session {
         self.doc_generation
     }
 
+    /// Changes when Undo or Redo clears picks, even on a round trip to the same design.
+    pub fn history_traversals(&self) -> u64 {
+        self.history_traversals
+    }
+
     /// Whose steps undo and redo go through: the open drawing's (by id), or the model's (`None`),
     /// with none open or when [`Session::model_focus`] is set.
     pub fn history_part(&self) -> Option<u64> {
@@ -3728,6 +3818,51 @@ impl Session {
         self.body_frames().iter().find(|(world, ..)| world == name).map(|(_, own, _)| own.clone())
     }
 
+    /// Trims the spaces around each body name in `params` that names no body as it is given and
+    /// does without them: a body is made without them (`body_name: " Lid "` makes `Lid`), so a
+    /// script that names it as it wrote it keeps working, and the features it adds store the name
+    /// that builds. A body whose name really has spaces (a 0.62 design's) is found as given.
+    /// Returns whether anything changed.
+    fn trim_body_names(&self, id: &str, params: &mut Value) -> bool {
+        match params {
+            Value::Array(items) => items.iter_mut().fold(false, |changed, v| self.trim_body_names(id, v) | changed),
+            Value::Object(map) => {
+                // A selection (`{"type": "body", "name": ..}`) names its body with `name`.
+                let selected = map.get("type").and_then(Value::as_str) == Some("body");
+                map.iter_mut().fold(false, |changed, (key, v)| {
+                    let names_bodies = frames::BODY_NAME_KEYS.contains(&key.as_str())
+                        || (selected && key == "name")
+                        || (id == "inspect.compare" && matches!(key.as_str(), "a" | "b"))
+                        || (id == "inspect.clearance" && key == "pairs")
+                        || (id == "surface.morph" && matches!(key.as_str(), "base" | "control"))
+                        || (id.starts_with("config.") && matches!(key.as_str(), "material" | "materials" | "appearance" | "appearances"));
+                    let trimmed = if names_bodies { self.trim_named(id, v) } else { self.trim_body_names(id, v) };
+                    trimmed | changed
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// The value of a key that names bodies: a name, or a list of names, of `[a, b]` pairs or of
+    /// `{body, near}` plates.
+    fn trim_named(&self, id: &str, value: &mut Value) -> bool {
+        match value {
+            Value::String(name) => self.trim_body_name(name),
+            Value::Array(items) => items.iter_mut().fold(false, |changed, v| self.trim_named(id, v) | changed),
+            other => self.trim_body_names(id, other),
+        }
+    }
+
+    fn trim_body_name(&self, name: &mut String) -> bool {
+        let trimmed = name.trim();
+        if trimmed.len() == name.len() || self.own_body_name(name).is_some() || self.own_body_name(trimmed).is_none() {
+            return false;
+        }
+        *name = trimmed.to_string();
+        true
+    }
+
     /// A component by its id or name, or by the name of one of its placements (`K:2`); never the
     /// root.
     pub(crate) fn component_or_placement(&self, key: &str) -> solidcraft_doc::Result<Option<u64>> {
@@ -3770,7 +3905,7 @@ impl Session {
         // A rebuild beside the window ran on the kernel before: it is started again on this one
         // once the design is rebuilt, so it never brings that kernel's model back.
         let rechecking = self.recheck.take().is_some();
-        self.rebuild_from_nothing();
+        self.rebuild_from_nothing(None);
         if rechecking {
             self.recheck = cmd::open_saved_model::Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
         }
@@ -3778,10 +3913,13 @@ impl Session {
 
     /// The design built again from nothing (`timeline.compute_all`): a fresh model under the same
     /// validation, and nothing taken from the configuration rows built before (`config.activate`)
-    /// or the clearance and interference checks.
-    pub(crate) fn rebuild_from_nothing(&mut self) {
+    /// or the clearance and interference checks. The fresh model keeps its results in `kept`, if
+    /// given ([`Model::keep`]): a rebuild evaluated ahead on a copy keeps there what it builds,
+    /// and the run that follows here takes it rather than building it all again on the window.
+    pub(crate) fn rebuild_from_nothing(&mut self, kept: Option<Arc<solidcraft_doc::KeptResults>>) {
         let validation = self.validation();
         self.model = Model::new();
+        self.model.keep(kept);
         self.row_models.clear();
         if let Ok(mut cache) = self.clearance_cache.lock() {
             cache.clear();
@@ -5521,6 +5659,9 @@ impl Session {
                 self.background_checks = background;
             }
         }
+        // Bodies are made with their names trimmed, so a command given one with its spaces finds it.
+        let mut trimmed = params.clone();
+        let params = if self.trim_body_names(spec.id, &mut trimmed) { &trimmed } else { params };
         spec.allowed_for(self, params).map_err(|why| EngineError::Disabled(spec.id.to_string(), why))?;
         // The normal refresh below evaluates both suppression and a restored sketch marker.
         // A sketch edit can rebuild later features in place, so compare to when the sketch opened.
@@ -5698,6 +5839,17 @@ impl Session {
             && let Some(next) = self.doc.refreshed_part_numbers()
         {
             self.doc = Arc::new(next);
+        }
+        // A value set to what it already is changes nothing: the design stays the one it was, so
+        // there is no undo step and what could be redone still can.
+        if outermost
+            && self.replacements == replacements
+            && SETS_A_VALUE.contains(&spec.id)
+            && r.is_ok()
+            && !Arc::ptr_eq(&self.doc, &before.doc)
+            && *self.doc == *before.doc
+        {
+            self.doc = before.doc.clone();
         }
         // A parameter error that did not name the command names it here: the engine knows which
         // command ran, and the reader of the parameters may not (#6651).
@@ -5956,6 +6108,7 @@ impl Session {
                     self.doc = before.doc;
                     self.active_sketch = before.active_sketch;
                     self.pending_moves = before.pending_moves;
+                    self.exploded = before.exploded;
                     self.pending_move_records = before.pending_move_records;
                     self.pending_joint_bases = before.pending_joint_bases;
                     self.last_capture_state = before.last_capture_state;
@@ -6113,6 +6266,7 @@ impl Session {
             open_drawing: self.open_drawing,
             undo: self.undo.iter().map(Snapshot::clone_without_evaluated).collect(),
             pending_moves: self.pending_moves.clone(),
+            exploded: self.exploded.clone(),
             pending_move_records: self.pending_move_records.clone(),
             pending_joint_bases: self.pending_joint_bases.clone(),
             last_capture_state: self.last_capture_state.clone(),
@@ -6186,6 +6340,7 @@ impl Session {
             c.active_sheet_sketch.filter(|entry| self.checked_sheet_sketch_owner(&self.view_context, Some(entry), &self.doc).is_ok());
         self.open_drawing = c.open_drawing;
         self.pending_moves = c.pending_moves;
+        self.exploded = c.exploded;
         self.pending_move_records = c.pending_move_records;
         self.pending_joint_bases = c.pending_joint_bases;
         self.last_capture_state = c.last_capture_state;
@@ -6306,6 +6461,7 @@ impl Session {
                 state.link_read_source = state.link_changes.clone();
                 state
             },
+            generators_dir: self.generators_dir.clone(),
             plugin_forms_interactive: self.plugin_forms_interactive,
             libraries: std::sync::Arc::clone(&self.libraries),
             param_check: self.param_check,
@@ -6360,6 +6516,7 @@ impl Session {
             body_name_change: self.body_name_change.clone(),
             contact_meshes: self.contact_meshes.clone(),
             doc_generation: self.doc_generation,
+            history_traversals: self.history_traversals,
             clipboard: self.clipboard.clone(),
             sketch_clipboard: self.sketch_clipboard.clone(),
             appearance_clipboard: self.appearance_clipboard.clone(),
@@ -6379,7 +6536,7 @@ impl Session {
             thickness: Default::default(),
             thickness_kept_count: Default::default(),
             thickness_request: 0,
-            thickness_limits: [None, None],
+            thickness_limits: [None, None, None],
             status_order: Vec::new(),
             status_activation: Vec::new(),
             single_surface_analysis: self.single_surface_analysis,
@@ -6552,6 +6709,7 @@ impl Session {
                 state.link_read_source = state.link_changes.clone();
                 state
             },
+            generators_dir: self.generators_dir.clone(),
             plugin_forms_interactive: self.plugin_forms_interactive,
             libraries: std::sync::Arc::clone(&self.libraries),
             param_check: self.param_check,
@@ -6603,6 +6761,7 @@ impl Session {
             body_name_change: None,
             contact_meshes: Default::default(),
             doc_generation: self.doc_generation,
+            history_traversals: self.history_traversals,
             clipboard: Vec::new(),
             sketch_clipboard: None,
             appearance_clipboard: None,
@@ -6622,7 +6781,7 @@ impl Session {
             thickness: Default::default(),
             thickness_kept_count: Default::default(),
             thickness_request: 0,
-            thickness_limits: [None, None],
+            thickness_limits: [None, None, None],
             status_order: Vec::new(),
             status_activation: Vec::new(),
             single_surface_analysis: true,
@@ -7370,6 +7529,7 @@ impl Session {
             .cloned()
             .collect();
         self.doc_generation = self.doc_generation.wrapping_add(1);
+        self.history_traversals = computed.history_traversals;
         self.doc = computed.doc;
         for change in link_reads {
             Arc::make_mut(&mut self.plugin_state.link_reads).insert(change.component);
@@ -7627,7 +7787,9 @@ impl Session {
     ///   what it refuses as before (#27101).
     fn preview_scratch(&self) -> Session {
         let mut scratch = self.scratch();
-        scratch.model.set_preview(true);
+        if !scratch.model.is_preview_certified() {
+            scratch.model.set_preview(true);
+        }
         scratch.model.set_validation(solidcraft_kernel::Validation::Off);
         scratch.model.set_records_unchecked(true);
         scratch
@@ -7643,7 +7805,7 @@ impl Session {
         copy.redo.clone_from(&self.redo);
         copy.sketch_entry.clone_from(&self.sketch_entry);
         copy.model.keep(Some(Arc::default()));
-        Ahead(copy)
+        Ahead(copy, None)
     }
 
     /// [`Session::ahead`] for `commands`: the copy also takes the checkpoints they go back to
@@ -7663,7 +7825,34 @@ impl Session {
         ahead
     }
 
+    /// [`Session::ahead_for`] for the steps of a batch that this session runs as
+    /// `control::batch_steps` does: first its own checkpoint when it goes back to it on a failing
+    /// step (`rollback`), then `taken` more (its `edit.checkpoint` steps before `commands`). The
+    /// copy takes the same, so each `edit.checkpoint` among `commands` gets the id it gets here,
+    /// unless a deferred run of `timeline.edit` steps comes before it, and a restore of it later in
+    /// the batch is evaluated ahead too. With `rollback`, the copy goes
+    /// back to that checkpoint when a command fails ([`Ahead::evaluate_counting`]), so the
+    /// batch's own restore finds the design it goes back to evaluated.
+    pub fn ahead_for_batch(&self, commands: &[(String, Value)], rollback: bool, taken: u64) -> Ahead {
+        let mut ahead = self.ahead_for(commands);
+        ahead.0.next_checkpoint = self.next_checkpoint;
+        if rollback {
+            ahead.1 = Some(ahead.0.checkpoint());
+        }
+        for _ in 0..taken {
+            ahead.0.checkpoint();
+        }
+        ahead
+    }
+
     fn preview_in_place(mut self, commands: &[(String, Value)], step: Option<&std::sync::atomic::AtomicUsize>) -> Result<(Self, Vec<Value>)> {
+        let replies = self.run_in_place(commands, step)?;
+        Ok((self, replies))
+    }
+
+    /// Run `commands` on this session in turn (a run of edits evaluates once, as a window's batch
+    /// runs it): their replies, or the error of the first that fails, which ends them.
+    fn run_in_place(&mut self, commands: &[(String, Value)], step: Option<&std::sync::atomic::AtomicUsize>) -> Result<Vec<Value>> {
         self.plugin_state.defer_user_settings();
         if commands.is_empty() {
             return Err(EngineError::Other("nothing to preview".into()));
@@ -7694,7 +7883,7 @@ impl Session {
                 }
             }
         }
-        Ok((self, replies))
+        Ok(replies)
     }
 
     /// Measure one or two selections, or three or more round ones for their spacing (see
@@ -7749,14 +7938,14 @@ impl Session {
                 failure = Some(StepFailure { index: i, command: None, error: EngineError::Other("missing `command`".into()) });
                 break;
             };
-            let p = c.get("params").cloned().unwrap_or(Value::Null);
+            let mut run = || step_params(c).and_then(|p| self.execute(id, &p));
             let r = match profile {
                 Some(profile) => {
-                    let (r, step) = timing::time(profile, || self.execute(id, &p));
+                    let (r, step) = timing::time(profile, run);
                     steps.push(step.to_json(i, id));
                     r
                 }
-                None => self.execute(id, &p),
+                None => run(),
             };
             match r {
                 Ok(r) => {
@@ -7813,6 +8002,16 @@ impl StepFailure {
             Some(id) => EngineError::Other(format!("step {} ({id}): {}", self.index + 1, self.error)),
             None => EngineError::Other(format!("script step {}: {}", self.index + 1, self.error)),
         }
+    }
+}
+
+/// A step's `params`: an object, or null when it has none. Commands read named parameters, so
+/// text or a list would run the command as if it were given none.
+pub fn step_params(step: &Value) -> Result<Value> {
+    match step.get("params") {
+        None | Some(Value::Null) => Ok(Value::Null),
+        Some(p @ Value::Object(_)) => Ok(p.clone()),
+        Some(_) => Err(EngineError::Other("`params` must be an object".into())),
     }
 }
 

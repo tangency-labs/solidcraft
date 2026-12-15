@@ -7879,6 +7879,9 @@ fn render_assign_gestures_paint_sample_copy_paste_escape_and_failed_pick() {
     let undo = h.app.session.undo.len();
     h.step(&json!({"click":[at.x,at.y]})).unwrap();
     assert_eq!(h.app.session.undo.len(), undo + 1);
+    // Painting the appearance it already has is no step, so the second click paints another.
+    assign::tile(&mut h.app, json!({"appearance":"ABS - Blue"}), false).unwrap();
+    h.frames(3);
     h.step(&json!({"click":[at.x,at.y]})).unwrap();
     assert_eq!(h.app.session.undo.len(), undo + 2);
     h.step(&json!({"widget":"Undo"})).unwrap();
