@@ -3331,19 +3331,63 @@ mod native_memory_admission {
 
     // A small cgroup v2 hierarchy. Read the same files on every test platform.
     fn cached_capacity(total: u64, free: u64, group: &str, files: &[(&str, &str)]) -> Option<u64> {
-        crate::job::host_memory::with_file_cache(total, free, |path| {
-            let path = path.to_string_lossy().replace('\\', "/");
-            match path.as_str() {
-                "/proc/self/cgroup" => Ok(group.to_owned()),
-                "/proc/self/mountinfo" => Ok("36 25 0:32 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n".to_owned()),
-                "/sys/fs/cgroup/cgroup.controllers" => Ok("cpu memory".to_owned()),
-                _ => files
-                    .iter()
-                    .find(|(name, _)| path.strip_prefix("/sys/fs/cgroup/") == Some(*name))
-                    .map(|(_, contents)| contents.to_string())
-                    .ok_or(std::io::ErrorKind::NotFound.into()),
-            }
-        })
+        crate::job::host_memory::with_file_cache(
+            total,
+            free,
+            |path| {
+                let path = path.to_string_lossy().replace('\\', "/");
+                match path.as_str() {
+                    "/proc/self/cgroup" => Ok(group.to_owned()),
+                    "/proc/self/mountinfo" => Ok("36 25 0:32 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n".to_owned()),
+                    "/sys/fs/cgroup/cgroup.controllers" => Ok("cpu memory".to_owned()),
+                    _ => files
+                        .iter()
+                        .find(|(name, _)| path.strip_prefix("/sys/fs/cgroup/") == Some(*name))
+                        .map(|(_, contents)| contents.to_string())
+                        .or_else(|| path.ends_with("/cgroup.subtree_control").then(String::new))
+                        .ok_or(std::io::ErrorKind::NotFound.into()),
+                }
+            },
+            |dir| {
+                let prefix = format!("{}/", dir.to_string_lossy().replace('\\', "/"));
+                let prefix = prefix.strip_prefix("/sys/fs/cgroup/")?;
+                Some(
+                    files
+                        .iter()
+                        .filter_map(|(name, _)| {
+                            let child = name.strip_prefix(prefix)?.strip_suffix("/memory.current")?;
+                            (!child.contains('/')).then(|| dir.join(child))
+                        })
+                        .collect(),
+                )
+            },
+        )
+    }
+
+    #[test]
+    fn native_render_respects_protected_sibling_cache_at_the_parent_limit() {
+        let mut files = [
+            ("jobs/memory.max", "200"),
+            ("jobs/memory.current", "195"),
+            ("jobs/memory.stat", "inactive_file 100"),
+            ("jobs/cgroup.subtree_control", "cpu memory"),
+            ("jobs/render/memory.max", "100"),
+            ("jobs/render/memory.current", "90"),
+            ("jobs/render/memory.stat", "inactive_file 0"),
+            ("jobs/render/memory.min", "0"),
+            ("jobs/protected/memory.current", "105"),
+            ("jobs/protected/memory.stat", "inactive_file 100"),
+            ("jobs/protected/memory.min", "105"),
+        ];
+        let group = "0::/jobs/render";
+        assert_eq!(cached_capacity(100, 5, group, &files), Some(5));
+        files[10].1 = "0";
+        assert_eq!(cached_capacity(100, 5, group, &files), Some(10));
+        files[10].1 = "98";
+        assert_eq!(cached_capacity(100, 5, group, &files), Some(7));
+        files[10].1 = "max";
+        assert_eq!(cached_capacity(100, 5, group, &files), Some(5));
+        assert_eq!(cached_capacity(100, 5, group, &files[..10]), Some(5));
     }
 
     #[test]
