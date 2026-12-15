@@ -22,7 +22,7 @@ use solidcraft_smlib::{Brep, CheckLevel, Error as SmError};
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, History};
-use crate::native::{body_from_smlib_ordered, smlib_body_ordered};
+use crate::native::{body_from_smlib_ordered, smlib_operand_ordered};
 use crate::{KernelError, Result, record};
 
 fn failed(op: &str, what: &str, e: impl crate::Cause) -> KernelError {
@@ -193,13 +193,14 @@ pub(crate) fn run_ordered(
     op: impl FnOnce(&Brep, Option<&Order>) -> std::result::Result<Brep, SmError>,
 ) -> Result<(Body, Option<History>)> {
     b.require_brep(name)?;
-    let (sb, ob) = smlib_body_ordered(b)?;
+    let (sb, ob) = smlib_operand_ordered(b)?;
     let tagged = sb.tagged(0).map_err(|e| failed(name, "tag", e))?;
     let r = op(&tagged, ob.as_ref()).map_err(|e| refused(name, wall, e))?;
     finish_run(name, b, &sb, ob, r)
 }
 
-/// Bring a tagged operation's result back, with its checked geometry and native origins.
+/// Bring a tagged operation's result back, with its checked geometry and native origins. `sb`
+/// is the SMLib form `b` keeps ([`smlib_operand_ordered`]).
 fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Result<(Body, Option<History>)> {
     use crate::validation::Step;
     let step = crate::validation::step();
@@ -214,7 +215,8 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
     if step == Step::Check
         && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.kernel_record())?
     {
-        let input = sb.check(CheckLevel::All);
+        // on a copy, as the boolean checks its operands: `sb` is the body's kept form, which later operations share
+        let input = sb.try_clone().and_then(|c| c.check(CheckLevel::All));
         // With its history, so what the step carried over untouched may keep the warnings its
         // input came with (solidcore#3653).
         let with_history = history.is_some().then(|| body.clone().with_checked_history(history.clone(), &crate::record::counts(&[b])));
@@ -238,8 +240,8 @@ struct PickedFaces {
 /// The faces of `b` picked at `at`: each point resolved once, to the face nearest it by exact
 /// distance to the trimmed faces, then handed to SMLib by index. With `whole_surface`, the faces
 /// on one surface with a picked face join it, so a round wall stored in pieces moves or opens
-/// whole, including when the pick falls on its seam. `sb` is SMLib's form of `b` and `order` its
-/// numbering ([`smlib_body_ordered`]).
+/// whole, including when the pick falls on its seam. `sb` is the SMLib form `b` keeps, only read here,
+/// and `order` its numbering ([`smlib_operand_ordered`]).
 ///
 /// SMLib is never given a point to pick again: a point inside a face that ends in a tangent tip
 /// can lie on the face's edge, which SMLib's pick refuses as equally near two faces.
@@ -290,7 +292,7 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
         return Err(KernelError::Invalid("shell thickness must be positive".into()));
     }
     b.require_brep("shell")?;
-    let (sb, order) = smlib_body_ordered(b)?;
+    let (sb, order) = smlib_operand_ordered(b)?;
     let opened = picked_faces("shell", b, &sb, order.as_ref(), open, true)?.smlib;
     let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;
     let seen = std::cell::RefCell::new(None);
@@ -456,7 +458,7 @@ fn shell_refusal_cause(failure: &SmError) -> String {
 pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body, Vec<usize>)> {
     const NAME: &str = "offset faces";
     b.require_brep(NAME)?;
-    let (sb, order) = smlib_body_ordered(b)?;
+    let (sb, order) = smlib_operand_ordered(b)?;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     let r = tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e))?;
@@ -484,7 +486,7 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
     b.require_brep(NAME)?;
     let tolerance = exact_pick_reach(b);
     let chosen = b.face_within(at, tolerance)?.ok_or_else(|| KernelError::Invalid(format!("no face at {at}")))?;
-    let (sb, ob) = smlib_body_ordered(b)?;
+    let (sb, ob) = smlib_operand_ordered(b)?;
     let order = ob.ok_or_else(|| KernelError::Failed("transform face: cannot match the body's face order".into()))?;
     let index = if order.faces.is_empty() {
         chosen
@@ -616,12 +618,12 @@ pub(crate) fn draft<'a>(b: &Body, faces: impl Into<Draft<'a>>, neutral: &solidco
         return Err(KernelError::Failed("the neutral plane is parallel to the pull direction".into()));
     }
     b.require_brep(DRAFT)?;
-    let (sb, order) = smlib_body_ordered(b)?;
+    let (sb, order) = smlib_operand_ordered(b)?;
     let picked = match faces.into() {
         Draft::At(at) => picked_faces(DRAFT, b, &sb, order.as_ref(), at, false)?,
         Draft::Numbered(faces) => numbered(b, &sb, order.as_ref(), faces)?,
     };
-    draft_picked(b, sb, order, picked, neutral, pull, normal, angle)
+    draft_picked(b, &sb, order, picked, neutral, pull, normal, angle)
 }
 
 /// Which faces [`draft`] tilts.
@@ -653,7 +655,8 @@ impl<'a, const N: usize> From<&'a [Vec3; N]> for Draft<'a> {
 const DRAFT: &str = "draft";
 
 /// The faces `faces` of `b` (by number) as [`draft`] hands them to SMLib: each once, in SMLib's
-/// numbering (`sb` its SMLib form, `order` the record's numbering).
+/// numbering (`sb` the SMLib form `b` keeps, only read here, `order` the record's numbering:
+/// [`smlib_operand_ordered`]).
 fn numbered(b: &Body, sb: &Brep, order: Option<&Order>, faces: &[usize]) -> Result<PickedFaces> {
     if let Some(f) = faces.iter().find(|&&f| f >= b.face_count()) {
         return Err(KernelError::Invalid(format!("{DRAFT}: the body has no face {f}")));
@@ -675,7 +678,9 @@ fn numbered(b: &Body, sb: &Brep, order: Option<&Order>, faces: &[usize]) -> Resu
 /// record (an import that re-shared topology): the SMLib face whose own inside point lies on it
 /// ([`one_each`]).
 fn numbered_apart(op: &str, b: &Body, sb: &Brep, faces: &[usize]) -> Result<Vec<usize>> {
-    let inside = sb.face_points().map_err(|e| failed(op, "a point inside each face", e))?;
+    // on a copy: the kept form is shared, and reading its face points runs the kernel on it
+    let probe = sb.try_clone().map_err(|e| failed(op, "copy for face points", e))?;
+    let inside = probe.face_points().map_err(|e| failed(op, "a point inside each face", e))?;
     let reach = exact_pick_reach(b);
     let mut on = Vec::new();
     for p in &inside {
@@ -702,12 +707,12 @@ pub(crate) fn one_each(op: &str, on: &[Option<usize>], faces: &[usize]) -> Resul
         .collect()
 }
 
-/// The draft of the faces `picked` of `b` (`sb` its SMLib form, `order` its numbering) about
+/// The draft of the faces `picked` of `b` (`sb` the SMLib form `b` keeps, `order` its numbering) about
 /// `neutral` (its unit `normal`) along the unit `pull`.
 #[allow(clippy::too_many_arguments)]
 fn draft_picked(
     b: &Body,
-    sb: Brep,
+    sb: &Brep,
     order: Option<Order>,
     picked: PickedFaces,
     neutral: &solidcore_record::Plane,
@@ -722,7 +727,7 @@ fn draft_picked(
         let face = refused_face(&e).and_then(|f| record_face(order.as_ref(), f, b.face_count()));
         on_face(refused(NAME, None, e), face)
     })?;
-    let (r, h) = finish_run(NAME, b, &sb, order, r)?;
+    let (r, h) = finish_run(NAME, b, sb, order, r)?;
     Ok(moved_faces(r, h, b, &picked.input))
 }
 
