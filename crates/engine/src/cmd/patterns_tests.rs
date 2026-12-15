@@ -6891,9 +6891,9 @@ fn a_mirror_of_a_named_stitch_saved_by_0_64_0_says_it_came_out_differently() {
     assert!(opened.model.results.iter().all(|r| r.warning.is_none()), "{:?}", opened.model.results.iter().map(|r| &r.warning).collect::<Vec<_>>());
 }
 
-/// `mirror-named-stitch-0.64.0-dev-b04973d713.sc` was saved by a 0.64.0 development build of
-/// main at `b04973d713`, not a release, whose kernel families have this build's numbers, so only
-/// the pattern's fingerprint can make it rebuild. Its design is the one above without the Remove
+/// `mirror-named-stitch-0.65.0-dev-de3ccc839f.sc` was saved by a 0.65.0 development build of
+/// main at `de3ccc839f`, not a release, whose kernel families had the numbers of the build this
+/// test was written against, so that only the pattern's fingerprint made it rebuild. Its design is the one above without the Remove
 /// (the strip `Flat` by `F2`, Stitch1 naming its result `Joined`) and a mirror of `F` and
 /// `Stitch1` across YZ, when the copy sewed the mirrored strip into `Joined` itself: `Joined`
 /// reached across both sides, the strip + 100 mm^2, and the mirror's copy of the sheet, `Body1`,
@@ -6903,7 +6903,7 @@ fn a_mirror_of_a_named_stitch_saved_by_0_64_0_says_it_came_out_differently() {
 /// nothing said.
 #[test]
 fn a_mirror_of_a_named_stitch_saved_before_its_copies_changed_rebuilds_once() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirror-named-stitch-0.64.0-dev-b04973d713.sc");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirror-named-stitch-0.65.0-dev-de3ccc839f.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
     assert_eq!(body_names(&opened), ["Block", "Joined", "Body1"]);
