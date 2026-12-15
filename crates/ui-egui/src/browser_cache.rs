@@ -22,6 +22,8 @@ pub(super) struct Node {
     /// A linked design placed it: it stays where that design has it.
     pub kept: bool,
     pub first: bool,
+    /// Number of active pattern or same-component mirror copies collapsed under this row (#33375).
+    pub hidden_copies: usize,
     pub children: Vec<Vec<u64>>,
     pub hover_bodies: Option<Vec<String>>,
     pub folders: [Option<Folder>; 3],
@@ -112,6 +114,8 @@ pub(super) struct Cache {
     colors: [Color32; 2],
     /// The interface language the defect tips are worded in.
     language: &'static str,
+    /// Whether component pattern and same-component mirror copies are collapsed under their source.
+    hide_pattern_copies: bool,
     components: BTreeMap<u64, Component>,
     ids: BTreeMap<u64, usize>,
     /// The linked component that keeps an occurrence for its linked design, by the occurrence:
@@ -134,9 +138,11 @@ impl Cache {
         let t = Tokens::get();
         let colors = [t.error, t.sketch_accent];
         let language = solidcraft_ui_text::locale().catalog().id;
+        let hide_pattern_copies = app.preferences.browser_hide_pattern_copies;
         if self.sketch == app.session.active_sketch
             && self.colors == colors
             && self.language == language
+            && self.hide_pattern_copies == hide_pattern_copies
             && ((std::ptr::eq(self.doc.as_ptr(), Arc::as_ptr(&app.session.doc)) && std::ptr::eq(self.model.as_ptr(), Arc::as_ptr(&state)))
                 || self.follow_body_rename(app, &state))
         {
@@ -179,6 +185,7 @@ impl Cache {
         self.sketch = app.session.active_sketch;
         self.colors = colors;
         self.language = language;
+        self.hide_pattern_copies = hide_pattern_copies;
     }
 
     fn follow_body_rename(&mut self, app: &SolveApp, state: &Arc<ModelState>) -> bool {
@@ -212,13 +219,15 @@ impl Cache {
     }
 
     fn children(&self, app: &SolveApp, component: u64, path: &[u64], remaining: usize) -> Vec<Vec<u64>> {
-        let Some(children) = app.tree.model.as_ref().and_then(|model| model.children.get(&component)) else { return Vec::new() };
+        let Some(model) = app.tree.model.as_ref() else { return Vec::new() };
+        let Some(children) = model.children.get(&component) else { return Vec::new() };
         if path.len() >= 64 {
             return Vec::new();
         }
+        let hide_copies = app.preferences.browser_hide_pattern_copies;
         children
             .iter()
-            .filter(|id| !path.contains(id))
+            .filter(|id| !path.contains(id) && (!hide_copies || !model.copy_sources.contains_key(id)))
             .take(remaining)
             .map(|id| {
                 let mut child = Vec::with_capacity(path.len() + 1);
@@ -259,6 +268,19 @@ impl Cache {
             tooltip.push('\n');
             tooltip.push_str(&solidcraft_ui_text::format("browser.kept_by_link", &[("name", &keeper.name)]));
         }
+        let hidden_copies = if app.preferences.browser_hide_pattern_copies {
+            app.tree.model.as_ref().and_then(|model| model.source_copy_counts.get(&occurrence.id).copied()).unwrap_or(0)
+        } else {
+            0
+        };
+        if hidden_copies > 0 {
+            tooltip.push('\n');
+            if hidden_copies == 1 {
+                tooltip.push_str(solidcraft_ui_text::tr_by_id("browser.hidden_pattern_copies_one"));
+            } else {
+                tooltip.push_str(&solidcraft_ui_text::format("browser.hidden_pattern_copies_other", &[("count", &hidden_copies.to_string())]));
+            }
+        }
         let children = self.children(app, component, path, solidcraft_engine::doc::MAX_PLACEMENTS.saturating_sub(self.scheduled));
         self.scheduled += children.len();
         Some((
@@ -273,6 +295,7 @@ impl Cache {
                 grounded: occurrence.grounded,
                 kept: keeper.is_some(),
                 first,
+                hidden_copies,
                 children,
                 hover_bodies: None,
                 folders: Default::default(),
