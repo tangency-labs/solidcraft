@@ -777,8 +777,7 @@ impl ExtremumQuestion {
                     tie.lines.extend(solidcraft_kernel::face_edge_indices(body, *face).into_iter().filter_map(|e| edges.get(e).cloned()));
                 }
                 T::Ring { face, centre, axis, radius } => {
-                    let circle = cad_geom::circle_points::circle_outline(*centre, *axis, *radius, RING_STEPS);
-                    tie.lines.extend(on_face(body, *face, circle));
+                    tie.lines.extend(ring_on_face(body, *face, *centre, *axis, *radius));
                 }
             }
         }
@@ -786,19 +785,27 @@ impl ExtremumQuestion {
     }
 }
 
-/// How many steps a tied circle is drawn in.
-const RING_STEPS: u16 = 180;
+/// How many steps a tied circle is drawn in: fine ones where its face holds too little of it for
+/// the first.
+const RING_STEPS: [u16; 2] = [180, 7200];
 
-/// The stretches of the closed polyline `circle` whose points lie on face `face`: a circle ties
-/// only where its face is. The whole of it where no two steps in a row do (a stretch too short
-/// to draw), so a tie is never left unmarked.
-fn on_face(body: &solidcraft_kernel::Body, face: usize, circle: Vec<Vec3>) -> Vec<Vec<Vec3>> {
+/// The stretches of the circle of `radius` about `centre` square to `axis` that lie on face
+/// `face`, each a polyline: a circle ties only where its face is. The whole circle where even
+/// the fine steps find none (a stretch under a tenth of a degree), so a tie is never left
+/// unmarked.
+fn ring_on_face(body: &solidcraft_kernel::Body, face: usize, centre: Vec3, axis: Vec3, radius: f64) -> Vec<Vec<Vec3>> {
     let near = (body.size() * 1e-6).clamp(1e-5, 1e-2);
     let on = |p: &Vec3| matches!(body.point_lies_on_face(face, *p, near), Ok(Some(_)));
-    let there: Vec<(Vec3, bool)> = circle.iter().map(|p| (*p, on(p))).collect();
-    let stretches: Vec<Vec<Vec3>> =
-        there.split(|(_, on)| !on).filter(|part| part.len() > 1).map(|part| part.iter().map(|(p, _)| *p).collect()).collect();
-    if stretches.is_empty() { vec![circle] } else { stretches }
+    let circle = |steps: u16| cad_geom::circle_points::circle_outline(centre, axis, radius, steps);
+    for steps in RING_STEPS {
+        let there: Vec<(Vec3, bool)> = circle(steps).into_iter().map(|p| (p, on(&p))).collect();
+        let stretches: Vec<Vec<Vec3>> =
+            there.split(|(_, on)| !on).filter(|part| part.len() > 1).map(|part| part.iter().map(|(p, _)| *p).collect()).collect();
+        if !stretches.is_empty() {
+            return stretches;
+        }
+    }
+    vec![circle(RING_STEPS[0])]
 }
 
 /// A point made of picks as its command and saved references, each under the parameter of the

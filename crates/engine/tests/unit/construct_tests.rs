@@ -714,6 +714,30 @@ fn a_tied_circle_is_marked_only_on_its_face() {
     }
 }
 
+/// As above on a face of one degree of a cylinder of radius 20, narrower than the circle's first
+/// steps: what is drawn stays within the face, 20 sin 1° = 0.35 mm wide.
+#[test]
+fn a_narrow_tied_arc_is_marked_only_on_its_face() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "angle": "1 deg", "body_name": "Sliver"}));
+    let bounds = s.model.state().body("Sliver").unwrap().body.exact_bounds().unwrap();
+    let side = if bounds.max.y > 0.1 { 1.0 } else { -1.0 };
+    let half = 0.5f64.to_radians();
+    // The sketch's up may be world -z.
+    let z = (bounds.min.z + bounds.max.z) * 0.5;
+    let at = [20.0 * half.det_cos(), side * 20.0 * half.det_sin(), z];
+    let p = json!({"of": [{"face": at}], "centre": {"point": [0, 0, z]}, "end": "min"});
+    let tie = crate::cmd::extremum_question(&s, "construct.extremum.spherical", &p, None).unwrap().tie().expect("the arc ties");
+    let drawn: Vec<Vec3> = tie.lines.concat();
+    assert!(drawn.len() >= 2, "{}", drawn.len());
+    for q in drawn {
+        assert!(q.x > 19.9 && (-1e-3..0.36).contains(&(side * q.y)), "{q:?}");
+    }
+}
+
 /// What an extremum cannot use is refused, and adds nothing: no parts, parts of two bodies, a
 /// direction parallel to the first, a third in the plane of the first two, too many directions,
 /// an unknown body or end, and the tool without its method or with one it has not got.

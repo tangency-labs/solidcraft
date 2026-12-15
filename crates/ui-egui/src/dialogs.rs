@@ -3715,6 +3715,7 @@ impl Dialog {
     pub(crate) fn remove_missing_edge(&mut self, row: usize) {
         if row < self.missing_edges.len() {
             self.missing_edges.remove(row);
+            crate::dialogs_extremum::part_removed(&mut self.extra, row);
         }
         if self.missing_edges.is_empty() && self.error.as_deref() == Some(MISSING_EDGES) {
             self.error = None;
@@ -5438,6 +5439,9 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && index == 1 {
         return Some("axis");
     }
+    if let Kind::Extremum(e) = &d.kind {
+        return crate::dialogs_extremum::reference_key(e, index);
+    }
     if matches!(d.kind, Kind::Split { .. }) && index == 1 {
         return Some("split_tool_mode");
     }
@@ -5619,7 +5623,7 @@ fn pick_text(
                     && matches!(d.kind, Kind::Draft { .. } | Kind::ReplaceFace | Kind::Surface(_)))
         {
             tr!("sketch_panel.plane_fixed").into()
-        } else if stored_reference.is_some() && PATTERN_REFERENCE_LABELS.contains(&inp.label) {
+        } else if stored_reference.is_some() && (PATTERN_REFERENCE_LABELS.contains(&inp.label) || matches!(d.kind, Kind::Extremum(_))) {
             inp.items.first().map(|item| selection_label(s, names, d, inp, item)).unwrap_or_else(|| tr!("ui.pattern_saved_reference").into())
         } else if custom_axis || stored_reference.is_some() {
             tr!("dialog.custom_axis").into()
@@ -5642,6 +5646,8 @@ fn pick_text(
         } else if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && reference.is_object() {
             // A Coil's saved line or lost model edge, in the words Revolve uses (#29824).
             custom_axis_help(s, reference)
+        } else if matches!(d.kind, Kind::Extremum(_)) {
+            format!("{selected_text}\n{}", input_hint())
         } else {
             reference.to_string()
         }
@@ -8356,7 +8362,8 @@ pub(crate) fn right_click(app: &mut SolveApp) {
         let next = (d.active.saturating_add(1)..d.inputs.len()).chain(0..d.active.min(d.inputs.len())).find(empty);
         match d.active_input().filter(|_| input_needs_pick(&d, d.active)) {
             // An empty input is optional when the dialog makes its feature without it.
-            Some(input) if apply_commands(app, &d).is_err() => app.set_status(pick_first(input), false),
+            // An Extremum asks for a direction only while a tie holds its OK back.
+            Some(input) if matches!(d.kind, Kind::Extremum(_)) || apply_commands(app, &d).is_err() => app.set_status(pick_first(input), false),
             _ => {
                 // Moving on, the hint about an input before is out of date.
                 if app.status.as_ref().is_some_and(|(text, _, error)| !error && d.inputs.iter().any(|i| *text == pick_first(i))) {
@@ -8391,6 +8398,9 @@ fn saved_rows(d: &Dialog, key: &str) -> Vec<(Sel, Value)> {
 /// saved reference the dialog submits for it (`feature_commands` reads it from `extra` under the
 /// input's key), so a reference that no selection chip can show does not ask for one (#28024).
 fn input_needs_pick(d: &Dialog, index: usize) -> bool {
+    if let Kind::Extremum(e) = &d.kind {
+        return crate::dialogs_extremum::needs_pick(d, e, index);
+    }
     let Some(input) = d.inputs.get(index) else { return false };
     if !input.items.is_empty() {
         return false;

@@ -6539,6 +6539,13 @@ fn an_extremum_shows_its_tie_until_the_directions_leave_one_point() {
     assert!(points == 4 && lines >= 1, "{points} points, {lines} lines");
     assert_eq!(crate::scenario::count_of("dialog:ok:enabled"), Some(0.0), "OK waits for one point");
     assert!(crate::scenario::handle_at("dialog:create_issue").is_none(), "a tie is nothing to report");
+    // A right-click goes on to the direction the tie asks for, and stays there while it is empty.
+    h.app.dialog.as_mut().unwrap().active = 1;
+    for _ in 0..2 {
+        crate::dialogs::right_click(&mut h.app);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(d.active == 2 && !d.confirm, "input {}", d.active);
+    }
     // The direction of the second row leaves the edge at x = 40, numbered as the form numbers it.
     pick(&mut h, 2, face(Vec3::new(1.0, 0.0, 0.0), Vec3::new(40.0, 15.0, 10.0)));
     let why = h.app.preview.error.clone().unwrap_or_default();
@@ -6602,8 +6609,11 @@ fn an_extremum_shows_its_tie_until_the_directions_leave_one_point() {
     assert_eq!(h.app.dialog.as_ref().unwrap().active, 4);
     // Without its centre the form asks nothing, so the tie and the third row go with it.
     let centre = std::mem::take(&mut h.app.dialog.as_mut().unwrap().inputs[1].items);
+    // A thread that finished for other picks is not waited for, though this form asks nothing.
+    h.app.extremum_asking = Some(crate::dialogs_extremum::Asking::finished(&egui::Context::default()));
     h.frames(2);
     assert_eq!(tie(&h), None);
+    assert!(!crate::dialogs_extremum::asking(&h.app), "a finished thread is let go");
     assert!(hidden(&h), "no tie asks for a third direction");
     pick(&mut h, 1, centre[0].clone());
     assert_eq!(tie(&h), Some((2, 0)));
@@ -6611,6 +6621,16 @@ fn an_extremum_shows_its_tie_until_the_directions_leave_one_point() {
     assert_eq!(h.app.preview.error, None);
     assert_eq!(tie(&h), None);
     assert!(!hidden(&h), "a third direction picked stays in sight");
+    // With one point left a right-click confirms, and no empty direction holds it up.
+    for input in 2..5 {
+        h.app.dialog.as_mut().unwrap().inputs[input].items.clear();
+    }
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Extremum(e) = &mut d.kind else { panic!("the Extremum form") };
+    e.tie = None;
+    d.active = 2;
+    crate::dialogs::right_click(&mut h.app);
+    assert!(h.app.dialog.as_ref().unwrap().confirm);
 }
 
 /// Edit Feature on an extremum one of whose two faces is gone shows the face that is left and
@@ -6647,13 +6667,35 @@ fn editing_an_extremum_keeps_a_searched_face_that_is_gone() {
     d.inputs[0].items = vec![body];
     assert_eq!(sent(&h, &d).unwrap(), json!([{"body": "Box"}, saved[1]]));
     // A direction whose own face is gone keeps its saved reference in whichever row it comes to.
-    let gone = json!({"geo": "face", "at": [0, 15, 10], "name": "F99:gone"});
+    let gone = json!({"type": "face", "at": [0, 15, 10], "name": "F99:gone"});
     d.extra.insert("then.0".into(), gone.clone());
     crate::dialogs_extremum::set_method(&mut d, 2);
     assert_eq!(d.extra.get("then.1"), Some(&gone));
     crate::dialogs_extremum::set_method(&mut d, 0);
-    assert_eq!(d.extra.remove("then.0"), Some(gone));
-    // Only its own row's remove button, or clearing the list, drops it.
+    assert_eq!(d.extra.get("then.0"), Some(&gone));
+    // Its row shows it as picked, with the button that clears it, and so does a saved reference
+    // no pick stands for, such as a component's own axis.
+    let shown = |h: &Harness, d: &Dialog| {
+        let text = crate::dialogs::pick_text(d, &h.app.session, Default::default(), 2, &d.inputs[2], None, false);
+        (text.filled, text.clearable)
+    };
+    let datum = json!({"type": "datum", "datum": {"path": [1], "item": "Z"}});
+    for saved in [gone.clone(), datum] {
+        d.extra.insert("then.0".into(), saved);
+        assert_eq!(shown(&h, &d), (true, true));
+        crate::dialogs::clear_input(&mut d, 2);
+        assert_eq!(shown(&h, &d), (false, false));
+        assert!(!d.extra.contains_key("then.0"));
+    }
+    // Only its own row's remove button, or clearing the list, drops it: of two picked at one
+    // point, the one whose row it is.
+    let edge = json!({"type": "edge", "at": saved[1]["at"], "name": "F98:gone"});
+    let both = json!([saved[1], edge]);
+    d.extra.insert("of:gone".into(), both.clone());
+    d.extra.insert("of:left".into(), both);
+    d.missing_edges = vec![d.missing_edges[0]; 2];
+    d.remove_missing_edge(0);
+    assert_eq!(sent(&h, &d).unwrap(), json!([{"body": "Box"}, edge]));
     d.remove_missing_edge(0);
     assert_eq!(sent(&h, &d).unwrap(), json!([{"body": "Box"}]));
     d.inputs[0].items.clear();

@@ -90,8 +90,34 @@ impl Extremum {
 }
 
 /// The key a Then row's saved reference is kept under in an edit.
-fn then_key(row: usize) -> String {
-    format!("then.{row}")
+fn then_key(row: usize) -> &'static str {
+    ["then.0", "then.1", "then.2"].get(row).copied().unwrap_or("then")
+}
+
+/// The key input `index`'s saved reference is kept under in an edit: the direction, axis or
+/// centre's, or a Then row's. What is searched is a list of its own ([`searched`]).
+pub(crate) fn reference_key(e: &Extremum, index: usize) -> Option<&'static str> {
+    match index {
+        0 => None,
+        1 => Some(e.measure_key()),
+        _ => (index - 2 < e.most_then()).then(|| then_key(index - 2)),
+    }
+}
+
+/// Whether input `index` holds a pick, or an edit's saved reference that no pick can show.
+fn filled(d: &Dialog, e: &Extremum, index: usize) -> bool {
+    d.inputs.get(index).is_some_and(|i| !i.items.is_empty()) || reference_key(e, index).is_some_and(|key| d.extra.contains_key(key))
+}
+
+/// The next direction a tie asks for: the first that is empty. `None` while nothing ties.
+fn next_direction(d: &Dialog, e: &Extremum) -> Option<usize> {
+    (2..d.inputs.len()).find(|i| e.is_tied() && !filled(d, e, *i))
+}
+
+/// Whether input `index` still asks for a pick: what is searched and the direction, axis or
+/// centre do while empty, and a direction that narrows a tie only where a tie asks for it.
+pub(crate) fn needs_pick(d: &Dialog, e: &Extremum, index: usize) -> bool {
+    if index < 2 { !filled(d, e, index) } else { next_direction(d, e) == Some(index) }
 }
 
 /// The key the pick a saved reference was shown as is kept under.
@@ -99,14 +125,25 @@ fn shown_key(key: &str) -> String {
     format!("{key}:shown")
 }
 
-/// The key the saved parts of the Element row that can no longer be shown are kept under.
+/// The keys the saved parts of the Element row that can no longer be shown are kept under: all of
+/// them, and those whose red rows are left, in the rows' order.
 const GONE: &str = "of:gone";
+const LEFT: &str = "of:left";
 
 /// The saved reference's own point: where a face or an edge was picked.
 fn picked_at(g: &GeoRef) -> Option<Vec3> {
     match g {
         GeoRef::Face { at, .. } | GeoRef::Edge { at, .. } => Some(*at),
         _ => None,
+    }
+}
+
+/// The red row `row` of the Element list is removed: its saved part goes with it.
+pub(crate) fn part_removed(extra: &mut Map<String, Value>, row: usize) {
+    if let Some(Value::Array(left)) = extra.get_mut(LEFT)
+        && row < left.len()
+    {
+        left.remove(row);
     }
 }
 
@@ -143,8 +180,8 @@ struct Direction {
 
 /// The directions of a method, in order: each one's input and the key of its saved reference. A
 /// linear extremum's own direction is its first.
-fn direction_rows(e: &Extremum) -> Vec<(usize, String)> {
-    let own = (e.method == 0).then(|| (1, e.measure_key().to_string()));
+fn direction_rows(e: &Extremum) -> Vec<(usize, &'static str)> {
+    let own = (e.method == 0).then(|| (1, e.measure_key()));
     own.into_iter().chain((0..e.most_then()).map(|row| (2 + row, then_key(row)))).collect()
 }
 
@@ -162,12 +199,12 @@ pub fn set_method(d: &mut Dialog, method: usize) {
         .map(|(input, key)| Direction {
             items: d.inputs.get(input).map(|i| i.items.clone()).unwrap_or_default(),
             min: end(e, input),
-            saved: d.extra.remove(&key),
-            shown: d.extra.remove(&shown_key(&key)),
+            saved: d.extra.remove(key),
+            shown: d.extra.remove(&shown_key(key)),
         })
         .collect();
     // An edit keeps what is searched; the axis or centre that goes takes its saved reference.
-    d.extra.retain(|k, _| k == "of" || k == GONE || k == &shown_key("of"));
+    d.extra.retain(|k, _| k == "of" || k == GONE || k == LEFT || k == &shown_key("of"));
     e.method = method;
     (e.min, e.then_min) = (false, [false; 3]);
     let searched = d.inputs.first().map(|i| i.items.clone()).unwrap_or_default();
@@ -185,10 +222,10 @@ pub fn set_method(d: &mut Dialog, method: usize) {
             i.items = direction.items;
         }
         if let Some(saved) = direction.saved {
-            d.extra.insert(key.clone(), saved);
+            d.extra.insert(key.to_string(), saved);
         }
         if let Some(shown) = direction.shown {
-            d.extra.insert(shown_key(&key), shown);
+            d.extra.insert(shown_key(key), shown);
         }
     }
     d.active = 0;
@@ -204,9 +241,7 @@ pub(crate) fn hidden_input(d: &Dialog, index: usize) -> bool {
     if index != THIRD {
         return false;
     }
-    let filled = |i: usize| d.inputs.get(i).is_some_and(|input| !input.items.is_empty());
-    let held = filled(THIRD) || d.extra.contains_key(&then_key(2));
-    !held && !(e.is_tied() && filled(2) && filled(3))
+    !filled(d, e, THIRD) && next_direction(d, e) != Some(THIRD)
 }
 
 /// What an empty direction row says: Optional, or nothing of its own (so Select) where a tie
@@ -215,8 +250,7 @@ pub(crate) fn empty_prompt(d: &Dialog, inp: &SelInput) -> Option<&'static str> {
     let Kind::Extremum(e) = &d.kind else { return None };
     let rows = d.inputs.get(2..)?;
     let row = rows.iter().position(|i| i.label == inp.label)?;
-    let next = rows.iter().position(|i| i.items.is_empty());
-    (!e.is_tied() || next != Some(row)).then(|| tr!("ui.extremum.optional"))
+    (next_direction(d, e) != Some(2 + row)).then(|| tr!("ui.extremum.optional"))
 }
 
 /// The form from the top: the Type, the element searched, the direction, axis or point, then the
@@ -292,7 +326,8 @@ fn searched(app: &SolveApp, d: &Dialog, picked: &[Sel]) -> Result<Value, String>
         d.extra.get(key).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
     }
     let gone: Vec<GeoRef> = kept(d, GONE);
-    let left: Vec<GeoRef> = gone.iter().filter(|g| picked_at(g).is_none_or(|at| d.missing_edges.contains(&at))).cloned().collect();
+    // Clearing the list takes every row.
+    let left: Vec<GeoRef> = if d.missing_edges.is_empty() { Vec::new() } else { kept(d, LEFT) };
     let shown: Vec<Sel> = kept(d, &shown_key("of"));
     let saved: Vec<GeoRef> = kept(d, "of");
     // Nothing changed: the list as it was saved, in its order.
@@ -338,7 +373,7 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
     }
     let mut then = Vec::new();
     for row in 0..e.most_then() {
-        let Some(dir) = reference(app, &d.extra, &then_key(row), d.inputs.get(2 + row).and_then(|i| i.items.first()))? else { continue };
+        let Some(dir) = reference(app, &d.extra, then_key(row), d.inputs.get(2 + row).and_then(|i| i.items.first()))? else { continue };
         let end = if e.then_min.get(row).copied().unwrap_or(false) { "min" } else { "max" };
         then.push(json!({"dir": dir, "end": end}));
     }
@@ -382,7 +417,7 @@ pub fn for_edit(s: &solidcraft_engine::Session, def: &solidcraft_engine::doc::co
     };
     keep(&mut d, e.measure_key(), 1, reference);
     for (row, t) in then.iter().enumerate().take(e.most_then()) {
-        keep(&mut d, &then_key(row), 2 + row, &t.dir);
+        keep(&mut d, then_key(row), 2 + row, &t.dir);
     }
     // What is searched: the parts still there as picks, and those that are gone as red rows of
     // the open list, each to be removed by hand ([`searched`]).
@@ -393,13 +428,14 @@ pub fn for_edit(s: &solidcraft_engine::Session, def: &solidcraft_engine::doc::co
             None => gone.push(g),
         }
     }
-    d.missing_edges = gone.iter().filter_map(|g| picked_at(g)).collect();
+    d.missing_edges = gone.iter().map(|g| picked_at(g).unwrap_or_default()).collect();
     if !gone.is_empty() {
         d.listed = Some(0);
     }
     if let (Ok(saved), Ok(v), Ok(gone)) = (serde_json::to_value(of), serde_json::to_value(&parts), serde_json::to_value(&gone)) {
         d.extra.insert("of".into(), saved);
         d.extra.insert(shown_key("of"), v);
+        d.extra.insert(LEFT.into(), gone.clone());
         d.extra.insert(GONE.into(), gone);
     }
     if let Some(input) = d.inputs.first_mut() {
@@ -415,6 +451,16 @@ pub(crate) struct Asking {
     worker: crate::starting::Worker<Option<ExtremumTie>>,
 }
 
+#[cfg(test)]
+impl Asking {
+    /// A thread that has finished, for picks no form asks about any more.
+    pub(crate) fn finished(ctx: &egui::Context) -> Self {
+        let worker = crate::starting::Worker::spawn("extremum-tie", ctx.clone(), || None).unwrap();
+        assert!(worker.wait(std::time::Duration::from_secs(60)));
+        Asking { asked: Asked { params: Value::Null, design: Default::default(), editing: None }, worker }
+    }
+}
+
 /// Whether an Extremum form is still working out what ties.
 pub(crate) fn asking(app: &SolveApp) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
@@ -424,6 +470,22 @@ pub(crate) fn asking(app: &SolveApp) -> bool {
     running && matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Extremum(_)))
 }
 
+/// The answer a thread has finished with, and what it was asked for: taken whatever the form asks
+/// now, so a finished thread is never left waited for.
+#[cfg(not(target_arch = "wasm32"))]
+fn answered(app: &mut SolveApp) -> Option<(Asked, Option<ExtremumTie>)> {
+    use crate::starting::Poll;
+    let asking = app.extremum_asking.take()?;
+    match asking.worker.poll() {
+        Poll::Running => {
+            app.extremum_asking = Some(asking);
+            None
+        }
+        Poll::Done(tie) => Some((asking.asked, tie)),
+        Poll::Failed => Some((asking.asked, None)),
+    }
+}
+
 /// The tie `asked` for, if it is known this frame. A curved part can take long to search, so it is
 /// worked out on a thread of its own, one at a time, and a later frame takes it: the window waits
 /// only for a quick answer, which most are, so the form does not change twice for one pick.
@@ -431,17 +493,8 @@ pub(crate) fn asking(app: &SolveApp) -> bool {
 fn work_out(app: &mut SolveApp, ctx: &egui::Context, cmd: &str, asked: &Asked) -> Option<Option<ExtremumTie>> {
     use crate::starting::{Poll, Worker};
     const QUICK: std::time::Duration = std::time::Duration::from_millis(20);
-    if let Some(asking) = app.extremum_asking.take() {
-        match asking.worker.poll() {
-            Poll::Running => {
-                app.extremum_asking = Some(asking);
-                return None;
-            }
-            Poll::Done(tie) if asking.asked == *asked => return Some(tie),
-            Poll::Failed if asking.asked == *asked => return Some(None),
-            // For picks that have changed since.
-            Poll::Done(_) | Poll::Failed => {}
-        }
+    if app.extremum_asking.is_some() {
+        return None;
     }
     let Some(question) = solidcraft_engine::cmd::extremum_question(&app.session, cmd, &asked.params, asked.editing) else { return Some(None) };
     let job = question.clone();
@@ -468,6 +521,10 @@ pub(crate) fn overlay(app: &mut SolveApp, painter: &egui::Painter, proj: &crate:
     let command = commands(app, d).ok().and_then(|c| c.into_iter().next());
     let editing = d.editing.as_ref().map(|(id, _)| *id);
     let Kind::Extremum(e) = &mut d.kind else { return };
+    #[cfg(not(target_arch = "wasm32"))]
+    let answer = answered(app);
+    #[cfg(target_arch = "wasm32")]
+    let answer: Option<(Asked, Option<ExtremumTie>)> = None;
     // A pick that is missing asks nothing, so nothing ties.
     let Some((cmd, params)) = command else {
         e.tie = None;
@@ -475,7 +532,14 @@ pub(crate) fn overlay(app: &mut SolveApp, painter: &egui::Painter, proj: &crate:
     };
     let asked = Asked { params, design: crate::dialogs::measured_design(&app.session), editing };
     if e.tie.as_ref().is_none_or(|(of, _)| *of != asked) {
-        let Some(tie) = work_out(app, painter.ctx(), &cmd, &asked) else { return };
+        // An answer for picks that have changed since is dropped.
+        let tie = match answer.filter(|(of, _)| *of == asked) {
+            Some((_, tie)) => tie,
+            None => {
+                let Some(tie) = work_out(app, painter.ctx(), &cmd, &asked) else { return };
+                tie
+            }
+        };
         e.tie = Some((asked, tie));
     }
     let Some((_, Some(tie))) = &e.tie else { return };
