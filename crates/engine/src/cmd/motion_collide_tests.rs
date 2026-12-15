@@ -160,6 +160,32 @@ mod exact_boxes_first {
     }
 
     #[test]
+    fn contact_depth_finds_the_deepest_point_on_a_face() {
+        let outer = cube(0.0, 0.0, 0.0, 10.0).unwrap();
+        let inner = cube(2.0, 3.625, 4.5, 2.75).unwrap();
+        // The inner face at x = 4.75 contains (4.75, 5, 5). It is 4.75 mm from
+        // the nearest outer face, and no point of the inner body can go deeper.
+        let expected = 4.75;
+        for turned in [false, true] {
+            let frame = placement([0.0; 3], turned);
+            let outer = solidcraft_kernel::transform_matrix(&outer, frame).unwrap();
+            let inner = solidcraft_kernel::transform_matrix(&inner, frame).unwrap();
+            for body in [&outer, &inner] {
+                assert_eq!((body.face_count(), body.edge_count()), (6, 12));
+            }
+            let (pairs, unchecked) = collide_set(&[(7, &outer), (9, &inner)]);
+            assert!(unchecked.is_empty(), "turned={turned}: {unchecked:?}");
+            let &[(a, b, depth)] = pairs.as_slice() else {
+                panic!("turned={turned}: expected one collision, got {pairs:?}");
+            };
+            assert_eq!((a, b), (7, 9));
+            // The depth query resolves the depth to within the contact tolerance.
+            let tolerance = 1e-4 * outer.size().max(inner.size()).max(1.0);
+            assert!((depth - expected).abs() <= tolerance, "turned={turned}: expected {expected} mm, got {depth} mm");
+        }
+    }
+
+    #[test]
     fn a_mesh_lies_in_its_exact_box_grown_by_a_quarter_of_the_tolerance() {
         for s in shapes() {
             for (t, turned) in [([0.0; 3], false), ([1e4, -3e3, 250.0], false), ([40.0, 7.0, -3.0], true), ([-2e4, 5e3, 1e3], true)] {
