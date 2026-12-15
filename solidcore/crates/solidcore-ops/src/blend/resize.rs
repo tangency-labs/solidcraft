@@ -2,7 +2,7 @@
 //! recognised from its faces, removed (its supports run on to their sharp edge) and blended
 //! again at the new radius, as one edit on a copy.
 //!
-//! - **Recognition.** A picked face is a round when it lies on a cylinder or a torus (or, at a
+//! - **Recognition** (the kernel's [`solidcore::blend::round_chain`]). A picked face is a round when it lies on a cylinder or a torus (or, at a
 //!   corner of rounds, a sphere) and meets at least two faces that are not rounds of its radius
 //!   tangentially: its supports. The pick grows along tangent edges into the faces of the same
 //!   radius beside it, so a round picked in the middle of a tangent chain takes the chain
@@ -16,24 +16,15 @@
 //!   cause, typed, never a bare status), or the new round is refused (the blend's own refusal,
 //!   with the radius that fits where the kernel finds one).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore::blend::fillet_exact::{BlendQuadric, QuadricKind};
 use solidcore::blend::fillet_removal::delete_fillet_faces;
-use solidcore::topology::face::p4 as face4;
+use solidcore::blend::round_chain::{round_chain, NotARound, RoundChain};
 use solidcore::topology::{edge, Brep, EdgeId, FaceId};
-use solidcore::Kernel;
 
 use super::{blend, each_once, failure, Blend, Corners, MAX_SIZE};
 use crate::body::Body;
 use crate::{Error, Order};
-
-/// The tangency of a round to its supports and to the next round of its chain: 2 degrees, the
-/// removal's own.
-const TANGENT_DEG: f64 = 2.0;
-
-/// Two radii are one when they differ by no more than this part of the larger (or of 1).
-const SAME_RADIUS: f64 = 1e-6;
 
 /// What [`resize_blend`] made.
 #[derive(Debug)]
@@ -140,105 +131,23 @@ impl std::fmt::Display for ResizeRefusal {
 
 impl std::error::Error for ResizeRefusal {}
 
-/// A round's radius: a cylinder's, a torus's tube, a sphere's.
-fn round_radius(k: &Kernel, b: &Brep, f: FaceId) -> solidcore::Result<Option<f64>> {
-    let Some(s) = solidcore::topology::face::p2::surface(b, f)? else {
-        return Ok(None);
-    };
-    let tol = solidcore::topology::face::p2::tolerance(b, f)?.max(1e-9);
-    let q = match BlendQuadric::from_surface(k, s, s.natural_uv_domain_with_nurb(k)?.mid(), tol) {
-        Ok(q) => q,
-        // a surface of a quadric's kind not on the quadric read off it: no round
-        Err(_) => return Ok(None),
-    };
-    Ok(match q.kind {
-        QuadricKind::Cylinder | QuadricKind::Sphere => Some(q.radius),
-        QuadricKind::Torus => Some(q.tube),
-        _ => None,
-    })
+/// What the edit on the copy came to.
+enum Removed {
+    Done { rec: RoundChain, sharp: Vec<EdgeId> },
+    NotABlend(usize, NotABlendWhy),
+    Refused(Vec<FaceId>, Error),
 }
 
-fn same_radius(a: f64, b: f64) -> bool {
-    (a - b).abs() <= SAME_RADIUS * a.abs().max(b.abs()).max(1.0)
-}
-
-/// The round a pick belongs to: the faces of one radius joined to the picks by tangent edges,
-/// and the faces beside them tangentially that are not of the chain (its supports).
-struct Recognised {
-    radius: f64,
-    chain: BTreeSet<FaceId>,
-    supports: BTreeSet<FaceId>,
-}
-
-/// Recognise the round of `picks` on `b`. `Err(Ok(..))` is a refusal naming the pick (by its
-/// place in `picks`).
-fn recognise(
-    k: &Kernel,
-    b: &mut Brep,
-    picks: &[FaceId],
-) -> solidcore::Result<std::result::Result<Recognised, (usize, NotABlendWhy)>> {
-    let mut radius = None;
-    for (i, &f) in picks.iter().enumerate() {
-        let Some(r) = round_radius(k, b, f)? else {
-            return Ok(Err((i, NotABlendWhy::NotRound)));
-        };
-        match radius {
-            None => radius = Some(r),
-            Some(first) if !same_radius(first, r) => {
-                return Ok(Err((i, NotABlendWhy::RadiiDiffer { first, other: r })))
-            }
-            Some(_) => {}
+/// [`NotARound`] as [`NotABlendWhy`], with the pick it names (its place among the picks).
+fn not_a_blend(why: &NotARound) -> (usize, NotABlendWhy) {
+    match *why {
+        NotARound::NoPicks => (0, NotABlendWhy::NotRound),
+        NotARound::NotRound { pick } => (pick, NotABlendWhy::NotRound),
+        NotARound::RadiiDiffer { pick, first, other } => {
+            (pick, NotABlendWhy::RadiiDiffer { first, other })
         }
+        NotARound::NoSupports { found } => (0, NotABlendWhy::NoSupports { found }),
     }
-    let Some(radius) = radius else {
-        return Ok(Err((0, NotABlendWhy::NotRound)));
-    };
-    let mut chain: BTreeSet<FaceId> = picks.iter().copied().collect();
-    let mut supports = BTreeSet::new();
-    let mut visit: Vec<FaceId> = picks.to_vec();
-    let mut tangent: HashMap<EdgeId, bool> = HashMap::new();
-    while let Some(f) = visit.pop() {
-        for e in face4::edges(b, f, None, false, None)? {
-            let faces = edge::faces(b, e, None)?;
-            let Some(&g) = faces.iter().find(|&&g| g != f) else {
-                continue;
-            };
-            if chain.contains(&g) {
-                continue;
-            }
-            let is_tangent = match tangent.get(&e) {
-                Some(&t) => t,
-                None => {
-                    let t = edge::is_tangent_edge(k, b, e, TANGENT_DEG, false)?;
-                    tangent.insert(e, t);
-                    t
-                }
-            };
-            if !is_tangent {
-                continue;
-            }
-            if round_radius(k, b, g)?.is_some_and(|r| same_radius(r, radius)) {
-                chain.insert(g);
-                supports.remove(&g);
-                visit.push(g);
-            } else {
-                supports.insert(g);
-            }
-        }
-    }
-    if supports.len() < 2 {
-        return Ok(Err((
-            0,
-            NotABlendWhy::NoSupports {
-                found: supports.len(),
-            },
-        )));
-    }
-    Ok(Ok(Recognised {
-        radius,
-        chain,
-        supports,
-    }))
 }
 
 /// Each edge of `b` with its faces, sorted.
@@ -271,7 +180,7 @@ pub fn resize_blend(
     order: &Order,
     faces: &[usize],
     radius: f64,
-) -> std::result::Result<Resized, ResizeRefusal> {
+) -> Result<Resized, ResizeRefusal> {
     if faces.is_empty() || !(radius.is_finite() && radius > 0.0 && radius <= MAX_SIZE) {
         return Err(ResizeRefusal::Argument);
     }
@@ -280,15 +189,13 @@ pub fn resize_blend(
     let index_of = |f: FaceId| input.faces.iter().position(|&g| g == f);
     let mut brep = copy.into_inner();
     // recognise and remove, on the copy
-    enum Removed {
-        Done { rec: Recognised, sharp: Vec<EdgeId> },
-        NotABlend(usize, NotABlendWhy),
-        Refused(Vec<FaceId>, Error),
-    }
     let removed = crate::session::run_on("resize_blend", &[("brep", body)], |k| {
-        let rec = match recognise(k, &mut brep, &picks)? {
+        let rec = match round_chain(k, &mut brep, &picks)? {
             Ok(rec) => rec,
-            Err((i, why)) => return Ok(Ok(Removed::NotABlend(i, why))),
+            Err(why) => {
+                let (i, why) = not_a_blend(&why);
+                return Ok(Ok(Removed::NotABlend(i, why)));
+            }
         };
         let before = edge_faces(&brep)?;
         let chain: Vec<FaceId> = rec.chain.iter().copied().collect();
@@ -334,7 +241,7 @@ pub fn resize_blend(
         Removed::Done { rec, sharp } => (rec, sharp),
         Removed::NotABlend(i, why) => {
             return Err(ResizeRefusal::NotABlend {
-                face: faces[i.min(faces.len() - 1)],
+                face: faces.get(i).copied().unwrap_or_default(),
                 why,
             })
         }
