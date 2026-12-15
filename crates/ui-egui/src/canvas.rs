@@ -61,6 +61,9 @@ fn offset_handle_normal(model: &std::sync::Arc<solidcraft_engine::doc::ModelStat
 /// Where the dialog's geometry is: a base point and, for values that can be dragged, the
 /// direction a growing value points.
 pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
+    if crate::dialogs::one_axis_angle_plane(&app.session, d).is_some() {
+        return crate::dialogs::angle_axis(app, d).map(|(origin, _)| (origin, None));
+    }
     let item = anchor_item(app, d);
     // A section's distance arrow ends where its rings sit (the point it turns about), whatever
     // was picked: it starts that far back, on the plane at no distance.
@@ -4043,10 +4046,17 @@ struct AngleTurn {
 /// A face as the base is captured by the engine in the authoring frame, so the square the
 /// preview draws is not one the handle can stand on: the angle box types the angle instead.
 /// With Plane empty, a sketch line alone places the plane (#17274): it turns from the plane
-/// through the line square to the line's sketch ([`one_line_turn`]).
+/// through the line square to the line's sketch ([`one_line_turn`]). An axis alone uses the
+/// engine's inferred base, aligned onto the axis.
 fn angle_plane_turn(app: &SolveApp, d: &Dialog) -> Option<AngleTurn> {
     let Kind::AnglePlane { angle, direction_only, through_axis } = &d.kind else { return None };
-    let (base, (axis_origin, axis_dir)) = if crate::dialogs::one_line_angle_plane(&app.session, d) {
+    let (base, (axis_origin, axis_dir)) = if let Some(xy) = crate::dialogs::one_axis_angle_plane(&app.session, d) {
+        if *direction_only {
+            return None;
+        }
+        let axis = crate::dialogs::angle_axis(app, d)?;
+        (solidcraft_engine::doc::angle_axis_plane(xy, axis.0, axis.1).ok()?, axis)
+    } else if crate::dialogs::one_line_angle_plane(&app.session, d) {
         // Use axis direction only needs a plane to project the axis onto: the command refuses it.
         if *direction_only {
             return None;
