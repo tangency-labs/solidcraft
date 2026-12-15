@@ -171,7 +171,8 @@ fn fit_point_centerline_length() -> f64 {
     let n = 4096;
     let speed = |i: usize| {
         let t = i as f64 / n as f64;
-        (400.0 + (6.0 - 6.0 * t * t).powi(2)).sqrt()
+        let dy = 6.0 - 6.0 * t * t;
+        (400.0 + dy * dy).sqrt()
     };
     let sum: f64 = (1..n).map(|i| speed(i) * if i % 2 == 0 { 2.0 } else { 4.0 }).sum();
     2.0 * (speed(0) + sum + speed(n)) / (3.0 * n as f64)
