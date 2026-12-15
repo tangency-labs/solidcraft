@@ -2055,6 +2055,22 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::PathPattern { count, spacing, start, start_fraction, fraction } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
+            // What the length below is (#32876): the gap from one copy to the next, or the way
+            // from the first copy to the last, which the command takes as `distance` and
+            // divides by the quantity. The value typed stays as it is when the type changes.
+            let extent = d.extra.contains_key("distance");
+            let mut distance_type = usize::from(extent);
+            render(
+                host,
+                [Field::segments("pp_distance_type", "ui.pattern_distance_type", &mut distance_type, &["ui.spacing", "ui.pattern_extent"], &[])],
+            );
+            if (distance_type == 1) != extent {
+                if extent {
+                    d.extra.remove("distance");
+                } else {
+                    d.extra.insert("distance".into(), json!(spacing));
+                }
+            }
             enter |= render(host, [Field::expr("spacing", if d.extra.contains_key("distance") { "Distance" } else { "Spacing" }, spacing, "")]);
             // Along the path, or in a straight line from one copy's start on the path to the next
             // one's: links of a chain on their pins, which stay a pitch apart round a bend.
