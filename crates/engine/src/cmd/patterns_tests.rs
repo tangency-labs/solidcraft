@@ -11870,7 +11870,7 @@ fn a_face_pattern_pick_on_a_curved_wall_beside_a_flat_face_is_the_wall() {
     for degrees in [3.0_f64, 11.0, 19.0, 27.0, 33.0, 41.0, 58.0, 97.0, 143.0, 211.0] {
         let mut s = a_face_pattern_plate();
         run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 5, "base": [40, 0, 10], "operation": "join"}));
-        let (sin, cos) = degrees.to_radians().sin_cos();
+        let (sin, cos) = degrees.to_radians().det_sin_cos();
         let pick = json!([[40.0 + 5.0 * cos, 5.0 * sin, 10.001]]);
         run(&mut s, "solid.pattern.circular", json!({"faces": pick, "axis": "Z", "count": 6}));
         assert_solid(&mut s, None, 144000.0 + 6.0 * 125.0 * PI);
