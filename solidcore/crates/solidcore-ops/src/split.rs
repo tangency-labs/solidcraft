@@ -566,11 +566,17 @@ pub struct FaceTool {
     /// where the box does.
     pub pieces: Vec<Tool>,
     /// The tool as one surface, for slicing a solid: the continued surface over its whole box,
-    /// which over the face's box is the face's surface, its net kept bit for bit.
+    /// which over the face's box is the face's surface within [`FaceTool::source`] (its net
+    /// kept bit for bit where that is 0).
     pub whole: Tool,
     /// How far each side of the face's box was continued, in
     /// [`solidcore::surface::side::BoxSide::ALL`]'s order (`None`: not continued).
     pub reach: [Option<f64>; 4],
+    /// How far [`FaceTool::whole`] over the face's box is from the face's surface: 0 where the
+    /// net is kept bit for bit; a rational net whose end weights differ in ratio may move, by at
+    /// most a quarter of the target's tolerance ([`solidcore::surface::reach::Continued::source`]).
+    /// [`FaceTool::pieces`] start with the face's own surface either way.
+    pub source: f64,
 }
 
 /// What [`face_tool`] makes of a face tool.
@@ -588,10 +594,11 @@ pub enum Reached {
 /// `tool` (a face's surface over its own box) as a split of record faces `faces` of `target`
 /// takes it (every face where `faces` is empty), with `solid` a solid whose inside counts:
 /// continued straight past each side of its box whose iso-curve meets the target's inside,
-/// until that side has left the target's box ([`solidcore::surface::reach`], the kernel's
-/// one Ruled extension). After a side is continued, the sides beside it run along the new
-/// strip: they are asked again on the continued surface, and the run is made again from the
-/// face's own surface with every side that needs it, [`MAX_SIDE_ROUNDS`] times at most. Only a
+/// until that side has left the target's box ([`solidcore::query::tool_reach`] for the sides,
+/// [`solidcore::surface::reach`] for the kernel's one Ruled extension). After a side is
+/// continued, the sides beside it run along the new strip: they are asked again on the
+/// continued surface, and the run is made again from the face's own surface with every side
+/// that needs it, [`MAX_SIDE_ROUNDS`] times at most. Only a
 /// spline, whose box is bounded, is asked; any other kind is [`Reached::AsItIs`], and so is a
 /// spline the kernel can't make (the split refuses it as before).
 /// `target` is unchanged: the questions are asked of a copy.
@@ -605,7 +612,8 @@ pub fn face_tool(
     faces: &[usize],
     solid: bool,
 ) -> Result<Reached> {
-    use solidcore::surface::reach::{continued_across, sides_meeting, Target};
+    use solidcore::query::tool_reach::{faces_box, sides_meeting, Target};
+    use solidcore::surface::reach::continued_across;
     use solidcore::surface::side::BoxSide;
     // A placed revolution is made from its face's form, not from its record alone, so it is
     // taken as it reaches (a follow-up: continue it on its face's NURBS form).
@@ -644,7 +652,7 @@ pub fn face_tool(
             Err(_) => return Ok(Ok(Reached::AsItIs)),
         };
         // the target's box: where a continuation has to leave
-        let region = match solidcore::surface::reach::faces_box(k, &mut a, &picked) {
+        let region = match faces_box(k, &mut a, &picked) {
             Ok(Some(region)) => region,
             Ok(None) => return Ok(Ok(Reached::AsItIs)),
             Err(e) => return Ok(Err(status(e))),
@@ -713,6 +721,7 @@ pub fn face_tool(
             pieces,
             whole,
             reach: c.reach,
+            source: c.source,
         }))))
     })?
 }

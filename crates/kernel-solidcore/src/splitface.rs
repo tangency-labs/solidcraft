@@ -409,7 +409,8 @@ struct Continuation {
 /// box (solidcore-ops' recipe on the kernel's one Ruled extension; nothing is computed here). A
 /// side that needs continuing and can't be leaves the face as it reaches, with the reason kept
 /// for the refusal of a cut that then stops short ([`stops_short`]): no case that went through
-/// before continuing was asked is refused now.
+/// before continuing was asked is refused now. A face held by its definition is never continued
+/// ([`not_past_definition`]).
 fn face_form(sheet: &Body, face: usize, against: Against) -> Result<FaceForm> {
     let own = face_patch(sheet, face)?;
     let as_it_is = |own: Patch| FaceForm { pieces: vec![own.clone()], whole: own, reach: [None; 4], why: None };
@@ -421,6 +422,7 @@ fn face_form(sheet: &Body, face: usize, against: Against) -> Result<FaceForm> {
     let (ops, order) = &*form;
     let tool = solidcore_ops::split::Tool { surface: own.surface.clone(), domain: own.domain };
     let Some(reached) = asked_face_tool(&tool, ops, order, faces, solid)? else { return Ok(as_it_is(own)) };
+    let reached = not_past_definition(sheet, face, reached);
     let patch = |t: solidcore_ops::split::Tool| Patch { surface: t.surface, domain: t.domain, flip: own.flip };
     match reached {
         solidcore_ops::split::Reached::AsItIs => Ok(as_it_is(own)),
@@ -447,10 +449,32 @@ pub(crate) fn not_continued_into(tool: &SplitTool, body: &Body, solid: bool) -> 
     let form = body.ops_body_result("split", || invalid("a mesh body can't be cut by a face"))?;
     let (ops, order) = &*form;
     let t = solidcore_ops::split::Tool { surface: own.surface, domain: own.domain };
-    match asked_face_tool(&t, ops, order, &[], solid)? {
-        Some(solidcore_ops::split::Reached::Refused(why)) => Ok(Some(not_continued(why))),
+    let Some(reached) = asked_face_tool(&t, ops, order, &[], solid)? else { return Ok(None) };
+    match not_past_definition(sheet, *face, reached) {
+        solidcore_ops::split::Reached::Refused(why) => Ok(Some(not_continued(why))),
         _ => Ok(None),
     }
+}
+
+/// `reached` for face `face` of `sheet`, but a face held by its definition (a round, a sweep, a
+/// ball patch: [`held_by_definition`]) that needed continuing is refused for that instead: it is
+/// cut by its certified net, which stands for the definition over the net's own box only, so
+/// the net continued past it would put a bare B-spline in the definition's place. It cuts as it
+/// reaches, as before continuing was asked.
+fn not_past_definition(sheet: &Body, face: usize, reached: solidcore_ops::split::Reached) -> solidcore_ops::split::Reached {
+    use solidcore_ops::split::{NotContinued, Reached};
+    let held = sheet.record().faces.get(face).is_some_and(|f| held_by_definition(&f.surface));
+    match reached {
+        Reached::Continued(_) if held => Reached::Refused(NotContinued::HeldByDefinition),
+        r => r,
+    }
+}
+
+/// Whether a face on `surface` is held by its definition, its net a certified approximation of
+/// it (a round, a sweep, a ball patch): such a face has no (u, v) of its own, and a split takes
+/// its net ([`face_patch`]).
+fn held_by_definition(surface: &Surface) -> bool {
+    matches!(surface, Surface::Blend { .. } | Surface::Sweep { .. } | Surface::BallPatch { .. })
 }
 
 /// [`solidcore_ops::split::face_tool`], `None` where the question itself fails: the tool is then
@@ -485,6 +509,7 @@ pub(crate) fn not_continued(why: solidcore_ops::split::NotContinued) -> String {
         N::NotExact(d) => named(d, "its continuation can't be made exactly past", "its continuation can't be made exactly"),
         N::NoDirection(_) => "the surface has no direction across that edge at some point".into(),
         N::NoNet => "its surface has no exact form to continue".into(),
+        N::HeldByDefinition => "it is a round, a sweep or a ball patch, whose surface is exact only within its own edges".into(),
     }
 }
 
@@ -499,10 +524,7 @@ fn face_patch(body: &Body, face: usize) -> Result<Patch> {
     // NURBS form (SMLib's cylinder is held on one, parameterised otherwise). A label (a round's
     // definition, a ball patch) has no (u, v) of its own: its face's NURBS form is the surface,
     // over its knot box, as a round's face was before it kept its definition.
-    let surface = match &f.surface {
-        Surface::Blend { .. } | Surface::Sweep { .. } | Surface::BallPatch { .. } => f.parameters(),
-        s => s,
-    };
+    let surface = if held_by_definition(&f.surface) { f.parameters() } else { &f.surface };
     let dom = ExactSurface::new(surface).map_err(|e| invalid(format!("the split tool's surface: {e}")))?.domain();
     let range = |k: usize| dom.range[k].map_or(ALL, |(a, b)| [a, b]);
     Ok(Patch { surface: surface.clone(), domain: [range(0), range(1)], flip: !forward })
@@ -1133,13 +1155,22 @@ pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
 
 /// [`split_body`]'s last stage where the face as it reaches failed with `e` (a cut that stops
 /// inside can fail so, not only come back whole): the parts by the face continued where they
-/// are closed solids, else `e`.
+/// are closed solids, else `e`. Work stopped in the last stage (cancelled, or out of fuel) is
+/// passed on as stopped, not read as the answer `e`.
 fn continued_or(body: &Body, sheet: &Body, face: usize, e: KernelError) -> Result<Vec<Body>> {
     if whole_sheet(sheet, face)?.len() > 1 {
         return Err(e);
     }
-    match split_continued(body, sheet, face) {
+    continued_else(split_continued(body, sheet, face), e)
+}
+
+/// [`continued_or`]'s answer from what the last stage gave, `continued`: its parts where they
+/// are closed solids; its error where the work was stopped (cancelled, or out of fuel), which
+/// is passed on as such; else the first stage's error `e`.
+fn continued_else(continued: Result<Option<Vec<Body>>>, e: KernelError) -> Result<Vec<Body>> {
+    match continued {
         Ok(Some(continued)) if closed_solids(&continued)? => Ok(continued),
+        Err(stopped @ KernelError::Stopped(_)) => Err(stopped),
         _ => Err(e),
     }
 }
@@ -2051,6 +2082,87 @@ mod tests {
                 v.len() == 2 && rel(v[0], low.min(whole - low)) < 1e-6 && rel(v[1], low.max(whole - low)) < 1e-6,
                 "r {r}: {v:?}, below {low}, whole {whole}"
             );
+        }
+    }
+
+    /// A round held by its definition is cut by its certified net within its own edges only,
+    /// never continued past them (its net continued would stand a bare B-spline in for the
+    /// round). The bottom rim round (radius 5) of a disc r 20, h 20 (its torus about r 15, z 5),
+    /// copied out as a surface on its own, enters a block x 12…18, y −2…2, z −5…4 through x = 18
+    /// (at z = 1) and ends inside it at its bottom edge (r 15, z 0): the block is not split, and
+    /// Split Body says why.
+    #[test]
+    fn a_round_that_ends_inside_the_body_is_not_continued_and_says_why() {
+        let disc = cylinder(Vec3::ZERO, Vec3::Z, 20.0, 20.0).unwrap();
+        let rounded = crate::fillet(&disc, &[Vec3::new(20.0, 0.0, 0.0)], 5.0).unwrap();
+        let on_round = Vec3::new(17.5, 0.0, 5.0 - (25.0f64 - 6.25).sqrt());
+        let round = crate::copy_faces(&rounded, &[on_round]).unwrap();
+        assert_eq!(round.face_count(), 1);
+        assert!(matches!(round.record().faces[0].surface, Surface::Blend { .. }), "the copy keeps the round's definition");
+        let block = box_solid(Vec3::new(12.0, -2.0, -5.0), Vec3::new(18.0, 2.0, 4.0)).unwrap();
+        if let Ok(parts) = split_body(&block, &SplitTool::Face { body: &round, face: 0 }) {
+            assert_eq!(parts.len(), 1, "{:?}", volumes(&parts));
+        }
+        let why = split_body_not_continued(&block, &round, 0).unwrap().unwrap_or_default();
+        assert!(why.contains("a round, a sweep or a ball patch"), "{why}");
+    }
+
+    /// Split Body's last stage passes stopped work on as stopped (cancelled, or out of fuel), not
+    /// as the first stage's error, which it keeps for a continuation that cuts no closed solids.
+    #[test]
+    fn stopped_work_in_the_last_stage_is_passed_on() {
+        let first = || KernelError::Invalid("the first stage's refusal".into());
+        assert!(matches!(continued_else(Err(KernelError::Stopped("cancelled".into())), first()), Err(KernelError::Stopped(_))));
+        assert!(matches!(continued_else(Err(KernelError::Failed("no section".into())), first()), Err(KernelError::Invalid(_))));
+        assert!(matches!(continued_else(Ok(None), first()), Err(KernelError::Invalid(_))));
+    }
+
+    /// A flat bilinear B-spline sheet through four corners, in the order u0v0, u1v0, u0v1, u1v1.
+    fn net_sheet(c: [Vec3; 4]) -> Body {
+        let knots = [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        crate::nurbs_sheet(&solidcraft_geom::bspline::NurbsSurface::new([1, 1], knots, &c, &[1.0; 4]).unwrap()).unwrap()
+    }
+
+    /// The square `lo…hi` in x and y on z = 0, with holes `holes`.
+    fn square_sheet(lo: [f64; 2], hi: [f64; 2], holes: Vec<solidcore_record::Loop2>) -> Body {
+        crate::patch_region(&Plane::XY, &solidcore_record::Region2 { outer: square_loop(lo, hi), holes }).unwrap()
+    }
+
+    fn square_loop(lo: [f64; 2], hi: [f64; 2]) -> solidcore_record::Loop2 {
+        solidcore_record::Loop2::polygon(&[Vec2::new(lo[0], lo[1]), Vec2::new(hi[0], lo[1]), Vec2::new(hi[0], hi[1]), Vec2::new(lo[0], hi[1])])
+    }
+
+    /// A side of a spline tool lying on a face across a hole meets the face inside it: each piece
+    /// of the overlap is classified on its own, not the whole by its middle, which is in the
+    /// hole. A wall on y = 5 (x 1…9, z 0…10) stands on a floor z = 0 (x and y 0…10); its bottom
+    /// side (v low) lies on the floor, for x 1…4 and 6…9 where the floor has a hole x and y 4…6,
+    /// and is continued (down through the floor) with the hole as without it.
+    #[test]
+    fn a_side_lying_on_a_face_across_its_hole_is_continued() {
+        let wall = net_sheet([Vec3::new(1.0, 5.0, 0.0), Vec3::new(9.0, 5.0, 0.0), Vec3::new(1.0, 5.0, 10.0), Vec3::new(9.0, 5.0, 10.0)]);
+        for holes in [vec![], vec![square_loop([4.0, 4.0], [6.0, 6.0])]] {
+            let floor = square_sheet([0.0, 0.0], [10.0, 10.0], holes);
+            let form = face_form(&wall, 0, Against::Faces { body: &floor, faces: &[], solid: false }).unwrap();
+            assert!(form.reach[2].is_some(), "{:?} {:?}", form.reach, form.why);
+        }
+    }
+
+    /// A side of a spline tool ending at a vertex inside a sheet meets the sheet inside, as it
+    /// does where the sheet is one face: a wall on x = y (from (−20, −20) to the origin, z
+    /// −10…10, u along it) ends, side u high, at the corner the four tiles of a floor z = 0 (x and
+    /// y −10…10) share, none of whose edges lies on the wall.
+    #[test]
+    fn a_side_ending_at_a_vertex_inside_a_sheet_is_continued() {
+        let wall = net_sheet([Vec3::new(-20.0, -20.0, -10.0), Vec3::new(0.0, 0.0, -10.0), Vec3::new(-20.0, -20.0, 10.0), Vec3::new(0.0, 0.0, 10.0)]);
+        let tiles: Vec<Body> = [[-10.0, -10.0], [0.0, -10.0], [-10.0, 0.0], [0.0, 0.0]]
+            .iter()
+            .map(|&[x, y]| square_sheet([x, y], [x + 10.0, y + 10.0], vec![]))
+            .collect();
+        let tiled = crate::stitch(&tiles.iter().collect::<Vec<_>>(), 0.0).unwrap();
+        assert_eq!(tiled.face_count(), 4);
+        for floor in [square_sheet([-10.0, -10.0], [10.0, 10.0], vec![]), tiled] {
+            let form = face_form(&wall, 0, Against::Faces { body: &floor, faces: &[], solid: false }).unwrap();
+            assert!(form.reach[1].is_some(), "{:?} {:?}", form.reach, form.why);
         }
     }
 

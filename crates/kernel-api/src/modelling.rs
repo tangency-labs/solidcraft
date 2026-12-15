@@ -252,10 +252,15 @@ pub enum SplitTool<'a, F> {
     Plane(Plane),
     /// The surface of another body's face (`face` in that body's face order), extended: a plane,
     /// a cylinder or a cone runs on by itself; a bounded surface (a spline's) is continued
-    /// straight past the edges of its box where its cut would end inside what it cuts, and a
-    /// side that can't be continued is refused with the reason. Split Body by a face of a
-    /// surface body joined tangentially to others cuts with their smooth sheet as it is, or with
-    /// the whole sheet where that does not cut through, and only then with the face continued.
+    /// straight past the edges of its box where its cut would end inside what it cuts. A side
+    /// that can't be continued there (a round, a sweep or a ball patch is never continued)
+    /// leaves the face as it reaches: a cut that then stops short is refused with the reason.
+    /// Split Body by a face of a surface body joined tangentially to others cuts with their
+    /// smooth sheet as it is, or with the whole sheet where that does not cut through, and only
+    /// then with the face continued. Where that last stage is needed and the face can't be
+    /// continued, Split Body returns the body whole rather than an error, as it does for a tool
+    /// that misses it; `split_body_not_continued` (the kernel's unrouted call) says why, and the
+    /// Split Body command refuses with it.
     Face {
         /// The body the face is on.
         body: &'a F,

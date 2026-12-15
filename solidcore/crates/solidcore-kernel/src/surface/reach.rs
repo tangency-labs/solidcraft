@@ -7,22 +7,17 @@
 //! left the target's box. An unbounded surface (a plane, a cylinder's or a cone's height) runs
 //! on by itself; a bounded one (a B-spline's knot box) does not, so its cut stops at its edge.
 //!
-//! - **Which sides** ([`sides_meeting`]): side `s` of the box is continued when its iso-curve
-//!   meets the target's inside: it meets a target face off that face's boundary, or (a solid)
-//!   it lies inside the solid. A side that meets the target only on its rim is left: a cut along
-//!   it ends on the target's boundary, and parts what it cuts. A point where the side meets the
-//!   rim on an edge that lies on the tool's own surface counts as inside: after a split by the
-//!   continued tool the cut's edges lie on the tool, and the side meets the target where the
-//!   cut's edge inside the box meets the one past it, so the rule answers after the split as it
-//!   did before (a side test that remakes the tool from the split body takes the same tool).
-//!   An edge inside a sheet target (joining two of its faces, or a seam) is no rim, and a side
-//!   closed to a point counts where the point is inside the target: it is refused there.
+//! - **Which sides:** those whose iso-curve meets what is cut off its rim, asked of the B-rep
+//!   ([`crate::query::tool_reach::sides_meeting`]): this module is the surface half, given
+//!   the sides.
 //! - **How** ([`continued_across`]): each such side by the kernel's one extension, Ruled
 //!   ([`Surface::extended_sides`] with [`Continuity::Ruled`]): every row runs on straight along
 //!   its end tangent, tangent continuous across the side, exact at any distance (one span by
-//!   degree elevation of a line), the source's net and knots kept bit for bit. It is the rule
-//!   the other tools already keep: a plane, a cylinder or cone along its axis, and an open
-//!   sketch curve's end tangent all run on straight.
+//!   degree elevation of a line). Over the source's box the result is the source: its net and
+//!   knots kept bit for bit, or, for a rational net whose end weights differ in ratio, within
+//!   the bound the extension proves ([`Continued::source`], at most a quarter of the
+//!   tolerance). It is the rule the other tools already keep: a plane, a cylinder or cone
+//!   along its axis, and an open sketch curve's end tangent all run on straight.
 //! - **How far:** from a 64th of `R`, the diagonal of the box holding the region and the
 //!   surface, doubling until the continuation's far side is proved outside the box holding both the
 //!   region and the source: the control points of a thin piece along it, cut along the side
@@ -45,30 +40,18 @@
 use crate::blend::fillet_section::station::{as_b_spline, Nurbs};
 use crate::curve::curve::Curve;
 use crate::error::{Result, SolidError};
-use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::nurbs_enclosure::nurbs_partials_over_box;
-use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::Vec3;
-use crate::intersect::api_intersectors::{curve_face_contacts, Contact};
-use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
-use crate::mass::integrator::properties::region_material;
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::offset::construction::sheets::{certify_regular, Regularity};
-use crate::query::brep::BrepClassifier;
-use crate::query::face::calculate_bounding_box;
-use crate::query::face::p1::point_inside_face;
 use crate::surface::extend::SideExtension;
 use crate::surface::extend::{Continuity, ExtendRefusal};
 use crate::surface::side::BoxSide;
 use crate::surface::surface::Surface;
-use crate::topology::brep::sheet::sheet_on;
-use crate::topology::face::curve_on::curve_lies_on_face;
-use crate::topology::{Brep, EdgeId, FaceId};
-use crate::EntityRef;
 
 /// How many times a piece is cut in two, at most, to prove it apart from the region or
 /// regular: `2^MAX_DEPTH` pieces along a side.
@@ -82,10 +65,6 @@ const START_HALVINGS: usize = 6;
 
 /// `2^START_HALVINGS`.
 const START_DIVISOR: f64 = 64.0;
-
-/// The runs an edge is cut into to ask whether it lies on the tool beside where a side meets it
-/// (`edge_on`).
-const EDGE_RUNS: usize = 64;
 
 /// Steps along a ruling a fold is bracketed in, before it is halved down.
 const FOLD_STEPS: usize = 64;
@@ -104,7 +83,8 @@ pub enum NotContinued {
     /// leaves the region.
     Folds(f64),
     /// Continued straight on, it is proved free of folds only this far past the side, short
-    /// of leaving the region, though no fold was found.
+    /// of leaving the region, though no fold was found: every piece of the strip nearer the side
+    /// is proved regular or outside the region, and the nearest piece not proved begins here.
     NotProvedRegular(f64),
     /// Its continuation keeps positive weights only up to this distance, where one is named.
     WeightVanishes(Option<f64>),
@@ -115,13 +95,19 @@ pub enum NotContinued {
     NoDirection(f64),
     /// The surface has no NURBS form to continue (an offset, a curve-bounded surface).
     NoNet,
+    /// The face is held by its definition (a round, a sweep, a ball patch), its net a certified
+    /// approximation of it over the net's own box only: the net continued would stand a bare
+    /// B-spline in for the definition past the box. [`continued_across`], which sees only a
+    /// net, never finds this: a caller that knows the face gives it.
+    HeldByDefinition,
 }
 
 /// A surface continued past some sides of its box ([`continued_across`]).
 #[derive(Debug, Clone)]
 pub struct Continued {
-    /// The whole continued surface: the source over its own box, bit for bit, and the
-    /// continuation past the sides.
+    /// The whole continued surface: over the source's own box the source, within
+    /// [`Continued::source`] of it (bit for bit where that is 0), and the continuation past the
+    /// sides.
     pub surface: Surface,
     /// The pieces of [`Continued::surface`] outside the source's box: a strip past each side
     /// continued and a corner where two meet, each its own surface over its own box.
@@ -130,34 +116,10 @@ pub struct Continued {
     /// (`None`: not continued).
     pub reach: [Option<f64>; 4],
     /// How far the result over the source's box is from the source
-    /// ([`crate::surface::extend::ExtendedSides::source`]).
+    /// ([`crate::surface::extend::ExtendedSides::source`]): 0 where the source's net is kept bit
+    /// for bit; a rational net whose end weights differ in ratio may move by a proved bound, at
+    /// most a quarter of the tolerance ([`continued_across`] refuses past it).
     pub source: f64,
-}
-
-/// What a surface is continued into ([`sides_meeting`]): faces of a B-rep, and with `solid`
-/// the solid they bound.
-pub struct Target<'a> {
-    /// The B-rep.
-    pub brep: &'a mut Brep,
-    /// The faces a cut is made in (every face of a solid for Split Body).
-    pub faces: &'a [FaceId],
-    /// Whether the B-rep is a solid whose inside counts.
-    pub solid: bool,
-}
-
-/// The box of faces `faces` of `brep`, the region a continuation has to leave; `None` for no
-/// faces.
-///
-/// # Errors
-///
-/// Those of the faces' boxes.
-pub fn faces_box(k: &Kernel, brep: &mut Brep, faces: &[FaceId]) -> Result<Option<Extent3d>> {
-    let mut region: Option<Extent3d> = None;
-    for &f in faces {
-        let bx = calculate_bounding_box(k, &mut *brep, f, false)?;
-        region = Some(region.map_or(bx, |r| r.union(&bx)));
-    }
-    Ok(region)
 }
 
 /// How many times a reach of `reach` doubles before its rounding passes `tol`: the least `n`
@@ -194,222 +156,6 @@ pub fn side_curve(k: &Kernel, s: &Surface, dom: &Extent2d, side: BoxSide) -> Res
         s.create_iso_parametric_curve(k, param, side.at(dom), 0.0, Some(dom), false)?
             .curve,
     )
-}
-
-/// The sides of `s`'s natural box whose iso-curve meets `target`'s inside (module docs), in
-/// [`BoxSide::ALL`]'s order: a side that meets a face of `target.faces` off its boundary, or at
-/// one point on the boundary where an edge through it lies on `s` (within `tol`); with
-/// `target.solid`, also one that runs inside the solid between where it meets faces. A side
-/// at an unbounded parameter, or of no length, is not asked.
-///
-/// # Errors
-///
-/// Those of the iso-curves, the curve/face solve and classification, the solid's point
-/// classification, and of making a sheet on `s` for the edge test.
-pub fn sides_meeting(
-    k: &mut Kernel,
-    s: &Surface,
-    target: &mut Target<'_>,
-    tol: f64,
-) -> Result<Vec<BoxSide>> {
-    let dom = s.natural_uv_domain_with_nurb(k)?;
-    let mut sheet: Option<(Brep, FaceId)> = None;
-    let mut out = Vec::new();
-    for side in BoxSide::ALL {
-        if !side.at(&dom).is_finite() {
-            continue;
-        }
-        if s.side_diameter(k, &dom, side)?.upper <= 0.0 {
-            // A side closed to a point: asked when the point is inside the target, where a cut
-            // ends at it, so that it is refused for closing there ([`continued_across`]). The
-            // pole of a surface closed round it (a dome) is no edge, and is not asked.
-            let along = if side.is_u() {
-                SurfParamType::V
-            } else {
-                SurfParamType::U
-            };
-            if !s.is_closed(k, &dom, along, None, false)?.0
-                && point_meets(k, s, &dom, side, target, tol)?
-            {
-                out.push(side);
-            }
-            continue;
-        }
-        let curve = side_curve(k, s, &dom, side)?;
-        if side_meets(k, s, &curve, target, &mut sheet, tol)? {
-            out.push(side);
-        }
-    }
-    Ok(out)
-}
-
-/// Whether side `side` of `s`'s box `dom`, closed to a point, has that point inside `target`:
-/// inside one of its faces (off their edges), or inside the solid.
-fn point_meets(
-    k: &mut Kernel,
-    s: &Surface,
-    dom: &Extent2d,
-    side: BoxSide,
-    target: &mut Target<'_>,
-    tol: f64,
-) -> Result<bool> {
-    let at = side.at(dom);
-    let uv = if side.is_u() {
-        Point2::new(at, 0.5 * (dom.v_min() + dom.v_max()))
-    } else {
-        Point2::new(0.5 * (dom.u_min() + dom.u_max()), at)
-    };
-    let p = s.evaluate_point(k, uv)?;
-    for &f in target.faces {
-        if point_inside_face(k, target.brep, f, p, tol)? {
-            return Ok(true);
-        }
-    }
-    if !target.solid {
-        return Ok(false);
-    }
-    let zone = brep_zone_tol_3d(k, target.brep, SmallTopoType::NormalSize);
-    let brep: &Brep = target.brep;
-    let mut classifier = BrepClassifier::of_brep(brep);
-    let pc = classifier.point_3d_classify(k, p, zone, true)?;
-    if let (PointClassType::Region, Some(EntityRef::Region(r))) = (pc.point_class(), pc.object()) {
-        return region_material(classifier.brep(), r);
-    }
-    Ok(false)
-}
-
-/// Whether `curve`, a side of `s`, meets `target`'s inside ([`sides_meeting`]).
-fn side_meets(
-    k: &mut Kernel,
-    s: &Surface,
-    curve: &Curve,
-    target: &mut Target<'_>,
-    sheet: &mut Option<(Brep, FaceId)>,
-    tol: f64,
-) -> Result<bool> {
-    let mut at: Vec<f64> = Vec::new();
-    for &f in target.faces {
-        for c in curve_face_contacts(k, curve, target.brep, f, tol)? {
-            at.extend(c.t);
-            let point = c.t[0] == c.t[1];
-            let edges = match c.contact {
-                Contact::Inside => return Ok(true),
-                // an edge inside a sheet target (two of its uses on the listed faces, a seam
-                // included) is no rim: the cut runs on across it
-                Contact::Edge(e) if !target.solid && inner_edge(target.brep, e, target.faces)? => {
-                    return Ok(true)
-                }
-                Contact::Edge(e) if point => vec![e],
-                Contact::Vertex(v) if point => {
-                    crate::topology::vertex::edges(target.brep, v, Some(f))?
-                }
-                _ => Vec::new(),
-            };
-            let here = curve.evaluate_point(k, c.t[0])?;
-            for e in edges {
-                if edge_on(k, target.brep, e, here, s, sheet, tol)? {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    if !target.solid {
-        return Ok(false);
-    }
-    // Between where it meets the faces (and its ends) the curve is wholly inside the solid or
-    // wholly outside it: one point of each run says which.
-    let ivl = curve.natural_interval();
-    at.push(ivl.min());
-    at.push(ivl.max());
-    at.sort_by(f64::total_cmp);
-    at.dedup();
-    let zone = brep_zone_tol_3d(k, target.brep, SmallTopoType::NormalSize);
-    let points = at
-        .windows(2)
-        .filter_map(|w| match w {
-            [a, b] if b > a => Some(curve.evaluate_point(k, 0.5 * (a + b))),
-            _ => None,
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let brep: &Brep = target.brep;
-    let mut classifier = BrepClassifier::of_brep(brep);
-    for p in points {
-        let pc = classifier.point_3d_classify(k, p, zone, true)?;
-        if let (PointClassType::Region, Some(EntityRef::Region(r))) =
-            (pc.point_class(), pc.object())
-        {
-            if region_material(classifier.brep(), r)? {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// Whether edge `e` of `b` is used twice or more by `faces` (it joins two of them, or is a seam
-/// of one): inside the sheet they make, not on its rim.
-fn inner_edge(b: &Brep, e: EdgeId, faces: &[FaceId]) -> Result<bool> {
-    let mut uses = 0usize;
-    for eu in crate::topology::edge::edgeuses(b, e, None, None)? {
-        if !crate::topology::edgeuse::p1::is_loop_edgeuse(b, eu)? {
-            continue;
-        }
-        if crate::topology::edgeuse::p1::face(b, eu)?.is_some_and(|f| faces.contains(&f)) {
-            uses += 1;
-        }
-    }
-    Ok(uses >= 2)
-}
-
-/// Whether edge `e` of `b` lies on `s` over its box (within `tol`) beside `at`, the point where a
-/// side meets it, by a one-face sheet on `s` made once ([`curve_lies_on_face`]). Only the
-/// edge's runs next to `at` are asked, one on either side of it (the edge cut in
-/// [`EDGE_RUNS`]): an edge a split by the continued tool made may run on past the box over the
-/// continuation, off `s`, joined into one with the cut's piece on it.
-fn edge_on(
-    k: &mut Kernel,
-    b: &Brep,
-    e: EdgeId,
-    at: Vec3,
-    s: &Surface,
-    sheet: &mut Option<(Brep, FaceId)>,
-    tol: f64,
-) -> Result<bool> {
-    let Some(curve) = crate::topology::edge::curve(b, e)? else {
-        return Ok(false);
-    };
-    let curve = curve.copy(k)?;
-    let interval = crate::topology::edge::interval(b, e)?;
-    let (t0, t1) = (interval.min(), interval.max());
-    if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
-        return Ok(false);
-    }
-    let step = (t1 - t0) / EDGE_RUNS as f64;
-    let mut nearest = (0usize, f64::INFINITY);
-    for i in 0..=EDGE_RUNS {
-        let d = curve.evaluate_point(k, t0 + step * i as f64)?.distance(at);
-        if d < nearest.1 {
-            nearest = (i, d);
-        }
-    }
-    if sheet.is_none() {
-        *sheet = Some(sheet_on(k, s.copy(k)?, tol)?);
-    }
-    let Some((sb, sf)) = sheet.as_mut() else {
-        return Ok(false);
-    };
-    let i = nearest.0;
-    for (a, z) in [
-        (i.checked_sub(1), Some(i)),
-        (Some(i), (i < EDGE_RUNS).then_some(i + 1)),
-    ] {
-        let (Some(a), Some(z)) = (a, z) else { continue };
-        let run = Extent1d::from_min_max(t0 + step * a as f64, t0 + step * z as f64);
-        if curve_lies_on_face(k, sb, *sf, &curve, run, tol)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// `s` continued straight (Ruled) past each side of `sides` until its far side there is
@@ -609,8 +355,10 @@ fn far_side_out(
 
 /// Why the strip of `grown` past `side` is refused for folding inside `region`, or `None`:
 /// every piece whose box meets the region proved regular (`certify_regular` at distance 0:
-/// its normal nowhere zero), cut in halves [`MAX_DEPTH`] times at most; a piece still not
-/// proved is looked into along its rulings for a fold ([`fold_on_rulings`]).
+/// its normal nowhere zero), cut in halves [`MAX_DEPTH`] times at most. The pieces still not
+/// proved are all found before anything is said ([`unproved_span`]), so a distance said is to
+/// the nearest of them, whatever order they were cut in; between the side and the farthest of
+/// them the rulings are looked along for a fold ([`fold_on_rulings`]).
 fn strip_folds(
     k: &Kernel,
     grown: &Surface,
@@ -623,7 +371,9 @@ fn strip_folds(
     let Some(nurb) = net.gw_nurb() else {
         return Ok(Some(NotContinued::NoNet));
     };
-    let mut work = vec![(strip(source, dom, side), 0usize)];
+    let whole = strip(source, dom, side);
+    let mut work = vec![(whole, 0usize)];
+    let mut unproved = Vec::new();
     while let Some((b, depth)) = work.pop() {
         if misses(net, &b, region) {
             continue;
@@ -643,25 +393,64 @@ fn strip_folds(
             }
             continue;
         }
-        let whole = strip(source, dom, side);
-        return fold_on_rulings(k, grown, net, source, &whole, &b, side).map(Some);
+        unproved.push(b);
     }
-    Ok(None)
+    let Some(span) = unproved_span(&unproved, side, side.at(source)) else {
+        return Ok(None);
+    };
+    fold_on_rulings(k, grown, net, source, &whole, span, side).map(Some)
 }
 
-/// A fold of the strip `whole` past `side`, where its piece `piece` is not proved regular: on
-/// [`FOLD_RULINGS`] rulings across the whole strip, each looked along from the side as far as
-/// the piece reaches, the first point where the normal turns against the side's normal there
-/// (bracketed in [`FOLD_STEPS`] steps, then halved), and its distance from the side, the least
-/// on any of them ([`NotContinued::Folds`]); none found, the distance from the side to the
-/// piece ([`NotContinued::NotProvedRegular`]).
+/// Across the strip past `side` (the side at parameter `at`), how far the pieces `unproved`
+/// reach: the parameter where the nearest of them begins and where the farthest ends (`None`
+/// for none). The pieces cover the strip with the proved ones, so every point of the strip
+/// nearer the side than the first is in a piece proved regular or apart from the region.
+fn unproved_span(unproved: &[Extent2d], side: BoxSide, at: f64) -> Option<[f64; 2]> {
+    let mut span: Option<[f64; 2]> = None;
+    for b in unproved {
+        let (s0, s1) = if side.is_u() {
+            (b.u_min(), b.u_max())
+        } else {
+            (b.v_min(), b.v_max())
+        };
+        let (near, far) = if (s0 - at).abs() <= (s1 - at).abs() {
+            (s0, s1)
+        } else {
+            (s1, s0)
+        };
+        span = Some(match span {
+            None => [near, far],
+            Some([n, f]) => [
+                if (near - at).abs() < (n - at).abs() {
+                    near
+                } else {
+                    n
+                },
+                if (far - at).abs() > (f - at).abs() {
+                    far
+                } else {
+                    f
+                },
+            ],
+        });
+    }
+    span
+}
+
+/// A fold of the strip `whole` past `side`, where pieces of it from `span[0]` to `span[1]`
+/// (across the side, [`unproved_span`]) are not proved regular: on [`FOLD_RULINGS`] rulings
+/// across the whole strip, each looked along from the side as far as `span[1]`, the first point
+/// where the normal turns against the side's normal there (bracketed in [`FOLD_STEPS`] steps,
+/// then halved), and its distance from the side, the least on any of them
+/// ([`NotContinued::Folds`]); none found, the distance from the side to `span[0]` on the middle
+/// ruling ([`NotContinued::NotProvedRegular`]).
 fn fold_on_rulings(
     k: &Kernel,
     grown: &Surface,
     net: &BSplineSurface,
     source: &Extent2d,
     whole: &Extent2d,
-    piece: &Extent2d,
+    span: [f64; 2],
     side: BoxSide,
 ) -> Result<NotContinued> {
     let cn = Nurbs::of(net)?;
@@ -681,19 +470,13 @@ fn fold_on_rulings(
         let sv = Vec3::new(sv.x.mid(), sv.y.mid(), sv.z.mid());
         Some(su.cross(sv))
     };
-    // the rulings across the whole strip along the side, so the nearest fold is among them;
-    // each looked along as far as the piece reaches from the side
-    let (t0, t1, s0, s1) = if side.is_u() {
-        (whole.v_min(), whole.v_max(), piece.u_min(), piece.u_max())
+    // the rulings across the whole strip along the side, so the nearest fold is among them
+    let (t0, t1) = if side.is_u() {
+        (whole.v_min(), whole.v_max())
     } else {
-        (whole.u_min(), whole.u_max(), piece.v_min(), piece.v_max())
+        (whole.u_min(), whole.u_max())
     };
-    // the far end of the piece from the side
-    let far = if (s0 - at).abs() > (s1 - at).abs() {
-        s0
-    } else {
-        s1
-    };
+    let [near, far] = span;
     let mut least: Option<f64> = None;
     for i in 0..FOLD_RULINGS {
         let t = t0 + (t1 - t0) * (i as f64) / ((FOLD_RULINGS - 1) as f64);
@@ -728,11 +511,6 @@ fn fold_on_rulings(
     if let Some(d) = least {
         return Ok(NotContinued::Folds(d));
     }
-    let near = if (s0 - at).abs() < (s1 - at).abs() {
-        s0
-    } else {
-        s1
-    };
     let mid = 0.5 * (t0 + t1);
     let p0 = grown.evaluate_point(k, uv(mid, at))?;
     let p = grown.evaluate_point(k, uv(mid, near))?;
@@ -906,5 +684,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.map(|c| c.reach), Err(NotContinued::ClosesToPoint));
+    }
+
+    /// The pieces not proved regular are told from the side by how near they begin, whatever
+    /// order they were found in: past u = 1 (UMax) the nearest begins at 1.1 and the farthest
+    /// ends at 2; before u = 0 (UMin) at −0.4 and −2.
+    #[test]
+    fn the_unproved_span_is_from_the_nearest_piece_to_the_farthest() {
+        let piece = |u0: f64, u1: f64| Extent2d::from_bounds(u0, 0.0, u1, 1.0);
+        assert_eq!(
+            unproved_span(&[piece(1.5, 2.0), piece(1.1, 1.2)], BoxSide::UMax, 1.0),
+            Some([1.1, 2.0])
+        );
+        assert_eq!(
+            unproved_span(&[piece(-0.5, -0.4), piece(-2.0, -1.5)], BoxSide::UMin, 0.0),
+            Some([-0.4, -2.0])
+        );
+        assert_eq!(unproved_span(&[], BoxSide::UMax, 1.0), None);
+    }
+
+    /// A rational net whose end weights differ in ratio (1 and 2 on its two columns) continued
+    /// past u = 1 a short way, into a region up to y = 2 (the rulings leave (1, 1, v) along
+    /// (0.5, 1, v(v − 1)/(1 + v)), and meet only about 3.35 on): over the source's box the result
+    /// is the source within the bound it says, and that bound is within a quarter of the
+    /// tolerance.
+    #[test]
+    fn over_its_own_box_a_continued_rational_net_is_within_the_bound_it_says() {
+        let p = |x: f64, y: f64, z: f64, w: f64| CPoint::new(x, y, z, w);
+        let rows = vec![
+            vec![p(0.0, 0.0, 0.0, 1.0), p(0.0, 0.0, 1.0, 1.0)],
+            vec![p(0.5, 0.0, 0.0, 1.0), p(1.0, 0.0, 2.0, 2.0)],
+            vec![p(1.0, 1.0, 0.0, 1.0), p(1.0, 1.0, 1.0, 1.0)],
+        ];
+        let n = Net::new(
+            rows,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let s = Surface::from(BSplineSurface::from_gw_nurb(&n));
+        let kk = k();
+        let tol = 1e-6;
+        let c = continued_across(
+            &kk,
+            &s,
+            &[BoxSide::UMax],
+            &region([0.0, 0.0, 0.0], [1.5, 2.0, 1.0]),
+            tol,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(c.source <= 0.25 * tol, "{}", c.source);
+        assert!(c.reach[1].is_some());
+        for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            for v in [0.0, 0.3, 0.5, 0.9, 1.0] {
+                let uv = Point2::new(u, v);
+                let was = s.evaluate_point(&kk, uv).unwrap();
+                let now = c.surface.evaluate_point(&kk, uv).unwrap();
+                assert!(was.distance(now) <= c.source, "{u} {v}: {was:?} {now:?}");
+            }
+        }
     }
 }
