@@ -1651,9 +1651,11 @@ impl<'s> SurfaceIntersector<'s> {
                     lift(b.uv_pos(srf)),
                     lift_d(b.uv_deriv(srf)),
                 ];
-                // A periodic chart is a topological boundary, not a modelling
-                // tolerance band. Refine a Hermite span whose control hull leaves
-                // the period even when its clamped samples pass the distance test.
+                // Refine a Hermite span whose control hull leaves the periodic
+                // chart even when its clamped samples pass the distance test.
+                // Use the same parameter rounding slack as trace_curve_with's
+                // check_in_domains: an endpoint on a seam can put its adjacent
+                // control just outside by rounding, regardless of step length.
                 // This is the same Bezier construction that flush_curve publishes.
                 let controls = [uv[0], uv[0] + uv[1] / 3.0, uv[2] - uv[3] / 3.0, uv[2]];
                 let (Some(domain), Some(&closed_u), Some(&closed_v)) = (
@@ -1664,7 +1666,10 @@ impl<'s> SurfaceIntersector<'s> {
                     return false;
                 };
                 let (lo, hi) = (domain.min(), domain.max());
-                let inside = |value: f64, low: f64, high: f64| value >= low && value <= high;
+                let uv_tol = EFF_ZERO * (1.0 + domain.max_dimension());
+                let inside = |value: f64, low: f64, high: f64| {
+                    value >= low - uv_tol && value <= high + uv_tol
+                };
                 let endpoints_u = inside(uv[0].x, lo.x, hi.x) && inside(uv[2].x, lo.x, hi.x);
                 let endpoints_v = inside(uv[0].y, lo.y, hi.y) && inside(uv[2].y, lo.y, hi.y);
                 if (closed_u && endpoints_u && controls.iter().any(|p| !inside(p.x, lo.x, hi.x)))
