@@ -502,10 +502,13 @@ fn rib_tool(
     let chord = (b - a).normalized().ok_or_else(|| DocError::Invalid("a closed or zero-length rib curve".into()))?;
     let tol = 1e-7 * (1.0 + reach);
     let normal = ss.plane.normal();
-    // Whether `q`, moved `off` along the sketch normal (across the wall's thickness), is in a body.
+    // Whether `q`, moved `off` along the sketch normal (across the wall's thickness), is in a body:
+    // the bodies' meshes' own answer, each ray testing only the triangles whose boxes it may meet,
+    // not every triangle of every body for every point (#28136).
+    let insides: Vec<_> = meshes.iter().map(|m| m.inside_index()).collect();
     let inside = |q: Vec2, off: f64| {
         let w = ss.plane.to_world(q) + normal * off;
-        meshes.iter().any(|m| m.contains(w))
+        insides.iter().any(|m| m.contains(w))
     };
     // Where the body begins and ends again from `q` along `d` (a unit direction in the plane),
     // up to `limit`: the ray's crossings of the bodies' surfaces, with the first beyond `limit`,
@@ -1705,6 +1708,15 @@ pub(super) fn replay_sheet_fold(
 }
 
 impl Document {
+    /// The rule of the sheet an edge flange on `edges` would stand on, found as its build finds
+    /// the sheet: the named `body`, else the sheet with a free edge at the first pick, in
+    /// `component`. `None` where the build finds no sheet either (it says why).
+    pub fn flange_sheet_rule(&self, st: &ModelState, body: Option<&str>, edges: &[crate::FlangeEdge], component: u64) -> Option<String> {
+        let body = body.map(|b| crate::BodyName(b.to_owned()));
+        let at = surface_sheet_at(self, st, &body, None, edges.first().map(|e| e.point.0), component)?;
+        st.surface_sheets.get(at).map(|sheet| sheet.rule.clone())
+    }
+
     /// The gap Recognize reads from body `mb` for a rule `rule` made from it (#24293): the widest
     /// gap its flanges stand apart at their closed corners that cuts none of them back, where that
     /// is less than the rule's own (see [`crate::recognized_gap`]).
@@ -1814,6 +1826,8 @@ fn rebuild_surface_sheet(st: &mut ModelState, i: usize) -> Result<()> {
     // What the body's faces were made for, as the sheet last built it.
     let prev = std::mem::take(&mut sk.parts);
     let solid = sk.build()?;
+    // Built from the sheet, the body is at the sheet's size again.
+    sk.scaled = None;
     let b = st.bodies.iter_mut().find(|b| b.name == sk.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", sk.body)))?;
     let lineage = crate::lineage::SheetBefore::of(b, &prev).and_then(|before| crate::lineage::sheet_lineage(Some(before), &sk, &solid));
     replace_traced_sheet_body(b, solid, lineage, &sk.frames);
@@ -2287,6 +2301,7 @@ pub(super) fn sheet_eval(
             if !corners.is_empty() {
                 let prev = std::mem::take(&mut sk.parts);
                 let solid = sk.build()?;
+                sk.scaled = None;
                 let mut built = st.body(&before.body).cloned().ok_or_else(|| DocError::reselect(&before.body))?;
                 let depth = built.names.depth().unwrap_or(0).saturating_add(1);
                 let lineage =

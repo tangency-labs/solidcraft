@@ -10043,9 +10043,9 @@ fn issue_13911_rails(
 }
 
 /// #13911: chamfers and rounds of the inner top outline of the issue's phone case build at
-/// every size from 0.05 to 1, and each result passes `CheckLevel::All` but for the one failure
-/// the input body already has (a cylinder's generator-line scale off by 4.1e-11 against
-/// 2e-12, untouched by the blend). From 0.34 they failed with status 1001: the near-straight
+/// every size from 0.05 to 1, and each result passes `CheckLevel::All` (the cylinder
+/// generator-line scale rounding that previously failed `Test #5` on record load is now
+/// normalised in `AnalyticSupport::on_form`, #32347). From 0.34 they failed with status 1001: the near-straight
 /// arc-to-spline corners were mitred (#16627's bound), and two rails crossing 3.4e-3 degrees
 /// apart do not meet. There the Join's section lies over the second blend, 1.8e-9 times the
 /// size off it (`blend_corner::join_gap`), so the corners join.
@@ -10064,13 +10064,7 @@ fn the_inner_top_outline_of_13911_chamfers_and_rounds_at_every_size() {
     solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
     let (input, _) = issue_13911_body();
     let before = input.check(CheckLevel::All).unwrap();
-    let known = before.to_string();
-    assert!(
-        !before.is_valid()
-            && known.contains("SmCone::Test #5")
-            && known.contains("[owner SmCylinder]"),
-        "{known}"
-    );
+    assert!(before.is_valid(), "{before}");
     // the loop, picked natively at the issue's points (the record's edges, independently)
     let picks: Vec<usize> = [
         [34.215, 7.4e-12, 9.41],
@@ -10119,7 +10113,7 @@ fn the_inner_top_outline_of_13911_chamfers_and_rounds_at_every_size() {
             )
             .unwrap_or_else(|e| panic!("{what}: {e:?}"));
             let report = b.check(CheckLevel::All).unwrap();
-            assert_eq!(report.to_string(), known, "{what}");
+            assert!(report.is_valid(), "{what}: {report}");
             // on the vertical walls under the plane, the section reaches `size` along each face
             let [top, wall] = issue_13911_rails(&input, &picks, &b, size, size);
             let slack = 2.0 * 17.0 * xsect;
@@ -10923,6 +10917,72 @@ fn a_round_overflowing_a_split_flange_s_tab_top_leaves_the_bends_on_their_surfac
             );
         }
     }
+}
+
+/// A round wider than a thin disc's side rolling past (`EdgeOverflow::RollPast`): R2 on the top
+/// rim of a disc r 23, h 1.5 rolls past the side onto the bottom face and takes the side off
+/// whole, its bottom circle with it. Tilted off the world axes (turned 0.5 rad about the line
+/// square to where its circles start, so the bottom circle's start, where the trim samples it,
+/// is its lowest point), that circle lies outside the axis-aligned box of the round's edges by
+/// 0.0635 sin 0.5; the round still cuts the side face, so it is the round's own to take and the
+/// round builds, to its closed form. The round's centre circle has radius a = r - rf = 21 and
+/// lies rf - h = 0.5 below the bottom face; with u the height above it (0.5 to 2) the body keeps
+/// rho <= a + s(u) past a, s = sqrt(rf² - u²): V = pi a² h + pi (2 a S1 + S2),
+/// S1 = [u s / 2 + rf² / 2 asin(u / rf)], S2 = [rf² u - u³ / 3], both from 0.5 to 2.
+#[test]
+fn rolling_past_the_side_of_a_thin_tilted_disc_takes_the_side_off_whole() {
+    rig_fixes();
+    let (r, h, rf, tilt) = (23.0, 1.5, 2.0, 0.5_f64);
+    let a = r - rf;
+    let (u0, u1) = (rf - h, rf);
+    let s1 = |u: f64| 0.5 * u * (rf * rf - u * u).sqrt() + 0.5 * rf * rf * det::asin(u / rf);
+    let s2 = |u: f64| rf * rf * u - u * u * u / 3.0;
+    let want = PI * a * a * h + PI * (2.0 * a * (s1(u1) - s1(u0)) + (s2(u1) - s2(u0)));
+    let b = make_cylinder([0.0; 3], r, h).unwrap();
+    // where the bottom circle starts: its vertex, d the way to it from the axis
+    let (rec, _) = b.to_record().unwrap();
+    let start = rec
+        .edges
+        .iter()
+        .find_map(|e| match &e.curve {
+            solidcore_record::brep::Curve::Circle { frame, .. } if frame.origin[2].abs() < 1e-9 => {
+                Some(rec.vertices[e.vertices[0] as usize].point)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let d = Vec3::new(start[0], start[1], 0.0) * (1.0 / r);
+    // turned about k = z × d: d goes down to d cos t - z sin t (Rodrigues), k stays
+    let k = Vec3::new(0.0, 0.0, 1.0).cross(d);
+    let turn = |v: Vec3| {
+        v * det::cos(tilt) + k.cross(v) * det::sin(tilt) + k * (k.dot(v) * (1.0 - det::cos(tilt)))
+    };
+    let row = |v: Vec3| [v.x, v.y, v.z, 0.0];
+    b.transform(&[
+        row(turn(Vec3::new(1.0, 0.0, 0.0))),
+        row(turn(Vec3::new(0.0, 1.0, 0.0))),
+        row(turn(Vec3::new(0.0, 0.0, 1.0))),
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let (rec, _) = b.to_record().unwrap();
+    assert!(
+        rec.vertices
+            .iter()
+            .any(|v| (v.point[2] + r * det::sin(tilt)).abs() < 1e-9),
+        "the bottom circle's start is its lowest point"
+    );
+    // the top rim, a quarter turn from its start (off the seam's vertex)
+    let rim = k * r + turn(Vec3::new(0.0, 0.0, h));
+    let e = edge_at(&b, [rim.x, rim.y, rim.z]);
+    let rolling = BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..BlendOptions::default()
+    };
+    blend_with(&b, Blend::Round, &[e], &[rf], &[], Corners::Filled, rolling)
+        .unwrap_or_else(|e| panic!("the tilted disc's rim does not round: {e:?}"));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert!(rel(volume(&b), want) < 1e-6, "{} vs {want}", volume(&b));
 }
 
 /// #17616 rolling past (`EdgeOverflow::RollPast`, how fillets saved before #30466 build): the
@@ -14858,6 +14918,134 @@ fn a_boss_round_touching_the_pocket_floor_round_builds_on_every_side() {
             "{case}: {actual} != {expected}"
         );
     }
+}
+
+/// #32171: a pocket (a ball, a countersink, a hole 8 deep) whose rim touches a plate's side
+/// edge at one point, and a dome whose foot touches the foot of a wall there, are refused at
+/// every one of the four sides when the touching edges are rounded, at every size of the
+/// report: the face between them closes to a point. The tangent chain runs from the rim on to
+/// the side edge, so all four edges at the touch are blended. On the sides facing Y the corner
+/// was built between the rounds' crossings to either side of the touch and folded back over
+/// both rounds (ball 5, round 1: 12.6296 taken off where the two rounds together are 12.5235).
+#[test]
+fn a_round_of_a_rim_touching_another_edge_is_refused_on_every_side() {
+    use solidcore_ops::{boolean::boolean, make_sphere, BooleanOp};
+    // name, rounds, body, a point of the rim, the touch
+    type Case<'a> = (&'a str, &'a [f64], Body, [f64; 3], [f64; 3]);
+    all_fixes();
+    // the side the touch is at, and the wall over the plate 5 from its middle on that side
+    let sides = [
+        ((1.0, 0.0), [5.0, -20.0, 20.0], [15.0, 40.0, 10.0]),
+        ((-1.0, 0.0), [-20.0, -20.0, 20.0], [15.0, 40.0, 10.0]),
+        ((0.0, 1.0), [-20.0, 5.0, 20.0], [40.0, 15.0, 10.0]),
+        ((0.0, -1.0), [-20.0, -20.0, 20.0], [40.0, 15.0, 10.0]),
+    ];
+    let mut wrong = Vec::new();
+    for ((dx, dy), corner, extent) in sides {
+        let at = |d: f64, z: f64| [d * dx, d * dy, z];
+        let plate = || make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+        let cut = |tool: Body| {
+            boolean(plate(), tool, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let join = |a: Body, b: Body| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+        let walled = join(plate(), make_box(corner, extent).unwrap());
+        let ball = |r: f64| cut(make_sphere(at(20.0 - r, 20.0), r).unwrap());
+        let cases: [Case; 6] = [
+            (
+                "ball 5",
+                &[0.2, 0.5, 1.0, 2.0, 3.0],
+                ball(5.0),
+                at(10.0, 20.0),
+                at(20.0, 20.0),
+            ),
+            (
+                "ball 8",
+                &[1.0, 3.0],
+                ball(8.0),
+                at(4.0, 20.0),
+                at(20.0, 20.0),
+            ),
+            ("ball 3", &[1.0], ball(3.0), at(14.0, 20.0), at(20.0, 20.0)),
+            (
+                "countersink",
+                &[1.0, 3.0],
+                cut(make_cone(at(15.0, 12.0), 3.0, 5.0, 8.0).unwrap()),
+                at(10.0, 20.0),
+                at(20.0, 20.0),
+            ),
+            (
+                "hole",
+                &[1.0],
+                cut(make_cylinder(at(15.0, 12.0), 5.0, 8.0).unwrap()),
+                at(10.0, 20.0),
+                at(20.0, 20.0),
+            ),
+            (
+                "dome",
+                &[1.0],
+                join(walled, make_sphere([0.0, 0.0, 20.0], 5.0).unwrap()),
+                at(-5.0, 20.0),
+                at(5.0, 20.0),
+            ),
+        ];
+        for (name, rounds, body, rim, touch) in cases {
+            let rim = edge_at(&body, rim);
+            let chain = tangent_chain(&body, None, &[rim], &[], HALF_DEGREE)
+                .unwrap()
+                .members;
+            for &size in rounds {
+                let case = format!("{name} at ({dx}, {dy}), round {size}");
+                match blend(&body, Blend::Round, &chain, &[size], &[], Corners::Filled) {
+                    Err(Error::FaceClosesToPoint { at: Some(p) }) => {
+                        let off = p.iter().zip(touch).map(|(a, b)| (a - b).abs());
+                        if off.fold(0.0, f64::max) > 0.05 {
+                            wrong.push(format!("{case}: refused at {p:?}"));
+                        }
+                    }
+                    // the rim's own seam vertex is the touch at +x: no corner is made there, with
+                    // or without the narrowing face noted
+                    Err(_) if dx > 0.5 => {}
+                    Err(e) => wrong.push(format!("{case}: refused as {e:?}")),
+                    Ok(_) => wrong.push(format!("{case}: built, {}", volume(&body))),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The session's note of the vertex no corner is made at keeps why (#32171): the rounds beside
+/// each other there leave along one tangent, the top face closing to a point between them.
+#[test]
+fn the_corner_refused_where_a_rim_touches_the_side_edge_names_its_cause() {
+    use solidcore::blend::fillet_executive::session::FilletSession;
+    use solidcore::error::blend::{BlendFailure, CornerStep};
+    use solidcore_ops::{boolean::boolean, make_sphere, BooleanOp};
+    all_fixes();
+    let plate = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+    let ball = make_sphere([0.0, 15.0, 20.0], 5.0).unwrap();
+    let body = boolean(plate, ball, BooleanOp::Subtract).unwrap().unwrap();
+    let rim = edge_at(&body, [0.0, 10.0, 20.0]);
+    let chain = tangent_chain(&body, None, &[rim], &[], HALF_DEGREE)
+        .unwrap()
+        .members;
+    let (mut k, mut brep) = kernel_copy(&body);
+    let chain: Vec<EdgeId> = chain.iter().map(|&i| brep.edge_list()[i]).collect();
+    let mut session = FilletSession::new(&mut k, &mut brep).unwrap();
+    session
+        .prepare_constant_radius_edges(&mut k, &chain, 1.0, 1, 1, 1.0)
+        .unwrap();
+    let _ = session.create_corners(&k, None);
+    let cause = session.error_info().unsupported_corner_cause();
+    assert_eq!(
+        cause.and_then(|c| c.blend_failure()),
+        Some(&BlendFailure::CornerUnbuildable(
+            CornerStep::EndFaceMitreEdgesTurnBack
+        )),
+        "{cause:?}"
+    );
 }
 
 #[test]
