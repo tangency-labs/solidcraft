@@ -1302,8 +1302,9 @@ pub fn hidden_lines_on(
 /// screen box is apart from every wanted one's). The lines drawn are the same as in the whole
 /// drawing, in the same order: each is cut where any curve of the scene crosses it, classified by
 /// rays against every face, and covered by any coincident line. What is left out is the work only
-/// the other lines needed: their crossings with each other, their classification (but for curves
-/// near enough to a drawn one to cover it), and their coverage.
+/// the other lines needed: tracing and sampling their curves whose screen boxes meet no wanted
+/// placement's (silhouettes per face), their crossings with each other, their classification (but
+/// for curves near enough to a drawn one to cover it), and their coverage.
 ///
 /// # Errors
 /// As [`hidden_lines`], and a `lines_of` that is neither empty nor one flag per placement.
@@ -1340,7 +1341,16 @@ pub fn hidden_lines_of_on(
     // A placement whose lines are not wanted and whose screen box is apart from every wanted
     // one's can neither cut, hide on screen nor cover a wanted line: its curves are not traced.
     // Its faces still hide what is behind them (rays test every placement).
-    let apart = apart_placements(lines_of, &ctx);
+    let wanted_boxes = WantedBoxes::new(lines_of, &ctx);
+    let wanted_at = |i: usize| lines_of.get(i) != Some(&false);
+    let apart: Vec<bool> = ctx
+        .boxes
+        .iter()
+        .enumerate()
+        .map(|(i, (lo, hi, _))| {
+            !wanted_at(i) && wanted_boxes.as_ref().is_some_and(|w| !w.meet(*lo, *hi))
+        })
+        .collect();
     let mut stats = Stats::default();
     let mut unsupported = Vec::new();
     let clock = Clock::start();
@@ -1369,23 +1379,45 @@ pub fn hidden_lines_of_on(
         let dl = p.local_dir(view.d);
         (p.body, dl.x.to_bits(), dl.y.to_bits(), dl.z.to_bits())
     };
-    let mut uses: std::collections::BTreeMap<(usize, u64, u64, u64), usize> =
+    // Per tracing, how many placements share it and the faces whose silhouettes are needed: all
+    // of them (`None`) when one of its placements' lines are wanted, else those whose screen box
+    // meets a wanted placement's under one of its placements.
+    type Uses = (usize, Option<Vec<bool>>);
+    let mut uses: std::collections::BTreeMap<(usize, u64, u64, u64), Uses> =
         std::collections::BTreeMap::new();
-    for (p, _) in scene.iter().zip(&apart).filter(|(_, apart)| !**apart) {
-        *uses.entry(key(p)).or_insert(0) += 1;
+    for (pi, p) in scene.iter().enumerate() {
+        if apart.get(pi) == Some(&true) {
+            continue;
+        }
+        let entry = uses.entry(key(p)).or_insert_with(|| (0, Some(Vec::new())));
+        entry.0 += 1;
+        match (&wanted_boxes, &mut entry.1, defs.get(p.body)) {
+            (Some(boxes), Some(faces), Some(def)) if !wanted_at(pi) => {
+                faces.resize(def.faces.len(), false);
+                for (slot, f) in faces.iter_mut().zip(&def.faces) {
+                    if !*slot {
+                        let (lo, hi) = WantedBoxes::screen(f.lo, f.hi, p, view);
+                        *slot = boxes.meet(lo, hi);
+                    }
+                }
+            }
+            (_, faces, _) => *faces = None,
+        }
     }
     let uses: Vec<_> = uses.into_iter().collect();
     // The curves each tracing adds, once per placement sharing it, are counted as they are
     // found, so the budget holds while the workers trace.
     let curves = AtomicUsize::new(edge_tracks);
     let parallel_sets = uses.len() < 2;
-    let traced = ctx.map(&uses, 1, |&((body, x, y, z), placements)| {
-        let Some(def) = defs.get(body) else {
+    let traced = ctx.map(&uses, 1, |((body, x, y, z), (placements, faces))| {
+        let placements = *placements;
+        let Some(def) = defs.get(*body) else {
             return Ok(None);
         };
         let sets = body_silhouettes(
             def,
-            Vec3::new(f64::from_bits(x), f64::from_bits(y), f64::from_bits(z)),
+            Vec3::new(f64::from_bits(*x), f64::from_bits(*y), f64::from_bits(*z)),
+            faces.as_deref(),
             opts,
             &ctx,
             parallel_sets,
@@ -1524,7 +1556,21 @@ pub fn hidden_lines_of_on(
     }
     stats.tracks = tracks.len();
     // 2. Screen samples.
-    let sampled = ctx.map(&tracks, 16, |t| screen_samples(t, &ctx))?;
+    // An unwanted curve whose own screen box meets no wanted placement's is left unsampled: with
+    // no chords it crosses, covers and is classified against nothing.
+    let sampled = ctx.map(&tracks, 16, |t| {
+        if let Some(boxes) = &wanted_boxes {
+            if !wanted_at(t.placement) {
+                if let Some(p) = scene.get(t.placement) {
+                    let (lo, hi) = screen_box(t.c3(), t.range, p, view);
+                    if !boxes.meet(lo, hi) {
+                        return Ok((Vec::new(), Vec::new()));
+                    }
+                }
+            }
+        }
+        screen_samples(t, &ctx)
+    })?;
     for (t, (samples, sags)) in tracks.iter_mut().zip(sampled) {
         t.samples = samples;
         t.sags = sags;
@@ -1726,7 +1772,7 @@ pub fn silhouettes_on(
     let Some(placed) = local.first() else {
         return Ok(Vec::new());
     };
-    let sets = body_silhouettes(def, placed.local_dir(view.d), opts, &ctx, true)?;
+    let sets = body_silhouettes(def, placed.local_dir(view.d), None, opts, &ctx, true)?;
     let mut tracks = Vec::new();
     for (face, _, bound, sils) in &sets {
         for s in sils {
@@ -1829,6 +1875,7 @@ pub fn silhouettes_on(
 fn body_silhouettes(
     def: &Prepared,
     dl: Vec3,
+    needed: Option<&[bool]>,
     opts: &Options,
     ctx: &Ctx,
     parallel: bool,
@@ -1867,7 +1914,14 @@ fn body_silhouettes(
             .or_default()
             .push(fi);
     }
-    let sets: Vec<(usize, Vec<usize>)> = sets.into_iter().collect();
+    // A set is traced whole when any of its faces is `needed` (all are when that is `None`), so
+    // its curves are the same.
+    let sets: Vec<(usize, Vec<usize>)> = sets
+        .into_iter()
+        .filter(|(_, members)| {
+            needed.is_none_or(|n| members.iter().any(|j| n.get(*j) == Some(&true)))
+        })
+        .collect();
     let trace_set = |(fi, members): &(usize, Vec<usize>)| -> Result<Option<(usize, f64, f64, Vec<silhouette::Sil>)>, HlrError> {
         let Some(f) = def.faces.get(*fi) else {
             return Ok(None);
@@ -3972,32 +4026,52 @@ fn crossings_past_of(
     Ok((count, tests))
 }
 
-/// Per placement, whether its lines are not wanted (`lines_of`, empty wanting every one) and its
-/// screen box, grown by 1e-4 of the scene, overlaps no wanted placement's: its curves would cross
-/// and cover none of theirs, so none needs tracing.
-fn apart_placements(lines_of: &[bool], ctx: &Ctx) -> Vec<bool> {
-    let wanted = |i: usize| lines_of.get(i) != Some(&false);
-    if lines_of.iter().all(|w| *w) {
-        return vec![false; ctx.boxes.len()];
-    }
-    let grow = 1e-4 * ctx.scale;
-    let boxes: Vec<([f64; 2], [f64; 2])> = ctx
-        .boxes
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| wanted(*i))
-        .map(|(_, (lo, hi, _))| ([lo[0] - grow, lo[1] - grow], [hi[0] + grow, hi[1] + grow]))
-        .collect();
-    ctx.boxes
-        .iter()
-        .enumerate()
-        .map(|(i, (lo, hi, _))| {
-            !wanted(i)
-                && !boxes.iter().any(|(wlo, whi)| {
-                    lo[0] <= whi[0] && wlo[0] <= hi[0] && lo[1] <= whi[1] && wlo[1] <= hi[1]
+/// The screen boxes of the placements whose lines are wanted, each grown by 1e-4 of the scene:
+/// a curve of another placement whose own screen box meets none of them can neither cross nor
+/// cover a wanted line, so it needs no tracing, sampling or classifying. `None` when every
+/// placement's lines are wanted (`lines_of` empty or all set).
+struct WantedBoxes(Vec<([f64; 2], [f64; 2])>);
+
+impl WantedBoxes {
+    fn new(lines_of: &[bool], ctx: &Ctx) -> Option<WantedBoxes> {
+        if lines_of.iter().all(|w| *w) {
+            return None;
+        }
+        let grow = 1e-4 * ctx.scale;
+        Some(WantedBoxes(
+            ctx.boxes
+                .iter()
+                .zip(lines_of)
+                .filter(|(_, w)| **w)
+                .map(|((lo, hi, _), _)| {
+                    ([lo[0] - grow, lo[1] - grow], [hi[0] + grow, hi[1] + grow])
                 })
+                .collect(),
+        ))
+    }
+
+    /// Whether the screen box `lo`..`hi` meets a wanted placement's.
+    fn meet(&self, lo: [f64; 2], hi: [f64; 2]) -> bool {
+        self.0.iter().any(|(wlo, whi)| {
+            lo[0] <= whi[0] && wlo[0] <= hi[0] && lo[1] <= whi[1] && wlo[1] <= hi[1]
         })
-        .collect()
+    }
+
+    /// The screen box of the box `lo`..`hi` placed by `p`.
+    fn screen(lo: Vec3, hi: Vec3, p: &Placement, view: &View) -> ([f64; 2], [f64; 2]) {
+        let (mut slo, mut shi) = ([f64::MAX; 2], [f64::MIN; 2]);
+        for k in 0..8 {
+            let c = Vec3::new(
+                if k & 1 == 0 { lo.x } else { hi.x },
+                if k & 2 == 0 { lo.y } else { hi.y },
+                if k & 4 == 0 { lo.z } else { hi.z },
+            );
+            let s = view.screen(p.apply(c));
+            slo = [slo[0].min(s[0]), slo[1].min(s[1])];
+            shi = [shi[0].max(s[0]), shi[1].max(s[1])];
+        }
+        (slo, shi)
+    }
 }
 
 /// Which tracks the drawing needs cut and classified: the `wanted` ones, and the others that

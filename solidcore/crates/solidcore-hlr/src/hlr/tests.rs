@@ -7011,7 +7011,7 @@ fn long_items_poll_cancellation_inside_them() {
     .unwrap();
     let ctx = context(&[], &[], &view, &o, &never).unwrap();
     assert_eq!(
-        body_silhouettes(&two, view.d, &o, &ctx, false)
+        body_silhouettes(&two, view.d, None, &o, &ctx, false)
             .unwrap()
             .len(),
         2
@@ -7020,7 +7020,7 @@ fn long_items_poll_cancellation_inside_them() {
     let second = || polls.fetch_add(1, Ordering::Relaxed) >= 1;
     let ctx = context(&[], &[], &view, &o, &second).unwrap();
     assert!(matches!(
-        body_silhouettes(&two, view.d, &o, &ctx, false),
+        body_silhouettes(&two, view.d, None, &o, &ctx, false),
         Err(HlrError::Cancelled)
     ));
     // One surface in two faces: it asks again before each face its curves are trimmed to, and
@@ -7033,7 +7033,7 @@ fn long_items_poll_cancellation_inside_them() {
     };
     let ctx = context(&[], &[], &view, &o, &counting).unwrap();
     assert_eq!(
-        body_silhouettes(&halves, view.d, &o, &ctx, false)
+        body_silhouettes(&halves, view.d, None, &o, &ctx, false)
             .unwrap()
             .len(),
         1
@@ -7043,7 +7043,7 @@ fn long_items_poll_cancellation_inside_them() {
     let once = || polls.fetch_add(1, Ordering::Relaxed) == 1;
     let ctx = context(&[], &[], &view, &o, &once).unwrap();
     assert!(matches!(
-        body_silhouettes(&halves, view.d, &o, &ctx, false),
+        body_silhouettes(&halves, view.d, None, &o, &ctx, false),
         Err(HlrError::Cancelled)
     ));
     // Many faces: forming the sets asks too, before any surface is traced.
@@ -7057,7 +7057,7 @@ fn long_items_poll_cancellation_inside_them() {
     let boxes = prepare(&Brep { shells }, &o).unwrap();
     let ctx = context(&[], &[], &view, &o, &|| true).unwrap();
     assert!(matches!(
-        body_silhouettes(&boxes, view.d, &o, &ctx, false),
+        body_silhouettes(&boxes, view.d, None, &o, &ctx, false),
         Err(HlrError::Cancelled)
     ));
     // One chord across the boxes of many left-out faces: it asks every 1024 boxes.
