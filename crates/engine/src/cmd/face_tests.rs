@@ -664,6 +664,7 @@ fn transform_face_raises_one_named_cap_and_survives_undo_redo_and_reopen() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn transform_face_noop_on_a_fillet_reopens_from_the_saved_model() {
     let mut s = Session::default();
@@ -723,6 +724,7 @@ fn annular_boss(s: &mut Session) {
     run(s, "solid.cylinder", json!({"base": [0, 0, -6], "radius": 1.75, "height": 17, "operation": "cut"}));
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn offset_face_near_annular_rims_keeps_the_end_face_name_and_body() {
     let mut s = Session::default();
@@ -754,6 +756,7 @@ fn offset_face_near_annular_rims_keeps_the_end_face_name_and_body() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn offset_face_refuses_a_point_far_from_the_annular_end_but_takes_one_just_off_it() {
     let mut s = Session::default();
@@ -1823,10 +1826,12 @@ pub(super) fn count_body_scan() {
     BODY_SCANS.with(|c| c.set(c.get() + 1));
 }
 
-type PickKey = Result<Option<(u32, u64, String)>, Vec<String>>;
+type PickKey = Result<Option<(u32, String)>, Vec<String>>;
 
-/// `face_at_state` before the box test, as it was: every kept body's triangles are read.
-fn face_at_before(st: &solidcraft_doc::ModelState, p: Pt, only: Option<&str>) -> PickKey {
+/// `face_at_state` as it was, on the display mesh: every kept body's triangles are read. Only the
+/// face and body it picks are compared, on bodies whose faces the mesh holds exactly (boxes) or
+/// at a sphere's pole, where a mesh vertex lies on the sphere: its distances were the mesh's.
+fn face_at_on_mesh(st: &solidcraft_doc::ModelState, p: Pt, only: Option<&str>) -> PickKey {
     let mut best: Option<(u32, f64, String)> = None;
     let mut tied: Vec<String> = Vec::new();
     for b in st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)) {
@@ -1834,7 +1839,7 @@ fn face_at_before(st: &solidcraft_doc::ModelState, p: Pt, only: Option<&str>) ->
         let mut near: Option<(u32, f64)> = None;
         for (t, f) in m.triangles.iter().zip(&m.tri_face) {
             let Some([a, bb, c]) = m.tri(t) else { continue };
-            let d = super::point_triangle_dist(p, a, bb, c);
+            let d = crate::cmd::mesh::point_triangle_dist(p, a, bb, c);
             if near.is_none_or(|(_, nd)| d < nd) {
                 near = Some((*f, d));
             }
@@ -1850,22 +1855,28 @@ fn face_at_before(st: &solidcraft_doc::ModelState, p: Pt, only: Option<&str>) ->
     }
     match best {
         Some(b) if !tied.is_empty() => Err(std::iter::once(b.2).chain(tied).collect()),
-        b => Ok(b.map(|(f, d, n)| (f, d.to_bits(), n))),
+        b => Ok(b.map(|(f, _, n)| (f, n))),
     }
 }
 
-/// Asserts `face_at_state` answers as `face_at_before` does (the same face, distance bits, body
-/// names and order, or the same error); returns the bodies it read and the bodies kept.
-fn same_pick(st: &solidcraft_doc::ModelState, p: Pt, only: Option<&str>) -> (usize, usize) {
+/// Asserts `face_at_state` picks the face and body the mesh picked (or names the same bodies for a
+/// shared pick), at the exact distance `want` (worked out by hand; ignored for a shared pick);
+/// returns the bodies it measured and the bodies kept.
+fn same_pick(st: &solidcraft_doc::ModelState, p: Pt, only: Option<&str>, want: f64) -> (usize, usize) {
     BODY_SCANS.with(|c| c.set(0));
-    let now: PickKey = super::face_at_state(st, p, only).map(|o| o.map(|(_, f, d, n)| (f, d.to_bits(), n)));
+    let hit = super::face_at_state(st, p, only);
     let read = BODY_SCANS.with(std::cell::Cell::get);
-    assert_eq!(now, face_at_before(st, p, only), "{p:?} only {only:?}");
+    if let Ok(Some(h)) = &hit {
+        assert!((h.distance - want).abs() <= 1e-9, "{p:?}: {} from the face, not {want}", h.distance);
+    }
+    let now: PickKey = hit.map(|o| o.map(|h| (h.face, h.body)));
+    assert_eq!(now, face_at_on_mesh(st, p, only), "{p:?} only {only:?}");
     (read, st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)).count())
 }
 
-/// A body far from the pick is not read: a block and 30 spheres, one pick on the block, in the
-/// air, on a sphere, at 1e7 (every box nearer than the last) and NaN, all answered as before.
+/// A body far from the pick is not measured: a block (40 × 30 × 20 from the origin) and 30 spheres
+/// of radius 2 centred at (100 + 10i, 15, 10). One pick on the block, in the air, on a sphere,
+/// at 1e7 and NaN.
 #[test]
 fn a_face_pick_reads_only_the_bodies_its_box_can_reach() {
     let mut s = Session::default();
@@ -1875,13 +1886,19 @@ fn a_face_pick_reads_only_the_bodies_its_box_can_reach() {
         run(&mut s, "solid.sphere", json!({"radius": 2, "center": centre, "operation": "new", "body_name": name}));
     }
     let st = s.model.state();
-    assert_eq!(same_pick(&st, Pt::new(20.0, 15.0, 20.0), None), (1, 31), "on the block");
-    assert_eq!(same_pick(&st, Pt::new(20.0, 15.0, 60.0), None), (1, 31), "in the air");
-    let (read, _) = same_pick(&st, Pt::new(100.0, 15.0, 12.0), None);
+    // On the block's top (z = 20): 0 away.
+    assert_eq!(same_pick(&st, Pt::new(20.0, 15.0, 20.0), None, 0.0), (1, 31), "on the block");
+    // 40 above the top; the nearest sphere, S0, is √(80² + 50²) − 2 ≈ 92.3 away.
+    assert_eq!(same_pick(&st, Pt::new(20.0, 15.0, 60.0), None, 40.0), (1, 31), "in the air");
+    // S0's top pole, (100, 15, 12): 0 away.
+    let (read, _) = same_pick(&st, Pt::new(100.0, 15.0, 12.0), None, 0.0);
     assert!(read <= 3, "on a sphere: {read} bodies read");
-    assert_eq!(same_pick(&st, Pt::new(20.0, 15.0, 20.0), Some("S7")).0, 1, "`only` keeps one body");
+    // S7 alone, centred at (170, 15, 10): √(150² + 10²) − 2 from (20, 15, 20).
+    assert_eq!(same_pick(&st, Pt::new(20.0, 15.0, 20.0), Some("S7"), (150.0_f64 * 150.0 + 100.0).sqrt() - 2.0).0, 1, "`only` keeps one body");
+    // A point a million block sizes off is on no face (the mesh named the block's, which every
+    // caller then refused as too far); a point that is not finite is on none either.
     for p in [Pt::new(1e7, 0.0, 0.0), Pt::new(f64::NAN, 0.0, 0.0), Pt::new(f64::INFINITY, 0.0, 0.0)] {
-        same_pick(&st, p, None);
+        assert!(super::face_at_state(&st, p, None).is_ok_and(|h| h.is_none_or(|h| !h.near())), "{p:?}");
     }
 }
 
@@ -1892,15 +1909,15 @@ fn a_face_pick_on_flush_or_moved_bodies_answers_as_before() {
     let mut s = Session::default();
     flush_boxes(&mut s);
     let st = s.model.state();
-    assert_eq!(same_pick(&st, Pt::new(15.0, 0.0, 7.5), None), (2, 2));
+    assert_eq!(same_pick(&st, Pt::new(15.0, 0.0, 7.5), None, 0.0), (2, 2));
     assert_eq!(super::face_at_state(&st, Pt::new(15.0, 0.0, 7.5), None).err(), Some(vec!["Big".to_string(), "Small".to_string()]));
-    same_pick(&st, Pt::new(15.0, 0.0, 7.5), Some("Small"));
+    same_pick(&st, Pt::new(15.0, 0.0, 7.5), Some("Small"), 0.0);
     // Small first: the error names them the other way round.
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [10, -10, 5], "operation": "new", "body_name": "Small"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "operation": "new", "body_name": "Big"}));
     let st = s.model.state();
-    same_pick(&st, Pt::new(15.0, 0.0, 7.5), None);
+    same_pick(&st, Pt::new(15.0, 0.0, 7.5), None, 0.0);
     assert_eq!(super::face_at_state(&st, Pt::new(15.0, 0.0, 7.5), None).err(), Some(vec!["Small".to_string(), "Big".to_string()]));
     // A component moved 40 mm along X: its body is read where it is shown.
     let mut s = Session::default();
@@ -1913,13 +1930,72 @@ fn a_face_pick_on_flush_or_moved_bodies_answers_as_before() {
     run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [40, 0, 0], "capture": true}));
     let world = s.world_state().unwrap();
     assert_eq!(world.bodies.len(), 2);
-    for p in [Pt::new(10.0, 10.0, 20.0), Pt::new(45.0, 5.0, 40.0), Pt::new(5.0, 5.0, 40.0)] {
-        same_pick(&world, p, None);
+    // Stock is [0, 20]³; Moved is [40, 50] × [0, 10] × [30, 40]. (5, 5, 40) is 20 above Stock's
+    // top and 35 from Moved's side.
+    for (p, want) in [(Pt::new(10.0, 10.0, 20.0), 0.0), (Pt::new(45.0, 5.0, 40.0), 0.0), (Pt::new(5.0, 5.0, 40.0), 20.0)] {
+        same_pick(&world, p, None, want);
     }
     // On the body first in the model, the other, 40 mm off, is not read.
     let on_first = if world.bodies[0].name == "Stock" { Pt::new(10.0, 10.0, 20.0) } else { Pt::new(45.0, 5.0, 40.0) };
-    assert_eq!(same_pick(&world, on_first, None), (1, 2), "the placed box is far");
-    same_pick(&world, Pt::new(45.0, 5.0, 40.0), Some(world.bodies[1].name.as_str()));
+    assert_eq!(same_pick(&world, on_first, None, 0.0), (1, 2), "the placed box is far");
+    same_pick(&world, Pt::new(45.0, 5.0, 40.0), Some(world.bodies[1].name.as_str()), 0.0);
+}
+
+/// A pick where two round walls touch on a line, gears in mesh, is on both: the exact distance to
+/// each wall is 0 there, where the display meshes, whose chords cut inside each circle, put it
+/// nearer one. Discs of radius 10 at the origin and 20 at (30, 0) touch at (10, 0).
+#[test]
+fn a_face_pick_where_round_walls_touch_names_both_bodies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 10, "height": 5, "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [30, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 5, "operation": "new", "body_name": "B"}));
+    let st = s.model.state();
+    assert_eq!(super::face_at_state(&st, Pt::new(10.0, 0.0, 2.5), None).err(), Some(vec!["A".to_string(), "B".to_string()]));
+    // Off the line, 1 mm into the gap above it: √(10² + 1²) − 10 ≈ 0.0499 from A and
+    // √(20² + 1²) − 20 ≈ 0.0250 from B, so B's wall, the flatter, is the nearer.
+    let hit = super::face_at_state(&st, Pt::new(10.0, 1.0, 2.5), None).unwrap().unwrap();
+    assert_eq!(hit.body, "B");
+    assert!((hit.distance - (401.0_f64.sqrt() - 20.0)).abs() <= 1e-9, "{}", hit.distance);
+}
+
+/// Each face's normal and planarity come from the exact face: a box's top is the plane z = 20 with
+/// normal +Z, a cylinder's wall is not planar and has no normal, and a point 1 mm off the top is
+/// still on it (a thousandth of the box's diagonal √(40² + 30² + 20²) ≈ 53.9, ten times over,
+/// is 0.539 mm: 1 mm is not).
+#[test]
+fn face_normals_and_planarity_are_read_on_the_exact_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"base": [100, 0, 0], "axis": [0, 0, 1], "radius": 5, "height": 10, "operation": "new", "body_name": "Rod"}));
+    let n = super::face_normal_in(&s, Pt::new(20.0, 15.0, 20.0), None).unwrap();
+    assert!((n - Pt::new(0.0, 0.0, 1.0)).len() < 1e-12, "{n:?}");
+    assert_eq!(super::face_is_planar(&s, Pt::new(20.0, 15.0, 20.0), None), Some(true));
+    assert_eq!(super::face_is_planar(&s, Pt::new(105.0, 0.0, 5.0), None), Some(false));
+    assert_eq!(super::face_normal_in(&s, Pt::new(105.0, 0.0, 5.0), None), None);
+    assert_eq!(super::face_is_planar(&s, Pt::new(20.0, 15.0, 20.5), None), Some(true), "0.5 mm off");
+    assert_eq!(super::face_is_planar(&s, Pt::new(20.0, 15.0, 21.0), None), None, "1 mm off");
+    // No mesh-body facet on a B-rep body.
+    assert_eq!(super::mesh_facet(&s.model.state(), Pt::new(20.0, 15.0, 20.0)), None);
+}
+
+/// Refs #9511: a tangent cylindrical face on another body must not steal this planar pick.
+#[test]
+fn offset_face_beside_a_tangent_round_body_uses_the_reported_point() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":60,"width":60,"height":40,"corner":[-30,-30,-20],"body_name":"Body1"}));
+    for x in [-30, 30] {
+        run(&mut s, "solid.cylinder", json!({"radius":20,"height":60,"base":[x,-30,0],"axis":"Y","operation":"join","targets":["Body1"]}));
+    }
+    run(&mut s, "solid.box", json!({"length":100,"width":60,"height":40,"corner":[-50,-30,-20],"body_name":"Body3"}));
+    run(&mut s, "solid.offset_face", json!({"distance":"15 mm","faces":[[-49.99999999994657,-1.3957455442087507,9.267469101761492]]}));
+    let measurement = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measurement["body_count"], 2);
+    for (name, expected) in [("Body1", (60.0 * 40.0 + PI * 400.0) * 60.0), ("Body3", 115.0 * 60.0 * 40.0)] {
+        let body = measurement["bodies"].as_array().unwrap().iter().find(|body| body["name"] == name).unwrap();
+        assert_eq!(body["closed"], true);
+        assert!((body["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-6);
+        assert!(s.model.state().body(name).unwrap().body.validity().is_empty());
+    }
 }
 
 /// Refs #10422: cutting down from a filleted cylinder cap must preserve the round rim.
