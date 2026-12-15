@@ -145,7 +145,7 @@ pub(super) struct Edit {
     /// A drawing's dimension or note, edited on its sheet with the same box: `expr` is its text
     /// and `param` what the box is headed. None: a sketch dimension's value.
     sheet: Option<SheetText>,
-    /// Only after a refused unknown name: a one-click, explicit variable definition.
+    /// An explicit variable definition offered after an unknown name is refused.
     create_variable: Option<VariableOffer>,
     /// Which opening of the box or window this is, new each time one opens (a refused value
     /// keeps it): where it was dragged belongs to this opening only (#22388).
@@ -1508,7 +1508,7 @@ fn make_driving(app: &mut SolveApp, constraint: &str, typed: &str) -> Result<ser
 }
 
 /// An unused bare name may be offered as an explicit Create variable fix (#18721).
-/// Enter must retain the original unknown-parameter error for mistyped names. The
+/// The first Enter keeps the original unknown-parameter error for mistyped names. The
 /// `name = expression` path then creates the named dimension in a single undo step.
 fn dimension_value_or_definition(
     doc: &solidcraft_engine::doc::Document,
@@ -1562,7 +1562,7 @@ fn with_parameters(app: &mut SolveApp, e: &Edit, changes: serde_json::Map<String
 }
 
 /// Offer an explicit definition only after a free, bare name was refused by the
-/// original unknown-parameter check. Typos do not create variables on Enter.
+/// original unknown-parameter check. A single Enter never creates a variable from a typo.
 fn variable_offer(app: &SolveApp, e: &Edit, error: &str) -> Option<VariableOffer> {
     if e.sheet.is_some() || !error.contains("unknown parameter") {
         return None;
@@ -2255,6 +2255,7 @@ fn insert_reference(ctx: &egui::Context, edit: &mut Edit, name: &str, selection:
     let before: String = edit.expr.chars().take(start).collect();
     let after: String = edit.expr.chars().skip(end).collect();
     edit.expr = format!("{before}{name}{after}");
+    edit.create_variable = None;
     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(start + name.chars().count()))));
     edit.selection = state.cursor.char_range();
     state.store(ctx, id);
@@ -2691,7 +2692,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     {
                         crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_error", true));
                     }
-                    let create = create_variable_button(ui, e.create_variable.as_ref());
+                    let mut create = create_variable_button(ui, e.create_variable.as_ref());
                     let (pad_key, on_pad) = number_pad(app, ui, &mut e, id);
                     let enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) || pad_key == Some(crate::ui_kit::PadKey::Enter);
                     let pointer_pos = ui.input(|i| i.pointer.interact_pos());
@@ -2706,6 +2707,11 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         r.lost_focus() || (e.live.is_none() && r.has_focus() && in_viewport && ui.input(|i| i.pointer.primary_pressed()));
                     if (r.lost_focus() || pad_key.is_some()) && enter {
                         done = Some(true);
+                        // Only a fresh press can confirm the offer. Holding Enter must not accept a typo.
+                        create |= pad_key == Some(crate::ui_kit::PadKey::Enter)
+                            || ui.input(|i| {
+                                i.events.iter().any(|ev| matches!(ev, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }))
+                            });
                     } else if MENU_OVER_PLACEMENT.get() {
                         // The view's menu is open over the placement: the box stays as it is and
                         // leaves the keyboard focus to the menu.
@@ -2825,8 +2831,7 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
         // draw tools and the Parameters window (#28157): the value stays as it was (#31535).
         Some(true) if e.sheet.is_none() && e.draft.is_none() && e.expr.trim().is_empty() => {}
         Some(true) => {
-            // The first attempt submits exactly what was typed. Only the explicit
-            // Create variable button can substitute a definition after refusal.
+            // Only confirming Create variable after a refusal substitutes a definition.
             let submitted = e.expr.clone();
             let result = if let Some(target) = e.sheet.clone() {
                 change_sheet_text(app, target, &e.expr)
@@ -3170,6 +3175,58 @@ mod tests {
             "driven = 25 mm",
             "an explicit definition is never replaced"
         );
+    }
+
+    fn refused_variable() -> (crate::scenario::Harness, usize) {
+        cancel();
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[30,0]]})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":"30 mm"})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.settle();
+        let before = h.app.session.undo.len();
+        edit_param(&h.app, "d1");
+        h.settle();
+        h.step(&json!({"text":"plateWidth"})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.settle();
+        assert!(editing());
+        assert!(h.app.status.as_ref().is_some_and(|s| s.2 && s.0.contains("unknown parameter")), "{:?}", h.app.status);
+        assert!(crate::scenario::rect_of("dim:create_variable").is_some());
+        assert!(h.app.session.doc.param("plateWidth").is_none());
+        assert_eq!(h.app.session.undo.len(), before);
+        (h, before)
+    }
+
+    #[test]
+    fn second_enter_confirms_create_variable_with_the_original_value() {
+        let (mut h, before) = refused_variable();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.settle();
+        assert!(!editing(), "{:?}", h.app.status);
+        assert!(h.app.session.doc.param("d1").is_none());
+        assert_eq!(h.app.session.doc.param("plateWidth").unwrap().expr, "30 mm");
+        assert_eq!(h.app.session.undo.len(), before + 1);
+    }
+
+    #[test]
+    fn editing_clears_create_variable_and_escape_cancels_the_new_offer() {
+        let (mut h, before) = refused_variable();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":"plateHeight"})).unwrap();
+        h.frames(2);
+        assert!(crate::scenario::rect_of("dim:create_variable").is_none());
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.settle();
+        assert!(crate::scenario::rect_of("dim:create_variable").is_some());
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.settle();
+        assert!(!editing());
+        assert!(h.app.session.doc.param("plateWidth").is_none());
+        assert!(h.app.session.doc.param("plateHeight").is_none());
+        assert_eq!(h.app.session.doc.param("d1").unwrap().expr, "30 mm");
+        assert_eq!(h.app.session.undo.len(), before);
     }
 
     /// #11057: a value typed before its target keeps a 30 px gap from the pointer, and near the

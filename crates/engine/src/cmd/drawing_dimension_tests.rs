@@ -94,6 +94,25 @@ fn asme_metric_dimensions_omit_trailing_zeros() {
     assert!(group["items"].as_array().unwrap().iter().any(|item| item["text"] == "50"), "{group}");
 }
 
+#[test]
+fn setting_a_drafting_profile_reformats_existing_dimensions_and_undo_restores_them() {
+    let (mut s, view) = front_view();
+    run(&mut s, "drawing.set", json!({"units": "mm"}));
+    let dimension = add(&mut s, view, json!({"overall": {"body": "Box", "direction": "horizontal"}}));
+    reads(&dimension, 80.0, "80.00");
+    let id = ids::decode(dimension["dimension"].as_str().unwrap()).unwrap();
+    let scene_shows = |s: &mut Session, text: &str| {
+        let scene = run(s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+        let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["object"] == id).unwrap();
+        assert!(group["items"].as_array().unwrap().iter().any(|item| item["text"] == text), "{group}");
+    };
+    scene_shows(&mut s, "80.00");
+    run(&mut s, "drawing.set", json!({"profile": "asme_y14_5"}));
+    scene_shows(&mut s, "80");
+    run(&mut s, "edit.undo", json!({}));
+    scene_shows(&mut s, "80.00");
+}
+
 /// The index of the box's edge from `a` to `b`, as `{body, index}` names it.
 fn edge_index(s: &Session, a: [f64; 3], b: [f64; 3]) -> usize {
     let (a, b) = (Vec3::from(a), Vec3::from(b));
@@ -1702,6 +1721,100 @@ fn a_spheres_size_is_its_diameter_when_whole_and_its_radius_when_part() {
         assert!(e.contains(why), "{p}: {e}");
     }
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// #32589: the round of a round part's edge is a piece of a torus, and no dimension read its
+/// radius: picked as a cylinder it was refused with "isn't a cylinder". A Ø40 disc 10 high with
+/// its top rim rounded 2.5 reads R2.50 on the front view, which is square to its axis: there the
+/// round's outline is a quarter circle of radius 2.5 about (ring radius 17.5, 7.5 up). It is
+/// saved by its face's name and takes no settings. The same disc with its axis towards the viewer
+/// shows the round as a ring, not its radius, and says which view to use; a flat face is no
+/// rounded edge; and the round named as a cylinder keeps the cylinder's own words.
+#[test]
+fn a_rounded_edge_of_a_round_part_reads_its_radius_on_a_side_view() {
+    let (mut s, view) = front_view();
+    let drawing = s.drawing("test").unwrap().id;
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "base": [300, 20, 0], "axis": "Z", "operation": "new", "body_name": "Disc"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[320, 20, 10]], "radius": 2.5}));
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "base": [400, 20, 15], "axis": "Y", "operation": "new", "body_name": "Facing"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[420, 30, 15]], "radius": 2.5}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    // Half way round each round's quarter, 45° about the axis from any seam: 17.5 + 2.5 cos 45°
+    // from the axis and 7.5 + 2.5 sin 45° along it.
+    let (out, up) = ((17.5 + 2.5 * 45f64.to_radians().det_cos()) / 2f64.sqrt(), 7.5 + 2.5 * 45f64.to_radians().det_sin());
+    let (on_round, on_facing) = ([300.0 + out, 20.0 - out, up], [400.0 + out, 20.0 + up, 15.0 + out]);
+    let round = add(&mut s, view, json!({"torus": {"face": on_round}}));
+    reads(&round, 2.5, "R2.50");
+    let saved = round["record"]["kind"]["torus"]["face"].clone();
+    assert!(saved["body"] == "Disc" && saved["name"].as_str().is_some_and(|n| !n.is_empty()), "{saved}");
+    let id = round["dimension"].clone();
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let p = json!({"dimension": id, "set": {"direction": "horizontal"}});
+    let e = s.execute(EDIT, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"));
+    assert!(e.contains("a rounded edge's radius has no direction, reading or side"), "{e}");
+    let v = ids::encode(view);
+    let cases = [
+        (json!({"view": v, "kind": {"torus": {"face": on_facing}}}), "only on a view square to its axis"),
+        (json!({"view": v, "kind": {"torus": {"face": [40, 0, 10]}}}), "isn't a rounded edge of a round part"),
+        (json!({"view": v, "kind": {"cylinder": {"face": on_round}}}), "isn't a cylinder"),
+    ];
+    for (p, why) in cases {
+        let e = refused(&mut s, p.clone());
+        assert!(e.contains(why), "{p}: {e}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// #32589's ticket had the round as the side of a revolved sketch arc, not a fillet: a profile
+/// with a quarter arc of radius 2.5 at its outer top corner, revolved about Z into the same Ø40
+/// disc 10 high. The arc's face reads R2.50 on the front view just as the fillet's does.
+#[test]
+fn a_revolved_arcs_round_reads_its_radius_on_a_side_view() {
+    let (mut s, view) = front_view();
+    let drawing = s.drawing("test").unwrap().id;
+    run(&mut s, "drawing.close", json!({}));
+    let turn = 45f64.to_radians();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    // The XZ plane's sketch has its y down the model's Z, so the profile is drawn below its x axis.
+    run(&mut s, "sketch.line", json!({"points": [[17.5, -10], [0, -10], [0, 0], [20, 0], [20, -7.5]]}));
+    let through = [17.5 + 2.5 * turn.det_cos(), 7.5 + 2.5 * turn.det_sin()];
+    run(&mut s, "sketch.arc.three_point", json!({"start": [20, -7.5], "end": [17.5, -10], "through": [through[0], -through[1]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Turned"}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    // Half way round the arc, 45° about the axis from the profile's plane, towards the viewer.
+    let out = through[0] / 2f64.sqrt();
+    let round = add(&mut s, view, json!({"torus": {"face": [out, -out, through[1]]}}));
+    reads(&round, 2.5, "R2.50");
+    assert_eq!(round["record"]["kind"]["torus"]["face"]["body"], "Turned", "{round}");
+}
+
+/// A round cut away on one side: the Ø40 disc with its top rim rounded 2.5, then everything left
+/// of its axis above the round's start (z 7.5) cut off. The tube's circle on the left has no
+/// torus on it any more, though its middle still lies on the body, at the disc's side: the
+/// radius is drawn on the quarter arc that is left, on the right, 35 mm and more from where it
+/// was drawn on the whole round.
+#[test]
+fn a_round_cut_away_on_one_side_reads_its_radius_on_the_side_that_is_left() {
+    let (mut s, view) = front_view();
+    let drawing = s.drawing("test").unwrap().id;
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "base": [300, 20, 0], "axis": "Z", "operation": "new", "body_name": "Disc"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[320, 20, 10]], "radius": 2.5}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    let (out, up) = ((17.5 + 2.5 * 45f64.to_radians().det_cos()) / 2f64.sqrt(), 7.5 + 2.5 * 45f64.to_radians().det_sin());
+    let whole = add(&mut s, view, json!({"torus": {"face": [300.0 + out, 20.0 - out, up]}}));
+    reads(&whole, 2.5, "R2.50");
+    let tip = |reply: &Value| reply["layout"]["arrows"][0]["tip"][0].as_f64().unwrap_or_else(|| panic!("no arrow: {reply}"));
+    let id = whole["dimension"].clone();
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "solid.box", json!({"corner": [270, -10, 7.5], "length": 30, "width": 60, "height": 5, "operation": "cut", "targets": ["Disc"]}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    let half = run(&mut s, "drawing.dimension.inspect", json!({"dimension": id}));
+    reads(&half, 2.5, "R2.50");
+    // The arrow is on the right arc: the arcs' nearest points are 35 mm apart at 1:1.
+    assert!(tip(&half) - tip(&whole) > 35.0 - 1e-6, "{} then {}", tip(&whole), tip(&half));
 }
 
 /// A cone's included angle, between its two silhouettes: a Ø20 pin's top rim chamfered 2 across
