@@ -4530,14 +4530,18 @@ impl SolveApp {
         // A non-finite point (over the control channel) keeps the first edge.
         self.edit_anchor_hint = at.filter(|p| p.is_finite()).map(|p| (id, p));
         dialogs::cancel(self);
+        // A feature edited in a contextual environment (a sketch) opens it there.
+        if let Some(env) = self.session.doc.feature(id).and_then(|f| environment::for_feature(&f.kind)) {
+            env.enter_feature(self, id);
+            return;
+        }
         let Some(f) = self.session.doc.feature(id) else { return };
         if matches!(f.kind, FeatureKind::Form { .. }) {
             forms_prototype::enter(self, id);
             return;
         }
-        // A feature edited in a contextual environment (a sketch) opens it.
-        if let Some(env) = environment::for_feature(&f.kind) {
-            env.enter_feature(self, id);
+        if matches!(f.kind, FeatureKind::Sketch { .. }) {
+            self.edit_sketch(id);
             return;
         }
         // Nothing here knows what it holds: it says so, and waits for the build that does.
