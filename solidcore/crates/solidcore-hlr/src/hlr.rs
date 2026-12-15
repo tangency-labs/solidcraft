@@ -1293,8 +1293,34 @@ pub fn hidden_lines_on(
     cancel: &(dyn Fn() -> bool + Sync),
     workers: &dyn Workers,
 ) -> Result<Drawing, HlrError> {
+    hidden_lines_of_on(defs, scene, &[], view, opts, cancel, workers)
+}
+
+/// [`hidden_lines_on`] drawing the lines of only the placements `lines_of` marks (one flag per
+/// placement of `scene`; empty marks every one). The others are in the scene to hide what lies
+/// behind them: their lines come back with no pieces, or are left out (those of a placement whose
+/// screen box is apart from every wanted one's). The lines drawn are the same as in the whole
+/// drawing, in the same order: each is cut where any curve of the scene crosses it, classified by
+/// rays against every face, and covered by any coincident line. What is left out is the work only
+/// the other lines needed: their crossings with each other, their classification (but for curves
+/// near enough to a drawn one to cover it), and their coverage.
+///
+/// # Errors
+/// As [`hidden_lines`], and a `lines_of` that is neither empty nor one flag per placement.
+pub fn hidden_lines_of_on(
+    defs: &[Prepared],
+    scene: &[Placement],
+    lines_of: &[bool],
+    view: &View,
+    opts: &Options,
+    cancel: &(dyn Fn() -> bool + Sync),
+    workers: &dyn Workers,
+) -> Result<Drawing, HlrError> {
     if scene.len() > MAX_ITEMS {
         return Err(HlrError::Budget("placement"));
+    }
+    if !lines_of.is_empty() && lines_of.len() != scene.len() {
+        return Err(HlrError::Invalid("lines wanted (one flag per placement)"));
     }
     // Work in a frame centred on the scene: coordinates stay small, so rounding does not grow
     // with the distance from the origin (W05a finding 7). Results are shifted back at the end.
@@ -1311,6 +1337,10 @@ pub fn hidden_lines_on(
     let shift = view.screen(origin);
     let ctx = context(defs, scene, view, opts, cancel, workers)?;
     let scale = ctx.scale;
+    // A placement whose lines are not wanted and whose screen box is apart from every wanted
+    // one's can neither cut, hide on screen nor cover a wanted line: its curves are not traced.
+    // Its faces still hide what is behind them (rays test every placement).
+    let apart = apart_placements(lines_of, &ctx);
     let mut stats = Stats::default();
     let mut unsupported = Vec::new();
     let clock = Clock::start();
@@ -1341,7 +1371,7 @@ pub fn hidden_lines_on(
     };
     let mut uses: std::collections::BTreeMap<(usize, u64, u64, u64), usize> =
         std::collections::BTreeMap::new();
-    for p in scene {
+    for (p, _) in scene.iter().zip(&apart).filter(|(_, apart)| !**apart) {
         *uses.entry(key(p)).or_insert(0) += 1;
     }
     let uses: Vec<_> = uses.into_iter().collect();
@@ -1390,7 +1420,13 @@ pub fn hidden_lines_on(
                 .abs()
                 .max(def.offset.y.abs())
                 .max(def.offset.z.abs());
-        for (ei, e) in def.edges.iter().enumerate().filter(|(_, e)| drawable(e)) {
+        let traced_here = !apart.get(pi).copied().unwrap_or(false);
+        for (ei, e) in def
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| traced_here && drawable(e))
+        {
             let domain = e.curve.domain();
             let ranges = e
                 .ranges
@@ -1450,7 +1486,8 @@ pub fn hidden_lines_on(
                 });
             }
         }
-        for (fi, size, bound, sils) in traced.get(&key(p)).into_iter().flatten().flatten() {
+        let traced_sets = traced.get(&key(p)).filter(|_| traced_here);
+        for (fi, size, bound, sils) in traced_sets.into_iter().flatten().flatten() {
             let Some(f) = def.faces.get(*fi) else {
                 continue;
             };
@@ -1492,16 +1529,30 @@ pub fn hidden_lines_on(
         t.samples = samples;
         t.sags = sags;
     }
+    // The tracks whose pieces the drawing needs: those of the lines wanted, and the others near
+    // enough to one of them on screen to cover it.
+    let wanted: Vec<bool> = tracks
+        .iter()
+        .map(|t| lines_of.get(t.placement) != Some(&false))
+        .collect();
+    let needed = needed_tracks(&tracks, &wanted, &ctx)?;
     stats.phase_ms[0] = clock.lap();
-    // 3. Crossings between projected curves (and each curve with itself).
-    (stats.crossings, stats.crossing_tests) = crossings(&mut tracks, &ctx)?;
+    // 3. Crossings between projected curves (and each curve with itself), but for those
+    // between two curves whose pieces nothing needs.
+    (stats.crossings, stats.crossing_tests) = crossings(&mut tracks, &ctx, &needed)?;
     // Faces left out (freeform or with an unsupported trim) draw no silhouettes to cut at, so
     // the curves are cut where they cross each such face's screen box instead, and below a
     // piece inside a box and behind its nearest point is uncertain: it may be hidden.
     let shadows = ShadowIndex::new(shadow_boxes(defs, scene, view, &unsupported))?;
     if !shadows.list.is_empty() {
         let checks = AtomicUsize::new(0);
-        let cuts = ctx.map(&tracks, 16, |t| shadow_cuts(t, &ctx, &shadows, &checks))?;
+        let indexed: Vec<(usize, &Track)> = tracks.iter().enumerate().collect();
+        let cuts = ctx.map(&indexed, 16, |&(ti, t)| {
+            if needed.get(ti) == Some(&false) {
+                return Ok(Vec::new());
+            }
+            shadow_cuts(t, &ctx, &shadows, &checks)
+        })?;
         for (t, c) in tracks.iter_mut().zip(cuts) {
             t.splits.extend(c);
         }
@@ -1509,14 +1560,24 @@ pub fn hidden_lines_on(
     stats.phase_ms[1] = clock.lap();
     // An arc seen edge-on turns back on screen where it passes from its near half to its far
     // half: cut it there, so each half is classified on its own (#19078).
-    for t in &mut tracks {
+    for (t, _) in tracks
+        .iter_mut()
+        .zip(&needed)
+        .filter(|(_, needed)| **needed)
+    {
         if let Some(p) = scene.get(t.placement) {
             let folds = fold_cuts(t.c3(), t.range, p, view);
             t.splits.extend(folds);
         }
     }
     // 4. Classify pieces between splits.
-    let classified = ctx.map(&tracks, 16, |t| classify_track(t, &ctx, &shadows))?;
+    let indexed: Vec<(usize, &Track)> = tracks.iter().enumerate().collect();
+    let classified = ctx.map(&indexed, 16, |&(ti, t)| {
+        if needed.get(ti) == Some(&false) {
+            return Ok(Vec::new());
+        }
+        classify_track(t, &ctx, &shadows)
+    })?;
     let mut lines = Vec::new();
     for (t, pieces) in tracks.iter().zip(classified) {
         stats.pieces += pieces.len();
@@ -1535,11 +1596,16 @@ pub fn hidden_lines_on(
     // in a coincident line is not seen.
     cover(
         &mut lines,
+        &wanted,
         1e-7 + 1e-9 * scale,
         (1e-4 * scale).clamp(0.005, 0.5),
         &ctx,
     )?;
     stats.phase_ms[3] = clock.lap();
+    // The pieces of lines not wanted were classified only to cover wanted ones.
+    for (l, _) in lines.iter_mut().zip(&wanted).filter(|(_, w)| !**w) {
+        l.pieces.clear();
+    }
     for p in lines.iter().flat_map(|l| l.pieces.iter()) {
         stats.covered_pieces += usize::from(p.covered);
         stats.uncertain_uncovered +=
@@ -3051,24 +3117,42 @@ const CROWDED: usize = 32;
 /// The entries a crowded cell's finer grid holds at most, for each chord on it.
 const CROWD_ENTRIES: usize = 16;
 
-/// Finds where projected tracks cross or touch and records the split parameters on both.
+/// Finds where projected tracks cross or touch and records the split parameters on both, but
+/// for pairs of two tracks `needed` leaves out ([`crossings_past_of`]; empty needs every track).
 /// Says how many crossings it found, and how many pairs of chords it tested for one.
-fn crossings(tracks: &mut [Track], ctx: &Ctx) -> Result<(usize, usize), HlrError> {
-    crossings_past(tracks, ctx, CROWDED, true)
+fn crossings(tracks: &mut [Track], ctx: &Ctx, needed: &[bool]) -> Result<(usize, usize), HlrError> {
+    crossings_past_of(tracks, ctx, CROWDED, true, needed)
 }
 
 /// [`crossings`], a cell holding more than `crowded` chords finding its pairs through a finer
 /// grid of its own, and with `together` no chord tested against a chord of another curve that
 /// lies on its own from end to end: the same splits whatever the two are, but for those at a
 /// curve's own ends, which the tests check against testing every pair of every cell.
+#[cfg(test)]
 fn crossings_past(
     tracks: &mut [Track],
     ctx: &Ctx,
     crowded: usize,
     together: bool,
 ) -> Result<(usize, usize), HlrError> {
+    crossings_past_of(tracks, ctx, crowded, together, &[])
+}
+
+/// [`crossings_past`] with no chord of a track `needed` leaves out (`false`) tested against
+/// another such chord: their crossings would cut only pieces nothing reads. A pair with a needed
+/// track is tested as before, so a needed track gets the same splits. An empty `needed` needs
+/// every track.
+fn crossings_past_of(
+    tracks: &mut [Track],
+    ctx: &Ctx,
+    crowded: usize,
+    together: bool,
+    needed: &[bool],
+) -> Result<(usize, usize), HlrError> {
     struct Seg {
         track: usize,
+        /// Whether the track's crossings are needed (see [`crossings_past_of`]).
+        needed: bool,
         i: usize,
         a: [f64; 2],
         b: [f64; 2],
@@ -3173,6 +3257,7 @@ fn crossings_past(
             hi = [hi[0].max(shi[0]), hi[1].max(shi[1])];
             segs.push(Seg {
                 track: ti,
+                needed: needed.get(ti) != Some(&false),
                 i,
                 a: a.1,
                 b: b.1,
@@ -3629,7 +3714,7 @@ fn crossings_past(
                 if s.cells[0].max(t.cells[0]) != x || s.cells[1].max(t.cells[1]) != y {
                     return Ok(());
                 }
-                if s.track == t.track && s.i.abs_diff(t.i) <= 1 {
+                if (s.track == t.track && s.i.abs_diff(t.i) <= 1) || !(s.needed || t.needed) {
                     return Ok(());
                 }
                 tests += 1;
@@ -3887,6 +3972,137 @@ fn crossings_past(
     Ok((count, tests))
 }
 
+/// Per placement, whether its lines are not wanted (`lines_of`, empty wanting every one) and its
+/// screen box, grown by 1e-4 of the scene, overlaps no wanted placement's: its curves would cross
+/// and cover none of theirs, so none needs tracing.
+fn apart_placements(lines_of: &[bool], ctx: &Ctx) -> Vec<bool> {
+    let wanted = |i: usize| lines_of.get(i) != Some(&false);
+    if lines_of.iter().all(|w| *w) {
+        return vec![false; ctx.boxes.len()];
+    }
+    let grow = 1e-4 * ctx.scale;
+    let boxes: Vec<([f64; 2], [f64; 2])> = ctx
+        .boxes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| wanted(*i))
+        .map(|(_, (lo, hi, _))| ([lo[0] - grow, lo[1] - grow], [hi[0] + grow, hi[1] + grow]))
+        .collect();
+    ctx.boxes
+        .iter()
+        .enumerate()
+        .map(|(i, (lo, hi, _))| {
+            !wanted(i)
+                && !boxes.iter().any(|(wlo, whi)| {
+                    lo[0] <= whi[0] && wlo[0] <= hi[0] && lo[1] <= whi[1] && wlo[1] <= hi[1]
+                })
+        })
+        .collect()
+}
+
+/// Which tracks the drawing needs cut and classified: the `wanted` ones, and the others that
+/// come near enough to a wanted one on screen for [`cover`] to weigh their pieces against it (a
+/// wanted piece lying on another line's visible piece is covered by it). Near is within the
+/// coverage tolerance and the sags of both curves' chords, with room to spare: a piece's points
+/// lie within its track's sag of the track's chords, and a coincidence `cover` finds between two
+/// pieces is within that tolerance and the pieces' sags.
+fn needed_tracks(tracks: &[Track], wanted: &[bool], ctx: &Ctx) -> Result<Vec<bool>, HlrError> {
+    if wanted.iter().all(|w| *w) {
+        return Ok(wanted.to_vec());
+    }
+    let sag = tracks
+        .iter()
+        .flat_map(|t| t.sags.iter())
+        .fold(0., |m: f64, s| m.max(*s));
+    let tol = 1e-7 + 1e-9 * ctx.scale;
+    let reach = 2. * tol + 8. * sag + 1e-9 * ctx.scale;
+    let chords = |t: &Track| {
+        t.samples
+            .windows(2)
+            .filter_map(|w| Some((w.first()?.1, w.get(1)?.1)))
+            .collect::<Vec<_>>()
+    };
+    let mut near: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    for (t, _) in tracks.iter().zip(wanted).filter(|(_, w)| **w) {
+        near.extend(chords(t));
+    }
+    if near.is_empty() {
+        return Ok(wanted.to_vec());
+    }
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for (a, b) in &near {
+        for p in [a, b] {
+            lo = [lo[0].min(p[0]), lo[1].min(p[1])];
+            hi = [hi[0].max(p[0]), hi[1].max(p[1])];
+        }
+    }
+    lo = [lo[0] - reach, lo[1] - reach];
+    hi = [hi[0] + reach, hi[1] + reach];
+    let n = ((near.len() as f64).sqrt().ceil() as usize).clamp(1, 1024);
+    let cell = [
+        ((hi[0] - lo[0]) / n as f64).max(1e-12),
+        ((hi[1] - lo[1]) / n as f64).max(1e-12),
+    ];
+    let at = |x: f64, k: usize| {
+        (((x - vec::at(lo, k)) / vec::at(cell, k)).floor().max(0.) as usize).min(n - 1)
+    };
+    let mut grid: Vec<Vec<usize>> = vec![Vec::new(); n * n];
+    let mut entries = 0usize;
+    for (i, (a, b)) in near.iter().enumerate() {
+        if i % 65536 == 0 && ctx.cancelled() {
+            return Err(HlrError::Cancelled);
+        }
+        let (x0, x1) = (at(a[0].min(b[0]) - reach, 0), at(a[0].max(b[0]) + reach, 0));
+        let (y0, y1) = (at(a[1].min(b[1]) - reach, 1), at(a[1].max(b[1]) + reach, 1));
+        entries = entries.saturating_add((x1 - x0 + 1).saturating_mul(y1 - y0 + 1));
+        if entries > 50_000_000 {
+            // Too many to sort out: every track is needed, as without a choice.
+            return Ok(vec![true; tracks.len()]);
+        }
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if let Some(c) = grid.get_mut(y * n + x) {
+                    c.push(i);
+                }
+            }
+        }
+    }
+    let indexed: Vec<(usize, &Track)> = tracks.iter().enumerate().collect();
+    ctx.map(&indexed, 16, |&(ti, t)| {
+        if wanted.get(ti) != Some(&false) {
+            return Ok(true);
+        }
+        for (k, (a, b)) in chords(t).into_iter().enumerate() {
+            if k % 4096 == 4095 && ctx.cancelled() {
+                return Err(HlrError::Cancelled);
+            }
+            // Outside the wanted chords' grown box: near none of them.
+            if a[0].max(b[0]) < lo[0]
+                || a[0].min(b[0]) > hi[0]
+                || a[1].max(b[1]) < lo[1]
+                || a[1].min(b[1]) > hi[1]
+            {
+                continue;
+            }
+            for y in at(a[1].min(b[1]), 1)..=at(a[1].max(b[1]), 1) {
+                for x in at(a[0].min(b[0]), 0)..=at(a[0].max(b[0]), 0) {
+                    let Some(c) = grid.get(y * n + x) else {
+                        continue;
+                    };
+                    for (c0, c1) in c.iter().filter_map(|i| near.get(*i)) {
+                        if seg_hits(a, b, *c0, *c1, tol, false).1 > 0
+                            || seg_gap(a, b, *c0, *c1) <= reach
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    })
+}
+
 fn sample_param(tracks: &[Track], t: usize, i: usize, f: f64) -> f64 {
     let Some(tr) = tracks.get(t) else { return 0. };
     match (tr.samples.get(i), tr.samples.get(i + 1)) {
@@ -3945,8 +4161,15 @@ fn refine(tracks: &[Track], ctx: &Ctx, ta: usize, sa: f64, tb: usize, sb: f64) -
     }
 }
 
-/// Marks hidden and uncertain pieces lying within `tol` of a visible piece of another line.
-fn cover(lines: &mut [Line], tol: f64, step: f64, ctx: &Ctx) -> Result<(), HlrError> {
+/// Marks hidden and uncertain pieces lying within `tol` of a visible piece of another line: of the
+/// lines `wanted` marks (all when it is short of them), every line's pieces covering them.
+fn cover(
+    lines: &mut [Line],
+    wanted: &[bool],
+    tol: f64,
+    step: f64,
+    ctx: &Ctx,
+) -> Result<(), HlrError> {
     // Chords of visible and hidden pieces, keyed by (line, piece) so a piece never covers
     // itself; another piece of the same line may (a circle seen edge-on folds over itself).
     // `tol` is the base; each chord adds its own sag, each query point the sag of its chord.
@@ -4029,6 +4252,9 @@ fn cover(lines: &mut [Line], tol: f64, step: f64, ctx: &Ctx) -> Result<(), HlrEr
         let Some(l) = lines_ro.get(li) else {
             return Ok(Vec::new());
         };
+        if wanted.get(li) == Some(&false) {
+            return Ok(vec![false; l.pieces.len()]);
+        }
         let mut flags = Vec::new();
         for (pi, p) in l.pieces.iter().enumerate() {
             if pi % 16 == 0 && ctx.cancelled() {
