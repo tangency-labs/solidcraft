@@ -1000,7 +1000,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave, sampled_ends } => {
+        FeatureKind::SurfaceLoft {
+            sections,
+            continuity,
+            crown,
+            rails,
+            rail_fit,
+            faced,
+            stays_surface,
+            connectors,
+            leave,
+            sampled_ends,
+            sampled_sections,
+        } => {
             use kernel::Continuity::{G0, G1};
             let in_space = sections.iter().any(|s| section_in_space(st, s));
             let sketch_only = sections.iter().all(|s| s.body.is_none());
@@ -1055,16 +1067,20 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     return Ok(());
                 }
             }
-            let space_railed = in_space && sketch_only && *continuity == [G0, G0] && !rails.is_empty();
+            // Sections drawn in a 3D sketch, both ends g0: the loft runs through their own curves,
+            // exactly, with guide rails or without (#32055). A loft saved before that, with no
+            // rails, keeps its sampled blend (`sampled_sections`), so what refers to its faces and
+            // edges still finds them.
+            let space_exact = in_space && sketch_only && *continuity == [G0, G0] && (!rails.is_empty() || !*sampled_sections);
             let tangent_end = match *continuity {
                 [G1, G0] if planar && sections.len() == 2 => Some((0, crown[0])),
                 [G0, G1] if planar && sections.len() == 2 => Some((1, crown[1])),
                 _ => None,
             };
-            if !plain && !space_railed && !rails.is_empty() {
+            if !plain && !space_exact && !rails.is_empty() {
                 return Err(DocError::Invalid("not supported yet: guide rails on a loft with edge sections or end continuity".into()));
             }
-            if space_railed {
+            if space_exact {
                 let mut secs = Vec::with_capacity(sections.len());
                 let mut joins = Vec::with_capacity(sections.len());
                 for sec in sections {
@@ -1091,13 +1107,31 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         kernel::SpaceLoftSection::Space(path) => kernel::point_path_points(path).first().copied(),
                     })
                     .unwrap_or_default();
+                let unrailed = rails.is_empty();
                 let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
                 let fit = crate::eval::kernel_rail_fit(*rail_fit);
                 // The pieces of one drawn curve are one curve for the loft (#17014).
-                let body = if *faced {
-                    kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit)?
+                let made = if *faced {
+                    kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit)
                 } else {
-                    kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &joins, &rails, fit)?
+                    kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &joins, &rails, fit)
+                };
+                let body = match made {
+                    // Sections past the exact loft's size limits (a section of more than 4096 pieces,
+                    // or more curves in all than the skin takes) built as a sampled blend before
+                    // #32055 and still do, saying so. With rails they were always refused.
+                    Err(kernel::KernelError::TooLarge(why)) if unrailed => {
+                        loft_blend(st, f, sections, *continuity, *crown, doc)?;
+                        append_warning(
+                            warning,
+                            format!(
+                                "the sections are too large to loft through their own curves ({why}), so the surface is blended through {BLEND_STATIONS} points sampled along each section and may round its corners"
+                            ),
+                        );
+                        stays_a_surface(st, *stays_surface);
+                        return Ok(());
+                    }
+                    made => made?,
                 };
                 let name = new_name(st, f, 0);
                 st.bodies.push(ModelBody::new(name, body, f.id));
@@ -2125,7 +2159,10 @@ fn chain_ends_meet(p: Vec2, q: Vec2) -> bool {
 /// Most sketch curves one feature chains.
 const MAX_CHAIN_CURVES: usize = 1000;
 /// Stations a blend samples each of its two boundaries at: enough that the boundary it fits is
-/// within a small part of a thousandth of the chain's length of the edges it was built on.
+/// within a small part of a thousandth of the chain's length of the edges it was built on. A
+/// surface loft blended through them (where it has no exact construction yet, and where a design
+/// keeps the result it was saved with) rounds a section's corners and runs past it between
+/// stations, and a section with more corners than stations loses detail.
 const BLEND_STATIONS: usize = 41;
 
 /// The sketch curves `ids` (free-form ones exactly where they can be) grouped into chains of segments that meet end to end, each oriented

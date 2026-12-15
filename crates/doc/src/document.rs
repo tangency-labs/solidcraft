@@ -3809,6 +3809,14 @@ pub enum FeatureKind {
         /// sections' planes, exactly, as a solid loft's.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_ends: bool,
+        /// Sections on 3D sketch curves, with both ends g0 and no guide rails, are sampled at
+        /// stations into one blended face, as designs saved before #32055 built them, so their
+        /// result and what refers to its faces and edges stay as they were
+        /// (`format/pending/surface-loft-sampled-sections.rs`). Off for a new surface loft and
+        /// after any redefine: the loft then runs through the sections' own curves, exactly, as
+        /// one with guide rails always did.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sampled_sections: bool,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;

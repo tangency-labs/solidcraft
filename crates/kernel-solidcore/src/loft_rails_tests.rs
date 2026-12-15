@@ -1320,3 +1320,42 @@ fn a_fuselage_of_one_curve_a_section_along_four_rails_does_not_crease() {
         assert!(crease < 1e-3, "{name}: the wall creases by {crease}°");
     }
 }
+
+/// A surface loft through 3D sketch sections with no guide rails runs through the sections' own
+/// curves, exactly (#32055): two V-shaped polylines one above the other make the two flat strips
+/// between them, corner to corner, with none of a sampled blend's overshoot; a section too large
+/// for the skin is a typed size refusal, which a caller may build another way.
+#[test]
+fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
+    use crate::{PathPiece, PointPath, SpaceLoftSection, loft_sheet_space_with_rails};
+
+    // Each section: (0, 0) → (10, 10) → (20, 0) in x/y, at height z. The loft between z = 0 and
+    // z = 30 is two planar strips, each 30 by √200: area 2 · 30 · √200.
+    let v = |z: f64| {
+        SpaceLoftSection::Space(PointPath {
+            pieces: vec![PathPiece::Polyline(vec![Vec3::new(0.0, 0.0, z), Vec3::new(10.0, 10.0, z), Vec3::new(20.0, 0.0, z)])],
+        })
+    };
+    for fit in [RailFit::Scale, RailFit::Stretch] {
+        let b = loft_sheet_space_with_rails(&[v(0.0), v(30.0)], &[], fit).unwrap();
+        assert!(b.is_surface());
+        let m = measure(&b).unwrap();
+        let want = 2.0 * 30.0 * 200f64.sqrt();
+        assert!(close(m.area, want, 1e-9), "{fit:?}: area {} vs {want}", m.area);
+        // Never past the sections: the corner line stays at (10, 10) and nothing leaves x ∈ [0, 20], y ≥ 0.
+        assert!(m.bbox.min.x.abs() < 1e-6 && (m.bbox.max.x - 20.0).abs() < 1e-6 && m.bbox.min.y.abs() < 1e-6, "{:?}", m.bbox);
+        assert!((m.bbox.max.y - 10.0).abs() < 1e-6, "{:?}", m.bbox);
+        for z in [0.0, 7.5, 15.0, 30.0] {
+            assert!(off(&b, Vec3::new(10.0, 10.0, z)) < 1e-9, "corner at z = {z}");
+        }
+    }
+
+    // More pieces in a section than the exact loft takes: TooLarge, not an invalid input.
+    let zigzag = |z: f64| {
+        SpaceLoftSection::Space(PointPath {
+            pieces: vec![PathPiece::Polyline((0..=4097).map(|i| Vec3::new(f64::from(i), f64::from(i % 2), z)).collect())],
+        })
+    };
+    let refused = loft_sheet_space_with_rails(&[zigzag(0.0), zigzag(10.0)], &[], RailFit::Scale).unwrap_err();
+    assert!(matches!(refused, KernelError::TooLarge(_)), "{refused:?}");
+}
