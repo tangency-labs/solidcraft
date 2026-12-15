@@ -138,6 +138,11 @@ impl Budget {
             *left = left.saturating_sub(work);
         }
     }
+    /// The numerical solves' allowance as `earlier` had it: a try that did not arrive gives back
+    /// what it spent, so the try after it has what it would have had without it.
+    pub(crate) fn give_back_numeric(&mut self, earlier: &Budget) {
+        self.numeric_left = earlier.numeric_left;
+    }
     /// Some decomposition or cursor work stopped because the budget ran out.
     pub fn exhausted(&self) -> bool {
         self.cut

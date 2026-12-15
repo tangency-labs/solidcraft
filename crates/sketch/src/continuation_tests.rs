@@ -9,7 +9,7 @@ use solidcraft_geom::prelude::*;
 
 use crate::construct::switch;
 use crate::model::{ConstraintKind, CurveKind, Sketch};
-use crate::solver::{DrivingValues, edit_work_override, followed_points, lm_work, solve, solve_after_value_edit};
+use crate::solver::{DrivingValues, edit_work_override, follow_override, followed_points, lm_work, solve, solve_after_value_edit};
 
 struct Lcg(u64);
 impl Lcg {
@@ -973,4 +973,29 @@ fn a_point_on_a_known_line_and_a_known_circle_is_followed_only_with_its_side_rec
     assert!(followed_points(&sk)[p], "the other crossing is (-3, 4): the side along the line is the choice");
     let (sk, p) = crossing(0.0, 4.0);
     assert!(!followed_points(&sk)[p], "tangent: no side to keep, so not followed");
+}
+
+/// Rule 7, nothing accepted today becomes refused: the walk that follows the lines spends its
+/// own allowance, and where it does not arrive the way before it starts with the allowance it
+/// would have had without the walk. The walk is given a few iterations (enough to spend work,
+/// not to arrive); the allowance the way before it starts with is read, and must be the one
+/// before the walk, not what the walk left of it.
+#[test]
+fn a_walk_that_does_not_arrive_leaves_the_way_before_it_its_whole_budget() {
+    let (mut sk, _, k) = tangent_through_zero(10.0);
+    assert!(solve(&mut sk).ok());
+    let old = sk.driving_values();
+    sk.constraints[k].kind.set_value(30.0);
+    follow_override::take_fallbacks();
+    follow_override::set(Some(5));
+    edit_work_override::set(Some(4_000_000_000));
+    let report = switch::without_differential(|| solve_after_value_edit(&mut sk, &old));
+    edit_work_override::set(None);
+    follow_override::set(None);
+    let falls = follow_override::take_fallbacks();
+    assert!(report.ok(), "{report:?}");
+    assert!(!falls.is_empty(), "the walk was to run out before it arrived");
+    for (before, start) in falls {
+        assert!(before.is_some() && before == start, "the way before the walk started with {start:?} of the {before:?} it had");
+    }
 }

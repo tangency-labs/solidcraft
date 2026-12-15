@@ -2659,6 +2659,53 @@ pub(crate) mod lm_trial_copies {
     }
 }
 
+/// A test's override of the iterations the walk that follows the lines may spend (so that it
+/// can be made to run out before it arrives). Never set outside tests.
+#[cfg(test)]
+pub(crate) mod follow_override {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn set(limit: Option<usize>) {
+        LIMIT.with(|c| c.set(limit));
+    }
+
+    pub(super) fn get() -> Option<usize> {
+        LIMIT.with(|c| c.get())
+    }
+
+    thread_local! {
+        static FALLBACKS: Cell<Vec<(Option<usize>, Option<usize>)>> = const { Cell::new(Vec::new()) };
+    }
+
+    /// A walk that did not arrive: the numerical allowance before it, and the one the way
+    /// before it starts with.
+    pub(super) fn note_fallback(before: Option<usize>, start: Option<usize>) {
+        FALLBACKS.with(|c| {
+            let mut all = c.take();
+            all.push((before, start));
+            c.set(all);
+        });
+    }
+
+    /// The fallbacks since the last call.
+    pub(crate) fn take_fallbacks() -> Vec<(Option<usize>, Option<usize>)> {
+        FALLBACKS.with(|c| c.take())
+    }
+}
+
+/// [`FOLLOW_ITERS`], or a test's override of it.
+fn follow_iters() -> usize {
+    #[cfg(test)]
+    if let Some(n) = follow_override::get() {
+        return n;
+    }
+    FOLLOW_ITERS
+}
+
 /// A test's override of the value edit's dense LM work allowance (#17905).
 #[cfg(test)]
 pub(crate) mod edit_work_override {
@@ -4789,7 +4836,7 @@ fn continue_values(
     }
     let mut last: Option<(Vec<f64>, usize)> = None;
     let mut proof = 0;
-    let limit = if follow { FOLLOW_ITERS } else { CONTINUATION_ITERS };
+    let limit = if follow { follow_iters() } else { CONTINUATION_ITERS };
     #[cfg(feature = "solver-profiling")]
     profiling::count(|c| c.continuation_runs = c.continuation_runs.saturating_add(1));
     // Every sub-step lands on a sixty-fourth: the changed constraints at each, built once.
@@ -6115,11 +6162,17 @@ fn solve_inner(
                         && a.dist(b) > 1e-6
                         && !covered.get(i).copied().unwrap_or(false)
                 });
+                // The walk that follows the lines spends its own allowance: where it does not
+                // arrive, what it spent is given back, and the way before it has today's budget.
+                let before_walk = *budget;
                 let (its, mut done) =
                     if moved_free { (0, false) } else { continue_values(sk, &lay, &sub, vars, &col, &mut from, edit, budget, true) };
                 iterations += its;
                 walked = Some(done);
                 if !done && !held {
+                    budget.give_back_numeric(&before_walk);
+                    #[cfg(test)]
+                    follow_override::note_fallback(before_walk.numeric_left(), budget.numeric_left());
                     from = start;
                     let (its, d) = continue_values(sk, &lay, &sub, vars, &col, &mut from, edit, budget, false);
                     iterations += its;
