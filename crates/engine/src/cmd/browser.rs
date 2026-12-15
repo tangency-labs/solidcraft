@@ -202,7 +202,9 @@ pub static COMMANDS: &[CommandSpec] = &[
          or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). \
          A sketch a feature uses is not drawn: the sketch of solid.extrude, solid.revolve, solid.cell_grid, sheet.tab or sheet.bead, \
          of solid.hole at sketch points (not single:true), of sheet.flange as a base or contour flange or as its profile, or of sheet.perforate's outline. \
-         The sketch just before the history marker is drawn anyway. Showing a used sketch with items keeps it drawn until it is hidden. \
+         A hidden component, Sketches folder or group hides every sketch in it, used or not. \
+         Otherwise the sketch just before the history marker is drawn anyway, unless it was hidden with items. \
+         Showing a used sketch with items keeps it drawn until it is hidden. \
          Saved with the design and undone like any other change (the camera is not). \
          → changed: how many hide or show settings really changed (a body, placement, sketch, construction or origin item, joint, folder or group already as asked is not counted; not given by an isolate); hidden_by_folder?: [{body, folder}] (bodies asked to show that a hidden browser folder or group still hides; show it with tree_folders)",
     ),
