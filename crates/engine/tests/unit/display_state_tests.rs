@@ -462,6 +462,54 @@ fn a_state_keeps_the_opacity_of_a_renamed_body() {
     assert_eq!(s.visibility.opacity.bodies().get("Faded body"), Some(&25));
 }
 
+/// Applying a state puts its looks over the design's: what was painted after the state was saved
+/// keeps its paint, as a body made since is shown. What the state knows is restored.
+#[test]
+fn applying_a_state_keeps_what_was_painted_after_it_was_saved() {
+    let (mut s, n) = session();
+    s.execute("appearance.assign", &json!({"bodies": [&n[0]], "color": "#ff0000"})).unwrap();
+    s.execute("display.save", &json!({"name": "Red first"})).unwrap();
+    let red = s.doc.appearances.bodies[&n[0]].clone();
+
+    // A body painted after the state was saved, and one the state knows painted another colour.
+    s.execute("appearance.assign", &json!({"bodies": [&n[1]], "color": "#00ff00"})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies": [&n[0]], "color": "#0000ff"})).unwrap();
+    let green = s.doc.appearances.bodies[&n[1]].clone();
+
+    s.execute("display.apply", &json!({"state": "Red first"})).unwrap();
+    assert_eq!(s.doc.appearances.bodies[&n[0]], red, "the state's look is restored");
+    assert_eq!(s.doc.appearances.bodies[&n[1]], green, "the body painted since keeps its paint");
+    assert_eq!(s.active_display_state(), Some("Red first"), "the state is the active one with more looks around");
+
+    // One undo puts back what the apply changed, and only that.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.appearances.bodies[&n[1]], green);
+    assert_ne!(s.doc.appearances.bodies[&n[0]], red);
+}
+
+/// The same for a face painted after the state was saved: the state's face looks are restored,
+/// another face keeps its paint.
+#[test]
+fn applying_a_state_keeps_a_face_painted_after_it_was_saved() {
+    use solidcraft_doc::appearance::FaceLook;
+    let (mut s, n) = session();
+    let face = |point: [f64; 3], color: [u8; 3]| -> FaceLook {
+        serde_json::from_value(json!({"body": &n[0], "point": point, "look": {"name": "Paint", "color": color, "opacity": 1.0}})).unwrap()
+    };
+    std::sync::Arc::make_mut(&mut s.doc).appearances.faces.push(face([1.0, 2.0, 3.0], [255, 0, 0]));
+    s.execute("display.save", &json!({"name": "One face"})).unwrap();
+
+    let doc = std::sync::Arc::make_mut(&mut s.doc);
+    doc.appearances.faces[0] = face([1.0, 2.0, 3.0], [0, 0, 255]);
+    doc.appearances.faces.push(face([4.0, 5.0, 6.0], [0, 255, 0]));
+    s.execute("display.apply", &json!({"state": "One face"})).unwrap();
+
+    let faces = &s.doc.appearances.faces;
+    assert_eq!(faces.len(), 2, "no face paint was lost or doubled");
+    assert_eq!(faces[0].look.color, [255, 0, 0], "the state's face look is restored");
+    assert_eq!(faces[1].look.color, [0, 255, 0], "the face painted since keeps its paint");
+}
+
 /// A saved state that held a stale entry under the name a body is renamed to does not hold the
 /// name twice, so the view it shows still matches it.
 #[test]

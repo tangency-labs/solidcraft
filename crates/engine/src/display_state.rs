@@ -23,7 +23,7 @@ impl Session {
     pub fn active_display_state(&self) -> Option<&str> {
         let shows_now = |d: &&solidcraft_doc::display_state::NamedDisplayState| {
             d.snapshot.matches_placements(&self.visibility, |p| self.occurrence_placement(p).is_ok())
-                && d.appearances.as_ref().is_none_or(|a| *a == self.doc.appearances)
+                && d.appearances.as_ref().is_none_or(|a| a.shows_in(&self.doc.appearances))
         };
         // Several states can show the same thing (one saved from another): the one saved or
         // applied last is the active one, not whichever comes first in the list.

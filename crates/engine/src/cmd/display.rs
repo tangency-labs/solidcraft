@@ -143,8 +143,11 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
 /// looks into the design: the command's undo step covers both.
 pub(crate) fn show_state(s: &mut Session, state: &NamedDisplayState) {
     s.apply_visibility(&state.snapshot);
-    if let Some(looks) = state.appearances.as_ref().filter(|a| **a != s.doc.appearances) {
-        s.doc_mut().appearances = looks.clone();
+    // The looks the state holds go over the design's: what was painted after it was saved (a body
+    // made since, a face painted since) keeps its paint, as a body made since is shown.
+    if let Some(looks) = state.appearances.as_ref().filter(|a| !a.shows_in(&s.doc.appearances)) {
+        let merged = looks.put_over(&s.doc.appearances);
+        s.doc_mut().appearances = merged;
     }
     s.last_display_state = Some(state.name.clone());
     remember_choice(s, &state.name);
