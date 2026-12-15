@@ -1031,3 +1031,234 @@ fn issue_32442_shell_chamfered_ball_pocket_across_positions() {
         failures.join("\n")
     );
 }
+
+/// #32854: thickening a cone lofted up to a tiny tip circle (`r_tip = 2e-5`) outward must
+/// build both at the origin and far from the origin (at scale 1 and scale 1000) with the
+/// exact Pappus volume, rather than failing `certify_regular_on` with `NotCertified`.
+#[test]
+fn issue_32854_thicken_lofted_cone_near_tip_far_from_origin() {
+    use solidcore_ops::check::CheckLevel;
+    use solidcore_ops::offset::thicken;
+    use solidcore_ops::sweep::{loft_runs, loft_sheet, Curve, LoftCurve, LoftRunSection};
+
+    all_fixes();
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+
+    // Exact Pappus volume of a frustum (base radius r0, top radius r1, height h) thickened
+    // outward normal to the wall by `t`: meridian cross-section is an L x t rectangle.
+    let exact_vol = |r0: f64, r1: f64, h: f64, t: f64| -> f64 {
+        let dr = r0 - r1;
+        let slant = (h * h + dr * dr).sqrt();
+        PI * t * (slant * (r0 + r1) + t * h)
+    };
+    assert!((exact_vol(15.00002, 2e-5, 20.0, 2.0) - (415_001.0 / 500.0) * PI).abs() < 1e-9);
+    assert!(
+        (exact_vol(15_000.000_02, 2e-5, 20_000.0, 2000.0) - 830_000_002_000.0 * PI).abs() < 1e-3
+    );
+
+    // Exact 4-span rational quadratic NURBS circle in homogeneous coordinates, passed through
+    // `loft_runs(..., true, true)` as SolidCraft's `surface.loft` does.
+    let circle_section = |center: [f64; 3], radius: f64| -> LoftRunSection {
+        let [cx, cy, cz] = center;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let pts = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, w),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, w),
+            (-1.0, 0.0, 1.0),
+            (-1.0, -1.0, w),
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, w),
+            (1.0, 0.0, 1.0),
+        ];
+        let points = pts
+            .iter()
+            .map(|&(dx, dy, wi)| {
+                [
+                    (cx + radius * dx) * wi,
+                    (cy + radius * dy) * wi,
+                    cz * wi,
+                    wi,
+                ]
+            })
+            .collect();
+        let knots = vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        LoftRunSection {
+            pieces: vec![LoftCurve {
+                degree: 2,
+                knots,
+                points,
+            }],
+            joins: vec![false],
+        }
+    };
+
+    let cases = [
+        ("s1 origin t=2", 15.00002, 2e-5, 20.0, 2.0, [0.0, 0.0, 0.0]),
+        (
+            "s1 (1e5,0,0) t=2",
+            15.00002,
+            2e-5,
+            20.0,
+            2.0,
+            [100_000.0, 0.0, 0.0],
+        ),
+        (
+            "s1 (3e5,0,0) t=2",
+            15.00002,
+            2e-5,
+            20.0,
+            2.0,
+            [300_000.0, 0.0, 0.0],
+        ),
+        (
+            "s1 (0,0,5e4) t=2",
+            15.00002,
+            2e-5,
+            20.0,
+            2.0,
+            [0.0, 0.0, 50_000.0],
+        ),
+        (
+            "s1 (0,-1e5,0) t=2",
+            15.00002,
+            2e-5,
+            20.0,
+            2.0,
+            [0.0, -100_000.0, 0.0],
+        ),
+        (
+            "s1 (1e5,-2e5,5e4) t=2",
+            15.00002,
+            2e-5,
+            20.0,
+            2.0,
+            [100_000.0, -200_000.0, 50_000.0],
+        ),
+        (
+            "s1 (0,-2e5,0) t=2",
+            15.00002,
+            2e-5,
+            20.0,
+            2.0,
+            [0.0, -200_000.0, 0.0],
+        ),
+        (
+            "s1 (1e5,-2e5,0) t=2",
+            15.00002,
+            2e-5,
+            20.0,
+            2.0,
+            [100_000.0, -200_000.0, 0.0],
+        ),
+        (
+            "s1 (0,-4e5,0) t=2",
+            15.00002,
+            2e-5,
+            20.0,
+            2.0,
+            [0.0, -400_000.0, 0.0],
+        ),
+        (
+            "s1 (1e5,-2e5,5e4) t=0.5",
+            15.00002,
+            2e-5,
+            20.0,
+            0.5,
+            [100_000.0, -200_000.0, 50_000.0],
+        ),
+        (
+            "s1 (1e5,-2e5,5e4) t=1",
+            15.00002,
+            2e-5,
+            20.0,
+            1.0,
+            [100_000.0, -200_000.0, 50_000.0],
+        ),
+        (
+            "s1 (1e5,-2e5,5e4) t=4",
+            15.00002,
+            2e-5,
+            20.0,
+            4.0,
+            [100_000.0, -200_000.0, 50_000.0],
+        ),
+        (
+            "s1000 origin t=2000",
+            15_000.000_02,
+            2e-5,
+            20_000.0,
+            2000.0,
+            [0.0, 0.0, 0.0],
+        ),
+        (
+            "s1000 (1e5,-2e5,5e4) t=2000",
+            15_000.000_02,
+            2e-5,
+            20_000.0,
+            2000.0,
+            [100_000.0, -200_000.0, 50_000.0],
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for (label, r0, r1, h, t, origin) in cases {
+        let want = exact_vol(r0, r1, h, t);
+        let given = [
+            circle_section(origin, r0),
+            circle_section([origin[0], origin[1], origin[2] + h], r1),
+        ];
+        let runs = loft_runs(&given, true, true).unwrap();
+        let sections: Vec<Vec<Curve>> = runs
+            .into_iter()
+            .map(|sec| {
+                sec.into_iter()
+                    .map(|run| {
+                        let points = run
+                            .curve
+                            .points
+                            .iter()
+                            .map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3], h[3]])
+                            .collect();
+                        Curve::Nurbs {
+                            degree: run.curve.degree,
+                            points,
+                            knots: run.curve.knots,
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let (sheet, _) = loft_sheet(&sections, 1).unwrap();
+        let sheet = rt(&sheet);
+        match thicken(&sheet, -t, false) {
+            Ok(()) => {
+                let sheet = rt(&sheet);
+                let report = sheet.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = sheet.volume(1e-7).unwrap();
+                    if !got.is_finite() || rel(got, want) > 1e-6 {
+                        failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: thicken failed: {e:?}")),
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#32854 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
