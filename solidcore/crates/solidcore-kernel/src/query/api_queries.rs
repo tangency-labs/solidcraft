@@ -27,6 +27,7 @@
 //! | [`face_normal_at_point`], [`face_parameters_at_point`], [`face_normal_at_uv`], [`face_normal_at_clamped_uv`], [`face_normal_at_vertex`] | not upstream: trimmed-face membership and the normal in the chosen use's sense |
 //! | [`material_points`] | not upstream: points strictly inside a solid's material, one under each of its faces (a hollow body's too) |
 //! | [`box_max_distance_to_point`] | not upstream: [`Extent3d::max_distance_to_point`] of a box given by two corners |
+//! | [`farthest_from_plane`], [`farthest_from_box`] | not upstream: the farthest of some points from a plane or a box, the least an extension from them runs to reach it |
 //! | [`face_reach_box`] | not upstream: a face's loose box grown by its tolerance, for ruling faces out of a closest-point search |
 //! | `count_contained_samples`, `edge_piece_points`, `point_in_solid`, `target_curve_crossings` (private) | `sm_CountContainedSamples`, `sm_PointInSolid`, its `BrepCurveSolve` |
 //! | `solution_point` (private) | `SmSolution::GetPoint` |
@@ -2192,6 +2193,49 @@ pub fn box_max_distance_to_point(a: Point3, b: Point3, point: Point3) -> Result<
         return Err(SolidError::invalid_input(OP, "non-finite point"));
     }
     Ok(Extent3d::from_points(a, b).max_distance_to_point(point))
+}
+
+/// The farthest of the points `from` from the plane through `origin` square to `normal` (any
+/// length): how long an extension from them must be, at the least, to reach the plane from
+/// each, a path on a surface being never shorter than the straight distance (not upstream).
+/// 0 for no points.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a non-finite coordinate or a normal of no length.
+pub fn farthest_from_plane(from: &[Point3], origin: Point3, normal: Vec3) -> Result<f64> {
+    let finite = |p: Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+    let length = normal.length();
+    if !from.iter().all(|p| finite(*p)) || !finite(origin) || !(length.is_finite() && length > 0.0)
+    {
+        return Err(SolidError::invalid_input(
+            OP,
+            "non-finite point or a normal of no length",
+        ));
+    }
+    Ok(from
+        .iter()
+        .map(|p| (*p - origin).dot(normal).abs() / length)
+        .fold(0.0, f64::max))
+}
+
+/// The farthest of the points `from` from the box with opposite corners `a` and `b` (0 for a
+/// point inside it): how long an extension from them must be, at the least, to reach anything
+/// within the box from each ([`farthest_from_plane`]; not upstream). 0 for no points.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a non-finite coordinate.
+pub fn farthest_from_box(from: &[Point3], a: Point3, b: Point3) -> Result<f64> {
+    let finite = |p: Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+    if !from.iter().all(|p| finite(*p)) || !finite(a) || !finite(b) {
+        return Err(SolidError::invalid_input(OP, "non-finite point"));
+    }
+    let target = Extent3d::from_points(a, b);
+    Ok(from
+        .iter()
+        .map(|p| target.min_distance(&Extent3d::from_points(*p, *p)))
+        .fold(0.0, f64::max))
 }
 
 /// The distance from vertex `id`'s point to `point`, as [`point_distance`] (not
@@ -4502,5 +4546,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Three points off the plane x = 2 (normal given 3 long), the farthest 5 from it; off the box
+    /// [0, 1]³, the farthest the corner point (4, 5, 1), 5 from (1, 1, 1); a point inside is 0.
+    #[test]
+    fn the_farthest_point_from_a_plane_or_a_box() {
+        let pts = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(7.0, 1.0, 1.0),
+            Point3::new(3.0, 9.0, -9.0),
+        ];
+        let d = farthest_from_plane(&pts, Point3::new(2.0, 4.0, 4.0), Vec3::new(3.0, 0.0, 0.0))
+            .unwrap();
+        assert!((d - 5.0).abs() < 1e-15, "{d}");
+        let lo = Point3::new(0.0, 0.0, 0.0);
+        let hi = Point3::new(1.0, 1.0, 1.0);
+        let off = [
+            Point3::new(0.5, 0.5, 0.5),
+            Point3::new(4.0, 5.0, 1.0),
+            Point3::new(1.0, 2.0, 1.0),
+        ];
+        let d = farthest_from_box(&off, hi, lo).unwrap();
+        assert!((d - 5.0).abs() < 1e-15, "{d}");
+        assert_eq!(farthest_from_box(&off[..1], lo, hi).unwrap(), 0.0);
+        assert_eq!(
+            farthest_from_plane(&[], lo, Vec3::new(0.0, 0.0, 1.0)).unwrap(),
+            0.0
+        );
+        assert!(farthest_from_plane(&pts, lo, Vec3::ZERO).is_err());
+        assert!(farthest_from_box(&[Point3::new(f64::NAN, 0.0, 0.0)], lo, hi).is_err());
     }
 }

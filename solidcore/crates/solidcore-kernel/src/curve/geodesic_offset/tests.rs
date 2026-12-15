@@ -191,6 +191,8 @@ fn an_offset_past_the_curves_radius_folds_and_is_refused() {
         .expect("one side runs inward");
     let e = geodesic_offset(&k, &s, &dom, &circle, &ivl, 6.0, inward, 1e-5).unwrap_err();
     assert!(e.to_string().contains("folds over itself"), "{e}");
+    // told by its kind, for an extension that names it too long
+    assert_eq!(overrun(&e), Some(Overrun::Folds));
 }
 
 /// On a cylinder of radius 1 the helix `(cos θ, sin θ, θ/2 − 1)`, θ in [π + 0.2, 3π/2 + 0.2],
@@ -396,6 +398,9 @@ fn an_offset_off_the_surface_and_bad_inputs_are_refused() {
         ),
         "{left:?} {right:?}"
     );
+    // the side that leaves is told by its kind; a refused input is no overrun
+    let left_or_right = left.as_ref().err().or(right.as_ref().err());
+    assert_eq!(left_or_right.and_then(overrun), Some(Overrun::Leaves));
     let line = through(5, |t| Vec3::new(2.0 + 16.0 * t, 5.0, 0.0));
     for (d, tol) in [
         (0.0, 1e-6),
@@ -423,6 +428,19 @@ fn an_offset_off_the_surface_and_bad_inputs_are_refused() {
         geodesic_offset(&k, &s, &dom, &line, &point, 1.0, Side::Left, 1e-6),
         Err(SolidError::InvalidInput { .. })
     ));
+    let refused = geodesic_offset(
+        &k,
+        &s,
+        &dom,
+        &line,
+        &line.natural_interval(),
+        -1.0,
+        Side::Left,
+        1e-6,
+    )
+    .unwrap_err();
+    assert_eq!(overrun(&refused), None);
+    assert_eq!(overrun(&SolidError::invalid_input("another", LEAVES)), None);
 }
 
 /// The wall of the cylinder of radius 5 about z (10 high) and its parameter box.

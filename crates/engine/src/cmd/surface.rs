@@ -5401,6 +5401,149 @@ mod tests {
         assert_eq!(s.doc.features.len(), before);
     }
 
+    /// #32273's quarter cylinder (R 10, 10 high, the arc from (10, 0) to (0, 10) extruded up z).
+    fn quarter_cylinder(s: &mut Session) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+        let arc = run(s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}))["created"]["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": "A", "distance": 10, "body_name": "Sheet", "curves": [arc]}));
+    }
+
+    /// #32273: the quarter cylinder's edge at (0, 10) extended naturally up to the plane x = -3,
+    /// to the box whose near face is there (by that face, and whole), grows along its circle to
+    /// θ = acos(-0.3): the arc past the edge is 10 asin(0.3) = 3.0469, the area
+    /// 10 (5 π + 10 asin 0.3) = 187.5489, the box's least x -3. The extension was built 50 body
+    /// sizes (866 mm) long first and refused past a full turn; it is now built a quarter past the
+    /// 3 mm to the plane first. A law strip at 0° leaves the edge along -x: 157.0796 + 30. A
+    /// tangent or curvature continuation reaches the plane too, the far edge on it, its arc
+    /// between the straight 3 and a quarter turn's more (rather than refused, 866 mm out).
+    #[test]
+    fn extend_a_cylinder_up_to_a_target_near_its_edge() {
+        let natural = 10.0 * (5.0 * std::f64::consts::PI + 10.0 * 0.3f64.det_asin());
+        let mut s = Session::default();
+        quarter_cylinder(&mut s);
+        run(&mut s, "solid.box", json!({"corner": [-13, 0, -5], "length": 10, "width": 20, "height": 20, "body_name": "Stop"}));
+        let edge = [0.0, 10.0, 5.0];
+        let plane = json!({"origin": [-3, 0, 0], "normal": [1, 0, 0]});
+        for (ask, want) in [
+            (json!({"body": "Sheet", "edges": [edge], "mode": "natural", "up_to": plane}), natural),
+            (json!({"body": "Sheet", "edges": [edge], "up_to": {"body": "Stop", "point": [-3, 10, 5]}}), natural),
+            (json!({"body": "Sheet", "edges": [edge], "up_to": {"body": "Stop"}}), natural),
+            (json!({"body": "Sheet", "edges": [edge], "mode": "law", "up_to": plane}), 50.0 * std::f64::consts::PI + 30.0),
+        ] {
+            run(&mut s, "surface.extend", ask.clone());
+            let a = area(&s, "Sheet");
+            assert!((a - want).abs() < want * 1e-6, "{ask}: {a} vs {want}");
+            let bb = bbox(&s, "Sheet");
+            assert!((bb.min.x + 3.0).abs() < 1e-6, "{ask}: {bb:?}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+        for mode in ["tangent", "curvature"] {
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [edge], "mode": mode, "up_to": plane}));
+            let a = area(&s, "Sheet");
+            assert!(a > 50.0 * std::f64::consts::PI + 30.0 - 1e-6 && a < natural + 10.0 * (std::f64::consts::FRAC_PI_2 - 1.0), "{mode}: {a}");
+            let bb = bbox(&s, "Sheet");
+            assert!((bb.min.x + 3.0).abs() < 1e-6, "{mode}: {bb:?}");
+            assert_eq!(s.world_state().unwrap().body("Sheet").unwrap().body.face_count(), 1, "{mode}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+
+    /// The quarter cylinder up to the plane x = -30, which its circle never reaches: refused for
+    /// the kernel's reason, past a full turn, naming the distance it builds at (the rest of the
+    /// turn, 15 π = 47.12), and built at that distance; nothing changed by the refusal.
+    #[test]
+    fn extend_a_cylinder_up_to_a_target_past_its_turn_names_why() {
+        let mut s = Session::default();
+        quarter_cylinder(&mut s);
+        let before = s.doc.features.len();
+        let ask = json!({"body": "Sheet", "edges": [[0, 10, 5]], "up_to": {"origin": [-30, 0, 0], "normal": [1, 0, 0]}});
+        let e = s.execute("surface.extend", &ask).unwrap_err().to_string();
+        assert!(e.contains("can't reach the target") && e.contains("past a full turn"), "{e}");
+        let built = solidcraft_kernel::named_fit(&e).unwrap_or_else(|| panic!("{e}"));
+        assert!(built > 0.0 && built <= 15.0 * std::f64::consts::PI + 1e-6, "{e}");
+        assert_eq!(s.doc.features.len(), before);
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[0, 10, 5]], "distance": built}));
+    }
+
+    /// A sphere's band, latitudes -45° to 45° (R 10) over half a turn about y: its edge at
+    /// y = 5 √2 extended up to the plane y = 9.5 grows along the meridians, the band then
+    /// 100 π (0.95 + sin 45°) = 520.5893; up to y = 11, past the pole at y = 10, it is refused
+    /// for the kernel's reason, naming the arc to the pole, 10 π / 4 = 7.854, at which it builds.
+    #[test]
+    fn extend_a_sphere_up_to_a_target_short_of_and_past_its_pole() {
+        let r = 5.0 * std::f64::consts::SQRT_2;
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "M"}));
+        let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [r, -r], "end": [r, r]}))["created"]["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "surface.revolve",
+            json!({"sketch": "M", "curves": [arc], "axis": "y", "angle": "180 deg", "symmetric": true, "body_name": "Band"}),
+        );
+        let top = [r, r, 0.0];
+        run(&mut s, "surface.extend", json!({"body": "Band", "edges": [top], "up_to": {"origin": [0, 9.5, 0], "normal": [0, 1, 0]}}));
+        let want = 100.0 * std::f64::consts::PI * (0.95 + std::f64::consts::FRAC_1_SQRT_2);
+        let a = area(&s, "Band");
+        assert!((a - want).abs() < want * 1e-6, "{a} vs {want}");
+        assert!((bbox(&s, "Band").max.y - 9.5).abs() < 1e-6);
+        run(&mut s, "edit.undo", json!({}));
+        let e = s
+            .execute("surface.extend", &json!({"body": "Band", "edges": [top], "up_to": {"origin": [0, 11, 0], "normal": [0, 1, 0]}}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("can't reach the target") && e.contains("past a pole"), "{e}");
+        let built = solidcraft_kernel::named_fit(&e).unwrap_or_else(|| panic!("{e}"));
+        assert!((built - 2.5 * std::f64::consts::PI).abs() < 1e-3, "{e}");
+        run(&mut s, "surface.extend", json!({"body": "Band", "edges": [top], "distance": built}));
+    }
+
+    /// #32273's comment: a sheet lofted through four open fit-point splines (one B-spline face),
+    /// its edge at y = 120 extended up to the plane y = 130, 10 out, in each continuation: the
+    /// far edge on the plane (the box's greatest y 130), one face, larger than the loft. The
+    /// extension was built 50 body sizes (7852 mm) long first: natural was refused by SMLib's
+    /// check (its net doubling back), tangent and curvature as not exact.
+    #[test]
+    fn extend_a_lofted_spline_sheet_up_to_a_plane() {
+        let mut s = Session::default();
+        for (i, (y, pts)) in [
+            (0.0, [[0.0, 0.0], [30.0, 0.0], [60.0, 0.0], [100.0, 0.0]]),
+            (40.0, [[0.0, 0.0], [30.0, 8.0], [60.0, -4.0], [100.0, 2.4]]),
+            (80.0, [[0.0, 0.0], [30.0, -6.0], [60.0, 3.0], [100.0, -1.8]]),
+            (120.0, [[0.0, 0.0], [30.0, 10.0], [60.0, -5.0], [100.0, 3.0]]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let plane = json!({"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": format!("S{i}")}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points": pts, "ids": ["s1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let sections: Vec<_> = (0..4).map(|i| json!({"sketch": format!("S{i}"), "curves": ["s1"]})).collect();
+        run(&mut s, "surface.loft", json!({"sections": sections, "name": "Loft", "body_name": "Sheet"}));
+        let lofted = area(&s, "Sheet");
+        for mode in ["natural", "tangent", "curvature"] {
+            run(
+                &mut s,
+                "surface.extend",
+                json!({"body": "Sheet", "edges": [[30, 120, 10]], "mode": mode, "up_to": {"origin": [0, 130, 0], "normal": [0, 1, 0]}}),
+            );
+            let bb = bbox(&s, "Sheet");
+            assert!((bb.max.y - 130.0).abs() < 1e-5, "{mode}: {bb:?}");
+            assert!(area(&s, "Sheet") > lofted, "{mode}");
+            assert_eq!(s.world_state().unwrap().body("Sheet").unwrap().body.face_count(), 1, "{mode}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+
     fn bbox(s: &Session, name: &str) -> solidcraft_geom::Aabb3 {
         solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().bbox
     }

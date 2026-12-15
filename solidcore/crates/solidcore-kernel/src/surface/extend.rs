@@ -196,6 +196,24 @@ pub enum ExtendRefusal {
     /// reaches it was not bracketed or not found, or the arc lengths' certified enclosures
     /// were not narrow enough. Names no distance.
     LengthNotMet,
+    /// A trimmed edge moved across its surface past its radius of curvature on the surface:
+    /// its offset's geodesics cross and the offset folds over itself
+    /// ([`crate::topology::brep::trim_extend::curved`]). A shorter distance may not fold.
+    /// Names no distance.
+    Folds,
+    /// A trimmed edge's offset, or a geodesic carrying a neighbour to it, runs out of the
+    /// surface's parameter box past a side that is not continued
+    /// ([`crate::topology::brep::trim_extend::curved`]). A shorter distance may stay on it.
+    /// Names no distance.
+    LeavesSurface,
+    /// A trimmed face's grown trim runs past the sides its surface was continued across
+    /// ([`crate::topology::brep::trim_extend::curved`]). A shorter distance may not. Names no
+    /// distance.
+    PastContinuation,
+    /// A trimmed face's grown trim crosses the face's own outline
+    /// ([`crate::topology::brep::trim_extend::curved`]). A shorter distance may not. Names no
+    /// distance.
+    CrossesOutline,
 }
 
 /// An extended surface and its certified bounds.

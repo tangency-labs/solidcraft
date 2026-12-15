@@ -75,9 +75,46 @@ const CUT_MARGIN: f64 = 1e-9;
 /// ratio of finite lengths a tolerance resolves.
 const EXIT_HALVINGS: usize = 64;
 
+/// The reason of an offset whose geodesics run out of the surface's parameter box ([`leaves`]).
+const LEAVES: &str = "the offset leaves the surface: a geodesic runs out of its parameter box";
+/// The reason of an offset past the curve's radius of curvature on the surface, whose ends run
+/// back against the curve ([`geodesic_offset`]).
+const FOLDS: &str =
+    "the offset folds over itself: the distance is past the curve's radius of curvature on the surface";
+
 /// A geodesic leaving the surface's parameter box.
 fn leaves() -> SolidError {
-    invalid("the offset leaves the surface: a geodesic runs out of its parameter box")
+    invalid(LEAVES)
+}
+
+/// How an offset ran too far for its surface ([`overrun`]): a shorter distance may not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overrun {
+    /// The distance is past the curve's radius of curvature on the surface: the offset folds
+    /// over itself.
+    Folds,
+    /// A geodesic runs out of the surface's parameter box.
+    Leaves,
+}
+
+/// Which overrun `e`, an error of this module's offsets and geodesics, is: `None` for any other
+/// error. The two are this module's own refusals, told by the reasons it gives them (its
+/// operation and the constants above, never words of another's), so a caller that extends by
+/// the distance can name them as an extension too long ([`crate::surface::extend::ExtendRefusal`]).
+#[must_use]
+pub fn overrun(e: &SolidError) -> Option<Overrun> {
+    match e {
+        SolidError::InvalidInput { operation, reason } if *operation == OP => {
+            if *reason == FOLDS {
+                Some(Overrun::Folds)
+            } else if *reason == LEAVES {
+                Some(Overrun::Leaves)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 fn invalid(reason: &'static str) -> SolidError {
@@ -158,9 +195,7 @@ pub fn geodesic_offset(
                     _ => false,
                 });
             if back {
-                return Err(invalid(
-                    "the offset folds over itself: the distance is past the curve's radius of curvature on the surface",
-                ));
+                return Err(invalid(FOLDS));
             }
             Ok((params, ends))
         },
@@ -383,9 +418,7 @@ pub fn geodesic_from(
     let on = |s: f64| -> Result<Point3> {
         let (p, stopped) = at(s)?;
         if stopped.is_some_and(|ran| s - ran > shoot.settle) {
-            return Err(invalid(
-                "the offset leaves the surface: a geodesic runs out of its parameter box",
-            ));
+            return Err(leaves());
         }
         Ok(p)
     };

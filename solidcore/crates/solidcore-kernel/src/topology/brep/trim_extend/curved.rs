@@ -42,7 +42,7 @@
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::curve::geodesic_offset::{
-    geodesic_end, geodesic_from, geodesic_offset, geodesic_offset_between, Side,
+    geodesic_end, geodesic_from, geodesic_offset, geodesic_offset_between, overrun, Overrun, Side,
 };
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -56,7 +56,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
-use crate::surface::extend::{Continuity, SideExtension};
+use crate::surface::extend::{Continuity, ExtendRefusal, SideExtension};
 use crate::surface::side::BoxSide;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
@@ -170,23 +170,55 @@ impl Trim {
 ///
 /// # Errors
 ///
+/// - `ExtendRefused`, naming no distance, for a distance too long for the face: the picked
+///   edge's geodesic offset folds over itself (the distance past the edge's radius of curvature
+///   on the surface, [`ExtendRefusal::Folds`]); it or a carrying geodesic leaves the surface past
+///   a side that cannot be continued ([`ExtendRefusal::LeavesSurface`], both told by
+///   [`overrun`]); the grown trim runs past the surface's continuation
+///   ([`ExtendRefusal::PastContinuation`]) or crosses the face's own outline
+///   ([`ExtendRefusal::CrossesOutline`]);
 /// - `InvalidInput`: a distance not finite and positive; `e` not an edge of `f`'s outer loop;
-///   the picked edge's geodesic offset refused ([`geodesic_offset`]: it folds over itself, the
-///   distance past the edge's radius of curvature on the surface; it leaves the surface past a
-///   side that cannot be continued; the surface is singular on its way);
+///   the picked edge's geodesic offset refused otherwise ([`geodesic_offset`]: the surface is
+///   singular on its way);
 /// - `Unsupported`: a plane, a vertex loop, an outer loop of fewer than three edges, an edge the
 ///   outer loop runs along twice (a seam), a face whose outer loop does not run round it
 ///   counter-clockwise about its normal, a picked edge with a corner within it, a neighbour
 ///   that never meets the moved edge within [`REACH`] times the distance (parallel to it, or at
 ///   a shallow angle), neighbours that meet the moved edge the wrong way round, a grown trim
-///   that crosses the face's own outline, runs past the surface's continuation, or that the
-///   kernel's check refuses; a moved edge proved farther than the body's tolerance from the
-///   surface;
+///   that the kernel's check refuses; a moved edge proved farther than the body's tolerance
+///   from the surface;
 /// - `NotConverged`: the offset or a geodesic not within a tenth of the body's tolerance;
 /// - those of the extension ([`Surface::extended_sides`], refused past a pole, an apex or a
 ///   full turn, or a weight that vanishes), of the lifts, the intersections and the face
 ///   constructor.
 pub fn extend_trim_on_surface(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    e: EdgeId,
+    distance: f64,
+    how: Continuity,
+) -> Result<TrimExtension> {
+    // the offsets' and geodesics' overruns are this extension's: the distance too long
+    grown_on_surface(k, b, f, e, distance, how).map_err(|e| match overrun(&e) {
+        Some(Overrun::Folds) => too_long(ExtendRefusal::Folds),
+        Some(Overrun::Leaves) => too_long(ExtendRefusal::LeavesSurface),
+        None => e,
+    })
+}
+
+/// An extension of the trim refused as too long for the face, `refusal` saying why: no
+/// distance is named (the route measures none that works; a shorter one may).
+fn too_long(refusal: ExtendRefusal) -> SolidError {
+    SolidError::ExtendRefused {
+        operation: OP,
+        refusal,
+        distance: None,
+    }
+}
+
+/// [`extend_trim_on_surface`], its offsets' and geodesics' overruns refused in their own words.
+fn grown_on_surface(
     k: &mut Kernel,
     b: &Brep,
     f: FaceId,
@@ -273,14 +305,12 @@ pub fn extend_trim_on_surface(
         };
         let on_whole = on.natural_uv_domain_with_nurb(k)?;
         if !sides_crossed(k, &on, &on_whole, trim.fresh(), tol)?.is_empty() {
-            return Err(unsupported(
-                "the grown trim runs past the surface's continuation",
-            ));
+            return Err(too_long(ExtendRefusal::PastContinuation));
         }
         (on, trim)
     };
     if crosses_itself(k, &trim, tol)? {
-        return Err(unsupported("the grown trim crosses the face's own outline"));
+        return Err(too_long(ExtendRefusal::CrossesOutline));
     }
 
     // the face facing the way the old one did: its upward use's sense against the surface's
@@ -1437,16 +1467,19 @@ mod tests {
 
     /// Moved 25 up, past the slanted top's radius of curvature on the cylinder (unrolled,
     /// z'' = sin(s / 10) / 20 is 1/20 at its middle, where z' = 0: the radius is 20), the top's
-    /// offset folds over itself: refused with that reason. A plane's trim is not this route's.
+    /// offset folds over itself: refused as too long, by its kind ([`ExtendRefusal::Folds`]),
+    /// naming no distance. A plane's trim is not this route's.
     #[test]
     fn an_offset_that_folds_and_a_plane_are_refused() {
         let mut k = Kernel::default();
         let (b, f) = trimmed_face(&mut k, false, slanted_top(), 15.0);
         let top = edge_at(&k, &b, [0.0, 10.0, 10.0]);
         match extend_trim_on_surface(&mut k, &b, f, top, 25.0, Continuity::Natural) {
-            Err(SolidError::InvalidInput { reason, .. }) => {
-                assert!(reason.contains("folds over itself"), "{reason}");
-            }
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::Folds,
+                distance: None,
+                ..
+            }) => {}
             other => panic!("{other:?}"),
         }
         let plane =
@@ -1650,12 +1683,11 @@ mod tests {
         let (b, f) = unrolled_face(&mut k, 35.0, &hook);
         let tip = edge_at(&k, &b, unrolled_point(7.0, 10.0));
         match extend_trim_on_surface(&mut k, &b, f, tip, 5.0, Continuity::Natural) {
-            Err(SolidError::Unsupported { reason, .. }) => {
-                assert!(
-                    reason.contains("crosses the face's own outline"),
-                    "{reason}"
-                );
-            }
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::CrossesOutline,
+                distance: None,
+                ..
+            }) => {}
             other => panic!("{:?}", other.map(|_| ())),
         }
     }
