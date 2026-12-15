@@ -11,7 +11,7 @@ use cad_geom::det::DetMath;
 use solidcraft_kernel_api::points::{ClassifiedPoint, UnitNormal};
 use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonical};
-use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, PlanarFaceOn, PlaneDirection, SquareFaceLevel};
+use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, OffsetWall, PlanarFaceOn, PlaneDirection, SquareFaceLevel, WallLimits};
 
 pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{
@@ -803,6 +803,38 @@ impl Body {
         self.same_shape(other)
     }
 
+    /// The walls among record faces `faces`, read by the kernel.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no surface.
+    pub fn offset_walls(&self, _faces: &[usize], _any_of: &[usize], _limits: &WallLimits) -> Result<Vec<OffsetWall>> {
+        refused("walls between faces")
+    }
+
+    /// How far a sheet made as a face's offset lies from that offset.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no surface.
+    pub fn offset_sheet_bound(&self, _face: usize, _sheet: &Body, _sheet_face: usize, _depth: f64, _budget: f64) -> Result<Option<f64>> {
+        refused("a sheet's distance from its offset")
+    }
+
+    /// The whole surface halfway through an analytic wall.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no surface.
+    pub fn offset_mid_surface(&self, _face: usize, _span: &[usize], _inside: [f64; 3], _thickness: f64) -> Result<Option<(Body, [f64; 3])>> {
+        refused("the surface halfway through a wall")
+    }
+
+    /// Whether points lie in the wall between two record faces.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no surface.
+    pub fn offset_wall_holds(&self, _faces: [usize; 2], _thickness: f64, _points: &[[f64; 3]], _slack: f64) -> Result<bool> {
+        refused("points in a wall")
+    }
+
     /// Whether an open edge of the body is a circle lying whole within `tol` of a plane.
     ///
     /// # Errors
@@ -1027,6 +1059,11 @@ impl Body {
         unanswered("Body::face_edge_polylines", Vec::new())
     }
 
+    /// Exact boundary queries require the geometry backend.
+    pub fn planar_boundary_openings(&self, _face: usize, _plane: &cad_values::Plane, _eps: f64) -> Result<Vec<(f64, bool)>> {
+        Err(KernelError::Invalid("pick the planar rim face".into()))
+    }
+
     /// The face within `reach` of `p`.
     ///
     /// # Errors
@@ -1113,6 +1150,61 @@ impl Body {
     /// Always, in the stub build: it reads no topology of its own.
     pub fn open_edge_count(&self) -> Result<usize> {
         refused("open boundary edges")
+    }
+
+    /// Whether the body reads back in the kernel's own form.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it has no kernel form.
+    pub fn native_form_check(&self) -> Result<()> {
+        refused("reading the body back in the kernel's own form")
+    }
+
+    /// Why the kernel's own form refused the body when it was last sent there: never, in the
+    /// stub build, which sends no body anywhere.
+    #[must_use]
+    pub fn native_refusal_why(&self) -> Option<&str> {
+        None
+    }
+
+    /// Every contact between this body and `other` within `reach`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no topology of its own.
+    pub fn contacts_with(&self, _other: &Body, _reach: f64, _tol: f64) -> Result<Vec<solidcraft_kernel_api::op_values::Contact>> {
+        refused("contacts")
+    }
+
+    /// The stretches of a run (its two ends `run`, the gap at them, the direction `air` into the
+    /// open space over it) this body leaves open.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no topology of its own.
+    pub fn open_stretches(
+        &self,
+        _run: [[f64; 3]; 2],
+        _gap: [f64; 2],
+        _air: [f64; 3],
+        _tol: f64,
+    ) -> Result<Vec<solidcraft_kernel_api::op_values::OpenStretch>> {
+        refused("open stretches")
+    }
+
+    /// The nearest points of face `face` of this body and face `other_face` of `other` held to
+    /// the plane through `origin` square to `along`, and their distance.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no faces of its own.
+    pub fn nearest_in_section(
+        &self,
+        _face: usize,
+        _other: &Body,
+        _other_face: usize,
+        _origin: [f64; 3],
+        _along: [f64; 3],
+        _tol: f64,
+    ) -> Result<solidcraft_kernel_api::op_values::SectionNearest> {
+        refused("nearest points in a section")
     }
 
     /// The display this body shows placed by a matrix, when it is a placed copy of another body:
@@ -1432,6 +1524,14 @@ pub fn point_closest(_p: Vec3, _b: &Body, _to: Members) -> Result<Option<BodyDis
 /// Always, in the stub build.
 pub fn segment_closest(_start: Vec3, _end: Vec3, _body: &Body, _to: Members) -> Result<Option<BodyDistance>> {
     refused("closest point")
+}
+
+/// `body`'s faces seen along `plane`'s normal.
+///
+/// # Errors
+/// Always, in the stub build: it reads no face.
+pub fn parallel_faces(_body: &Body, _plane: &Plane) -> Result<solidcraft_kernel_api::ParallelFaces> {
+    refused("parallel faces")
 }
 
 /// The regions where `plane` cuts `body`.

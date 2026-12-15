@@ -5731,6 +5731,14 @@ fn batch_runs_a_script_file() {
     let bodies = tool(&mut s, "inspect_design", json!({"measure": false}))["bodies"].as_array().map(Vec::len);
     assert_eq!(bodies, Some(1));
 
+    // A Windows editor can prefix either script form with a UTF-8 byte order mark (#32892).
+    let read = json!([{"command": "parameters.list"}]);
+    for script in [read.clone(), json!({"commands": read})] {
+        let path = file(&root, "utf8.json", &format!("\u{feff}{script}"));
+        let r = tool(&mut s, "batch", json!({"path": path}));
+        assert_eq!(r["completed"], 1, "{r}");
+    }
+
     // `{commands}`, as `solidcraft-cli script` writes it; a failing step rolls the batch back.
     let script = json!({"commands": [{"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}, {"command": "parameters.change", "params": {"name": "h2", "expression": "1 +"}}]});
     let r = raw_tool(&mut s, "batch", json!({"path": file(&root, "script.json", &script.to_string())}));
@@ -5744,6 +5752,7 @@ fn batch_runs_a_script_file() {
         (json!({"path": outside}), "outside"),
         (json!({"path": root.join("missing.json").to_string_lossy()}), "missing.json"),
         (json!({"path": file(&root, "bad.json", "[{")}), "not JSON"),
+        (json!({"path": file(&root, "double-bom.json", &format!("\u{feff}\u{feff}{steps}"))}), "not JSON"),
         (json!({"path": file(&root, "empty.json", "[]")}), "no steps"),
         (json!({"path": file(&root, "odd.json", "{\"steps\": []}")}), "no `commands`"),
         (json!({"path": array, "commands": steps}), "not both"),
@@ -6047,7 +6056,7 @@ fn a_bridged_server_at_strict_refuses_an_unconfirmed_reply() {
     }
 }
 
-/// Plain `mcp` with no app running: the session is headless, says so on every result, and bridges
+/// Plain `mcp` with no control channel: the session is headless, says so on every result, and bridges
 /// to the app once one runs, but only while it holds no work of its own.
 #[test]
 fn auto_session_bridges_to_a_late_app_only_while_empty() {
@@ -6060,14 +6069,16 @@ fn auto_session_bridges_to_a_late_app_only_while_empty() {
     let text = |r: &Value| r["result"]["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
 
     let r = raw_tool(&mut s, "list_commands", json!({}));
-    assert!(text(&r).contains("headless session because the SolidCraft app was not found"), "{r}");
+    let notice = text(&r);
+    assert!(notice.contains("headless session") && notice.contains("control channel"), "{r}");
+    assert!(notice.contains("enable Preferences > Assistant > Agents through MCP > Let AI agents connect"), "{r}");
     let init = call(&mut s, 1, "initialize", json!({}));
-    assert!(init["result"]["instructions"].as_str().unwrap().contains("was not running when this server started"));
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("control channel"));
 
     // The app appears while the session is empty: the next call goes to it.
     port.set(Some(1));
     let r = raw_tool(&mut s, "inspect_design", json!({}));
-    assert!(!text(&r).contains("headless session because"), "{r}");
+    assert!(!text(&r).contains("headless session"), "{r}");
     assert!(s.backend().has_ui());
     assert!(s.backend().describe().contains("connected to the SolidCraft app"));
     // The headless session's `--param-check` level goes on checking the bridged calls.
@@ -6077,6 +6088,13 @@ fn auto_session_bridges_to_a_late_app_only_while_empty() {
     raw_tool(&mut strict, "inspect_design", json!({}));
     assert!(strict.backend().has_ui());
     assert_eq!(strict.backend().param_check(), solidcraft_engine::schema::ParamCheck::Strict);
+
+    // A batch runs directly on the headless backend. Its own reply must already say it stays there.
+    let mut batch = Server::new(Box::new(crate::Auto::new(Headless::new(solidcraft_engine_app::session()), Box::new(|| None), None)));
+    let step = json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}});
+    let reply = raw_tool(&mut batch, "batch", json!({"commands": [step]}));
+    assert_ne!(reply["result"]["isError"], json!(true), "{reply}");
+    assert!(text(&reply).contains("stays headless"), "{reply}");
 
     // With work in the headless session, the app showing up changes nothing.
     port.set(None);
@@ -6092,7 +6110,7 @@ fn auto_session_bridges_to_a_late_app_only_while_empty() {
     assert_ne!(r["result"]["isError"], json!(true), "{r}");
     port.set(Some(1));
     let r = raw_tool(&mut s, "inspect_design", json!({}));
-    assert!(text(&r).contains("headless session because the SolidCraft app was not found"), "{r}");
+    assert!(text(&r).contains("stays headless"), "{r}");
     assert!(!s.backend().has_ui());
 }
 
@@ -6118,7 +6136,7 @@ fn auto_session_stays_headless_after_new_design() {
     port.set(Some(1));
     let r = raw_tool(&mut s, "inspect_design", json!({}));
     assert!(!s.backend().has_ui());
-    assert!(text(&r).contains("headless session because the SolidCraft app was not found"), "{r}");
+    assert!(text(&r).contains("stays headless"), "{r}");
 
     // 2) Calling `new_design` directly from a fresh headless session also commits the session to headless.
     let port = Rc::new(Cell::new(None::<u16>));
@@ -6129,7 +6147,7 @@ fn auto_session_stays_headless_after_new_design() {
     port.set(Some(1));
     let r = raw_tool(&mut s, "inspect_design", json!({}));
     assert!(!s.backend().has_ui());
-    assert!(text(&r).contains("headless session because the SolidCraft app was not found"), "{r}");
+    assert!(text(&r).contains("stays headless"), "{r}");
 
     // 3) A failing `engine.script` that already ran `file.new` before a later step failed
     // still commits the session to headless (its `file.new` effect was kept on the session).
@@ -6787,8 +6805,8 @@ fn a_lost_assistant_send_is_not_sent_twice() {
 }
 
 /// A screw's counterbore through MCP alone (#12321): `describe_command` lists `head` and
-/// `head_gap`, `execute` forwards them to `solid.hole` unchanged (the command has no typed
-/// contract), the recess measures as the head table says, and a wrong head or gap is refused
+/// `head_gap`, in its prose and in its input schema (RFC #32260), `execute` forwards them to
+/// `solid.hole`, the recess measures as the head table says, and a wrong head or gap is refused
 /// with the value named, leaving the part as it was.
 #[test]
 fn execute_forwards_a_screw_head_to_a_hole_and_describes_it() {
@@ -6796,7 +6814,7 @@ fn execute_forwards_a_screw_head_to_a_hole_and_describes_it() {
     let d = tool(&mut s, "describe_command", json!({"id": "solid.hole"}));
     let params = d["params"].as_str().unwrap();
     assert!(params.contains("head?: \"ISO 4762\"") && params.contains("head_gap?"), "{params}");
-    assert!(d["input"].is_null(), "no typed contract: execute forwards the parameters to the command unchanged: {d}");
+    assert!(d["input"]["properties"]["head"].is_object() && d["input"]["properties"]["head_gap"].is_object(), "{d}");
     tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 80, "width": 30, "height": 10, "body_name": "Plate"}}));
     // ISO 4762 M4 (dk 7, k 4) with the default 0.5 mm gap: a Ø4.5 bore under a Ø8 × 4.5 recess.
     let want = 24000.0 - PI * 2.25 * 2.25 * (10.0 - 4.5) - PI * 4.0 * 4.0 * 4.5;
@@ -7969,6 +7987,60 @@ fn batch_dry_run_works_on_bridged_app_with_and_without_engine_batch_and_reports_
     assert_eq!((&body["dry_run"], &body["rolled_back"]), (&json!(true), &json!(false)), "{body}");
     assert!(body["restore_error"].as_str().unwrap().contains("still running"), "{body}");
     assert!(body["note"].as_str().unwrap().contains("STILL HOLD"), "{body}");
+}
+
+/// A bridged dry run that reads nothing of the simulated design afterwards asks the app to run
+/// its batch on a copy (`discard: true`). An app that did so (`discarded: true`) never changed the
+/// design: the checkpoint is dropped, not restored, whether the batch went through or failed. An
+/// app that does not know the field ran it on the design, which the checkpoint restores as before.
+/// With `expect` or `report` the batch is sent without `discard`.
+#[test]
+fn batch_dry_run_drops_the_checkpoint_when_the_app_ran_it_on_a_copy() {
+    solidcraft_engine_app::install();
+    let steps = json!([{"command": "solid.box"}, {"command": "inspect.measure"}]);
+    let forget = json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 3, "forget": true}});
+    let restore = json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 3}});
+    let batch_params = |b: &Recorder| b.calls.iter().find(|(m, _)| m == "engine.batch").map(|(_, p)| p.clone()).unwrap();
+
+    let copied = json!({"completed": 2, "results": [{"feature": 1}, {"body_count": 1}], "undone": 0, "discarded": true});
+    let (b, body, is_error) = recorded_batch(Ok(copied), json!({"dry_run": true, "commands": steps}));
+    assert!(!is_error, "{body}");
+    assert_eq!(
+        (&body["ok"], &body["dry_run"], &body["rolled_back"], &body["completed"]),
+        (&json!(true), &json!(true), &json!(true), &json!(2)),
+        "{body}"
+    );
+    assert!(body.get("discarded").is_none(), "{body}");
+    assert_eq!(methods(&b), ["engine.execute", "engine.batch", "engine.execute"]);
+    assert_eq!(batch_params(&b)["discard"], true);
+    assert_eq!(b.calls[2].1, forget);
+
+    let failed = json!({
+        "completed": 1, "results": [{"feature": 1}], "undone": 1, "rolled_back": true, "discarded": true,
+        "failed": {"index": 1, "command": "inspect.measure", "error": "no body"},
+    });
+    let (b, body, is_error) = recorded_batch(Ok(failed), json!({"dry_run": true, "commands": steps}));
+    assert!(is_error, "{body}");
+    assert_eq!((&body["dry_run"], &body["rolled_back"], &body["applied"]), (&json!(true), &json!(true), &json!([])), "{body}");
+    assert_eq!(b.calls[2].1, forget);
+
+    // An app from before `discard`: no `discarded`, the checkpoint is restored.
+    let plain = json!({"completed": 2, "results": [{"feature": 1}, {"body_count": 1}], "undone": 0});
+    let (b, body, is_error) = recorded_batch(Ok(plain.clone()), json!({"dry_run": true, "commands": steps}));
+    assert!(!is_error, "{body}");
+    assert_eq!((&body["dry_run"], &body["rolled_back"]), (&json!(true), &json!(true)), "{body}");
+    assert_eq!(batch_params(&b)["discard"], true);
+    assert_eq!(b.calls[2].1, restore);
+
+    // `expect` and `report` read the simulated design after the batch: no `discard`.
+    let (b, _, _) = recorded_batch(Ok(plain.clone()), json!({"dry_run": true, "commands": steps, "expect": {"bodies": 0}}));
+    assert!(batch_params(&b).get("discard").is_none(), "{:?}", b.calls);
+    assert_eq!(b.calls.last().unwrap().1, restore);
+    let (b, _, _) = recorded_batch(Ok(plain.clone()), json!({"dry_run": true, "commands": steps, "report": true}));
+    assert!(batch_params(&b).get("discard").is_none(), "{:?}", b.calls);
+    // Nor a batch that is no dry run.
+    let (b, _, _) = recorded_batch(Ok(plain), json!({"commands": steps}));
+    assert!(batch_params(&b).get("discard").is_none(), "{:?}", b.calls);
 }
 
 /// Standard MCP `notifications/progress` during `batch` steps for string and integer
@@ -9764,4 +9836,235 @@ fn document_scoped_batch_preserves_explicit_app_refusal() {
     assert!(text.contains("read-only document cannot be modified"), "{r}");
     assert!(!text.contains("did not answer") && !text.contains("may have run"), "{r}");
     let _log = seen.lock().unwrap();
+}
+
+/// The calls the server makes of its session refuse text or list `params` too: each ran the
+/// command as if it had none.
+#[test]
+fn the_headless_backend_refuses_params_that_are_not_an_object_and_runs_nothing() {
+    use crate::Backend;
+    let mut h = panel_headless();
+    let doc = h.session.doc.clone();
+    for params in [json!("{\"name\": \"Lid\"}"), json!([{"name": "Lid"}]), json!(5)] {
+        let step = json!({"command": "component.create", "params": params});
+        for method in ["engine.execute", "command"] {
+            let e = h.call(method, step.clone()).unwrap_err();
+            assert!(e.contains("`params` must be an object"), "{method} {params}: {e}");
+        }
+        let panel = json!({"command": "panel.focus", "params": params});
+        assert!(h.call("engine.execute", panel.clone()).unwrap_err().contains("`params` must be an object"), "{params}");
+        // The server runs a batch with a panel step itself, one step after another.
+        let mixed = h.call("engine.batch", json!({"commands": [step, panel], "rollback": false})).unwrap();
+        assert!(mixed["failed"]["error"].as_str().unwrap_or_default().contains("`params` must be an object"), "{params}: {mixed}");
+    }
+    assert_eq!(*h.session.doc, *doc);
+}
+
+/// Text `params` sent to the tools that run a command are refused, and nothing is made.
+#[test]
+fn the_command_tools_refuse_params_that_are_not_an_object() {
+    let mut s = server();
+    let text = json!("{\"name\": \"Lid\"}");
+    for (name, arguments) in
+        [("execute", json!({"command": "component.create", "params": text})), ("call_command", json!({"id": "component.create", "params": text}))]
+    {
+        let r = raw_tool(&mut s, name, arguments);
+        assert!(r["error"]["message"].as_str().unwrap_or_default().contains("argument `params` must be of type \"object\""), "{name}: {r}");
+    }
+    let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "component.create", "params": text}]}));
+    assert!(r.to_string().contains("must be"), "{r}");
+    let inspected = tool(&mut s, "execute", json!({"command": "document.inspect"}));
+    assert!(!inspected.to_string().contains("Component1"), "{inspected}");
+}
+
+/// #31762: `measure` counts (`count_only`) and pages (`limit`/`offset`) bodies, `inspect_design`
+/// pages bodies and timeline, in tools and `batch` steps; without them the replies are as before.
+#[test]
+fn inspect_design_and_measure_count_and_page() {
+    let build = |s: &mut Server| {
+        let boxes: Vec<Value> = (0..12)
+            .map(|i| {
+                let corner = json!([(i % 4) * 10, (i / 4) * 10, 0]);
+                let p = json!({"length": 4, "width": 4, "height": 4, "corner": corner, "operation": "new", "body_name": format!("Box{i}")});
+                json!({"command": "solid.box", "params": p})
+            })
+            .collect();
+        tool(s, "batch", json!({"commands": boxes, "rollback": false, "verbose": false}));
+    };
+    let error = |s: &mut Server, name: &str, args: Value| {
+        let r = raw_tool(s, name, args);
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        r["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string()
+    };
+    let mut s = server();
+    build(&mut s);
+    let plain = tool(&mut s, "measure", json!({}));
+    assert!(plain["body_count"] == 12 && plain.get("offset").is_none() && plain.get("truncated").is_none(), "{plain}");
+    assert_eq!(tool(&mut s, "measure", json!({"count_only": true})), json!({"body_count": 12}));
+    let region = json!({"min": [0, 0, 0], "max": [24, 14, 5]});
+    let inside = tool(&mut s, "measure", json!({"count_only": true, "within": region, "mode": "inside", "summary": true}));
+    assert_eq!(inside, json!({"body_count": 6}));
+    let summary = tool(&mut s, "measure", json!({"summary": true, "limit": 5, "offset": 10}));
+    assert!(summary["body_count"] == 12 && summary["offset"] == 10 && summary["truncated"] == false, "{summary}");
+    assert_eq!(summary["bodies"].as_array().map(Vec::len), Some(2), "{summary}");
+    let item = json!([{"type": "face", "body": "Box0", "index": 0}]);
+    assert!(error(&mut s, "measure", json!({"items": item, "count_only": true})).contains("cannot be combined with `items`"));
+    assert!(error(&mut s, "measure", json!({"limit": 0})).contains("`limit` must be a whole number of at least 1"));
+    assert_eq!(raw_tool(&mut s, "inspect_design", json!({"limit": "5"}))["error"]["code"], -32602);
+
+    let names = json!({"measure": false, "timeline": "summary", "bodies": "names", "limit": 5, "offset": 5});
+    let steps =
+        [json!({"command": "measure", "params": {"count_only": true, "within": region}}), json!({"command": "inspect_design", "params": names})];
+    let r = tool(&mut s, "batch", json!({"commands": steps}));
+    assert_eq!(r["results"][0], json!({"body_count": 6}), "{r}");
+    assert_eq!(r["results"][1]["bodies"], json!(["Box5", "Box6", "Box7", "Box8", "Box9"]), "{r}");
+    assert!(r["results"][1]["bodies_total"] == 12 && r["results"][1]["truncated"] == true, "{r}");
+
+    for compact in [false, true] {
+        let mut s =
+            Server::new(Box::new(Headless::new(solidcraft_engine_app::session()))).with_options(crate::Options { compact, ..Default::default() });
+        build(&mut s);
+        let quiet = json!({"measure": false, "sketches": false, "joints": false});
+        let plain = tool(&mut s, "inspect_design", quiet.clone());
+        assert!(plain.get("offset").is_none() && plain.get("bodies_total").is_none(), "{compact}: {plain}");
+        let mut paged = quiet;
+        paged["timeline"] = json!("summary");
+        paged["bodies"] = json!("names");
+        paged["limit"] = json!(5);
+        paged["offset"] = json!(10);
+        let r = tool(&mut s, "inspect_design", paged);
+        assert_eq!(r["bodies"], json!(["Box10", "Box11"]), "{compact}: {r}");
+        assert!(r["timeline"].as_array().map(Vec::len) == Some(2) && r["timeline_total"] == 12 && r["truncated"] == false, "{compact}: {r}");
+        if compact {
+            // Compact output pages inside a `bodies` list and measures only that page.
+            let list: Vec<String> = (0..6).map(|i| format!("Box{i}")).collect();
+            let r = tool(
+                &mut s,
+                "inspect_design",
+                json!({"sketches": false, "joints": false, "timeline": false, "bodies": list, "limit": 4, "offset": 4}),
+            );
+            let names: Vec<_> = r["bodies"].as_array().into_iter().flatten().map(|b| b["name"].clone()).collect();
+            assert_eq!(names, [json!("Box4"), json!("Box5")], "{r}");
+            assert!(r["bodies"][0]["volume_mm3"].is_number() && r["bodies_total"] == 6 && r["bodies_truncated"] == false, "{r}");
+            // A batch step leaves a `bodies` list out, and the paging inside it with it.
+            let listed = json!({"measure": false, "timeline": "summary", "bodies": ["Box0"], "limit": 5});
+            let r = tool(&mut s, "batch", json!({"commands": [{"command": "inspect_design", "params": listed}]}));
+            assert!(r["results"][0]["bodies"].as_array().map(Vec::len) == Some(12) && r["results"][0].get("offset").is_none(), "{r}");
+        }
+    }
+}
+
+/// #32652: `Remote` surfaces the connected client PIDs, names and idle durations returned in a
+/// `too many connections` refusal so the caller knows which processes hold the slots.
+#[test]
+fn too_many_connections_error_names_holding_clients() {
+    use std::io::{BufRead, BufReader, Write};
+
+    use crate::backend::Backend;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let app = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["client"]["name"], "solidcraft-mcp");
+        assert_eq!(req["client"]["pid"], std::process::id());
+        let reply = json!({
+            "ok": false,
+            "error": "too many connections",
+            "limit": 16,
+            "clients": [
+                {"pid": 32430, "client": "solidcraft-mcp", "subscribed": true, "idle_s": 3720},
+                {"pid": 50470, "client": "solidcraft-mcp", "idle_s": 82},
+            ],
+        });
+        writeln!(&stream, "{reply}").unwrap();
+    });
+    let mut remote = crate::Remote::new(&addr, Some("0123456789abcdef0123456789abcdef"));
+    let err = remote.call("engine.execute", json!({"command": "solid.box"})).unwrap_err();
+    assert!(err.contains("refused this call without running it"), "{err}");
+    assert!(err.contains("Holding connections (2):"), "{err}");
+    assert!(err.contains("solidcraft-mcp (PID 32430, subscribed, idle 1h 2m)"), "{err}");
+    assert!(err.contains("solidcraft-mcp (PID 50470, idle 1m 22s)"), "{err}");
+    app.join().unwrap();
+}
+
+/// #32652: if an MCP client closes stdout while leaving stdin open, `serve_stdio` exits promptly
+/// instead of blocking forever on stdin, and releases both its subscribe and request connections.
+#[test]
+fn serve_stdio_exits_and_disconnects_when_stdout_closes_with_stdin_open() {
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct TrackedBackend {
+        disconnected: Arc<AtomicBool>,
+        sub_dropped: Arc<AtomicBool>,
+        push_tx: std::sync::mpsc::Sender<Box<dyn FnMut(crate::ChangeEvent) + Send>>,
+    }
+
+    struct SubGuard(Arc<AtomicBool>);
+    impl Drop for SubGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl crate::backend::Backend for TrackedBackend {
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn describe(&self) -> String {
+            "tracked".into()
+        }
+        fn in_process(&self) -> bool {
+            false
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(crate::ChangeEvent) + Send>) -> crate::SubscribeOutcome {
+            let _ = self.push_tx.send(on_event);
+            crate::SubscribeOutcome::Subscribed {
+                initial: Some(crate::DesignState { document_id: "doc-1".into(), revision: 1, structure: None }),
+                guard: Box::new(SubGuard(Arc::clone(&self.sub_dropped))),
+            }
+        }
+        fn disconnect(&mut self) {
+            self.disconnected.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let sub_dropped = Arc::new(AtomicBool::new(false));
+    let (push_tx, push_rx) = std::sync::mpsc::channel();
+    let backend = TrackedBackend { disconnected: Arc::clone(&disconnected), sub_dropped: Arc::clone(&sub_dropped), push_tx };
+
+    let (stdin_r, mut stdin_w) = std::io::pipe().unwrap();
+    let (stdout_r, stdout_w) = std::io::pipe().unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut server = crate::Server::new(Box::new(backend)).with_poll_interval(Duration::from_millis(10));
+        server.serve_stdio(std::io::BufReader::new(stdin_r), stdout_w)
+    });
+
+    writeln!(stdin_w, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})).unwrap();
+    writeln!(stdin_w, "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).unwrap();
+    stdin_w.flush().unwrap();
+    let mut on_event = push_rx.recv_timeout(Duration::from_secs(5)).expect("subscribed");
+
+    // Client drops its stdout reader while keeping stdin open (the stale-process pattern).
+    drop(stdout_r);
+    on_event(crate::ChangeEvent::Changed(crate::DesignState { document_id: "doc-1".into(), revision: 2, structure: None }));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(handle.is_finished(), "serve_stdio must exit when stdout breaks even if stdin stays open");
+    let _ = handle.join().unwrap();
+    assert!(sub_dropped.load(Ordering::SeqCst), "control.subscribe guard must be dropped");
+    assert!(disconnected.load(Ordering::SeqCst), "backend control connection must be disconnected");
+    drop(stdin_w);
 }

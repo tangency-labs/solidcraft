@@ -2024,7 +2024,8 @@ fn torus_gap2(torus: &Implicit, x: Dv) -> Option<Di> {
     else {
         return None;
     };
-    Some(torus_circle2(centre, axis, major, x) - Di::constant(minor * minor))
+    let r = Di::constant(minor);
+    Some(torus_circle2(centre, axis, major, x) - r * r)
 }
 
 /// `dist(x, C)²` of the points `x` from the circle `C` of radius `R` about `c` square to
@@ -2423,8 +2424,19 @@ fn torus_root_near(torus: &Implicit, x0: Vec3, u: Vec3) -> Option<f64> {
     tau.is_finite().then_some(tau)
 }
 
-/// The certified upper bound of the reach over a piece where a moved plane `(o, ν)` meets
-/// a kept torus in the edge's normal sections ([`local_extension_reach`]). The plane's trace
+/// The parameter [`plane_torus_piece`] looks for the meeting about: [`torus_root_near`] on
+/// the plane's trace in the piece's middle section. `None` where the plane has no trace
+/// there or the meeting is not predicted (the trace runs across the meridian, or its foot is
+/// above or below the tube): a plane along the torus's axis, which is met as a quadric is
+/// ([`quadric_pair_piece`]).
+fn plane_torus_root(mid: (Dv, Dv), plane: Tangent, torus: &Implicit) -> Option<f64> {
+    let line = plane_trace(mid.0, mid.1, plane.point, plane.raw)?;
+    let middle = |d: Dv| Vec3::new(d.x.v.mid(), d.y.v.mid(), d.z.v.mid());
+    torus_root_near(torus, middle(line.x0), middle(line.u))
+}
+
+/// The certified upper bound of the reach over a piece where a plane `(o, ν)` meets
+/// a torus in the edge's normal sections ([`local_extension_reach`]). The plane's trace
 /// there `x0 + τ u` (its foot and squared distance by their mean-value forms over the
 /// piece) is a quartic's line on the torus, so its meeting is not solved but certified:
 /// [`torus_root_near`] predicts it at `τm` in the middle section, and [`torus_gap2`]
@@ -2451,7 +2463,7 @@ fn plane_torus_piece(
         return PieceBound::Unknown;
     };
     let middle = |d: Dv| Vec3::new(d.x.v.mid(), d.y.v.mid(), d.z.v.mid());
-    let Some(tau) = torus_root_near(torus, middle(mline.x0), middle(mline.u)) else {
+    let Some(tau) = plane_torus_root(mid, plane, torus) else {
         return PieceBound::Unknown;
     };
     // the gap at `τ` over the piece, by its mean-value form about the middle section's
@@ -2941,6 +2953,158 @@ fn quadric_distance_piece(over: Dv, mid: Dv, dt: Ivl, quadric: &Implicit) -> Pie
         upper: round_up(enclosed.mag() / root),
         lower: m.v.mig() / root,
         crosses: false,
+    }
+}
+
+/// A circle edge about a cone's axis ([`coaxial_circle`]): the distance `rho` of its
+/// points from the axis and their height `h` along it over the cone's origin, the same at
+/// every point, each enclosed with the rounding of the point it is read from and of the
+/// proof that the edge holds it.
+#[derive(Debug, Clone, Copy)]
+struct Coaxial {
+    rho: Ivl,
+    h: Ivl,
+}
+
+/// `x` widened by `slack` on both sides.
+fn widened(x: Ivl, slack: f64) -> Ivl {
+    x + Ivl::new(-slack, slack)
+}
+
+/// The edge `e` as a circle about the axis of the cone (or cylinder) `quadric`
+/// ([`Coaxial`]): an elliptic edge whose curve is proved on the cylinder of radius `ρ₀`
+/// about the axis through its start and on the plane across the axis there, at height `h₀`
+/// ([`implicit::curve_distance_bound`], which accepts it where [`implicit::curve_lies_on`]
+/// does), so that every point of it is as far from the axis and as high along it as the
+/// start, to what that proof allows. The proof accepts each Bernstein coefficient of the
+/// equation within its rounding, not zero, so a point may lie off the plane by `dh` and off
+/// the cylinder by `dr`, radially at its height, both from [`implicit::curve_distance_bound`]
+/// (the coefficients' rounding over the least weight, and the Bézier decomposition's);
+/// with `|a|² = 1 + δ` for the stored axis `a` the cylinder's radius at height `s` is
+/// `√(ρ₀² + δ s²)` ([`implicit::distance_bound`]). So every point's height is in
+/// `h₀ ± dh` and its distance from the axis in `√(ρ₀² + δ s²) ± dr`, `s` over those heights,
+/// each widened by the rounding of a height over the axis as a unit normal
+/// ([`height_rounding`]) at the start's distance from the cone's origin. `None` for any
+/// other edge or quadric, a start on the axis, or a curve not proved on both.
+fn coaxial_circle(
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    quadric: &Implicit,
+) -> Result<Option<Coaxial>> {
+    let Implicit::Cone { origin, axis, .. } = *quadric else {
+        return Ok(None);
+    };
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let CurveKind::Ellipse(circle) = curve.kind() else {
+        return Ok(None);
+    };
+    let Some(cn) = edge_nurbs(b, e)? else {
+        return Ok(None);
+    };
+    let start = edge::interval(b, e)?.min();
+    let Some((p, _)) = point_and_tangent(&cn, Ivl::from(start))? else {
+        return Ok(None);
+    };
+    let a = Dv::constant(axis);
+    let v = p.sub(Dv::constant(origin));
+    let h = v.dot(a);
+    let pv = v.sub(a.scale(h));
+    let size = round_up(sqrt(v.dot(v).v.hi.max(0.0)));
+    let (rho0, h0) = (pv.dot(pv).sqrt().v.mid(), h.v.mid());
+    if !(rho0 > 0.0 && rho0.is_finite() && h0.is_finite()) {
+        return Ok(None);
+    }
+    let across = Implicit::Plane {
+        origin: origin + axis * h0,
+        normal: axis,
+    };
+    let around = Implicit::Cone {
+        origin,
+        axis,
+        radius: rho0,
+        tan_angle: 0.0,
+    };
+    // `norm_defect` is `−δ`
+    let Some(defect) = quadric::norm_defect(axis) else {
+        return Ok(None);
+    };
+    let base = circle.base();
+    let off = |a: &Implicit, delta: [f64; 2]| {
+        implicit::curve_distance_bound(base, a, delta)
+            .ok()
+            .flatten()
+    };
+    let (Some(dh), Some(dr)) = (
+        off(&across, [0.0, 0.0]),
+        off(&around, [-defect.hi, -defect.lo]),
+    ) else {
+        return Ok(None);
+    };
+    let slack = round_up(height_rounding() * size) + f64::from_bits(1);
+    let h = widened(Ivl::from(h0), round_up(dh + slack));
+    let delta = Ivl::new(-defect.hi, -defect.lo);
+    let radius = (Ivl::from(rho0).square() + delta * h.square()).sqrt();
+    let rho = widened(radius, round_up(dr + slack));
+    Ok((rho.lo > 0.0 && rho.is_finite() && h.is_finite()).then_some(Coaxial { rho, h }))
+}
+
+/// [`quadric_distance_piece`] of every piece of a circle about the cone's axis: its
+/// `ρ − (r + t h)`, scaled by `1 / √(1 + t²)`, is the same all round.
+fn coaxial_shift(circle: Coaxial, quadric: &Implicit) -> PieceBound {
+    let Implicit::Cone {
+        radius, tan_angle, ..
+    } = *quadric
+    else {
+        return PieceBound::Unknown;
+    };
+    let g = circle.rho - (Ivl::from(radius) + Ivl::from(tan_angle) * circle.h);
+    let root = Ivl::from(1.0 + tan_angle * tan_angle).sqrt().lo;
+    if !(g.is_finite() && root > 0.0) {
+        return PieceBound::Unknown;
+    }
+    PieceBound::Value {
+        upper: round_up(g.mag() / root),
+        lower: g.mig() / root,
+        crosses: false,
+    }
+}
+
+/// [`plane_quadric_piece`] of every piece of a circle about the cone's axis, beside a plane
+/// across that axis (its normal's cross product with the axis zero). The circle's normal
+/// section is the plane through the axis, where the plane's trace is the radial line at
+/// the plane's height `hp` and the cone's section the lines at `±ρc` from the axis,
+/// `ρc = r + t hp`: for `ρc > 0` both roots are on the nappe, the nearest
+/// `√((hp − h)² + (ρc − ρ)²)` from the circle, the same all round, and the two cross.
+/// `Unknown` (left to the pieces) for any other plane, or the plane at or past the apex.
+fn coaxial_plane_meeting(circle: Coaxial, plane: Tangent, quadric: &Implicit) -> PieceBound {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = *quadric
+    else {
+        return PieceBound::Unknown;
+    };
+    let tilt = plane.normal.cross(axis);
+    if tilt.x != 0.0 || tilt.y != 0.0 || tilt.z != 0.0 {
+        return PieceBound::Unknown;
+    }
+    let v = Dv::constant(plane.point).sub(Dv::constant(origin));
+    let size = round_up(sqrt(v.dot(v).v.hi.max(0.0)));
+    let slack = round_up(height_rounding() * size) + f64::from_bits(1);
+    let hp = widened(v.dot(Dv::constant(axis)).v, slack);
+    let across = Ivl::from(radius) + Ivl::from(tan_angle) * hp;
+    if !(across.lo > 0.0 && across.is_finite() && hp.is_finite()) {
+        return PieceBound::Unknown;
+    }
+    let d2 = (hp - circle.h).square() + (across - circle.rho).square();
+    PieceBound::Value {
+        upper: round_up(sqrt(d2.hi.max(0.0))),
+        lower: sqrt(d2.lo.max(0.0)),
+        crosses: true,
     }
 }
 
@@ -3988,7 +4152,10 @@ fn kept_straight_edge_corner(
 /// A plane beside a torus at an edge: in each normal section the plane's trace
 /// meets the torus between two points where the tube's gap has opposite signs
 /// ([`plane_torus_piece`]), and past the tube's top or bottom (a plane square to its axis)
-/// nowhere, refused naming the room ([`past_extent`]). A torus beside a quadric or another
+/// nowhere, refused naming the room ([`past_extent`]); where that meeting is not predicted
+/// in the meridian (a plane along the torus's axis: an elbow's end face), the plane is met
+/// as a quadric is, its height in a quadric's equation's place ([`quadric_pair_piece`]).
+/// A torus beside a quadric or another
 /// torus: the edge's normal section meets both at a point proved by Krawczyk's operator for
 /// every section of a piece, as two quadrics' ([`quadric_pair_piece`]); a tangent meeting (a
 /// round beside the wall it is tangent to) is not proved there. A moved ring torus's move is
@@ -3999,8 +4166,8 @@ fn kept_straight_edge_corner(
 /// quadrics without a certified meeting, a net beside a net, any
 /// three faces at the vertex but those above, even three that all stay, a net
 /// [`net::Net::of`] turns away, a torus beside a net or tangent to its neighbour, moved and
-/// not a ring, or one of three faces at a vertex that are not a plane, a quadric and it, a
-/// blend or sweep, a plane not proved on its label,
+/// not a ring, or one of three faces at a vertex that are not it with a plane and a quadric,
+/// two planes, or a plane and another torus, a blend or sweep, a plane not proved on its label,
 /// an edge curve with no NURBS form), a meeting with a net that is not proved, and a piece
 /// left undecided past the caps, has no certified bound here:
 /// [`OffsetFailure::ReachUncertified`].
@@ -4206,8 +4373,13 @@ pub fn local_extension_reach_across(
                     match c {
                         Exact::Plane(t) => hull(&|x| plane_distance(x, *t)).map(Some),
                         Exact::Quadric(q) | Exact::Torus(q) => {
+                            // a circle about a cone's axis is as far from it all round
+                            let circle = coaxial_circle(b, e, q)?;
                             let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                                Ok(quadric_distance_piece(over.0, mid.0, dt, q))
+                                Ok(match circle {
+                                    Some(circle) => coaxial_shift(circle, q),
+                                    None => quadric_distance_piece(over.0, mid.0, dt, q),
+                                })
                             };
                             let surfaces = exact_bits(c);
                             let of = EdgeQuantity::Shift(face);
@@ -4295,8 +4467,15 @@ pub fn local_extension_reach_across(
                             }
                         }
                     }
+                    // a circle about a cone's axis beside a plane across it meets it as far
+                    // all round
+                    let closed = coaxial_circle(b, e, q)?
+                        .map(|circle| coaxial_plane_meeting(circle, plane, q))
+                        .filter(|bound| *bound != PieceBound::Unknown);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        Ok(plane_quadric_piece(over, mid, dt, plane, q, tolerance))
+                        Ok(closed.unwrap_or_else(|| {
+                            plane_quadric_piece(over, mid, dt, plane, q, tolerance)
+                        }))
                     };
                     let pair =
                         EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
@@ -4362,8 +4541,20 @@ pub fn local_extension_reach_across(
                             return Err(uncertified());
                         }
                     }
+                    // where the trace's meeting is not predicted (a plane along the tube's
+                    // axis, an elbow's end face, runs across its meridians), the plane is
+                    // met as a quadric is, by the three-equation certificate; a piece with
+                    // a prediction is bounded as before, and halved where that fails
+                    let flat = Implicit::Plane {
+                        origin: plane.point,
+                        normal: plane.raw,
+                    };
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        Ok(plane_torus_piece(over, mid, dt, plane, torus, tolerance))
+                        if plane_torus_root(mid, plane, torus).is_some() {
+                            Ok(plane_torus_piece(over, mid, dt, plane, torus, tolerance))
+                        } else {
+                            quadric_pair_piece(k, over, mid, dt, &flat, torus)
+                        }
                     };
                     let pair =
                         EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
@@ -5067,7 +5258,8 @@ struct Corner {
 /// cylinders on one axis direction or of a cone and a cylinder on one axis line, or the farther
 /// of the two of a sphere and a cylinder whose axis holds its centre
 /// ([`quadric::Radical::planes`]), otherwise by [`quadric::meet`];
-/// three quadrics nowhere where two are parallel; a plane, a torus and a quadric by
+/// three quadrics nowhere where two are parallel; a torus with a plane and a quadric, with
+/// two planes (nowhere for parallel planes) or with a plane and another torus by
 /// [`quadric::meet`], one torus in two faces and a third nowhere;
 /// anything else, or a meeting with a net not proved, is `refuse`d), and each moved
 /// surface's distance from the vertex (a moved net's: the farthest meeting found on it
@@ -5142,7 +5334,8 @@ fn corner(
                     _ => None,
                 })
                 .collect();
-            // a torus is bounded at a corner only with a plane and a quadric, below
+            // a torus is bounded at a corner with a plane and a quadric, with two planes, or
+            // with a plane and another torus, below
             let tori: Vec<Implicit> = three
                 .iter()
                 .filter_map(|x| match x {
@@ -5160,7 +5353,11 @@ fn corner(
             if one_torus && nets.is_empty() {
                 continue;
             }
-            if !tori.is_empty() && (planes.len() != 1 || quadrics.len() != 1) {
+            let torus_corner = matches!(
+                (planes.len(), quadrics.len(), nets.len(), tori.len()),
+                (1, 1, 0, 1) | (2, 0, 0, 1) | (1, 0, 0, 2)
+            );
+            if !tori.is_empty() && !torus_corner {
                 return Err(refuse());
             }
             // three surfaces that all stay meet at the vertex as it stands: they add nothing,
@@ -5182,6 +5379,40 @@ fn corner(
                     };
                     let section = quadric::Section::corner(p, plane.point, plane.raw);
                     match quadric::meet(k, t, q, section, section, Ivl::from(0.0))? {
+                        Some(meeting) => Some(meeting.distance.hi),
+                        None => return Err(refuse()),
+                    }
+                }
+                // two planes and a torus (a ring through a block's edge): where the torus
+                // meets the planes' line, proved the same way with the first plane in the
+                // quadric's place; planes that meet in no line near the vertex meet the
+                // torus in no one point, as they do a quadric ([`corner_with_quadric`])
+                (&[x, y], [], []) => {
+                    let [t] = tori.as_slice() else {
+                        return Err(refuse());
+                    };
+                    if planes_line(p, x, y, at.tangent_sine).is_none() {
+                        None
+                    } else {
+                        let flat = Implicit::Plane {
+                            origin: x.point,
+                            normal: x.raw,
+                        };
+                        let section = quadric::Section::corner(p, y.point, y.raw);
+                        match quadric::meet(k, t, &flat, section, section, Ivl::from(0.0))? {
+                            Some(meeting) => Some(meeting.distance.hi),
+                            None => return Err(refuse()),
+                        }
+                    }
+                }
+                // a plane and two tori (two rings crossing in a flat face): where the tori
+                // meet in the plane, proved the same way
+                (&[plane], [], []) => {
+                    let [t, u] = tori.as_slice() else {
+                        return Err(refuse());
+                    };
+                    let section = quadric::Section::corner(p, plane.point, plane.raw);
+                    match quadric::meet(k, t, u, section, section, Ivl::from(0.0))? {
                         Some(meeting) => Some(meeting.distance.hi),
                         None => return Err(refuse()),
                     }
@@ -6199,6 +6430,135 @@ mod tests {
         .unwrap();
         assert!(bounds(&b, at_seam, 1.0), "{at_seam}");
         assert!(!apart);
+    }
+
+    /// A cap circle of a cylinder r 1 (z 0 and z 2) about the axis of a cylinder or cone is
+    /// bounded in closed form, its shift `|1 − (r + t z)| / √(1 + t²)` and its meeting with a
+    /// plane across the axis at `zp`, `√((zp − z)² + (r + t zp − 1)²)`, each within the
+    /// tolerance of that value and never above the halving's bound; on the cone through the
+    /// circle the meeting with the circle's own plane is 0, which the halving does not reach
+    /// (#27232), and the two cross, where the halving may leave the crossing undecided. A
+    /// plane at or past the apex, or tilted, is left to the halving.
+    #[test]
+    fn a_circle_about_a_cones_axis_is_bounded_in_closed_form() {
+        let mut k = Kernel::default();
+        let (b, side, caps, _, _) = seamed_cylinder(&mut k, 2.0);
+        let tol = b.tolerance();
+        let plane = |z: f64| Tangent {
+            point: Vec3::new(0.0, 0.0, z),
+            normal: Vec3::Z,
+            raw: Vec3::Z,
+        };
+        let cone = |radius: f64, tan_angle: f64| Implicit::Cone {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            radius,
+            tan_angle,
+        };
+        let search = |e: EdgeId, f: &dyn Fn((Dv, Dv), (Dv, Dv), Ivl) -> Result<PieceBound>| {
+            let of = EdgeQuantity::Shift(None);
+            edge_interval_maximum(&b, e, f, tol, &mut EdgeBounds::default(), of, None).unwrap()
+        };
+        for cap in caps {
+            let e = edge_between(&b, side, cap);
+            for (radius, tan_angle) in [(1.0, 0.0), (0.5, 0.0), (2.5, 0.0), (1.0, 0.1), (1.0, -0.2)]
+            {
+                let q = cone(radius, tan_angle);
+                let circle = coaxial_circle(&b, e, &q)
+                    .unwrap()
+                    .expect("a coaxial circle");
+                let z = circle.h.mid();
+                assert!((z.abs() < 1e-12 || (z - 2.0).abs() < 1e-12) && circle.rho.mid() == 1.0);
+                let shift = |_: (Dv, Dv), _: (Dv, Dv), _: Ivl| Ok(coaxial_shift(circle, &q));
+                let (closed, _, _) = search(e, &shift).unwrap();
+                // every point of the edge, not only its start, has its distance from the
+                // axis and its height in the circle's, and its shift under the bound
+                let cn = edge_nurbs(&b, e).unwrap().unwrap();
+                let span = edge::interval(&b, e).unwrap();
+                for i in 0..=64 {
+                    let t = span.min() + (span.max() - span.min()) * f64::from(i) / 64.0;
+                    let (p, _) = point_and_tangent(&cn, Ivl::from(t)).unwrap().unwrap();
+                    let h = p.dot(Dv::constant(Vec3::Z));
+                    let rho = p.sub(Dv::constant(Vec3::Z).scale(h));
+                    let (rho, h) = (rho.dot(rho).sqrt().v, h.v);
+                    let inside = |x: Ivl, of: Ivl| of.lo <= x.lo && x.hi <= of.hi;
+                    assert!(
+                        inside(rho, circle.rho) && inside(h, circle.h),
+                        "{t}: {rho:?} {h:?} {circle:?}"
+                    );
+                    let g = rho - (Ivl::from(radius) + Ivl::from(tan_angle) * h);
+                    let at = g.mig() / (1.0 + tan_angle * tan_angle).sqrt();
+                    assert!(at <= closed, "{radius} {tan_angle} {t}: {at} {closed}");
+                }
+                let want =
+                    (1.0 - (radius + tan_angle * z)).abs() / (1.0 + tan_angle * tan_angle).sqrt();
+                assert!(
+                    bounds(&b, closed, want),
+                    "{radius} {tan_angle} {z}: {closed} {want}"
+                );
+                let halved = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                    Ok(quadric_distance_piece(over.0, mid.0, dt, &q))
+                };
+                if let Some((found, _, _)) = search(e, &halved) {
+                    assert!(
+                        closed <= found + 1e-12,
+                        "{radius} {tan_angle}: {closed} {found}"
+                    );
+                }
+                for zp in [0.0, 2.0, 0.5, -0.3, 3.0] {
+                    let meeting = coaxial_plane_meeting(circle, plane(zp), &q);
+                    let closed_piece = |_: (Dv, Dv), _: (Dv, Dv), _: Ivl| Ok(meeting);
+                    let (closed, apart, crosses) = search(e, &closed_piece).unwrap();
+                    let across = radius + tan_angle * zp;
+                    let want = det::hypot(zp - z, across - 1.0);
+                    assert!(
+                        bounds(&b, closed, want),
+                        "{radius} {tan_angle} {z} {zp}: {closed}"
+                    );
+                    let halved = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                        Ok(plane_quadric_piece(over, mid, dt, plane(zp), &q, tol))
+                    };
+                    if let Some((found, was_apart, was_crossing)) = search(e, &halved) {
+                        assert!(
+                            closed <= found + 1e-12,
+                            "{radius} {tan_angle} {zp}: {closed} {found}"
+                        );
+                        // the closed form certifies the crossing the halving may leave undecided
+                        let case = format!("{radius} {tan_angle} {z} {zp}: {was_crossing}");
+                        assert!(!apart && !was_apart && crosses, "{case}");
+                    }
+                }
+            }
+        }
+        // at the apex (r 1 closing at z 2), past it, and a plane off square: no closed form
+        let e = edge_between(&b, side, caps[0]);
+        let q = cone(1.0, -0.5);
+        let circle = coaxial_circle(&b, e, &q).unwrap().unwrap();
+        assert_eq!(
+            coaxial_plane_meeting(circle, plane(2.0), &q),
+            PieceBound::Unknown
+        );
+        assert_eq!(
+            coaxial_plane_meeting(circle, plane(3.0), &q),
+            PieceBound::Unknown
+        );
+        let tilted = Tangent {
+            point: Vec3::new(0.0, 0.0, 0.5),
+            normal: Vec3::new(0.6, 0.0, 0.8),
+            raw: Vec3::new(0.6, 0.0, 0.8),
+        };
+        assert_eq!(
+            coaxial_plane_meeting(circle, tilted, &q),
+            PieceBound::Unknown
+        );
+        // a circle off the axis is no coaxial circle
+        let off = Implicit::Cone {
+            origin: Vec3::new(0.25, 0.0, 0.0),
+            axis: Vec3::Z,
+            radius: 1.0,
+            tan_angle: 0.0,
+        };
+        assert!(coaxial_circle(&b, e, &off).unwrap().is_none());
     }
 
     /// An edge's bound is taken from [`EdgeBounds`] only for the same quantity on the same
@@ -7448,6 +7808,24 @@ mod tests {
         }
     }
 
+    /// The torus's equation encloses the rounding of its radii's products. At the centre it is
+    /// `(R² − r²)²`; with `R` the double above `r` = 0.3, `R² − r² = (R − r)(R + r)` and
+    /// `R − r` is exact, while `R * R - r * r` in plain arithmetic is off by a sixth of it.
+    #[test]
+    fn a_toruss_equation_encloses_the_rounding_of_its_radii() {
+        let (major, minor) = (0.1 + 0.2, 0.3);
+        let torus = Implicit::Torus {
+            centre: Vec3::ZERO,
+            axis: Vec3::Z,
+            major,
+            minor,
+        };
+        let (f, _) = quadric::value_and_gradient(&torus, [Ivl::from(0.0); 3]).unwrap();
+        let root = Ivl::from(major - minor) * (Ivl::from(major) + Ivl::from(minor));
+        let want = root * root;
+        assert!(f.lo <= want.lo && want.hi <= f.hi, "{f:?} against {want:?}");
+    }
+
     /// A ring's rim on the wall beside it is as far from the moved tube all along it, so
     /// halving its bound on to the tolerance ran every piece down to [`MAX_INTERVALS`], each
     /// a certificate on the torus's quartic. To within a part of the reach
@@ -7546,6 +7924,58 @@ mod tests {
             assert!(moved_face_clear_by(&k, &b, own, &new, &class, tol).unwrap());
             let flat = |g: &&FaceId| !caps.contains(g);
             assert_eq!(read.borrow().iter().filter(flat).count(), 1);
+        }
+    }
+
+    /// A ring R 30, r 8 about z through the origin joined to the block x ≤ 0, z ≤ 0, whose
+    /// top and side hold the ring's centre: three quarters of the tube stand out, and the top,
+    /// the side and the ring meet on the block's edge at (0, ±22, 0) and (0, ±38, 0). Its
+    /// ring faces, its top faces (inside and outside the ring) and its side.
+    fn ring_through_an_edge(k: &mut Kernel) -> (Brep, Vec<FaceId>, Vec<FaceId>, FaceId) {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::primitive::api_primitives::{create_box, create_torus};
+        let block = create_box(k, Point3::new(-50.0, -50.0, -20.0), 50.0, 100.0, 20.0).unwrap();
+        let torus = create_torus(k, Point3::ZERO, 30.0, 8.0).unwrap();
+        let b = boolean_union(k, block, torus).unwrap();
+        let (mut rings, mut tops, mut sides) = (Vec::new(), Vec::new(), Vec::new());
+        for f in bp1::faces(&b, None).unwrap() {
+            let s = b.face(f).unwrap().surface.as_ref().unwrap();
+            match exact_class(k, s, b.tolerance()).unwrap() {
+                Some(Exact::Torus(_)) => rings.push(f),
+                Some(Exact::Plane(t)) if t.point.z.abs() < 1e-9 && t.normal.z.abs() > 0.9 => {
+                    tops.push(f);
+                }
+                Some(Exact::Plane(t)) if t.point.x.abs() < 1e-9 && t.normal.x.abs() > 0.9 => {
+                    sides.push(f);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((tops.len(), sides.len()), (2, 1));
+        assert!(!rings.is_empty());
+        (b, rings, tops, sides[0])
+    }
+
+    /// [`ring_through_an_edge`]'s ring given the coaxial torus of tube radius `8 + d`: the
+    /// new tube meets the top `|d|` from each rim, the side `|d|` from each of its circles,
+    /// and both at once `|d|` along the block's edge from each corner. A corner of two
+    /// planes and a torus is proved as one of a plane, a torus and a quadric, the second
+    /// plane in the quadric's place (it read "no certified bound").
+    #[test]
+    fn a_ring_through_a_blocks_edge_moved_is_reached_at_its_corners_on_two_planes() {
+        use crate::primitive::api_primitives::create_torus_surface;
+        let mut k = Kernel::default();
+        let (b, rings, tops, side) = ring_through_an_edge(&mut k);
+        for d in [0.5_f64, -0.5, 2.0] {
+            let tube = create_torus_surface(&k, Point3::ZERO, 30.0, 8.0 + d).unwrap();
+            let tube = Surface::from(tube);
+            let moved: Vec<(FaceId, &Surface)> = rings.iter().map(|&f| (f, &tube)).collect();
+            let by = d.abs();
+            for &f in rings.iter().chain(&tops).chain([&side]) {
+                let found = reach_of(&k, &b, f, &moved);
+                assert!(within(found.reach, by), "d {d}, {f:?}: {found:?}");
+                assert!(within(found.shift, by), "d {d}, {f:?}: {found:?}");
+            }
         }
     }
 
