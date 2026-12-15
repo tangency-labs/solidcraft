@@ -3997,6 +3997,19 @@ pub(crate) mod tests {
                 Ok(false)
             );
         }
+        // The quadratic's ends lie on the edge, but at t = 0.5 its y is 2e-5 mm.
+        let bowed = Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: vec![
+                [interval[0], 0.0, 1.0],
+                [0.250_002_5, 4e-5, 1.0],
+                [interval[1], 0.0, 1.0],
+            ],
+        };
+        assert_eq!(
+            body.curve_on_edges(&order, &[edge], &bowed, [0.0, 1.0], tol),
+            Ok(false)
+        );
         let on_edge = Curve::Line {
             start: [0.0, 0.0, 1.0],
             end: [1.0, 0.0, 1.0],
