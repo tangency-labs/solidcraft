@@ -4271,6 +4271,19 @@ mod tests {
         assert!(e.contains("cross"), "{e}");
     }
 
+    /// The ends of a diameter lie on the disk's rim, but the diameter goes through its centre.
+    #[test]
+    fn a_crossing_between_points_on_a_shared_rim_is_off_the_rim() {
+        let disk = patch_region(&Plane::XY, &Region2 { outer: Loop2::circle(Vec2::new(0.0, 0.0), 10.0), holes: vec![] }).unwrap();
+        let line = Seg2::Line { a: Vec2::new(-12.0, 0.0), b: Vec2::new(12.0, 0.0) };
+        let wall = crate::extrude_sheet(&Plane::XY, &[vec![line]], -2.0, 2.0).unwrap();
+        let rim: Vec<usize> = (0..disk.record().edges.len()).collect();
+
+        assert_eq!(disk.face_count(), 1);
+        assert_eq!(wall.face_count(), 1);
+        assert!(meets_off_shared(&wall, &disk, 0, &rim, 0.01).unwrap());
+    }
+
     /// Up to a target running along the face grown, not across it, the extension is refused, not
     /// kept at the length it was continued to be cut back. The 30° strip (x = 20…24.33) pushed
     /// along +y up to the plane x = 22, which cuts the strip lengthwise, through the face as it
