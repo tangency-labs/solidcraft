@@ -406,8 +406,8 @@ pub(super) fn drag_entity(
                 && solidcraft_sketch::fillets_kept(before, after)
         };
         let followed = match (e, line_grab) {
-            (Ent::Point(q), _) => solidcraft_sketch::move_point_towards(sk, q, to, max_step, frame.as_mut(), valid),
-            (_, Some(g)) => solidcraft_sketch::move_line_towards(sk, g.curve, g.local, to, max_step, frame.as_mut(), valid),
+            (Ent::Point(q), _) => solidcraft_sketch::move_point_towards_with_fixed(sk, q, to, max_step, fixed, frame.as_mut(), valid),
+            (_, Some(g)) => solidcraft_sketch::move_line_towards(sk, g.curve, g.local, to, max_step, fixed, frame.as_mut(), valid),
             _ => false,
         };
         #[cfg(test)]

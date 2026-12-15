@@ -57,6 +57,20 @@ fn determined_pattern_geometry_does_not_attempt_conflicting_held_solves() {
     assert!((pt(&s, "l1.start").dist(pt(&s, "l1.end")) - 3.0).abs() < 1e-6);
 }
 
+#[test]
+fn cursor_correction_keeps_explicitly_fixed_coincident_points_in_place() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.point", json!({"point": [10, 0], "id": "held", "connect": false}));
+    run(&mut s, "sketch.point", json!({"point": [10, 0], "id": "dragged", "connect": false}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "dragged", "b": "held"}));
+
+    let result = run(&mut s, "sketch.drag", json!({"entity": "dragged", "from": [10, 0], "to": [20, 0], "fixed": ["held"], "live": true}));
+
+    assert_eq!(pt(&s, "held"), cad_values::Vec2::new(10.0, 0.0), "the explicit fixed point stays in place: {result}");
+    assert_eq!(pt(&s, "dragged"), cad_values::Vec2::new(10.0, 0.0), "coincidence remains satisfied: {result}");
+}
+
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
         Ok(v) => v,

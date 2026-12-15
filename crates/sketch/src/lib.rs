@@ -272,6 +272,7 @@ pub use solver::kind_residual;
 pub use solver::measure_dimension;
 pub use solver::move_line_towards;
 pub use solver::move_point_towards;
+pub use solver::move_point_towards_with_fixed;
 pub use solver::point_along;
 pub use solver::side_flips_from_stored;
 pub use solver::solve;

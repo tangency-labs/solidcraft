@@ -35,7 +35,7 @@ mod carried;
 pub(crate) use carried::switch as carried_switch;
 #[path = "cursor.rs"]
 mod cursor;
-pub use cursor::{move_line_towards, move_point_towards};
+pub use cursor::{move_line_towards, move_point_towards, move_point_towards_with_fixed};
 
 #[path = "lm_memo.rs"]
 mod lm_memo;

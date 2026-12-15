@@ -943,10 +943,17 @@ fn mirrored_spline_tangent_drag_directions_are_consistent() {
                                 let (fit_after, handle_after) = tangent(&h, &fit_id, &handle_id);
                                 let tip_after = clicked_tip(fit_after, handle_after, mirrored);
                                 let movement = tip_after - tip;
-                                assert!(
-                                    movement.dot(delta) > 0.1,
-                                    "tip reversed or failed to move {component}: mode={mode:?}, spline_modifier={spline_modifier}, mirrored={mirrored}, captured={point_drag_captured}, moved={movement:?}, mouse={delta:?}, hits={start_hits}"
-                                );
+                                if spline_modifier && mode.is_some() && component == "perpendicular to constraint" {
+                                    assert!(
+                                        movement.len() < 1e-6,
+                                        "a direct tangent-tip drag must respect its axis constraint: mode={mode:?}, mirrored={mirrored}, moved={movement:?}, mouse={delta:?}"
+                                    );
+                                } else {
+                                    assert!(
+                                        movement.dot(delta) > 0.1,
+                                        "tip reversed or failed to move {component}: mode={mode:?}, spline_modifier={spline_modifier}, mirrored={mirrored}, captured={point_drag_captured}, moved={movement:?}, mouse={delta:?}, hits={start_hits}"
+                                    );
+                                }
                                 tip = tip_after;
                             }
                         }
