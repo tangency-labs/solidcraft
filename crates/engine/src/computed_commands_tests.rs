@@ -150,7 +150,7 @@ fn prepared_model_commands_keep_authoring_and_selection_stale_guards_after_sheet
         match change {
             0 => session.revision += 1,
             1 => session.model_focus = true,
-            2 => session.selection.push(crate::Sel::Axis { name: "X".into() }),
+            2 => session.selection.push(crate::Sel::Axis { name: "X".into(), feature: None }),
             3 => session.selection = vec![crate::Sel::Drawing { drawing, object: u64::MAX }],
             5 => {
                 let (drawing, object) = other.unwrap();
@@ -191,7 +191,7 @@ fn revision_context_selection_and_replaced_document_reject_old_work() {
             0 => session.revision += 1,
             1 => session.active_component = 17,
             2 => session.active_occurrence_path = Some(vec![1]),
-            3 => session.selection.push(crate::Sel::Axis { name: "X".into() }),
+            3 => session.selection.push(crate::Sel::Axis { name: "X".into(), feature: None }),
             _ => session = Session::default(),
         }
         let document = session.doc.clone();
@@ -270,7 +270,7 @@ fn view_invalidation_does_not_hide_authored_source_context_or_support_changes() 
             }
             3 => session.active_component = 17,
             4 => session.active_occurrence_path = Some(vec![1]),
-            5 => session.selection.push(crate::Sel::Axis { name: "X".into() }),
+            5 => session.selection.push(crate::Sel::Axis { name: "X".into(), feature: None }),
             6 => {
                 session.pending_moves.insert(
                     41,
@@ -1022,4 +1022,24 @@ fn edit_start_component_restore_does_not_evaluate_the_pending_suffix() {
     assert_eq!(s.evaluations, evaluations, "restoring the sketch's original placement leaves suffix rebuilding to the worker");
     assert!(Arc::ptr_eq(&model, &s.model.state()));
     assert!(s.needs_sketch_finish_evaluation());
+}
+
+/// A joint hidden before commands run off the window thread stays hidden after them, and one shown
+/// meanwhile stays shown; cancelling the feature editor does the same.
+#[test]
+fn hidden_joints_follow_the_session_through_prepared_commands_and_an_editor_cancel() {
+    let mut session = Session::default();
+    session.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4, "name": "Block"})).unwrap();
+    session.visibility.hidden_joints = vec![7, 8];
+    let prepared = session.scratch().compute_commands(&[("solid.box".into(), json!({"length": 1, "width": 1, "height": 1}))], None).unwrap();
+    session.visibility.hidden_joints.retain(|joint| *joint != 8);
+    session.accept_commands(prepared).unwrap();
+    assert_eq!(session.visibility.hidden_joints, [7]);
+
+    let (mut session, source, mut original, _commands) = extrusion_editor();
+    original.visibility.hidden_joints = vec![7, 8];
+    original.scratch_visibility = Some(Box::new(original.visibility.clone()));
+    session.visibility.hidden_joints = vec![7];
+    session.restore_editor(&source, original).unwrap();
+    assert_eq!(session.visibility.hidden_joints, [7]);
 }

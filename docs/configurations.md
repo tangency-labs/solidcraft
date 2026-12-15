@@ -53,9 +53,16 @@ feature that produces that body, and become visible when it returns.
 ## Link several configurations from one file
 
 `component.insert_design` accepts `configuration` as a row name or row id. Each linked
-component can select a different row from the same source file. Select the row through command
-parameters; the Insert Design dialog does not yet include a configuration picker. A bolt design
-with rows `M6x20` and `M6x30` can supply both sizes in one assembly:
+component can select a different row from the same source file. After you confirm the
+**Insert Design** options, the configuration picker offers any rows saved in the source file.
+It starts on the row that was active when the file was saved, or **Saved state** when no row
+was active. Choose **Saved state** to follow the file's saved state. Files with no saved rows
+insert directly. The list comes from the saved file, including when that design is open in
+another tab with unsaved changes. Selecting a row applies it to the inserted component.
+**Cancel** closes the picker.
+
+Scripts can select a row directly with the `configuration` parameter. The following commands
+insert two bolts from the same design using the `M6x20` and `M6x30` rows.
 
 ```json
 {"command":"component.insert_design","params":{"path":"bolt.sc","name":"Short bolt","configuration":"M6x20"}}
@@ -75,6 +82,10 @@ Omit `configuration`, or pass `null`, to follow the source's saved state. Existi
 keep this behavior. With `reuse: true`, insertion shares a linked component only when the
 file and selected row match. A link following the saved state does not share a definition
 with a link selecting a row explicitly, even if both currently show the same shape.
+
+To change a linked placement's configuration, right-click the placement in the Browser and
+choose **Component > Change Configuration…**. The picker starts with that placement's linked configuration.
+Only the chosen placement changes.
 
 `component.relink` also accepts `configuration`. Supply `occurrence` to change only one
 direct placement when a linked component has several placements. Use the component and
@@ -148,8 +159,11 @@ body that requires re-export still fails explicitly because that exporter cannot
 certify the source-to-output face mapping.
 
 Activation evaluates all row parameter expressions together, so column order does not create
-temporary dependency cycles. Preview and activation reject new or changed geometry errors
-without changing the design. An identical existing error remains visible. A saved row cannot
+temporary dependency cycles. Preview and activation always go ahead, so a configuration can be
+opened and fixed whatever fails in it: features that fail, sketches that can't be solved or
+would be squeezed (they keep their last shape), joints it breaks and face colours it can't
+place are reported (see below). `refuse_failures: true` refuses such a row instead, without
+changing the design. A saved row cannot
 recreate a deleted parameter: remove its configuration references before deleting it. Deleting
 a feature removes its input and suppression columns and any rules referring to that feature.
 
@@ -165,6 +179,18 @@ to build compound conditions with nested controls, **Add condition**, and **Remo
 skipped rules. Driven and restricted values identify the rule responsible. It leaves the
 current geometry, active row, and undo history unchanged. **Apply** or **Activate** publishes
 the validated variant as one undoable action.
+
+A configuration whose features or sketches fail to rebuild can still be activated, so it can
+be opened and fixed: the failing features are marked in the Browser, and lines under the
+configuration's **Activate** button name them (hover a line for each message): × for features
+that fail, joints it breaks and face colours it can't place, × for features built with a
+warning, ! for sketches that couldn't be solved and kept their last shape. The lines stay,
+after switching to another configuration too, until that configuration rebuilds without
+problems: when it is activated or previewed again, or with **Rebuild All** in the
+configurations' column heading, which rebuilds every configuration without changing the design
+(`config.rebuild_all`). `config.table` lists each row's `failures`, `warnings` and `sketches`
+(`<name>: <message>` each; a list that is empty is left out). They belong to the session and
+are not saved.
 
 Rules execute in list order. Each condition sees earlier drives; restrictions from matched
 rules all apply to the final values. A range includes its endpoints. Allowed values compare
@@ -216,3 +242,10 @@ analytic offset boundary identities and qualified adaptive whole-profile referen
 holes. Older designs upgrade on opening without
 changing their existing configuration values. Older SolidCraft versions must be updated to
 open newly saved designs.
+
+A successful `config.row` returns the whole table, as `config.table` does. A
+script that adds many rows can pass `"reply": "short"` to get a compact
+acknowledgment instead, whose size does not grow with the table: `id`, `name`,
+zero-based `index` (null after deletion), `deleted`, `row_count`, and `active`.
+The table supports at most 2,000 rows, including the initial Default row; a
+row past that is refused before anything changes.

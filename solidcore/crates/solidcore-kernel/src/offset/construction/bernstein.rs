@@ -440,6 +440,16 @@ impl Bernstein2 {
     /// The value at `(u, v)` (de Casteljau).
     #[must_use]
     pub fn eval(&self, u: f64, v: f64) -> f64 {
+        // up to degree STACK - 1 both ways on the stack (the same steps, no allocation)
+        const STACK: usize = 16;
+        if self.du < STACK && self.dv < STACK && self.c.len() == (self.du + 1) * (self.dv + 1) {
+            let mut column = [0.0; STACK];
+            let mut cur = [0.0; STACK];
+            for (slot, r) in column.iter_mut().zip(self.rows()) {
+                *slot = eval_1d_in(r, v, &mut cur);
+            }
+            return eval_1d_in(column.get(..=self.du).unwrap_or(&[]), u, &mut cur);
+        }
         let mut scratch = Vec::new();
         let column: Vec<f64> = self.rows().map(|r| eval_1d(r, v, &mut scratch)).collect();
         eval_1d(&column, u, &mut scratch)
@@ -469,13 +479,31 @@ fn split_1d(c: &[f64], t: f64) -> (Vec<f64>, Vec<f64>) {
     (left, right)
 }
 
+/// [`eval_1d`] in the buffer `buf` (at least as long as `c`, else in a new one).
+fn eval_1d_in(c: &[f64], t: f64, buf: &mut [f64]) -> f64 {
+    match buf.get_mut(..c.len()) {
+        Some(cur) => {
+            for (slot, &x) in cur.iter_mut().zip(c) {
+                *slot = x;
+            }
+            casteljau(cur, t)
+        }
+        None => eval_1d(c, t, &mut Vec::new()),
+    }
+}
+
 /// The value at `t` of the Bernstein coefficients `c` (de Casteljau), reduced in place in
-/// `cur` (its contents are replaced; passed in so one buffer serves many calls). Each level
-/// replaces `cur[i]` by `(1 - t) cur[i] + t cur[i + 1]`, walking down from the end so each
-/// right neighbour is still the previous level's.
+/// `cur` (its contents are replaced; passed in so one buffer serves many calls).
 fn eval_1d(c: &[f64], t: f64, cur: &mut Vec<f64>) -> f64 {
     cur.clear();
     cur.extend_from_slice(c);
+    casteljau(cur, t)
+}
+
+/// de Casteljau's value at `t` of the coefficients in `cur`, overwriting them. Each level
+/// replaces `cur[i]` by `(1 - t) cur[i] + t cur[i + 1]`, walking down from the end so each
+/// right neighbour is still the previous level's.
+fn casteljau(cur: &mut [f64], t: f64) -> f64 {
     let mut len = cur.len();
     while len > 1 {
         len -= 1;
@@ -619,7 +647,7 @@ pub fn product_rounding(du: usize, dv: usize) -> usize {
 /// absolute, at most half the least subnormal, in the operation counted as well as in the
 /// bound's own arithmetic; one `f64::MIN_POSITIVE` (2^-1022) covers far more of them than
 /// any form takes (2^51 times the least subnormal).
-fn rounded_up(x: f64) -> f64 {
+pub(crate) fn rounded_up(x: f64) -> f64 {
     x * (1.0 + gamma(16)) + f64::MIN_POSITIVE
 }
 
@@ -738,6 +766,26 @@ impl Bounded {
         let f = self.f.restrict(u0, u1, v0, v1);
         let (du, dv) = f.degrees();
         let err = rounded_up(self.err + gamma(du + dv) * self.f.max_abs_coefficient());
+        Self { f, err }
+    }
+
+    /// One half of the square along `u`: `[0, 1/2]` or `[1/2, 1]` (`du` de Casteljau levels).
+    #[must_use]
+    pub fn half_u(&self, upper: bool) -> Self {
+        let (u0, u1) = if upper { (0.5, 1.0) } else { (0.0, 0.5) };
+        let f = self.f.restrict(u0, u1, 0.0, 1.0);
+        let (du, _) = f.degrees();
+        let err = rounded_up(self.err + gamma(du) * self.f.max_abs_coefficient());
+        Self { f, err }
+    }
+
+    /// One half of the square along `v`: `[0, 1/2]` or `[1/2, 1]` (`dv` de Casteljau levels).
+    #[must_use]
+    pub fn half_v(&self, upper: bool) -> Self {
+        let (v0, v1) = if upper { (0.5, 1.0) } else { (0.0, 0.5) };
+        let f = self.f.restrict(0.0, 1.0, v0, v1);
+        let (_, dv) = f.degrees();
+        let err = rounded_up(self.err + gamma(dv) * self.f.max_abs_coefficient());
         Self { f, err }
     }
 

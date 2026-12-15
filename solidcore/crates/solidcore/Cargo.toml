@@ -48,13 +48,22 @@ path = "tests/panic_fuzz.rs"
 [features]
 # The profiler (`solidcore::profile`): scopes and counters recorded in `Kernel::profiler`,
 # written as JSON Lines. Off, every scope compiles to nothing. Results never depend on it.
-profile = ["solidcore-kernel/profile", "solidcore-sweep/profile", "solidcore-offset/profile", "solidcore-blend/profile"]
+profile = ["solidcore-kernel/profile", "solidcore-sweep/profile", "solidcore-offset/profile", "solidcore-blend/profile", "solidcore-forms/profile", "solidcore-meshfit/profile"]
 
 [dependencies]
 solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
 solidcore-sweep = { version = "1.0.1", path = "../solidcore-sweep" }
 solidcore-blend = { version = "1.0.1", path = "../solidcore-blend" }
+solidcore-forms = { version = "1.0.1", path = "../solidcore-forms" }
 solidcore-offset = { version = "1.0.1", path = "../solidcore-offset" }
+solidcore-deform = { version = "1.0.1", path = "../solidcore-deform" }
+solidcore-hlr = { version = "1.0.1", path = "../solidcore-hlr" }
+solidcore-meshfit = { version = "1.0.1", path = "../solidcore-meshfit" }
+solidcore-numerics = { version = "0.1.0", path = "../solidcore-numerics" }
+solidcore-faceted = { version = "1.0.1", path = "../solidcore-faceted" }
+solidcore-develop = { version = "1.0.1", path = "../solidcore-develop" }
+solidcore-threads = { version = "1.0.1", path = "../solidcore-threads" }
+solidcore-local = { version = "1.0.1", path = "../solidcore-local" }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }

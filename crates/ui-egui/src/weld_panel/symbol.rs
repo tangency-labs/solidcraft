@@ -37,12 +37,10 @@ pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
         size_by_leg: state.size_by_leg,
         groove: GROOVES.get(state.groove).copied().unwrap_or("v").into(),
         penetration: if state.partial_penetration { "partial" } else { "full" }.into(),
-        face: match state.face {
-            Face::Flat => "flat",
-            Face::Convex => "convex",
-            Face::Concave => "concave",
-        }
-        .into(),
+        face: face_name(state.face).into(),
+        // halves of different shapes show no contour (W23)
+        different_halves: state.different_halves,
+        face2: Some(face_name(state.face2).into()),
         side: if on_other_side(state) { "other" } else { "arrow" }.into(),
         spans,
         staggered: state.staggered,
@@ -54,7 +52,15 @@ pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
     }
     .symbol()
 }
-/// Manufacturing side; `convention` chooses ISO A's identification-line position for it.
+/// A face's saved name.
+pub(crate) fn face_name(face: Face) -> &'static str {
+    match face {
+        Face::Flat => "flat",
+        Face::Convex => "convex",
+        Face::Concave => "concave",
+    }
+}
+/// Manufacturing side: the arrow side or the other side of the joint.
 fn on_other_side(state: &WeldPanelState) -> bool {
     state.side == 1
 }
@@ -84,13 +90,13 @@ fn format_number(value: f64) -> weld::Result<(String, f64)> {
     Ok((shown.text, shown.value))
 }
 
+/// ISO 2553:2019 4.7.1 A: the dashed identification line is drawn below the continuous line
+/// whichever side is welded; the side shows by the line the symbol sits on (Table 5, note 1).
 pub(crate) fn convention(state: &WeldPanelState) -> weld::Convention {
     match state.symbol_standard.as_str() {
         "iso2553_2019_b" => weld::Convention::Iso2553_2019B,
         "aws_a2_4_2020" => weld::Convention::AwsA2_4_2020,
-        _ => weld::Convention::Iso2553_2019A {
-            identification: if on_other_side(state) { weld::IdentificationLine::Below } else { weld::IdentificationLine::Above },
-        },
+        _ => weld::Convention::Iso2553_2019A { identification: weld::IdentificationLine::Below },
     }
 }
 

@@ -41,6 +41,7 @@ pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f6
 mod tests {
     use super::*;
     use crate::{box_solid, cylinder, measure, sphere};
+    use cad_geom::det::DetMath;
     use solidcore_record::Vec3;
     use solidcraft_geom::prelude::*;
 
@@ -133,7 +134,7 @@ mod tests {
         let rim = [Vec3::new(14.0, 0.0, z(14.0)), Vec3::new(0.0, 14.0, z(0.0)), Vec3::new(-14.0, 0.0, z(-14.0)), Vec3::new(0.0, -14.0, z(0.0))];
         let cover = crate::patch_edges(&cup, &rim).unwrap();
         let record = cover.record();
-        let s = solidcraft_kernel_services::brep::eval::SurfaceEval::new(&record.faces[0].surface).unwrap();
+        let s = solidcore_ops::eval_surface::ExactSurface::new(&record.faces[0].surface).unwrap();
         let out = offset_surface(&cover, &[0], 1.5, 0.01).unwrap();
         let mesh = out.mesh(&crate::MeshTolerance::chord(0.05)).unwrap();
         for p in mesh.positions.iter().step_by(7) {
@@ -153,7 +154,7 @@ mod tests {
         let fit: Vec<Vec3> = (0..=8)
             .map(|i| {
                 let t = std::f64::consts::TAU * (i % 8) as f64 / 8.0;
-                Vec3::new(25.0 * t.cos(), 25.0 * t.sin(), if i % 2 == 0 { 10.0 } else { 6.0 })
+                Vec3::new(25.0 * t.det_cos(), 25.0 * t.det_sin(), if i % 2 == 0 { 10.0 } else { 6.0 })
             })
             .collect();
         let path = PointPath { pieces: vec![PathPiece::Spline { fit, reversed: false }] };

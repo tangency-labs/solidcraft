@@ -16,6 +16,7 @@
 
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::Vec3;
+use solidcraft_kernel::curves::{self, CurveAt, CurveOrder};
 
 use crate::model::{Result, Sketch, SketchError};
 use crate::wire::{Wire, WireCurve, WireSpace};
@@ -39,15 +40,17 @@ fn towards(from: Option<&Vec3>, to: Option<&Vec3>) -> Option<Vec3> {
 /// two ends: its tangent there, turned to point away from its other end. `natural` says which
 /// end of the interval `at` is when both are at the same place (a closed curve).
 fn exact_leaving(piece: &WireCurve, at: Vec3, natural: WireEnd) -> Option<Vec3> {
-    let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(&piece.curve).ok()?;
+    let eval = |t, order| curves::curve_at(&piece.curve, t, order).ok().flatten();
     let [t0, t1] = piece.interval;
-    let (d0, d1) = (eval.point(t0)?.dist(at), eval.point(t1)?.dist(at));
+    let (d0, d1) = (eval(t0, CurveOrder::Point)?.point().dist(at), eval(t1, CurveOrder::Point)?.point().dist(at));
     let at_first = match natural {
         WireEnd::Start => d0 <= d1 + 1e-9,
         WireEnd::End => d0 + 1e-9 < d1,
     };
     let (here, other) = if at_first { (t0, t1) } else { (t1, t0) };
-    let tangent = eval.jet(here)?.tangent;
+    let Some(CurveAt::Jet { tangent, .. }) = eval(here, CurveOrder::Jet) else {
+        return None;
+    };
     Some(if here >= other { tangent } else { tangent * -1.0 })
 }
 

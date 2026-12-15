@@ -457,12 +457,37 @@ fn far_faces(tool: &kernel::Body, part: &kernel::Body, others: &[&kernel::Body],
 }
 
 /// Whether `tool` cuts `member` short of its end (`end`, its normal out of the member): a piece of what is left,
-/// without `middle`, reaches back from the end towards it.
+/// without `middle`, reaches back from the end towards it, past where the tool meets the member. A piece within that
+/// span (in a channel's open side or a closed tube's bore, the end on the tool's far face) is no crossing.
 fn crosses_short(member: &kernel::Body, tool: &kernel::Body, end: &Plane, middle: Vec3) -> Result<bool> {
     let _span = solidcraft_profile::span("doc", "crosses_short");
     let Some(cut) = kernel::boolean(member, tool, BoolOp::Cut)? else { return Ok(false) };
+    // The span along the member of where the tool meets it, worked out once a piece needs it. A piece before the end
+    // that lies within that span lies inside the tool's outline: in an open section's open side (a channel whose web
+    // faces the member, its flanges reaching the end) or in a closed tube's bore (the end on its far face). The end
+    // then lies in the tool, which it is fitted to; the tool crosses the member short of its end only where a piece
+    // lies past where they meet.
+    let mut met: Option<[f64; 2]> = None;
     for lump in cut.lumps()? {
-        if lump.classify_point(middle)? == PointClass::Outside && kernel::half_space(&lump, end, false)?.0.is_some() {
+        if lump.classify_point(middle)? != PointClass::Outside {
+            continue;
+        }
+        let Some(before) = kernel::half_space(&lump, end, false)?.0 else { continue };
+        let [tool_lo, tool_hi] = match met {
+            Some(span) => span,
+            None => {
+                let span = match kernel::boolean(member, tool, BoolOp::Intersect)? {
+                    Some(meeting) => kernel::levels_along(&meeting, end)?,
+                    None => [f64::INFINITY, f64::NEG_INFINITY],
+                };
+                *met.insert(span)
+            }
+        };
+        let [lo, hi] = kernel::levels_along(&before, end)?;
+        // Within the frame's tolerance of the span is within it: an end a hair past the far side (a line drawn to it
+        // that lands a fraction of a micron off) is fitted as the end flush with it is, not cut off as a crossing.
+        let tol = crate::frame_corners::CORNER_TOL;
+        if lo < tool_lo - tol || hi > tool_hi + tol {
             return Ok(true);
         }
     }
@@ -487,7 +512,7 @@ fn zone(end: Vec3, toward: Vec3, (w, out): (f64, f64), depth: f64) -> Result<ker
 /// `toward`, of the vertices nearer the end than `middle` is (all of them when none is).
 fn diagonal(body: &kernel::Body, end: Vec3, toward: Vec3, middle: Vec3) -> f64 {
     let half = end.dist(middle);
-    let points: Vec<Vec3> = body.record().vertices.iter().map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).collect();
+    let points: Vec<Vec3> = (0..body.vertex_count()).filter_map(|v| body.vertex_point(v)).collect();
     let off = |p: &Vec3| {
         let d = *p - end;
         (d - toward * d.dot(toward)).len()

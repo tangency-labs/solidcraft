@@ -30,6 +30,7 @@
 
 use super::*;
 use crate::prefs::{DIMENSION_STEP_DEG, DIMENSION_STEP_MM, DimensionInput};
+use cad_geom::det::DetMath;
 use solidcraft_engine::doc::expr::{Kind, unit_info};
 
 /// The window's area.
@@ -92,7 +93,7 @@ fn places(amount: f64) -> usize {
     let a = amount.abs();
     (0..6)
         .find(|p| {
-            let scale = 10f64.powi(*p);
+            let scale = 10f64.det_powi(*p);
             ((a * scale).round() / scale - a).abs() <= a * 1e-9
         })
         .map_or(6, |p| p as usize)
@@ -459,7 +460,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                 let left = r.lost_focus() || row_state.lost;
                 let pointer_pos = ui.input(|i| i.pointer.interact_pos());
                 let in_viewport = pointer_pos.is_some_and(|p| {
-                    app.viewport.rect.is_none_or(|view| view.contains(p)) && !crate::shell::covered(app, p) && !super::over_orientation_chip(p)
+                    app.viewport.rect.is_none_or(|view| view.contains(p)) && !crate::shell::covered(app, p) && !super::over_orientation_control(p)
                 });
                 let left_click_outside = !on_window && in_viewport && ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_clicked());
                 let press_on_reference = ui.input(|i| i.pointer.primary_pressed())
@@ -475,7 +476,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     || grabbed
                     || by != 0.0
                     || (lost_or_outside_press && press_on_reference)
-                    || (left && pointer_pos.is_some_and(super::over_orientation_chip))
+                    || (left && pointer_pos.is_some_and(super::over_orientation_control))
                 {
                     if !r.has_focus() {
                         r.request_focus();

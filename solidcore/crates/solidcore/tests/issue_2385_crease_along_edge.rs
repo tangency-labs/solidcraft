@@ -31,11 +31,11 @@
     clippy::cast_precision_loss
 )] // test helpers
 
-use solidcore::blend::fillet_executive::api::fillet_edges;
+use solidcore::blend::fillet_executive::api::{fillet_edges, fillet_edges_rolling_past};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::{KernelOptions, UpstreamFixes};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
-use solidcore::math::Point3;
+use solidcore::math::{det, Point3};
 use solidcore::primitive::api_primitives::create_cylinder;
 use solidcore::query::api_queries::{brep_is_manifold_solid, edge_closest_point};
 use solidcore::topology::EdgeId;
@@ -45,7 +45,6 @@ const PI: f64 = std::f64::consts::PI;
 
 /// Every flag.
 fn kernel() -> Kernel {
-    // the round on the continued wall, trimmed at its crease
     let mut k = Kernel::new(&KernelOptions::default());
     k.fixes = UpstreamFixes::all();
     k
@@ -114,13 +113,49 @@ fn a_round_just_past_its_wall_builds() {
     }
 }
 
-/// Where the crease lies inside the bottom face (and at r 2, where nothing overflows) the
-/// round builds at V(r) to 1e-6, as it did before the fix.
+/// At r 2, where nothing overflows, the round builds at V(r) to 1e-6, as it did before the
+/// fix.
 #[test]
 fn a_crease_inside_the_face_is_unchanged() {
-    for r in [2.0, 2.02, 2.5] {
+    let (k, built) = rounded(2.0);
+    let mut b = built.unwrap_or_else(|e| panic!("r 2: {e}"));
+    let v = volume_of(&k, &mut b);
+    assert!((v - closed_form(2.0)).abs() <= 1e-6, "r 2: {v}");
+}
+
+/// Where the round on the continued wall would cross the bottom face clearly inside its edge
+/// (r 2.02, 2.5), it keeps that edge instead (#30466, `docs/generic-blend.md` §3.4): the ball
+/// touches the top at xc = sqrt(2 r t - t^2) inside the rim and passes through the bottom
+/// rim, and the disc loses 2 pi int rho dA over the region above that arc,
+/// `(R - xc)(r xc - int_0^xc sqrt(r^2 - w^2) dw) + r xc^2 / 2 + ((r - t)^3 - r^3) / 3`
+/// (`round_past_its_wall_on_the_continued_wall.rs`' disc), to 1e-6.
+#[test]
+fn a_round_clearly_past_its_wall_keeps_the_bottom_rim() {
+    let (big, t) = (13.0_f64, 2.0_f64);
+    for r in [2.02_f64, 2.5] {
+        let xc = (r * r - (r - t) * (r - t)).sqrt();
+        let quarter = (xc * (r * r - xc * xc).sqrt() + r * r * det::asin(xc / r)) / 2.0;
+        let lost = (big - xc) * (r * xc - quarter)
+            + r * xc * xc / 2.0
+            + ((r - t) * (r - t) * (r - t) - r * r * r) / 3.0;
+        let want = PI * big * big * t - 2.0 * PI * lost;
         let (k, built) = rounded(r);
         let mut b = built.unwrap_or_else(|e| panic!("r {r}: {e}"));
+        let v = volume_of(&k, &mut b);
+        assert!((v - want).abs() <= 1e-6, "r {r}: {v} vs {want}");
+    }
+}
+
+/// Rolling past (`fillet_edges_rolling_past`, how fillets saved before #30466 build), r 2.02 and
+/// 2.5 build at V(r) to 1e-6 on the wall continued, as before #30466.
+#[test]
+fn rolling_past_a_crease_inside_the_face_is_unchanged() {
+    for r in [2.02, 2.5] {
+        let mut k = kernel();
+        let mut b = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 13.0, 2.0).unwrap();
+        let e = pick(&k, &b, [0.0, 13.0, 2.0]);
+        fillet_edges_rolling_past(&mut k, &mut b, &[e], r, 1, 1, 1.0)
+            .unwrap_or_else(|e| panic!("r {r}: {e}"));
         let v = volume_of(&k, &mut b);
         assert!((v - closed_form(r)).abs() <= 1e-6, "r {r}: {v}");
     }
