@@ -15058,3 +15058,38 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
         failures.join("\n")
     );
 }
+
+/// The block (0,0,0)-(10,6,4) united with a copy whose faces stand a hair off its own, the
+/// hairs `k` times (-1e-7, 2e-7, -1e-5) at the low corner and (1e-6, -1e-8, 5e-8) at the high
+/// one. Faces closer than the intersection tolerance (2e-5) are one face, so the union is the
+/// closed form `V_A + V_B - V_{A∩B}` less the slabs thinner than that tolerance: within
+/// 2e-5 times the block's area of it. At 300 times the copy's top lies 1.5e-5 above the
+/// block's, within the tolerance, and its side 3e-5 out, past it: the block's top corner lies
+/// 1.53e-5 from the copy's top edge and is merged onto it, and that vertex, left at one of the
+/// points it stands for, needed a ball reaching the copy's own corner 3e-5 along the edge, so
+/// the union was refused (`MergedVertexReaches`). At the middle of the curve ends it stands
+/// for its ball clears that corner.
+#[test]
+fn boxes_a_hair_apart_unite_at_every_hair_size() {
+    all_fixes();
+    for k in [1.0, 3.0, 10.0, 30.0, 300.0, 1000.0] {
+        let lo = [-1e-7 * k, 2e-7 * k, -1e-5 * k];
+        let hi = [10.0 + 1e-6 * k, 6.0 - 1e-8 * k, 4.0 + 5e-8 * k];
+        let d = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        // x: the copy holds [0, 10]; y: the block holds the copy's span; z: the copy holds [0, 4]
+        let exact = 240.0 + d[0] * d[1] * d[2] - 10.0 * d[1] * 4.0;
+        let u = boolean(
+            make_box([0.0; 3], [10.0, 6.0, 4.0]).unwrap(),
+            make_box(lo, d).unwrap(),
+            BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(u.is_manifold_solid().unwrap(), "x{k}");
+        let v = volume(&u);
+        assert!(
+            (v - exact).abs() <= 2e-5 * 248.0,
+            "x{k}: {v} against {exact}"
+        );
+    }
+}

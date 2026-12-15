@@ -1485,6 +1485,202 @@ fn merged_reach<O: ClassObject>(
     Ok(Some((reach, own_tolerance)))
 }
 
+/// Not upstream: what [`certify_definitions`] finds for the vertex definitions of an imprint.
+struct Certified<O> {
+    /// The edges and vertices to grow, each with its tolerance.
+    grow: Vec<(O, f64)>,
+    /// The growths of the exact definitions' vertices (and the raises their edges give).
+    growths: Vec<Growth<O>>,
+    /// The covers of the other definitions' vertices, a group per definition.
+    covers: Vec<Vec<Growth<O>>>,
+    /// The first growth whose ball reaches a far vertex ([`first_reaching`]), if any.
+    reaching: Option<(O, f64, Option<f64>)>,
+}
+
+/// Not upstream: the certified gaps of every vertex definition's vertices
+/// ([`certified_vertex_gaps`]) as growths, covers and edge growths, each `definitions` entry
+/// whether it is exactly placed and its vertices in the B-reps; `merged_with` the vertices each
+/// becomes one with. A NaN cover of an exact definition refuses.
+///
+/// # Errors
+///
+/// [`BooleanFailure::MergedVertexReaches`] for a NaN cover of an exact definition; those of
+/// [`certified_vertex_gaps`] and [`merged_reach`].
+fn certify_definitions<O: ClassObject + Ord>(
+    k: &Kernel,
+    brep: &impl IntersectorBrep<O>,
+    definitions: &[(bool, Vec<O>)],
+    merged_with: &BTreeMap<O, Vec<O>>,
+) -> Result<Certified<O>> {
+    let mut grow: Vec<(O, f64)> = Vec::new();
+    let mut growths: Vec<Growth<O>> = Vec::new();
+    let mut covers: Vec<Vec<Growth<O>>> = Vec::new();
+    let mut raises: Vec<(O, f64)> = Vec::new();
+    for (exact, finals) in definitions {
+        let exact = *exact;
+        let mut members = Vec::new();
+        for &v in finals {
+            let mates: Vec<O> = finals.iter().copied().filter(|&m| m != v).collect();
+            let gaps = certified_vertex_gaps(k, brep, v, &mates)?;
+            if exact {
+                grow.extend(gaps.edges);
+                raises.extend(gaps.raised);
+            }
+            members.extend(gaps.cover);
+        }
+        // `relate` gives the definition's vertices one tolerance, the larger: each
+        // ball is judged at that one, about its own point
+        let Some(group) = shared_cover(members) else {
+            if exact {
+                // NaN refuses: an exact definition's gap is all its vertex must cover
+                return Err(Failure::new(
+                    OP_CERTIFIED_GAPS,
+                    BooleanFailure::MergedVertexReaches {
+                        needed: f64::NAN,
+                        fits_below: None,
+                    },
+                )
+                .into_error());
+            }
+            continue;
+        };
+        if exact {
+            grow.extend(group.iter().map(|g| (g.vertex, g.tolerance)));
+            growths.extend(group);
+        } else if !group.is_empty() {
+            covers.push(group);
+        }
+    }
+    // a raise is judged like a growth of every vertex the raised one becomes one with
+    growths.extend(raise_growths(&raises, merged_with, |m, mates| {
+        merged_reach(brep, m, mates)
+    })?);
+    let reaching = first_reaching(&growths);
+    Ok(Certified {
+        grow,
+        growths,
+        covers,
+        reaching,
+    })
+}
+
+/// A vertex [`centre_exact_definitions`] moved: its old point and tolerance.
+struct Moved<O> {
+    vertex: O,
+    point: Point3,
+    tolerance: f64,
+}
+
+/// Not upstream: moves the vertices of each exact definition (docs/booleans.md, "What a vertex
+/// stands for") to the centre of the smallest ball holding the curve ends at them, the ends a
+/// vertex stands for, so that each vertex is as far from the farthest of them as any point can
+/// be, and sets each one's tolerance to the least its edges allow (the largest of its edges'
+/// tolerances and its body's), for [`certify_definitions`] to grow again from the gaps at the
+/// new point. A curve end is the end of an edge's interval nearer the vertex, both for a closed
+/// edge, as [`certified_vertex_gaps`] reads it. Only a definition whose vertices lie on plane
+/// faces alone is moved, so every gap the vertex has is one the certificate measures again (a
+/// gap to a curved face is not); one already at its centre is left. Returns the vertices moved,
+/// with what they were, for [`restore_moved`].
+///
+/// # Errors
+///
+/// Those of the topology walks, the curve evaluations and the setters.
+fn centre_exact_definitions<O: ClassObject>(
+    k: &Kernel,
+    brep: &mut impl IntersectorBrep<O>,
+    definitions: &[(bool, Vec<O>)],
+) -> Result<Vec<Moved<O>>> {
+    let mut moved = Vec::new();
+    for (exact, finals) in definitions {
+        if !*exact || finals.is_empty() {
+            continue;
+        }
+        let mut ends: Vec<Point3> = Vec::new();
+        let mut floors: Vec<(O, Point3, f64, f64)> = Vec::new();
+        let mut planar = true;
+        for &v in finals {
+            let Some((b, EntityRef::Vertex(vid))) = ClassGeometry::topology_entity(&*brep, v)
+            else {
+                planar = false;
+                break;
+            };
+            let record = b.vertex(vid)?;
+            let (point, tolerance) = (record.point, record.tolerance);
+            let mut floor = b.tolerance();
+            for e in vertex::edges(b, vid, None)? {
+                let ed = b.edge(e)?;
+                floor = max2(floor, ed.tolerance);
+                let Some(curve) = ed.curve.as_ref() else {
+                    continue;
+                };
+                let (start, end) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?);
+                let pair = [
+                    curve.evaluate_point(k, ed.interval.min())?,
+                    curve.evaluate_point(k, ed.interval.max())?,
+                ];
+                if start == end {
+                    ends.extend(pair);
+                } else if pair[0].distance(point) <= pair[1].distance(point) {
+                    ends.push(pair[0]);
+                } else {
+                    ends.push(pair[1]);
+                }
+            }
+            for f in vertex::faces(b, vid)? {
+                if !matches!(
+                    b.face(f)?.surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Plane(_))
+                ) {
+                    planar = false;
+                }
+            }
+            floors.push((v, point, tolerance, floor));
+        }
+        if !planar || ends.is_empty() {
+            continue;
+        }
+        let scale = ends.iter().fold(0.0_f64, |m, p| m.max(p.length()));
+        let Some(centre) =
+            crate::boolean::merge::p1::enclosing_ball_centre(&ends, EFF_ZERO * (1.0 + scale))
+        else {
+            continue;
+        };
+        if !(centre.x.is_finite() && centre.y.is_finite() && centre.z.is_finite()) {
+            continue;
+        }
+        if floors.iter().all(|&(_, point, _, _)| point == centre) {
+            continue;
+        }
+        for (v, point, tolerance, floor) in floors {
+            brep.set_vertex_point(k, v, centre)?;
+            brep.set_topology_tolerance(k, v, zone_tol3d(k, floor), false, false)?;
+            moved.push(Moved {
+                vertex: v,
+                point,
+                tolerance,
+            });
+        }
+    }
+    Ok(moved)
+}
+
+/// Not upstream: puts back what [`centre_exact_definitions`] moved.
+///
+/// # Errors
+///
+/// Those of the setters.
+fn restore_moved<O: ClassObject>(
+    k: &Kernel,
+    brep: &mut impl IntersectorBrep<O>,
+    moved: &[Moved<O>],
+) -> Result<()> {
+    for m in moved.iter().rev() {
+        brep.set_vertex_point(k, m.vertex, m.point)?;
+        brep.set_topology_tolerance(k, m.vertex, m.tolerance, false, false)?;
+    }
+    Ok(())
+}
+
 /// What [`certified_vertex_gaps`] returns.
 struct CertifiedGaps<O> {
     /// The edges to grow, each with its tolerance.
@@ -2823,9 +3019,6 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // the points its proto vertex holds may lie as far apart as their uncertainty
         // regions reach (two crossings of one grazing edge), and an edge that ends at
         // another of them is not at this vertex for a tolerance to say so.
-        let mut grow: Vec<(O, f64)> = Vec::new();
-        let mut growths: Vec<Growth<O>> = Vec::new();
-        let mut covers: Vec<Vec<Growth<O>>> = Vec::new();
         let mut definitions: Vec<(bool, Vec<O>)> = Vec::new();
         let pvs = mgr.proto_vertices().to_vec();
         for pv in pvs {
@@ -2862,52 +3055,39 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 }
             }
         }
-        let mut raises: Vec<(O, f64)> = Vec::new();
-        for (exact, finals) in definitions {
-            let mut members = Vec::new();
-            for &v in &finals {
-                let mates: Vec<O> = finals.iter().copied().filter(|&m| m != v).collect();
-                let gaps = certified_vertex_gaps(k, &*brep, v, &mates)?;
-                if exact {
-                    grow.extend(gaps.edges);
-                    raises.extend(gaps.raised);
+        let mut certified = certify_definitions(k, &*brep, &definitions, &merged_with)?;
+        // Not upstream: a merged vertex sits at one of the points it stands for, so its ball
+        // covers the whole gap to the farthest curve end and can reach a neighbour that a
+        // vertex at the middle of those ends would clear. Before refusing, the vertices of
+        // each exact definition are moved to that middle and certified again there
+        // (`centre_exact_definitions`); if that does not clear every ball, they go back.
+        if certified.reaching.is_some() {
+            let moved = centre_exact_definitions(k, brep, &definitions)?;
+            if !moved.is_empty() {
+                let again = certify_definitions(k, &*brep, &definitions, &merged_with);
+                match again {
+                    Ok(again) if again.reaching.is_none() => certified = again,
+                    again => {
+                        restore_moved(k, brep, &moved)?;
+                        again?;
+                    }
                 }
-                members.extend(gaps.cover);
-            }
-            // `relate` gives the definition's vertices one tolerance, the larger: each
-            // ball is judged at that one, about its own point
-            let Some(group) = shared_cover(members) else {
-                if exact {
-                    // NaN refuses: an exact definition's gap is all its vertex must cover
-                    return Err(Failure::new(
-                        OP_CERTIFIED_GAPS,
-                        BooleanFailure::MergedVertexReaches {
-                            needed: f64::NAN,
-                            fits_below: None,
-                        },
-                    )
-                    .into_error());
-                }
-                continue;
-            };
-            if exact {
-                grow.extend(group.iter().map(|g| (g.vertex, g.tolerance)));
-                growths.extend(group);
-            } else if !group.is_empty() {
-                covers.push(group);
             }
         }
-        // a raise is judged like a growth of every vertex the raised one becomes one with
-        growths.extend(raise_growths(&raises, &merged_with, |m, mates| {
-            merged_reach(&*brep, m, mates)
-        })?);
-        if let Some((_, needed, fits_below)) = first_reaching(&growths) {
+        let Certified {
+            grow: certified_grow,
+            growths,
+            covers,
+            reaching,
+        } = certified;
+        if let Some((_, needed, fits_below)) = reaching {
             return Err(Failure::new(
                 OP_CERTIFIED_GAPS,
                 BooleanFailure::MergedVertexReaches { needed, fits_below },
             )
             .into_error());
         }
+        let mut grow = certified_grow;
         grow.extend(covers_staying_clear(&growths, &covers));
         for (o, tolerance) in grow {
             brep.set_topology_tolerance(k, o, tolerance, true, true)?;

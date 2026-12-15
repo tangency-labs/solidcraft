@@ -1544,7 +1544,7 @@ fn minimax_centre(
 /// and taking the noise between them as separate points makes Welzl's support sets nearly
 /// degenerate. The ball of the distinct points is then exact, by Welzl's algorithm in the order
 /// the points come (no randomness).
-fn enclosing_ball_centre(points: &[Point3], merge: f64) -> Option<Point3> {
+pub(crate) fn enclosing_ball_centre(points: &[Point3], merge: f64) -> Option<Point3> {
     let mut distinct: Vec<Point3> = Vec::new();
     for &p in points {
         if !distinct.iter().any(|q| q.distance(p) <= merge) {
