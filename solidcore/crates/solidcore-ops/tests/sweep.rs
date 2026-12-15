@@ -4601,7 +4601,7 @@ fn revolve_circle_normal_to_plane_refuses_whole_turn() {
     for (profile, angle) in [(&circle, FRAC_PI_2), (&square, TAU), (&circle, TAU)] {
         let result = revolve(profile, [0.0; 3], Z, angle, true);
         match result {
-            Err(error) => assert_eq!(format!("{error:?}"), "Status(1001)"),
+            Err(error) => assert_eq!(error, Error::AxisNormalToProfile),
             Ok(_) => panic!("a planar zero-volume turn must be refused"),
         }
     }
