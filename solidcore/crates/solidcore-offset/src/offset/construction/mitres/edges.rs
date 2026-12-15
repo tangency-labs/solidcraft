@@ -60,6 +60,7 @@ use solidcore_kernel::nurbs::b_spline_surface::IsoCurveOptions;
 use solidcore_kernel::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore_kernel::nurbs::crv_fit::p1::ParamMethod;
 use solidcore_kernel::nurbs::math::CPoint;
+use solidcore_kernel::query::api_queries::surface_closest_point;
 use solidcore_kernel::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use solidcore_kernel::surface::plane::Plane;
 use solidcore_kernel::surface::surface::p2::{Surface, SurfaceKind};
@@ -2061,12 +2062,14 @@ pub fn build_step_wall_surface(
         r2.reverse_parameterization(&i2)?;
     }
 
-    ruled_with_proved_analytic(k, r1, r2, tol)
+    ruled_with_proved_analytic(k, r1, r2, None, tol)
 }
 
 /// The ruled surface between the rails `r1` and `r2` (`u` linear), adopting an analytic
 /// `Plane` or `Cone` only where [`curve_on_surfaces`] proves both rails and the mid ruling lie
-/// on it within `tol`: the one ruling for step walls and lamina corner steps alike.
+/// on it within `tol`: the one ruling for step walls and lamina corner steps alike. Where
+/// `r2` is collapsed onto `apex` (a corner step's cone), the apex's distance from the
+/// surface stands for `r2`'s proof, which a curve of one point cannot give.
 ///
 /// # Errors
 ///
@@ -2076,6 +2079,7 @@ fn ruled_with_proved_analytic(
     k: &Kernel,
     r1: BSplineCurve,
     r2: BSplineCurve,
+    apex: Option<Point3>,
     tol: f64,
 ) -> Result<Surface> {
     let ruled = BSplineSurface::create_ruled_surface(&r1, &r2, SurfParamType::U)?;
@@ -2110,17 +2114,25 @@ fn ruled_with_proved_analytic(
             };
             let proved = match check_surf.as_ref() {
                 Some(cs) => {
+                    // A proof that cannot be made (a corner step's rail collapsed to its apex,
+                    // a degenerate curve) leaves the exact ruled surface: only cancellation
+                    // stops here.
+                    let on = |c: &Curve| -> Result<bool> {
+                        match curve_on_surfaces(k, c, c.natural_interval(), [cs, cs], tol) {
+                            Err(e) if !e.is_cancelled() => Ok(false),
+                            other => other,
+                        }
+                    };
                     let c1 = Curve::from(r1);
-                    let c2 = Curve::from(r2);
-                    curve_on_surfaces(k, &c1, c1.natural_interval(), [cs, cs], tol)?
-                        && curve_on_surfaces(k, &c2, c2.natural_interval(), [cs, cs], tol)?
-                        && curve_on_surfaces(
-                            k,
-                            &mid_curve,
-                            mid_curve.natural_interval(),
-                            [cs, cs],
-                            tol,
-                        )?
+                    let second = match apex {
+                        Some(apex) => match surface_closest_point(k, cs, apex) {
+                            Ok(cp) => cp.closest.distance <= tol,
+                            Err(e) if e.is_cancelled() => return Err(e),
+                            Err(_) => false,
+                        },
+                        None => on(&Curve::from(r2))?,
+                    };
+                    on(&c1)? && second && on(&mid_curve)?
                 }
                 None => false,
             };
@@ -2182,7 +2194,7 @@ pub fn build_corner_step_surface(
         | (CornerStepRail::Apex(apex), CornerStepRail::Segment { curve, interval }) => {
             let rail = curve_to_bspline_rail(k, curve, *interval)?;
             let collapsed = collapsed_rail(&rail, *apex)?;
-            (rail, collapsed)
+            return ruled_with_proved_analytic(k, rail, collapsed, Some(*apex), tol);
         }
         (CornerStepRail::Apex(_), CornerStepRail::Apex(_)) => {
             return Err(failed(OffsetFailure::Defect {
@@ -2190,7 +2202,7 @@ pub fn build_corner_step_surface(
             }));
         }
     };
-    ruled_with_proved_analytic(k, r1, r2, tol)
+    ruled_with_proved_analytic(k, r1, r2, None, tol)
 }
 
 /// `rail` collapsed onto `apex`: the same degree, knots and weights, every control point at

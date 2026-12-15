@@ -5387,7 +5387,10 @@ fn slanted_l_sheet(k: &mut Kernel, slant: bool) -> Brep {
 /// ends at the nearer point, the leg reaching further keeps the free segment between them,
 /// and one planar corner step, the triangle (0, 0, 10), (c, c, 10), (c, c, 10 + c / 2), closes
 /// `Σ` (the d = 0 side meets at the input vertex). Thickened by (-1, 1) both sides split and
-/// the step is the quad between the two segments. The square L has no corner step.
+/// the step is the quad between the two segments. The square L has no corner step, and nor
+/// has an L whose tops slant alike: there the rails cross the mitre at one point, which is the
+/// corner's vertex. (Whether the thickened solids' volumes are right is checked through
+/// Surface Offset's sheet route, #32027's second PR.)
 #[test]
 fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
     use solidcore::math::Point3;
@@ -5474,6 +5477,46 @@ fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
         };
         seen.push(c);
 
+        // The face reaching further keeps the free segment: leg a (the plane x = c) where leg
+        // b's rail meets the mitre lower (c < 0), leg b (y = c) otherwise; the shared mitre
+        // ends at the nearer point, z = 10 + min(c / 2, 0).
+        let free = raw
+            .edges
+            .iter()
+            .find(|e| e.kind == MitreKind::CornerStep)
+            .unwrap()
+            .id;
+        let keeper = raw
+            .sheets
+            .iter()
+            .find(|s| {
+                matches!(s.role, SheetRole::OffsetFace { .. })
+                    && s.loops
+                        .iter()
+                        .any(|l| l.edges.iter().any(|oe| oe.edge == free))
+            })
+            .unwrap_or_else(|| panic!("({d1}, {d2}): no face keeps the free segment"));
+        let SurfaceKind::Plane(plane) = keeper.surface.kind() else {
+            panic!("({d1}, {d2}): the keeper is a plane");
+        };
+        let n = plane.position().z_axis();
+        let along = if c < 0.0 { n.x } else { n.y };
+        assert!(
+            along.abs() > 1.0 - 1e-9,
+            "({d1}, {d2}): the free segment is on the wrong leg (normal {n:?})"
+        );
+        let z_end = 10.0 + (c / 2.0).min(0.0);
+        let shared_ends_there = raw.edges.iter().any(|e| {
+            e.kind == MitreKind::Sharp
+                && [e.start, e.end]
+                    .iter()
+                    .any(|v| raw.vertices[v.0].point.distance(Point3::new(c, c, z_end)) < 1e-6)
+        });
+        assert!(
+            shared_ends_there,
+            "({d1}, {d2}): the shared mitre ends at z = {z_end}"
+        );
+
         let arr = build_arrangement(&mut k, None, &raw, &ArrangementOptions::default()).unwrap();
         let mut w = arr.verify_winding_consistency().unwrap();
         w.sort_unstable();
@@ -5537,4 +5580,77 @@ fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
             "square ({d1}, {d2})"
         );
     }
+
+    // Both tops slanting alike (z = 10 + (x + y) / 2): the rails cross the mitre at one point,
+    // (c, c, 10 + c / 2), which is the corner's vertex; the input vertex's projection
+    // (c, c, 10) is not on either rail.
+    let mut alike = slanted_alike_l_sheet(&mut k);
+    for (d1, d2) in [(0.0, 2.0), (-2.0, 0.0)] {
+        let raw = build_raw_offset_surface(
+            &k,
+            &mut alike,
+            &OffsetSpec::Thicken { d1, d2 },
+            &MitreOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("alike ({d1}, {d2}): {e:?}"));
+        let report = raw.verify_closed(&k).unwrap();
+        assert!(
+            report.is_closed(),
+            "alike ({d1}, {d2}): {:?}",
+            report.defects
+        );
+        assert_eq!(raw.sheets.len(), 10, "alike ({d1}, {d2}): no corner step");
+        let d: f64 = d1 + d2;
+        let at = |p: Point3| raw.vertices.iter().any(|v| v.point.distance(p) < 1e-6);
+        let c = [d, -d]
+            .into_iter()
+            .find(|&c| at(Point3::new(c, c, 10.0 + c / 2.0)))
+            .unwrap_or_else(|| panic!("alike ({d1}, {d2}): no vertex where the rails cross"));
+        assert!(
+            !at(Point3::new(c, c, 10.0)),
+            "alike ({d1}, {d2}): a vertex at the input vertex's projection"
+        );
+    }
+}
+
+/// The L of [`slanted_l_sheet`] with both tops slanting alike: cut above the plane
+/// z = 10 + (x + y) / 2, so leg a's top is z = 10 + y / 2 and leg b's z = 10 + x / 2.
+fn slanted_alike_l_sheet(k: &mut Kernel) -> Brep {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::curve::curve::Curve;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::primitive::api_curves::create_line_segment;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+
+    let line = |p: Point3, q: Point3| Curve::from(create_line_segment(p, q).unwrap());
+    let a = line(Point3::new(0.0, 50.0, 0.0), Point3::new(0.0, 0.0, 0.0));
+    let b = line(Point3::new(0.0, 0.0, 0.0), Point3::new(80.0, 0.0, 0.0));
+    let sheet = create_linear_sweep(
+        k,
+        &[Some(&a), Some(&b)],
+        Vec3::new(0.0, 0.0, 1.0),
+        60.0,
+        false,
+    )
+    .unwrap();
+
+    // A prism over the profile in y = -10 (its bottom on the plane), swept along the plane's
+    // y slope (0, 1, 1/2) past y = 80.
+    let top = |x: f64| 10.0 + (x - 10.0) / 2.0;
+    let corners = [
+        Point3::new(-10.0, -10.0, top(-10.0)),
+        Point3::new(90.0, -10.0, top(90.0)),
+        Point3::new(90.0, -10.0, 150.0),
+        Point3::new(-10.0, -10.0, 150.0),
+    ];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| line(corners[i], corners[(i + 1) % 4]))
+        .collect();
+    let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+    let dir = Vec3::new(0.0, 1.0, 0.5);
+    let length = 100.0 * dir.length();
+    let cutter = create_linear_sweep(k, &refs, dir.unitize().unwrap(), length, true).unwrap();
+    let mut l = boolean_difference(k, sheet, cutter).unwrap();
+    l.refresh_cached_topology();
+    l
 }
