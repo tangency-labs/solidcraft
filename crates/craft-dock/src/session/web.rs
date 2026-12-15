@@ -1,8 +1,9 @@
 //! What the session adds on the web binding (docs/docking-protocol.md, "Session › Web token",
 //! "Session › Liveness", "Transport › Web"): the origins each page accepts, the bootstrap's
-//! contents, the token and its renewal, and liveness. Plain state driven by the caller's clock;
-//! `bootstrap` (wasm32) hands the port and the token over in the browser, and `page` (wasm32)
-//! runs a session in a page.
+//! contents, the token and its renewal, liveness, and moving a session to another page
+//! ("Session › Undocking"). Plain state driven by the caller's clock; `bootstrap` (wasm32) hands
+//! the port and the token over in the browser, `page` (wasm32) runs a session in a page, and
+//! `moving` (wasm32) carries a guest's state from the page it leaves to the page it moves to.
 
 use std::fmt;
 use std::time::Duration;
@@ -11,6 +12,8 @@ use web_time::Instant;
 
 #[cfg(target_arch = "wasm32")]
 pub mod bootstrap;
+#[cfg(target_arch = "wasm32")]
+pub mod moving;
 #[cfg(target_arch = "wasm32")]
 pub mod page;
 
@@ -34,6 +37,10 @@ pub const MISSED_PINGS: u32 = 3;
 
 /// The failure code of a hello whose token is missing or not the host's.
 pub const BAD_TOKEN: &str = "session.bad_token";
+
+/// The failure code of a hello that does not resume the session the host moves to its page, or
+/// resumes one where the host starts a new one.
+pub const BAD_RESUME: &str = "session.bad_resume";
 
 /// The method that renews the token.
 pub const RENEW: &str = "session.renew";
@@ -205,22 +212,91 @@ impl<'de> Deserialize<'de> for Token {
 // ---------------------------------------------------------------------------------------------
 
 /// The one message the host posts to the guest's window, with the port beside it:
-/// `{ craftDock: 2, token }`.
+/// `{ craftDock: 2, token }`. To the page a session moves to it also names the session, `resume`,
+/// and a second port beside the first: the move's, over which the page the session leaves sends
+/// the guest's state ([`Move`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bootstrap {
     #[serde(rename = "craftDock")]
     pub craft_dock: u32,
     pub token: Token,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
 }
 
 impl Bootstrap {
     pub fn new(token: Token) -> Bootstrap {
-        Bootstrap { craft_dock: PROTOCOL, token }
+        Bootstrap { craft_dock: PROTOCOL, token, resume: None }
+    }
+
+    /// The bootstrap of the page session `session` moves to.
+    pub fn resuming(token: Token, session: String) -> Bootstrap {
+        Bootstrap { resume: Some(session), ..Bootstrap::new(token) }
+    }
+
+    /// The ports beside it: the session's, and the move's when it resumes a session.
+    fn ports(&self) -> usize {
+        1 + usize::from(self.resume.is_some())
     }
 }
 
-/// The guest page's ask for its bootstrap, posted to its parent once it listens: `{ craftDock: 2 }`
-/// and nothing else. A wasm page listens long after its `iframe` has loaded, so the host waits
+/// What the guest takes from a bootstrap: the token, and the session it resumes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Accepted {
+    pub token: Token,
+    pub resume: Option<String>,
+}
+
+/// The host's offer of a move's port to the page a session leaves, posted to its window with the
+/// port beside it: `{ craftDock: 2, moving: true }`. The page sends the guest's state over it
+/// when the host asks it to move (`undock.out`, `undock.in`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Move {
+    #[serde(rename = "craftDock")]
+    pub craft_dock: u32,
+    pub moving: bool,
+}
+
+impl Move {
+    pub fn new() -> Move {
+        Move { craft_dock: PROTOCOL, moving: true }
+    }
+}
+
+impl Default for Move {
+    fn default() -> Move {
+        Move::new()
+    }
+}
+
+/// The page that takes a moved state answers over the move's port: `{ craftDock: 2 }` once it holds
+/// the state, with `error` when it could not take it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Taken {
+    #[serde(rename = "craftDock")]
+    pub craft_dock: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Taken {
+    pub fn new(result: std::result::Result<(), String>) -> Taken {
+        Taken { craft_dock: PROTOCOL, error: result.err() }
+    }
+
+    /// The answer it carries; an answer of another protocol version is no answer.
+    pub fn result(self) -> std::result::Result<(), String> {
+        match (self.craft_dock, self.error) {
+            (PROTOCOL, None) => Ok(()),
+            (PROTOCOL, Some(error)) => Err(error),
+            (other, _) => Err(format!("an answer of docking protocol {other}")),
+        }
+    }
+}
+
+/// The guest page's ask for its bootstrap, posted to its parent (or, in a window of its own, its
+/// opener) once it listens: `{ craftDock: 2 }` and nothing else. A wasm page listens long after its `iframe` has loaded, so the host waits
 /// for the ask instead of posting at `load`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -251,19 +327,22 @@ pub fn accept_ready(from_frame: bool, origin: &str, guest: &Origin, data: &Value
 /// Why the guest ignored a message posted to its window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ignored {
-    /// Not posted by the window that frames this page.
-    NotFromParent,
+    /// Not posted by the window that docks this page.
+    NotFromHost,
     /// Posted from an origin this page does not accept as its host.
     OriginNotAccepted(String),
-    /// Not a bootstrap of this protocol version, or not exactly one port beside it.
+    /// Not a bootstrap of this protocol version, or not its ports beside it.
     NotABootstrap,
+    /// Not a move's offer of this protocol version with one port beside it.
+    NotAMove,
 }
 
 /// A message posted to the guest's window, as the guest's checks see it.
 #[derive(Debug, Clone)]
 pub struct Posted<'a> {
-    /// `event.source === window.parent`, and this page is framed (`window.parent !== window`).
-    pub from_parent: bool,
+    /// `event.source` is the window that docks this page: its parent while it is framed
+    /// (`window.parent !== window`), else its opener (a window of its own the host opened).
+    pub from_host: bool,
     /// `event.origin`.
     pub origin: &'a str,
     pub data: &'a Value,
@@ -271,19 +350,36 @@ pub struct Posted<'a> {
     pub ports: usize,
 }
 
-/// The guest's check of a message posted to its window: the bootstrap's token when the message
-/// is a bootstrap from its parent at one of `hosts`, else why it is ignored.
-pub fn accept_bootstrap(posted: &Posted<'_>, hosts: &[Origin]) -> Result<Token, Ignored> {
-    if !posted.from_parent {
-        return Err(Ignored::NotFromParent);
+/// The guest's check of a message posted to its window: the bootstrap's token and the session it
+/// resumes when the message is a bootstrap from its host's window at one of `hosts` with its ports
+/// beside it, else why it is ignored.
+pub fn accept_bootstrap(posted: &Posted<'_>, hosts: &[Origin]) -> Result<Accepted, Ignored> {
+    from_host(posted, hosts)?;
+    match serde_json::from_value::<Bootstrap>(posted.data.clone()) {
+        Ok(b) if b.craft_dock == PROTOCOL && posted.ports == b.ports() => Ok(Accepted { token: b.token, resume: b.resume }),
+        _ => Err(Ignored::NotABootstrap),
+    }
+}
+
+/// The guest's check of a message posted to its window once docked: whether it is the host's
+/// offer of a move's port ([`Move`]), from its host's window at one of `hosts`, with one port.
+pub fn accept_move(posted: &Posted<'_>, hosts: &[Origin]) -> Result<(), Ignored> {
+    from_host(posted, hosts)?;
+    match serde_json::from_value::<Move>(posted.data.clone()) {
+        Ok(m) if m.craft_dock == PROTOCOL && m.moving && posted.ports == 1 => Ok(()),
+        _ => Err(Ignored::NotAMove),
+    }
+}
+
+/// Whether a message was posted by the host's window at one of `hosts`.
+fn from_host(posted: &Posted<'_>, hosts: &[Origin]) -> Result<(), Ignored> {
+    if !posted.from_host {
+        return Err(Ignored::NotFromHost);
     }
     if !hosts.iter().any(|h| h.as_str() == posted.origin) {
         return Err(Ignored::OriginNotAccepted(posted.origin.to_owned()));
     }
-    match serde_json::from_value::<Bootstrap>(posted.data.clone()) {
-        Ok(b) if b.craft_dock == PROTOCOL && posted.ports == 1 => Ok(b.token),
-        _ => Err(Ignored::NotABootstrap),
-    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -434,8 +530,8 @@ mod tests {
         Token::from_bytes([byte; TOKEN_BYTES])
     }
 
-    fn posted<'a>(from_parent: bool, origin: &'a str, data: &'a Value, ports: usize) -> Posted<'a> {
-        Posted { from_parent, origin, data, ports }
+    fn posted<'a>(from_host: bool, origin: &'a str, data: &'a Value, ports: usize) -> Posted<'a> {
+        Posted { from_host, origin, data, ports }
     }
 
     /// `s` seconds after one start shared by the tests.
@@ -472,13 +568,14 @@ mod tests {
         }
     }
 
-    /// The guest takes a bootstrap only from its parent, at an accepted origin, of this version, with one port.
+    /// The guest takes a bootstrap only from its host's window, at an accepted origin, of this version, with one port.
     #[test]
-    fn the_guest_accepts_only_its_parents_bootstrap_from_an_accepted_origin() {
+    fn the_guest_accepts_only_its_hosts_bootstrap_from_an_accepted_origin() {
         let hosts = [origin("https://app.solidcraft.io")];
         let data = serde_json::to_value(Bootstrap::new(token(7))).unwrap();
-        assert_eq!(accept_bootstrap(&posted(true, "https://app.solidcraft.io", &data, 1), &hosts), Ok(token(7)));
-        assert_eq!(accept_bootstrap(&posted(false, "https://app.solidcraft.io", &data, 1), &hosts), Err(Ignored::NotFromParent));
+        let new = Ok(Accepted { token: token(7), resume: None });
+        assert_eq!(accept_bootstrap(&posted(true, "https://app.solidcraft.io", &data, 1), &hosts), new);
+        assert_eq!(accept_bootstrap(&posted(false, "https://app.solidcraft.io", &data, 1), &hosts), Err(Ignored::NotFromHost));
         assert_eq!(
             accept_bootstrap(&posted(true, "https://evil.example", &data, 1), &hosts),
             Err(Ignored::OriginNotAccepted("https://evil.example".to_owned()))
@@ -493,6 +590,52 @@ mod tests {
             assert_eq!(accept_bootstrap(&posted(true, "https://app.solidcraft.io", &other, 1), &hosts), Err(Ignored::NotABootstrap));
         }
         assert_eq!(data, json!({"craftDock": 2, "token": "07".repeat(TOKEN_BYTES)}));
+    }
+
+    /// The page a session moves to takes the session it resumes, with the move's port beside the
+    /// session's; a resuming bootstrap with one port, or a new one with two, is not a bootstrap.
+    #[test]
+    fn a_resuming_bootstrap_carries_the_session_and_the_moves_port() {
+        let hosts = [origin("https://app.solidcraft.io")];
+        let data = serde_json::to_value(Bootstrap::resuming(token(7), "fieldcraft-1".into())).unwrap();
+        assert_eq!(data, json!({"craftDock": 2, "token": "07".repeat(TOKEN_BYTES), "resume": "fieldcraft-1"}));
+        let resumed = Ok(Accepted { token: token(7), resume: Some("fieldcraft-1".into()) });
+        assert_eq!(accept_bootstrap(&posted(true, "https://app.solidcraft.io", &data, 2), &hosts), resumed);
+        assert_eq!(accept_bootstrap(&posted(true, "https://app.solidcraft.io", &data, 1), &hosts), Err(Ignored::NotABootstrap));
+        let new = serde_json::to_value(Bootstrap::new(token(7))).unwrap();
+        assert_eq!(accept_bootstrap(&posted(true, "https://app.solidcraft.io", &new, 2), &hosts), Err(Ignored::NotABootstrap));
+    }
+
+    /// A move's port is taken only from the host's window at an accepted origin, alone, as a move
+    /// of this version; a bootstrap is not a move, nor a move a bootstrap.
+    #[test]
+    fn the_guest_takes_a_moves_port_only_from_its_host() {
+        let hosts = [origin("https://app.solidcraft.io")];
+        let offer = serde_json::to_value(Move::new()).unwrap();
+        assert_eq!(offer, json!({"craftDock": 2, "moving": true}));
+        assert_eq!(accept_move(&posted(true, "https://app.solidcraft.io", &offer, 1), &hosts), Ok(()));
+        assert_eq!(accept_move(&posted(false, "https://app.solidcraft.io", &offer, 1), &hosts), Err(Ignored::NotFromHost));
+        assert!(matches!(accept_move(&posted(true, "https://evil.example", &offer, 1), &hosts), Err(Ignored::OriginNotAccepted(_))));
+        assert_eq!(accept_move(&posted(true, "https://app.solidcraft.io", &offer, 0), &hosts), Err(Ignored::NotAMove));
+        assert_eq!(accept_move(&posted(true, "https://app.solidcraft.io", &offer, 2), &hosts), Err(Ignored::NotAMove));
+        let bootstrap = serde_json::to_value(Bootstrap::new(token(1))).unwrap();
+        assert_eq!(accept_move(&posted(true, "https://app.solidcraft.io", &bootstrap, 1), &hosts), Err(Ignored::NotAMove));
+        assert_eq!(accept_bootstrap(&posted(true, "https://app.solidcraft.io", &offer, 1), &hosts), Err(Ignored::NotABootstrap));
+        for other in
+            [json!({"craftDock": 2, "moving": false}), json!({"craftDock": 1, "moving": true}), json!({"craftDock": 2, "moving": true, "token": "x"})]
+        {
+            assert_eq!(accept_move(&posted(true, "https://app.solidcraft.io", &other, 1), &hosts), Err(Ignored::NotAMove), "{other}");
+        }
+    }
+
+    /// The taking page's answer reads back as taken or as its error; another version's is refused.
+    #[test]
+    fn the_taking_pages_answer_says_whether_it_took_the_state() {
+        assert_eq!(serde_json::to_value(Taken::new(Ok(()))).unwrap(), json!({"craftDock": 2}));
+        assert_eq!(serde_json::to_value(Taken::new(Err("full".into()))).unwrap(), json!({"craftDock": 2, "error": "full"}));
+        assert_eq!(Taken::new(Ok(())).result(), Ok(()));
+        assert_eq!(Taken::new(Err("full".into())).result(), Err("full".into()));
+        assert!(Taken { craft_dock: 1, error: None }.result().is_err());
     }
 
     /// The host answers a ready only from its guest's frame at the guest's origin.

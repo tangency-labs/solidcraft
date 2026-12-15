@@ -12,6 +12,7 @@ The document's own changes, newest first; each commit is on SolidCraft's `dock` 
 
 | Date | Commit | Change |
 |---|---|---|
+| 2026-12-15 | | Web undocking built: the session moves to a window the host opens, the state over a channel the host brokers between the two pages (not storage); the bootstrap's `resume` and move port, the `Move` offer, `session.bad_resume`; the undo history does not move on the web |
 | 2026-12-15 | | Web: `document` agreed in the page sessions: the host's Save saves the guest's work, and a save pressed in the guest comes to the host |
 | 2026-12-15 | | Web: `look` and `keys` agreed in the page sessions too, handed to the app through the desktop's handoff; `keys.pressed` from the `iframe` |
 | 2026-12-15 | | Web: the host clips the `iframe` around its own overlays and takes its pointer under a modal; a reloaded guest page is docked again once, then shown as left; `session.close` on the web; the token is the gate where `frame-ancestors` cannot be sent; the clipboard always allowed |
@@ -159,7 +160,8 @@ The host page shows the guest page in an `iframe` and gives it one port of a `Me
    address, so no link can make the host hand its port to another site.
 2. The guest page, once it listens for the bootstrap, asks for it:
    `window.parent.postMessage({ craftDock: 2 }, hostOrigin)` for each host origin it accepts (the
-   browser drops the ones that are not its parent's). A wasm page listens long after its `iframe`
+   browser drops the ones that are not its parent's). A page in a window of its own that a host
+   opened ([Undocking](#undocking)) asks its `window.opener` the same way. A wasm page listens long after its `iframe`
    fires `load` (FieldCraft: `load` at 0.3 s, the app running at 12.6 s), so a bootstrap posted at
    `load` would be lost.
 3. The host answers an ask whose `event.source` is the `iframe`'s window and whose
@@ -168,9 +170,11 @@ The host page shows the guest page in an `iframe` and gives it one port of a `Me
    guest origin as the target, never `"*"`, so no other page receives the token or the port. It
    answers the first ask and one more, the page loaded again ([Web token](#web-token)); any ask
    after that gets nothing.
-4. The guest accepts a bootstrap only when `event.source === window.parent` and `event.origin` is
-   one of the host origins it is configured to accept, with exactly one port beside it, and takes
-   the port. It ignores every other message posted to its window.
+4. The guest accepts a bootstrap only when `event.source` is the window it asked (its parent, or
+   its opener) and `event.origin` is one of the host origins it is configured to accept, with
+   exactly one port beside it (two when it resumes a session, [Undocking](#undocking)), and takes
+   the port. It ignores every other message posted to its window but the host's offer of a move's
+   port.
 5. From then on every message is one `port.postMessage(envelope)`, a JSON value; nothing goes
    through `window.postMessage` again.
 
@@ -402,16 +406,43 @@ guest  note     undock.closed  {}
   away, because its life is the host's. The host sends `undock.in`.
 - **Desktop.** The guest process is the same before and after: it opens a window of its own and
   moves its drawing there, its GPU device and state untouched.
-- **Web.** A page cannot move to another window, so the session moves: the host opens the guest's
-  URL in a new browser window (`window.open`, the same origin), bootstraps it as in
-  [Web](#web) with a new port, and the new page says `session.hello` with `resume` set to the
-  session's id and the current token. The guest's state moves with it: the page that was docked
-  writes its whole working state to its origin's private storage (the Origin Private File System),
-  the new page reads it, and only then does the host remove the `iframe`. Docking back is the
-  same move the other way. Work in progress that cannot move (a solve running in the page) is
-  held until the move is done, or the guest refuses `undock.out` with the reason.
+- **Web.** A page cannot move to another window, so the session moves, with the same messages:
+  1. The host opens the guest's URL in a new browser window (`window.open`, without `noopener`),
+     inside the user's click: a browser opens a window only within a click's activation, so
+     `undock.out` is the host's own move, and a guest's `undock.wanted { docked: false }` may meet
+     a blocked window. It hides the `iframe` at once: nothing done there from then on would move.
+  2. The host makes a move's channel and bootstraps the new page as in [Web](#web), from its
+     opener, with `{ craftDock: 2, token, resume }` and two ports beside it: the new session's and
+     one end of the move's channel. `resume` is the session's id. The new page says
+     `session.hello` with that `resume` and its new token; the host refuses any other with
+     `session.bad_resume`, and a `resume` where it starts a new session the same way.
+  3. The host sends `undock.out` over the old page's session. Once the new page's session runs it
+     offers the old page the move's other end: `{ craftDock: 2, moving: true }` and the port,
+     posted to the guest's origin. The two arrive in either order; the old page waits for both.
+  4. The old page sends the guest's whole working state over the move's channel, once:
+     `{ craftDock: 2, state, blobs }`, `state` a JSON value the guest reads and `blobs` its bytes,
+     each `ArrayBuffer` transferred. Nothing goes through storage, which the browser partitions by
+     the page on top: a framed page and the same origin's window do not share it. The new page
+     opens it and answers `{ craftDock: 2 }`, or `{ craftDock: 2, error }`.
+  5. At that answer the old page answers `undock.out`; the host makes the new page's session the
+     session and removes the `iframe`. A move that fails or takes too long (the host waits a
+     minute: the new page loads the whole app first) is undone: the new window closes, the host
+     sends `core.cancel`, and the `iframe` shows again.
+
+  Docking back is the same move the other way: a new hidden `iframe`, bootstrapped from its
+  parent with `resume` and the move's port, `undock.in` over the window's session; at its answer
+  the host closes the window and shows the `iframe`. Work in progress that cannot move (a solve
+  running in the page) makes the guest refuse the move with the reason (`undock.refused`). A page
+  a session moved to is not docked again by itself when it loads again.
+- **Closing the undocked window on the web** ends the session, as any page that goes: its
+  `session.goodbye` from `pagehide`, or its pings unanswered (`window.closed`, which the host may
+  read, is only a hint). The state cannot leave a page that is closing, so the host shows that the
+  guest left and offers to open it again; the guest's own autosave keeps the work for recovery.
 - The session's id is the host's answer to `session.hello`'s request id, joined to the app's id
   (`"fieldcraft-1"`); the host keeps it for as long as the session lives.
+- **Known limits (web).** The undo history does not move with the state: the new page starts with
+  an empty one, and says so. A sample's design, built in memory rather than read from a file, does
+  not move either, as it is in no saved file.
 - **Known limits (desktop).** While the user drags or resizes the undocked window, macOS and
   Windows hold the guest in their own move loop: the host's messages wait until the drag ends, and
   a save or a command asked meanwhile is answered then.

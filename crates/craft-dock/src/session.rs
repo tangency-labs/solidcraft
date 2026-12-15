@@ -92,6 +92,10 @@ pub struct Hello {
     /// on the desktop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<web::Token>,
+    /// The session this guest continues in another page (docs/docking-protocol.md, Undocking):
+    /// its id, which the host's bootstrap named. Absent for a new session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
     #[serde(flatten)]
     pub fields: Map<String, Value>,
 }
@@ -278,6 +282,8 @@ pub struct Peer<S, K> {
 struct OnTheWeb {
     liveness: web::Liveness,
     token: SessionToken,
+    /// The host's: the session a guest's hello must say it resumes, `None` for a new one.
+    resume: Option<String>,
     /// The requests the session sent itself, by id, answered to it and never handed on.
     own: BTreeMap<u64, Own>,
 }
@@ -315,8 +321,24 @@ impl<S: MessageSender, K> Peer<S, K> {
         Self::new(tx, SessionToken::Host(Some((tokens, fresh))))
     }
 
+    /// [`Peer::awaiting_hello_with_token`] for the page a session moves to: its hello must say it
+    /// resumes `session` (docs/docking-protocol.md, Undocking), or it is refused with
+    /// `session.bad_resume`.
+    pub fn awaiting_resume(tx: S, token: web::Token, fresh: fn() -> Result<web::Token>, session: String) -> Self {
+        let mut peer = Self::awaiting_hello_with_token(tx, token, fresh);
+        if let Some(web) = &mut peer.web {
+            web.resume = Some(session);
+        }
+        peer
+    }
+
     fn new(tx: S, token: SessionToken) -> Self {
-        let web = (S::BINDING == Binding::Web).then(|| OnTheWeb { liveness: web::Liveness::new(Instant::now()), token, own: BTreeMap::new() });
+        let web = (S::BINDING == Binding::Web).then(|| OnTheWeb {
+            liveness: web::Liveness::new(Instant::now()),
+            token,
+            resume: None,
+            own: BTreeMap::new(),
+        });
         Self {
             tx,
             agreed: None,
@@ -493,6 +515,9 @@ impl<S: MessageSender, K> Peer<S, K> {
                     Ok(hello) if !self.token_accepted(hello.token.as_ref()) => {
                         self.refuse(req, Failure::refused(web::BAD_TOKEN, "the hello's token is not the one this host handed the page"))
                     }
+                    Ok(hello) if !self.resume_expected(hello.resume.as_deref()) => {
+                        self.refuse(req, Failure::refused(web::BAD_RESUME, "the hello does not resume the session this host moves to the page"))
+                    }
                     // The token stays with the session: the side is handed the rest.
                     Ok(hello) => Inbound::Hello { req, hello: Hello { token: None, ..hello } },
                     Err(e) => self.refuse(req, Failure::bad_params(HELLO, e)),
@@ -510,6 +535,12 @@ impl<S: MessageSender, K> Peer<S, K> {
             Some(OnTheWeb { token: SessionToken::Host(Some((tokens, _))), .. }) => tokens.accepts(presented),
             Some(_) => false,
         }
+    }
+
+    /// Whether a host takes a hello that resumes `presented`: the session it moves to this page, or
+    /// none for a new one. The desktop's guest never moves to another process.
+    fn resume_expected(&self, presented: Option<&str>) -> bool {
+        self.web.as_ref().map_or(presented.is_none(), |web| web.resume.as_deref() == presented)
     }
 
     /// The guest's side of `session.renew`: hold the fresh token, then answer, at which the host
@@ -923,7 +954,7 @@ mod tests {
 
     fn hello(protocol: u32, list: &[(&str, u32)]) -> Hello {
         let app = AppInfo { id: "fieldcraft".into(), name: "FieldCraft".into(), version: "0.10.1".into() };
-        Hello { protocol, app, features: features(list), token: None, fields: Map::new() }
+        Hello { protocol, app, features: features(list), token: None, resume: None, fields: Map::new() }
     }
 
     /// Each feature both list, at the lower version; one only one side lists is off.
@@ -1064,6 +1095,33 @@ mod tests {
         assert!(matches!(deliver(&mut host, hello_with(Some(token(1)))), Some(Inbound::Hello { req: 1, .. })));
         let mut tokenless = WebPeer::awaiting_hello(WebWire::default());
         assert!(matches!(deliver(&mut tokenless, hello_with(Some(token(1)))), Some(Inbound::Ended { .. })), "no token, no guest");
+    }
+
+    /// The page a session moves to is taken only when its hello resumes that session; a new
+    /// session's host refuses a hello that resumes one.
+    #[test]
+    fn a_moved_session_takes_only_the_hello_that_resumes_it() {
+        let resuming = |resume: Option<&str>| {
+            let mut hello = hello(PROTOCOL, &[("core", 2)]);
+            hello.token = Some(token(1));
+            hello.resume = resume.map(str::to_owned);
+            request(1, HELLO, serde_json::to_value(hello).expect("a hello"))
+        };
+        for presented in [None, Some("fieldcraft-2")] {
+            let wire = WebWire::default();
+            let mut host = WebPeer::awaiting_resume(wire.clone(), token(1), fresh, "fieldcraft-1".into());
+            assert!(matches!(deliver(&mut host, resuming(presented)), Some(Inbound::Ended { .. })), "{presented:?}");
+            assert!(matches!(&wire.take()[..], [Envelope::Response(Response { res: 1, outcome: Err(f) })] if f.code == web::BAD_RESUME));
+        }
+        let mut host = WebPeer::awaiting_resume(WebWire::default(), token(1), fresh, "fieldcraft-1".into());
+        let Some(Inbound::Hello { hello, .. }) = deliver(&mut host, resuming(Some("fieldcraft-1"))) else { panic!("the resuming hello is taken") };
+        assert_eq!(hello.resume.as_deref(), Some("fieldcraft-1"));
+        let mut new = WebPeer::awaiting_hello_with_token(WebWire::default(), token(1), fresh);
+        assert!(matches!(deliver(&mut new, resuming(Some("fieldcraft-1"))), Some(Inbound::Ended { .. })), "nothing to resume");
+        let wire = WebWire::default();
+        let mut host = WebPeer::awaiting_resume(wire.clone(), token(1), fresh, "fieldcraft-1".into());
+        assert!(matches!(deliver(&mut host, hello_with(Some(token(9)))), Some(Inbound::Ended { .. })));
+        assert!(matches!(&wire.take()[..], [Envelope::Response(Response { outcome: Err(f), .. })] if f.code == web::BAD_TOKEN), "the token first");
     }
 
     /// The host renews its token every 5 minutes; the old one is accepted until the guest's answer
