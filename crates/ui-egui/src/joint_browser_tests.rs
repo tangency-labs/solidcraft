@@ -350,6 +350,36 @@ fn eyes_hide_and_show_joints_and_the_folder_keeps_their_state() {
     assert!(!h.app.session.folder_hidden("c0/joints"));
 }
 
+/// #31863: dimming alone cannot distinguish a suppressed joint when every row is dim.
+#[test]
+fn hidden_joints_folder_explains_placement_eyes_and_keeps_suppression_visible() {
+    let mut h = harness();
+    h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let b = occurrence(&h, "B:1");
+    h.app.tree.expanded.insert(format!("o:{b}/joints"));
+    h.app.run("joint.edit", json!({"joint":"Hinge","suppressed":true})).unwrap();
+    h.settle();
+    click(&mut h, "eye:Joints");
+    assert!(drawn(&h).is_empty());
+    h.step(&json!({"move":{"handle":"eye:Hinge"}})).unwrap();
+    h.frames(6);
+    let mut labels = Vec::new();
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                labels.push(text.galley.job.text.clone());
+            }
+        });
+    }
+    assert!(labels.iter().any(|s| s.contains("Hidden by the folder Joints")), "{labels:?}");
+    assert_eq!(labels.iter().filter(|s| *s == "Suppressed").count(), 2, "root and placement rows, only for Hinge");
+    click(&mut h, "eye:Hinge");
+    assert!(!h.app.session.joint_visible(id(&h, "Hinge")));
+    assert!(h.app.session.folder_hidden("c0/joints"));
+    click(&mut h, "eye:Joints");
+    assert_eq!(drawn(&h), [(id(&h, "Glue"), false)]);
+}
+
 #[test]
 fn a_hidden_joint_still_drives_and_shows_while_picked() {
     let mut h = harness();
@@ -857,7 +887,8 @@ mod delete {
         h.app.ui.show_browser = false;
         h.app.preferences.timeline_left = true;
         let feature = h.app.session.doc.features[0].id;
-        let group = h.app.run("timeline.group", json!({"name": "History", "features": [feature]})).unwrap()["group"].as_u64().unwrap();
+        let reply = h.app.run("timeline.group", json!({"name": "History", "features": [feature]})).unwrap();
+        let group = solidcraft_engine::doc::ids::ObjectId::from_json(&reply["group"]).unwrap();
         h.app.tree.picked_timeline_groups.push(group);
         h.frames(3);
         let before = features(&h);
@@ -1794,7 +1825,7 @@ fn delete_after_picking_a_joint_leaves_the_note_that_was_selected() {
     crate::delete::delete_selection(&mut h.app);
     assert_eq!(h.app.session.doc.notes.len(), 1, "the note still stays");
     // A History folder picked earlier goes when a note is selected: Delete takes the note.
-    h.app.tree.picked_timeline_groups = vec![1];
+    h.app.tree.picked_timeline_groups = vec![solidcraft_engine::doc::ids::ObjectId::numbered(1)];
     crate::model_notes::select(&mut h.app, Some(note));
     assert!(h.app.tree.picked_timeline_groups.is_empty());
 }
