@@ -5495,6 +5495,95 @@ fn an_offsets_distance_turns_driven_and_other_constraints_set_it() {
     assert!(e.contains("over-constrain"), "{e}");
 }
 
+/// The same rectangle with its height free and a free point above it, dimensioned 40 from the
+/// offset's top side (review of #32877): the point moves and the rectangle stays as drawn, 94
+/// high, as before #32863's fix. Only a dimension of the offset's own geometry moves its source.
+#[test]
+fn a_point_dimensioned_to_an_offset_side_moves_and_the_source_keeps_its_size() {
+    let len = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        let c = sk.curves.iter().find(|c| c.id == id).unwrap();
+        let solidcraft_sketch::CurveKind::Line { a, b } = c.kind else { panic!("{id} is a line") };
+        sk.point(a).unwrap().dist(sk.point(b).unwrap())
+    };
+    // the offset's horizontal sides: the point is 40 from the one dimensioned afterwards
+    for side in ["l7", "l9"] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [32.5, 47]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 65}));
+        run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": 4, "side": "inside"}));
+        let p = run(&mut s, "sketch.point", json!({"point": [0, 80]}))["point"].as_str().unwrap().to_owned();
+        let at = |s: &Session| {
+            let sk = sketch(s);
+            sk.point(sk.point_index(&p).unwrap()).unwrap()
+        };
+        let before = at(&s);
+        let d = s.execute("sketch.dimension", &json!({"entities": [p, side], "value": 40}));
+        assert!(d.is_ok(), "{side}: {d:?}");
+        assert!(close(len(&s, "l2"), 94.0) && close(len(&s, "l8"), 86.0), "{side}: {} {}", len(&s, "l2"), len(&s, "l8"));
+        assert!(close(len(&s, "l1"), 65.0) && close(len(&s, "l7"), 57.0), "{side}");
+        assert!(at(&s).dist(before) > 1.0, "{side}: the point moved, from {before:?} to {:?}", at(&s));
+    }
+}
+
+/// A 65 by 94 rectangle with its outline offset 4 inward, and the 94 deleted: one freedom, the
+/// height. The offset's upright side takes a driving dimension of 80, and the rectangle follows
+/// it to 88 high, the offset still 4 inside it (#32863). The offset's lines are held in place
+/// while a sketch solves, so the dimension was refused as over-constraining. A reference
+/// dimension there turns driving too, and with the dimension deleted the height is free again.
+#[test]
+fn an_offset_side_takes_a_driving_dimension_and_its_source_follows() {
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [32.5, 47]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 65}));
+        let height = run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 94}));
+        let o = run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": 4, "side": "inside"}));
+        assert_eq!(o["sketch"]["dof"], 0, "{o}");
+        let d = run(&mut s, "sketch.delete", json!({"entities": [height["created"]["dimensions"][0]]}));
+        assert_eq!(d["sketch"]["dof"], 1, "{d}");
+        s
+    };
+    let len = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        let c = sk.curves.iter().find(|c| c.id == id).unwrap();
+        let solidcraft_sketch::CurveKind::Line { a, b } = c.kind else { panic!("{id} is a line") };
+        sk.point(a).unwrap().dist(sk.point(b).unwrap())
+    };
+    let follows = |s: &Session, inner: f64| {
+        assert!(close(len(s, "l8"), inner) && close(len(s, "l2"), inner + 8.0), "{} {}", len(s, "l8"), len(s, "l2"));
+        assert!(close(len(s, "l1"), 65.0) && close(len(s, "l7"), 57.0), "{} {}", len(s, "l1"), len(s, "l7"));
+        assert!(close(sketch(s).offset_distance("l7").unwrap().abs(), 4.0));
+    };
+    let mut s = start();
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["l8"], "value": 80}));
+    assert_eq!(d["sketch"]["dof"], 0, "{d}");
+    follows(&s, 80.0);
+    run(&mut s, "parameters.change", json!({"name": d["param"], "expression": "70 mm"}));
+    follows(&s, 70.0);
+    // Saved and opened, it is as it was.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.active_sketch = s.active_sketch;
+    follows(&reopened, 70.0);
+    // A second height is one too many.
+    let e = s.execute("sketch.dimension", &json!({"entities": ["l2"], "value": 90})).unwrap_err().to_string();
+    assert!(e.contains("over-constrain"), "{e}");
+    // Without the dimension the height is free again and the offset is held as before.
+    let gone = run(&mut s, "sketch.delete", json!({"entities": [d["created"]["dimensions"][0]]}));
+    assert_eq!(gone["sketch"]["dof"], 1, "{gone}");
+    follows(&s, 70.0);
+
+    // A reference dimension there measures 86 and turns driving.
+    let mut s = start();
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["l8"], "driven": true}));
+    assert!(close(driven_value(&sketch(&s), r["created"]["dimensions"][0].as_str().unwrap()), 86.0), "{r}");
+    let t = run(&mut s, "sketch.toggle_driven", json!({"constraint": r["created"]["dimensions"][0], "driven": false}));
+    assert_eq!(t["sketch"]["dof"], 0, "{t}");
+    follows(&s, 86.0);
+}
+
 #[test]
 fn a_projected_outlines_offset_takes_its_distance_from_a_dimension_across_it() {
     let mut s = Session::default();
@@ -10657,6 +10746,90 @@ fn a_saved_text_parameter_line_break_drawn_as_a_question_mark_says_it_came_out_d
     assert!((volume(&opened) - saved).abs() < 1e-6, "kept as saved");
 }
 
+/// Break kept one piece under the old curve's id, and a loft connector named that id with a
+/// fraction of it: the connector slid along the section, and the loft twisted to another shape.
+#[test]
+fn a_loft_connector_stays_at_its_point_when_its_curve_is_broken() {
+    let lofted = |cmd: &str| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+        let corners = [[-10, -10], [10, -10], [10, 10], [-10, 10]];
+        run(&mut s, "sketch.line", json!({"points": corners, "closed": true, "ids": ["s1", "s2", "s3", "s4"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Circle"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sections = if cmd == "surface.loft" {
+            json!([{"sketch": "Square", "curves": ["s1", "s2", "s3", "s4"]}, {"sketch": "Circle", "curves": ["c"]}])
+        } else {
+            json!([{"sketch": "Square"}, {"sketch": "Circle"}])
+        };
+        run(&mut s, cmd, json!({"sections": sections, "connectors": [[{"curve": "s1", "at": 0.5}, {"curve": "c", "at": 0.875}]]}));
+        s
+    };
+    // The connector's point on section `section`: its curve, its fraction and where that is.
+    let connector = |s: &Session, sketch_name: &str, section: usize| {
+        let point = s
+            .doc
+            .features
+            .iter()
+            .find_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::Loft { connectors, .. } | solidcraft_doc::FeatureKind::SurfaceLoft { connectors, .. } => {
+                    connectors.first().and_then(|c| c.points.get(section)).cloned()
+                }
+                _ => None,
+            })
+            .unwrap();
+        let feature = s.doc.features.iter().find(|f| f.name == sketch_name).unwrap().id;
+        let sk = s.doc.sketch(feature).unwrap();
+        let ci = sk.curve_index(&point.curve).unwrap();
+        let pieces = sk.exact_segs(ci).unwrap_or_else(|| sk.segs(ci));
+        (point.curve.clone(), point.at, solidcraft_kernel::profile_curve_point(&pieces, point.at).unwrap())
+    };
+    let builds = |s: &Session, what: &str| {
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty() && !s.model.state().bodies.is_empty(), "{what}: {errors:?}");
+    };
+    for cmd in ["solid.loft", "surface.loft"] {
+        // The kept piece holds the point, then the new piece does.
+        for (cut, kept, at) in [(6, true, 0.625), (-6, false, 0.375)] {
+            let mut s = lofted(cmd);
+            run(&mut s, "sketch.edit", json!({"sketch": "Square"}));
+            let made = ids(&run(&mut s, "sketch.break", json!({"curve": "s1", "points": [[cut, -10]]}))["curves"]);
+            run(&mut s, "sketch.finish", json!({}));
+            let (curve, fraction, p) = connector(&s, "Square", 0);
+            assert_eq!(&curve, &made[usize::from(!kept)], "{cmd} {cut}");
+            assert!(close(fraction, at) && p.dist(Vec2::new(0.0, -10.0)) < 1e-6, "{cmd} {cut}: {fraction} at {p:?}");
+            builds(&s, &format!("{cmd} break at {cut}"));
+        }
+        // A circle broken in two.
+        let mut s = lofted(cmd);
+        let (.., before) = connector(&s, "Circle", 1);
+        run(&mut s, "sketch.edit", json!({"sketch": "Circle"}));
+        run(&mut s, "sketch.break", json!({"curve": "c", "points": [[10, 0], [-10, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let (.., after) = connector(&s, "Circle", 1);
+        assert!(before.dist(after) < 1e-6, "{cmd}: {before:?} became {after:?}");
+        builds(&s, &format!("{cmd} broken circle"));
+        // A Trim of one end shortens the curve: the point has another fraction of it.
+        let mut s = lofted(cmd);
+        run(&mut s, "sketch.edit", json!({"sketch": "Square"}));
+        run(&mut s, "sketch.line", json!({"points": [[6, -12], [6, -8]]}));
+        run(&mut s, "sketch.trim", json!({"curve": "s1", "at": [8, -10]}));
+        let (curve, fraction, p) = connector(&s, "Square", 0);
+        assert!(curve == "s1" && close(fraction, 0.625) && p.dist(Vec2::new(0.0, -10.0)) < 1e-6, "{cmd} end trim: {fraction} at {p:?}");
+        // A middle Trim leaves the point on the far piece.
+        let mut s = lofted(cmd);
+        run(&mut s, "sketch.edit", json!({"sketch": "Square"}));
+        for x in [-6, -3] {
+            run(&mut s, "sketch.line", json!({"points": [[x, -12], [x, -8]]}));
+        }
+        run(&mut s, "sketch.trim", json!({"curve": "s1", "at": [-4.5, -10]}));
+        let (curve, _, p) = connector(&s, "Square", 0);
+        assert!(curve != "s1" && p.dist(Vec2::new(0.0, -10.0)) < 1e-6, "{cmd} trim: {curve} at {p:?}");
+    }
+}
+
 /// A Split Body tool that is one spline: a break replaces the curve with two new ones, and the
 /// split still cuts along both.
 #[test]
@@ -10760,4 +10933,116 @@ fn an_offset_square_takes_a_fillet_and_extrudes_the_rounded_frame() {
     let expected = (10000.0 - 8100.0 + 100.0 - 25.0 * std::f64::consts::PI) * 10.0;
     let actual = body["volume_mm3"].as_f64().unwrap();
     assert!((actual - expected).abs() < 1e-6, "{measured}");
+}
+
+#[test]
+fn text_missing_glyph_warns_without_refusing_and_clears_when_fixed() {
+    let font = concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf");
+
+    let mut s = new_sketch();
+    let missing = run(&mut s, "sketch.text", json!({"text": "A \u{2161} B", "at": [0, 0], "height": 10}));
+    let warnings = missing["warnings"].as_array().expect("missing-glyph warning expected");
+    assert_eq!(warnings.len(), 1, "{missing}");
+    let w = warnings[0].as_str().unwrap();
+    assert!(w.contains("Liberation Sans") && w.contains("'Ⅱ'"), "{w}");
+    assert!(!profiles(&s).is_empty(), "missing glyph still produces closed profiles");
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 2}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert!(m["total"]["volume_mm3"].as_f64().unwrap_or(0.0) > 0.0, "{m}");
+
+    let mut s = new_sketch();
+    let clean = run(&mut s, "sketch.text", json!({"text": "AB", "at": [0, 0], "height": 10}));
+    assert!(clean.get("warnings").is_none(), "{clean}");
+    let link = clean["link"].as_str().unwrap().to_string();
+
+    let edited_missing = run(&mut s, "sketch.edit_text", json!({"link": link, "text": "A \u{2161} B"}));
+    let w = edited_missing["warnings"][0].as_str().unwrap();
+    assert!(w.contains("Liberation Sans") && w.contains("'Ⅱ'"), "{edited_missing}");
+
+    // Switching to a font that has 'Ⅱ' clears the warning.
+    let with_glyph = run(&mut s, "sketch.edit_text", json!({"link": link, "font": font}));
+    assert!(with_glyph.get("warnings").is_none(), "{with_glyph}");
+
+    // Switching back to the built-in font via live edit surfaces the warning again, and editing
+    // back to "AB" clears it.
+    let live_missing = run(&mut s, "sketch.edit_text", json!({"link": link, "font": "", "live": true}));
+    let w = live_missing["warnings"][0].as_str().unwrap();
+    assert!(w.contains("Liberation Sans") && w.contains("'Ⅱ'"), "{live_missing}");
+    let live_clean = run(&mut s, "sketch.edit_text", json!({"link": link, "text": "AB", "live": true}));
+    assert!(live_clean.get("warnings").is_none(), "{live_clean}");
+    run(&mut s, "sketch.drag_end", json!({}));
+}
+
+#[test]
+fn batch_edit_text_aggregates_missing_glyph_warnings_with_link_ids() {
+    let mut s = new_sketch();
+    let a = run(&mut s, "sketch.text", json!({"text": "AB", "at": [0, 0], "height": 10}))["link"].as_str().unwrap().to_string();
+    let b = run(&mut s, "sketch.text", json!({"text": "CD", "at": [30, 0], "height": 10}))["link"].as_str().unwrap().to_string();
+
+    let r = run(&mut s, "sketch.edit_text", json!({"edits": [{"link": a, "text": "A \u{2161} B"}, {"link": b, "text": "C \u{5b57} D"}]}));
+    let warnings = r["warnings"].as_array().expect("batch warnings expected");
+    assert_eq!(warnings.len(), 2, "{r}");
+    assert!(warnings[0].as_str().unwrap().starts_with(&format!("{a}: ")) && warnings[0].as_str().unwrap().contains("'Ⅱ'"), "{r}");
+    assert!(warnings[1].as_str().unwrap().starts_with(&format!("{b}: ")) && warnings[1].as_str().unwrap().contains("'字'"), "{r}");
+    assert!(r["edits"][0].get("warnings").is_none() && r["edits"][1].get("warnings").is_none(), "{r}");
+
+    let clean = run(&mut s, "sketch.edit_text", json!({"edits": [{"link": a, "text": "AB"}, {"link": b, "text": "CD"}]}));
+    assert!(clean.get("warnings").is_none(), "{clean}");
+}
+
+#[test]
+fn text_expression_parameter_change_to_missing_glyph_surfaces_model_warning() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "lbl", "unit": "text", "expression": "AB"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let sketch_id = s.active_sketch.unwrap();
+    let r = run(&mut s, "sketch.text", json!({"text_expression": "lbl", "at": [0, 0], "height": 10}));
+    assert!(r.get("warnings").is_none(), "{r}");
+    assert_eq!(s.model.result(sketch_id).and_then(|res| res.warning.as_deref()), None);
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "parameters.change", json!({"name": "lbl", "expression": "A \u{2161} B"}));
+    let warn = s.model.result(sketch_id).and_then(|res| res.warning.as_deref()).unwrap_or_default();
+    assert!(warn.contains("Liberation Sans") && warn.contains("'Ⅱ'"), "{warn}");
+    assert!(!s.model.state().sketch(sketch_id).unwrap().profiles.is_empty());
+
+    run(&mut s, "parameters.change", json!({"name": "lbl", "expression": "AB"}));
+    assert_eq!(s.model.result(sketch_id).and_then(|res| res.warning.as_deref()), None);
+}
+
+#[test]
+fn only_missing_glyphs_path_text_and_whitespace_font_warn_once_through_roundtrip() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "px", "unit": "mm", "expression": "80 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let sketch_id = s.active_sketch.unwrap();
+
+    // Only-missing characters ('Ⅱ' rendered via '?', U+FFFF rendered via .notdef) still produce
+    // outlines and emit missing-glyph warnings; whitespace font resolves to Liberation Sans.
+    let only_roman = run(&mut s, "sketch.text", json!({"text": "\u{2161}", "at": [0, 0], "height": 10, "font": "   "}));
+    assert!(!ids(&only_roman["curves"]).is_empty(), "{only_roman}");
+    assert_eq!(only_roman["warnings"], json!(["the font Liberation Sans has no glyph for 'Ⅱ'; missing glyphs render as '?' or placeholder"]));
+
+    let only_notdef = run(&mut s, "sketch.text", json!({"text": "\u{ffff}", "at": [20, 0], "height": 10}));
+    assert!(!ids(&only_notdef["curves"]).is_empty(), "{only_notdef}");
+    assert_eq!(
+        only_notdef["warnings"],
+        json!(["the font Liberation Sans has no glyph for '\\u{ffff}'; missing glyphs render as '?' or placeholder"])
+    );
+
+    // Path text with missing glyph warns on creation, and does not duplicate on rebuild or JSON roundtrip.
+    run(&mut s, "sketch.line", json!({"points": [[0, 30], ["px", 30]], "ids": ["path_line"]}));
+    let pathed = run(&mut s, "sketch.text", json!({"text": "A \u{2161} B", "at": [0, 0], "height": 10, "path": "path_line"}));
+    assert_eq!(pathed["guide"], json!("path_line"));
+    assert_eq!(pathed["warnings"], json!(["the font Liberation Sans has no glyph for 'Ⅱ'; missing glyphs render as '?' or placeholder"]));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "parameters.change", json!({"name": "px", "expression": "110 mm"}));
+    let warn = s.model.result(sketch_id).and_then(|res| res.warning.as_deref()).unwrap_or_default().to_string();
+    assert_eq!(warn.matches("text \"A \u{2161} B\"").count(), 1, "{warn}");
+
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened_warn = reopened.model.result(sketch_id).and_then(|res| res.warning.as_deref()).unwrap_or_default();
+    assert_eq!(reopened_warn, warn);
 }

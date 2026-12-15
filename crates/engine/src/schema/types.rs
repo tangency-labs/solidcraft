@@ -1825,6 +1825,14 @@ pub(super) fn guide_rails_problem(v: &Value, count_for: Option<&str>, default_sk
             Err(crate::EngineError::BadParams { msg, .. }) => return Some(whole(msg)),
             Err(e) => return Some(whole(e)),
         }
+        if let Some(pieces) = rail.get("curves").and_then(Value::as_array) {
+            for (j, piece) in pieces.iter().enumerate() {
+                if let Some(key) = piece.as_object().and_then(|o| o.keys().find(|k| !matches!(k.as_str(), "sketch" | "curve"))) {
+                    let key = super::check::truncate(key, 64);
+                    return Some(whole(format!("unknown key `{key}` in `rails[{i}].curves[{j}]`: a piece takes `sketch` and `curve`")));
+                }
+            }
+        }
         if let Some(key) = rail.as_object().and_then(|o| o.keys().find(|k| !matches!(k.as_str(), "sketch" | "curves"))) {
             let key = super::check::truncate(key, 64);
             return Some(whole(format!("unknown key `{key}` in `rails[{i}]`: a rail takes `sketch` and `curves`")));
@@ -1838,7 +1846,7 @@ pub(super) fn guide_rails_problem(v: &Value, count_for: Option<&str>, default_sk
 pub(super) fn rail_curves_schema() -> Value {
     let piece = json!({"anyOf": [
         {"type": "string"},
-        {"type": "object", "required": ["sketch", "curve"], "properties": {
+        {"type": "object", "required": ["sketch", "curve"], "additionalProperties": false, "properties": {
             "sketch": {"description": "The sketch the curve is in.", "type": ["number", "string"]},
             "curve": {"type": "string"}
         }}
