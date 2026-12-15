@@ -520,6 +520,9 @@ pub struct GrooveWeld {
     pub fill: ChannelFill,
     /// The zone tolerance it was built to: a dip below a plate's surface no deeper is no dip.
     zone: f64,
+    /// Where the body runs along the frame's normal (from, to) when it is the fill's region
+    /// extruded straight; `None` for fills lofted between the stretch's ends.
+    along: Option<[f64; 2]>,
     /// Its notes that are not the fill's: plates offset past ISO 5817 level B (T202), a groove face
     /// drifting past [`DRIFT`] (T203).
     own: Vec<WeldNote>,
@@ -701,7 +704,7 @@ pub fn groove_fillet_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions, fi
     let piece = Piece { frame: &joint.frame, d: joint.d, along: [joint.start + over.from, joint.start + over.to], zone };
     let fill = fillet_fill(picks, parts, walls, &piece, options, fillet)?;
     let body = extrude_planar_regions(&joint.frame, std::slice::from_ref(&fill.region), piece.along[0], piece.along[1])?;
-    Ok(GrooveWeld { body, frame: joint.frame, fill, zone, own: Vec::new() })
+    Ok(GrooveWeld { body, frame: joint.frame, fill, zone, along: Some(piece.along), own: Vec::new() })
 }
 
 /// A backing strip under a groove (T50): the strip and its face that the groove's root lies on,
@@ -1369,6 +1372,7 @@ fn build(picks: [&GroovePick<'_>; 2], joint: &Joint, over: Stretch, walls: &[Vec
         let ([lt, lr], [rt, rr]) = ([ends(lf).0, ends(ll).1], [ends(rf).0, ends(rl).1]);
         own.extend(misalignment((rt.y - lt.y).abs(), [lt.y - lr.y, rt.y - rr.y], tol));
     }
+    let lofted = joint.drift.is_some_and(|(_, _, drift)| drift > DRIFT);
     let body = match joint.drift {
         // a groove face drifting past [`DRIFT`]: the fills at the stretch's two ends lofted (Q215)
         Some((part, face, drift)) if drift > DRIFT => {
@@ -1397,7 +1401,7 @@ fn build(picks: [&GroovePick<'_>; 2], joint: &Joint, over: Stretch, walls: &[Vec
         }
         _ => extrude_planar_regions(&frame, std::slice::from_ref(&fill.region), along[0], along[1])?,
     };
-    Ok(GrooveWeld { body, frame, fill, zone, own })
+    Ok(GrooveWeld { body, frame, fill, zone, along: (!lofted).then_some(along), own })
 }
 
 /// The channel between `left` and `right` filled as `options` asks ([`fill_channel`]), its
@@ -1691,6 +1695,13 @@ impl GrooveWeld {
     #[must_use]
     pub fn notes(&self) -> Vec<WeldNote> {
         self.fill.notes.iter().map(|note| weld_note(note, self.zone)).chain(self.own.iter().cloned()).collect()
+    }
+
+    /// The body as a prism: the fill's region in the frame and where it runs along the frame's
+    /// normal (from, to), when it is that region extruded straight.
+    #[must_use]
+    pub fn prism(&self) -> Option<(&Region2, [f64; 2])> {
+        Some((&self.fill.region, self.along?))
     }
 }
 

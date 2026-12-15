@@ -63,6 +63,14 @@ fn a_v_groove_s_passes_fill_it_round_bead_on_round_bead() {
             assert!(inside <= 1e-9 * vol(&weld), "pass {} enters a plate by {inside}", p.number);
         }
     }
+    // no two passes share material (the cuts left out between passes whose boxes stay clear
+    // took nothing from them)
+    for (k, p) in passes.iter().enumerate() {
+        for q in &passes[k + 1..] {
+            let shared = solidcraft_kernel::boolean(&p.body, &q.body, BoolOp::Intersect).unwrap().map_or(0.0, |b| vol(&b));
+            assert!(shared <= 1e-9 * vol(&weld), "passes {} and {} share {shared}", p.number, q.number);
+        }
+    }
     // every point of the weld lies in a pass
     let bodies: Vec<&Body> = passes.iter().map(|p| &p.body).collect();
     assert!(left_over(&weld, &bodies) <= 1e-9 * vol(&weld), "the passes leave a gap in the weld");
@@ -194,4 +202,30 @@ fn the_section_s_area_is_the_groove_s() {
     let tan = 30f64.to_radians().tan();
     assert!((h - T).abs() < 1e-9 && (w - (GAP + 2.0 * T * tan)).abs() < 1e-9, "{h} {w}");
     assert!((a - (GAP * T + T * T * tan)).abs() < 1e-6, "{a}");
+}
+
+/// The passes worked in the weld's section are the body booleans' passes kept to the weld: as
+/// many, each of the same volume, and together the whole weld.
+#[test]
+fn a_prism_weld_s_passes_are_the_body_booleans_passes_kept_to_it() {
+    let (left, right, weld) = vee();
+    let b = 30f64.to_radians().tan() * T;
+    let p = [[-GAP / 2.0, -T], [GAP / 2.0, -T], [GAP / 2.0 + b, 0.0], [-GAP / 2.0 - b, 0.0]].map(|[x, y]| Vec2::new(x, y));
+    let section = Region2 { outer: Loop2 { segs: (0..4).map(|i| Seg2::Line { a: p[i], b: p[(i + 1) % 4] }).collect() }, holes: Vec::new() };
+    let layout = [1, 2, 3];
+    let planar = prism_weld_passes(&weld, &section, [0.0, LEN], &frame(), &[&left, &right], &layout)
+        .unwrap()
+        .unwrap_or_else(|why| panic!("the passes were not worked in the section: {why}"));
+    let kept: Vec<f64> = weld_passes(&weld, &frame(), &[&left, &right], &layout)
+        .unwrap()
+        .iter()
+        .filter_map(|p| solidcraft_kernel::boolean(&p.body, &weld, BoolOp::Intersect).unwrap())
+        .map(|b| vol(&b))
+        .collect();
+    assert_eq!(planar.len(), kept.len());
+    for (p, v) in planar.iter().zip(&kept) {
+        assert!((vol(&p.body) - v).abs() <= 1e-6 * vol(&weld), "pass {}: {} against {v}", p.number, vol(&p.body));
+    }
+    let bodies: Vec<&Body> = planar.iter().map(|p| &p.body).collect();
+    assert!(left_over(&weld, &bodies) <= 1e-9 * vol(&weld), "the passes leave a gap in the weld");
 }

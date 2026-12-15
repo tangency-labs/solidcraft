@@ -84,6 +84,11 @@ struct Jobs {
     build: Option<(String, Slot<Built>)>,
     /// The ghost corners of the preview built last (pg2 W2), started once its beads are shown.
     ghosts: Option<(String, Slot<Vec<solidcraft_engine::weld_beads::CornerGhost>>)>,
+    /// A quick stand-in for the preview building, shown until it is done (all around a foot, a
+    /// pass layout: [`solidcraft_engine::weld_beads::weld_stand_in`]).
+    stand_in: Option<(String, Slot<Option<Vec<Body>>>)>,
+    /// The last preview shown and what it was built from: a spot clicked after it builds alone.
+    last: Option<Arc<(solidcraft_engine::doc::weld::WeldSettings, Arc<ModelState>, solidcraft_engine::weld_beads::WeldPreview)>>,
 }
 
 /// A preview worked out off the window thread.
@@ -352,6 +357,30 @@ fn take_split(state: &mut WeldDialog, (welds, left): Split) {
     state.mixed = Mixed { rows, at: 0, left, from: std::mem::take(&mut state.mixed.from) };
 }
 
+/// What the type told for `items` goes by ([`start_telling`]): the faces and edges picked, the
+/// point of the first, and whether points are picked. Another spot clicked on a face already
+/// picked tells nothing new, so the preview does not wait for the type again (150–440 ms a click
+/// on lapped sheets); a click on another face, of any part, is told afresh (an inside corner).
+/// shortcut: the later points on a face picked before are not read, though a face looking across
+/// a gap is read at every point; read them if one face is ever both a lap and a groove wall.
+fn tell_key(items: &[Sel]) -> String {
+    let mut picked: Vec<(&str, usize, bool)> = Vec::new();
+    let mut first = None;
+    for sel in items {
+        let (body, index, edge, point) = match sel {
+            Sel::Face { body, index, point } => (body, *index, false, point),
+            Sel::Edge { body, index, point } => (body, *index, true, point),
+            _ => continue,
+        };
+        first.get_or_insert(point);
+        if !picked.contains(&(body.as_str(), index, edge)) {
+            picked.push((body.as_str(), index, edge));
+        }
+    }
+    let points = items.iter().any(|s| matches!(s, Sel::Vertex { .. }));
+    format!("{picked:?} {first:?} {points}")
+}
+
 /// Show `built` as the preview: its beads ghost white in the view, or why the weld cannot be
 /// placed in red under the panel.
 fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_beads::WeldPreview, String>) {
@@ -375,6 +404,11 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             Vec::new()
         }
     };
+    show_beads(state, beads);
+}
+
+/// `beads` as the preview drawn in the view, ghost white.
+fn show_beads(state: &WeldDialog, beads: Vec<Body>) {
     if let Ok(mut held) = state.preview.0.lock() {
         // the ghosts were of the corners before: those of these come with their own build
         held.ghosts.clear();
@@ -431,6 +465,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             take_split(state, split);
         }
     }
+    let from = tell_key(&items);
     if !state.type_chosen && from != state.told_from {
         state.told_from = from.clone();
         state.jobs.tell = app.session.world_state().ok().and_then(|world| start_telling(world, &items)).map(|slot| (from, slot));
@@ -497,6 +532,10 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
         let plan = if shown.is_empty() { Ok(None) } else { app.session.weld_preview_plan(&p) };
         match plan {
             Ok(Some((mut settings, world))) => {
+                // a weld whose exact build takes seconds shows a quick stand-in first
+                let (quick, on) = (settings.clone(), world.clone());
+                state.jobs.stand_in = Some((key.clone(), off_thread(move || solidcraft_engine::weld_beads::weld_stand_in(&quick, &on))));
+                let last = state.jobs.last.clone();
                 state.jobs.build = Some((
                     key,
                     off_thread(move || Built {
@@ -508,7 +547,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                         t_one_face: solidcraft_engine::weld_beads::weld_t_cut_one_face(&settings, &world),
                         // (the start its From/To or intermittent lengths chose afresh is saved in
                         // the settings kept with the preview, for OK to place)
-                        beads: solidcraft_engine::weld_beads::build_weld_preview_saving(&mut settings, &world),
+                        beads: solidcraft_engine::weld_beads::build_weld_preview_adding(&mut settings, &world, last.as_deref()),
                         from: (settings, world),
                     }),
                 ));
@@ -522,9 +561,21 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             Err(why) => show_preview(state, Err(why)),
         }
     }
+    let quick = state.jobs.stand_in.as_ref().and_then(|(key, slot)| take(slot).map(|b| (key.clone(), b)));
+    if let Some((key, quick)) = quick {
+        state.jobs.stand_in = None;
+        // only while the exact build it stands in for still runs
+        if key == state.previewed
+            && state.jobs.build.as_ref().is_some_and(|(building, _)| *building == key)
+            && let Some(beads) = quick
+        {
+            show_beads(state, beads);
+        }
+    }
     let built = state.jobs.build.as_ref().and_then(|(key, slot)| take(slot).map(|b| (key.clone(), b)));
     if let Some((key, built)) = built {
         state.jobs.build = None;
+        state.jobs.stand_in = None;
         if key == state.previewed {
             // the corners that turn either way get a ghost of the shape a click gives (pg2 W2):
             // built once more after the beads are shown, so the preview never waits for it
@@ -537,6 +588,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             });
             // OK places these beads as they are: the weld is not built a second time, which
             // would hold the window for as long as the preview took
+            state.jobs.last = built.beads.as_ref().ok().map(|preview| Arc::new((built.from.0.clone(), built.from.1.clone(), preview.clone())));
             if let Ok(preview) = &built.beads {
                 app.session.keep_weld_preview(built.from.0, &built.from.1, preview.beads.clone());
             }

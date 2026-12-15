@@ -6775,6 +6775,7 @@ dependencies = [
  "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-math",
+ "solidcraft-profile",
  "thiserror 2.0.21",
 ]
 

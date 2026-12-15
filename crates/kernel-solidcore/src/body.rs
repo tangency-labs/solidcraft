@@ -2293,26 +2293,67 @@ impl Body {
 
     /// The face of `self` nearest `p` and its exact distance, or `None` for a mesh body or empty body.
     pub fn nearest_face(&self, p: Vec3) -> Option<(f64, usize)> {
-        let reach = self.size().max(1.0) * 100.0;
-        self.nearest_face_query(p, reach).ok().flatten()
+        // asked at a growing reach: the kernel answers every face within the reach (and skips
+        // the faces whose box lies past it), so a nearest one within it is the nearest of all;
+        // the full reach of a single ask measured every face exactly (#24180 W6: most of a
+        // butt groove's read)
+        let reaches = nearest_reaches(self.size());
+        let last = reaches.len().saturating_sub(1);
+        for (k, reach) in reaches.into_iter().enumerate() {
+            match self.nearest_face_query(p, reach) {
+                // at the full reach, whatever is answered (as a single ask at it gave)
+                Ok(Some((d, f))) if d <= reach || k == last => return Some((d, f)),
+                Ok(Some(_)) => {}
+                Ok(None) if k == last => return None,
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+        }
+        None
     }
 
-    /// [`Body::nearest_face`]'s distance for each of `points`, in one kernel pass that prepares
-    /// each face once for all of them (a call per point was most of a pipe groove's read).
-    /// Infinite where none is answered: a mesh or empty body, or the kernel refusing the pass.
+    /// [`Body::nearest_face`]'s distance for each of `points`, in one kernel pass a reach that
+    /// prepares each face once for all of them (a call per point was most of a pipe groove's
+    /// read). As there, a growing reach: a point answered within it is done, the others are
+    /// asked again farther. Infinite where none is answered: a mesh or empty body, or the kernel
+    /// refusing the pass.
     pub fn nearest_distances(&self, points: &[Vec3]) -> Vec<f64> {
         let mut out = vec![f64::INFINITY; points.len()];
         let Some(form) = self.ops_body() else { return out };
         let (ops, order) = &*form;
-        let reach = self.size().max(1.0) * 100.0;
-        let xyz: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
-        let Ok(rows) = ops.face_distances_within(order, &xyz, reach) else { return out };
-        for row in rows {
-            for (best, d) in out.iter_mut().zip(row) {
-                if let Some(d) = d {
-                    *best = best.min(d);
+        // a point that is not finite: the kernel refuses the pass, as a single ask at it did
+        if points.iter().any(|p| !p.is_finite()) {
+            return out;
+        }
+        let mut open: Vec<usize> = (0..points.len()).collect();
+        let reaches = nearest_reaches(self.size());
+        let last = reaches.len().saturating_sub(1);
+        for (k, reach) in reaches.into_iter().enumerate() {
+            if open.is_empty() {
+                break;
+            }
+            let xyz: Vec<[f64; 3]> = open.iter().filter_map(|&i| points.get(i)).map(|p| [p.x, p.y, p.z]).collect();
+            let Ok(rows) = ops.face_distances_within(order, &xyz, reach) else { return out };
+            let mut best = vec![f64::INFINITY; open.len()];
+            for row in rows {
+                for (b, d) in best.iter_mut().zip(row) {
+                    if let Some(d) = d {
+                        *b = b.min(d);
+                    }
                 }
             }
+            let mut left = Vec::new();
+            for (&i, b) in open.iter().zip(best) {
+                // past the reach a face the kernel could not rule out may answer, not the nearest
+                if b <= reach || k == last {
+                    if let Some(o) = out.get_mut(i) {
+                        *o = b;
+                    }
+                } else {
+                    left.push(i);
+                }
+            }
+            open = left;
         }
         out
     }
@@ -5123,6 +5164,21 @@ impl Body {
         }
         Ok(contacts)
     }
+}
+
+/// The reaches [`Body::nearest_face`] asks at, in turn, for a body of span `size`: from 1 mm,
+/// eight times farther each time, to the full reach of 100 times its span (never less than 100
+/// mm), which is always the last. Never empty.
+fn nearest_reaches(size: f64) -> Vec<f64> {
+    let full = size.max(1.0) * 100.0;
+    let mut reaches = Vec::new();
+    let mut r = 1.0;
+    while r < full {
+        reaches.push(r);
+        r *= 8.0;
+    }
+    reaches.push(full);
+    reaches
 }
 
 /// Whether `a` and `b`'s exact bounding boxes are separated by more than `gap` plus both contact

@@ -232,7 +232,7 @@ pub fn build_weld_preview_noted(settings: &WeldSettings, world: &ModelState) -> 
 }
 
 /// A weld's preview ([`build_weld_preview_saving`]).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct WeldPreview {
     pub beads: Vec<Body>,
     /// The builder's notices, as text.
@@ -313,6 +313,39 @@ pub fn weld_corner_ghosts(settings: &WeldSettings, world: &ModelState, turned: &
         .collect()
 }
 
+/// [`build_weld_preview_saving`], where `last` (a preview, the weld and the model it was built
+/// from) is this spot weld with fewer spots on this model: its beads as they are and only the
+/// spots `settings` adds built ([`solidcraft_doc::weld_build::spots_added`]), so a click builds
+/// one spot, not all of them again. A note the added spots repeat is told once.
+pub fn build_weld_preview_adding(
+    settings: &mut WeldSettings,
+    world: &Arc<ModelState>,
+    last: Option<&(WeldSettings, Arc<ModelState>, WeldPreview)>,
+) -> Result<WeldPreview, String> {
+    let reuse = last
+        .filter(|(_, model, _)| Arc::ptr_eq(model, world))
+        .and_then(|(before, _, shown)| Some((solidcraft_doc::weld_build::spots_added(before, settings)?, shown)));
+    let Some((mut alone, shown)) = reuse else {
+        return build_weld_preview_saving(settings, world);
+    };
+    let added = build_weld_preview_saving(&mut alone, world)?;
+    let mut notes = shown.notes.clone();
+    notes.extend(added.notes.into_iter().filter(|n| !shown.notes.contains(n)));
+    // the added spots numbered on after the ones shown, for the panel's Instances (pg2-4)
+    let mut sections = shown.sections.clone();
+    for (run, more) in added.sections {
+        match sections.first_mut() {
+            Some((shown_run, spots)) => {
+                let count = u32::try_from(spots.len()).unwrap_or(u32::MAX);
+                shown_run[1] = run[1];
+                spots.extend(more.into_iter().map(|s| solidcraft_doc::weld_fillet::PlacedSection { number: s.number.saturating_add(count), ..s }));
+            }
+            None => sections.push((run, more)),
+        }
+    }
+    Ok(WeldPreview { beads: shown.beads.iter().cloned().chain(added.beads).collect(), notes, sections, ..WeldPreview::default() })
+}
+
 /// [`build`], saving in `settings` the start it chose afresh ([`build_weld_preview_saving`]).
 pub(crate) fn build_saving_start(settings: &mut WeldSettings, parts: &[(&str, &Body)]) -> Result<Vec<Body>, String> {
     solidcraft_doc::weld_build::build_saving_start(settings, parts).map(|built| built.bodies).map_err(|e| e.to_string())
@@ -324,6 +357,13 @@ pub(crate) fn build_saving_start(settings: &mut WeldSettings, parts: &[(&str, &B
 pub fn weld_groove_shape(settings: &WeldSettings, world: &ModelState) -> Option<&'static str> {
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     solidcraft_doc::weld_build::groove_shape_of(settings, &parts)
+}
+
+/// A quick stand-in for the beads of `settings` on the model `world`, shown while their exact
+/// build runs ([`solidcraft_doc::weld_build::stand_in`]); `None` for a weld that builds quickly.
+pub fn weld_stand_in(settings: &WeldSettings, world: &ModelState) -> Option<Vec<Body>> {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::stand_in(settings, &parts)
 }
 
 /// Whether a fillet weld of `settings` runs closed round its joint on the model `world` (a ring

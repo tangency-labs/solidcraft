@@ -562,6 +562,20 @@ fn a_groove_s_passes_build_from_its_record() {
     };
     let here = build(false);
     assert_eq!(here.len(), 3, "a root pass and two over it");
+    // the panel's stand-in while the passes build: the weld as one bead
+    {
+        let (left, right) = vee_plates(false);
+        let lf = left.face_hits_by_ray([0.0, -4.0, 60.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+        let rf = right.face_hits_by_ray([0.0, -4.0, 60.0], [1.0, 0.0, 0.0]).unwrap()[0];
+        let (lo, ro) = ([-30.0, 0.0, 60.0], [30.0, 0.0, 60.0]);
+        let groove = vec![face("left", lf.face, lf.point), face("right", rf.face, rf.point)];
+        let area = vec![face("left", face_at(&left, [0.0, 1.0, 0.0], lo), lo), face("right", face_at(&right, [0.0, 1.0, 0.0], ro), ro)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove), ("area", area)], |s| {
+            (s.face, s.passes_shown, s.passes) = ("flat".into(), true, vec![1, 2]);
+        });
+        let quick = super::stand_in(&s, &[("left", &left), ("right", &right)]).expect("a stand-in for passes");
+        assert_eq!(quick.len(), 1, "the weld as one bead");
+    }
     same_moved(&here, &build(true), "passes");
 }
 
@@ -1029,7 +1043,8 @@ fn on_sheets(weld_type: &str, process: Option<&str>, size: &[(&str, f64)], kind:
 
 #[test]
 fn a_resistance_spot_weld_builds_from_its_record() {
-    let build = |there| on_sheets("spot", None, &[("d", 5.0)], "point", &[[2.0, 3.0, 2.5], [-8.0, -6.0, 2.5]], there);
+    let points = [[2.0, 3.0, 2.5], [-8.0, -6.0, 2.5]];
+    let build = |there| on_sheets("spot", None, &[("d", 5.0)], "point", &points, there);
     let both = build(false);
     same_moved(&both, &build(true), "spot");
     // pg2-4: spot 1 left out by Instances to skip leaves the second alone, as built on its own
@@ -1051,6 +1066,17 @@ fn a_resistance_spot_weld_builds_from_its_record() {
         assert!((va - vb).abs() <= 1e-6 * vb, "{va} against {vb}");
     }
     assert!(spot(&[[2.0, 3.0, 2.5], [-8.0, -6.0, 2.5]], &[1, 2]).is_err(), "every spot left out");
+    // the panel's stand-in while it builds (#24180 Q4): one disc a spot, its diameter wide and the
+    // marks' height high, standing on the top sheet at the spot
+    let s = saved("spot", &[("d", 5.0)], vec![("point", points.iter().map(|&p| face("upper", top, p)).collect())], |_| {});
+    let quick = super::stand_in(&s, &[("lower", &lower), ("upper", &upper)]).expect("a spot's stand-in");
+    assert_eq!(quick.len(), 2, "one disc a spot");
+    for (q, p) in quick.iter().zip(points) {
+        let b = q.exact_bounds().unwrap();
+        let (mid, wide) = ([(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0], b.max.x - b.min.x);
+        assert!((mid[0] - p[0]).abs() < 1e-3 && (mid[1] - p[1]).abs() < 1e-3 && (wide - 5.0).abs() < 1e-3, "{b:?} at {p:?}");
+        assert!((b.min.z - p[2]).abs() < 1e-3 && (b.max.z - p[2] - super::MARK_HEIGHT).abs() < 1e-3, "{b:?} on the face at {p:?}");
+    }
 }
 
 #[test]
@@ -1224,7 +1250,18 @@ fn a_resistance_seam_on_curved_sheets_builds_from_its_record() {
     let picks = [on(52.5, -10.0), on(52.5, 10.0)].iter().map(|&p| face("upper", top, p)).collect();
     let area = vec![face("lower", hit(&lower, on(51.5, 0.0)), on(51.5, 0.0))];
     let s = saved("seam", &[("w", 5.0)], vec![("line", picks), ("area", area)], |_| {});
-    assert_eq!(built(&s, &[("lower", &lower), ("upper", &upper)]).len(), 6);
+    let parts = [("lower", &lower), ("upper", &upper)];
+    assert_eq!(built(&s, &parts).len(), 6);
+    // the panel's stand-in while it builds (#24180 Q4): one band along the 20 mm path, the seam's
+    // width and the marks' height, its foot on the outer face all along (the path runs along the
+    // cylinder), so a box centred over the path's middle on the face
+    let quick = super::stand_in(&s, &parts).expect("a curved seam's stand-in");
+    let [band] = &quick[..] else { panic!("one band, not {}", quick.len()) };
+    let (v, want) = (band.volume_at(1e-9).unwrap(), 20.0 * 5.0 * super::MARK_HEIGHT);
+    assert!((v - want).abs() <= 1e-3 * want, "{v} against {want}");
+    let b = band.exact_bounds().unwrap();
+    let (cx, cy, cz) = ((b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, (b.min.z + b.max.z) / 2.0);
+    assert!(((cx * cx + cy * cy).sqrt() - (52.5 + super::MARK_HEIGHT / 2.0)).abs() < 1e-3 && cz.abs() < 1e-3, "{b:?}");
 }
 
 #[test]
@@ -1726,6 +1763,21 @@ fn a_fillet_all_around_a_web_shorter_than_its_base_runs_round_its_ends() {
             let v = bodies[0].volume_at(1e-9).unwrap();
             let (open, wrapped) = (z * z / 2.0 * 56.0, z * z / 2.0 * 56.0 + 4.0 * z * z / 2.0 * (z / 3.0) * std::f64::consts::FRAC_PI_2);
             assert!((v - wrapped).abs() < 2e-3 * wrapped, "{what}, {how}: {v} against wrapped {wrapped} (open corners {open})");
+            // the panel's stand-in while it builds: a straight bead on each of the four sides, within
+            // the bead's reach
+            if how != "faces" {
+                continue;
+            }
+            let quick = super::stand_in(&s, &parts).unwrap_or_else(|| panic!("{what}: no stand-in"));
+            assert_eq!(quick.len(), 4, "{what}: one straight bead a side");
+            for q in &quick {
+                let qb = q.exact_bounds().unwrap();
+                let inside = qb.min.x >= bb.min.x - 1e-6 && qb.max.x <= bb.max.x + 1e-6 && qb.min.y >= bb.min.y - 1e-6 && qb.max.y <= bb.max.y + 1e-6;
+                assert!(inside && qb.min.z >= 8.0 - 1e-6 && qb.max.z <= 8.0 + z + 1e-6, "{what}: stand-in {qb:?} outside {bb:?}");
+                // a kernel solid, never a mesh: a bead's section (z²/2) along a run of at least 8 mm
+                let v = q.volume_at(1e-9).unwrap_or(0.0);
+                assert!(!q.is_mesh() && v >= z * z / 2.0 * 8.0 * 0.99, "{what}: stand-in volume {v}");
+            }
         }
     }
 }
@@ -3327,6 +3379,36 @@ fn a_spot_from_one_click_on_the_top_sheet_builds_from_its_record() {
         built(&s, &[("lower", &lower), ("upper", &upper)])
     };
     same_moved(&build(false), &build(true), "spot from one click");
+}
+
+/// A click more on the top sheet: the spot it adds, built alone, with the beads built before, is
+/// the weld built whole ([`super::spots_added`]); a click on another sheet, a changed earlier
+/// click or another size builds the whole weld again.
+#[test]
+fn a_spot_clicked_after_others_is_built_alone() {
+    let [lower, upper] = sheets(false);
+    let parts: &[(&str, &Body)] = &[("lower", &lower), ("upper", &upper)];
+    let top = face_at(&upper, UP, [0.0, 0.0, 2.5]);
+    let click = |x: f64| face("upper", top, [x, 3.0, 2.5]);
+    let spot = |clicks: Vec<WeldPick>, d: f64| saved("spot", &[("d", d)], vec![("point", clicks)], |_| ());
+    let before = spot(vec![click(-8.0)], 5.0);
+    let now = spot(vec![click(-8.0), click(2.0), click(9.0)], 5.0);
+    let alone = super::spots_added(&before, &now).expect("two spots added");
+    assert_eq!(alone.picks["point"], now.picks["point"][1..]);
+    let mut pieces = built(&before, parts);
+    pieces.extend(built(&alone, parts));
+    let whole = built(&now, parts);
+    assert_eq!(pieces.len(), whole.len());
+    for (a, b) in pieces.iter().zip(&whole) {
+        let (va, vb) = (a.volume_at(1e-9).unwrap(), b.volume_at(1e-9).unwrap());
+        assert!((va - vb).abs() <= 1e-9 * vb.max(1.0), "{va} != {vb}");
+    }
+    let under = face_at(&lower, UP, [0.0, 0.0, 0.0]);
+    let elsewhere = spot(vec![click(-8.0), face("lower", under, [2.0, 3.0, 0.0])], 5.0);
+    assert!(super::spots_added(&before, &elsewhere).is_none());
+    assert!(super::spots_added(&before, &spot(vec![click(-7.0), click(2.0)], 5.0)).is_none());
+    assert!(super::spots_added(&before, &spot(vec![click(-8.0), click(2.0)], 4.0)).is_none());
+    assert!(super::spots_added(&before, &before).is_none());
 }
 
 #[test]

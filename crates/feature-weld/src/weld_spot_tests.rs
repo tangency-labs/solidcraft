@@ -843,6 +843,37 @@ fn on_a_dome_each_mark_zone_and_the_pin_are_their_closed_form() {
     close(volume(&inside[0].body), 4.0 / 3.0 * PI * (D / 2.0).powi(3), "dome ball");
 }
 
+/// A footprint's column runs only along the face sheet's box ([`span`]), not the sheets' boxes
+/// summed: on the dome (line tilted off every axis) and inside a small pipe (R 2, line in the XY
+/// plane), every face the spot crosses has the footprint that a column 1000 each way cuts, at the
+/// spot's radius and at twice it.
+#[test]
+fn a_footprint_s_short_column_cuts_what_a_long_one_does() {
+    let area = |b: &Body| (0..b.face_count()).map(|f| b.face_area(f).unwrap().unwrap()).sum::<f64>();
+    let tol = profiles::zone_tolerance().unwrap();
+    let (dome_low, dome_up) = (dome(50.0, 51.5, 0.5), dome(51.5, 52.5, 0.5));
+    let (pipe_low, pipe_up) = (shell(2.0, 2.8, 2.5), shell(2.8, 3.6, 2.5));
+    let dir = radial(0.25, 1.0);
+    let on_dome = first_hit(&dome_up, dir.map(|v| 60.0 * v), dir.map(|v| -v));
+    let on_pipe = first_hit(&pipe_low, [0.0; 3], [1.25_f64.cos(), 1.25_f64.sin(), 0.0]);
+    for (both, picked, (face, p), d) in [([&dome_low, &dome_up], 1, on_dome, D), ([&pipe_low, &pipe_up], 0, on_pipe, 1.2)] {
+        let site = spot_site_curved(&both, picked, face, p, d).unwrap();
+        let (at, u) = (site.at, site.normal);
+        for s in &site.sheets {
+            for f in [s.near, s.far] {
+                let sheet = face_sheet(both[s.sheet], f, tol).unwrap();
+                for r in [d / 2.0, d] {
+                    let short = footprint(&sheet, at, u, r).unwrap().expect("a footprint");
+                    let long = cylinder(v3(along(at, u, -1000.0)), v3(u), r, 2000.0).unwrap();
+                    let long = boolean(&sheet, &long, BoolOp::Intersect).unwrap().expect("a footprint");
+                    let (a, b) = (area(&short), area(&long));
+                    assert!((a - b).abs() <= 1e-6 * b, "sheet {} face {f} r {r}: {a} != {b}", s.sheet);
+                }
+            }
+        }
+    }
+}
+
 /// `∫ 2πρ h dρ` from `a` to `b` of the height `h(ρ) = s (√(rf² - ρ²) - rf)` off its tangent plane
 /// at the axis of a sphere of radius `rf` crossed by the axis: `s = 1` for a convex face (seen
 /// from outside), `-1` for a concave one.

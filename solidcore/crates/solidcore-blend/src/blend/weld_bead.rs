@@ -1967,9 +1967,12 @@ fn beads_together(
                 "a weld bead's size is its two legs",
             ));
         };
-        let blend = joint
-            .blend(k, parts)?
-            .with_square_ends(square.get(i).copied().unwrap_or_default());
+        let blend = {
+            crate::profile::profile_scope!(k, "weld::bead::together_blend");
+            joint
+                .blend(k, parts)?
+                .with_square_ends(square.get(i).copied().unwrap_or_default())
+        };
         let resolution = joint.resolution(parts)?;
         match joint {
             BeadJoint::Edge { edge: e, .. } => {
@@ -1984,6 +1987,7 @@ fn beads_together(
         let mine = spans_of(spans, i);
         let params = span_parameters(k, &blend, mine)?;
         let excused = |p: Point3| cuts.iter().any(|c| c.holds(p, slack));
+        crate::profile::profile_scope!(k, "weld::bead::together_checks");
         let toes = match joint {
             BeadJoint::Edge { body, .. } => blend.toes_on_faces_except(
                 k,
@@ -2074,6 +2078,7 @@ fn beads_together(
         which.push(i);
     }
     for (b, ((legs, blend, params), &resolution)) in built.iter().zip(&resolutions).enumerate() {
+        crate::profile::profile_scope!(k, "weld::bead::together_spans");
         let i = which.get(b).copied().unwrap_or(b);
         let legs = *legs;
         let mut made = Vec::new();
@@ -2108,6 +2113,7 @@ fn beads_together(
     }
     let mut joined = None;
     if !built.is_empty() {
+        crate::profile::profile_scope!(k, "weld::bead::together_close");
         close_bead_body(k, &mut body, tol)?;
         for ((_, blend, _), (made, weld)) in built.iter().zip(&defined) {
             blend.define_faces(&mut body, made, weld)?;
@@ -2115,6 +2121,7 @@ fn beads_together(
         joined = Some(body);
     }
     for bead in carried {
+        crate::profile::profile_scope!(k, "weld::bead::together_carried_union");
         joined = Some(match joined {
             None => bead,
             Some(all) => crate::boolean::api_brep::boolean_union(k, all, bead)?,

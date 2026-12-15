@@ -425,6 +425,16 @@ fn weld_picks_of_several_types_make_every_weld_listed_at_one_ok() {
 }
 
 #[test]
+fn another_spot_on_a_face_picked_before_tells_no_type_again() {
+    let at = |x: f64| cad_values::Vec3::new(x, 0.0, 0.0);
+    let spot = |index: usize, x: f64| Sel::Face { body: "Top".into(), index, point: at(x) };
+    let one = tell_key(&[spot(1, 0.0)]);
+    assert_eq!(tell_key(&[spot(1, 0.0), spot(1, 20.0), spot(1, 40.0)]), one, "more spots on the same face");
+    assert_ne!(tell_key(&[spot(1, 0.0), spot(4, 20.0)]), one, "a second face of the part may be an inside corner");
+    assert_ne!(tell_key(&[spot(1, 5.0)]), one, "the first point says which part lies near");
+}
+
+#[test]
 fn weld_new_bead_preserves_settings_and_cancel_does_not_run() {
     let mut app = app();
     let mut d = Dialog::for_command(&app, "weld.create").unwrap();
