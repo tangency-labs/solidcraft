@@ -338,7 +338,7 @@ mod desktop {
 
     pub(super) fn options_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         let Some(hosted) = &app.dock_workspace.desktop.hosted else { return Vec::new() };
-        if !super::active(app) || !hosted.host.is_connected() || !hosted.host.speaks(craft_dock::protocol::UNDOCK) {
+        if !super::active(app) || !hosted.host.is_connected() || !hosted.host.speaks(craft_dock::undock::UNDOCK) {
             return Vec::new();
         }
         let item = if hosted.host.is_undocked() {

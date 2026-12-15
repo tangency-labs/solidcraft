@@ -17,13 +17,13 @@ use crate::input::Translator;
 use crate::protocol::{
     AdapterId, AnyHostNote, AnyHostRequest, CLIPBOARD, Clipboard, DesignChange, DesignOpen, FRAMES, Format, FrameNext, FrameReady, GuestNote,
     HelloFields, HostNote, HostRequest, LookSet, Modified, POPUPS, Part, PartPlaced, PartRemoved, PopupsShown, Resize, Role, SURFACES, SaveOutcome,
-    Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, UndockOut, UndockWanted, ViewSet, WelcomeFields, codes, fields_of,
-    read_fields,
+    Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, ViewSet, WelcomeFields, codes, fields_of, read_fields,
 };
 use crate::session::{self, AppInfo, CORE, Empty, Features, Hello, Inbound, NoteSender, Peer, Reason, Welcome};
 use crate::surface::{self, POOL_SIZE, SharedTexture};
 use crate::transport::desktop::{self, Fd, Sender};
 use crate::transport::{MessageReceiver, Received};
+use crate::undock;
 use crate::{Error, Result};
 
 /// What the host asked for since the last call to [`Guest::wait`].
@@ -412,6 +412,10 @@ impl Guest {
                 }
                 Taken::Run { name, params, origin } => events.push(GuestEvent::Run { req, command: name, params, origin }),
             },
+            Inbound::Request { req, request: AnyHostRequest::Undock(undock::HostRequest::Out(undock::Out { rect })) } => {
+                events.push(GuestEvent::UndockOut { req, rect });
+            }
+            Inbound::Request { req, request: AnyHostRequest::Undock(undock::HostRequest::In(Empty {})) } => events.push(GuestEvent::UndockIn { req }),
             Inbound::Request { req, request: AnyHostRequest::Base(request) } => events.push(match request {
                 HostRequest::Save(Empty {}) => GuestEvent::Save { req },
                 HostRequest::DesignOpen(DesignOpen { path, name, bodies }) => {
@@ -421,8 +425,6 @@ impl Guest {
                     GuestEvent::Design(crate::design::DesignRequest::Changed { req, path, bodies })
                 }
                 HostRequest::LookSet(LookSet { look }) => GuestEvent::Look { req, look },
-                HostRequest::UndockOut(UndockOut { rect }) => GuestEvent::UndockOut { req, rect },
-                HostRequest::UndockIn(Empty {}) => GuestEvent::UndockIn { req },
             }),
             Inbound::Note(AnyHostNote::Base(note), _) => self.take_note(events, note),
             // The guest runs none of the host's commands: a change of the host's catalogue is not
@@ -804,13 +806,13 @@ impl Guest {
     /// The user asks for the guest to be `docked` in the host, or to have a window of its own
     /// (feature `undock`); the host decides.
     pub fn undock_wanted(&mut self, docked: bool) -> Result<()> {
-        self.peer.note(&GuestNote::UndockWanted(UndockWanted { docked }), Vec::new()).map(|_| ())
+        self.peer.note(&undock::GuestNote::Wanted(undock::Wanted { docked }), Vec::new()).map(|_| ())
     }
 
     /// The user closed the guest's own window (feature `undock`): it goes back into the host, which
     /// sends `undock.in`.
     pub fn undock_closed(&mut self) -> Result<()> {
-        self.peer.note(&GuestNote::UndockClosed(Empty {}), Vec::new()).map(|_| ())
+        self.peer.note(&undock::GuestNote::Closed(Empty {}), Vec::new()).map(|_| ())
     }
 
     /// Answer the host's [`GuestEvent::UndockOut`] or [`GuestEvent::UndockIn`] request `req`: `Ok`

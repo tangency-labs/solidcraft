@@ -98,7 +98,7 @@ pub fn run(app: impl DockableApp, partner: Option<Partner>) -> Result<()> {
 
 fn run_docked(mut app: impl DockableApp) -> Result<()> {
     // The shell shows the app's own title and menu while its host has it in a window of its own.
-    let mut guest = Guest::connect_with(&shell_app(&app), app.tool_sets(), &[crate::protocol::UNDOCK], Vec::new(), &crate::guest::default_device)?;
+    let mut guest = Guest::connect_with(&shell_app(&app), app.tool_sets(), &[crate::undock::UNDOCK], Vec::new(), &crate::guest::default_device)?;
     let mut offscreen = OffscreenUi::new(&guest, app.name());
     let mut env = AppEnv { docked: true, enabled_tool_sets: app.docked_default(), changed: false };
 
@@ -308,7 +308,7 @@ impl<A: DockableApp> Shell<A> {
     /// own (feature `undock`): the host decides where the partner shows.
     fn partner_place(&mut self, ui: &mut egui::Ui, label: &str) {
         let Some(hosted) = &mut self.hosted else { return };
-        if !hosted.host.is_connected() || !hosted.host.speaks(crate::protocol::UNDOCK) {
+        if !hosted.host.is_connected() || !hosted.host.speaks(crate::undock::UNDOCK) {
             return;
         }
         let undocked = hosted.host.is_undocked();
