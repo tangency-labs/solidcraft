@@ -11,6 +11,8 @@
 //! - Ends within a gap of each other become one point ([`meet_at_shared_ends`]).
 //! - Lines on one line become the stretches they cover together, and any other piece given twice
 //!   is kept once ([`drop_coincident`]); [`near`] tells whether a point lies on a piece.
+//! - A straight piece whose ends lie strictly inside two different other pieces is named by
+//!   [`interior_line_indexes`], so an outline can drop the line across its inside.
 //!
 //! Not upstream: SolidCraft's whole-body projection (`crates/doc/src/project.rs`, MIT OR
 //! Apache-2.0, tangency-labs/solidcraft#19386 and #19413), moved into the kernel so that the
@@ -333,6 +335,67 @@ pub fn near(g: &Piece, p: Vec2, tol: f64) -> bool {
             on_chords(&pts, 1e-5 * dist(c, major))
         }
         Piece::Point(_) | Piece::Spline { .. } => false,
+    }
+}
+
+/// The ends of `g` (none for a closed curve or a point).
+fn open_ends(g: &Piece) -> Option<[Vec2; 2]> {
+    match g {
+        Piece::Line(a, b) | Piece::Arc { a, b, .. } | Piece::Conic { a, b, .. } => Some([*a, *b]),
+        Piece::Spline {
+            pts,
+            periodic: false,
+            ..
+        } => Some([*pts.first()?, *pts.last()?]),
+        _ => None,
+    }
+}
+
+/// Indexes of the straight pieces of `geom` whose ends lie strictly inside two different other
+/// pieces, in order. `None` when nothing is removed: `tol` is not a finite length of zero or
+/// more, there are fewer than 3 or more than 512 pieces, or no such line.
+///
+/// A point on a piece is strictly inside it when it lies on the piece ([`near`]) and is farther
+/// than `tol` from both of that piece's own ends. A line that only lies along one other piece, or
+/// that meets another piece at its end, stays. A spline is never a host: [`near`] does not test
+/// one.
+#[must_use]
+pub fn interior_line_indexes(geom: &[Piece], tol: f64) -> Option<Vec<usize>> {
+    if !tol.is_finite() || tol < 0.0 || geom.len() < 3 || geom.len() > 512 {
+        return None;
+    }
+    let strictly_inside = |host: &Piece, p: Vec2| {
+        let Some([a, b]) = open_ends(host) else {
+            return false;
+        };
+        if dist(a, p) <= tol || dist(b, p) <= tol {
+            return false;
+        }
+        near(host, p, tol)
+    };
+    let crosses = |index: usize, a: Vec2, b: Vec2| {
+        geom.iter().enumerate().any(|(i, host)| {
+            i != index
+                && strictly_inside(host, a)
+                && geom
+                    .iter()
+                    .enumerate()
+                    .any(|(j, other)| j != i && j != index && strictly_inside(other, b))
+        })
+    };
+    let dropped: Vec<usize> = geom
+        .iter()
+        .enumerate()
+        .filter(|(index, g)| match g {
+            Piece::Line(a, b) => crosses(*index, *a, *b),
+            _ => false,
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if dropped.is_empty() {
+        None
+    } else {
+        Some(dropped)
     }
 }
 
@@ -673,5 +736,31 @@ mod tests {
         ];
         meet_at_shared_ends(&mut g, 1e-5);
         assert_eq!(g[1], Piece::Line(v(1.0, 0.0), v(1.0, 1.0)));
+    }
+
+    /// A line across two other pieces, farther than the tolerance from their ends, is the one
+    /// named. A line that meets them at an end, or that lies on only one of them, is not.
+    #[test]
+    fn a_line_across_the_inside_of_two_pieces_is_named() {
+        let across = vec![
+            Piece::Line(v(0.0, 0.0), v(10.0, 0.0)),
+            Piece::Line(v(0.0, 5.0), v(10.0, 5.0)),
+            Piece::Line(v(2.0, 0.0), v(2.0, 5.0)),
+        ];
+        assert_eq!(interior_line_indexes(&across, 1e-6), Some(vec![2]));
+        let at_the_end = vec![
+            Piece::Line(v(0.0, 0.0), v(10.0, 0.0)),
+            Piece::Line(v(0.0, 5.0), v(10.0, 5.0)),
+            Piece::Line(v(0.0, 0.0), v(0.0, 5.0)),
+        ];
+        assert_eq!(interior_line_indexes(&at_the_end, 1e-6), None);
+        let one_host = vec![
+            Piece::Line(v(0.0, 0.0), v(10.0, 0.0)),
+            Piece::Line(v(0.0, 5.0), v(10.0, 5.0)),
+            Piece::Line(v(2.0, 0.0), v(2.0, 1.0)),
+        ];
+        assert_eq!(interior_line_indexes(&one_host, 1e-6), None);
+        assert_eq!(interior_line_indexes(&across[..2], 1e-6), None);
+        assert_eq!(interior_line_indexes(&across, f64::NAN), None);
     }
 }

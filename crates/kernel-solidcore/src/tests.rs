@@ -123,6 +123,40 @@ fn chamfer_never_removes_a_joined_bar() {
     }
 }
 
+/// #32370: a round wider than a thin disc's side rolls past it onto the bottom face, taking off
+/// the side face whole with its bottom edge. That edge lies outside the box of the round's own
+/// edges once the disc is tilted off the world axes, yet the round cuts the side face: it is
+/// the round's to take, not a part standing on it, and the round builds tilted as it does level.
+#[test]
+fn round_past_a_thin_tilted_disc_side_builds() {
+    let (r, h, rf) = (23.0, 1.5, 2.0);
+    // The round's centre lies rf in from the side and rf below the top, so rf - h = 0.5 below
+    // the bottom face (u is the height above the centre: u = z + 0.5). Past the side's
+    // inner radius a = r - rf the body keeps rho <= a + s(u), s = sqrt(rf² - u²), u in [0.5, 2]:
+    // V = pi a² h + pi (2 a S1 + S2), S1 = int s du = [u s / 2 + rf² / 2 asin(u / rf)],
+    // S2 = int s² du = [rf² u - u³ / 3].
+    let a = r - rf;
+    let (u0, u1) = (rf - h, rf);
+    let s1 = |u: f64| 0.5 * u * (rf * rf - u * u).sqrt() + 0.5 * rf * rf * (u / rf).det_asin();
+    let s2 = |u: f64| rf * rf * u - u * u * u / 3.0;
+    let want = PI * a * a * h + PI * (2.0 * a * (s1(u1) - s1(u0)) + (s2(u1) - s2(u0)));
+    let seam = crate::build::SEAM_ANGLE;
+    // tilted about the line square to where the side's circles start (so a sample of the
+    // bottom circle lands on its lowest point), and at the 44° of the design in the issue
+    for (axis, angle) in [(Vec3::new(-seam.det_sin(), seam.det_cos(), 0.0), 0.5), (Vec3::Y, 44.0_f64.to_radians()), (Vec3::ZERO, 0.0)] {
+        let disc = cylinder(Vec3::ZERO, Vec3::Z, r, h).unwrap();
+        let disc = transform(&disc, Vec3::new(80.0, 0.0, -40.0), Vec3::ZERO, axis, angle).unwrap();
+        // the top rim's point (r, 0, h), turned as `transform` turns it (Rodrigues)
+        let (k, p) = (axis.normalized().unwrap_or(Vec3::Z), Vec3::new(r, 0.0, h));
+        let turned = p * angle.det_cos() + k.cross(p) * angle.det_sin() + k * (k.dot(p) * (1.0 - angle.det_cos()));
+        let rim = [Vec3::new(80.0, 0.0, -40.0) + turned];
+        let f = fillet(&disc, &rim, rf).unwrap_or_else(|e| panic!("{axis:?} {angle}: {e}"));
+        let m = measure(&f).unwrap();
+        assert!(rel(m.volume, want) < 1e-6, "{axis:?} {angle}: {} vs {want}", m.volume);
+        assert!(f.validity().is_empty(), "{axis:?} {angle}: {:?}", f.validity());
+    }
+}
+
 #[test]
 fn box_fillet_cut_volume() {
     let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
@@ -1918,6 +1952,67 @@ fn shell_just_short_of_closing_a_rim_chamfer_builds() {
     assert!(rel(v, want) < 1e-12, "{v} vs {want}");
 }
 
+/// #31382: a closed hollow whose sphere or torus faces show a short arc. A box's eight corners
+/// cut by a ball leave a patch each that shrinks with the wall (R 37 mm, wall 1.4: a degree and a
+/// half of it), and a ring's tube cut by a small ball sweeps about half a degree of the ring. Read
+/// back from its record, such a patch's sphere or torus was fitted to the arc, 7e-11 to 3e-9 mm
+/// off the spline form beside it, and the body's check refused the result. The solid is the body
+/// less its inward offset, each integrated in closed form but for one smooth Gauss sum.
+#[test]
+fn a_closed_hollow_with_a_short_sphere_or_torus_patch_builds() {
+    // Gauss-Legendre, 8 points on each of 8 equal pieces
+    let gauss = |a: f64, b: f64, f: &dyn Fn(f64) -> f64| -> f64 {
+        const X: [(f64, f64); 4] = [
+            (0.183_434_642_495_649_8, 0.362_683_783_378_362),
+            (0.525_532_409_916_329, 0.313_706_645_877_887_3),
+            (0.796_666_477_413_626_7, 0.222_381_034_453_374_48),
+            (0.960_289_856_497_536_3, 0.101_228_536_290_376_26),
+        ];
+        let h = (b - a) / 16.0;
+        (0..8).map(|i| a + h * f64::from(2 * i + 1)).map(|m| X.iter().map(|&(x, w)| w * h * (f(m - h * x) + f(m + h * x))).sum::<f64>()).sum()
+    };
+    // a box of half sides a, b, c less what a centred ball of radius r leaves of its 8 corners
+    let block = |a: f64, b: f64, c: f64, r: f64| {
+        let beyond = |z: f64| {
+            let q = r * r - z * z;
+            let x0 = (q - b * b).sqrt();
+            let under = |x: f64| 0.5 * (x * (q - x * x).sqrt() + q * (x / q.sqrt()).det_asin());
+            b * (a - x0) - (under(a) - under(x0))
+        };
+        8.0 * (a * b * c - gauss((r * r - a * a - b * b).max(0.0).sqrt(), c, &beyond))
+    };
+    for (r, wall) in [(37.0, 0.8), (37.0, 1.4), (37.0, 1.6), (37.0, 1.7), (36.5, 2.2), (36.5, 2.4), (35.75, 3.5), (35.75, 3.8)] {
+        let b = box_solid(Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 25.0)).unwrap();
+        let b = boolean(&b, &sphere(Vec3::new(0.0, 0.0, 12.5), r).unwrap(), BoolOp::Intersect).unwrap().unwrap();
+        let s = shell(&b, &[], wall).unwrap_or_else(|e| panic!("ball {r}, wall {wall}: {e}"));
+        let want = block(30.0, 20.0, 12.5, r) - block(30.0 - wall, 20.0 - wall, 12.5 - wall, r - wall);
+        let v = measure(&s).unwrap().volume;
+        assert!(rel(v, want) < 1e-12, "ball {r}, wall {wall}: {v} vs {want}");
+    }
+    // a ring of radius 50 mm whose tube has radius m, within a ball of radius r about its tube's
+    // centre: at (rho, t) of the tube's section the ball leaves |sin(phi / 2)| <= w
+    let lens = |m: f64, r: f64| {
+        let n = 48;
+        gauss(0.0, m, &|rho| {
+            let ring = (0..n).map(|j| {
+                let s = 50.0 + rho * (2.0 * PI * f64::from(j) / f64::from(n)).det_cos();
+                4.0 * s * ((r * r - rho * rho) / (200.0 * s)).sqrt().det_asin()
+            });
+            rho * 2.0 * PI / f64::from(n) * ring.sum::<f64>()
+        })
+    };
+    let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::new(0.0, 0.0, -1.0)).unwrap();
+    let ring = Region2 { outer: Loop2::circle(Vec2::new(50.0, 0.0), 0.5), holes: vec![] };
+    for wall in [0.02, 0.03, 0.04, 0.05] {
+        let t = revolve(&xz, std::slice::from_ref(&ring), Vec2::ZERO, Vec2::new(0.0, -1.0), 2.0 * PI).unwrap().pop().unwrap();
+        let b = boolean(&t, &sphere(Vec3::new(50.0, 0.0, 0.0), 0.6).unwrap(), BoolOp::Intersect).unwrap().unwrap();
+        let s = shell(&b, &[], wall).unwrap_or_else(|e| panic!("ring, wall {wall}: {e}"));
+        let want = lens(0.5, 0.6) - lens(0.5 - wall, 0.6 - wall);
+        let v = measure(&s).unwrap().volume;
+        assert!(rel(v, want) < 1e-10, "ring, wall {wall}: {v} vs {want}");
+    }
+}
+
 #[test]
 fn shell_non_convex() {
     // An L-shaped block opened at the top of its tall part.
@@ -2825,6 +2920,35 @@ fn fillet_three_edges_at_a_corner() {
         (10, Some(&6), Some(&3), Some(&1)),
         "{m:?}"
     );
+}
+
+/// #31742: a 60 x 40 x 25 mm box with its upright edges rounded off by a ball about its centre,
+/// shelled open at its top. At each wall here but the first the insets of two sides meet at the
+/// corner before the ball's does, and each of those walls was refused. The body is convex, so the
+/// cavity is the box and the ball each moved in by the wall; the volumes are the body less that,
+/// by Simpson's rule over 200 000 slices.
+#[test]
+fn shell_open_at_the_top_of_a_box_rounded_off_by_a_ball() {
+    let cases = [
+        (35.75, 0.7, 4968.970037),
+        (35.75, 0.8, 5657.289824),
+        (35.75, 0.9, 6340.259719),
+        (35.75, 0.95, 6679.733653),
+        (35.9, 0.5, 3584.086422),
+        (35.95, 0.5, 3586.587381),
+        (35.95, 1.0, 7036.602915),
+        (36.0, 0.3, 2169.851474),
+        (36.0, 0.5, 3588.964138),
+        (36.0, 1.0, 7040.771951),
+        (36.0, 2.0, 13536.816912),
+    ];
+    for (r, wall, want) in cases {
+        let b = box_solid(Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 25.0)).unwrap();
+        let b = boolean(&b, &sphere(Vec3::new(0.0, 0.0, 12.5), r).unwrap(), BoolOp::Intersect).unwrap().unwrap();
+        let s = shell(&b, &[Vec3::new(0.0, 0.0, 25.0)], wall).unwrap_or_else(|e| panic!("ball {r}, wall {wall}: {e}"));
+        let v = measure(&s).unwrap().volume;
+        assert!(rel(v, want) < 1e-9, "ball {r}, wall {wall}: {v} vs {want}");
+    }
 }
 
 #[test]
