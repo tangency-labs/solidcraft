@@ -6,7 +6,7 @@
 //! one outer loop the closed-form inset covers ([`inset_convex_loop`]: a convex loop of lines and
 //! arcs, every segment keeping its length and radius at the wall), a wall thinner than the prism
 //! is tall, and each side face found as exactly one section segment's. Anything else is `None`,
-//! and the caller takes the general shell ([`super::shell_with`]) as before.
+//! and the caller takes the general shell as before.
 //!
 //! **What it makes.** For such a prism, the material within the wall of the faces left closed is
 //! the body less the prism of the inset section from the wall above the closed end face to past
@@ -15,29 +15,30 @@
 //! face's, as the general shell makes them. The cut is the kernel's boolean.
 //!
 //! **History.** Each face of the cut prism is given the application attributes (an application's
-//! provenance, [`crate::provenance`]) of the face it is the offset of, so the result's inner walls
+//! provenance, ids at or above `ids::USER_1`) of the face it is the offset of, so the result's inner walls
 //! and floor carry what the general shell's carry: the face each came from.
 //!
 //! Deviations: none (no upstream counterpart). Recursion: none.
 
-use solidcore::boolean::api_brep as sm;
-use solidcore::boolean::operand_tolerances::{matched_tolerances, sized_tolerances};
-use solidcore::eval::Frame;
-use solidcore::geom::a_object::BooleanOperation;
-use solidcore::geom::tol::zone_tol3d;
-use solidcore::intersect::point_class::{PointClassType, PointClassification};
-use solidcore::math::{Point2, Vec2};
-use solidcore::prism::extrude::extrude_region;
-use solidcore::prism::inset::inset_convex_loop;
-use solidcore::prism::measure;
-use solidcore::prism::profile::{Loop2, Region2, Seg2};
-use solidcore::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
-use solidcore::surface::surface::SurfaceKind;
-use solidcore::topology::brep::p2::is_manifold_solid;
-use solidcore::topology::brep::p3::brep_copy;
-use solidcore::{Brep, EntityRef, FaceId, Kernel, Vec3};
-
-use crate::provenance::FIRST_ID;
+use super::extrude::extrude_region;
+use super::inset::inset_convex_loop;
+use super::measure;
+use super::profile::{Loop2, Region2, Seg2};
+use crate::eval::Frame;
+use crate::geom::a_object::BooleanOperation;
+use crate::geom::attribute::ids;
+use crate::geom::tol::zone_tol3d;
+use crate::geom::vector3d::Vec3;
+use crate::math::{Point2, Vec2};
+use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
+use crate::surface::surface::SurfaceKind;
+use crate::topology::brep::p2::is_manifold_solid;
+use crate::topology::brep::p3::brep_copy;
+use crate::{Brep, FaceId, Kernel};
+use solidcore_kernel::boolean::api_brep as sm;
+use solidcore_kernel::boolean::operand_tolerances::{matched_tolerances, sized_tolerances};
+use solidcore_kernel::intersect::point_class::{PointClassType, PointClassification};
+use solidcore_kernel::EntityRef;
 
 /// The most section segments the route takes: it classifies one point per segment against each
 /// face, so its cost grows with their product.
@@ -48,12 +49,12 @@ const MAX_SEGMENTS: usize = 64;
 ///
 /// # Errors
 /// The kernel's, from the section, the inset prism, the classification or the boolean.
-pub(super) fn prism_shell(
+pub fn prism_shell(
     k: &mut Kernel,
     b: &mut Brep,
     open: &[FaceId],
     wall: f64,
-) -> solidcore::Result<Option<Brep>> {
+) -> crate::Result<Option<Brep>> {
     let &[open] = open else { return Ok(None) };
     if !(wall.is_finite() && wall > 0.0) || !is_manifold_solid(b)? {
         return Ok(None);
@@ -131,7 +132,7 @@ pub(super) fn prism_shell(
         let carried: Vec<_> = b
             .entity_attributes(EntityRef::Face(f))
             .into_iter()
-            .filter(|(_, a)| a.attribute_id() >= FIRST_ID)
+            .filter(|(_, a)| a.attribute_id() >= ids::USER_1)
             .map(|(_, a)| a.make_copy())
             .collect();
         for a in carried {
@@ -152,8 +153,8 @@ pub(super) fn prism_shell(
 
 /// The frame on the plane of face `f` of `b`, its normal the plane's: `None` for a face that is
 /// not planar.
-fn frame_of(b: &Brep, f: FaceId) -> solidcore::Result<Option<Frame>> {
-    let Some(surface) = solidcore::topology::face::p2::surface(b, f)? else {
+fn frame_of(b: &Brep, f: FaceId) -> crate::Result<Option<Frame>> {
+    let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
         return Ok(None);
     };
     let SurfaceKind::Plane(plane) = surface.kind() else {
@@ -212,7 +213,7 @@ fn centre(lp: &Loop2) -> Point2 {
 }
 
 /// The one face of `b` that `p` lies on, inside its boundary, when exactly one does.
-fn only_face(k: &Kernel, b: &mut Brep, p: Vec3, tol: f64) -> solidcore::Result<Option<FaceId>> {
+fn only_face(k: &Kernel, b: &mut Brep, p: Vec3, tol: f64) -> crate::Result<Option<FaceId>> {
     let mut found = None;
     for f in b.face_list().to_vec() {
         let mut pc = PointClassification::new(zone_tol3d(k, tol));
@@ -231,7 +232,7 @@ fn only_face(k: &Kernel, b: &mut Brep, p: Vec3, tol: f64) -> solidcore::Result<O
         };
         // (the classification drops the point onto the face's surface: it lies on the face only
         // where that drop moved it no further than the tolerance)
-        let Some(surface) = solidcore::topology::face::p2::surface(b, f)? else {
+        let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
             continue;
         };
         if surface.evaluate_point(k, uv)?.distance(p) > tol {

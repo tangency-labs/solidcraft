@@ -653,7 +653,7 @@ pub fn shell_with(
         // in by the wall, in closed form, where the kernel proves the route covers it
         // (`prism_shell`); every other shell as before.
         if thickness < 0.0 && expect.solid() {
-            if let Some(made) = prism_shell::prism_shell(k, b, &open, inward)? {
+            if let Some(made) = solidcore::prism::shell::prism_shell(k, b, &open, inward)? {
                 return match contract {
                     Contract::Proved => replace_keeping(k, b, made, expect, kept),
                     Contract::Closed => replace_closed(k, b, made, expect),
@@ -1388,7 +1388,6 @@ pub fn draft_with(
     })?
 }
 
-mod prism_shell;
 mod surface;
 pub use surface::offset_surface;
 
