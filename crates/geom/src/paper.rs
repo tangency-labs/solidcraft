@@ -175,10 +175,32 @@ pub enum ObjectKind {
 }
 
 impl ObjectKind {
-    /// Whether it is a table on the sheet (a parts list, a revision table): what snaps to the drawing
-    /// border, the title block and the other tables when placed or dragged. A new table kind joins here.
+    /// Whether it is a table on the sheet (a parts list, a revision table, and any table kind added
+    /// later): what snaps to the drawing border, the title block and the other tables when placed or
+    /// dragged. Every kind is named, with no catch-all, so a new kind can't build until it says
+    /// whether it is a table.
     pub fn is_table(self) -> bool {
-        matches!(self, ObjectKind::PartsList | ObjectKind::RevisionTable)
+        match self {
+            ObjectKind::PartsList | ObjectKind::RevisionTable => true,
+            ObjectKind::SheetBorder
+            | ObjectKind::DrawingBorder
+            | ObjectKind::TitleBlock
+            | ObjectKind::View
+            | ObjectKind::Sketch
+            | ObjectKind::Fill
+            | ObjectKind::PlacedSymbol
+            | ObjectKind::Dimension
+            | ObjectKind::Note
+            | ObjectKind::CentreMark
+            | ObjectKind::CentreLine
+            | ObjectKind::ViewLabel
+            | ObjectKind::Balloon
+            | ObjectKind::RevisionTag
+            | ObjectKind::SheetImage
+            | ObjectKind::FeatureFrame
+            | ObjectKind::DatumFeature
+            | ObjectKind::Provenance => false,
+        }
     }
 
     /// The layer DXF and PDF put this kind's groups on: its name in capitals, as DXF layers are
