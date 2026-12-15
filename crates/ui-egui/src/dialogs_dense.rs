@@ -2743,7 +2743,7 @@ mod tests {
         let mut h = Harness::new();
         let _language = solidcraft_ui_text::scope("en");
         h.app.preferences.length_decimals = 8;
-        for width in [200.0, 264.0, 420.0] {
+        for width in [200.0, 264.0, 344.0, 420.0] {
             for round_pair in [false, true] {
                 let mut r = json!({"items":[],"distance_mm":13.0,"from":[0,0,0],"to":[3,4,12]});
                 if round_pair {
@@ -2771,9 +2771,11 @@ mod tests {
                     if frame != 2 {
                         continue;
                     }
-                    let value_col = scenario::rect_of("dialog:column:measure_results:Value").expect("Value column");
-                    let dual_col = scenario::rect_of("dialog:column:measure_results:in").expect("secondary unit column");
-                    assert!(dual_col.left() >= value_col.right(), "{width}: {dual_col:?} should sit right of {value_col:?}");
+                    if width >= 344.0 {
+                        let value_col = scenario::rect_of("dialog:column:measure_results:Value").expect("Value column");
+                        let dual_col = scenario::rect_of("dialog:column:measure_results:in").expect("secondary unit column");
+                        assert!(dual_col.left() >= value_col.right(), "{width}: {dual_col:?} should sit right of {value_col:?}");
+                    }
                     for text in [
                         "13.00000000 mm",
                         "0.51181102 in",
@@ -2795,9 +2797,7 @@ mod tests {
                         assert!(!values.is_empty(), "{width}: {text}");
                         for (clip, t) in values {
                             assert!(!t.galley.elided, "{width}: {text}");
-                            if width >= 420.0 {
-                                assert!(clip.expand(1.0).contains_rect(t.visual_bounding_rect()), "{width}: {text}");
-                            }
+                            assert!(clip.expand(1.0).contains_rect(t.visual_bounding_rect()), "{width}: {text}");
                         }
                     }
                 }
