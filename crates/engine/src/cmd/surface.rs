@@ -2650,14 +2650,15 @@ mod tests {
             let off = info(s, "Off");
             assert_eq!((off["kind"].as_str(), off["blend"].as_str()), (Some("blend"), Some("offset")), "{off}");
             assert_eq!(off["offset"]["distance"].as_f64().map(f64::abs), Some(2.0), "{off}");
-            // the loft's own net is the base: as it is, or with u and v swapped where the loft's face
-            // runs against its surface (the offset holds a reversed face's base swapped, so its
-            // face runs forward)
+            // the loft's own net is the base, with u and v swapped: the loft's face runs against its
+            // surface, and the offset keeps its base swapped, so the base's own normal is the face's
+            assert_eq!(skin["forward"], json!(false), "the loft's face runs against its surface: {skin}");
             let (base, net) = (&off["offset"]["base"], &skin["net"]);
-            let swapped = |k: &str| net[k].as_array().map(|a| a.iter().rev().cloned().collect::<Vec<_>>());
-            let as_is = ["degree", "points", "knots"].iter().all(|k| base[*k] == net[*k]);
-            let turned = skin["forward"] == json!(false) && ["degree", "points", "knots"].iter().all(|k| base[*k].as_array().cloned() == swapped(k));
-            assert!(as_is || turned, "the loft's own net is the base: {off} {skin}");
+            for k in ["degree", "points", "knots"] {
+                let swapped: Vec<Value> = net[k].as_array().unwrap().iter().rev().cloned().collect();
+                assert_eq!(base[k].as_array().unwrap(), &swapped, "{k}: the loft's net, u and v swapped: {off} {skin}");
+            }
+            offset_definition_lands_on_its_face(s, "Off", "Skin");
             let bound = off["bound"].as_f64().unwrap();
             assert!(bound > 0.0 && bound <= off["tolerance"].as_f64().unwrap(), "{off}");
             assert_eq!(off["proved"], json!(proved), "{off}");
@@ -2666,6 +2667,64 @@ mod tests {
         run(&mut on, "document.certify_geometry", json!({"on": true}));
         check(&mut on, true);
         solidcraft_kernel::rigor::following_designs(|| check(&mut Session::default(), false));
+    }
+
+    /// The offset face's definition, evaluated as `S + d n` with its base's own normal at 3 × 3
+    /// parameters inside the base's domain, lands on the face, whose normal there is `n` up to
+    /// sign; `S - d n` does not. At `S` itself the base's normal is the loft face's outward
+    /// normal: a positive distance moves the face along it.
+    fn offset_definition_lands_on_its_face(s: &Session, off: &str, skin: &str) {
+        use cad_values::Vec3;
+        use cad_values::blend::BlendDefinition;
+        use cad_values::brep::Surface;
+        use solidcraft_geom::bspline::NurbsSurface;
+        use solidcraft_geom::prelude::*;
+        use solidcraft_kernel::points::{ClassifiedPoint, PointNormalFace};
+        let st = s.world_state().unwrap();
+        let (off_body, skin_body) = (&st.body(off).unwrap().body, &st.body(skin).unwrap().body);
+        let record = solidcraft_kernel::query::Query::of(off_body).record();
+        let Surface::Blend { definition } = &record.faces[0].surface else { panic!("the offset face is a blend") };
+        let BlendDefinition::Offset(stated) = definition.as_ref() else { panic!("its definition is an offset") };
+        let b = &stated.base;
+        let count = |n: u32| usize::try_from(n).unwrap();
+        let (nu, nv) = (count(b.u_count), count(b.v_count));
+        let w = |k: usize| b.weights.as_ref().map_or(1.0, |w| w[k]);
+        // the record is u-major and weighted when rational; the spline takes u fastest, Cartesian
+        let (mut points, mut weights) = (Vec::new(), Vec::new());
+        for j in 0..nv {
+            for i in 0..nu {
+                let k = i * nv + j;
+                let [x, y, z] = b.points[k];
+                points.push(Vec3::new(x / w(k), y / w(k), z / w(k)));
+                weights.push(w(k));
+            }
+        }
+        let degree = [count(b.u_degree), count(b.v_degree)];
+        let base = NurbsSurface::new(degree, [b.u_knots.clone(), b.v_knots.clone()], &points, &weights).unwrap();
+        let [du, dv] = base.domain();
+        let (mut at, mut normals) = (Vec::new(), Vec::new());
+        for a in [0.25, 0.5, 0.75] {
+            for c in [0.25, 0.5, 0.75] {
+                let (p, su, sv) = base.derivs([du[0] + a * (du[1] - du[0]), dv[0] + c * (dv[1] - dv[0])]).unwrap();
+                at.push(p);
+                normals.push(su.cross(sv).normalized().unwrap());
+            }
+        }
+        let d = stated.distance;
+        let moved: Vec<Vec3> = at.iter().zip(&normals).map(|(p, n)| *p + *n * d).collect();
+        let mirrored: Vec<Vec3> = at.iter().zip(&normals).map(|(p, n)| *p - *n * d).collect();
+        let face = Some(PointNormalFace::Index(0));
+        for ((class, n), p) in off_body.classify_points_with_normals(&moved, face).unwrap().into_iter().zip(&normals).zip(&moved) {
+            let ClassifiedPoint::On { face: 0, normal } = class else { panic!("S + d n at {p:?} is on the offset face: {class:?}") };
+            assert!(n.dot(Vec3::from(normal.value)).abs() > 1.0 - 1e-6, "the face's normal at {p:?} is n: {normal:?} {n:?}");
+        }
+        for (class, p) in off_body.classify_points_with_normals(&mirrored, face).unwrap().into_iter().zip(&mirrored) {
+            assert!(!matches!(class, ClassifiedPoint::On { .. }), "S - d n at {p:?} is off the offset face: {class:?}");
+        }
+        for ((class, n), p) in skin_body.classify_points_with_normals(&at, face).unwrap().into_iter().zip(&normals).zip(&at) {
+            let ClassifiedPoint::On { face: 0, normal } = class else { panic!("S at {p:?} is on the loft's face: {class:?}") };
+            assert!(n.dot(Vec3::from(normal.value)) * d.signum() > 1.0 - 1e-6, "d n points out of the loft's face at {p:?}: {normal:?} {n:?} {d}");
+        }
     }
 
     /// A STEP file of one face over the cubic profile (0,0) (10,8) (20,12) (30,`ridge`) (40,12)
