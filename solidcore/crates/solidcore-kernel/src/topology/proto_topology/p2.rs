@@ -112,7 +112,7 @@
 //!   samples), when another definition of its proto edge is
 //!   imprinted between two distinct vertices in each B-rep (`collapsed_beside_sibling`);
 //!   upstream makes a closed edge on that vertex.
-//! - **Not upstream: exactly placed definitions combine within their tolerances.**
+//! - **Not upstream: definitions combine within their tolerances beside fixed anchors.**
 //!   `CanCombineVertexDefinitions` (`sdTolFactor`) and `CanCombineEdgeDefinitions` combine
 //!   two connected definitions within 5 times their summed tolerances. When both
 //!   definitions are exactly placed (`exactly_placed`: every source object a vertex, an edge
@@ -121,7 +121,10 @@
 //!   of them farther apart are distinct points, so the larger radius deleted a real
 //!   crossing (a crossing 4.8e-5 from a vertex definition with 1e-5 tolerances, the
 //!   flange-corner case; a line 7.5e-5 from another, `wr_614`). Definitions an inexact
-//!   solve placed keep upstream's factor.
+//!   solve placed otherwise keep upstream's factor. Vertex definitions also use the sum
+//!   when either definition is a native vertex pair: widening that fixed anchor would erase
+//!   a distinct curved exit's connection beside a seam. This also applies when combining
+//!   a late definition with one already imprinted (`combine_with_imprinted`).
 //! - **Not upstream: ends fitted to proto vertices (WR-452, WR-453, #435, #410).**
 //!   [`ProtoTopologyManager::imprint_edge_definition`] first fits each end of the definition's
 //!   interval to its proto vertex where `imprint_ends`'s checks pass (the SMLib fork's
@@ -209,12 +212,14 @@ const OP_RESOLVE_PV: &str =
 
 /// `sdTolFactor` of `CanCombineVertexDefinitions`: the distance allowed between two
 /// combinable vertex definitions, in units of their summed tolerances. Upstream's, kept
-/// for definitions an inexact solve placed (`exactly_placed`).
+/// for inexactly placed definitions except beside a native vertex pair
+/// ([`ProtoTopologyManager::vertex_combine_factor`]).
 const VD_TOL_FACTOR: f64 = 5.0;
 
 /// Not upstream: the distance allowed between two combinable definitions (vertex or edge)
-/// that are both exactly placed (`exactly_placed`), in units of their summed tolerances.
-/// Their positions are closed-form intersections of linear objects, exact to rounding, so
+/// that are both exactly placed (`exactly_placed`), or two vertex definitions when either
+/// is a native vertex pair, in units of their summed tolerances. Exactly placed positions
+/// are closed-form intersections of linear objects, exact to rounding, so
 /// two of them are one point (one curve) exactly when their tolerance balls (tubes) meet:
 /// farther apart than the sum of their tolerances they are distinct by the kernel's own
 /// identity radius, the intersection tolerance (`xsect_tol_3d_from_zones`), and combining
@@ -4359,7 +4364,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// [`ProtoTopologyManager::can_combine_vertex_definitions`] with the distance allowed
     /// between the two definitions `factor` times their summed tolerances (upstream's 5,
-    /// or [`EXACT_TOL_FACTOR`] for exactly placed definitions).
+    /// or [`EXACT_TOL_FACTOR`] for exactly placed definitions or beside a native vertex
+    /// pair; [`Self::vertex_combine_factor`] selects the factor).
     fn can_combine_vertex_definitions_within(
         &self,
         k: &Kernel,

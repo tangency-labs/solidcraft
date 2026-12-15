@@ -2688,12 +2688,7 @@ impl<O: ClassObject> CurveClassification<O> {
                 // prove directly against the edge's full interval even when the edge is
                 // shorter than the combined intersection tolerance.
                 let edge_ivl = edge_interval(geometry, edge)?;
-                let runs =
-                    curve_runs_along(k, curve, &ivl.interval, target, &edge_ivl, xsect_tol_3d)?;
-                if runs {
-                    k.work_counters.add_curved_edge_run();
-                }
-                runs
+                curve_runs_along(k, curve, &ivl.interval, target, &edge_ivl, xsect_tol_3d)?
             } else {
                 curve_piece_runs_along_edge(
                     k,
@@ -2706,6 +2701,11 @@ impl<O: ClassObject> CurveClassification<O> {
             };
 
             if on_edge {
+                // Count classification successes here: the whole-interval proof is also
+                // used to bound proto-vertex reach, which is not an edge classification.
+                if !straight {
+                    k.work_counters.add_curved_edge_run();
+                }
                 self.mark_edge_interval(index, edge, unclassified)?;
                 return Ok(None);
             }
@@ -4726,9 +4726,6 @@ pub(crate) fn curve_piece_runs_along_edge<O: ClassObject>(
                 &edge_interval(geometry, edge)?,
                 tol,
             )?;
-        if runs {
-            k.work_counters.add_curved_edge_run();
-        }
         return Ok(runs);
     }
     let mut params = [0.0; 2];
@@ -4753,9 +4750,6 @@ pub(crate) fn curve_piece_runs_along_edge<O: ClassObject>(
     )?;
     if !runs && closed {
         runs = runs_through_seam(k, geometry, (edge, edge_crv), curve, interval, params, tol)?;
-    }
-    if runs {
-        k.work_counters.add_curved_edge_run();
     }
     Ok(runs)
 }

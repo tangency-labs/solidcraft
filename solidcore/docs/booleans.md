@@ -621,7 +621,8 @@ Still on the intersection tolerance:
 - a vertex of one operand on a line edge of the other (`split_edges_at_vertices`,
   `topology_intersector/p2.rs`), the two vertices of a pair that a proto vertex relates
   (`find_or_create_proto_vertex_crossing`, `proto_topology/p3.rs`) and the combine radius of
-  two exactly placed definitions (`EXACT_TOL_FACTOR`, `proto_topology/p2.rs`): moving the
+  two exactly placed definitions, or vertex definitions beside a native vertex pair
+  (`EXACT_TOL_FACTOR`, `proto_topology/p2.rs`): moving the
   first with the proto vertices turns the unions of two boxes whose faces cross at
   atan(0.1), 8e-7 and 1.5e-5 off (`wr_614_coincident_strip_crossing.rs`,
   `wr_619_union_solid_leak.rs`), into refusals, so these move with the curve along an edge;
@@ -851,9 +852,13 @@ same reason no other face pair meets a curve that runs along a seam: the face on
 other side is the face itself. Such a run, proved within the intersection tolerance of the seam
 (`Curve::proved_near`), is kept as on the seam rather than removed as mislabelled
 (`are_coincident_maybe`, `intersect/curve_class/p7.rs`), and its end is where it leaves the seam,
-known to its tolerance, not a crossing of the seam (`runs_along_seam`,
-`proto_topology/p3.rs`): a drill whose wall passed within the tolerance of a cut ball's rim
-vertex on the seam was left open there (tangency-labs/solidcore#3339).
+known to its tolerance (`runs_along_edge`, `proto_topology/p3.rs`): the shared run adds
+no independent angle-derived reach along that edge. This also applies on an ordinary
+edge when the whole intersection interval is certified within its band
+(`curve_piece_runs_along_edge`), even without copied-edge identity. The certificate is a
+tolerance bound, not a proof that the curves never cross; the opposite object still
+supplies its own crossing reach. A drill whose wall passed within the tolerance of a cut
+ball's rim vertex on the seam was left open there (tangency-labs/solidcore#3339).
 
 A proto vertex can also stand on a seam that no curve meets. Near a tangent touch a crossing is
 known along an edge only to tolerance / sin θ, so one proto vertex (one point, "One point or two")
@@ -1342,8 +1347,8 @@ A reviewer can check each of these on a change to the boolean.
   (`find_proto_vertex_within`, `DeclaredContact::overlaps`) and a seam's end vertex in the
   seam stretch of `edge_solutions` read `coincidence_tol_3d`; the intersection
   curve along an edge (`edge_solutions`), a vertex on a line edge (`split_edges_at_vertices`),
-  the vertex pair of a proto vertex, the exactly placed combine radius, the interval along an
-  edge (`classify_edge_interval`), the
+  the vertex pair of a proto vertex, the combine radius for exactly placed definitions
+  and beside native vertex pairs, the interval along an edge (`classify_edge_interval`), the
   check's Surface test 6 and the import healer still read the intersection tolerance. Until
   they move, a groove more than 1e-5 and up to 2e-5 deep (at the default 1e-5) is lost by the
   difference and a boss overhanging a rim by as much is dropped by the union. The intersection curve, the

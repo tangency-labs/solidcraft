@@ -14475,7 +14475,6 @@ fn a_coplanar_disc_cut_with_its_seam_next_to_the_corner_stays_distinct() {
             .as_ref()
             .map(|body| body.as_ref().map(|body| body.volume(1e-8)));
         let detail = session::take_failure_detail();
-        eprintln!("QUAD cx={cx} radius={radius} recorded={recorded}: {actual:?} detail={detail:?}");
         // Shoelace area of the quad is 2. Only its edge 100x - 3y = 200
         // clips the disc: subtract the disc area minus that circular cap, 1 deep.
         // The constants above evaluate 4 - pi*r² + r²*acos(q/r) - q*sqrt(r²-q²),
