@@ -2,49 +2,41 @@
   "en": {
     "cmd.app.dock.undock": "Open FieldCraft in its own window",
     "cmd.app.dock.dock": "Dock FieldCraft",
-    "ui.dock_dock": "Dock {app}",
     "ui.dock_move_failed": "{app} could not move: {reason}"
   },
   "ar": {
     "cmd.app.dock.undock": "فتح FieldCraft في نافذة خاصة به",
     "cmd.app.dock.dock": "إرساء FieldCraft",
-    "ui.dock_dock": "إرساء {app}",
     "ui.dock_move_failed": "تعذّر نقل {app}: {reason}"
   },
   "de": {
     "cmd.app.dock.undock": "FieldCraft in eigenem Fenster öffnen",
     "cmd.app.dock.dock": "FieldCraft andocken",
-    "ui.dock_dock": "{app} andocken",
     "ui.dock_move_failed": "{app} konnte nicht verschoben werden: {reason}"
   },
   "he": {
     "cmd.app.dock.undock": "פתיחת FieldCraft בחלון משלו",
     "cmd.app.dock.dock": "עיגון FieldCraft",
-    "ui.dock_dock": "עיגון {app}",
     "ui.dock_move_failed": "לא ניתן היה להעביר את {app}: {reason}"
   },
   "ja": {
     "cmd.app.dock.undock": "FieldCraft を別ウィンドウで開く",
     "cmd.app.dock.dock": "FieldCraft をドッキング",
-    "ui.dock_dock": "{app} をドッキング",
     "ui.dock_move_failed": "{app} を移動できませんでした: {reason}"
   },
   "ko": {
     "cmd.app.dock.undock": "FieldCraft를 별도 창에서 열기",
     "cmd.app.dock.dock": "FieldCraft 도킹",
-    "ui.dock_dock": "{app} 도킹",
     "ui.dock_move_failed": "{app}을(를) 옮길 수 없습니다: {reason}"
   },
   "vi": {
     "cmd.app.dock.undock": "Mở FieldCraft trong cửa sổ riêng",
     "cmd.app.dock.dock": "Gắn FieldCraft vào",
-    "ui.dock_dock": "Gắn {app} vào",
     "ui.dock_move_failed": "Không thể di chuyển {app}: {reason}"
   },
   "zh": {
     "cmd.app.dock.undock": "在独立窗口中打开 FieldCraft",
     "cmd.app.dock.dock": "停靠 FieldCraft",
-    "ui.dock_dock": "停靠 {app}",
     "ui.dock_move_failed": "无法移动 {app}：{reason}"
   }
 }

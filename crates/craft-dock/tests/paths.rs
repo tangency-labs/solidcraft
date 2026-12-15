@@ -1466,6 +1466,7 @@ fn eframe_app_draws_with_msaa_and_depth() {
             undock: false,
             mcp: false,
             keys: false,
+            window: egui::ViewportBuilder::default(),
         };
         craft_dock::eframe_guest::run(&app("DepthApp"), Vec::new(), options, Box::new(make_depth_app)).expect("eframe guest");
         return;

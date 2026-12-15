@@ -8,6 +8,7 @@
 mod common;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Duration;
 
 use craft_dock::envelope::Failure;
 use craft_dock::{Host, HostEvent};
@@ -21,6 +22,7 @@ const TESTS: &[Test] = &[
     // Opens a window: run with --ignored under a desktop or Xvfb.
     ("undock_and_dock_keep_the_guests_state", undock_and_dock_keep_the_guests_state, true),
     ("an_undocked_guest_closes_with_its_host", an_undocked_guest_closes_with_its_host, true),
+    ("a_minimised_window_still_answers_the_host", a_minimised_window_still_answers_the_host, true),
     // Where a display is a variable of the environment.
     ("undock_is_refused_without_a_display", undock_is_refused_without_a_display, !cfg!(all(unix, not(target_vendor = "apple")))),
 ];
@@ -29,6 +31,10 @@ const TESTS: &[Test] = &[
 /// a name filter (`--exact` for the whole name), `--ignored` and `--include-ignored`.
 fn main() {
     if craft_dock::is_docked() {
+        // The host names the test it starts the guest for (`guest_command`).
+        if std::env::args().any(|arg| arg == "a_minimised_window_still_answers_the_host") {
+            return run_answering_guest();
+        }
         return run_app_guest();
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -130,4 +136,116 @@ fn an_undocked_guest_closes_with_its_host() {
     until_moved(&mut host, out, false).expect("the guest's window shows");
     close(&mut host);
     assert!(!host.is_undocked(), "a guest that has gone is nowhere");
+}
+
+/// How long the host waits for each answer from a guest whose window gets no frames: the guest
+/// runs the app at least every `eframe_guest::IDLE` (250 ms) then, so a few seconds is a stall.
+const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+
+/// Answers whatever the host asks (feature `commands`, `look`, `design`) in its next pass: `echo`
+/// with its params, `minimise` by minimising its own window first.
+struct AnsweringApp;
+
+impl eframe::App for AnsweringApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        craft_dock::commands::publish(&ctx, ["echo", "minimise"].iter().map(|name| command(name)).collect());
+        for run in craft_dock::commands::take_runs(&ctx) {
+            if run.command == "minimise" {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            craft_dock::commands::answer(&ctx, run.req, Ok(run.params));
+        }
+        if let Some((req, _)) = craft_dock::look::take(&ctx) {
+            craft_dock::look::answer(&ctx, req, Ok(()));
+        }
+        for design in craft_dock::design::take_requests(&ctx) {
+            if let Some(req) = design.req() {
+                craft_dock::design::answer(&ctx, req, Ok(()));
+            }
+        }
+    }
+}
+
+fn command(name: &str) -> craft_dock::commands::CommandSpec {
+    use craft_dock::commands::{CommandSpec, Effect, Enabled};
+    CommandSpec {
+        name: name.into(),
+        title: name.into(),
+        description: format!("the test's {name}"),
+        params: serde_json::json!({"type": "object"}),
+        result: serde_json::json!({}),
+        effect: Effect::Read,
+        long: false,
+        enabled: Enabled::YES,
+    }
+}
+
+fn run_answering_guest() {
+    let options = craft_dock::eframe_guest::Options { commands: true, look: true, design: true, undock: true, ..Default::default() };
+    craft_dock::eframe_guest::run(&app("AnsweringApp"), Vec::new(), options, Box::new(|_| Ok(Box::new(AnsweringApp)))).expect("eframe guest");
+}
+
+/// The answer to request `req` among the host's events, once it comes.
+fn answered(seen: &[HostEvent], req: u64) -> Option<Result<(), Failure>> {
+    seen.iter().find_map(|event| match event {
+        HostEvent::Ran { req: answered, result } if *answered == req => Some(result.clone().map(|_| ())),
+        HostEvent::LookTaken { req: answered, result } | HostEvent::Design { req: answered, result } if *answered == req => Some(result.clone()),
+        _ => None,
+    })
+}
+
+/// Wait at most [`ANSWER_LIMIT`] for the answer to request `req`, which must be a success.
+fn until_answered(host: &mut Host, seen: &mut Vec<HostEvent>, req: u64, what: &str) {
+    let result = until_within(ANSWER_LIMIT, what, || {
+        poll(host, seen);
+        answered(seen, req)
+    });
+    assert_eq!(result, Ok(()), "{what}");
+}
+
+/// A guest whose own window gets no frames (minimised: the compositor sends it no frame callbacks)
+/// still answers the host's look, commands and design within a few seconds, and docks back.
+fn a_minimised_window_still_answers_the_host() {
+    let Some(gpu) = host_gpu() else { return };
+    let name = "a_minimised_window_still_answers_the_host";
+    let mut host = spawn(&gpu, name, config(SIZE.0, SIZE.1, Vec::new()));
+    let mut seen = Vec::new();
+    until("the guest's hello", || {
+        poll(&mut host, &mut seen);
+        host.is_connected().then_some(())
+    });
+    let out = host.undock(None).expect("undock.out");
+    until_moved(&mut host, out, false).expect("the guest's window shows");
+
+    let minimise = host.run(craft_dock::commands::Run { name: "minimise".into(), params: serde_json::json!({}), origin: None, roots: None }, None);
+    until_answered(&mut host, &mut seen, minimise.expect("run"), "the minimise command");
+    // Long enough for the compositor to hide the window and for any frame it had granted to pass.
+    let settle = std::time::Instant::now() + Duration::from_secs(2);
+    until_within(Duration::from_secs(3), "the window to settle", || {
+        poll(&mut host, &mut seen);
+        (std::time::Instant::now() >= settle).then_some(())
+    });
+
+    let look = craft_dock::protocol::Look { dark: false, colors: [("accent".to_owned(), vec!["#2050e0ff".to_owned()])].into_iter().collect() };
+    let looked = host.set_look(&look).expect("a look sent");
+    until_answered(&mut host, &mut seen, looked, "the look, minimised");
+    let echo = host.run(craft_dock::commands::Run { name: "echo".into(), params: serde_json::json!({"n": 1}), origin: None, roots: None }, None);
+    until_answered(&mut host, &mut seen, echo.expect("run"), "a command, minimised");
+    let opened = host.set_design(craft_dock::DesignId(1), "/nowhere/part.sc", "part", Vec::new()).expect("design.open");
+    until_answered(&mut host, &mut seen, opened, "design.open, minimised");
+    let changed = host.set_design(craft_dock::DesignId(1), "/nowhere/part.sc", "part", Vec::new()).expect("design.change");
+    until_answered(&mut host, &mut seen, changed, "design.change, minimised");
+
+    let back = host.dock().expect("undock.in");
+    until_within(ANSWER_LIMIT, "the guest back in the panel", || {
+        let events = pump(&mut host);
+        events.into_iter().find_map(|event| match event {
+            HostEvent::Docked { req, result } if req == back => Some(result),
+            HostEvent::Exited(reason) => panic!("guest exited: {reason}"),
+            _ => None,
+        })
+    })
+    .expect("docked back");
+    close(&mut host);
 }

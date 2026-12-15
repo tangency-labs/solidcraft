@@ -184,6 +184,13 @@ path = "tests/integration.rs"
 name = "docked_agents"
 path = "tests/docked_agents.rs"
 
+# Its own harness: the docked app it starts again moves into a window, whose event loop must be
+# made on the main thread.
+[[test]]
+name = "undock"
+path = "tests/undock.rs"
+harness = false
+
 [[bench]]
 name = "ui_modules"
 harness = false
