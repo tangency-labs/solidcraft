@@ -94,7 +94,7 @@ pub fn strokes(
         Shape::Line => vec![vec![frame.at(0.0, 0.0), frame.at(s, t)]],
         Shape::Arrow => {
             let length = det::hypot(s, t);
-            if !(length >= LEAST_SPACING) {
+            if too_short(length) {
                 return Err(ShapeError::NoSize);
             }
             let (along_s, along_t) = (s / length, t / length);
@@ -121,9 +121,8 @@ pub fn strokes(
                 frame.at(s, t),
                 frame.at(0.0, t),
             ];
-            (0..4)
-                .map(|i| vec![corners[i], corners[(i + 1) % 4]])
-                .collect()
+            let [a, b, c, d] = corners;
+            vec![vec![a, b], vec![b, c], vec![c, d], vec![d, a]]
         }
         Shape::Ellipse => {
             let (half_s, half_t) = (s * 0.5, t * 0.5);
@@ -224,6 +223,11 @@ fn in_range(p: Vec3) -> bool {
         .all(|c| c.is_finite() && c.abs() < MAX_COORD)
 }
 
+/// Whether a length is under [`LEAST_SPACING`]; a NaN length is too short as well.
+fn too_short(length: f64) -> bool {
+    length.is_nan() || length < LEAST_SPACING
+}
+
 /// The sketch's rules for a drawn 3D curve, on every stroke.
 fn check(strokes: &[Vec<Vec3>]) -> Result<(), ShapeError> {
     for stroke in strokes {
@@ -231,9 +235,10 @@ fn check(strokes: &[Vec<Vec3>]) -> Result<(), ShapeError> {
             return Err(ShapeError::OutOfRange);
         }
         if stroke.len() < 2
-            || stroke
-                .windows(2)
-                .any(|w| !(w[0].dist(w[1]) >= LEAST_SPACING))
+            || stroke.windows(2).any(|w| match w {
+                [a, b] => too_short(a.dist(*b)),
+                _ => true,
+            })
         {
             return Err(ShapeError::NoSize);
         }
