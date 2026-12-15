@@ -2435,8 +2435,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 (*ratio, *offset) = current.and_then(|key| drafts.remove(&key)).unwrap_or_else(|| ("1".into(), "0".into()));
             }
             let scope = format!("{}_{}_{}_{}", *a, *ia, *b, *ib);
-            enter |= host
-                .show([Field::expr(&format!("ratio_{scope}"), "Ratio", ratio, ""), Field::expr(&format!("offset_{scope}"), "Offset", offset, "")]);
+            enter |= host.show([
+                Field::expr(&format!("ratio_{scope}"), "Ratio", ratio, ""),
+                Field::expr(&format!("offset_{scope}"), "ui.offset", offset, ""),
+            ]);
         }
         Asm::Coupling(f) => enter |= crate::dialogs_coupling::rows(app, host, f, inputs),
         Asm::Cam(f) => enter |= crate::dialogs_coupling::cam::rows(app, host, f, inputs),
