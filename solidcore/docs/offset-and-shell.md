@@ -839,9 +839,9 @@ ends, the piecewise merge can identify two corners on opposite sides of the cavi
 `piecewise_merge` stitches the inset directly if it has one planar patch per original face. It
 builds any missing UV trims on a private copy of the inset. Lifting the straight UV trims onto
 each plane gives a boundary hull.
-Each pair is disjoint at the body's tolerance or has one matching mated edge with the rest of each
-loop clear of the intersection. The stitch uses the certified copy and keeps the established edge
-ends when their separation exceeds its stitch tolerance.
+Each pair is disjoint at the body's tolerance or has one matching mated edge on the intersection
+to rounding, with the rest of each loop clear of it. The stitch uses the certified copy and keeps
+the established edge ends when their separation exceeds its stitch tolerance.
 
 **An opening the body passes through** (`offset_executive/past_opening.rs`). The open faces
 lie on one plane P, the body reaches past P only in faces that pass through it (or lie on the
