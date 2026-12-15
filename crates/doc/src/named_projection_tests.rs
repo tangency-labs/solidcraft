@@ -1871,6 +1871,16 @@ fn a_line_of_a_face_that_is_whole_again_is_only_the_one_that_was_alone_and_still
     assert_eq!(merged_line(&SectionLine { alone: false, ..saved.clone() }, &[line(a, b, up)]), None);
     // A line on the other side of the axis is not it.
     assert_eq!(merged_line(&saved, &[([Some(a.to_string()), Some(b.to_string())], Vec2::new(-1.0, 0.0), up)]), None);
+    // Two numbered faces of one kind are two faces, at the end that stayed and at the one that
+    // moved; a number gone, the face being whole again, is still that face.
+    let (a1, a2, c1, c2) = ("F1:side:a#1", "F1:side:a#2", "F3:side:c#1", "F3:side:c#2");
+    let numbered = SectionLine { inner: a1.into(), beside: vec![a1.into(), b.into(), c1.into()], ..saved.clone() };
+    assert_eq!(merged_line(&numbered, &[line(a1, b, up)]), Some(0));
+    assert_eq!(merged_line(&numbered, &[line(a, b, up)]), Some(0));
+    assert_eq!(merged_line(&numbered, &[line(a2, b, up)]), None);
+    assert_eq!(merged_line(&numbered, &[line(c1, b, up)]), Some(0));
+    assert_eq!(merged_line(&numbered, &[line(c, b, up)]), Some(0));
+    assert_eq!(merged_line(&numbered, &[line(c2, b, up)]), None);
 }
 
 /// One closed shared edge can cross the same generator twice, bounding an

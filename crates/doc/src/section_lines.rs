@@ -66,6 +66,18 @@ fn whole(name: &str) -> Option<FaceName> {
     Some(face)
 }
 
+/// Whether the neighbours `now` and `was` can be one face: cut from the same face, and not two
+/// different ones where both carry a number. One without a number may be any of them made whole.
+fn same_neighbour(now: &str, was: &str) -> bool {
+    let number = |name: &str| {
+        FaceName::parse(name).ok()?.suffixes.iter().rev().find_map(|s| match s {
+            Suffix::Numbered(k) => Some(*k),
+            _ => None,
+        })
+    };
+    whole(now).is_some_and(|now| Some(now) == whole(was)) && number(now).zip(number(was)).is_none_or(|(now, was)| now == was)
+}
+
 /// The name a neighbour is saved by: its own without a piece part, from exact history only.
 fn neighbour_name(name: &str, verified: bool) -> Neighbour {
     if !verified {
@@ -226,8 +238,7 @@ fn captured(st: &ModelState, plane: &Plane, sk: &Sketch, link: &str) -> Option<V
             (false, true) => Some(a as usize),
             _ => None,
         })
-        .filter(|&f| names.verified(f))
-        .filter_map(|f| Some(whole(names.faces.get(f)?)?.to_string()))
+        .filter_map(|f| neighbour_name(names.faces.get(f)?, names.verified(f)))
         .collect();
     // The lines of all the pieces of the face, for whether a line was alone on its side.
     let pieces: Vec<u32> = (0u32..).zip(names.faces.iter()).filter(|(_, found)| whole(found).as_ref() == Some(&wanted)).map(|(i, _)| i).collect();
@@ -377,7 +388,7 @@ pub(crate) fn merged_line(saved: &SectionLine, today: &[Merged]) -> Option<usize
     if !saved.alone || on_side.next().is_some() {
         return None;
     }
-    let same = |now: &Neighbour, was: &str| now.as_deref().and_then(whole).is_some_and(|now| Some(now) == whole(was));
+    let same = |now: &Neighbour, was: &str| now.as_deref().is_some_and(|now| same_neighbour(now, was));
     let [first, second] = between;
     let mut kept = [false; 2];
     for (end, was) in [(0, &saved.inner), (1, &saved.outer)] {
@@ -396,9 +407,7 @@ pub(crate) fn merged_line(saved: &SectionLine, today: &[Merged]) -> Option<usize
             return None;
         }
     }
-    let changed_beside = between.iter().zip(kept).all(|(now, kept)| {
-        kept || now.as_deref().and_then(whole).is_some_and(|now| saved.beside.iter().any(|was| whole(was).as_ref() == Some(&now)))
-    });
+    let changed_beside = between.iter().zip(kept).all(|(now, kept)| kept || saved.beside.iter().any(|was| same(now, was)));
     (kept.contains(&true) && changed_beside).then_some(index)
 }
 
