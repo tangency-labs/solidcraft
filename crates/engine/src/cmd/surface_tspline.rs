@@ -44,14 +44,14 @@ pub static COMMANDS: &[CommandSpec] = &[
             "feature: id|name of a T-spline Surface; points: [[x,y,z]] world points, each picking the control point nearest it; by?: [dx,dy,dz] mm, one move for every picked point; to?: [[x,y,z]] one world point per pick, where it goes (give `by` or `to`). The grid does not change.",
         ),
     CommandSpec::new("surface.tspline.split", "Split T-spline Squares", crate::checked!("surface.tspline.split", split))
-        .icon("surface_tspline")
+        .icon("surface_tspline_split")
         .contract(&SQUARES)
         .output(output_schema_for::<TsplineEdited>)
         .params(
             "feature: id|name of a T-spline Surface; squares: [[s, t]] parameter points, each inside a grid square to split in four (grid line k of a new grid has knot value k, so square (i, j) holds [i + 0.5, j + 0.5]). A cross goes in each square and nowhere else: the new points sit on the cage, halfway along the square's sides and at its middle, and no other point moves. The surface changes near the split, its outline included.",
         ),
     CommandSpec::new("surface.tspline.merge", "Merge T-spline Squares", crate::checked!("surface.tspline.merge", merge))
-        .icon("surface_tspline")
+        .icon("surface_tspline_merge")
         .contract(&SQUARES)
         .output(output_schema_for::<TsplineEdited>)
         .params(

@@ -389,8 +389,8 @@ pub(crate) fn menu_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     let Some(e) = app.dialog.as_ref().and_then(edit) else { return Vec::new() };
     use crate::context_menu::{act, cmd};
     vec![
-        act("ui.tsplineSplit", tr!(app, "ui.tspline.split_four"), "surface_tspline").on(!e.squares.is_empty()),
-        act("ui.tsplineMerge", tr!(app, "ui.tspline.merge"), "surface_tspline").on(e.squares.len() >= 2),
+        act("ui.tsplineSplit", tr!(app, "ui.tspline.split_four"), "surface_tspline_split").on(!e.squares.is_empty()),
+        act("ui.tsplineMerge", tr!(app, "ui.tspline.merge"), "surface_tspline_merge").on(e.squares.len() >= 2),
         crate::ui_kit::Item::sep(),
         act("ui.tsplineFinish", tr!(app, "ui.tspline.finish"), "finish").key("Enter"),
         act("ui.tsplineCancel", tr!(app, "ui.tspline.cancel"), "close").key("Esc"),

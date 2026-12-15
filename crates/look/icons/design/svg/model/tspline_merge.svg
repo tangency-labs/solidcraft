@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Merge T-spline squares</title>
+  <path d="M13 4L13 13" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M13 51L13 60" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M4 13L13 13" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M51 13L60 13" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M51 4L51 13" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M51 51L51 60" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M4 51L13 51" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M51 51L60 51" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 19L32 45" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="3 5"/>
+  <path d="M19 32L45 32" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="3 5"/>
+  <path d="M13 13L51 13L51 51L13 51Z" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="13" cy="13" r="4.8" fill="#ffffff"/>
+  <circle cx="13" cy="13" r="3.4" fill="#236ead"/>
+  <circle cx="51" cy="13" r="4.8" fill="#ffffff"/>
+  <circle cx="51" cy="13" r="3.4" fill="#236ead"/>
+  <circle cx="13" cy="51" r="4.8" fill="#ffffff"/>
+  <circle cx="13" cy="51" r="3.4" fill="#236ead"/>
+  <circle cx="51" cy="51" r="4.8" fill="#ffffff"/>
+  <circle cx="51" cy="51" r="3.4" fill="#236ead"/>
+</svg>
