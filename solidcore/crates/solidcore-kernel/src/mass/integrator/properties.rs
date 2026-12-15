@@ -79,6 +79,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
+use crate::geom::matrix::Matrix;
 use crate::geom::tol::are_same;
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -87,6 +88,8 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions, LazyBrep};
 use crate::surface::surface::Surface;
+use crate::topology::brep::mirror::transform_matrix;
+use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::transform;
 use crate::topology::face::p2::{
     surface_knots_inside, trim_curve_breaks, OdeIsoCurveLength, PrecisePropertyLayout, PPF_ALL,
@@ -2989,6 +2992,192 @@ fn summands_beside(
 }
 
 /// [`brep_properties_in_box`], recording its summands on `terms` when given.
+/// Not upstream (#33013): how many times the volume the face summands' volumes may add up to,
+/// by magnitude, before [`properties_in_box`] measures the body again turned
+/// ([`cancelling_turn`]). Each summand is integrated to a share of its own size, so a volume
+/// that is a small difference of large summands keeps their error: a body thin along a
+/// direction off z, a ring 0.001 wide and 30000 across turned off its axis, came out 5%
+/// small, and thinner ones negative.
+const CANCELLING: f64 = 100.0;
+
+/// Not upstream (#33013): a rotation, by its rows, that a body is measured turned by.
+/// Upstream integrates the volume along z (the integrand `z n_z`), whose summands on a body
+/// thin along another direction are its extent times its area, far above its volume, which
+/// is their small difference; along the direction it is thin in they are of the size of the
+/// volume. The body itself is turned, not each point the integrals evaluate: a point of a
+/// body 30000 across carries a rounding of about 3e-12 in every coordinate, which along a
+/// ring 0.001 deep is noise the faces' large Green's-theorem terms magnify a millionfold;
+/// turned control points are one fixed perturbation of the body, which they do not.
+/// Rotations keep the volume and the area; the moments come back by [`Turn::back`].
+#[derive(Debug, Clone, Copy)]
+struct Turn([Vec3; 3]);
+
+impl Turn {
+    /// The world's vector of `v`, a vector of this frame.
+    fn vector_back(self, v: Vec3) -> Vec3 {
+        let [r0, r1, r2] = self.0;
+        r0 * v.x + r1 * v.y + r2 * v.z
+    }
+
+    /// The world's second moments of the frame's, given as their `(xx, yy, zz)` and
+    /// `(yz, zx, xy)`: `R^T T R` for the rows `r_k` of `R`, the sum of `r_k (T r)_k^T`.
+    fn tensor_back(self, diag: Vec3, off: Vec3) -> (Vec3, Vec3) {
+        let [r0, r1, r2] = self.0;
+        let u0 = r0 * diag.x + r1 * off.z + r2 * off.y;
+        let u1 = r0 * off.z + r1 * diag.y + r2 * off.x;
+        let u2 = r0 * off.y + r1 * off.x + r2 * diag.z;
+        let diag = Vec3::new(
+            r0.x * u0.x + r1.x * u1.x + r2.x * u2.x,
+            r0.y * u0.y + r1.y * u1.y + r2.y * u2.y,
+            r0.z * u0.z + r1.z * u1.z + r2.z * u2.z,
+        );
+        let off = Vec3::new(
+            r0.y * u0.z + r1.y * u1.z + r2.y * u2.z,
+            r0.z * u0.x + r1.z * u1.x + r2.z * u2.x,
+            r0.x * u0.y + r1.x * u1.y + r2.x * u2.y,
+        );
+        (diag, off)
+    }
+
+    /// `p`, measured on the body turned about the origin, in the world's frame: its area
+    /// and volume groups' first moments, second moments, products and axial moments
+    /// turned back.
+    fn back(self, p: &PreciseProperties) -> PreciseProperties {
+        let mut out = p.clone();
+        let [m0, m1, m2, m3, m4, m5, m6, m7] = &mut out.moments;
+        for (first, diag, off, axial) in [(m0, m1, m2, m3), (m4, m5, m6, m7)] {
+            *first = self.vector_back(*first);
+            let (d, o) = self.tensor_back(*diag, *off);
+            *diag = d;
+            *off = o;
+            *axial = Vec3::new(d.y + d.z, d.x + d.z, d.x + d.y);
+        }
+        out
+    }
+
+    /// The affine matrix ([`transform_matrix`]'s rows: the images of x, y and z, then the
+    /// translation) of this rotation about `origin`.
+    fn about(self, origin: Point3) -> [[f64; 4]; 4] {
+        let [r0, r1, r2] = self.0;
+        let o = origin - Point3::ZERO;
+        let t = o - Vec3::new(r0.dot(o), r1.dot(o), r2.dot(o));
+        [
+            [r0.x, r1.x, r2.x, 0.0],
+            [r0.y, r1.y, r2.y, 0.0],
+            [r0.z, r1.z, r2.z, 0.0],
+            [t.x, t.y, t.z, 1.0],
+        ]
+    }
+}
+
+/// Not upstream (#33013): the rotation [`properties_in_box`] measures the body again turned
+/// by, for a `total` whose face summands' volumes add up, by magnitude, to `spread`: `None`
+/// unless that is over [`CANCELLING`] times the volume. It turns to z the direction the
+/// faces' area is least spread along (the smallest principal axis of the area's second
+/// moments about its centroid, which no cancellation spoils), the one a thin body is thin
+/// in, taken as the face direction in `axes` it is closest to where one is within `SNAP`:
+/// the moments, integrated to a share of the box's size, leave that direction off by about
+/// 1e-10 on a ring 30000 across, and its summands turned by it the size of that times its
+/// extent. `None` where that direction is z already, or where it cannot be found.
+fn cancelling_turn(total: &PreciseProperties, spread: f64, axes: &[Vec3]) -> Option<Turn> {
+    // (1 - cos of the angle, about 1.4e-3 rad, within which a face direction is taken)
+    const SNAP: f64 = 1e-6;
+    let cancels = spread > CANCELLING * total.volume.abs();
+    if !cancels || total.area.is_nan() || total.area <= 0.0 {
+        return None;
+    }
+    let [m0, m1, m2, ..] = total.moments;
+    let a = total.area;
+    let c = m0 * (1.0 / a);
+    let (xx, yy, zz) = (
+        m1.x / a - c.x * c.x,
+        m1.y / a - c.y * c.y,
+        m1.z / a - c.z * c.z,
+    );
+    let (yz, zx, xy) = (
+        m2.x / a - c.y * c.z,
+        m2.y / a - c.z * c.x,
+        m2.z / a - c.x * c.y,
+    );
+    let mut spread_of_area =
+        Matrix::from_row_major(3, 3, vec![xx, xy, zx, xy, yy, yz, zx, yz, zz]).ok()?;
+    // (eigenvalues ascending)
+    let (_, [least, ..]) = spread_of_area.compute_3x3_eigen_vectors().ok()?;
+    let mut thin = least.unitize().ok()?;
+    if let Some(exact) = axes
+        .iter()
+        .filter_map(|a| a.unitize().ok())
+        .map(|a| if a.dot(thin) < 0.0 { -a } else { a })
+        .max_by(|a, b| a.dot(thin).total_cmp(&b.dot(thin)))
+    {
+        if exact.dot(thin) > 1.0 - SNAP {
+            thin = exact;
+        }
+    }
+    if !(thin.x.is_finite() && thin.y.is_finite() && thin.z.is_finite())
+        || thin.z.abs() > 1.0 - EFF_ZERO
+    {
+        return None;
+    }
+    // (a world axis well off `thin`: the one it has least of)
+    let (ax, ay, az) = (thin.x.abs(), thin.y.abs(), thin.z.abs());
+    let off = if ax <= ay && ax <= az {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else if ay <= az {
+        Vec3::new(0.0, 1.0, 0.0)
+    } else {
+        Vec3::new(0.0, 0.0, 1.0)
+    };
+    let e0 = off.cross(thin).unitize().ok()?;
+    Some(Turn([e0, thin.cross(e0), thin]))
+}
+
+/// The exact directions of the faces' surfaces: planes' normals, and the axes of cones,
+/// cylinders and surfaces of revolution ([`cancelling_turn`]).
+fn face_axes(b: &Brep) -> Result<Vec<Vec3>> {
+    use crate::surface::surface::SurfaceKind;
+    let mut axes = Vec::new();
+    for f in faces(b)? {
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        match surface.kind() {
+            SurfaceKind::Plane(p) => axes.push(p.position().z_axis()),
+            SurfaceKind::Cone(c) => axes.push(c.rev().position().z_axis()),
+            SurfaceKind::SurfOfRevolution(r) => axes.push(r.position().z_axis()),
+            _ => {}
+        }
+    }
+    Ok(axes)
+}
+
+/// Whether `b` can be measured turned ([`turned_pass`]): no face, edge or vertex has a mass
+/// attribute (its copy's entities are new, and the attributes are taken by entity), and no
+/// vertex is a shell vertex (whose ball is taken about the world's origin).
+fn turnable(b: &Brep, attributes: &PropertyAttributes<'_>) -> Result<bool> {
+    for f in faces(b)? {
+        if attributes.has_mass(EntityRef::Face(f)) {
+            return Ok(false);
+        }
+    }
+    for e in edges(b)? {
+        if attributes.has_mass(EntityRef::Edge(e)) {
+            return Ok(false);
+        }
+    }
+    for v in vertices(b)? {
+        if attributes.has_mass(EntityRef::Vertex(v)) || vertex::is_shell_vertex(b, v)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The properties of the body in `bbox` about `origin` ([`brep_properties_in_box`]), its
+/// summands recorded on `terms`. Not upstream (#33013): where its face summands' volumes
+/// cancel ([`cancelling_turn`]), the body is measured again on a copy turned so it is thin
+/// along z ([`turned_pass`]), and that measure, turned back, is kept where its summands
+/// cancel less.
 #[allow(clippy::too_many_arguments)] // brep_properties_in_box's inputs and the record
 fn properties_in_box(
     k: &Kernel,
@@ -2998,8 +3187,100 @@ fn properties_in_box(
     behavior: MassPropertyBehavior,
     attributes: &PropertyAttributes<'_>,
     bbox: &Extent3d,
-    mut terms: Option<&mut Vec<PreciseProperties>>,
+    terms: Option<&mut Vec<PreciseProperties>>,
 ) -> Result<PreciseProperties> {
+    let mut first = terms.as_ref().map(|_| Vec::new());
+    let (total, spread) = properties_pass(
+        k,
+        b,
+        accuracy,
+        origin,
+        behavior,
+        attributes,
+        bbox,
+        first.as_mut(),
+    )?;
+    let mut kept = (total, first);
+    let turn = if spread > CANCELLING * kept.0.volume.abs() && turnable(b, attributes)? {
+        cancelling_turn(&kept.0, spread, &face_axes(b)?)
+    } else {
+        None
+    };
+    if let Some(turn) = turn {
+        let mut second = terms.as_ref().map(|_| Vec::new());
+        match turned_pass(
+            k,
+            b,
+            turn,
+            accuracy,
+            origin,
+            behavior,
+            attributes,
+            bbox,
+            second.as_mut(),
+        ) {
+            Ok((turned, turned_spread)) if turned_spread < spread => kept = (turned, second),
+            Err(e) if e.is_cancelled() => return Err(e),
+            // (a turn that fails, or whose summands cancel no less: the world's measure)
+            Ok(_) | Err(_) => {}
+        }
+    }
+    let (total, recorded) = kept;
+    if let (Some(terms), Some(recorded)) = (terms, recorded) {
+        terms.extend(recorded);
+    }
+    Ok(total)
+}
+
+/// [`properties_pass`] on a copy of `b` turned by `turn` about `origin` (on a kernel of its
+/// own, [`Kernel::metadata_view`]), the total and each summand turned back.
+#[allow(clippy::too_many_arguments)] // properties_pass' inputs and the turn
+fn turned_pass(
+    k: &Kernel,
+    b: &Brep,
+    turn: Turn,
+    accuracy: f64,
+    origin: Point3,
+    behavior: MassPropertyBehavior,
+    attributes: &PropertyAttributes<'_>,
+    bbox: &Extent3d,
+    terms: Option<&mut Vec<PreciseProperties>>,
+) -> Result<(PreciseProperties, f64)> {
+    let mut wk = k.metadata_view(&k.context);
+    let mut copy = brep_copy(&mut wk, b)?;
+    transform_matrix(&mut wk, &mut copy, &turn.about(origin), false)?;
+    let mut recorded = terms.as_ref().map(|_| Vec::new());
+    // (the box sets only the error scales, by its size, which the turn keeps)
+    let (total, spread) = properties_pass(
+        k,
+        &mut QueryTopology::Mutable((&mut copy).into()),
+        accuracy,
+        origin,
+        behavior,
+        attributes,
+        bbox,
+        recorded.as_mut(),
+    )?;
+    if let (Some(terms), Some(recorded)) = (terms, recorded) {
+        terms.extend(recorded.iter().map(|t| turn.back(t)));
+    }
+    Ok((turn.back(&total), spread))
+}
+
+/// One measure of the body ([`properties_in_box`]): the total and its face summands'
+/// volumes added by magnitude.
+#[allow(clippy::too_many_arguments)] // brep_properties_in_box's inputs and the record
+fn properties_pass(
+    k: &Kernel,
+    b: &mut QueryTopology<'_>,
+    accuracy: f64,
+    origin: Point3,
+    behavior: MassPropertyBehavior,
+    attributes: &PropertyAttributes<'_>,
+    bbox: &Extent3d,
+    mut terms: Option<&mut Vec<PreciseProperties>>,
+) -> Result<(PreciseProperties, f64)> {
+    let mut spread = 0.0;
     let size = bbox.size();
     let estimated = size.z.max(size.x.max(size.y));
     let estimated = estimated * estimated / 100.0;
@@ -3026,6 +3307,9 @@ fn properties_in_box(
             face_summands(k, b, f, mass, behavior, accuracy, origin, estimated)?
         };
         for summand in &summands {
+            let mut alone = PreciseProperties::default();
+            summand.add_to(&mut alone);
+            spread += alone.volume.abs();
             summand.add_to(&mut total);
             record(&mut terms, |t| summand.add_to(t));
         }
@@ -3087,7 +3371,7 @@ fn properties_in_box(
         m7.y += volume * mass.x * (p.x * p.x + p.z * p.z);
         m7.z += volume * mass.x * (p.x * p.x + p.y * p.y);
     }
-    Ok(total)
+    Ok((total, spread))
 }
 /// `SmApiEdgeComputeLength` (the curve's virtual Length). The edge's curve is owned by
 /// the edge, so its zone tolerance (`SmTol::GetZoneTol3d(pCurve)`) is the edge's.
