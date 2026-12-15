@@ -419,6 +419,28 @@ pub enum DimensionKind {
 }
 
 impl DimensionKind {
+    /// The direction it measures along, for a kind that has one.
+    #[must_use]
+    pub fn direction(&self) -> Option<LinearDirection> {
+        match self {
+            DimensionKind::Linear { direction, .. }
+            | DimensionKind::Length { direction, .. }
+            | DimensionKind::Chain { direction, .. }
+            | DimensionKind::Baseline { direction, .. }
+            | DimensionKind::Ordinate { direction, .. }
+            | DimensionKind::Silhouettes { direction, .. }
+            | DimensionKind::Faces { direction, .. } => Some(*direction),
+            _ => None,
+        }
+    }
+
+    /// Whether one of its points is the outermost point of a circle or an arc (#28247), which is
+    /// found along its direction.
+    #[must_use]
+    pub fn ends_at_an_outermost_point(&self) -> bool {
+        self.references().iter().any(|r| matches!(r, Reference::Point(point) if point.extreme.is_some()))
+    }
+
     /// Each model reference it measures, in its order: the one list of them that what reads a
     /// dimension's references goes through.
     pub fn references(&self) -> Vec<Reference<'_>> {
@@ -1468,17 +1490,18 @@ impl Document {
         drawn: impl Fn(&str) -> bool,
         along: Option<Vec3>,
     ) -> Result<ModelPoint> {
-        match (self.corner_reference_drawn(model, pick, path, drawn), pick, along) {
-            (Err(why), CornerPick::Point(at), Some(along)) => self.extreme_at(model, *at, path, along).ok_or(why),
+        match (self.corner_reference_drawn(model, pick, path, &drawn), pick, along) {
+            (Err(why), CornerPick::Point(at), Some(along)) => self.extreme_at(model, *at, path, &drawn, along).ok_or(why),
             (found, _, _) => found,
         }
     }
 
     /// The outermost point of the one circle or arc edge `at` lies on, least far or farthest along
-    /// `along`, when `at` is that point: as a dimension saves it.
-    fn extreme_at(&self, model: &Model, at: Vec3, path: &[u64], along: Vec3) -> Option<ModelPoint> {
+    /// `along`, when `at` is that point: as a dimension saves it. Edges of bodies `drawn` turns
+    /// away are set aside when an edge of a drawn body is there too, as a corner's are (#25952).
+    fn extreme_at(&self, model: &Model, at: Vec3, path: &[u64], drawn: impl Fn(&str) -> bool, along: Vec3) -> Option<ModelPoint> {
         let mut picker = Picker::new(self, model, path);
-        let (body, edge) = picker.edge(&EdgePick::Point(at)).ok()?;
+        let (body, edge) = picker.edge_drawn(&EdgePick::Point(at), drawn).ok()?;
         let (body, origin_feature, edges) = picker.names(body, &[edge]).ok()?;
         let mut lookup = Lookup::new(self, model);
         [Extreme::Low, Extreme::High].into_iter().find_map(|side| {
@@ -2350,7 +2373,7 @@ impl<'a> Lookup<'a> {
     /// (or their pieces) share, or a centre.
     pub(super) fn corner(&mut self, point: &BodyPoint) -> std::result::Result<(Vec3, bool), Status> {
         if point.extreme.is_some() {
-            return self.extreme(point, Extreme::High, None);
+            return Err(Status::Unmeasurable("an outermost point is read along its dimension's direction, not as a corner".into()));
         }
         if point.centre {
             return self.centre(point);
@@ -2478,6 +2501,13 @@ impl<'a> Lookup<'a> {
         let b = self.state.bodies.get(found.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
         let back = mat_inverse(&found.frame).ok_or_else(|| Status::lost("its occurrence flattens it"))?;
         let way = apply_vector(&back, if side == Extreme::High { along } else { -along });
+        // Nearly along the axis, the outermost point would be set by rounding: refused as along it.
+        let along_axis = solidcraft_kernel::direction_cosine(Vec3::from(circle.axis).into(), way.into()).map(f64::abs);
+        if along_axis.is_none_or(|c| c > SAME_WAY) {
+            return Err(Status::Unmeasurable(format!(
+                "edge `{name}`'s circle is square to the direction measured: every point of it is as far along it"
+            )));
+        }
         let outermost = cad_geom::cylinder::circle_extreme(circle.center.into(), Vec3::from(circle.axis).into(), circle.radius, way.into())
             .ok_or_else(|| {
                 Status::Unmeasurable(format!("edge `{name}`'s circle is square to the direction measured: every point of it is as far along it"))
@@ -2798,6 +2828,15 @@ fn rim(b: &ModelBody, faces: &[usize]) -> Vec<usize> {
 const MAX_RIM_EDGES: usize = 128;
 /// Cuts closer than this round the contour (radians) are one.
 const SAME_ANGLE: f64 = 1e-9;
+
+/// The one edge of `on` that `pick` names, or why there isn't one.
+fn one_edge(pick: &EdgePick, on: &[(usize, usize)]) -> Result<(usize, usize)> {
+    match on {
+        [one] => Ok(*one),
+        [] => Err(DocError::Invalid(format!("no edge at {}", at(pick)))),
+        several => Err(DocError::Invalid(format!("{} is on {} edges: give a point inside one edge, or its body and index", at(pick), several.len()))),
+    }
+}
 
 /// A circle whose axis is within this (the sine of the angle) of square to the view is seen
 /// edge-on: its ellipse is then under a millionth of its diameter wide, which the Dimension tool's
@@ -3207,7 +3246,24 @@ impl<'a> Picker<'a> {
 
     /// The edge `pick` names: its body's index and its own.
     fn edge(&mut self, pick: &EdgePick) -> Result<(usize, usize)> {
-        let on: Vec<(usize, usize)> = match pick {
+        let on = self.edges_on(pick)?;
+        one_edge(pick, &on)
+    }
+
+    /// As [`Picker::edge`], with edges of bodies `drawn` turns away set aside when an edge of a
+    /// drawn body is at the pick too (#25952). When none there are drawn, every edge stays.
+    fn edge_drawn(&mut self, pick: &EdgePick, drawn: impl Fn(&str) -> bool) -> Result<(usize, usize)> {
+        let mut on = self.edges_on(pick)?;
+        let shown: Vec<_> = on.iter().filter(|(i, _)| self.state.bodies.get(*i).is_some_and(|b| drawn(&b.name))).copied().collect();
+        if !shown.is_empty() {
+            on = shown;
+        }
+        one_edge(pick, &on)
+    }
+
+    /// Every edge `pick` can name: each body's index and the edge's own.
+    fn edges_on(&mut self, pick: &EdgePick) -> Result<Vec<(usize, usize)>> {
+        Ok(match pick {
             EdgePick::Index { body, index } => {
                 let b = self.named(body, "edge")?;
                 let count = self.placed(b).map_or(0, Vec::len);
@@ -3232,14 +3288,7 @@ impl<'a> Picker<'a> {
                 }
                 if on.is_empty() { curved } else { on }
             }
-        };
-        match on.as_slice() {
-            [one] => Ok(*one),
-            [] => Err(DocError::Invalid(format!("no edge at {}", at(pick)))),
-            several => {
-                Err(DocError::Invalid(format!("{} is on {} edges: give a point inside one edge, or its body and index", at(pick), several.len())))
-            }
-        }
+        })
     }
 
     /// The one body called `body` that the path places here, for a pick of its `what` (edge or

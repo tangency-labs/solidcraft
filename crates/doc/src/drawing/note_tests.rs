@@ -162,6 +162,10 @@ fn the_notes_rules_are_kept_on_reading() {
     assert_eq!(refused(&d, |v| note(v, &on_edge)["anchor"]["edge"]["view"] = json!(nothing)), rule(&on_edge, &gone));
     let names = "a name in a reference is 1 to 512 bytes, without control characters";
     assert_eq!(refused(&d, |v| note(v, &on_edge)["anchor"]["edge"]["edge"]["body"] = json!("")), rule(&on_edge, names));
+    // A circle's or an arc's outermost point is only a dimension's, along its direction (#28247).
+    let outermost = json!([{"corner": {"body": "Bolt", "origin_feature": 4, "edges": ["a"], "extreme": "low"}}]);
+    let e = refused(&d, |v| note(v, &on_edge)["branches"] = outermost.clone());
+    assert!(e.contains("an outermost point of a circle or an arc is on a dimension measured horizontally"), "{e}");
     // Its text: some, 4096 bytes and no more, and only fields it can read.
     let content = |c: Value| refused(&d, |v| note(v, &on_view)["content"] = c);
     let words = |n: usize| json!([{"text": "x".repeat(n)}]);
