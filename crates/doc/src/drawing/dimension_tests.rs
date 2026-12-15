@@ -1148,6 +1148,18 @@ fn exact_face_dimensions_read_both_cylinder_silhouettes() {
 }
 
 #[test]
+fn exact_face_dimensions_keep_silhouettes_far_from_the_origin() {
+    let mut frame = crate::IDENTITY;
+    frame[3] = [1e12, 1e12, 0.0, 1.0];
+    let (doc, model, body) = dimension_cylinder(false, frame);
+    let basis = Plane::new(Vec3::ZERO, Vec3::new(0.28, 0.96, 0.0), Vec3::Z).unwrap();
+    let index = curved_of(&body).iter().position(|c| matches!(c, Some(Curved::Cylinder(_)))).unwrap();
+    let face = dimension_face(&doc, &model, index);
+    assert_eq!(doc.seen_cylinder(&model, &face, &basis).unwrap().on, [true; 2]);
+    assert!(body.cached_mesh().is_none(), "silhouette selection tessellated the body");
+}
+
+#[test]
 fn exact_face_dimensions_reach_the_extrema_of_round_planar_rims() {
     for frame in dimension_frames() {
         let (doc, model, body) = dimension_cylinder(false, frame);

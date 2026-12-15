@@ -671,8 +671,15 @@ impl Body {
         refused("face boundary ends")
     }
 
-    /// Whether a line that runs on the selected faces' surfaces also meets their trims.
-    pub fn line_meets_faces(&self, _faces: &[usize], _through: Vec3, _axis: Vec3, _plane_normal: Vec3, _tolerance: f64) -> Result<bool> {
+    /// Whether a cylinder generator reaches the selected trims.
+    pub fn cylinder_generator_meets_faces(
+        &self,
+        _faces: &[usize],
+        _through: Vec3,
+        _axis: Vec3,
+        _plane_normal: Vec3,
+        _tolerance: f64,
+    ) -> Result<bool> {
         refused("line on faces")
     }
 

@@ -2761,11 +2761,11 @@ impl Body {
             .map_err(|why| ops_failure("face boundary ends", why))
     }
 
-    /// Whether a line that runs on the selected faces' surfaces also meets their trims.
-    pub fn line_meets_faces(&self, faces: &[usize], through: Vec3, axis: Vec3, plane_normal: Vec3, tolerance: f64) -> Result<bool> {
+    /// Whether a cylinder generator reaches the selected trims. The plane contains the generator and cylinder axis.
+    pub fn cylinder_generator_meets_faces(&self, faces: &[usize], through: Vec3, axis: Vec3, plane_normal: Vec3, tolerance: f64) -> Result<bool> {
         let form = self.ops_body_result("line on faces", || KernelError::Invalid("line on faces needs an exact body".into()))?;
         let (body, order) = &*form;
-        body.line_meets_faces(order, faces, through.into(), axis.into(), plane_normal.into(), tolerance)
+        body.cylinder_generator_meets_faces(order, faces, through.into(), axis.into(), plane_normal.into(), tolerance)
             .map_err(|why| ops_failure("line on faces", why))
     }
 

@@ -2180,10 +2180,12 @@ impl Body {
         read_body("face_boundary_ends", self, |k, b| {
             let mut edges = std::collections::BTreeSet::new();
             for f in faces {
+                k.check_cancelled("face_boundary_ends")?;
                 edges.extend(q::face_get_boundary_loops(b, f)?.edges);
             }
             let mut span: Option<[Point3; 2]> = None;
             for e in edges {
+                k.check_cancelled("face_boundary_ends")?;
                 let edge = b.edge(e)?;
                 let Some(curve) = edge.curve.as_ref() else {
                     return Ok(Err(Error::Unsupported("a face trim has no curve")));
@@ -2201,14 +2203,16 @@ impl Body {
         })?
     }
 
-    /// Whether a line on the surfaces of `faces` reaches their trimmed area.
-    /// The line runs through `through` along `axis` in the plane normal to `plane_normal`.
+    /// Whether a generator on the common cylinder of `faces` reaches their trimmed area.
+    /// The generator runs through `through` along `axis`; the plane normal to `plane_normal`
+    /// contains both the generator and the cylinder's axis, so it meets the cylinder in two
+    /// parallel generators. Any rim stretch in that plane is on one of those two generators.
     /// Intersect the rims before classifying each interval, so short or disconnected stretches
     /// are included without looking for them at regular sample points.
     ///
     /// # Errors
     /// Invalid line or plane geometry, or a refused trim intersection or classification.
-    pub fn line_meets_faces(
+    pub fn cylinder_generator_meets_faces(
         &self,
         order: &Order,
         faces: &[usize],

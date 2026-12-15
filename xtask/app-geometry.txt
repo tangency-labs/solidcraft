@@ -61,7 +61,6 @@ crates/doc/src/drawing/dimension.rs:Lookup::faces components=3
 crates/doc/src/drawing/dimension.rs:Lookup::line dot=2
 crates/doc/src/drawing/dimension.rs:Lookup::on_cylinder normalized=1
 crates/doc/src/drawing/dimension.rs:Lookup::on_plane normalized=1
-crates/doc/src/drawing/dimension.rs:OnCylinder::covers cross=1
 crates/doc/src/drawing/dimension.rs:OnPlane::ends cross=1
 crates/doc/src/drawing/dimension.rs:as_circle components=1,cross=3,dot=1,normalized=1
 crates/doc/src/drawing/dimension.rs:as_line normalized=1
