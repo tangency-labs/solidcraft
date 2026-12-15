@@ -1480,12 +1480,12 @@ impl SavedModel {
                 blend_edges: decode(field("blend_edges")?).map_err(invalid)?,
                 fitted: decode(field("fitted")?).map_err(invalid)?,
                 tapered: decode(field("tapered")?).map_err(invalid)?,
-                // Older saved models have none: their patterns left no body out.
                 // Older saved models have none: they are not adopted (`move_records`), so they rebuild.
                 moved: match s.get("moved") {
                     Some(v) => decode(v).map_err(invalid)?,
                     None => BTreeMap::new(),
                 },
+                // Older saved models have none: their patterns left no body out.
                 pattern_left_out: match s.get("pattern_left_out") {
                     Some(v) => decode(v).map_err(invalid)?,
                     None => BTreeMap::new(),

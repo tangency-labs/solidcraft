@@ -4976,7 +4976,9 @@ fn finish_pattern(
             FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Circular { .. }, .. } => CIRCULAR_PATTERN,
             _ => PATH_PATTERN,
         };
-        normalize_pattern_exclusions(s, &mut kind, s.active_component, &s.model.state(), previous, command, true, None)?;
+        // an edited Pattern's Moves end at its own place in the timeline, as replay's do
+        let copier = s.redefining.and_then(|id| s.doc.feature_index(id));
+        normalize_pattern_exclusions(s, &mut kind, s.active_component, &s.model.state(), previous, command, true, copier)?;
         let mut reply = add_copy_of_features(s, p, kind, &sources, "pattern", false)?;
         if let Some(template) = body_name_template {
             reply["body_name_template"] = json!(template);

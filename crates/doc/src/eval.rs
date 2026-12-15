@@ -18215,23 +18215,33 @@ fn hole_spots_before_moves<'a>(
     Ok((spots, dir))
 }
 
+/// The carry of `src`'s copies (`carried`, from [`moves_since`]), moving them once: a Cylinder
+/// or Cone placed by reference edges is rebuilt where its edges are now, so its base is first
+/// taken back to where the Moves found it ([`referenced_base_back`]). Replay and the pattern
+/// seed take it alike (#32379 review).
+fn carried_once(vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature, carried: Option<Mat>) -> Option<Mat> {
+    let c = carried?;
+    Some(referenced_base_back(vals, st, src, &c).map_or(c, |back| crate::mat_mul(&c, &back)))
+}
+
 /// A Cylinder or Cone placed by reference edges is rebuilt where its edges are now, so the Moves
 /// of `carried` already took its base there: the shift that takes the rebuilt base back to where
 /// they found it, so that the carry moves it once, and turns its drawn axis as it turns any other
-/// copy (#32379 review). `None` for any other source.
-fn referenced_base_back(vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature, carried: &Mat) -> Result<Option<Mat>> {
+/// copy (#32379 review). `None` for any other source, and where its edges are not found now: its
+/// copy is then built from the model before it ran, where its edges are as drawn.
+fn referenced_base_back(vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature, carried: &Mat) -> Option<Mat> {
     let (FeatureKind::Cylinder { base, axis, references, .. } | FeatureKind::Cone { base, axis, references, .. }) = &src.kind else {
-        return Ok(None);
+        return None;
     };
     if references.is_empty() {
-        return Ok(None);
+        return None;
     }
-    let Some(undo) = crate::mat_inverse(carried) else { return Ok(None) };
-    let now = cylinder_base(vals, st, src, base, direction(vals, axis, "axis")?)?;
+    let undo = crate::mat_inverse(carried)?;
+    let now = cylinder_base(vals, st, src, base, direction(vals, axis, "axis").ok()?).ok()?;
     let shift = crate::apply_point(&undo, now) - now;
     let mut back = crate::IDENTITY;
     back[3] = [shift.x, shift.y, shift.z, 1.0];
-    Ok(Some(back))
+    Some(back)
 }
 
 fn hole_references(f: &Feature) -> &[crate::HoleReference] {
@@ -24144,7 +24154,7 @@ fn pattern_seed_center(
             }
             // Where the Moves after it carried it, as its copies are (#32379 review): a seed
             // drawn at X = 20 and moved by -50 is measured from X = -30.
-            let carry = moves_since(doc, st, src, component, copier);
+            let carry = carried_once(vals, st, src, moves_since(doc, st, src, component, copier));
             let mut seed = solidcraft_geom::Aabb3::EMPTY;
             if matches!(src.kind, FeatureKind::Hole { .. }) {
                 // each spot where the Moves took it: the image of their box under a rotation
@@ -26226,6 +26236,28 @@ impl PatternScope {
 /// The active placements of a source, and the total including whole skipped placements.
 type FeatureCopies<'a> = (&'a Feature, Vec<PatternPlacement>, usize);
 
+/// The features a pattern or mirror copies, in the order it makes them: timeline order, whatever
+/// order they were picked in, a pattern's or mirror's own too, since a chamfer picked before the
+/// hole it blends would otherwise find no edge to copy. A sketch picked with the features built
+/// from it is carried along by them, not copied itself (#24969): it is left out. A pick of
+/// sketches alone is refused, saying what copies it instead (#26200): a later feature can only
+/// be built on a sketch of its own.
+fn copy_order(doc: &Document, features: &[FeatureId]) -> Result<Vec<FeatureId>> {
+    let mut features = features.to_vec();
+    features.sort_by_cached_key(|id| doc.features.iter().position(|x| x.id == id.0).unwrap_or(usize::MAX));
+    features.dedup();
+    let sketch = |id: &FeatureId| doc.feature(id.0).filter(|x| matches!(x.kind, FeatureKind::Sketch { .. }));
+    if features.iter().any(|id| sketch(id).is_none()) {
+        features.retain(|id| sketch(id).is_none());
+    } else if let Some(f) = features.first().and_then(sketch) {
+        return Err(DocError::Invalid(format!(
+            "{} is a sketch, which a mirror or pattern cannot copy: pick the features built from it (such as its extrude), or repeat its curves with the sketch's own Mirror or Pattern",
+            f.name
+        )));
+    }
+    Ok(features)
+}
+
 /// The sources a pattern or mirror in component `own` copies, each with its copies' transforms
 /// in `own`'s frame and its first instance. `copier`: the pattern's or mirror's timeline index,
 /// which ends the stretch whose Moves and body transfers its sources' copies follow (#32379);
@@ -26258,24 +26290,7 @@ fn copy_plan<'a>(
         within: Option<usize>,
         top: Option<usize>,
     ) -> Result<()> {
-        // The copies are made in timeline order, whatever order the features were picked in, a
-        // pattern's or mirror's own too: a chamfer picked before the hole it blends would
-        // otherwise find no edge to copy.
-        let mut features = features.to_vec();
-        features.sort_by_cached_key(|id| doc.features.iter().position(|x| x.id == id.0).unwrap_or(usize::MAX));
-        features.dedup();
-        // A sketch picked with the features built from it is carried along by them, not copied
-        // itself (#24969): it is left out. A pick of sketches alone is refused, saying what copies
-        // it instead (#26200): a later feature can only be built on a sketch of its own.
-        let sketch = |id: &FeatureId| doc.feature(id.0).filter(|x| matches!(x.kind, FeatureKind::Sketch { .. }));
-        if features.iter().any(|id| sketch(id).is_none()) {
-            features.retain(|id| sketch(id).is_none());
-        } else if let Some(f) = features.first().and_then(sketch) {
-            return Err(DocError::Invalid(format!(
-                "{} is a sketch, which a mirror or pattern cannot copy: pick the features built from it (such as its extrude), or repeat its curves with the sketch's own Mirror or Pattern",
-                f.name
-            )));
-        }
+        let features = copy_order(doc, features)?;
         for id in &features {
             if doc.feature(id.0).is_some_and(|x| x.suppressed) {
                 continue;
@@ -26291,10 +26306,7 @@ fn copy_plan<'a>(
             } else {
                 moves_since(doc, st, src, own, within)
             };
-            let carried = match carried {
-                Some(c) => Some(referenced_base_back(vals, st, src, &c)?.map_or(c, |back| crate::mat_mul(&c, &back))),
-                None => None,
-            };
+            let carried = carried_once(vals, st, src, carried);
             let carry = |m: Mat| carried.map_or(m, |c| crate::mat_mul(&m, &c));
             let Some((inner, inner_mats, excluded)) = copied_features(doc, vals, st, src)? else {
                 if let Some(left) = remaining {
@@ -26329,17 +26341,29 @@ fn copy_plan<'a>(
             if count > MAX_INSTANCES || scopes.first().is_some_and(|s| s.next.saturating_add(count) > MAX_INSTANCES * MAX_NESTING) {
                 return Err(DocError::Invalid("too many pattern instances".into()));
             }
-            let moved: Vec<_> = mats
-                .iter()
-                .flat_map(|m| {
-                    inner_mats.iter().map(move |inner| {
-                        let mut steps = m.steps.clone();
-                        steps.extend_from_slice(&inner.steps);
-                        let transform = m.transform.as_ref().zip(inner.transform.as_ref()).map(|(a, b)| crate::mat_mul(&carry(*a), b));
-                        PatternSlot { transform, number: m.number, steps }
+            // Each inner source's copies are carried by the Moves of the bodies they act on
+            // after the inner copier (`copy_part_scope`): a new body's copy by its own Move, a
+            // cut's by its body's, and a source with no copies left sets nothing (#32379 review).
+            let index = doc.feature_index(src.id);
+            let parts = copy_order(doc, inner)?;
+            let mut carried_parts = Vec::with_capacity(parts.len());
+            for g in &parts {
+                let part = doc.feature(g.0).map(|g| copy_part_scope(doc, st, src, g)).unwrap_or_default();
+                carried_parts.push(index.and_then(|from| motion_of(doc, st, src, own, from, within, &part)));
+            }
+            let moved_by = |c: Option<Mat>| -> Vec<PatternSlot> {
+                let carry = |m: Mat| c.map_or(m, |c| crate::mat_mul(&m, &c));
+                mats.iter()
+                    .flat_map(|m| {
+                        inner_mats.iter().map(move |inner| {
+                            let mut steps = m.steps.clone();
+                            steps.extend_from_slice(&inner.steps);
+                            let transform = m.transform.as_ref().zip(inner.transform.as_ref()).map(|(a, b)| crate::mat_mul(&carry(*a), b));
+                            PatternSlot { transform, number: m.number, steps }
+                        })
                     })
-                })
-                .collect();
+                    .collect()
+            };
             let previous: Vec<_> = scopes
                 .iter_mut()
                 .map(|scope| {
@@ -26351,7 +26375,9 @@ fn copy_plan<'a>(
                 })
                 .collect();
             scopes.push(PatternScope::new(inner_mats.len(), excluded));
-            walk(doc, vals, st, own, inner, &moved, scopes, depth + 1, out, remaining, doc.feature_index(src.id), top)?;
+            for (g, c) in parts.iter().zip(carried_parts) {
+                walk(doc, vals, st, own, std::slice::from_ref(g), &moved_by(c), scopes, depth + 1, out, remaining, index, top)?;
+            }
             scopes.pop();
             for (scope, (first, width)) in scopes.iter_mut().zip(previous) {
                 scope.first = first;
@@ -27579,6 +27605,26 @@ fn copied_scope(doc: &Document, st: &ModelState, src: &Feature, depth: usize) ->
     out
 }
 
+/// The bodies the copies of `g`, one source of copier `copier`, act on, as [`copied_scope`]
+/// takes them for the whole copier: a nested copier's own, a new body's the bodies `copier`
+/// made, else `g`'s targets as replay copies them, or the copier's participants (`"*"`: every
+/// body). Its copies follow the Moves of these alone (#32379 review).
+fn copy_part_scope(doc: &Document, st: &ModelState, copier: &Feature, g: &Feature) -> Vec<String> {
+    let inner = copied_scope(doc, st, g, 1);
+    if !inner.is_empty() {
+        return inner;
+    }
+    let (op, targets, scope) = copy_targets(st, copier, g);
+    if op == Operation::NewBody {
+        return st.bodies.iter().filter(|b| !b.envelope && b.feature == copier.id).map(|b| b.name.clone()).collect();
+    }
+    if !targets.is_empty() {
+        return targets;
+    }
+    let all = effective_participants(st, &scope).into_owned();
+    if all.is_empty() { vec!["*".to_string()] } else { all }
+}
+
 /// [`moves_since`] for the Moves after timeline index `from`, whatever the source: the motion
 /// they gave the bodies `src` acts on (its targets where it names any, as a cut does, else its
 /// participants), in `own`'s frame.
@@ -27586,14 +27632,6 @@ fn motion_after(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: 
     if st.moved.is_empty() {
         return None;
     }
-    let to = within.unwrap_or(doc.features.len());
-    let after = |i: usize| i > from && i < to;
-    let mut moves: Vec<(usize, &MoveRecord)> =
-        st.moved.iter().filter_map(|(id, r)| doc.feature_index(*id).filter(|i| after(*i)).map(|i| (i, r))).collect();
-    if moves.is_empty() {
-        return None;
-    }
-    moves.sort_by_key(|(i, _)| *i);
     // The bodies the feature acts on: a cut's targets, not participants it only reads; a new
     // body's own bodies, not every body beside it, which a Move may leave where it is (#32379
     // review); else its participants.
@@ -27639,6 +27677,21 @@ fn motion_after(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: 
     } else {
         effective_participants(st, src).into_owned()
     };
+    motion_of(doc, st, src, own, from, within, &scope)
+}
+
+/// The one motion the Moves after timeline index `from` (and before `within`) gave the bodies
+/// `scope` names, in `own`'s frame; `"*"` or none is every body of `src`'s default scope made
+/// by then. `None` where they moved differently, or not at all, as [`motion_after`] says.
+fn motion_of(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: usize, within: Option<usize>, scope: &[String]) -> Option<Mat> {
+    let to = within.unwrap_or(doc.features.len());
+    let after = |i: usize| i > from && i < to;
+    let mut moves: Vec<(usize, &MoveRecord)> =
+        st.moved.iter().filter_map(|(id, r)| doc.feature_index(*id).filter(|i| after(*i)).map(|i| (i, r))).collect();
+    if moves.is_empty() {
+        return None;
+    }
+    moves.sort_by_key(|(i, _)| *i);
     // Every body there now, for a feature that names none, is every body of its default scope
     // (its component's, as a boolean takes them) made before it: one made later, or in another
     // component, is none of its bodies, and its Moves or transfers do not carry the feature.

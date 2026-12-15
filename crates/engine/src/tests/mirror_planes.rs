@@ -200,6 +200,58 @@ fn a_mirror_that_makes_a_body_and_cuts_another_follows_only_a_shared_move() {
     assert_eq!(hole_centres(&mut s), vec![[-20.0, 20.0], [20.0, 20.0], [120.0, 20.0]]);
 }
 
+/// #32379 review: each source of a nested copier is carried by the Moves of its own bodies. As
+/// above, the inner Mirror over YZ copies a box at x = 195..205 (to x = -205..-195) and a hole in
+/// the plate; only the box copy is moved +10, to x = -195..-185. Mirrored over x = 50, the box
+/// copy's copy follows that Move, to x = 285..295, while the hole's copy stays at x = 120. Before,
+/// the two Moves differed, nothing was carried, and the box's copy was at x = 295..305.
+#[test]
+fn a_mirror_that_makes_a_body_and_cuts_another_carries_the_new_body_by_its_own_move() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-150, 0, 0], "length": 300, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"corner": [195, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    let block = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10, "participants": ["Plate"]}));
+    let hole = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    let before: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    run(&mut s, "solid.mirror", json!({"features": [block, hole], "plane": "YZ"}));
+    let inner = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    let copy = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| !before.contains(n)).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": [copy], "translate": [10, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": [inner], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}}));
+    let outer = last_body(&s);
+    assert!((min_x(&s, &outer) - 285.0).abs() < 1e-6, "{outer} at {}", min_x(&s, &outer));
+    assert_eq!(hole_centres(&mut s), vec![[-20.0, 20.0], [20.0, 20.0], [120.0, 20.0]]);
+}
+
+/// #32379 review: a source whose copies an inner Pattern all excludes does not hold back the
+/// others' carry. A (x = -100..150) and B (x = -150..150, beside it) are plates long enough to
+/// take every copy. The Pattern (+40 along X) copies hole a on A (x = 0, to 40) and hole b on B
+/// (x = 120), whose only copy is excluded. A alone is moved -50, so its holes are at -50 and -10.
+/// Mirrored over YZ (the Mirror copies the Pattern's copies, not its seeds), a's copy follows that
+/// Move, to 10, and b adds none. Before, B's count of Moves differed from A's, nothing was
+/// carried, and a's copy was at -40.
+#[test]
+fn an_excluded_source_does_not_hold_back_a_nested_carry() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-100, 0, 0], "length": 250, "width": 40, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [-150, 50, 0], "length": 300, "width": 40, "height": 10, "body_name": "B"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 20, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 10, "participants": ["A"]}));
+    let a = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.hole", json!({"position": [120, 70, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 10, "participants": ["B"]}));
+    let b = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": [a, b.clone()], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40, "skip_members": [[2, b, 0]]}),
+    );
+    let inner = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [-50, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": [inner], "plane": "YZ"}));
+    let xs: Vec<f64> = hole_centres(&mut s).iter().map(|c| c[0]).collect();
+    assert_eq!(xs, vec![-50.0, -10.0, 10.0, 120.0]);
+}
+
 /// #32379 review: a copier's sources that name no bodies take the copier's participants into its
 /// carry scope beside those of sources that name theirs. The inner Mirror (participant A) copies
 /// a hole that names nothing (it cuts A) and a hole that names B. Only B is moved +10. Mirrored
@@ -290,6 +342,55 @@ fn a_mirrored_cylinder_placed_by_an_edge_is_moved_once() {
     let peg = s.doc.features.last().map(|f| f.name.clone()).unwrap();
     run(&mut s, "solid.move", json!({"bodies": ["Plate", "Peg"], "translate": [-50, 0, 0]}));
     assert!((min_x(&s, "Peg") + 33.0).abs() < 1e-6, "{}", min_x(&s, "Peg"));
+    run(&mut s, "solid.mirror", json!({"features": [peg], "plane": "YZ"}));
+    let copy = last_body(&s);
+    assert!((min_x(&s, &copy) - 27.0).abs() < 1e-6, "{copy} at {}", min_x(&s, &copy));
+}
+
+/// #32379 review: a patterned Cylinder placed by a reference edge is measured from where it is,
+/// as it is copied. The peg (x = 20, 120 from the plate's left edge) and the plate move -50, so
+/// the peg is at x = -30. A pattern of it ending on a stop's edge at x = 40 puts its copy there
+/// (lowest x 37). Measured from the seed carried twice (x = -80), the span was 120 and the copy
+/// landed at x = 90.
+#[test]
+fn a_reference_spaced_pattern_of_a_cylinder_placed_by_an_edge_measures_from_it_once() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-100, 0, 0], "length": 200, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"corner": [40, 60, 0], "length": 10, "width": 10, "height": 10, "body_name": "Stop"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 3, "height": 5, "base": [20, 20, 10], "axis": "Z", "body_name": "Peg",
+               "references": [{"edge": [-100, 10, 10], "distance": 120}]}),
+    );
+    let peg = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": ["Plate", "Peg"], "translate": [-50, 0, 0]}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": [peg], "dir1": [1, 0, 0], "count1": 2, "reference1": {"edge": [40, 65, 10]}, "offset1": 0}),
+    );
+    let copy = last_body(&s);
+    assert!((min_x(&s, &copy) - 37.0).abs() < 1e-6, "{copy} at {}", min_x(&s, &copy));
+}
+
+/// #32379 review: a Cylinder placed by a reference edge that a later Fillet rounds away is still
+/// mirrored, from the model before it ran, where its edge is as drawn: the plate and peg move -50,
+/// the edge is filleted, and the mirror's copy is at x = 30 (lowest x 27). Before, the carry
+/// looked the edge up in the model now and the copy failed.
+#[test]
+fn a_mirrored_cylinder_whose_reference_edge_is_filleted_away_still_copies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-100, 0, 0], "length": 200, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 3, "height": 5, "base": [20, 20, 10], "axis": "Z", "body_name": "Peg",
+               "references": [{"edge": [-100, 10, 10], "distance": 120}]}),
+    );
+    let peg = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": ["Plate", "Peg"], "translate": [-50, 0, 0]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[-150, 10, 10]], "radius": 2}));
     run(&mut s, "solid.mirror", json!({"features": [peg], "plane": "YZ"}));
     let copy = last_body(&s);
     assert!((min_x(&s, &copy) - 27.0).abs() < 1e-6, "{copy} at {}", min_x(&s, &copy));
