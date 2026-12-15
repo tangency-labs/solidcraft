@@ -1354,6 +1354,8 @@ solid.hole .to.plane<Plane>.origin<PointExpr3>.x LengthExpr
 solid.hole .to.plane<Plane>.origin<PointExpr3>.y LengthExpr
 solid.hole .to.plane<Plane>.origin<PointExpr3>.z LengthExpr
 solid.hole .to.plane<Plane>.origin<PointExpr3>[] LengthExpr
+solid.loft .sections[].face Point3
+solid.loft .sections[].profiles<Profiles>[].point Point2
 solid.mirror .plane<PlaneOrFace>.face Point3
 solid.mirror .plane<PlaneOrFace><Plane>.origin PointExpr3
 solid.mirror .plane<PlaneOrFace><Plane>.origin<PointExpr3>.x LengthExpr
