@@ -239,6 +239,7 @@ fn comparison_frame(scene: GpuScene, cam: &Camera, width: u32, height: u32, key:
         selection_all: false,
         hover_body: None,
         selection_tint: [0.0; 3],
+        selection_xray: false,
         hatch: Default::default(),
         sky: [0.0; 4],
         ssaa: 1.0,
