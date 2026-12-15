@@ -8,7 +8,7 @@
 use solidcraft_kernel_api::record::Vec3;
 use solidcraft_kernel_api::record::brep::Brep;
 
-pub use solidcraft_kernel_api::query::{OutlineStretch, QueryRefused, SurfacePoint};
+pub use solidcraft_kernel_api::query::{AxialExtent, OutlineStretch, QueryRefused, SurfacePoint};
 
 use super::{NO_KERNEL, Never, unanswered};
 
@@ -136,6 +136,18 @@ impl<'a> Query<'a> {
     #[must_use]
     pub fn ray_known(&self, _o: Vec3, _d: Vec3, _accept: f64, _reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         unanswered("query::ray_known", (Vec::new(), None))
+    }
+
+    /// Whether cylinder face `f` puts the angle in `v`: none, in the stub build.
+    #[must_use]
+    pub fn cylinder_angle_in_v(&self, _f: usize) -> Option<bool> {
+        None
+    }
+
+    /// Cylinder face `f`'s axial extent from its boundary: none, in the stub build.
+    #[must_use]
+    pub fn cylinder_axial_extent(&self, _f: usize, _tolerance: f64) -> Option<AxialExtent> {
+        None
     }
 }
 
