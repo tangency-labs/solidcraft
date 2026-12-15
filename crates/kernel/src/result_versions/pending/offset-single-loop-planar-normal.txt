@@ -1,0 +1,1 @@
+offset: single-loop 2D-boolean offset faces use the certified chord area normal (#32151)

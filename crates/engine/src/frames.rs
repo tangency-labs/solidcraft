@@ -70,8 +70,8 @@ enum K {
     Plane,
     /// A body name, or a list of them.
     Body,
-    /// Points on a combine's tools (one, or a list): into the frame of the body `target` names,
-    /// where it is shown. The combine moves its tools into its target's frame before it grows
+    /// Points on a combine's tools (one, or a list): into the frame of the body `target` names
+    /// (else the first of `tools`, for a Boundary Fill's cells), where it is shown. The combine moves its tools into its target's frame before it grows
     /// the faces picked on them.
     TargetPoints,
     /// A position in the named body's frame, independent of the frame of any tool picks.
@@ -134,6 +134,34 @@ const PICKED_POINTS: [&str; 7] = [
     "construct.point.edge_plane",
     "construct.point.along_path",
     "construct.point.average",
+];
+
+/// The keys whose values name bodies, wherever they are in a command's params: a body name given
+/// with spaces around it is looked up without them. Every `Body` key of `table` is here.
+pub(crate) const BODY_NAME_KEYS: &[&str] = &[
+    "against",
+    "as_mesh",
+    "bodies",
+    "body",
+    "exclude_pairs",
+    "face_body",
+    "ignore",
+    "keep_body",
+    "part",
+    "participants",
+    "path_body",
+    "slot_plate",
+    "slot_plates",
+    "source_body",
+    "tab_plate",
+    "tab_plates",
+    "target",
+    "target_bodies",
+    "target_body",
+    "targets",
+    "tool",
+    "tool_bodies",
+    "tools",
 ];
 
 /// The parameters each command takes in world coordinates.
@@ -234,7 +262,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "sheet.unfold" => &[("fixed", Pick), ("body", Body)],
         "sheet.path_flange" => &[("edge", Pick), ("body", Body)],
         "sheet.perforate" | "sheet.tab" | "sheet.bead" => &[("body", Body)],
-        "solid.cell_grid" => &[("anchor", Make), ("targets", Body), ("participants", Body)],
+        "solid.cell_grid" | "solid.living_hinge" => &[("anchor", Make), ("targets", Body), ("participants", Body)],
         "solid.tab_slot" => &[("tab_plates", Body), ("slot_plates", Body), ("participants", Body)],
         "sketch.create" | "sketch.redefine" => &[("plane", HerePlane)],
         // Its planes are sketched as `sketch.create`'s, and measured against the body first.
@@ -259,6 +287,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // know which placement it is, and takes the model's name for it otherwise. The tool faces
         // an offset grows are found on the tools moved into the target's frame.
         "solid.combine" => &[("offset_faces", TargetPoints)],
+        // Its cells are points in space, picked where the tools are shown: the feature keeps them
+        // in the first tool's frame, so they move with that tool's part.
+        "solid.boundary_fill" => &[("cells", TargetPoints), ("tools", Body)],
         "solid.remove" | "solid.bounding_solid" | "material.assign" => &[("bodies", Body)],
         _ => &[],
     }
@@ -1062,9 +1093,11 @@ impl Mapper<'_> {
                     // (for the part's own body that is the part's plane, at its local position).
                     let doc = self.s.placed_document();
                     let datum = solidcraft_doc::construct::DatumRef::parse_key(&name);
-                    match datum.and_then(|d| solidcraft_doc::construct::resolve_datum(&doc, &d).ok()) {
-                        Some(solidcraft_doc::construct::ConstructGeom::Plane(p)) => (solidcraft_doc::IDENTITY, p),
-                        _ => {
+                    // A name of no plane at all is the command's to refuse, as on any part.
+                    match solidcraft_doc::construct::resolve_datum(&doc, &datum?) {
+                        Ok(solidcraft_doc::construct::ConstructGeom::Plane(p)) => (solidcraft_doc::IDENTITY, p),
+                        Ok(_) => return None,
+                        Err(_) => {
                             refuse(format!(
                                 "plane `{name}` cannot be mapped into the frame of a placed part; use an explicit {{origin, normal}} plane"
                             ));
@@ -2346,7 +2379,9 @@ fn map_local_with_input(
                 ToolFace => m.tool_face(v, body.as_deref()),
                 Body => m.body(v),
                 TargetPoints => {
-                    let target = obj.get("target").and_then(Value::as_str);
+                    // A Boundary Fill has no target: its cells go with its first tool.
+                    let first = obj.get("tools").and_then(|t| if t.is_string() { Some(t) } else { t.get(0) });
+                    let target = obj.get("target").or(first).and_then(Value::as_str);
                     let frame = target.and_then(|t| m.f.bodies(s).iter().find(|(world, own, _)| world == t || own == t).map(|(.., frame)| *frame));
                     frame.and_then(|frame| m.points_in(&frame, v))
                 }
