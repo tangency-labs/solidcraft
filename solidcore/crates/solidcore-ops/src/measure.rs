@@ -3975,6 +3975,39 @@ pub(crate) mod tests {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
     }
 
+    #[test]
+    fn short_curve_is_on_a_trimmed_open_edge() {
+        use solidcore_record::brep::Curve;
+
+        all_fixes();
+        let body = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+        let order = kernel_order(&body);
+        let edge = (0..order.edges.len())
+            .find(|&i| body.edge_middle(&order, i).unwrap() == [0.5, 0.0, 1.0])
+            .expect("open unit edge along x at y = 0, z = 1");
+        let tol = 1e-5;
+        let interval = [0.25, 0.250_005];
+        for (start, end) in [
+            ([0.0, 2e-5, 1.0], [1.0, 2e-5, 1.0]),
+            ([1.0, 0.0, 1.0], [2.0, 0.0, 1.0]),
+        ] {
+            let curve = Curve::Line { start, end };
+            assert_eq!(
+                body.curve_on_edges(&order, &[edge], &curve, interval, tol),
+                Ok(false)
+            );
+        }
+        let on_edge = Curve::Line {
+            start: [0.0, 0.0, 1.0],
+            end: [1.0, 0.0, 1.0],
+        };
+        // Every point of the 5e-6 mm trim lies on the box edge, with both ends inside it.
+        assert_eq!(
+            body.curve_on_edges(&order, &[edge], &on_edge, interval, tol),
+            Ok(true)
+        );
+    }
+
     /// Two stretches of one line overlap by their common length, whichever way each axis runs;
     /// off the line, tilted or apart, by nothing.
     #[test]
