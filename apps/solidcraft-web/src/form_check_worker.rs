@@ -15,7 +15,7 @@ use web_sys::{Event, MessageEvent, Worker, WorkerOptions, WorkerType};
 const TIMEOUT_MS: f64 = 60_000.0;
 type Inbox = Rc<RefCell<Option<Result<Vec<u8>, &'static str>>>>;
 
-struct Port {
+pub(crate) struct Port {
     worker: Worker,
     inbox: Inbox,
     _receive: Closure<dyn FnMut(MessageEvent)>,
@@ -35,9 +35,16 @@ fn app_file(href: &str, suffix: &str) -> bool {
 }
 
 impl Port {
+    pub(crate) fn receive(&self) -> Option<Result<Vec<u8>, &'static str>> {
+        self.inbox.borrow_mut().take()
+    }
+    pub(crate) fn post(&self, bytes: &[u8]) -> bool {
+        self.worker.post_message(&js_sys::Uint8Array::from(bytes)).is_ok()
+    }
+
     /// Start the compute worker: `compute-worker.js` runs this page's own wasm-bindgen script and
     /// compiled wasm (`compute_worker.rs`), so the app is downloaded and compiled once.
-    fn open(ctx: &egui::Context) -> Result<Self, String> {
+    pub(crate) fn open(ctx: &egui::Context) -> Result<Self, String> {
         let document = web_sys::window().and_then(|w| w.document()).ok_or("Form CAD worker: no page")?;
         // Trunk's preload links name the files this page runs.
         let link = |selector: &str| document.query_selector(selector).ok().flatten().and_then(|element| element.get_attribute("href"));

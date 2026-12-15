@@ -629,6 +629,42 @@ fn short_labels_keep_the_designs_label_column_and_long_ones_widen_it_for_every_r
     assert!(a > t.form_label_width && a <= t.form_label_width * 1.6, "{a}");
 }
 
+/// #32529: a form whose widest label comes below shorter ones (Move's X Distance under Object,
+/// Selection and Move Type, in a wide font) lines its rows up on the very frame it opens. The
+/// rows above the long label were laid out with the narrower column and drawn so for a frame,
+/// their boxes wider than the rest. A settled form takes one pass a frame again.
+#[test]
+fn a_new_form_lines_its_rows_up_on_its_first_frame() {
+    let ctx = crate::test_support::context();
+    let labels = ["Object", "Selection", "Counterbore depth", "Radius"];
+    let mut value = String::new();
+    let mut frame_once = || {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(300.0);
+            scope(ui, |ui| {
+                for label in labels {
+                    row(ui, label, |ui| {
+                        field(ui, &mut value);
+                    });
+                }
+            });
+        });
+        output.textures_delta.clear();
+    };
+    frame_once();
+    let column = |label: &str| registry::rect_of(&format!("dialog:label:{label}")).unwrap().width();
+    let control = |label: &str| registry::rect_of(&format!("dialog:control:{label}")).unwrap().left();
+    let t = Tokens::get();
+    assert!(column("Counterbore depth") > t.form_label_width, "the long label widens the column: {}", column("Counterbore depth"));
+    for label in labels {
+        assert_eq!(column(label), column("Counterbore depth"), "{label}: one column on the first frame");
+        assert_eq!(control(label), control("Counterbore depth"), "{label}: its box starts where the others do");
+    }
+    let before = ctx.cumulative_pass_nr();
+    frame_once();
+    assert_eq!(ctx.cumulative_pass_nr() - before, 1, "a settled form is not laid out twice");
+}
+
 /// An action row is a button across the control column, lined up with the field rows above it,
 /// and says when it is clicked; only then.
 #[test]
@@ -724,4 +760,54 @@ fn elided_list_row_shows_full_text_on_hover() {
         crate::test_support::text_shapes(&output).any(|t| t.galley.text() == label && !t.galley.elided),
         "hovering an elided list row must show its full untruncated label"
     );
+}
+
+/// #9083: a theme name too long for its card (an imported theme can be named anything) is cut
+/// with an ellipsis on the card, and hovering the card shows the whole name.
+#[test]
+fn a_theme_name_cut_on_its_card_shows_whole_on_hover() {
+    let ctx = crate::test_support::context();
+    ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let name = "Gruvbox Dark Hard with Extra Contrast";
+    let mut card = egui::Rect::NOTHING;
+    let (mut on_card, mut on_hover) = (None, false);
+    for frame in 0..6 {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            time: Some(frame as f64),
+            ..Default::default()
+        };
+        if frame > 1 {
+            input.events.push(egui::Event::PointerMoved(card.center()));
+        }
+        let output = raw_frame(&ctx, input, |ui| {
+            card = theme_card(
+                ui,
+                &ThemeCard {
+                    name,
+                    note: "Imported file",
+                    options: None,
+                    sample: ThemeSample::from_tokens(&Tokens::light()),
+                    selected: false,
+                    dark: false,
+                    high: false,
+                    day: false,
+                    night: false,
+                },
+                Tokens::get().space_24 * 5.0 - Tokens::get().space_2,
+            )
+            .rect;
+        });
+        for text in text_shapes(&output).filter(|text| text.galley.job.text == name) {
+            let rows: Vec<_> = text.galley.rows.iter().map(|row| row.text()).collect();
+            if card.contains(text.pos) {
+                on_card = Some(rows);
+            } else if rows.concat().replace(char::is_whitespace, "") == name.replace(char::is_whitespace, "") {
+                on_hover = true;
+            }
+        }
+    }
+    let on_card = on_card.expect("the name is painted on the card");
+    assert!(on_card.len() == 1 && on_card[0].ends_with('…'), "cut on the card: {on_card:?}");
+    assert!(on_hover, "the whole name shows on hover");
 }

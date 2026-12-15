@@ -31,6 +31,20 @@ fn volume(s: &mut Session) -> f64 {
     value["total"]["volume_mm3"].as_f64().unwrap()
 }
 
+/// Refs #9582: replay the reported two vertical edges, rather than a different round.
+#[test]
+fn reported_two_edge_round_on_a_74_by_50_by_45_block() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[74,50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":45,"body_name":"Block"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[74,0,22.5],[0,0,22.5]],"radius":5}));
+    // Each vertical round removes a 5² square less a quarter-disc, over 45 mm.
+    let expected = 74.0 * 50.0 * 45.0 - 2.0 * 25.0 * (1.0 - std::f64::consts::PI / 4.0) * 45.0;
+    assert!((volume(&mut s) - expected).abs() < 1e-6);
+}
+
 #[test]
 fn issue1557_fillet_recomputes_and_survives_undo_and_reload() {
     for edges in [json!([[25, 0, 6]]), json!([[25, 0, 6], [24.287266336668306, 0.7127336633316916, 0.48266373325510686]])] {
@@ -1173,6 +1187,105 @@ fn mixed_radius_arc_loop_accepts_a_command_fillet() {
     assert_eq!(measured["bodies"][0]["closed"], true);
 }
 
+/// What a ring's step has cut down into it before the round (#20515).
+#[derive(Clone, Copy)]
+enum StepPocket {
+    None,
+    Circle(f64),
+    Arch,
+}
+
+/// A ring about Z (bore r 5, outer r 12, z from -20 up to the cone r + z = 6) turned from a sketch
+/// on YZ, a step cut down to the cone r + z = 2 beyond the plane x = 2, and a pocket at (0, 11)
+/// cut down to the cone r + z = -2.5, all as the CLI scripts of #20515 build it; then the
+/// round of `radius` on the edge where the step's wall meets its floor, ending on the pocket's
+/// wall. Turning the sketch on YZ puts the seam through the pocket, splitting its floor in two.
+fn ring_step_round(pocket: StepPocket, radius: &str) -> Session {
+    let mut s = Session::default();
+    let turn = |s: &mut Session, name: &str, points: Value| {
+        run(s, "sketch.create", json!({"plane": "YZ", "name": name}));
+        run(s, "sketch.line", json!({"points": points, "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.revolve", json!({"sketch": name, "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": name, "name": name}));
+    };
+    turn(&mut s, "Disc", json!([[5, 0], [5, -20], [12, -20], [12, -6], [6, 0]]));
+    // the step: beyond x = 2 within r 13, above r + z = 2
+    let y = 165.0_f64.sqrt();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Step"}));
+    run(&mut s, "sketch.line", json!({"points": [[2, -y], [2, y]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [2, -y], "end": [2, y], "through": [13, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Step", "distance": "30 mm", "direction": "negative", "operation": "new", "body_name": "StepTool", "name": "StepTool"}),
+    );
+    turn(&mut s, "StepAbove", json!([[0, 5], [40, 5], [40, -38], [0, 2]]));
+    run(&mut s, "solid.combine", json!({"target": "StepTool", "tools": ["StepAbove"], "operation": "intersect"}));
+    run(&mut s, "solid.combine", json!({"target": "Disc", "tools": ["StepTool"], "operation": "cut", "name": "StepCut"}));
+    let outline = |s: &mut Session| match pocket {
+        StepPocket::None => false,
+        StepPocket::Circle(r) => {
+            run(s, "sketch.circle.center", json!({"center": [0, 11], "radius": r}));
+            true
+        }
+        StepPocket::Arch => {
+            // the arch of the CLI script: a 2.5 mm crown about (0, 11) between two 2.5 mm hollows
+            // about (±4.6, 9.04), closed by an arc about the axis
+            for (centre, start, end) in [
+                ([0.0, 0.0], [5.73373984, 11.268554066], [-5.73373984, 11.268554066]),
+                ([-4.6, 9.040408206], [-2.3, 10.020204103], [-5.73373984, 11.268554066]),
+                ([0.0, 11.0], [-2.3, 10.020204103], [2.3, 10.020204103]),
+                ([4.6, 9.040408206], [5.73373984, 11.268554066], [2.3, 10.020204103]),
+            ] {
+                run(s, "sketch.arc.center_point", json!({"center": centre, "start": start, "end": end}));
+            }
+            true
+        }
+    };
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pocket"}));
+    if outline(&mut s) {
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "Pocket", "distance": "30 mm", "direction": "negative", "operation": "new", "body_name": "PocketTool", "name": "PocketTool"}),
+        );
+        turn(&mut s, "PocketAbove", json!([[0, 5], [40, 5], [40, -42.5], [0, -2.5]]));
+        run(&mut s, "solid.combine", json!({"target": "PocketTool", "tools": ["PocketAbove"], "operation": "intersect"}));
+        run(&mut s, "solid.combine", json!({"target": "Disc", "tools": ["PocketTool"], "operation": "cut", "name": "PocketCut"}));
+    } else {
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.fillet", json!({"edges": [[2, 6.848, -5.165]], "radius": radius, "body": "Disc", "tangent_chain": true, "name": "Round"}));
+    s
+}
+
+/// #20515: a round ending on a pocket's wall, where the pocket's opening leaves no room for the
+/// round's end, runs on across the pocket as if the pocket were cut after it. The expected
+/// volumes are that construction made by hand (round the ring with no pocket, then cut the
+/// pocket), derived and cross-checked in solidcore-ops tests/blend.rs
+/// `a_round_ending_on_a_pocket_wall_runs_on_across_the_pocket`; the same commands through the
+/// CLI were refused (an end overflowing the edge beside it) before.
+#[test]
+fn a_round_ending_on_a_pocket_wall_runs_on_across_the_pocket_through_the_commands() {
+    for (pocket, radius, expected) in [
+        (StepPocket::Circle(2.5), "1 mm", 5600.561134245321),
+        (StepPocket::Circle(2.75), "1 mm", 5582.369631252544),
+        (StepPocket::Arch, "1 mm", 5590.54245650455),
+        // controls that built before: unchanged
+        (StepPocket::None, "1 mm", 5719.196306276),
+        (StepPocket::Circle(2.5), "0.3 mm", 5599.770285748),
+        (StepPocket::Arch, "0.3 mm", 5589.769027206),
+    ] {
+        let mut s = ring_step_round(pocket, radius);
+        let actual = valid_volume(&mut s, "Disc");
+        assert!((actual - expected).abs() < 1e-5, "{radius}: {actual} versus {expected}");
+        let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Disc"]}));
+        assert_eq!(measured["bodies"][0]["closed"], true);
+    }
+}
+
 /// Refs #7235: adding a boss must not prevent rounding the untouched cylinder rim.
 #[test]
 fn cylinder_rim_round_with_a_boss_on_its_top() {
@@ -1190,4 +1303,65 @@ fn cylinder_rim_round_with_a_boss_on_its_top() {
     let expected = pi * radius * radius * 10.0 + 500.0 - removed;
     let measured = volume(&mut s);
     assert!((measured - expected).abs() < 1e-4, "{measured} != {expected}");
+}
+
+/// #29568: with "Certify geometry" off, a fillet whose fast preview fails in a way the certified
+/// run builds reports an unretried refusal (`EngineError::is_unretried`), while a settled refusal
+/// (too large) does not. The certified preview pass builds the same round OK builds (adding about
+/// `(1 - pi/4) * 1^2 * 198 ≈ 42.5 mm^3` along the inside floor loop) and hands its unchecked build
+/// to OK.
+#[test]
+fn fillet_preview_retries_certified_after_unretried_fast_refusal() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        assert!(!s.doc.certify_geometry, "default design has Certify geometry off");
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(
+            &mut s,
+            "sketch.spline.fit_point",
+            json!({
+                "periodic": true,
+                "points": [[-9.5, 23.5], [17.5, 34.0], [39.5, 11.0], [51.0, 4.0], [52.0, -7.0], [-5.0, -25.0], [3.5, -8.5], [-5.0, 12.5]]
+            }),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 20}));
+        run(&mut s, "solid.shell", json!({"body": "Body1", "faces": [[17.37, 1.27, 20]], "thickness": "2 mm"}));
+        let before_vol = valid_volume(&mut s, "Body1");
+
+        let edge = [38.655569946935735, -18.957436919846305, 2.0];
+        let fillet_params = json!({"body": "Body1", "edges": [edge], "radius": "1 mm"});
+        let cmds = vec![("solid.fillet".to_string(), fillet_params.clone())];
+
+        // Fast preview fails with an unretried refusal (not a settled refusal).
+        let fast = s.preview_world_evaluated(&cmds);
+        match fast {
+            Err(ref e) => assert!(e.is_unretried(), "fast preview refusal must be marked unretried: {e}"),
+            Ok(_) => {
+                // If the kernel fast pass ever learns to build this round directly, still verify
+                // the certified pass and OK match it cleanly.
+            }
+        }
+
+        // A settled refusal (radius far too large for the 2 mm wall) is not marked unretried.
+        let huge = vec![("solid.fillet".to_string(), json!({"body": "Body1", "edges": [edge], "radius": "50 mm"}))];
+        let Err(huge_err) = s.preview_world_evaluated(&huge) else { panic!("50 mm fillet must fail") };
+        assert!(!huge_err.is_unretried(), "a settled TooLarge refusal must not trigger certified retry: {huge_err}");
+
+        // Certified preview builds the exact round and records an unchecked build for OK.
+        let mut scratch = s.scratch();
+        scratch.model.set_preview_certified(true);
+        let (preview, evaluated) = scratch.preview_world_evaluated(&cmds).expect("certified preview must build the 1 mm fillet");
+        let preview_body = preview.after.body("Body1").expect("preview keeps Body1");
+        let preview_measure = solidcraft_kernel::measure(&preview_body.body).expect("measure preview");
+        assert_eq!(preview_body.body.face_count(), 6, "preview adds the fillet face");
+        let preview_added = preview_measure.volume - before_vol;
+        assert!(preview_added > 40.0 && preview_added < 45.0, "expected ~42.5 mm^3 added, got {preview_added}");
+
+        // OK primed with the certified preview's evaluation builds the exact same valid body.
+        s.prime_also(&evaluated);
+        run(&mut s, "solid.fillet", fillet_params);
+        let ok_vol = valid_volume(&mut s, "Body1");
+        assert!((ok_vol - preview_measure.volume).abs() < 1e-4, "OK {ok_vol} vs preview {}", preview_measure.volume);
+    });
 }

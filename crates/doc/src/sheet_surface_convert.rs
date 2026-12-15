@@ -52,6 +52,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::topology::TopoLoop;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -332,15 +333,16 @@ impl UseChart {
 /// the axis, and elsewhere a cubic spline through the edge's points read within `sag` mm.
 fn face_chart(b: &Body, q: &Query, shape: &Shape, f: usize, sag: f64, tol: f64) -> std::result::Result<(Region2, Vec<UseChart>), String> {
     let tau = std::f64::consts::TAU;
-    let face = q.record().faces.get(f).ok_or("a face the body does not have")?;
+    // The face's loops from the body's topology: no record made of a body another kernel holds.
+    let face = q.face_loops(f).ok_or("a face the body does not have")?;
     let mut loops: Vec<(Loop2, Vec<UseChart>)> = Vec::new();
-    for l in &face.loops {
-        let Bounds::Edges { edges } = l else { continue };
+    for l in &face {
+        let TopoLoop::Edges(edges) = l else { continue };
         let (mut segs, mut uses): (Vec<Seg2>, Vec<UseChart>) = (Vec::new(), Vec::new());
-        for oe in edges {
-            let e = oe.edge as usize;
+        for &(edge, forward) in edges {
+            let e = edge as usize;
             let mut read = q.edge_points(e, sag).ok_or("an edge of the face can't be read")?;
-            if !oe.forward {
+            if !forward {
                 read.reverse();
             }
             let (ts, points): (Vec<f64>, Vec<Vec3>) = read.into_iter().unzip();
@@ -362,7 +364,7 @@ fn face_chart(b: &Body, q: &Query, shape: &Shape, f: usize, sag: f64, tol: f64) 
             let exact = exact_edge(b, shape, e, &chart, tol);
             let start = segs.len();
             segs.extend(if exact.is_empty() { curve_through(&chart) } else { exact });
-            uses.push(UseChart { edge: e, loop_index: 0, segments: (start..segs.len()).collect(), forward: oe.forward, ts, points, chart });
+            uses.push(UseChart { edge: e, loop_index: 0, segments: (start..segs.len()).collect(), forward, ts, points, chart });
         }
         let ends = uses.first().and_then(|u| u.chart.first()).zip(uses.last().and_then(|u| u.chart.last()));
         let Some((first, last)) = ends else { continue };
@@ -2612,6 +2614,7 @@ fn read_surfaces(
                 ends: ZoneEnds { near: (0.0, len), far: (0.0, len) },
                 tails: (Tail::Keep, Tail::Keep),
                 relief: (Relief::None, Relief::None),
+                k_factor: None,
             };
             // A wall standing on part of the other panel's edge, its outside in one plane with
             // that edge where it runs on past the wall, bends only where it stands. Past the
@@ -2719,6 +2722,7 @@ fn read_surfaces(
             ends: ZoneEnds { near: (0.0, len), far: (0.0, len) },
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
+            k_factor: None,
         };
         rip_origins.push(None);
         modelled_radii.push((joints.len(), m.inside));
@@ -2748,7 +2752,7 @@ fn read_surfaces(
         };
         let (o3, d3) = (place.point(an.origin.extend(0.0)), place.vector(an.dir.extend(0.0)));
         let toward_b = Vec2::new(an.dir.y, -an.dir.x);
-        let (setback, width, neutral) = (bend.setback(t), bend.allowance(t, rule.k_factor), bend.radius + rule.k_factor * t);
+        let (setback, width, neutral) = (bend.setback(t), bend.allowance(t, rule.k_factor), bend.neutral(t, rule.k_factor));
         let (origin2, dir2, len) = (an.origin, an.dir, bend.length);
         let lay = |along: f64, across: f64| origin2 + dir2 * along + toward_b * across;
         let strip = Region2 {
@@ -3827,12 +3831,12 @@ fn highest<const N: usize>(keys: Vec<[f64; N]>, slack: impl Fn(usize, f64) -> f6
 
 /// A point of face `f`: halfway along the first edge of its outer loop.
 fn face_point(q: &Query, f: usize) -> Option<Vec3> {
-    let face = q.record().faces.get(f)?;
-    let first = face.loops.iter().find_map(|l| match l {
-        Bounds::Edges { edges } => edges.first(),
-        Bounds::Vertex { .. } => None,
+    let loops = q.face_loops(f)?;
+    let first = loops.iter().find_map(|l| match l {
+        TopoLoop::Edges(edges) => edges.first(),
+        TopoLoop::Vertex(_) => None,
     })?;
-    let e = first.edge as usize;
+    let e = first.0 as usize;
     let [t0, t1] = q.edge_interval(e)?;
     q.edge_at(e, 0.5 * (t0 + t1)).map(|d| d.0)
 }
@@ -4241,6 +4245,11 @@ pub struct SurfaceSheet {
     /// feature builds the body from the sheet again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub altered_by: Option<String>,
+    /// What Scale did to the body while the sheet could not follow it (see `altered_by`): a map
+    /// in the body's frame, column-major. The perforation holes, which are not in the body, are
+    /// scaled by it (see [`crate::sheet_surface_perforation`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scaled: Option<crate::Mat>,
     /// Each face of its body's sketch frame, where the sheet gives one: a panel's cap's is the flat
     /// pattern's, as it is read (see [`cap_frame`]). What a sketch on the face is drawn in.
     #[serde(skip)]
@@ -4521,6 +4530,9 @@ pub struct SurfaceBendLine {
     pub radius: f64,
     pub up: bool,
     pub allowance: f64,
+    /// The bend's own K-factor, where it unfolds by another than the sheet's (#32315).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_factor: Option<f64>,
     /// The tabs the cuts leave of its zone: they ride flat with a panel, and the bend's line
     /// stops at them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4754,6 +4766,7 @@ impl SurfaceSheet {
             labels: Vec::new(),
             bores: Vec::new(),
             altered_by: None,
+            scaled: None,
             frames: Vec::new(),
             perforations: Vec::new(),
             perforation_joints: Vec::new(),
@@ -4929,6 +4942,7 @@ impl SurfaceSheet {
                     ends: ZoneEnds { near: (0.0, width), far: (0.0, width) },
                     tails: (Tail::Keep, Tail::Keep),
                     relief: (Relief::None, Relief::None),
+                    k_factor: None,
                 })
             };
             joints.push(Joint { a: on_a, b: on_b, kind });
@@ -4989,6 +5003,7 @@ impl SurfaceSheet {
             labels: Vec::new(),
             bores: Vec::new(),
             altered_by: None,
+            scaled: None,
             frames: Vec::new(),
             perforations: Vec::new(),
             perforation_joints: Vec::new(),
@@ -5855,6 +5870,7 @@ impl SurfaceSheet {
                     radius: b.radius,
                     up: b.up,
                     allowance: b.allowance,
+                    k_factor: b.k_factor,
                     length: start.dist(end),
                     start,
                     end,
@@ -5883,6 +5899,7 @@ impl SurfaceSheet {
                     // `shown`): away from the material.
                     up: !b.toward_material,
                     allowance: b.allowance(self.sheet.thickness, self.sheet.k_factor),
+                    k_factor: b.k_factor,
                     tabs: pieces.iter().filter(|(p, _)| matches!(p, Piece::Tab(t, _) if *t == k)).map(|(_, r)| r.clone()).collect(),
                     joint: z.joint,
                 })
@@ -5962,6 +5979,7 @@ mod tests {
             ends: ZoneEnds { near: (0.0, 100.0), far: (0.0, 100.0) },
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
+            k_factor: None,
         };
         let edge = BendEdge {
             joint: 0,
@@ -6382,6 +6400,7 @@ mod tests {
             ends: ZoneEnds { near: (0.0, 10.0), far: (0.0, 10.0) },
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
+            k_factor: None,
         };
         let joint = |a: usize, b: usize, at: Vec2, toward: bool| Joint {
             a: Anchor { panel: a, origin: at, dir: Vec2::X },
