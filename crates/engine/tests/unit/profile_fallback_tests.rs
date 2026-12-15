@@ -1087,6 +1087,42 @@ fn a_new_sided_pick_cannot_request_the_older_two_parts_choice() {
     assert!(error.contains("two parts") && error.contains("pick again"), "the new pick is refused: {error:?}");
 }
 
+/// An edit that gives a typed pick cannot ask for the older choice either, also as an entry of a
+/// mixed pick, and a reopened design keeps the answer; an edit of something else in a feature that
+/// holds a real older pick leaves its mark (and its choice) alone.
+#[test]
+fn a_typed_profile_edit_cannot_request_the_older_two_parts_choice() {
+    let marked =
+        |s: &Session, name: &str| serde_json::to_value(&s.doc.find_feature(name).unwrap().kind).unwrap().to_string().contains("before_two_parts");
+    let loops = json!([[
+        {"curve": "a1", "side": "inside"}, {"curve": "c1", "side": "inside"}, {"curve": "l1", "side": "left"},
+        {"curve": "l2", "side": "right"}, {"curve": "l3", "side": "right"}
+    ]]);
+    let sided = json!({"type": "sided_curves", "before_two_parts": true, "loops": loops});
+    let mut s = strip_cut_by_a_rising_line();
+    strip_picked_by_sides(&mut s);
+    from_an_older_file(&mut s);
+    assert!(marked(&s, "E1"));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm", "profiles": [{"curves": ["c1", "l2", "l3", "a1", "l1"]}], "name": "E2"}));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm", "profiles": [{"curves": ["c1", "l2", "l3", "a1", "l1"]}], "name": "E3"}));
+    run(&mut s, "timeline.edit", json!({"feature": "E2", "set": {"profiles": sided}}));
+    run(&mut s, "timeline.edit", json!({"feature": "E3", "set": {"profiles": {"type": "mixed", "picks": [sided]}}}));
+    assert!(!marked(&s, "E2") && !marked(&s, "E3"), "a typed pick given by an edit is made now");
+    // An unrelated edit of the feature with the real older pick.
+    run(&mut s, "timeline.edit", json!({"feature": "E1", "set": {"extent.distance": "10.5 mm"}}));
+    assert!(marked(&s, "E1"), "the older pick keeps its mark");
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut reopened] {
+        assert!(marked(s, "E1") && !marked(s, "E2") && !marked(s, "E3"));
+        run(s, "parameters.change", json!({"name": "H", "expression": "9 mm"}));
+        assert_eq!(result(s, "E1").0, None, "the older pick keeps its choice");
+        for name in ["E2", "E3"] {
+            let error = result(s, name).0.unwrap_or_default();
+            assert!(error.contains("two parts") && error.contains("pick again"), "{name}: {error:?}");
+        }
+    }
+}
+
 /// A 20 × 10 outline of loose lines `l1`..`l4` (`l1` along the bottom), the inside picked by a
 /// point and extruded 5 mm; then the sketch is edited as `steps` say.
 fn loose_outline(sides: &[[[f64; 2]; 2]], steps: &[(&str, Value)]) -> Session {

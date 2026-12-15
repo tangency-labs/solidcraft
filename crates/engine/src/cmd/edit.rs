@@ -2398,6 +2398,12 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         if unbuilt_sketch {
             return Err(picks_past_marker(cmd, &f.name, "picked profiles"));
         }
+        // A pick this edit gives is made now: the mark of an older design's pick stays only on the
+        // picks the feature already held.
+        let held: Vec<&solidcraft_doc::ProfileSel> = old_profiles.iter().map(|(_, sel)| *sel).collect();
+        for (_, sel) in nf.kind.profile_sels_mut() {
+            super::features::made_now_unless_held(sel, &held);
+        }
         super::features::stable_profiles(s, &mut nf.kind, false)?;
     }
     if nf.kind.constructor_profile_sketch() != f.kind.constructor_profile_sketch() {

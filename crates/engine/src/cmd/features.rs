@@ -1147,6 +1147,27 @@ fn made_now(selection: &mut ProfileSel) {
     }
 }
 
+/// An edit that gives a typed pick is a pick made now too, unless the design already holds that same
+/// pick (an older design's, as saved): its mark stays on the picks it had, and goes from the others.
+pub(super) fn made_now_unless_held(selection: &mut ProfileSel, held: &[&ProfileSel]) {
+    fn flat<'a>(sel: &'a ProfileSel, out: &mut Vec<&'a ProfileSel>) {
+        match sel {
+            ProfileSel::Mixed { picks } => picks.iter().for_each(|pick| flat(pick, out)),
+            other => out.push(other),
+        }
+    }
+    let mut every = Vec::new();
+    held.iter().for_each(|sel| flat(sel, &mut every));
+    fn go(selection: &mut ProfileSel, every: &[&ProfileSel]) {
+        match selection {
+            ProfileSel::Mixed { picks } => picks.iter_mut().for_each(|pick| go(pick, every)),
+            ProfileSel::Curves { .. } | ProfileSel::SidedCurves { .. } if !every.iter().any(|held| **held == *selection) => made_now(selection),
+            _ => {}
+        }
+    }
+    go(selection, &every);
+}
+
 pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
     let mut selection = profiles_given(p, cmd)?;
     made_now(&mut selection);
