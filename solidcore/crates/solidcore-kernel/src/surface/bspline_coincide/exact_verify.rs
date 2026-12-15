@@ -1145,10 +1145,12 @@ fn build_exact_common_grid(
     Some(out)
 }
 
-// Bounded P8 negative witness; unsupported conditions defer to the original map proof. Its cost
-// is a scan of the knots per probe, so the bound is generous: a loft through many sections has
-// over a thousand knots, and without the witness its exact decomposition costs minutes.
-const MAX_RAW_WITNESS_KNOTS: usize = 16_384;
+// Bounded P8 negative witness; unsupported conditions defer to the original map proof.
+pub(super) const MAX_RAW_WITNESS_KNOTS: usize = 256;
+// The bound when the boolean asks its yes/no question (`BooleanQuestion`). The witness costs a
+// scan of the knots per probe, so the bound is generous: a loft through many sections has over a
+// thousand knots, and without the witness its exact decomposition costs minutes.
+pub(super) const MAX_RAW_WITNESS_KNOTS_BOOLEAN: usize = 16_384;
 const MAX_RAW_WITNESS_DEGREE: usize = 8;
 
 /// Positive-weight raw tensor de Boor evaluation using one-ULP outward IEEE
@@ -1311,11 +1313,12 @@ pub(super) fn raw_dihedral_fp_mismatch(
     swap: bool,
     flip_u: bool,
     flip_v: bool,
+    max_knots: usize,
 ) -> bool {
     if [a, b].into_iter().any(|r| {
         r.clip_domain.is_some()
             || r.u_degree.max(r.v_degree) > MAX_RAW_WITNESS_DEGREE
-            || r.u_knots.len().saturating_add(r.v_knots.len()) > MAX_RAW_WITNESS_KNOTS
+            || r.u_knots.len().saturating_add(r.v_knots.len()) > max_knots
     }) {
         return false;
     }
@@ -1413,12 +1416,13 @@ pub(super) fn raw_map_has_point_mismatch(
     map: &ExactAffineMap,
     da: &[ExactRat; 4],
     db: &[ExactRat; 4],
+    max_knots: usize,
 ) -> Option<bool> {
     if a.clip_domain.is_some()
         || b.clip_domain.is_some()
         || [a, b].into_iter().any(|r| {
             r.u_degree.max(r.v_degree) > MAX_RAW_WITNESS_DEGREE
-                || r.u_knots.len().saturating_add(r.v_knots.len()) > MAX_RAW_WITNESS_KNOTS
+                || r.u_knots.len().saturating_add(r.v_knots.len()) > max_knots
         })
     {
         return None;
@@ -1451,8 +1455,14 @@ pub(super) fn raw_map_has_point_mismatch(
         f64_slice_to_exact(&b.v_knots)?,
     );
     let mut compared = false;
-    // The last probe is off every dyadic fraction: evenly spaced knots (a loft through many
-    // sections) can put each of the others on a knot, where the witness is unavailable.
+    // The last probe, used only past the original knot bound (the boolean's question), is off
+    // every dyadic fraction: evenly spaced knots (a loft through many sections) can put each of
+    // the others on a knot, where the witness is unavailable.
+    let probe_count = if max_knots > MAX_RAW_WITNESS_KNOTS {
+        5
+    } else {
+        4
+    };
     let probes = [
         (0.5, 0.5),
         (0.25, 0.75),
@@ -1460,7 +1470,7 @@ pub(super) fn raw_map_has_point_mismatch(
         (0.125, 0.375),
         (0.381_966_011_250_105_1, 0.618_033_988_749_894_9),
     ];
-    for (i, (fu, fv)) in probes.into_iter().enumerate() {
+    for (i, (fu, fv)) in probes.into_iter().take(probe_count).enumerate() {
         // Keep the existing work limit unless all three regular probes were
         // unavailable (for example, every u landed on an interior knot).
         if i >= 3 && compared {
@@ -3277,7 +3287,14 @@ mod tests {
     }
 
     fn raw_probe(a: &RawBSplineNet, b: &RawBSplineNet, map: &ExactAffineMap) -> Option<bool> {
-        raw_map_has_point_mismatch(a, b, map, &raw_probe_domain(a), &raw_probe_domain(b))
+        raw_map_has_point_mismatch(
+            a,
+            b,
+            map,
+            &raw_probe_domain(a),
+            &raw_probe_domain(b),
+            MAX_RAW_WITNESS_KNOTS,
+        )
     }
 
     #[test]
@@ -3383,13 +3400,41 @@ mod tests {
             &xs.map(|x| (x, if x == 0.0 { 2.0 } else { 1.0 })),
             2.0,
         );
-        assert!(raw_dihedral_fp_mismatch(&a, &b, false, false, false));
+        assert!(raw_dihedral_fp_mismatch(
+            &a,
+            &b,
+            false,
+            false,
+            false,
+            MAX_RAW_WITNESS_KNOTS
+        ));
         let same = raw_probe_graph(1, &k, &xs.map(|x| (x, 1.0)), 1.0e-200);
-        assert!(!raw_dihedral_fp_mismatch(&a, &same, false, false, false));
+        assert!(!raw_dihedral_fp_mismatch(
+            &a,
+            &same,
+            false,
+            false,
+            false,
+            MAX_RAW_WITNESS_KNOTS
+        ));
         let mut reverse = raw_probe_graph(1, &k, &xs.map(|x| (1.0 - x, 1.0)), 4.0);
         reverse.u_knots = k.map(|u| u * 3.0 + 2.0).to_vec();
-        assert!(!raw_dihedral_fp_mismatch(&a, &reverse, false, true, false));
-        assert!(raw_dihedral_fp_mismatch(&a, &reverse, false, false, false));
+        assert!(!raw_dihedral_fp_mismatch(
+            &a,
+            &reverse,
+            false,
+            true,
+            false,
+            MAX_RAW_WITNESS_KNOTS
+        ));
+        assert!(raw_dihedral_fp_mismatch(
+            &a,
+            &reverse,
+            false,
+            false,
+            false,
+            MAX_RAW_WITNESS_KNOTS
+        ));
     }
 
     #[test]
