@@ -3893,7 +3893,9 @@ fn what_stands_in_a_closed_cavity_moves_its_own_way() {
             "{what}"
         );
         let got = volume(&b);
-        if rel(got, want) > 1e-9 {
+        // a volume that is not a number is wrong too
+        let right = rel(got, want) <= 1e-9;
+        if !right {
             wrong.push(format!("{what}: {got}, not {want}"));
         }
     }
