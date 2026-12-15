@@ -13,7 +13,7 @@ fn run(s: &mut Session, cmd: &str, params: Value) -> Value {
 
 /// The issue's repro sketch: a 20×20 square on XY with 3D lines from its corners to (0,0,15).
 fn pyramid(legs: &[[[f64; 3]; 2]]) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({ "plane": "XY", "name": "S" }));
     run(&mut s, "sketch.rectangle.two_point", json!({ "p0": [-10.0, -10.0], "p1": [10.0, 10.0] }));
     run(&mut s, "sketch.options", json!({ "sketch": "S", "sketch_3d": true }));
@@ -32,7 +32,7 @@ fn legs_to_apex() -> Vec<[[f64; 3]; 2]> {
 
 #[test]
 fn the_issue_repro_lists_the_tilted_triangle() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({ "plane": "XY", "name": "S" }));
     run(&mut s, "sketch.rectangle.two_point", json!({ "p0": [-10.0, -10.0], "p1": [10.0, 10.0] }));
     run(&mut s, "sketch.options", json!({ "sketch": "S", "sketch_3d": true }));
@@ -82,7 +82,7 @@ fn a_sketch_with_only_3d_loops_patches() {
     // A tilted square drawn entirely with 3D lines (no in-plane curves at all): the sketch has
     // no 2D profiles, and its one 3D loop patches.
     let corners = [[-6.0, -6.0, 0.0], [6.0, -6.0, 4.0], [6.0, 6.0, 4.0], [-6.0, 6.0, 0.0]];
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({ "plane": "XY", "name": "T" }));
     run(&mut s, "sketch.options", json!({ "sketch": "T", "sketch_3d": true }));
     for k in 0..4 {

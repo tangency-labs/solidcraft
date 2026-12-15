@@ -124,7 +124,7 @@ pub mod teeth;
 pub mod threads;
 pub mod topology;
 
-pub use solidcore_failure::{Bound, ErrorKind, FitMeasure, Response};
+pub use solidcore_failure::{Bound, ErrorClass, ErrorKind, FailureCode, FitMeasure, Response};
 
 use crate::math::Point3;
 use crate::topology::{
@@ -239,6 +239,23 @@ pub enum SolidError {
         operation: &'static str,
         /// Human-readable description of what was wrong.
         reason: &'static str,
+    },
+
+    /// Mesh reduction could not certify a triangle as either zero-area or orientable.
+    #[error("mesh.reduce: invalid input: numerically uncertain triangle at input index {triangle} (zero-based), vertices {vertices:?}")]
+    MeshReductionTriangleUncertain {
+        /// Zero-based index in the source's original triangle list.
+        triangle: usize,
+        /// The triangle's three source vertex indices in input order.
+        vertices: [u32; 3],
+    },
+    /// A zero-area triangle is needed to avoid creating a boundary edge.
+    #[error("mesh.reduce: invalid input: removing zero-area triangles would expose a boundary edge at input index {triangle} (zero-based), vertices {vertices:?}")]
+    MeshReductionBoundarySeal {
+        /// Zero-based index in the source's original triangle list.
+        triangle: usize,
+        /// The triangle's three source vertex indices in input order.
+        vertices: [u32; 3],
     },
 
     /// A source triangle mesh has invalid edge uses after welding and orientation.
@@ -1014,6 +1031,12 @@ impl std::error::Error for Failure {
     }
 }
 
+/// What a plane section whose curves do not join into closed loops is called
+/// ([`intersect::IntersectFailure::SectionNotClosed`], sited at the point where the loop stays
+/// open, #25109). Tab and Slot's plate contact refuses with it; solidcore-ops reads it as its own
+/// `SectionOpen`.
+pub const OPEN_SECTION: &str = "a section that does not close";
+
 /// What failed, in solidcore's terms: one variant per subsystem whose errors are
 /// described, plus [`Reason::Failed`] for a stage whose failure is described by a phrase.
 #[derive(Debug, Clone, PartialEq)]
@@ -1370,45 +1393,6 @@ pub const fn kind_of_status(status: i32) -> ErrorKind {
     }
 }
 
-/// What an error says about its way out, from [`SolidError::class`]: a refusal (change the
-/// input), a defect (the kernel's fault: report it), a port failure (a solidcore-side failure:
-/// a part not ported, a preparation the caller skipped), or none of them. A caller that acts on
-/// the class reads this instead of keeping its own table of the kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
-pub enum ErrorClass {
-    /// [`SolidError::is_refusal`]: a fact of the geometry, so the way out is a different input.
-    Refusal,
-    /// [`SolidError::is_defect`]: the kernel's fault.
-    Defect,
-    /// [`SolidError::is_port_failure`]: a solidcore-side failure, not a failure of the operation
-    /// on its input.
-    PortFailure,
-    /// None of the classes: a kind solidcore has not classed (a bare status, a generic failure,
-    /// an invalid argument, a cancellation, a spent work budget).
-    Unclassed,
-}
-
-impl ErrorClass {
-    /// The class's stable name (`snake_case`): `refusal`, `defect`, `port_failure` or
-    /// `unclassed`.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Refusal => "refusal",
-            Self::Defect => "defect",
-            Self::PortFailure => "port_failure",
-            Self::Unclassed => "unclassed",
-        }
-    }
-}
-
-impl core::fmt::Display for ErrorClass {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
 /// The largest size (a distance) that works, as a refusal's message ends with it, when there
 /// is one.
 fn fmt_size(size: Option<f64>) -> String {
@@ -1506,6 +1490,8 @@ impl SolidError {
             Self::Failed(f) => Some(f.status),
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1541,6 +1527,8 @@ impl SolidError {
             | Self::Failed(_) => true,
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1602,6 +1590,8 @@ impl SolidError {
             | Self::RoundRefused { .. }
             | Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1669,7 +1659,8 @@ impl SolidError {
     /// up never becomes a different geometric result; or is a Boolean merge refused for a
     /// tolerance past the kernel's own check
     /// ([`crate::error::boolean::BooleanFailure::EdgeMergeOverreaches`]), which no fallback
-    /// may turn into a body the check refuses.
+    /// may turn into a body the check refuses; or is a curve drop that gave up
+    /// ([`SolidError::is_drop_work_limit`]).
     #[must_use]
     pub fn is_unported_or_cancelled(&self) -> bool {
         matches!(
@@ -1680,6 +1671,15 @@ impl SolidError {
                 | Self::FaceTrimsUnavailable { .. }
         ) || self.is_not_certified()
             || self.is_edge_merge_overreach()
+            || self.is_drop_work_limit()
+    }
+
+    /// True for a curve drop that gave up on spans too short for its accuracy test
+    /// ([`OP_DROP_SHORT_SPANS`], #30139): work given up, like a cancellation, so no fallback
+    /// may go on without the curve and build a different result.
+    #[must_use]
+    pub fn is_drop_work_limit(&self) -> bool {
+        matches!(self, Self::NotConverged { operation, .. } if *operation == OP_DROP_SHORT_SPANS)
     }
 
     /// True for a blend certificate that spent its work budget
@@ -1722,6 +1722,8 @@ impl SolidError {
         match self {
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::DefinitionNotCertified { .. } => ErrorKind::InvalidInput,
             Self::NotFound { .. } => ErrorKind::NotFound,
             Self::Degenerate { .. } => ErrorKind::Degenerate,
@@ -1819,6 +1821,18 @@ impl SolidError {
             Some(kind) if kind.is_defect() => ErrorClass::Defect,
             Some(kind) if kind.is_refusal() => ErrorClass::Refusal,
             _ => ErrorClass::Unclassed,
+        }
+    }
+
+    /// The code of the ops call `call` failing with this error: its kind's
+    /// [`ErrorKind::code`], its [`SolidError::operation`] and its [`SolidError::class`].
+    #[must_use]
+    pub fn failure_code(&self, call: &'static str) -> FailureCode {
+        FailureCode {
+            call,
+            kind: self.kind().code(),
+            operation: self.operation(),
+            class: self.class(),
         }
     }
 
@@ -1973,6 +1987,8 @@ impl SolidError {
             | Self::OutOfFuel { operation, .. } => operation,
             Self::Failed(f) => f.operation,
             Self::MeshTopology { .. } => "reconstruct mesh",
+            Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. } => "mesh.reduce",
             Self::Unported { upstream, .. } => upstream,
         }
     }
@@ -1992,6 +2008,8 @@ impl SolidError {
             Self::Failed(f) => f.entity,
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotConverged { .. }
             | Self::Unsupported { .. }
             | Self::PortInvariant { .. }
@@ -2024,6 +2042,12 @@ impl SolidError {
 pub fn upstream_status(error: &SolidError) -> Option<i32> {
     error.upstream_status()
 }
+
+/// The operation of [`SolidError::NotConverged`] when a curve drop's trace stops after more
+/// spans shorter than its accuracy test's floor than would cover the curve at that length
+/// (not upstream, #30139). [`SolidError::is_drop_work_limit`] reads it.
+pub const OP_DROP_SHORT_SPANS: &str =
+    "intersect::surface_drop_lib::Surface::drop_curve_base::short_spans";
 
 #[cfg(test)]
 mod tests {
@@ -2476,6 +2500,17 @@ mod tests {
             assert_eq!(e.class(), class, "{e:?}");
             assert_eq!(class.name(), name);
             assert_eq!(class.to_string(), name);
+            // the code of a call failing with it carries the same class, its kind and routine
+            assert_eq!(
+                e.failure_code("call"),
+                FailureCode {
+                    call: "call",
+                    kind: e.kind().code(),
+                    operation: e.operation(),
+                    class,
+                },
+                "{e:?}"
+            );
             assert_eq!(
                 e.class() == ErrorClass::PortFailure,
                 e.is_port_failure(),

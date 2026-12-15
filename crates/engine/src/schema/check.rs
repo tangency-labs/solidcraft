@@ -87,6 +87,52 @@ pub fn output_schema_for<T: JsonSchema>() -> Schema {
     Schema::try_from(value).unwrap_or(schema)
 }
 
+/// The output schema the command `id` publishes: its reply type's (`output`), and for a
+/// `sketch.*` command also `created`, the ids it added, which `Session::with_created` puts in
+/// every such reply that is an object, whether or not the reply type describes it. A reply type
+/// that describes `created` itself keeps its own description.
+pub fn published_output_schema(id: &str, output: crate::cmd::SchemaFn) -> Value {
+    let mut value = output().to_value();
+    if !id.starts_with("sketch.") {
+        return value;
+    }
+    let mut created = output_schema_for::<super::sketch_shapes::Created>().to_value();
+    if let Some(o) = created.as_object_mut() {
+        o.retain(|key, _| !matches!(key.as_str(), "$schema" | "title"));
+        if let Some(properties) = o.get_mut("properties").and_then(Value::as_object_mut) {
+            properties.remove("finished_sketch");
+        }
+        o.insert("description".into(), json!("What the command added to its sketch: the ids the sketch has now and did not before."));
+    }
+    // A reply object: the root, a branch of it, or a type a branch names by `$ref`.
+    fn add(node: &mut Value, created: &Value, refs: &mut Vec<String>) {
+        let Some(object) = node.as_object_mut() else { return };
+        if let Some(name) = object.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/")) {
+            refs.push(name.to_string());
+        }
+        if (object.get("type").and_then(Value::as_str) == Some("object") || object.contains_key("properties"))
+            && let Some(properties) = object.entry("properties").or_insert_with(|| json!({})).as_object_mut()
+        {
+            properties.entry("created").or_insert_with(|| created.clone());
+        }
+        for key in ["anyOf", "oneOf", "allOf"] {
+            if let Some(branches) = object.get_mut(key).and_then(Value::as_array_mut) {
+                for branch in branches {
+                    add(branch, created, refs);
+                }
+            }
+        }
+    }
+    let mut refs = Vec::new();
+    add(&mut value, &created, &mut refs);
+    for name in refs {
+        if let Some(definition) = value.get_mut("$defs").and_then(|d| d.get_mut(&name)) {
+            add(definition, &created, &mut Vec::new());
+        }
+    }
+    value
+}
+
 /// One way a call breaks a contract.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Issue {
@@ -267,10 +313,34 @@ fn nearest(key: &str, allowed: &BTreeSet<String>) -> Option<String> {
     let near = (key.chars().count() / 3).max(1);
     allowed
         .iter()
-        .map(|a| (crate::cmd::edit_distance(&key, &a.to_ascii_lowercase()), a))
+        .map(|a| (typo_distance(&key, &a.to_ascii_lowercase()), a))
         .filter(|(d, _)| *d <= near)
         .min_by_key(|(d, _)| *d)
         .map(|(_, a)| a.clone())
+}
+
+/// The edits between `a` and `b`, counting a swap of two neighbouring characters as one (as a typo
+/// makes it: `dpeth` is one edit from `depth`, where a plain edit distance counts two), else an
+/// insertion, a deletion or a change as one each (the optimal string alignment distance).
+fn typo_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let mut best = (d[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1])).min(d[i - 1][j] + 1).min(d[i][j - 1] + 1);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(d[i - 2][j - 2] + 1);
+            }
+            d[i][j] = best;
+        }
+    }
+    d[a.len()][b.len()]
 }
 
 /// The command `cmd`'s parameters `p` as its contract type `P`, refused in the words the contract

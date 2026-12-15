@@ -5,11 +5,11 @@
 # line when you find another copy of solidcore maths, under the name the copy uses.
 Aabb3 cad-geom/src/values.rs:Aabb3
 Ivl cad-geom/src/interval/rounded.rs:Ivl
-Rigid2 solidcore-kernel/src/develop/rigid.rs:Rigid2
-Rigid3 solidcore-kernel/src/develop/rigid.rs:Rigid2
+Rigid2 solidcore-develop/src/develop/rigid.rs:Rigid2
+Rigid3 solidcore-develop/src/develop/rigid.rs:Rigid2
 angle_between cad-geom/src/vector.rs:angle_between
 axis_angle cad-geom/src/affine.rs:rotation
-basis_funs cad-nurbs/src/span.rs:basis_funs
+basis_funs solidcore-nurbs/src/span.rs:basis_funs
 best_fit_plane solidcore-ops/src/measure.rs:best_fit_plane
 best_fit_plane_to_points solidcore-kernel/src/geom/geom_utility/p2.rs:best_fit_plane_to_points
 circumcenter cad-geom/src/constraint.rs:circumcenter
@@ -20,9 +20,9 @@ closed_mesh_mass_properties cad-geom/src/mass.rs:closed_mesh_mass_properties
 closest_on_triangle cad-geom/src/simplify/nearest.rs:closest_on_triangle
 det3 cad-geom/src/vector.rs:triple_product
 distance_along cad-geom/src/affine.rs:distance_along
-find_span cad-nurbs/src/knot_span.rs:find_span
+find_span solidcore-nurbs/src/knot_span.rs:find_span
 fit_plane solidcore-ops/src/measure.rs:best_fit_plane
-insert_knot cad-nurbs/src/knot_cut.rs:insert_knot
+insert_knot solidcore-nurbs/src/knot_cut.rs:insert_knot
 line_line_closest_point solidcore-kernel/src/geom/geom_utility/p1.rs:line_line_closest_point
 line_plane_intersect solidcore-ops/src/measure.rs:line_plane_point
 line_plane_point solidcore-ops/src/measure.rs:line_plane_point

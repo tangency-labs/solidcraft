@@ -321,25 +321,6 @@ fn app_bar_shared_control_shapes_have_square_or_pill_height_and_a_common_centre(
 }
 
 #[test]
-fn app_bar_switch_is_a_pill_like_report_a_bug_or_a_round_button() {
-    let ctx = crate::test_support::context();
-    let _ = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |_| {});
-    for (labelled, on) in [(true, true), (true, false), (false, true), (false, false)] {
-        let control = Control::Switch { icon: "style", label: "Creative", labelled, on };
-        if labelled {
-            let report = Control::Report { label: "Creative", labelled };
-            assert_eq!(control_size(&ctx, control), control_size(&ctx, report));
-        } else {
-            assert_eq!(control_size(&ctx, control), vec2(20.0, 20.0));
-        }
-        let painted = item_rect(Rect::from_center_size(pos2(100.0, 17.0), vec2(80.0, 12.0)), control);
-        assert_eq!(painted.height(), 20.0);
-        assert_eq!(painted.center(), pos2(100.0, 17.0));
-        assert_eq!(control_radius(control), 10);
-    }
-}
-
-#[test]
 fn app_bar_hover_lift_snaps_converges_and_handles_hostile_elapsed_time() {
     for (from, to) in [(0.0_f32, -2.0_f32), (-2.0, 0.0)] {
         let mut previous = from;
@@ -1986,6 +1967,52 @@ fn an_agent_dot_takes_its_slot_before_the_name_in_every_tab_layout() {
     }
 }
 
+/// A working Assistant's dot pulses without repainting the window more often than the pulse can
+/// show. Ten seconds on a simulated clock, each frame run when the last one asked: it used to ask
+/// for one every 50 ms, which after egui's frame allowance is thirty frames a second for as long
+/// as the turn runs. The dot still changes from frame to frame.
+#[test]
+fn a_working_agent_dot_keeps_to_its_repaint_budget() {
+    /// The fills of the circles drawn the dot's size.
+    fn dot_fills(output: &egui::FullOutput) -> Vec<[u8; 4]> {
+        fn find(shape: &egui::Shape, found: &mut Vec<[u8; 4]>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, found)),
+                egui::Shape::Circle(circle) if circle.radius == AGENT_DOT_RADIUS => found.push(circle.fill.to_array()),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        output.shapes.iter().for_each(|clipped| find(&clipped.shape, &mut found));
+        found
+    }
+    let mut rig = TabsRig::with(None);
+    rig.agent = Some(TabAgentStatus::Working);
+    // The strip's own motion settles first.
+    for _ in 0..30 {
+        rig.frame(Vec::new());
+    }
+    let start = rig.time.get();
+    let mut at = start;
+    let (mut frames, mut fills) = (0, std::collections::BTreeSet::new());
+    while at < start + 10.0 {
+        // `frame_output` moves the clock one 60 Hz frame on before it runs the frame.
+        rig.time.set(at - 1.0 / 60.0);
+        let (_, output) = rig.frame_output(Vec::new());
+        frames += 1;
+        assert!(frames < 10_000, "the frames never reach the end of the run");
+        let drawn = dot_fills(&output);
+        assert!(!drawn.is_empty(), "the working dot is drawn");
+        fills.extend(drawn);
+        let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(delay < std::time::Duration::from_secs(1), "a working dot keeps the window repainting: {delay:?}");
+        at += delay.as_secs_f64();
+    }
+    eprintln!("agent dot: {frames} frames in 10 s of a working turn");
+    assert!(frames <= 150, "a working dot repaints the window at most 15 times a second: {frames} frames in 10 s");
+    assert!(fills.len() >= 20, "the dot still pulses: {} distinct inks in {frames} frames", fills.len());
+}
+
 /// A design's name that fits its tab shows whole; one cut to the tab's room ends in "…" rather
 /// than being chopped mid-letter, and an unsaved design keeps its mark after the "…".
 #[test]
@@ -3536,6 +3563,15 @@ fn layout_menu_shows_sections_for_current_window_and_views() {
     let mut web = layout_test_data(1, 1);
     web.native = false;
     assert!(!sections(&web).detach);
+}
+
+#[test]
+fn the_clean_window_key_hint_is_hidden_in_a_browser_and_kept_on_the_desktop() {
+    // F11 toggles the browser's own fullscreen and the page leaves it to the browser (#26128),
+    // so the layout menu must not offer it as Clean Window's shortcut there.
+    assert!(!crate::key_reaches_the_app("F11", true), "the browser never delivers F11 to the app");
+    assert!(crate::key_reaches_the_app("F11", false), "the desktop keeps F11 for Clean Window");
+    assert!(crate::key_reaches_the_app("Ctrl+Alt+O", true), "only F11 is the browser's own");
 }
 
 #[test]

@@ -23,7 +23,8 @@ fn resolved(s: &mut Session, p: &Value) -> Result<Look> {
     let chain = super::appearance_chain::chain(s, p)?;
     let value = chain["steps"].as_array().and_then(|steps| steps.iter().find(|step| !step["look"].is_null())).map(|step| step["look"].clone());
     if let Some(value) = value {
-        return super::appearance_look("appearance.pick_up", &value)?.ok_or_else(|| bad("appearance.pick_up", "target has no look"));
+        return super::appearance_look("appearance.pick_up", &super::held_look_params(value))?
+            .ok_or_else(|| bad("appearance.pick_up", "target has no look"));
     }
     // Imported paint is outside the four-step chain, but remains the display fallback.
     let state = s.model.state();
@@ -82,7 +83,7 @@ pub(in crate::cmd) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     for key in ["appearance", "name", "color", "opacity", "pbr"] {
         params.remove(key);
     }
-    for (key, value) in super::look_json(look).as_object().into_iter().flatten() {
+    for (key, value) in super::held_look_params(super::look_json(look)).as_object().into_iter().flatten() {
         params.insert(key.clone(), value.clone());
     }
     super::appearance(s, &Value::Object(params))
