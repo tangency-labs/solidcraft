@@ -4488,8 +4488,8 @@ fn a_band_whose_loop_winds_round_its_cylinder_more_than_once_gets_its_seam() {
 }
 
 /// The cube's bottom and side use separate STEP edges on the same segment. Its topology is
-/// open, but sewing the coincident edges recovers the whole unit cube. The original refusal
-/// remains available for diagnosis; it must not label the resulting solid as surfaces.
+/// open, but merging the duplicate edges recovers the whole unit cube before shell validation.
+/// The repair is reported; it must not label the resulting solid as surfaces.
 #[test]
 fn a_shell_the_sewing_closes_has_no_incomplete_import_note() {
     let cube = cube_entities();
@@ -4507,7 +4507,8 @@ fn a_shell_the_sewing_closes_has_no_incomplete_import_note() {
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
     let closed = &imp.bodies[0];
     assert!(closed.closed && !closed.body.is_surface(), "{:?}", imp.warnings);
-    assert!(closed.refused.as_ref().is_some_and(|why| why.contains("shell is not closed")), "{:?}", imp.warnings);
+    assert!(closed.refused.is_none(), "{:?}", closed.refused);
+    assert!(imp.warnings.iter().any(|w| w.contains("1 edges the file writes twice")), "{:?}", imp.warnings);
     let m = measure(&closed.body).unwrap();
     assert_eq!(m.faces, 6);
     // Sewing coincident edges changes no geometry: the unit cube has volume 1 mm³.
