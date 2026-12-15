@@ -1,0 +1,1 @@
+blend: a round or chamfer on an opening split at its cylinder's or cone's seam puts the seam into the gap the opening leaves, not across its rim (#32169, #32170)
