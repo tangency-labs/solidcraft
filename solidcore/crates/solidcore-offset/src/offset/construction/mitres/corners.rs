@@ -17,8 +17,11 @@
 //! - each wall's end ruling runs from its own rail's corner, so the two walls no longer share a
 //!   ruling, and a corner step sheet ([`super::SheetRole::CornerStep`]) closes `Σ` between the
 //!   two rulings and the free segment (and the other side's free segment, where that side
-//!   splits too): a plane where the segments are straight, the exact cone over the segment
-//!   from the other side's corner where that side does not split, a ruled surface otherwise.
+//!   splits too): a plane where it is proved one, else the exact ruled surface (a cone over
+//!   the segment from the other side's corner where that side does not split);
+//! - where the far face differs between the two sides (a thicken across `0`), the two walls'
+//!   end rulings cross ([`ruling_crossing`]): each is split there, and each side has its own
+//!   triangular step between its free segment and the crossing, so no step is a bow tie.
 //!
 //! Each face's offset is thereby its exact offset bounded by its own rail and the mitre;
 //! nothing is moved off a sheet or a rail.
@@ -33,7 +36,7 @@ use solidcore_kernel::error::Result;
 use solidcore_kernel::geom::extent1d::Extent1d;
 use solidcore_kernel::geom::vector3d::{Point3, Vec3};
 use solidcore_kernel::kernel::Kernel;
-use solidcore_kernel::surface::surface::p2::SurfaceKind;
+use solidcore_kernel::surface::surface::p2::Surface;
 
 use super::edges::{
     build_corner_step_surface, closest_param_on_curve, orient_trimmed_curve,
@@ -253,33 +256,18 @@ fn rail_of(sw: &PendingStepWall, a_side: bool) -> (&Curve, Extent1d, f64) {
 /// Where each face's rail meets the shared mitre at a lamina corner, and, when the two points
 /// differ, the corner's split (module docs).
 ///
-/// Returns [`CornerMeet::Joined`] where the two crossings agree within the sheets'
-/// tolerances, and `None` where a rail does not reach the other sheet within its extension,
-/// no one mitre branch holds both crossings, or a solve fails: the corner is then solved by
-/// the vertex graph as before. The crossings are ordered along the branch from the input
+/// Returns [`CornerMeet::Joined`] where the two crossings are within `2 tol` of each other,
+/// and `None` where the geometry has no such corner (a rail does not reach the other sheet
+/// within its extension, or no one mitre branch holds both crossings): the corner is then
+/// solved by the vertex graph as before. The crossings are ordered along the branch from the input
 /// vertex's projection towards the mitre's interior (its offset midpoint's side); the one
 /// further in is the near point.
 ///
 /// # Errors
 ///
-/// Propagates kernel cancellation only: any other failure of the solves falls back (`None`).
+/// Propagates kernel cancellation and the solves' errors: a corner the topology names a
+/// lamina corner is solved here or refused, never retried by the vertex graph.
 pub(super) fn split_lamina_corner(
-    k: &Kernel,
-    corner: &LaminaCorner,
-    sheets: &[PreparedSheet],
-    step_walls: &[PendingStepWall],
-    shared_edges: &[PendingSharedEdge],
-    orig_pt: Point3,
-    tol: f64,
-) -> Result<Option<CornerMeet>> {
-    match meet_lamina_corner(k, corner, sheets, step_walls, shared_edges, orig_pt, tol) {
-        Err(e) if !e.is_cancelled() => Ok(None),
-        other => other,
-    }
-}
-
-/// [`split_lamina_corner`], every failure propagated.
-fn meet_lamina_corner(
     k: &Kernel,
     corner: &LaminaCorner,
     sheets: &[PreparedSheet],
@@ -321,10 +309,11 @@ fn meet_lamina_corner(
         return Ok(None);
     };
 
-    // Crossings closer than this join at one vertex whose tolerance covers both, rather than
-    // split off a sliver of a corner step a few tolerances wide.
+    // Crossings within `2 tol` join at their middle: it is then within `tol` of each, so each
+    // wall's end ruling from it stays within its own tolerance `tol` of its wall, as the
+    // closedness check asks. Further apart, the corner splits.
     let sheet_tol = sheet_f.tolerance.max(sheet_g.tolerance);
-    let merge_tol = sheet_tol + tol * 100.0;
+    let merge_tol = 2.0 * tol;
     let tolerance = (sheet_tol + tol * 10.0)
         .max(rail_f_tol)
         .max(rail_g_tol)
@@ -403,15 +392,96 @@ pub(super) struct SplitSegment {
     pub far: SheetId,
 }
 
+/// A step wall's end ruling at a lamina corner, as the wall's loop takes it: one edge, or two
+/// meeting where it crosses the other wall's end ruling ([`ruling_crossing`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum RulingPieces {
+    /// The whole ruling.
+    Whole(OrientedEdge),
+    /// The ruling split at `vertex`: `a_part` between it and the wall's `a` corner, `b_part`
+    /// between it and the `b` corner.
+    Crossed {
+        /// The crossing.
+        vertex: MitreVertexId,
+        /// The piece ending at the wall's `a` corner.
+        a_part: OrientedEdge,
+        /// The piece ending at the wall's `b` corner.
+        b_part: OrientedEdge,
+    },
+}
+
 /// The ruling at one end of a step wall, as the wall uses it, and the wall's corners there.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WallEndRuling {
     /// The ruling, in the direction the wall's loop takes it.
-    pub used: OrientedEdge,
+    pub used: RulingPieces,
     /// The wall's corner on its `a` rail.
     pub a_vertex: MitreVertexId,
     /// The wall's corner on its `b` rail.
     pub b_vertex: MitreVertexId,
+}
+
+/// The pairs of wall ends that meet at a lamina corner, each with one of its corner keys (the
+/// corner's two sides name the same pair): one corner step, or two, per pair.
+pub(super) fn step_pairs(
+    corners: &BTreeMap<CornerKey, LaminaCorner>,
+) -> BTreeMap<((usize, bool), (usize, bool)), CornerKey> {
+    let mut pairs = BTreeMap::new();
+    for (key, corner) in corners {
+        let [a, b] = corner.rails;
+        let (e1, e2) = if a.wall_end() < b.wall_end() {
+            (a.wall_end(), b.wall_end())
+        } else {
+            (b.wall_end(), a.wall_end())
+        };
+        pairs.entry((e1, e2)).or_insert(*key);
+    }
+    pairs
+}
+
+/// Where two walls' end rulings at a lamina corner, the segments `a1 → b1` and `a2 → b2`, cross
+/// inside both (within `2 tol`, each ruling's tolerance), with the distance between them
+/// there; `None` where they meet only at an end or not at all.
+///
+/// They cross where the far face differs between the corner's two sides: a thicken from
+/// `d1 < 0` to `d2 > 0` of an L whose free edges slant, where on one side one face reaches
+/// further along the mitre and on the other side the other face does. Each wall's ruling then
+/// runs from the near point on one side to the far point on the other, and the two pass
+/// through each other (at the input vertex's own corner for planar faces). One corner step
+/// over both would be a bow tie; split at the crossing, each side's step is a triangle.
+pub(super) fn ruling_crossing(
+    a1: Point3,
+    b1: Point3,
+    a2: Point3,
+    b2: Point3,
+    tol: f64,
+) -> Option<(Point3, f64)> {
+    let (d1, d2, r) = (b1 - a1, b2 - a2, a1 - a2);
+    let (l1, l2) = (d1.dot(d1), d2.dot(d2));
+    let (b, c, f) = (d1.dot(d2), d1.dot(r), d2.dot(r));
+    let denom = l1 * l2 - b * b;
+    if l1 <= tol * tol || l2 <= tol * tol || denom <= f64::EPSILON * l1 * l2 {
+        return None;
+    }
+    let s = (b * f - c * l2) / denom;
+    let t = (l1 * f - b * c) / denom;
+    // Inside both: further than `tol` from every end.
+    let (m1, m2) = (tol / l1.sqrt(), tol / l2.sqrt());
+    if s <= m1 || s >= 1.0 - m1 || t <= m2 || t >= 1.0 - m2 {
+        return None;
+    }
+    let p1 = a1 + d1 * s;
+    let p2 = a2 + d2 * t;
+    let gap = p1.distance(p2);
+    if gap > 2.0 * tol {
+        return None;
+    }
+    let mid = Point3::new(
+        (p1.x + p2.x) / 2.0,
+        (p1.y + p2.y) / 2.0,
+        (p1.z + p2.z) / 2.0,
+    );
+    Some((mid, gap))
 }
 
 fn defect(why: &'static str) -> solidcore_kernel::error::SolidError {
@@ -493,15 +563,17 @@ fn step_side(
 ///
 /// For each pair of wall ends meeting at a lamina corner whose walls no longer share their end
 /// ruling, the step's loop takes each ruling the other way from its wall and the free
-/// segments between the walls' corners on each side that split; each free segment's far face
-/// is given the opposite traversal as its splice, and the rulings' uses are counted so they
-/// are not taken for unbalanced rulings. `first_id` is the id of the first step sheet.
+/// segments between the walls' corners on each side that split. Where the rulings cross
+/// (both split at one vertex, [`RulingPieces::Crossed`]), each side has its own triangle: the
+/// two rulings' pieces on that side and its free segment. Each free segment's far face is
+/// given the opposite traversal as its splice, and the rulings' uses are counted so they are
+/// not taken for unbalanced rulings. `first_id` is the id of the first step sheet.
 ///
 /// # Errors
 ///
-/// [`OffsetFailure::Defect`] when a wall end's ruling or a free segment is missing, or the
-/// walls' rulings do not chain into one loop; propagates surface construction, evaluation or
-/// cancellation errors.
+/// [`OffsetFailure::Defect`] when a wall end's ruling or a free segment is missing, the
+/// walls' rulings do not chain into a loop, or only one of them is split at a crossing;
+/// propagates surface construction, evaluation or cancellation errors.
 pub(super) fn build_corner_steps(
     k: &Kernel,
     corners: &BTreeMap<CornerKey, LaminaCorner>,
@@ -514,113 +586,206 @@ pub(super) fn build_corner_steps(
     first_id: usize,
     tol: f64,
 ) -> Result<Vec<TrimmedSheet>> {
-    // One step per pair of wall ends: the corner's two sides (top and bottom) name the same.
-    let mut pairs: BTreeMap<((usize, bool), (usize, bool)), CornerKey> = BTreeMap::new();
-    for (key, corner) in corners {
-        let [a, b] = corner.rails;
-        let (e1, e2) = if a.wall_end() < b.wall_end() {
-            (a.wall_end(), b.wall_end())
-        } else {
-            (b.wall_end(), a.wall_end())
-        };
-        pairs.entry((e1, e2)).or_insert(*key);
-    }
-
     let mut out = Vec::new();
-    for ((e1, e2), key) in pairs {
+    for ((e1, e2), key) in step_pairs(corners) {
         k.check_cancelled(OP)?;
         let (Some(r1), Some(r2)) = (wall_end_rulings.get(&e1), wall_end_rulings.get(&e2)) else {
             return Err(defect("a lamina corner's wall has no end ruling"));
         };
-        if r1.used.edge == r2.used.edge {
-            continue;
-        }
-        let edge1 = edges
-            .get(&r1.used.edge)
-            .ok_or_else(|| defect("a lamina corner's wall ruling was not built"))?;
-        let edge2 = edges
-            .get(&r2.used.edge)
-            .ok_or_else(|| defect("a lamina corner's wall ruling was not built"))?;
-
-        // The loop: ruling 1 the other way, the segment across its far side, ruling 2 the
-        // other way, the segment back across the near side.
-        let back1 = OrientedEdge {
-            edge: r1.used.edge,
-            direction: r1.used.direction.flip(),
-        };
-        let back2 = OrientedEdge {
-            edge: r2.used.edge,
-            direction: r2.used.direction.flip(),
-        };
-        let (start, at) = edge1.ends(back1.direction);
-        let at_is_a = at == r1.a_vertex;
-        let across = if at_is_a { r2.a_vertex } else { r2.b_vertex };
-        let mut loop_edges = vec![back1];
-        if at != across {
-            loop_edges.push(take_segment(segments, edges, splices, at, across)?);
-        }
-        let (from2, to2) = edge2.ends(back2.direction);
-        if from2 != across {
-            return Err(defect(
-                "a lamina corner's wall rulings do not chain into one step loop",
-            ));
-        }
-        loop_edges.push(back2);
-        if to2 != start {
-            loop_edges.push(take_segment(segments, edges, splices, to2, start)?);
-        }
-        for oe in [back1, back2] {
-            let entry = ruling_uses.entry(oe.edge).or_insert((0, 0));
-            match oe.direction {
-                EdgeDirection::Forward => entry.0 += 1,
-                EdgeDirection::Reversed => entry.1 += 1,
+        let mut loops = Vec::new();
+        match (r1.used, r2.used) {
+            (RulingPieces::Whole(u1), RulingPieces::Whole(u2)) => {
+                if u1.edge == u2.edge {
+                    continue;
+                }
+                let loop_edges = whole_step_loop(edges, segments, splices, r1, u1, r2, u2)?;
+                let side_a = step_side(k, edges, segments, points, r1.a_vertex, r2.a_vertex)?;
+                let side_b = step_side(k, edges, segments, points, r1.b_vertex, r2.b_vertex)?;
+                loops.push((loop_edges, side_a, side_b));
+            }
+            (
+                RulingPieces::Crossed {
+                    vertex: x1,
+                    a_part: a1,
+                    b_part: b1,
+                },
+                RulingPieces::Crossed {
+                    vertex: x2,
+                    a_part: a2,
+                    b_part: b2,
+                },
+            ) if x1 == x2 => {
+                let apex = points
+                    .get(x1.0)
+                    .copied()
+                    .ok_or_else(|| defect("a lamina corner's ruling crossing is missing"))?;
+                for (p1, c1, p2, c2) in [
+                    (a1, r1.a_vertex, a2, r2.a_vertex),
+                    (b1, r1.b_vertex, b2, r2.b_vertex),
+                ] {
+                    let loop_edges = crossed_step_loop(edges, segments, splices, x1, p1, p2)?;
+                    let side = step_side(k, edges, segments, points, c1, c2)?;
+                    loops.push((loop_edges, side, CornerStepRail::Apex(apex)));
+                }
+            }
+            _ => {
+                return Err(defect(
+                    "a lamina corner's wall rulings do not cross at one point",
+                ));
             }
         }
 
-        // The surface: ruled between the `a` side and the `b` side, each from wall 1's corner
-        // to wall 2's, so its boundary rulings are the walls' own.
-        let side_a = step_side(k, edges, segments, points, r1.a_vertex, r2.a_vertex)?;
-        let side_b = step_side(k, edges, segments, points, r1.b_vertex, r2.b_vertex)?;
-        let surface = build_corner_step_surface(k, &side_a, &side_b, tol)?;
-        let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
-
-        // Outward: the loop runs counter-clockwise seen from outside (as a step wall's does).
-        let mut samples: Vec<Point3> = Vec::new();
-        for oe in &loop_edges {
-            let e = edges
-                .get(&oe.edge)
-                .ok_or_else(|| defect("a lamina corner step edge was not built"))?;
-            let (f0, f1) = match oe.direction {
-                EdgeDirection::Forward => (0.0, 0.5),
-                EdgeDirection::Reversed => (1.0, 0.5),
-            };
-            samples.push(e.curve_3d.evaluate_point(k, e.interval.evaluate(f0))?);
-            samples.push(e.curve_3d.evaluate_point(k, e.interval.evaluate(f1))?);
+        for (loop_edges, side_one, side_two) in loops {
+            for oe in &loop_edges {
+                if let Some(entry) = ruling_uses.get_mut(&oe.edge) {
+                    match oe.direction {
+                        EdgeDirection::Forward => entry.0 += 1,
+                        EdgeDirection::Reversed => entry.1 += 1,
+                    }
+                }
+            }
+            // The surface: ruled between the two sides, each from wall 1's corner to wall 2's
+            // (or the crossing), so its boundary rulings are the walls' own.
+            let surface = build_corner_step_surface(k, &side_one, &side_two, tol)?;
+            let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
+            let outward_reversed = step_outward_reversed(k, edges, &loop_edges, &surface, tol)?;
+            out.push(TrimmedSheet {
+                id: SheetId(first_id + out.len()),
+                role: SheetRole::CornerStep { vertex: key.vertex },
+                surface,
+                uv_domain,
+                // A plane is proved on the step's boundary rulings within `tol`, and the distance
+                // from it is affine along each ruling between them; a ruled step is its own.
+                tolerance: tol,
+                outward_reversed,
+                loops: vec![MitreLoop {
+                    edges: loop_edges,
+                    is_outer: true,
+                }],
+            });
         }
-        let loop_normal = newell_normal(&samples);
-        let centroid = centroid(&samples);
-        let surf_n = surface_normal_near(k, &surface, &uv_domain, centroid, tol)?;
-        let outward_reversed = surf_n.dot(loop_normal) < 0.0;
-        let tolerance = if matches!(surface.kind(), SurfaceKind::Plane(_) | SurfaceKind::Cone(_)) {
-            0.0
-        } else {
-            tol
-        };
-
-        out.push(TrimmedSheet {
-            id: SheetId(first_id + out.len()),
-            role: SheetRole::CornerStep { vertex: key.vertex },
-            surface,
-            uv_domain,
-            tolerance,
-            outward_reversed,
-            loops: vec![MitreLoop {
-                edges: loop_edges,
-                is_outer: true,
-            }],
-        });
     }
     Ok(out)
+}
+
+/// A step's loop between two whole rulings: ruling 1 the other way, the segment across its
+/// far side, ruling 2 the other way, the segment back across the near side.
+fn whole_step_loop(
+    edges: &BTreeMap<MitreEdgeId, MitreEdge>,
+    segments: &BTreeMap<(MitreVertexId, MitreVertexId), SplitSegment>,
+    splices: &mut SheetSpliceAdj,
+    r1: &WallEndRuling,
+    u1: OrientedEdge,
+    r2: &WallEndRuling,
+    u2: OrientedEdge,
+) -> Result<Vec<OrientedEdge>> {
+    let edge1 = edges
+        .get(&u1.edge)
+        .ok_or_else(|| defect("a lamina corner's wall ruling was not built"))?;
+    let edge2 = edges
+        .get(&u2.edge)
+        .ok_or_else(|| defect("a lamina corner's wall ruling was not built"))?;
+    let back1 = OrientedEdge {
+        edge: u1.edge,
+        direction: u1.direction.flip(),
+    };
+    let back2 = OrientedEdge {
+        edge: u2.edge,
+        direction: u2.direction.flip(),
+    };
+    let (start, at) = edge1.ends(back1.direction);
+    let across = if at == r1.a_vertex {
+        r2.a_vertex
+    } else {
+        r2.b_vertex
+    };
+    let mut loop_edges = vec![back1];
+    if at != across {
+        loop_edges.push(take_segment(segments, edges, splices, at, across)?);
+    }
+    let (from2, to2) = edge2.ends(back2.direction);
+    if from2 != across {
+        return Err(defect(
+            "a lamina corner's wall rulings do not chain into one step loop",
+        ));
+    }
+    loop_edges.push(back2);
+    if to2 != start {
+        loop_edges.push(take_segment(segments, edges, splices, to2, start)?);
+    }
+    Ok(loop_edges)
+}
+
+/// One side's step where the two walls' end rulings cross at `x`: the triangle of the two
+/// rulings' pieces on that side, each the other way from its wall, and the side's free
+/// segment between them.
+fn crossed_step_loop(
+    edges: &BTreeMap<MitreEdgeId, MitreEdge>,
+    segments: &BTreeMap<(MitreVertexId, MitreVertexId), SplitSegment>,
+    splices: &mut SheetSpliceAdj,
+    x: MitreVertexId,
+    p1: OrientedEdge,
+    p2: OrientedEdge,
+) -> Result<Vec<OrientedEdge>> {
+    let back = |p: OrientedEdge| -> Result<(OrientedEdge, MitreVertexId, MitreVertexId)> {
+        let e = edges
+            .get(&p.edge)
+            .ok_or_else(|| defect("a lamina corner's wall ruling was not built"))?;
+        let b = OrientedEdge {
+            edge: p.edge,
+            direction: p.direction.flip(),
+        };
+        let (from, to) = e.ends(b.direction);
+        Ok((b, from, to))
+    };
+    let (b1, f1, t1) = back(p1)?;
+    let (b2, f2, t2) = back(p2)?;
+    // The piece leaving the crossing first, the one returning to it last.
+    let ((first, leaves, corner_out), (last, corner_in, end)) = if f1 == x {
+        ((b1, f1, t1), (b2, f2, t2))
+    } else {
+        ((b2, f2, t2), (b1, f1, t1))
+    };
+    if first.edge == last.edge || leaves != x || end != x {
+        return Err(defect(
+            "a lamina corner's crossed rulings do not chain into a step loop",
+        ));
+    }
+    let mut loop_edges = vec![first];
+    if corner_out != corner_in {
+        loop_edges.push(take_segment(
+            segments, edges, splices, corner_out, corner_in,
+        )?);
+    }
+    loop_edges.push(last);
+    Ok(loop_edges)
+}
+
+/// Whether a corner step's outward side (its loop counter-clockwise seen from outside, as a
+/// step wall's) is against `surface`'s natural normal.
+fn step_outward_reversed(
+    k: &Kernel,
+    edges: &BTreeMap<MitreEdgeId, MitreEdge>,
+    loop_edges: &[OrientedEdge],
+    surface: &Surface,
+    tol: f64,
+) -> Result<bool> {
+    let mut samples: Vec<Point3> = Vec::new();
+    for oe in loop_edges {
+        let e = edges
+            .get(&oe.edge)
+            .ok_or_else(|| defect("a lamina corner step edge was not built"))?;
+        let (f0, f1) = match oe.direction {
+            EdgeDirection::Forward => (0.0, 0.5),
+            EdgeDirection::Reversed => (1.0, 0.5),
+        };
+        samples.push(e.curve_3d.evaluate_point(k, e.interval.evaluate(f0))?);
+        samples.push(e.curve_3d.evaluate_point(k, e.interval.evaluate(f1))?);
+    }
+    let loop_normal = newell_normal(&samples);
+    let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
+    let surf_n = surface_normal_near(k, surface, &uv_domain, centroid(&samples), tol)?;
+    Ok(surf_n.dot(loop_normal) < 0.0)
 }
 
 /// The Newell normal of the polygon `points`, summed about its centroid so a polygon far

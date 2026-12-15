@@ -6038,8 +6038,9 @@ fn slanted_l_sheet(k: &mut Kernel, slant: bool) -> Brep {
 /// sheet's normal) at z = 10, leg b's (z = 10 + x / 2) at z = 10 + c / 2. The shared mitre
 /// ends at the nearer point, the leg reaching further keeps the free segment between them,
 /// and one planar corner step, the triangle (0, 0, 10), (c, c, 10), (c, c, 10 + c / 2), closes
-/// `Σ` (the d = 0 side meets at the input vertex). Thickened by (-1, 1) both sides split and
-/// the step is the quad between the two segments. The square L has no corner step, and nor
+/// `Σ` (the d = 0 side meets at the input vertex). Thickened by (-1, 1) both sides split with
+/// the far leg changing sides, so the walls' end rulings cross at (0, 0, 10): each is split
+/// there and each side's step is its own triangle. The square L has no corner step, and nor
 /// has an L whose tops slant alike: there the rails cross the mitre at one point, which is the
 /// corner's vertex. (Whether the thickened solids' volumes are right is checked through
 /// Surface Offset's sheet route, #32027's second PR.)
@@ -6054,31 +6055,41 @@ fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
     };
     use solidcore::surface::surface::SurfaceKind;
 
-    fn step_points(raw: &RawOffsetSurface) -> Vec<Point3> {
-        let steps: Vec<_> = raw
-            .sheets
+    // Each corner step's loop, as the points its edges start at: a plane, one simple loop
+    // (no vertex twice).
+    fn step_loops(raw: &RawOffsetSurface) -> Vec<Vec<Point3>> {
+        raw.sheets
             .iter()
             .filter(|s| matches!(s.role, SheetRole::CornerStep { .. }))
-            .collect();
-        assert_eq!(steps.len(), 1, "one corner step");
-        let step = steps[0];
-        assert!(
-            matches!(step.surface.kind(), SurfaceKind::Plane(_)),
-            "a corner step between straight mitre segments is a plane"
-        );
-        assert_eq!(step.loops.len(), 1);
-        step.loops[0]
-            .edges
-            .iter()
-            .map(|oe| {
-                let e = &raw.edges[oe.edge.0];
-                let v = match oe.direction {
-                    EdgeDirection::Forward => e.start,
-                    EdgeDirection::Reversed => e.end,
-                };
-                raw.vertices[v.0].point
+            .map(|step| {
+                assert!(
+                    matches!(step.surface.kind(), SurfaceKind::Plane(_)),
+                    "a corner step between straight mitre segments is a plane"
+                );
+                assert_eq!(step.loops.len(), 1);
+                let starts: Vec<_> = step.loops[0]
+                    .edges
+                    .iter()
+                    .map(|oe| match oe.direction {
+                        EdgeDirection::Forward => raw.edges[oe.edge.0].start,
+                        EdgeDirection::Reversed => raw.edges[oe.edge.0].end,
+                    })
+                    .collect();
+                let distinct: std::collections::BTreeSet<_> = starts.iter().collect();
+                assert_eq!(
+                    distinct.len(),
+                    starts.len(),
+                    "a corner step's loop is simple"
+                );
+                starts.iter().map(|v| raw.vertices[v.0].point).collect()
             })
             .collect()
+    }
+
+    fn step_points(raw: &RawOffsetSurface) -> Vec<Point3> {
+        let loops = step_loops(raw);
+        assert_eq!(loops.len(), 1, "one corner step");
+        loops.into_iter().next().unwrap()
     }
 
     fn same_points(got: &[Point3], want: &[Point3]) -> bool {
@@ -6183,12 +6194,20 @@ fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
         "the two directions step on opposite sides: {seen:?}"
     );
 
-    // Symmetric: both sides split, one quad step between the two free segments.
+    // Symmetric: both sides split, and the far leg differs between them (leg b reaches
+    // further at c = 1, leg a at c = -1), so the walls' end rulings, (-1, -1, 10) to
+    // (1, 1, 10) and (-1, -1, 9.5) to (1, 1, 10.5), cross at (0, 0, 10). Both are split
+    // there, and each side has its own triangular step (one step over all four corners would
+    // be a bow tie).
     let spec = OffsetSpec::Thicken { d1: -1.0, d2: 1.0 };
     let raw = build_raw_offset_surface(&k, &mut sheet, &spec, &MitreOptions::default()).unwrap();
     let report = raw.verify_closed(&k).unwrap();
     assert!(report.is_closed(), "(-1, 1): {:?}", report.defects);
-    assert_eq!(raw.sheets.len(), 11);
+    assert_eq!(
+        raw.sheets.len(),
+        12,
+        "(-1, 1): 4 offset sheets, 6 walls, 2 corner steps"
+    );
     assert_eq!(
         raw.edges
             .iter()
@@ -6197,14 +6216,33 @@ fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
         2,
         "(-1, 1): a free segment on each side"
     );
-    let quad = [
-        Point3::new(1.0, 1.0, 10.0),
-        Point3::new(1.0, 1.0, 10.5),
-        Point3::new(-1.0, -1.0, 10.0),
-        Point3::new(-1.0, -1.0, 9.5),
-    ];
-    let pts = step_points(&raw);
-    assert!(same_points(&pts, &quad), "(-1, 1): corner step {pts:?}");
+    let crossing = Point3::new(0.0, 0.0, 10.0);
+    let mut loops = step_loops(&raw);
+    assert_eq!(loops.len(), 2, "(-1, 1): a step on each side");
+    loops.sort_by(|p, q| p[0].x.min(p[1].x).total_cmp(&q[0].x.min(q[1].x)));
+    for (pts, c) in loops.iter().zip([-1.0, 1.0]) {
+        let tri = [
+            crossing,
+            Point3::new(c, c, 10.0),
+            Point3::new(c, c, 10.0 + c / 2.0),
+        ];
+        assert!(same_points(pts, &tri), "(-1, 1): side {c} step {pts:?}");
+    }
+    // Each wall's end ruling at the corner is split at the crossing: four ruling pieces meet
+    // there, and the two steps.
+    let at_crossing = raw
+        .edges
+        .iter()
+        .filter(|e| {
+            [e.start, e.end]
+                .iter()
+                .any(|v| raw.vertices[v.0].point.distance(crossing) < 1e-9)
+        })
+        .count();
+    assert_eq!(
+        at_crossing, 4,
+        "(-1, 1): the rulings' pieces at the crossing"
+    );
     let arr = build_arrangement(&mut k, None, &raw, &ArrangementOptions::default()).unwrap();
     let lbl = label_arrangement(&k, &arr, Some(&raw), &spec).unwrap();
     assert_eq!(lbl.material_components.len(), 1);

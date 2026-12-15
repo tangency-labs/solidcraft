@@ -1588,6 +1588,37 @@ pub fn build_raw_offset_surface(
         );
     }
 
+    // Lamina corners whose two walls' end rulings cross (#32027): one vertex at the crossing,
+    // where both rulings are split.
+    let mut ruling_crossings: BTreeMap<(usize, bool), MitreVertexId> = BTreeMap::new();
+    for ((e1, e2), key) in corners::step_pairs(&lamina_corners) {
+        let ends = |(w, start): (usize, bool)| -> Option<(Point3, Point3)> {
+            let sw = step_walls.get(w)?;
+            let (ka, kb) = if start {
+                (sw.va_start_key, sw.vb_start_key)
+            } else {
+                (sw.va_end_key, sw.vb_end_key)
+            };
+            let va = resolve_sheet_vertex(ka, sw.sheet_a)?;
+            let vb = resolve_sheet_vertex(kb, sw.sheet_b)?;
+            Some((out_vertices.get(va.0)?.point, out_vertices.get(vb.0)?.point))
+        };
+        let (Some((a1, b1)), Some((a2, b2))) = (ends(e1), ends(e2)) else {
+            continue;
+        };
+        if let Some((point, gap)) = corners::ruling_crossing(a1, b1, a2, b2, tol) {
+            let vid = MitreVertexId(out_vertices.len());
+            out_vertices.push(MitreVertex {
+                id: vid,
+                point,
+                tolerance: tol.max(gap / 2.0 + tol),
+                provenance: VertexProvenance::InputVertex(key.vertex),
+            });
+            ruling_crossings.insert(e1, vid);
+            ruling_crossings.insert(e2, vid);
+        }
+    }
+
     // Build unified step-wall sheets and their shared corner ruling edges.
     let mut step_ruling_edges: BTreeMap<(MitreVertexId, MitreVertexId), MitreEdgeId> =
         BTreeMap::new();
@@ -1730,8 +1761,66 @@ pub fn build_raw_offset_surface(
                 }
             };
 
-        let r_start = get_or_make_ruling(va_s, vb_s, pa_s, pb_s);
-        let r_end = get_or_make_ruling(vb_e, va_e, pb_e, pa_e);
+        // Each end's ruling, `a` corner to `b` corner at the start and back at the end, split
+        // where it crosses the other wall's at a lamina corner: (pieces, as the loop takes them).
+        let crossing = |start: bool| -> Result<Option<(MitreVertexId, Point3)>> {
+            ruling_crossings
+                .get(&(wall_idx, start))
+                .map(|&x| {
+                    out_vertices
+                        .get(x.0)
+                        .map(|v| (x, v.point))
+                        .ok_or_else(|| failed(OffsetFailure::VertexNotGiven))
+                })
+                .transpose()
+        };
+        let (cross_start, cross_end) = (crossing(true)?, crossing(false)?);
+        let (r_start, start_pieces) = match cross_start {
+            Some((x, px)) => {
+                let a_part = get_or_make_ruling(va_s, x, pa_s, px);
+                let b_part = get_or_make_ruling(x, vb_s, px, pb_s);
+                candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, x, va_s, a_part));
+                candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, vb_s, x, b_part));
+                (
+                    corners::RulingPieces::Crossed {
+                        vertex: x,
+                        a_part,
+                        b_part,
+                    },
+                    vec![a_part, b_part],
+                )
+            }
+            None => {
+                let r = get_or_make_ruling(va_s, vb_s, pa_s, pb_s);
+                if va_s != va_e || vb_s != vb_e {
+                    candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, vb_s, va_s, r));
+                }
+                (corners::RulingPieces::Whole(r), vec![r])
+            }
+        };
+        let (r_end, end_pieces) = match cross_end {
+            Some((x, px)) => {
+                let b_part = get_or_make_ruling(vb_e, x, pb_e, px);
+                let a_part = get_or_make_ruling(x, va_e, px, pa_e);
+                candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, x, vb_e, b_part));
+                candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, va_e, x, a_part));
+                (
+                    corners::RulingPieces::Crossed {
+                        vertex: x,
+                        a_part,
+                        b_part,
+                    },
+                    vec![b_part, a_part],
+                )
+            }
+            None => {
+                let r = get_or_make_ruling(vb_e, va_e, pb_e, pa_e);
+                if va_s != va_e || vb_s != vb_e {
+                    candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, va_e, vb_e, r));
+                }
+                (corners::RulingPieces::Whole(r), vec![r])
+            }
+        };
         wall_end_rulings.insert(
             (wall_idx, true),
             corners::WallEndRuling {
@@ -1748,11 +1837,6 @@ pub fn build_raw_offset_surface(
                 b_vertex: vb_e,
             },
         );
-
-        if va_s != va_e || vb_s != vb_e {
-            candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, vb_s, va_s, r_start));
-            candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, va_e, vb_e, r_end));
-        }
 
         let wall_surf = build_step_wall_surface(k, &ra_c, ra_ivl, &rb_c, rb_ivl, tol)?;
         let wall_dom = wall_surf.natural_uv_domain_with_nurb(k)?;
@@ -1781,18 +1865,17 @@ pub fn build_raw_offset_surface(
             tolerance: wall_tol,
             outward_reversed,
             loops: vec![MitreLoop {
-                edges: vec![
-                    OrientedEdge {
-                        edge: sw.rail_a_id,
-                        direction: EdgeDirection::Reversed,
-                    },
-                    r_start,
-                    OrientedEdge {
-                        edge: sw.rail_b_id,
-                        direction: EdgeDirection::Forward,
-                    },
-                    r_end,
-                ],
+                edges: std::iter::once(OrientedEdge {
+                    edge: sw.rail_a_id,
+                    direction: EdgeDirection::Reversed,
+                })
+                .chain(start_pieces)
+                .chain(std::iter::once(OrientedEdge {
+                    edge: sw.rail_b_id,
+                    direction: EdgeDirection::Forward,
+                }))
+                .chain(end_pieces)
+                .collect(),
                 is_outer: true,
             }],
         });
