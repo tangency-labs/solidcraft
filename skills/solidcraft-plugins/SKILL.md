@@ -5,17 +5,17 @@ description: Use when authoring, packaging or testing a SolidCraft command plugi
 
 # Author a SolidCraft plugin
 
-Read [Writing a plugin](../../docs/book/src/dev/plugins.md) for the tested Rust walkthrough,
+Read [Writing a plugin](../../docs/book/src/dev/plugins.md) for Rust instructions,
 [Plugins](../../docs/plugins.md) for packaging and importers, and
 [the runtime reference](../../docs/plugin-runtime.md) for approval, permissions and limits.
-Use the current [WIT](../../crates/craft-plugin/wit/plugin.wit) and generated command schemas
-from `solidcraft-cli commands` or `engine.describe`. Keep plugin algorithms and packages outside
-the SolidCraft host repository.
+Use [WIT](../../crates/craft-plugin/wit/plugin.wit) and generated command schemas
+from `solidcraft-cli commands` or `engine.describe`.
+Keep plugin algorithms and packages outside this repository.
 
 ## Rust quickstart
 
 Create a `cdylib` crate with `wit-bindgen` and copy the current WIT into its `wit` folder.
-Generate the `command-plugin` world, implement the exported guest and export it:
+Generate `command-plugin`, implement and export the guest:
 
 ```rust
 wit_bindgen::generate!({ path: "wit", world: "command-plugin" });
@@ -29,12 +29,12 @@ impl exports::craft::plugin::entry::Guest for Plugin {
 export!(Plugin);
 ```
 
-Build for `wasm32-unknown-unknown`, then wrap the module with `wasm-tools component new`.
-Use the book's manifest and build steps; build no WASI dependency.
+Build for `wasm32-unknown-unknown`; wrap with `wasm-tools component new`.
+Follow the book's manifest and build steps; use no WASI dependency.
 
 ## TypeScript quickstart
 
-Generate bindings with `jco types` from the same WIT. Compile this entry module to JavaScript:
+Generate bindings with `jco types` from that WIT. Compile to JavaScript:
 
 ```typescript
 import { run } from 'craft:plugin/commands@0.2.0';
@@ -47,13 +47,13 @@ export const entry = {
 ```
 
 Use `jco componentize` with world `command-plugin` and the current WIT; disable its `stdio`,
-`random`, `clocks`, `http` and `fetch-event` WASI features. Run the host's package check to
-verify the resulting imports. The component contains its JavaScript engine; the host permits
-no network imports.
+`random`, `clocks`, `http` and `fetch-event` WASI features. Check imports with the host's package check.
+The component embeds its JavaScript engine;
+the host permits no network imports.
 
 ## Manifest, budgets and consent
 
-The package folder matches its `id` and holds `plugin.json` plus the named component.
+The package folder matches its `id`, holding `plugin.json` and the named component.
 Declare `commands@0.2`, exact command ids, entry schemas and only required permissions.
 Folder names and command groups request access; only the user's grants authorize it.
 
@@ -68,10 +68,11 @@ One successful run is one undo step; any refusal discards the transaction, even 
 
 Run `solidcraft-cli plugin check <package>` before execution. Put synthetic JSON cases in
 the package's tests folder, then run `solidcraft-cli plugin test <package> --json --require-cases`.
-Assert model measurements and failures, including default-ceiling refusal and an approved
-raised ceiling for larger requests. An `over_ceiling` names host policy; `exhausted` names
+Assert model measurements and failures, including default-ceiling refusal and approved
+raised ceilings. An `over_ceiling` names host policy; `exhausted` names
 the manifest budget. Follow each error's named limit instead of raising unrelated budgets.
 Ship a zip containing the manifest and component, without source or tests. Review its
 dry-run installation result before authorized installation or execution.
 
-Every entry dialog offers **Restore defaults**: it resets schema values and user edits, then refreshes the dialog hook once to apply suggestions without running the entry; live preview updates after the hook completes.
+**Restore defaults** resets entry values and edits, refreshes hook suggestions once without
+running the entry, then updates live preview.
