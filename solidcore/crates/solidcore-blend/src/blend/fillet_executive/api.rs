@@ -1286,7 +1286,10 @@ mod tests {
         // Command-level volume recorded on main before this change.
         let before = 13559.622805255469;
         let after = volume(&k, &mut body);
-        assert!((after - before).abs() <= 1e-6 * before, "{after} vs {before}");
+        assert!(
+            (after - before).abs() <= 1e-6 * before,
+            "{after} vs {before}"
+        );
     }
 
     fn volume(k: &Kernel, body: &mut Brep) -> f64 {
