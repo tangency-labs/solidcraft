@@ -2680,6 +2680,17 @@ fn time_label(ui: &mut egui::Ui, n: usize, stamp: &times::Stamp, now: f64) {
     crate::scenario::publish_rect(&format!("agent_chat:time:{n}"), r.rect);
 }
 
+/// How long a finished tool call ran, small and dim ("3 s", "4 min"); its exact start time on hover.
+#[cfg(not(target_arch = "wasm32"))]
+fn duration_label(ui: &mut egui::Ui, n: usize, stamp: &times::Stamp, duration: String) {
+    let t = Tokens::get();
+    let mut r = ui.add(egui::Label::new(RichText::new(duration).size(t.font_small).color(t.text_dim)).selectable(false));
+    if let Some(exact) = times::exact(stamp) {
+        r = r.backing_on_hover_text(exact);
+    }
+    crate::scenario::publish_rect(&format!("agent_chat:time:{n}"), r.rect);
+}
+
 /// After the last item of an answer: how long it took ("Answered in 23 min").
 #[cfg(not(target_arch = "wasm32"))]
 fn took_line(ui: &mut egui::Ui, stamp: &times::Stamp) {
@@ -3182,7 +3193,7 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
         crate::scenario::publish_rect("agent_chat:thinking", line.rect);
     }
     // "3 min ago" moves on: by the second for the first minute, then by the minute.
-    if !busy && let Some(last) = chat.times.iter().rev().find(|s| s.known()) {
+    if !busy && let Some(last) = chat.times.iter().rev().find(|s| s.known() && s.elapsed.is_none()) {
         let young = now - last.at < 60_000.0;
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(if young { 1 } else { 30 }));
     }
@@ -3951,7 +3962,11 @@ fn tool_card(ui: &mut egui::Ui, n: usize, call: &ToolCall) {
                     ui.label(RichText::new(call.kind).size(t.font_small).color(t.text_dim));
                 }
                 if running.is_none() {
-                    time_label(ui, n, &call.stamp, call.now);
+                    if let Some(duration) = times::duration(&call.stamp) {
+                        duration_label(ui, n, &call.stamp, duration);
+                    } else {
+                        time_label(ui, n, &call.stamp, call.now);
+                    }
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let (label, monospace) = tool_label(call.title, call.summary);

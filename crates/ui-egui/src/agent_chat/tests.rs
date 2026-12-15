@@ -8847,11 +8847,71 @@ fn each_message_and_tool_card_shows_when_it_came_in() {
     assert!(crate::scenario::rect_of("agent_chat:thinking").is_none(), "a running call counts for itself");
     let exact = times::exact(&h.app.agent_chat.stamp(0)).unwrap();
     assert!(exact.ends_with(" UTC") && exact.len() == "2026-11-04 14:17:05 UTC".len(), "{exact}");
-    // Once done, the card says when it came instead.
+    // Once done, the card freezes its execution duration instead of drifting as "X min ago" (#33447).
     script.report(Event::Tool { id: "t1".into(), title: None, kind: None, status: Some(ToolStatus::Completed), input: None, output: None });
     h.frames(2);
     assert!(drawn(&h, "running for 4 min") == 0);
-    assert!(drawn(&h, "4 min ago") >= 3, "the done card says when it came in");
+    assert!(drawn(&h, "4 min") >= 1, "the done card shows how long the tool ran");
+    assert_eq!(drawn(&h, "4 min ago"), 2, "only the prompt and reply show relative age");
+    // As more time passes, messages advance while the finished tool's duration stays fixed.
+    age(&mut h.app.agent_chat, 10.0 * 60_000.0);
+    h.frames(2);
+    assert!(drawn(&h, "14 min ago") >= 2, "messages keep aging");
+    assert!(drawn(&h, "4 min") >= 1, "the done tool's execution duration stays fixed");
+}
+
+/// #33447: pending wait time is excluded once a tool starts running, failed and exited tools
+/// record their duration, and a single-shot completed tool falls back to relative age.
+#[test]
+fn finished_tool_duration_handles_pending_failed_exited_and_single_shot() {
+    let (mut h, script) = timed_chat();
+    let ctx = h.ctx.clone();
+    send(&mut h.app, &ctx, "check parts".into());
+    // Pending for 5 min, then runs for 7 s before succeeding: duration should be 7 s, not 5 min.
+    script.report(Event::Tool {
+        id: "t_pending".into(),
+        title: Some("solid.check".into()),
+        kind: None,
+        status: Some(ToolStatus::Pending),
+        input: None,
+        output: None,
+    });
+    h.frames(2);
+    age(&mut h.app.agent_chat, 5.0 * 60_000.0);
+    script.report(Event::Tool { id: "t_pending".into(), title: None, kind: None, status: Some(ToolStatus::InProgress), input: None, output: None });
+    h.frames(2);
+    age(&mut h.app.agent_chat, 7_500.0);
+    script.report(Event::Tool { id: "t_pending".into(), title: None, kind: None, status: Some(ToolStatus::Completed), input: None, output: None });
+    // Single-shot tool arriving already completed has no measured duration -> falls back to ago.
+    script.report(Event::Tool {
+        id: "t_oneshot".into(),
+        title: Some("inspect.design".into()),
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: None,
+    });
+    // Running tool interrupted by agent exit freezes its elapsed duration.
+    script.report(Event::Tool {
+        id: "t_exited".into(),
+        title: Some("step.import".into()),
+        kind: None,
+        status: Some(ToolStatus::InProgress),
+        input: None,
+        output: None,
+    });
+    h.frames(2);
+    age(&mut h.app.agent_chat, 12_500.0);
+    script.report(Event::Exited { tail: Vec::new() });
+    h.frames(2);
+
+    let find_stamp = |id: &str| {
+        let idx = h.app.agent_chat.items.iter().position(|item| matches!(item, Item::Tool { id: x, .. } if x == id)).unwrap();
+        h.app.agent_chat.stamp(idx)
+    };
+    assert_eq!(times::duration(&find_stamp("t_pending")).as_deref(), Some("7 s"));
+    assert!(times::duration(&find_stamp("t_oneshot")).is_none(), "single-shot completed tool has no measured duration");
+    assert_eq!(times::duration(&find_stamp("t_exited")).as_deref(), Some("12 s"));
 }
 
 /// #11986: while the agent works with nothing running, the conversation counts how long since it
@@ -8945,10 +9005,11 @@ fn lengths_of_time_read_in_seconds_minutes_and_hours() {
     assert_eq!(times::span(-5_000.0), "0 s");
     assert_eq!(times::span(f64::NAN), "0 s");
     assert!(times::exact(&times::Stamp::default()).is_none() && times::ago(&times::Stamp::default(), 1.0).is_none());
-    let noon = times::Stamp { at: 1_793_793_600_000.0, took: None };
+    let noon = times::Stamp { at: 1_793_793_600_000.0, elapsed: None, took: None };
     assert_eq!(times::exact(&noon).as_deref(), Some("2026-11-04 12:00:00 UTC"));
     assert_eq!(times::running(&noon, noon.at + 30_000.0).as_deref(), Some("running for 30 s"));
-    assert_eq!(times::took(&times::Stamp { at: 1.0, took: Some((61_000.0, true)) }).as_deref(), Some("Answered in 1 min"));
+    assert_eq!(times::duration(&times::Stamp { at: 1.0, elapsed: Some(3_400.0), took: None }).as_deref(), Some("3 s"));
+    assert_eq!(times::took(&times::Stamp { at: 1.0, elapsed: None, took: Some((61_000.0, true)) }).as_deref(), Some("Answered in 1 min"));
 }
 
 /// A task the agent could not finish (the provider's usage limit, or any other error) is kept,

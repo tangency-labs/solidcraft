@@ -1381,8 +1381,11 @@ impl AgentChat {
                 }
                 // Arguments too large to show or read are left with the agent.
                 let input = input.filter(|v| serde_json::to_string(v).is_ok_and(|s| s.len() <= MAX_TOOL_INPUT));
-                let existing = self.items.iter_mut().rev().find(|i| matches!(i, Item::Tool { id: x, .. } if *x == id));
-                if let Some(Item::Tool { title: t, kind: k, status: s, input: i, output: o, .. }) = existing {
+                let existing = self.items.iter().rposition(|i| matches!(i, Item::Tool { id: x, .. } if *x == id));
+                if let Some(idx) = existing
+                    && let Some(Item::Tool { title: t, kind: k, status: s, input: i, output: o, .. }) = self.items.get_mut(idx)
+                {
+                    let prev_status = *s;
                     if let Some(v) = title {
                         *t = v;
                     }
@@ -1397,6 +1400,19 @@ impl AgentChat {
                     }
                     if output.is_some() {
                         *o = output;
+                    }
+                    if self.times.len() == self.items.len()
+                        && let Some(stamp) = self.times.get_mut(idx)
+                    {
+                        if status == Some(ToolStatus::InProgress) && prev_status != Some(ToolStatus::InProgress) {
+                            stamp.at = crate::now_ms();
+                            stamp.elapsed = None;
+                        } else if matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed))
+                            && !matches!(prev_status, Some(ToolStatus::Completed | ToolStatus::Failed))
+                            && stamp.known()
+                        {
+                            stamp.elapsed = Some((crate::now_ms() - stamp.at).max(0.0));
+                        }
                     }
                 } else {
                     self.push(Item::Tool { id, title: title.unwrap_or_default(), kind: kind.unwrap_or_default(), status, input, output });
@@ -1570,11 +1586,20 @@ impl AgentChat {
                 self.state = Some(if matches!(self.state(), State::Starting | State::Failed) { State::Failed } else { State::Exited });
                 self.queued = None;
                 self.steering = false;
-                for item in &mut self.items {
+                let now = crate::now_ms();
+                let aligned = self.times.len() == self.items.len();
+                for (idx, item) in self.items.iter_mut().enumerate() {
                     if let Item::Tool { status, .. } = item
                         && !matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed))
                     {
                         *status = Some(ToolStatus::Failed);
+                        if aligned
+                            && let Some(stamp) = self.times.get_mut(idx)
+                            && stamp.known()
+                            && stamp.elapsed.is_none()
+                        {
+                            stamp.elapsed = Some((now - stamp.at).max(0.0));
+                        }
                     }
                 }
                 let last: Vec<String> = tail.into_iter().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();

@@ -9,8 +9,11 @@ use solidcraft_ui_text::format as trf;
 /// One item's time, kept beside it in [`super::AgentChat`]'s `times`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Stamp {
-    /// When the item came in, in ms since the epoch; 0: not known, shown without a time.
+    /// When the item came in (or when a tool call started running), in ms since the epoch;
+    /// 0: not known, shown without a time.
     pub at: f64,
+    /// On a finished tool call: how long it ran (ms).
+    pub elapsed: Option<f64>,
     /// On the last item of an answer: how long the answer took (ms), and whether it ended by
     /// itself (not stopped, not failed).
     pub took: Option<(f64, bool)>,
@@ -18,7 +21,7 @@ pub(crate) struct Stamp {
 
 impl Stamp {
     pub fn now() -> Self {
-        Self { at: crate::now_ms(), took: None }
+        Self { at: crate::now_ms(), elapsed: None, took: None }
     }
 
     pub fn known(&self) -> bool {
@@ -67,6 +70,11 @@ pub(crate) fn thinking(since: f64, now: f64) -> String {
 /// A running tool card's state: "running for 30 s".
 pub(crate) fn running(stamp: &Stamp, now: f64) -> Option<String> {
     stamp.known().then(|| trf("ui.agent_chat_tool_running_for", &[("time", &span(now - stamp.at))]))
+}
+
+/// How long a finished tool call ran: "3 s", "4 min", "1 h 5 min".
+pub(crate) fn duration(stamp: &Stamp) -> Option<String> {
+    stamp.elapsed.map(span)
 }
 
 /// The line after an answer: "Answered in 23 min", or "Ended after 2 min" when it was stopped or failed.
