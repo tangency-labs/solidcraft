@@ -26,7 +26,7 @@
 //!
 //! Deviations: none (no upstream counterpart). Recursion: none.
 
-use crate::math::{Point2, Vec2};
+use crate::math::{det, Point2, Vec2};
 
 use super::profile::{Loop2, Seg2};
 
@@ -43,7 +43,8 @@ const MAX_SEGMENTS: usize = 4096;
 
 /// The unit vector at `angle`.
 fn unit(angle: f64) -> Vec2 {
-    Vec2::new(angle.cos(), angle.sin())
+    let (sin, cos) = det::sin_cos(angle);
+    Vec2::new(cos, sin)
 }
 
 /// `v` turned a quarter turn counter-clockwise.
@@ -122,7 +123,7 @@ pub fn inset_convex_loop(lp: &Loop2, t: f64, tol: f64) -> Option<Loop2> {
         if sin <= TANGENT_SLACK {
             return None;
         }
-        turning += sin.atan2(cos);
+        turning += det::atan2(sin, cos);
         joints.push(meet(a + left(out) * t, out, b + left(into) * t, into)?);
     }
     if (turning - std::f64::consts::TAU).abs() > TURN_SLACK {
@@ -147,7 +148,7 @@ pub fn inset_convex_loop(lp: &Loop2, t: f64, tol: f64) -> Option<Loop2> {
                 sweep,
             } => {
                 let r = radius - t;
-                if !(r > tol) {
+                if r.is_nan() || r <= tol {
                     return None;
                 }
                 let arc = Seg2::Arc {
