@@ -35,9 +35,8 @@ use solidcore_ops::sweep::{
     SweepRoute, Verdict,
 };
 use solidcore_ops::sweep::{
-    loft_end_frames, loft_leaving, loft_sheet_with_ends, loft_strip_without_area, loft_with_ends,
-    screw_sweep_faces_with, screw_sweep_with, LoftEnd, LoftEndAt, LoftLeave, ScrewSweepOptions,
-    ScrewWalls,
+    loft_end_frames, loft_leaving, loft_sheet_with_ends, loft_with_ends, screw_sweep_faces_with,
+    screw_sweep_with, LoftEnd, LoftEndAt, LoftLeave, ScrewSweepOptions, ScrewWalls,
 };
 use solidcore_ops::{make_box, Body, CheckLevel, Contract, Error};
 
@@ -5345,6 +5344,8 @@ fn planar_faces_single_loop_off_origin_sliver_with_sub_tolerance_gap() {
         assert!(chk.is_valid(), "{label}: invalid:\n{}", chk.text);
     }
 }
+
+use solidcore_ops::sweep::loft_strip_without_area;
 
 /// A sheet loft's strip has no area where a curve and the matched curve of the next section lie
 /// on one straight line: an L moved along its first leg (that leg's copies both on the x axis),
