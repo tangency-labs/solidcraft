@@ -1307,8 +1307,7 @@ fn modelled_external_threads_m3_to_m20() {
         // turns, L=4P. This polynomial integral is independent of tessellation.
         let major = d / 2.0;
         let depth = major - r_root;
-        let integral = p / 4.0 * (r_root * depth + depth * depth / 2.0)
-            + 2.0 * slope * (r_root * depth * depth / 2.0 + depth.powi(3) / 3.0);
+        let integral = p / 4.0 * (r_root * depth + depth * depth / 2.0) + 2.0 * slope * (r_root * depth * depth / 2.0 + depth.powi(3) / 3.0);
         let want = 2.0 * PI * integral * len / p;
         let got = before - exact_volume(&s, "Shaft");
         assert!((got - want).abs() < want * 1e-4, "M{d}: removed {got}, ISO profile {want}");
@@ -4236,10 +4235,7 @@ fn a_hole_open_along_the_thread_is_not_filled_in() {
             // At z=19.5 its exact radius is 6.5: r=6.25 is strictly in air.
             // Narrowing the cylindrical wall must preserve this opening.
             let state = s.model.state();
-            assert_eq!(
-                state.body("Blk").unwrap().body.classify_point(Vec3::new(6.25, 0.0, 19.5)).unwrap(),
-                solidcraft_kernel::PointClass::Outside
-            );
+            assert_eq!(state.body("Blk").unwrap().body.classify_point(Vec3::new(6.25, 0.0, 19.5)).unwrap(), solidcraft_kernel::PointClass::Outside);
         }
         assert!(exact_volume(&s, "Blk") > before + 1.0, "{what}: the hole was not filled in");
         assert!((across_crests(&s, "Blk") - minor).abs() < 1e-6, "{what}: {}", across_crests(&s, "Blk"));
