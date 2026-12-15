@@ -8941,7 +8941,7 @@ fn preview_imports_catalogue_parts_without_file_write_authority() {
     let inserted = host.run_command("component.insert_design", &json!({"path":part})).unwrap();
     assert!(inserted["component"].as_u64().is_some());
     assert!(host.run_command("component.insert_design", &json!({"path":outside})).is_err());
-    for command in ["file.save", "file.open", "file.export_step", "doc.new"] {
+    for command in ["file.save", "doc.open", "file.export_step", "file.new"] {
         let error = host.run_command(command, &json!({"path":library.join("written.sc")})).unwrap_err();
         assert!(error.to_string().contains("from a preview"), "{command}: {error}");
     }
