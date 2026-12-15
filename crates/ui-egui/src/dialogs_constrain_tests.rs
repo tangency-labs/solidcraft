@@ -266,10 +266,13 @@ fn cancelling_joint_returns_the_preselection_to_constrain() {
         // The user can change the dialog's inputs before abandoning it.
         joint.inputs[0].items.clear();
         h.frames(3);
+        let revision = h.app.session.revision;
         h.step(&cancel).unwrap();
         h.frames(2);
         assert!(h.app.dialog.is_none(), "{cancel}");
         assert_eq!(h.app.session.selection, picks, "{cancel}");
+        assert_eq!(h.app.highlighted(), picks, "{cancel}");
+        assert_eq!(h.app.session.revision, revision, "{cancel}");
         assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
         h.app.start("assembly.constraint.create");
         let constrain = h.app.dialog.as_ref().unwrap();

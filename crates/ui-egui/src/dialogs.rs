@@ -2570,9 +2570,9 @@ impl Dialog {
             return;
         }
         let saved = std::sync::Arc::unwrap_or_clone(saved);
+        // The viewport keys highlights on the picks themselves. Restoring them leaves the view revision alone.
         s.selection = saved.items;
         s.selection_all_bodies = saved.all_bodies;
-        s.invalidate_view(s.revision);
     }
 
     pub fn active_input(&self) -> Option<&SelInput> {
