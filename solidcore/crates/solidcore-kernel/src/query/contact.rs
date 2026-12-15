@@ -1297,7 +1297,15 @@ fn depth_extent_along(
         return prepared_extent_along(k, prep, n);
     }
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    let zone = brep_zone_tol_3d(k, body, SmallTopoType::NormalSize);
+    let mut face_tol: f64 = 0.0;
+    for face in &prep.faces {
+        k.check_cancelled("query::contact::penetration")?;
+        let tol = crate::topology::face::p2::tolerance(body, face.face)?;
+        if !tol.is_finite() {
+            return prepared_extent_along(k, prep, n);
+        }
+        face_tol = face_tol.max(tol.abs());
+    }
     for &id in body.edge_list() {
         k.check_cancelled("query::contact::penetration")?;
         let edge = body.edge(id)?;
@@ -1311,7 +1319,7 @@ fn depth_extent_along(
             let vertex = body.vertex(vertex)?;
             let v = vertex.point - prep.origin;
             let d = v.dot(n);
-            let pad = zone + vertex.tolerance.abs() + edge.tolerance.abs() + gamma(12) * v.length();
+            let pad = face_tol + vertex.tolerance.abs() + 2.0 * edge.tolerance.abs() + gamma(12) * v.length();
             if !d.is_finite() || !pad.is_finite() {
                 return prepared_extent_along(k, prep, n);
             }
