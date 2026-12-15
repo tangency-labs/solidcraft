@@ -562,12 +562,35 @@ fn to_polyline(p: [f64; 3], line: &[[f64; 3]]) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+/// [`to_polyline`] where the nearest point of `line` is within it, not one of its ends: a point
+/// past an end of the old edge (where the far edge runs on to meet a side carried along its own
+/// tangent) lies farther than the distance from the edge, by the side's slant, as it should.
+#[allow(clippy::disallowed_methods, reason = "the test's own measure: a root")]
+fn to_polyline_within(p: [f64; 3], line: &[[f64; 3]]) -> Option<f64> {
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let last = line.len().checked_sub(2)?;
+    let (i, t, at) = line
+        .windows(2)
+        .enumerate()
+        .map(|(i, w)| {
+            let (d, q) = (sub(w[1], w[0]), sub(p, w[0]));
+            let t = (dot(q, d) / dot(d, d)).clamp(0.0, 1.0);
+            let f = sub(q, [d[0] * t, d[1] * t, d[2] * t]);
+            (i, t, dot(f, f).sqrt())
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2))?;
+    let at_an_end = (i == 0 && t == 0.0) || (i == last && t == 1.0);
+    (!at_an_end).then_some(at)
+}
+
 /// The issue's loft (#32916), its edge at y = 120 extended 10 and 20 in every continuation:
 /// every point of the new edge lies the distance from the old edge across the surface. Measured
 /// here independently, straight: the chord to the old edge is no longer than the path across
-/// the surface (`<= d`), and short of it by about `(kappa d)^2 / 24` of it, the surface's
-/// continuation bending by `kappa` up to about 0.024 a mm across the side: 0.96 % at 20 at
-/// most, so within 2 % below (the rows' own chords, worked out from the sections' cubic in y,
+/// the surface (`<= d`; where the nearest point of the old edge is within it, not an end: the far
+/// edge runs on past an end to meet the side, carried along its own tangent), and short of it by
+/// about `(kappa d)^2 / 24` of it, the surface's continuation bending by `kappa` up to about
+/// 0.024 a mm across the side: 0.96 % at 20 at most, so within 2 % below (the rows' own chords, worked out from the sections' cubic in y,
 /// are within 0.3 %). Measured at the middle, as before (and as the faces of a sheet grown one
 /// by one still are), the far edge is the distance there only: the middle row (heights 0, 1.8,
 /// -1.35, 2.25 at y = 0, 40, 80, 120, sloping 0.27 at 120) reaches 20 across at y = 138.6, so
@@ -585,8 +608,19 @@ fn a_lofted_sheet_is_extended_the_distance_all_along_its_edge() {
                     .unwrap_or_else(|e| panic!("{d} {how:?}: {e:?}"));
             assert_eq!(note, None, "{d} {how:?}");
             assert_eq!(out.counts().unwrap()[0], 1, "{d} {how:?}");
-            for p in far_of(&out) {
-                let at = to_polyline(p, &old);
+            let far = far_of(&out);
+            let measured: Vec<(f64, [f64; 3])> = far
+                .iter()
+                .filter_map(|&p| to_polyline_within(p, &old).map(|at| (at, p)))
+                .collect();
+            // all but the few points past the old edge's ends
+            assert!(
+                measured.len() + 4 >= far.len(),
+                "{d} {how:?}: {} of {}",
+                measured.len(),
+                far.len()
+            );
+            for (at, p) in measured {
                 assert!(
                     at <= d * (1.0 + 1e-6) && at >= 0.98 * d,
                     "{d} {how:?}: {at} at {p:?}"
@@ -749,7 +783,7 @@ fn an_offset_that_cannot_be_built_keeps_the_middle_extension_and_says_so() {
     let (sheet, order) = skin(&[vec![line], vec![quarter]]);
     assert_eq!(sheet.counts().unwrap()[0], 1);
     // the quarter circle's middle, 45° round from (10, 20)
-    let edge = edge_through(&sheet, &order, [17.071_067_8, 22.928_932_2, 5.0]);
+    let edge = edge_through(&sheet, &order, [10.0 + 10.0 * W, 30.0 - 10.0 * W, 5.0]);
     let (along, note) = extend_sheet_measured(
         &sheet,
         &order,
