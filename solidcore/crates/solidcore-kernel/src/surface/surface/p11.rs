@@ -2198,18 +2198,15 @@ impl Surface {
             }
         }
 
-        // (not upstream, #33282) the caller's breaks, in order, one of any two within
-        // `EFF_ZERO_SQRT`
-        for &b in extra_breaks {
-            let at = break_params.partition_point(|&x| x < b);
-            let near = |i: usize| {
-                break_params
-                    .get(i)
-                    .is_some_and(|&x| (x - b).abs() <= EFF_ZERO_SQRT)
-            };
-            if !(near(at) || at.checked_sub(1).is_some_and(near)) {
-                break_params.insert(at, b);
+        // (not upstream, #33282) the caller's breaks, but none within `EFF_ZERO_SQRT` of a
+        // break already there, all in order
+        if !extra_breaks.is_empty() {
+            for &b in extra_breaks {
+                if !break_params.iter().any(|&x| (x - b).abs() <= EFF_ZERO_SQRT) {
+                    break_params.push(b);
+                }
             }
+            break_params.sort_by(f64::total_cmp);
         }
 
         let surface = self.clone_for_evaluation()?;
