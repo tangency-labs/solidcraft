@@ -10862,6 +10862,28 @@ fn chamfer_pattern_edge_solves(copies: usize) -> u64 {
     solidcraft_doc::pattern_edge_solves() - start
 }
 
+/// Forty identical through slots have four side faces each. A 1 mm chamfer
+/// around each 8 by 8 opening adds four faces and removes 52/3 mm³:
+/// integral from 0 to 1 of ((8 + 2t)^2 - 8^2) dt.
+#[test]
+fn forty_copy_chamfer_pattern_keeps_each_copys_faces_and_volume() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":660,"width":40,"height":4,"corner":[0,0,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Cut"],"dir1":[1,0,0],"count1":40,"spacing1":16}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+    let result = run(&mut s, "solid.pattern.rectangular", json!({"features":["Lip"],"dir1":[1,0,0],"count1":40,"spacing1":16}));
+    assert!(result["error"].is_null() && result["warning"].is_null(), "{result}");
+    let expected = 660.0 * 40.0 * 4.0 - 40.0 * (8.0 * 8.0 * 4.0 + 52.0 / 3.0);
+    assert!((volume(&mut s) - expected).abs() < 1e-7);
+    let state = s.world_state().unwrap();
+    assert_eq!(state.bodies.len(), 1);
+    assert_eq!(state.bodies[0].body.face_count(), 6 + 40 * 8);
+}
+
 #[test]
 fn chamfer_pattern_edge_check_work_grows_with_the_copies() {
     // Each copy's picks are looked up in a body that holds every copy so far, so the body's edges

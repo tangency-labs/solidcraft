@@ -85,7 +85,11 @@ pub const EFF_ZERO_SQ: f64 = 1.0e-24;
 #[must_use]
 #[inline]
 pub fn non_negative_sqrt(x: f64) -> f64 {
-    if x <= 0.0 { 0.0 } else { crate::det::sqrt(x) }
+    if x <= 0.0 {
+        0.0
+    } else {
+        crate::det::sqrt(x)
+    }
 }
 
 /// How far `p` is from the axis-aligned box `lo`..`hi` (0 inside or on it), less `margin` for the
@@ -366,7 +370,7 @@ impl BoxIndex {
             }
         }
         Self {
-            root: BoxNode::build(&mut finite, 0),
+            root: BoxNode::build(&mut finite),
             unbounded,
         }
     }
@@ -383,7 +387,7 @@ impl BoxIndex {
 }
 
 impl BoxNode {
-    fn build(items: &mut [(usize, [f64; 3], [f64; 3])], depth: usize) -> Option<Box<Self>> {
+    fn build(items: &mut [(usize, [f64; 3], [f64; 3])]) -> Option<Box<Self>> {
         let first = items.first()?;
         let (mut lo, mut hi) = (first.1, first.2);
         for (_, a, b) in items.iter() {
@@ -396,7 +400,15 @@ impl BoxNode {
         }
         let edge = first.0;
         let children = if items.len() > 1 {
-            let axis = depth % 3;
+            // Split along the widest extent. Cycling through constant axes in a row
+            // of copies partitions by edge id instead of position, leaving overlapping
+            // subtrees that every copy has to rescan.
+            let axis = (0..3)
+                .max_by(|&a, &b| {
+                    let extent = |i| hi.get(i).zip(lo.get(i)).map_or(0.0, |(h, l)| h - l);
+                    extent(a).total_cmp(&extent(b))
+                })
+                .unwrap_or_default();
             let mid = items.len() / 2;
             items.select_nth_unstable_by(mid, |a, b| {
                 let (ka, kb) = (a.1.get(axis), b.1.get(axis));
@@ -405,8 +417,8 @@ impl BoxNode {
                     .then(a.0.cmp(&b.0))
             });
             // Each half is built in turn, so neither needs the other borrowed.
-            let left = Self::build(items.get_mut(..mid)?, depth + 1)?;
-            let right = Self::build(items.get_mut(mid..)?, depth + 1)?;
+            let left = Self::build(items.get_mut(..mid)?)?;
+            let right = Self::build(items.get_mut(mid..)?)?;
             Some((left, right))
         } else {
             None
@@ -436,6 +448,41 @@ impl BoxNode {
 #[cfg(test)]
 mod box_index_tests {
     use super::BoxIndex;
+
+    #[test]
+    fn a_row_of_copies_is_partitioned_by_position_on_each_axis() {
+        for axis in 0..3 {
+            let boxes: Vec<_> = (0..40)
+                .map(|i| {
+                    let mut lo = [0.0; 3];
+                    let mut hi = [1.0; 3];
+                    if let (Some(l), Some(h)) = (lo.get_mut(axis), hi.get_mut(axis)) {
+                        *l += 16.0 * i as f64;
+                        *h += 16.0 * i as f64;
+                    }
+                    Some((lo, hi))
+                })
+                .collect();
+            let index = BoxIndex::new(&boxes);
+            // Every node on a query path has at most two children. Spatial median
+            // splits isolate this row in logarithmic depth, rather than scanning it.
+            fn visits(node: &super::BoxNode, p: [f64; 3]) -> usize {
+                if super::box_distance_lower_bound(node.lo, node.hi, p, 1e-9) > 0.0 {
+                    return 1;
+                }
+                1 + node
+                    .children
+                    .as_ref()
+                    .map_or(0, |(a, b)| visits(a, p) + visits(b, p))
+            }
+            for (i, bounds) in boxes.iter().enumerate() {
+                let (lo, hi) = bounds.unwrap();
+                let p = std::array::from_fn(|j| (lo[j] + hi[j]) * 0.5);
+                assert_eq!(index.candidates(p, 0.0), vec![i]);
+                assert!(visits(index.root.as_ref().unwrap(), p) <= 13);
+            }
+        }
+    }
 
     #[test]
     fn pruning_keeps_boundaries_and_unknown_boxes() {
@@ -566,7 +613,7 @@ pub fn arc_reach_along(
 
 #[cfg(test)]
 mod select_tests {
-    use super::{Reach, arc_reach_along, direction_between, reach_along};
+    use super::{arc_reach_along, direction_between, reach_along, Reach};
 
     const X: [f64; 3] = [1.0, 0.0, 0.0];
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
