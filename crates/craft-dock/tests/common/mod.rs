@@ -84,16 +84,6 @@ pub fn bgra(colour: egui::Color32) -> [u8; 4] {
 // Host-side helpers
 // ---------------------------------------------------------------------------------------------
 
-pub fn backend() -> wgpu::Backends {
-    if cfg!(windows) {
-        wgpu::Backends::DX12
-    } else if cfg!(target_vendor = "apple") {
-        wgpu::Backends::METAL
-    } else {
-        wgpu::Backends::VULKAN
-    }
-}
-
 pub struct Gpu {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
@@ -104,9 +94,12 @@ pub struct Gpu {
 /// The host's GPU on the platform's sharing backend, or `None` (and the test is skipped) on a
 /// machine without one.
 pub fn host_gpu() -> Option<Gpu> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: backend(), ..wgpu::InstanceDescriptor::new_without_display_handle() });
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: craft_dock::surface::BACKEND,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
     let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
-        eprintln!("skipped: no {:?} adapter on this machine", backend());
+        eprintln!("skipped: no {:?} adapter on this machine", craft_dock::surface::BACKEND);
         return None;
     };
     eprintln!("host GPU: {} ({:?})", adapter.get_info().name, adapter.get_info().backend);

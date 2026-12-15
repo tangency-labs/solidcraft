@@ -33,6 +33,16 @@ mod metal;
 #[cfg(target_os = "macos")]
 use metal as backend;
 
+/// The backend textures are shared on, on this platform: Direct3D 12 on Windows, Metal on macOS,
+/// Vulkan elsewhere. A host's window draws on it, and the guest opens a device of it.
+pub const BACKEND: wgpu::Backends = if cfg!(windows) {
+    wgpu::Backends::DX12
+} else if cfg!(target_vendor = "apple") {
+    wgpu::Backends::METAL
+} else {
+    wgpu::Backends::VULKAN
+};
+
 /// The one pixel format shared textures use. BGRA because it is the format every platform's
 /// sharing mechanism is happiest with (it is what IOSurface and DXGI swap chains use natively).
 /// egui draws gamma-space colour into it, and the host's egui samples it the same way.
