@@ -9418,6 +9418,21 @@ fn shell_separates_a_free_standing_pocket_liner() {
     assert_eq!(s.model.state().bodies.len(), 1);
     s.execute("edit.redo", &json!({})).unwrap();
     check(&s);
+    // This pick was authored against the unsplit Part: the cap at z=32 belongs
+    // to the liner. Moving it up 1 adds a radius-22 disc of material.
+    run(&mut s, "solid.offset_face", json!({"body": "Part (1)", "faces": [[0, 0, 32]], "distance": 1}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let feature = saved["features"].as_array_mut().unwrap().last_mut().unwrap();
+    feature["body"] = json!("Part");
+    let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&saved.to_string()).unwrap().into(), ..Session::default() };
+    reopened.refresh();
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
+    let state = reopened.model.state();
+    let liner = solidcraft_kernel::measure(&state.body("Part (1)").unwrap().body).unwrap().volume;
+    let want = PI * ((22.0 * 22.0 - 20.0 * 20.0) * 30.0 + 22.0 * 22.0 * 3.0);
+    assert!((liner - want).abs() < want * 1e-9, "{liner}, want {want}");
+    let outer = solidcraft_kernel::measure(&state.body("Part").unwrap().body).unwrap().volume;
+    assert!((outer - (100.0 * 100.0 * 50.0 - 96.0 * 96.0 * 48.0)).abs() < outer * 1e-9);
 }
 
 /// Shell Inside, Outside and Both, and a tangent chain of open faces.
