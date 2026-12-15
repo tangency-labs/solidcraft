@@ -1462,6 +1462,10 @@ fn issue_32352_equal_radius_corner_rounds_far_from_origin() {
             let turned = 2.0 * pi * ((r - rt_) * pi4 * t * t + t * t * t / 6.0);
             let want = a * b * c - c * (4.0 - pi) * r * r - straight - turned;
             let got = body.volume(1e-7).unwrap();
+            eprintln!(
+                "{label}: vol {got:.15} by hand {want:.15}, off {:.3e} of the removed volume",
+                (got - want) / (straight + turned)
+            );
             if !got.is_finite() || (got - want).abs() > 1e-6 * (straight + turned) {
                 failures.push(format!("{label}: vol={got:.12} vs want={want:.12}"));
             }
