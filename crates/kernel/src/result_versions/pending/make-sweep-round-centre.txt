@@ -1,0 +1,1 @@
+make: sweep sections touching a circular bend axis use the split revolution route (#32362)

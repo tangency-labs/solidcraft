@@ -1496,10 +1496,11 @@ mod imp {
     }
 
     /// Which segments of `route` are bends the profile on `plane`, carried along the route turning
-    /// with it, reaches past the centre of: arcs whose axis the section crosses. SMLib sweeps an
+    /// with it, reaches the centre of: arcs whose axis the section touches or crosses. SMLib sweeps an
     /// arc as a turn about its axis, and a section across that axis makes a body that passes
-    /// through itself; a section that only touches the axis (a tube as wide as its bend) it sweeps
-    /// whole. The section's place at each arc is exact past lines and arcs ([`carried_along`]);
+    /// through itself; a section that only touches the axis also needs the split route because
+    /// its inner wall collapses onto the axis. The section's place at each arc is exact past
+    /// lines and arcs ([`carried_along`]);
     /// past another curve it is unknown, and an arc there counts as reached when the profile
     /// reaches further than its radius from the route's start in any direction.
     fn bends_reached(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg]) -> Vec<bool> {
@@ -1516,13 +1517,12 @@ mod imp {
                 let reached = match *s {
                     crate::PathSeg::Arc { a, center, .. } => {
                         let radius = a.dist(center);
-                        let tol = 1e-9 * (1.0 + radius);
                         match ((center - a).normalized(), carried_along(route, along)) {
                             (Some(u), Some(m)) => {
                                 let pl = placed(plane, &m);
-                                reach_along(pl.origin, pl.x, pl.y, pieces, a, u) > radius + tol
+                                cad_geom::profile::reaches_bend_axis(reach_along(pl.origin, pl.x, pl.y, pieces, a, u), radius)
                             }
-                            _ => reach > radius + tol,
+                            _ => cad_geom::profile::reaches_bend_axis(reach, radius),
                         }
                     }
                     _ => false,
@@ -1604,7 +1604,7 @@ mod imp {
         Ok(out)
     }
 
-    /// [`swept`] turning with `route`, made whole where the profile reaches past the centre of a
+    /// [`swept`] turning with `route`, made whole where the profile reaches the centre of a
     /// bend ([`bends_reached`]): there the route is swept in parts and the parts joined. Each
     /// stretch between such bends is swept as one; at each such bend the profile is cut along the
     /// bend's axis and each side turned about the axis on its own, which SMLib takes, the
