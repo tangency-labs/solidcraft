@@ -647,6 +647,13 @@ pub fn fit_point_spline_beziers_with_parameters(
     continuity: u8,
     fit_parameters: &[f64],
 ) -> crate::model::Result<(Vec<Vec<Vec2>>, Vec<Vec<Vec2>>)> {
+    // Legacy cubic fit splines can have no stored derivative rows. Match the exact reader: let
+    // the established natural cubic fit handle them, including repeated fit points, rather than
+    // synthesizing tangent tips from potentially degenerate chords.
+    if degree == 3 && continuity == 1 && fit_parameters.is_empty() && handle_tips.is_empty() {
+        let spans = fit_beziers_with_handles(p, &[], periodic)?;
+        return Ok((spans.into_iter().map(|span| span.to_vec()).collect(), Vec::new()));
+    }
     let tips = if handle_tips.is_empty() { default_fit_point_spline_handle_tips(p, degree, periodic)? } else { handle_tips.to_vec() };
     if degree == 3 && continuity == 1 && fit_parameters.is_empty() {
         let tangents: Vec<Vec2> = tips
@@ -979,6 +986,19 @@ mod tests {
         assert_eq!(changed[0][3], points[1]);
         assert_ne!(changed[0][2], represented[0][2]);
         assert!(spline_end_tangent_with_handles(&points, &edited, false, false).is_some());
+    }
+
+    #[test]
+    fn legacy_cubic_without_handles_uses_the_natural_fit_for_repeated_points() {
+        let points = [Vec2::new(10.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(11.0, 0.0)];
+        let (spans, handles) = fit_point_spline_beziers_with_parameters(&points, &[], 3, false, 1, &[]).unwrap();
+
+        assert_eq!(spans.len(), 2);
+        assert!(handles.is_empty());
+        assert_eq!(spans[0][0], points[0]);
+        assert_eq!(spans[0][3], points[1]);
+        assert_eq!(spans[1][0], points[1]);
+        assert_eq!(spans[1][3], points[2]);
     }
 
     #[test]
