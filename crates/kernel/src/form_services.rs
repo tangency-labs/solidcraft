@@ -1,0 +1,17 @@
+//! The Forms maths `solidcraft-feature-forms` computes with, as `solidcraft_kernel::form_services`:
+//! control cages ([`form_cage`]: primitives, extrusion, projection, offsets, cubic tensor fits),
+//! Catmull-Clark subdivision ([`form_subdivision`]: stencils, limits, display normals, trim walls),
+//! Match ([`form_match`]) and the Form curve checks ([`form_curves`]). A cage's symmetry is open
+//! maths the feature names directly (`cad_geom::cage_symmetry`).
+//!
+//! Forms maths is solidcore's (docs/design/kernel-layer.md §3, "Forms maths is solidcore's"), and
+//! the feature reaches it through the router. The solidcore build re-exports solidcore's, through
+//! its adapter, so there is one implementation. The stub build has no kernel: its stand-ins
+//! (`stub::form_services`) keep the same names and refuse, or answer a value no caller takes for
+//! a real one.
+
+#[cfg(feature = "solidcore")]
+pub use solidcraft_kernel_solidcore::services::{form_cage, form_curves, form_match, form_subdivision};
+
+#[cfg(not(feature = "solidcore"))]
+pub use crate::stub::form_services::{form_cage, form_curves, form_match, form_subdivision};

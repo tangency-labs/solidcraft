@@ -64,7 +64,7 @@ use crate::blend::fillet_executive::p1::is_radius_supported;
 use crate::blend::fillet_executive::NoRoomReason;
 pub use crate::blend::foot_blend::bead_end::BeadEnd;
 use crate::blend::foot_blend::bead_end::{bead_pair, dropped, face_holds, read_edge_use, OP};
-use crate::blend::foot_blend::bead_end::{continuing_faces, held_on_any, reach_box};
+use crate::blend::foot_blend::bead_end::{continuing_faces, held_on_any, reach_box, with_holes};
 use crate::boolean::api_brep::boolean_difference;
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
@@ -88,7 +88,7 @@ use crate::nurbs::knots::Side;
 use crate::primitive::api_curves::create_line_segment;
 use crate::surface::plane::Plane;
 pub use crate::surface::procedural_blend::bead::BeadSpan;
-use crate::surface::procedural_blend::bead::{BeadArc, BeadDefinition, BeadFace};
+use crate::surface::procedural_blend::bead::{BeadArc, BeadDefinition, BeadFace, BeadFaceExt};
 use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use crate::surface::procedural_blend::exact::ExactRound;
 use crate::surface::surface::p2::SurfaceKind;
@@ -96,7 +96,7 @@ use crate::surface::surface::Surface;
 use crate::sweep::api_brep::create_linear_sweep;
 use crate::sweep::blended_revolve::blended_revolve;
 use crate::topology::edge;
-use crate::topology::{Brep, EdgeId, FaceId, VertexId};
+use crate::topology::{Brep, EdgeId, FaceId, LoopId, VertexId};
 
 /// The refusal of a bead the kernel does not build yet, for `gap`, at `site`.
 #[track_caller]
@@ -146,17 +146,18 @@ fn toes_on_faces(
 ) -> Result<()> {
     for (face, surface, u, d) in sides {
         let domain = surface.natural_uv_domain_with_nurb(k)?;
-        let holds = |target: &mut Brep, onward: &[FaceId], leg: f64| -> Result<bool> {
-            for j in 0..=TOE_PIECES {
-                let p = start + run * (f64::from(j) / f64::from(TOE_PIECES)) + u * leg;
-                if !toe_on_face(k, target, face, surface, &domain, p)?
-                    && !held_on_any(k, target, onward, p)?
-                {
-                    return Ok(false);
+        let holds =
+            |target: &mut Brep, onward: &[(FaceId, Vec<LoopId>)], leg: f64| -> Result<bool> {
+                for j in 0..=TOE_PIECES {
+                    let p = start + run * (f64::from(j) / f64::from(TOE_PIECES)) + u * leg;
+                    if !toe_on_face(k, target, face, surface, &domain, p)?
+                        && !held_on_any(k, target, onward, p)?
+                    {
+                        return Ok(false);
+                    }
                 }
-            }
-            Ok(true)
-        };
+                Ok(true)
+            };
         if holds(target, &[], d)? {
             continue;
         }
@@ -168,6 +169,8 @@ fn toes_on_faces(
             tol,
         );
         let onward = continuing_faces(target, face, tol, &reach)?;
+        // their holes read once, for every toe point of the halving
+        let onward = with_holes(k, target, &onward)?;
         let holds = |target: &mut Brep, leg: f64| holds(target, &onward, leg);
         if !onward.is_empty() && holds(target, d)? {
             continue;
@@ -1141,6 +1144,55 @@ pub fn bead_body_with_notices(
         )?,
         notices,
     ))
+}
+
+/// Which toes of the beads `joints` among `parts` lie over a hole of their face (#24180 W19 item
+/// 2), each bead at its sizes `sizes` (`ChamferSize::Distances`, as [`beads_among`] takes them)
+/// over the spans `spans`, merged as the build merges them ([`BeadSpan::along`];
+/// [`FootBlend::strips_over_holes`]): `(joint, part)`, the bead's index
+/// in `joints` and the part whose hole lies under its toe. A bead of another size tells nothing.
+/// The parts are only read.
+///
+/// # Errors
+///
+/// Those of each bead's foot blend and of [`FootBlend::strips_over_holes`].
+///
+/// [`FootBlend::strips_over_holes`]: crate::blend::foot_blend::FootBlend::strips_over_holes
+pub fn holes_under(
+    k: &Kernel,
+    parts: &[&mut Brep],
+    joints: &[BeadJoint],
+    sizes: &[ChamferSize],
+    spans: &[BeadSpan],
+) -> Result<Vec<(usize, usize)>> {
+    // the spans merged as the build merges them: two that meet are one, with no end between them
+    let spans = if spans.is_empty() {
+        Vec::new()
+    } else {
+        BeadSpan::along(&spans.iter().map(|s| (s.from, s.to)).collect::<Vec<_>>())?
+    };
+    let mut found = Vec::new();
+    for (i, joint) in joints.iter().enumerate() {
+        let Some(ChamferSize::Distances(legs)) = sizes.get(i) else {
+            continue;
+        };
+        let blend = joint.blend(k, parts)?;
+        let within = span_parameters(k, &blend, &spans)?;
+        let over = match joint {
+            BeadJoint::Edge { body, .. } => {
+                blend.strips_over_holes_on(k, part(parts, *body)?, *legs, &within)?
+            }
+            BeadJoint::Faces { bodies: [a, b], .. } => {
+                blend.strips_over_holes(k, [part(parts, *a)?, part(parts, *b)?], *legs, &within)?
+            }
+        };
+        for (side, body) in joint.bodies().into_iter().enumerate() {
+            if over.get(side).copied().unwrap_or(false) && !found.contains(&(i, body)) {
+                found.push((i, body));
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Where one bead of [`beads_among`] lies.
@@ -2635,6 +2687,9 @@ pub struct CutShort {
     /// Whether the joint's start and its end are where the other face's part ends (an end that
     /// is the edge's own end is not).
     pub ends: [bool; 2],
+    /// Whether the joint's start and its end face another stretch of the same edge on the other
+    /// face: a gap in the joint (a hole, slot or notch in that part), not the part's end.
+    pub gaps: [bool; 2],
 }
 
 /// [`joints_between`], each joint with whether it was cut short. An edge of one face that lies on
@@ -2698,20 +2753,25 @@ pub fn joints_found_between(
             // joint's own end up to a margin inside its edge
             let slack = tol + 2.0 * margin;
             let whole = || curve.length(k, &interval, LENGTH_ACCURACY);
+            let mut pieces = Vec::new();
             for (mut stretch, ends) in stretches {
                 if stretch == interval {
                     continue;
                 }
                 let mut piece = curve.clone();
                 piece.trim(k, &mut stretch, TrimMode::Silent)?;
-                if joint(&piece)? {
-                    let cut = CutShort {
-                        length: piece.length(k, &stretch, LENGTH_ACCURACY)?,
-                        edge_length: whole()?,
-                        ends,
-                    };
-                    cuts.push((piece, stretch, Some(cut), slack));
-                }
+                pieces.push((piece, stretch, ends));
+            }
+            for ((piece, stretch, ends), gaps) in
+                kept_with_gaps(pieces, |(piece, ..)| joint(piece))?
+            {
+                let cut = CutShort {
+                    length: piece.length(k, &stretch, LENGTH_ACCURACY)?,
+                    edge_length: whole()?,
+                    ends,
+                    gaps,
+                };
+                cuts.push((piece, stretch, Some(cut), slack));
             }
         }
     }
@@ -4066,9 +4126,50 @@ fn wall_block(k: &mut Kernel, cut: &WallCut) -> Result<Brep> {
     create_linear_sweep(k, &refs, cut.n, cut.reach, true)
 }
 
+/// The stretches of one edge that `keep` takes, in order, each with whether its start and its
+/// end face another stretch taken: a gap in the joint ([`CutShort::gaps`]). A stretch left out
+/// is no joint, so an end facing only that is where the bead stops, not a gap (`CodeRabbit` on
+/// #29090).
+fn kept_with_gaps<T>(
+    stretches: Vec<T>,
+    mut keep: impl FnMut(&T) -> Result<bool>,
+) -> Result<Vec<(T, [bool; 2])>> {
+    let mut kept = Vec::new();
+    for s in stretches {
+        if keep(&s)? {
+            kept.push(s);
+        }
+    }
+    let last = kept.len().saturating_sub(1);
+    Ok(kept
+        .into_iter()
+        .enumerate()
+        .map(|(at, s)| (s, [at > 0, at < last]))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{overlap_in_part, turned_gap, Profile};
+    use super::{kept_with_gaps, overlap_in_part, turned_gap, Profile};
+
+    /// A gap is told only between stretches that are kept: an end facing a stretch that is no
+    /// joint is where the bead stops (`CodeRabbit` on #29090).
+    #[test]
+    fn a_gap_is_only_between_stretches_kept() {
+        let flags = |keep: [bool; 3]| -> Vec<(usize, [bool; 2])> {
+            kept_with_gaps(vec![0, 1, 2], |&i| Ok(keep[i])).unwrap()
+        };
+        assert_eq!(
+            flags([true, true, true]),
+            vec![(0, [false, true]), (1, [true, true]), (2, [true, false])]
+        );
+        // the last stretch is no joint: the middle one stops at its end, with no gap there
+        assert_eq!(
+            flags([true, true, false]),
+            vec![(0, [false, true]), (1, [true, false])]
+        );
+        assert_eq!(flags([false, true, false]), vec![(1, [false, false])]);
+    }
     use crate::blend::foot_blend::WELD_FIT_TOLERANCE;
     use crate::geom::vector3d::{Point3, Vec3};
 
