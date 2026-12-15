@@ -324,6 +324,30 @@ pub fn cell_profile(ss: &SolvedSketch) -> Result<cad_values::Loop2> {
     }
 }
 
+/// Refuses a cell sketch whose drawn profiles are bounded by a free-form curve. The curve kinds
+/// decide, not the polyline the sketch turns them into. The profiles are the ones "all" selects,
+/// so reference and construction curves, which bound none of them, do not count.
+fn refuse_free_form_cell(ss: &SolvedSketch) -> Result<()> {
+    let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
+    let chosen = if drawn.is_empty() { ss.profiles.clone() } else { drawn };
+    let chosen = solidcraft_sketch::without_text_counters(&ss.sketch, chosen);
+    let bounding = chosen.iter().flat_map(|p| p.outer_curves.iter().chain(p.hole_curves.iter().flatten()));
+    for id in bounding {
+        let Some(curve) = ss.sketch.curves.iter().find(|c| &c.id == id) else { continue };
+        let kind = match curve.kind {
+            solidcraft_sketch::CurveKind::Ellipse { .. } => "an ellipse",
+            solidcraft_sketch::CurveKind::Spline { .. } => "a spline",
+            solidcraft_sketch::CurveKind::Conic { .. } => "a conic",
+            _ => continue,
+        };
+        return Err(DocError::Invalid(format!(
+            "the cell sketch `{}` is bounded by {kind} (`{id}`): a cell is made of lines and arcs, not free-form curves",
+            ss.name
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,28 +371,4 @@ mod tests {
         let groups = group_by_targets(tools, &shown, &["A".into(), "B".into()]).unwrap();
         assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
     }
-}
-
-/// Refuses a cell sketch whose drawn profiles are bounded by a free-form curve. The curve kinds
-/// decide, not the polyline the sketch turns them into. The profiles are the ones "all" selects,
-/// so reference and construction curves, which bound none of them, do not count.
-fn refuse_free_form_cell(ss: &SolvedSketch) -> Result<()> {
-    let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
-    let chosen = if drawn.is_empty() { ss.profiles.clone() } else { drawn };
-    let chosen = solidcraft_sketch::without_text_counters(&ss.sketch, chosen);
-    let bounding = chosen.iter().flat_map(|p| p.outer_curves.iter().chain(p.hole_curves.iter().flatten()));
-    for id in bounding {
-        let Some(curve) = ss.sketch.curves.iter().find(|c| &c.id == id) else { continue };
-        let kind = match curve.kind {
-            solidcraft_sketch::CurveKind::Ellipse { .. } => "an ellipse",
-            solidcraft_sketch::CurveKind::Spline { .. } => "a spline",
-            solidcraft_sketch::CurveKind::Conic { .. } => "a conic",
-            _ => continue,
-        };
-        return Err(DocError::Invalid(format!(
-            "the cell sketch `{}` is bounded by {kind} (`{id}`): a cell is made of lines and arcs, not free-form curves",
-            ss.name
-        )));
-    }
-    Ok(())
 }
