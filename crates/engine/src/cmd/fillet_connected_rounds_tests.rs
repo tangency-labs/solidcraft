@@ -191,20 +191,29 @@ fn outline_with_pocket() -> Session {
 
 /// The two halves of that vertical edge, below and above the floor, rounded together (picked, or
 /// the lower one with its tangent chain) meet the floor's two edges side by side at
-/// (300, 150, 25), where they would end in a step: refused at that point, saying so, with the
-/// part left as it was.
+/// (300, 150, 25). They were refused there as a step; the rounds are now built in turns (#32598),
+/// so both picks give one closed, valid plate with the same volume. The material taken is the
+/// upper round's: the wall x = 300 meets the outline at 85.71 deg, and a radius 1.5 round in a
+/// corner of angle b takes r^2 (cot(b/2) - (pi - b)/2) = 0.574 mm^2 over its 15 mm, 8.6 mm^3;
+/// the lower round, on the 176 deg corner, takes under 0.001 mm^3.
 #[test]
-fn two_rounds_side_by_side_at_a_pocket_floor_corner_are_refused_saying_why() {
+fn two_rounds_side_by_side_at_a_pocket_floor_corner_build_in_turns() {
+    let b = 85.71_f64.to_radians();
+    let expected = 1.5 * 1.5 * (1.0 / (b / 2.0).det_tan() - (std::f64::consts::PI - b) / 2.0) * 15.0;
+    let mut taken = Vec::new();
     for tangent_chain in [true, false] {
         let mut s = outline_with_pocket();
-        let before = s.doc.to_json();
+        let before = valid_volume(&mut s, "Plate");
         let edges = if tangent_chain { json!([[300, 150, 10]]) } else { json!([[300, 150, 10], [300, 150, 32]]) };
-        let e = s.execute("solid.fillet", &json!({"edges": edges, "radius": 1.5, "tangent_chain": tangent_chain})).unwrap_err().to_string();
-        assert!(e.contains("not supported yet") && e.contains("at (300.000, 150.000, 25.000)"), "{e}");
-        assert!(e.contains("two rounds side by side round a vertex of four edges would meet in a step there"), "{e}");
-        assert!(!e.contains("status 1001") && !e.contains("Fillet Corner Error"), "{e}");
-        assert_eq!(s.doc.to_json(), before);
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1.5, "tangent_chain": tangent_chain}));
+        let value = run(&mut s, "inspect.measure", json!({"bodies": ["Plate"]}));
+        assert_eq!(value["bodies"][0]["closed"], true, "{value}");
+        taken.push(before - valid_volume(&mut s, "Plate"));
     }
+    for t in &taken {
+        assert!((t - expected).abs() < 0.1 * expected, "taken {t} mm^3, expected about {expected}");
+    }
+    assert!((taken[0] - taken[1]).abs() < 1e-6, "{taken:?}");
 }
 
 /// A cylinder of diameter `d` and height `h` with a square notch cut into its top rim (4.8 x 4.8
