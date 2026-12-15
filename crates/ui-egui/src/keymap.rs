@@ -518,6 +518,27 @@ const ACTION_KEYS: &[(&str, ActionKeys)] = {
     ]
 };
 
+/// The actions whose commands SolidCraft owns while an app is docked in it (docs/docking-protocol.md,
+/// Commands the host owns): its Save saves the docked app's work too, and it gives the design.
+#[cfg(not(target_arch = "wasm32"))]
+const OWNED_WHILE_DOCKED: &[&str] = {
+    use craft_dock::keys::actions::*;
+    &[SAVE, SAVE_AS, OPEN, NEW]
+};
+
+/// SolidCraft's window keys ([`RESERVED`]), its own whatever has the keyboard: close the document,
+/// open Preferences.
+#[cfg(not(target_arch = "wasm32"))]
+const WINDOW_KEYS: &[&str] = &["Ctrl+W", "Ctrl+Comma"];
+
+/// The keys SolidCraft keeps for itself while an app docked in it has the keyboard: its window's,
+/// and those of the commands it owns. The rest go to the app.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn kept_while_docked(app: &SolveApp) -> Vec<egui::KeyboardShortcut> {
+    let owned = action_keys(app).filter(|(action, _)| OWNED_WHILE_DOCKED.contains(action)).flat_map(|(_, keys)| keys);
+    owned.chain(WINDOW_KEYS.iter().map(|key| (*key).to_owned())).filter_map(|key| shortcut(&key)).collect()
+}
+
 /// Every action an app docked in SolidCraft follows, with the keys SolidCraft runs it from now.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn action_keys(app: &SolveApp) -> impl Iterator<Item = (&'static str, Vec<String>)> + '_ {
@@ -1797,6 +1818,19 @@ mod tests {
         for (action, keys) in action_keys(&a) {
             assert!(!keys.is_empty() && keys.iter().all(|key| shortcut(key).is_some()), "{action}: {keys:?}");
         }
+    }
+
+    /// While a docked app has the keyboard SolidCraft keeps its window's keys and those of the
+    /// commands it owns (Save, Save As, Open, New), and leaves Undo's to the app.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn solidcraft_keeps_its_window_keys_and_those_of_the_commands_it_owns() {
+        let a = app();
+        let kept = kept_while_docked(&a);
+        for key in ["Ctrl+S", "Ctrl+Shift+S", "Ctrl+O", "Ctrl+N", "Ctrl+W", "Ctrl+Comma"] {
+            assert!(kept.contains(&shortcut(key).unwrap()), "{key} is kept: {kept:?}");
+        }
+        assert!(!kept.contains(&shortcut("Ctrl+Z").unwrap()), "undo goes to the app");
     }
 
     /// A key the user binds to Undo is the docked app's Undo key, and the old one no longer is.

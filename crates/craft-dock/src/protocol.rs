@@ -148,16 +148,16 @@ pub struct Camera {
 
 /// The host's look as it resolved it: dark or light, and every table a theme file sets, in the
 /// theme file's own form (`solidcraft_ui_kit::theme_files`). `colors` holds every colour of the
-/// shared kit's tokens by its theme-file name, each as `#rrggbbaa` (a list for the tokens that hold
-/// several); `radii` the corner radii in points; `borders` and `icon_palette` the border roles and
-/// icon colours as a theme file writes them. A guest takes the names it knows and keeps its own
+/// shared kit's tokens by its theme-file name, each `#rrggbb` or `#rrggbbaa` (a list for the tokens
+/// that hold several); `radii` the corner radii in points; `borders` and `icon_palette` the border
+/// roles and icon colours. Each as a theme file writes it. A guest takes the names it knows and keeps its own
 /// value for any it was not sent, so either side may know a name the other does not.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Look {
     pub dark: bool,
     pub colors: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub radii: BTreeMap<String, u8>,
+    pub radii: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub borders: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
