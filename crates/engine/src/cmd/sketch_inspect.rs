@@ -327,12 +327,7 @@ fn mesh_body_minimum_radii(b: &solidcraft_doc::ModelBody, face: Option<u32>) -> 
     if !b.body.is_mesh() {
         return Err(bad("inspect.minimum_radius", "select a mesh body"));
     }
-    let mesh = b.mesh();
-    let (first, count) = match face {
-        Some(f) => (f, 1),
-        None => (0, mesh.tri_face.iter().copied().max().map(|f| f.saturating_add(1)).unwrap_or(0).min(100_000)),
-    };
-    Ok(cad_geom::mesh_radius::face_min_radius(&mesh.positions, &mesh.normals, mesh.triangles.iter().zip(&mesh.tri_face), first, count))
+    Ok(cad_geom::mesh_radius::mesh_minimum_radii(&b.mesh(), face, 100_000))
 }
 
 fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {

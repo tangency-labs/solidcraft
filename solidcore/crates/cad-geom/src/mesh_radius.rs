@@ -49,3 +49,32 @@ pub fn face_min_radius<'a>(
     }
     found
 }
+
+/// The minimum radius per face of a display mesh, from its normals' turn: face `face` alone, or every face the
+/// mesh labels (at most `limit` of them).
+#[must_use]
+pub fn mesh_minimum_radii(
+    mesh: &cad_mesh::Mesh,
+    face: Option<u32>,
+    limit: u32,
+) -> Vec<Option<(f64, Vec3)>> {
+    let (first, count) = match face {
+        Some(f) => (f, 1),
+        None => (
+            0,
+            mesh.tri_face
+                .iter()
+                .copied()
+                .max()
+                .map_or(0, |f| f.saturating_add(1))
+                .min(limit),
+        ),
+    };
+    face_min_radius(
+        &mesh.positions,
+        &mesh.normals,
+        mesh.triangles.iter().zip(&mesh.tri_face),
+        first,
+        count,
+    )
+}

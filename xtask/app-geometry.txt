@@ -715,7 +715,6 @@ crates/engine/src/cmd/sketch_import.rs:drawing_bounds components=2
 crates/engine/src/cmd/sketch_import.rs:drawing_box components=2
 crates/engine/src/cmd/sketch_import.rs:insert components=4
 crates/engine/src/cmd/sketch_import.rs:placement components=6
-crates/engine/src/cmd/sketch_inspect.rs:face_min_radius dot=2,triangles=1
 crates/engine/src/cmd/sketch_inspect.rs:seg_curvature cross=1
 crates/engine/src/cmd/sketch_modify.rs:Walked::nearest dot=1
 crates/engine/src/cmd/sketch_modify.rs:chain_side components=4,sqrt=1
