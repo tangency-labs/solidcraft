@@ -193,6 +193,7 @@ impl EdgeSnap {
         let free = Snapped {
             by,
             lines: [None, None],
+            compared: 0,
         };
         // Written so a NaN reach fails: only a sound reach snaps.
         if moving.is_empty()
@@ -201,11 +202,14 @@ impl EdgeSnap {
             return free;
         }
         // On one axis: the line nearest either moved side, within reach, and how far past the
-        // pointer's way that side has to go to lie on it.
-        let axis = |lines: &[f64], low: f64, high: f64| {
+        // pointer's way that side has to go to lie on it. Each distance measured is counted: the step's
+        // work, a fixed four per target box whatever the drag.
+        let mut compared = 0;
+        let mut axis = |lines: &[f64], low: f64, high: f64| {
             lines
                 .iter()
                 .flat_map(|&line| [(line, line - low), (line, line - high)])
+                .inspect(|_| compared += 1)
                 .filter(|(_, d)| d.abs() <= reach)
                 .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
         };
@@ -214,6 +218,7 @@ impl EdgeSnap {
         Snapped {
             by: Vec2::new(by.x + x.map_or(0.0, |s| s.1), by.y + y.map_or(0.0, |s| s.1)),
             lines: [x.map(|s| s.0), y.map(|s| s.0)],
+            compared,
         }
     }
 }
@@ -226,6 +231,9 @@ pub struct Snapped {
     pub by: Vec2,
     /// The target line its side lies on, across x then y.
     pub lines: [Option<f64>; 2],
+    /// How many line distances the step measured: its work, two per target line, so four per
+    /// target box (0 when nothing could snap).
+    pub compared: usize,
 }
 
 #[cfg(test)]
@@ -253,6 +261,15 @@ mod tests {
             corner.lines,
             [Some(10.0), Some(287.0)],
             "on the border's left and top"
+        );
+        assert_eq!(
+            corner.compared, 8,
+            "four distances per target box, snapped or not"
+        );
+        assert_eq!(
+            snap.snap(table, Vec2::new(90.0, -70.0), 3.0).compared,
+            8,
+            "the same work anywhere"
         );
         let free = snap.snap(table, Vec2::ZERO, 1.0);
         assert_eq!(
@@ -299,6 +316,7 @@ mod tests {
         let free = Snapped {
             by,
             lines: [None, None],
+            compared: 0,
         };
         assert_eq!(EdgeSnap::new([]).snap(table, by, 5.0), free, "no targets");
         assert_eq!(
