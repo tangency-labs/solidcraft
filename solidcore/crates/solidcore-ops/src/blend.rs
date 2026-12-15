@@ -105,12 +105,16 @@ use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 mod carry_on;
 mod exact_round;
 mod past_opening;
+mod resize;
 mod rim_cone;
 mod room;
 mod wall_carried_down;
 pub use carry_on::{
     carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
     StepFailure,
+};
+pub use resize::{
+    remove_blends, resize_blend, NotABlendWhy, RemovedBlends, ResizeRefusal, Resized,
 };
 pub use rim_cone::chamfer_end_by_cone;
 pub use room::{band_room, BandRoom, EndRoom, Room};
@@ -400,6 +404,15 @@ pub struct BlendOptions {
     /// What a round bigger than a face beside its edge does at that face's far edge
     /// ([`EdgeOverflow::KeepEdges`] unless asked).
     pub edge_overflow: EdgeOverflow,
+    /// The caller's own check of the body it hands in found it valid at level 2 (the same
+    /// check of the same body: an application that checked the body when it kept it), so the
+    /// blend takes that body as checked instead of checking it again for [`Expect::with_valid`].
+    /// Only a pass is told: an input the caller has not checked, or that failed, is checked
+    /// here as before. Taken once, for the body as it comes in and only while nothing has
+    /// written to it ([`Brep::write_stamps`]); a blend of any other body, or of this one once
+    /// changed (a second pass, an end piece), checks its own input. `false` (the default):
+    /// the input is checked.
+    pub input_checked: bool,
 }
 
 /// What a lone constant round bigger than a face beside its edge does at that face's far
@@ -1308,6 +1321,8 @@ struct ConcaveTrim {
     /// A session of the blend built a Turn corner whose choice was Auto other than as the
     /// Mitre (T-5606).
     auto_turn_asked: std::cell::Cell<bool>,
+    /// A session of the blend came to a Turn corner ([`FilletSession::met_a_turn`]).
+    met_a_turn: std::cell::Cell<bool>,
     /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
     keep_edges: bool,
 }
@@ -1324,6 +1339,7 @@ impl ConcaveTrim {
             on,
             taken: std::cell::Cell::new(false),
             auto_turn_asked: std::cell::Cell::new(false),
+            met_a_turn: std::cell::Cell::new(false),
             keep_edges: true,
         }
     }
@@ -1690,6 +1706,9 @@ fn pass_on(
         }
         if s.auto_turn_asked() {
             p.trim.auto_turn_asked.set(true);
+        }
+        if s.met_a_turn() {
+            p.trim.met_a_turn.set(true);
         }
         ran
     };
@@ -2919,6 +2938,17 @@ fn blend_impl(
     corners: Corners,
     options: BlendOptions,
 ) -> Result<Blended> {
+    // the caller's pass of the body as it comes in, taken once by its level-2 check
+    // ([`blend_expect`]) and never forwarded to a blend of another body
+    let _checked = EntryChecked::of(
+        options
+            .input_checked
+            .then(|| crate::session::read_locked(body, |b| b.write_stamps())),
+    );
+    let options = BlendOptions {
+        input_checked: false,
+        ..options
+    };
     let made = blend_impl_in(
         body,
         order,
@@ -3137,6 +3167,22 @@ pub fn with_estimated_sizes<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+thread_local! {
+    /// How many blends this thread has run keeping edges ([`edges_kept`]).
+    static EDGES_KEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many blends this thread has run with [`EdgeOverflow::KeepEdges`] taken (a count that
+/// only grows). [`BlendOptions::edge_overflow`] is read in one place, where a blend of one edge
+/// takes it and a blend of several edges rolls past; that place counts here each blend that
+/// takes [`EdgeOverflow::KeepEdges`]. A caller that asked for it and sees the count unchanged
+/// across its blends knows each of them ran as [`EdgeOverflow::RollPast`] would run it, step
+/// for step, so the same blends asked to roll past give the same answers.
+#[must_use]
+pub fn edges_kept() -> u64 {
+    EDGES_KEPT.with(std::cell::Cell::get)
+}
+
 /// Whether [`blend_impl_in`] builds one turn of [`crossing_in_turns`] or
 /// [`turned_over_in_turns`] (or [`chamfer_sides_impl`] one of [`sides_turned_over_in_turns`]),
 /// which is never itself built in turns.
@@ -3279,6 +3325,9 @@ fn blend_impl_in(
     // whether a session built an Auto turn other than as the Mitre: where none did, the blend
     // with Auto's turns mitred is the one already refused, and is not built again (T-5606)
     let auto_turn_asked = std::cell::Cell::new(false);
+    // whether a session came to a Turn corner, the one corner whose making reads the turns
+    // ([`FilletSession::met_a_turn`])
+    let met_a_turn = std::cell::Cell::new(false);
     let first = blend_session(
         body,
         order,
@@ -3291,16 +3340,23 @@ fn blend_impl_in(
         options,
         &mut crossing,
         &auto_turn_asked,
+        &met_a_turn,
     );
     // MitreFirst: the blend with every turn mitred ([`pass_on`] reads it as the mitre); where
     // that does not build, for any reason but a cancel (a size too large included: a swept turn
     // can leave a round more room than the mitre does), Auto's turns on the untouched `body`.
     // Refused only where both are: with the mitre's refusal, or of two size refusals the one
     // whose largest fit is larger. The run-out below follows as for any refusal.
+    // Where no session of the mitred blend came to a Turn corner, Auto's turns are the blend
+    // already refused: the sessions read the turns at a Turn corner only, and nothing else
+    // here tells Auto from the mitre, so Auto's sessions would run as the mitre's, stop where
+    // they stopped, with the same refusal, crossings and Auto turns asked (none). Its refusal
+    // stands as it is, not built again.
     let first = match first {
         Err(mitred)
             if kind == Blend::Round
                 && any_mitre_first(turn, edge_turns)
+                && met_a_turn.get()
                 && !matches!(mitred, Error::Cancelled | Error::OutOfFuel { .. }) =>
         {
             let (auto, auto_edges) = mitre_first_as(turn, edge_turns, Turn::Auto);
@@ -3320,6 +3376,7 @@ fn blend_impl_in(
                 },
                 &mut crossing,
                 &auto_turn_asked,
+                &met_a_turn,
             ) {
                 Ok(made) => Ok(made),
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
@@ -3397,6 +3454,7 @@ fn blend_impl_in(
                     corners,
                     mitred,
                     &mut crossing,
+                    &std::cell::Cell::new(false),
                     &std::cell::Cell::new(false),
                 ) {
                     ok @ Ok(_) => {
@@ -4751,6 +4809,7 @@ fn blend_session(
     options: BlendOptions,
     crossing: &mut Vec<[usize; 2]>,
     auto_turn_asked: &std::cell::Cell<bool>,
+    met_a_turn: &std::cell::Cell<bool>,
 ) -> Result<Blended> {
     let run = |crossing: &mut Vec<[usize; 2]>, trim: &ConcaveTrim| {
         let ran = with_body("blend", body, |k, b| {
@@ -4762,6 +4821,9 @@ fn blend_session(
         if trim.auto_turn_asked.get() {
             auto_turn_asked.set(true);
         }
+        if trim.met_a_turn.get() {
+            met_a_turn.set(true);
+        }
         ran?
     };
     // A round asked alone keeps the edges past a face it is bigger than (#30466); a round
@@ -4772,6 +4834,9 @@ fn blend_session(
     } else {
         EdgeOverflow::RollPast
     };
+    if overflow == EdgeOverflow::KeepEdges {
+        EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
+    }
     let trim = ConcaveTrim::on().overflowing(overflow);
     match run(crossing, &trim) {
         // A concave round trimmed by the walls past its face's convex rims (keep-surface
@@ -5777,7 +5842,47 @@ fn spread_dropped(picks: &[bool], places: &[usize], dropped: &mut [bool]) {
 /// # Errors
 /// Those of [`Expect::under`] and of the check.
 fn blend_expect(k: &mut Kernel, b: &mut Brep, contract: Contract) -> solidcore::Result<Expect> {
-    Expect::under(k, b, Proof::default(), contract)?.with_valid(k, b)
+    let checked = EntryChecked::is(b);
+    let expect = Expect::under(k, b, Proof::default(), contract)?;
+    // the entry body its caller checked ([`BlendOptions::input_checked`]), still as it came in
+    if checked && EntryChecked::take(b) {
+        return Ok(expect.checked_valid());
+    }
+    expect.with_valid(k, b)
+}
+
+thread_local! {
+    /// The write stamps of the body a blend took in whose level-2 check its caller passed
+    /// ([`BlendOptions::input_checked`]), until [`blend_expect`] takes it.
+    static ENTRY_CHECKED: std::cell::RefCell<Option<solidcore::topology::WriteStamps>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// [`ENTRY_CHECKED`] for one blend, put back as it was when dropped (also by a panic).
+struct EntryChecked(Option<solidcore::topology::WriteStamps>);
+
+impl EntryChecked {
+    /// Holds `stamps` (`None`: no pass told) for the blend under way.
+    fn of(stamps: Option<solidcore::topology::WriteStamps>) -> EntryChecked {
+        EntryChecked(ENTRY_CHECKED.with(|e| e.replace(stamps)))
+    }
+
+    /// Whether `b` is the entry body its caller checked, nothing written to it since.
+    fn is(b: &Brep) -> bool {
+        ENTRY_CHECKED.with(|e| e.borrow().as_ref() == Some(&b.write_stamps()))
+    }
+
+    /// [`EntryChecked::is`], taking the pass: it serves one check.
+    fn take(b: &Brep) -> bool {
+        Self::is(b) && ENTRY_CHECKED.with(|e| e.replace(None)).is_some()
+    }
+}
+
+impl Drop for EntryChecked {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        ENTRY_CHECKED.with(|e| *e.borrow_mut() = previous);
+    }
 }
 
 /// The result contract on the body in place ([`finish_under`]).
