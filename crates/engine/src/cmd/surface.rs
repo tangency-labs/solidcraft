@@ -117,13 +117,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_midsurface")
         .contract(&MIDSURFACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("body; max_thickness?: expr (default: the analysis's suggestion); min_thickness?: expr (default 0); min_aspect?: number (default 5: walls whose span is less than this many times their thickness need a decision; lower flags fewer, higher more); pairs?: [[[x,y,z], [x,y,z]]] (a point on each face of each pair to build, as surface.midsurface_analyze lists them; default: the pairs it is sure of); exclude?: [[x,y,z]] (points on faces whose pairs are left out); include_review_pairs?: bool (default false); carry_holes?: bool (default true: holes through both faces stay holes); suppress_holes_below?: expr (default 0: holes no wider are filled); keep_original?: bool (default true); stitch?: bool (default true: one surface body sewn where sheets meet, edges where three meet left open, a solid where the sheets close, as surface.stitch's; false: a body per sheet, and per piece of a sheet a joint cut in pieces across a carried hole); name?, body_name?. The surface halfway between each pair of faces that face each other across material (flat walls, drafted walls up to 10 degrees on the plane bisecting their faces, and round walls), joined where walls meet. The feature stores the pairs chosen (a round pair not built yet among them); the reply's warning lists what is not covered"),
+        .params("body; max_thickness?: expr (default: the analysis's suggestion); min_thickness?: expr (default 0); min_aspect?: number (default 5: walls whose span is less than this many times their thickness need a decision; lower flags fewer, higher more); pairs?: [[[x,y,z], [x,y,z]]] (a point on each face of each pair to build, as surface.midsurface_analyze lists them; default: the pairs it is sure of); exclude?: [[x,y,z]] (points on faces whose pairs are left out); include_review_pairs?: bool (default false); carry_holes?: bool (default true: holes through both faces stay holes); suppress_holes_below?: expr (default 0: holes no wider are filled); keep_original?: bool (default true); stitch?: bool (default true: one surface body sewn where sheets meet, edges where three meet left open, a solid where the sheets close, as surface.stitch's; false: a body per sheet, and per piece of a sheet a joint cut in pieces across a carried hole); tolerance?: expr (how far a freeform wall's sheet may lie from its true mid-surface; default 1% of the wall's thickness, at most 0.05 mm); name?, body_name?. The surface halfway between each pair of faces that face each other across material (flat walls, drafted walls up to 10 degrees on the plane bisecting their faces, round walls, and freeform walls: two faces of any kind, one the other's offset, proved within the tolerance), joined where flat and round walls meet. The feature stores the pairs chosen (a round pair not built yet among them); the reply's warning lists what is not covered"),
     CommandSpec::new("surface.midsurface_analyze", "Midsurface Analysis", crate::checked!("surface.midsurface_analyze", midsurface_analyze))
         .noundo().read_only()
         .icon("surface_midsurface")
         .contract(&MIDSURFACE_ANALYZE_CONTRACT)
         .output(output_schema_for::<MidsurfaceAnalysis>)
-        .params("body; max_thickness?: expr (default: the suggestion from a first look); min_thickness?: expr (default 0); min_aspect?: number (default 5). Read-only: the proposed pairs (faces, points, thickness, thinnest, thickest, draft in degrees, area, coverage, aspect, confidence high|review, notes), the faces in no pair with their reasons (a rim of a wall is accounted for), the wall thicknesses found with a suggested max_thickness each, and what building the confident pairs leaves out"),
+        .params("body; max_thickness?: expr (default: the suggestion from a first look); min_thickness?: expr (default 0); min_aspect?: number (default 5); tolerance?: expr (freeform walls: as surface.midsurface). Read-only: the proposed pairs (faces, points, thickness, thinnest, thickest, draft in degrees, area, coverage, aspect, confidence high|review, wall flat|drafted|round|freeform, for a freeform wall exact, deviation, tolerance and its thickness field, notes), the faces in no pair with their reasons (a rim of a wall is accounted for), the wall thicknesses found with a suggested max_thickness each, and what building the confident pairs leaves out"),
     CommandSpec::new("surface.ruled", "Ruled Surface", crate::checked!("surface.ruled", ruled)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_ruled")
@@ -694,6 +694,9 @@ struct MidsurfaceInput {
     min: f64,
     min_expr: Option<Expr>,
     min_aspect: f64,
+    /// The freeform walls' mid-surface tolerance asked for (0: each wall's default), and as stored.
+    tolerance: f64,
+    tolerance_expr: Option<Expr>,
 }
 
 fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput> {
@@ -715,6 +718,12 @@ fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput
     };
     let min_given = length("min_thickness")?;
     let max_given = length("max_thickness")?;
+    let tolerance_given = length("tolerance")?;
+    if let Some((_, t)) = &tolerance_given
+        && !(t.is_finite() && *t > 0.0)
+    {
+        return Err(bad(cmd, "`tolerance` must be more than 0: how far a freeform wall's sheet may lie from its true mid-surface"));
+    }
     let min = min_given.as_ref().map_or(0.0, |(_, v)| *v);
     let min_aspect = match p.get("min_aspect") {
         None | Some(Value::Null) => 5.0,
@@ -732,7 +741,17 @@ fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput
     if !(min.is_finite() && max.is_finite() && min >= 0.0 && max > min) {
         return Err(bad(cmd, "the thickness limits must run from 0 or more up to a larger `max_thickness`"));
     }
-    Ok(MidsurfaceInput { body, name, max, max_expr: max_given.map(|(e, _)| e), min, min_expr: min_given.map(|(e, _)| e), min_aspect })
+    Ok(MidsurfaceInput {
+        body,
+        name,
+        max,
+        max_expr: max_given.map(|(e, _)| e),
+        min,
+        min_expr: min_given.map(|(e, _)| e),
+        min_aspect,
+        tolerance: tolerance_given.as_ref().map_or(0.0, |(_, v)| *v),
+        tolerance_expr: tolerance_given.map(|(e, _)| e),
+    })
 }
 
 /// A list of points under `key`, or an error naming the form.
@@ -781,7 +800,13 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         check_expr(s, e, Kind::Length, cmd, "suppress_holes_below")?;
     }
     let input = midsurface_input(s, p, cmd)?;
-    let opts = mid::Options { min_thickness: input.min, max_thickness: input.max, min_aspect: input.min_aspect, tolerance: 0.0 };
+    let opts = mid::Options {
+        min_thickness: input.min,
+        max_thickness: input.max,
+        min_aspect: input.min_aspect,
+        tolerance: 0.0,
+        mid_tolerance: input.tolerance,
+    };
     let analysis = mid::analyze(&input.body, &opts).map_err(|e| bad(cmd, e.to_string()))?;
     // The pairs asked for, or the confident ones (and those for review, when asked).
     let mut chosen = match &asked {
@@ -823,6 +848,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         suppress_holes_below: suppress,
         stitch,
         remove_original: !keep_original,
+        tolerance: input.tolerance_expr,
     };
     add_feature(s, p, kind)
 }
@@ -831,7 +857,13 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
     use solidcraft_doc::midsurface as mid;
     let cmd = "surface.midsurface_analyze";
     let input = midsurface_input(s, p, cmd)?;
-    let opts = mid::Options { min_thickness: input.min, max_thickness: input.max, min_aspect: input.min_aspect, tolerance: 0.0 };
+    let opts = mid::Options {
+        min_thickness: input.min,
+        max_thickness: input.max,
+        min_aspect: input.min_aspect,
+        tolerance: 0.0,
+        mid_tolerance: input.tolerance,
+    };
     let a = mid::analyze(&input.body, &opts).map_err(|e| bad(cmd, e.to_string()))?;
     let c = mid::completeness(&a, &mid::confident(&a));
     let reply = MidsurfaceAnalysis {
@@ -855,6 +887,20 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
                 aspect: x.aspect,
                 confidence: if x.confidence == mid::Confidence::High { "high" } else { "review" }.into(),
                 round: x.is_round(),
+                wall: if x.free().is_some() {
+                    "freeform"
+                } else if x.is_round() {
+                    "round"
+                } else if x.draft > 0.0 {
+                    "drafted"
+                } else {
+                    "flat"
+                }
+                .into(),
+                exact: x.free().map(|f| f.exact),
+                deviation: x.free().and_then(|f| f.deviation),
+                tolerance: x.free().map(|f| f.tolerance),
+                thickness_field: x.free().map(|f| f.field.clone()).unwrap_or_default(),
                 filled_over: x.filled_over,
                 notes: x.notes.clone(),
             })
@@ -3172,6 +3218,7 @@ mod tests {
         assert!(s.execute("surface.unstitch", &json!({})).is_err());
     }
 
+    #[cfg(feature = "solidcore")]
     #[test]
     fn thicken_a_saved_sculpted_refined_form_keeps_source_and_requires_a_valid_solid() {
         use solidcraft_kernel::api::Vec3;
@@ -3325,6 +3372,7 @@ mod tests {
         assert_eq!(saved_state.body("BothSides").unwrap().body.record(), updated_solid.record());
     }
 
+    #[cfg(feature = "solidcore")]
     #[test]
     fn thicken_a_saved_sculpted_planar_form_keeps_the_wall_and_exact_names() {
         use solidcraft_doc::naming::{edge_names, face_name_exact, face_names};
@@ -4211,6 +4259,7 @@ mod tests {
         assert_eq!(out(&s, "NewWalls"), 4);
     }
 
+    #[cfg(feature = "solidcore")]
     /// Surface Loft through sections drawn in a 3D sketch (#15367): two 3D lines 30 apart make a
     /// 30 × √1700 strip; a section of two 3D lines meeting end to end, lofted to a line of a
     /// planar sketch 30 away, a 40 × 30 strip; a 3D line lofted to a box edge 30 and 40 away, drawn
@@ -4329,6 +4378,7 @@ mod tests {
         close(area(&s, "Tangent"), 30.0 * 1700f64.sqrt());
     }
 
+    #[cfg(feature = "solidcore")]
     /// Surface Loft through 3D sketch sections (and mixed planar + 3D sketch sections) guided by
     /// 1, 2, and 3 guide rails (#15367): both `scale` and `stretch` follow every section and rail;
     /// edge sections + rails, non-G0 continuity + rails, and closed 3D sections + rails remain
@@ -4836,6 +4886,7 @@ mod tests {
         assert!((area(&cold, "Draft") - area(&s, "Draft")).abs() < 1e-9);
     }
 
+    #[cfg(feature = "solidcore")]
     /// A lip off the long edge of a skin lofted through three 3D sketch curves (at x = 0, 300 and
     /// 600, each through five points), 20 wide, along the skin's normal and continuing the skin.
     /// The skin's run repeats a knot at the middle curve, and the lip's far edge crosses it
@@ -4876,6 +4927,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// #30988, the issue's script: a 20 × 20 floor and a wall 10 tall standing on its back edge
     /// over x 0…10, stitched into one body; the wall's free side x = 10 pushed 5 grows the wall
     /// along the floor's edge: 400 + 150 = 550, one body of two faces and eight edges, the wall's
@@ -5111,6 +5163,7 @@ mod tests {
         assert_eq!(solidcraft_doc::naming::face_names(s.model.state().body("Half").unwrap()).first(), Some(&name), "the face keeps its name");
     }
 
+    #[cfg(feature = "solidcore")]
     /// The plate written to STEP and inserted back: its imported top face untrims to the whole
     /// rectangle, outer boundary restored too.
     #[test]
@@ -5237,6 +5290,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// Wall A on x = 0 from (0, 0, 0) (0, 20, 0) (0, 20, 4) (0, 0, 8) and wall B on y = 0 from
     /// (0, 0, 0) (20, 0, 0) (20, 0, 4) (0, 0, 8), stitched: both tops and B's far end (x = 20)
     /// extended 5 together. The tops fall 0.2 a unit alike, so each moved 5 along its in-plane
@@ -6762,6 +6816,7 @@ mod tests {
         assert!((area(&s, "Tube") - before).abs() < 1e-9, "{before}");
     }
 
+    #[cfg(feature = "solidcore")]
     /// Automatic targets must not let a solid cut remove the bore wall of an open body.
     #[test]
     fn automatic_solid_booleans_refuse_open_bodies_without_losing_faces() {
@@ -6786,6 +6841,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// An automatic cut skips a touched surface while cutting solids; named surfaces still refuse.
     #[test]
     fn automatic_solid_cuts_preserve_touched_surface_bodies() {
@@ -6855,6 +6911,7 @@ mod tests {
         assert!((volume(&s, "Block") - 1000.0).abs() < 1e-6);
     }
 
+    #[cfg(feature = "solidcore")]
     /// Sheet-metal machining preserves separate surfaces before cutting any ordinary solids.
     #[test]
     fn automatic_solid_cuts_preserve_surfaces_beside_sheet_metal() {
@@ -6891,6 +6948,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// Later pattern copies still preserve surfaces after an earlier copy consumes the last sheet.
     #[test]
     fn automatic_cut_patterns_preserve_surfaces_after_consuming_sheet_metal() {
@@ -6918,6 +6976,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// A solid outside the automatic component scope cannot enable a surface-only cut.
     #[test]
     fn automatic_solid_cuts_skip_surfaces_only_with_solids_in_scope() {
@@ -6935,6 +6994,7 @@ mod tests {
         assert_eq!(s.world_state().unwrap().body("Sheet").unwrap().body.record(), surface.record());
     }
 
+    #[cfg(feature = "solidcore")]
     /// A cut still works on a solid beside a distant surface; an intersect must not delete the surface.
     #[test]
     fn automatic_solid_booleans_preserve_distant_surface_bodies() {
@@ -6957,6 +7017,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// The surface is tested where its component is placed, not at its local coordinates.
     #[test]
     fn automatic_solid_booleans_use_the_surface_components_placement() {
@@ -6985,6 +7046,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// A thickened tool leaves its source surface intact while cutting or intersecting solids.
     #[test]
     fn automatic_thicken_booleans_preserve_their_source_surfaces() {
@@ -7077,6 +7139,7 @@ mod tests {
         assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
     }
 
+    #[cfg(feature = "solidcore")]
     /// #12326: a Thicken join that names no target joins the solid it meets. The surface it
     /// thickens and every other surface body are no solids to join, and stay as they were.
     #[test]
@@ -7414,6 +7477,7 @@ mod tests {
         assert!((area(&s, "Bridge") - 100.0).abs() < 1e-6, "kept as saved: {}", area(&s, "Bridge"));
     }
 
+    #[cfg(feature = "solidcore")]
     /// `surface.blend` between two tube rims: each rim runs along both halves of its tube's wall
     /// (two faces), the rims are closed, and the blend is the wall between them, straight up the
     /// axis. Picked `seam` points turn it, are saved with the design, and a closed rim does not
@@ -7594,6 +7658,7 @@ mod tests {
         assert!(s.execute("surface.fair", &json!({"body": "Shell", "tolerance": 0})).is_err());
     }
 
+    #[cfg(feature = "solidcore")]
     /// A loft through three sections whose first and last are edge chains of two boxes, with
     /// `continuity: ["g1","g1"]`: it leaves each box's top face tangentially (the run direction
     /// lies in that face) and passes through the sketch between them.

@@ -27,6 +27,7 @@ pub mod det;
 pub mod drawing_break;
 pub mod eigen;
 pub mod ellipse_distance;
+pub mod emboss_patch;
 pub mod exact;
 pub mod forms;
 pub mod frame;
@@ -42,6 +43,7 @@ pub mod placed_copy;
 pub mod placement3;
 pub mod planar;
 pub mod plane_geom;
+pub mod plate_layout;
 pub mod plate_samples;
 pub mod profile;
 pub mod ray_frame;
@@ -59,6 +61,8 @@ pub mod vec_geom;
 pub mod vector;
 pub mod view_orientation;
 
+#[cfg(test)]
+mod plate_layout_tests;
 #[cfg(test)]
 mod unit_vec3_tests;
 
