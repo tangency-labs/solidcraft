@@ -614,3 +614,297 @@ fn a_small_edit_on_a_large_sketch_still_solves() {
         }
     }
 }
+
+// --- A line that shrinks through zero and grows again the other way (the turning line) ---
+//
+// Each test says whether today's main gets it wrong (it must fail there at an assertion) or
+// is a control (right today, and must stay right). Shapes are made up; the expected positions
+// are worked out by hand in the helper that builds each shape.
+
+/// The tangent line's angle to the x axis: 40 degrees, downwards.
+const TANGENT_ANGLE: f64 = 40.0;
+
+/// Helper height at which the tangent line is exactly zero long.
+fn tangent_zero_height() -> f64 {
+    let t = TANGENT_ANGLE.to_radians();
+    30.0 * t.tan() - 5.0 / t.cos()
+}
+
+/// For helper height `h`: the x of the line's start on the x axis, and the line's signed length
+/// along its first direction (negative past zero).
+fn tangent_exact(h: f64) -> (f64, f64) {
+    let t = TANGENT_ANGLE.to_radians();
+    let x = (5.0 + h * t.cos()) / t.sin();
+    let b = x * t.cos();
+    (x, -b + (b * b - x * x + 900.0).sqrt())
+}
+
+/// A circle of radius 30 about the fixed origin; a helper circle of radius 5 at height `h` on
+/// the y axis; a line at 40 degrees down, touching the helper circle, from the x axis to the big
+/// circle. The line is zero long at `tangent_zero_height()` (about 18.65). Returns the sketch,
+/// the tangent line and the index of the height dimension.
+fn tangent_through_zero(h: f64) -> (Sketch, usize, usize) {
+    let t = TANGENT_ANGLE.to_radians();
+    let d = Vec2::new(t.cos(), -t.sin());
+    let (x, s) = tangent_exact(h);
+    let mut sk = Sketch::new();
+    let o = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::Fix { p: o }, None).unwrap();
+    let big = sk.add_circle(Vec2::new(0.0, 0.0), 30.0, Some(o), None).unwrap();
+    sk.add_constraint(ConstraintKind::Radius { c: big, value: 30.0 }, None).unwrap();
+    let hc = sk.add_point(Vec2::new(0.0, h), None).unwrap();
+    let small = sk.add_circle(Vec2::new(0.0, h), 5.0, Some(hc), None).unwrap();
+    sk.add_constraint(ConstraintKind::Radius { c: small, value: 5.0 }, None).unwrap();
+    let axis_up = sk.add_line_pts(o, hc, None).unwrap();
+    sk.add_constraint(ConstraintKind::Vertical { l: axis_up }, None).unwrap();
+    let base = sk.add_line(Vec2::new(-30.0, 0.0), Vec2::new(x, 0.0), None, None, None).unwrap();
+    let tangent = sk.add_line(Vec2::new(x, 0.0), Vec2::new(x, 0.0) + d * s, None, None, None).unwrap();
+    let guide = sk.add_line(Vec2::new(0.0, 0.0), d * 20.0, Some(o), None, None).unwrap();
+    let ends = |sk: &Sketch, l: usize| sk.curves[l].kind.ends().unwrap();
+    let ((m0, m1), (p, e)) = (ends(&sk, base), ends(&sk, tangent));
+    for k in [
+        ConstraintKind::Length { l: guide, value: 20.0 },
+        ConstraintKind::Horizontal { l: base },
+        ConstraintKind::Coincident { p: m1, q: p },
+        ConstraintKind::PointOnCurve { p: o, c: base },
+        ConstraintKind::PointOnCurve { p: m0, c: big },
+        ConstraintKind::PointOnCurve { p: e, c: big },
+        ConstraintKind::Angle { a: base, b: guide, value: -t, flip: false },
+        ConstraintKind::Parallel { a: tangent, b: guide },
+        ConstraintKind::Tangent { a: small, b: tangent },
+    ] {
+        sk.add_constraint(k, None).unwrap();
+    }
+    let k = sk.constraints.len();
+    sk.add_constraint(ConstraintKind::Length { l: axis_up, value: h }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    (sk, tangent, k)
+}
+
+/// Sets the helper height to `h` as one edit; returns whether the edit was accepted with its
+/// sides kept, and the start x and signed length the line got.
+fn tangent_edit(sk: &mut Sketch, tangent: usize, k: usize, h: f64) -> (bool, f64, f64) {
+    let old = sk.driving_values();
+    let keep = sk.clone();
+    sk.constraints[k].kind.set_value(h);
+    let rep = solve_after_value_edit(sk, &old);
+    let t = TANGENT_ANGLE.to_radians();
+    let (a, b) = sk.curves[tangent].kind.ends().unwrap();
+    let signed = (sk.points[b].pos - sk.points[a].pos).dot(Vec2::new(t.cos(), -t.sin()));
+    let (accepted, x) = (rep.keeps_orientation(), sk.points[a].pos.x);
+    if !accepted {
+        *sk = keep;
+    }
+    (accepted, x, signed)
+}
+
+/// Rule 1 to 7: the tangent line shrinks through zero and grows the other way. The helper
+/// circle stays on the same side of the line, counted along the line as it turns. Today: refused
+/// ("would flip the sketch over"). Fails on main.
+#[test]
+fn a_tangent_line_shrunk_through_zero_grows_the_other_way() {
+    let zero = tangent_zero_height();
+    for path in [vec![18.7], vec![19.0], vec![22.0], vec![26.0], vec![19.0, 10.0], vec![26.0, 18.0, 22.0, 10.0], vec![zero - 2e-6, zero + 2e-6, 19.0]] {
+        let (mut sk, tangent, k) = tangent_through_zero(10.0);
+        for &h in &path {
+            let (accepted, x, signed) = tangent_edit(&mut sk, tangent, k, h);
+            let (want_x, want_signed) = tangent_exact(h);
+            let near_zero = (h - zero).abs() < 1e-4;
+            if near_zero {
+                // A step this close to zero may be refused (rule "exactly zero"); the next one decides.
+                continue;
+            }
+            assert!(accepted && (x - want_x).abs() < 1e-5 && (signed - want_signed).abs() < 1e-5, "{path:?} at {h}: accepted {accepted}, start x {x} for {want_x}, signed length {signed} for {want_signed}");
+        }
+    }
+}
+
+/// Control: edits on one side of zero, right today. Drawn at 10, set to 18.6; drawn at 22 or 26,
+/// set to the other; and exactly zero, which stays refused.
+#[test]
+fn a_tangent_line_edited_on_one_side_of_zero_stays_right() {
+    for (from, to) in [(10.0, 18.6), (22.0, 26.0), (26.0, 22.0), (26.0, 19.0)] {
+        let (mut sk, tangent, k) = tangent_through_zero(from);
+        let (accepted, x, signed) = tangent_edit(&mut sk, tangent, k, to);
+        let (want_x, want_signed) = tangent_exact(to);
+        assert!(accepted && (x - want_x).abs() < 1e-5 && (signed - want_signed).abs() < 1e-5, "{from} to {to}: accepted {accepted}, {x} for {want_x}, {signed} for {want_signed}");
+    }
+    let (mut sk, tangent, k) = tangent_through_zero(10.0);
+    let (accepted, _, _) = tangent_edit(&mut sk, tangent, k, tangent_zero_height());
+    assert!(!accepted, "a line of exactly zero length is refused");
+}
+
+/// Rule 3, third bar, and rule 1's wider trigger: a line passes zero while it turns about 82
+/// degrees in one edit, so its first and last directions are not opposite. F is fixed at
+/// (-50, 0); Q lies on a circle of radius 10 about the origin with Q.x = F.x + `h`; P lies on
+/// y = 10 with P.x = F.x + `h` / 2 + 25, so P.x = Q.x / 2. At `h` = 50 both are at (0, 10).
+/// R is 6 from Q and 2 from the line, drawn left of P to Q and beyond Q; it goes round with the
+/// line. Today: R at its mirror place, accepted, no message (run on the command line program
+/// built on 1725bc44d9: from 58.66 to 41.34, R at (-10.852, -0.585)). Fails on main.
+#[test]
+fn a_line_that_passes_zero_while_it_turns_takes_its_point_round() {
+    let made = |h: f64| {
+        let (qx, px) = (h - 50.0, (h - 50.0) / 2.0);
+        let q = Vec2::new(qx, (100.0 - qx * qx).sqrt());
+        let p = Vec2::new(px, 10.0);
+        let mut sk = Sketch::new();
+        let o = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let f = sk.add_point(Vec2::new(-50.0, 0.0), None).unwrap();
+        for p in [o, f] {
+            sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+        }
+        let c = sk.add_circle(Vec2::new(0.0, 0.0), 10.0, Some(o), None).unwrap();
+        sk.add_constraint(ConstraintKind::Radius { c, value: 10.0 }, None).unwrap();
+        let l = sk.add_line(p, q, None, None, None).unwrap();
+        let (pi, qi) = sk.curves[l].kind.ends().unwrap();
+        let u = (q - p).normalized().unwrap();
+        let along = 32.0_f64.sqrt();
+        let r = sk.add_point(q + u * along + Vec2::new(-u.y, u.x) * 2.0, None).unwrap();
+        for k in [
+            ConstraintKind::PointOnCurve { p: qi, c },
+            ConstraintKind::DistanceY { p: o, q: pi, value: 10.0 },
+            ConstraintKind::Distance { p: qi, q: r, value: 6.0 },
+            ConstraintKind::PointLineDistance { p: r, l, value: 2.0 },
+        ] {
+            sk.add_constraint(k, None).unwrap();
+        }
+        let kq = sk.constraints.len();
+        sk.add_constraint(ConstraintKind::DistanceX { p: f, q: qi, value: h }, None).unwrap();
+        sk.add_constraint(ConstraintKind::DistanceX { p: f, q: pi, value: h / 2.0 + 25.0 }, None).unwrap();
+        assert!(solve(&mut sk).ok());
+        (sk, r, kq)
+    };
+    // Where R belongs at `h`: beyond Q along the line's direction as it was drawn, which turns
+    // over once the line has passed zero (`h` below 50), and 2 to the left of that direction.
+    let truth = |h: f64| {
+        let qx = h - 50.0;
+        let (q, p) = (Vec2::new(qx, (100.0 - qx * qx).sqrt()), Vec2::new(qx / 2.0, 10.0));
+        let u = (q - p).normalized().unwrap() * if h < 50.0 { -1.0 } else { 1.0 };
+        q + u * 32.0_f64.sqrt() + Vec2::new(-u.y, u.x) * 2.0
+    };
+    for path in [vec![41.34], vec![45.0], vec![48.0], vec![41.34, 58.66], vec![52.0]] {
+        let (mut sk, r, kq) = made(58.66);
+        for &h in &path {
+            let old = sk.driving_values();
+            sk.constraints[kq].kind.set_value(h);
+            sk.constraints[kq + 1].kind.set_value(h / 2.0 + 25.0);
+            let rep = solve_after_value_edit(&mut sk, &old);
+            let at = sk.points[r].pos;
+            // Refused is allowed (rule 7 keeps today's result with a warning where the walk does
+            // not arrive); accepted with R at its mirror place is not.
+            assert!(!rep.keeps_orientation() || at.dist(truth(h)) < 1e-5, "{path:?} at {h}: R at {at:?}, belongs at {:?}; {rep:?}", truth(h));
+        }
+    }
+}
+
+/// Rule 8, Soren's 2 mm jump: a point on the line x = 0, 1 mm from a level line whose height
+/// goes from 5 (or 0.001) to 100 and back. It stays on the side it was drawn on. Control: right
+/// today (main records the side; command line program: 101, and 99 when drawn below; back at 5:
+/// 6 and 4). The new walk must keep it.
+#[test]
+fn a_point_one_away_from_a_level_line_moved_far_keeps_its_side() {
+    for (h0, below) in [(5.0, false), (5.0, true), (0.001, false), (0.001, true)] {
+        let side = if below { -1.0 } else { 1.0 };
+        let mut sk = Sketch::new();
+        let o = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        sk.add_constraint(ConstraintKind::Fix { p: o }, None).unwrap();
+        let level = sk.add_line(Vec2::new(-50.0, h0), Vec2::new(50.0, h0), None, None, None).unwrap();
+        let (start, _) = sk.curves[level].kind.ends().unwrap();
+        let p = sk.add_point(Vec2::new(0.0, h0 + side), None).unwrap();
+        for k in [
+            ConstraintKind::Horizontal { l: level },
+            ConstraintKind::Length { l: level, value: 100.0 },
+            ConstraintKind::DistanceX { p: o, q: start, value: 50.0 },
+            ConstraintKind::VerticalPoints { p: o, q: p },
+            ConstraintKind::PointLineDistance { p, l: level, value: 1.0 },
+        ] {
+            sk.add_constraint(k, None).unwrap();
+        }
+        let k = sk.constraints.len();
+        sk.add_constraint(ConstraintKind::DistanceY { p: o, q: start, value: h0 }, None).unwrap();
+        assert!(solve(&mut sk).ok());
+        for h in [100.0, 5.0] {
+            let old = sk.driving_values();
+            sk.constraints[k].kind.set_value(h);
+            let rep = solve_after_value_edit(&mut sk, &old);
+            let at = sk.points[p].pos;
+            assert!(rep.keeps_orientation() && at.dist(Vec2::new(0.0, h + side)) < 1e-6, "drawn at {h0}, below {below}, set to {h}: {at:?} {rep:?}");
+        }
+    }
+}
+
+/// A line from P, which slides along y = `miss`, to the fixed point Q at `at`. It never gets
+/// shorter than `miss`: it swings half round. R is 20 from Q and 4 from the line, beyond Q and
+/// on the line's left. Returns the line, R and the index of the dimension that places P.
+fn add_near_miss(sk: &mut Sketch, at: Vec2, p0: f64, miss: f64) -> (usize, usize, usize) {
+    let q = sk.add_point(at, None).unwrap();
+    let w = sk.add_point(at + Vec2::new(-100.0, miss), None).unwrap();
+    for p in [q, w] {
+        sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+    }
+    let p = sk.add_point(at + Vec2::new(p0, miss), None).unwrap();
+    let rail = sk.add_line_pts(w, p, None).unwrap();
+    sk.add_constraint(ConstraintKind::Horizontal { l: rail }, None).unwrap();
+    let l = sk.add_line_pts(p, q, None).unwrap();
+    let dir = Vec2::new(-p0, -miss).normalized().unwrap();
+    let along = (400.0_f64 - 16.0).sqrt();
+    let r = sk.add_point(at + dir * along + Vec2::new(-dir.y, dir.x) * 4.0, None).unwrap();
+    sk.add_constraint(ConstraintKind::Distance { p: q, q: r, value: 20.0 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointLineDistance { p: r, l, value: 4.0 }, None).unwrap();
+    let k = sk.constraints.len();
+    sk.add_constraint(ConstraintKind::Length { l: rail, value: 100.0 + p0 }, None).unwrap();
+    (l, r, k)
+}
+
+/// Where R of `add_near_miss` belongs with P at `p`: it swings with the line.
+fn near_miss_truth(at: Vec2, p: f64, miss: f64) -> Vec2 {
+    let dir = Vec2::new(-p, -miss).normalized().unwrap();
+    at + dir * (400.0_f64 - 16.0).sqrt() + Vec2::new(-dir.y, dir.x) * 4.0
+}
+
+/// Control: a line that only comes close to zero swings half round, and R swings with it. Right
+/// today for every miss from 3 down to 0.001 mm; the trial walk got 0.1 mm (16 to -5) wrong, which
+/// rule 8 must prevent. Below 0.001 mm a swing cannot be told from a pass and is not tested.
+#[test]
+fn a_line_that_only_comes_close_to_zero_swings_its_point_round() {
+    for miss in [3.0, 1.0, 0.5, 0.2, 0.1, 0.05, 0.01, 1e-3] {
+        for (from, to) in [(16.0, -16.0), (16.0, -5.0), (16.0, -0.5), (3.0, -16.0)] {
+            let mut sk = Sketch::new();
+            let (_, r, k) = add_near_miss(&mut sk, Vec2::new(0.0, 0.0), from, miss);
+            assert!(solve(&mut sk).ok());
+            let old = sk.driving_values();
+            sk.constraints[k].kind.set_value(100.0 + to);
+            let rep = solve_after_value_edit(&mut sk, &old);
+            let (at, want) = (sk.points[r].pos, near_miss_truth(Vec2::new(0.0, 0.0), to, miss));
+            assert!(rep.keeps_orientation() && at.dist(want) < 1e-5, "miss {miss}, P from {from} to {to}: R at {at:?}, belongs at {want:?}; {rep:?}");
+        }
+    }
+}
+
+/// Rule 8 and rule 1: the tangent shape and a near miss in one sketch, both changed by one edit
+/// (helper height 10 to 32, P from 16 to -0.5). Today: miss 0.4 is accepted with R at its mirror
+/// place and no message (command line program, 14 December); miss 0.3 is refused. The tangent
+/// line must come out right, and R must swing (refused is allowed, a wrong R is not). Fails on
+/// main.
+#[test]
+fn a_turning_line_and_a_near_miss_in_one_edit_keep_every_point() {
+    for (h, miss) in [(32.0, 0.4), (32.0, 0.3), (19.0, 0.3), (26.0, 0.3)] {
+        let (mut sk, tangent, kh) = tangent_through_zero(10.0);
+        let at = Vec2::new(200.0, 0.0);
+        let (_, r, kp) = add_near_miss(&mut sk, at, 16.0, miss);
+        assert!(solve(&mut sk).ok());
+        let old = sk.driving_values();
+        sk.constraints[kh].kind.set_value(h);
+        sk.constraints[kp].kind.set_value(100.0 - 0.5);
+        let rep = solve_after_value_edit(&mut sk, &old);
+        let (rat, want) = (sk.points[r].pos, near_miss_truth(at, -0.5, miss));
+        assert!(!rep.keeps_orientation() || rat.dist(want) < 1e-5, "H {h}, miss {miss}: R at {rat:?}, belongs at {want:?}; {rep:?}");
+        if rep.keeps_orientation() {
+            let t = TANGENT_ANGLE.to_radians();
+            let (a, b) = sk.curves[tangent].kind.ends().unwrap();
+            let signed = (sk.points[b].pos - sk.points[a].pos).dot(Vec2::new(t.cos(), -t.sin()));
+            assert!((signed - tangent_exact(h).1).abs() < 1e-5, "H {h}, miss {miss}: tangent signed length {signed}");
+        }
+    }
+}
