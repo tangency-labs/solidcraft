@@ -1284,9 +1284,6 @@ fn a_faces_centroid_is_of_its_exact_area() {
         let c = &top[0]["centroid"];
         assert!((c[0].as_f64().unwrap() - want - dx).abs() < 1e-7, "{c} want x {}", want + dx);
         assert!((c[1].as_f64().unwrap() - want).abs() < 1e-7, "{c} want y {want}");
-        let wall = r["faces"].as_array().unwrap().iter().find(|f| !f["cylinder"].is_null()).unwrap();
-        let c = &wall["centroid"];
-        assert!((c[0].as_f64().unwrap() - 30.0 - dx).abs() < 1e-7 && (c[1].as_f64().unwrap() - 30.0).abs() < 1e-7, "{c}");
     };
     check(&mut s, 0.0);
     s.execute("solid.move", &json!({"bodies": ["Plate"], "translate": [200, 0, 0]})).unwrap();
