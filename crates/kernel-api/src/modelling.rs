@@ -243,6 +243,12 @@ pub struct OffsetKeptApart {
     /// [`Self::FACE_VANISHES`] (a face its neighbours' offsets trim away, or one turned inside
     /// out). The note's text says it in the user's.
     pub defect: String,
+    /// The step of the construction that could not join them ("the raw offset surface (S2)",
+    /// "the arrangement (S3)", ...); none for a face it would leave nothing of.
+    pub stage: Option<String>,
+    /// The kind of the kernel error that step stopped on (`failed`, `not_converged`, ...);
+    /// none for a gap S2's closedness check found, or a face left with nothing.
+    pub cause: Option<String>,
     /// A face of the body beside the gap (the face trimmed away), where the construction names
     /// one.
     pub face: Option<usize>,
@@ -273,15 +279,21 @@ impl std::fmt::Display for OffsetKeptApart {
             (None, Some(edge)) => write!(f, " at edge {edge}")?,
             (None, None) => {}
         }
-        // the construction's own name for what it found, in the user's words
+        // the construction's own name for what it found, in the user's words where it has
+        // some, with the step; else the step, the kernel error's kind and where it came from
         let found = match self.defect.as_str() {
-            "CurveOffSheet" => "an edge could not be proved to lie on its faces",
-            "EndpointMismatch" => "an edge does not reach its corner",
-            defect if defect.contains("collapsed") => "a face closes to nothing there",
-            defect if defect.contains("turns over") => "the neighbouring faces' offsets meet past that edge",
-            _ => "a step of the construction failed there",
+            "CurveOffSheet" => Some("an edge could not be proved to lie on its faces"),
+            "EndpointMismatch" => Some("an edge does not reach its corner"),
+            defect if defect.contains("collapsed") => Some("a face closes to nothing there"),
+            defect if defect.contains("turns over") => Some("the neighbouring faces' offsets meet past that edge"),
+            _ => None,
         };
-        write!(f, ": {found}")
+        let stage = self.stage.as_deref().unwrap_or("the construction");
+        match (found, &self.cause) {
+            (Some(words), _) => write!(f, ": {words} (in {stage})"),
+            (None, Some(kind)) => write!(f, ": {stage} stopped ({kind}, in {})", self.defect),
+            (None, None) => write!(f, ": {stage} found {}", self.defect),
+        }
     }
 }
 

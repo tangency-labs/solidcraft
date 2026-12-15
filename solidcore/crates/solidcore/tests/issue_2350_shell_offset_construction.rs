@@ -6847,6 +6847,66 @@ fn s6_sheet_a_face_trimmed_away_is_refused_naming_it() {
     );
 }
 
+/// Row 14‴: an edge turned over in faces that keep most of themselves. A hip roof, the wedge
+/// 24 × 20 × 40 with its ridge from x 10 to 14 at z 20, its base taken away: the trapezoids
+/// slope 45°, the end triangles 63.43° (rise 20 over 10). Moved in by d, each ridge end runs
+/// along the ridge by d (√5 − √2) / 2 = 0.4112 d, so by -6 the ridge (4 long) has turned over
+/// (by 0.93) while both trapezoids keep most of themselves and no face vanishes: not joined at
+/// the ridge (`SheetNotJoined`, the edge turning over), naming a trapezoid and the ridge.
+#[test]
+fn s6_sheet_an_edge_turned_over_in_faces_that_stay_is_not_joined() {
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_wedge;
+    use solidcore::topology::brep::p5 as bp5;
+    let mut k = Kernel::default();
+    let mut roof = create_wedge(
+        &mut k,
+        Point3::new(0.0, 0.0, 0.0),
+        [24.0, 20.0, 40.0],
+        [10.0, 14.0],
+        [20.0, 20.0],
+    )
+    .unwrap();
+    roof.refresh_cached_topology();
+    let base: Vec<FaceId> = roof
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| s6_face_middle(&k, &roof, f)[1].abs() < 1e-9)
+        .collect();
+    assert_eq!(base.len(), 1, "the roof's base");
+    roof.set_editing_enabled(true);
+    bp5::remove_faces(&mut k, &mut roof, true, &base).unwrap();
+    roof.refresh_cached_topology();
+    let trapezoids: Vec<FaceId> = roof
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| (s6_face_middle(&k, &roof, f)[2] - 20.0).abs() > 2.0)
+        .collect();
+    assert_eq!((roof.face_list().len(), trapezoids.len()), (4, 2));
+    let e = s6_offset(&mut k, &mut roof, -6.0).unwrap_err();
+    match e.offset_failure() {
+        Some(OffsetFailure::SheetNotJoined {
+            defect,
+            stage,
+            face: Some(face),
+            edge: Some(edge),
+            ..
+        }) => {
+            assert!(defect.contains("turns over"), "roof by -6: {e:?}");
+            assert!(stage.contains("S2"), "roof by -6: {e:?}");
+            assert!(trapezoids.contains(face), "roof by -6: {e:?}");
+            let on = solidcore::topology::edge::faces(&roof, *edge, None).unwrap();
+            assert!(
+                trapezoids.iter().all(|t| on.contains(t)),
+                "roof by -6, the ridge: {e:?}"
+            );
+        }
+        _ => panic!("roof by -6: {e:?}"),
+    }
+}
+
 /// Rows 4 to 4″: a block's top and one side as a sheet (the top z = 20 for x 0..100 and the
 /// side x = 100 down to z = 0, 60 deep) meet at their mitre x = 105, z = 25 by +5:
 /// (105 + 25) 60 = 7800; by -5 (95 + 15) 60 = 6600. Two faces of the cube 100: 21000 / 19000.

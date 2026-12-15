@@ -376,8 +376,16 @@ fn offset_refused(
             edge: edge_index(index(EntityRef::Edge(edge))),
         },
         OffsetFailure::SheetClosedBesideOpen { .. } => OffsetRefusal::SheetClosedBesideOpen,
-        OffsetFailure::SheetNotJoined { defect, edge, .. } => OffsetRefusal::SheetNotJoined {
+        OffsetFailure::SheetNotJoined {
             defect,
+            stage,
+            cause,
+            edge,
+            ..
+        } => OffsetRefusal::SheetNotJoined {
+            defect,
+            stage,
+            cause,
             edge: edge.and_then(|e| edge_index(index(EntityRef::Edge(e)))),
         },
         OffsetFailure::Unsound { what } => match unsound(what, index) {

@@ -235,7 +235,7 @@ fn thicken_and_extract(
     // cancellation stay as they are; any other failure of S2 is its own limit, which the
     // faces are moved apart for, said (the location best-effort: it only names the place)
     let raw = assemble_raw_offset_surface(k, source, spec, &options.mitre)
-        .map_err(|e| not_joined(Some(&*source), e))?;
+        .map_err(|e| not_joined(S2_BUILD, Some(&*source), e))?;
     // A face whose `d`-side sheet S1 found turned inside out (past its centre of curvature)
     // keeps no piece: (ii) refuses every piece of that sheet, and (i) the face without one.
     // So it is refused here, as `extract_sheet` would refuse it, before S3 cuts the sheet up.
@@ -253,24 +253,32 @@ fn thicken_and_extract(
     // Where its neighbours' mitres meet past an edge of a face, its loop runs back over
     // itself there, which S3 cannot cut: the face trimmed away whole is refused naming it, as
     // (i) refuses it; an edge turned over in a face that keeps some of itself is not joined.
-    match turned_over(source, &raw, distance).map_err(|e| not_joined(Some(&*source), e))? {
+    match turned_over(source, &raw, distance)
+        .map_err(|e| not_joined(S2_BUILD, Some(&*source), e))?
+    {
         Some(TurnedOver::Face(face)) => {
             return Err(failed(OffsetFailure::SheetFaceVanishes { face, distance }));
         }
         Some(TurnedOver::Edge { face, edge }) => {
             return Err(failed(OffsetFailure::SheetNotJoined {
                 defect: EDGE_TURNS_OVER,
+                stage: S2_BUILD,
+                cause: None,
                 face: Some(face),
                 edge,
             }));
         }
         None => {}
     }
-    let report = raw.verify_closed(k).map_err(|e| not_joined(None, e))?;
+    let report = raw
+        .verify_closed(k)
+        .map_err(|e| not_joined(S2_CHECK, None, e))?;
     if let Some(defect) = report.defects.first() {
         let (face, edge) = defect_place(source, &raw, defect).unwrap_or((None, None));
         return Err(failed(OffsetFailure::SheetNotJoined {
             defect: defect_kind(defect),
+            stage: S2_CHECK,
+            cause: None,
             face,
             edge,
         }));
@@ -278,10 +286,10 @@ fn thicken_and_extract(
     // S3 and S4 are the construction's own steps too: what they cannot do is its limit, said
     // as not joined, never as a bare kernel error; the extraction's refusals stay as they are.
     // (Their entities are the arrangement's, not the input's: no place is named.)
-    let arrangement =
-        build_arrangement(k, None, &raw, &options.arrangement).map_err(|e| not_joined(None, e))?;
-    let labelled =
-        label_arrangement(k, &arrangement, Some(&raw), spec).map_err(|e| not_joined(None, e))?;
+    let arrangement = build_arrangement(k, None, &raw, &options.arrangement)
+        .map_err(|e| not_joined(S3, None, e))?;
+    let labelled = label_arrangement(k, &arrangement, Some(&raw), spec)
+        .map_err(|e| not_joined(S4, None, e))?;
     extract_sheet(
         k,
         source,
@@ -291,21 +299,29 @@ fn thicken_and_extract(
         distance,
         &options.extract,
     )
-    .map_err(|e| not_joined(None, e))
+    .map_err(|e| not_joined(EXTRACTION, None, e))
 }
+
+/// The steps of the construction, as [`OffsetFailure::SheetNotJoined`] names them.
+const S2_BUILD: &str = "the raw offset surface (S2)";
+const S2_CHECK: &str = "the closedness check (S2)";
+const S3: &str = "the arrangement (S3)";
+const S4: &str = "the winding labels (S4)";
+const EXTRACTION: &str = "the extraction";
 
 /// What [`OffsetFailure::SheetNotJoined`] says of an edge of a face whose neighbours' mitres
 /// meet past it, the face keeping some of itself ([`turned_over`]).
 const EDGE_TURNS_OVER: &str = "an edge's offset turns over: its neighbours' mitres meet past it";
 
-/// A failure `e` of a step of the joined construction as [`OffsetFailure::SheetNotJoined`]:
-/// what it found (a defect's own words, else "a step of the construction failed") and, given
-/// the `source` its entities name (S2's), where, best-effort. Work given up (a cancellation, a
+/// A failure `e` of the step `stage` of the joined construction as
+/// [`OffsetFailure::SheetNotJoined`]: the step, the kind of `e`, what it found (a defect's own
+/// words, else the operation `e` came from) and, given the `source` its entities name (S2's),
+/// where, best-effort. Work given up (a cancellation, a
 /// spent work budget, an unported call: [`SolidError::is_unported_or_cancelled`]) stays as it
 /// is, as every fallback leaves it. So does a refusal of the input: from S2 (`source` given)
 /// any offset failure that is not a defect (a face that folds, ...); after it, whose entities
 /// are the arrangement's, only the extraction's own answers (a face vanishing, nothing left).
-fn not_joined(source: Option<&Brep>, e: SolidError) -> SolidError {
+fn not_joined(stage: &'static str, source: Option<&Brep>, e: SolidError) -> SolidError {
     let refusal = e.offset_failure().is_some_and(|o| match source {
         Some(_) => !o.is_defect(),
         None => matches!(
@@ -330,9 +346,15 @@ fn not_joined(source: Option<&Brep>, e: SolidError) -> SolidError {
     };
     let defect = match e.offset_failure() {
         Some(OffsetFailure::Defect { why }) => *why,
-        _ => "a step of the construction failed",
+        _ => e.operation(),
     };
-    failed(OffsetFailure::SheetNotJoined { defect, face, edge })
+    failed(OffsetFailure::SheetNotJoined {
+        defect,
+        stage,
+        cause: Some(e.kind()),
+        face,
+        edge,
+    })
 }
 
 /// What [`turned_over`] finds in a face's `d`-side sheet.
@@ -367,6 +389,9 @@ fn turned_over(source: &Brep, raw: &RawOffsetSurface, distance: f64) -> Result<O
             }
             _ => None,
         };
+    // a face trimmed away whole is named before an edge turned over in a face that keeps
+    // some of itself (a ridge between two faces that both stay), whichever sheet comes first
+    let mut edge_turned = None;
     for sheet in &raw.sheets {
         let Some((face, _)) = d_side_source(raw, sheet.id, distance) else {
             continue;
@@ -425,10 +450,17 @@ fn turned_over(source: &Brep, raw: &RawOffsetSurface, distance: f64) -> Result<O
         if decided && was.length() > tol * tol && now.dot(was) <= 0.0 {
             return Ok(Some(TurnedOver::Face(face)));
         }
-        let edge = input_edge(source, face, va, vb)?;
-        return Ok(Some(TurnedOver::Edge { face, edge }));
+        if edge_turned.is_none() {
+            edge_turned = Some((face, va, vb));
+        }
     }
-    Ok(None)
+    match edge_turned {
+        Some((face, va, vb)) => Ok(Some(TurnedOver::Edge {
+            face,
+            edge: input_edge(source, face, va, vb)?,
+        })),
+        None => Ok(None),
+    }
 }
 
 /// Twice the vector area of the closed polygon `points` (Newell's sum of `p_i × p_(i+1)`):

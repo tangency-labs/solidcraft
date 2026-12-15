@@ -3045,9 +3045,11 @@ mod imp {
             return None;
         };
         match refusal {
-            Ops::OffsetRefused { face, why: Why::SheetNotJoined { defect, edge } } => Some(OffsetKeptApart {
+            Ops::OffsetRefused { face, why: Why::SheetNotJoined { defect, stage, cause, edge } } => Some(OffsetKeptApart {
                 faces: Vec::new(),
                 defect: (*defect).to_owned(),
+                stage: Some((*stage).to_owned()),
+                cause: cause.map(|kind| kind.name().to_owned()),
                 face: face.and_then(|f| body_face(order, one, picked, f)),
                 edge: edge.and_then(|x| body_edge(order, one, x)),
             }),
@@ -3057,6 +3059,8 @@ mod imp {
             Ops::OffsetRefused { face, why: Why::SheetFaceVanishes { .. } } => Some(OffsetKeptApart {
                 faces: Vec::new(),
                 defect: OffsetKeptApart::FACE_VANISHES.to_owned(),
+                stage: None,
+                cause: None,
                 face: face.and_then(|f| body_face(order, one, picked, f)),
                 edge: None,
             }),

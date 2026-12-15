@@ -609,16 +609,23 @@ pub enum OffsetFailure {
         /// A face of the closed set, of the operation's input.
         face: FaceId,
     },
-    /// A sheet's faces offset joined across their sharp edges (#32027): Stage S2 could not
-    /// build or certify the closed boundary the joined offset is cut from (a gap it could not
-    /// close, or a step of its own that failed), so the faces are not joined. `defect` names
-    /// what S2 found (a closedness defect's kind, or the failed step's own words); `face` and
-    /// `edge` where it found it, of the operation's input, where S2 names them. The caller
-    /// moves the faces apart instead, saying so; the joined offset is not built.
+    /// A sheet's faces offset joined across their sharp edges (#32027): the construction could
+    /// not build or certify the joined offset (a gap Stage S2 could not close, an edge whose
+    /// offset turns over, or a step of S2, S3, S4 or the extraction that failed as the
+    /// kernel's fault), so the faces are not joined. `stage` names the step, `defect` what it
+    /// found, `cause` the kind of the kernel error it stopped on; `face` and `edge` where, of
+    /// the operation's input, where the step names them. The caller moves the faces apart
+    /// instead, saying so; the joined offset is not built.
     SheetNotJoined {
-        /// What S2 found: a closedness defect's kind (`CurveOffSheet`, `EndpointMismatch`,
-        /// ...) or the failed step's words.
+        /// What was found: a closedness defect's kind (`CurveOffSheet`, `EndpointMismatch`,
+        /// ...), a failed step's own words, or the operation the kernel error came from.
         defect: &'static str,
+        /// The step of the construction: "the raw offset surface (S2)", "the arrangement
+        /// (S3)", ...
+        stage: &'static str,
+        /// The kind of the kernel error the step stopped on; none for a gap S2's closedness
+        /// check found.
+        cause: Option<ErrorKind>,
         /// A face of the input beside the gap, where S2 names one.
         face: Option<FaceId>,
         /// The input edge at the gap, where S2 names one.
@@ -2182,7 +2189,13 @@ impl core::fmt::Display for OffsetFailure {
                  it; offset the closed set and the open sheet one at a time",
                 face.index()
             ),
-            Self::SheetNotJoined { defect, face, edge } => {
+            Self::SheetNotJoined {
+                defect,
+                stage,
+                cause,
+                face,
+                edge,
+            } => {
                 write!(f, "the joined offset could not be closed")?;
                 match (face, edge) {
                     (Some(face), Some(edge)) => {
@@ -2192,7 +2205,11 @@ impl core::fmt::Display for OffsetFailure {
                     (None, Some(edge)) => write!(f, " at edge {}", edge.index())?,
                     (None, None) => {}
                 }
-                write!(f, " ({defect}), so the faces are moved apart")
+                write!(f, " in {stage} ({defect}")?;
+                if let Some(kind) = cause {
+                    write!(f, ", {}", kind.name())?;
+                }
+                write!(f, "), so the faces are moved apart")
             }
             Self::ShellLeavesNoCavity { distance } => write!(
                 f,
@@ -3044,6 +3061,8 @@ mod tests {
             (
                 O::SheetNotJoined {
                     defect: "CurveOffSheet",
+                    stage: "the closedness check (S2)",
+                    cause: None,
                     face: Some(face),
                     edge: Some(EdgeId::from_index(2)),
                 },

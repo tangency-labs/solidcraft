@@ -1227,13 +1227,18 @@ pub enum OffsetRefusal {
     SheetClosedBesideOpen,
     /// A sheet's faces offset as one sheet: the construction could not close the boundary the
     /// joined offset is cut from, so the faces are not joined (a caller moves them apart
-    /// instead, saying so). `defect` is what it found there (a gap's kind, or a failed step's
-    /// words); `edge` the edge at the gap by its record index, where the call's order holds it
-    /// (the face beside it is the error's).
+    /// instead, saying so). `defect` is what it found there (a gap's kind, a failed step's
+    /// words, or the operation a kernel error came from), `stage` the step, `cause` the kernel
+    /// error's kind; `edge` the edge at the gap by its record index, where the call's order
+    /// holds it (the face beside it is the error's).
     SheetNotJoined {
         /// What the construction found: a gap's kind (`CurveOffSheet`, `EndpointMismatch`,
-        /// ...) or a failed step's words.
+        /// ...), a failed step's words, or the operation a kernel error came from.
         defect: &'static str,
+        /// The step of the construction ("the arrangement (S3)", ...).
+        stage: &'static str,
+        /// The kind of the kernel error the step stopped on, where it stopped on one.
+        cause: Option<solidcore::error::ErrorKind>,
         /// The edge at the gap, by its record index.
         edge: Option<usize>,
     },
@@ -1450,11 +1455,17 @@ impl std::fmt::Display for OffsetRefusal {
                 "it is in a closed set of the faces, offset with an open sheet apart from it; \
                  offset the closed set and the open sheet one at a time"
             ),
-            OffsetRefusal::SheetNotJoined { defect, edge } => write!(
+            OffsetRefusal::SheetNotJoined {
+                defect,
+                stage,
+                cause,
+                edge,
+            } => write!(
                 f,
-                "the joined offset could not be closed beside it{} ({defect}), so the faces are \
-                 not joined; corners \"apart\" moves each face on its own",
-                edge.map_or_else(String::new, |e| format!(" at edge {e}"))
+                "the joined offset could not be closed beside it{} in {stage} ({defect}{}), so \
+                 the faces are not joined; corners \"apart\" moves each face on its own",
+                edge.map_or_else(String::new, |e| format!(" at edge {e}")),
+                cause.map_or_else(String::new, |k| format!(", {}", k.name()))
             ),
             OffsetRefusal::NotExtended { refusal, largest } => {
                 let why = match refusal {
@@ -3565,6 +3576,8 @@ mod remedy_tests {
             (
                 offset(OffsetRefusal::SheetNotJoined {
                     defect: "CurveOffSheet",
+                    stage: "the closedness check (S2)",
+                    cause: None,
                     edge: Some(2),
                 }),
                 UNSUPPORTED,
