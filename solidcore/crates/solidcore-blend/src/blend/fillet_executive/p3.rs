@@ -706,6 +706,11 @@ pub struct FilletExecutive<O> {
     /// rail runs off its face across convex rims is trimmed by the planar walls beyond them
     /// (`FilletSession::set_concave_overflow_trim`).
     pub concave_overflow_trim: bool,
+    /// A lone round bigger than a face beside its edge keeps that face's far edge, ending on
+    /// it, where it rolled past it on the face continued and swallowed it (#30466); off (the
+    /// default, so a session nobody asks rolls past, as designs saved before the option do):
+    /// rolls past (`FilletSession::set_keep_edges`).
+    pub keep_edges: bool,
     /// Not upstream (`false` from the constructor): set by `choose_cliff_overflow`
     /// when a blend's rails took the trim of [`Self::concave_overflow_trim`]
     /// (`FilletSession::took_concave_overflow_trim`).
@@ -743,6 +748,11 @@ pub struct FilletExecutive<O> {
     pub fit_edge: Option<O>,
     /// `m_lFitKind`: what [`Self::fit_radius`] sizes.
     pub fit_kind: FitKind,
+    /// Not the fork's (SolidCraft #27832): the open bound [`Self::fit_radius`] was taken from
+    /// (`NoteOpenFit`'s `dLimit`, in the fit's own units), before the fit margin came off it;
+    /// `< 0` where the fit is no open bound less its margin. Read it with
+    /// [`Self::fit_open_limit`].
+    pub fit_open_limit: f64,
     /// `m_dFitSetBack` (the fork's, smlib#104 f1d81f4; `-1` from the constructor): with a
     /// setback corner refused as too short for a convex fill ([`FilletErrorType::NoRoom`]),
     /// the least setback that builds one: `> 0`, `0` when none does, `< 0` when not that
@@ -762,6 +772,16 @@ impl<O: Copy> FilletExecutive<O> {
         self.fit_radius = radius;
         self.fit_edge = edge;
         self.fit_kind = kind;
+        self.fit_open_limit = -1.0;
+    }
+
+    /// Not the fork's (SolidCraft #27832): the open bound the noted fit is a margin under
+    /// ([`Self::note_open_fit`]): no size at or past it builds, and the sizes between the fit
+    /// and it may. `None` where the fit noted is not such a bound less its margin.
+    #[must_use]
+    pub fn fit_open_limit(&self) -> Option<f64> {
+        (self.fit_radius >= 0.0 && self.fit_open_limit > self.fit_radius)
+            .then_some(self.fit_open_limit)
     }
 
     /// The largest size that builds the refused blend, when the refusal's cause has one
@@ -2312,7 +2332,11 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
     /// along part of the edge only
     /// ([`ball_zone_open_at_an_end`](crate::blend::fillet_exact::ball_zone_open_at_an_end));
     /// `None` otherwise, for a solver that rolls no constant ball, and from the adapter over
-    /// [`ExecutiveAccess`], which holds no solvers.
+    /// [`ExecutiveAccess`], which holds no solvers. With `at_contacts` (solidcraft #23594) a
+    /// zone the edge's points find open is read again where the ball touches its faces, which
+    /// may lift it (the reading of [`refuse_collapsed_offsets`](Self::refuse_collapsed_offsets)
+    /// and of the hand-off to it); without, the edge's points alone judge it, as a size named
+    /// for a ball already refused reads it.
     ///
     /// # Errors
     /// The judging's own errors.
@@ -2321,6 +2345,7 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
         k: &mut Kernel,
         solver: O,
         radius: Option<f64>,
+        at_contacts: bool,
     ) -> Result<Option<crate::blend::fillet_exact::CollapsedOffset>>;
 
     /// Whether a constant ball whose offset collapses along an open edge closes at both ends
@@ -2552,6 +2577,7 @@ where
         _k: &mut Kernel,
         _solver: O,
         _radius: Option<f64>,
+        _at_contacts: bool,
     ) -> Result<Option<crate::blend::fillet_exact::CollapsedOffset>> {
         Ok(None)
     }
@@ -2710,6 +2736,15 @@ pub trait FaceConstructionAccess<O: ClassObject + SolutionObject + Ord>:
     /// # Errors
     /// Actual solver resolution errors.
     fn faces_solver_tolerance(&self, solver: O) -> Result<f64>;
+    /// Upper bound on the intermediate B-rep's tolerance derived from any concave
+    /// bevel-gap patch's `OnEdge` length so its endpoint tolerance balls stay disjoint
+    /// through stitching, target trimming, and validation.
+    ///
+    /// # Errors
+    /// Actual corner or curve evaluation errors.
+    fn faces_bevel_gap_tolerance_cap(&self, _k: &Kernel, _corners: &[O]) -> Result<Option<f64>> {
+        Ok(None)
+    }
     /// Resolve the indexed entry in the actual solver's retained geometry list.
     ///
     /// # Errors
@@ -4676,10 +4711,15 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             }
             index += 1;
         }
+        let target_tol = access.faces_tolerance(k, target)?;
+        let gap_cap = access.faces_bevel_gap_tolerance_cap(k, &self.corners)?;
         let mut index = 0;
         while let Some(solver) = self.solvers.get(index).copied() {
             k.check_cancelled(OP)?;
-            let tolerance = access.faces_solver_tolerance(solver)?;
+            let mut tolerance = access.faces_solver_tolerance(solver)?;
+            if let Some(cap) = gap_cap {
+                tolerance = tolerance.min(cap.max(target_tol));
+            }
             if access.faces_tolerance(k, fillet)? < tolerance
                 && access.faces_tolerance(k, fillet)? < tolerance
             {
@@ -4790,6 +4830,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let fit_size = smos_max(0.0, limit - fit.fit_margin / per_unit);
         if self.fit_radius < 0.0 || fit_size < self.fit_radius {
             self.note_fit_radius(fit_size, Some(fit.edge), kind);
+            self.fit_open_limit = limit;
         }
         Ok(())
     }
@@ -4900,20 +4941,24 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             if matches!(
                 first.check,
                 BallCheck::Collapsed | BallCheck::CollapsedUnjudged
-            ) && (access.creation_ball_zone_open(k, solver, None)?.is_some()
+            ) && (access
+                .creation_ball_zone_open(k, solver, None, true)?
+                .is_some()
                 || access.creation_ball_zone_closed_point(k, solver)?)
             {
                 first.check = BallCheck::Regular;
             }
             // (#12030) the section judged NotEnclosed may lie off its station's plane, so its
             // `works` bounds nothing; a face as wide as the ball along part of the edge only
-            // (#2652) names its least radius toward the ball there, which caps it
+            // (#2652) names its least radius toward the ball there, which caps it. The ball is
+            // refused already: (solidcraft #23594) the edge's points judge the zone, as they
+            // name the size, since the reading at the contacts only lifts a refusal
             if first.check == BallCheck::NotEnclosed
                 && first.ball
                 && !first.law
                 && first.works > 0.0
             {
-                match access.creation_ball_zone_open(k, solver, None) {
+                match access.creation_ball_zone_open(k, solver, None, false) {
                     Ok(Some(zone)) if zone.partial && zone.radius < first.works => {
                         first.works = zone.radius;
                     }
@@ -5008,11 +5053,11 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 if let Some(fit) = access.creation_solver_fit(solver)? {
                     // where h(r) reaches 0 the face's offset collapses: closed, unless the
                     // ball's zone at that radius is open at an end of the edge (#2401), which
-                    // refuses that radius too
+                    // refuses that radius too (read at the edge's points, as the cap above)
                     let open = if worst.check == BallCheck::NotEnclosed
                         && (worst.works <= 0.0
                             || access
-                                .creation_ball_zone_open(k, solver, Some(worst.works))?
+                                .creation_ball_zone_open(k, solver, Some(worst.works), false)?
                                 .is_none())
                     {
                         0.0
@@ -5195,7 +5240,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             if access.creation_is_tight_corner_bridge(solver)? {
                 continue;
             }
-            if let Some(open) = access.creation_ball_zone_open(k, solver, None)? {
+            if let Some(open) = access.creation_ball_zone_open(k, solver, None, true)? {
                 if least.is_none_or(|(l, _)| open.radius < l.radius) {
                     least = Some((open, solver));
                 }

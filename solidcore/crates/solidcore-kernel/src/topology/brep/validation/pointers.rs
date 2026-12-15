@@ -27,7 +27,7 @@
 //! the existing face and every status are kept.
 use super::spatial::SpatialIndex;
 use super::{invalid, required, Object, Reports};
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{EntityRef, Result};
 use crate::geom::assert_array::{AssertArray, AssertReport, ReportSpec};
 use crate::geom::extent1d::Extent1d;
@@ -2946,25 +2946,35 @@ fn edge_geometry(
             let f = required(eu1::face(b, eu)?)?;
             let s = required(b.face(f)?.surface.as_ref())?;
             let domain = trim.natural_interval();
-            let on_surface = crate::curve::crv_on_surf::CrvOnSurf::new(
-                k,
-                trim.clone_for_evaluation()?,
-                s.clone_for_evaluation()?,
-                None,
-                0,
-            )?;
-            let on_surface = Curve::from(on_surface);
-            if let Err(err) = required(b.edge(e)?.curve.as_ref())?.curve_max_distance_between(
-                k,
-                &ivl,
-                &on_surface,
-                domain.min(),
-                domain.max(),
-                51,
-                None,
-            ) {
-                if err.is_unported_or_cancelled() {
-                    return Err(err);
+            // not upstream: the gap below is only measured for the errors it can stop on;
+            // a straight trim on a plane against a line edge is two lines, which raise none
+            let straight = matches!(
+                required(b.edge(e)?.curve.as_ref())?.kind(),
+                CurveKind::Line(_)
+            ) && matches!(s.kind(), SurfaceKind::Plane(_))
+                && trim.degree()? == 1
+                && trim.number_natural_knots(k)? == 4;
+            if !straight {
+                let on_surface = crate::curve::crv_on_surf::CrvOnSurf::new(
+                    k,
+                    trim.clone_for_evaluation()?,
+                    s.clone_for_evaluation()?,
+                    None,
+                    0,
+                )?;
+                let on_surface = Curve::from(on_surface);
+                if let Err(err) = required(b.edge(e)?.curve.as_ref())?.curve_max_distance_between(
+                    k,
+                    &ivl,
+                    &on_surface,
+                    domain.min(),
+                    domain.max(),
+                    51,
+                    None,
+                ) {
+                    if err.is_unported_or_cancelled() {
+                        return Err(err);
+                    }
                 }
             }
             // not upstream (WR-406, #891): the turn judged on the face's surface

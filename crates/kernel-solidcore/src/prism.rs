@@ -132,12 +132,22 @@ pub fn fill_channel(
     depth_normal: Option<Vec2>,
     options: &FillOptions,
 ) -> Result<std::result::Result<ChannelFill, FillRefusal>> {
-    crate::guard("channel fill", || {
-        solidcore_ops::prism::fill_channel(left, right, depth_normal, options).map_err(|e| match e {
+    let filled = crate::guard("channel fill", || {
+        solidcore_ops::prism::fill_channel(left, right, depth_normal, &ops_options(options)).map_err(|e| match e {
             solidcore_ops::Error::Refused { .. } | solidcore_ops::Error::Argument => KernelError::Invalid(format!("channel fill: {e}")),
             solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("channel fill: {message}")),
             e => KernelError::Failed(format!("channel fill: {e}")),
         })
+    })?;
+    Ok(match filled {
+        Ok(f) => Ok(ChannelFill {
+            notes: f.notes.into_iter().map(note).collect::<Result<_>>()?,
+            region: f.region,
+            channel_depth: f.channel_depth,
+            filled_depth: f.filled_depth,
+            through: f.through,
+        }),
+        Err(r) => Err(refusal(r)?),
     })
 }
 
@@ -167,16 +177,75 @@ pub fn fill_margin(left: &[Seg2], right: &[Seg2]) -> Result<f64> {
 /// [`KernelError::Invalid`] for walls, a side or a depth the kernel refuses as input;
 /// [`KernelError::Failed`] for the kernel's other failures.
 pub fn bridge_walls(left: &Seg2, right: &Seg2, up: Vec2, below: f64) -> Result<std::result::Result<BridgedWalls, FillRefusal>> {
-    crate::guard("bridge walls", || {
+    let bridged = crate::guard("bridge walls", || {
         solidcore_ops::prism::bridge_walls(left, right, up, below).map_err(|e| match e {
             solidcore_ops::Error::Refused { .. } | solidcore_ops::Error::Argument => KernelError::Invalid(format!("bridge walls: {e}")),
             solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("bridge walls: {message}")),
             e => KernelError::Failed(format!("bridge walls: {e}")),
         })
+    })?;
+    Ok(match bridged {
+        Ok(b) => Ok(BridgedWalls { left: b.left, right: b.right, toes: b.toes, normal: b.normal, depth: b.depth }),
+        Err(r) => Err(refusal(r)?),
     })
 }
 
-pub use solidcore_ops::prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
+pub use solidcraft_kernel_api::op_values::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
+
+/// A contour as solidcore takes it.
+fn ops_contour(c: Contour) -> solidcore_ops::prism::Contour {
+    use solidcore_ops::prism::Contour as Ops;
+    match c {
+        Contour::Flat => Ops::Flat,
+        Contour::Convex { height } => Ops::Convex { height },
+        Contour::ConvexBlended { height, overlap } => Ops::ConvexBlended { height, overlap },
+        Contour::Concave { depth } => Ops::Concave { depth },
+    }
+}
+
+/// Fill options as solidcore takes them.
+fn ops_options(o: &FillOptions) -> solidcore_ops::prism::FillOptions {
+    solidcore_ops::prism::FillOptions { face: ops_contour(o.face), second_face: o.second_face.map(ops_contour), depth: o.depth }
+}
+
+/// solidcore's fill side as kernel-api's.
+fn side(s: solidcore_ops::prism::FillSide) -> FillSide {
+    match s {
+        solidcore_ops::prism::FillSide::Face => FillSide::Face,
+        solidcore_ops::prism::FillSide::Second => FillSide::Second,
+    }
+}
+
+/// solidcore's fill note as kernel-api's. A note solidcore adds and kernel-api has no copy of
+/// yet is the kernel's fault here, never dropped.
+fn note(n: solidcore_ops::prism::FillNote) -> Result<FillNote> {
+    use solidcore_ops::prism::FillNote as Ops;
+    Ok(match n {
+        Ops::DeeperThanChannel { asked, channel } => FillNote::DeeperThanChannel { asked, channel },
+        Ops::DeeperThanOpening { asked, opening } => FillNote::DeeperThanOpening { asked, opening },
+        Ops::BuiltFlat { side: s, asked } => FillNote::BuiltFlat { side: side(s), asked },
+        Ops::SharpToes { side: s, overlap, asked, height } => FillNote::SharpToes { side: side(s), overlap, asked, height },
+        Ops::BelowToes { side: s, depth, below, ratio } => FillNote::BelowToes { side: side(s), depth, below, ratio },
+        other => return Err(KernelError::Internal(format!("channel fill: a note kernel-api has no copy of: {other:?}"))),
+    })
+}
+
+/// solidcore's fill refusal as kernel-api's. A reason solidcore adds and kernel-api has no copy
+/// of yet is the kernel's fault here.
+fn refusal(r: solidcore_ops::prism::FillRefusal) -> Result<FillRefusal> {
+    use solidcore_ops::prism::FillFailure as Ops;
+    let why = match r.why {
+        Ops::ConcaveFaceCrossesWall { side: s, depth } => FillFailure::ConcaveFaceCrossesWall { side: side(s), depth },
+        Ops::ConcaveFaceTooDeep { side: s, depth } => FillFailure::ConcaveFaceTooDeep { side: side(s), depth },
+        Ops::FaceTooShallow { side: s, size } => FillFailure::FaceTooShallow { side: side(s), size },
+        Ops::ConvexFaceTooHigh { side: s, height } => FillFailure::ConvexFaceTooHigh { side: side(s), height },
+        Ops::BlendedToesOffChord { side: s } => FillFailure::BlendedToesOffChord { side: side(s) },
+        Ops::NoTouchingLine => FillFailure::NoTouchingLine,
+        Ops::FaceBelowRoot { below } => FillFailure::FaceBelowRoot { below },
+        other => return Err(KernelError::Internal(format!("channel fill: a refusal kernel-api has no copy of: {other}"))),
+    };
+    Ok(FillRefusal { why, fit: r.fit })
+}
 
 /// Each loop closed within ten times `tol` and within the segment budget, each segment finite
 /// and of some length (a line's ends apart, an arc of a positive radius turning at most once).
@@ -584,6 +653,50 @@ mod planar_tests {
         let v = crate::measure(&body).unwrap().volume;
         assert!((v - exact * 2.0).abs() < 1e-3 * exact, "{v}");
     }
+    /// #26442: a letter's bowl as some fonts draw it, two cubics meeting at a point with the
+    /// handle on that point collapsed on both sides (the cubic into it has P2 = P3, the one out
+    /// of it P0 = P1), so each stops there with zero speed. Sketch text passes such cubics on as
+    /// they are. The loop, closed by a line, meets there at a corner and, with the other handles
+    /// level with the point, smoothly; each extrudes straight and with exact regions to one solid
+    /// of the loop's area times the height, which passes SMLib's full check.
+    #[test]
+    fn a_glyph_whose_cubics_have_collapsed_handles_extrudes() {
+        let v = |x: f64, y: f64| Vec2::new(x, y);
+        let mut failed = Vec::new();
+        for (name, into, out_of) in [("corner", v(6.0, 0.0), v(6.0, 20.0)), ("smooth", v(10.0, 0.0), v(10.0, 20.0))] {
+            let tip = v(10.0, 10.0);
+            let outline = Loop2 {
+                segs: vec![
+                    Seg2::Cubic { p0: v(0.0, 0.0), p1: into, p2: tip, p3: tip },
+                    Seg2::Cubic { p0: tip, p1: tip, p2: out_of, p3: v(0.0, 20.0) },
+                    Seg2::Line { a: v(0.0, 20.0), b: v(0.0, 0.0) },
+                ],
+            };
+            let region = Region2 { outer: outline, holes: vec![] };
+            let area = region.area();
+            assert!(area > 100.0, "{name}: {area}");
+            let straight = crate::extrude_whole_sides(&Plane::XY, std::slice::from_ref(&region), 0.0, 3.0, &|_, _| false);
+            let exact = extrude_planar_regions(&Plane::XY, std::slice::from_ref(&region), 0.0, 3.0);
+            for (how, body) in [("straight", straight.map(|mut b| b.remove(0))), ("exact regions", exact)] {
+                let body = match body {
+                    Ok(body) => body,
+                    Err(e) => {
+                        failed.push(format!("{name}, {how}: {e}"));
+                        continue;
+                    }
+                };
+                assert!(!body.is_mesh(), "{name}, {how}: mesh body");
+                assert!(body.smlib_refusal().is_none(), "{name}, {how}: refused body: {:?}", body.smlib_refusal());
+                assert!(body.smlib().is_ok(), "{name}, {how}: no exact solid");
+                if let Some(check) = crate::validation::failing_check(&body).unwrap().into_failure() {
+                    failed.push(format!("{name}, {how}: {check}"));
+                }
+                let volume = crate::measure(&body).unwrap().volume;
+                assert!((volume - 3.0 * area).abs() < 1e-6 * area, "{name}, {how}: {volume} for {area} mm² extruded 3 mm");
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
     #[test]
     fn free_form_loops_that_are_not_finite_are_refused() {
         let plate = rectangle(Vec2::ZERO, Vec2::new(100.0, 60.0));
@@ -795,6 +908,10 @@ mod planar_tests {
         bad.outer.segs[0] = Seg2::Line { a: Vec2::new(f64::NAN, 0.0), b: Vec2::X };
         assert!(planar_regions_boolean(&[bad], &[], BoolOp::Union, 1e-7).is_err());
         let many = vec![plate; MAX_PLANAR_SEGMENTS / 4 + 1];
-        assert!(planar_regions_boolean(&many, &[], BoolOp::Union, 1e-7).is_err());
+        let error = planar_regions_boolean(&many, &[], BoolOp::Union, 1e-7).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid input: planar boolean: planar profile refused: at least 8196 segments, past the limit of 8192. Simplify the profile."
+        );
     }
 }

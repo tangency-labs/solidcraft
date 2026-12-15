@@ -303,6 +303,9 @@ pub(super) fn split_soft<T>(r: Result<T>) -> Result<core::result::Result<T, Soli
         Ok(v) => Ok(Ok(v)),
         // (not upstream, #23570) a merge the kernel's check would refuse is never soft
         Err(e) if e.is_edge_merge_overreach() => Err(e),
+        // (not upstream, #30139) a drop that gave up: merging on without its curve would
+        // build a different result
+        Err(e) if e.is_drop_work_limit() => Err(e),
         Err(
             e @ (SolidError::Unported { .. }
             | SolidError::Cancelled { .. }
@@ -337,6 +340,39 @@ pub(super) fn find_common_elements<O: Copy + PartialEq>(this: &[O], other: &[O])
         .filter(|x| contains(this, x))
         .copied()
         .collect()
+}
+
+/// Not upstream (#29959): whether `v` lies on a singular pole of any face incident to it.
+fn vertex_is_on_pole<O: Copy>(
+    k: &Kernel,
+    brep: &impl IntersectorBrep<O>,
+    v: O,
+    point: Point3,
+) -> Result<bool> {
+    let Some((b, EntityRef::Vertex(vid))) = brep.topology_entity(v) else {
+        return Ok(false);
+    };
+    Ok(!vertex::poles_at(k, b, vid, point)?.is_empty())
+}
+
+/// Not upstream (#29959): target point when gluing `v_keep` and `v_drop`. Takes the
+/// midpoint unless exactly one vertex lies on a surface pole, in which case the pole
+/// position is preserved so gluing does not pull a pole vertex off its pole along a seam.
+fn glued_vertex_point<O: Copy>(
+    k: &Kernel,
+    brep: &impl IntersectorBrep<O>,
+    v_keep: O,
+    v_drop: O,
+) -> Result<Point3> {
+    let p_keep = brep.vertex_point(v_keep)?;
+    let p_drop = brep.vertex_point(v_drop)?;
+    let keep_pole = vertex_is_on_pole(k, brep, v_keep, p_keep)?;
+    let drop_pole = vertex_is_on_pole(k, brep, v_drop, p_drop)?;
+    Ok(match (keep_pole, drop_pole) {
+        (true, false) => p_keep,
+        (false, true) => p_drop,
+        _ => 0.5 * (p_keep + p_drop),
+    })
 }
 
 // ---- what the intersector needs from its B-reps -------------------------------------------
@@ -433,6 +469,10 @@ pub trait IntersectorBrep<O>:
     /// `SmTol::UpdateObjectTolerance(pTopo, dThisGap, dThisTol, bCheckGaps)`
     /// (`geom::tol::update_object_tolerance`).
     ///
+    /// `neighbour_tol` is the other entity of the measured gap: a constructed gap grows
+    /// the object only to their sum (validity §8), and a gap past it is refused. A gap
+    /// with no other entity passes [`f64::INFINITY`].
+    ///
     /// # Errors
     ///
     /// Those of `update_object_tolerance`.
@@ -443,6 +483,7 @@ pub trait IntersectorBrep<O>:
         this_gap: f64,
         this_tol: f64,
         check_gaps: bool,
+        neighbour_tol: f64,
     ) -> Result<()>;
     /// `SmVertex::IsShellVertex` (`topology::vertex::is_shell_vertex`).
     ///
@@ -2193,6 +2234,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
 
     /// The two `SetTolerance` lines of `Relate`: each object gets the other's
     /// tolerance when that is larger.
+    ///
+    /// Validity §8: the two related entities stand for the same exact entity, and each
+    /// tolerance certifies its own deviation from it, so their larger is a bound for both.
+    /// Copying it is sound; a measured gap past the sum of the two would refute one of the
+    /// certificates, but no gap is measured here.
     fn max_tolerances(k: &Kernel, brep: &mut impl IntersectorBrep<O>, t1: O, t2: O) -> Result<()> {
         let tol1 = brep
             .topology_tolerance(t1)
@@ -2951,11 +2997,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
 
                     // First set the position of the surviving vertex to be
                     // the midpoint of the two ... this should help to keep tolerances
-                    // from growing excessively.
-                    let new_point = brep.vertex_point(new_vertex)?;
-                    let v_point = brep.vertex_point(v)?;
-                    let mid = 0.5 * (v_point + new_point);
-                    brep.set_vertex_point(k, v, mid)?;
+                    // from growing excessively. Not upstream (#29959): keep a pole
+                    // vertex on its surface pole so it does not expose a missing seam
+                    // stub (`SmFace::Test #31`).
+                    let target = glued_vertex_point(k, brep, v, new_vertex)?;
+                    brep.set_vertex_point(k, v, target)?;
 
                     brep.glue_vertices(k, v_brep, v, new_vertex, None)?;
                     add_unique(&mut out.processed_verts, v);
@@ -2968,13 +3014,20 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                     // Set max distance.
                     out.max_vertex_gap = max2(out.max_vertex_gap, dist_to_face);
 
+                    let face_tol = brep
+                        .topology_tolerance(face)
+                        .ok_or(dangling("face handle is unknown"))?;
+                    // read before the vertex grows, so the face's bound is the pair's sum
+                    let vertex_tol = brep
+                        .topology_tolerance(v)
+                        .ok_or(dangling("vertex handle is unknown"))?;
                     tolerance_updated(
                         dist_to_face,
-                        brep.update_object_tolerance(k, v, dist_to_face, 0.0, false),
+                        brep.update_object_tolerance(k, v, dist_to_face, 0.0, false, face_tol),
                     )?;
                     tolerance_updated(
                         dist_to_face,
-                        brep.update_object_tolerance(k, face, dist_to_face, 0.0, false),
+                        brep.update_object_tolerance(k, face, dist_to_face, 0.0, false, vertex_tol),
                     )?;
                 } else {
                     // Set min distance, if it didn't split due to being
@@ -3284,15 +3337,20 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
 
             let check_gaps = this_deviation > this_tol / 4.0;
             // (UpdateObjectTolerance of a null topology returns SM_SUCCESS)
+            // the vertex made in the face inherits the face's tolerance; the edge is the
+            // other input of the measured gap, so together they bound its growth (§8)
+            let edge_tol = brep
+                .topology_tolerance(edge)
+                .ok_or(dangling("edge handle is unknown"))?;
             if let Some(fv) = new_face_vtx {
                 tolerance_updated(
                     this_deviation,
-                    brep.update_object_tolerance(k, fv, this_deviation, 0.0, check_gaps),
+                    brep.update_object_tolerance(k, fv, this_deviation, 0.0, check_gaps, edge_tol),
                 )?;
             }
             tolerance_updated(
                 this_deviation,
-                brep.update_object_tolerance(k, face, this_deviation, 0.0, false),
+                brep.update_object_tolerance(k, face, this_deviation, 0.0, false, edge_tol),
             )?;
 
             // Check interior of Edge -- all edges in sEdgesSplitFromThis.
@@ -3356,10 +3414,20 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 let split_tol = brep
                     .topology_tolerance(this_split_edge)
                     .ok_or(dangling("edge handle is unknown"))?;
+                let face_tol = brep
+                    .topology_tolerance(face)
+                    .ok_or(dangling("face handle is unknown"))?;
                 if let Some(e1) = e1 {
                     tolerance_updated(
                         this_deviation,
-                        brep.update_object_tolerance(k, e1, this_deviation, split_tol, false),
+                        brep.update_object_tolerance(
+                            k,
+                            e1,
+                            this_deviation,
+                            split_tol,
+                            false,
+                            face_tol,
+                        ),
                     )?;
                 }
                 let split_tol = brep
@@ -3368,13 +3436,29 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 if let Some(e2) = e2 {
                     tolerance_updated(
                         this_deviation,
-                        brep.update_object_tolerance(k, e2, this_deviation, split_tol, false),
+                        brep.update_object_tolerance(
+                            k,
+                            e2,
+                            this_deviation,
+                            split_tol,
+                            false,
+                            face_tol,
+                        ),
                     )?;
                 }
                 if let Some(v) = v {
+                    // the split vertex inherits the split edge's tolerance
+                    // (`make_vertex_split_edge`); the face is the other input (§8)
                     tolerance_updated(
                         this_deviation,
-                        brep.update_object_tolerance(k, v, this_deviation, 0.0, check_gaps),
+                        brep.update_object_tolerance(
+                            k,
+                            v,
+                            this_deviation,
+                            0.0,
+                            check_gaps,
+                            face_tol,
+                        ),
                     )?;
                 }
                 v
@@ -3419,20 +3503,25 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             if let (Some(ev), Some(fv)) = (new_edge_vtx, new_face_vtx) {
                 // First set the position of the surviving vertex to be
                 // the midpoint of the two ... this should help to keep tolerances
-                // from growing excessively.
-                let ev_pt = brep.vertex_point(ev)?;
-                let fv_pt = brep.vertex_point(fv)?;
-                let mid = 0.5 * (ev_pt + fv_pt);
-                brep.set_vertex_point(k, ev, mid)?;
+                // from growing excessively. Not upstream (#29959): keep a pole
+                // vertex on its surface pole.
+                let target = glued_vertex_point(k, brep, ev, fv)?;
+                brep.set_vertex_point(k, ev, target)?;
 
                 brep.glue_vertices(k, f_brep, ev, fv, None)?;
 
                 // Set max distance.
                 out.max_vertex_gap = max2(out.max_vertex_gap, this_deviation);
 
+                let face_tol = brep
+                    .topology_tolerance(face)
+                    .ok_or(dangling("face handle is unknown"))?;
+                // the vertex stands for the point on the edge and the face for the same
+                // exact intersection; its own tolerance (at least its edge's, invariant 5)
+                // and the face's are the gap's two certificates (§8)
                 tolerance_updated(
                     this_deviation,
-                    brep.update_object_tolerance(k, ev, this_deviation, 0.0, check_gaps),
+                    brep.update_object_tolerance(k, ev, this_deviation, 0.0, check_gaps, face_tol),
                 )?;
             } else {
                 // Set min distance, if it didn't split due to being
@@ -4132,6 +4221,14 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         let old_tol = brep
                             .topology_tolerance(del_face)
                             .ok_or(dangling("face handle is unknown"))?;
+                        // Read both pre-update tolerances: the bound is their sum. The
+                        // survivor inherits the deleted face's tolerance as its floor
+                        // (`this_tol`), so the neighbour is the smaller of the two, which
+                        // makes the update's `max(current, this_tol) + neighbour` exactly
+                        // `sav_tol + old_tol` instead of counting the larger one twice.
+                        let sav_tol = brep
+                            .topology_tolerance(sav_face)
+                            .ok_or(dangling("face handle is unknown"))?;
                         brep.brep_delete_face(k, f_brep, del_face)?;
 
                         // Add to the output lists.
@@ -4147,7 +4244,14 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         out.processed_faces.push(sav_face);
                         out.deleted_faces.push(del_face);
 
-                        brep.update_object_tolerance(k, sav_face, gap, old_tol, false)?;
+                        brep.update_object_tolerance(
+                            k,
+                            sav_face,
+                            gap,
+                            old_tol,
+                            false,
+                            f64::min(sav_tol, old_tol),
+                        )?;
 
                         if del_face == face1 {
                             if let Some(slot) = faces_of_edge.get_mut(jj) {
@@ -7015,5 +7119,131 @@ mod tests {
         assert!(tolerance_updated(f64::NAN, r).is_err());
         let other = SolidError::invalid_input("test", "another failure");
         assert_eq!(tolerance_updated(0.0, Err(other.clone())), Err(other));
+    }
+
+    #[test]
+    fn a_constructed_tolerance_grows_only_to_the_bound_its_inputs_certify() {
+        use crate::error::geom::GeomFailure;
+        use crate::geom::tol::{update_object_tolerance_within, TopologyToUpdate};
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+                .unwrap();
+        let v = b.vertices().ids().next().unwrap();
+        let tol = vertex::tolerance(&b, v).unwrap();
+
+        // At the bound, gap == current + neighbour: the vertex grows to the bound exactly.
+        let r = update_object_tolerance_within(
+            &k,
+            &mut b,
+            Some(TopologyToUpdate::Vertex(v)),
+            2.0 * tol,
+            0.0,
+            false,
+            tol,
+        );
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(vertex::tolerance(&b, v).unwrap(), 2.0 * tol);
+
+        // Within the bound, the 1.001 gap margin is capped at the bound.
+        let r = update_object_tolerance_within(
+            &k,
+            &mut b,
+            Some(TopologyToUpdate::Vertex(v)),
+            3.0 * tol - tol * 1.0e-3,
+            0.0,
+            false,
+            tol,
+        );
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(vertex::tolerance(&b, v).unwrap(), 3.0 * tol);
+
+        // Past the bound, the update is refused by name and the vertex does not move.
+        let r = update_object_tolerance_within(
+            &k,
+            &mut b,
+            Some(TopologyToUpdate::Vertex(v)),
+            4.5 * tol,
+            0.0,
+            false,
+            tol,
+        );
+        let e = r.unwrap_err();
+        assert!(
+            matches!(
+                e.geom_failure(),
+                Some(GeomFailure::ToleranceGrowthPastBound { .. })
+            ),
+            "{e:?}"
+        );
+        assert_eq!(vertex::tolerance(&b, v).unwrap(), 3.0 * tol);
+
+        // A NaN gap has no certificate and is refused too.
+        let r = update_object_tolerance_within(
+            &k,
+            &mut b,
+            Some(TopologyToUpdate::Vertex(v)),
+            f64::NAN,
+            1.0,
+            false,
+            1.0,
+        );
+        assert!(matches!(
+            r.unwrap_err().geom_failure(),
+            Some(GeomFailure::ToleranceGrowthPastBound { .. })
+        ));
+
+        // The coincident-face deletion passes the deleted face's tolerance as the
+        // survivor's inherited floor (`this_tol`) and the smaller of the two pre-update
+        // tolerances as the neighbour, so the bound is `sav_tol + old_tol`: a gap past
+        // that sum is refused, and one at it is accepted with the survivor capped at it.
+        let f = b.faces().ids().next().unwrap();
+        let sav_tol = crate::topology::face::p2::tolerance(&b, f).unwrap();
+        let del_tol = 4.0 * sav_tol;
+        let neighbour = f64::min(sav_tol, del_tol);
+        let r = update_object_tolerance_within(
+            &k,
+            &mut b,
+            Some(TopologyToUpdate::Face(f)),
+            6.0 * sav_tol,
+            del_tol,
+            false,
+            neighbour,
+        );
+        assert!(matches!(
+            r.unwrap_err().geom_failure(),
+            Some(GeomFailure::ToleranceGrowthPastBound { .. })
+        ));
+        assert_eq!(
+            crate::topology::face::p2::tolerance(&b, f).unwrap(),
+            sav_tol
+        );
+        let r = update_object_tolerance_within(
+            &k,
+            &mut b,
+            Some(TopologyToUpdate::Face(f)),
+            5.0 * sav_tol,
+            del_tol,
+            false,
+            neighbour,
+        );
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(
+            crate::topology::face::p2::tolerance(&b, f).unwrap(),
+            5.0 * sav_tol
+        );
+
+        // Imported data (an infinite bound) keeps the unbounded growth.
+        let r = update_object_tolerance_within(
+            &k,
+            &mut b,
+            Some(TopologyToUpdate::Vertex(v)),
+            1.0e-3,
+            0.0,
+            false,
+            f64::INFINITY,
+        );
+        assert!(r.is_ok(), "{r:?}");
+        assert!(vertex::tolerance(&b, v).unwrap() >= 1.001e-3);
     }
 }

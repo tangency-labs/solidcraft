@@ -466,3 +466,34 @@ fn an_axis_picked_on_a_moved_component_is_the_edge_at_the_pick() {
         .find(|b| b.body.classify_point(Vec3::new(45.5, -0.5, 0.5)).unwrap() == solidcraft_kernel::PointClass::Inside);
     assert!(copy.is_some(), "the copy is turned about A's edge: {:?}", st.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
 }
+
+/// Refs #2229: an offset plane hinged on a model edge follows a box-height edit.
+#[test]
+fn offset_plane_hinged_on_a_box_edge_splits_at_the_edited_height() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "name": "Box"}));
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [20, 15, 20]}, "offset": 0, "name": "Plane1"}));
+    run(&mut s, "construct.plane.at_angle", json!({"base": "Plane1", "axis": {"edge": [20, 0, 20]}, "angle": "-45 deg", "name": "Hinged"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": "Hinged"}));
+    let check = |s: &mut Session, expected: [f64; 2]| {
+        let measured = run(s, "inspect.measure", json!({}));
+        let bodies = measured["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 2, "{measured}");
+        let mut volumes: Vec<f64> = bodies
+            .iter()
+            .map(|body| {
+                assert_eq!(body["closed"], true, "{body}");
+                body["volume_mm3"].as_f64().unwrap()
+            })
+            .collect();
+        volumes.sort_by(f64::total_cmp);
+        for (actual, expected) in volumes.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-4, "{measured}");
+        }
+    };
+    // The 45-degree wedge is length * height^2 / 2; the rest is box minus wedge.
+    check(&mut s, [40.0 * 20.0 * 20.0 / 2.0, 40.0 * 30.0 * 20.0 - 8000.0]);
+    run(&mut s, "timeline.edit", json!({"feature": "Box", "set": {"height": "30"}}));
+    // Height now equals width, giving two equal triangular prisms.
+    check(&mut s, [40.0 * 30.0 * 30.0 / 2.0; 2]);
+}

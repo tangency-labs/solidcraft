@@ -207,6 +207,7 @@ mod tests {
         Place {
             command: "sketch.insert_svg".into(),
             destination: crate::dialogs_insert_drawing::Destination::Insert,
+            three_d: false,
             path: "a.svg".into(),
             x: 10.0,
             y: 5.0,

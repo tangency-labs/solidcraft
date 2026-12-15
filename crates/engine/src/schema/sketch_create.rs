@@ -811,14 +811,16 @@ fn three_tangent_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = slot_center_required)]
 pub struct SlotCenterPointParams {
-    /// The slot's centre, [x, y] in mm.
+    /// The slot's centre, [x, y] in mm. A coordinate typed as an expression over the design's
+    /// parameters fixes the centre where they put it, so the slot follows them.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "PointXY")]
-    pub center: Option<PointXY>,
-    /// The centre of one end arc, [x, y] in mm; the other end is its mirror image through `center`.
+    #[schemars(with = "CornerPoint")]
+    pub center: Option<CornerPoint>,
+    /// The centre of one end arc, [x, y] in mm, given as `center` is; the other end is its mirror
+    /// image through `center`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "PointXY")]
-    pub end: Option<PointXY>,
+    #[schemars(with = "CornerPoint")]
+    pub end: Option<CornerPoint>,
     /// The slot's width, in mm: a number, or an expression over the design's parameters, which
     /// makes the width a dimension driven by them. Positive.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
