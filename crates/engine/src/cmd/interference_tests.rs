@@ -1241,6 +1241,32 @@ fn whole_body_overlap_with_high_tolerance_small_body_is_never_silently_accepted(
     );
 }
 
+#[test]
+fn a_surface_pair_left_by_the_budget_is_listed_not_checked() {
+    let mut s = Session::default();
+    cube(&mut s, "Box", 10.0, [0.0, 0.0, 0.0]);
+    run(&mut s, "surface.patch", json!({"edges": [[5, 0, 10], [10, 5, 10], [5, 10, 10], [0, 5, 10]], "body": "Box", "body_name": "Lid"}));
+    let st = s.world_state().unwrap();
+    assert_eq!(st.body("Box").unwrap().body.face_count(), 6);
+    assert_eq!(st.body("Lid").unwrap().body.face_count(), 1);
+
+    // The positive limit rounds to a zero Duration, so the pair cannot start contact work.
+    let i = run(&mut s, "inspect.interference", json!({"budget_s": 1e-12}));
+    assert_eq!(i["pairs_candidate"], 1, "{i}");
+    assert_eq!(i["pairs_not_checked"], 1, "{i}");
+    assert_eq!(i["budget_exceeded"], true, "{i}");
+    let unchecked = i["unchecked"].as_array().unwrap();
+    assert_eq!(unchecked.len(), 1, "{i}");
+    assert_eq!((&unchecked[0]["a"], &unchecked[0]["b"]), (&json!("Box"), &json!("Lid")), "{i}");
+    assert!(unchecked[0]["reason"].as_str().is_some_and(|r| r.contains("time budget")), "{i}");
+
+    // A later call can finish the contact test and report its open-body result.
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(i["pairs_not_checked"], 0, "{i}");
+    assert_eq!(i["budget_exceeded"], false, "{i}");
+    assert_eq!(i["unchecked"][0]["reason"], OPEN_BODY_NOT_CHECKED, "{i}");
+}
+
 /// A surface body cutting through a solid is never passed as clear: its pair is listed under
 /// `unchecked` as an open body. A closed pair beside it is still intersected.
 #[test]
