@@ -26373,3 +26373,89 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
         failures.join("\n")
     );
 }
+
+/// #33409: rounding the four vertical inner corners of a pocket at the same radius (`R = 2 mm`)
+/// as an earlier round on the rectangular top pocket rim must produce a valid closed solid
+/// instead of failing with `trim_leaks`.
+#[test]
+fn issue_33409_pocket_vertical_corners_fillet_at_equal_radius_to_rim() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let outer = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]).unwrap();
+    let cut = make_box([8.0, 8.0, 10.0], [24.0, 14.0, 12.0]).unwrap();
+    let body = boolean(outer, cut, BooleanOp::Subtract).unwrap().unwrap();
+
+    // Step 1: round the 4 rectangular top pocket rim edges at z = 20 with R = 2.0 mm.
+    let rim: Vec<usize> = [
+        [20.0, 8.0, 20.0],
+        [20.0, 22.0, 20.0],
+        [8.0, 15.0, 20.0],
+        [32.0, 15.0, 20.0],
+    ]
+    .into_iter()
+    .map(|p| nearest_edge(&body, p))
+    .collect();
+    blend(&body, Blend::Round, &rim, &[2.0], &[], Corners::Filled)
+        .expect("step 1 rim fillet R=2 must succeed");
+    assert!(
+        body.check(CheckLevel::All).unwrap().is_valid(),
+        "step 1 rim-filleted pocket must be valid"
+    );
+    let before = volume(&body);
+
+    // Step 2: round the 4 vertical inner pocket corners (z in [10, 18]) at equal radius R = 2.0 mm.
+    let corners: Vec<usize> = [
+        [8.0, 8.0, 14.0],
+        [32.0, 8.0, 14.0],
+        [32.0, 22.0, 14.0],
+        [8.0, 22.0, 14.0],
+    ]
+    .into_iter()
+    .map(|p| nearest_edge(&body, p))
+    .collect();
+    let made = blend(&body, Blend::Round, &corners, &[2.0], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("issue #33409 equal-radius pocket corner fillet failed: {e:?}"));
+    assert!(
+        !made.made.is_empty(),
+        "corner round must create blend faces"
+    );
+
+    let check = body.check(CheckLevel::All).unwrap();
+    assert!(
+        check.is_valid(),
+        "rounded pocket must be valid: {}",
+        check.text
+    );
+
+    // Each of the 4 vertical concave corners adds (1 - pi/4) * R^2 * h over the 8 mm straight
+    // wall plus the 2 mm top-rim transition zone.
+    let added = volume(&body) - before;
+    let straight_4 = 4.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 4.0 * 8.0;
+    let upper_4 = 4.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 4.0 * 10.5;
+    assert!(
+        added > straight_4 - 0.5 && added < upper_4,
+        "added volume {added:.6} outside expected ({:.3}, {:.3})",
+        straight_4 - 0.5,
+        upper_4
+    );
+
+    // Pocket interior stays open; added corner fillet material is inside the solid.
+    assert_eq!(
+        body.classify_point([20.0, 15.0, 15.0]).unwrap(),
+        solidcore_ops::PointClass::Outside
+    );
+    for p in [
+        [8.15, 8.15, 14.0],
+        [31.85, 8.15, 14.0],
+        [31.85, 21.85, 14.0],
+        [8.15, 21.85, 14.0],
+    ] {
+        assert_eq!(
+            body.classify_point(p).unwrap(),
+            solidcore_ops::PointClass::Inside,
+            "corner fillet material at {p:?} must be inside"
+        );
+    }
+}
