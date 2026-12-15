@@ -1579,10 +1579,6 @@ pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&'static str> {
     if crate::render_workspace::active(app) {
         return Vec::new();
     }
-    // An environment drawing its own view (Form) shows only its own tab.
-    if let Some(env) = crate::environment::own_view(app) {
-        return vec![env.tab()];
-    }
     if !app.toolbar_custom.tab_order.is_empty() {
         return ordered_tabs(app, &app.toolbar_custom.tab_order);
     }

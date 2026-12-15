@@ -94,7 +94,8 @@ fn finish_form(h: &mut Harness) {
     assert!(h.app.session.forms_prototype.is_none(), "Finish Form ends the Form: {:?}", h.app.status);
 }
 
-/// Creating a Form opens Form mode: only its FORM tab in the header, with the cage tools and
+/// Creating a Form opens Form mode in the main view: its FORM tab beside the other tabs, the
+/// browser and timeline still shown, the cage tools and
 /// Finish and Cancel (the Form panel repeats them, as the sketch panel does). Finish makes a closed
 /// cage a solid, and leaving goes back to the tab Form was started from. A double-click on the
 /// Form feature opens Form mode again, and Cancel leaves the design as it was.
@@ -109,7 +110,18 @@ fn a_form_opens_form_mode_and_finish_makes_a_solid() {
     h.frames(3);
     assert_eq!(open(&h.app).map(|env| env.tab()), Some(FORM_TAB));
     assert_eq!(h.app.ui.tab, FORM_TAB);
-    assert_eq!(crate::workspace::visible_tabs(&h.app), [FORM_TAB], "Form mode shows only its own tab");
+    let tabs = crate::workspace::visible_tabs(&h.app);
+    assert!(
+        tabs.contains(&FORM_TAB) && tabs.contains(&"MODEL") && tabs.contains(&"SURFACE"),
+        "Form mode keeps the other tabs, as a sketch does: {tabs:?}"
+    );
+    assert!(h.app.shell.browser.is_some() && h.app.shell.history.is_some(), "the browser and timeline stay shown");
+    let view = h.app.viewport.rect.unwrap();
+    let panel = h.app.shell.workspace_panels.get("forms:panel").copied().unwrap();
+    assert!(
+        panel.left() >= view.right() - 1.0 && panel.top() > view.top(),
+        "the Form panel is beside the view, below the ribbon: {panel:?} {view:?}"
+    );
     assert!(crate::toolbar::contextual_tab(&h.app, FORM_TAB));
     for id in ["form.prototype.insert_edge", "form.prototype.weld", "form.prototype.commit", "form.prototype.close"] {
         assert!(crate::scenario::handle_at(&format!("button:{id}")).is_some(), "{id} is in the header");

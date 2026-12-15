@@ -275,9 +275,23 @@ pub(crate) fn start_from_header(app: &mut SolveApp, id: &str) -> bool {
         "form.prototype.weld" => tool_panel::start(app, tool_panel::Mode::Weld),
         "form.prototype.unweld" => tool_panel::start(app, tool_panel::Mode::Unweld),
         "form.prototype.make_symmetric" => tool_panel::start(app, tool_panel::Mode::MakeSymmetric),
+        _ if changes_the_design(id) => {
+            // The design is in view and every tab is there, but a tool that changes it waits
+            // for the Form: the view's picks belong to the cage until Finish or Cancel.
+            app.set_status(tr!(app, "forms.prototype.finish_first").to_owned(), true);
+        }
         _ => return false,
     }
     true
+}
+
+/// Whether command `id`, started from the ribbon, a key or command search, changes the design:
+/// one outside the Form family that makes an undo step or begins an edit.
+fn changes_the_design(id: &str) -> bool {
+    !id.starts_with("form.")
+        && solidcraft_engine::find_command(id).is_some_and(|spec| {
+            (spec.undoable || !matches!(spec.edit_start, solidcraft_engine::EditStart::Preserve)) && spec.effect == craft_plugin::Effect::Edit
+        })
 }
 pub(crate) fn enter(app: &mut SolveApp, id: u64) {
     if app.session.active_sketch.is_some() {
@@ -585,7 +599,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         combine_preview::tick(app, ui.ctx());
     }
     context::tick(app, ui.ctx());
-    panel::show(app, ui);
+    // The Form panel at the right, below the ribbon and above the timeline, as a sketch's panel;
+    // the view is the rest of the main view, the browser and timeline drawn over it as usual.
+    let domain = ui.available_rect_before_wrap();
+    let column = panel_column(app, domain);
+    let mut panel_ui = ui.new_child(egui::UiBuilder::new().id_salt("forms_panel_column").max_rect(column));
+    panel::show(app, &mut panel_ui);
+    let beside = panel_ui.available_rect_before_wrap();
+    crate::shell::register_panel(app, "forms:panel", Some(egui::Rect::from_min_max(egui::pos2(beside.right(), column.top()), column.max)));
     live_cad::restore_fixed_profile_handles(app);
     if app.session.forms_prototype.is_none() {
         ui.ctx().request_repaint();
@@ -597,7 +618,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         || transform_job::released(app)
         || app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some());
     let token = Tokens::get();
-    let rect = ui.available_rect_before_wrap();
+    let rect = egui::Rect::from_min_max(domain.min, egui::pos2(beside.right().clamp(domain.left(), domain.right()), domain.bottom()));
     // Keep all viewport painting, including tool previews and the CPU renderer,
     // inside the space left by the panel without changing the panel's own clip.
     let mut viewport_ui = ui.new_child(egui::UiBuilder::new().id_salt("forms_viewport").max_rect(rect));
@@ -760,6 +781,15 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         tools::pointer(app, ui, &proj, &input);
     }
     crate::viewport::axis_view(app, ui, rect, true);
+}
+/// Where the Form panel goes in the main view: below the ribbon and above a timeline along the
+/// bottom, at the right.
+fn panel_column(app: &SolveApp, domain: egui::Rect) -> egui::Rect {
+    let mut column = crate::shell::panel_bounds(app, domain);
+    if let Some(history) = app.shell.history.filter(|h| h.top() > column.center().y) {
+        column.max.y = history.top().clamp(column.top(), column.bottom());
+    }
+    column
 }
 fn cancel_transform_gesture(app: &mut SolveApp, ctx: &egui::Context, id: egui::Id) {
     transform_feedback::clear(app);
