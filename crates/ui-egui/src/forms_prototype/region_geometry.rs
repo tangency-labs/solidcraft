@@ -14,7 +14,7 @@ mod projected_curve;
 const MAX_ELEMENTS: usize = 262_144;
 const PREPARATION_WORK: usize = 64_000_000;
 const QUERY_WORK: usize = 64_000_000;
-use solidcraft_kernel::services::forms_view_queries::native_face::CANCELLED;
+use solidcraft_kernel::forms_view::CANCELLED;
 
 #[cfg(test)]
 #[derive(Clone, Debug)]
@@ -399,23 +399,22 @@ impl Query {
         #[cfg(test)]
         let admission = *work;
         let window = !self.region.crossing || self.region.is_lasso();
-        let mut prepared = Vec::new();
+        let mut prepared = native_face::PreparedFaces::default();
         let mut uncertain = None;
         for &native_face in native {
             self.check_running()?;
-            match native_face::prepare(&self.exact.body, native_face, work) {
+            match native_face::prepare(&mut prepared, &self.exact.body, native_face, work) {
                 Ok(face) => {
-                    if face.native_face != native_face {
+                    if face.native_face() != native_face {
                         return Err("the exact Form preview changed native face identity".into());
                     }
                     if window {
-                        match face.takes(&super::curves::projection(&self.projection), &self.region, work) {
+                        match face.takes(&native_face::projection(&self.projection), &self.region, work) {
                             Ok(false) => return Ok(false),
                             Ok(true) => {}
                             Err(error) => uncertain = Some(error.to_string()),
                         }
                     }
-                    prepared.push(face);
                 }
                 Err(error) => uncertain = Some(format!("native Form face {native_face}: {error}")),
             }
@@ -445,8 +444,8 @@ impl Query {
         // A horizontal or vertical crossing can lie between every representable
         // witness. Intersect eligible traces with that exact screen line first.
         if self.region.crossing && self.region.lasso.is_empty() && (self.region.rect.width() == 0.0 || self.region.rect.height() == 0.0) {
-            let proj = super::curves::projection(&self.projection);
-            for face in &prepared {
+            let proj = native_face::projection(&self.projection);
+            for face in prepared.iter() {
                 self.check_running()?;
                 let hit = face.visible_line_crossing(&proj, &self.region, work, &mut |world, budget| {
                     if self.stop.as_ref().is_some_and(|stop| stop.load(Ordering::Relaxed)) {
@@ -506,7 +505,7 @@ impl Query {
             );
             solidcraft_engine::geom::note!("region cold face replay own-ray memo: {}", self.visibility.own_ray_cache_diagnostic_for_test());
             self.visibility.without_own_ray_cache_for_test(|| {
-                for face in &prepared {
+                for face in prepared.iter() {
                     solidcraft_engine::geom::note!(
                         "region face visibility diagnostic: {}",
                         native_face::diagnostic(
