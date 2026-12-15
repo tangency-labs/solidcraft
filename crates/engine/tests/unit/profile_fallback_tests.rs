@@ -1028,17 +1028,56 @@ fn shared_lines_that_cross_do_not_make_a_turned_over_outline() {
     let slope = |end: [f64; 2]| vec![delete(&["l2", "l4"]), move_end("l3.start", [20., -10.]), move_end("l3.end", end), right.clone()];
     let mut tip_cut = slope([0., 10.]);
     tip_cut.push(new_line([[12., 1.], [12., -9.]]));
-    for (name, steps, sides) in [
-        ("a triangle whose sloped side crosses the bottom", slope([0., 10.]), OUTLINE.to_vec()),
-        ("a side that ends in the middle of the bottom", slope([10., 0.]), OUTLINE.to_vec()),
-        ("the triangle with its tip cut off", tip_cut, OUTLINE.to_vec()),
+    // The older choice is the area the sloped side closes against the bottom and the right side: the
+    // triangle (10, 0), (20, 0), (20, -10) of 1/2 x 10 x 10 = 50 mm². Cut by the line at x = 12, it
+    // is the piece left of the line, (10, 0), (12, 0), (12, -2) of 1/2 x 2 x 2 = 2 mm² (the side
+    // runs down 1 for every 1 across). All 5 mm thick.
+    for (name, steps, sides, area) in [
+        ("a triangle whose sloped side crosses the bottom", slope([0., 10.]), OUTLINE.to_vec(), 50.0),
+        ("a side that ends in the middle of the bottom", slope([10., 0.]), OUTLINE.to_vec(), 50.0),
+        ("the triangle with its tip cut off", tip_cut, OUTLINE.to_vec(), 2.0),
     ] {
         let s = loose_outline(&sides, &steps);
         let (error, warning) = result(&s, "E1");
         assert_eq!(error, None, "{name}: refused");
         assert!(warning.is_some_and(|w| w.contains("any more")), "{name}: built without the warning");
-        assert!(volume(&s) > 0.0, "{name}: no body");
+        assert!((volume(&s) - area * 5.0).abs() < 0.01, "{name}: built {}, expected {}", volume(&s), area * 5.0);
     }
+}
+
+/// A thin wall along the outline of a picked area (`outline`) is built from the area the pick
+/// finds, so when the pick had to take another area the wall says so, as a solid extrude does. A
+/// wall along chosen curves picks no area and says nothing.
+#[test]
+fn a_thin_wall_along_a_changed_outline_says_which_area_it_took() {
+    let thin_wall = |picked: Value| {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+        for line in OUTLINE {
+            run(&mut s, "sketch.line", json!({"points": line, "connect": false}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"thin": true, "thickness": "2 mm", "side": "inside", "distance": "5 mm", "name": "E1"});
+        if let (Some(p), Some(picked)) = (p.as_object_mut(), picked.as_object()) {
+            p.extend(picked.clone());
+        }
+        run(&mut s, "solid.extrude", p);
+        s
+    };
+    let across = [new_line([[10., -2.], [10., 12.]])];
+    let mut s = thin_wall(json!({"profiles": [["l1", "l2", "l3", "l4"]]}));
+    let (error, warning) = result(&s, "E1");
+    assert_eq!((error, warning), (None, None));
+    // The wall of the 20 x 10 outline, 2 thick inside, 5 high: (20 x 10 - 16 x 6) x 5.
+    let wall = (20.0 * 10.0 - 16.0 * 6.0) * 5.0;
+    assert!((volume(&s) - wall).abs() < 0.5, "{}", volume(&s));
+    edit(&mut s, &across);
+    let (error, warning) = result(&s, "E1");
+    assert_eq!(error, None);
+
+    assert!(warning.is_some_and(|w| w.contains("is cut by another curve now")), "the wall took another area without saying so");
+    // The line splits the area in two; the walls of its pieces, merged, are the same wall.
+    assert!((volume(&s) - wall).abs() < 0.5, "{}", volume(&s));
 }
 
 /// A circle in the outline keeps its side when the sketch is turned over and the lines change
@@ -1159,7 +1198,7 @@ fn dimensioned_polygon(points: &[[f64; 2]], parameter: (&str, &str), dims: &[(us
 
 /// A size change leaves the pick with no region the new rules can tell: the program builds the
 /// region it chose before them, and says so. Never a refusal for a design that built with a warning.
-fn assert_older_choice_warns(s: &mut Session, name: &str, expression: &str) {
+fn assert_older_choice_warns(s: &mut Session, name: &str, expression: &str, area: f64) {
     run(s, "parameters.change", json!({"name": name, "expression": expression}));
     let (error, warning) = result(s, "E1");
     assert_eq!(error, None, "{name} = {expression}: refused");
@@ -1168,7 +1207,7 @@ fn assert_older_choice_warns(s: &mut Session, name: &str, expression: &str) {
         warning.contains("is bounded by exactly") && warning.contains("any more"),
         "{name} = {expression}: built without the warning: {warning:?}"
     );
-    assert!(volume(s) > 0.0, "{name} = {expression}");
+    assert!((volume(s) - area * 5.0).abs() < 0.01, "{name} = {expression}: built {}, expected {}", volume(s), area * 5.0);
 }
 
 /// A waist whose left wall is pulled past the corner it met: the picked region comes apart, and the
@@ -1178,11 +1217,32 @@ fn a_waist_pulled_apart_builds_the_older_choice_with_its_warning() {
     let points = [[60., 60.], [100., 60.], [85., 80.], [100., 100.], [60., 100.], [75., 80.]];
     let curves = json!(["l1", "l2", "l3", "l4", "l5", "l6"]);
     for profile in [json!({"curves": curves}), json!({"point": [80, 65]})] {
-        for size in ["74 mm", "70 mm"] {
+        // The two bends cross where the tips (75, 80) and (W, 80) have passed each other: each
+        // crossing closes a triangle of base 75 - W with its apex 20 t above or below the tips' line,
+        // t = (75 - W) / (115 - W) from where the lower bends meet. The pick keeps both triangles.
+        for (size, w) in [("74 mm", 74.0), ("70 mm", 70.0)] {
             let mut s = dimensioned_polygon(&points, ("W", "85 mm"), &[(2, "x", "W")], profile.clone());
-            assert_older_choice_warns(&mut s, "W", size);
+            let area = 20.0 * (75.0 - w) * (75.0 - w) / (115.0 - w);
+            assert_older_choice_warns(&mut s, "W", size, area);
         }
     }
+}
+
+/// The design is saved with the pick it had when it was drawn, not the older choice a size change
+/// made it take: saved and opened again it holds the same pick and builds the same body with the
+/// same warning.
+#[test]
+fn a_design_whose_pick_took_the_older_choice_reopens_the_same() {
+    let points = [[60., 60.], [100., 60.], [85., 80.], [100., 100.], [60., 100.], [75., 80.]];
+    let curves = json!(["l1", "l2", "l3", "l4", "l5", "l6"]);
+    let mut s = dimensioned_polygon(&points, ("W", "85 mm"), &[(2, "x", "W")], json!({"curves": curves}));
+    let picked = serde_json::to_value(&s.doc.find_feature("E1").unwrap().kind).unwrap();
+    assert_older_choice_warns(&mut s, "W", "74 mm", 20.0 * 1.0 / 41.0);
+    assert_eq!(serde_json::to_value(&s.doc.find_feature("E1").unwrap().kind).unwrap(), picked, "the saved pick is not rewritten");
+    let reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), *s.doc, "the saved design reopens");
+    assert_eq!(result(&reopened, "E1"), result(&s, "E1"));
+    assert!((volume(&reopened) - volume(&s)).abs() < 1e-9, "{} against {}", volume(&reopened), volume(&s));
 }
 
 /// A plate whose right side is five short lines: the top corner is lowered below the bottom edge, so
@@ -1195,9 +1255,16 @@ fn a_side_of_five_short_lines_turned_over_builds_the_older_choice_with_its_warni
     dims.push((6, "y", "H"));
     let curves = json!(["l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8"]);
     for profile in [json!({"curves": curves}), json!({"point": [65, 62]})] {
-        for size in ["58.5 mm", "40 mm"] {
+        // With the corner at (80, H) the top edge runs from it to (60, 70) and crosses the bottom
+        // edge (y = 60); the pick keeps the piece the side closes below that edge: the polygon from
+        // that crossing along the bottom, down the four short lines to (80, H) (shoelace).
+        for (size, h) in [("58.5 mm", 58.5), ("40 mm", 40.0)] {
             let mut s = dimensioned_polygon(&points, ("H", "70 mm"), &dims, profile.clone());
-            assert_older_choice_warns(&mut s, "H", size);
+            let cross = 80.0 - 20.0 * (60.0 - h) / (70.0 - h);
+            let ys: Vec<f64> = (1..=4).map(|k| 60.0 + (h - 60.0) * f64::from(k) / 5.0).collect();
+            let corners = [[cross, 60.0], [80.0, 60.0], [80.6, ys[0]], [81.0, ys[1]], [81.0, ys[2]], [80.6, ys[3]], [80.0, h]];
+            let twice: f64 = (0..corners.len()).map(|i| corners[i][0] * corners[(i + 1) % 7][1] - corners[(i + 1) % 7][0] * corners[i][1]).sum();
+            assert_older_choice_warns(&mut s, "H", size, twice.abs() / 2.0);
         }
     }
 }

@@ -903,8 +903,7 @@ fn piece_sides(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_sketch::
         let side = match (seg, &curve.kind) {
             (Seg2::Line { a, b }, CurveKind::Line { a: p, b: q }) => {
                 let (Some(p), Some(q)) = (at(*p), at(*q)) else { return curve_sides(sketch, profile) };
-                let (dx, dy) = (b.x - a.x, b.y - a.y);
-                let length = (dx * dx + dy * dy).sqrt();
+                let length = planar::distance((*a).into(), (*b).into());
                 let ask = |tol: f64| planar::left_side_along_line((*a).into(), (*b).into(), p, q, tol);
                 ask(SIDE_TOL)
                     .or_else(|| if length > PIECE_LONG { ask(PIECE_MISS) } else { None })

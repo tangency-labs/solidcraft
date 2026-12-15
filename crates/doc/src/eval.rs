@@ -11421,9 +11421,8 @@ impl Model {
                 if r.is_ok() && cached.is_none() {
                     // Profiles picked by curves that no longer bound a profile exactly were found
                     // by their best match: say which.
-                    let thin = matches!(&f.kind, FeatureKind::Extrude { thin: Some(_), .. });
-                    for (sketch, sel) in f.kind.profile_sels() {
-                        if let (false, Some(ss)) = (thin, state.sketch(sketch)) {
+                    for (sketch, sel) in crate::eval::fallback_profile_sels(&f.kind) {
+                        if let Some(ss) = state.sketch(sketch) {
                             for note in crate::profile_fallback_notes(ss, sel) {
                                 append_warning(&mut warning, note);
                             }
@@ -20021,6 +20020,16 @@ fn thin_curves(ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<Vec<cad_
             Ok(ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci)))
         })
         .collect()
+}
+
+/// The picks of `kind` whose changed choices are said: its profile selections, and for a thin wall
+/// along an outline the area it is built from (a wall along chosen curves picks no area).
+pub(crate) fn fallback_profile_sels(kind: &FeatureKind) -> Vec<(u64, &ProfileSel)> {
+    match kind {
+        FeatureKind::Extrude { sketch, profiles, thin: Some(wall), .. } if wall.outline => vec![(sketch.0, profiles)],
+        FeatureKind::Extrude { thin: Some(_), .. } => Vec::new(),
+        _ => kind.profile_sels(),
+    }
 }
 
 /// What a thin extrude's wall runs along, as chains of exact segments: each of its curves whole,
