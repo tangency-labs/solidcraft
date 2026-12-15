@@ -175,28 +175,59 @@ pub fn section_frame(spans: &[PathSpan]) -> Option<Plane> {
     plane_new(origin, x, normal.cross(x))
 }
 
-/// How far the farthest control point of `spans` lies from `plane` (each span in the hull of
-/// its control points, an arc's as its conics'): within a tolerance of the plane, the spans are
-/// flat in it. `None` for a span that is not finite.
+/// How far `spans` may lie from `plane`, at most: each span as rational Bézier pieces (an arc's
+/// as its conics), each in the hull of its control points, a piece whose hull reaches further
+/// from the plane than its own ends do halved until the two agree to a thousandth (at most
+/// [`OFF_HALVINGS`] times). Never less than the farthest point of the spans, and never more
+/// than their control points' farthest: a curve flat in the plane, its control points in it,
+/// is 0 at once. Within a tolerance of the plane, the spans are flat in it. `None` for a span
+/// that is not finite.
 #[must_use]
 pub fn farthest_off(spans: &[PathSpan], plane: &Plane) -> Option<f64> {
-    if !spans.iter().all(evaluates) {
-        return None;
-    }
     let normal = plane_normal(plane);
-    let ring = control_ring(spans)?;
-    Some(
-        ring.iter()
-            .map(|p| (*p - plane.origin).dot(normal).abs())
-            .fold(0.0, f64::max),
-    )
+    let mut most: f64 = 0.0;
+    for span in spans {
+        for piece in span_beziers(span)? {
+            most = most.max(hull_off(piece.ctrl(), plane.origin, normal, OFF_HALVINGS)?);
+        }
+    }
+    Some(most)
+}
+
+/// How many times [`farthest_off`] halves a piece at most.
+const OFF_HALVINGS: u32 = 8;
+
+/// The farthest the hull of `ctrl` reaches from the plane through `origin` square to `normal`,
+/// halved (`halvings` more times at most) where it reaches further than the piece's ends do.
+fn hull_off(ctrl: &[HPoint], origin: Vec3, normal: Vec3, halvings: u32) -> Option<f64> {
+    let off = ctrl
+        .iter()
+        .map(|q| q.project().map(|p| (p - origin).dot(normal).abs()))
+        .collect::<Option<Vec<f64>>>()?;
+    let hull = off.iter().copied().fold(0.0, f64::max);
+    let ends = off
+        .first()
+        .copied()
+        .unwrap_or(0.0)
+        .max(off.last().copied().unwrap_or(0.0));
+    if halvings == 0 || hull - ends <= 1e-3 * hull {
+        return Some(hull);
+    }
+    let (left, right) = split(ctrl, 0.5);
+    Some(hull_off(&left, origin, normal, halvings - 1)?.max(hull_off(
+        &right,
+        origin,
+        normal,
+        halvings - 1,
+    )?))
 }
 
 /// Closes each joint of the closed loop `segs` (the last segment's end to the first's start
 /// too) where the two ends are apart by no more than `within`: the segment after it moved to
 /// start where the one before ends, by its first control point (an arc, which has none, the one
-/// before moved to end there instead). `false` when a joint is left open: wider than `within`,
-/// between two arcs, or not finite.
+/// before moved to end there instead; between two arcs, which have none, a gap of rounding, no
+/// wider than [`ARC_JOINT`], is left as it is). `false` when a joint is left open: wider than
+/// `within`, wider than [`ARC_JOINT`] between two arcs, or not finite.
 #[must_use]
 pub fn close_joints(segs: &mut [Seg2], within: f64) -> bool {
     let n = segs.len();
@@ -215,16 +246,30 @@ pub fn close_joints(segs: &mut [Seg2], within: f64) -> bool {
         if !(gap <= within) {
             return false;
         }
-        if let Some(moved) = segs.get(i).and_then(|s| with_end(s, end, true)) {
-            segs[i] = moved;
-        } else if let Some(moved) = segs.get(before).and_then(|s| with_end(s, start, false)) {
-            segs[before] = moved;
+        let moved = if let Some(moved) = segs.get(i).and_then(|s| with_end(s, end, true)) {
+            Some((i, moved))
         } else {
-            return false;
+            segs.get(before)
+                .and_then(|s| with_end(s, start, false))
+                .map(|m| (before, m))
+        };
+        match moved {
+            Some((k, m)) => match segs.get_mut(k) {
+                Some(slot) => *slot = m,
+                None => return false,
+            },
+            // Two arcs (or a full circle's own seam), neither of which can move an end: a gap
+            // of rounding stays, as the joints of a planar section's arcs do.
+            None if gap <= ARC_JOINT => {}
+            None => return false,
         }
     }
     true
 }
+
+/// The widest gap left open between two arcs by [`close_joints`]: the gap a section's curves
+/// may have between them (the kernel's chain check).
+const ARC_JOINT: f64 = 1e-6;
 
 /// `seg` with its start (`first`) or its end moved to `p`, by the control point there; `None`
 /// for an arc.

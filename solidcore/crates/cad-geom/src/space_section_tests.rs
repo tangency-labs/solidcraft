@@ -382,16 +382,31 @@ fn a_loops_joints_close_within_a_distance() {
     assert!(close_joints(&mut d, 2e-5));
     assert_eq!(d[0].end(), half.start());
     assert_eq!(d[1], half);
-    let mut arcs = [
-        half,
-        Seg2::Arc {
-            center: Vec2::new(0.0, 1e-6),
-            radius: 5.0,
-            start: PI,
-            sweep: PI,
-        },
-    ];
-    assert!(!close_joints(&mut arcs, 2e-5), "two arcs cannot meet");
+    // Two arcs can move neither end: a gap of rounding between them stays, a wider one is open.
+    let arcs = |dy: f64| {
+        [
+            half,
+            Seg2::Arc {
+                center: Vec2::new(0.0, dy),
+                radius: 5.0,
+                start: PI,
+                sweep: PI,
+            },
+        ]
+    };
+    let mut near = arcs(1e-9);
+    assert!(close_joints(&mut near, 2e-5), "a gap of rounding");
+    assert_eq!(near, arcs(1e-9), "the arcs stay as they are");
+    assert!(!close_joints(&mut arcs(1e-5), 2e-5), "two arcs cannot meet");
+    // A full circle from an angle whose turn does not come back to the same bits.
+    let circle = Seg2::Arc {
+        center: Vec2::new(3.0, -2.0),
+        radius: 7.0,
+        start: 0.1,
+        sweep: TAU,
+    };
+    assert!(circle.end().dist(circle.start()) < 1e-12);
+    assert!(close_joints(&mut [circle], 2e-5), "its own seam");
 }
 
 /// A span whose projection touches itself: the cubic (0,0)(7,7)(0,−7)(3,0) passes (3,0) at
@@ -653,5 +668,45 @@ fn a_part_of_no_length_on_a_closed_span_is_refused() {
     assert!(
         matches!(whole, PathSpan::Arc { angle, .. } if (angle - TAU).abs() < 1e-12),
         "{whole:?}"
+    );
+}
+
+/// How far a loop lies from a plane is the curve's distance, not its control points': a
+/// quarter circle as a rational quadratic, its corner control point lifted h = 2e-5 off the
+/// plane, rises (√2 − 1)h ≈ 8.28e-6 at its middle, within 1e-5, though the corner is 2e-5 off.
+/// A curve whose control points lie in the plane is 0.
+#[test]
+fn how_far_a_loop_lies_off_a_plane_is_the_curves_not_its_control_points() {
+    let h = 2e-5;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let quarter = PathSpan::Bezier(
+        SpaceBezier::new(&[
+            HPoint::weighted(Vec3::new(5.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(5.0, 5.0, h), w),
+            HPoint::weighted(Vec3::new(0.0, 5.0, 0.0), 1.0),
+        ])
+        .unwrap(),
+    );
+    let xy = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(1.0, 0.0, 0.0),
+        y: Vec3::new(0.0, 1.0, 0.0),
+    };
+    let rise = (std::f64::consts::SQRT_2 - 1.0) * h;
+    let off = farthest_off(&[quarter], &xy).unwrap();
+    assert!(
+        off >= rise - 1e-15 && off <= rise * 1.002,
+        "{off} vs {rise}"
+    );
+    assert!(off < 1e-5);
+    let flat = PathSpan::Arc {
+        a: Vec3::new(5.0, 0.0, 0.0),
+        center: Vec3::new(0.0, 0.0, 0.0),
+        axis: Vec3::new(0.0, 0.0, 1.0),
+        angle: TAU,
+    };
+    assert_eq!(
+        farthest_off(&[flat, line([0.0, 0.0, 0.0], [3.0, 4.0, 0.0])], &xy),
+        Some(0.0)
     );
 }

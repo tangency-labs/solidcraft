@@ -1,0 +1,5 @@
+{
+  "en": {
+    "ui.loft_3d_loop_no_editor": "Loft: the Loft dialog cannot edit a section on a flat 3D sketch loop yet. Edit the loft with the timeline.redefine command."
+  }
+}
