@@ -174,6 +174,54 @@ newer). By what they need:
 
 ## Speed
 
-A swept volume is one envelope per front face, not a union of sampled poses, so it is linear in
-the tool's faces. Stage 2's tracing is per face and runs in parallel. Target: a CAM groove under
-100 ms, a thread under 1 s.
+Measured on the spike (Blacksmith, goldens profile):
+
+- **A thread is the union of long helical prisms today.** A screw sweep unites the tool with the
+  screw prism of each face that leaves it. On a fine thread (21 turns) that union is 24.6 of 25 s,
+  about 1.3 s per turn; the final cut from the rod is 0.6 s. The cost grows with the turns
+  because every prism's walls span every turn.
+- **A tool path is a run of short sweeps.** A ball-end slide takes about 0.1 s, most of it in
+  turning the envelope record back into a kernel body. The moves are independent once each is
+  placed, so they are swept side by side (16 threads: 200 slides 13.95 s to 1.54 s), then
+  united once.
+
+### Screws by their section (planned)
+
+Write the screw as a turn of ω t about the axis with a rise of h ω t, and use the coordinates
+(ρ, θ, ζ = z − h θ) with θ unwrapped. In them the screw only moves θ: it is a slide. So the swept
+volume S̃ of the tool T̃ (T lifted, θ continuous over it, the tool not winding round the axis)
+is T̃ slid along θ by the whole angle Ω. Over each point (ρ, ζ) of the tool's **helical
+shadow** Q (T̃ projected along θ), with T̃'s angles there spanning [a, b], the swept fibre is
+[a, b + Ω] (for Ω ≥ b − a). So, exactly:
+
+- the **middle** of S is the screw sweep of the planar region Q (placed in one half-plane
+  through the axis) over the angles every fibre covers, [max b, min a + Ω];
+- the **two ends** are the tool swept over the short screws before and after that range (under
+  a turn each);
+- S itself is the image of S̃ in space, where one turn lands on the next: a point of Q and a
+  point of Q moved by a pitch along ζ are the same helix. Turns overlap (the crests of a fine or
+  V thread) exactly where Q meets its pitch translates, so the overlap is a **2D union** of Q
+  with its translates, not a union of 3D prisms.
+
+So a thread becomes: Q (from one short sweep's section by a half-plane, or from the tool's
+characteristic curves directly), a 2D union with its pitch translates, **one** screw sweep of
+a planar region (`sweep_helix` makes that exactly, with its certified walls) and two short end
+sweeps, united once. Its cost no longer grows with the turns. Every wall is a screw wall of a
+planar curve, so the result keeps the procedural screw definition (`Surface::Sweep`,
+screw-surface-record.md) and its certificate. Target: a 20-turn thread well under 1 s.
+
+**Exact alternative in the boolean:** two surfaces swept by the same screw meet along helices,
+the screw images of where their profiles meet in one half-plane. A screw/screw fast path in
+the surface intersection would make today's prism union fast without changing the sweep. It
+belongs to the booleans; the section method stays in the sweep.
+
+### Sweeping against the stock (planned)
+
+A screw or a turn keeps every cylinder about its axis. If the stock lies within radius R of
+the axis, cutting it with the tool's swept volume equals cutting it with the swept volume of
+the tool's part within R. That is exact, and on a thread it drops most of a long cutter. It is
+blocked today: a tool with a face coaxial with the screw is not swept yet (a defect in the
+assembly, with the stage-0 cylinder bug).
+
+Stage 2's tracing is per face and runs in parallel. Target: a CAM groove under 100 ms, a thread
+under 1 s.
