@@ -1359,6 +1359,13 @@ fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
     };
     let flat = loft_sheet_space_with_rails(&[ell(0.0), ell(10.0)], &[], RailFit::Scale).unwrap_err();
     assert_eq!(flat, KernelError::DegenerateStrip { section: 0, curve: 0 });
+    // A third section off the line: skinned at degree 2 across all three, the strip between the
+    // two copies of the leg bends off it, so it has area and the loft builds.
+    let lifted = SpaceLoftSection::Space(PointPath {
+        pieces: vec![PathPiece::Polyline(vec![Vec3::new(20.0, 0.0, 10.0), Vec3::new(30.0, 0.0, 10.0), Vec3::new(30.0, 10.0, 10.0)])],
+    });
+    let three = loft_sheet_space_with_rails(&[ell(0.0), ell(10.0), lifted], &[], RailFit::Scale).unwrap();
+    assert!(measure(&three).unwrap().area > 0.0);
     // Moved across it instead, every strip has area.
     let across = |dy: f64| {
         SpaceLoftSection::Space(PointPath {

@@ -3192,9 +3192,9 @@ mod imp {
     /// as (row, curve) (`solidcore_ops::sweep::loft_strip_without_area`, at the model's zone
     /// tolerance).
     pub(super) fn strip_without_area(sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>]) -> Result<Option<(usize, usize)>> {
-        let (curves, _) = sheet_skin(sections);
+        let (curves, degree) = sheet_skin(sections);
         let tol = solidcore_ops::sweep::zone_tolerance().map_err(|e| failed(format!("surface loft: {e}")))?;
-        Ok(solidcore_ops::sweep::loft_strip_without_area(&curves, tol))
+        Ok(solidcore_ops::sweep::loft_strip_without_area(&curves, degree, tol))
     }
 
     /// What the sheet [`lofted`] skins through its rows `sections` does where it leaves its first
