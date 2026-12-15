@@ -4587,6 +4587,26 @@ fn large_revolved_half_disc_with_south_pole_at_origin_builds() {
     );
 }
 
+/// Rotation about Z preserves z = 0, so all three reported profiles sweep zero volume.
+#[test]
+fn revolve_circle_normal_to_plane_refuses_whole_turn() {
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let circle = vec![circle([5.0, 0.0, 0.0], Z, [1.0, 0.0, 0.0], 1.0)];
+    let square = polygon(&[
+        [4.0, -1.0, 0.0],
+        [6.0, -1.0, 0.0],
+        [6.0, 1.0, 0.0],
+        [4.0, 1.0, 0.0],
+    ]);
+    for (profile, angle) in [(&circle, FRAC_PI_2), (&square, TAU), (&circle, TAU)] {
+        let result = revolve(profile, [0.0; 3], Z, angle, true);
+        match result {
+            Err(error) => assert_eq!(error, Error::AxisNormalToProfile),
+            Ok(_) => panic!("a planar zero-volume turn must be refused"),
+        }
+    }
+}
+
 /// Affine knot changes preserve the parabolic sections and their corner pairing.
 #[test]
 fn loft_parabolic_sections_ignore_knot_span() {

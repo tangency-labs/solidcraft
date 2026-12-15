@@ -4252,6 +4252,62 @@ fn walls_the_ring_is_not_proved_for_move_the_general_way() {
     assert_eq!(rings, 0, "no ring for the boss under a rounded cap");
 }
 
+/// The intersections an offset works out ahead are those of the mates it makes (#27064): moving
+/// the half hole's wall of [`walls_the_ring_is_not_proved_for_move_the_general_way`] (the
+/// general way, which works mates out ahead) works out as many mates with three more holes
+/// drilled far from it as without them. Their rims keep their geometry, so their mates intersect
+/// nothing. Before, every mated pair of the body was worked out, so each hole added its rims'
+/// mates (as each earlier thread of deveshrai's five M2 threads added about 38), all for nothing.
+/// On one core nothing is worked out beside the offset, and both counts are 0.
+#[test]
+fn a_moved_wall_works_out_ahead_only_the_mates_it_makes() {
+    use solidcore::kernel::WorkCounters;
+    all_fixes();
+    let half_hole = |b: Body| {
+        let hole = make_cylinder([30.0, 10.0, -1.0], 2.5, 12.0).unwrap();
+        crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let ahead = |b: &Body| {
+        let o = order(b);
+        let wall = through(b, &o, [27.5, 10.0, 5.0]);
+        let (moved, n) = session::counted(WorkCounters::mates_worked_ahead, || {
+            offset_faces(b, &o, &[wall], -0.5)
+        });
+        moved.unwrap_or_else(|e| panic!("half hole's wall moved: {e:?}"));
+        n
+    };
+    let alone = half_hole(block());
+    let mut drilled = block();
+    for x in [4.0, 10.0, 16.0] {
+        let hole = make_cylinder([x, 6.0, -1.0], 1.5, 12.0).unwrap();
+        drilled = crate::boolean::boolean(drilled, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    }
+    let drilled = half_hole(drilled);
+    let (few, many) = (ahead(&alone), ahead(&drilled));
+    // the same wall's move, the same volume either way
+    let wall = 0.5 * PI * 9.0 * 10.0;
+    assert!(rel(volume(&alone), ABC - wall) < 1e-6, "{}", volume(&alone));
+    let holes = 3.0 * PI * 1.5 * 1.5 * 10.0;
+    assert!(
+        rel(volume(&drilled), ABC - wall - holes) < 1e-6,
+        "{}",
+        volume(&drilled)
+    );
+    assert_eq!(
+        few, many,
+        "mates worked out ahead without and with the far holes"
+    );
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    assert!(
+        cores < 2 || few >= 2,
+        "the general move works its mates out ahead: {few}"
+    );
+}
+
 /// The hole of the ring tests, M6's radius 2.5 through [`block`].
 fn drilled_block() -> Body {
     let hole = make_cylinder([15.0, 10.0, -1.0], 2.5, 12.0).unwrap();
@@ -16916,5 +16972,62 @@ fn issue_32126_shell_open_narrow_cavity_on_large_block() {
         failures.is_empty(),
         "#32126 failures:\n{}",
         failures.join("\n")
+    );
+}
+/// A body saved by SolidCraft for #20432, `b1` of `tests/data/issue_20432_<name>.bodies.json.gz`
+/// (the solid before the shell, as the app built it), with its record order.
+fn issue_20432_body(name: &str) -> (Body, Order) {
+    use std::io::Read as _;
+    let case = format!(
+        "{}/../solidcore/tests/data/issue_20432_{name}.bodies.json.gz",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: solidcore_record::brep::Brep =
+        serde_json::from_value(records["b1"].clone()).unwrap();
+    Body::from_record(&record, true).unwrap()
+}
+
+/// #20432 through the public operation: a 100 x 100 mm rounded square (15 mm corners) coiled a
+/// quarter turn over 100 mm, with a 2 mm chamfer on its top rim, shelled 3 mm, its bottom open
+/// (record face 16). The chamfered rim meets the twisted walls at four-face vertices whose loop
+/// gaps lie on the chamfer's offset; `main` refused them unproved ("a gap in its offset's loops
+/// cannot be bridged within tolerance"). The gap is now bounded from the chamfer's definition,
+/// and the shell is one solid that passes the body's full validity check, with less material
+/// than before (an inward shell), and with the faces, edges and vertices of a 3 mm wall: the 27
+/// faces, 64 edges and 40 vertices `inspect.measure` gives for the app's result.
+#[test]
+fn a_coiled_rounded_square_with_a_chamfered_rim_shells_three_millimetres() {
+    all_fixes();
+    let (body, order) = issue_20432_body("coil_chamfered");
+    let before = body.volume(1e-9).unwrap();
+    shell(&body, &order, &[16], -3.0).unwrap_or_else(|e| panic!("the shell is refused: {e:?}"));
+    let report = body.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    assert_eq!(body.solid_count().unwrap(), 1);
+    assert_eq!(body.counts().unwrap(), [27, 64, 40]);
+    let after = body.volume(1e-9).unwrap();
+    assert!(after > 0.0 && after < before, "volume {before} -> {after}");
+}
+
+/// A shell `main` already builds keeps its result where the loop gaps' new bound is not
+/// reached: the same rounded square and chamfer extruded straight (no twist), shelled 3 mm
+/// open at the bottom (record face 17). `main` (baf10a3dfd) gives 35 faces, 80 edges and 48
+/// vertices and a volume of 134854.39752894008 mm^3, and so does this change, to the last digit.
+#[test]
+fn an_extruded_rounded_square_with_a_chamfered_rim_keeps_mains_shell() {
+    all_fixes();
+    let (body, order) = issue_20432_body("extruded_chamfered");
+    shell(&body, &order, &[17], -3.0).unwrap();
+    assert!(body.check(crate::CheckLevel::All).unwrap().is_valid());
+    assert_eq!(body.counts().unwrap(), [35, 80, 48]);
+    let volume = body.volume(1e-9).unwrap();
+    assert!(
+        (volume - 134_854.397_528_940_08).abs() <= 1e-9 * volume,
+        "volume {volume}"
     );
 }

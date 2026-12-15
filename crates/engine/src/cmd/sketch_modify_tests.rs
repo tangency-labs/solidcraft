@@ -10934,3 +10934,115 @@ fn an_offset_square_takes_a_fillet_and_extrudes_the_rounded_frame() {
     let actual = body["volume_mm3"].as_f64().unwrap();
     assert!((actual - expected).abs() < 1e-6, "{measured}");
 }
+
+#[test]
+fn text_missing_glyph_warns_without_refusing_and_clears_when_fixed() {
+    let font = concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf");
+
+    let mut s = new_sketch();
+    let missing = run(&mut s, "sketch.text", json!({"text": "A \u{2161} B", "at": [0, 0], "height": 10}));
+    let warnings = missing["warnings"].as_array().expect("missing-glyph warning expected");
+    assert_eq!(warnings.len(), 1, "{missing}");
+    let w = warnings[0].as_str().unwrap();
+    assert!(w.contains("Liberation Sans") && w.contains("'Ⅱ'"), "{w}");
+    assert!(!profiles(&s).is_empty(), "missing glyph still produces closed profiles");
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 2}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert!(m["total"]["volume_mm3"].as_f64().unwrap_or(0.0) > 0.0, "{m}");
+
+    let mut s = new_sketch();
+    let clean = run(&mut s, "sketch.text", json!({"text": "AB", "at": [0, 0], "height": 10}));
+    assert!(clean.get("warnings").is_none(), "{clean}");
+    let link = clean["link"].as_str().unwrap().to_string();
+
+    let edited_missing = run(&mut s, "sketch.edit_text", json!({"link": link, "text": "A \u{2161} B"}));
+    let w = edited_missing["warnings"][0].as_str().unwrap();
+    assert!(w.contains("Liberation Sans") && w.contains("'Ⅱ'"), "{edited_missing}");
+
+    // Switching to a font that has 'Ⅱ' clears the warning.
+    let with_glyph = run(&mut s, "sketch.edit_text", json!({"link": link, "font": font}));
+    assert!(with_glyph.get("warnings").is_none(), "{with_glyph}");
+
+    // Switching back to the built-in font via live edit surfaces the warning again, and editing
+    // back to "AB" clears it.
+    let live_missing = run(&mut s, "sketch.edit_text", json!({"link": link, "font": "", "live": true}));
+    let w = live_missing["warnings"][0].as_str().unwrap();
+    assert!(w.contains("Liberation Sans") && w.contains("'Ⅱ'"), "{live_missing}");
+    let live_clean = run(&mut s, "sketch.edit_text", json!({"link": link, "text": "AB", "live": true}));
+    assert!(live_clean.get("warnings").is_none(), "{live_clean}");
+    run(&mut s, "sketch.drag_end", json!({}));
+}
+
+#[test]
+fn batch_edit_text_aggregates_missing_glyph_warnings_with_link_ids() {
+    let mut s = new_sketch();
+    let a = run(&mut s, "sketch.text", json!({"text": "AB", "at": [0, 0], "height": 10}))["link"].as_str().unwrap().to_string();
+    let b = run(&mut s, "sketch.text", json!({"text": "CD", "at": [30, 0], "height": 10}))["link"].as_str().unwrap().to_string();
+
+    let r = run(&mut s, "sketch.edit_text", json!({"edits": [{"link": a, "text": "A \u{2161} B"}, {"link": b, "text": "C \u{5b57} D"}]}));
+    let warnings = r["warnings"].as_array().expect("batch warnings expected");
+    assert_eq!(warnings.len(), 2, "{r}");
+    assert!(warnings[0].as_str().unwrap().starts_with(&format!("{a}: ")) && warnings[0].as_str().unwrap().contains("'Ⅱ'"), "{r}");
+    assert!(warnings[1].as_str().unwrap().starts_with(&format!("{b}: ")) && warnings[1].as_str().unwrap().contains("'字'"), "{r}");
+    assert!(r["edits"][0].get("warnings").is_none() && r["edits"][1].get("warnings").is_none(), "{r}");
+
+    let clean = run(&mut s, "sketch.edit_text", json!({"edits": [{"link": a, "text": "AB"}, {"link": b, "text": "CD"}]}));
+    assert!(clean.get("warnings").is_none(), "{clean}");
+}
+
+#[test]
+fn text_expression_parameter_change_to_missing_glyph_surfaces_model_warning() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "lbl", "unit": "text", "expression": "AB"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let sketch_id = s.active_sketch.unwrap();
+    let r = run(&mut s, "sketch.text", json!({"text_expression": "lbl", "at": [0, 0], "height": 10}));
+    assert!(r.get("warnings").is_none(), "{r}");
+    assert_eq!(s.model.result(sketch_id).and_then(|res| res.warning.as_deref()), None);
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "parameters.change", json!({"name": "lbl", "expression": "A \u{2161} B"}));
+    let warn = s.model.result(sketch_id).and_then(|res| res.warning.as_deref()).unwrap_or_default();
+    assert!(warn.contains("Liberation Sans") && warn.contains("'Ⅱ'"), "{warn}");
+    assert!(!s.model.state().sketch(sketch_id).unwrap().profiles.is_empty());
+
+    run(&mut s, "parameters.change", json!({"name": "lbl", "expression": "AB"}));
+    assert_eq!(s.model.result(sketch_id).and_then(|res| res.warning.as_deref()), None);
+}
+
+#[test]
+fn only_missing_glyphs_path_text_and_whitespace_font_warn_once_through_roundtrip() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "px", "unit": "mm", "expression": "80 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let sketch_id = s.active_sketch.unwrap();
+
+    // Only-missing characters ('Ⅱ' rendered via '?', U+FFFF rendered via .notdef) still produce
+    // outlines and emit missing-glyph warnings; whitespace font resolves to Liberation Sans.
+    let only_roman = run(&mut s, "sketch.text", json!({"text": "\u{2161}", "at": [0, 0], "height": 10, "font": "   "}));
+    assert!(!ids(&only_roman["curves"]).is_empty(), "{only_roman}");
+    assert_eq!(only_roman["warnings"], json!(["the font Liberation Sans has no glyph for 'Ⅱ'; missing glyphs render as '?' or placeholder"]));
+
+    let only_notdef = run(&mut s, "sketch.text", json!({"text": "\u{ffff}", "at": [20, 0], "height": 10}));
+    assert!(!ids(&only_notdef["curves"]).is_empty(), "{only_notdef}");
+    assert_eq!(
+        only_notdef["warnings"],
+        json!(["the font Liberation Sans has no glyph for '\\u{ffff}'; missing glyphs render as '?' or placeholder"])
+    );
+
+    // Path text with missing glyph warns on creation, and does not duplicate on rebuild or JSON roundtrip.
+    run(&mut s, "sketch.line", json!({"points": [[0, 30], ["px", 30]], "ids": ["path_line"]}));
+    let pathed = run(&mut s, "sketch.text", json!({"text": "A \u{2161} B", "at": [0, 0], "height": 10, "path": "path_line"}));
+    assert_eq!(pathed["guide"], json!("path_line"));
+    assert_eq!(pathed["warnings"], json!(["the font Liberation Sans has no glyph for 'Ⅱ'; missing glyphs render as '?' or placeholder"]));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "parameters.change", json!({"name": "px", "expression": "110 mm"}));
+    let warn = s.model.result(sketch_id).and_then(|res| res.warning.as_deref()).unwrap_or_default().to_string();
+    assert_eq!(warn.matches("text \"A \u{2161} B\"").count(), 1, "{warn}");
+
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened_warn = reopened.model.result(sketch_id).and_then(|res| res.warning.as_deref()).unwrap_or_default();
+    assert_eq!(reopened_warn, warn);
+}
