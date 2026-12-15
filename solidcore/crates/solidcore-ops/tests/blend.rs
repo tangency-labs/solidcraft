@@ -14197,12 +14197,13 @@ fn resize_blend_takes_a_pockets_floor_chain() {
     }
 }
 
-/// Three rounds of one radius meeting at a cube's corner, their corner a ball: one picked
-/// grows to the three and the ball, which the kernel's removal does not take yet (a three-sided
-/// corner face in the chain). It is refused, typed, with the kernel's reason, and the body given
-/// is left as it was.
+/// Three rounds of one radius meeting at a cube's corner, their corner a ball's patch: one picked
+/// grows to the three and the patch (a ball's patch is a round of its radius). Taken off, the
+/// sharp cube (8000); resized to 3 and back to 2, the rounded cube's closed form: near the
+/// corner it keeps an eighth of the ball, along each edge past it the spandrel,
+/// `L^3 - 3 (1 - pi/4) r^2 (L - r) - r^3 (1 - pi/6)`.
 #[test]
-fn resize_blend_refuses_rounds_meeting_at_a_ball_corner_typed() {
+fn resize_blend_takes_rounds_meeting_at_a_ball_corner() {
     all_fixes();
     let l = 20.0;
     let cube = make_box([0.0; 3], [l; 3]).unwrap();
@@ -14213,16 +14214,18 @@ fn resize_blend_refuses_rounds_meeting_at_a_ball_corner_typed() {
     let made = blend(&cube, Blend::Round, &edges, &[2.0; 3], &[], Corners::Filled)
         .unwrap()
         .made;
-    let before = cube.volume(1e-10).unwrap();
     let order = cube.own_order();
-    match blend::resize_blend(&cube, &order, &made[..1], 3.0) {
-        Err(blend::ResizeRefusal::NotABlend {
-            why: blend::NotABlendWhy::NotRemovable { reason },
-            ..
-        }) => assert!(reason.contains("AdjacentEdgesTangent"), "{reason}"),
-        other => panic!("{other:?}"),
+    let removed = blend::remove_blends(&cube, &order, &made[..1]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(removed.chain.len(), 4);
+    assert_eq!(removed.sharp.len(), 3);
+    let v = removed.body.volume(1e-10).unwrap();
+    assert!(rel(v, 8000.0) < 1e-9, "{v}");
+    for r in [3.0, 2.0] {
+        let want = l * l * l - 3.0 * spandrel(r).0 * (l - r) - r * r * r * (1.0 - PI / 6.0);
+        let (v, taken, _) = resized(&cube, &made, r);
+        assert_eq!(taken, 4, "r {r}");
+        assert!(rel(v, want) < 1e-9, "r {r}: {v} {want}");
     }
-    assert_eq!(cube.volume(1e-10).unwrap().to_bits(), before.to_bits());
 }
 
 /// Delete on imported rounds gives the sharp body back: a 20 mm cube with its four upright

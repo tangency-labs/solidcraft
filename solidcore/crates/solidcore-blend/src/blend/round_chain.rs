@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 use crate::blend::fillet_exact::{BlendQuadric, QuadricKind};
 use crate::error::Result;
 use crate::kernel::Kernel;
+use crate::surface::surface::SurfaceKind;
 use crate::topology::{edge, face, Brep, EdgeId, FaceId};
 
 /// The tangency of a round to its supports and to the next round of its chain: 2 degrees, the
@@ -59,7 +60,8 @@ pub enum NotARound {
     },
 }
 
-/// The radius of face `f` of `b` when it lies on a cylinder, a torus (its tube) or a sphere;
+/// The radius of face `f` of `b` when it lies on a cylinder, a torus (its tube), a sphere or a
+/// ball's patch;
 /// `None` for another surface, or a surface of one of those kinds off the quadric read off it.
 ///
 /// # Errors
@@ -68,6 +70,10 @@ pub fn round_radius(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<f64>> {
     let Some(s) = face::p2::surface(b, f)? else {
         return Ok(None);
     };
+    // a ball's patch (the corner where rounds meet) is on its sphere by construction
+    if let SurfaceKind::BallPatch(patch) = s.kind() {
+        return Ok(Some(patch.radius()));
+    }
     let tol = face::p2::tolerance(b, f)?.max(1e-9);
     let Ok(q) = BlendQuadric::from_surface(k, s, s.natural_uv_domain_with_nurb(k)?.mid(), tol)
     else {
