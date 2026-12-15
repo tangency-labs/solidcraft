@@ -411,19 +411,30 @@ fn body_faces(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<cad_valu
 }
 
 /// [`body_faces`] with every point on a face of the body, within the reach of a pick. The kernel
-/// takes the nearest face however far the point is, so a slip would change some other face. With a
-/// part moved, a point is where the body is shown or in the active component's frame, not where
-/// this state holds the body, so it is left to the feature.
+/// takes the nearest face however far the point is, so a slip would change some other face. The
+/// points are where the body is shown; they come back where the feature reads them on the body as
+/// modelled, so that a body in a moved part is read at the face picked.
 fn picked_body_faces(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<cad_values::Vec3>)> {
-    let (body, faces) = body_faces(s, p, cmd)?;
+    let (body, mut faces) = body_faces(s, p, cmd)?;
     let state = s.model.state();
-    if !crate::frames::placed(s)
-        && let Some(mb) = state.body(&body).filter(|b| !b.body.is_mesh())
-    {
-        let reach = solidcraft_doc::appearance::pick_tolerance(mb);
-        if let Some(at) = faces.iter().find(|at| mb.body.face_at(**at, reach).is_none()) {
+    let Some(mb) = state.body(&body).filter(|b| !b.body.is_mesh()) else { return Ok((body, faces)) };
+    // A caller that has mapped its picks has them in the body's frame already, and `add_feature`
+    // leaves them there. Else it takes them from the world into the active component's frame.
+    let (to_body, after) = if crate::frames::mapped() {
+        (solidcraft_doc::IDENTITY, solidcraft_doc::IDENTITY)
+    } else {
+        let shown = s.body_frames().iter().find(|(name, ..)| *name == body).map_or(solidcraft_doc::IDENTITY, |f| f.2);
+        let to_body = solidcraft_doc::mat_inverse(&shown).ok_or_else(|| bad(cmd, format!("`{body}`'s placement cannot be undone")))?;
+        let active = if s.active_component == 0 { solidcraft_doc::IDENTITY } else { s.active_component_frame() };
+        (to_body, active)
+    };
+    let reach = solidcraft_doc::appearance::pick_tolerance(mb);
+    for at in &mut faces {
+        let on_body = solidcraft_doc::apply_point(&to_body, *at);
+        if mb.body.face_at(on_body, reach).is_none() {
             return Err(bad(cmd, format!("no face of `{body}` at {at}")));
         }
+        *at = solidcraft_doc::apply_point(&after, on_body);
     }
     Ok((body, faces))
 }
@@ -7695,9 +7706,11 @@ mod tests {
         run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[5, 5, 0]]}));
     }
 
+    /// Picks are where the body is shown, with its part moved or placed twice and whichever
+    /// component is active: a point off every face is refused, a point on one takes that face.
     #[test]
     fn unstitch_and_reverse_normal_read_a_pick_in_a_moved_part() {
-        for active in ["root", "SheetPart"] {
+        for (active, twice) in [("root", false), ("SheetPart", false), ("root", true), ("SheetPart", true)] {
             let mut s = Session::default();
             run(&mut s, "component.create", json!({"name": "SheetPart", "grounded": false}));
             sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
@@ -7705,9 +7718,35 @@ mod tests {
             run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true}));
             run(&mut s, "component.activate", json!({"component": "root"}));
             run(&mut s, "occurrence.move", json!({"occurrence": "SheetPart:1", "space": "world", "translate": [0, 0, 50]}));
+            if twice {
+                run(&mut s, "occurrence.copy", json!({"component": "SheetPart", "translate": [200, 0, 0]}));
+            }
             run(&mut s, "component.activate", json!({"component": active}));
+            let before = s.doc.features.len();
+            for command in ["surface.unstitch", "surface.reverse_normal"] {
+                // far off, 3 mm off, and on the face where it is modelled, not where it is shown
+                for at in [[50.0, 50.0, 50.0], [5.0, 5.0, 53.0], [5.0, 5.0, 0.0]] {
+                    let said = s.execute(command, &json!({"body": "A", "faces": [at]})).map(|v| v.to_string()).unwrap_or_else(|e| e.to_string());
+                    assert!(said.contains("no face of `A` at"), "{active} {twice} {command} {at:?}: {said}");
+                }
+            }
+            assert_eq!(s.doc.features.len(), before);
             run(&mut s, "surface.reverse_normal", json!({"body": "A", "faces": [[5, 5, 50]]}));
             run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[5, 5, 50]]}));
+            // The face taken out is the one on XY, not the upright one.
+            let state = s.model.state();
+            let taken = state.bodies.iter().find(|b| b.name != "A").unwrap().body.outline_bounds();
+            assert!((taken.max.z - taken.min.z).abs() < 1e-6 && (taken.max.x - 10.0).abs() < 1e-6, "{active} {twice}: {taken:?}");
         }
+    }
+
+    #[test]
+    fn an_unstitch_is_redefined_to_another_face() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+        sheet(&mut s, "YZ", "B", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true}));
+        let made = run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[5, 5, 0]]}))["feature"].clone();
+        run(&mut s, "timeline.redefine", json!({"feature": made, "command": "surface.unstitch", "params": {"body": "A", "faces": [[0, 5, 5]]}}));
     }
 }
