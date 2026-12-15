@@ -1365,3 +1365,53 @@ fn fillet_preview_retries_certified_after_unretried_fast_refusal() {
         assert!((ok_vol - preview_measure.volume).abs() < 1e-4, "OK {ok_vol} vs preview {}", preview_measure.volume);
     });
 }
+
+/// Cutting a hole and removing a round's swept volume commute: both results are
+/// the rail-and-sleeve solid minus the same union of cutting volumes. In particular,
+/// holes crossing a contact trace do not reduce the requested R4 to the 3 mm land.
+#[test]
+fn narrow_shoulder_round_commutes_with_through_holes() {
+    fn build(holes_first: bool) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":120,"width":14,"height":16,"corner":[0,38,-8],"body_name":"Rail"}));
+        run(&mut s, "solid.cylinder", json!({"radius":40,"height":18,"base":[60,0,0],"axis":"X","operation":"join","targets":["Rail"]}));
+        run(&mut s, "solid.cylinder", json!({"radius":32,"height":22,"base":[58,0,0],"axis":"X","operation":"cut","targets":["Rail"]}));
+        let holes = |s: &mut Session| {
+            for x in [8, 28, 96, 112] {
+                run(s, "solid.cylinder", json!({"radius":4,"height":20,"base":[x,45,-10],"axis":"Z","operation":"cut","targets":["Rail"]}));
+            }
+        };
+        if holes_first {
+            holes(&mut s);
+        }
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"body":"Rail","radius":4,"type":"constant","corner":"rolling","tangent_chain":true,"edges":[[60,52,-8],[60,52,8],[40,38,-8],[90,38,-8],[40,38,8]]}),
+        );
+        if !holes_first {
+            holes(&mut s);
+        }
+        s
+    }
+    let mut reference = build(false);
+    let expected_volume = valid_volume(&mut reference, "Rail");
+    let expected = run(&mut reference, "inspect.measure", json!({"bodies":["Rail"]}));
+    assert_eq!(expected["body_count"], 1);
+    assert_eq!(expected["bodies"][0]["closed"], true);
+    let mut actual = build(true);
+    assert!((valid_volume(&mut actual, "Rail") - expected_volume).abs() < 1e-5);
+    let measured = run(&mut actual, "inspect.measure", json!({"bodies":["Rail"]}));
+    assert_eq!(measured["body_count"], 1);
+    assert_eq!(measured["bodies"][0]["closed"], true);
+    // The sleeve retains radial extrema y,z = ±40; the rail retains
+    // x = 0,120 and the middle of its outer face y = 38 + 14.
+    // All these extrema lie outside the removed volumes.
+    for (key, expected) in [("min", [0.0, -40.0, -40.0]), ("max", [120.0, 52.0, 40.0])] {
+        for (axis, expected) in expected.into_iter().enumerate() {
+            let actual = measured["bodies"][0]["bbox"][key][axis].as_f64().unwrap();
+            assert!((actual - expected).abs() < 1e-6, "{key}[{axis}]: {actual} vs {expected}");
+        }
+    }
+    assert_eq!(measured["bodies"][0]["faces"], expected["bodies"][0]["faces"]);
+}
