@@ -1,0 +1,1 @@
+blend: a fillet or chamfer whose inner boolean would return a body that misses an operand vertex its boundary must pass through is refused there (BoundaryRefuted), not built on that body
