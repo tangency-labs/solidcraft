@@ -187,6 +187,8 @@ impl SourceTree {
             order.entry(o.id).or_insert(at);
         }
         tree.occurrences.sort_by_key(|o| order.get(&o.id).copied().unwrap_or(usize::MAX));
+        // The linking design has none of these parameters.
+        doc.settle_part_properties(tree.components.iter_mut().map(|c| &mut c.metadata));
         tree.poses = doc
             .assembly
             .poses

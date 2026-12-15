@@ -3501,6 +3501,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     // The root component's free properties are the linked design's, mirrored under
     // `step.properties` so Insert Design and Update Links carry them beside the metadata.
     let mut metadata = part.doc.metadata.clone();
+    part.doc.settle_part_properties([&mut metadata]);
     if metadata.get("step.properties").is_none()
         && let Some(root) = part.doc.components.iter().find(|c| c.parent == 0)
         && !root.properties.is_empty()
