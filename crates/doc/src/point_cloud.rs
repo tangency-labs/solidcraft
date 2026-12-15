@@ -13,8 +13,8 @@ use cad_values::Vec3;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::canvas::base64_decode;
-pub use crate::point_cloud_complex::{Column, Complex, Filter, Floats, Indices, Keep, MAX_CELLS, MAX_COLUMNS, MAX_NAMES, Names, On};
 use crate::ids::ObjectId;
+pub use crate::point_cloud_complex::{Column, Complex, Filter, Floats, Indices, Keep, MAX_CELLS, MAX_COLUMNS, MAX_NAMES, Names, On};
 use crate::{DocError, IDENTITY, Mat, Result};
 
 /// Most points one cloud may hold.
