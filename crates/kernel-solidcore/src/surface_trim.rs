@@ -122,7 +122,7 @@ pub fn split_sheet_where_it_cuts(body: &Body, sheet: &Body) -> Result<Option<Vec
 /// a piece of (its history is over `[body]`).
 ///
 /// The body is split where the tool meets it ([`crate::splitface::split_any`]), each piece's side
-/// read at a point inside it ([`face_sides`]), and the pieces not kept are taken away ([`crate::remove_faces`]); both carry their history, so the kept
+/// read at a point inside it ([`face_sides`]), and the pieces not kept are taken away ([`crate::surfaces::faces_taken_away`]); both carry their history, so the kept
 /// faces are the body's own, cut.
 pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> {
     body.require_brep("trim")?;
@@ -148,7 +148,8 @@ fn keep_pieces(body: &Body, split: &Body, tool: &SplitTool, keep: TrimKeep, pick
         }
     };
     let dropped = dropped_of(&kept)?;
-    let trimmed = if dropped.is_empty() { split.clone() } else { crate::remove_faces(split, &dropped)? };
+    // The split's lines are the trim's cut, which the pieces kept do not keep.
+    let trimmed = if dropped.is_empty() { split.clone() } else { crate::surfaces::faces_taken_away(split, &dropped)? };
     // The kept pieces are the split's own; its history carries them back to `body`.
     Ok(crate::record::after(trimmed, split, &crate::record::counts(&[body])))
 }
@@ -201,7 +202,7 @@ fn keep_cut(x: &Body, split: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<
     if dropped.is_empty() {
         return Ok(split.clone());
     }
-    Ok(crate::record::after(crate::remove_faces(split, &dropped)?, split, &crate::record::counts(&[x])))
+    Ok(crate::record::after(crate::surfaces::faces_taken_away(split, &dropped)?, split, &crate::record::counts(&[x])))
 }
 
 /// The regions of `split`, `x` cut by `tool` (the surface of a face, extended), as
@@ -1010,6 +1011,34 @@ mod tests {
 
     fn area(b: &Body) -> f64 {
         measure(b).unwrap().area
+    }
+
+    /// A trim that drops a piece keeps none of the lines its split cut along (they are the trim's
+    /// cut, not lines split on purpose) and does not protect the result from regularisation, as
+    /// before Delete Face kept a body's split lines (#31080's correction): the U-shaped sheet of
+    /// [`regions_keep_what_the_points_pick`] trimmed by the plane y = 5, by side or by region,
+    /// with or without lines of its own (its base split at x = 5).
+    #[test]
+    fn a_trim_keeps_no_split_lines() {
+        let chain = vec![
+            Seg2::Line { a: Vec2::new(0.0, 10.0), b: Vec2::new(0.0, 0.0) },
+            Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) },
+            Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(10.0, 10.0) },
+        ];
+        let u = extrude_sheet(&Plane::XY, &[chain], 0.0, 10.0).unwrap();
+        let base = u.face_at(Vec3::new(5.0, 0.0, 5.0), 1e-6).unwrap();
+        let across = SplitTool::Plane(Plane::new(Vec3::new(5.0, 0.0, 0.0), Vec3::Y, Vec3::Z).unwrap());
+        let split_u = crate::split_faces(&u, &[base], &across).unwrap();
+        assert!(split_u.split_lines().is_some());
+        let cut = SplitTool::Plane(Plane::new(Vec3::new(0.0, 5.0, 0.0), Vec3::X, Vec3::Z).unwrap());
+        for (what, sheet) in [("plain", &u), ("split", &split_u)] {
+            let side = trim(sheet, &cut, Vec3::new(0.0, 8.0, 5.0)).unwrap();
+            let one = trim_keep(sheet, &cut, TrimKeep::Regions(&[Vec3::new(0.0, 8.0, 5.0)])).unwrap();
+            for (how, trimmed) in [("side", side), ("region", one)] {
+                assert!(trimmed.split_lines().is_none(), "{what} {how}: {:?}", trimmed.split_lines());
+                assert!(!trimmed.regularization_protected, "{what} {how}");
+            }
+        }
     }
 
     /// A pick far from the sheet still finds the face nearest it. The sheet: the slanted strip

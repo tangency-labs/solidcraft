@@ -660,14 +660,14 @@ crate::dialog_descriptor::dialog_descriptors! {
                 name: String,
             },
             RenameGroup {
-                group: u64,
+                group: solidcraft_engine::doc::ids::ObjectId,
                 name: String,
             },
             /// Delete a feature that others depend on.
             ConfirmDelete {
                 features: Vec<u64>,
                 /// Timeline folders deleted with the features.
-                groups: Vec<u64>,
+                groups: Vec<solidcraft_engine::doc::ids::ObjectId>,
                 with: Vec<String>,
                 fail: Vec<String>,
             },
@@ -2278,7 +2278,7 @@ impl Dialog {
         Dialog::new(Kind::Rename { feature, name: name.to_string() }, vec![])
     }
 
-    pub fn rename_group(group: u64, name: &str) -> Dialog {
+    pub fn rename_group(group: solidcraft_engine::doc::ids::ObjectId, name: &str) -> Dialog {
         Dialog::new(Kind::RenameGroup { group, name: name.to_string() }, vec![])
     }
 
@@ -2287,7 +2287,12 @@ impl Dialog {
         Dialog::confirm_delete_many(vec![feature], Vec::new(), with, fail)
     }
 
-    pub fn confirm_delete_many(features: Vec<u64>, groups: Vec<u64>, with: Vec<String>, fail: Vec<String>) -> Dialog {
+    pub fn confirm_delete_many(
+        features: Vec<u64>,
+        groups: Vec<solidcraft_engine::doc::ids::ObjectId>,
+        with: Vec<String>,
+        fail: Vec<String>,
+    ) -> Dialog {
         Dialog::new(Kind::ConfirmDelete { features, groups, with, fail }, vec![])
     }
 
@@ -7316,6 +7321,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     sync_reach(app, &mut d);
     auto_operation(app, &mut d);
+    // Target Bodies as they stand for the operation before it is chosen, so the check below runs
+    // the inputs OK sends: a box the window's first pass adds after it would change the check's
+    // inputs on its next pass (a first frame run again, #32529), setting that check aside.
+    targets::sync(&app.session, &mut d);
     crate::op_auto::update(app, &mut d);
     // A check running beside the window, or waiting for its inputs to stand still, is taken in
     // (and started) on a later frame.
