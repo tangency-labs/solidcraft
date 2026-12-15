@@ -730,8 +730,9 @@ fn a_side_one_step_extends_all_along_grows_its_surface_as_before() {
 /// sheet. Its curved edge moved 20 outward runs past the half circle's centre (radius 10): its
 /// offset folds over itself. Measured all along, the sheet grows as measured at the middle,
 /// bit for bit, with the note, which keeps the offset route's refusal (its fold); nothing that
-/// builds at the middle is refused. A distance within
-/// the body's tolerance is answered as at the middle too.
+/// builds at the middle is refused. A distance within the body's tolerance, whose offset is not
+/// measured, builds as at the middle too, said ([`Error::NoEffect`] in the note), or is refused
+/// as at the middle.
 #[test]
 fn an_offset_that_cannot_be_built_keeps_the_middle_extension_and_says_so() {
     let line = line([0.0, 0.0, 0.0], [20.0, 0.0, 0.0]);
@@ -789,6 +790,24 @@ fn an_offset_that_cannot_be_built_keeps_the_middle_extension_and_says_so() {
             extend_sheet_measured(&sheet, &order, edge, d, Continuation::Natural, m)
                 .map(|(b, note)| (b.to_record().unwrap().0, note))
         };
-        assert_eq!(r(Measure::AllAlong), r(Measure::AtMiddle), "{d:e}");
+        let (along, middle) = (r(Measure::AllAlong), r(Measure::AtMiddle));
+        match (along, middle) {
+            // built as at the middle, and said: the offset is not measured below the tolerance
+            (Ok((along, note)), Ok((middle, None))) => {
+                assert_eq!(along, middle, "{d:e}");
+                assert!(
+                    matches!(
+                        note,
+                        Some(ExtendNote::MiddleOnly {
+                            uniform_up_to: None,
+                            why: Error::NoEffect,
+                        })
+                    ),
+                    "{d:e}: {note:?}"
+                );
+            }
+            // or refused as at the middle
+            (along, middle) => assert_eq!(along, middle, "{d:e}"),
+        }
     }
 }

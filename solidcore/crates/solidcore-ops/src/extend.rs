@@ -503,9 +503,11 @@ fn one_face(
 /// Where that is not built (its offset folds over itself or leaves the surface, the surface
 /// cannot be continued under it, any other refusal or failure of that route but a
 /// cancellation), the surface grows past the side as [`Measure::AtMiddle`] has it
-/// ([`surface_grown`]), with [`ExtendNote::MiddleOnly`] keeping that route's refusal (but for a
-/// distance no farther than the body's tolerance, along which the two cannot differ by more
-/// than it), or is refused as that is: what builds measured at the middle builds here.
+/// ([`surface_grown`]), with [`ExtendNote::MiddleOnly`] keeping that route's refusal, or is
+/// refused as that is: what builds measured at the middle builds here. A distance no farther
+/// than the body's tolerance is such a refusal too ([`Error::NoEffect`]): the edge's offset is
+/// not measured below it, while the step solved at the middle can move the side's ends much
+/// farther than the distance where the side is much faster there, so it is said, not silent.
 #[allow(clippy::too_many_arguments)]
 fn all_along(
     k: &mut Kernel,
@@ -528,17 +530,11 @@ fn all_along(
         Ok(Err(why)) => why,
         Err(e) => refused(e),
     };
-    let note = match why {
-        Error::NoEffect => None,
-        Error::TooFar { largest } => Some(ExtendNote::MiddleOnly {
-            uniform_up_to: largest,
-            why,
-        }),
-        why => Some(ExtendNote::MiddleOnly {
-            uniform_up_to: None,
-            why,
-        }),
+    let uniform_up_to = match why {
+        Error::TooFar { largest } => largest,
+        _ => None,
     };
+    let note = Some(ExtendNote::MiddleOnly { uniform_up_to, why });
     Ok(surface_grown(k, b, f, surf, dom, grow, how, distance)?.map(|r| (r, note)))
 }
 
