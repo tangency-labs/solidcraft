@@ -36,8 +36,8 @@ pub struct OffscreenUi {
     /// Input the host forwarded, by the surface it is for.
     events: Vec<(Surface, egui::Event)>,
     focused: bool,
-    /// The title of the window the interface shows in when undocked: the app's name.
-    title: String,
+    /// The window the interface shows in when undocked: the one the app has on its own.
+    own_window: egui::ViewportBuilder,
     /// The window while undocked, and its MSAA and depth targets.
     window: OwnWindow,
     window_targets: Option<Targets>,
@@ -91,15 +91,16 @@ pub enum WindowFrame {
 }
 
 impl OffscreenUi {
-    /// An egui interface drawn at one sample with no depth buffer, for app `title`.
-    pub fn new(guest: &Guest, title: &str) -> Self {
-        Self::with_options(guest, title, egui_wgpu::RendererOptions::default())
+    /// An egui interface drawn at one sample with no depth buffer; undocked, in the window
+    /// `own_window` describes.
+    pub fn new(guest: &Guest, own_window: egui::ViewportBuilder) -> Self {
+        Self::with_options(guest, own_window, egui_wgpu::RendererOptions::default())
     }
 
     /// An egui interface drawn as a window with these renderer options would be: the same MSAA
     /// sample count and depth format, which an app's paint callbacks build their pipelines for.
-    /// `title` names the app's window when it is undocked.
-    pub fn with_options(guest: &Guest, title: &str, options: egui_wgpu::RendererOptions) -> Self {
+    /// Undocked, it shows in the window `own_window` describes: the one the app has on its own.
+    pub fn with_options(guest: &Guest, own_window: egui::ViewportBuilder, options: egui_wgpu::RendererOptions) -> Self {
         let ctx = egui::Context::default();
         ctx.set_theme(if guest.dark_mode { egui::Theme::Dark } else { egui::Theme::Light });
         crate::surfaces::install();
@@ -112,7 +113,7 @@ impl OffscreenUi {
             started: Instant::now(),
             events: Vec::new(),
             focused: false,
-            title: title.to_owned(),
+            own_window,
             window: OwnWindow::default(),
             window_targets: None,
             moved: false,
@@ -127,7 +128,7 @@ impl OffscreenUi {
         if let Some(wake) = self.window.start()? {
             guest.wake_with(wake)?;
         }
-        self.window.open(&gpu(guest), &self.ctx, surface::FORMAT, &self.title, rect)?;
+        self.window.open(&gpu(guest), &self.ctx, surface::FORMAT, &self.own_window, rect)?;
         // What the host forwarded was for a panel it no longer shows.
         self.events.clear();
         self.moved = true;

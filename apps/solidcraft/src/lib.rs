@@ -2935,6 +2935,8 @@ pub fn run() -> eframe::Result {
             undock: false,
             // Its tools are served to agents by its own MCP server, not yet to a host's.
             mcp: false,
+            // Never undocked (above): it has no window of its own as a guest.
+            window: egui::ViewportBuilder::default(),
         };
         craft_dock::eframe_guest::run(
             &solidcraft_ui_egui::dock_workspace::app_info(),
