@@ -116,9 +116,7 @@ impl HistoryChip<'_> {
         if style != HistoryStyle::Names || self.error {
             let weight = if self.editing {
                 2.5
-            } else if self.recent {
-                1.5
-            } else if style == HistoryStyle::Icons && (self.selected || self.error) {
+            } else if self.recent || (style == HistoryStyle::Icons && (self.selected || self.error)) {
                 1.5
             } else {
                 1.0
