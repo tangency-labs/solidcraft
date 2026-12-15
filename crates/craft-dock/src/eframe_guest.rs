@@ -164,6 +164,9 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
         for (req, outcome) in crate::handoff::answers(&offscreen.ctx) {
             guest.answer_app(req, outcome)?;
         }
+        for action in crate::keys::pressed(&offscreen.ctx) {
+            guest.key_pressed(action)?;
+        }
         if let Some(text) = output.copied {
             guest.copied(text)?;
         }

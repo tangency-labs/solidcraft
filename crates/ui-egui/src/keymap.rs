@@ -539,6 +539,16 @@ pub(crate) fn kept_while_docked(app: &SolveApp) -> Vec<egui::KeyboardShortcut> {
     owned.chain(WINDOW_KEYS.iter().map(|key| (*key).to_owned())).filter_map(|key| shortcut(&key)).collect()
 }
 
+/// The key SolidCraft runs `action` from, when its command is one SolidCraft owns while an app is
+/// docked in it: what a key of the action pressed in the app runs (`keys.pressed`). Its modifiers
+/// are the platform's command key as a key event carries it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn owned_key(app: &SolveApp, action: &str) -> Option<egui::KeyboardShortcut> {
+    let (_, keys) = action_keys(app).find(|(owned, _)| *owned == action && OWNED_WHILE_DOCKED.contains(owned))?;
+    let shortcut = shortcut(keys.first()?)?;
+    craft_dock::input::shortcut_of(&craft_dock::input::chord_of(shortcut))
+}
+
 /// Every action an app docked in SolidCraft follows, with the keys SolidCraft runs it from now.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn action_keys(app: &SolveApp) -> impl Iterator<Item = (&'static str, Vec<String>)> + '_ {
@@ -1831,6 +1841,18 @@ mod tests {
             assert!(kept.contains(&shortcut(key).unwrap()), "{key} is kept: {kept:?}");
         }
         assert!(!kept.contains(&shortcut("Ctrl+Z").unwrap()), "undo goes to the app");
+    }
+
+    /// A key of Save pressed in the docked app runs SolidCraft's Save key; a key of Undo, which is
+    /// the app's own, runs nothing here.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_key_pressed_in_the_docked_app_runs_only_what_solidcraft_owns() {
+        use craft_dock::keys::actions;
+        let a = app();
+        assert_eq!(owned_key(&a, actions::SAVE), Some(egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S)));
+        assert_eq!(owned_key(&a, actions::UNDO), None);
+        assert_eq!(owned_key(&a, "no.such.action"), None);
     }
 
     /// A key the user binds to Undo is the docked app's Undo key, and the old one no longer is.
