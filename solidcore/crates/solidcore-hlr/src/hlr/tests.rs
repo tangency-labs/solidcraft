@@ -8963,3 +8963,42 @@ fn choosing_the_needed_curves_of_crossed_thin_boxes_is_bounded() {
         "took {took:?} to refuse"
     );
 }
+
+/// Past its work budget, choosing the needed curves gives up and needs them all: the drawing then
+/// classifies every unwanted curve too, and its wanted lines are still the whole drawing's.
+#[test]
+fn needed_curves_past_their_budget_still_draw_the_same_lines() {
+    let (defs, scene) = overlapping_scene();
+    let opts = Options::default();
+    let mut gave_up = 0;
+    for d in [Vec3::new(0., 1., 0.), Vec3::new(-1., 1.5, -0.7)] {
+        let view = View::new(d, Vec3::new(0., 0., 1.)).unwrap();
+        let whole = hidden_lines(&defs, &scene, &view, &opts, &never).unwrap();
+        for mask in 0u32..(1 << scene.len()) {
+            let lines_of: Vec<bool> = (0..scene.len()).map(|i| mask & (1 << i) != 0).collect();
+            let run = |budget| {
+                lines_of_within(
+                    &defs, &scene, &lines_of, &view, &opts, &never, &Threads, budget,
+                )
+                .unwrap()
+            };
+            let (chosen, all) = (run(NEEDED_WORK), run(0));
+            let drawn = |d: &Drawing| -> Vec<String> {
+                d.lines
+                    .iter()
+                    .filter(|l| lines_of[l.placement])
+                    .map(|l| format!("{l:?}"))
+                    .collect()
+            };
+            assert_eq!(drawn(&all), drawn(&whole), "{d:?}, mask {mask:b}");
+            assert_eq!(drawn(&chosen), drawn(&whole), "{d:?}, mask {mask:b}");
+            // With no budget, every unwanted curve that is traced is classified.
+            assert!(
+                all.stats.pieces >= chosen.stats.pieces,
+                "{d:?}, mask {mask:b}"
+            );
+            gave_up += usize::from(all.stats.pieces > chosen.stats.pieces);
+        }
+    }
+    assert!(gave_up > 0, "no choice ran past its budget");
+}

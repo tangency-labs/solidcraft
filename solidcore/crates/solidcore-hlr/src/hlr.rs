@@ -1317,6 +1317,31 @@ pub fn hidden_lines_of_on(
     cancel: &(dyn Fn() -> bool + Sync),
     workers: &dyn Workers,
 ) -> Result<Drawing, HlrError> {
+    lines_of_within(
+        defs,
+        scene,
+        lines_of,
+        view,
+        opts,
+        cancel,
+        workers,
+        NEEDED_WORK,
+    )
+}
+
+/// [`hidden_lines_of_on`] with at most `needed_work` cells walked and chord pairs tested to
+/// choose the curves the drawing needs ([`needed_tracks`]).
+#[allow(clippy::too_many_arguments)]
+fn lines_of_within(
+    defs: &[Prepared],
+    scene: &[Placement],
+    lines_of: &[bool],
+    view: &View,
+    opts: &Options,
+    cancel: &(dyn Fn() -> bool + Sync),
+    workers: &dyn Workers,
+    needed_work: usize,
+) -> Result<Drawing, HlrError> {
     if scene.len() > MAX_ITEMS {
         return Err(HlrError::Budget("placement"));
     }
@@ -1581,7 +1606,7 @@ pub fn hidden_lines_of_on(
         .iter()
         .map(|t| lines_of.get(t.placement) != Some(&false))
         .collect();
-    let needed = needed_tracks(&tracks, &wanted, &ctx)?;
+    let needed = needed_tracks(&tracks, &wanted, &ctx, needed_work)?;
     stats.phase_ms[0] = clock.lap();
     // 3. Crossings between projected curves (and each curve with itself), but for those
     // between two curves whose pieces nothing needs.
@@ -4074,8 +4099,9 @@ impl WantedBoxes {
     }
 }
 
-/// The most grid entries, and the most cells walked and chord pairs tested, that choosing the
-/// needed tracks ([`needed_tracks`]) may take: past it every track is needed, as without a choice.
+/// The most grid entries, and the most cells walked and chord pairs tested (its `budget`), that
+/// choosing the needed tracks ([`needed_tracks`]) may take: past either every track is needed, as
+/// without a choice.
 const NEEDED_WORK: usize = 50_000_000;
 
 /// Which tracks the drawing needs cut and classified: the `wanted` ones, and the others that
@@ -4084,7 +4110,12 @@ const NEEDED_WORK: usize = 50_000_000;
 /// coverage tolerance and the sags of both curves' chords, with room to spare: a piece's points
 /// lie within its track's sag of the track's chords, and a coincidence `cover` finds between two
 /// pieces is within that tolerance and the pieces' sags.
-fn needed_tracks(tracks: &[Track], wanted: &[bool], ctx: &Ctx) -> Result<Vec<bool>, HlrError> {
+fn needed_tracks(
+    tracks: &[Track],
+    wanted: &[bool],
+    ctx: &Ctx,
+    budget: usize,
+) -> Result<Vec<bool>, HlrError> {
     if wanted.iter().all(|w| *w) {
         return Ok(wanted.to_vec());
     }
@@ -4153,6 +4184,8 @@ fn needed_tracks(tracks: &[Track], wanted: &[bool], ctx: &Ctx) -> Result<Vec<boo
     // choice is given up and every track is needed, as without one: the crossings' own budget
     // then refuses a scene too large, as it always did.
     let work = AtomicUsize::new(0);
+    // Work is added to the shared count in blocks, never larger than the budget.
+    let flush = budget.saturating_add(1).min(4096);
     let over = AtomicBool::new(false);
     let indexed: Vec<(usize, &Track)> = tracks.iter().enumerate().collect();
     let flags = ctx.map(&indexed, 16, |&(ti, t)| {
@@ -4164,11 +4197,11 @@ fn needed_tracks(tracks: &[Track], wanted: &[bool], ctx: &Ctx) -> Result<Vec<boo
         // is spent (by any worker) or the caller cancelled.
         let mut spend = |done: usize| -> Result<bool, HlrError> {
             pending += done;
-            if pending < 4096 {
+            if pending < flush {
                 return Ok(over.load(Ordering::Relaxed));
             }
             let add = std::mem::take(&mut pending);
-            if work.fetch_add(add, Ordering::Relaxed).saturating_add(add) > NEEDED_WORK {
+            if work.fetch_add(add, Ordering::Relaxed).saturating_add(add) > budget {
                 over.store(true, Ordering::Relaxed);
             }
             if ctx.cancelled() {
