@@ -20,7 +20,8 @@
 //! [`OffsetFailure::SheetOffsetEmpty`]. A body is never built without a face that was picked.
 //! Two such faces are refused before S3, which cannot cut them: a sheet S1 found turned inside
 //! out, and a face whose neighbours' mitres meet past one of its edges (that edge of its sheet
-//! runs back against its input edge, the face's loop folding over itself).
+//! runs back against its input edge) so that its loop encloses its area the other way round.
+//! An edge turned over in a face that keeps some of itself is not joined (below).
 //!
 //! **Not joined.** Where Stage S2 cannot build or certify `Σ` closed (a gap its closedness
 //! check finds, or a step of its own failing as the kernel's fault), or S3, S4 or the
@@ -50,13 +51,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use solidcore_kernel::error::offset::OffsetFailure;
 use solidcore_kernel::error::{EntityRef, Failure, Result, SolidError, SM_ERR};
 use solidcore_kernel::geom::attribute::Behavior;
+use solidcore_kernel::geom::vector3d::{Point3, Vec3};
 use solidcore_kernel::kernel::Kernel;
 use solidcore_kernel::offset::construction::sheets::SheetClass;
 use solidcore_kernel::topology::brep::p1 as bp1;
 use solidcore_kernel::topology::brep::p5 as bp5;
 use solidcore_kernel::topology::edgeuse::p1 as eu1;
 use solidcore_kernel::topology::face::p1 as face1;
-use solidcore_kernel::topology::{edge, Brep, EdgeId, FaceId};
+use solidcore_kernel::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 
 use super::arrangement::{build_arrangement, Arrangement};
 use super::extract::{
@@ -220,7 +222,8 @@ pub fn construct_offset_sheet(
 /// fault), or S3, S4 or the extraction fail as the kernel's fault ([`not_joined`]),
 /// [`OffsetFailure::SheetNotJoined`] says what was found and where: the faces are not joined,
 /// and a caller moves them apart instead (#32027's fallback), never without saying so. A face
-/// S3 cannot cut (turned inside out, or trimmed past an edge) is refused first, by name.
+/// S3 cannot cut is answered first: turned inside out or trimmed away whole, refused by name;
+/// an edge of it turned over, not joined there ([`turned_over`]).
 fn thicken_and_extract(
     k: &mut Kernel,
     source: &mut Brep,
@@ -247,10 +250,21 @@ fn thicken_and_extract(
             }));
         }
     }
-    // A face whose neighbours' mitres meet past one of its edges is trimmed away there: its
-    // loop runs back over itself, which S3 cannot cut. Refused naming it, as (i) refuses it.
-    if let Some(face) = face_trimmed_past_an_edge(source, &raw, distance)? {
-        return Err(failed(OffsetFailure::SheetFaceVanishes { face, distance }));
+    // Where its neighbours' mitres meet past an edge of a face, its loop runs back over
+    // itself there, which S3 cannot cut: the face trimmed away whole is refused naming it, as
+    // (i) refuses it; an edge turned over in a face that keeps some of itself is not joined.
+    match turned_over(source, &raw, distance).map_err(|e| not_joined(Some(&*source), e))? {
+        Some(TurnedOver::Face(face)) => {
+            return Err(failed(OffsetFailure::SheetFaceVanishes { face, distance }));
+        }
+        Some(TurnedOver::Edge { face, edge }) => {
+            return Err(failed(OffsetFailure::SheetNotJoined {
+                defect: EDGE_TURNS_OVER,
+                face: Some(face),
+                edge,
+            }));
+        }
+        None => {}
     }
     let report = raw.verify_closed(k).map_err(|e| not_joined(None, e))?;
     if let Some(defect) = report.defects.first() {
@@ -280,15 +294,28 @@ fn thicken_and_extract(
     .map_err(|e| not_joined(None, e))
 }
 
+/// What [`OffsetFailure::SheetNotJoined`] says of an edge of a face whose neighbours' mitres
+/// meet past it, the face keeping some of itself ([`turned_over`]).
+const EDGE_TURNS_OVER: &str = "an edge's offset turns over: its neighbours' mitres meet past it";
+
 /// A failure `e` of a step of the joined construction as [`OffsetFailure::SheetNotJoined`]:
 /// what it found (a defect's own words, else "a step of the construction failed") and, given
-/// the `source` its entities name (S2's), where, best-effort. A cancellation and a refusal of
-/// the input (an offset failure that is not a defect: a face that folds, one that vanishes,
-/// ...) stay as they are.
+/// the `source` its entities name (S2's), where, best-effort. Work given up (a cancellation, a
+/// spent work budget, an unported call: [`SolidError::is_unported_or_cancelled`]) stays as it
+/// is, as every fallback leaves it. So does a refusal of the input: from S2 (`source` given)
+/// any offset failure that is not a defect (a face that folds, ...); after it, whose entities
+/// are the arrangement's, only the extraction's own answers (a face vanishing, nothing left).
 fn not_joined(source: Option<&Brep>, e: SolidError) -> SolidError {
-    if matches!(e, SolidError::Cancelled { .. })
-        || e.offset_failure().is_some_and(|o| !o.is_defect())
-    {
+    let refusal = e.offset_failure().is_some_and(|o| match source {
+        Some(_) => !o.is_defect(),
+        None => matches!(
+            o,
+            OffsetFailure::SheetFaceVanishes { .. }
+                | OffsetFailure::SheetOffsetEmpty { .. }
+                | OffsetFailure::ShellLeavesNoCavity { .. }
+        ),
+    });
+    if e.is_unported_or_cancelled() || refusal {
         return e;
     }
     let (face, edge) = match (source, e.entity()) {
@@ -308,21 +335,31 @@ fn not_joined(source: Option<&Brep>, e: SolidError) -> SolidError {
     failed(OffsetFailure::SheetNotJoined { defect, face, edge })
 }
 
+/// What [`turned_over`] finds in a face's `d`-side sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnedOver {
+    /// The face trimmed away whole: its sheet's outer loop, through the images of its input
+    /// vertices, encloses its input loop's area the other way round.
+    Face(FaceId),
+    /// An edge of the face turned over, the face keeping some of itself (or its loop not
+    /// decided by its vertices: a curved face, a seam): the input edge where it lies.
+    Edge { face: FaceId, edge: Option<EdgeId> },
+}
+
 /// The first face of `source` whose `d`-side offset sheet (the thicken from `0` to
 /// `distance`) has an edge turned over: an edge between the images of two input vertices
 /// whose chord runs against the chord between those vertices. Its neighbours' mitres have met
-/// past that edge, so the face is trimmed away there (an inward offset past a narrow face,
-/// the L's short leg moved in past `a tan(θ/2)`). Edges whose ends come from one input
-/// vertex (a mitre's rulings, a closed edge's seam) say nothing and are skipped.
+/// past that edge (an inward offset past a narrow face: the L's short leg moved in past
+/// `a tan(θ/2)`). Edges whose ends come from one input vertex (a mitre's rulings, a closed
+/// edge's seam), or from input vertices within the tolerance of each other, say nothing and
+/// are skipped. The face is trimmed away whole ([`TurnedOver::Face`]) when its sheet's outer
+/// loop, taken through its vertices, encloses the area of its input loop through theirs the
+/// other way round; otherwise the turned edge is named ([`TurnedOver::Edge`]).
 ///
 /// # Errors
 ///
 /// Kernel topology errors (an input vertex not in `source`).
-fn face_trimmed_past_an_edge(
-    source: &Brep,
-    raw: &RawOffsetSurface,
-    distance: f64,
-) -> Result<Option<FaceId>> {
+fn turned_over(source: &Brep, raw: &RawOffsetSurface, distance: f64) -> Result<Option<TurnedOver>> {
     let input_vertex =
         |v: MitreVertexId| match raw.vertices.get(v.0).map(|m| (m.provenance, m.point)) {
             Some((VertexProvenance::InputVertex(of) | VertexProvenance::StepCorner(of), at)) => {
@@ -334,6 +371,7 @@ fn face_trimmed_past_an_edge(
         let Some((face, _)) = d_side_source(raw, sheet.id, distance) else {
             continue;
         };
+        let mut turned = None;
         for oe in sheet.loops.iter().flat_map(|l| &l.edges) {
             let Some(e) = raw.edges.get(oe.edge.0) else {
                 continue;
@@ -347,9 +385,73 @@ fn face_trimmed_past_an_edge(
             }
             let chord = pb - pa;
             let along = source.vertex(vb)?.point - source.vertex(va)?.point;
-            if chord.length() > raw.tolerance.max(e.tolerance) && chord.dot(along) < 0.0 {
-                return Ok(Some(face));
+            let tol = raw.tolerance.max(e.tolerance);
+            if chord.length() > tol && along.length() > tol && chord.dot(along) < 0.0 {
+                turned = Some((va, vb));
+                break;
             }
+        }
+        let Some((va, vb)) = turned else {
+            continue;
+        };
+        // the outer loop through its vertices' images, and through their input vertices
+        let mut images = Vec::new();
+        let mut inputs = Vec::new();
+        let mut decided = true;
+        for oe in sheet
+            .loops
+            .iter()
+            .filter(|l| l.is_outer)
+            .flat_map(|l| &l.edges)
+        {
+            let Some(e) = raw.edges.get(oe.edge.0) else {
+                decided = false;
+                break;
+            };
+            let (start, _) = e.ends(oe.direction);
+            match input_vertex(start) {
+                Some((of, at)) => {
+                    images.push(at);
+                    inputs.push(source.vertex(of)?.point);
+                }
+                None => {
+                    decided = false;
+                    break;
+                }
+            }
+        }
+        let (now, was) = (vector_area(&images), vector_area(&inputs));
+        let tol = raw.tolerance;
+        if decided && was.length() > tol * tol && now.dot(was) <= 0.0 {
+            return Ok(Some(TurnedOver::Face(face)));
+        }
+        let edge = input_edge(source, face, va, vb)?;
+        return Ok(Some(TurnedOver::Edge { face, edge }));
+    }
+    Ok(None)
+}
+
+/// Twice the vector area of the closed polygon `points` (Newell's sum of `p_i × p_(i+1)`):
+/// along the normal it turns about, as long as twice the area it encloses.
+fn vector_area(points: &[Point3]) -> Vec3 {
+    let mut sum = Vec3::ZERO;
+    for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
+        sum += a.cross(*b);
+    }
+    sum
+}
+
+/// The edge of `face` in `source` between the input vertices `a` and `b`, if it has one.
+///
+/// # Errors
+///
+/// Kernel topology errors.
+fn input_edge(source: &Brep, face: FaceId, a: VertexId, b: VertexId) -> Result<Option<EdgeId>> {
+    for e in bp1::edges(source, None)? {
+        let ends = edge::vertices(source, e, None)?;
+        let joins = ends.contains(&Some(a)) && ends.contains(&Some(b));
+        if joins && edge::faces(source, e, None)?.contains(&face) {
+            return Ok(Some(e));
         }
     }
     Ok(None)

@@ -278,7 +278,7 @@ mod tests {
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(
             notes.first().map(ToString::to_string).as_deref(),
-            Some(format!("faces 0, 1 kept apart: joined, the offset of face {leg_a} would be trimmed away by its neighbours'").as_str())
+            Some(format!("faces 0, 1 kept apart: joined, nothing of face {leg_a}'s offset would be left").as_str())
         );
     }
 

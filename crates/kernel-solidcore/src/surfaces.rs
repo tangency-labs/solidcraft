@@ -2958,7 +2958,8 @@ mod imp {
     /// The faces `picked` of `r` offset by `d` as one sheet (`SmBrep::offset_sheet_joined`), when
     /// their faces turn sharply across an edge they share: the result's record, with each face's
     /// history (the offset of the picked face it came from). [`Joined::Smooth`] for faces that
-    /// meet only smoothly, [`Joined::Apart`] for faces the construction could not join.
+    /// meet only smoothly, [`Joined::Apart`] for faces the construction could not join or would
+    /// leave a face out of ([`kept_apart`]).
     /// Faces facing different ways across a shared edge are refused by name, as a thicken refuses
     /// them; SMLib's other refusals are worded by [`joined_refused`]. Checked unless the
     /// evaluation's validation mode is off (`crate::validation`).
@@ -3029,8 +3030,8 @@ mod imp {
     }
 
     /// SMLib's refusal `e` of a joined sheet offset when it is the construction's
-    /// `SheetNotJoined` (it could not close the joined offset) or `SheetFaceVanishes` (a face its
-    /// neighbours' offsets trim away, which moved on its own is all there): what it found and
+    /// `SheetNotJoined` (it could not close the joined offset) or `SheetFaceVanishes` (a face it
+    /// leaves nothing of, which moved on its own is all there): what it found and
     /// where, in the body's numbering, as the note the caller gives with the faces moved apart.
     fn kept_apart(
         e: &solidcraft_smlib::Error,
@@ -3050,11 +3051,12 @@ mod imp {
                 face: face.and_then(|f| body_face(order, one, picked, f)),
                 edge: edge.and_then(|x| body_edge(order, one, x)),
             }),
-            // a face its neighbours' offsets trim away: moved on its own it is all there, as
-            // 0.65.0 builds it, so the faces move apart and the note names it
+            // a face the joined offset leaves nothing of (trimmed away by its neighbours', or
+            // turned inside out): moved on its own it is all there, as 0.65.0 builds it, so the
+            // faces move apart and the note names it
             Ops::OffsetRefused { face, why: Why::SheetFaceVanishes { .. } } => Some(OffsetKeptApart {
                 faces: Vec::new(),
-                defect: "SheetFaceVanishes".to_owned(),
+                defect: OffsetKeptApart::FACE_VANISHES.to_owned(),
                 face: face.and_then(|f| body_face(order, one, picked, f)),
                 edge: None,
             }),

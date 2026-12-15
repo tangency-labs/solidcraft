@@ -239,8 +239,9 @@ pub struct OffsetKeptApart {
     /// The picked faces moved apart, by index in the body's face order.
     pub faces: Vec<usize>,
     /// What the joined construction found, in its own words: a gap's kind (`CurveOffSheet`,
-    /// `EndpointMismatch`, ...), those of a step of it that failed, or `SheetFaceVanishes` (a
-    /// face its neighbours' offsets trim away). The note's text says it in the user's.
+    /// `EndpointMismatch`, ...), those of a step of it that failed, or
+    /// [`Self::FACE_VANISHES`] (a face its neighbours' offsets trim away, or one turned inside
+    /// out). The note's text says it in the user's.
     pub defect: String,
     /// A face of the body beside the gap (the face trimmed away), where the construction names
     /// one.
@@ -249,14 +250,20 @@ pub struct OffsetKeptApart {
     pub edge: Option<usize>,
 }
 
+impl OffsetKeptApart {
+    /// [`Self::defect`] for a face its neighbours' offsets would leave nothing of (the
+    /// construction's `SheetFaceVanishes`).
+    pub const FACE_VANISHES: &'static str = "SheetFaceVanishes";
+}
+
 impl std::fmt::Display for OffsetKeptApart {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let faces: Vec<String> = self.faces.iter().map(ToString::to_string).collect();
-        if self.defect == "SheetFaceVanishes" {
-            write!(f, "faces {} kept apart: joined, ", faces.join(", "))?;
+        if self.defect == Self::FACE_VANISHES {
+            write!(f, "faces {} kept apart: joined, nothing of ", faces.join(", "))?;
             return match self.face {
-                Some(face) => write!(f, "the offset of face {face} would be trimmed away by its neighbours'"),
-                None => write!(f, "the offset of a face would be trimmed away by its neighbours'"),
+                Some(face) => write!(f, "face {face}'s offset would be left"),
+                None => write!(f, "one face's offset would be left"),
             };
         }
         write!(f, "faces {} kept apart: the joined offset could not be closed", faces.join(", "))?;
@@ -271,6 +278,7 @@ impl std::fmt::Display for OffsetKeptApart {
             "CurveOffSheet" => "an edge could not be proved to lie on its faces",
             "EndpointMismatch" => "an edge does not reach its corner",
             defect if defect.contains("collapsed") => "a face closes to nothing there",
+            defect if defect.contains("turns over") => "the neighbouring faces' offsets meet past that edge",
             _ => "a step of the construction failed there",
         };
         write!(f, ": {found}")

@@ -109,8 +109,9 @@ pub struct ArrangementPiece {
     /// `+natural_normal`.
     pub sources_sigma: Vec<(SheetId, i8)>,
     /// Each sheet of `sources_sigma` with its own winding at this piece: the faces of its outer
-    /// loop covering the piece less those of its holes (a planar sheet with holes is emitted a
-    /// loop at a time, each hole facing against the sheet). `1` inside the sheet's trimmed
+    /// loop covering the piece less those of its holes. Only a planar sheet with holes is
+    /// emitted a loop at a time, each hole facing against the sheet; any other sheet is one
+    /// face, its winding `1` wherever it covers a piece. `1` inside the sheet's trimmed
     /// region; `0` in a hole; `-1` in the part of a hole that lies past the outer loop (a hole
     /// beside a mitre that trims the face short of it), which is no part of the sheet
     /// (tangency-labs/solidcraft#32027).
