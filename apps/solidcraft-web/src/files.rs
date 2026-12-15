@@ -72,8 +72,6 @@ pub struct Files {
     pub unsaved: RefCell<Vec<String>>,
     /// Messages for the status line (errors and confirmations).
     pub messages: RefCell<Vec<(String, bool)>>,
-    /// The files of the design shown, which Save As may replace in the browser's storage.
-    pub own: RefCell<Vec<String>>,
     /// The stored designs are loaded (the app may open them).
     pub ready: Cell<bool>,
     /// The file panel is open.
@@ -102,6 +100,8 @@ pub struct Files {
     /// Only one browser write at a time. Each prepared save retains its own acknowledgment.
     writes: RefCell<VecDeque<Write>>,
     writing: Cell<bool>,
+    /// The paths of the writes queued or under way.
+    pending: RefCell<Vec<String>>,
 }
 
 pub type SaveOutcome = Result<(), String>;
@@ -124,6 +124,12 @@ impl Files {
     pub fn failed_disk(&self, path: &str, error: &str) {
         self.unsaved.borrow_mut().push(path.to_string());
         self.say(format!("Not saved to your computer: {error}"), true);
+    }
+
+    /// Whether a file is stored at `path`, or is about to be: a save reaches the engine's files
+    /// only once the browser has it.
+    pub fn taken(&self, path: &str) -> bool {
+        vfs::exists(path) || self.pending.borrow().iter().any(|p| p == path)
     }
 
     /// A file arrived from the computer.
@@ -479,6 +485,7 @@ pub fn persist_design(files: &Rc<Files>, path: String, bytes: Vec<u8>) -> Receiv
 }
 
 fn enqueue(files: &Rc<Files>, write: Write) {
+    files.pending.borrow_mut().push(write.path.clone());
     files.writes.borrow_mut().push_back(write);
     if files.writing.replace(true) {
         return;
@@ -524,6 +531,10 @@ fn enqueue(files: &Rc<Files>, write: Write) {
                     let shown = solidcraft_ui_egui::display_user_path(&path);
                     files.say(format_write_error(shown, &e), true);
                 }
+            }
+            let written = files.pending.borrow().iter().position(|p| *p == path);
+            if let Some(i) = written {
+                files.pending.borrow_mut().remove(i);
             }
             files.wake();
         }

@@ -1379,6 +1379,8 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         // Already an installed app: only the browser build offers to install.
         install_app: None,
         persist_design: None,
+        // The system's save dialog asks before it replaces a file.
+        save_dialog_own: Default::default(),
         can_restore: None,
         restore_file: None,
         download_design: None,

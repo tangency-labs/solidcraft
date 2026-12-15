@@ -723,7 +723,7 @@ mod web {
                 let design = solidcraft_engine::io::is_design_path(&name);
                 let path = if design && intent == Intent::Open {
                     // A design from the computer is kept in the browser (a copy), so Save works.
-                    let path = disk::free_path(&disk::stored_name(&name), vfs::exists);
+                    let path = disk::free_path(&disk::stored_name(&name), |path| self.files.taken(path));
                     if let Err(e) = vfs::write(&path, &bytes) {
                         self.app.set_status(e.to_string(), true);
                     }
@@ -1593,8 +1593,6 @@ mod web {
                     }
                 });
             }
-            let session = &self.app.session;
-            *self.files.own.borrow_mut() = session.path.iter().chain(session.drawing_files.values()).cloned().collect();
             self.app.ui(ui);
             self.app.retain_view_pictures(frame.wgpu_render_state());
             self.files.suppress_recovery_after_leave.set(crate::suppress_recovery_after_leave(&self.app.preferences));
@@ -1736,7 +1734,10 @@ mod web {
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
                         let (many_panel, many_opener) = (files.clone(), files.clone());
                         let (restorable, restorer, writer) = (files.clone(), files.clone(), files.clone());
+                        // The saving design's own files, which the browser's storage may replace.
+                        let own = std::rc::Rc::<std::cell::RefCell<Vec<String>>>::default();
                         let mut services = if !launch.persists() { Services::default() } else { Services {
+                            save_dialog_own: own.clone(),
                             // Open shows the browser's open dialog for a design where it has one
                             // (the file keeps its handle, so Save writes back to it), else the
                             // browser's files window. A command that reads another kind of file
@@ -1780,7 +1781,7 @@ mod web {
                                     SaveTarget::Disk => Box::pin(disk::pick_save(&saver, name)),
                                     SaveTarget::Browser => {
                                         saver.say("This browser saves designs in browser storage. File > Download design makes a copy on your computer.", false);
-                                        let path = disk::save_as_path(name, &saver.own.borrow(), vfs::exists);
+                                        let path = disk::save_as_path(name, &own.borrow(), |path| saver.taken(path));
                                         Box::pin(std::future::ready(Some(path)))
                                     }
                                     SaveTarget::Download => Box::pin(std::future::ready(Some(format!("{}{name}", files::DOWNLOADS)))),
