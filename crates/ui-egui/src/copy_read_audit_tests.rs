@@ -95,7 +95,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("motion.list", "lists records"),
     ("named_selection.list", "lists records"),
     ("note.list", "lists records"),
-    ("panel.list", "lists the window's panels and their layout state"),
+    ("panel.list", "lists the design's panels and their kinds"),
     ("parameters.list", "lists records"),
     ("plugin.list", "lists the plugins"),
     ("pointcloud.list", "lists records"),
@@ -125,7 +125,6 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("drawing.table.inspect", "one drawing record"),
     ("drawing.template.list", "lists the drawing templates"),
     ("drawing.view.inspect", "one drawing record"),
-    ("panel.list", "lists the design's panels and their kinds"),
 ];
 
 fn read_on_a_copy(session: &solidcraft_engine::Session, id: &str) -> bool {
