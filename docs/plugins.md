@@ -2235,8 +2235,10 @@ reads and writes its files' bytes through the `storage` interface (`plugin.wit`)
   writes a large file in parts) and `storage.delete_blob {name}` change only the running plugin's
   own data, and only from its run: the whole run is one undo step, and a failed run changes
   nothing. Called from anywhere else they are refused. A `read` entry can't call them.
-- **Key order.** The main document is saved as JSON with each object's keys sorted by name, so
-  `storage.get` returns `{"a": 2, "b": 1}` for a stored `{"b": 1, "a": 2}`. Array order is kept.
+- **Key order.** `storage.set` and `storage.patch` save the main document as JSON with each
+  object's keys sorted by name, so `storage.get` returns `{"a": 2, "b": 1}` after you set
+  `{"b": 1, "a": 2}`. A document that no write has touched keeps its saved bytes, and
+  `storage.get-document` returns them unchanged. Array order is kept.
   Data whose meaning depends on the order of an object's keys should be stored as an array of
   entries instead.
 - **Formats.** Every write saves the data in the plugin's `data_format`. When `storage.get` says
