@@ -1552,6 +1552,7 @@ impl Drawing {
                         }
                     }
                 }
+                ModelPoint::Crossing(p) => name(&mut p.crossing.edge.body, old, new),
             }
         }
         fn anchor(a: &mut Anchor, old: &str, new: &str) {
