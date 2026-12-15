@@ -5283,7 +5283,7 @@ fn tacks_on_curves(s: &WeldSettings, parts: &[(&str, &Body)], placement: &TackPl
             // a bar lying on a plate: the faces touch at no angle, so a tack's dome cannot be
             // laid in their corner; the fillet beside the bar (its legs a tack's radius), cut to
             // the tacks' lengths
-            let r = tack_length(placement) / crate::weld_tack::LENGTH_OVER_RADIUS;
+            let r = crate::weld_tack::RADIUS;
             let bead = quick_fillet(pick, parts, FilletSize::Legs([r, r]), FilletFace::Flat)?;
             let long = dot(vsub(run[1], run[0]), vsub(run[1], run[0])).sqrt();
             let (spans, told) = crate::weld_tack::tack_spans(long, placement).ok()?;
@@ -5342,13 +5342,6 @@ fn bar_contact(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[
     // under the axis, on the plate's face
     let under = vsub(o, vscale(n, dot(vsub(o, pair[flat]), n)));
     Some([vadd(under, vscale(a, lo)), vadd(under, vscale(a, hi))])
-}
-
-/// The length of each tack `placement` lays.
-fn tack_length(placement: &TackPlacement) -> f64 {
-    match *placement {
-        TackPlacement::Pitch { length, .. } | TackPlacement::Count { length, .. } | TackPlacement::Points { length, .. } => length,
-    }
 }
 
 /// How many layers a surfacing weld is built in (n; one where none is given, twenty at most).
