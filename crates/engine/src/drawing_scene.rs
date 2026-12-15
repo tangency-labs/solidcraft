@@ -76,6 +76,7 @@
 //! [`groups`]: crate::drawing_pictures::groups
 //! [`title_block_paper`]: solidcraft_doc::drawing::projection_symbol::title_block_paper_in_line_group
 
+use cad_geom::circle_points;
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -847,7 +848,7 @@ pub fn centre_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> R
     if let CentreObject::Line(line) = object
         && let (Some(state), Some(record)) = (answer.centres.iter().find(|c| c.object == line), d.centre_line(line))
     {
-        let point_of = |(end, past): (&CentreEnd, f64)| Some(end.end_mm + (end.from_mm - end.end_mm).normalized()? * past);
+        let point_of = |(end, past): (&CentreEnd, f64)| circle_points::moved_along(end.from_mm, end.end_mm, -past);
         let near = state.ends.iter().zip(record.ends()).map(point_of).enumerate().filter_map(|(i, p)| Some((i, p?)));
         if let Some((i, point)) = near.filter(|(_, p)| p.dist(point_mm) <= band_mm).min_by(|x, y| x.1.dist(point_mm).total_cmp(&y.1.dist(point_mm)))
             && let Ok(end) = u8::try_from(i)
@@ -956,9 +957,9 @@ fn radial_rays(items: &[Item], centre: Vec2, round: impl Fn(&Item) -> bool) -> V
             if round(item) {
                 return None;
             }
-            let way = path.first().and_then(|seg| (seg.point_at(0.5) - centre).normalized())?;
+            let way = path.first().and_then(|seg| circle_points::way_to(centre, seg.point_at(0.5)))?;
             let hole = match last {
-                Some((before, hole)) if before.cross(way).abs() <= RAY_SINE && before.dot(way) > 0.0 => hole,
+                Some((before, hole)) if circle_points::same_ray(before, way, RAY_SINE) => hole,
                 Some((_, hole)) => hole + 1,
                 None => 0,
             };

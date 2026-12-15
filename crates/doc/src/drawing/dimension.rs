@@ -80,6 +80,7 @@
 //! turn what a command picks (a point, or an edge's or a face's index) into those names, and
 //! refuse a pick that doesn't name one thing.
 
+use cad_geom::circle_points;
 use cad_geom::det::DetMath;
 use cad_geom::line_pair::{NoFoot, foot, parallel_foot};
 use std::collections::BTreeMap;
@@ -2386,14 +2387,14 @@ impl<'a> Lookup<'a> {
                 let (ends, _) = super::centre_line::ends_in_view(self, &line.runs, basis).ok()?;
                 let other = ends.get(1 - usize::from(*end).min(1))?;
                 let past = model(*line.ends().get(usize::from(*end))?)?;
-                Some([at, at + (at - *other).normalized()? * past])
+                Some([at, circle_points::moved_along_3d(*other, at, past)?])
             }
             CentreEnd::Line(id) => {
                 let line = drawing.centre_line(*id)?;
                 let ([first, last], _) = super::centre_line::ends_in_view(self, &line.runs, basis).ok()?;
-                let way = (last - first).normalized()?;
                 let [past_first, past_last] = line.ends();
-                Some([first - way * model(past_first)?, last + way * model(past_last)?])
+                let (before, after) = (model(past_first)?, model(past_last)?);
+                Some([circle_points::moved_along_3d(last, first, before)?, circle_points::moved_along_3d(first, last, after)?])
             }
             CentreEnd::Circle(_) | CentreEnd::Point(_) | CentreEnd::Edge(_) => None,
         }

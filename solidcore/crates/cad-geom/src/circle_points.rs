@@ -7,10 +7,13 @@
 //! mark's cross with a gap is laid out here ([`gapped_cross`]), and a cross is turned to lie along
 //! a straight edge ([`cross_turn`], [`turned_about`]). How much of a turn a circle's arcs cover
 //! ([`arc_cover`]) says which arcs get an automatic centre mark, and the full grid hole centres
-//! make ([`hole_grid`]) where their automatic centre lines run.
+//! make ([`hole_grid`]) where their automatic centre lines run. The rays and ends a dimension
+//! between centres reads are here as well: a radius's way out from its circle's centre
+//! ([`ray_out`]), two pieces of one radial line ([`same_ray`]), and a centre line's end carried
+//! past its point in model space ([`moved_along_3d`]).
 
 use crate::prelude::*;
-use cad_values::Vec2;
+use cad_values::{Vec2, Vec3};
 
 /// How far `p` stands off the line through `a` along the unit `along`: positive on its left.
 #[must_use]
@@ -194,6 +197,55 @@ pub fn along(from: Vec2, end: Vec2, by: Vec2) -> Option<f64> {
 pub fn moved_along(from: Vec2, end: Vec2, by: f64) -> Option<Vec2> {
     let way = (end - from).normalized()?;
     by.is_finite().then(|| end + way * by)
+}
+
+/// [`moved_along`] in model space: a centre line's end carried past its point by its overshoot,
+/// as a dimension to it reaches.
+#[must_use]
+pub fn moved_along_3d(from: Vec3, end: Vec3, by: f64) -> Option<Vec3> {
+    let way = (end - from).normalized()?;
+    by.is_finite().then(|| end + way * by)
+}
+
+/// The unit way out from `vertex` along the segment `[p, q]`, through whichever end is farther
+/// from it: a radius of a pitch circle drawn from its centre to a hole, read either way round.
+/// `None` when both ends sit on `vertex`.
+#[must_use]
+pub fn ray_out(vertex: Vec2, [p, q]: [Vec2; 2]) -> Option<Vec2> {
+    let far = if p.dist(vertex) >= q.dist(vertex) {
+        p
+    } else {
+        q
+    };
+    (far - vertex).normalized()
+}
+
+/// Whether the segments `a` and `b`, each read from its first point to its second, run in
+/// opposite senses: the angle between them more than a right angle.
+#[must_use]
+pub fn run_apart(a: [Vec2; 2], b: [Vec2; 2]) -> bool {
+    (a[1] - a[0]).dot(b[1] - b[0]) < 0.0
+}
+
+/// Whether the unit ways `a` and `b` lie on one ray: the sine between them at most `sine`, and
+/// pointing the same way. Two pieces of one radial line, broken where a dimension crosses it.
+#[must_use]
+pub fn same_ray(a: Vec2, b: Vec2, sine: f64) -> bool {
+    a.cross(b).abs() <= sine && a.dot(b) > 0.0
+}
+
+/// The unit way from `from` to `to`, `None` when they meet: where a radial line's piece points
+/// from its circle's centre.
+#[must_use]
+pub fn way_to(from: Vec2, to: Vec2) -> Option<Vec2> {
+    (to - from).normalized()
+}
+
+/// Whether `p` lies on the side of `vertex` the unit ways `u` and `v` open towards (on the line
+/// square to their bisector counts as that side): the holes' side of two radii of a pitch circle.
+#[must_use]
+pub fn opens_towards(vertex: Vec2, u: Vec2, v: Vec2, p: Vec2) -> bool {
+    (p - vertex).dot(u + v) >= 0.0
 }
 
 /// How much of a full turn the arcs `spans` of one circle cover together, in radians from 0 up to
@@ -710,6 +762,67 @@ mod tests {
             assert_eq!(moved_along(from, end, bad), None);
             assert_eq!(moved_along(from, Vec2::new(0.0, bad), 1.0), None);
         }
+    }
+
+    #[test]
+    fn a_centre_line_end_moves_past_its_point_in_model_space() {
+        // A stroke 3 long along z from (1, 2, 0): 2 more past its end, 1 back from it.
+        let (from, end) = (Vec3::new(1.0, 2.0, 0.0), Vec3::new(1.0, 2.0, 3.0));
+        let past = moved_along_3d(from, end, 2.0).unwrap();
+        assert!(past.dist(Vec3::new(1.0, 2.0, 5.0)) < 1e-12, "{past:?}");
+        let back = moved_along_3d(from, end, -1.0).unwrap();
+        assert!(back.dist(Vec3::new(1.0, 2.0, 2.0)) < 1e-12, "{back:?}");
+        assert_eq!(moved_along_3d(from, from, 1.0), None, "no length");
+        assert_eq!(moved_along_3d(from, end, f64::NAN), None);
+        assert_eq!(
+            moved_along_3d(from, Vec3::new(f64::INFINITY, 0.0, 0.0), 1.0),
+            None
+        );
+    }
+
+    #[test]
+    fn rays_from_a_vertex_read_either_way_round() {
+        let vertex = Vec2::new(1.0, 1.0);
+        // A radius from the centre out to (4, 5), its way (0.6, 0.8), whichever end comes first.
+        for radius in [[vertex, Vec2::new(4.0, 5.0)], [Vec2::new(4.0, 5.0), vertex]] {
+            let out = ray_out(vertex, radius).unwrap();
+            assert!(out.dist(Vec2::new(0.6, 0.8)) < 1e-12, "{out:?}");
+        }
+        assert_eq!(
+            ray_out(vertex, [vertex, vertex]),
+            None,
+            "both ends on the vertex"
+        );
+        let way = way_to(vertex, Vec2::new(1.0, 4.0)).unwrap();
+        assert!(way.dist(Vec2::new(0.0, 1.0)) < 1e-12, "{way:?}");
+        assert_eq!(way_to(vertex, vertex), None);
+
+        // Two pieces of one ray, the same ray the other way, and a ray just off it.
+        let x = Vec2::new(1.0, 0.0);
+        assert!(same_ray(x, x, 1e-6));
+        assert!(!same_ray(x, -x, 1e-6), "opposite ways are two rays");
+        assert!(!same_ray(
+            x,
+            Vec2::new(1e-3, 1.0).normalized().unwrap(),
+            1e-6
+        ));
+        assert!(!same_ray(x, Vec2::new(f64::NAN, 0.0), 1e-6));
+
+        // Segments at more than a right angle run apart; square ones, or less, don't.
+        let a = [Vec2::ZERO, x];
+        assert!(run_apart(a, [Vec2::ZERO, Vec2::new(-1.0, 0.1)]));
+        assert!(!run_apart(a, [Vec2::ZERO, Vec2::new(0.0, 1.0)]), "square");
+        assert!(!run_apart(a, [Vec2::ZERO, Vec2::new(1.0, 1.0)]));
+
+        // Two radii opening up and right: a point up and right is on their side, one down and
+        // left isn't, and one on the line square to their bisector counts as their side.
+        let (u, v) = (x, Vec2::new(0.0, 1.0));
+        assert!(opens_towards(vertex, u, v, Vec2::new(2.0, 2.0)));
+        assert!(!opens_towards(vertex, u, v, Vec2::new(0.0, 0.0)));
+        assert!(
+            opens_towards(vertex, u, v, Vec2::new(2.0, 0.0)),
+            "on the square line"
+        );
     }
 
     /// The arcs of one circle cover the union of their angles: a fillet's quarter turn either

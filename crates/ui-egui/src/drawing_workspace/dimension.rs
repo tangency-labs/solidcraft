@@ -21,6 +21,7 @@
 //! its place (`line_through_mm`, or a radius's or a sphere's `text_to_mm`), so it is laid out as the placed one will be; the click adds the
 //! same thing, and Enter adds it where the preview is ([`place_preview`]). Esc drops the picks, then leaves the tool,
 //! through the workspace's own Esc.
+use cad_geom::circle_points;
 use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
@@ -193,8 +194,8 @@ impl CentreDraft {
                 let t = turn.back(at);
                 let outside = |(vertex, d0, sweep): (Vec2, Vec2, f64)| !(in_sector(d0, sweep, t - vertex) || in_sector(-d0, sweep, t - vertex));
                 let holes_side = |(vertex, ..): (Vec2, Vec2, f64)| {
-                    let out = |[p, q]: [Vec2; 2]| (if p.dist(vertex) >= q.dist(vertex) { p } else { q } - vertex).normalized();
-                    out(one).zip(out(other)).is_none_or(|(u, v)| (t - vertex).dot(u + v) >= 0.0)
+                    let out = |radius: [Vec2; 2]| circle_points::ray_out(vertex, radius);
+                    out(one).zip(out(other)).is_none_or(|(u, v)| circle_points::opens_towards(vertex, u, v, t))
                 };
                 let other_side = if radii.0 && radii.1 { meet.is_some_and(|m| !holes_side(m)) } else { meet.is_some_and(outside) };
                 let kind = json!({"centre_angle": {"a": a, "b": b, "other_side": other_side}});
