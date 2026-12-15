@@ -3480,6 +3480,16 @@ fn body_centre(s: &Session, occ: u64) -> Vec3 {
         .center()
 }
 
+/// `key` as the index of a value or a motion link, counted from zero: left out or negative, 0.
+/// A fraction names nothing, so it is refused rather than cut to the whole number below it.
+fn whole_index(p: &Value, key: &str, cmd: &str) -> Result<usize> {
+    let n = num(p, key).unwrap_or(0.0);
+    if n > 0.0 && n.fract() != 0.0 {
+        return Err(bad(cmd, format!("`{key}` must be a whole number")));
+    }
+    Ok(n.max(0.0) as usize)
+}
+
 /// `joint.motion_link`: one value of joint `b` follows one of joint `a`, as `ratio` times it
 /// plus `offset`, both given in the units the joints show (degrees, mm). Two joints that one
 /// flexible occurrence has from its linked design are refused: that design says how they move
@@ -3491,7 +3501,7 @@ fn motion_link(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "link two different joints"));
     }
     let ratio = num(p, "ratio").ok_or_else(|| bad(cmd, "`ratio` must be a number"))?;
-    let (ia, ib) = (num(p, "ia").unwrap_or(0.0).max(0.0) as usize, num(p, "ib").unwrap_or(0.0).max(0.0) as usize);
+    let (ia, ib) = (whole_index(p, "ia", cmd)?, whole_index(p, "ib", cmd)?);
     let dofs = |id: u64| s.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.kind.dofs().len()).unwrap_or(0);
     if ia >= dofs(a) || ib >= dofs(b) {
         return Err(bad(cmd, "the linked joints need moving values at those indices"));
@@ -3894,7 +3904,7 @@ fn limits(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(why) = super::component_link::linked_joint_refusal(s, id, super::component_link::LinkedJointAsk::Change) {
         return Err(bad(cmd, why));
     }
-    let i = num(p, "index").unwrap_or(0.0).max(0.0) as usize;
+    let i = whole_index(p, "index", cmd)?;
     let kind = s.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.kind).ok_or_else(|| bad(cmd, "joint"))?;
     if i >= kind.dofs().len() {
         return Err(bad(cmd, "no such value"));
@@ -4609,8 +4619,8 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
             DeleteJointResult { deleted: JointDeleted::Origin { deleted_origin: name.to_string(), joints: used }, param_warnings: Vec::new() },
         );
     }
-    if let Some(i) = num(p, "link") {
-        let i = i.max(0.0) as usize;
+    if num(p, "link").is_some() {
+        let i = whole_index(p, "link", cmd)?;
         let Some((a, b)) = s.doc.assembly.links.get(i).map(|link| (link.a, link.b)) else { return Err(bad(cmd, "no such motion link")) };
         if let Some(why) = super::component_link::linked_coupling_refusal(s, a, b) {
             return Err(bad(cmd, why));
