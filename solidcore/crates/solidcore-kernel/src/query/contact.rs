@@ -801,8 +801,9 @@ fn penetration_decided(lower: f64, upper: f64, tol: f64) -> bool {
 }
 
 /// Bracket the greatest clearance to the other body's boundary reached by a point of
-/// either boundary inside the other body. Zero means no penetration. A point on a
-/// trimmed face proves a lower bound. The upper bound covers its whole surface piece:
+/// either boundary strictly inside the other body. This depth is zero when their
+/// boundaries coincide, even if they share material. A point on a trimmed face
+/// proves a lower bound. The upper bound covers its whole surface piece:
 /// signed distance is 1-Lipschitz, and the Bézier hull encloses every point of the piece.
 ///
 /// The bracket is refined until it is entirely below the contact tolerance, or above it
