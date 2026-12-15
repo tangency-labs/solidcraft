@@ -101,14 +101,29 @@ fn evaluate(q: &Implicit, x: Dv) -> Option<(Di, Dv, Di)> {
             let v = x.sub(Dv::constant(centre));
             let a = Dv::constant(axis);
             let along = v.dot(a);
-            let g = v.dot(v) + Di::constant(major * major - minor * minor);
-            let rr4 = Di::constant(4.0 * major * major);
+            // products of the radii round: taken as intervals, not as rounded points
+            let (major, minor) = (Di::constant(major), Di::constant(minor));
+            let g = v.dot(v) + (major * major - minor * minor);
+            let rr4 = two * two * major * major;
             let radial = v.sub(a.scale(along));
             let f = g * g - rr4 * (v.dot(v) - along * along);
             let gradient = v.scale(two * two * g).sub(radial.scale(two * rr4));
             Some((f, gradient, Di::constant(1.0)))
         }
         Implicit::Plane { .. } => None,
+    }
+}
+
+/// [`evaluate`], and for a plane its height `n.(x − o)` over it with its normal as stored
+/// (not unit: the height is zero on the plane whatever its length), for [`meet`]'s
+/// equations: a plane beside a torus, or with one at a corner, is met as a quadric is.
+fn evaluate_or_plane(q: &Implicit, x: Dv) -> Option<(Di, Dv, Di)> {
+    match *q {
+        Implicit::Plane { origin, normal } => {
+            let n = Dv::constant(normal);
+            Some((x.sub(Dv::constant(origin)).dot(n), n, Di::constant(1.0)))
+        }
+        _ => evaluate(q, x),
     }
 }
 
@@ -659,8 +674,8 @@ impl Section {
 
     fn equations(self, a: &Implicit, b: &Implicit, d: Dv) -> Option<([Di; 3], [Dv; 3])> {
         let x = self.point.add(d);
-        let (fa, ga, _) = evaluate(a, x)?;
-        let (fb, gb, _) = evaluate(b, x)?;
+        let (fa, ga, _) = evaluate_or_plane(a, x)?;
+        let (fb, gb, _) = evaluate_or_plane(b, x)?;
         Some((
             [fa, fb, self.normal.dot(d) - self.height],
             [ga, gb, self.normal],
@@ -742,7 +757,8 @@ pub(super) fn meet(
     };
     let d = enclosed(root);
     let x = over.point.add(d);
-    let (Some((_, ga, ra)), Some((_, gb, rb))) = (evaluate(a, x), evaluate(b, x)) else {
+    let (Some((_, ga, ra)), Some((_, gb, rb))) = (evaluate_or_plane(a, x), evaluate_or_plane(b, x))
+    else {
         return Ok(None);
     };
     if !(ra.v.lo >= 0.0 && rb.v.lo >= 0.0) {
