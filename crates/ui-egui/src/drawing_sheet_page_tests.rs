@@ -2230,21 +2230,27 @@ fn block_and_torus() -> (Harness, (f32, f32), (f32, f32), (f32, f32)) {
     (h, top, corner, ring_top)
 }
 
-/// One outline of a torus has no size a drawing dimension reads off it, and no second line pairs
-/// with it: a click on it ends there, with the reason in the status bar, rather than refuse it as no
-/// cylinder (#24658), wait for a second line that can never make a dimension, or place what was
-/// picked before. With an edge picked first, the edge stays picked and the next click places its
-/// length; with a rounded corner's outline first, the reason shows, not the wait for a second line.
+/// One outline of a torus reads the radius of its tube (#32589): a click on it picks it, as a
+/// sphere's, and the next click places R8 for the ring with a tube of radius 8, seen square to its
+/// axis. No second line pairs with it: after an edge, or after a rounded corner's outline, the
+/// click on it is refused with the reason, the first pick stays, nothing is placed, and with an
+/// edge first the next click places the edge's length. Before, the outline was refused alone too,
+/// as having no size (#24658).
 #[test]
-fn dimension_tool_refuses_a_torus_outline_saying_why() {
+fn dimension_tool_reads_a_torus_outline_as_its_tube_radius() {
     use crate::drawing_workspace::dimension::picked_shapes;
-    let no_size = || Some(tr!("ui.drawing_dimension_tool.outline_no_size").to_owned());
+    let refused = || Some(tr!("ui.drawing_dimension_tool.measures_nothing").to_owned());
     let dims = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    let ids = |h: &Harness| -> Vec<u64> { h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect() };
     // Alone.
     let (mut h, _, _, ring_top) = block_and_torus();
+    let before = ids(&h);
     click_paper(&mut h, ring_top.0, ring_top.1);
-    assert!(picked_shapes(&h.app).is_empty(), "the outline isn't picked");
-    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), no_size());
+    assert_eq!(picked_shapes(&h.app).len(), 1, "the outline is picked");
+    click_paper(&mut h, ring_top.0, ring_top.1 + 12.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["torus"].is_object(), "the next click places the tube's radius: {read}");
+    assert!((read["value"].as_f64().unwrap() - 8.0).abs() < 1e-9, "{read}");
     // After an edge.
     let (mut h, top, _, ring_top) = block_and_torus();
     let before = dims(&h);
@@ -2252,10 +2258,10 @@ fn dimension_tool_refuses_a_torus_outline_saying_why() {
     click_paper(&mut h, ring_top.0, ring_top.1);
     assert_eq!(picked_shapes(&h.app).len(), 1, "the edge stays picked");
     assert_eq!(dims(&h), before, "the torus click places nothing");
-    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), no_size());
-    let ids: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), refused());
+    let before = ids(&h);
     click_paper(&mut h, top.0, top.1 + 12.0);
-    let read = added_dimension(&mut h, &ids);
+    let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["length"].is_object(), "the next click places the edge's length: {read}");
     // After a rounded corner's outline.
     let (mut h, _, corner, ring_top) = block_and_torus();
@@ -2265,7 +2271,6 @@ fn dimension_tool_refuses_a_torus_outline_saying_why() {
     click_paper(&mut h, ring_top.0, ring_top.1);
     assert_eq!(picked_shapes(&h.app).len(), 1);
     assert_eq!(dims(&h), before);
-    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), no_size());
 }
 
 /// A cone's or a sphere's outline picked after an edge makes no dimension with it: the second pick
@@ -2391,6 +2396,57 @@ fn dimension_tool_places_a_cylinders_diameter_between_its_ends() {
     assert!(read["record"]["kind"]["cylinder"].is_object(), "{read}");
     assert_eq!(read["text"], "Ø12.00", "{read}");
     assert!(read["record"]["between_mm"].is_number(), "its line lies across the rod: {read}");
+}
+
+/// Half a cone, cut along its axis with its upper outline left: the engine refuses to dimension it
+/// ("isn't a whole cone in this view"), whatever the pointer is over. The outline is at y = 180.75.
+fn half_cone_dimensioning() -> Harness {
+    let cone =
+        ("solid.cone", json!({"radius": 6, "top_radius": 3, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Cone", "operation": "new"}));
+    let cut = ("solid.box", json!({"corner": [-5, -10, -10], "length": 110, "width": 20, "height": 10, "operation": "cut"}));
+    side_on_dimensioning(&[cone, cut], &[(140.0, 180.75)])
+}
+
+/// A placement the engine refuses is said before the click, in the engine's words without the
+/// command's name, rather than showing nothing (#20181): the half cone's outline picked, the pointer
+/// over the view, and a click adds nothing.
+#[test]
+fn dimension_tool_says_why_it_cannot_place_before_the_click() {
+    use crate::drawing_workspace::dimension::refusal;
+    let mut h = half_cone_dimensioning();
+    let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    click_paper(&mut h, 140.0, 180.75);
+    h.step(&json!({"move": on_screen(100.0, 190.0)})).unwrap();
+    h.frames(2);
+    let why = refusal(&h.app).map(str::to_owned).unwrap_or_default();
+    assert!(why.contains("isn't a whole cone in this view") && !why.contains("drawing.dimension.add"), "{why:?}");
+    click_paper(&mut h, 100.0, 190.0);
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before, "nothing is placed");
+}
+
+/// Where the engine won't place the dimension, Enter does what a click does: it adds nothing, keeps
+/// the picks and says why in the engine's words (#20181). The half cone's outline, the pointer
+/// over the view.
+#[test]
+fn dimension_tool_enter_where_it_cannot_place_adds_nothing_and_says_why() {
+    use crate::drawing_workspace::dimension::{picked_shapes, refusal};
+    let mut h = half_cone_dimensioning();
+    let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    click_paper(&mut h, 140.0, 180.75);
+    h.step(&json!({"move": on_screen(100.0, 190.0)})).unwrap();
+    h.frames(2);
+    assert!(refusal(&h.app).is_some(), "the panel already says why");
+    // The status bar is cleared first, so the reason below is the one Enter gives.
+    h.app.status = None;
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before, "nothing is placed");
+    assert_eq!(picked_shapes(&h.app).len(), 1, "the pick stays");
+    let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
+    assert!(status.contains("isn't a whole cone in this view"), "{status}");
+    // The message log holds the reason once: `run` reports it, and nothing writes it again.
+    let logged: u32 = h.app.messages.iter().filter(|m| m.text.contains("isn't a whole cone in this view")).map(|m| m.count).sum();
+    assert_eq!(logged, 1, "the reason is logged once");
 }
 
 /// Esc drops the tool's picks first and keeps the tool, as in a sketch; the next Esc leaves it.

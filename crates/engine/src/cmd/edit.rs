@@ -269,7 +269,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         "group: folder id → group, name, parent, features, joints; or feature: id|name → type, definition (the fields timeline.edit's set changes, with their current values; \
          a fillet's and a chamfer's always give tangent_chain), pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
          as the design file stores them and timeline.export_script writes them; left out when it stores none), \
-         inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning",
+         inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning, \
+         report? (what the last build counted, for features that keep it: Living Hinge's slots to band_width_mm)",
     ),
     CommandSpec::new("select.set", "Select", crate::checked!("select.set", select_set)).any_part().icon("select")
         .noundo()
@@ -774,6 +775,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     s.pin_body_names();
     let feature_bodies: Vec<(u64, Vec<String>)> =
         s.doc.features.iter().filter(|f| !f.body_names.is_empty()).map(|f| (f.id, f.body_names.clone())).collect();
+    let inputs: Vec<(u64, Vec<String>)> = s.doc.features.iter().map(|f| (f.id, f.param_names.clone())).collect();
     let mut removed_capture_joints = std::collections::BTreeSet::new();
     for &id in &ids {
         if let Some(f) = s.doc.feature(id)
@@ -792,6 +794,8 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let gone_ids: std::collections::BTreeSet<u64> = gone.iter().copied().collect();
+    let gone_inputs: Vec<String> = inputs.into_iter().filter(|(id, _)| gone_ids.contains(id)).flat_map(|(_, names)| names).collect();
+    s.doc_mut().forget_input_marks(&gone_inputs);
     let deleted_bodies: std::collections::BTreeSet<String> =
         feature_bodies.into_iter().filter(|(id, _)| gone_ids.contains(id)).flat_map(|(_, names)| names).filter(|name| !name.is_empty()).collect();
     if !deleted_bodies.is_empty() {
@@ -1900,6 +1904,15 @@ fn heavy_fields(kind: &FeatureKind) -> &'static [(&'static str, &'static str)] {
     }
 }
 
+/// The report a feature keeps of its last build, as `timeline.inspect`'s `report`; `None` for
+/// kinds that keep none.
+fn feature_report(s: &Session, kind: &FeatureKind, id: u64) -> Option<Value> {
+    match kind {
+        FeatureKind::LivingHinge { .. } => super::living_hinge::report(s, id).map(Value::Object),
+        _ => None,
+    }
+}
+
 fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.inspect";
     if p.get("group").is_some() {
@@ -1982,6 +1995,7 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
         error_code: r.and_then(|r| r.error_code.as_ref()).map(Into::into),
         warning: r.and_then(|r| r.warning.clone()),
         note: r.and_then(solidcraft_doc::FeatureResult::info_note),
+        report: feature_report(s, &f.kind, id),
     };
     reply(cmd, TimelineInspectResult { inspected: Inspected::Feature(Box::new(info)), param_warnings: Vec::new() })
 }
@@ -4369,6 +4383,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::features_more::COMMANDS)
         .chain(super::dogbone::COMMANDS)
         .chain(super::cell_grid::COMMANDS)
+        .chain(super::living_hinge::COMMANDS)
         .chain(super::tab_slot::COMMANDS)
         .chain(super::shaft_spline::COMMANDS)
         .chain(super::vertex_chamfer::COMMANDS)

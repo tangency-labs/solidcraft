@@ -525,6 +525,8 @@ fn pieces(
             let diameter = resolved.label == Some(LabelKind::SphericalDiameter);
             Some(vec![radial(centre, [start, mid, end], diameter, offset, place, text())?])
         }
+        // The tube's circle on the view, as an arc's radius.
+        (DimensionKind::Torus { .. }, &[centre, start, mid, end]) => Some(vec![radial(centre, [start, mid, end], false, offset, place, text())?]),
         (DimensionKind::Cylinder { .. }, &[a0, a1, b0, b1]) => dimension
             .between_mm
             .and_then(|at| between([a0, a1], [b0, b1], LinearDirection::Aligned, at, place, text()))
@@ -719,7 +721,7 @@ fn dragged_by_offset(
             })
         }
         // Its text is the offset past the rim, towards its place.
-        (DimensionKind::Radial { .. } | DimensionKind::Sphere { .. }, &[centre, start, _, _], _) => Ok(match drag {
+        (DimensionKind::Radial { .. } | DimensionKind::Sphere { .. } | DimensionKind::Torus { .. }, &[centre, start, _, _], _) => Ok(match drag {
             Drag::Text(p) => (p.dist(centre) - centre.dist(start), TextPlace::At([p.x, p.y])),
             Drag::Line(p) => (offset, TextPlace::At([p.x, p.y])),
         }),
