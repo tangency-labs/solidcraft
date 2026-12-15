@@ -1355,3 +1355,31 @@ fn floating_section_eye_restores_only_the_visible_planes_and_close_dismisses_it(
     click(&mut h, "eye:Analysis");
     assert_eq!(only_cut(&h), cut);
 }
+
+#[test]
+fn floating_section_eye_follows_undo_and_redo_but_a_browser_hide_dismisses_it() {
+    let mut h = box_in_view();
+    h.app.run("inspect.section", json!({"plane":"XY","offset":5})).unwrap();
+    h.frames(3);
+    let cut = only_cut(&h);
+    let eye = "viewport_status:Section:inspect.section:icon";
+    click(&mut h, eye);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!(only_cut(&h), cut);
+    h.app.run("edit.redo", json!({})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.section.is_empty());
+    click(&mut h, eye);
+    assert_eq!(only_cut(&h), cut);
+    // Undoing Show also brings the return control back.
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.section.is_empty());
+    assert!(crate::scenario::handle_at(eye).is_some());
+    click(&mut h, "eye:Analysis");
+    assert_eq!(only_cut(&h), cut);
+    click(&mut h, "eye:Analysis");
+    assert!(h.app.session.section.is_empty());
+    assert!(crate::scenario::handle_at(eye).is_none());
+}

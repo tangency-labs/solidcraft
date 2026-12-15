@@ -246,6 +246,9 @@ pub fn viewport_status_item(ui: &mut Ui, item: &StatusItem, state: &mut StatusPr
                     let label = visibility_label(visible);
                     state.focus_ids.push(eye.id);
                     eye.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
+                    if eye.has_focus() {
+                        ui.painter().circle_stroke(disc_rect.center(), disc_rect.width() / 2.0 + t.space_2, ui.visuals().selection.stroke);
+                    }
                     if eye.clicked() {
                         action = Some(StatusAction::ToggleVisibility(item.id.clone()));
                     }

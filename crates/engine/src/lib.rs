@@ -1075,6 +1075,8 @@ pub struct SectionState {
     pub hidden: Vec<SectionPlane>,
     pub hatch: bool,
     pub folder: Option<Vec<u64>>,
+    /// Whether the hidden folder has a return control in the viewport.
+    pub paused: bool,
     /// Slice thickness by plane id ([`Session::section_slices`]).
     pub slices: std::collections::BTreeMap<u64, f64>,
 }
@@ -1828,6 +1830,9 @@ pub struct Session {
     /// The Analysis folder hidden with its eye (`inspect.section`'s `folder: false`): the hidden
     /// planes that come back when it is shown (none: the folder is shown).
     pub section_folder: Option<Vec<u64>>,
+    /// Set by the floating eye after it hides the folder. Keep this with the cut
+    /// through Undo, Redo and view switches. A Browser hide leaves it false.
+    pub section_paused: bool,
     /// Whether the section's cut faces are hatched (`inspect.section`'s `hatch`; on by default).
     pub section_hatch: bool,
     /// The section's slices, by plane id: such a plane hides both sides and keeps only a slab
@@ -2115,6 +2120,7 @@ impl Session {
             hidden: self.section_hidden.clone(),
             hatch: self.section_hatch,
             folder: self.section_folder.clone(),
+            paused: self.section_paused,
             slices: self.section_slices.clone(),
         }
     }
@@ -2126,6 +2132,7 @@ impl Session {
 
     pub fn set_section_state(&mut self, state: SectionState) {
         let was_on = !self.section.is_empty();
+        self.section_paused = state.paused;
         (self.section, self.section_hidden, self.section_hatch, self.section_folder, self.section_slices) =
             (state.planes, state.hidden, state.hatch, state.folder, state.slices);
         self.status_slot(crate::status_items::StatusId::Section, !self.section.is_empty());
@@ -2344,7 +2351,8 @@ impl Session {
         self.surface_types = state.surface_types;
         // Passive view swaps restore the complete cut without publishing a display edit or
         // changing the shared window's status ordering on every tile paint.
-        let SectionState { planes, hidden, hatch, folder, slices } = state.section;
+        let SectionState { planes, hidden, hatch, folder, paused, slices } = state.section;
+        self.section_paused = paused;
         (self.section, self.section_hidden, self.section_hatch, self.section_folder, self.section_slices) = (planes, hidden, hatch, folder, slices);
         self.analysis = state.analysis;
         // Requested analysis survives an edit; sampled world geometry does not.
@@ -2803,6 +2811,7 @@ impl Session {
             section: Vec::new(),
             section_hidden: Vec::new(),
             section_folder: None,
+            section_paused: false,
             section_slices: Default::default(),
             section_hatch: true,
             colored_components: None,
@@ -6515,6 +6524,7 @@ impl Session {
             section: Vec::new(),
             section_hidden: Vec::new(),
             section_folder: None,
+            section_paused: false,
             section_slices: Default::default(),
             section_hatch: true,
             colored_components: None,
@@ -6759,6 +6769,7 @@ impl Session {
             section: Vec::new(),
             section_hidden: Vec::new(),
             section_folder: None,
+            section_paused: false,
             section_slices: Default::default(),
             section_hatch: true,
             colored_components: None,

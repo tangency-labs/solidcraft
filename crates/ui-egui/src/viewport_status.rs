@@ -140,15 +140,12 @@ pub(crate) fn direction(value: [f64; 3]) -> String {
 // eye hid the folder. Closing the row or hiding the folder from the Browser stays final.
 fn effects(app: &SolveApp) -> Vec<Effect> {
     let mut items = app.session.status_items();
-    if let Some((uid, paused)) = &app.tree.paused_section
-        && *uid == app.session.uid
+    if app.session.section_paused
         && app.session.section.is_empty()
         && let Some(id) = app.session.section_folder.as_ref().and_then(|ids| ids.first())
         && let Some(plane) = app.session.section_hidden.iter().find(|p| p.id == *id)
     {
-        let mut effect = paused.clone();
-        effect.setting = StatusSetting::Section { origin_mm: plane.origin.into(), normal: plane.normal.into(), hatch: app.session.section_hatch };
-        items.push(effect);
+        items.push(Effect::section(plane, app.session.section_hatch));
     }
     items
 }
@@ -204,11 +201,9 @@ fn description(app: &SolveApp, effect: &Effect) -> Option<(Node, StatusControls)
 }
 
 fn clear(app: &mut SolveApp, effect: &Effect) {
-    if effect.id == StatusId::Section {
-        app.tree.paused_section = None;
-        if app.session.section.is_empty() {
-            return;
-        }
+    if effect.id == StatusId::Section && app.session.section.is_empty() {
+        app.session.section_paused = false;
+        return;
     }
     // Closing the section hides its planes (the Analysis folder's eye), keeping them in the
     // browser to show or edit again; the folder's menu turns the section off for good.
@@ -255,11 +250,6 @@ pub(crate) fn escape(app: &mut SolveApp, repeat: bool) -> bool {
 
 /// Reconcile before shortcut routing so a vanished native popup cannot own Escape invisibly.
 pub(crate) fn reconcile(app: &mut SolveApp, ctx: &egui::Context) {
-    if app.session.section_folder.as_ref().is_none_or(Vec::is_empty)
-        || app.tree.paused_section.as_ref().is_some_and(|(uid, _)| *uid != app.session.uid)
-    {
-        app.tree.paused_section = None;
-    }
     app.viewport_status.reconcile_session(ctx, app.session.uid);
     // A visible native field must retain focus through a completed input frame before
     // consuming the request; hidden Area measurement is not a focus acknowledgement.
@@ -425,11 +415,11 @@ pub(crate) fn dispatch(app: &mut SolveApp, actions: Vec<StatusAction>) {
         let effects: Vec<_> = effects(app).into_iter().filter(|effect| presentation(app, effect).is_some()).collect();
         match action {
             StatusAction::ToggleVisibility(id) => {
-                if let Some(section) = effects.iter().find(|e| e.id == StatusId::Section && identity(e) == id) {
+                if effects.iter().any(|e| e.id == StatusId::Section && identity(e) == id) {
                     let show = app.session.section.is_empty();
                     match app.run("inspect.section", serde_json::json!({"folder": show})) {
                         Ok(_) => {
-                            app.tree.paused_section = (!show).then(|| (app.session.uid, section.clone()));
+                            app.session.section_paused = !show;
                             if app.viewport_status.open_key.as_ref() == Some(&id) {
                                 app.viewport_status.close_details();
                             }
