@@ -6043,7 +6043,7 @@ fn convert_blend_switches_fillet_and_chamfer_in_place_preserving_picks_expressio
 
     // Undo restores the original Fillet in one step.
     run(&mut s, "edit.undo", json!({}));
-    assert!(matches!(&s.doc.feature(blend_id).unwrap().kind, FeatureKind::Fillet { radius, .. } if *radius == Expr::from("edge_r")));
+    assert!(matches!(&s.doc.feature(blend_id).unwrap().kind, FeatureKind::Fillet { radius, .. } if radius.as_str() == "edge_r"));
     assert!((block_vol(&s) - fillet_vol).abs() < 1e-2);
 
     // Omitting `target` toggles Fillet -> Chamfer -> Fillet.
