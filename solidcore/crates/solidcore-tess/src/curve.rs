@@ -14,8 +14,9 @@ use crate::vec::VecExt as _;
 use crate::{MeshTolerance, Result, TessError};
 
 /// Points of one B-rep edge over its interval, in its vertex order. The ends use the B-rep
-/// vertices so edges that share a vertex still meet there. Only the edge's own curve and the
-/// requested tolerance determine where to put interior points.
+/// vertices so edges that share a vertex still meet there. Interior points follow the edge's
+/// curve. As for display plans, `size` sets a floor on the chord tolerance, and the sampler's
+/// depth and point limits bound the work. The points are for drawing the edge.
 ///
 /// # Errors
 ///
