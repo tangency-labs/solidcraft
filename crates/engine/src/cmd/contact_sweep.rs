@@ -953,16 +953,17 @@ impl ContactGeometry {
     }
 
     /// Exact shared volume between the checked body pairs belonging to members `a` and `b`,
-    /// placed as in `doc`, or why it was not worked out. Only bodies whose boxes overlap are
-    /// intersected, at most `booleans` of them.
-    pub(super) fn shared_volume(
+    /// placed as in `doc`, or the structured reason it was not worked out (the cap running out or
+    /// a kernel error, naming the two bodies). Only bodies whose boxes overlap are intersected, at
+    /// most `booleans` of them.
+    pub(super) fn shared_volume_checked(
         &self,
         doc: &Document,
         a: &MemberKey,
         b: &MemberKey,
         booleans: &mut usize,
         max_booleans: usize,
-    ) -> std::result::Result<f64, String> {
+    ) -> std::result::Result<f64, SharedVolumeError> {
         let target = member_pair(a, b);
         let mut total = 0.0;
         for (ia, ib, ma, mb) in &self.pairs {
@@ -980,8 +981,9 @@ impl ContactGeometry {
             {
                 continue;
             }
-            *booleans = booleans.checked_sub(1).ok_or_else(|| format!("the check's {max_booleans} body intersections ran out"))?;
-            let failed = |e: &dyn std::fmt::Display| format!("the intersection of {} and {} could not be made ({e})", ba.name, bb.name);
+            let pair_names = || [ba.name.clone(), bb.name.clone()];
+            *booleans = booleans.checked_sub(1).ok_or_else(|| SharedVolumeError::Cap { max: max_booleans, bodies: pair_names() })?;
+            let failed = |e: &dyn std::fmt::Display| SharedVolumeError::Kernel { bodies: pair_names(), message: e.to_string() };
             let (pa, pb) = (
                 solidcraft_kernel::transform_matrix(&ba.body, fa).map_err(|e| failed(&e))?,
                 solidcraft_kernel::transform_matrix(&bb.body, fb).map_err(|e| failed(&e))?,
@@ -996,6 +998,20 @@ impl ContactGeometry {
             }
         }
         Ok(total)
+    }
+
+    /// Exact shared volume between the checked body pairs belonging to members `a` and `b`,
+    /// placed as in `doc`, or why it was not worked out. Only bodies whose boxes overlap are
+    /// intersected, at most `booleans` of them.
+    pub(super) fn shared_volume(
+        &self,
+        doc: &Document,
+        a: &MemberKey,
+        b: &MemberKey,
+        booleans: &mut usize,
+        max_booleans: usize,
+    ) -> std::result::Result<f64, String> {
+        self.shared_volume_checked(doc, a, b, booleans, max_booleans).map_err(|e| e.to_string())
     }
 
     /// How deep the bodies of pair `i` pass into each other as `placed`, when more than a touch. A
@@ -1054,6 +1070,23 @@ impl ContactGeometry {
             m.insert((*a, *b), (*fa, *fb, depth));
         }
         Ok(depth)
+    }
+}
+
+/// Why [`ContactGeometry::shared_volume_checked`] could not work out two bodies' shared volume.
+pub(super) enum SharedVolumeError {
+    /// The cap of `max` body intersections ran out before intersecting `bodies`.
+    Cap { max: usize, bodies: [String; 2] },
+    /// The kernel could not transform, intersect or measure `bodies`.
+    Kernel { bodies: [String; 2], message: String },
+}
+
+impl std::fmt::Display for SharedVolumeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cap { max, .. } => write!(f, "the check's {max} body intersections ran out"),
+            Self::Kernel { bodies: [a, b], message } => write!(f, "the intersection of {a} and {b} could not be made ({message})"),
+        }
     }
 }
 
