@@ -1183,13 +1183,15 @@ pub struct OffsetPlaneParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneAtAngleParams {
-    /// The plane to turn. Omitted with a body edge as `axis`: a flat face that meets the edge, so
-    /// the plane goes through the edge and `angle` is measured from that face (#20233). Omitted with
-    /// a sketch line as `axis`: the plane goes through the line, square to its sketch at 0 (#17274).
+    /// The plane to turn. Omit for an origin, construction or `{origin, dir}` axis to turn XY
+    /// brought onto the current axis (XZ when the sine of the angle to vertical is at most 1e-6).
+    /// This always goes through the axis and excludes `direction_only`. A straight edge needs an
+    /// adjacent flat face along it to measure `angle` from (#20233). A 2D sketch line alone gives
+    /// a plane through the line, square to its sketch at 0° (#17274).
     #[serde(default)]
     pub base: Option<PlaneOrFace>,
     /// The axis it turns about. A picked edge's or face's axis points the way its largest
-    /// component is positive. A sketch line `{sketch, curve}` only with no `base`.
+    /// component is positive. A sketch line `{sketch, curve}` needs `base` if the sketch is 3D.
     pub axis: PlaneAxis,
     /// How far to turn, counterclockwise looking back along `axis`'s direction.
     pub angle: AngleExpr,
@@ -1203,7 +1205,7 @@ pub struct PlaneAtAngleParams {
     pub pivot: Option<GeoRefParam>,
     /// Bring `base` onto the axis first (moved along its normal, tilted when the axis is not
     /// parallel to it), so the plane goes through the whole axis even when it is off the base.
-    /// Not with `direction_only`. Default false: `base` turns about the axis where it is.
+    /// Not with `direction_only`. With an explicit `base`, default false: turn it where it is.
     #[serde(default)]
     pub through_axis: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
