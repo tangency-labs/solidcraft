@@ -1898,6 +1898,7 @@ fn pairs_the_budget_left_are_checked_next_time() {
     let budget = json!({"budget_s": 1e-12});
     let cut = now(&mut s, &budget);
     assert_eq!((&cut["pairs_not_checked"], &cut["budget_exceeded"]), (&json!(3), &json!(true)), "{cut}");
+    assert_eq!(cut["pairs_intersected"], 0, "{cut}");
     assert_eq!(kept(&s), 0, "no contact finished");
 
     // The cylinders' boxes overlap, but the center distance sqrt(9² + 9²) exceeds their combined radii of 10 mm.
@@ -1907,7 +1908,7 @@ fn pairs_the_budget_left_are_checked_next_time() {
     let (cut, spent) = cost(&mut s, &budget);
     assert_eq!((&cut["pairs_not_checked"], &cut["budget_exceeded"]), (&json!(2), &json!(true)), "{cut}");
     assert_eq!(cut["pairs_cleared"], 1, "{cut}");
-    assert_eq!(spent, (2, 2));
+    assert_eq!(spent, (2, 0));
     assert_eq!(kept(&s), 1, "only the cleared pair");
     // The two pairs the budget left are tested and intersected, the cleared one is not.
     let (cold, warm) = same_twice(&mut s, &json!({}));
