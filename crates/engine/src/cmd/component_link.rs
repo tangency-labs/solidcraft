@@ -20,6 +20,7 @@ use std::sync::Mutex;
 
 use serde_json::{Value, json};
 use solidcraft_doc::config::RowKey;
+use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::{DesignLink, Document, FeatureKind, LinkedBodyProperties, MeshData, UserMaterial};
 
 use super::CommandSpec;
@@ -4323,7 +4324,7 @@ fn inherit_body_groups(
                 Some(id) => id,
                 None => {
                     let d = s.doc_mut();
-                    let id = d.allocate_id()?;
+                    let id = d.new_object_id()?;
                     d.browser_groups.push(solidcraft_doc::BrowserGroup {
                         id,
                         name: part.clone(),
@@ -6388,6 +6389,8 @@ struct TieNumberedJointSide {
     tie_numbered: bool,
     before: Option<solidcraft_doc::Mat>,
     before_radius: Option<f64>,
+    /// Whether a circle side's rim met the face its `end` names before the update.
+    before_end_kept: Option<bool>,
 }
 
 /// Snapshot every joint side on occurrences of `comp` that references a positional tie-numbered
@@ -6426,7 +6429,17 @@ fn snapshot_linked_joints_in(
             if let Some((face_name, tie_numbered)) = linked_face(side) {
                 let before = solidcraft_doc::joints::resolve_origin(&s.doc, &st, side).ok();
                 let before_radius = solidcraft_doc::joints::named_round_radius(&s.doc, &st, side);
-                out.push(TieNumberedJointSide { joint_id: j.id, joint_name: j.name.clone(), is_a, face_name, tie_numbered, before, before_radius });
+                let before_end_kept = solidcraft_doc::joints::named_end_kept(&s.doc, &st, side);
+                out.push(TieNumberedJointSide {
+                    joint_id: j.id,
+                    joint_name: j.name.clone(),
+                    is_a,
+                    face_name,
+                    tie_numbered,
+                    before,
+                    before_radius,
+                    before_end_kept,
+                });
             }
         }
     }
@@ -6451,7 +6464,9 @@ fn tie_numbered_origin_references(s: &Session, index: Option<&OccurrenceComponen
 /// Warnings for joints that still resolve through a linked face after `component.update_links`:
 /// positional tie-numbered faces always warn (reporting shift/tilt), while hashed `link:<digest>`
 /// faces warn when the named face tilted, changed radius or stopped being round (the linked
-/// design may have given that name to another face).
+/// design may have given that name to another face), or when a circle side moved because its rim
+/// no longer meets the face its end names (it then takes the rim nearer its pick, which can be
+/// another edge of the hole).
 fn tie_numbered_joint_warnings(s: &Session, cname: &str, sides: &[TieNumberedJointSide]) -> Vec<String> {
     let st = s.model.state();
     let mut out = Vec::new();
@@ -6471,6 +6486,15 @@ fn tie_numbered_joint_warnings(s: &Session, cname: &str, sides: &[TieNumberedJoi
                 _ => {}
             }
             let (dist, deg) = entry.before.map_or((0.0, 0.0), |before| frame_deviation(&before, &after));
+            // The face across the rim the joint was on is gone (a boss the hole went through was
+            // removed, say): the joint moved to the rim nearer its pick, the same hole's other
+            // edge or one at another height, unsaid.
+            if entry.before_end_kept == Some(true) && dist > 1e-3 && solidcraft_doc::joints::named_end_kept(&s.doc, &st, side) == Some(false) {
+                out.push(format!(
+                    "joint {} moved by {dist:.2} mm to another rim of linked face `{}` of {cname}: the face across the rim it was on is gone; pick its edge again",
+                    entry.joint_name, entry.face_name
+                ));
+            }
             if deg > 1.0 {
                 changes.push(format!("tilted by {deg:.1}°"));
             }
@@ -7446,11 +7470,11 @@ fn match_relink_bodies(old: &[(String, String)], new: &[(String, String)]) -> st
 }
 
 /// The deepest timeline folder spanning the insertion slot between `slot - 1` and `slot`.
-fn timeline_group_at_slot(doc: &Document, slot: usize) -> Option<u64> {
+fn timeline_group_at_slot(doc: &Document, slot: usize) -> Option<ObjectId> {
     let before = doc.features.get(slot.checked_sub(1)?)?.id;
     let after = doc.features.get(slot)?.id;
     let direct = |feature| doc.timeline_groups.iter().find(|group| group.features.contains(&feature)).map(|group| group.id);
-    let parents: std::collections::BTreeMap<u64, Option<u64>> = doc.timeline_groups.iter().map(|group| (group.id, group.parent)).collect();
+    let parents: std::collections::BTreeMap<ObjectId, Option<ObjectId>> = doc.timeline_groups.iter().map(|group| (group.id, group.parent)).collect();
     let mut before_ancestors = std::collections::BTreeSet::new();
     let mut current = direct(before);
     let mut steps = 0usize;
