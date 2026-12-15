@@ -1163,7 +1163,7 @@ pub struct MembersClosest {
 
 /// The single-edge point member query without whole-body topology objects or edits.
 /// Uses the same trimmed curve, owner tolerance, solve tolerance and minimum search as
-/// the topology solver's PointEdge local solve.
+/// the topology solver's `PointEdge` local solve.
 pub fn point_to_edge_members(
     k: &Kernel,
     brep: &Brep,
@@ -1195,10 +1195,7 @@ pub fn point_to_edge_members(
     // Shape::new includes an edge's vertices. They need not lie exactly on its
     // curve (the B-rep permits a vertex/curve gap), so retain their witnesses too.
     let mut best = None;
-    for vertex in crate::topology::edge::vertices(brep, id, None)?
-        .into_iter()
-        .flatten()
-    {
+    for vertex in edge::vertices(brep, id, None)?.into_iter().flatten() {
         let witness = crate::topology::vertex::point(brep, vertex)?;
         let distance = crate::math::det::sqrt((point - witness).length_squared());
         if best.is_none_or(|(d, _)| distance < d) {
