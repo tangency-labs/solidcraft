@@ -1,6 +1,7 @@
 //! Form mode's card: the shared options card (`sketch_palette`) Sketch and Assemble mode use,
 //! with the Form's rows in it.
 use super::*;
+use crate::i18n::LocaleNames as _;
 use crate::ui_kit;
 use solidcraft_ui_kit::BackingTooltipExt as _;
 
