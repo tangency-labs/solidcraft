@@ -1504,6 +1504,8 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 if *stitch {
                     p.insert("stitch".into(), json!(true));
                 }
+            } else if let Some(plane) = extra.get("plane").filter(|_| items(inputs, 1).is_empty()) {
+                p.insert("plane".into(), plane.clone());
             } else {
                 need_trim(1, msg!("ui.trim_select_tool"))?;
                 let picks = items(inputs, 1);
@@ -1567,7 +1569,11 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         Surf::Midsurface(o) => crate::dialogs_midsurface::command(o, inputs)?,
         Surf::SplitFace => {
             need(0, "the faces to split")?;
-            need(1, "the splitting tool")?;
+            // A fixed plane Edit Feature kept stands until something else is picked.
+            let saved = extra.get("plane").filter(|_| items(inputs, 1).is_empty());
+            if saved.is_none() {
+                need(1, "the splitting tool")?;
+            }
             let faces: Vec<Value> = items(inputs, 0).face_points().into_iter().map(pt).collect();
             let body = items(inputs, 0).iter().find_map(|x| if let Sel::Face { body, .. } = x { Some(body.clone()) } else { None });
             let mut p = json!({"faces": faces, "body": body});
@@ -1580,10 +1586,13 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                         p["loops"] = json!(true);
                     }
                 }
-                None => {
-                    let (key, t) = tool(app, items(inputs, 1).first())?;
-                    p[key] = t;
-                }
+                None => match saved {
+                    Some(plane) => p["plane"] = plane.clone(),
+                    None => {
+                        let (key, t) = tool(app, items(inputs, 1).first())?;
+                        p[key] = t;
+                    }
+                },
             }
             ("solid.split_face", p)
         }
@@ -1592,9 +1601,11 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
     if let Value::Object(m) = &mut p {
         // A ruled surface's kept direction is used above, or dropped with its mode.
         // The Component name goes with New Component only (`dialogs_new_component::apply`).
-        for (k, v) in
-            extra.iter().filter(|(k, _)| !(cmd == "surface.ruled" && k.as_str() == "direction") && k.as_str() != crate::dialogs_new_component::NAME)
-        {
+        // A kept plane is sent above, and only while nothing else is picked in its place.
+        let replaced = |k: &str| k == "plane" && matches!(cmd, "solid.split_face" | "surface.trim");
+        for (k, v) in extra.iter().filter(|(k, _)| {
+            !(cmd == "surface.ruled" && k.as_str() == "direction") && k.as_str() != crate::dialogs_new_component::NAME && !replaced(k)
+        }) {
             m.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
@@ -1985,6 +1996,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             // kept as stored.
             let to_pick = match up_to {
                 Some(ExtendTo::Face(t)) => crate::dialogs::face_sel_on(s, Some(t.body.as_ref()), t.point.0),
+                // A fixed plane is kept below, not swapped for the face nearest its origin.
+                Some(ExtendTo::Plane(PlaneRef::Custom { .. })) => None,
                 Some(ExtendTo::Plane(plane)) => crate::dialogs::plane_sel(s, plane),
                 Some(ExtendTo::Body(name)) => Some(Sel::Body { name: name.to_string() }),
                 _ => None,
@@ -2001,6 +2014,11 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 _ if to_pick.is_some() => {}
                 Some(ExtendTo::Face(t)) => {
                     extra.insert("up_to".into(), json!({"body": t.body, "point": shown(&t.point)}));
+                }
+                Some(ExtendTo::Plane(PlaneRef::Custom { plane })) => {
+                    // `surface.extend` takes world coordinates as a new Extend does; its
+                    // constructor moves the kept plane into the component's frame.
+                    extra.insert("up_to".into(), crate::dialogs::fixed_plane_value(frame, plane));
                 }
                 Some(ExtendTo::Plane(PlaneRef::Origin { name })) => {
                     extra.insert("up_to".into(), json!(name));
@@ -2045,7 +2063,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 (None, Some(c)) => c.curves.iter().map(|id| crate::selection::curve_pick(id, c.sketch.0, s.active_sketch)).collect(),
                 (None, None) => match tool_body {
                     Some(body) => vec![Sel::Body { name: body.to_string() }],
-                    None => tool_sel(app, plane, tool.as_ref()).into_iter().collect(),
+                    None => match plane {
+                        PlaneRef::Custom { plane } if tool.is_none() => {
+                            kept.insert("plane".into(), crate::dialogs::fixed_plane_value(frame, plane));
+                            Vec::new()
+                        }
+                        _ => tool_sel(app, plane, tool.as_ref()).into_iter().collect(),
+                    },
                 },
             };
             (
@@ -2086,9 +2110,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                     kept.insert("sketch".into(), json!(sketch.0));
                 }
             }
-            let tool_items: Vec<Sel> = match tool_pick {
-                Some(sel) => vec![sel],
-                None => tool_sel(app, plane, tool.as_ref()).into_iter().collect(),
+            let tool_items: Vec<Sel> = match (tool_pick, plane) {
+                (Some(sel), _) => vec![sel],
+                (None, PlaneRef::Custom { plane }) if tool.is_none() && sketch.is_none() => {
+                    kept.insert("plane".into(), crate::dialogs::fixed_plane_value(frame, plane));
+                    Vec::new()
+                }
+                (None, _) => tool_sel(app, plane, tool.as_ref()).into_iter().collect(),
             };
             let on = body.as_ref().map(|b| b.as_ref());
             (Surf::SplitFace, vec![faces.iter().filter_map(|p| crate::dialogs::saved_face_sel(s, on, p.0)).collect(), tool_items])

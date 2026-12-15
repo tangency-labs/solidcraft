@@ -3137,6 +3137,22 @@ pub fn with_estimated_sizes<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+thread_local! {
+    /// How many blends this thread has run keeping edges ([`edges_kept`]).
+    static EDGES_KEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many blends this thread has run with [`EdgeOverflow::KeepEdges`] taken (a count that
+/// only grows). [`BlendOptions::edge_overflow`] is read in one place, where a blend of one edge
+/// takes it and a blend of several edges rolls past; that place counts here each blend that
+/// takes [`EdgeOverflow::KeepEdges`]. A caller that asked for it and sees the count unchanged
+/// across its blends knows each of them ran as [`EdgeOverflow::RollPast`] would run it, step
+/// for step, so the same blends asked to roll past give the same answers.
+#[must_use]
+pub fn edges_kept() -> u64 {
+    EDGES_KEPT.with(std::cell::Cell::get)
+}
+
 /// Whether [`blend_impl_in`] builds one turn of [`crossing_in_turns`] or
 /// [`turned_over_in_turns`] (or [`chamfer_sides_impl`] one of [`sides_turned_over_in_turns`]),
 /// which is never itself built in turns.
@@ -4772,6 +4788,9 @@ fn blend_session(
     } else {
         EdgeOverflow::RollPast
     };
+    if overflow == EdgeOverflow::KeepEdges {
+        EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
+    }
     let trim = ConcaveTrim::on().overflowing(overflow);
     match run(crossing, &trim) {
         // A concave round trimmed by the walls past its face's convex rims (keep-surface

@@ -361,6 +361,60 @@ fn edge_picks_far_from_every_edge_are_refused() {
     assert_eq!(s.doc.features.len(), features);
 }
 
+/// #31962: inside that reach a pick still takes the nearest edge, so a point written for an edge
+/// an earlier feature removed lands on a neighbour. A new fillet or chamfer says in its reply
+/// which edge each pick took and how far the pick was from it, and warns of a pick that is not
+/// on its edge. Here a notch 0.6 mm into the front and 0.9 mm down from the top removes the top
+/// front edge; the pick written for it takes the notch's top edge, 0.6 mm away.
+#[test]
+fn a_fillet_or_chamfer_says_which_edge_each_pick_took_and_warns_of_a_pick_off_its_edge() {
+    for (id, size) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
+        let mut s = Session::default();
+        let made = run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "center": [0, 0, 5]}));
+        assert!(made.get("picks").is_none(), "{made}");
+        run(&mut s, "solid.box", json!({"length": 30, "width": 1.2, "height": 1.8, "center": [0, -10, 10], "operation": "cut"}));
+
+        let off = run(&mut s, id, json!({"edges": [[0, -10, 10]], size: 0.25}));
+        let [pick] = off["picks"].as_array().map(Vec::as_slice).unwrap_or_default() else { panic!("{id}: {off}") };
+        assert_eq!(pick["pick"], json!([0.0, -10.0, 10.0]), "{id}: {off}");
+        assert_eq!(pick["body"], json!("Body1"), "{id}: {off}");
+        let distance = pick["distance"].as_f64().unwrap_or(f64::NAN);
+        assert!((distance - 0.6).abs() < 1e-9, "{id}: {off}");
+        let edge = pick["edge"].as_str().unwrap_or_default();
+        // The issue's edge: the notch's top edge, at the place `model.edges` lists it.
+        assert_eq!(edge, "F1:+z|F2:+y", "{id}: {off}");
+        run(&mut s, "edit.undo", json!({}));
+        let edges = run(&mut s, "model.edges", json!({"body": "Body1"}));
+        let at = edges["edges"].as_array().and_then(|l| l.iter().position(|e| e["name"] == json!(edge)));
+        assert_eq!(pick["index"].as_u64(), at.map(|i| i as u64), "{id}: {off} in {edges}");
+        run(&mut s, "edit.redo", json!({}));
+        let warning = off["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("[0, -10, 10] is 0.6 mm from the edge it took") && warning.contains(edge), "{id}: {off}");
+
+        // A pick on its edge: the entry, no warning.
+        let on = run(&mut s, id, json!({"edges": [[0, 10, 10], [10, 0, 10]], size: 0.25}));
+        let picks = on["picks"].as_array().cloned().unwrap_or_default();
+        assert_eq!(picks.len(), 2, "{id}: {on}");
+        assert!(picks.iter().all(|p| p["distance"].as_f64().is_some_and(|d| d < 1e-9)), "{id}: {on}");
+        assert_ne!(picks[0]["index"], picks[1]["index"], "{id}: {on}");
+        assert!(on["warning"].is_null(), "{id}: {on}");
+
+        // In a component moved 100 mm in X, the pick reported is the world point the call gave,
+        // not the point in the component's frame the feature keeps ([0, -10, 10]).
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "center": [100, 0, 5]}));
+        run(&mut s, "solid.box", json!({"length": 30, "width": 1.2, "height": 1.8, "center": [100, -10, 10], "operation": "cut"}));
+        let moved = run(&mut s, id, json!({"edges": [[100, -10, 10]], size: 0.25}));
+        let [pick] = moved["picks"].as_array().map(Vec::as_slice).unwrap_or_default() else { panic!("{id}: {moved}") };
+        assert_eq!(pick["pick"], json!([100.0, -10.0, 10.0]), "{id}: {moved}");
+        assert!((pick["distance"].as_f64().unwrap_or(f64::NAN) - 0.6).abs() < 1e-9, "{id}: {moved}");
+        let warning = moved["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("[100, -10, 10] is 0.6 mm from the edge it took"), "{id}: {moved}");
+    }
+}
+
 #[test]
 fn edge_picks_at_a_corner_are_refused() {
     for (id, size) in [("solid.chamfer", "distance"), ("solid.fillet", "radius")] {
@@ -2136,6 +2190,24 @@ fn script_runs_commands() {
     assert_eq!(m["bodies"][0]["name"], "Box");
     assert_eq!((m["total"]["faces"].as_u64(), m["total"]["edges"].as_u64(), m["total"]["vertices"].as_u64()), (Some(6), Some(12), Some(8)));
     assert!(s.run_script(&json!([{"command": "Nope"}])).is_err());
+}
+
+/// A step's `params` that is text or a list is refused at its step, not run as no parameters.
+#[test]
+fn a_script_step_whose_params_are_not_an_object_is_refused_unrun() {
+    for params in [json!("{\"plane\": \"XZ\"}"), json!([{"plane": "XZ"}]), json!(5), json!(true)] {
+        let mut s = Session::default();
+        let script = json!([{"command": "sketch.create", "params": {"plane": "XY"}}, {"command": "component.create", "params": params}]);
+        let e = s.run_script(&script).unwrap_err().to_string();
+        assert!(e.contains("step 2 (component.create): `params` must be an object"), "{params}: {e}");
+        assert!(s.doc.components.is_empty(), "{params}: the step ran");
+    }
+    let mut s = Session::default();
+    s.run_script(&json!([{"command": "sketch.create", "params": null}])).unwrap();
+    // A timed run lists the refused step too, as it lists any failing step.
+    let run = s.run_script_kept(&json!([{"command": "component.create", "params": "{}"}]), Some(false), &mut |_, _| {}).unwrap();
+    assert_eq!(run.failure.map(|f| f.index), Some(0));
+    assert_eq!(run.timings.unwrap()["timings"][0]["command"], "component.create");
 }
 
 /// Keys no command's contract allows, which [`hostile_params_never_panic`] gives every command
@@ -4588,6 +4660,80 @@ fn press_pull_on_a_blend_keeps_its_stored_radius_in_millimetres() {
     assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), None);
 }
 
+/// Press Pull on a face of a fillet with a radius per edge changes those radii. It set only
+/// `radius`, which such a fillet is not built from, and reported success.
+#[test]
+fn press_pull_on_a_fillet_with_a_radius_per_edge_changes_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "3 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+    // The two top edges along X, each at its own radius.
+    let edges = json!([[20, 0, 10], [20, 30, 10]]);
+    run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1, "edge_radii": [1, "w"], "tangent_chain": false, "name": "Round"}));
+    let left = |a: f64, b: f64| 12000.0 - (1.0 - PI / 4.0) * (a * a + b * b) * 40.0;
+    assert!(rel(volume(&mut s), left(1.0, 3.0)) < 1e-6, "{}", volume(&mut s));
+    // The middle of each round, `a` the first's radius and `b` the second's.
+    let at = |y: f64, r: f64| {
+        let off = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        json!([20.0, (y - off).abs(), 10.0 - off])
+    };
+    // Only the pressed round grows.
+    let out = run(&mut s, "solid.press_pull", json!({"face": at(30.0, 3.0), "distance": 1}));
+    assert_eq!(out["edited"], "Round", "{out}");
+    assert!(rel(volume(&mut s), left(1.0, 4.0)) < 1e-6, "{}", volume(&mut s));
+    let radius = out["radius"].as_str().unwrap();
+    let mm = Document::eval_as_features(&s.doc.evaluation_values(), radius, solidcraft_doc::expr::Kind::Length).unwrap();
+    assert!((mm - 4.0).abs() < 1e-9, "the changed radius: {radius}");
+    run(&mut s, "solid.press_pull", json!({"face": at(0.0, 1.0), "distance": 1}));
+    assert!(rel(volume(&mut s), left(2.0, 4.0)) < 1e-6, "{}", volume(&mut s));
+    // A radius given by a parameter still follows it.
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "4 mm"}));
+    assert!(rel(volume(&mut s), left(2.0, 5.0)) < 1e-6, "{}", volume(&mut s));
+    // Too far in: refused, the fillet as it was.
+    assert!(s.execute("solid.press_pull", &json!({"face": at(0.0, 2.0), "distance": -3})).is_err());
+    assert!(rel(volume(&mut s), left(2.0, 5.0)) < 1e-6, "{}", volume(&mut s));
+    // Edges that meet at corners, all round the top: each round is still told apart, though
+    // rounds blended together share a name.
+    let off = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+    let rounds: [fn(f64) -> [f64; 3]; 4] =
+        [|o| [20.0, o, 10.0 - o], |o| [40.0 - o, 15.0, 10.0 - o], |o| [20.0, 30.0 - o, 10.0 - o], |o| [o, 15.0, 10.0 - o]];
+    for (pressed, at) in rounds.iter().enumerate() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+        let edges = json!([[20, 0, 10], [40, 15, 10], [20, 30, 10], [0, 15, 10]]);
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1, "edge_radii": [1, 3, 2, 4], "tangent_chain": false}));
+        let r = [1.0, 3.0, 2.0, 4.0][pressed];
+        run(&mut s, "solid.press_pull", json!({"face": at(r * off), "distance": 0.5}));
+        let solidcraft_doc::FeatureKind::Fillet { radius, edge_radii, .. } = &s.doc.features[1].kind else { panic!("a fillet") };
+        let mm = |e: &solidcraft_doc::Expr| Document::eval_as_features(&s.doc.evaluation_values(), e, solidcraft_doc::expr::Kind::Length).unwrap();
+        let mut want = vec![1.0, 3.0, 2.0, 4.0];
+        want[pressed] += 0.5;
+        assert_eq!(edge_radii.iter().map(mm).collect::<Vec<_>>(), want, "pressed {pressed}");
+        assert_eq!(mm(radius), want[0], "pressed {pressed}");
+    }
+}
+
+/// Press Pull on a vertex chamfer's face changes its distances. It was refused: "that face is not a
+/// fillet's or a chamfer's".
+#[test]
+fn press_pull_on_a_vertex_chamfer_face_changes_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "solid.vertex_chamfer", json!({"vertices": [[40, 0, 20]], "distance": 6, "name": "Tip"}));
+    let cut = |a: f64, b: f64, c: f64| 24000.0 - a * b * c / 6.0;
+    assert!(rel(volume(&mut s), cut(6.0, 6.0, 6.0)) < 1e-6, "{}", volume(&mut s));
+    let out = run(&mut s, "solid.press_pull", json!({"face": [38, 2, 18], "distance": 1}));
+    assert_eq!(out["edited"], "Tip", "{out}");
+    assert!(rel(volume(&mut s), cut(7.0, 7.0, 7.0)) < 1e-6, "{}", volume(&mut s));
+    // Its own distance along each edge grows too.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "solid.vertex_chamfer", json!({"vertices": [[40, 0, 20]], "distance": 6, "distance2": 3, "distance3": "9 mm"}));
+    let out = run(&mut s, "solid.press_pull", json!({"face": [38, 1, 17], "distance": -1}));
+    assert!(out.get("edited").is_some(), "{out}");
+    assert!(rel(volume(&mut s), cut(5.0, 2.0, 8.0)) < 1e-6, "{}", volume(&mut s));
+}
+
 /// Extruding a planar body face (press-pull style): the face boundary becomes a sketch profile.
 #[test]
 fn extrude_a_body_face() {
@@ -6822,7 +6968,7 @@ fn in_design_lists_material_and_imported_looks_with_their_sources() {
 fn a_face_look_waits_unattached_while_the_feature_that_made_its_face_is_gone() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Bloc", "body_name": "Bloc"}));
-    run(&mut s, "solid.hole", json!({"face": [20, 15, 10], "position": [20, 15, 10], "diameter": 10, "depth": 1, "name": "Lamage"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 10], "diameter": 10, "depth": 1, "name": "Lamage"}));
     run(&mut s, "appearance.assign", json!({"faces": [[20, 15, 9]], "color": "#ff0000"}));
     let floor = |s: &mut Session| {
         let faces = run(s, "appearance.list", json!({"body": "Bloc"}))["body"]["faces"].clone();
@@ -14203,6 +14349,41 @@ fn joined_extrusion_follows_parameter_driven_top_face() {
     }
 }
 
+/// A saved projection may divide a cap's circle into quarters while today's kernel
+/// chooses a different seam. The profile still names the saved quarter arcs.
+#[test]
+fn reopen_projected_circle_with_saved_quarter_arc_profile() {
+    use cad_values::Vec2;
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 3, "body_name": "Base"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0,0,3], "x_dir": [1,0,0], "y_dir": [0,1,0]}, "name": "Top"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"face": [0,0,3]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // Emulate the old saved partition, using only this command-built cap.
+    let feature = s.doc_mut().features.iter_mut().find(|f| f.name == "Top").unwrap();
+    let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut feature.kind else { panic!("sketch") };
+    let saved_link = sketch.links[0].clone();
+    let points = [Vec2::new(2., 0.), Vec2::new(0., 2.), Vec2::new(-2., 0.), Vec2::new(0., -2.)];
+    let arcs: Vec<_> = (0..4).map(|i| solidcraft_sketch::LinkGeom::Arc { c: Vec2::ZERO, a: points[i], b: points[(i + 1) % 4] }).collect();
+    *sketch = solidcraft_sketch::Sketch::new();
+    sketch.add_link(solidcraft_sketch::LinkKind::Project, saved_link.source.clone(), &arcs).unwrap();
+    sketch.links[0] = saved_link;
+    // Cold evaluation must preserve the four curve names before the feature captures them.
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut s, "solid.extrude", json!({"sketch":"Top", "profiles":[0], "distance":5, "operation":"new", "body_name":"Cap"}));
+    let faces = run(&mut s, "model.faces", json!({"body":"Cap"}));
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(run(&mut reopened, "model.faces", json!({"body":"Cap"})), faces);
+    let inspected = run(&mut reopened, "sketch.inspect", json!({"sketch":"Top"}));
+    assert_eq!(inspected["curves"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect::<Vec<_>>(), ["a1", "a2", "a3", "a4"]);
+    // Two disjoint bodies: π·2²·3 + π·2²·5 = 32π mm³.
+    assert!(rel(volume(&mut reopened), 32. * PI) < 1e-9);
+}
+
 pub(crate) fn sheet_of(s: &Session) -> String {
     solidcraft_doc::ids::encode(s.drawing("test").unwrap().sheets[0].id)
 }
@@ -14281,6 +14462,19 @@ pub(crate) fn w23_assert_table_on_paper(s: &Session, table: u64, columns: &[&str
     }
     assert!(runs.is_empty(), "unexpected words on table {table}");
     assert!(!built.scene.fonts.is_empty());
+}
+
+/// The constraint a drag lets go on takes its `params` as an object too.
+#[test]
+fn a_drag_end_constraint_whose_params_are_not_an_object_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 1]], "ids": ["l1"]}));
+    let before = s.doc.clone();
+    let constraint = json!({"command": "sketch.constraint.horizontal_vertical", "params": "{\"entities\": [\"l1\"]}"});
+    let e = s.execute("sketch.drag_end", &json!({ "constraint": constraint })).unwrap_err().to_string();
+    assert!(e.contains("`params` must be an object"), "{e}");
+    assert_eq!(*s.doc, *before);
 }
 
 /// Refs #10965: equal-radius cylinders meet a half torus at its cut ends.

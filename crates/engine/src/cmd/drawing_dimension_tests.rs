@@ -94,6 +94,25 @@ fn asme_metric_dimensions_omit_trailing_zeros() {
     assert!(group["items"].as_array().unwrap().iter().any(|item| item["text"] == "50"), "{group}");
 }
 
+#[test]
+fn setting_a_drafting_profile_reformats_existing_dimensions_and_undo_restores_them() {
+    let (mut s, view) = front_view();
+    run(&mut s, "drawing.set", json!({"units": "mm"}));
+    let dimension = add(&mut s, view, json!({"overall": {"body": "Box", "direction": "horizontal"}}));
+    reads(&dimension, 80.0, "80.00");
+    let id = ids::decode(dimension["dimension"].as_str().unwrap()).unwrap();
+    let scene_shows = |s: &mut Session, text: &str| {
+        let scene = run(s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+        let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["object"] == id).unwrap();
+        assert!(group["items"].as_array().unwrap().iter().any(|item| item["text"] == text), "{group}");
+    };
+    scene_shows(&mut s, "80.00");
+    run(&mut s, "drawing.set", json!({"profile": "asme_y14_5"}));
+    scene_shows(&mut s, "80");
+    run(&mut s, "edit.undo", json!({}));
+    scene_shows(&mut s, "80.00");
+}
+
 /// The index of the box's edge from `a` to `b`, as `{body, index}` names it.
 fn edge_index(s: &Session, a: [f64; 3], b: [f64; 3]) -> usize {
     let (a, b) = (Vec3::from(a), Vec3::from(b));
@@ -3821,6 +3840,67 @@ fn the_layout_is_where_the_sheet_draws_it() {
         let directions = |reply: &Value| layout_arrows(reply).into_iter().map(|(_, dir)| dir).collect::<Vec<_>>();
         assert_eq!(directions(&now), directions(was));
     }
+}
+
+/// A detail at 3:1 would put the hidden corner (0, 60) at (-69, 275) on the sheet.
+/// Check both the distant corner and one outside the circle but still on the sheet.
+#[test]
+fn detail_linear_dimension_needs_both_corners_in_the_region() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 30}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 12, "corner": [70, 30, 0], "operation": "cut"}));
+    run(&mut s, "drawing.create", json!({"first_sheet_paper": {"size": {"standard": "a4"}, "orientation": "landscape"}}));
+    let drawing = s.drawing("test").unwrap().id;
+    let top = run(
+        &mut s,
+        "drawing.view.base",
+        json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "visual_style": "visible_hidden", "position_mm": [90, 130]}),
+    );
+    let detail = run(
+        &mut s,
+        "drawing.view.detail",
+        json!({"parent": top["view"], "boundary": {"circle": {"centre": [98, 5], "radius": 8}}, "scale": "3:1", "place": {"at": [225, 110]}}),
+    );
+    let view = &detail["view"];
+    let dimension =
+        |a: [i32; 3], b: [i32; 3]| json!({"view": view, "kind": {"linear": {"a": a, "b": b, "direction": "vertical", "reading": "projected"}}});
+    let inside = [100, 0, 30];
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    for request in [dimension([0, 60, 30], inside), dimension(inside, [70, 30, 0])] {
+        let why = refused(&mut s, request);
+        assert!(why.contains("outside the detail"), "{why}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+
+    // Both points lie on the rectangle. The vertical distance is 30 model mm even at 3:1.
+    let region = |s: &mut Session, boundary: Value| {
+        run(s, "drawing.view.edit", json!({"view": view, "set": {"boundary": boundary}}));
+    };
+    region(&mut s, json!({"rectangle": {"min": [90, 0], "max": [100, 30]}}));
+    assert!(refused(&mut s, dimension([70, 30, 0], inside)).contains("outside the detail"));
+    let added = run(&mut s, ADD, dimension([90, 30, 0], inside));
+    reads(&added, 30.0, "30.00");
+    assert!(lines_of(&sheet_now(&s), &added).is_some());
+    let id = &added["dimension"];
+
+    // (90, 30) lies in the circle's bounding box but outside its radius (4² + 16² > 16²).
+    // An edited region must not leave the old extension lines in the export or lose the picks.
+    region(&mut s, json!({"circle": {"centre": [94, 14], "radius": 16}}));
+    let read = run(&mut s, INSPECT, json!({"dimension": id}));
+    assert_eq!(read["status"], "unmeasurable", "{read}");
+    assert!(read.get("layout").is_none() && read.get("value").is_none(), "{read}");
+    assert_eq!(read["last_good"], json!(30.0), "{read}");
+    assert!(lines_of(&sheet_now(&s), &added).is_none());
+    let check = run(&mut s, "drawing.check", json!({}));
+    assert!(
+        check["findings"].as_array().unwrap().iter().any(|f| f["object"]["id"] == *id && f["kind"] == "unmeasurable" && f["why"] == read["why"]),
+        "{check}"
+    );
+    let mut s = reopened(&mut s, drawing, "detail.sc");
+    assert!(lines_of(&sheet_now(&s), &added).is_none());
+    region(&mut s, json!({"circle": {"centre": [95, 15], "radius": 20}}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": id})), 30.0, "30.00");
+    assert!(lines_of(&sheet_now(&s), &added).is_some());
 }
 
 /// A dimension that isn't drawn has no layout, and says why where its status doesn't, in the words the
