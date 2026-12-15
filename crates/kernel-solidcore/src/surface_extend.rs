@@ -85,7 +85,7 @@ use solidcraft_smlib::trim::Continuation;
 
 use crate::body::Body;
 use crate::history::{Change, FaceOrigin, FaceProv};
-use crate::native::{body_from_smlib_ordered, smlib_body_ordered};
+use crate::native::{body_from_smlib_ordered, smlib_body_ordered, smlib_operand_ordered};
 use crate::surface_trim::TrimKeep;
 use crate::surfaces::Parts;
 use crate::{KernelError, Result, SplitTool, record};
@@ -1089,7 +1089,7 @@ fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode) -> Result
         ExtendMode::Law => return Err(failed("extend", "a law extension is built from its edges, not by SMLib's continuation")),
     };
     let reach = body.size() * 0.05 + 1e-6;
-    let (sb, ob) = smlib_body_ordered(body)?;
+    let (sb, ob) = smlib_operand_ordered(body)?;
     let mut sheet = sb.tagged(0).map_err(|e| failed("tag", e))?;
     for p in at {
         sheet = sheet.extend_sheet([p.x, p.y, p.z], reach, distance, how).map_err(|e| match e {
@@ -1303,7 +1303,8 @@ fn cut_back(body: &Body, long: &Body, grown: &[usize], tool: &SplitTool) -> Resu
         }
     }
     let dropped: Vec<usize> = kept.iter().enumerate().filter(|(_, k)| !**k).map(|(i, _)| i).collect();
-    let trimmed = if dropped.is_empty() { split.clone() } else { crate::remove_faces(&split, &dropped)? };
+    // The split's lines are the cut back, which the pieces kept do not keep.
+    let trimmed = if dropped.is_empty() { split.clone() } else { crate::surfaces::faces_taken_away(&split, &dropped)? };
     Ok(crate::record::after(trimmed, &split, &crate::record::counts(&[long])))
 }
 
@@ -2478,6 +2479,26 @@ mod tests {
         // The one edge that reaches the other face leaves two faces as well.
         let inner = extend_surface(&first, &[Vec3::new(-1.5, 0.0, 5.0)], &natural(1.5)).unwrap();
         assert_eq!((inner.face_count(), edges(&inner)), (2, 8));
+    }
+
+    /// An extension cut back by its target keeps none of the lines its split cut along (they are
+    /// the cut, not lines split on purpose) and is not protected from regularisation, as a Surface
+    /// Trim's result ([`crate::surface_trim`]'s `a_trim_keeps_no_split_lines`): the square of
+    /// [`a_planar_extension_is_unchanged`] extended up to the plane x = 15, with or without
+    /// lines of its own (split at y = 5), 150 mm^2 either way.
+    #[test]
+    fn an_extension_cut_back_keeps_no_split_lines() {
+        let s = square();
+        let across = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 5.0, 0.0), Vec3::Y).unwrap());
+        let split = crate::split_faces(&s, &[0], &across).unwrap();
+        assert!(split.split_lines().is_some());
+        let tool = SplitTool::Plane(Plane::from_normal(Vec3::new(15.0, 0.0, 0.0), Vec3::X).unwrap());
+        for (what, sheet, at) in [("plain", &s, Vec3::new(10.0, 5.0, 0.0)), ("split", &split, Vec3::new(10.0, 2.5, 0.0))] {
+            let up = extend_surface(sheet, &[at], &with(ExtendMode::Natural, ExtendLimit::UpTo(&tool), true)).unwrap();
+            assert!(rel(area(&up), 150.0) < 1e-9, "{what}: {}", area(&up));
+            assert!(up.split_lines().is_none(), "{what}: {:?}", up.split_lines());
+            assert!(!up.regularization_protected, "{what}");
+        }
     }
 
     /// The default (natural, by a distance, neighbours lengthened) on a plane's straight edges

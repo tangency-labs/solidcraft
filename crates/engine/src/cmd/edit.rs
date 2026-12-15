@@ -7,6 +7,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcraft_doc::drawing::{self, Drawing};
+use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::{Document, Feature, FeatureKind, Operation};
 use solidcraft_kernel::api::topology::TopoLoop;
 
@@ -776,16 +777,14 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     if !deleted_bodies.is_empty() {
         let surviving: std::collections::BTreeSet<String> =
             s.doc.features.iter().flat_map(|f| f.body_names.iter().cloned()).chain(s.doc.body_components.keys().cloned()).collect();
-        let d = s.doc_mut();
-        d.appearances.bodies.retain(|name, _| !deleted_bodies.contains(name) || surviving.contains(name));
-        d.appearances.faces.retain(|face| !deleted_bodies.contains(&face.body) || surviving.contains(&face.body));
+        s.doc_mut().forget_bodies(&deleted_bodies.difference(&surviving).cloned().collect());
     }
     for jid in cleanup_capture_position_bases(s.doc_mut(), &removed_capture_joints) {
         s.pending_joint_bases.remove(&jid);
     }
     if !folders.is_empty() {
         s.doc_mut().timeline_groups.retain(|group| !folders.contains(&group.id));
-        let gone_folders: Vec<u64> = folders.iter().copied().collect();
+        let gone_folders: Vec<ObjectId> = folders.iter().copied().collect();
         s.doc_mut().remove_configuration_folders(&gone_folders);
     }
     if s.active_sketch.is_some_and(|a| gone.contains(&a)) {
@@ -852,12 +851,13 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, TimelineRenameResult { feature: id, name: name.to_string(), param_warnings: Vec::new() })
 }
 
-fn timeline_group_id(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
+fn timeline_group_id(s: &Session, p: &Value, cmd: &str) -> Result<ObjectId> {
     timeline_group_id_field(s, p, "group", cmd)
 }
 
-fn timeline_group_id_field(s: &Session, p: &Value, field: &str, cmd: &str) -> Result<u64> {
-    let id = p.get(field).and_then(Value::as_u64).ok_or_else(|| bad(cmd, format!("`{field}` must be a timeline folder id")))?;
+fn timeline_group_id_field(s: &Session, p: &Value, field: &str, cmd: &str) -> Result<ObjectId> {
+    let id =
+        p.get(field).and_then(Value::as_u64).map(ObjectId::numbered).ok_or_else(|| bad(cmd, format!("`{field}` must be a timeline folder id")))?;
     if s.doc.timeline_groups.iter().any(|group| group.id == id) { Ok(id) } else { Err(bad(cmd, format!("no timeline folder {id}"))) }
 }
 
@@ -896,14 +896,14 @@ fn group_joints(s: &Session, p: &Value, cmd: &str) -> Result<Vec<u64>> {
     Ok(ids.into_iter().collect())
 }
 
-fn group_joint_ids(doc: &solidcraft_doc::Document, roots: &[u64]) -> Vec<u64> {
+fn group_joint_ids(doc: &solidcraft_doc::Document, roots: &[ObjectId]) -> Vec<u64> {
     let folders = group_tree(doc, roots).0;
     let ids: std::collections::BTreeSet<u64> =
         doc.timeline_groups.iter().filter(|group| folders.contains(&group.id)).flat_map(|group| group.joints.iter().copied()).collect();
     doc.assembly.joints.iter().filter(|joint| ids.contains(&joint.id)).map(|joint| joint.id).collect()
 }
 
-fn group_ids(s: &Session, p: &Value, required: bool, cmd: &str) -> Result<Vec<u64>> {
+fn group_ids(s: &Session, p: &Value, required: bool, cmd: &str) -> Result<Vec<ObjectId>> {
     let values = match p.get("groups") {
         Some(Value::Array(values)) => values,
         None if !required => return Ok(Vec::new()),
@@ -918,7 +918,7 @@ fn group_ids(s: &Session, p: &Value, required: bool, cmd: &str) -> Result<Vec<u6
     }
     let mut ids = Vec::new();
     for value in values {
-        let id = value.as_u64().ok_or_else(|| bad(cmd, "`groups` must contain folder ids"))?;
+        let id = value.as_u64().map(ObjectId::numbered).ok_or_else(|| bad(cmd, "`groups` must contain folder ids"))?;
         if !s.doc.timeline_groups.iter().any(|group| group.id == id) {
             return Err(bad(cmd, format!("no timeline folder {id}")));
         }
@@ -929,9 +929,10 @@ fn group_ids(s: &Session, p: &Value, required: bool, cmd: &str) -> Result<Vec<u6
     Ok(ids)
 }
 
-fn group_move_would_cycle(s: &Session, target: u64, sources: &[u64]) -> bool {
-    let sources: std::collections::BTreeSet<u64> = sources.iter().copied().collect();
-    let parents: std::collections::BTreeMap<u64, Option<u64>> = s.doc.timeline_groups.iter().map(|group| (group.id, group.parent)).collect();
+fn group_move_would_cycle(s: &Session, target: ObjectId, sources: &[ObjectId]) -> bool {
+    let sources: std::collections::BTreeSet<ObjectId> = sources.iter().copied().collect();
+    let parents: std::collections::BTreeMap<ObjectId, Option<ObjectId>> =
+        s.doc.timeline_groups.iter().map(|group| (group.id, group.parent)).collect();
     let mut current = Some(target);
     let mut steps = 0usize;
     while let Some(id) = current {
@@ -947,14 +948,15 @@ fn group_move_would_cycle(s: &Session, target: u64, sources: &[u64]) -> bool {
     false
 }
 
-fn group_feature_ids(doc: &solidcraft_doc::Document, roots: &[u64]) -> std::collections::BTreeSet<u64> {
+fn group_feature_ids(doc: &solidcraft_doc::Document, roots: &[ObjectId]) -> std::collections::BTreeSet<u64> {
     group_tree(doc, roots).1
 }
 
 /// The timeline folders `roots` and every folder nested in them, and the features they hold.
-fn group_tree(doc: &solidcraft_doc::Document, roots: &[u64]) -> (std::collections::BTreeSet<u64>, std::collections::BTreeSet<u64>) {
-    let by_id: std::collections::BTreeMap<u64, &solidcraft_doc::TimelineGroup> = doc.timeline_groups.iter().map(|group| (group.id, group)).collect();
-    let mut children = std::collections::BTreeMap::<u64, Vec<u64>>::new();
+fn group_tree(doc: &solidcraft_doc::Document, roots: &[ObjectId]) -> (std::collections::BTreeSet<ObjectId>, std::collections::BTreeSet<u64>) {
+    let by_id: std::collections::BTreeMap<ObjectId, &solidcraft_doc::TimelineGroup> =
+        doc.timeline_groups.iter().map(|group| (group.id, group)).collect();
+    let mut children = std::collections::BTreeMap::<ObjectId, Vec<ObjectId>>::new();
     for group in &doc.timeline_groups {
         if let Some(parent) = group.parent {
             children.entry(parent).or_default().push(group.id);
@@ -991,7 +993,7 @@ fn require_contiguous_groups(doc: &solidcraft_doc::Document, cmd: &str) -> Resul
     Err(not_contiguous(&doc.timeline_groups, id, cmd))
 }
 
-fn not_contiguous(folders: &[solidcraft_doc::TimelineGroup], id: u64, cmd: &str) -> EngineError {
+fn not_contiguous(folders: &[solidcraft_doc::TimelineGroup], id: ObjectId, cmd: &str) -> EngineError {
     let name = folders.iter().find(|group| group.id == id).map(|group| group.name.as_str()).unwrap_or("unknown");
     bad(cmd, format!("timeline folder `{name}` must contain one contiguous run of features"))
 }
@@ -1002,8 +1004,8 @@ fn not_contiguous(folders: &[solidcraft_doc::TimelineGroup], id: u64, cmd: &str)
 fn folders_with(
     doc: &solidcraft_doc::Document,
     mut folder: solidcraft_doc::TimelineGroup,
-    groups: &[u64],
-) -> (Vec<solidcraft_doc::TimelineGroup>, Option<u64>) {
+    groups: &[ObjectId],
+) -> (Vec<solidcraft_doc::TimelineGroup>, Option<ObjectId>) {
     let nested = group_feature_ids(doc, groups);
     folder.features.retain(|feature| !nested.contains(feature));
     let nested_joints = group_joint_ids(doc, groups);
@@ -1024,11 +1026,11 @@ fn folders_with(
 
 /// A new folder named `name` holding `features` and `joints`, inside the folder `parent` (`None`:
 /// at the history's root), as `timeline.group` makes it. Returns its id.
-pub(crate) fn new_folder(s: &mut Session, name: &str, features: Vec<u64>, joints: Vec<u64>, parent: Option<u64>, cmd: &str) -> Result<u64> {
+pub(crate) fn new_folder(s: &mut Session, name: &str, features: Vec<u64>, joints: Vec<u64>, parent: Option<ObjectId>, cmd: &str) -> Result<ObjectId> {
     // Folder names are 1…128 characters, as `timeline.rename_group` takes them.
     let name: String = name.trim().chars().take(128).collect();
     let name = if name.is_empty() { free_folder_name(&s.doc) } else { name };
-    let id = s.doc_mut().allocate_id()?;
+    let id = s.doc_mut().new_object_id()?;
     let (folders, broken) = folders_with(&s.doc, solidcraft_doc::TimelineGroup { id, name, parent, features, joints }, &[]);
     if let Some(broken) = broken {
         return Err(not_contiguous(&folders, broken, cmd));
@@ -1048,13 +1050,13 @@ fn free_folder_name(doc: &solidcraft_doc::Document) -> String {
 }
 
 /// The id a folder that is only being tried out goes by.
-const TRIAL_FOLDER: u64 = u64::MAX;
+const TRIAL_FOLDER: ObjectId = ObjectId::numbered(u64::MAX);
 
 impl Session {
     /// Why `timeline.group` would refuse a new folder holding `features` inside the folder
     /// `parent` (`None` at the history's root), in words for a menu's tooltip; `None` when it
     /// would make it.
-    pub fn group_refusal(&self, features: &[u64], parent: Option<u64>) -> Option<String> {
+    pub fn group_refusal(&self, features: &[u64], parent: Option<ObjectId>) -> Option<String> {
         if features.is_empty() {
             return Some("No features are selected".into());
         }
@@ -1083,7 +1085,7 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`name` must be 1…128 characters")),
         None => free_folder_name(&s.doc),
     };
-    let id = s.doc_mut().allocate_id()?;
+    let id = s.doc_mut().new_object_id()?;
     let parent = match p.get("parent") {
         Some(Value::Null) | None => None,
         Some(_) => Some(timeline_group_id_field(s, p, "parent", cmd)?),
@@ -1108,7 +1110,7 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Array(values)) if !values.is_empty() && values.len() <= 10_000 => {
             let mut ids = Vec::new();
             for value in values {
-                let id = value.as_u64().ok_or_else(|| bad(cmd, "`groups` must contain timeline folder ids"))?;
+                let id = value.as_u64().map(ObjectId::numbered).ok_or_else(|| bad(cmd, "`groups` must contain timeline folder ids"))?;
                 if !s.doc.timeline_groups.iter().any(|group| group.id == id) {
                     return Err(bad(cmd, format!("no timeline folder {id}")));
                 }
@@ -1122,9 +1124,9 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`groups` must be a list of timeline folder ids")),
         None => vec![timeline_group_id(s, p, cmd)?],
     };
-    let parents: std::collections::BTreeMap<u64, Option<u64>> =
+    let parents: std::collections::BTreeMap<ObjectId, Option<ObjectId>> =
         s.doc.timeline_groups.iter().filter(|group| ids.contains(&group.id)).map(|group| (group.id, group.parent)).collect();
-    let surviving_parent = |mut parent: Option<u64>| {
+    let surviving_parent = |mut parent: Option<ObjectId>| {
         let mut steps = 0usize;
         while let Some(id) = parent.filter(|id| ids.contains(id)) {
             parent = parents.get(&id).copied().flatten();
@@ -1136,7 +1138,7 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
         parent
     };
     let mut next = (*s.doc).clone();
-    let moved_features: Vec<(Option<u64>, Vec<u64>, Vec<u64>)> = next
+    let moved_features: Vec<(Option<ObjectId>, Vec<u64>, Vec<u64>)> = next
         .timeline_groups
         .iter()
         .filter(|group| ids.contains(&group.id))
@@ -2019,6 +2021,50 @@ fn hole_position_expressions(mut set: Value, kind: &FeatureKind) -> Value {
     set
 }
 
+/// A box placed by its centre stores that point in `corner` with `centred: true`. `solid.box`
+/// calls it `center`, so `timeline.edit` accepts `center` (or `centre`) directly, and refuses an
+/// ambiguous `corner` edit on a centred box unless `centred: false` is passed alongside (#32654).
+fn box_center_field(mut set: Value, kind: &FeatureKind, cmd: &str) -> Result<Value> {
+    let FeatureKind::Box { centred: stored_centred, .. } = *kind else {
+        return Ok(set);
+    };
+    let Some(o) = set.as_object_mut() else {
+        return Ok(set);
+    };
+    if o.contains_key("center") && o.contains_key("centre") {
+        return Err(bad(cmd, "BoxFeature: give `center` or `centre`, not both"));
+    }
+    let center = o.remove("center").or_else(|| o.remove("centre"));
+    let has_corner = o.contains_key("corner");
+    let explicit_centred = match o.get("centred") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(bad(cmd, "BoxFeature: `centred` must be true or false")),
+    };
+    if let Some(center) = center {
+        if has_corner {
+            return Err(bad(cmd, "BoxFeature: give either `center` or `corner`, not both"));
+        }
+        if explicit_centred == Some(false) {
+            return Err(bad(cmd, "BoxFeature: `center` cannot be used with `centred: false`; pass `corner` instead"));
+        }
+        let center = match center {
+            Value::Object(map) if map.len() == 3 && map.contains_key("x") && map.contains_key("y") && map.contains_key("z") => {
+                json!([map["x"], map["y"], map["z"]])
+            }
+            other => other,
+        };
+        o.insert("corner".into(), center);
+        o.insert("centred".into(), json!(true));
+    } else if has_corner && explicit_centred.unwrap_or(stored_centred) {
+        return Err(bad(
+            cmd,
+            "BoxFeature is centred (`centred: true`), so its anchor is its centre rather than a corner: pass `center` to move the centre, or pass `corner` with `centred: false` to switch to a corner-anchored box",
+        ));
+    }
+    Ok(set)
+}
+
 /// An edit (`timeline.edit` or `timeline.redefine`) keeps what a feature was made from: a Rotate
 /// step changes its angle, never which member it turns, and an Import keeps the STEP body it
 /// selected.
@@ -2086,6 +2132,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let (set, clear_direction) = take_cleared_hole_direction(set, &f.kind, cmd)?;
     refuse_hole_clearance_edit(&set, &f.kind, cmd)?;
     let set = hole_position_expressions(set, &f.kind);
+    let set = box_center_field(set, &f.kind, cmd)?;
     let mut set = numbers_as_expressions(command_profiles(s, &set, &before, cmd)?, &before);
     // An Align's `from`, `to` and faces are picks; they, its planes and frames and `flip` decide the stored ways again.
     let align = matches!(f.kind, FeatureKind::Align { .. });
@@ -2121,6 +2168,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
     if set.get("body_names").is_some() {
+        // The names a body is made with are checked as `body.rename` and the commands that make bodies check them.
+        super::features::checked_body_names(&mut nf.body_names).map_err(|e| bad(cmd, e))?;
         nf.requested_body_names = nf.body_names.clone();
         while nf.requested_body_names.last().is_some_and(String::is_empty) {
             nf.requested_body_names.pop();
@@ -2605,8 +2654,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !old_pattern_occurrences.is_empty() && !s.doc.is_component_pattern(id) {
         s.doc_mut().remove_occurrences(&old_pattern_occurrences.into_iter().collect());
-        if let Some(FeatureKind::Pattern { occurrences, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
+        if let Some(FeatureKind::Pattern { occurrences, seeds, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
             occurrences.clear();
+            seeds.clear();
         }
     }
     if capture_edited {
@@ -2664,13 +2714,8 @@ pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
             let point = if face {
                 solidcraft_doc::naming::face_spot(b, index).map(|spot| spot.point)
             } else {
-                let mesh = b.mesh();
-                mesh.edges.get(index).and_then(|edge| match edge.as_slice() {
-                    [a, b] => Some(a.lerp(*b, 0.5)),
-                    // Use a sample on the curve, not the midpoint of a chord inside it.
-                    points if points.len() > 2 => points.get(points.len() / 2).copied(),
-                    _ => None,
-                })
+                // The middle of the edge's exact curve (a mesh body's edge: of its polyline).
+                b.body.edges(edge_chord(b)).ok().and_then(|edges| edges.into_iter().find(|e| e.index == index)).map(|e| e.mid)
             };
             (index, point.filter(|p| p.is_finite()).ok_or_else(missing)?)
         }
@@ -2678,8 +2723,9 @@ pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
             let index = if face {
                 solidcraft_doc::appearance::face_index_at(b, point)
             } else {
-                let mesh = b.mesh();
-                mesh.edges
+                // Each edge drawn within its chord of the exact curve (a mesh body's: its polyline).
+                let edges = b.body.edge_polylines(edge_chord(b)).map_err(|e| bad("select.set", e.to_string()))?;
+                edges
                     .iter()
                     .enumerate()
                     .filter_map(|(index, edge)| {
@@ -2695,6 +2741,12 @@ pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
         _ => return Err(bad("select.set", "a face or edge needs an index or a finite point")),
     };
     Ok(if face { Sel::Face { body, index, point } } else { Sel::Edge { body, index, point } })
+}
+
+/// The chord an edge pick reads a body's edges at: two thousandths of its size, at least 1 µm, as
+/// Fillet's edge picks read them.
+fn edge_chord(b: &solidcraft_doc::ModelBody) -> f64 {
+    (b.body.size() * 2e-3).max(1e-3)
 }
 
 /// The most items a selection lists: `select.set` refuses more, and Select All lists the shown
@@ -4917,6 +4969,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    // A pattern of components redefined by component name (as the Pattern dialog sends it) keeps
+    // each old seed whose component stays in the new list.
+    if let (FeatureKind::Pattern { seeds, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) = (&old.kind, &mut new.kind)
+        && copied_from.is_empty()
+        && !seeds.is_empty()
+        && trial.doc.is_component_pattern(made)
+    {
+        copied_from.extend(seeds.iter().copied().filter(|seed| trial.doc.occurrences.iter().any(|o| o.id == *seed && after.contains(&o.component))));
+    }
     // The trial turned to the reference to see that the revolve builds. The feature keeps the
     // reference as it is stored, and its point.
     if swapped_revolve_to
@@ -5272,7 +5333,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(e) = res.error.clone()
     {
         // A blend's only build is this one: its failure is the constructor's, with its code.
-        return Err(if blend { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
+        // Preserve `unretried` for any feature so a live preview can retry certified (#29568).
+        return Err(if blend || res.unretried { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
     }
     // What this edit rebuilt: the trial computed the edited feature and the features after it. The
     // session's evaluation below only takes those results from what the trial kept, so its own
@@ -5304,11 +5366,24 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let original_model = baseline.as_ref().map(|baseline| &baseline.model).unwrap_or(&s.model);
     for feature in &trial.doc.features {
         let auxiliary = added_ids.contains(&feature.id);
-        let protected_transfer = matches!(feature.kind, FeatureKind::BodyTransfer { .. })
-            && original_model.result(feature.id).is_some_and(|result| !result.skipped && result.error.is_none());
-        if (auxiliary || protected_transfer)
-            && let Some(error) = validated.result(feature.id).and_then(|result| result.error.as_ref())
+        let protected_bodies = match &feature.kind {
+            FeatureKind::BodyTransfer { bodies, .. } if original_model.result(feature.id).is_some_and(|r| !r.skipped && r.error.is_none()) => {
+                Some(bodies)
+            }
+            _ => None,
+        };
+        if (auxiliary || protected_bodies.is_some())
+            && let Some(result) = validated.result(feature.id)
+            && let Some(error) = &result.error
         {
+            // A failed transfer leaves the bodies as they were just before it ran.
+            if let Some(body) = protected_bodies.and_then(|bodies| bodies.iter().find(|name| result.state.body(name).is_none())) {
+                let message = solidcraft_ui_text::format_with_shared_english(
+                    "timeline.redefine_missing_transfer_body",
+                    &[("feature", &old.name), ("body", body), ("transfer", &feature.name)],
+                );
+                return Err(bad(cmd, message));
+            }
             return Err(bad(cmd, format!("{}: {error}", feature.name)));
         }
     }
@@ -5383,7 +5458,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         left_out: r.get("left_out").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default(),
         param_warnings: Vec::new(),
     };
-    reply(cmd, out)
+    let mut result = reply(cmd, out)?;
+    // Behind the marker the constructor's warning is already in the reply.
+    if !rolled_back && spec.id == "solid.extrude" {
+        super::features::append_extrude_advice(s, &params, &mut result);
+    }
+    Ok(result)
 }
 
 /// An Endplate Connector keeps its type through a redefine: its variant, its mark unless one is

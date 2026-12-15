@@ -1520,7 +1520,8 @@ pub(crate) fn name_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<Str
     enter
 }
 
-/// The windows besides Extrude whose Name row is shown while the feature is made (#18668).
+/// The windows besides Extrude whose Name row is shown while the feature is made (#18668),
+/// those of construction geometry among them (#32836).
 /// Hole is left out: its window is already as tall as it can be without pushing its refusals out of
 /// view.
 pub(super) fn names_when_new(d: &Dialog) -> bool {
@@ -1531,7 +1532,21 @@ pub(super) fn names_when_new(d: &Dialog) -> bool {
     if matches!(d.kind, Kind::Mirror) && d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
         return false;
     }
-    matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. } | Kind::Rib { .. })
+    matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. } | Kind::Rib { .. }) || names_construction(d)
+}
+
+/// The construction plane, axis and point windows (#32836): what they make is found again by
+/// its name in the browser and in other tools' pickers, so it can be given as it is made.
+fn names_construction(d: &Dialog) -> bool {
+    matches!(
+        d.kind,
+        Kind::OffsetPlane { .. }
+            | Kind::AnglePlane { .. }
+            | Kind::TangentPlane { .. }
+            | Kind::PathPlane { .. }
+            | Kind::Midplane
+            | Kind::Construct { .. }
+    )
 }
 
 /// The Body Name row of a feature that makes a body of its own (New Body, or a Cut that keeps
@@ -2040,6 +2055,22 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::PathPattern { count, spacing, start, start_fraction, fraction } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
+            // What the length below is (#32876): the gap from one copy to the next, or the way
+            // from the first copy to the last, which the command takes as `distance` and
+            // divides by the quantity. The value typed stays as it is when the type changes.
+            let extent = d.extra.contains_key("distance");
+            let mut distance_type = usize::from(extent);
+            render(
+                host,
+                [Field::segments("pp_distance_type", "ui.pattern_distance_type", &mut distance_type, &["ui.spacing", "ui.pattern_extent"], &[])],
+            );
+            if (distance_type == 1) != extent {
+                if extent {
+                    d.extra.remove("distance");
+                } else {
+                    d.extra.insert("distance".into(), json!(spacing));
+                }
+            }
             enter |= render(host, [Field::expr("spacing", if d.extra.contains_key("distance") { "Distance" } else { "Spacing" }, spacing, "")]);
             // Along the path, or in a straight line from one copy's start on the path to the next
             // one's: links of a chain on their pins, which stay a pitch apart round a bend.
