@@ -1420,26 +1420,38 @@ mod tests {
         }
     }
 
-    /// A vertex that ends no edge, as a sphere's pole in its face's one-vertex loop, names no
-    /// setback corner ([`imp::corner_vertices`] takes the vertices its edges end at): a pick at
-    /// the pole takes the nearest edge's end within the pick tolerance, or none.
+    /// A vertex that ends no edge names no setback corner ([`imp::corner_vertices`] takes the
+    /// vertices its edges end at, as the mesh it replaced had nodes only there): a box whose top
+    /// face holds a one-vertex loop (as a pole is held) at its middle, (30, 20, 20). A pick there
+    /// is refused, as no edge ends within the pick tolerance; a pick by a corner names it.
     #[test]
     fn a_vertex_that_ends_no_edge_names_no_setback_corner() {
-        let ball = crate::sphere(Vec3::new(0.0, 0.0, 0.0), 10.0).unwrap();
-        let topology = ball.topology();
-        let ends: std::collections::BTreeSet<u32> = (0..topology.edge_count()).filter_map(|e| topology.edge_vertices(e)).flatten().collect();
-        let lone: Vec<u32> = (0..topology.vertex_count() as u32).filter(|v| !ends.contains(v)).collect();
-        assert!(!lone.is_empty(), "the sphere has a pole that ends no edge: {} vertices, edge ends {ends:?}", topology.vertex_count());
-        for v in lone {
-            let pole = ball.vertex_point(v as usize).unwrap();
-            let named = imp::corner_vertices(&ball, std::iter::once(pole));
-            let at_end = |p: &[f64; 3]| ends.iter().any(|&e| ball.vertex_point(e as usize).is_some_and(|q| [q.x, q.y, q.z] == *p));
-            let kept = match &named {
-                Ok(c) => c.iter().all(at_end),
-                Err(_) => true,
-            };
-            assert!(kept, "the pole {pole:?} named {named:?}");
-        }
+        use solidcore_record::brep::{Loop, Vertex};
+        let mut record = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.0)).unwrap().record().clone();
+        let on_top = |e: u32| {
+            record
+                .edges
+                .get(e as usize)
+                .is_some_and(|e| e.vertices.iter().all(|&v| record.vertices.get(v as usize).is_some_and(|v| v.point[2] == 20.0)))
+        };
+        let top = (0..record.faces.len())
+            .find(|&f| {
+                record.faces[f].loops.iter().all(|l| match l {
+                    Loop::Edges { edges } => edges.iter().all(|u| on_top(u.edge)),
+                    Loop::Vertex { .. } => false,
+                })
+            })
+            .unwrap();
+        let lone = u32::try_from(record.vertices.len()).unwrap();
+        record.vertices.push(Vertex { point: [30.0, 20.0, 20.0], tolerance: 1e-7 });
+        record.faces[top].loops.push(Loop::Vertex { vertex: lone });
+        let body = Body::from_record(record).unwrap();
+        assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (6, 12, 9));
+        assert_eq!(body.vertex_point(lone as usize), Some(Vec3::new(30.0, 20.0, 20.0)));
+        let middle = imp::corner_vertices(&body, std::iter::once(Vec3::new(30.0, 20.0, 20.5)));
+        assert!(middle.as_ref().is_err_and(|e| e.to_string().contains("no corner near the setback point")), "{middle:?}");
+        let corner = imp::corner_vertices(&body, std::iter::once(Vec3::new(59.5, 39.5, 19.5))).unwrap();
+        assert_eq!(corner, [[60.0, 40.0, 20.0]]);
     }
 
     /// The ladder's 08/006: a 2 mm chamfer of a cylinder's top rim. SMLib's cone and rail lie some
