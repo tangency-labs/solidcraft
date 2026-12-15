@@ -699,10 +699,27 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     })
                     .map(|r| r.to_string())
             };
+            let three_d = takes_plane_pick(tool.cmd)
+                && active.is_some_and(|sid| {
+                    crate::open_meshing::session_world(&app.session)
+                        .sketch(sid)
+                        .is_some_and(|ss| ss.sketch.view.three_d || tool.picks.iter().any(|p| ss.sketch.wire_index(p).is_some()))
+                });
+            let plane_pick = || {
+                if !three_d {
+                    return None;
+                }
+                hits.iter().find_map(|h| match h {
+                    Hit::Face { body, point, .. } => Some(json!({"face": [point.x, point.y, point.z], "body": body}).to_string()),
+                    Hit::Plane { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+            };
             if let Some(id) = entity
                 .or_else(model)
                 .or_else(|| foreign_point.filter(|_| projects).and_then(|h| foreign_pick(app, &[h])))
                 .or_else(|| if projects { foreign_pick(app, &hits) } else { None })
+                .or_else(plane_pick)
                 && !tool.picks.contains(&id)
             {
                 tool.picks.push(id);
@@ -1164,10 +1181,32 @@ fn is_line_curve(sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -
 }
 
 /// Whether the constraint `cmd` takes a drawn 3D line as an operand: the wire solver relates one
-/// to another line (`relation_3d`) for Parallel and Perpendicular, and holds a 3D point on one
-/// (`coincident_3d`) for Coincident (#30208).
+/// to another line (`relation_3d`) for Parallel, Perpendicular, Collinear and Tangent, and holds a
+/// 3D point on one (`coincident_3d`) for Coincident (#30208).
 pub(crate) fn takes_drawn_3d_line(cmd: &str) -> bool {
-    matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.coincident")
+    matches!(
+        cmd,
+        "sketch.constraint.parallel"
+            | "sketch.constraint.perpendicular"
+            | "sketch.constraint.collinear"
+            | "sketch.constraint.tangent"
+            | "sketch.constraint.coincident"
+    )
+}
+
+/// Whether `cmd` takes a drawn 3D curve `id` of `sketch`: a drawn 3D line for the line-taking
+/// constraints, or a drawn 3D arc / control-point spline for Tangent (#25294).
+pub(crate) fn takes_drawn_3d_curve(cmd: &str, sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -> bool {
+    if sketch.is_some_and(|sk| sk.is_drawn_line(id)) {
+        return takes_drawn_3d_line(cmd);
+    }
+    cmd == "sketch.constraint.tangent"
+        && sketch.is_some_and(|sk| sk.is_drawn_arc(id) || sk.is_drawn_control_spline(id) || (sk.wire_index(id).is_some() && sk.is_curve_operand(id)))
+}
+
+/// Whether `cmd` accepts a plane or planar face as one of its picks in a 3D sketch.
+pub(crate) fn takes_plane_pick(cmd: &str) -> bool {
+    matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.tangent")
 }
 
 /// Whether the constraint `cmd` takes a node of a drawn 3D curve as a point operand: the wire
@@ -1178,8 +1217,8 @@ pub(crate) fn takes_drawn_3d_point(cmd: &str) -> bool {
 }
 
 pub(crate) fn curve_compatible_with_constraint(cmd: &str, sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -> bool {
-    if sketch.is_some_and(|sk| sk.is_drawn_line(id)) {
-        return takes_drawn_3d_line(cmd);
+    if sketch.is_some_and(|sk| sk.wire_index(id).is_some()) {
+        return takes_drawn_3d_curve(cmd, sketch, id);
     }
     match cmd {
         "sketch.constraint.horizontal"

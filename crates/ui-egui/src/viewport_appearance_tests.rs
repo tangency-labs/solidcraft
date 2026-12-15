@@ -1870,12 +1870,23 @@ fn a_thin_stroke_keeps_its_shaded_colour_at_board_scale() {
     assert!(masked.contains("Ink"), "a model-space turn keeps the stroke thin");
     assert!(!masked.contains("Board"), "the board keeps its edges");
 
+    app.viewport.lod_rest.moved_at = crate::now_ms();
     let before_rename = super::base_scene_key(&app, &world);
     app.run("body.rename", json!({"body": "Ink", "name": "Lettering"})).unwrap();
     let previous_names = std::collections::BTreeMap::from([("Lettering", "Ink")]);
     let renamed = crate::open_meshing::shown_world(&app);
     assert!(super::thin_edges(&app, &renamed).1.contains("Lettering"));
     assert_eq!(super::base_scene_key_with_names(&app, &renamed, Some(&previous_names)), before_rename);
+
+    // A different world invalidated the held mask. Within that world an orbit or zoom
+    // can keep the uploaded blocks until the camera settles.
+    let held = super::base_scene_key(&app, &renamed);
+    app.viewport.lod_rest.moved_at = crate::now_ms();
+    app.cam.distance = 7.5;
+    assert_eq!(super::base_scene_key(&app, &renamed), held);
+    app.viewport.lod_rest.moved_at -= super::REFINE_STILL_MS + 1.0;
+    assert!(!super::thin_edges(&app, &renamed).1.contains("Lettering"));
+    assert_ne!(super::base_scene_key(&app, &renamed), held);
 }
 
 /// A curve that blends into the coloured part its sketch is drawn on gets the halo and keeps its

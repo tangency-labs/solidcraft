@@ -578,6 +578,7 @@ dependencies = [
  "cad-geom",
  "cad-values",
  "solidcore-numerics",
+ "solidcore-par",
 ]
 
 [[package]]

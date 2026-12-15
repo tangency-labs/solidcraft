@@ -11,11 +11,12 @@ use std::sync::Arc;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::Document;
-use solidcraft_doc::joints::JointKind;
+use solidcraft_doc::joints::{Joint, JointKind};
 
 use super::analysis::{MAX_BUDGET_S, checked_pairs, part_place};
 use super::contact_sweep::{ContactGeometry, Gap, MemberKey, member_pair, ran_out};
 use super::{drive_with_contact, joint_id, value};
+use crate::cmd::joints::coupling_words;
 use crate::params::{bad, bool_, num};
 use crate::schema::joint_sweep::{NearestGap, SampleGap, SweepResult, SweepSample};
 use crate::schema::motion::{FindLimitsResult, FoundLimits, Overlap, PartPlace, Stop, Why};
@@ -47,7 +48,7 @@ pub const SWEEP_DOC: &str = "joint: id|name; from, to: its value the sweep runs 
 
 pub const FIND_LIMITS_DOC: &str = "joint: id|name; index? (one value; default every value); refine?, step?, occurrences?, \
      against?, contact_sets?, exclude_pairs? (as joint.sweep) → values: [{index, dof, unit, value (now), min, max, min_by, max_by, range}], \
-     each value swept both ways from where it is, its own limits ignored, closed loops following; each side stops at the \
+     each value swept both ways from where it is (a value a motion link sets is left out, and refused when it is the only one asked for), its own limits ignored, closed loops following; each side stops at the \
      first contact (bisected to `refine`), where a loop cannot close, or at another limit (another value's, or another joint's through a motion link): min_by/max_by {a, b, at} | \
      \"loop\" | \"limit\" | \"budget\" (its work ran out: the last value checked clear) | \"turn\" (an angle with no contact within a turn: a turn from the other side, or ±180° from \
      now when nothing is met at all) | \"range\" (a distance with no contact within the parts' reach: min/max null); \
@@ -141,6 +142,28 @@ fn swept_joint(s: &Session, p: &Value, cmd: &str) -> Result<(u64, String, JointK
     Ok((id, joint.name.clone(), joint.kind))
 }
 
+/// Why value `index` of joint `id` has nothing to sweep: a motion link sets it, so driving it
+/// moves nothing, which a sweep would report as clear all the way.
+fn followed(s: &Session, id: u64, index: usize) -> Option<String> {
+    let active = s.doc.active_assembly();
+    let asm = &active.assembly;
+    let link = asm.links.iter().find(|l| l.b == id && l.ib == index)?;
+    if super::keeps_value(&s.doc, link.a) {
+        return None;
+    }
+    let joint = |id: u64| asm.joints.iter().find(|j| j.id == id);
+    let (follower, driver) = (joint(id)?, joint(link.a)?);
+    let dof = |j: &Joint, i: usize| j.kind.dofs().get(i).copied().unwrap_or("value");
+    let from = if link.a == id { "its".to_string() } else { format!("{}'s", driver.name) };
+    Some(format!(
+        "{}'s {} follows {from} {} through a motion link{}: sweep that value instead",
+        follower.name,
+        dof(follower, index),
+        dof(driver, link.ia),
+        coupling_words(link)
+    ))
+}
+
 /// `index`, below `dofs` (`None`: not given).
 fn value_index(p: &Value, dofs: usize, cmd: &str) -> Result<Option<usize>> {
     match p.get("index") {
@@ -179,6 +202,9 @@ pub(super) fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.sweep";
     let (id, name, kind) = swept_joint(s, p, cmd)?;
     let index = value_index(p, kind.dofs().len(), cmd)?.unwrap_or(0);
+    if let Some(why) = followed(s, id, index) {
+        return Err(bad(cmd, why));
+    }
     let angle = kind.is_angle(index);
     // Shown in degrees for angles, mm for distances.
     let shown = |v: f64| if angle { v.to_degrees() } else { v };
@@ -277,10 +303,17 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
     // Every search is on a copy: the design is only read.
     let s: &Session = s;
     let (id, name, kind) = swept_joint(s, p, cmd)?;
-    let indices: Vec<usize> = match value_index(p, kind.dofs().len(), cmd)? {
+    // Every value asked for, but those a motion link sets (the one named is refused).
+    let asked: Vec<usize> = match value_index(p, kind.dofs().len(), cmd)? {
         Some(i) => vec![i],
         None => (0..kind.dofs().len()).collect(),
     };
+    let indices: Vec<usize> = asked.iter().copied().filter(|i| followed(s, id, *i).is_none()).collect();
+    if indices.is_empty()
+        && let Some(why) = asked.iter().find_map(|i| followed(s, id, *i))
+    {
+        return Err(bad(cmd, why));
+    }
     let refine = positive(p, "refine", 1e3, cmd)?.unwrap_or(0.01);
     let step = positive(p, "step", 1e9, cmd)?;
     // No two parts to check (the joint turns the only part with bodies): nothing can be met, but

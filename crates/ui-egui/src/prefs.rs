@@ -2499,6 +2499,11 @@ pub fn desktop_prefers_dark(appearance: Option<u32>, gnome: Option<&str>, gtk_th
 /// The display quality this window's views are drawn at this frame: what its last [`apply`] set
 /// (the process-wide level before the first).
 pub(crate) fn drawn_quality(app: &SolveApp) -> solidcraft_engine::doc::display_quality::DisplayQuality {
+    // Reuse the ready reference buffers during the progressive preview. A
+    // separate quality plan would tessellate each part again on the UI thread.
+    if crate::file_load::browser_preview(app) {
+        return solidcraft_engine::doc::display_quality::DisplayQuality::Normal;
+    }
     app.prefs_window.drawn_quality.unwrap_or_else(solidcraft_engine::doc::display_quality::current)
 }
 
@@ -2859,15 +2864,17 @@ pub fn show_mm(app: &SolveApp, v: f64, power: i32) -> String {
     format!("{:.*} {u}{sup}", length_precision(value, &app.session.doc.units, app.preferences.length_decimals), value)
 }
 
-/// Measure's optional second unit. Metric designs add inches; inch/foot designs add mm.
-/// Conversion uses the original value, including the appropriate power for area and volume.
-pub(crate) fn show_measure(app: &SolveApp, v: f64, power: i32, dual: bool) -> String {
-    let primary = show_mm(app, v, power);
-    if !dual {
-        return primary;
-    }
+/// The unit symbol paired with the design's primary unit when Dual units is on:
+/// metric designs add inches; inch/foot designs add mm.
+pub(crate) fn dual_measure_unit(app: &SolveApp) -> &'static str {
     let (_, unit) = unit_scale(&app.session.doc.units);
-    let secondary = if matches!(unit, "in" | "inch" | "ft" | "foot") { "mm" } else { "in" };
+    if matches!(unit, "in" | "inch" | "ft" | "foot") { "mm" } else { "in" }
+}
+
+/// Measure's optional second unit value alone, without brackets or the primary value.
+/// Conversion uses the original value, including the appropriate power for area and volume.
+pub(crate) fn show_measure_secondary(app: &SolveApp, v: f64, power: i32) -> String {
+    let secondary = dual_measure_unit(app);
     let (scale, suffix) = unit_scale(secondary);
     let value = v * scale.det_powi(power);
     let precision = length_precision(value, secondary, app.preferences.length_decimals);
@@ -2876,7 +2883,17 @@ pub(crate) fn show_measure(app: &SolveApp, v: f64, power: i32, dual: bool) -> St
         3 => "³",
         _ => "",
     };
-    format!("{primary} [{value:.precision$} {suffix}{sup}]")
+    format!("{value:.precision$} {suffix}{sup}")
+}
+
+/// Measure's optional second unit. Metric designs add inches; inch/foot designs add mm.
+/// Conversion uses the original value, including the appropriate power for area and volume.
+pub(crate) fn show_measure(app: &SolveApp, v: f64, power: i32, dual: bool) -> String {
+    let primary = show_mm(app, v, power);
+    if !dual {
+        return primary;
+    }
+    format!("{primary} [{}]", show_measure_secondary(app, v, power))
 }
 
 /// Numbers in millimetres, in the design's units without the unit name.
@@ -11770,6 +11787,20 @@ mod tests {
         assert_eq!(serde_json::to_value(&app.preferences).unwrap()["sketch_halo"], false);
     }
 
+    #[test]
+    fn adaptive_mesh_detail_round_trips_independently_of_supersampling() {
+        use serde_json::json;
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        assert!(app.preferences.adaptive_mesh_detail);
+        assert!(super::lenient(&json!({"supersampling_adaptive": false})).adaptive_mesh_detail);
+        let saved = super::set(&mut app, &json!({"adaptive_mesh_detail": false})).unwrap();
+        assert_eq!(saved["adaptive_mesh_detail"], false);
+        assert!(!super::lenient(&saved).adaptive_mesh_detail);
+        assert!(app.preferences.supersampling_adaptive);
+        super::defaults(&mut app, super::PAGE_GRAPHICS);
+        assert!(app.preferences.adaptive_mesh_detail);
+    }
+
     /// Supersampling (#1288): off by default, adaptive, set by factor and checked.
     #[test]
     fn supersampling_is_off_by_default_and_checked() {
@@ -16148,6 +16179,8 @@ mod graphics_preset_tests {
             let active_samples = h.app.viewport.gpu.as_ref().map(|gpu| gpu.samples);
             h.call("ui.prefs", json!({"theme":theme,"language":"en","frame_rate_details":true}));
             h.call("ui.prefs", json!({"open":"Graphics"}));
+            click_graphics(&mut h, "Adaptive mesh detail", "prefs:adaptive_mesh_detail");
+            assert!(!h.app.preferences.adaptive_mesh_detail);
             click_graphics(&mut h, "Anti-aliasing", "prefs:msaa:8");
             assert_eq!(h.app.preferences.msaa, 4, "an unavailable card cannot coerce MSAA");
             assert!(h.widget("Restart needed").is_some());
@@ -16176,6 +16209,7 @@ mod graphics_preset_tests {
             assert!(!h.app.preferences.frame_rate_details, "enabling Frame rate enables its details checkbox");
             h.call("ui.prefs", json!({"button":"cancel"}));
             assert_eq!(h.app.preferences.msaa, 4);
+            assert!(h.app.preferences.adaptive_mesh_detail, "Cancel restores adaptive mesh detail");
             assert!(h.app.preferences.frame_rate_details);
             let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert_eq!(saved["msaa"], 4, "Cancel restores startup persistence too");

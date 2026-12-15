@@ -1,0 +1,1 @@
+blend: the merge of a blend with its body resolves a grazing trim at a straight seam (tangency-labs/solidcore#3651)

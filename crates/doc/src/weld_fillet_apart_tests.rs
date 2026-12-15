@@ -65,11 +65,11 @@ fn touching_and_within_the_silent_band_the_legs_are_as_asked_with_no_notice() {
     // ISO 5817 level C, t 5 > 3, a = 6 / √2: silent up to 0.5 + 0.2a = 1.35
     for z in [0.0, 0.5, 1.3] {
         let p = parts(z, 40.0);
-        let (ra, rb) = (p[0].record().clone(), p[1].record().clone());
+        let (ra, rb) = (p[0].try_record().unwrap().clone(), p[1].try_record().unwrap().clone());
         let w = weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()).unwrap();
         check(&w, 6.0, &format!("gap {z}"));
         assert!(w.notices.is_empty(), "gap {z}: {:?}", w.notices);
-        assert_eq!((p[0].record(), p[1].record()), (&ra, &rb), "gap {z}: a part changed");
+        assert_eq!((p[0].try_record().unwrap(), p[1].try_record().unwrap()), (&ra, &rb), "gap {z}: a part changed");
     }
 }
 
@@ -189,7 +189,7 @@ fn a_tab_through_a_slot_is_welded_round_on_top_in_one_piece() {
     // top are one ring wrapped round the tab's corners; the parts unchanged.
     for c in [0.0, 0.3] {
         let p = tab_in_slot(c);
-        let (ra, rb) = (p[0].record().clone(), p[1].record().clone());
+        let (ra, rb) = (p[0].try_record().unwrap().clone(), p[1].try_record().unwrap().clone());
         let top: Vec<FoundJoint> =
             find_joints([&p[0], &p[1]], DEFAULT_REACH_MM).unwrap().into_iter().filter(|j| j.path.iter().all(|q| q[2].abs() < 1e-6)).collect();
         assert_eq!(top.len(), 4, "clearance {c}: {top:?}");
@@ -200,7 +200,7 @@ fn a_tab_through_a_slot_is_welded_round_on_top_in_one_piece() {
         assert!((got - RING).abs() <= 1e-6 * RING, "clearance {c}: volume {got} against {RING}");
         assert_eq!(w.body.lumps().unwrap().len(), 1, "clearance {c}: one piece");
         assert!(w.notices.is_empty(), "clearance {c}: {:?}", w.notices);
-        assert_eq!((p[0].record(), p[1].record()), (&ra, &rb), "clearance {c}: a part changed");
+        assert_eq!((p[0].try_record().unwrap(), p[1].try_record().unwrap()), (&ra, &rb), "clearance {c}: a part changed");
     }
     // one joint alone is the bead fillet_weld_between builds
     let p = tab_in_slot(0.3);

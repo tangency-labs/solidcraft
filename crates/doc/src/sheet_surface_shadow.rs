@@ -1246,8 +1246,8 @@ mod tests {
     #[test]
     fn a_stale_wall_id_is_a_missing_face() {
         let body = plate();
-        let q = Query::new(body.record());
-        let count = body.record().faces.len();
+        let q = Query::new(body.try_record().unwrap());
+        let count = body.try_record().unwrap().faces.len();
         let stale = count + 3;
         let missing = DocError::Missing { what: "face", index: stale, count };
         assert_eq!(components(&q, &[0, stale]), Err(missing.clone()));
@@ -1270,10 +1270,10 @@ mod tests {
     #[test]
     fn crossing_an_unreadable_edge_is_refused() {
         let body = plate();
-        let q = Query::new(body.record());
+        let q = Query::new(body.try_record().unwrap());
         let surface = Surface::Plane;
         let slab = Slab::new(&surface, Rigid3::IDENTITY, 2.0);
-        let rec = body.record();
+        let rec = body.try_record().unwrap();
         let first = rec.edges.first().expect("a box has edges");
         let curve = solidcraft_kernel::RecordEvaluator::default().curve(first.parameters()).expect("a box's edge");
         let r = Reader { q: &q, slab: &slab, surfaces: Vec::new(), tol: 1e-6, sag: 1e-3, step: 0.1, name: "the panel" };
@@ -1286,8 +1286,8 @@ mod tests {
     #[test]
     fn walls_of_the_record_still_group() {
         let body = plate();
-        let q = Query::new(body.record());
-        let all: Vec<usize> = (0..body.record().faces.len()).collect();
+        let q = Query::new(body.try_record().unwrap());
+        let all: Vec<usize> = (0..body.try_record().unwrap().faces.len()).collect();
         let groups = components(&q, &all).expect("faces of the record");
         assert_eq!(groups.len(), 1, "a box's faces all meet: {groups:?}");
         assert_eq!(groups.iter().map(Vec::len).sum::<usize>(), all.len());

@@ -490,6 +490,16 @@ can come out the same. The default is `standard`.
 solidcraft-cli run --in part.sc --out part.stl --quality fine
 ```
 
+`--flat-faces compact` and `--curved-faces chord` make a mesh `--out` smaller, as `file.export`'s
+`flat_faces` and `curved_faces` do. With `--flat-faces compact`, each flat face is meshed from its
+boundary alone, so a box is 12 triangles. With `--curved-faces chord`, each curved face is refined to
+the chord tolerance alone, without being shaped to a smallest angle. Both keep the mesh closed and
+default to `shaped`. A `--out` in another format, such as STEP, is written as before.
+
+```sh
+solidcraft-cli run --in part.sc --out part.3mf --flat-faces compact --curved-faces chord
+```
+
 `--param NAME=EXPR` sets a parameter of the design as `parameters.change` would, for this run
 only: the file on disk is not touched. Repeat it to set several; they apply in the order given,
 before the script's own commands run, so a later one can use an earlier one's value. `--params-file

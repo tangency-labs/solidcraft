@@ -1,0 +1,1 @@
+offset: a chamfer or round that ends on a side edge ends on the edge itself, not on its trim curve, which lies off it by up to the edge's tolerance, so sizes refused as not a closed solid build (#32021)

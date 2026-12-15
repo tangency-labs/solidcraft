@@ -1,0 +1,1 @@
+make: loft section corners no longer shift when input spline knot spans differ (#30529)

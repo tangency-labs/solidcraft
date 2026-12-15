@@ -1751,7 +1751,7 @@ fn failed_sheet_sketches_are_named_before_any_file_is_written() {
     run(&mut s, "sketch.line", json!({"points": [["Inset", "30"], ["Inset + 40", "30"]], "infer": false}));
     run(&mut s, "sketch.finish", json!({}));
     // The stored sketch is admissible, but its source can later become unresolved. Exercise
-    // the exporter guard with that source failure; unsupported centerlines are refused on entry.
+    // the exporter guard with that source failure.
     s.doc_mut().params.iter_mut().find(|param| param.name == "Inset").unwrap().expr = "Missing + 1 mm".into();
     s.drawing("test").unwrap().validate().unwrap();
     let scene = run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));

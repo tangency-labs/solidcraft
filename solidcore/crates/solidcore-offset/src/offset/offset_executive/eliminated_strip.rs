@@ -261,11 +261,12 @@ fn meridian_plane(
     f: FaceId,
     origin: Point3,
     axis: Vec3,
+    ang_tol: f64,
 ) -> Result<Option<Plane>> {
     let Some(surface) = face2::surface(b, f)? else {
         return Ok(None);
     };
-    let Some(line) = Meridian::of(surface, origin, axis, b.tolerance()) else {
+    let Some(line) = Meridian::of(surface, origin, axis, b.tolerance(), ang_tol) else {
         return Ok(None);
     };
     let Some(fu) = face2::outer_faceuse(b, f)? else {
@@ -389,8 +390,9 @@ fn meridian_curve(
     f: FaceId,
     origin: Point3,
     axis: Vec3,
+    ang_tol: f64,
 ) -> Result<Option<MeridianCurve>> {
-    if let Some(line) = meridian_plane(k, b, f, origin, axis)? {
+    if let Some(line) = meridian_plane(k, b, f, origin, axis, ang_tol)? {
         return Ok(Some(MeridianCurve::Line(line)));
     }
     let Some(surface) = face2::surface(b, f)? else {
@@ -780,16 +782,17 @@ fn closed_section(
     let Some((origin, axis)) = band_axis(b, faces)? else {
         return Ok(None);
     };
+    let ang_tol = Meridian::axis_tol(b, &faces, origin, b.tolerance())?;
     let (Some(c1), Some(c2)) = (
-        meridian_curve(k, b, f1, origin, axis)?,
-        meridian_curve(k, b, f2, origin, axis)?,
+        meridian_curve(k, b, f1, origin, axis, ang_tol)?,
+        meridian_curve(k, b, f2, origin, axis, ang_tol)?,
     ) else {
         return Ok(None);
     };
     let parallel = det::sin(tan_tol_deg.to_radians());
     let tolerance = b.tolerance();
     let mut rails_cache = None;
-    let strip = if let Some(line) = meridian_plane(k, b, p, origin, axis)? {
+    let strip = if let Some(line) = meridian_plane(k, b, p, origin, axis, ang_tol)? {
         line
     } else {
         let (Some(q1), Some(q2)) = (

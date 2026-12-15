@@ -219,11 +219,11 @@ fn bad_input_is_refused() {
 /// plates, compared before and after.
 fn on_two(second: f64, gap: f64, face: Option<EdgeFace>) -> Result<Edge> {
     let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0 + gap, 6.0 + gap, second));
-    let (ra, rb) = (a.record().clone(), b.record().clone());
+    let (ra, rb) = (a.try_record().unwrap().clone(), b.try_record().unwrap().clone());
     let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }, EdgePlate { body: &b, end: end(&b, 4.5 + gap, 15.0) }];
     let got = edge_weld_on(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], face, &WeldSettings::default(), Level::C);
-    assert_eq!(a.record(), &ra, "plate 1 changed");
-    assert_eq!(b.record(), &rb, "plate 2 changed");
+    assert_eq!(a.try_record().unwrap(), &ra, "plate 1 changed");
+    assert_eq!(b.try_record().unwrap(), &rb, "plate 2 changed");
     got
 }
 
@@ -395,7 +395,7 @@ fn the_weld_on_a_found_joint_follows_the_plates_turned_and_read_back() {
     let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0, 6.0, 0.0));
     let m = solidcraft_kernel::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 37f64.to_radians()).unwrap();
     let m = [m[0], m[1], m[2], [m[3][0] + 10.0, m[3][1] - 20.0, m[3][2] + 5.0, 1.0]];
-    let moved = |p: &Body| Body::from_record(solidcraft_kernel::transform_matrix(p, m).unwrap().record().clone()).unwrap();
+    let moved = |p: &Body| Body::from_record(solidcraft_kernel::transform_matrix(p, m).unwrap().try_record().unwrap().clone()).unwrap();
     let weld = |a: &Body, b: &Body, mid: [f64; 3]| edge_weld_found([a, b], &found_at([a, b], mid), None, &WeldSettings::default(), Level::C).unwrap();
     let here = weld(&a, &b, [3.0, 15.0, 0.0]);
     let there = weld(&moved(&a), &moved(&b), solidcraft_kernel::affine::apply_point(&m, [3.0, 15.0, 0.0]));

@@ -1339,7 +1339,7 @@ mod tests {
         assert_eq!(face_count, 22);
         let measured = solid.faces(0.01).unwrap();
         let centroid_of = |fi: usize| measured.iter().find(|f| f.index == fi).unwrap().centroid;
-        let edges = &solid.record().edges;
+        let edges = &solid.try_record().unwrap().edges;
         let touches = |a: usize, b: usize| {
             a != b && edges.iter().any(|e| e.uses.iter().any(|u| u.face as usize == a) && e.uses.iter().any(|u| u.face as usize == b))
         };

@@ -609,7 +609,8 @@ A reviewer checks each of these on a change that touches a definition, a net or 
 2. **S answers final questions.** Intersection points, projections, the model check and continuity
    grading read S, or B only inside a `NetScope` that asks for at least ε.
    The volume enclosure reads a round of one radius between NURBS faces on its S, by the rows
-   of its arc, where its map takes the net onto the leader's knots, its feet stay on its
+   of its arc, or for a Gⁿ section of a fixed thumbweight by its feet's jets, which one
+   rational form in t takes to the section (`definition_box::section_enclosable`), where its map takes the net onto the leader's knots, its feet stay on its
    supports' domains and its trims lie on the net's domain along s, and on its net B where S
    is not enclosed at a point or along a trim. The sign of a body's volume (the solid test and
    the local operation's gate) reads every face on its net B first, so it decides on the body

@@ -89,8 +89,10 @@ pub(super) fn header_column(ui: &Ui, text: &str) -> f32 {
 /// Allocate exactly one control-height row. Long labels elide; controls cannot widen the card.
 /// The design's label column is `form_label_width` wide; a dialog with longer labels widens the
 /// column for all of its rows (up to 1.6 times that), so the controls still line up and labels
-/// are not elided. The widest label of the last pass sizes the column, so it settles within
-/// two frames and shrinks again when the long rows go away.
+/// are not elided. The widest label of the last pass sizes the column, so it shrinks again a
+/// frame after the long rows go away. A label wider than those of the rows above it in the same
+/// pass (a window's first frame) has the pass run again where egui's pass budget allows, so the
+/// rows do not show out of line.
 /// Shared label width, capped at 1.6x. Tokens: `form_label_width, font_label, dialog_label, space_4`.
 pub(super) fn label_column(ui: &Ui, text: &str, row_width: f32) -> f32 {
     if let Some(width) = ui.stack().iter().find_map(|node| node.tags().get_downcast::<f32>(super::layout::FIXED_LABEL)) {
@@ -101,17 +103,20 @@ pub(super) fn label_column(ui: &Ui, text: &str, row_width: f32) -> f32 {
     // for their existing controls. Both sizes derive from the same form/spacing tokens.
     let base = if row_width >= t.form_card_width + t.space_24 * 2.0 { t.form_label_width + t.space_24 + t.space_10 } else { t.form_label_width };
     let natural = label_width(ui, text);
+    // The widest label the form's rows above this one were given room for in this pass; None
+    // for its first row of the pass.
+    let mut above = None;
     let widest = match ui.stack().iter().find(|node| node.tags().contains(FORM)).map(|node| node.unique_id) {
         Some(form) => {
             let key = form.with("label_column");
             let pass = ui.ctx().cumulative_pass_nr();
-            let (seen, current, previous) = ui.ctx().data(|d| d.get_temp::<(u64, f32, f32)>(key)).unwrap_or((pass, 0.0, 0.0));
-            let (current, previous) = if seen == pass {
-                (current, previous)
-            } else if seen + 1 == pass {
-                (0.0, current)
-            } else {
-                (0.0, 0.0)
+            let (current, previous) = match ui.ctx().data(|d| d.get_temp::<(u64, f32, f32)>(key)) {
+                Some((seen, current, previous)) if seen == pass => {
+                    above = Some(current.max(previous));
+                    (current, previous)
+                }
+                Some((seen, current, _)) if seen + 1 == pass => (0.0, current),
+                _ => (0.0, 0.0),
             };
             let current = current.max(natural);
             ui.ctx().data_mut(|d| d.insert_temp(key, (pass, current, previous)));
@@ -119,21 +124,30 @@ pub(super) fn label_column(ui: &Ui, text: &str, row_width: f32) -> f32 {
         }
         None => natural,
     };
-    let needed = widest + t.space_4;
-    if let Some(&key) = ui.stack().iter().find_map(|node| node.tags().get_downcast::<egui::Id>(super::layout::GROW_LABEL)) {
+    let grow = ui.stack().iter().find_map(|node| node.tags().get_downcast::<egui::Id>(super::layout::GROW_LABEL)).copied();
+    let column = |widest: f32| {
+        let needed = widest + t.space_4;
+        if grow.is_some() { needed.max(base).min(row_width * 0.7) } else { needed.clamp(base, base * LABEL_COLUMN_MAX).min(row_width * 0.5) }
+    };
+    // #32529: this label widens the column, but the rows above it are already laid out with
+    // the narrower one (a new window's first frame: Move's Object, Selection and Move Type
+    // boxes stood wider than its number fields). The pass runs again with the wider column.
+    if above.is_some_and(|above| column(widest) - column(above) > 0.5) {
+        ui.ctx().request_discard("form label column grew below its first rows");
+    }
+    if let Some(key) = grow {
         // A growing card (#10620): labels up to the ordinary 1.6x cap keep the design's card
         // width; a longer label grows the column past the cap, and the extra the card must
         // gain is published under `key` so the card widens by the same amount and the
         // control column keeps its design width.
-        let extra = (needed - base * LABEL_COLUMN_MAX).max(0.0);
+        let extra = (widest + t.space_4 - base * LABEL_COLUMN_MAX).max(0.0);
         let previous = ui.ctx().data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
         if (extra - previous).abs() > 0.5 {
             ui.ctx().request_discard("dialog label column width");
         }
         ui.ctx().data_mut(|d| d.insert_temp(key, extra));
-        return needed.max(base).min(row_width * 0.7);
     }
-    needed.clamp(base, base * LABEL_COLUMN_MAX).min(row_width * 0.5)
+    column(widest)
 }
 
 #[cfg(test)]

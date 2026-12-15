@@ -155,6 +155,75 @@ fn a_flat_sheet_keeps_its_outline() {
     );
 }
 
+/// A box's 12 triangles, each face's corners its own points, as a B-rep part's mesh has them.
+fn boxed(size: Vec3) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let at = |i: u32| {
+        Vec3::new(
+            if i & 1 != 0 { size.x } else { 0.0 },
+            if i & 2 != 0 { size.y } else { 0.0 },
+            if i & 4 != 0 { size.z } else { 0.0 },
+        )
+    };
+    // Each face's corners in turn, counter-clockwise seen from outside.
+    let faces = [
+        [0, 2, 3, 1],
+        [4, 5, 7, 6],
+        [0, 1, 5, 4],
+        [2, 6, 7, 3],
+        [0, 4, 6, 2],
+        [1, 3, 7, 5],
+    ];
+    let (mut pos, mut tris) = (Vec::new(), Vec::new());
+    for [a, b, c, d] in faces {
+        let k = pos.len() as u32;
+        pos.extend([a, b, c, d].map(at));
+        tris.push([k, k + 1, k + 2]);
+        tris.push([k, k + 2, k + 3]);
+    }
+    (pos, tris)
+}
+
+/// How far `p` lies from the nearest of `l`'s triangles (infinite when it has none).
+fn to_level(l: &Level, p: Vec3) -> f64 {
+    l.triangles
+        .iter()
+        .map(|t| {
+            let [a, b, c] = t.map(|i| l.positions[i as usize]);
+            closest_on_triangle(p, a, b, c).dist(p)
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// A thin plate's level keeps only part of a face (#32627: three or more placements of a panel
+/// 1200 × 3 × 2400 drew one triangle of its large face from far away). Every level stays
+/// within the plate, so measured only from the level to the plate its error would be the
+/// thickness, and the viewport would draw it while the plate is hundreds of pixels across. The
+/// error is also how far the plate lies from the level, so the part it leaves out counts.
+#[test]
+fn a_level_that_leaves_out_part_of_a_thin_plate_reports_the_part_left_out() {
+    let (pos, tris) = boxed(Vec3::new(1200.0, 3.0, 2400.0));
+    let made = levels(&pos, &tris, &[tris.len() / 4]);
+    assert!(!made.is_empty(), "the box simplifies to a quarter");
+    for l in &made {
+        let centres = tris.iter().map(|t| {
+            let [a, b, c] = t.map(|i| pos[i as usize]);
+            (a + b + c) * (1.0 / 3.0)
+        });
+        let worst = pos
+            .iter()
+            .copied()
+            .chain(centres)
+            .map(|p| to_level(l, p))
+            .fold(0.0, f64::max);
+        assert!(
+            worst <= l.error + 1e-9,
+            "{} triangles leave the plate up to {worst} mm away, but report {}",
+            l.triangles.len(),
+            l.error
+        );
+    }
+}
+
 /// Input from a file is hostile: points that are not finite, indices out of range, triangles
 /// with a repeated corner and empty meshes are left out, never a panic.
 #[test]
@@ -188,6 +257,17 @@ fn hostile_meshes_never_panic() {
             .flatten()
             .all(|i| (*i as usize) < l.positions.len())
     }));
+    // A triangle that went nowhere in a level (u32::MAX) or past the level's vertices has no
+    // fan: on a 32-bit target, u32::MAX + 1 overflows usize.
+    let fans = Fans {
+        vertex: vec![u32::MAX, 5, 0],
+        start: vec![0, 1],
+        around: vec![0],
+    };
+    assert!(fans.of(0).is_empty());
+    assert!(fans.of(1).is_empty());
+    assert_eq!(fans.of(2), &[0]);
+    assert!(fans.of(usize::MAX).is_empty());
 }
 
 #[test]

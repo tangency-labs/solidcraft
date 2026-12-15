@@ -1081,10 +1081,11 @@ impl Surface {
                 && crate::surface::bspline_coincide::is_exact_bspline_definition(other)
             {
                 if let (Some(na), Some(nb)) = (a.gw_nurb(), b.gw_nurb()) {
-                    if crate::surface::bspline_coincide::certify_nurbs_full_coincidence(
+                    if crate::surface::bspline_coincide::certify_nurbs_full_coincidence_cancellable(
                         na,
                         nb,
                         whole_surface,
+                        &|| k.is_cancelled(),
                     ) == Some(true)
                     {
                         res.are_coincident = true;
@@ -1099,6 +1100,8 @@ impl Surface {
                 }
             }
         }
+        // A cancelled exact check answers "not certified"; report the cancellation instead.
+        k.check_cancelled(OP_COINC)?;
 
         if whole_surface {
             return self.whole_surface_coincidence(k, other, &domain0, &domain1, tol_3d, res);

@@ -868,6 +868,11 @@ impl Sketch {
                         arc.clone_from(&last);
                     }
                 }
+                WireConstraintKind::TangentCurve { curve, end, .. } | WireConstraintKind::TangentToPlane { curve, end, .. }
+                    if curve == id && *end == Some(last_index) =>
+                {
+                    curve.clone_from(&last);
+                }
                 // On the whole curve: true of every piece, held on the first.
                 _ => {}
             }

@@ -65,6 +65,7 @@ struct Job {
 /// What an exact check of one pair came to.
 enum Outcome {
     Hit(Overlap),
+    BelowThreshold,
     Clear,
     Unchecked(String),
 }
@@ -117,9 +118,16 @@ enum Answer {
     Apart,
     /// A pair with an open body that its contact test does not clear: listed as not checked.
     Open,
-    /// Intersected exactly: what the two share, `None` when that does not count, and the time the
-    /// check took.
-    Intersected(Option<Shared>, Took),
+    /// Intersected exactly: what the two share and the time the check took.
+    Intersected(Intersection, Took),
+}
+
+/// The cache distinguishes a positive volume too small to count as a hit from no shared volume.
+#[derive(Clone, Copy)]
+enum Intersection {
+    Hit(Shared),
+    BelowThreshold,
+    Empty,
 }
 
 /// The time an exact check took when it ran: a pair taken from [`PairCache`] is listed with it in
@@ -161,7 +169,7 @@ impl Shared {
 /// taken from [`PairCache`].
 enum Answered {
     Now(Option<Done>),
-    Before(Option<Shared>, Took),
+    Before(Intersection, Took),
 }
 
 pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
@@ -300,7 +308,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let mut open_pairs: Vec<(String, String)> = Vec::new();
     // The pairs intersected by an earlier call, with their names, what the two share and the
     // time their check took.
-    let mut reused: Vec<(usize, (String, String), Option<Shared>, Took)> = Vec::new();
+    let mut reused: Vec<(usize, (String, String), Intersection, Took)> = Vec::new();
     // The answers this call completes, by pair, kept for the next call.
     let mut fresh: Vec<(usize, Answer)> = Vec::new();
     for (k, (&(i, j), cached)) in pairs.iter().zip(&known).enumerate() {
@@ -397,6 +405,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         unchecked.push(placed(Unchecked { a, b: Some(b), reason: OPEN_BODY_NOT_CHECKED.to_string(), distance_mm: None, exact: None }));
     }
     let (mut hits, mut timed) = (Vec::new(), Vec::new());
+    let mut pairs_below_threshold = 0;
     let (mut not_checked, mut boolean_ms, mut tessellate_ms) = (0usize, 0.0, 0.0);
     // The kernel time of the checks run now, for the profile: a pair taken from the cache took none.
     let mut spent = KernelTimes::default();
@@ -415,9 +424,13 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
                 boolean_ms += took.kernel.boolean_ms;
                 tessellate_ms += took.kernel.tessellate_ms;
                 timed.push((took.ms, pair_time(&a, &b, took)));
-                if let Some(shared) = shared {
-                    let overlap = shared.overlap(a, b);
-                    hits.push(PlacedOverlap { a_part: place(&overlap.a), b_part: place(&overlap.b), overlap, intent: String::new() });
+                match shared {
+                    Intersection::Hit(shared) => {
+                        let overlap = shared.overlap(a, b);
+                        hits.push(PlacedOverlap { a_part: place(&overlap.a), b_part: place(&overlap.b), overlap, intent: String::new() });
+                    }
+                    Intersection::BelowThreshold => pairs_below_threshold += 1,
+                    Intersection::Empty => {}
                 }
                 continue;
             }
@@ -442,10 +455,14 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         timed.push((d.ms, pair_time(&a, &b, took)));
         match d.outcome {
             Outcome::Hit(overlap) => {
-                fresh.push((k, Answer::Intersected(Some(Shared::of(&overlap)), took)));
+                fresh.push((k, Answer::Intersected(Intersection::Hit(Shared::of(&overlap)), took)));
                 hits.push(PlacedOverlap { a_part: place(&overlap.a), b_part: place(&overlap.b), overlap, intent: String::new() });
             }
-            Outcome::Clear => fresh.push((k, Answer::Intersected(None, took))),
+            Outcome::BelowThreshold => {
+                pairs_below_threshold += 1;
+                fresh.push((k, Answer::Intersected(Intersection::BelowThreshold, took)));
+            }
+            Outcome::Clear => fresh.push((k, Answer::Intersected(Intersection::Empty, took))),
             // Not kept: a check stopped part way, or a boolean that could not tell, is tried again.
             Outcome::Unchecked(reason) => unchecked.push(placed(Unchecked { a, b: Some(b), reason, distance_mm: None, exact: None })),
         }
@@ -503,6 +520,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         pairs_candidate: pairs.len(),
         pairs_cleared: cleared,
         pairs_intersected: intersected,
+        pairs_below_threshold,
         pairs_not_checked: not_checked,
         pairs_excluded,
         budget_s,
@@ -571,7 +589,7 @@ fn check_pair(
             m.volume
         ));
     }
-    Outcome::Clear
+    if m.volume > 0.0 { Outcome::BelowThreshold } else { Outcome::Clear }
 }
 
 /// Result of measuring the intersection of two bodies for `inspect.clearance` and

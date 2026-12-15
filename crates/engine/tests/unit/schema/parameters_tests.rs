@@ -25,7 +25,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ParamListParams>(), &["favorites", "filter"]);
     assert_keys(input_schema_for::<ParamUsersParams>(), &["name"]);
     assert_keys(input_schema_for::<ParamGraphParams>(), &[]);
-    assert_keys(input_schema_for::<ParamExportParams>(), &["format", "path"]);
+    assert_keys(input_schema_for::<ParamExportParams>(), &["format", "include_model", "path"]);
     assert_keys(input_schema_for::<ParamImportParams>(), &["path", "text"]);
     assert_keys(input_schema_for::<ExprEvaluateParams>(), &["expression", "kind", "unit"]);
     assert_keys(input_schema_for::<ExprCompleteParams>(), &["prefix"]);
@@ -328,7 +328,13 @@ fn the_new_schemas_take_what_the_handlers_read() {
     );
     takes(
         input_schema_for::<ParamExportParams>(),
-        &[(json!({}), true), (json!({"format": "json", "path": "p.json"}), true), (json!({"path": 1}), false)],
+        &[
+            (json!({}), true),
+            (json!({"format": "json", "path": "p.json"}), true),
+            (json!({"include_model": true}), true),
+            (json!({"include_model": "all"}), false),
+            (json!({"path": 1}), false),
+        ],
     );
     takes(input_schema_for::<ExprCompleteParams>(), &[(json!({}), true), (json!({"prefix": "si"}), true), (json!({"prefix": 1}), false)]);
     // `conforms` doesn't read nested `anyOf` inside a branch's `properties`; the forms are pinned.

@@ -11,9 +11,9 @@ Edit an existing design through its parameters instead of rebuilding it. Every s
 **Build, check, fix.** Before the edit, write down what the design must still pass afterwards and what the edit must change, with numbers. Edit, run the checks, fix and repeat until they pass, and report the results. "The check loop" in `solidcraft-checking` has the loop and the command for each check.
 
 ## Map the design (3-4 calls)
-1. **Open:** if the design is not open yet, run `open {path}`. When the server is bridged to the app and the current design is `dirty`, ask before opening anything.
+1. **Open:** if the design is not open yet, run `call_command doc.open {path}`. When the server is bridged to the app and the current design is `dirty`, ask before opening anything.
 2. **Overview:** `inspect_design {"measure":false,"sketches":false}` lists the user parameters, the sketch dimensions (`d1`, `d2`, ... with their expressions), the features in order, and their errors.
-3. **Feature inputs:** `execute parameters.list {"filter":"feature"}` gives every feature input as an object such as `{"name":"d9","expression":"(6) / 2","feature":"Cylinder1","input":"Radius"}`. `inspect_design` leaves these out.
+3. **Feature inputs:** `call_command parameters.list {"filter":"feature"}` gives every feature input as an object such as `{"name":"d9","expression":"(6) / 2","feature":"Cylinder1","input":"Radius"}`. `inspect_design` leaves these out.
    - Match sketch dimensions by expression.
    - If that is ambiguous, `sketch.inspect {sketch}` that one sketch, which also shows its points in world coordinates.
 4. **Baseline:** `measure {}`, so you can predict every change against it.
@@ -37,7 +37,7 @@ Inspect one feature of each kind, not every copy.
   3. `timeline.roll_to {}` to return to the end.
 
   Everything after the insert recomputes, and a feature that worked can now fail. Seen: a corner fillet after an inserted chamfer.
-- **Risky or multi-step edits:** take `edit.checkpoint` in its own call first. `edit.restore_checkpoint {checkpoint}` goes back exactly. Restoring uses the checkpoint up (and any later ones): take a new one to go back again, or pass `keep: true` to leave it and the later ones in place (build A, checkpoint, go back, build B, checkpoint, restore the better one). Only the last 16 are kept. A `batch` rolls itself back; separate `execute` calls do not.
+- **Risky or multi-step edits:** take `edit.checkpoint` in its own call first. `edit.restore_checkpoint {checkpoint}` goes back exactly. Restoring uses the checkpoint up (and any later ones): take a new one to go back again, or pass `keep: true` to leave it and the later ones in place (build A, checkpoint, go back, build B, checkpoint, restore the better one). Only the last 16 are kept. A `batch` rolls itself back; separate `call_command` calls do not.
 - **Deleting:** `timeline.dependents {feature}` first. It lists what is deleted with it and what would fail.
 - **Ambiguous wording:** "2 mm higher" on a value written as `wall + 6` can be relative (`wall + 8`) or absolute.
   - Keep the design's intent, which is the relative reading.
@@ -58,11 +58,11 @@ Inspect one feature of each kind, not every copy.
 - **A feature has an `error` after opening:** read it with `timeline.inspect`, fix the input or definition, and recompute.
 - **The app crashed:**
   - `crash_reports` lists the reports, and `crash_reports {id}` gives the command that crashed.
-  - `execute doc.recovery_list` and then `doc.recover {id}` reopen the autosaved design.
+  - `call_command doc.recovery_list` and then `doc.recover {id}` reopen the autosaved design.
   - Never retry the crashing command unchanged.
 
 ## Save
-`save {"path":"...-v2.sc"}` writes a copy. `save {}` overwrites the opened file; do that only when the user asked for it.
+`call_command file.save {"path":"...-v2.sc"}` writes a copy, and replaces any file already at that path, so pick a new name (#31283 tracks this). `call_command file.save {}` overwrites the opened file; do that only when the user asked for it.
 
 ## Red flags
 

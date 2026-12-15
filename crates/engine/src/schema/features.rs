@@ -1183,13 +1183,15 @@ pub struct OffsetPlaneParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneAtAngleParams {
-    /// The plane to turn. Omitted with a body edge as `axis`: a flat face that meets the edge, so
-    /// the plane goes through the edge and `angle` is measured from that face (#20233). Omitted with
-    /// a sketch line as `axis`: the plane goes through the line, square to its sketch at 0 (#17274).
+    /// The plane to turn. Omit for an origin, construction or `{origin, dir}` axis to turn XY
+    /// brought onto the current axis (XZ when the sine of the angle to vertical is at most 1e-6).
+    /// This always goes through the axis and excludes `direction_only`. A straight edge needs an
+    /// adjacent flat face along it to measure `angle` from (#20233). A 2D sketch line alone gives
+    /// a plane through the line, square to its sketch at 0° (#17274).
     #[serde(default)]
     pub base: Option<PlaneOrFace>,
     /// The axis it turns about. A picked edge's or face's axis points the way its largest
-    /// component is positive. A sketch line `{sketch, curve}` only with no `base`.
+    /// component is positive. A sketch line `{sketch, curve}` needs `base` if the sketch is 3D.
     pub axis: PlaneAxis,
     /// How far to turn, counterclockwise looking back along `axis`'s direction.
     pub angle: AngleExpr,
@@ -1203,7 +1205,7 @@ pub struct PlaneAtAngleParams {
     pub pivot: Option<GeoRefParam>,
     /// Bring `base` onto the axis first (moved along its normal, tilted when the axis is not
     /// parallel to it), so the plane goes through the whole axis even when it is off the base.
-    /// Not with `direction_only`. Default false: `base` turns about the axis where it is.
+    /// Not with `direction_only`. With an explicit `base`, default false: turn it where it is.
     #[serde(default)]
     pub through_axis: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -1530,10 +1532,10 @@ pub struct PatternCircularParams {
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
-    /// each the first, root-level placement of a different component is a pattern of those
-    /// components (a timeline feature), unless the active component is placed moved or turned.
-    /// Otherwise they are all placed once, as free placements, and the reply warns. Not with
-    /// `components`.
+    /// each a root-level placement of a different component, none a copy a pattern places, is a
+    /// pattern of those components (a timeline feature whose copies follow the placements picked),
+    /// unless the active component is placed moved or turned. Otherwise they are all placed once,
+    /// as free placements, and the reply warns. Not with `components`.
     #[serde(default)]
     pub occurrences: Option<Vec<Vec<u64>>>,
     /// The axis to turn about. The coordinates of `{origin, dir}`'s origin may also be length
@@ -1804,10 +1806,10 @@ pub struct PatternRectangularParams {
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
-    /// each the first, root-level placement of a different component is a pattern of those
-    /// components (a timeline feature), unless the active component is placed moved or turned.
-    /// Otherwise they are all placed once, as free placements, and the reply warns. Not with
-    /// `components`.
+    /// each a root-level placement of a different component, none a copy a pattern places, is a
+    /// pattern of those components (a timeline feature whose copies follow the placements picked),
+    /// unless the active component is placed moved or turned. Otherwise they are all placed once,
+    /// as free placements, and the reply warns. Not with `components`.
     #[serde(default)]
     pub occurrences: Option<Vec<Vec<u64>>>,
     // `dir1` is optional in the type and required in the schema: left out, the handler refuses
@@ -2080,10 +2082,10 @@ pub struct PatternPathParams {
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
-    /// each the first, root-level placement of a different component is a pattern of those
-    /// components (a timeline feature), unless the active component is placed moved or turned.
-    /// Otherwise they are all placed once, as free placements, and the reply warns. Not with
-    /// `components`.
+    /// each a root-level placement of a different component, none a copy a pattern places, is a
+    /// pattern of those components (a timeline feature whose copies follow the placements picked),
+    /// unless the active component is placed moved or turned. Otherwise they are all placed once,
+    /// as free placements, and the reply warns. Not with `components`.
     #[serde(default)]
     pub occurrences: Option<Vec<Vec<u64>>>,
     /// The sketch holding the path, by id or name, also given as `sketch`. Not needed when the
@@ -2180,7 +2182,7 @@ impl JsonSchema for ShellFaces {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "The faces to open, 1 to 1000 points or face names; or an empty list for a closed hollow body, its void sealed inside.",
+            "description": "The faces to open, 1 to 4096 points or face names; or an empty list for a closed hollow body, its void sealed inside.",
             "anyOf": [{"type": "array", "maxItems": 0}, generator.subschema_for::<FaceRefs>()]
         })
     }
@@ -2418,7 +2420,7 @@ fn thread_extent_schema(_: &mut SchemaGenerator) -> Schema {
 /// catalogue's name for one; trimmed, any case), with the handler's message for a name it doesn't
 /// know. Blank text is left out, as the handler leaves it out; a value that isn't text, which the
 /// handler reads as left out, is refused.
-fn thread_series<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+pub(super) fn thread_series<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     match Value::deserialize(d)? {
         Value::Null => Ok(None),
         Value::String(s) if s.trim().is_empty() => Ok(None),
@@ -2757,6 +2759,26 @@ pub struct FeatureResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// A new fillet's or chamfer's edge picks, in the order given: the edge each one took and
+    /// how far the pick was from it. A pick farther off than a five-hundredth of its body's size
+    /// (at least 0.001 mm) is also named in `warning`. Left out by every other feature.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picks: Vec<PickedEdge>,
+}
+
+/// Where one edge pick of a fillet or chamfer landed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PickedEdge {
+    /// The point picked.
+    pub pick: [f64; 3],
+    /// The body the edge is on.
+    pub body: String,
+    /// The edge's name (as `model.faces` names its faces); empty when it has none.
+    pub edge: String,
+    /// The edge's index in its body's edge order (as `body_topology` lists them).
+    pub index: usize,
+    /// The distance from the pick to the edge, in mm; `null` where none is measured (a seam).
+    pub distance: Option<f64>,
 }
 
 #[cfg(test)]

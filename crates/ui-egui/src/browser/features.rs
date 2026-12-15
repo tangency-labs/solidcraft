@@ -4,6 +4,7 @@ use super::*;
 use crate::history_rows::{HistoryFeature, HistoryRows};
 use crate::semantic_content::FeatureDrag;
 use solidcraft_engine::doc::TimelineGroup;
+use solidcraft_engine::doc::ids::ObjectId;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Reveal {
@@ -258,7 +259,7 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
     // first row in each, its rows one level in, and nothing of a closed folder but its header.
     let folders = app.session.doc.timeline_groups.clone();
     // The folders around the previous row, outermost first; their headers are drawn.
-    let mut around: Vec<u64> = Vec::new();
+    let mut around: Vec<ObjectId> = Vec::new();
     // The last row drawn: the first slot after it may end its folders (#24336).
     let mut above: Option<u64> = None;
     for row in &plan.rows {
@@ -511,7 +512,7 @@ struct DropSlot {
     y: f32,
     position: usize,
     feature: Option<u64>,
-    folder: Option<u64>,
+    folder: Option<ObjectId>,
     /// The row above when this slot is the first after it: the folders it is in and the slot is
     /// not end here, and dragging right keeps the rows in them (#24336).
     above: Option<u64>,
@@ -522,7 +523,7 @@ struct DropSlot {
 /// one around a header). At the first slot after a folder's last row, each step of the tree's
 /// indent to the right keeps the rows in one more of the folders that end there, innermost last,
 /// so a row can be dropped last in a folder (#24336); a drag straight up or down lands as before.
-fn drop_group(folders: &[TimelineGroup], drop: DropSlot, right: f32) -> (Option<u64>, usize) {
+fn drop_group(folders: &[TimelineGroup], drop: DropSlot, right: f32) -> (Option<ObjectId>, usize) {
     let own = drop.feature.map_or(drop.folder, |feature| crate::timeline_left::group_for(folders, feature));
     let Some(above) = drop.above else { return (own, 0) };
     let chain = folder_chain(folders, above);
@@ -541,7 +542,7 @@ fn drop_group(folders: &[TimelineGroup], drop: DropSlot, right: f32) -> (Option<
 }
 
 /// The timeline folders around `feature`, outermost first.
-fn folder_chain(folders: &[TimelineGroup], feature: u64) -> Vec<u64> {
+fn folder_chain(folders: &[TimelineGroup], feature: u64) -> Vec<ObjectId> {
     let mut chain = Vec::new();
     let mut current = folders.iter().find(|folder| folder.features.contains(&feature));
     while let Some(folder) = current {
@@ -624,7 +625,7 @@ fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folders: &[TimelineGroup]
 }
 
 /// Pick a folder as the vertical History does: on its own, or added and taken away with Ctrl.
-fn pick_folder(app: &mut SolveApp, ui: &egui::Ui, folder: u64) {
+fn pick_folder(app: &mut SolveApp, ui: &egui::Ui, folder: ObjectId) {
     let mods = ui.input(|i| i.modifiers);
     if mods.command || mods.ctrl {
         if let Some(at) = app.tree.picked_timeline_groups.iter().position(|id| *id == folder) {
@@ -2654,7 +2655,7 @@ mod tests {
             h.app.run("solid.box", json!({"length":6,"width":6,"height":6,"name":"Second","body_name":"B"})).unwrap()["feature"].as_u64().unwrap();
         let third =
             h.app.run("solid.box", json!({"length":7,"width":7,"height":7,"name":"Third","body_name":"C"})).unwrap()["feature"].as_u64().unwrap();
-        let folder = h.app.run("timeline.group", json!({"features":[second, third],"name":"Holes"})).unwrap()["group"].as_u64().unwrap();
+        let folder = ObjectId::from_json(&h.app.run("timeline.group", json!({"features":[second, third],"name":"Holes"})).unwrap()["group"]).unwrap();
         h.app.run("view.history_layout", json!({"dock":"browser"})).unwrap();
         h.frames(3);
         assert_eq!(fold_of("Holes"), Some(true), "the folder is a header row, open");
@@ -2690,7 +2691,7 @@ mod tests {
         h.app.run("solid.box", json!({"length":5,"width":5,"height":5,"name":"First","body_name":"A"})).unwrap();
         let broken =
             h.app.run("solid.box", json!({"length":6,"width":6,"height":6,"name":"Broken","body_name":"B"})).unwrap()["feature"].as_u64().unwrap();
-        let folder = h.app.run("timeline.group", json!({"features":[broken],"name":"Holes"})).unwrap()["group"].as_u64().unwrap();
+        let folder = ObjectId::from_json(&h.app.run("timeline.group", json!({"features":[broken],"name":"Holes"})).unwrap()["group"]).unwrap();
         h.app.run("view.history_layout", json!({"dock":"browser"})).unwrap();
         settle_heavy(&mut h);
         h.app.session.model.results.iter_mut().find(|r| r.id == broken).unwrap().error = Some("the blend is too large".into());
@@ -2719,7 +2720,8 @@ mod tests {
             let r = h.app.run("solid.box", json!({"length":size,"width":size,"height":size,"name":name,"body_name":name})).unwrap();
             ids.push(r["feature"].as_u64().unwrap());
         }
-        let folder = h.app.run("timeline.group", json!({"features":[ids[1], ids[2]],"name":"Holes"})).unwrap()["group"].as_u64().unwrap();
+        let folder =
+            ObjectId::from_json(&h.app.run("timeline.group", json!({"features":[ids[1], ids[2]],"name":"Holes"})).unwrap()["group"]).unwrap();
         h.app.run("view.history_layout", json!({"dock":"browser"})).unwrap();
         settle_heavy(&mut h);
         let order = |h: &Harness| h.app.session.doc.features.iter().map(|f| f.id).collect::<Vec<_>>();
@@ -2750,7 +2752,8 @@ mod tests {
             let r = h.app.run("solid.box", json!({"length":size,"width":size,"height":size,"name":name,"body_name":name})).unwrap();
             ids.push(r["feature"].as_u64().unwrap());
         }
-        let folder = h.app.run("timeline.group", json!({"features":[ids[1], ids[2]],"name":"Holes"})).unwrap()["group"].as_u64().unwrap();
+        let folder =
+            ObjectId::from_json(&h.app.run("timeline.group", json!({"features":[ids[1], ids[2]],"name":"Holes"})).unwrap()["group"]).unwrap();
         h.app.run("view.history_layout", json!({"dock":"browser"})).unwrap();
         settle_heavy(&mut h);
         let order = |h: &Harness| h.app.session.doc.features.iter().map(|f| f.id).collect::<Vec<_>>();

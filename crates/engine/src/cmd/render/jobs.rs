@@ -743,7 +743,13 @@ pub(crate) fn prepare_with_metadata(
     }
     // Reject unavailable execution before capturing authoritative product meshes.
     // Runtime services are independent of the document and can be checked cold.
-    let host = s.render_job_host().ok_or_else(|| bad(command, "no image host is installed"))?;
+    let host = s.render_job_host().ok_or_else(|| {
+        crate::EngineError::Disabled(
+            command.into(),
+            "no image host is installed; this command requires an image host, which solidcraft-cli run and exec do not install; use a headless MCP session or solidcraft-cli render"
+                .into(),
+        )
+    })?;
     if !host.is_available() {
         return Err(bad(command, "image host is unavailable"));
     }

@@ -258,6 +258,9 @@ pub trait HeldQueries {
     /// Face `face`'s unit normal at its parameters `uv`, out of the material.
     fn face_normal(&self, face: u64, uv: [f64; 2]) -> Option<[f64; 3]>;
 
+    /// Exact point on face `face`'s parameter surface at `uv`.
+    fn face_point(&self, face: u64, uv: [f64; 2]) -> Option<[f64; 3]>;
+
     /// Whether `point` lies on face `face`: within `accept` mm of its surface, and inside its
     /// loops or within `accept` mm of one of them.
     fn face_contains(&self, face: u64, point: [f64; 3], accept: f64) -> bool;
@@ -289,6 +292,17 @@ pub trait HeldQueries {
     /// origin, computed to within `tolerance` mm, with whether every edge met `tolerance`
     /// ([`crate::Queries::query_cylinder_axial_extent`]).
     fn cylinder_axial_extent(&self, face: u64, tolerance: f64) -> Option<crate::query::AxialExtent>;
+
+    /// Nearest point on the body's analytic faces strictly inside the ball about `center` of
+    /// radius `radius`, and the untested non-analytic faces whose enclosing boxes may enter it.
+    fn closest_in_ball_known(&self, center: [f64; 3], radius: f64, accept: f64) -> (Option<(f64, u64, [f64; 3])>, Vec<u64>);
+
+    /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by
+    /// more than `min_angle_rad` radians.
+    fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(u64, [f64; 2])>;
+
+    /// Whether `p` lies within `margin` mm of any edge span `(edge, [t_lo, t_hi])` in `edges`.
+    fn point_near_edges(&self, edges: &[(u64, [f64; 2])], p: [f64; 3], margin: f64) -> bool;
 }
 
 /// What an edge's curve is as a datum ([`HeldBody::edge_datum`]), as the kernel's datum

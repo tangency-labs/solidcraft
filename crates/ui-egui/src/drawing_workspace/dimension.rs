@@ -252,6 +252,7 @@ fn outline_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
             Some(RoundFace::Cylinder) | None => (!(part_waits && p.is_part_of_cylinder())).then(|| json!({"cylinder": face})),
             Some(RoundFace::Cone) => Some(json!({"cone": face})),
             Some(RoundFace::Sphere) => Some(json!({"sphere": face})),
+            Some(RoundFace::Torus) => Some(json!({"torus": face})),
             Some(RoundFace::Other) => None,
         }
     };

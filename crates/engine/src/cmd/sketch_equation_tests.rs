@@ -702,3 +702,42 @@ fn new_and_migrated_equation_curves_keep_their_own_angle_convention() {
     assert!(curve_points(&reopened, legacy).iter().all(|p| (p.y - (1.0 + 90.0_f64.det_sin())).abs() < 1e-12));
     assert!(curve_points(&reopened, new).iter().all(|p| (p.y - 1.0).abs() < 1e-12));
 }
+
+/// Replaying a radian script creates different geometry under the degrees default.
+#[test]
+fn involute_tooth_profiles_follow_the_explicit_angle_unit() {
+    for radians in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let arg = if radians { "t rad" } else { "t" };
+        let x = format!("(18.793852 * (cos({arg}) + t * sin({arg}))) * 0.995637267 + (18.793852 * (sin({arg}) - t * cos({arg}))) * 0.09330827");
+        let y = format!("-(18.793852 * (cos({arg}) + t * sin({arg}))) * 0.09330827 + (18.793852 * (sin({arg}) - t * cos({arg}))) * 0.995637267");
+        let mut ids = Vec::new();
+        for y in [y.clone(), format!("-({y})")] {
+            let r = run(&mut s, "sketch.equation_curve", json!({"x": x, "y": y, "start": 0, "end": 0.648518158}));
+            ids.push(r["curve"].as_str().unwrap().to_string());
+        }
+        run(&mut s, "sketch.line", json!({"points": [format!("{}.end", ids[0]), format!("{}.end", ids[1])]}));
+        run(
+            &mut s,
+            "sketch.line",
+            json!({"points": [format!("{}.start", ids[1]), [16.925834, 1.586241], [16.925834, -1.586241], format!("{}.start", ids[0])]}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        let count = if radians { 1 } else { 3 };
+        assert_eq!(solidcraft_sketch::find_profiles(&solved(&s)).len(), count);
+        run(&mut s, "solid.extrude", json!({"distance": 10}));
+        no_trouble(&s);
+        assert_eq!(s.model.state().bodies.len(), count);
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        assert!(measured["bodies"].as_array().unwrap().iter().all(|b| b["closed"] == true));
+        if radians {
+            // Green's theorem: both flanks contribute 2 (a²+b²) r² T³/3;
+            // add the four closing line cross products and halve. A = 15.4265456912.
+            // L = 15.5719583341 mm. The default 0.01 mm fit allowance gives
+            // depth * (L * epsilon + pi * epsilon²) < 1.561 mm³.
+            let got = volume(&mut s);
+            assert!((got - 154.2654569115712).abs() < 1.561, "{got}");
+        }
+    }
+}

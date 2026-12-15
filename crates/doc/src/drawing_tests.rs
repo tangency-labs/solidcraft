@@ -49,6 +49,7 @@ pub(crate) fn plate() -> Drawing {
         documents: Some(SheetComponent { source: plate_id, component: 0 }),
         excluded: Excluded { count: false, print: true },
         line_group: None,
+        scale: None,
     }));
     Arc::make_mut(&mut d.sheets[0]).documents = Some(SheetComponent { source: plate_id, component: 7 });
     Arc::make_mut(&mut d.properties).set(crate::metadata::Owner::Design, "author", json!("Jane Doe")).unwrap();
@@ -618,7 +619,7 @@ fn damaged_files_are_refused_and_never_patched() {
     let unknown: [fn(&mut Value); 8] = [
         |v| v["annotations"] = json!([]),
         |v| v["sources"][0]["name"] = json!("Plate"),
-        |v| v["sheets"][0]["scale"] = json!(1),
+        |v| v["sheets"][0]["zoom"] = json!(1),
         |v| v["sheets"][0]["sheet"]["colour"] = json!("white"),
         |v| v["sheets"][0]["border"]["style"] = json!("iso"),
         |v| v["sheets"][0]["documents"]["view"] = json!(1),
@@ -2490,12 +2491,13 @@ fn sheet_fill_profile_search_refuses_shared_conic_clamping_and_tiny_arc_widening
 }
 
 #[test]
-fn sheet_sketch_unsupported_equations_and_centerlines_are_refused_before_solving_or_saving() {
+fn sheet_sketch_equations_and_construction_centerlines_are_refused_before_solving_or_saving() {
     for centerline in [false, true] {
         let mut drawing = read(&paper_sketch_file()).unwrap();
         let record = Arc::make_mut(&mut drawing.sketches[0]);
         let expected = if centerline {
             record.sketch.curves[0].centerline = true;
+            record.sketch.curves[0].construction = true;
             "centerline"
         } else {
             record.sketch.equations.push(solidcraft_sketch::EquationCurve {

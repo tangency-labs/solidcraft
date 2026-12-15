@@ -4214,3 +4214,160 @@ fn swapped_blend_extends_along_spine_and_all_sides() {
         .expect("extended reversed-t swapped spine");
     meets(&e_rev, 2.0);
 }
+
+/// A torus extended with `Continuity::Ruled` turns on round its axis as a torus and continues
+/// straight along its tube's end tangents (matching a revolved circle arc), reaching any
+/// distance even when the requested reach is many times the minor radius (#32441).
+#[test]
+fn a_torus_extended_ruled_turns_round_its_axis_and_runs_straight_along_its_tube() {
+    use crate::surface::torus::{Torus, TorusOptions};
+    let kk = k();
+    let pl = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+
+    // Full-turn quarter-round torus (minor = 0.01, distance = 0.99 = 99 * minor).
+    let full = Surface::from(
+        Torus::create_canonical(
+            &kk,
+            &pl,
+            6.0,
+            0.01,
+            TorusOptions::default(),
+            Some(&Extent2d::from_bounds(0.0, 90.0, 360.0, 180.0)),
+        )
+        .unwrap(),
+    );
+    let e = full
+        .extended_sides_keeping_parameters(&kk, &BoxSide::ALL, Continuity::Ruled, 0.99)
+        .unwrap();
+    assert_eq!(e.sides[0], SideExtension::Closed);
+    assert_eq!(e.sides[1], SideExtension::Closed);
+    for side in [e.sides[2], e.sides[3]] {
+        let SideExtension::Extended(a) = side else {
+            panic!("expected tube side Extended, got {:?}", e.sides);
+        };
+        assert!((a.enclosure.mid() - 0.99).abs() <= 1e-6 * 0.99, "{a:?}");
+    }
+    let SurfaceKind::BSpline(grown) = e.surface.kind() else {
+        panic!("not a B-spline: {:?}", e.surface.kind());
+    };
+    assert!(knots_well_formed(grown));
+    let d_ext = e.surface.natural_uv_domain_with_nurb(&kk).unwrap();
+    let d_src = full.natural_uv_domain_with_nurb(&kk).unwrap();
+    // At u = u_min (x-z plane): v = 90 deg is (6, 0, 0.01) with tangent +x toward v_min -> (6.99, 0, 0.01);
+    // v = 180 deg is (5.99, 0, 0) with tangent -z toward v_max -> (5.99, 0, -0.99).
+    let p_vmin = e
+        .surface
+        .evaluate_point(&kk, Point2::new(d_src.min().x, d_ext.min().y))
+        .unwrap();
+    let p_vmax = e
+        .surface
+        .evaluate_point(&kk, Point2::new(d_src.min().x, d_ext.max().y))
+        .unwrap();
+    assert!(
+        (p_vmin - Vec3::new(6.99, 0.0, 0.01)).length() < 1e-6,
+        "p_vmin = {p_vmin:?}"
+    );
+    assert!(
+        (p_vmax - Vec3::new(5.99, 0.0, -0.99)).length() < 1e-6,
+        "p_vmax = {p_vmax:?}"
+    );
+
+    // Partial-turn quarter-round torus: u turns on round the axis on the torus circle,
+    // while v runs straight along the tube tangents across the full extended sweep.
+    let partial = Surface::from(
+        Torus::create_canonical(
+            &kk,
+            &pl,
+            6.0,
+            0.2,
+            TorusOptions::default(),
+            Some(&Extent2d::from_bounds(0.0, 90.0, 90.0, 180.0)),
+        )
+        .unwrap(),
+    );
+    let ep = partial
+        .extended_sides_keeping_parameters(&kk, &BoxSide::ALL, Continuity::Ruled, 0.8)
+        .unwrap();
+    for s in ep.sides {
+        let SideExtension::Extended(a) = s else {
+            panic!("expected all sides Extended, got {:?}", ep.sides);
+        };
+        assert!((a.enclosure.mid() - 0.8).abs() <= 1e-6 * 0.8, "{a:?}");
+    }
+    let SurfaceKind::BSpline(gp) = ep.surface.kind() else {
+        panic!("not a B-spline: {:?}", ep.surface.kind());
+    };
+    assert!(knots_well_formed(gp));
+    let dp_src = partial.natural_uv_domain_with_nurb(&kk).unwrap();
+    let dp_ext = ep.surface.natural_uv_domain_with_nurb(&kk).unwrap();
+    // Along the extended u ends at v_mid, points remain on the torus (major 6, minor 0.2).
+    let v_mid = dp_src.v_interval().mid();
+    for u in [dp_ext.min().x, dp_ext.max().x] {
+        let p = ep
+            .surface
+            .evaluate_point(&kk, Point2::new(u, v_mid))
+            .unwrap();
+        let off = det::hypot(det::hypot(p.x, p.y) - 6.0, p.z) - 0.2;
+        assert!(off.abs() < 1e-11, "u={u}: off={off:e}");
+    }
+    // Along the extended v_max end (tangent -z at z = 0, radius 5.8), points lie on the
+    // cylinder radius 5.8 at z = -0.8 even at the extended u ends.
+    for u in [dp_ext.min().x, dp_src.u_interval().mid(), dp_ext.max().x] {
+        let p = ep
+            .surface
+            .evaluate_point(&kk, Point2::new(u, dp_ext.max().y))
+            .unwrap();
+        let rad = det::hypot(p.x, p.y);
+        assert!(
+            (rad - 5.8).abs() < 1e-6 && (p.z + 0.8).abs() < 1e-6,
+            "u={u}: p={p:?}"
+        );
+    }
+}
+
+/// A quarter-round torus extended `Continuity::Natural` past its single quadratic arc's
+/// 3*pi/4 asymptote refuses cleanly with `ExtendRefusal::NotExact` naming a reachable length,
+/// never merging source knots or triggering a port invariant (#32441).
+#[test]
+fn a_torus_extended_natural_past_its_asymptote_refuses_not_exact_without_merging_knots() {
+    use crate::surface::torus::{Torus, TorusOptions};
+    let kk = k();
+    let pl = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+
+    for (minor, asked) in [(0.29_f64, 0.71_f64), (0.20_f64, 0.80_f64)] {
+        let torus = Surface::from(
+            Torus::create_canonical(
+                &kk,
+                &pl,
+                6.0,
+                minor,
+                TorusOptions::default(),
+                Some(&Extent2d::from_bounds(0.0, 90.0, 360.0, 180.0)),
+            )
+            .unwrap(),
+        );
+        let err = torus
+            .extended_sides(&kk, &BoxSide::ALL, Continuity::Natural, asked)
+            .expect_err("ask past 3*pi/4 asymptote must refuse");
+        let SolidError::ExtendRefused {
+            refusal: ExtendRefusal::NotExact,
+            distance: Some(named),
+            ..
+        } = err
+        else {
+            panic!("minor={minor} asked={asked}: expected NotExact with named reach, got {err:?}");
+        };
+        let asymptote = minor * 3.0 * PI / 4.0;
+        assert!(
+            named > 0.99 * asymptote && named <= asymptote * (1.0 + 1e-9),
+            "minor={minor}: named={named} vs asymptote={asymptote}"
+        );
+        let ok = torus
+            .extended_sides(&kk, &BoxSide::ALL, Continuity::Natural, named * 0.999)
+            .unwrap_or_else(|e| panic!("minor={minor}: named reach {named} failed: {e:?}"));
+        let SurfaceKind::BSpline(grown) = ok.surface.kind() else {
+            panic!("not a B-spline");
+        };
+        assert!(knots_well_formed(grown));
+    }
+}

@@ -1248,6 +1248,47 @@ mod tests {
         assert!(validate_certificate_json(&json!({"kind":"imported","payload_sha256":"a".repeat(64),"item":1,"face":2})).is_ok());
         assert!(validate_certificate_json(&json!({"kind":"extrude_side","sketch":1,"curve":"c1"})).is_ok());
     }
+    /// A certified face appearance the reader refuses is named, with what is wrong with it: Save
+    /// As answered only "invalid certified face appearance", which named no body, face, point or
+    /// look, so nobody could tell which of a design's records to fix (#29206).
+    #[test]
+    fn a_refused_certified_face_appearance_names_the_record_and_what_is_wrong() {
+        let face = json!({"body":"Block","point":[5.0,5.0,10.0],"look":{"name":"Red","color":[255,0,0]},
+            "name":"F1:+z","strict_name":true,"certificate":{"kind":"box","axis":2,"high":true}});
+        assert!(crate::config::validate_face_appearance_value(&face).is_ok());
+        let changed = |key: &str, value: Option<serde_json::Value>| {
+            let mut face = face.clone();
+            match value {
+                Some(value) => face[key] = value,
+                None => drop(face.as_object_mut().unwrap().remove(key)),
+            }
+            face
+        };
+        for (face, reason, names) in [
+            (changed("strict_name", None), "only a configuration's face appearance", ["\"Block\"", "\"F1:+z\"", "[5.0,5.0,10.0]"]),
+            (changed("body", Some(json!(""))), "body name", ["\"\"", "\"F1:+z\"", "[5.0,5.0,10.0]"]),
+            (changed("name", None), "face name", ["\"Block\"", "no face name", "[5.0,5.0,10.0]"]),
+            (changed("point", Some(json!([5.0, 5.0, 2e9]))), "point", ["\"Block\"", "\"F1:+z\"", "[5.0,5.0,2000000000.0]"]),
+        ] {
+            let error = crate::config::validate_face_appearance_value(&face).unwrap_err().to_string();
+            assert!(error.contains("invalid certified face appearance") && error.contains(reason), "{error}");
+            for name in names.iter().chain(&["\"Red\""]) {
+                assert!(error.contains(name), "names {name}: {error}");
+            }
+        }
+        // Opening the file says the same, and so does the save check that reads a design back.
+        let mut doc = Document::new("Painted");
+        doc.appearances.faces.push(crate::appearance::FaceLook {
+            body: "Block".into(),
+            point: Vec3::new(5.0, 5.0, 10.0),
+            look: crate::appearance::Look { name: "Red".into(), color: [255, 0, 0], opacity: 1.0, pbr: None },
+            name: Some("F1:+z".into()),
+            strict_name: false,
+            certificate: Some(FaceCertificate::Box { axis: 2, high: true }),
+        });
+        let error = crate::format::read(&doc.to_json()).unwrap_err().to_string();
+        assert!(error.contains("\"Block\"") && error.contains("\"F1:+z\"") && error.contains("only a configuration's face appearance"), "{error}");
+    }
     #[test]
     fn analytic_arc_interval_refuses_unsampled_gaps_and_accepts_wrap_reversal() {
         let radians = |degrees: f64| degrees.to_radians();

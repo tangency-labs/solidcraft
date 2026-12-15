@@ -1692,7 +1692,8 @@ fn configuration_joint_suppression_columns_add_toggle_activate_and_remove() {
 fn configuration_folder_suppression_columns_add_toggle_activate_and_remove() {
     let mut h = fixture();
     h.app.run("solid.box", json!({"corner":[20,0,0],"length":10,"width":10,"height":10,"name":"ExtraBox"})).unwrap();
-    let folder = h.app.run("timeline.group", json!({"name":"ExtraGroup","features":["ExtraBox"]})).unwrap()["group"].as_u64().unwrap();
+    let reply = h.app.run("timeline.group", json!({"name":"ExtraGroup","features":["ExtraBox"]})).unwrap();
+    let folder = solidcraft_engine::doc::ids::ObjectId::from_json(&reply["group"]).unwrap();
     h.app.run("config.configure", json!({"params":["width"]})).unwrap();
     h.app.start("config.table");
     h.frames(4);

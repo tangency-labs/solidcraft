@@ -419,7 +419,7 @@ pub enum Accessory<'a> {
 
     Readouts {
         namespace: &'a str,
-        wrapped: bool,
+        secondary_label: Option<&'a str>,
         rows: Vec<Readout>,
         chosen: &'a mut Option<usize>,
         hovered: &'a mut Option<usize>,
@@ -631,9 +631,10 @@ pub struct Readout {
     pub key: String,
     pub name: String,
     pub value: String,
+    pub secondary: Option<String>,
+    pub copy_text: String,
     pub selected: Option<bool>,
     pub copy: bool,
-    pub report: String,
 }
 
 /// Compound controls for selection, value groups, text formatting and tool options.

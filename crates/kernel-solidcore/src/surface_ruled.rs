@@ -31,7 +31,7 @@ use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
 
 use crate::body::Body;
 use crate::history::FaceOrigin;
-use crate::surfaces::{Parts, nearest_face, picked_chain, sheet_of, spline_curve, spline_surface, uv_line};
+use crate::surfaces::{Parts, picked_chain, picked_face, sheet_of, spline_curve, spline_surface, uv_line};
 use crate::{KernelError, Result, record};
 
 /// Samples along an edge when classifying its strip.
@@ -39,43 +39,7 @@ const SAMPLES: usize = 16;
 /// Rulings closer than this (as unit vectors) agree: their strips share a side edge.
 const SAME_RULING: f64 = 1e-7;
 
-/// The direction a ruled strip leaves its edge.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum RuledMode {
-    /// Along the normal of the face beside the edge.
-    Normal,
-    /// Continuing the face beside the edge, square to the edge.
-    Tangent,
-    /// `angle` (radians) from `reference` (default: the face's normal), turned away from the
-    /// face about the edge: 0 is the reference, 90° square to it.
-    Angle { angle: f64, reference: Option<Vec3> },
-    /// Along a fixed vector.
-    Direction(Vec3),
-}
-
-/// How strips meet at a sharp corner of the chain.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RuledCorners {
-    /// Extended (or cut back) until they meet.
-    #[default]
-    Mitre,
-    /// Joined by a sector turning one ruling into the other (inside corners are cut back).
-    Round,
-}
-
-/// A ruled surface's settings.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Ruled {
-    /// How far the strip reaches along its rulings (mm, positive).
-    pub distance: f64,
-    pub mode: RuledMode,
-    /// The strip on the other side: every ruling reversed.
-    pub flip: bool,
-    pub corners: RuledCorners,
-    /// A point on the face the directions are taken from, for the edges it borders; elsewhere
-    /// the face beside the most picked edges (the first in face order on a tie).
-    pub face: Option<Vec3>,
-}
+pub use solidcraft_kernel_api::op_values::{Ruled, RuledCorners, RuledMode};
 
 /// A ruled surface hanging off the chain of `body`'s edges picked by the points `at` (open or
 /// closed), as one surface body. The history is over `[body]`: each strip is made in place of
@@ -215,7 +179,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
         RuledMode::Direction(v) => RuledMode::Direction(unit(v, "direction")?),
         m => m,
     };
-    let picked_face = r.face.map(|p| nearest_face(body, p)).transpose()?;
+    let picked_face = r.face.map(|p| picked_face(body, p)).transpose()?;
     if handles.len() > 10_000 || handles.iter().flatten().any(|h| h.len() > 100_000 || h.iter().any(|p| !p.is_finite())) {
         return Err(KernelError::Invalid("a ruled surface's far-curve handles must be finite points, a list per edge".into()));
     }

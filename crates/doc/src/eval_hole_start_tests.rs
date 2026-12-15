@@ -10,6 +10,7 @@ use std::cell::Cell;
 thread_local! {
     static CLASSIFIED: Cell<usize> = const { Cell::new(0) };
     static KERNEL_CALLS: Cell<usize> = const { Cell::new(0) };
+    static RUN_ON_COLUMNS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Counts one classification of a target body for the mouth test.
@@ -20,6 +21,17 @@ pub(super) fn count() {
 /// Counts one call of the kernel's classification for a hole's start, of one point or of many.
 pub(super) fn count_class() {
     KERNEL_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+/// Counts one run-on clearance column extruded by [`hole_run_on_clearing`].
+pub(super) fn count_run_on_column() {
+    RUN_ON_COLUMNS.with(|c| c.set(c.get() + 1));
+}
+
+fn run_on_columns(run: impl FnOnce()) -> usize {
+    RUN_ON_COLUMNS.with(|c| c.set(0));
+    run();
+    RUN_ON_COLUMNS.with(Cell::get)
 }
 
 fn kernel_calls(run: impl FnOnce()) -> usize {
@@ -484,4 +496,81 @@ mod classify_once {
         });
         assert_eq!((old, new), (5, 5));
     }
+
+    #[test]
+    fn circular_hole_pattern_batches_surface_starts_and_skips_unused_run_on_columns() {
+        let mut doc = Document::new("ring");
+        let disc = FeatureKind::Cylinder {
+            base: crate::point_expr(Vec3::ZERO),
+            axis: crate::dir_expr(Vec3::Z),
+            radius: "50".into(),
+            height: "10".into(),
+            operation: crate::Operation::NewBody,
+            references: Vec::new(),
+        };
+        doc.add_feature(disc, Some("Disc")).unwrap();
+        let drill = doc
+            .add_feature(
+                feature(serde_json::json!({
+                    "type": "hole", "position": [35, 0, 10], "direction": [0, 0, -1], "diameter": "6", "depth": "15",
+                })),
+                Some("Drill"),
+            )
+            .unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+        doc.add_feature(
+            feature(serde_json::json!({
+                "type": "pattern",
+                "features": [drill],
+                "pattern": {"type": "circular", "axis": [0, 0, 1], "origin": [0, 0, 0], "count": "12", "angle": "360 deg"},
+            })),
+            Some("Ring"),
+        )
+        .unwrap();
+
+        let mut classes = 0;
+        let start = std::time::Instant::now();
+        let columns = run_on_columns(|| {
+            classes = kernel_calls(|| {
+                model.evaluate(&doc);
+            });
+        });
+        assert_eq!(classes, 2, "one source and one batch for all 11 copies");
+        assert_eq!(columns, 0, "the disc does not rise above the entry plane");
+        println!("PATTERN {:?} {classes} classifications {columns} columns", start.elapsed());
+        assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+        let state = model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let b = &state.bodies[0];
+        let measure = kernel::measure(&b.body).unwrap();
+        let volume = measure.volume;
+        println!("GEOMETRY {volume:?} {:?} {} {} {} {}", measure.area, measure.faces, measure.edges, measure.vertices, b.mesh().triangles.len());
+        let pi = std::f64::consts::PI;
+        let end = pi * (50.0 * 50.0 - 12.0 * 3.0 * 3.0);
+        let area = 2.0 * end + 2.0 * pi * (50.0 + 12.0 * 3.0) * 10.0;
+        assert!((volume - end * 10.0).abs() < 1e-6 * end * 10.0, "{volume}");
+        assert!((measure.area - area).abs() < 1e-6 * area, "{} vs {area}", measure.area);
+    }
+}
+
+#[test]
+fn one_run_on_column_finds_the_nearest_overhang_across_bodies() {
+    let mut state = ModelState::default();
+    for (name, z) in [("Plate", -1.0), ("Far", 0.8), ("Near", 0.5)] {
+        let body = kernel::box_solid(Vec3::new(-5.0, -5.0, z), Vec3::new(5.0, 5.0, z + 0.1)).unwrap();
+        state.bodies.push(ModelBody::new(name.into(), body, 0));
+    }
+    let columns = run_on_columns(|| {
+        let (top, near) = hole_run_on(&state, &Plane::XY, 3.0, 1.0, &[]);
+        assert!((top - 0.25).abs() < 1e-6, "top {top}");
+        assert!(near.is_empty());
+    });
+    assert_eq!(columns, 1);
+    // A nearer body outside the cut scope must not shorten the run-on.
+    let (top, near) = hole_run_on(&state, &Plane::XY, 3.0, 1.0, &["Far".into()]);
+    assert!((top - 0.4).abs() < 1e-6, "top {top}");
+    assert!(near.is_empty());
 }

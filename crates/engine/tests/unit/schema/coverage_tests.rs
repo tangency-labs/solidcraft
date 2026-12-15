@@ -227,6 +227,22 @@ fn a_sketch_tool_that_takes_sketch_documents_it() {
     );
 }
 
+/// `engine.commands`, `engine.describe` and the MCP command search give each command's
+/// description (`.params(…)`), and an agent or a script reads it to learn what the command does,
+/// what it takes and what it replies. `CommandSpec::new` starts it empty, so every built command
+/// sets one; a `planned!` placeholder is not built and needs none.
+#[test]
+fn every_built_command_has_a_description() {
+    let empty: Vec<&str> = command_specs().into_iter().filter(|c| c.planned.is_none() && c.params.trim().is_empty()).map(|c| c.id).collect();
+    assert!(
+        empty.is_empty(),
+        "{} built command(s) have no description: give each `.params(\"…\")` saying what it does, what it takes (or \"no parameters\") \
+         and, after `→`, what it replies: {}",
+        empty.len(),
+        empty.join(", ")
+    );
+}
+
 /// Whether a schema describes the property `key` at any depth: a reply type that flattens or nests
 /// another result type describes it there.
 fn describes_property(schema: &Value, key: &str, depth: usize) -> bool {

@@ -304,6 +304,18 @@ impl<'a> Index<'a> {
         None
     }
 
+    /// The occurrences a copy that has a pose is shown through: the whole placement, from the
+    /// root down, and not from the pose's occurrence `top`: a flexible occurrence above that one
+    /// can have a copy of its own of what a pose kept from the linked design is for, and the
+    /// world shows that copy there.
+    fn shown_chain(&self, top: &Occurrence, through: &[u64], inner: u64) -> Option<Vec<&'a Occurrence>> {
+        let way = self.way_through(top, through, inner)?;
+        let below = way.iter().map(|id| self.at.get(id).copied()).collect::<Option<Vec<_>>>()?;
+        let mut chain = self.chain(top.id);
+        chain.extend(below);
+        Some(chain)
+    }
+
     /// The transform from the frame of `inside[from - 1]` (of `top` itself for 0) down to the
     /// last of `inside`, as `top` has those occurrences. `None` when they do not lead from one
     /// to the next.
@@ -405,6 +417,23 @@ impl Document {
         })
     }
 
+    /// The occurrence path (ids from the root) each copy of [`Self::posed_worlds`] is shown at:
+    /// which placement it is, where two placements may stand in the same place.
+    pub fn posed_paths(&self) -> std::collections::HashSet<Vec<u64>> {
+        if self.assembly.poses.is_empty() {
+            return Default::default();
+        }
+        let index = Index::of(self);
+        self.assembly
+            .poses
+            .iter()
+            .filter_map(|pose| {
+                let top = index.at.get(&pose.occurrence).copied()?;
+                Some(index.shown_chain(top, &pose.through, pose.inner)?.iter().map(|o| o.id).collect())
+            })
+            .collect()
+    }
+
     /// World transform of every copy that has a pose, where the world shows it: below the first
     /// occurrence of each component above the pose's occurrence, as `occurrence_world` places
     /// an occurrence.
@@ -414,13 +443,7 @@ impl Document {
         let mut out = Vec::with_capacity(self.assembly.poses.len());
         for pose in &self.assembly.poses {
             let Some(top) = index.at.get(&pose.occurrence).copied() else { continue };
-            let Some(way) = index.way_through(top, &pose.through, pose.inner) else { continue };
-            let Some(below) = way.iter().map(|id| index.at.get(id).copied()).collect::<Option<Vec<_>>>() else { continue };
-            // The whole placement, from the root down, and not from the pose's occurrence: a
-            // flexible occurrence above that one can have a copy of its own of what a pose kept
-            // from the linked design is for, and the world shows that copy there.
-            let mut chain = index.chain(top.id);
-            chain.extend(below);
+            let Some(chain) = index.shown_chain(top, &pose.through, pose.inner) else { continue };
             out.push(PlacedCopy { occurrence: pose.occurrence, through: pose.through.clone(), inner: pose.inner, world: poses.along(&chain) });
         }
         out

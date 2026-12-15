@@ -587,6 +587,34 @@ fn a_kicad_board_is_inserted_and_linked_to_its_file() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
 }
 
+#[test]
+fn a_linked_board_outside_the_design_folder_explains_how_to_update_a_copy() {
+    let board = kicad_board("update-copy");
+    let project = board.parent().unwrap();
+    let designs = project.join("designs");
+    std::fs::create_dir(&designs).unwrap();
+    let original = designs.join("assembly.sc");
+    let copy = project.join("copy.sc");
+    {
+        let mut s = Session::default();
+        s.execute("file.insert_gerber", &json!({"set": board})).unwrap();
+        s.execute("file.save_as", &json!({"path": original, "cache": false})).unwrap();
+    }
+
+    // Reopening the design no longer carries the permission from choosing the board.
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": original})).unwrap();
+    let listed = s.execute("component.links", &json!({})).unwrap();
+    assert_eq!(listed["links"][0]["state"], "not_allowed", "{listed}");
+    let refused = s.execute("component.update_links", &json!({})).unwrap_err().to_string();
+    assert!(refused.contains("Save As") && refused.contains("project folder"), "{refused}");
+
+    s.execute("file.save_as", &json!({"path": copy, "cache": false})).unwrap();
+    let result = s.execute("component.update_links", &json!({})).unwrap();
+    assert_eq!(result["unchanged"], json!(["amp"]), "{result}");
+    let _ = std::fs::remove_dir_all(project);
+}
+
 /// A board's thickness reads the same with the parameter check on and off, and the check names the
 /// bound a board has rather than a set of files' (#26309): more than 0 and at most 1000 mm, a set
 /// taking at most 20 in the same words.

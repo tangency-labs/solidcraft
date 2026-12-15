@@ -140,6 +140,31 @@ pub(crate) fn whole_text(s: &solidcraft_engine::Session, sketch: u64, index: usi
 /// that counter alone (#4753); inside one, a letter is a letter again. The picked profile comes
 /// first.
 pub(crate) fn text_profiles(s: &solidcraft_engine::Session, sketch: u64, index: usize) -> Option<Vec<usize>> {
+    match classify(s, sketch, index, true)? {
+        Part::Letters(letters) => Some(letters),
+        Part::Counter | Part::Other => None,
+    }
+}
+
+/// Whether profile `index` of `sketch` is a counter of a text, or a piece of one: inside an even
+/// number of the text's outlines, but not none (the inside of an O, also where a line crosses it).
+/// A marquee leaves it out, as a click on a letter does (#32588).
+pub(crate) fn is_counter(s: &solidcraft_engine::Session, sketch: u64, index: usize) -> bool {
+    matches!(classify(s, sketch, index, false), Some(Part::Counter))
+}
+
+/// What a profile of a sketch is to the text that bounds it.
+enum Part {
+    /// A letter: the profiles of all the text's letters, the picked one first.
+    Letters(Vec<usize>),
+    /// A counter, or a piece of one.
+    Counter,
+    /// Outside every letter though the text bounds it (a region round the letters).
+    Other,
+}
+
+/// `list_letters` false leaves a letter's list empty, for a caller that only asks what it is.
+fn classify(s: &solidcraft_engine::Session, sketch: u64, index: usize, list_letters: bool) -> Option<Part> {
     let state = crate::open_meshing::session_world(s);
     let ss = state.sketch(sketch)?;
     // The one text bounding a profile, with or without other curves.
@@ -165,22 +190,26 @@ pub(crate) fn text_profiles(s: &solidcraft_engine::Session, sketch: u64, index: 
         }
     }
     let outlines = solidcraft_engine::sketch::find_profiles(&own);
-    let in_letter = |i: usize| {
-        ss.profiles.get(i).is_some_and(|p| {
+    let around = |i: usize| {
+        ss.profiles.get(i).map_or(0, |p| {
             let at = p.region.interior_point();
-            outlines.iter().filter(|o| o.region.outer.contains(at)).count() % 2 == 1
+            outlines.iter().filter(|o| o.region.outer.contains(at)).count()
         })
     };
+    let in_letter = |i: usize| around(i) % 2 == 1;
     // Only a piece inside a letter picks the text: the region round the letters (a face's,
     // bounded by its edges and the letters crossing them) does not, and neither does a counter
     // (the inside of an e or the circles of a %), which is picked alone (#4753, #12196).
     if !in_letter(index) {
-        return None;
+        return Some(if around(index) > 0 { Part::Counter } else { Part::Other });
+    }
+    if !list_letters {
+        return Some(Part::Letters(Vec::new()));
     }
     let mut letters: Vec<usize> =
         (0..ss.profiles.len()).filter(|&i| ss.profiles.get(i).and_then(text_of).is_some_and(|l| l == link) && in_letter(i)).collect();
     letters.sort_by_key(|&i| i != index);
-    (!letters.is_empty()).then_some(letters)
+    (!letters.is_empty()).then_some(Part::Letters(letters))
 }
 
 /// Only a complete selection belonging to one text source can seed the editor.

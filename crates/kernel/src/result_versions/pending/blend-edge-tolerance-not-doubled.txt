@@ -1,1 +1,0 @@
-blend: a fillet whose run-out fill offsets a face (offset_face_at, through the offset executive) or that thickens both sides keeps the offset edges at the model tolerance, as offset-edge-tolerance-not-doubled (#31774)

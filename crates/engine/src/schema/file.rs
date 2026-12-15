@@ -119,8 +119,16 @@ pub(crate) fn export_writer(value: Option<&Value>, format: Format) -> Result<Opt
     Ok(Some(writer))
 }
 
-/// Export bodies as a STEP file. With no `bodies`, a design with components exports as a STEP
-/// assembly, otherwise its bodies as placed. The file is STEP whatever the path's extension.
+/// How to group the bodies of a STEP export.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum StepStructureParam {
+    /// One product per placed body under a single assembly.
+    Products,
+}
+
+/// Export bodies as a STEP file. By default a design with components and no `bodies` selection
+/// exports as an assembly, otherwise as one product. The file is STEP whatever the path's extension.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportStepParams {
@@ -145,6 +153,10 @@ pub struct ExportStepParams {
     /// listed in the reply's `pmi.not_written`. Default: false, no PMI.
     #[serde(default)]
     pub pmi: Option<bool>,
+    /// `products` writes each placed body as a separate product named after it under one assembly.
+    /// Face names and PMI need a flat export, so omit them with `products`.
+    #[serde(default)]
+    pub structure: Option<StepStructureParam>,
 }
 
 /// What `file.export_step` with `pmi: true` wrote as semantic PMI.
@@ -1401,7 +1413,9 @@ fn kicad_representation_schema(_: &mut SchemaGenerator) -> Schema {
 /// named after it, as `file.insert_step` and `file.insert_mesh` make), or a `.ply`, `.pcd`,
 /// `.e57`, `.xyz`, `.pts` or `.asc` point cloud (a new design holding it, as `pointcloud.insert`
 /// makes). The open design is replaced, unless it is not empty: the window opens the file in a
-/// tab of its own then, and with `new_tab` it always does.
+/// tab of its own then, and `new_tab` requests one even for an empty design. When the
+/// window reuses an existing tab the reply says `already_open: true`, `reloaded: false`,
+/// and whether the tab has unsaved changes (`dirty`).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OpenParams {
@@ -1556,7 +1570,29 @@ pub struct OpenElsewhere {
     pub opened: u64,
 }
 
-/// What `doc.open` returns for a design.
+/// The desktop window reused an open tab. The counts describe the design in memory.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReusedDesign {
+    /// The file the tab has open.
+    pub path: String,
+    /// How many features the tab holds, including unsaved edits.
+    pub features: usize,
+    /// How many of them failed to evaluate.
+    pub errors: usize,
+    /// The design's name in the tab.
+    pub name: String,
+    /// True when the window found the design in an existing tab.
+    pub already_open: bool,
+    /// False when the window kept the tab's design without loading the file again.
+    pub reloaded: bool,
+    /// Whether this tab has unsaved changes. A clean tab can still differ from a file changed on disk.
+    pub dirty: bool,
+    /// True when the tab is read-only. Left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+}
+
+/// What `doc.open` returns when it loads a design from its file.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct OpenedDesign {
     /// The file opened.
@@ -1825,6 +1861,8 @@ pub struct OpenedFile {
 pub enum OpenResult {
     /// A SolidCraft design.
     Design(OpenedDesign),
+    /// The desktop window reused the design already open in a tab.
+    Reused(ReusedDesign),
     /// A `.dxf` or `.svg` drawing.
     Drawing(OpenedDrawing),
     /// A point cloud.

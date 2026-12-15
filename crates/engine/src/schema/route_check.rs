@@ -231,6 +231,11 @@ pub struct RouteTurn {
     /// much the bend cuts inside the polyline corner — or `null` with it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bulge_mm: Option<f64>,
+    /// Present, and `true`, when `radius_mm` is less than half the cable's outside diameter (the
+    /// call's `od` or the saved route's own): the cable cannot bend that tight without folding its
+    /// inner side on itself (#32658).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folds: bool,
 }
 
 /// The deepest slack loop the spare length of a `cut_length` cable can form.
@@ -271,6 +276,18 @@ pub enum RouteRoundedSample {
         sample: usize,
         /// The centreline length with the rounded corners, in mm.
         length_mm: f64,
+    },
+    /// The arcs fit, but a rounded corner's radius is less than half the cable's outside
+    /// diameter (the call's `od` or the saved route's own): the cable cannot bend that tight
+    /// without folding its inner side on itself, so the pose has no length (#32658).
+    Folds {
+        sample: usize,
+        /// The corner, by its place in `anchors`.
+        corner: usize,
+        /// The corner's radius, in mm.
+        radius_mm: f64,
+        /// Half the cable's outside diameter: the least radius it bends to, in mm.
+        min_radius_mm: f64,
     },
     /// A span is short of the straight the arcs take from its two ends.
     ShortSpan {

@@ -301,13 +301,23 @@ fn a_join_picked_by_hand_is_evaluated_ahead_for_ok() {
 /// checked once they stand still (T-4536); it no longer runs to its end first.
 #[test]
 fn a_check_for_inputs_since_changed_is_stopped() {
-    // A larger body, so the first check is still running when the distance changes.
+    // The first check is held before it evaluates (a test latch), so it is still running when
+    // the distance changes however fast the kernel is; it is let go once it was told to stop.
+    struct Opens(std::sync::Arc<super::Latch>);
+    impl Drop for Opens {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+    let latch = std::sync::Arc::new(super::Latch::default());
+    let _opens = Opens(latch.clone());
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Base"})).unwrap();
     for (x, y) in [(-10, -10), (10, -10), (-10, 10), (10, 10)] {
         h.app.run("solid.cylinder", json!({"radius": 3, "height": 10, "base": [x, y, 0], "operation": "cut"})).unwrap();
     }
     rect_sketch(&mut h, [20.0, -5.0], [30.0, 5.0]);
+    h.app.op_check.held = Some(latch.clone());
     h.app.start("solid.extrude");
     h.frames(1);
     let first = h.app.op_check.progress.clone();
@@ -318,6 +328,7 @@ fn a_check_for_inputs_since_changed_is_stopped() {
     h.frames(1);
     assert!(first.is_some_and(|p| p.is_cancelled()), "the check of the old distance is told to stop");
     assert!(h.app.op_check.busy(), "the new distance waits to stand still, then is checked");
+    latch.open();
     checked(&mut h);
     assert_eq!(op(&mut h), JOIN);
     let cmds = h.app.dialog.as_ref().and_then(|d| crate::dialogs::apply_commands(&h.app, d).ok()).unwrap_or_default();
@@ -418,23 +429,33 @@ fn with_new_body_by_default_the_window_opens_and_stays_in_new_body() {
 
 #[test]
 fn closing_the_window_stops_its_check() {
-    // A larger body, so the check is still running when the window closes.
+    // The check is held before it evaluates (a test latch), so it is still running when the
+    // window closes however fast the kernel is; it is let go once it was told to stop.
+    struct Opens(std::sync::Arc<super::Latch>);
+    impl Drop for Opens {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+    let latch = std::sync::Arc::new(super::Latch::default());
+    let _opens = Opens(latch.clone());
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Base"})).unwrap();
     for (x, y) in [(-10, -10), (10, -10), (-10, 10), (10, 10)] {
         h.app.run("solid.cylinder", json!({"radius": 3, "height": 10, "base": [x, y, 0], "operation": "cut"})).unwrap();
     }
     rect_sketch(&mut h, [20.0, -5.0], [30.0, 5.0]);
+    h.app.op_check.held = Some(latch.clone());
     h.app.start("solid.extrude");
     h.frames(1);
     let progress = h.app.op_check.progress.clone();
+    assert!(progress.is_some(), "the held check is running when the window closes");
     h.app.dialog = None;
     h.frames(1);
     assert!(!h.app.op_check.busy(), "nothing waits for a window that is gone");
     assert!(h.app.op_check.done.is_none() && h.app.op_check.joined.is_none(), "what it found is forgotten");
-    if let Some(progress) = progress {
-        assert!(progress.is_cancelled(), "the running check was told to stop");
-    }
+    assert!(progress.is_some_and(|p| p.is_cancelled()), "the running check was told to stop");
+    latch.open();
 }
 
 #[test]

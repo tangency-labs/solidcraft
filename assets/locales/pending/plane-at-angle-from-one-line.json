@@ -1,26 +1,26 @@
 {
   "en": {
-    "dialog.angle_plane_base_tip": "The plane or planar face to turn from: click here, then click it in the view. Left empty, the plane goes through the straight edge or sketch line picked as the axis. At 0° it lies on a flat face along the edge, or is perpendicular to the line's sketch."
+    "dialog.angle_plane_base_tip": "Pick a plane or planar face, or leave empty to pass through the axis. At 0°: origin or construction axes use XY aligned to the axis (XZ only if the sine of the angle to vertical is ≤ 1e-6); straight edges require an adjacent flat face along the edge; 2D sketch lines use a plane perpendicular to the sketch."
   },
   "de": {
-    "dialog.angle_plane_base_tip": "Die Ebene oder ebene Fläche, von der aus gedreht wird: hier klicken, dann in der Ansicht anklicken. Bleibt das Feld leer, geht die Ebene durch die als Achse gewählte gerade Kante oder Skizzenlinie. Bei 0° liegt sie auf einer ebenen Fläche entlang der Kante oder steht senkrecht zur Skizze der Linie."
+    "dialog.angle_plane_base_tip": "Ebene oder ebene Fläche wählen, oder leer lassen, damit die Ebene durch die Achse verläuft. Bei 0°: Ursprungs- oder Konstruktionsachsen verwenden die an der Achse ausgerichtete XY-Ebene (XZ nur, wenn der Sinus des Winkels zur Vertikalen ≤ 1e-6 ist); gerade Kanten benötigen eine angrenzende ebene Fläche entlang der Kante; 2D-Skizzenlinien verwenden eine Ebene senkrecht zur Skizze."
   },
   "ja": {
-    "dialog.angle_plane_base_tip": "回転の基準となる平面または平らな面: ここをクリックしてから、ビューでクリックします。空のままにすると、軸として選んだ直線エッジまたはスケッチ線を通る平面になります。0° では、エッジに沿った平らな面の上にあるか、その線のスケッチに垂直です。"
+    "dialog.angle_plane_base_tip": "平面または平らな面を選びます。空欄なら軸を通ります。0° では、原点軸や構築軸は軸に合わせた XY 平面（鉛直方向との角度の正弦が ≤ 1e-6 の場合のみ XZ）を使います。直線エッジにはそのエッジに沿って隣接する平らな面が必要です。2D スケッチの直線はスケッチに垂直な平面を使います。"
   },
   "zh": {
-    "dialog.angle_plane_base_tip": "旋转所依据的平面或平整面：单击此处，然后在视图中单击它。留空时，平面穿过选作轴的直边或草图直线。在 0° 时，它位于沿该边的平整面上，或垂直于该直线所在的草图。"
+    "dialog.angle_plane_base_tip": "选择平面或平坦的面，留空则穿过所选轴。0° 时：原点轴或构造轴使用对齐该轴的 XY 平面（仅当与竖直方向夹角的正弦 ≤ 1e-6 时使用 XZ）；直边需要沿边相邻的平坦面；二维草图直线使用垂直于草图的平面。"
   },
   "ko": {
-    "dialog.angle_plane_base_tip": "회전의 기준이 되는 평면 또는 평평한 면: 여기를 클릭한 다음 뷰에서 클릭하십시오. 비워 두면 축으로 선택한 직선 모서리 또는 스케치 선을 지나는 평면이 됩니다. 0°에서는 모서리를 따라 있는 평평한 면 위에 놓이거나, 그 선의 스케치에 수직입니다."
+    "dialog.angle_plane_base_tip": "평면이나 평평한 면을 선택합니다. 비워 두면 축을 지납니다. 0°에서 원점 축이나 구성 축은 축에 맞춘 XY 평면을 사용합니다(수직 방향과 이루는 각도의 사인이 ≤ 1e-6일 때만 XZ). 직선 모서리에는 모서리를 따라 인접한 평평한 면이 필요합니다. 2D 스케치 직선은 스케치에 수직인 평면을 사용합니다."
   },
   "vi": {
-    "dialog.angle_plane_base_tip": "Mặt phẳng hoặc bề mặt phẳng để xoay từ đó: nhấp vào đây, sau đó nhấp vào nó trong khung nhìn. Để trống thì mặt phẳng đi qua cạnh thẳng hoặc đường phác thảo được chọn làm trục. Ở 0°, nó nằm trên một bề mặt phẳng dọc theo cạnh, hoặc vuông góc với bản phác thảo của đường đó."
+    "dialog.angle_plane_base_tip": "Chọn mặt phẳng hoặc bề mặt phẳng; để trống để đi qua trục. Tại 0°: trục tọa độ hoặc trục dựng hình dùng XY căn theo trục (chỉ dùng XZ khi sin của góc với phương thẳng đứng ≤ 1e-6); cạnh thẳng cần bề mặt phẳng kề dọc theo cạnh; đường thẳng trong bản phác thảo 2D dùng mặt phẳng vuông góc với bản phác thảo."
   },
   "ar": {
-    "dialog.angle_plane_base_tip": "المستوى أو الوجه المستوي الذي يُدار منه: انقر هنا، ثم انقره في العرض. إذا تُرك فارغًا، يمر المستوى عبر الحافة المستقيمة أو خط الرسم المختار محورًا. عند 0° يقع على وجه مستوٍ ممتد على طول الحافة، أو يكون عموديًا على رسم ذلك الخط."
+    "dialog.angle_plane_base_tip": "اختر مستوى أو وجهًا مستويًا، أو اترك الحقل فارغًا ليمر بالمحور. عند 0°: تستخدم محاور الإحداثيات أو المحاور الإنشائية XY بمحاذاة المحور (ولا تستخدم XZ إلا إذا كان جيب الزاوية مع الاتجاه الرأسي ≤ 1e-6)؛ تتطلب الحواف المستقيمة وجهًا مستويًا مجاورًا على امتداد الحافة؛ وتستخدم خطوط الرسم ثنائي الأبعاد مستوى عموديًا على الرسم."
   },
   "he": {
-    "dialog.angle_plane_base_tip": "המישור או הפאה המישורית שממנה מסובבים: לחצו כאן ואז לחצו עליו בתצוגה. אם נשאר ריק, המישור עובר דרך המקצוע הישר או קו הסקיצה שנבחר כציר. ב־0° הוא מונח על פאה מישורית לאורך המקצוע, או ניצב לסקיצה של הקו."
+    "dialog.angle_plane_base_tip": "בחרו מישור או פאה מישורית, או השאירו ריק כדי לעבור דרך הציר. ב־0°: ציר ראשית או ציר עזר משתמש ב־XY המיושר לציר (XZ רק אם סינוס הזווית לאנך ≤ 1e-6); מקצוע ישר דורש פאה מישורית צמודה לאורכו; קו בסקיצה דו־ממדית משתמש במישור ניצב לסקיצה."
   }
 }

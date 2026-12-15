@@ -1,1 +1,0 @@
-blend: a fillet that offsets a face builds as the offset does: an inset wall whose outline runs back along its own edge is left as it was where curved sides of it that five points show apart are not proved apart by their control points (#32357)

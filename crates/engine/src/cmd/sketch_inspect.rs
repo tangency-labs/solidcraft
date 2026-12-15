@@ -274,22 +274,21 @@ fn min_of(teeth: &[(Vec3, f64, Vec3)]) -> Option<(f64, Vec3)> {
     teeth.iter().filter(|t| t.1.abs() > 1e-9).max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map(|t| (1.0 / t.1.abs(), t.0))
 }
 
-/// The face at `at` (nearest triangle) of a body `shown` takes: (body index, face index).
-fn face_at(st: &solidcraft_doc::ModelState, at: Vec3, shown: impl Fn(&solidcraft_doc::ModelBody) -> bool) -> Option<(usize, u32)> {
+/// The facet nearest `at` of a mesh body `shown` takes, within 1 mm: (body index, facet). A mesh
+/// body has no exact faces, so its facets answer ([`super::mesh::nearest_facet`]); a B-rep body is
+/// never taken here, its faces are found exactly.
+fn mesh_facet_at(st: &solidcraft_doc::ModelState, at: Vec3, shown: impl Fn(&solidcraft_doc::ModelBody) -> bool) -> Option<(usize, u32)> {
     let mut best: Option<(f64, usize, u32)> = None;
     for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| shown(b)) {
-        let m = b.mesh();
-        for (ti, t) in m.triangles.iter().enumerate() {
-            let [a, bb, c] = t.map(|i| m.positions.get(i as usize).copied().unwrap_or_default());
-            let d = at.dist(closest_on_triangle(at, a, bb, c));
-            if best.is_none_or(|x| d < x.0) {
-                best = Some((d, bi, m.tri_face.get(ti).copied().unwrap_or(0)));
-            }
+        let Some((f, d)) = super::mesh::nearest_facet(b, at) else { continue };
+        if best.is_none_or(|x| d < x.0) {
+            best = Some((d, bi, f));
         }
     }
     best.filter(|b| b.0 < 1.0).map(|b| (b.1, b.2))
 }
 
+#[cfg(test)]
 fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     // Project onto the plane, then clamp to the edges if outside.
     let n = (b - a).cross(c - a);
@@ -389,7 +388,7 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
             items.push((item, exact_or_mesh(crate::kernel::face_min_radius(&body.body, f), || mesh_face_radius(&body.mesh(), f))));
             continue;
         }
-        let (bi, f) = face_at(&world, *at, |b| s.body_visible(&b.name) && b.body.is_mesh()).ok_or_else(|| bad(cmd, "no face there"))?;
+        let (bi, f) = mesh_facet_at(&world, *at, |b| s.body_visible(&b.name) && b.body.is_mesh()).ok_or_else(|| bad(cmd, "no face there"))?;
         let m = world.bodies.get(bi).map(|b| b.mesh()).ok_or_else(|| bad(cmd, "body"))?;
         items.push((item, face_min_radius(&m, f, 1).into_iter().next().flatten()));
     }

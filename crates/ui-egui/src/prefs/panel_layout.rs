@@ -179,7 +179,7 @@ fn workspace_selector(app: &mut SolveApp, ui: &mut Ui, view: &LayoutPreferencesV
                         ui_kit::dropdown(ui, "panel_layout_workspace", &mut selected, &options);
                     }
                 });
-                let response = reset_button(ui, reset_label, !view.default_matches);
+                let response = reset_button(ui, reset_label, !view.default_matches || view.restore_pending);
                 let workspace = labels.get(current).map(String::as_str).unwrap_or_default();
                 let hint = tr!("ui.panel_layout.reset_hint", workspace = workspace);
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), &hint));

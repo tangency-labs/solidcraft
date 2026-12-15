@@ -399,15 +399,22 @@ pub(crate) fn record_step(app: &mut SolveApp, id: &str, r: &Result<Value, String
     if r.as_ref().is_ok_and(|v| v.get("continuous").and_then(Value::as_bool) == Some(true)) {
         return;
     }
-    match r {
-        Ok(_) => log::info!("command {id}"),
-        Err(e) => log::warn!("command {id} failed: {e}"),
-    }
+    log_command(id, r, "");
     let home = super::home_text();
     let steps = &mut app.issue_report.steps;
     steps.push_back(step(id, None, r.as_ref().err().map(String::as_str), home.as_deref()));
     while steps.len() > MAX_STEPS {
         steps.pop_front();
+    }
+}
+
+/// A command's line of the log ([`record_step`]); `place` says where it ran when not on the
+/// shown design, as for a background tab's commands. A gesture's frames have none.
+pub(crate) fn log_command(id: &str, r: &Result<Value, String>, place: &str) {
+    match r {
+        Ok(v) if v.get("continuous").and_then(Value::as_bool) == Some(true) => {}
+        Ok(_) => log::info!("command {id}{place}"),
+        Err(e) => log::warn!("command {id}{place} failed: {e}"),
     }
 }
 

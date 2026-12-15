@@ -363,13 +363,13 @@ fn a_contact_drive_stops_at_its_budget_only_when_asked() {
 fn hub_in_plate(pivot: [f64; 3]) -> Session {
     let mut s = Session::default();
     block(&mut s, "Base", [-60.0, -60.0, 0.0], [120.0, 120.0, 20.0]);
-    run(&mut s, "solid.hole", json!({"faces": [[0, 0, 20]], "position": [0, 0, 20], "diameter": 40, "extent": "all"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": 40}));
     for (ring, radius) in [(0, 45.0f64), (1, 53.0)] {
         for k in 0..24 {
             let a = (f64::from(k) + 0.5 * f64::from(ring)) * 15f64.to_radians();
             let (sin, cos) = a.det_sin_cos();
             let at = [radius * cos, radius * sin, 20.0];
-            run(&mut s, "solid.hole", json!({"faces": [at], "position": at, "diameter": 3, "extent": "all"}));
+            run(&mut s, "solid.hole", json!({"position": at, "diameter": 3}));
         }
     }
     run(&mut s, "component.activate", json!({"component": "root"}));
@@ -416,7 +416,7 @@ fn a_hub_turning_in_its_bore_is_not_measured() {
 fn a_half_hub_turning_in_its_bore_is_still_measured() {
     let mut s = Session::default();
     block(&mut s, "Base", [-60.0, -60.0, 0.0], [120.0, 120.0, 20.0]);
-    run(&mut s, "solid.hole", json!({"faces": [[0, 0, 20]], "position": [0, 0, 20], "diameter": 40, "extent": "all"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": 40}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [-5, -30, 20], "operation": "join"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "component.create", json!({"name": "Hub", "grounded": false}));
@@ -661,7 +661,7 @@ fn bolt_on_block(side: f64) -> Session {
     let mut s = Session::default();
     run(&mut s, "component.create", json!({"name": "Base"}));
     run(&mut s, "solid.box", json!({"length": side, "width": side, "height": 10, "center": [0, 0, 5]}));
-    run(&mut s, "solid.hole", json!({"faces": [[0, 0, 10]], "position": [0, 0, 10], "diameter": 10, "extent": "all"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 10], "diameter": 10}));
     run(&mut s, "component.activate.parent", json!({}));
     run(&mut s, "component.create", json!({"name": "Bolt"}));
     run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 5, "base": [0, 0, 10]}));
@@ -725,7 +725,7 @@ fn slider_between_bumps(cap: bool) -> Session {
         run(&mut s, "solid.box", json!({"length": 9.94, "width": 40, "height": 10, "corner": corner}));
     }
     block(&mut s, "Slider", [0.0, -10.0, 10.0], [20.0, 20.0, 10.0]);
-    run(&mut s, "solid.hole", json!({"faces": [[10, 0, 20]], "position": [10, 0, 20], "diameter": 8, "extent": "all"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 0, 20], "diameter": 8}));
     let base = occ(&s, "Base");
     run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
     let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [1, 0, 0]});
@@ -956,4 +956,24 @@ fn joint_sweep_same_value_after_cp1_creates_cp2_and_prevents_expr_resurrection()
     run(&mut s, "timeline.suppress", json!({"feature": cp2, "suppressed": true}));
     assert_eq!(s.doc.assembly.joints[0].exprs.value(0), Some("gap"));
     assert!((s.doc.assembly.joints[0].values[0] - 20.0).abs() < 1e-6);
+}
+
+/// A value a motion link sets cannot be driven: a sweep of it reported clear all the way, and a
+/// limit search a full turn, with nothing moving.
+#[test]
+fn a_value_that_follows_a_motion_link_is_not_swept() {
+    let mut s = door();
+    block(&mut s, "Wheel", [-40.0, -40.0, 0.0], [10.0, 10.0, 10.0]);
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "a": {"occurrence": 0, "point": [-35, -35, 0]}, "b": {"occurrence": "Wheel", "point": [-35, -35, 0]}, "flip": true, "name": "Turn"}),
+    );
+    run(&mut s, "joint.motion_link", json!({"a": "Turn", "b": "Hinge", "ratio": 2}));
+    for (cmd, params) in [("joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90})), ("joint.find_limits", json!({"joint": "Hinge"}))] {
+        let e = s.execute(cmd, &params).expect_err(cmd).to_string();
+        assert!(e.contains("Hinge's angle follows Turn's angle through a motion link"), "{e}");
+    }
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Turn"}));
+    assert_eq!(r["values"].as_array().map(Vec::len), Some(1), "{r}");
 }

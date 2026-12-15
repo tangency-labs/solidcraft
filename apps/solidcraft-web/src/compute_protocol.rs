@@ -6,6 +6,8 @@ use solidcraft_engine::forms_prototype::validation::BrowserCheck;
 #[cfg(target_arch = "wasm32")]
 use solidcraft_ui_egui::forms_prototype::BrowserPreview;
 
+pub mod mesh_wire;
+
 const MAGIC: &[u8; 4] = b"SCF1";
 const HEADER: usize = 13;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +20,8 @@ pub enum Kind {
     Previewed,
     Transform,
     Transformed,
+    Mesh,
+    Meshed,
 }
 impl Kind {
     fn byte(self) -> u8 {
@@ -30,12 +34,15 @@ impl Kind {
             Self::Previewed => 5,
             Self::Transform => 6,
             Self::Transformed => 7,
+            Self::Mesh => 8,
+            Self::Meshed => 9,
         }
     }
 
     fn max_payload(self) -> usize {
         match self {
             Self::Ready | Self::Failed => 0,
+            Self::Mesh | Self::Meshed => mesh_wire::LIMIT,
             Self::Check | Self::Checked => BrowserCheck::MAX_PAYLOAD,
             Self::Transform => BrowserTransform::MAX_REQUEST,
             Self::Transformed => BrowserTransform::MAX_REPLY,
@@ -74,6 +81,8 @@ pub fn read(bytes: &[u8]) -> Result<(Kind, u64, &[u8]), &'static str> {
         (Some(5), 1.., false) => Kind::Previewed,
         (Some(6), 1.., false) => Kind::Transform,
         (Some(7), 1.., false) => Kind::Transformed,
+        (Some(8), 1.., false) => Kind::Mesh,
+        (Some(9), 1.., false) => Kind::Meshed,
         _ => return Err("invalid Form CAD worker frame"),
     };
     if payload.len() > kind.max_payload() {
@@ -86,7 +95,11 @@ pub fn read(bytes: &[u8]) -> Result<(Kind, u64, &[u8]), &'static str> {
 pub fn frame_bytes(value: wasm_bindgen::JsValue) -> Result<Vec<u8>, &'static str> {
     use wasm_bindgen::JsCast;
     let bytes: js_sys::Uint8Array = value.dyn_into().map_err(|_| "Form CAD worker frame must be bytes")?;
-    let maximum = BrowserPreview::MAX_REPLY.max(BrowserTransform::MAX_REQUEST).max(BrowserTransform::MAX_REPLY).max(BrowserCheck::MAX_PAYLOAD);
+    let maximum = BrowserPreview::MAX_REPLY
+        .max(BrowserTransform::MAX_REQUEST)
+        .max(BrowserTransform::MAX_REPLY)
+        .max(BrowserCheck::MAX_PAYLOAD)
+        .max(mesh_wire::LIMIT);
     if bytes.length() as usize > HEADER + maximum {
         return Err("Form CAD worker frame exceeds its transfer limit");
     }
@@ -124,5 +137,33 @@ mod tests {
             oversized.resize(HEADER + limit + 1, 0);
             assert!(read(&oversized).is_err());
         }
+    }
+    #[test]
+    fn mesh_batches_preserve_reference_buffers_and_reject_stale_or_truncated_data() {
+        use super::mesh_wire::*;
+        use solidcraft_engine::{
+            doc::ModelBody,
+            kernel::{self, api::record::Vec3},
+        };
+        let make = || ModelBody::new("box".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(1., 2., 3.)).unwrap(), 1);
+        let mut request = Vec::new();
+        assert!(append(&mut request, &make()));
+        let response = generate(&request).unwrap();
+        let k = key("build", &request);
+        let mut cache = seal(&k, &response);
+        assert!(checked(&key("other", &request), &cache).is_none());
+        assert!(checked(&key("build", b"other"), &cache).is_none());
+        let mut batch = decode(checked(&k, &cache).unwrap(), 1).unwrap();
+        let body = make();
+        assert!(!body.reference_ready());
+        assert!(body.accept_reference(batch.pop().unwrap()));
+        assert!(body.reference_ready());
+        assert_eq!(format!("{:?}", body.mesh_in_place().0), format!("{:?}", make().mesh_in_place().0));
+        cache[32] ^= 1;
+        assert!(checked(&k, &cache).is_none());
+        assert!(decode(&[255; 16], 1).is_none());
+        assert!(decode(&response, 2).is_none());
+        assert!(decode(&response[..response.len() - 1], 1).is_none());
+        assert!(generate(&request[..request.len() - 1]).is_none());
     }
 }

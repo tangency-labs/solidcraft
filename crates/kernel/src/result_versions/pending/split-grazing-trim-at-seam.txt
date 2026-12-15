@@ -1,0 +1,1 @@
+split: the Boolean intersection of a split tool and its body resolves a grazing trim at a straight seam (tangency-labs/solidcore#3651)

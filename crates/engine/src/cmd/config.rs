@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 use solidcraft_doc::DEFAULT_MATERIAL;
 use solidcraft_doc::config::{Column, MAX_COLUMNS, RowKey, RuleEffect, RuleTrace};
+use solidcraft_doc::ids::ObjectId;
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list};
@@ -96,19 +97,19 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("ordered typed rules, rows and active state"),
 ];
 
-fn folder_id(s: &Session, value: &Value, cmd: &str) -> Result<u64> {
-    if let Some(id) = value.as_u64() {
+fn folder_id(s: &Session, value: &Value, cmd: &str) -> Result<ObjectId> {
+    if let Some(id) = value.as_u64().map(ObjectId::numbered) {
         return s.doc.timeline_group(id).map(|_| id).ok_or_else(|| bad(cmd, format!("no timeline folder {id}")));
     }
     let Some(name) = value.as_str().filter(|n| !n.is_empty()) else {
         return Err(bad(cmd, "folder name or ID required"));
     };
-    let matches: Vec<u64> = s.doc.timeline_groups.iter().filter(|g| g.name == name).map(|g| g.id).collect();
+    let matches: Vec<ObjectId> = s.doc.timeline_groups.iter().filter(|g| g.name == name).map(|g| g.id).collect();
     match matches.as_slice() {
         [] => Err(bad(cmd, format!("no timeline folder `{name}`"))),
         [id] => Ok(*id),
         many => {
-            let ids = many.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+            let ids = many.iter().map(ObjectId::to_string).collect::<Vec<_>>().join(", ");
             Err(bad(cmd, format!("several timeline folders are named `{name}` (ids: {ids}); give the folder id")))
         }
     }
@@ -3501,7 +3502,7 @@ mod tests {
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "B1"}));
         run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "name": "B2"}));
         let f1 = run(&mut s, "timeline.group", json!({"name": "F1", "features": ["B1"]}))["group"].as_u64().unwrap();
-        let f2 = run(&mut s, "timeline.group", json!({"name": "F2", "features": ["B2"]}))["group"].as_u64().unwrap();
+        let f2 = super::ObjectId::from_json(&run(&mut s, "timeline.group", json!({"name": "F2", "features": ["B2"]}))["group"]).unwrap();
         run(&mut s, "config.configure", json!({"folders": [f1, f2]}));
         run(&mut s, "config.row", json!({"name": "R2", "values": {"F1": true, "F2": false}}));
 

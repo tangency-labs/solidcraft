@@ -748,7 +748,7 @@ mod tests {
     }
 
     fn records_box(origin: Vec3, size: Vec3, name: &str) -> kernel::SharedRecords {
-        let brep = kernel::box_solid(origin, origin + size).unwrap().record().clone();
+        let brep = kernel::box_solid(origin, origin + size).unwrap().try_record().unwrap().clone();
         let face_origin = (0..brep.faces.len() as u64).collect();
         kernel::SharedRecords::new(kernel::ImportRecords::new(
             vec![kernel::RecordBody {

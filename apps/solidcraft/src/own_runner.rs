@@ -158,6 +158,7 @@ pub fn run(
     ) -> Result<crate::App, Box<dyn std::error::Error + Send + Sync>>,
     x11: bool,
     wake: &crate::control_server::Wake,
+    surface_host: Option<std::sync::Arc<dyn solidcraft_window_gpu::SurfaceHost>>,
     kept: &mut Option<Box<crate::App>>,
 ) -> eframe::Result {
     solidcraft_engine::note!("SolidCraft: the window runs on its own runner (SOLIDCRAFT_{ENV}=eframe runs eframe's)");
@@ -185,8 +186,15 @@ pub fn run(
     let persist_window = options.persist_window;
     let window_settings =
         if persist_window { eframe::get_value::<solidcraft_window_gpu::egui_winit::WindowSettings>(&settings, WINDOW) } else { None };
-    let run_options =
-        RunOptions { viewport: options.viewport, wgpu: options.wgpu_options, renderer, transparent, event_loop_builder, window_settings };
+    let run_options = RunOptions {
+        viewport: options.viewport,
+        wgpu: options.wgpu_options,
+        renderer,
+        transparent,
+        event_loop_builder,
+        window_settings,
+        surface_host,
+    };
     let failed: std::rc::Rc<std::cell::RefCell<Option<String>>> = std::rc::Rc::default();
     let failed_in_create = failed.clone();
     let wake = wake.clone();

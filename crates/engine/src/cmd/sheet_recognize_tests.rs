@@ -988,3 +988,71 @@ fn a_rule_gap_a_hair_off_the_bodys_own_at_a_corner_is_recognized() {
         assert!(cut.abs() < 1e-6 && r["warning"].is_null(), "{gap}: {cut} {r}");
     }
 }
+
+/// The same tube with a straight seam and its top cut by a plane tilted 0.00005 rad from square
+/// (review of #32848): the cut rim is an ellipse's arc that rises and falls 150 · 0.00005 =
+/// 0.0075 mm round the tube, inside the band a coil's seam is taken for a straight line in. A
+/// plane cuts it, no swept wall, so it keeps the curve through its points: the flat pattern's
+/// top side is not one straight line.
+#[test]
+fn a_rim_a_slightly_tilted_plane_cuts_in_a_rolled_tube_keeps_its_curve() {
+    let tilt = 0.000_05_f64;
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 150, "height": 200}));
+    run(&mut s, "solid.cylinder", json!({"radius": 147, "height": 200, "operation": "cut", "targets": ["Body1"]}));
+    run(&mut s, "solid.box", json!({"corner": [140, -0.05, -10], "length": 20, "width": 0.1, "height": 300, "operation": "cut"}));
+    run(
+        &mut s,
+        "sketch.create",
+        json!({"plane": {"origin": [0, 0, 190], "x_dir": [1, 0, 0], "y_dir": [0, cad_geom::det::DetMath::det_cos(tilt), cad_geom::det::DetMath::det_sin(tilt)]}, "name": "top"}),
+    );
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-200, -200], "p1": [200, 200]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "top", "distance": 50, "operation": "cut"}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "R3", "thickness": 3, "k_factor": 0.44, "bend_radius": 3}));
+    run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "R3"}));
+    let flat = run(&mut s, "sheet.flat_pattern", json!({"summary": true}));
+    let segments: Vec<&Value> =
+        flat["outline_shapes"].as_array().into_iter().flatten().flat_map(|o| o["segments"].as_array().into_iter().flatten()).collect();
+    // The top side's points: along the tube they rise and fall with the rim, about twice
+    // 0.0075 mm at the neutral radius, where one straight line would hold them to nothing.
+    let top: Vec<f64> = segments
+        .iter()
+        .flat_map(|x| x["line"].as_array().into_iter().flatten())
+        .filter_map(|p| p[0].as_f64())
+        .filter(|along| *along > 100.0)
+        .collect();
+    let (low, high) = top.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(*x), h.max(*x)));
+    assert!(segments.len() > 6 && high - low > 0.01 && high - low < 0.02, "{} segments, {low} to {high}", segments.len());
+}
+
+/// A rolled tube (R 150 outside, 3 thick, 200 long) with a slanted seam a coil cuts in it
+/// (pitch 1500, 0.16 of a turn) unrolls with straight seam edges (#32628): a helix on a cylinder
+/// is a straight line unrolled. The coil's walls are helical to 0.01 mm, and a curve through the
+/// seam's points gave 18 arcs with radii of 12 to 41 m. Each slanted edge runs round the neutral
+/// radius 148.5 as far as its helix turns: 2π · 148.5 / 1500 per mm along the tube.
+#[test]
+fn a_helical_seam_of_a_rolled_tube_unrolls_to_straight_lines() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 150, "height": 200}));
+    run(&mut s, "solid.cylinder", json!({"radius": 147, "height": 200, "operation": "cut", "targets": ["Body1"]}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "sk"}));
+    run(&mut s, "sketch.line", json!({"points": [[140, -10], [160, -10], [160, -9.9], [140, -9.9]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.coil", json!({"sketch": "sk", "pitch": 1500, "revolutions": 0.16, "operation": "cut", "targets": ["Body1"]}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "R3", "thickness": 3, "k_factor": 0.44, "bend_radius": 3}));
+    run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "R3"}));
+    let flat = run(&mut s, "sheet.flat_pattern", json!({"summary": true}));
+    let segments: Vec<&Value> =
+        flat["outline_shapes"].as_array().into_iter().flatten().flat_map(|o| o["segments"].as_array().into_iter().flatten()).collect();
+    assert!(segments.len() == 6 && segments.iter().all(|x| x.get("line").is_some()), "{}", flat["outline_shapes"]);
+    let at = |x: &Value, end: usize, k: usize| x["line"][end][k].as_f64().unwrap_or(f64::NAN);
+    let slanted: Vec<f64> = segments
+        .iter()
+        .map(|x| ((at(x, 1, 0) - at(x, 0, 0)).abs(), (at(x, 1, 1) - at(x, 0, 1)).abs()))
+        .filter(|(along, round)| *along > 1.0 && *round > 1.0)
+        .map(|(along, round)| round / along)
+        .collect();
+    let slope = std::f64::consts::TAU * 148.5 / 1500.0;
+    assert!(slanted.len() == 2 && slanted.iter().all(|k| (k - slope).abs() < 1e-3), "{slanted:?} against {slope}");
+}

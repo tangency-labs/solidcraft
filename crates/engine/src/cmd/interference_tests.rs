@@ -310,6 +310,53 @@ fn a_small_overlap_with_a_large_envelope_is_found() {
     assert!((f(&env["interferences"][0]["volume_mm3"]) - 32.0).abs() < 1e-6, "{env}");
 }
 
+/// #31930: a 30 m rod cuts 0.01 mm into the top of a 60 m plate. The small
+/// circular segment along the rod shares about 4,000 mm³ with the plate,
+/// below the plate's volume threshold of about 440,000 mm³.
+#[test]
+fn the_rod_sunk_into_a_large_plate_is_counted_below_threshold() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.box",
+        json!({
+            "length": 60000, "width": 40000, "height": 25000, "corner": [0, 0, 0],
+            "operation": "new", "name": "A", "body_name": "A"
+        }),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({
+            "radius": 5000, "height": 30000, "base": [15000, 20000, 29999.99], "axis": [1, 0, 0],
+            "operation": "new", "name": "B", "body_name": "B"
+        }),
+    );
+    let result = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(result["count"], 0, "{result}");
+    assert_eq!(result["unchecked"], json!([]), "{result}");
+    assert_eq!(result["pairs_below_threshold"], 1, "{result}");
+}
+
+/// #31930: for a 2000 mm cube the volume threshold is 1e-9 × (2000√3)³ ≈ 41.6 mm³.
+/// A shared corner of side 0.5 mm (0.125 mm³) falls below it, one of side 5 mm (125 mm³)
+/// counts as interference, and touching or separated cubes share no volume at all.
+#[test]
+fn positive_overlaps_below_the_threshold_are_counted_separately_even_when_cached() {
+    for (corner, small, hits) in [([1999.5; 3], 1, 0), ([1995.0; 3], 0, 1), ([2000.0, 0.0, 0.0], 0, 0), ([2001.0; 3], 0, 0)] {
+        let mut s = Session::default();
+        cube(&mut s, "A", 2000.0, [0.0; 3]);
+        cube(&mut s, "B", 2000.0, corner);
+        let first = run(&mut s, "inspect.interference", json!({}));
+        assert_eq!(first["count"], hits, "{corner:?}: {first}");
+        assert_eq!(first["unchecked"], json!([]), "{corner:?}: {first}");
+        assert_eq!(first["pairs_below_threshold"], small, "{corner:?}: {first}");
+        let (again, work) = cost(&mut s, &json!({}));
+        assert_eq!(work, (0, 0), "{corner:?}");
+        assert_eq!(answer(&again), answer(&first), "{corner:?}");
+    }
+}
+
 /// Two large envelopes sharing a sliver too small to count at their size are not passed as clear:
 /// the parts inside can be far smaller than the envelopes, so the pair is listed as not checked.
 #[test]
@@ -329,6 +376,7 @@ fn a_sliver_shared_by_two_large_envelopes_is_listed_not_cleared() {
     // the cube of its 3464 mm diagonal).
     let env = run(&mut s, "inspect.interference", json!({"envelopes": true}));
     assert_eq!(env["count"], 0, "{env}");
+    assert_eq!(env["pairs_below_threshold"], 0, "{env}");
     let unchecked = env["unchecked"].as_array().unwrap();
     assert!(
         unchecked.iter().any(|u| {
@@ -1039,6 +1087,7 @@ fn without_against_and_skip_within_the_reply_is_unchanged() {
         "pairs_candidate",
         "pairs_cleared",
         "pairs_intersected",
+        "pairs_below_threshold",
         "pairs_not_checked",
         "pairs_excluded",
         "budget_exceeded",
@@ -1613,6 +1662,7 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
         unchecked.push(placed(Unchecked { a, b: Some(b), reason: OPEN_BODY_NOT_CHECKED.to_string(), distance_mm: None, exact: None }));
     }
     let (mut hits, mut timed) = (Vec::new(), Vec::new());
+    let mut pairs_below_threshold = 0;
     let (mut not_checked, mut boolean_ms, mut tessellate_ms) = (0usize, 0.0, 0.0);
     for ((a, b), d) in done {
         let Some(d) = d else {
@@ -1640,6 +1690,7 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
             Outcome::Hit(overlap) => {
                 hits.push(PlacedOverlap { a_part: place(&overlap.a), b_part: place(&overlap.b), overlap, intent: String::new() })
             }
+            Outcome::BelowThreshold => pairs_below_threshold += 1,
             Outcome::Clear => {}
             Outcome::Unchecked(reason) => unchecked.push(placed(Unchecked { a, b: Some(b), reason, distance_mm: None, exact: None })),
         }
@@ -1680,6 +1731,7 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
         pairs_candidate: pairs.len(),
         pairs_cleared: cleared,
         pairs_intersected: intersected,
+        pairs_below_threshold,
         pairs_not_checked: not_checked,
         pairs_excluded,
         budget_s,

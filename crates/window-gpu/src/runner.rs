@@ -144,6 +144,8 @@ pub struct RunOptions {
     /// The main window's size and place from the last run, restored when it opens (clamped to
     /// the monitors there are now), as eframe's `persist_window` does.
     pub window_settings: Option<egui_winit::WindowSettings>,
+    /// Optional platform surface host (e.g. Windows OpenGL borderless child `HWND`).
+    pub surface_host: Option<Arc<dyn crate::SurfaceHost>>,
 }
 
 /// An error running the window.
@@ -204,7 +206,8 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
         // The loop is gone once the main window has closed: nothing to wake.
         let _ = proxy.send_event(UserEvent::Repaint { viewport: info.viewport_id, when, cumulative_pass_nr });
     });
-    let painter = pollster::block_on(Painter::new(ctx.clone(), options.wgpu, options.transparent, options.renderer));
+    let painter =
+        pollster::block_on(Painter::new(ctx.clone(), options.wgpu, options.transparent, options.renderer)).with_surface_host(options.surface_host);
     let mut viewports = ViewportIdMap::default();
     viewports.insert(ViewportId::ROOT, Viewport::new(ViewportIdPair::ROOT, ViewportClass::Root, options.viewport, None));
     let shared = Rc::new(RefCell::new(Shared {
@@ -567,9 +570,9 @@ impl Shared {
             let ids = ViewportIdPair::from_self_and_parent(id, parent);
             let class = shown_class(id, class, viewport_ui_cb.is_some());
             let viewport = self.viewport_for(ids, class, builder, viewport_ui_cb);
-            match &viewport.window {
-                Some(window) => egui_winit::process_viewport_commands(&ctx, &mut viewport.info, commands, window, &mut viewport.actions),
-                None => viewport.deferred_commands.extend(commands),
+            let now = commands_now(viewport.window.is_some(), commands, &mut viewport.deferred_commands);
+            if let Some(window) = &viewport.window {
+                egui_winit::process_viewport_commands(&ctx, &mut viewport.info, now, window, &mut viewport.actions);
             }
             if repaint_delay < std::time::Duration::MAX {
                 viewport.ask_repaint_throttled(Instant::now() + repaint_delay);
@@ -605,7 +608,7 @@ impl Shared {
                 viewport.class = class;
                 viewport.ids.parent = ids.parent;
                 viewport.ui_cb = ui_cb;
-                let (mut commands, recreate) = viewport.builder.patch(builder);
+                let (commands, recreate) = viewport.builder.patch(builder);
                 if recreate {
                     if let Some(window) = viewport.window.take() {
                         self.by_window.remove(&window.id());
@@ -615,7 +618,10 @@ impl Shared {
                         log::warn!("The window of viewport {:?} could not be let go: {error}", ids.this);
                     }
                 }
-                viewport.deferred_commands.append(&mut commands);
+                let now = commands_now(viewport.window.is_some(), commands, &mut viewport.deferred_commands);
+                if let Some(window) = &viewport.window {
+                    egui_winit::process_viewport_commands(&self.ctx, &mut viewport.info, now, window, &mut viewport.actions);
+                }
                 viewport
             }
         }
@@ -1111,6 +1117,20 @@ fn new_surface(main: bool, ready: bool) -> NewSurface {
     }
 }
 
+/// The viewport commands its window takes now: all of them when the viewport `has_window`; else
+/// none, and they wait in `deferred` until its window opens. A builder change's commands go the
+/// same way as a pass's: a panel moved into its own window by a command is shown by the
+/// `Visible(true)` of its builder once its window exists, and kept for later it was never applied,
+/// so the window stayed hidden (#32521).
+fn commands_now(has_window: bool, commands: Vec<ViewportCommand>, deferred: &mut Vec<ViewportCommand>) -> Vec<ViewportCommand> {
+    if has_window {
+        commands
+    } else {
+        deferred.extend(commands);
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1310,6 +1330,29 @@ mod tests {
         });
         super::set_aside(output, None);
         assert_eq!(app.read, click, "the painted pass reads the click queued before the logic pass");
+    }
+
+    /// #32521: a panel moved into its own window by the `panel.popout` command opens its window
+    /// hidden, then shows it with a builder made visible once the window exists. That builder
+    /// change's `Visible(true)` went to the commands kept for a window not opened yet, so it was
+    /// never applied and the window stayed hidden. A viewport with a window takes it at once; one
+    /// without keeps it until its window opens.
+    #[test]
+    fn a_builder_made_visible_shows_a_window_that_already_exists() {
+        use egui::{ViewportBuilder, ViewportCommand};
+        let mut builder = ViewportBuilder::default().with_title("History").with_visible(false);
+        let (commands, recreate) = builder.patch(ViewportBuilder::default().with_title("History").with_visible(true));
+        assert!(!recreate, "showing a window keeps it");
+        assert_eq!(commands, vec![ViewportCommand::Visible(true)], "the builder change asks to show the window");
+
+        let mut deferred = Vec::new();
+        let now = super::commands_now(true, commands.clone(), &mut deferred);
+        assert_eq!(now, vec![ViewportCommand::Visible(true)], "a window that exists is shown at once");
+        assert!(deferred.is_empty(), "nothing waits for a window that is already open");
+
+        let now = super::commands_now(false, commands, &mut deferred);
+        assert!(now.is_empty(), "no window to show yet");
+        assert_eq!(deferred, vec![ViewportCommand::Visible(true)], "the window shows once it opens");
     }
 
     #[test]

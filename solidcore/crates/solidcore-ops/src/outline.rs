@@ -141,3 +141,10 @@ pub fn meet_at_shared_ends(geom: Vec<Piece>, gap: f64) -> Vec<Piece> {
 pub fn drop_coincident(geom: Vec<Piece>, tol: f64) -> Vec<Piece> {
     all_from_kernel(k::drop_coincident(all_to_kernel(geom), tol))
 }
+
+/// Indexes of the straight pieces whose ends lie strictly inside two different other pieces
+/// ([`k::interior_line_indexes`]). `None` when nothing is removed.
+#[must_use]
+pub fn interior_line_indexes(geom: &[Piece], tol: f64) -> Option<Vec<usize>> {
+    k::interior_line_indexes(&all_to_kernel(geom.to_vec()), tol)
+}

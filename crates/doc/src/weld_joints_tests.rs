@@ -25,7 +25,7 @@ fn cuboid(a: [f64; 3], b: [f64; 3]) -> Body {
 
 /// The face of box `b` whose outward normal is `n`.
 fn face(b: &Body, n: [f64; 3]) -> usize {
-    (0..b.record().faces.len()).find(|&f| normal(b, f).is_some_and(|m| m.dot(Vec3::from(n)) > 1.0 - 1e-9)).unwrap()
+    (0..b.try_record().unwrap().faces.len()).find(|&f| normal(b, f).is_some_and(|m| m.dot(Vec3::from(n)) > 1.0 - 1e-9)).unwrap()
 }
 
 fn length(j: &FoundJoint) -> f64 {
@@ -320,7 +320,7 @@ fn a_weld_on_a_run_another_part_cuts_keeps_its_stretch_and_builds_only_there() {
     for (got, want) in stretches.iter().flatten().zip([0.0, 55.0 / 120.0, 65.0 / 120.0, 1.0]) {
         close(*got, want);
     }
-    let (ra, rb) = (base.record().clone(), wall.record().clone());
+    let (ra, rb) = (base.try_record().unwrap().clone(), wall.try_record().unwrap().clone());
     for (i, w) in &front {
         // Saved and read back with its stretch.
         let saved: WeldSettings = serde_json::from_value(serde_json::to_value(w).unwrap()).unwrap();
@@ -336,7 +336,7 @@ fn a_weld_on_a_run_another_part_cuts_keeps_its_stretch_and_builds_only_there() {
         let volume = bead.body.volume_at(1e-9).unwrap();
         assert!((volume - 18.0 * 55.0).abs() < 1e-6 * volume, "volume {volume}");
     }
-    assert_eq!((base.record(), wall.record()), (&ra, &rb), "a part changed");
+    assert_eq!((base.try_record().unwrap(), wall.try_record().unwrap()), (&ra, &rb), "a part changed");
     // A weld on the whole run saves no stretch.
     let whole = welds.welds.iter().find(|(i, _)| joints[*i].stretch.is_none()).unwrap();
     assert!(serde_json::to_value(&whole.1).unwrap().get("stretch").is_none());

@@ -996,6 +996,27 @@ impl solidcraft_kernel_api::HeldQueries for LoopbackQueries<'_> {
             .cylinder_axial_extent(usize::try_from(face).ok()?, tolerance)
             .map(|e| solidcraft_kernel_api::query::AxialExtent { range: e.range, within_tolerance: e.within_tolerance })
     }
+
+    fn face_point(&self, face: u64, uv: [f64; 2]) -> Option<[f64; 3]> {
+        self.0.face_point(usize::try_from(face).ok()?, uv).map(arr3)
+    }
+
+    fn closest_in_ball_known(&self, center: [f64; 3], radius: f64, accept: f64) -> (Option<(f64, u64, [f64; 3])>, Vec<u64>) {
+        let (closest, untested) = self.0.closest_in_ball_known(v3(center), radius, accept);
+        (closest.map(|(d, f, p)| (d, f as u64, arr3(p))), untested.into_iter().map(|f| f as u64).collect())
+    }
+
+    fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(u64, [f64; 2])> {
+        self.0.sharp_convex_edges(min_angle_rad, accept).into_iter().map(|(e, span)| (e as u64, span)).collect()
+    }
+
+    fn point_near_edges(&self, edges: &[(u64, [f64; 2])], p: [f64; 3], margin: f64) -> bool {
+        let mapped: Vec<(usize, [f64; 2])> = edges.iter().filter_map(|&(e, span)| Some((usize::try_from(e).ok()?, span))).collect();
+        if mapped.is_empty() {
+            return false;
+        }
+        self.0.point_near_edges(&mapped, v3(p), margin)
+    }
 }
 
 fn v3(a: [f64; 3]) -> solidcore_record::Vec3 {

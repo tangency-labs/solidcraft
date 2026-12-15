@@ -307,6 +307,10 @@ pub struct FilletCorner {
     /// The fork's `m_pEndCap` (smlib 41a39ec, WR-697): an End at a smooth vertex's plane
     /// square to its edge there (`GetEndCapSurface`), set by its topology.
     pub end_cap: Option<Surface>,
+    /// Not upstream (#32020): where this End's blend ends on the blend of the End facing it
+    /// ([`BlendEnd::Met`]): the rail's end and the end of the rib on the end face. The facing
+    /// End's are the same two points ([`blends_meet`](crate::blend::blend_corner::end::blends_meet)).
+    pub met_at: Option<[Point3; 2]>,
     /// Not upstream (solidcore-native): for each rail of an Nx1 end that ends inside the face
     /// it rolled onto ([`crate::blend::fillet_corner::topology::nx1_end::TurnedBack`]), the cap
     /// edge along the foot edge's continuation there (an `SM_FE_ON_EXTEND_EDGE` fillet edge).
@@ -713,6 +717,7 @@ impl FilletCorner {
             support_ball: None,
             tight_corner: None,
             end_cap: None,
+            met_at: None,
             turned_back_arcs: [None, None],
             continued_foot: None,
             roll_over: false,

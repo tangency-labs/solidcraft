@@ -892,10 +892,15 @@ fn verify_openpgp(key: &[u8], signature: &[u8], message: &[u8]) -> std::result::
     // revoked or expired encryption subkey says nothing about the key that signed.
     let by_primary = signature.verify(&key, message).is_ok();
     let by_subkey = if by_primary { None } else { key.public_subkeys.iter().find(|subkey| signature.verify(*subkey, message).is_ok()) };
+    // A key may list the same subkey more than once, each copy with its own signatures: every
+    // copy counts, so a revocation on a later copy still revokes it.
+    let copies: Vec<&pgp::composed::SignedPublicSubKey> = by_subkey
+        .map(|signer| key.public_subkeys.iter().filter(|subkey| subkey.key.fingerprint() == signer.key.fingerprint()).collect())
+        .unwrap_or_default();
     // The key's own paperwork: how long it is good for, and whether it was revoked. Read
     // BEFORE the bindings: a key that was revoked does not get to be valid because its
     // bindings verify.
-    check_key_state(&key, by_subkey)?;
+    check_key_state(&key, &copies)?;
     // RFC 9580 section 9.5: no signature that the result depends on may use a weak hash. rPGP
     // verifies MD5, SHA-1 and RIPEMD-160 with RSA and DSA keys, so the check is here.
     if let Some(why) = refused_hash(signature.signature.hash_alg()) {
@@ -906,8 +911,10 @@ fn verify_openpgp(key: &[u8], signature: &[u8], message: &[u8]) -> std::result::
     // binding to the primary key (and back-signature), have to verify. A signature is reported
     // under the primary key's fingerprint, so trusting the primary covers its bound subkeys.
     key.verify_bindings().map_err(|error| format!("the OpenPGP key bindings do not verify: {error}"))?;
-    if let Some(subkey) = by_subkey {
-        subkey.verify_bindings(&key.primary_key).map_err(|error| format!("the OpenPGP subkey binding does not verify: {error}"))?;
+    if by_subkey.is_some() {
+        for subkey in &copies {
+            subkey.verify_bindings(&key.primary_key).map_err(|error| format!("the OpenPGP subkey binding does not verify: {error}"))?;
+        }
     } else if !by_primary {
         return Err("the OpenPGP signature does not verify".into());
     }
@@ -978,9 +985,10 @@ fn check_key_hashes(key: &SignedPublicKey) -> std::result::Result<(), String> {
 /// The key's self-signature says how long the key is good for (the expiry is the day the
 /// key was made plus the time it carries), and a revocation signature says the key is not
 /// good any more. Neither was read before: a signature made by a key that had expired, or
-/// that had been revoked, was still reported as valid. `signer` is the subkey that made the
-/// signature, if a subkey did: its own revocation and expiry count, and no other subkey's do.
-fn check_key_state(key: &SignedPublicKey, signer: Option<&pgp::composed::SignedPublicSubKey>) -> std::result::Result<(), String> {
+/// that had been revoked, was still reported as valid. `signer` is every copy the key lists of
+/// the subkey that made the signature, if a subkey did (empty otherwise): their revocations and
+/// their newest binding's expiry count, and no other subkey's do.
+fn check_key_state(key: &SignedPublicKey, signer: &[&pgp::composed::SignedPublicSubKey]) -> std::result::Result<(), String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or_default();
     // The primary key's revocation: the parser puts the revocation signatures (the 0x20
     // ones) there and nothing else.
@@ -999,11 +1007,12 @@ fn check_key_state(key: &SignedPublicKey, signer: Option<&pgp::composed::SignedP
     }
     // The signing subkey: its own revocation and its own expiry. A subkey that is bound to
     // a live primary key can still be revoked on its own.
-    if let Some(subkey) = signer {
-        if subkey.signatures.iter().any(|signature| signature.typ() == Some(pgp::packet::SignatureType::SubkeyRevocation)) {
+    if let Some(subkey) = signer.first() {
+        let signatures = || signer.iter().flat_map(|copy| copy.signatures.iter());
+        if signatures().any(|signature| signature.typ() == Some(pgp::packet::SignatureType::SubkeyRevocation)) {
             return Err("the signing key's subkey was revoked".into());
         }
-        let bindings = subkey.signatures.iter().filter(|signature| signature.typ() == Some(pgp::packet::SignatureType::SubkeyBinding));
+        let bindings = signatures().filter(|signature| signature.typ() == Some(pgp::packet::SignatureType::SubkeyBinding));
         if let Some(expiry) = expiry_at(subkey.key.created_at().as_secs(), bindings)
             && expiry <= now
         {
@@ -1276,6 +1285,18 @@ mod tests {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs() as u32).unwrap_or_default();
             let revocation = self.subkey_signature(&public_key, pgp::packet::SignatureType::SubkeyRevocation, now, None);
             public_key.public_subkeys[0].signatures.push(revocation);
+            PgpSerialize::to_bytes(&public_key).unwrap()
+        }
+
+        /// The same key listing its subkey twice, the revocation (a 0x28 signature by the
+        /// primary key) only on the copy `revoked_copy` (0 or 1).
+        fn subkey_listed_twice_public(&self, revoked_copy: usize) -> Vec<u8> {
+            let mut public_key = self.key.to_public_key();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs() as u32).unwrap_or_default();
+            let revocation = self.subkey_signature(&public_key, pgp::packet::SignatureType::SubkeyRevocation, now, None);
+            let copy = public_key.public_subkeys[0].clone();
+            public_key.public_subkeys.insert(1, copy);
+            public_key.public_subkeys[revoked_copy].signatures.push(revocation);
             PgpSerialize::to_bytes(&public_key).unwrap()
         }
 
@@ -1799,6 +1820,27 @@ mod tests {
             let report = report(&with_key(&bytes, key)).unwrap();
             assert!(matches!(&report.status, ProvenanceStatus::Invalid(reason) if reason.contains(word)), "{word}: {:?}", report.status);
         }
+    }
+
+    /// A key that lists its signing subkey twice is revoked by a revocation on either copy,
+    /// in either order; listed twice with no revocation, it still verifies.
+    #[test]
+    fn a_subkey_listed_twice_is_revoked_by_either_copy() {
+        let signer = TestPgpSigner::with_signing_subkey(36, false);
+        let bytes = signed_pgp(&Document::new("Plate"), &signer, &ProvenanceChain::default());
+        for revoked_copy in [0, 1] {
+            let report = report(&with_key(&bytes, signer.subkey_listed_twice_public(revoked_copy))).unwrap();
+            assert!(
+                matches!(&report.status, ProvenanceStatus::Invalid(reason) if reason.contains("revoked")),
+                "copy {revoked_copy}: {:?}",
+                report.status
+            );
+        }
+        let mut twice = signer.key.to_public_key();
+        let copy = twice.public_subkeys[0].clone();
+        twice.public_subkeys.push(copy);
+        let report = report(&with_key(&bytes, PgpSerialize::to_bytes(&twice).unwrap())).unwrap();
+        assert_eq!(report.status, ProvenanceStatus::Valid);
     }
 
     /// A signed design with its OpenPGP record changed by `change`.

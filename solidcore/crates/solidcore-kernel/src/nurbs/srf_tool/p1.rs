@@ -44,6 +44,8 @@
 //!   when the knot multiplicity exceeds the degree (a bad knot vector);
 //!   [`extract_iso_crv`] returns `InvalidInput` instead.
 
+use std::borrow::Cow;
+
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::geom::Rectangle;
@@ -167,7 +169,9 @@ pub struct Local<'a> {
     pub(super) q: isize,
     pub(super) r: isize,
     pub(super) s: isize,
-    pub(super) pw: Net,
+    /// The net in use, borrowed from `sur` where its storage allows (see
+    /// [`Surface::cpts_borrowed`]); a caller that changes it takes its own copy.
+    pub(super) pw: Cow<'a, [Vec<CPoint>]>,
     pub(super) u: &'a [f64],
     pub(super) v: &'a [f64],
 }
@@ -175,14 +179,20 @@ pub struct Local<'a> {
 impl<'a> Local<'a> {
     pub(super) fn of(sur: &'a Surface, op: &'static str) -> Result<Self> {
         let idx = sur.indices();
+        let (n, m) = (sx(idx.n, op)?, sx(idx.m, op)?);
+        let (p, q) = (degree(idx.p, op)?, degree(idx.q, op)?);
+        let (r, s) = (sx(idx.r, op)?, sx(idx.s, op)?);
+        let pw = sur.cpts_borrowed();
+        #[cfg(test)]
+        tests::count_net_copy(matches!(pw, Cow::Owned(_)));
         Ok(Self {
-            n: sx(idx.n, op)?,
-            m: sx(idx.m, op)?,
-            p: degree(idx.p, op)?,
-            q: degree(idx.q, op)?,
-            r: sx(idx.r, op)?,
-            s: sx(idx.s, op)?,
-            pw: sur.cpts(),
+            n,
+            m,
+            p,
+            q,
+            r,
+            s,
+            pw,
             u: sur.u_knots(),
             v: sur.v_knots(),
         })
@@ -1610,5 +1620,148 @@ mod tests {
         assert!(zeros2::<f64>(0, 1 << 61, "t").is_err());
         assert!(twice(isize::MAX, "t").is_err());
         assert!(degree(DEGREE_RANGE_MAX + 1, "t").is_err());
+    }
+
+    thread_local! {
+        /// How many whole nets [`Local::of`] copied on this thread (#28903).
+        static NET_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Counts a net [`Local::of`] copied (`copied`) instead of borrowing it.
+    pub(super) fn count_net_copy(copied: bool) {
+        if copied {
+            NET_COPIES.with(|c| c.set(c.get() + 1));
+        }
+    }
+
+    /// `sur` with `extra_rows` more storage rows and `extra_cols` more points per row
+    /// than its net in use (the indices unchanged).
+    fn in_storage(sur: &Surface, extra_rows: usize, extra_cols: usize) -> Surface {
+        let mut net = sur.cpts();
+        for row in &mut net {
+            row.extend(std::iter::repeat_n(row[0], extra_cols));
+        }
+        net.extend(std::iter::repeat_n(net[0].clone(), extra_rows));
+        let (u, v) = (sur.u_knots().to_vec(), sur.v_knots().to_vec());
+        Surface::with_indices(net, u, v, sur.indices()).unwrap()
+    }
+
+    /// A rational surface over a `(n+1) x (m+1)` net from a fixed-seed generator.
+    fn random_surface(seed: &mut u64, n: usize, m: usize, p: usize, q: usize) -> Surface {
+        let mut next = || {
+            *seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (*seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let net: Net = (0..=n)
+            .map(|_| {
+                (0..=m)
+                    .map(|_| CPoint::new(next(), next(), next(), 0.5 + 1.5 * next()))
+                    .collect()
+            })
+            .collect();
+        let knots = |n: usize, p: usize| {
+            let mut k = vec![0.0; p + 1];
+            k.extend((1..=n - p).map(|i| i as f64 / (n - p + 1) as f64));
+            k.extend(std::iter::repeat_n(1.0, p + 1));
+            k
+        };
+        Surface::new(net, p, q, knots(n, p), knots(m, q)).unwrap()
+    }
+
+    /// Indices, net and knots in use, written out to the bit (`{:?}` of an `f64`
+    /// round-trips), or the error.
+    fn out(r: Result<Surface>) -> String {
+        r.map_or_else(
+            |e| format!("{e:?}"),
+            |s| {
+                let (u, v) = (s.u_knots(), s.v_knots());
+                format!("{:?} {:?} {u:?} {v:?}", s.indices(), s.cpts())
+            },
+        )
+    }
+
+    /// What every routine that reads its net through [`Local::of`] returns for `s`.
+    fn every_caller(s: &Surface) -> Vec<String> {
+        use crate::nurbs::srf_tool::{p2, p3};
+        let mut o = Vec::new();
+        for dir in [Direction::U, Direction::V, Direction::UV] {
+            let knot = match dir {
+                Direction::U => s.u_knots()[s.p() + 1],
+                _ => s.v_knots()[s.q() + 1],
+            };
+            o.push(out(insert_knot(s, 0.37, 1, dir)));
+            o.push(format!(
+                "{:?}",
+                split(s, 0.37, dir).map(|(a, b)| (out(Ok(a)), out(Ok(b))))
+            ));
+            o.push(format!("{:?}", extract_iso_crv(s, 0.37, dir)));
+            o.push(out(insert_knots(s, &[0.2, 0.37, 0.37], dir)));
+            o.push(out(p2::elevate_degree(s, 0, dir)));
+            o.push(out(p2::elevate_degree(s, 2, dir)));
+            let removal = p2::remove_knot_conditional(s, knot, 1, 1e-3, dir);
+            o.push(format!(
+                "{:?}",
+                removal.map(|k| (out(Ok(k.surface)), k.removed))
+            ));
+            o.push(out(p3::remove_all_knots(s, 1e-3, dir)));
+        }
+        let bez = decompose_to_bez(s).map(|rows| {
+            let all = rows.into_iter().flatten();
+            all.map(|b| out(Ok(b))).collect::<Vec<_>>()
+        });
+        o.push(format!("{bez:?}"));
+        for (ul, ur, vb, vt) in [
+            (0.0, 1.0, 0.0, 1.0),
+            (0.2, 0.8, 0.1, 0.9),
+            (0.5, 0.5, 0.0, 1.0),
+        ] {
+            o.push(out(extract_patch(s, Rectangle::new(ul, ur, vb, vt))));
+        }
+        o
+    }
+
+    /// #28903: `Local::of` borrows the net in use where the storage holds it exactly
+    /// (the old code copied it on every call, ~0.5 s of a 40-turn coil's bounds), and
+    /// copies it otherwise. Every routine reading it returns the same bits either way.
+    #[test]
+    fn local_of_borrows_the_net_and_every_caller_returns_the_same_bits() {
+        let mut seed = 28_903;
+        let mut surfaces = vec![sample()];
+        for (n, m, p, q) in [
+            (4, 3, 3, 2),
+            (6, 5, 2, 3),
+            (7, 2, 3, 1),
+            (3, 3, 3, 3),
+            (1, 1, 1, 1),
+        ] {
+            surfaces.push(random_surface(&mut seed, n, m, p, q));
+        }
+        let mut odd = sample();
+        *odd.cpt_mut(2, 1).unwrap() = CPoint::new(f64::INFINITY, -0.0, f64::NAN, NOW);
+        surfaces.push(odd);
+
+        let copies = || NET_COPIES.with(std::cell::Cell::get);
+        for s in &surfaces {
+            // The old net, `s.cpts()`, borrowed: extra rows are cut off; wider rows copy.
+            let rows = in_storage(s, 2, 0);
+            let wide = in_storage(s, 0, 1);
+            for (sur, borrowed) in [(s, true), (&rows, true), (&wide, false)] {
+                let pw = Local::of(sur, "t").unwrap().pw;
+                assert_eq!(matches!(pw, Cow::Borrowed(_)), borrowed);
+                assert_eq!(format!("{:?}", &*pw), format!("{:?}", s.cpts()));
+            }
+
+            let before = copies();
+            let borrowed = every_caller(s);
+            let borrowed_copies = copies() - before;
+            let before = copies();
+            let copied = every_caller(&wide);
+            let copied_copies = copies() - before;
+            assert_eq!(borrowed, copied);
+            assert_eq!(borrowed_copies, 0);
+            assert!(copied_copies >= 20, "{copied_copies}");
+        }
     }
 }

@@ -1129,7 +1129,7 @@ fn silhouette_piece(b: &solidcraft_kernel::Body, apex: Vec3, towards: Vec3) -> O
 /// where the surfaces meet.
 fn rim_tolerance(b: &solidcraft_kernel::Body, which: fn(&Curved) -> bool) -> f64 {
     let (b, _, rim) = rimmed(b, which);
-    rim.iter().filter_map(|e| b.body.record().edges.get(*e)).map(|e| e.tolerance).fold(0.0, f64::max)
+    rim.iter().filter_map(|e| b.body.try_record().unwrap().edges.get(*e)).map(|e| e.tolerance).fold(0.0, f64::max)
 }
 
 fn reads(got: Option<(f64, f64)>, want: (f64, f64), within: f64) -> bool {

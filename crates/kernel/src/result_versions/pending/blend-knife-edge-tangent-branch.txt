@@ -1,0 +1,1 @@
+blend: fillet run-out fill using offset face mating picks the curved face's side at a knife-edge tangent crossing and matches UV parameterisation when lifting extended edges (#32413)

@@ -32,6 +32,8 @@ pub struct ReducedMesh {
     pub original_triangles: usize,
     /// Redundant indexed facets removed before simplification, excluding edge collapses.
     pub removed_duplicate_triangles: usize,
+    /// Facets certified to have exactly zero area before simplification.
+    pub removed_degenerate_triangles: usize,
     /// Output triangle count, possibly greater than the target.
     pub reduced_triangles: usize,
     /// Nonempty topology whose edges all have two opposite uses; winding is preserved.
@@ -645,7 +647,7 @@ fn queue_vertex(
 /// input, when the conservative restrictions prevent further collapses.
 ///
 /// # Errors
-/// Returns an error for malformed indices, non-finite data, degenerate triangles,
+/// Returns an error for malformed indices, non-finite data, numerically uncertain triangles, an all-degenerate mesh,
 /// oppositely wound or attribute-conflicting duplicate faces, or edges shared by more
 /// than two distinct faces or with inconsistent winding. Exact redundant facets are removed.
 pub fn reduce_mesh(
@@ -695,6 +697,7 @@ pub fn reduce_mesh_with_cancel(
         mut crease,
         retained,
         triangles,
+        removed_degenerate_triangles,
         closed,
     } = topology::validate_with_cancel(indices, positions, corner_normals, &mut cancel)?;
     check_cancel(&mut cancel)?;
@@ -719,9 +722,6 @@ pub fn reduce_mesh_with_cancel(
         let face = Face { vertices };
         let [p, q, r] =
             face_points(&face, positions).ok_or_else(|| invalid("invalid triangle indices"))?;
-        if !(0..3).any(|axis| orient(p, q, r, axis).is_some()) {
-            return Err(invalid("degenerate or numerically uncertain triangle"));
-        }
         let quadric = Quadric::from_triangle(local(p, origin), local(q, origin), local(r, origin))
             .ok_or_else(|| invalid("triangle is outside the finite quadric range"))?;
         for vertex in vertices {
@@ -1023,21 +1023,23 @@ pub fn reduce_mesh_with_cancel(
         original_triangles,
         removed_duplicate_triangles: original_triangles
             .checked_sub(triangles)
-            .ok_or_else(|| invariant("normalized triangle count exceeds input"))?,
+            .and_then(|removed| removed.checked_sub(removed_degenerate_triangles))
+            .ok_or_else(|| invariant("invalid normalized triangle accounting"))?,
+        removed_degenerate_triangles,
         reduced_triangles: remaining,
         closed,
     })
 }
 
 /// Reduce while restoring the global outward-winding convention after exact
-/// duplicate cleanup repairs a closed topology.
+/// facet cleanup repairs a closed topology.
 /// Ordinary reduction itself preserves the first retained winding. Inputs with no
-/// removed duplicates retain their previous path and are not subjected to a new
+/// removed facets retain their previous path and are not subjected to a new
 /// volume test. Open normalized meshes retain their winding too.
 ///
 /// # Errors
 /// The errors from reduction, cancellation, or an uncertified nonzero volume sign
-/// for a newly normalized closed duplicate mesh.
+/// for a newly normalized closed mesh.
 pub fn reduce_mesh_normalized_outward_with_cancel(
     positions: &[[f64; 3]],
     indices: &[u32],
@@ -1059,7 +1061,9 @@ fn finalize_repaired_closed_mesh(
     mut mesh: ReducedMesh,
     cancel: &mut impl FnMut() -> bool,
 ) -> Result<ReducedMesh> {
-    if mesh.removed_duplicate_triangles == 0 || !mesh.closed {
+    if (mesh.removed_duplicate_triangles == 0 && mesh.removed_degenerate_triangles == 0)
+        || !mesh.closed
+    {
         return Ok(mesh);
     }
     check_cancel(cancel)?;
@@ -1150,6 +1154,213 @@ mod tests {
                 cross * 0.5
             })
             .sum()
+    }
+
+    #[test]
+    fn zero_area_facets_do_not_block_reduction_of_a_valid_grid() {
+        let (mut positions, indices) = grid(4);
+        let clean = reduce_mesh(&positions, &indices, None, 9).unwrap();
+        let extra = positions.len() as u32;
+        positions.extend([[8., 0., 0.], [9., 0., 0.], [10., 0., 0.]]);
+        for facet in [[extra, extra + 1, extra + 2], [1, 0, 2]] {
+            let mut dirty = indices.clone();
+            dirty.extend(facet);
+            let result = reduce_mesh(&positions, &dirty, None, 9).unwrap();
+            assert_eq!(result.indices, clean.indices);
+            assert_eq!(result.positions, clean.positions);
+            assert_eq!(result.original_triangles, clean.original_triangles + 1);
+            assert_eq!(result.removed_duplicate_triangles, 0);
+            assert_eq!(result.removed_degenerate_triangles, 1);
+        }
+    }
+
+    #[test]
+    fn nonzero_thin_facets_are_not_discarded() {
+        let (mut positions, mut indices) = grid(4);
+        let extra = positions.len() as u32;
+        positions.extend([[8., 0., 0.], [9., 0., 0.], [10., 0.00001, 0.]]);
+        indices.extend([extra, extra + 1, extra + 2]);
+        let result = reduce_mesh(&positions, &indices, None, 9).unwrap();
+        assert!(result.positions.contains(&[10., 0.00001, 0.]));
+        assert_eq!(result.removed_degenerate_triangles, 0);
+    }
+
+    #[test]
+    fn mesh_without_any_surface_is_refused() {
+        let error = reduce_mesh(
+            &[[0., 0., 0.], [1., 0., 0.], [2., 0., 0.]],
+            &[0, 1, 2],
+            None,
+            1,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("no triangles with nonzero area"));
+    }
+
+    #[test]
+    fn uncertain_orientation_is_not_a_zero_area_certificate() {
+        let (mut positions, mut indices) = grid(4);
+        // An earlier zero-area facet is skipped. The next facet is not collinear,
+        // but its determinant underflows. The error must identify the input facet,
+        // not its position in the retained list.
+        let extra = positions.len() as u32;
+        positions.extend([[0., 0., 2.], [1., 0., 2.], [2., 0., 2.]]);
+        indices.extend([extra, extra + 1, extra + 2]);
+        let triangle = indices.len() / 3;
+        let extra = positions.len() as u32;
+        positions.extend([[0., 0., 1.], [1e-170, 0., 1.], [0., 1e-170, 1.]]);
+        let vertices = [extra, extra + 1, extra + 2];
+        indices.extend(vertices);
+        let error = reduce_mesh(&positions, &indices, None, 9).unwrap_err();
+        let expected = format!(
+            "numerically uncertain triangle at input index {triangle} (zero-based), vertices {vertices:?}"
+        );
+        assert!(
+            error.to_string().contains(&expected),
+            "expected original input location: {expected}; got {error}"
+        );
+    }
+
+    #[test]
+    fn closed_mesh_restores_outward_winding_after_zero_area_cleanup() {
+        let positions = [
+            [0., 0., 0.],
+            [2., 0., 0.],
+            [0., 2., 0.],
+            [0., 0., 2.],
+            [4., 0., 0.],
+        ];
+        let inward_with_extra = [0, 1, 2, 0, 3, 1, 0, 2, 3, 1, 3, 2, 0, 1, 4];
+        let result = reduce_mesh_normalized_outward_with_cancel(
+            &positions,
+            &inward_with_extra,
+            None,
+            1,
+            || false,
+        )
+        .unwrap();
+        assert!(result.closed);
+        assert_eq!(result.removed_degenerate_triangles, 1);
+        assert_eq!(result.indices, [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]);
+    }
+
+    #[test]
+    fn zero_area_sliver_that_seals_a_closed_mesh_is_not_removed() {
+        let positions = [
+            [0., 0., 0.],
+            [2., 0., 0.],
+            [0., 2., 0.],
+            [0., 0., 2.],
+            [1., 0., 0.],
+        ];
+        // The underside uses edge (0, 1), while the adjacent face splits it
+        // at 4. The final collinear triangle pairs all three unmatched edges.
+        let indices = [0, 2, 1, 0, 4, 3, 4, 1, 3, 0, 3, 2, 1, 2, 3, 0, 1, 4];
+        let open = topology::validate_with_cancel(&indices[..15], &positions, None, &mut || false)
+            .unwrap();
+        assert!(!open.closed);
+        let error = reduce_mesh(&positions, &indices, None, 4).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("input index 5 (zero-based), vertices [0, 1, 4]"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn stray_zero_area_facet_does_not_hide_a_crack_sealing_sliver() {
+        let positions = [
+            [0., 0., 0.],
+            [2., 0., 0.],
+            [0., 2., 0.],
+            [0., 0., 2.],
+            [1., 0., 0.],
+            [8., 0., 0.],
+            [9., 0., 0.],
+            [10., 0., 0.],
+        ];
+        let indices = [
+            0, 2, 1, 0, 4, 3, 4, 1, 3, 0, 3, 2, 1, 2, 3, 0, 1, 4, // Seals the split edge.
+            5, 6, 7, // Unrelated and intentionally open.
+        ];
+        let error = reduce_mesh(&positions, &indices, None, 4).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("input index 5 (zero-based), vertices [0, 1, 4]"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn stray_zero_area_facet_does_not_hide_a_chained_seal() {
+        let positions = [
+            [0., 0., 0.],
+            [8., 0., 0.],
+            [0., 8., 0.],
+            [0., 0., 8.],
+            [2., 0., 0.],
+            [4., 0., 0.],
+            [16., 0., 0.],
+            [17., 0., 0.],
+            [18., 0., 0.],
+        ];
+        let indices = [
+            0, 2, 1, 0, 4, 3, 4, 5, 3, 5, 1, 3, 0, 3, 2, 1, 2, 3, 0, 1, 4, 4, 1,
+            5, // Together seal the split edge; neither seals it alone.
+            6, 7, 8, // A different edge-connected component.
+        ];
+        let error = reduce_mesh(&positions, &indices, None, 5).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("input index 6 (zero-based), vertices [0, 1, 4]"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn chained_zero_area_flaps_on_an_open_grid_are_removed() {
+        let (mut positions, mut indices) = grid(4);
+        let clean = reduce_mesh(&positions, &indices, None, 9).unwrap();
+        let outside = positions.len() as u32;
+        positions.push([-1., 0., 0.]);
+        indices.extend([1, 0, 2, 2, 0, outside]);
+        let result = reduce_mesh(&positions, &indices, None, 9).unwrap();
+        assert_eq!(result.indices, clean.indices);
+        assert_eq!(result.positions, clean.positions);
+        assert_eq!(result.removed_degenerate_triangles, 2);
+    }
+
+    #[test]
+    fn chained_zero_area_seal_in_an_open_grid_is_refused_with_input_location() {
+        let positions = [
+            [0., 0., 0.],
+            [8., 0., 0.],
+            [0., 8., 0.],
+            [0., -8., 0.],
+            [2., 0., 0.],
+            [4., 0., 0.],
+            [8., 8., 0.],
+            [8., -8., 0.],
+        ];
+        // An open planar grid: one side uses a long edge (0, 1), while the
+        // other uses the three short edges through 4 and 5. The last two
+        // zero-area facets jointly seal that interior T-junction.
+        let indices = [
+            0, 2, 1, 2, 6, 1, 0, 4, 3, 4, 5, 3, 5, 1, 3, 3, 1, 7, 0, 1, 4, 4, 1, 5,
+        ];
+        let error = reduce_mesh(&positions, &indices, None, 4).unwrap_err();
+        let diagnostic = error.to_string();
+        assert!(
+            diagnostic.contains("removing zero-area triangles would expose a boundary edge"),
+            "{error}"
+        );
+        assert!(
+            diagnostic.contains("input index 6 (zero-based), vertices [0, 1, 4]"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1716,6 +1927,7 @@ mod tests {
             indices,
             original_triangles: 6001,
             removed_duplicate_triangles: 1,
+            removed_degenerate_triangles: 0,
             reduced_triangles: 6000,
             closed: true,
         };

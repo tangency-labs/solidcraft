@@ -14,8 +14,12 @@
 
 use crate::kernel::{Counted, Kernel};
 
-/// The most threads that work out one call's items: the caller and the pool's workers.
-const MOST_WORKERS: usize = 8;
+/// The most threads [`on_threads_started_now`] starts for one call (the cap the kept pool had
+/// before it took every core): a call from a mesher's Rayon thread starts its threads anew,
+/// and each of that pool's threads (one per core) may make such a call at once, so a cap per
+/// call keeps the threads in flight to a few per core, where every core per call would start
+/// cores x cores short-lived threads for items of tens of microseconds.
+const MOST_STARTED: usize = 8;
 
 /// A kept worker's stack, as `solidcore_par`'s threads take.
 #[cfg(not(target_arch = "wasm32"))]
@@ -24,12 +28,48 @@ const WORKER_STACK: usize = 16 << 20;
 std::thread_local! {
     /// Whether this thread is one of [`work_beside`]'s workers.
     static A_WORKER: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// Whether the item this thread works out is one of a [`work_beside_nesting`] call's,
+    /// whose own items [`work_beside_within`] shares over the kept pool once more.
+    static NESTING_ITEM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// The calling thread's [`NESTING_ITEM`] set while it works out items, and put back as it
+/// was (`.0`) when dropped, also by a panic.
+struct NestingItem(bool);
+
+impl NestingItem {
+    /// The calling thread's mark set to `nesting` until dropped.
+    fn enter(nesting: bool) -> Self {
+        Self(NESTING_ITEM.with(|n| n.replace(nesting)))
+    }
+}
+
+impl Drop for NestingItem {
+    fn drop(&mut self) {
+        NESTING_ITEM.with(|n| n.set(self.0));
+    }
+}
+
+/// Whether the calling thread works out an item of a [`work_beside_nesting`] call on the kept
+/// pool (a body's face), whose own items (its trim pieces) may be shared over that pool.
+fn nesting_item() -> bool {
+    cfg!(not(target_arch = "wasm32")) && NESTING_ITEM.with(core::cell::Cell::get)
 }
 
 /// The threads a call may share its items over ([`solidcore_par::threads`]: the cores on the
-/// desktop, the worker pool's in the browser build with threads, else 1).
+/// desktop, the worker pool's in the browser build with threads, else 1): the caller and the
+/// pool's workers. Every core, not a fixed few: a call's answers are taken in item order
+/// whatever the threads, so how many work them out changes only how soon they are ready (a
+/// G^n section certificate's spans worked out ahead, a body's trim pieces' integrals).
 fn cores() -> usize {
     solidcore_par::threads()
+}
+
+/// The items a caller that works its items out a round at a time hands over at once: one for
+/// each thread a call shares them over (the caller and the kept workers), and never fewer
+/// than 8, the most threads a call took before it took every core.
+pub(crate) fn one_round() -> usize {
+    cores().max(8)
 }
 
 /// Whether [`work_beside`] works nothing out beside each other for `k`, whatever the items:
@@ -46,7 +86,7 @@ pub(crate) fn declines(k: &Kernel) -> bool {
             .is_some_and(crate::kernel::CancelToken::counts_polls)
 }
 
-/// The kept workers ([`MOST_WORKERS`] less the caller, fewer on fewer cores), started on
+/// The kept workers (one fewer than the [`cores`], the caller being the other), started on
 /// the first call that shares items out; `None` when they cannot start (the items are then
 /// worked out one after another). Their threads are marked as [`work_beside`]'s workers, so
 /// an item that asks for items of its own works them out itself and never waits on the pool.
@@ -55,7 +95,7 @@ fn pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(cores().min(MOST_WORKERS).saturating_sub(1).max(1))
+            .num_threads(cores().saturating_sub(1).max(1))
             .thread_name(|i| format!("solidcore-beside-{i}"))
             .stack_size(WORKER_STACK)
             .start_handler(|_| A_WORKER.with(|w| w.set(true)))
@@ -122,10 +162,10 @@ fn take_items<T>(
 
 /// `work(kernel, i)` for every `i` in `0..n`, on threads beside each other: each item's
 /// answer with the work it counted, in item order. The caller and up to
-/// `MOST_WORKERS - 1` of the kept workers ([`pool`]) each take the next item not yet taken
+/// `cores() - 1` of the kept workers ([`pool`]) each take the next item not yet taken
 /// until none is left, each on a kernel of its own made from `k` ([`Kernel::metadata_view`])
 /// whose counts start empty for each item. Called on a thread of another Rayon pool (the
-/// mesher's), the items go to threads started for this call as before, so that thread never
+/// mesher's), the items go to at most [`MOST_STARTED`] threads started for this call as before, so that thread never
 /// waits inside the kept pool, where Rayon would have it take up its own pool's other work.
 ///
 /// `None` where the items are not worked out beside each other, and the caller works them
@@ -137,18 +177,87 @@ pub(crate) fn work_beside<T: Send>(
     n: usize,
     work: impl Fn(&Kernel, usize) -> T + Sync,
 ) -> Option<Vec<(T, Counted)>> {
+    share(k, n, &work, false)
+}
+
+/// [`work_beside`] whose items may share items of their own over the kept pool once more
+/// ([`work_beside_within`]: a body's faces, each with its trim pieces), taken by the workers
+/// that have no item of this call left. Answers and counts as [`work_beside`]'s.
+pub(crate) fn work_beside_nesting<T: Send>(
+    k: &Kernel,
+    n: usize,
+    work: impl Fn(&Kernel, usize) -> T + Sync,
+) -> Option<Vec<(T, Counted)>> {
+    share(k, n, &work, true)
+}
+
+/// [`declines`] for a call made by an item that may be one of a [`work_beside_nesting`]
+/// call's: such an item's items are not declined for its being on a worker.
+pub(crate) fn declines_within(k: &Kernel) -> bool {
+    if nesting_item() {
+        cores() < 2
+            || k.cancel
+                .as_ref()
+                .is_some_and(crate::kernel::CancelToken::counts_polls)
+    } else {
+        declines(k)
+    }
+}
+
+/// [`work_beside`] for a call made by an item that may be one of a [`work_beside_nesting`]
+/// call's (a face's trim pieces): for such an item, its items are shared over the kept pool,
+/// which the outer call holds ([`nested`]); else as [`work_beside`].
+pub(crate) fn work_beside_within<T: Send>(
+    k: &Kernel,
+    n: usize,
+    work: impl Fn(&Kernel, usize) -> T + Sync,
+) -> Option<Vec<(T, Counted)>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if nesting_item() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Mutex, PoisonError};
+        if declines_within(k) {
+            return None;
+        }
+        let workers = cores().min(n);
+        if workers < 2 {
+            return None;
+        }
+        let next = AtomicUsize::new(0);
+        let made: Vec<Mutex<Option<(T, Counted)>>> = (0..n).map(|_| Mutex::new(None)).collect();
+        if !nested(k, workers, &next, &made, &work)? {
+            return None;
+        }
+        return made
+            .iter()
+            .map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).take())
+            .collect();
+    }
+    work_beside(k, n, work)
+}
+
+/// [`work_beside`]'s items, where `nesting` marks each as one of a [`work_beside_nesting`]
+/// call's ([`NESTING_ITEM`]) while the kept pool works it out.
+fn share<T: Send>(
+    k: &Kernel,
+    n: usize,
+    work: &(impl Fn(&Kernel, usize) -> T + Sync),
+    nesting: bool,
+) -> Option<Vec<(T, Counted)>> {
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Mutex, PoisonError};
+    #[cfg(target_arch = "wasm32")]
+    let _ = nesting;
     if declines(k) {
         return None;
     }
-    let workers = cores().min(MOST_WORKERS).min(n);
+    let workers = cores().min(n);
     if workers < 2 {
         return None;
     }
     let next = AtomicUsize::new(0);
     let made: Vec<Mutex<Option<(T, Counted)>>> = (0..n).map(|_| Mutex::new(None)).collect();
-    let (work, next, made) = (&work, &next, &made[..]);
+    let (next, made) = (&next, &made[..]);
     // (the browser build shares its items over its worker pool, through solidcore_par)
     #[cfg(target_arch = "wasm32")]
     let all_done = on_threads_started_now(k, workers, next, made, work);
@@ -167,11 +276,16 @@ pub(crate) fn work_beside<T: Send>(
             pool.in_place_scope(|scope| {
                 for _ in 0..helpers {
                     let wk = k.metadata_view(&k.context);
-                    scope.spawn(move |_| take_items(&wk, next, made, work));
+                    scope.spawn(move |_| {
+                        let _nesting = NestingItem::enter(nesting);
+                        take_items(&wk, next, made, work);
+                    });
                 }
                 // (the caller takes items too, as one of the workers: an item it works
-                // out that asks for items of its own works them out itself)
+                // out that asks for items of its own works them out itself, unless this
+                // call is nesting and it asks through `work_beside_within`)
                 let _marked = MarkedWorker(A_WORKER.with(|w| w.replace(true)));
+                let _nesting = NestingItem::enter(nesting);
                 take_items(&caller, next, made, work);
             });
         }))
@@ -183,6 +297,44 @@ pub(crate) fn work_beside<T: Send>(
     made.iter()
         .map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).take())
         .collect()
+}
+
+/// The items of a [`work_beside_within`] call made by an item of a [`work_beside_nesting`]
+/// call (a face's trim pieces, the faces beside each other), on the kept pool, which the
+/// outer call holds: the calling thread takes items, and up to `workers - 1` more takers wait
+/// in the pool for whichever of its threads has no item of the outer call left, each on a
+/// kernel of its own made here from `k`. The calling thread, its items taken, waits only for
+/// the items others took (on a pool worker taking up meanwhile, as a Rayon scope's owner
+/// does, any taker still waiting: another face's pieces, or the outer call's faces). Their
+/// items are no nesting call's items: theirs they work out themselves. Whether every item
+/// finished without a panic; `None` where the pool cannot start.
+#[cfg(not(target_arch = "wasm32"))]
+fn nested<T: Send>(
+    k: &Kernel,
+    workers: usize,
+    next: &std::sync::atomic::AtomicUsize,
+    made: &[std::sync::Mutex<Option<(T, Counted)>>],
+    work: &(impl Fn(&Kernel, usize) -> T + Sync),
+) -> Option<bool> {
+    let pool = pool()?;
+    let helpers = (workers - 1).min(pool.current_num_threads());
+    let caller = k.metadata_view(&k.context);
+    let kernels: Vec<Kernel> = (0..helpers).map(|_| k.metadata_view(&k.context)).collect();
+    Some(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.in_place_scope(|scope| {
+                for wk in kernels {
+                    scope.spawn(move |_| {
+                        let _nesting = NestingItem::enter(false);
+                        take_items(&wk, next, made, work);
+                    });
+                }
+                let _nesting = NestingItem::enter(false);
+                take_items(&caller, next, made, work);
+            });
+        }))
+        .is_ok(),
+    )
 }
 
 /// An answer [`work_out_beside`] worked out on a worker, with the work it counted there.
@@ -259,7 +411,8 @@ pub fn count_apart<R>(k: &Kernel, work: impl FnOnce(&Kernel) -> R) -> Beside<R> 
 /// all finished before it returns: whether every one finished without a panic. The calling
 /// thread only waits: it may be a mesher's Rayon thread, whose 8 MiB stack is half a worker's,
 /// and a stack overflow ends the process rather than failing the item. Each worker's kernel is
-/// made here, on the calling thread, from `k`.
+/// made here, on the calling thread, from `k`. At most [`MOST_STARTED`] threads, whatever
+/// `workers` asks.
 fn on_threads_started_now<T: Send>(
     k: &Kernel,
     workers: usize,
@@ -268,6 +421,7 @@ fn on_threads_started_now<T: Send>(
     work: &(impl Fn(&Kernel, usize) -> T + Sync),
 ) -> bool {
     use std::sync::{Mutex, PoisonError};
+    let workers = workers.min(MOST_STARTED);
     let kernels: Vec<Mutex<Option<Kernel>>> = (0..workers)
         .map(|_| Mutex::new(Some(k.metadata_view(&k.context))))
         .collect();
@@ -325,6 +479,43 @@ mod tests {
         }
     }
 
+    /// Items started for a call go to at most [`MOST_STARTED`] threads, however many workers
+    /// the call asks for (a mesher's Rayon thread asks for every core).
+    #[test]
+    fn items_started_now_go_to_at_most_the_capped_threads() {
+        let k = Kernel::default();
+        if solidcore_par::threads() < 2 {
+            return;
+        }
+        let n = 256;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let made: Vec<std::sync::Mutex<Option<(std::thread::ThreadId, Counted)>>> =
+            (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+        let work = |_: &Kernel, _: usize| {
+            // (long enough that every started thread takes items)
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::thread::current().id()
+        };
+        let asked = 4 * MOST_STARTED;
+        assert!(on_threads_started_now(&k, asked, &next, &made, &work));
+        let threads: std::collections::BTreeSet<String> = made
+            .iter()
+            .map(|slot| format!("{:?}", slot.lock().unwrap().as_ref().unwrap().0))
+            .collect();
+        assert!(threads.len() <= MOST_STARTED, "{} threads", threads.len());
+        assert!(threads.len() > 1, "{} threads", threads.len());
+    }
+
+    /// The kept workers and the caller are every core: none left idle by a fixed cap.
+    #[test]
+    fn the_pool_keeps_a_worker_for_every_core_but_the_callers() {
+        if cores() < 2 {
+            return;
+        }
+        let threads = pool().map(rayon::ThreadPool::current_num_threads);
+        assert_eq!(threads, Some(cores() - 1));
+    }
+
     #[test]
     fn answers_come_in_item_order_and_a_panic_leaves_the_pool_working() {
         let k = Kernel::default();
@@ -343,6 +534,53 @@ mod tests {
             assert!(panicked.is_none());
         }
         assert!(!A_WORKER.with(core::cell::Cell::get));
+    }
+
+    /// A nesting call's items (a body's faces) share their own items (a face's pieces) over
+    /// the pool once more, answered in item order with each item's work; those items' own,
+    /// and an item asking through plain `work_beside`, are worked out where asked.
+    #[test]
+    fn a_nesting_calls_items_share_their_own_items_once() {
+        let k = Kernel::default();
+        if declines(&k) {
+            return;
+        }
+        let made = loop {
+            let made = work_beside_nesting(&k, 16, |wk, i| {
+                let inner = work_beside_within(wk, 8, |wk, j| {
+                    wk.work_counters.add_mass_iso_evaluation();
+                    let deeper = work_beside_within(wk, 4, |_, x| x).is_none();
+                    (i * 100 + j, declines_within(wk), deeper)
+                });
+                (declines_within(wk), declines(wk), inner)
+            });
+            if let Some(made) = made {
+                break made;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(made.len(), 16);
+        for (i, ((within, plain, inner), _)) in made.into_iter().enumerate() {
+            assert!(!within && plain, "face {i}: {within} {plain}");
+            let inner = inner.expect("a nesting item's items are shared");
+            let answers: Vec<_> = inner.iter().map(|(a, _)| *a).collect();
+            let want: Vec<_> = (0..8).map(|j| (i * 100 + j, true, true)).collect();
+            assert_eq!(answers, want);
+            for (_, counted) in &inner {
+                assert_eq!(
+                    format!("{counted:?}"),
+                    format!("{:?}", one_iso_evaluation())
+                );
+            }
+        }
+        assert!(!nesting_item() && !declines(&k));
+    }
+
+    /// The counts of one iso evaluation, as an item counts it.
+    fn one_iso_evaluation() -> Counted {
+        let k = Kernel::default();
+        k.work_counters.add_mass_iso_evaluation();
+        k.work_counters.take_counted()
     }
 
     #[test]

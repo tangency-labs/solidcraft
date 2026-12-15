@@ -266,6 +266,12 @@ impl Evaluation {
             let Some(cur) = c.as_ref() else { return false };
             if self.outer {
                 cur.progress.done.store(index, Ordering::Relaxed);
+                // Long work is inside one feature: the last one's count (a STEP conversion's
+                // "1 of 1") is over once the next begins, and would hide "Rebuilding feature N of M".
+                // A cancelled evaluation begins no other feature: where the last one stopped stays.
+                if !cur.progress.is_cancelled() {
+                    cur.progress.work_total.store(0, Ordering::Relaxed);
+                }
                 while index == cur.progress.hold.load(Ordering::Relaxed) && !cur.progress.is_cancelled() {
                     #[cfg(not(target_arch = "wasm32"))]
                     std::thread::sleep(std::time::Duration::from_millis(1));
@@ -354,6 +360,37 @@ mod tests {
         });
         assert_eq!(p.features(), (5, 5));
         assert!(!begin(1).step(0), "the watch ends with its scope");
+    }
+
+    /// A cancelled evaluation begins no feature after the one stopped: its work, how far it got,
+    /// stays to be read (a cancelled import's read, part way through the file).
+    #[test]
+    fn a_cancelled_evaluation_keeps_where_its_last_feature_stopped() {
+        let p = Arc::new(Progress::default());
+        watch(p.clone(), || {
+            let e = begin(3);
+            let _ = e.step(0);
+            solidcraft_kernel::watch::Watch::progress(&KernelWatch(p.clone()), "reading", 40, 300);
+            p.cancel();
+            assert!(e.step(1), "cancelled: skip it");
+            assert_eq!(p.work(), Some(("reading", 40, 300)));
+        });
+    }
+
+    /// A feature's long work is its own: the next feature begun, its count is gone and the
+    /// timeline's shows (Update Links' card read "Converting solid 1 of 1" over a part's rebuild).
+    #[test]
+    fn the_next_feature_clears_the_last_ones_long_work() {
+        let p = Arc::new(Progress::default());
+        watch(p.clone(), || {
+            let e = begin(3);
+            let _ = e.step(0);
+            solidcraft_kernel::watch::Watch::progress(&KernelWatch(p.clone()), "converting", 0, 1);
+            assert_eq!(p.work(), Some(("converting", 0, 1)));
+            let _ = e.step(1);
+            assert_eq!(p.work(), None, "the conversion was the last feature's");
+            assert_eq!(p.features(), (1, 3));
+        });
     }
 
     /// Cancel reaches the kernel work of a watched evaluation, even under the token of the

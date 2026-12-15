@@ -960,6 +960,22 @@ fn a_reordered_features_only_timeline_still_exports() {
     same(&mut s, &mut t);
 }
 
+/// A design with a component walks its features in id order between the
+/// component steps, so a timeline reordered against creation order is
+/// refused, and the design is not changed.
+#[test]
+fn a_reordered_timeline_with_a_component_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "name": "First", "body_name": "Box"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "name": "Second", "body_name": "Cube"}));
+    run(&mut s, "timeline.reorder", json!({"feature": "Second", "position": 0}));
+    let before = (*s.doc).clone();
+    let e = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("not supported yet") && e.contains("a timeline reordered relative to creation order"), "{e}");
+    assert_eq!(*s.doc, before);
+}
+
 /// A linked file is named as the replay resolves it: a design saved beside its
 /// part keeps the path relative to its own folder, and the script writes the
 /// file's place so a replay from another folder reads the same file.

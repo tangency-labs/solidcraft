@@ -37,6 +37,16 @@ fn the_plane_window_lists_its_family_and_marks_the_method_its_picks_chose() {
 }
 
 #[test]
+fn cancelling_a_rebuilt_plane_dialog_restores_the_original_preselection() {
+    let (mut h, hinge) = plane_window_on_one_line();
+    let mut d = h.app.dialog.take().unwrap();
+    set_method(&h.app, &mut d, "construct.plane.at_angle");
+    h.app.dialog = Some(d);
+    crate::dialogs::cancel(&mut h.app);
+    assert_eq!(h.app.session.selection, vec![hinge]);
+}
+
+#[test]
 fn the_method_changes_to_plane_at_angle_in_the_window_and_keeps_the_line() {
     let (mut h, hinge) = plane_window_on_one_line();
     let mut d = h.app.dialog.take().unwrap();

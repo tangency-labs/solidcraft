@@ -260,7 +260,7 @@ fn tacks_on_a_found_joint_follow_the_parts_turned_and_read_back() {
     let (plate, stem, _) = tee(8.0);
     let m = solidcraft_kernel::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 37f64.to_radians()).unwrap();
     let m = [m[0], m[1], m[2], [m[3][0] + 10.0, m[3][1] - 20.0, m[3][2] + 5.0, 1.0]];
-    let moved = |b: &Body| Body::from_record(solidcraft_kernel::transform_matrix(b, m).unwrap().record().clone()).unwrap();
+    let moved = |b: &Body| Body::from_record(solidcraft_kernel::transform_matrix(b, m).unwrap().try_record().unwrap().clone()).unwrap();
     let at = |p: [f64; 3]| solidcraft_kernel::affine::apply_point(&m, p);
     let placement = TackPlacement::Pitch { length: L, pitch: 50.0 };
     let here = tack_weld(&TackJoint::found([&plate, &stem], &found_at([&plate, &stem], [0.0, -4.0, 0.0])).unwrap(), &placement).unwrap();
@@ -355,7 +355,7 @@ fn tacks_across_a_gap_follow_the_parts_turned_and_read_back() {
     let (plate, stem) = lifted(1.0);
     let m = solidcraft_kernel::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 37f64.to_radians()).unwrap();
     let m = [m[0], m[1], m[2], [m[3][0] + 10.0, m[3][1] - 20.0, m[3][2] + 5.0, 1.0]];
-    let moved = |b: &Body| Body::from_record(solidcraft_kernel::transform_matrix(b, m).unwrap().record().clone()).unwrap();
+    let moved = |b: &Body| Body::from_record(solidcraft_kernel::transform_matrix(b, m).unwrap().try_record().unwrap().clone()).unwrap();
     let placement = TackPlacement::Count { count: 2, length: L };
     let tacks = |p: &Body, s: &Body, mid: [f64; 3]| tack_weld(&TackJoint::found([p, s], &found_at([p, s], mid)).unwrap(), &placement).unwrap();
     let here = tacks(&plate, &stem, [0.0, -4.0, 1.0]);

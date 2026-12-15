@@ -1,0 +1,1 @@
+blend: a fillet or chamfer on an offset surface at a pole of its base reads the one-sided limit there instead of wrong derivatives (#13610)

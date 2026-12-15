@@ -705,49 +705,7 @@ impl MeshGeom for Mesh {
     }
 
     fn inside_index(&self) -> InsideIndex<'_> {
-        let rays = RAY_DIRS
-            .iter()
-            .map(|d| {
-                let u = d.any_perp();
-                let v = d.cross(u);
-                let tris: Vec<[(f64, f64); 3]> = self
-                    .triangles
-                    .iter()
-                    .map(|t| match self.tri(t) {
-                        Some([a, b, c]) => [(a.dot(u), a.dot(v)), (b.dot(u), b.dot(v)), (c.dot(u), c.dot(v))],
-                        None => [(0.0, 0.0); 3],
-                    })
-                    .collect();
-                let (mut lo, mut hi) = ((f64::INFINITY, f64::INFINITY), (f64::NEG_INFINITY, f64::NEG_INFINITY));
-                for t in &tris {
-                    for p in t {
-                        lo = (lo.0.min(p.0), lo.1.min(p.1));
-                        hi = (hi.0.max(p.0), hi.1.max(p.1));
-                    }
-                }
-                let span = (hi.0 - lo.0).max(hi.1 - lo.1).max(1e-9);
-                let side = ((tris.len() as f64).sqrt().ceil() as usize).clamp(1, 256);
-                let cell = span / side as f64 * (1.0 + 1e-9);
-                let n = (side + 1, side + 1);
-                let mut cells = vec![Vec::new(); n.0 * n.1];
-                if lo.0.is_finite() {
-                    for (i, t) in tris.iter().enumerate() {
-                        let (x0, x1) = (t.iter().map(|p| p.0).fold(f64::INFINITY, f64::min), t.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max));
-                        let (y0, y1) = (t.iter().map(|p| p.1).fold(f64::INFINITY, f64::min), t.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max));
-                        let c = |x: f64, o: f64, m: usize| (((x - o) / cell).floor().max(0.0) as usize).min(m - 1);
-                        for gx in c(x0, lo.0, n.0)..=c(x1, lo.0, n.0) {
-                            for gy in c(y0, lo.1, n.1)..=c(y1, lo.1, n.1) {
-                                if let Some(slot) = cells.get_mut(gx * n.1 + gy) {
-                                    slot.push(i as u32);
-                                }
-                            }
-                        }
-                    }
-                }
-                RayGrid { dir: *d, u, v, min: lo, cell, n, cells }
-            })
-            .collect();
-        InsideIndex { mesh: self, rays }
+        InsideIndex::new(self)
     }
 }
 
@@ -965,52 +923,120 @@ fn smooth_seam(mesh: &Mesh, i: usize, cos: f64, face_tris: Option<&mut Option<Fa
 
 pub(crate) use cad_geom::ray_frame::RayFrame;
 
-/// Point-in-mesh queries in bulk: for each of `Mesh::contains`'s three ray directions, the
-/// triangles binned on a grid in the plane square to it, so a ray tests only the triangles
-/// whose shadow covers its cell. Answers exactly as `Mesh::contains` does.
-pub struct InsideIndex<'a> {
-    mesh: &'a Mesh,
-    rays: Vec<RayGrid>,
-}
-
-struct RayGrid {
-    dir: Vec3,
-    u: Vec3,
-    v: Vec3,
-    min: (f64, f64),
-    cell: f64,
-    n: (usize, usize),
-    cells: Vec<Vec<u32>>,
-}
-
 const RAY_DIRS: [Vec3; 3] = [Vec3::new(0.5773, 0.5774, 0.5776), Vec3::new(-0.6123, 0.3141, 0.7254), Vec3::new(0.2718, -0.8414, 0.4673)];
 
-impl InsideIndex<'_> {
-    fn crossings(&self, g: &RayGrid, o: Vec3) -> usize {
-        let (x, y) = (o.dot(g.u), o.dot(g.v));
-        if !(g.min.0.is_finite()) {
-            return 0;
+thread_local! {
+    /// The walk stack of [`InsideIndex::contains`] on this thread, kept between calls.
+    static INSIDE_STACK: std::cell::RefCell<Vec<(usize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The triangles [`InsideIndex::contains`] tested against a ray, on this thread (#28136).
+    pub(crate) static TREE_TRIANGLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The boxes of its hierarchy it tested a ray against, on this thread.
+    pub(crate) static TREE_BOXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Point-in-mesh queries in bulk, with [`MeshGeom::contains`]'s answer bit for bit: the same three
+/// rays and the same count of crossings, each ray testing only the triangles in the boxes it may
+/// meet of a hierarchy over the triangles' coordinate boxes (#28136).
+///
+/// Why a triangle left out is never one [`ray_crosses`] counts: `ray_crosses` first refuses a
+/// triangle by `cad_geom::interval::ray_bounds` on its coordinate box (the exact minimum and
+/// maximum of its corners' coordinates), from 0 to infinity along the ray, and a box here is tested
+/// with that same function, so no tolerance is left to add. Each box of the hierarchy is the exact
+/// minimum and maximum of the boxes below it, so it holds the box of every triangle under it. For a
+/// finite origin and direction the test passes a box whenever it passes a box that box holds: per
+/// axis, a zero direction compares the origin with the box's sides; otherwise the slab is the sides
+/// less the origin, divided by the direction, each step rounded outward to the next float and taken
+/// as the whole line on an overflow, and every branch of those steps gives a larger interval for a
+/// larger one; the slabs are then intersected. So a box the test refuses holds no triangle it
+/// passes. Huge coordinates need no special case: an overflow gives the whole line, which refuses
+/// nothing. A triangle with a corner that is not finite, which that argument does not cover, is
+/// tested on every ray; a point that is not finite, or a mesh whose hierarchy could not be built,
+/// is answered by the plain scan.
+pub struct InsideIndex<'a> {
+    mesh: &'a Mesh,
+    /// The hierarchy over the triangles with finite corners; `None`: the plain scan answers.
+    tree: Option<crate::Bvh>,
+    /// The triangles with a corner that is not finite, which the hierarchy leaves out.
+    loose: Vec<u32>,
+}
+
+impl<'a> InsideIndex<'a> {
+    /// The index of `mesh`, as [`MeshGeom::inside_index`] builds it.
+    fn new(mesh: &'a Mesh) -> InsideIndex<'a> {
+        let triangles = mesh.triangle_indices();
+        // The hierarchy numbers its items in `u32`.
+        if u32::try_from(triangles.len()).is_err() {
+            return InsideIndex { mesh, tree: None, loose: Vec::new() };
         }
-        let (fx, fy) = ((x - g.min.0) / g.cell, (y - g.min.1) / g.cell);
-        if fx < 0.0 || fy < 0.0 {
-            return 0;
-        }
-        let (gx, gy) = (fx.floor() as usize, fy.floor() as usize);
-        if gx >= g.n.0 || gy >= g.n.1 {
-            return 0;
-        }
-        let Some(list) = g.cells.get(gx * g.n.1 + gy) else { return 0 };
-        list.iter()
-            .filter_map(|&i| self.mesh.triangles.get(i as usize))
-            .filter_map(|t| self.mesh.tri(t))
-            .filter(|&[a, b, c]| ray_crosses(a, b, c, o, g.dir))
-            .count()
+        let mut loose = Vec::new();
+        let boxes: Vec<Aabb3> = triangles
+            .iter()
+            .zip(0u32..)
+            .map(|(t, i)| match mesh.tri(t) {
+                Some(corners) if corners.iter().all(|p| p.is_finite()) => corners.into_iter().collect(),
+                Some(_) => {
+                    loose.push(i);
+                    Aabb3::EMPTY
+                }
+                // `ray_crossings` skips a triangle whose corners are not all in the mesh.
+                None => Aabb3::EMPTY,
+            })
+            .collect();
+        InsideIndex { mesh, tree: crate::Bvh::try_new(&boxes).ok(), loose }
     }
 
-    /// Same answer as `Mesh::contains`.
+    /// [`MeshGeom::contains`]: whether `p` is inside the mesh.
     pub fn contains(&self, p: Vec3) -> bool {
-        self.rays.iter().filter(|g| self.crossings(g, p) % 2 == 1).count() >= 2
+        let Some(tree) = self.tree.as_ref().filter(|_| p.is_finite()) else { return self.mesh.contains(p) };
+        self.crossings(tree, p, &RAY_DIRS).iter().filter(|n| *n % 2 == 1).count() >= 2
     }
+
+    /// [`MeshGeom::ray_crossings`] from `o` along each of `dirs`, all finite, in one walk of the
+    /// hierarchy: a box carries the rays that may meet it and every box above it, so each ray
+    /// tests the boxes and triangles its own walk would, on a stack kept between calls.
+    fn crossings<const N: usize>(&self, tree: &crate::Bvh, o: Vec3, dirs: &[Vec3; N]) -> [usize; N] {
+        const { assert!(N <= 32, "the rays of a walk are the bits of a u32") };
+        let triangles = self.mesh.triangle_indices();
+        let crosses = |i: u32, dir: Vec3| {
+            #[cfg(test)]
+            TREE_TRIANGLES.with(|n| n.set(n.get() + 1));
+            triangles.get(i as usize).and_then(|t| self.mesh.tri(t)).is_some_and(|[a, b, c]| ray_crosses(a, b, c, o, dir))
+        };
+        let mut counts = dirs.map(|dir| self.loose.iter().filter(|&&i| crosses(i, dir)).count());
+        let all = (0..N).fold(0u32, |m, k| m | (1 << k));
+        let enter = |bounds: &Aabb3, mask: u32| {
+            let kept = dirs
+                .iter()
+                .enumerate()
+                .filter(|&(k, dir)| mask & (1 << k) != 0 && ray_may_meet(bounds, o, *dir))
+                .fold(0u32, |m, (k, _)| m | (1 << k));
+            (kept != 0).then_some(kept)
+        };
+        let item = |i: u32, mask: u32| {
+            for (k, (dir, n)) in dirs.iter().zip(counts.iter_mut()).enumerate() {
+                if mask & (1 << k) != 0 {
+                    *n += usize::from(crosses(i, *dir));
+                }
+            }
+        };
+        INSIDE_STACK.with_borrow_mut(|stack| tree.visit_with(stack, all, enter, item));
+        counts
+    }
+}
+
+/// Whether the ray from `o` along `dir` may meet `bounds`: the certified slab test [`ray_crosses`]
+/// starts with, on a box ([`InsideIndex`] says why it passes every box holding one it passes).
+fn ray_may_meet(bounds: &Aabb3, o: Vec3, dir: Vec3) -> bool {
+    use cad_geom::interval::{Interval, ray_bounds};
+    #[cfg(test)]
+    TREE_BOXES.with(|n| n.set(n.get() + 1));
+    let side = |lo: f64, hi: f64| Interval { lo, hi };
+    let slabs = [side(bounds.min.x, bounds.max.x), side(bounds.min.y, bounds.max.y), side(bounds.min.z, bounds.max.z)];
+    ray_bounds(slabs, [o.x, o.y, o.z], [dir.x, dir.y, dir.z], Interval { lo: 0.0, hi: f64::INFINITY }).is_some()
 }
 
 /// Whether the ray from `o` along `dir` crosses the triangle `a b c` in front of `o`. Watertight:
@@ -1046,3 +1072,7 @@ fn ray_meets_triangle_bounds(a: Vec3, b: Vec3, c: Vec3, o: Vec3, dir: Vec3) -> b
     let coordinates = |p: Vec3| [p.x, p.y, p.z];
     cad_geom::interval::ray_meets_triangle_bounds([a, b, c].map(coordinates), coordinates(o), coordinates(dir))
 }
+
+#[cfg(test)]
+#[path = "mesh_tests.rs"]
+mod tests;

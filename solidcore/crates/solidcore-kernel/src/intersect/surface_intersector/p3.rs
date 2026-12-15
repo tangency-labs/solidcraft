@@ -266,6 +266,177 @@ fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// Not upstream (tangency-labs/solidcore#3718): the end of a trace that runs into a side of one
+/// surface's domain whose curve lies on the other surface: a boundary the two surfaces share.
+///
+/// Both surfaces contain such a boundary curve, so it is itself a branch of their intersection,
+/// and a crossing branch meets it at a junction where the surfaces are tangent. Within the
+/// tolerance of the junction the two surfaces are within the tolerance of each other along the
+/// boundary, and the trace's steps creep along it in that band without reaching the side to
+/// rounding, which the boundary test needs: on a loft's circular end and the tapered wall
+/// extruded from it, two more steps of 9.2e-5 together, their tangents zig-zagging by 2e-5 in
+/// height, a span the validity check refuses as a cusp. Splitting the boundary edge at the
+/// first of those steps then left a stub edge and a second vertex beside the junction's.
+///
+/// The step `next` ends the trace when it comes within `tol` of a side of a surface's domain
+/// from farther than `tol` (`prev` beyond it: a trace that runs along the side is left as it
+/// was), and the side's point there lies on a side of the other surface's domain within `tol`; ten times `tol`
+/// where `next` is a tangent or singular point, which the corrector solves to that (the
+/// issue's step lands 1.25e-5 above the circle at a tolerance of 5e-6, the surfaces' planes
+/// 5e-7 rad apart). The end is that
+/// point, with both surfaces' parameters and `prev`'s tangent, the branch the trace is on (at
+/// the junction the surfaces' normals are parallel and give none), as at a junction of two
+/// traced branches ([`super::p4`]'s `end_on_previous_tangent`, #26766). `None` otherwise.
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and a cancellation; an unknown point id is
+/// [`SolidError::InvalidInput`].
+fn shared_boundary_end<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
+    v: &mut V,
+    k: &Kernel,
+    prev: TsectId,
+    next: TsectId,
+    tol: f64,
+) -> Result<Option<TsectId>> {
+    if !(tol.is_finite() && tol > 0.0) {
+        return Ok(None);
+    }
+    let prev_tsp = v.intersector().point(prev)?.clone();
+    let next_tsp = v.intersector().point(next)?.clone();
+    let tangent = prev_tsp.crv_deriv();
+    let len = tangent.length();
+    if len <= EFF_ZERO {
+        return Ok(None);
+    }
+    // a point where the surfaces are tangent is solved to ten times the tolerance
+    // (`refine_point`), and so is its distance to the side read
+    let tangent_there = matches!(
+        next_tsp.point_type,
+        IntersectionPointType::Singularity
+            | IntersectionPointType::TangentPoint
+            | IntersectionPointType::TangentCurve
+    );
+    let tol = if tangent_there { 10.0 * tol } else { tol };
+    // outward directions of a domain's sides, in the order `sides_of` gives them
+    let outward = [
+        Vec2::new(-1.0, 0.0),
+        Vec2::new(1.0, 0.0),
+        Vec2::new(0.0, -1.0),
+        Vec2::new(0.0, 1.0),
+    ];
+    for (s, o) in [
+        (SrfIndex::First, SrfIndex::Second),
+        (SrfIndex::Second, SrfIndex::First),
+    ] {
+        let domain = *at(&v.intersector().uv_domains, s);
+        let other_domain = *at(&v.intersector().uv_domains, o);
+        let surface = v.intersector().surface(s);
+        let other = v.intersector().surface(o);
+        // the point of each side of `d` nearest to a parameter point: u or v held on the side
+        let sides_of = |d: &Extent2d, uv: Point2| {
+            let (lo, hi) = (d.min(), d.max());
+            [
+                Point2::new(lo.x, uv.y),
+                Point2::new(hi.x, uv.y),
+                Point2::new(uv.x, lo.y),
+                Point2::new(uv.x, hi.y),
+            ]
+        };
+        let sides = |uv: Point2| sides_of(&domain, uv);
+        let near = |uv: Point2, at: Point3| -> Result<Option<Point3>> {
+            Ok(ignored(surface.evaluate_point(k, uv))?.filter(|on| on.distance(at) <= tol))
+        };
+        // the trace's direction in this domain: its own at `next`, or the previous point's
+        // where the surfaces are tangent and `next`'s gives no reliable one
+        let heading = if tangent_there {
+            prev_tsp.uv_deriv(s)
+        } else {
+            next_tsp.uv_deriv(s)
+        };
+        let heading_len = heading.length();
+        for ((side, prev_side), out) in sides(next_tsp.uv_pos(s))
+            .into_iter()
+            .zip(sides(prev_tsp.uv_pos(s)))
+            .zip(outward)
+        {
+            // heading out through the side: a curve that only grazes it and turns back
+            // (along the side at `next`) runs on, and is no end
+            if !(heading_len > EFF_ZERO && heading.dot(out) > EFF_ZERO_SQRT * heading_len) {
+                continue;
+            }
+            let Some(on_side) = near(side, next_tsp.crv_pos())? else {
+                continue;
+            };
+            if near(prev_side, prev_tsp.crv_pos())?.is_some() {
+                continue;
+            }
+            let solved = super::p1::surface_local_point_solve(
+                k,
+                other,
+                &other_domain,
+                on_side,
+                next_tsp.uv_pos(o),
+            );
+            let Some((true, [a, b])) = ignored(solved)? else {
+                continue;
+            };
+            let other_uv = Point2::new(a, b);
+            if ignored(other.evaluate_point(k, other_uv))?.is_none_or(|q| q.distance(on_side) > tol)
+            {
+                continue;
+            }
+            // a side of the other surface's domain too: a curve only one surface bounds there
+            // (a round's contact edge on the cylinder it leaves, #15417's G2 joins) is a curve
+            // the trace may run beside, not an end
+            let mut on_other_side = false;
+            for q in sides_of(&other_domain, other_uv) {
+                if ignored(other.evaluate_point(k, q))?.is_some_and(|q| q.distance(on_side) <= tol)
+                {
+                    on_other_side = true;
+                    break;
+                }
+            }
+            if !on_other_side {
+                continue;
+            }
+            let uvs = match s {
+                SrfIndex::First => [side, other_uv],
+                SrfIndex::Second => [other_uv, side],
+            };
+            let mut end_tsp = TsectPnt::zeroed();
+            end_tsp.point_type = IntersectionPointType::Unknown;
+            if ignored(v.compute_point_values(k, uvs, &mut end_tsp, Some(&prev_tsp), None))?
+                .is_none()
+            {
+                continue;
+            }
+            // the branch the trace is on, not the one the junction's values name: the trace's
+            // tangent at `prev` reflected across the chord to the end, the end tangent of a
+            // circular arc through both (exact there, and the same tangent on a straight run).
+            // `prev`'s own tangent at the end bent a curved branch's last span: on two sweeps
+            // of one circle meeting past their tangent point (#17223's test), a 0.66 mm chord
+            // of a 20 mm arc came out 0.01004 off, over the body's 0.01 tolerance.
+            let start = tangent / len;
+            let chord = end_tsp.crv_pos() - prev_tsp.crv_pos();
+            let chord_len = chord.length();
+            *end_tsp.crv_deriv_mut() = if chord_len > EFF_ZERO {
+                let along = chord / chord_len;
+                along * (2.0 * along.dot(start)) - start
+            } else {
+                start
+            };
+            if ignored(super::p2::drop_crv_deriv(&mut end_tsp))?.is_none() {
+                continue;
+            }
+            end_tsp.curve_parameter =
+                prev_tsp.curve_parameter + end_tsp.crv_pos().distance(prev_tsp.crv_pos());
+            return Ok(Some(v.intersector_mut().alloc_point(end_tsp)));
+        }
+    }
+    Ok(None)
+}
+
 /// `a[srf]`.
 const fn at<T>(a: &[T; 2], s: SrfIndex) -> &T {
     match s {
@@ -2947,6 +3118,20 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
 
     // mark points not crossing boundaries as not done and return
     if !on_boundary {
+        // Not upstream (tangency-labs/solidcore#3718): a trace that runs into a boundary both
+        // surfaces share ends on it (`shared_boundary_end`)
+        if let Some(p1) = prev1 {
+            if let Some(end) = shared_boundary_end(v, k, p1, next, tol)? {
+                update_tsect_point_with(v, k, p1, next, end)?;
+                // `update_tsect_point_with` works the tangent out again from the surfaces,
+                // which at the junction name no branch: keep the trace's
+                let tangent = v.intersector().point(end)?.crv_deriv();
+                let stored = v.intersector_mut().point_mut(next)?;
+                *stored.crv_deriv_mut() = tangent;
+                super::p2::drop_crv_deriv(stored)?;
+                return Ok(Some(true));
+            }
+        }
         return Ok(Some(false));
     }
 

@@ -438,3 +438,21 @@ fn ops_refusal_on_exact_body_surfaces_reason_not_mesh_error() {
     let ray_err = body.fire_ray(Vec3::new(-5.0, 5.0, 5.0), Vec3::X).unwrap_err();
     assert!(matches!(&ray_err, KernelError::Failed(msg) if msg.contains("surface derive failed")), "{ray_err:?}");
 }
+
+/// A face pick takes the face the point lies on, by exact distance; a body whose record
+/// solidcore-ops refuses is still picked, over its display triangles, as before.
+#[test]
+fn a_face_pick_on_a_refused_record_falls_back_to_the_triangles() {
+    let plate = || box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 1.0)).unwrap();
+    // On the top, 1 mm from the front wall, whose triangle's middle is nearer than any of the top's.
+    let at = Vec3::new(50.0, 1.0, 1.0);
+    let measured = plate();
+    let face = crate::surfaces::picked_face(&measured, at).unwrap();
+    assert!(measured.point_lies_on_face(face, at, 1e-9).unwrap().is_some());
+
+    let refused = plate();
+    refused.ops.refuse(OpsRefusal { why: "surface derive failed".into(), internal: false });
+    let face = crate::surfaces::picked_face(&refused, at).unwrap();
+    let wall = measured.face_at(Vec3::new(50.0, 0.0, 0.5), 1e-9).unwrap();
+    assert_eq!(face, wall, "the face the triangles give");
+}

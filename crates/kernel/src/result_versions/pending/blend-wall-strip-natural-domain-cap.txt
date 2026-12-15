@@ -1,0 +1,1 @@
+blend: cap wall-extension strip UV steps to the extended surface's natural domain when blends call the offset executive (#32555)

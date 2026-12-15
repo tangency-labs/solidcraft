@@ -14,8 +14,8 @@ Written against SolidCraft `main` after 0.11.1, which counts the degrees of free
 
 ## Before the first call
 1. In SolidCraft's own chat or any MCP client, call `skill_reference {"skill":"solidcraft-mechanisms"}`. Elsewhere, read `reference.md`.
-2. **Open:** if the design is not open yet, run `open {path}`. When the server is bridged to the app and the current design is `dirty`, ask before opening anything.
-3. **Map it:** run `inspect_design {"measure":false,"sketches":false}`, then `execute joint.list`. `joint.list` shows `fixed` (the grounded occurrences, always with the root, 0), `dof` per occurrence, `conflicts`, the joints, links and named origins, at about 0.5 KB per joint, and `rigid_groups`: one row per imported assembly whose parts move as one (`component.unlock {component}` releases them). On a design with many joints (or an assembly imported before rigid groups, with hundreds of rigid joints, one per placement) use `inspect_design {"joints":"summary"}`, and run `execute joint.list {"moving_only":true, "dof_free_only":true, "summary":true}`: only the joints that move, the occurrences that can still move, every joint counted by type and `omitted` counting what was left out; `occurrences: [names]` keeps the joints at those parts and inside them, `kinds`, `exclude_rigid` and `exclude_rigid_groups` narrow further. `execute motion.list` lists the motion studies.
+2. **Open:** if the design is not open yet, run `call_command doc.open {path}`. When the server is bridged to the app and the current design is `dirty`, ask before opening anything.
+3. **Map it:** run `inspect_design {"measure":false,"sketches":false}`, then `call_command joint.list`. `joint.list` shows `fixed` (the grounded occurrences, always with the root, 0), `dof` per occurrence, `conflicts`, the joints, links and named origins, at about 0.5 KB per joint, and `rigid_groups`: one row per imported assembly whose parts move as one (`component.unlock {component}` releases them). On a design with many joints (or an assembly imported before rigid groups, with hundreds of rigid joints, one per placement) use `inspect_design {"joints":"summary"}`, and run `call_command joint.list {"moving_only":true, "dof_free_only":true, "summary":true}`: only the joints that move, the occurrences that can still move, every joint counted by type and `omitted` counting what was left out; `occurrences: [names]` keeps the joints at those parts and inside them, `kinds`, `exclude_rigid` and `exclude_rigid_groups` narrow further. `call_command motion.list` lists the motion studies.
 4. **Existing design:** take `edit.checkpoint` in its own call before you move bodies into components. `edit.restore_checkpoint {checkpoint}` goes back exactly, once: restoring uses the checkpoint up, so take a new one to go back again.
 5. **Write the plan:**
    - the components, and which one is grounded
@@ -29,6 +29,7 @@ Written against SolidCraft `main` after 0.11.1, which counts the degrees of free
    - Bodies made in the root go into components with `component.create {"name":..., "parent":"root", "activate":false}`, then `component.move_bodies {"bodies":[...], "component":...}`.
    - A part that moves in two pieces, such as an actuator's barrel and rod, becomes two components.
    - A design saved in its own file comes in with `component.insert_design {"path":..., "translate":[x,y,z]}`; `"reuse":true` places one already linked again. With `"structure":true`, a linked design that has components keeps them as components inside the linked component (a linked subassembly), so `assembly.bom` counts them; without it, all its bodies go into the one component. Each occurrence of a linked subassembly is rigid by default. A rigid occurrence shows the saved pose and moves as one body, also when a joint is made to one of its components. `component.link_mode {"component":..., "occurrence":..., "flexible":true}` makes that occurrence flexible. The linked design's joints are then joints here, `joint.drive` moves its components, and the occurrence has its own pose (`reference.md`, Linked subassemblies). Name its components by occurrence id: names repeat between subassemblies. To change it, edit its design and run `component.update_links`.
+   - A bought part's STEP file comes in with `file.insert_step {"path":...}`, which keeps a link to the file by default; `component.insert_design` does not read STEP files. Place it by its faces with `occurrence.align {"occurrence":..., "from_face":..., "to_face":...}` rather than a rotation matrix. "Placing parts and checking how they go in" in `solidcraft-checking`'s `reference/check-loop.md` covers seating a part until it touches, insertion paths, tool access, holes on imported parts, free space and cable routes.
    - Ground the base: `occurrence.ground {"occurrence":"Frame:1", "grounded":true}`. The design's first top-level part is grounded when it is made; check `joint.list` `fixed`, and unground it (`"grounded":false`) if it is not the base. A grounded part refuses `occurrence.move`. Occurrences are named `<component>:<n>`. Joint commands also take a component name (its first occurrence); `occurrence.ground` does not.
 2. **Open-chain joints in one batch.** Read `occurrence.properties` of each moving occurrence before the batch and after it. If something moved, split the batch to find the joint.
 3. **Each joint that closes a loop, in a call of its own.** Then check `conflicts` in its reply.
@@ -66,7 +67,7 @@ Written against SolidCraft `main` after 0.11.1, which counts the degrees of free
 - **Find limits:** `joint.find_limits {"joint":...}` sweeps each value both ways from where it is (its own limits ignored, on a copy) and answers per value `min`, `max`, `min_by`/`max_by` (`{a, b, at}`, `"loop"`, `"limit"`, `"turn"`: nothing met within a turn, `"range"`: a distance meets nothing, `null` value). Set the joint's limits from it with `joint.limits`. A full turn of curved parts resting in each other can take a few seconds.
 
 ## Verify
-- **Each joint:** `execute occurrence.properties {"occurrence":"Wing:1"}` (about 2 KB) gives the world bbox, centre of mass and inertia of one occurrence. Joining must not move them.
+- **Each joint:** `call_command occurrence.properties {"occurrence":"Wing:1"}` (about 2 KB) gives the world bbox, centre of mass and inertia of one occurrence. Joining must not move them.
 - **Each drive:** compute the expected value of every follower, and read it back from `joint.list` (degrees and mm, with `unit`). For an actuator from root R to tip T on a panel hinged at H: `L(θ) = |T(θ) - R|`, where `T(θ)` is T turned by θ about the hinge axis through H, and the stroke is `L(θ) - L(0)`. A closed loop matches to 1e-6 mm.
 - **Each stop:** solve for where the limit is reached, and compare with the value the drive stopped at. Stops are found by bisection, so they land within about 0.01 degrees.
 - **Links:** b must equal r·a + o exactly, unless that is outside b's limits; then b sits at the limit and the mirror stops following.
@@ -74,7 +75,7 @@ Written against SolidCraft `main` after 0.11.1, which counts the degrees of free
 - **Look:** when the server is bridged, `screenshot` after `motion.play` shows the app window at that step. `motion.export_animation {"study":..., "path":"tour.gif"}` (or `joint`, `from`, `to`) writes the whole motion as an animated GIF without changing the design.
 
 ## Save
-- Drive the joints back to the pose you planned to keep (`motion.play` at step 0, or `joint.drive`), then `save {path}`.
+- Drive the joints back to the pose you planned to keep (`motion.play` at step 0, or `joint.drive`), then `call_command file.save {path}`.
 - An `.urdf` export leaves out each joint that closes a loop, because URDF is a tree.
 
 ## Red flags
@@ -86,4 +87,4 @@ Written against SolidCraft `main` after 0.11.1, which counts the degrees of free
 | "Drive the arm joint by joint until the gripper gets there" | `joint.reach {"occurrence":..., "at":..., "point":...}` solves every joint on its chain at once; read `reached` and `error_mm`. |
 | "Key every joint of the loop in the study" | Key the driving joint only; the loop follows. |
 | "Check the pose with `component.list`" | `occurrence.properties` on the one occurrence. `component.list` is 140 KB on a 36-part assembly. |
-| "Open the design with `file.open`" | The `open` tool, or `doc.open`; there is no `file.open`. |
+| "Open the design with `file.open`" | `doc.open`; there is no `file.open`. |

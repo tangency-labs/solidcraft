@@ -2577,6 +2577,7 @@ fn plane_axis_and_point_build_with_the_first_method_that_takes_the_references() 
         ("construct.plane", json!({"refs": [top], "with": {"offset": 5, "name": "Lid"}}), "construct.plane.offset"),
         ("construct.plane", json!({"refs": [corner, {"plane": "XY"}], "with": {"name": "Corner"}}), "construct.plane.offset"),
         ("construct.plane", json!({"refs": [{"plane": "XY"}, top], "with": {"name": "Mid"}}), "construct.plane.midplane"),
+        ("construct.plane", json!({"refs": [{"axis": "Z"}], "with": {"angle": "90 deg", "name": "Upright"}}), "construct.plane.at_angle"),
         (
             "construct.plane",
             json!({"refs": [{"plane": "XY"}, {"axis": "X"}], "with": {"angle": "90 deg", "name": "Turned"}}),
@@ -2611,6 +2612,8 @@ fn plane_axis_and_point_build_with_the_first_method_that_takes_the_references() 
     assert!(on_plane(&mid, Vec3::new(1.0, 1.0, 10.0)), "{mid:?}");
     let turned = plane(&s, "Turned");
     assert!(parallel(turned.normal(), Vec3::Y), "{turned:?}");
+    let upright = plane(&s, "Upright");
+    assert!(parallel(upright.normal(), Vec3::X) && on_plane(&upright, Vec3::Z), "{upright:?}");
     let three = plane(&s, "Three");
     assert!(on_plane(&three, Vec3::new(5.0, 5.0, 7.0)), "{three:?}");
     let (o, d) = axis(&s, "Bore");

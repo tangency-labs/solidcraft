@@ -1,4 +1,5 @@
-//! Vector images a plugin package ships: an entry's icon, ribbon group icons and pictures for a choice's options.
+//! Vector images a plugin package ships: an entry's icon, ribbon group icons, panel button icons
+//! and pictures for a choice's options.
 //!
 //! An entry's `input_schema` names them with [`KEY`]: at its top, the command or importer's icon (its ribbon
 //! button, its menu rows and its dialog's header); on a `oneOf` option, that option's picture in
@@ -35,23 +36,31 @@ const MAX_IMAGES: usize = images::MAX_IMAGES;
 /// with the icon name it is drawn by. Paths that are not usable are left out.
 #[cfg(test)]
 pub(crate) fn load(dir: &Path, plugin_id: &str, entries: &[solidcraft_engine::plugin::Entry]) -> BTreeMap<String, String> {
-    load_with_groups(dir, plugin_id, entries, &[])
+    load_all(dir, plugin_id, entries, &[], None)
 }
 
-/// Load entry images and explicit ribbon group icons through the same package and SVG checks.
-pub(crate) fn load_with_groups(
+/// Load entry images, explicit ribbon group icons and panel button `.svg` icons through the same
+/// package and SVG checks.
+pub(crate) fn load_all(
     dir: &Path,
     plugin_id: &str,
     entries: &[solidcraft_engine::plugin::Entry],
     groups: &[solidcraft_engine::plugin::RibbonGroup],
+    ui: Option<&solidcraft_engine::plugin::ui::Declarations>,
 ) -> BTreeMap<String, String> {
     let mut named = Vec::new();
     named.extend(groups.iter().filter_map(|group| group.icon.clone()));
     for entry in entries {
         named.extend(referenced(&entry.input_schema));
     }
+    if let Some(ui) = ui {
+        named.extend(ui.panel_icons().into_iter().map(|(_, icon)| icon));
+    }
     named.sort();
     named.dedup();
+    for rel in named.iter().skip(MAX_IMAGES) {
+        log::warn!("plugin {plugin_id}: image {rel}: the package names more than {MAX_IMAGES} images");
+    }
     let mut images = BTreeMap::new();
     for rel in named.into_iter().take(MAX_IMAGES) {
         match read(dir, plugin_id, &rel) {

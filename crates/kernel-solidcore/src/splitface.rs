@@ -766,7 +766,7 @@ pub(crate) fn brought_back(name: &str, body: &Body, ob: &solidcraft_smlib::histo
 
 /// `body` in SMLib, tagged as operand 0, with its record's order.
 pub(crate) fn tagged(name: &str, body: &Body) -> Result<(solidcraft_smlib::Brep, solidcraft_smlib::history::Order)> {
-    let (sb, ob) = crate::native::smlib_body_ordered(body)?;
+    let (sb, ob) = crate::native::smlib_operand_ordered(body)?;
     let ob = ob.ok_or_else(|| failed(name, "SMLib numbers the body's faces unlike its record"))?;
     Ok((sb.tagged(0).map_err(|e| failed(name, e))?, ob))
 }

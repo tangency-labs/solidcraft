@@ -522,6 +522,53 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(result)
 }
 
+/// The facet of the mesh body `b` nearest `p` and its distance: a mesh body has no exact faces, its
+/// facets (the faces its triangles are grouped in) are its faces. `None` for a B-rep body, whose
+/// faces are found on its exact geometry, or a mesh with no triangle.
+pub(crate) fn nearest_facet(b: &solidcraft_doc::ModelBody, p: cad_values::Vec3) -> Option<(u32, f64)> {
+    if !b.body.is_mesh() {
+        return None;
+    }
+    let m = b.mesh();
+    let mut near: Option<(u32, f64)> = None;
+    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+        let Some([a, bb, c]) = m.tri(t) else { continue };
+        let d = point_triangle_dist(p, a, bb, c);
+        if near.is_none_or(|(_, nd)| d < nd) {
+            near = Some((*f, d));
+        }
+    }
+    near
+}
+
+/// The normals of facet `facet`'s triangles of the mesh body `b`, in triangle order (a degenerate
+/// triangle has none). Empty for a B-rep body, whose face normals come from its exact surface.
+pub(crate) fn facet_normals(b: &solidcraft_doc::ModelBody, facet: u32) -> Vec<cad_values::Vec3> {
+    use solidcraft_geom::prelude::*;
+    if !b.body.is_mesh() {
+        return Vec::new();
+    }
+    let m = b.mesh();
+    m.triangles
+        .iter()
+        .zip(&m.tri_face)
+        .filter(|(_, tf)| **tf == facet)
+        .filter_map(|(t, _)| m.tri(t))
+        .filter_map(|[a, b, c]| (b - a).cross(c - a).normalized())
+        .collect()
+}
+
+/// The distance from `p` to the triangle abc (to its nearest side for a degenerate one: infinite).
+pub(crate) fn point_triangle_dist(p: cad_values::Vec3, a: cad_values::Vec3, b: cad_values::Vec3, c: cad_values::Vec3) -> f64 {
+    use solidcraft_geom::prelude::*;
+    let n = (b - a).cross(c - a);
+    let Some(nn) = n.normalized() else { return f64::INFINITY };
+    let h = (p - a).dot(nn);
+    let q = p - nn * h;
+    let inside = [(a, b), (b, c), (c, a)].iter().all(|(u, v)| (*v - *u).cross(q - *u).dot(n) >= -1e-12);
+    if inside { h.abs() } else { [(a, b), (b, c), (c, a)].iter().map(|(u, v)| p.dist_to_segment(*u, *v)).fold(f64::INFINITY, f64::min) }
+}
+
 #[cfg(test)]
 #[path = "mesh_tests.rs"]
 mod tests;

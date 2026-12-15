@@ -1,0 +1,1 @@
+offset: rebuild regularity forms on recentered sub-patches near tiny tips so outward thicken certifies (#32854)

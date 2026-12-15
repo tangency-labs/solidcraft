@@ -788,6 +788,9 @@ fn dxf_join<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
 pub struct ExportDxfResult {
     #[serde(flatten)]
     pub exported: DxfExported,
+    /// What the sketch holds that the file does not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -860,6 +863,9 @@ fn svg_units_schema(_: &mut SchemaGenerator) -> Schema {
 pub struct ExportSvgResult {
     #[serde(flatten)]
     pub exported: SvgExported,
+    /// What the sketch holds that the file does not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

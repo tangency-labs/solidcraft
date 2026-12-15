@@ -273,7 +273,15 @@ pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
         let (Some(&a), Some(&b)) = (simulated.get(&l.a), simulated.get(&l.b)) else {
             // A link between joints that hold nothing moving moves nothing either.
             if simulated.contains_key(&l.a) || simulated.contains_key(&l.b) {
-                return Err(bad(CMD, format!("not supported yet: motion link {i} ties a simulated joint to one inside a rigid group")));
+                let other = if simulated.contains_key(&l.a) { l.b } else { l.a };
+                let other = doc.assembly.joints.iter().find(|j| j.id == other);
+                // Why the other joint is not simulated, as the joints above are chosen.
+                let held = match other {
+                    Some(j) if j.suppressed => format!("the suppressed joint `{}`", j.name),
+                    Some(j) if group_of.get(&j.a.occurrence) == group_of.get(&j.b.occurrence) => "one inside a rigid group".to_string(),
+                    _ => "one between fixed parts".to_string(),
+                };
+                return Err(bad(CMD, format!("not supported yet: motion link {i} ties a simulated joint to {held}")));
             }
             continue;
         };

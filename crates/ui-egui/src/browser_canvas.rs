@@ -13,6 +13,7 @@ use crate::SolveApp;
 use crate::ui_kit;
 use crate::viewport::Proj;
 use solidcraft_engine::cmd::{PreparedTrace, TracePlacement};
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::{blob::Blob, canvas::Canvas};
 use solidcraft_theme::Tokens;
 use std::sync::{Arc, Mutex, mpsc};
@@ -640,7 +641,7 @@ fn update_overlay(ctx: &egui::Context, panel: &crate::browser::CanvasPanel, cach
 }
 
 /// Same image quad for every renderer; the active mask wins overlaps without accumulating alpha.
-pub(crate) fn trace_overlay(app: &SolveApp, canvas: u64) -> Option<crate::gpu::GpuImage> {
+pub(crate) fn trace_overlay(app: &SolveApp, canvas: ObjectId) -> Option<crate::gpu::GpuImage> {
     let panel = app.tree.canvas_panel.as_ref().filter(|p| p.trace && p.canvas == canvas && !p.points.is_empty())?;
     let c = app.session.doc.canvases.iter().find(|c| c.id == canvas && c.visible && c.opacity > 0.0)?;
     let mut cache = panel.trace_state.preview.lock().ok()?;
@@ -975,7 +976,7 @@ fn store_shared_tolerance(panel: &mut crate::browser::CanvasPanel) {
     panel.trace_state.tolerances.fill(panel.tolerance);
 }
 
-fn trace_params(panel: &mut crate::browser::CanvasPanel, canvas: u64) -> Value {
+fn trace_params(panel: &mut crate::browser::CanvasPanel, canvas: ObjectId) -> Value {
     sync_trace_regions(panel);
     store_shared_tolerance(panel);
     let regions: Vec<_> =
@@ -1508,7 +1509,9 @@ mod tests {
     use serde_json::json;
     use solidcraft_engine::geom::prelude::*;
 
-    fn canvas(h: &mut crate::scenario::Harness) -> u64 {
+    use super::ObjectId;
+
+    fn canvas(h: &mut crate::scenario::Harness) -> ObjectId {
         let mut image = image::RgbaImage::from_pixel(400, 200, image::Rgba([255, 255, 255, 255]));
         for (cx, cy, color) in [(100, 100, [200, 0, 0, 255]), (300, 100, [0, 0, 200, 255]), (200, 50, [0, 200, 0, 255])] {
             for y in cy - 10..=cy + 10 {
@@ -1520,13 +1523,13 @@ mod tests {
         let mut png = std::io::Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png).unwrap();
         let data = crate::scenario::image_file(png.get_ref());
-        h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap()
+        ObjectId::from_json(&h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"]).unwrap()
     }
 
     #[test]
     fn trace_preview_updates_keep_the_following_controls_in_place() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         panel.points = vec![[1.0, 1.0]];
         panel.trace_state.tolerances = vec![20.0];
         super::activate(&mut panel, 0);
@@ -1548,7 +1551,7 @@ mod tests {
     #[test]
     fn trace_list_grows_then_scrolls_without_widening_or_staggering_actions() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         let mut heights = Vec::new();
         for count in [3, 4, 5, 20] {
             panel.points = vec![[1.0, 1.0]; count];
@@ -1617,7 +1620,7 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.preferences.language = "fr".into();
         let _language = h.app.prepare_text(&h.ctx);
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 0);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::NIL);
         panel.points = vec![[0.0, 0.0]; 5];
         panel.trace_state.tolerances = vec![20.0; 5];
         let mut baseline: Option<egui::Rect> = None;
@@ -1819,7 +1822,7 @@ mod tests {
         let images = crate::ref_images::gpu_images(&h.app);
         assert_eq!(images.len(), 4, "each occurrence needs its picture followed by its overlay");
         for pair in images.as_chunks::<2>().0 {
-            assert_eq!(pair[0].id, c.id);
+            assert_eq!(pair[0].id, crate::ref_images::gpu_key(c.id));
             assert_eq!(pair[1].id, u64::MAX);
             assert_eq!(pair[0].corners, pair[1].corners);
         }
@@ -1927,7 +1930,7 @@ mod tests {
     #[test]
     fn trace_region_shared_tolerance_survives_row_selection_and_removal() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(7));
         panel.points = vec![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];
         panel.picked_both = true;
         super::sync_trace_regions(&mut panel);
@@ -1956,12 +1959,12 @@ mod tests {
     #[test]
     fn trace_region_command_carries_the_shared_tolerance_for_every_region() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(7));
         panel.points = vec![[1.0, 2.0], [3.0, 4.0]];
         panel.trace_state.tolerances = vec![8.0, 25.0];
         panel.trace_state.active = Some(1);
         panel.tolerance = 40.0;
-        let params = super::trace_params(&mut panel, 7);
+        let params = super::trace_params(&mut panel, ObjectId::numbered(7));
         assert_eq!(
             params,
             json!({"canvas":7,"resolution":super::PreparedTrace::DEFAULT_RESOLUTION,"regions":[
@@ -1978,7 +1981,7 @@ mod tests {
     #[test]
     fn trace_region_shared_tolerance_clamps_and_ignores_invalid_rows() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(7));
         panel.points = vec![[1.0, 2.0], [3.0, 4.0]];
         super::sync_trace_regions(&mut panel);
         panel.tolerance = f64::NAN;
@@ -2250,7 +2253,7 @@ mod tests {
     #[test]
     fn canvas_trace_preserves_the_512_px_default() {
         let h = crate::scenario::Harness::new();
-        let panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         assert_eq!(panel.trace_state.resolution, super::PreparedTrace::DEFAULT_RESOLUTION);
         assert_eq!(super::PreparedTrace::DEFAULT_RESOLUTION, 512);
     }
@@ -2258,7 +2261,7 @@ mod tests {
     #[test]
     fn removing_regions_keeps_other_tolerances_and_reselects_the_nearest_row() {
         let h = crate::scenario::Harness::new();
-        let mut p = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut p = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         p.points = vec![[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]];
         p.tolerance = 35.0;
         p.trace_state.tolerances = vec![35.0; 3];
@@ -2752,7 +2755,7 @@ mod tests {
     #[test]
     fn canvas_trace_wheel_accelerates_then_immediately_returns_to_fine_steps() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         panel.points = vec![[0.0, 0.0], [1.0, 1.0]];
         panel.tolerance = 3.9;
         panel.trace_state.tolerances = vec![3.9; 2];
@@ -2790,7 +2793,7 @@ mod tests {
     #[test]
     fn canvas_trace_wheel_steps_hundredths_for_all_selected_regions() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         panel.points = vec![[0.0, 0.0], [1.0, 1.0]];
         panel.tolerance = 3.9;
         panel.trace_state.tolerances = vec![3.9; 2];

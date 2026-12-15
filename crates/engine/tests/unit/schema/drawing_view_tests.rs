@@ -86,6 +86,7 @@ fn the_edit_contract_lists_a_saved_views_settings() {
     // a section view's line (#13046), a detail view's region and border (#25423), and the view's own name (#24734).
     theirs.extend(
         [
+            "align",
             "axonometry",
             "border",
             "boundary",
@@ -228,4 +229,32 @@ fn exact_sheet_segments_do_not_broaden_projected_view_paths() {
     assert!(!accepts(&sheet, &bezier), "all serialized control slots are required: {bezier}");
     assert!(!accepts(&sheet, &json!({"type": "cubic", "p0": [0,0], "p1": [0,1], "p2": [1,1]})));
     assert!(!accepts(&sheet, &json!({"type": "conic", "a": [0,0], "apex": [0,1], "b": [1,0], "w": 0})));
+}
+
+/// The same strict alignment input is accepted on create and edit; no arbitrary-edge reference
+/// or persistent rule can accidentally deserialize as this resolve-once request.
+#[test]
+fn flat_alignment_contracts_accept_only_the_current_selection_forms() {
+    use super::{FlatAlignment, FlatParams};
+    let schema = input_schema_for::<FlatAlignment>();
+    for value in [json!("longest_edge"), json!({"bend":1,"to":"horizontal"}), json!({"bend":2,"to":"vertical"})] {
+        assert!(conforms(schema.as_value(), schema.as_value(), &value), "{value}");
+        assert!(serde_json::from_value::<FlatParams>(json!({"sheet":"Sheet 1","align":value})).is_ok());
+        assert!(serde_json::from_value::<ViewSet>(json!({"align":value})).is_ok());
+    }
+    for value in [
+        Value::Null,
+        json!("blank_axes"),
+        json!({}),
+        json!({"bend":-1,"to":"horizontal"}),
+        json!({"bend":1.5,"to":"horizontal"}),
+        json!({"bend":1}),
+        json!({"bend":1,"to":"diagonal"}),
+        json!({"bend":1,"to":"horizontal","persistent":true}),
+        json!({"edge":1,"to":"horizontal"}),
+    ] {
+        assert!(serde_json::from_value::<FlatParams>(json!({"sheet":"Sheet 1","align":value})).is_err(), "{value}");
+        assert!(serde_json::from_value::<ViewSet>(json!({"align":value})).is_err(), "{value}");
+        assert!(!conforms(schema.as_value(), schema.as_value(), &value), "{value}");
+    }
 }

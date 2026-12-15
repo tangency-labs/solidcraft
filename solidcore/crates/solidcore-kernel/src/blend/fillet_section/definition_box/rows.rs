@@ -27,6 +27,13 @@
 //!   the centre's added to those of order 0 in t: they hold the partials at every point of
 //!   the box.
 //!
+//! A G^n section of a fixed thumbweight ([`super::section_enclosable`]) is read the same way
+//! on its feet's jets `c_ik` (jet k of face i, `k <= n`), which one rational form in t takes
+//! to the section, `S = m(s) + sum_ik c_ik(s) G_ik(t) / W(t)` with the feet (`k = 0`) about
+//! the centre (the form's weights of the feet add up to `W`, so a translation moves the feet
+//! alone): a leaf holds the jets' coefficients, and over a box's t the form's `G_ik / W` by
+//! the same recursion, in t alone ([`form_quotient`]).
+//!
 //! Taylor's theorem takes the definition smooth over the leaf: where the feet's box crosses
 //! a face's knot line, they are enclosed on the faces' pieces the net's piece holds,
 //! continued (`on_the_held_pieces`'s reading, here at every line). A leaf not proved is
@@ -41,15 +48,15 @@ use super::super::certificate::{
     arc_rows, centred_tm_n, crosses_a_knot, gn_enclose_over_using, partials_hull, ArcRows,
     Enclosure, NurbsCurve, SpanAt,
 };
-use super::super::form::binom;
+use super::super::form::{binom, GnSectionForm};
 use super::super::interval::{cmax, cmin, Ivl};
 use super::super::series::{GnScalar, VSer, MAX_S, V3};
 use super::super::station::{knot, span, Nurbs, Partials};
 use super::super::tay::{TayN, TayScalar};
 use super::super::taylor_model::TmN;
 use super::{
-    box_st, def_piece_at, definition_partials_naive, leader_parts, partials_on, DefPiece,
-    GnDefFace, OP,
+    bern_taylor_ivl_over, bern_taylor_over, box_st, def_piece_at, definition_partials_naive,
+    leader_parts, partials_on, DefPiece, GnDefFace, OP,
 };
 use crate::error::blend::BlendFailure;
 use crate::error::{Result, SolidError};
@@ -114,6 +121,63 @@ type Rows<const N: usize> = [[[Ivl; N]; 4]; 3];
 /// The ball's centre's coefficients: by component, by order in s (normalized).
 type Centre<const N: usize> = [[Ivl; N]; 3];
 
+/// One jet `c_ik` of a G^n section's feet (#13644): by component, by order in s
+/// (normalized); the feet themselves (`k = 0`) about the ball's centre.
+type Jet<const N: usize> = [[Ivl; N]; 3];
+
+/// A rail about the centre: by component, by order in s (normalized).
+type Rail<'a, const N: usize> = &'a [[Ivl; N]];
+
+/// A leaf's section in s: the arc's rows ([`super::definition_enclosable`]), or a G^n
+/// section's jets, `[i (n + 1) + k]` for jet k of face i, which one fixed form over t
+/// takes to the section ([`super::section_enclosable`]): `S = m + sum_ik c_ik(s) G_ik(t) /
+/// W(t)`, the feet's terms about the centre since the form's weights of the feet add up
+/// to `W` (a translation moves only the feet).
+#[derive(Clone, Debug)]
+enum Section<const N: usize> {
+    /// The arc's rows, about the centre.
+    Arc(Rows<N>),
+    /// The jets.
+    Form(Vec<Jet<N>>),
+}
+
+impl<const N: usize> Section<N> {
+    /// Every coefficient.
+    fn coefficients(&self) -> impl Iterator<Item = &Ivl> {
+        let (rows, jets): (&[[[Ivl; N]; 4]], &[Jet<N>]) = match self {
+            Self::Arc(r) => (r, &[]),
+            Self::Form(j) => (&[], j),
+        };
+        rows.iter()
+            .flatten()
+            .flatten()
+            .chain(jets.iter().flatten().flatten())
+    }
+
+    /// Every point's components (a row's, not its weight; a jet's), by order.
+    fn points(&self) -> impl Iterator<Item = &[Ivl; N]> {
+        let (rows, jets): (&[[[Ivl; N]; 4]], &[Jet<N>]) = match self {
+            Self::Arc(r) => (r, &[]),
+            Self::Form(j) => (&[], j),
+        };
+        rows.iter()
+            .flat_map(|row| row.iter().take(3))
+            .chain(jets.iter().flatten())
+    }
+
+    /// The two rails about the centre, by component and order: the arc's end rows, the
+    /// form's feet. `None` where there is no foot (no form's jet).
+    fn rails(&self) -> Option<(Rail<'_, N>, Rail<'_, N>)> {
+        match self {
+            Self::Arc([h0, _, h2]) => Some((h0.get(..3)?, h2.get(..3)?)),
+            Self::Form(j) => {
+                let width = j.len() / 2;
+                Some((j.first()?, j.get(width)?))
+            }
+        }
+    }
+}
+
 /// The centre and the rows of a proved leaf.
 #[derive(Clone, Debug)]
 struct Proved {
@@ -123,10 +187,10 @@ struct Proved {
     centre_at: Centre<AT>,
     /// The centre's coefficients over the leaf.
     centre_over: Centre<OVER>,
-    /// The rows' coefficients at `s_m`, about the centre.
-    at: Rows<AT>,
-    /// The rows' coefficients over the leaf, about the centre.
-    over: Rows<OVER>,
+    /// The section's coefficients at `s_m`.
+    at: Section<AT>,
+    /// The section's coefficients over the leaf.
+    over: Section<OVER>,
     /// The width of s the arc's chord is as long as, at `s_m`: the chord over the speed of
     /// the centre along s (infinite where the centre stands still).
     across: f64,
@@ -319,6 +383,7 @@ pub fn rows_partials(
     let (b, swapped) = (f.def.b, f.def.swapped);
     let (s, t) = st_of(&f.def, u.lo, u.hi, v.lo, v.hi)?;
     let point = s.lo == s.hi;
+    let form = f.def.form.clone();
     f.sharpen(k, net, kk, s, t.hi - t.lo)?;
     let leaves = f.leaves_of(k, net, kk)?;
     let mut out: Option<Partials<Ivl>> = None;
@@ -342,7 +407,7 @@ pub fn rows_partials(
             break;
         }
         let got = match &leaf.rows {
-            Some(r) => r.partials(Ivl::new(lo, hi), t, lk, b, swapped)?,
+            Some(r) => r.partials(form.as_deref(), Ivl::new(lo, hi), t, lk, b, swapped)?,
             None => None,
         };
         match got {
@@ -534,8 +599,10 @@ impl Proved {
     /// # Errors
     ///
     /// A defect where two enclosures of one coefficient are disjoint ([`taylor_over`]).
+    #[allow(clippy::too_many_arguments)]
     fn partials(
         &self,
+        form: Option<&GnSectionForm>,
         s: Ivl,
         t: Ivl,
         lk: usize,
@@ -545,20 +612,24 @@ impl Proved {
         let Some((centre, local)) = self.over_s(s - Ivl::from(self.mid))? else {
             return Ok(None);
         };
-        Ok(scaled(&centre, &local, t, lk, b, swapped))
+        let st = match (&local, form) {
+            (Section::Arc(rows), _) => quotient(rows, t, lk),
+            (Section::Form(jets), Some(form)) => form_quotient(jets, &centre, form, t, lk),
+            (Section::Form(_), None) => None,
+        };
+        Ok(st.and_then(|st| scaled(&centre, &st, lk, b, swapped)))
     }
 }
 
-/// [`Proved::partials`] from the centre's and the rows' coefficients over the box's s.
+/// [`Proved::partials`] from the centre's coefficients over the box's s and the section's
+/// about it over the box (`st[i][j]`, normalized in s and t).
 fn scaled(
     centre: &Centre<OVER>,
-    local: &Rows<OVER>,
-    t: Ivl,
+    st: &[[[Ivl; 3]; OVER]; OVER],
     lk: usize,
     b: [f64; 2],
     swapped: bool,
 ) -> Option<Partials<Ivl>> {
-    let st = quotient(local, t, lk)?;
     // to (u, v): d^i / dp^i = i! b^i times the normalized coefficient
     let fact = |slope: f64| {
         let mut m = [Ivl::from(1.0); OVER];
@@ -598,22 +669,30 @@ fn scaled(
 impl Proved {
     /// The centre's and the rows' coefficients at every s of `s_m + ds` ([`taylor_over`]);
     /// `None` where one is not finite.
-    fn over_s(&self, ds: Ivl) -> Result<Option<(Centre<OVER>, Rows<OVER>)>> {
+    fn over_s(&self, ds: Ivl) -> Result<Option<(Centre<OVER>, Section<OVER>)>> {
         let mut centre = self.centre_over;
         for (lq, aq) in centre.iter_mut().zip(&self.centre_at) {
             if taylor_over(lq, aq, ds)?.is_none() {
                 return Ok(None);
             }
         }
-        let mut local = self.over;
-        for (lj, aj) in local.iter_mut().zip(&self.at) {
-            for (lq, aq) in lj.iter_mut().zip(aj) {
-                if taylor_over(lq, aq, ds)?.is_none() {
-                    return Ok(None);
-                }
-            }
-        }
-        Ok(Some((centre, local)))
+        let mut local = self.over.clone();
+        let finite = match (&mut local, &self.at) {
+            (Section::Arc(lo), Section::Arc(at)) => all_over(
+                lo.iter_mut()
+                    .zip(at)
+                    .flat_map(|(lj, aj)| lj.iter_mut().zip(aj)),
+                ds,
+            )?,
+            (Section::Form(lo), Section::Form(at)) => all_over(
+                lo.iter_mut()
+                    .zip(at)
+                    .flat_map(|(lj, aj)| lj.iter_mut().zip(aj)),
+                ds,
+            )?,
+            _ => false,
+        };
+        Ok(finite.then_some((centre, local)))
     }
 }
 
@@ -756,6 +835,101 @@ fn quotient(rows: &Rows<OVER>, t: Ivl, lk: usize) -> Option<[[[Ivl; 3]; OVER]; O
     Some(out)
 }
 
+/// [`taylor_over`] on every pair of coefficients over the leaf and at its middle: whether
+/// each is finite.
+///
+/// # Errors
+///
+/// As [`taylor_over`].
+fn all_over<'a>(
+    pairs: impl Iterator<Item = (&'a mut [Ivl; OVER], &'a [Ivl; AT])>,
+    ds: Ivl,
+) -> Result<bool> {
+    for (lq, aq) in pairs {
+        if taylor_over(lq, aq, ds)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The normalized Taylor coefficients of a G^n section about the ball's centre over the s
+/// of `jets` and every t of `t`, to total order `lk` (#13644): `sum_ik c_ik(s) phi_ik(t)`
+/// with `phi_ik = G_ik / W`, whose coefficients in t over `t` follow from the form's rows'
+/// and weights' ([`super::bern_taylor_over`]) by the recursion `W phi = G` (Piegl and
+/// Tiller, A4.4), in interval arithmetic. The form is fixed, so `phi` depends on t alone
+/// and the product separates. The feet are taken about the centre `m` since their weights
+/// add up to `W`; in doubles they do so only to a few roundings, so the rows hold the
+/// section as `EvaluateDefinition` makes it plus `m R / W`, `R = W - G_00 - G_10`, which is
+/// taken off, `R`'s Bernstein coefficients enclosed as differences of the form's doubles
+/// (a quotient of each foot's `phi` would lose what the two share, times the centre's size).
+/// `None` where `W` is not proved positive over `t`.
+fn form_quotient(
+    jets: &[Jet<OVER>],
+    centre: &Centre<OVER>,
+    form: &GnSectionForm,
+    t: Ivl,
+    lk: usize,
+) -> Option<[[[Ivl; 3]; OVER]; OVER]> {
+    let z = Ivl::from(0.0);
+    let lt = lk.min(AT);
+    let w = bern_taylor_over(&form.w, t, lt);
+    let w0 = *w.first()?;
+    if !w0.is_positive() {
+        return None;
+    }
+    let rows: Vec<&Vec<f64>> = form.g.iter().flatten().collect();
+    if rows.len() != jets.len() {
+        return None;
+    }
+    // the quotient by W of a polynomial's Taylor coefficients over t (W phi = G)
+    let over_w = |g: &[Ivl]| -> Option<[Ivl; OVER]> {
+        let mut phi = [z; OVER];
+        for j in 0..=lt {
+            let mut x = *g.get(j)?;
+            for a in 1..=j {
+                x = x - *w.get(a)? * *phi.get(j - a)?;
+            }
+            *phi.get_mut(j)? = x / w0;
+        }
+        Some(phi)
+    };
+    let mut out = [[[z; 3]; OVER]; OVER];
+    for (jet, gk) in jets.iter().zip(rows) {
+        let phi = over_w(&bern_taylor_over(gk, t, lt))?;
+        for i in 0..=lt {
+            for j in 0..=(lk - i).min(AT) {
+                let (p, slot) = (*phi.get(j)?, out.get_mut(i)?.get_mut(j)?);
+                for (x, c) in slot.iter_mut().zip(jet) {
+                    *x = *x + *c.get(i)? * p;
+                }
+            }
+        }
+    }
+    // R / W, R = W - G_00 - G_10 coefficient by coefficient
+    let (g00, g10) = (form.g.first()?.first()?, form.g.get(1)?.first()?);
+    let r: Vec<Ivl> = form
+        .w
+        .iter()
+        .zip(g00)
+        .zip(g10)
+        .map(|((&wq, &a), &b)| Ivl::from(wq) - Ivl::from(a) - Ivl::from(b))
+        .collect();
+    if r.len() != form.w.len() {
+        return None;
+    }
+    let rho = over_w(&bern_taylor_ivl_over(&r, t, lt))?;
+    for i in 0..=lt {
+        for j in 0..=(lk - i).min(AT) {
+            let (f, slot) = (*rho.get(j)?, out.get_mut(i)?.get_mut(j)?);
+            for (x, c) in slot.iter_mut().zip(centre) {
+                *x = *x - *c.get(i)? * f;
+            }
+        }
+    }
+    Some(out)
+}
+
 /// The leaves of the net's piece `kk` along s: its s cut at the leader's knots, each part
 /// proved ([`prove`]) or halved, at most [`MAX_DEPTH`] times, in ascending s.
 fn build_leaves(k: &Kernel, d: &mut GnDefFace<'_>, net: &Nurbs, kk: usize) -> Result<Vec<Leaf>> {
@@ -822,39 +996,70 @@ fn prove(
     let Some(over) = feet(k, d, net, kk, piece, s, leader, AT)? else {
         return Ok(None);
     };
-    let coeff =
-        |v: &VSer<Ivl>, q: usize, i: usize| v.a.get(q).map_or_else(Ivl::whole, |x| x.at(i, 0));
+    let coeff = |v: &VSer<Ivl>, q: usize, i: usize, kk: usize| {
+        v.a.get(q).map_or_else(Ivl::whole, |x| x.at(i, kk))
+    };
     let [m0, m1, mc] = series(&at_mid);
     let [w0, w1, wc] = series(&over);
-    let at = |v: &VSer<Ivl>| -> [TayN<Ivl, AT>; 3] {
+    let at_k = |v: &VSer<Ivl>, kk: usize| -> [TayN<Ivl, AT>; 3] {
         from_fn(|q| TayN {
-            c: from_fn(|i| coeff(v, q, i)),
+            c: from_fn(|i| coeff(v, q, i, kk)),
         })
     };
     let delta = (s - Ivl::from(mid)).mag();
-    let tm = |vm: &VSer<Ivl>, vo: &VSer<Ivl>| -> [TayN<TmN<MODEL>, OVER>; 3] {
+    let tm_k = |vm: &VSer<Ivl>, vo: &VSer<Ivl>, kk: usize| -> [TayN<TmN<MODEL>, OVER>; 3] {
         from_fn(|q| {
-            let c: [Ivl; AT] = from_fn(|i| coeff(vm, q, i));
-            centred_tm_n(&c, coeff(vo, q, AT), AT, delta)
+            let c: [Ivl; AT] = from_fn(|i| coeff(vm, q, i, kk));
+            centred_tm_n(&c, coeff(vo, q, AT, kk), AT, delta)
         })
     };
-    let (centre_at, centre_tm) = (at(mc), tm(mc, wc));
-    let (Some(at), Some(over)) = (
-        rows_about(&at(m0), &at(m1), &centre_at),
-        rows_about(&tm(m0, w0), &tm(m1, w1), &centre_tm),
-    ) else {
-        return Ok(None);
+    let (centre_at, centre_tm) = (at_k(mc, 0), tm_k(mc, wc, 0));
+    let (at, over) = if d.form.is_none() {
+        let (Some(at), Some(over)) = (
+            rows_about(&at_k(m0, 0), &at_k(m1, 0), &centre_at),
+            rows_about(&tm_k(m0, w0, 0), &tm_k(m1, w1, 0), &centre_tm),
+        ) else {
+            return Ok(None);
+        };
+        (
+            Section::Arc(pack(at, |x| x)),
+            Section::Arc(pack(over, |x| x.range())),
+        )
+    } else {
+        // the jets c_ik, the feet (k = 0) less the centre, taken on the models where they
+        // share its travel
+        let mut at = Vec::new();
+        let mut over = Vec::new();
+        for (vm, vo) in [(m0, w0), (m1, w1)] {
+            for kk in 0..=d.n {
+                let (mut a, mut o) = (at_k(vm, kk), tm_k(vm, vo, kk));
+                if kk == 0 {
+                    for ((aq, oq), (ca, co)) in a
+                        .iter_mut()
+                        .zip(o.iter_mut())
+                        .zip(centre_at.iter().zip(&centre_tm))
+                    {
+                        *aq = *aq - *ca;
+                        *oq = *oq - *co;
+                    }
+                }
+                at.push(a.map(|x| x.c));
+                over.push(o.map(|x| x.c.map(|c| c.range())));
+            }
+        }
+        (Section::Form(at), Section::Form(over))
     };
-    let (at, over) = (pack(at, |x| x), pack(over, |x| x.range()));
     let centre_at: Centre<AT> = centre_at.map(|x| x.c);
     let centre_over: Centre<OVER> = centre_tm.map(|x| x.c.map(|c| c.range()));
     let finite = centre_at.iter().flatten().all(|x| x.is_finite())
         && centre_over.iter().flatten().all(|x| x.is_finite())
-        && at.iter().flatten().flatten().all(|x| x.is_finite())
-        && over.iter().flatten().flatten().all(|x| x.is_finite());
+        && at.coefficients().all(|x| x.is_finite())
+        && over.coefficients().all(|x| x.is_finite());
     // the arc's chord (its end rows' difference) and the centre's speed, at the middle
     let middle = |c: Option<&Ivl>| c.map_or(f64::NAN, |x| x.mid());
-    let [h0, _, h2] = &at;
+    let Some((h0, h2)) = at.rails() else {
+        return Ok(None);
+    };
     let chord = h0.iter().zip(h2).take(3).fold(0.0_f64, |sum, (a, b)| {
         let d = middle(b.first()) - middle(a.first());
         sum + d * d
@@ -871,7 +1076,7 @@ fn prove(
         across
     };
     // the speed the round moves at along s: the centre's or a rail's about it, the largest
-    let rail = |h: &[[Ivl; AT]; 4]| {
+    let rail = |h: &[[Ivl; AT]]| {
         h.iter().take(3).fold(0.0_f64, |sum, c| {
             let d = middle(c.get(1));
             sum + d * d
@@ -883,7 +1088,7 @@ fn prove(
     let top = |c: &[Ivl; OVER]| c.last().map_or(f64::NAN, |x| x.mag());
     let largest = centre_over
         .iter()
-        .chain(over.iter().flat_map(|row| row.iter().take(3)))
+        .chain(over.points())
         .fold(0.0_f64, |m, c| cmax(m, top(c)));
     let mut term = AT as f64 * largest;
     for _ in 1..AT {
@@ -981,7 +1186,7 @@ fn feet(
         &at,
         d.r,
         d.side,
-        0,
+        d.n,
         lk,
         None,
         None,
@@ -1065,7 +1270,7 @@ fn held(
         &at,
         d.r,
         d.side,
-        0,
+        d.n,
         lk,
         None,
         None,

@@ -771,3 +771,159 @@ fn hindi_sketch_text_in_default_font_shapes_when_indic_font_is_installed() {
     sk.add_link(LinkKind::Text, source, &geom).unwrap();
     assert!(!find_profiles(&sk).is_empty(), "mixed Latin + Hindi text must produce closed profiles");
 }
+
+#[test]
+fn saved_text_and_complex_fallback_report_only_unresolved_missing_glyphs() {
+    let folder = Folder::new("missing-glyph-diagnostics");
+    let custom_font = folder.font();
+    let sk = Sketch::new();
+    let make_src = |text: &str, font: Option<&str>, bold: bool| LinkSource::Text {
+        text: text.into(),
+        at: Vec2::ZERO,
+        height: 7.0,
+        angle: 0.0,
+        font: font.map(str::to_string),
+        style: TextStyle { bold, ..TextStyle::default() },
+        exprs: Default::default(),
+    };
+
+    // Custom font: supported glyphs report none, unsupported glyphs are deduplicated in order.
+    let (_, clean_missing) = sk.text_source_geometry_with_missing(&make_src("HIO", Some(&custom_font), false)).unwrap();
+    assert!(clean_missing.is_empty());
+    let (_, custom_missing) = sk.text_source_geometry_with_missing(&make_src("HxO\u{2161}x", Some(&custom_font), false)).unwrap();
+    assert_eq!(custom_missing, ['x', '\u{2161}']);
+
+    // Bold saved text falling back to the requested font's regular face has used_builtin == false.
+    let reg_fallback = sk.saved_text_source_geometry_with_missing(&make_src("Hx", Some(&custom_font), true)).unwrap();
+    assert!(!reg_fallback.used_builtin);
+    assert!(reg_fallback.note.is_some());
+    assert_eq!(reg_fallback.missing, ['x']);
+
+    // Unknown saved font falling back to built-in Liberation Sans has used_builtin == true.
+    let builtin_fallback = sk.saved_text_source_geometry_with_missing(&make_src("A\u{2161}H", Some("NoSuchFamily 98765"), false)).unwrap();
+    assert!(builtin_fallback.used_builtin);
+    assert!(builtin_fallback.note.is_some());
+    assert_eq!(builtin_fallback.missing, ['\u{2161}']);
+
+    // Complex-script fallback resolved vs unresolved.
+    let dev_font = build_font("Fallback Devanagari", &[Glyph { ch: '\u{0915}', advance: 700, contours: vec![block(100, 0, 600, 700)] }]);
+    std::fs::write(folder.0.join("dev.ttf"), dev_font).unwrap();
+    let dirs = std::slice::from_ref(&folder.0);
+    let builtin = font_data(None).unwrap();
+
+    let (_, unresolved, used_fallback, resolved_missing) =
+        crate::text::lay_text_with_missing_in(dirs, &builtin, false, "A\u{0915}\u{2161}B", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None)
+            .unwrap();
+    assert!(!unresolved);
+    assert!(used_fallback);
+    assert_eq!(resolved_missing, ['\u{2161}']);
+
+    let (_, unresolved, used_fallback, mixed_missing) =
+        crate::text::lay_text_with_missing_in(dirs, &builtin, false, "A\u{0915}\u{0995}\u{2161}", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None)
+            .unwrap();
+    assert!(unresolved);
+    assert!(used_fallback);
+    assert_eq!(mixed_missing, ['\u{0995}', '\u{2161}']);
+
+    let (_, unresolved, used_fallback, no_fallback_missing) =
+        crate::text::lay_text_with_missing_in(&[], &builtin, false, "A\u{0915}\u{2161}\u{0915}B", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None)
+            .unwrap();
+    assert!(unresolved);
+    assert!(!used_fallback);
+    assert_eq!(no_fallback_missing, ['\u{0915}', '\u{2161}']);
+
+    // Combining mark sequence moved to fallback that covers both base and mark reports no missing chars.
+    let base_only = build_font("Base Only Dev", &[Glyph { ch: '\u{0915}', advance: 700, contours: vec![block(0, 0, 500, 700)] }]);
+    let base_path = folder.0.join("base-only.ttf");
+    std::fs::write(&base_path, base_only).unwrap();
+    let seq_font = build_font(
+        "Seq Fallback Dev",
+        &[
+            Glyph { ch: '\u{0915}', advance: 700, contours: vec![block(100, 0, 600, 700)] },
+            Glyph { ch: '\u{094D}', advance: 200, contours: vec![block(0, -100, 150, 0)] },
+        ],
+    );
+    let seq_dir = Folder::new("indic-seq-missing");
+    std::fs::write(seq_dir.0.join("seq.ttf"), seq_font).unwrap();
+    let base_data = font_data(Some(&base_path.to_string_lossy())).unwrap();
+    let (_, seq_unresolved, seq_used_fallback, seq_missing) = crate::text::lay_text_with_missing_in(
+        std::slice::from_ref(&seq_dir.0),
+        &base_data,
+        false,
+        "\u{0915}\u{094D}",
+        Vec2::ZERO,
+        10.0,
+        0.0,
+        &TextStyle::default(),
+        None,
+    )
+    .unwrap();
+    assert!(!seq_unresolved);
+    assert!(seq_used_fallback);
+    assert!(seq_missing.is_empty());
+}
+
+#[test]
+fn shaping_controls_hidden_by_harfrust_are_not_reported_as_missing_while_plain_layout_still_warns() {
+    let folder = Folder::new("shaping-controls");
+    let sk = Sketch::new();
+    let make_src = |text: &str, font: Option<&str>| LinkSource::Text {
+        text: text.into(),
+        at: Vec2::ZERO,
+        height: 10.0,
+        angle: 0.0,
+        font: font.map(str::to_string),
+        style: TextStyle::default(),
+        exprs: Default::default(),
+    };
+
+    for (name, glyphs) in [
+        ("arabic-no-space.ttf", vec![Glyph { ch: '\u{0628}', advance: 700, contours: vec![block(0, 0, 600, 700)] }]),
+        (
+            "arabic-with-space.ttf",
+            vec![Glyph { ch: ' ', advance: 250, contours: vec![] }, Glyph { ch: '\u{0628}', advance: 700, contours: vec![block(0, 0, 600, 700)] }],
+        ),
+    ] {
+        let path = folder.0.join(name);
+        std::fs::write(&path, build_font(name, &glyphs)).unwrap();
+        let font = path.to_string_lossy().into_owned();
+
+        // Bidi/default-ignorable controls hidden by HarfRust produce no placeholder and must not be reported.
+        let (_, hidden_missing) = sk.text_source_geometry_with_missing(&make_src("\u{0628}\u{202b}\u{0628}\u{202c}", Some(&font))).unwrap();
+        assert!(hidden_missing.is_empty(), "{name}: {hidden_missing:?}");
+        let (_, isolate_missing) = sk.text_source_geometry_with_missing(&make_src("\u{0628}\u{2066}\u{0628}\u{2069}", Some(&font))).unwrap();
+        assert!(isolate_missing.is_empty(), "{name}: {isolate_missing:?}");
+
+        // Real unmapped glyph next to hidden bidi controls reports only the unmapped glyph.
+        let (_, real_missing) = sk.text_source_geometry_with_missing(&make_src("\u{0628}\u{202b}\u{2161}\u{202c}", Some(&font))).unwrap();
+        assert_eq!(real_missing, ['\u{2161}'], "{name}: {real_missing:?}");
+
+        // Multiple missing glyphs in an RTL line preserve logical first-appearance order.
+        let (_, rtl_order) = sk.text_source_geometry_with_missing(&make_src("\u{0628}\u{2161}\u{0628}\u{2162}", Some(&font))).unwrap();
+        assert_eq!(rtl_order, ['\u{2161}', '\u{2162}'], "{name}: {rtl_order:?}");
+    }
+
+    // Plain layout (unshaped) substitutes '?' for unmapped default-ignorable controls, so it still warns:
+    // - U+2066 (LRI) is unmapped in Liberation Sans and stays on the unshaped plain layout path.
+    let (plain_geom, plain_missing) = sk.text_source_geometry_with_missing(&make_src("A\u{2066}B", None)).unwrap();
+    assert_eq!(plain_geom, text_geometry("A?B", Vec2::ZERO, 10.0, 0.0).unwrap());
+    assert_eq!(plain_missing, ['\u{2066}']);
+    // - U+202C (PDF) in a plain font that lacks it also substitutes '?' on the unshaped path.
+    let latin_path = folder.0.join("latin-plain.ttf");
+    std::fs::write(
+        &latin_path,
+        build_font(
+            "Latin Plain",
+            &[
+                Glyph { ch: 'A', advance: 700, contours: vec![block(0, 0, 600, 700)] },
+                Glyph { ch: 'B', advance: 700, contours: vec![block(0, 0, 600, 700)] },
+                Glyph { ch: '?', advance: 500, contours: vec![block(0, 0, 400, 700)] },
+            ],
+        ),
+    )
+    .unwrap();
+    let latin_font = latin_path.to_string_lossy().into_owned();
+    let (latin_geom, latin_missing) = sk.text_source_geometry_with_missing(&make_src("A\u{202c}B", Some(&latin_font))).unwrap();
+    assert_eq!(latin_geom, text_geometry_in(Some(&latin_font), "A?B", Vec2::ZERO, 10.0, 0.0).unwrap());
+    assert_eq!(latin_missing, ['\u{202c}']);
+}

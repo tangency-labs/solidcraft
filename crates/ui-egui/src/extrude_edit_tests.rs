@@ -2891,6 +2891,49 @@ fn other_feature_windows_take_a_name_as_the_feature_is_made() {
     }
 }
 
+/// #32836: the construction plane, axis and point windows have the Name row too, and what they
+/// make takes the name typed there.
+#[test]
+fn construction_windows_take_a_name_as_the_plane_is_made() {
+    let plane = |name: &str| solidcraft_engine::Sel::Plane { name: name.into(), feature: None };
+    for (command, picks) in [("construct.plane.offset", vec![plane("XY")]), ("construct.plane.midplane", vec![plane("XY"), plane("Upper")])] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Upper"})).unwrap();
+        h.app.start(command);
+        h.frames(8);
+        assert!(crate::scenario::handle_at("dialog:Name").is_some(), "{command}: a Name row");
+        let d = h.app.dialog.as_mut().unwrap_or_else(|| panic!("{command}: a window"));
+        for (input, pick) in d.inputs.iter_mut().zip(picks) {
+            input.items = vec![pick];
+        }
+        d.extra.insert("feature_edit_name".into(), json!("  Datum A "));
+        h.frames(2);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(
+            h.app.dialog.is_none(),
+            "{command}: {:?}",
+            h.app.dialog.as_ref().map(|d| (d.error.clone(), crate::dialogs::apply_commands(&h.app, d)))
+        );
+        assert_eq!(h.app.session.doc.features.last().map(|f| f.name.as_str()), Some("Datum A"), "{command}");
+    }
+    // Left blank, the plane is named as the command always has.
+    let mut h = crate::scenario::Harness::new();
+    h.app.start("construct.plane.offset");
+    h.frames(8);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![plane("XY")];
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    assert!(h.app.session.doc.features.last().is_some_and(|f| !f.name.trim().is_empty() && f.name != "Datum A"));
+    // The axis and point windows show the row as well.
+    for command in ["construct.axis.two_points", "construct.point.vertex"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.start(command);
+        h.frames(8);
+        assert!(h.app.dialog.is_some() && crate::scenario::handle_at("dialog:Name").is_some(), "{command}: a Name row");
+    }
+}
+
 /// #18668: a name another feature has is refused as the feature is made, and nothing is made.
 #[test]
 fn a_taken_name_is_refused_for_a_new_shell() {

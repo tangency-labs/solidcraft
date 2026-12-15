@@ -36,29 +36,9 @@ const SIDE_VOTES: usize = 32;
 /// Bisection steps that find where the offset crosses the face's boundary.
 const EDGE_STEPS: usize = 48;
 
-/// What the offset is taken from.
-#[derive(Clone, Copy, Debug)]
-pub enum OffsetFrom<'a> {
-    /// The face's edge nearest the point.
-    Edge(Vec3),
-    /// Curves lying on the face, each its exact record curve on its interval.
-    Curves(&'a [(brep::Curve, [f64; 2])]),
-}
+pub use solidcraft_kernel_api::op_values::OffsetFrom;
 
-/// An offset of a curve along a face ([`offset_on_face`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct FaceOffset {
-    /// The offset curve's pieces, each its record curve on its interval, in the source's order.
-    pub curves: Vec<(brep::Curve, [f64; 2])>,
-    /// The largest distance (mm) found between the curves and the ends of geodesics shot between
-    /// the ones they were made through: measured, not proved.
-    pub deviation: f64,
-    /// The offset was cut where it left the face's boundary.
-    pub clipped: bool,
-    /// From an edge: the edge's point nearest the point asked, where the link finds the edge
-    /// again next time (so it follows the edge as the model changes).
-    pub edge_at: Option<Vec3>,
-}
+pub use solidcraft_kernel_api::op_values::FaceOffset;
 
 /// One source curve on its range, and the side to offset to.
 struct Source {

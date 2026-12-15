@@ -647,7 +647,7 @@ pub fn product_rounding(du: usize, dv: usize) -> usize {
 /// absolute, at most half the least subnormal, in the operation counted as well as in the
 /// bound's own arithmetic; one `f64::MIN_POSITIVE` (2^-1022) covers far more of them than
 /// any form takes (2^51 times the least subnormal).
-fn rounded_up(x: f64) -> f64 {
+pub(crate) fn rounded_up(x: f64) -> f64 {
     x * (1.0 + gamma(16)) + f64::MIN_POSITIVE
 }
 
@@ -766,6 +766,26 @@ impl Bounded {
         let f = self.f.restrict(u0, u1, v0, v1);
         let (du, dv) = f.degrees();
         let err = rounded_up(self.err + gamma(du + dv) * self.f.max_abs_coefficient());
+        Self { f, err }
+    }
+
+    /// One half of the square along `u`: `[0, 1/2]` or `[1/2, 1]` (`du` de Casteljau levels).
+    #[must_use]
+    pub fn half_u(&self, upper: bool) -> Self {
+        let (u0, u1) = if upper { (0.5, 1.0) } else { (0.0, 0.5) };
+        let f = self.f.restrict(u0, u1, 0.0, 1.0);
+        let (du, _) = f.degrees();
+        let err = rounded_up(self.err + gamma(du) * self.f.max_abs_coefficient());
+        Self { f, err }
+    }
+
+    /// One half of the square along `v`: `[0, 1/2]` or `[1/2, 1]` (`dv` de Casteljau levels).
+    #[must_use]
+    pub fn half_v(&self, upper: bool) -> Self {
+        let (v0, v1) = if upper { (0.5, 1.0) } else { (0.0, 0.5) };
+        let f = self.f.restrict(0.0, 1.0, v0, v1);
+        let (_, dv) = f.degrees();
+        let err = rounded_up(self.err + gamma(dv) * self.f.max_abs_coefficient());
         Self { f, err }
     }
 

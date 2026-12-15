@@ -14,7 +14,9 @@ import os
 import secrets
 import socket
 import socketserver
+import tempfile
 import threading
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -29,7 +31,6 @@ def session_file() -> Path:
 def serve(mcp_args: Sequence[str], path: Path | None = None, cli: str | None = None, ready: threading.Event | None = None) -> None:
     """Serve until a ``stop`` request; ``mcp_args`` go to ``solidcraft-cli mcp``."""
     path = path or session_file()
-    client = Client(mcp_args, cli=cli)
     token = secrets.token_hex(16)
     lock = threading.Lock()
 
@@ -66,38 +67,60 @@ def serve(mcp_args: Sequence[str], path: Path | None = None, cli: str | None = N
         daemon_threads = True
         allow_reuse_address = True
 
-    server = Server(("127.0.0.1", 0), Handler)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump({"port": server.server_address[1], "token": token, "pid": os.getpid()}, f)
-    os.replace(tmp, path)
-    if ready is not None:
-        ready.set()
-    try:
-        server.serve_forever()
-    finally:
-        server.server_close()
-        client.close()
+    with closing(Client(mcp_args, cli=cli)) as client, Server(("127.0.0.1", 0), Handler) as server:
+        # Keep the rename atomic without taking over a neighbouring file such as session.tmp.
+        tmp = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False)
         try:
-            if json.loads(path.read_text()).get("token") == token:
-                path.unlink()
-        except (OSError, ValueError):
-            pass
+            with tmp:
+                json.dump({"port": server.server_address[1], "token": token, "pid": os.getpid()}, tmp)
+            os.replace(tmp.name, path)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp.name)
+            raise
+        try:
+            if ready is not None:
+                ready.set()
+            server.serve_forever()
+        finally:
+            with suppress(OSError, ValueError):
+                current = json.loads(path.read_text())
+                if isinstance(current, dict) and current.get("token") == token:
+                    path.unlink()
+
+
+def _endpoint(path: Path | None) -> tuple[int, str]:
+    """Read the same session details for both a status probe and a client."""
+    path = path or session_file()
+    try:
+        info = json.loads(path.read_text())
+        port, token = info["port"], info["token"]
+        if isinstance(port, str) and port.isascii() and port.isdecimal():
+            port = int(port)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise SolidCraftError(f"cannot read SolidCraft session file {path}") from exc
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise SolidCraftError(f"invalid port in SolidCraft session file {path}")
+    if not isinstance(token, str) or not token or not token.isascii():
+        raise SolidCraftError(f"invalid token in SolidCraft session file {path}")
+    return port, token
 
 
 class Remote:
     """A connection to a running session daemon."""
 
     def __init__(self, path: Path | None = None) -> None:
-        info = json.loads((path or session_file()).read_text())
-        self._token = info["token"]
-        self._sock = socket.create_connection(("127.0.0.1", int(info["port"])), timeout=None)
-        self._file = self._sock.makefile("rwb")
-        about = self._request({"op": "info"})["result"]
-        self.server_version: str = about.get("server_version", "")
-        self.instructions: str = about.get("instructions", "")
+        port, self._token = _endpoint(path)
+        self._sock = socket.create_connection(("127.0.0.1", port), timeout=None)
+        try:
+            self._file = self._sock.makefile("rwb")
+            about = self._request({"op": "info"})["result"]
+            self.server_version: str = about.get("server_version", "")
+            self.instructions: str = about.get("instructions", "")
+        except BaseException:
+            self.close()
+            raise
 
     def _request(self, msg: dict) -> dict:
         msg["token"] = self._token
@@ -122,18 +145,17 @@ class Remote:
             pass
 
     def close(self) -> None:
-        try:
-            self._file.close()
+        if hasattr(self, "_file"):
+            with suppress(OSError):
+                self._file.close()
+        with suppress(OSError):
             self._sock.close()
-        except OSError:
-            pass
 
 
 def daemon_running(path: Path | None = None) -> bool:
-    p = path or session_file()
     try:
-        info = json.loads(p.read_text())
-        with socket.create_connection(("127.0.0.1", int(info["port"])), timeout=1):
+        port, _ = _endpoint(path)
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
             return True
-    except (OSError, ValueError, KeyError):
+    except (OSError, SolidCraftError):
         return False

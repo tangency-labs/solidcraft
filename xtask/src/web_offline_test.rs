@@ -144,6 +144,10 @@ pub fn run_api(site: &str, smoke: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn startup_failure(loading_text: Option<&str>) -> Option<String> {
+    loading_text.filter(|text| text.contains("failed to start")).map(|text| format!("web-api-test smoke: startup: {text}"))
+}
+
 /// One launch, a synthetic saved design opened through the real UI thread, and three
 /// token-correlated frames after camera changes. The full API and offline tests remain separate.
 fn smoke_test(cdp: &mut Cdp, port: u16, downloads: &Path) -> Result<(), String> {
@@ -153,7 +157,7 @@ fn smoke_test(cdp: &mut Cdp, port: u16, downloads: &Path) -> Result<(), String> 
     cdp.call("Emulation.setDeviceMetricsOverride", json!({"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": false}))?;
     cdp.call("Page.navigate", json!({"url": format!("http://127.0.0.1:{port}{PREFIX}")}))?;
     loop {
-        let state = match cdp.eval("({error: window.smokeError, ready: !!window.solidcraft && !document.getElementById('solidcraft_loading')})") {
+        let state = match cdp.eval("({error: window.smokeError, loadingText: document.getElementById('solidcraft_loading')?.textContent, ready: !!window.solidcraft && !document.getElementById('solidcraft_loading')})") {
             Ok(state) => state,
             // Navigation can replace about:blank's execution context during the first poll.
             Err(e) if e.contains("Execution context was destroyed") || e.contains("Cannot find context") => Value::Null,
@@ -161,6 +165,9 @@ fn smoke_test(cdp: &mut Cdp, port: u16, downloads: &Path) -> Result<(), String> 
         };
         if let Some(error) = state["error"].as_str() {
             return Err(format!("web-api-test smoke: startup: {error}"));
+        }
+        if let Some(error) = startup_failure(state["loadingText"].as_str()) {
+            return Err(error);
         }
         if state["ready"] == true {
             break;
@@ -1917,6 +1924,14 @@ impl Cdp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_failure_reports_the_loading_error() {
+        let text = "SolidCraft failed to start: failed to create wgpu surface: webgl2 not available. A browser with WebGPU or WebGL2 is required.";
+        assert_eq!(startup_failure(Some(text)), Some(format!("web-api-test smoke: startup: {text}")));
+        assert_eq!(startup_failure(Some("Loading SolidCraft…")), None);
+        assert_eq!(startup_failure(None), None);
+    }
 
     #[test]
     fn the_registration_comes_from_the_web_apps_page() {

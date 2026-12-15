@@ -152,6 +152,8 @@
 //!   coincident proto edges are made.
 //! - **Recursion.** None.
 
+use cad_geom::interval::{box3, Ivl};
+
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p2::BSPLINE_CURVE_TYPE;
 use crate::curve::curve::p2::{Curve, CurveKind};
@@ -175,7 +177,7 @@ use crate::kernel::Kernel;
 use crate::math::{max2, max3, max4, min2, Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use crate::nurbs::math::gamma;
+use crate::nurbs::math::{gamma, NOW, NOZ};
 use crate::surface::surface::exact_pieces::{common_trim_interval, trim_unsnapped};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::topology::brep::p5::{make_edge_in_face_in, EdgeInFace};
@@ -184,7 +186,7 @@ use crate::topology::VertexId;
 mod imprint_ends;
 
 use super::p1::proto::{
-    are_connected, can_imprint, find_position_from_pcs, topo_dimension, ED_TOL_FACTOR,
+    are_connected, can_imprint, find_position_from_pcs, seam_curve, topo_dimension, ED_TOL_FACTOR,
 };
 use super::p1::{
     EdgeDefId, EdgeDefinition, ProtoEdgeId, ProtoGeometry, ProtoTopology, ProtoTopologyManager,
@@ -206,6 +208,47 @@ const OP_RESOLVE_PE: &str =
     "topology::proto_topology::p2::ProtoTopologyManager::resolve_proto_edge";
 const OP_RESOLVE_PV: &str =
     "topology::proto_topology::p2::ProtoTopologyManager::resolve_proto_vertex";
+
+/// A unit direction enclosed from the definition of a straight seam. A polynomial
+/// degree-one span with two control points is the same segment as an analytic line.
+fn straight_seam_axis(curve: &Curve) -> Option<box3::Box3> {
+    let direction = match curve.kind() {
+        CurveKind::Line(line) => box3::boxed(line.line_vector().to_array()),
+        CurveKind::BSpline(spline) => {
+            let nurb = spline.nurb_ref().ok()?;
+            let [a, b] = nurb.cpts() else {
+                return None;
+            };
+            if nurb.degree() != 1 || a.w != NOW || b.w != NOW || a.z == NOZ || b.z == NOZ {
+                return None;
+            }
+            box3::subtract(box3::boxed([b.x, b.y, b.z]), box3::boxed([a.x, a.y, a.z]))
+        }
+        _ => return None,
+    };
+    let scale = direction
+        .into_iter()
+        .map(|x| x.lo.abs().max(x.hi.abs()))
+        .fold(0.0, f64::max);
+    if !(direction.iter().all(|x| x.is_finite()) && scale.is_finite() && scale > 0.0) {
+        return None;
+    }
+    let scaled = direction.map(|x| x.div_ulp(Ivl::from(scale)));
+    let length = box3::norm(scaled);
+    (length.is_finite() && length.lo > 0.0).then(|| scaled.map(|x| x.div_ulp(length)))
+}
+
+/// Twice this bound, maximised over the hull points, bounds the projected diameter.
+fn seam_projection_offset(axis: box3::Box3, centre: Point3, point: Point3, error: f64) -> f64 {
+    let delta = box3::subtract(
+        box3::boxed(point.to_array()),
+        box3::boxed(centre.to_array()),
+    );
+    // The error encloses each coordinate. Widen in the vertex's frame before projecting.
+    let delta = delta.map(|x| x + Ivl::new(-error, error));
+    let projection = box3::dot(delta, axis);
+    projection.lo.abs().max(projection.hi.abs())
+}
 
 /// `sdTolFactor` of `CanCombineVertexDefinitions`: the distance allowed between two
 /// combinable vertex definitions, in units of their summed tolerances. Upstream's, kept
@@ -2991,13 +3034,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Not upstream (#29332): whether a self-loop proto edge `pe` at `pv` that would otherwise
     /// split `vd0` (`add_vtx_def`) into two definitions at `pt0` and `pt1` is a grazing-contact
-    /// stretch on a face that must be absorbed into `vd0` instead of creating a dangling degree-1
-    /// spur on that face.
+    /// stretch that must be absorbed into `vd0` to avoid a dangling degree-1 spur on a face
+    /// or a spurious closed loop on a seam (tangency-labs/solidcore#3651).
     ///
     /// Absorbs only when:
-    /// - `vd0` lies on a face in at least one B-rep (sharp edge-edge crossings stay split),
-    /// - at most one other proto edge meets `pv` (so splitting `vd0` into two vertices joined by
-    ///   `pe` cannot close a face loop: at least one end would have no other edge on the face),
+    /// - `vd0` lies on a face and at most one other proto edge meets `pv` (at least one end
+    ///   would have no other edge on the face), or a trim meets a straight seam at `vd0`,
+    ///   the whole analytic stretch lies in the trim's tolerance tube, and the stretch
+    ///   projects to one point on the seam within tolerance,
     /// - `pt0` and `pt1` are not proved apart by `pv`'s grazing uncertainty regions
     ///   ([`Self::points_not_proved_apart_at`]),
     /// - every edge definition's certified convex hull stays within the grazing span around
@@ -3019,25 +3063,53 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let v0 = self.vd_ref(vd0)?;
         let on_face = v0.src_topo_type(1) == PointClassType::Face
             || v0.src_topo_type(2) == PointClassType::Face;
-        if !on_face {
-            return Ok(None);
-        }
-        let mut other_pes: Vec<ProtoEdgeId> = self
-            .proto_vertex(pv)
-            .ok_or(dangling("proto vertex is deleted"))?
-            .proto_edges()
-            .iter()
-            .copied()
-            .filter(|&other| other != pe)
-            .collect();
-        other_pes.sort_unstable();
-        other_pes.dedup();
-        if other_pes.len() > 1 {
-            return Ok(None);
-        }
         let centre = v0.position();
         let vd_tol = v0.tolerance(k);
-        if !self.points_not_proved_apart_at(k, pv, pt0, vd_tol, pt1, vd_tol) {
+        let seam = if on_face {
+            let mut other_pes: Vec<ProtoEdgeId> = self
+                .proto_vertex(pv)
+                .ok_or(dangling("proto vertex is deleted"))?
+                .proto_edges()
+                .iter()
+                .copied()
+                .filter(|&other| other != pe)
+                .collect();
+            other_pes.sort_unstable();
+            other_pes.dedup();
+            if other_pes.len() > 1 {
+                return Ok(None);
+            }
+            None
+        } else {
+            // Both copies would inherit the seam classification. If they split the
+            // seam at one place, the imprint closes a loop on the periodic face
+            // while the other operand gets two vertices on its trim.
+            if v0.src_topo_type(1) != PointClassType::Edge
+                || v0.src_topo_type(2) != PointClassType::Edge
+                || min2(centre.distance(pt0), centre.distance(pt1)) > vd_tol
+            {
+                return Ok(None);
+            }
+            let a = seam_curve(brep, v0.brep_point_classif(1))?;
+            let b = seam_curve(brep, v0.brep_point_classif(2))?;
+            let Some(axis) = a.xor(b).and_then(straight_seam_axis) else {
+                return Ok(None);
+            };
+            let trim_side = if a.is_some() { 2 } else { 1 };
+            let Some(trim) = v0.src_topo(trim_side) else {
+                return Ok(None);
+            };
+            let (Some(trim_interval), Some(Some(trim_curve))) =
+                (brep.edge_interval(trim), brep.edge_curve(trim))
+            else {
+                return Ok(None);
+            };
+            let Some(trim_curve) = brep.curve(trim_curve) else {
+                return Ok(None);
+            };
+            Some((axis, trim_curve, trim_interval))
+        };
+        if !self.points_not_proved_apart_at(k, pv, pt0, vd_tol, pt1, vd_tol)? {
             return Ok(None);
         }
         let end_dist = pt0.distance(pt1);
@@ -3046,6 +3118,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let mut hull = Vec::new();
         let mut max_cover = vd_tol;
         for &ed in eds {
+            k.check_cancelled(OP_RESOLVE_PE)?;
             let d = self.ed_ref(ed)?;
             let ivl = d.xsect_interval();
             let curve = curve_of(brep, d.xsect_curve_3d())?;
@@ -3053,6 +3126,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 return Ok(None);
             };
             for (hp, err) in pts {
+                k.check_cancelled(OP_RESOLVE_PE)?;
                 let r = centre.distance(hp) + err;
                 let from_ends = max2(pt0.distance(hp), pt1.distance(hp)) + err;
                 let needed = hp.distance(centre) * (1.0 + gamma(8)) + 2.0 * err;
@@ -3064,8 +3138,38 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 {
                     return Ok(None);
                 }
+                if let Some((axis, _, _)) = seam {
+                    let offset = seam_projection_offset(axis, centre, hp, err);
+                    if !(offset.is_finite() && 2.0 * offset <= min2(vd_tol, pe_tol)) {
+                        return Ok(None);
+                    }
+                }
                 max_cover = max2(max_cover, needed);
                 hull.push((hp, err));
+            }
+            if let Some((_, trim, trim_interval)) = seam {
+                // A collapsed projection alone does not distinguish an arc across
+                // the trim from a second representation of the trim at the contact.
+                // The hull of a traced spline would only prove where its fit lies.
+                let analytic = matches!(
+                    curve.kind(),
+                    CurveKind::Line(_)
+                        | CurveKind::Ellipse(_)
+                        | CurveKind::Hyperbola(_)
+                        | CurveKind::Parabola(_)
+                );
+                if !analytic
+                    || !curve.proved_near(
+                        k,
+                        &ivl,
+                        trim,
+                        &trim_interval,
+                        min2(vd_tol, pe_tol),
+                        &[],
+                    )?
+                {
+                    return Ok(None);
+                }
             }
         }
         if hull.is_empty() {
@@ -4420,7 +4524,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                             v1.tolerance(k),
                             v2.position(),
                             v2.tolerance(k),
-                        )
+                        )?
                     }
                     _ => false,
                 }
@@ -4511,6 +4615,67 @@ mod tests {
     use crate::surface::surface::Surface;
     use crate::surface::volume::Volume;
     use crate::topology::Brep;
+
+    #[test]
+    fn a_diagonal_seam_projects_the_error_in_every_coordinate() {
+        // The hull point's box projects to ±sqrt(3) times its coordinate error.
+        // The same bound applies at a large translation, where forming the box in
+        // world coordinates would lose the coordinate error to rounding.
+        let line = Curve::from(Line::from_points(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0), 3));
+        let axis = straight_seam_axis(&line).unwrap();
+        let tolerance = 3e-7;
+        for centre in [Vec3::ZERO, Vec3::new(1e12, 1e12, 1e12)] {
+            let offset = seam_projection_offset(axis, centre, centre, 1e-7);
+            assert!(offset.is_finite());
+            assert!(2.0 * offset > tolerance);
+            let offset = seam_projection_offset(axis, centre, centre, 5e-8);
+            assert!(2.0 * offset <= tolerance);
+        }
+    }
+
+    #[test]
+    fn a_straight_spline_seam_has_the_same_projection_as_its_line() {
+        let k = Kernel::default();
+        let line = Curve::from(Line::from_points(Vec3::ZERO, Vec3::new(1.0, 1.0, 0.0), 3));
+        let spline = Curve::from(
+            crate::curve::from_parameters::b_spline_part(&k, &line)
+                .unwrap()
+                .unwrap()
+                .into_owned(),
+        );
+        // A displacement perpendicular to (1, 1, 0) has zero projection.
+        for seam in [&line, &spline] {
+            let axis = straight_seam_axis(seam).unwrap();
+            let offset = seam_projection_offset(axis, Vec3::ZERO, Vec3::new(1.0, -1.0, 0.0), 0.0);
+            assert!(offset < 1e-14);
+        }
+    }
+
+    #[test]
+    fn grazing_region_search_polls_during_the_overlap_walk() {
+        use super::super::p1::DeclaredContact;
+        use crate::kernel::CancelToken;
+
+        let mut k = Kernel::default();
+        let mut m = manager();
+        let origin = Vec3::ZERO;
+        let far = Vec3::new(1.0, 0.0, 0.0);
+        let pv = m.new_proto_vertex(origin, 1e-5).unwrap();
+        m.add_proto_vertex(pv);
+        for point in [origin, Vec3::new(0.05, 0.0, 0.0), far] {
+            m.note_region(pv, DeclaredContact::of_point(point, 0.1));
+        }
+        assert!(!m
+            .points_not_proved_apart_at(&k, pv, origin, 1e-5, far, 1e-5)
+            .unwrap());
+        // Three polls collect the regions and three initialise the walk. The
+        // seventh poll is inside the overlap walk, before it can return false.
+        k.set_cancel_token(CancelToken::after_polls(7));
+        let err = m
+            .points_not_proved_apart_at(&k, pv, origin, 1e-5, far, 1e-5)
+            .unwrap_err();
+        assert!(err.is_cancelled());
+    }
 
     /// #16640: the contract's `edge_tol + vertex_tol` at each end makes a closed edge's ends
     /// up to twice that apart; only a gap beyond it is a stretch.

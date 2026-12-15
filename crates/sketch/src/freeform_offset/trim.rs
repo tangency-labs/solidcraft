@@ -2214,6 +2214,10 @@ mod tests {
         assert!(sk.exact_pieces(upper).len() <= MAX_PIECES && pieces > MAX_PIECES, "{pieces}");
         let before = sk.clone();
         let error = sk.offset_freeform_chain(&order, -0.5).unwrap_err().to_string();
+        // #32834: both curves may have been picked explicitly with Chain already off.
+        assert!(error.contains("pick fewer curves"), "{error}");
+        // One pick with Chain on can also expand to this same pair.
+        assert!(error.contains("only the selected curves"), "{error}");
         for part in [format!("{pieces} pieces"), format!("at most {MAX_PIECES}"), "sketch.spline.fit_tolerance".into(), "Chain".into()] {
             assert!(error.contains(&part), "{part}: {error}");
         }

@@ -171,6 +171,10 @@ impl Projections for Solidcore {
         outline::drop_coincident(geom, tol)
     }
 
+    fn interior_line_indexes(&self, geom: &[OutlinePiece], tol: f64) -> Option<Vec<usize>> {
+        outline::interior_line_indexes(geom, tol)
+    }
+
     fn split_spline_at(&self, spline: &PlanarSpline, at: &[Vec2], tol: f64) -> Result<Option<Vec<PlanarSpline>>, ProjectionRefused> {
         spline::split_spline_at(spline, at, tol).map_err(refused)
     }
@@ -192,6 +196,12 @@ mod tests {
         assert_eq!(fit, conic::project_fit(&a, &Plane::XY, &pts, false, 100, false, 1e6).unwrap());
         let line = vec![OutlinePiece::Line(Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0)), OutlinePiece::Line(Vec2::new(1.0, 1e-9), Vec2::new(2.0, 0.0))];
         assert_eq!(s.meet_at_shared_ends(line.clone(), 1e-6), outline::meet_at_shared_ends(line.clone(), 1e-6));
+        let across = vec![
+            OutlinePiece::Line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)),
+            OutlinePiece::Line(Vec2::new(0.0, 5.0), Vec2::new(10.0, 5.0)),
+            OutlinePiece::Line(Vec2::new(2.0, 0.0), Vec2::new(2.0, 5.0)),
+        ];
+        assert_eq!(s.interior_line_indexes(&across, 1e-6), outline::interior_line_indexes(&across, 1e-6));
         assert_eq!(s.tidy_silhouette(line.clone()), outline::tidy_silhouette(line.clone()));
         assert!(s.near(&line[0], Vec2::new(0.5, 1e-9), 1e-6));
         assert_eq!(<Solidcore as Projections>::NET_WORK, spline::NET_WORK);

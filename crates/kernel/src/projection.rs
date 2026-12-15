@@ -303,6 +303,17 @@ pub fn drop_coincident(geom: Vec<OutlinePiece>, tol: f64) -> Vec<OutlinePiece> {
     }
 }
 
+/// Indexes of the straight pieces whose ends lie strictly inside two different other pieces,
+/// in order. `None` when nothing is removed.
+pub fn interior_line_indexes(geom: &[OutlinePiece], tol: f64) -> Option<Vec<usize>> {
+    match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.interior_line_indexes(geom, tol),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("projection::interior_line_indexes", None),
+    }
+}
+
 /// `spline` cut exactly, in order along it, at its interior knot nearest each of `at` within
 /// `tol` times (1 + its size); `None` when none of them cuts it.
 pub fn split_spline_at(spline: &PlanarSpline, at: &[Vec2], tol: f64) -> Result<Option<Vec<PlanarSpline>>, ProjectionRefused> {

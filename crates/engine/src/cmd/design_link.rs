@@ -32,7 +32,7 @@ fn parent_dir(path: &Path) -> Option<PathBuf> {
     if let Some(shown) = path.to_str()
         && !shown.contains("://")
         && solidcraft_io::vfs::remote(shown).is_none()
-        && solidcraft_io::vfs::check_new(shown).is_ok()
+        && solidcraft_io::vfs::check_new_read(shown).is_ok()
         && let Ok(full) = std::path::absolute(path)
     {
         let mut parent = full.parent();

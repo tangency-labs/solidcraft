@@ -70,7 +70,7 @@ fn v_sheets(side: f64, l2: f64) -> (Body, Body) {
 
 /// The faces of `b` whose surface `keep` takes.
 fn faces_where(b: &Body, keep: impl Fn(&FaceSurface) -> bool) -> Vec<usize> {
-    (0..b.record().faces.len()).filter(|&f| face_surface(b, f).as_ref().is_some_and(&keep)).collect()
+    (0..b.try_record().unwrap().faces.len()).filter(|&f| face_surface(b, f).as_ref().is_some_and(&keep)).collect()
 }
 
 /// The groove faces: planes leaning across y (bevels, lands, square ends) but the far end, and
@@ -137,7 +137,7 @@ fn a_square_butt_between_bent_sheets_is_filled_along_both_flanges_and_round_the_
 #[test]
 fn a_v_groove_between_bent_sheets_is_filled_from_the_outside_of_the_bend() {
     let (left, right) = v_sheets(-1.0, L2);
-    let before = [left.record().clone(), right.record().clone()];
+    let before = [left.try_record().unwrap().clone(), right.try_record().unwrap().clone()];
     let (lf, lo, rf, ro) = (groove(&left), outer(&left), groove(&right), outer(&right));
     assert_eq!((lf.len(), rf.len()), (6, 6), "a bevel and a land along each flange and round the bend");
     let l = BentPick { part: &left, faces: &lf, outer: &lo };
@@ -149,7 +149,7 @@ fn a_v_groove_between_bent_sheets_is_filled_from_the_outside_of_the_bend() {
         assert!((volume - want).abs() <= 1e-6 * want, "{volume} != {want}");
         assert!(got.notes().is_empty(), "{:?}", got.notes());
     }
-    assert_eq!([left.record().clone(), right.record().clone()], before, "the parts are only read");
+    assert_eq!([left.try_record().unwrap().clone(), right.try_record().unwrap().clone()], before, "the parts are only read");
 }
 
 #[test]
@@ -219,7 +219,7 @@ fn tee_bevel(b: &Body) -> Vec<usize> {
 fn a_bent_sheet_beveled_on_a_plate_is_filled_along_both_flanges_and_round_the_bend() {
     for side in [-1.0, 1.0] {
         let (stem, plate, top) = tee(side, 0.0);
-        let before = [stem.record().clone(), plate.record().clone()];
+        let before = [stem.try_record().unwrap().clone(), plate.try_record().unwrap().clone()];
         let (bevel, toe) = (tee_bevel(&stem), outer(&stem));
         assert_eq!(bevel.len(), 3, "a bevel along each flange and round the bend");
         let s = BentPick { part: &stem, faces: &bevel, outer: &toe };
@@ -231,7 +231,7 @@ fn a_bent_sheet_beveled_on_a_plate_is_filled_along_both_flanges_and_round_the_be
         let volume = got.body.volume_at(1e-9).unwrap();
         assert!((volume - want).abs() <= 1e-6 * want, "side {side}: {volume} != {want}");
         assert!(got.notes().is_empty(), "{:?}", got.notes());
-        assert_eq!([stem.record().clone(), plate.record().clone()], before, "the parts are only read");
+        assert_eq!([stem.try_record().unwrap().clone(), plate.try_record().unwrap().clone()], before, "the parts are only read");
     }
 }
 
@@ -259,7 +259,7 @@ fn the_weld_between_bent_sheets_follows_them_turned_and_read_back() {
     let (lf, lo, rf, ro) = (groove(&left), outer(&left), groove(&right), outer(&right));
     let move_it = |b: &Body| {
         let m = solidcraft_kernel::transform(b, Vec3::new(10.0, -20.0, 5.0), Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0), 37f64.to_radians()).unwrap();
-        Body::from_record(m.record().clone()).unwrap()
+        Body::from_record(m.try_record().unwrap().clone()).unwrap()
     };
     let build = |left: &Body, right: &Body| {
         let l = BentPick { part: left, faces: &lf, outer: &lo };

@@ -19,19 +19,22 @@
 //! Two more rules (owner, 2026-11-04):
 //! - **Unbounded.** A plane's side at `+-INFINITE_PARAMETER` (the kernel's infinite plane) is
 //!   left: the plane has no side there to extend past.
-//! - **Analytic kinds as themselves.** A cone, sphere or torus (or an offset surface of one;
-//!   a plane too for a caller keeping its trims, [`Surface::extended_sides_keeping_parameters`];
-//!   otherwise a plane is widened as a plane) is extended by its own NURBS net continued Natural whatever the continuity asked, the
-//!   source's net and parameters bit for bit, still on its analytic surface (certified):
-//!   round its axis up to a quarter of the turn the source leaves open, along its generator
-//!   never past its apex, pole or full turn, and said so where that caps the distance
-//!   (`analytic`). A surface of revolution is extended along its generator as asked, on its
-//!   B-spline form row by row: its rows are one generator turned and weighted, every
-//!   construction here commutes with both, so the result is the revolution of the generator
-//!   extended; its side round its axis is left. A revolution whose generator is an arc of
-//!   one circle is a torus but for its label: its sides round the axis are extended first,
-//!   as a torus's (`analytic`), and its sides along the generator then as any revolution's,
-//!   along them.
+//! - **Analytic kinds as themselves.** A cone or sphere (or an offset surface of one; a
+//!   plane too for a caller keeping its trims, [`Surface::extended_sides_keeping_parameters`];
+//!   otherwise a plane is widened as a plane) is extended by its own NURBS net continued
+//!   Natural whatever the continuity asked, the source's net and parameters bit for bit, still
+//!   on its analytic surface (certified): round its axis up to a quarter of the turn the source
+//!   leaves open, along its generator never past its apex or pole, and said so where that caps
+//!   the distance (`analytic`). A torus follows the same rule for `Natural` (never past the
+//!   full turn of its tube); for any other continuity (`Ruled`, `Tangent`, `Curvature`), its
+//!   sides round the axis are extended first on its torus as above, and its sides along its
+//!   tube then as asked, matching a surface of revolution whose generator is a circle arc. A
+//!   surface of revolution is extended along its generator as asked, on its B-spline form row
+//!   by row: its rows are one generator turned and weighted, every construction here commutes
+//!   with both, so the result is the revolution of the generator extended; its side round its
+//!   axis is left. A revolution whose generator is an arc of one circle is a torus but for its
+//!   label: its sides round the axis are extended first, as a torus's (`analytic`), and its
+//!   sides along the generator then as any revolution's, along them.
 //!
 //! - **Rows that close.** Natural keeps a B-spline's row on its last span's conic; where a
 //!   side's edge row is proved one ellipse's arc, the side is extended up to a quarter of the
@@ -182,9 +185,11 @@ impl Surface {
                 return Ok(e);
             }
         }
-        // a cone, sphere or torus (a plane too when keeping) by its own net (`analytic`)
+        // a cone, sphere or Natural torus (a plane too when keeping) by its own net (`analytic`);
+        // a torus asked for another continuity (`Ruled`, `Tangent`, `Curvature`) turns on round
+        // its axis as a torus below and extends along its tube as asked, matching a revolved arc
         if let Some(e) =
-            super::analytic::analytic_extended_sides(k, self, asked, distance, keeping)?
+            super::analytic::analytic_extended_sides(k, self, asked, how, distance, keeping)?
         {
             return Ok(e);
         }

@@ -39,6 +39,7 @@ pub mod like_features;
 mod line_meeting;
 pub mod r#loop;
 pub mod normal;
+pub mod offset_wall;
 pub mod path_plane;
 mod planar_disjoint;
 pub mod point_identity;

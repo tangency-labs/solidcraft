@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use solidcraft_engine::doc::Component;
+use solidcraft_engine::doc::ids::ObjectId;
 
 use crate::SolveApp;
 use crate::timeline_folders::Span;
@@ -57,7 +58,7 @@ pub(crate) struct Group {
 /// A feature folder, shown as one chip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Folder {
-    pub id: u64,
+    pub id: ObjectId,
     /// Its features and its folders', by their index in the history; an empty folder's start
     /// and end are where it sits.
     pub start: usize,
@@ -75,7 +76,7 @@ pub(crate) enum Entry {
     Group(Group),
     Folder(Folder),
     /// The joints an open folder holds (an import's rigid group).
-    Joints(u64),
+    Joints(ObjectId),
     /// What the open run or folder at this depth holds came before.
     End(usize),
 }
@@ -244,7 +245,7 @@ fn chains(components: &[Component]) -> HashMap<u64, Vec<u64>> {
 /// not, or a folder.
 pub(crate) trait Opens {
     fn run(&mut self, component: u64, start: usize, end: usize, deep: bool) -> bool;
-    fn folder(&mut self, id: u64) -> bool;
+    fn folder(&mut self, id: ObjectId) -> bool;
 }
 
 /// The entries for `n` features in `folders`, whose components have these chains (`chains[i]`
@@ -675,7 +676,7 @@ pub(crate) fn history(app: &SolveApp, strip: &Strip) -> History {
 }
 
 /// The folders whose features hold feature `at`, at any depth.
-fn folders_holding(spans: &[Span], at: usize, out: &mut HashSet<u64>) {
+fn folders_holding(spans: &[Span], at: usize, out: &mut HashSet<ObjectId>) {
     for span in spans.iter().filter(|s| s.start <= at && at < s.end) {
         out.insert(span.id);
         folders_holding(&span.children, at, out);
@@ -694,7 +695,7 @@ struct Shown<'a> {
     /// The edited or picked component and those around it.
     focus: &'a [u64],
     /// The folders on the way to it.
-    folders: HashSet<u64>,
+    folders: HashSet<ObjectId>,
 }
 
 impl Opens for Shown<'_> {
@@ -707,7 +708,7 @@ impl Opens for Shown<'_> {
         is_open(self.app, &key(self.app, component, self.view.index(start)), unless_clicked)
     }
 
-    fn folder(&mut self, id: u64) -> bool {
+    fn folder(&mut self, id: ObjectId) -> bool {
         let unless_clicked = self.folders.contains(&id) || !self.app.preferences.history_bar_groups;
         crate::timeline_folders::is_open(self.app, id, unless_clicked)
     }
@@ -868,7 +869,7 @@ fn group_menu(app: &mut SolveApp, response: &egui::Response, group: &Group, view
 mod tests {
     use solidcraft_engine::doc::Component;
 
-    use super::{Entry, FOLD_DEPTH_MAX, FOLD_FROM, FOLD_MIN, Folder, Group, Opens, chains, entries};
+    use super::{Entry, FOLD_DEPTH_MAX, FOLD_FROM, FOLD_MIN, Folder, Group, ObjectId, Opens, chains, entries};
     use crate::timeline_folders::Span;
 
     /// Opens the runs of these components and these folders.
@@ -879,8 +880,8 @@ mod tests {
             self.0.contains(&component)
         }
 
-        fn folder(&mut self, id: u64) -> bool {
-            self.0.contains(&id)
+        fn folder(&mut self, id: ObjectId) -> bool {
+            id.number().is_some_and(|id| self.0.contains(&id))
         }
     }
 
@@ -889,11 +890,11 @@ mod tests {
     }
 
     fn folder(id: u64, start: usize, end: usize, depth: usize, open: bool) -> Entry {
-        Entry::Folder(Folder { id, start, end, depth, open })
+        Entry::Folder(Folder { id: ObjectId::numbered(id), start, end, depth, open })
     }
 
     fn span(id: u64, start: usize, end: usize, joints: usize, children: Vec<Span>) -> Span {
-        Span { id, start, end, joints, children }
+        Span { id: ObjectId::numbered(id), start, end, joints, children }
     }
 
     fn group(component: u64, start: usize, end: usize, depth: usize, open: bool) -> Entry {
@@ -985,7 +986,7 @@ mod tests {
 
         let open = entries(10, &chains, &folders, &mut Open(&[100]));
         let mut expected = vec![Entry::Feature(0), Entry::Feature(1), folder(100, 2, 8, 0, true), Entry::Feature(2), Entry::Feature(3)];
-        expected.extend([folder(101, 4, 6, 1, false), Entry::Feature(6), Entry::Feature(7), Entry::Joints(100), Entry::End(0)]);
+        expected.extend([folder(101, 4, 6, 1, false), Entry::Feature(6), Entry::Feature(7), Entry::Joints(ObjectId::numbered(100)), Entry::End(0)]);
         expected.extend([8, 9].map(Entry::Feature));
         expected.push(folder(102, 10, 10, 0, false));
         assert_eq!(open, expected);

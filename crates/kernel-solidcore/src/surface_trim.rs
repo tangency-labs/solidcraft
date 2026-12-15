@@ -122,7 +122,7 @@ pub fn split_sheet_where_it_cuts(body: &Body, sheet: &Body) -> Result<Option<Vec
 /// a piece of (its history is over `[body]`).
 ///
 /// The body is split where the tool meets it ([`crate::splitface::split_any`]), each piece's side
-/// read at a point inside it ([`face_sides`]), and the pieces not kept are taken away ([`crate::remove_faces`]); both carry their history, so the kept
+/// read at a point inside it ([`face_sides`]), and the pieces not kept are taken away ([`crate::surfaces::faces_taken_away`]); both carry their history, so the kept
 /// faces are the body's own, cut.
 pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> {
     body.require_brep("trim")?;
@@ -148,7 +148,8 @@ fn keep_pieces(body: &Body, split: &Body, tool: &SplitTool, keep: TrimKeep, pick
         }
     };
     let dropped = dropped_of(&kept)?;
-    let trimmed = if dropped.is_empty() { split.clone() } else { crate::remove_faces(split, &dropped)? };
+    // The split's lines are the trim's cut, which the pieces kept do not keep.
+    let trimmed = if dropped.is_empty() { split.clone() } else { crate::surfaces::faces_taken_away(split, &dropped)? };
     // The kept pieces are the split's own; its history carries them back to `body`.
     Ok(crate::record::after(trimmed, split, &crate::record::counts(&[body])))
 }
@@ -201,7 +202,7 @@ fn keep_cut(x: &Body, split: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<
     if dropped.is_empty() {
         return Ok(split.clone());
     }
-    Ok(crate::record::after(crate::remove_faces(split, &dropped)?, split, &crate::record::counts(&[x])))
+    Ok(crate::record::after(crate::surfaces::faces_taken_away(split, &dropped)?, split, &crate::record::counts(&[x])))
 }
 
 /// The regions of `split`, `x` cut by `tool` (the surface of a face, extended), as
@@ -492,8 +493,8 @@ fn face_sides(body: &Body, side: &ToolSide) -> Result<Vec<f64>> {
 /// face is: two pieces of a long plane cut from one corner share that corner, and a point inside
 /// the short piece can lie as near the long one's corners.
 fn nearest_faces(body: &Body, at: &[Vec3], _region: &[usize]) -> Result<Vec<usize>> {
-    let exact: Option<Vec<usize>> = at.iter().map(|p| exact_nearest_face(body, *p)).collect();
-    if let Some(faces) = exact {
+    let exact = at.iter().map(|p| exact_nearest_face(body, *p)).collect::<Result<Vec<_>>>()?;
+    if let Some(faces) = exact.into_iter().collect::<Option<Vec<usize>>>() {
         return Ok(faces);
     }
     let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-3))?;
@@ -517,12 +518,29 @@ fn nearest_faces(body: &Body, at: &[Vec3], _region: &[usize]) -> Result<Vec<usiz
 /// is the point's distance to the far corner of the body's box (past which no face lies), with
 /// room to spare. A fixed reach would leave a far point measured to some faces only, the nearest
 /// of those perhaps not the nearest face. `None` for a body without solidcore form, or one the
-/// kernel can't measure.
-fn exact_nearest_face(body: &Body, p: Vec3) -> Option<usize> {
-    let form = body.ops_body()?;
-    let (lo, hi) = form.0.bounds().ok()?;
-    let far = solidcore_ops::measure::box_max_distance_to_point(lo, hi, [p.x, p.y, p.z]).ok()?;
-    body.face_within(p, far + body.size().max(1.0)).ok().flatten()
+/// kernel can't measure: the caller has the display triangles for those. An error only for a call
+/// stopped part way ([`stopped_part_way`]), which says nothing of the body.
+pub(crate) fn exact_nearest_face(body: &Body, p: Vec3) -> Result<Option<usize>> {
+    let form = match body.ops_body_result("nearest face", || KernelError::Invalid("nearest face: a mesh body".into())) {
+        Ok(form) => form,
+        Err(_) if body.ops_settled() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let bounds = match form.0.bounds() {
+        Ok(bounds) => bounds,
+        Err(e) if stopped_part_way(&e) => return Err(crate::body::ops_failure("nearest face", e)),
+        Err(_) => return Ok(None),
+    };
+    let Ok(far) = solidcore_ops::measure::box_max_distance_to_point(bounds.0, bounds.1, [p.x, p.y, p.z]) else { return Ok(None) };
+    let reach = far + body.size().max(1.0);
+    let measured = body.measured_face_distances(p, reach)?.unwrap_or_default();
+    Ok(measured.into_iter().filter(|&(_, d)| d <= reach).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(face, _)| face))
+}
+
+/// Whether a solidcore call was stopped rather than refused: cancelled, made from inside another
+/// kernel call, or out of the fuel its caller gave it.
+pub(crate) fn stopped_part_way(e: &solidcore_ops::Error) -> bool {
+    matches!(e, solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. })
 }
 
 /// For each point, the face of `body` nearest it, by each face's exact closest point. A point as
@@ -1010,6 +1028,34 @@ mod tests {
 
     fn area(b: &Body) -> f64 {
         measure(b).unwrap().area
+    }
+
+    /// A trim that drops a piece keeps none of the lines its split cut along (they are the trim's
+    /// cut, not lines split on purpose) and does not protect the result from regularisation, as
+    /// before Delete Face kept a body's split lines (#31080's correction): the U-shaped sheet of
+    /// [`regions_keep_what_the_points_pick`] trimmed by the plane y = 5, by side or by region,
+    /// with or without lines of its own (its base split at x = 5).
+    #[test]
+    fn a_trim_keeps_no_split_lines() {
+        let chain = vec![
+            Seg2::Line { a: Vec2::new(0.0, 10.0), b: Vec2::new(0.0, 0.0) },
+            Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) },
+            Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(10.0, 10.0) },
+        ];
+        let u = extrude_sheet(&Plane::XY, &[chain], 0.0, 10.0).unwrap();
+        let base = u.face_at(Vec3::new(5.0, 0.0, 5.0), 1e-6).unwrap();
+        let across = SplitTool::Plane(Plane::new(Vec3::new(5.0, 0.0, 0.0), Vec3::Y, Vec3::Z).unwrap());
+        let split_u = crate::split_faces(&u, &[base], &across).unwrap();
+        assert!(split_u.split_lines().is_some());
+        let cut = SplitTool::Plane(Plane::new(Vec3::new(0.0, 5.0, 0.0), Vec3::X, Vec3::Z).unwrap());
+        for (what, sheet) in [("plain", &u), ("split", &split_u)] {
+            let side = trim(sheet, &cut, Vec3::new(0.0, 8.0, 5.0)).unwrap();
+            let one = trim_keep(sheet, &cut, TrimKeep::Regions(&[Vec3::new(0.0, 8.0, 5.0)])).unwrap();
+            for (how, trimmed) in [("side", side), ("region", one)] {
+                assert!(trimmed.split_lines().is_none(), "{what} {how}: {:?}", trimmed.split_lines());
+                assert!(!trimmed.regularization_protected, "{what} {how}");
+            }
+        }
     }
 
     /// A pick far from the sheet still finds the face nearest it. The sheet: the slanted strip

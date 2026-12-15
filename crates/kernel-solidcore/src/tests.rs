@@ -2922,6 +2922,35 @@ fn fillet_three_edges_at_a_corner() {
     );
 }
 
+/// #31742: a 60 x 40 x 25 mm box with its upright edges rounded off by a ball about its centre,
+/// shelled open at its top. At each wall here but the first the insets of two sides meet at the
+/// corner before the ball's does, and each of those walls was refused. The body is convex, so the
+/// cavity is the box and the ball each moved in by the wall; the volumes are the body less that,
+/// by Simpson's rule over 200 000 slices.
+#[test]
+fn shell_open_at_the_top_of_a_box_rounded_off_by_a_ball() {
+    let cases = [
+        (35.75, 0.7, 4968.970037),
+        (35.75, 0.8, 5657.289824),
+        (35.75, 0.9, 6340.259719),
+        (35.75, 0.95, 6679.733653),
+        (35.9, 0.5, 3584.086422),
+        (35.95, 0.5, 3586.587381),
+        (35.95, 1.0, 7036.602915),
+        (36.0, 0.3, 2169.851474),
+        (36.0, 0.5, 3588.964138),
+        (36.0, 1.0, 7040.771951),
+        (36.0, 2.0, 13536.816912),
+    ];
+    for (r, wall, want) in cases {
+        let b = box_solid(Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 25.0)).unwrap();
+        let b = boolean(&b, &sphere(Vec3::new(0.0, 0.0, 12.5), r).unwrap(), BoolOp::Intersect).unwrap().unwrap();
+        let s = shell(&b, &[Vec3::new(0.0, 0.0, 25.0)], wall).unwrap_or_else(|e| panic!("ball {r}, wall {wall}: {e}"));
+        let v = measure(&s).unwrap().volume;
+        assert!(rel(v, want) < 1e-9, "ball {r}, wall {wall}: {v} vs {want}");
+    }
+}
+
 #[test]
 fn shell_with_spherical_and_conical_faces() {
     // A cylinder capped by a hemisphere (a dome), revolved, opened at the bottom.

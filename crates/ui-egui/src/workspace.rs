@@ -258,8 +258,9 @@ pub(crate) fn options_items(app: &crate::SolveApp) -> Vec<crate::ui_kit::Item> {
         group.children = layouts;
         items.push(group);
         items.push(act("ui.workspaceSaveLayout", tr!(app, "ui.workspace_options.save_layout"), "save"));
-        // Off while the panels already sit as the workspace's default has them.
-        items.push(cmd(app, "layout.reset", tr!(app, "cmd.layout.reset")).with(json!({})).on(!view.default_matches));
+        // Off while the panels already sit as the workspace's default has them, unless that is
+        // the fallback shown for a saved layout that could not be restored (#32618).
+        items.push(cmd(app, "layout.reset", tr!(app, "cmd.layout.reset")).with(json!({})).on(!view.default_matches || view.restore_pending));
         items.push(Item::sep());
     }
     // The ribbon's own options, as its right-click offers them.
@@ -786,7 +787,12 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
     // Cell Grid cuts a sketch's area into a part, as Hole and Emboss do: it follows Hole in the menu.
-    Section { tab: "MODEL", panel: "CREATE", promoted: 3, ids: &["solid.extrude", "solid.revolve", "solid.hole", "solid.cell_grid"] },
+    Section {
+        tab: "MODEL",
+        panel: "CREATE",
+        promoted: 3,
+        ids: &["solid.extrude", "solid.revolve", "solid.hole", "solid.cell_grid", "solid.living_hinge"],
+    },
     Section {
         tab: "MODEL",
         panel: "MODIFY",

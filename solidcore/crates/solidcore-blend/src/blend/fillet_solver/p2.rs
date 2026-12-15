@@ -117,6 +117,7 @@ use crate::blend::fillet_solver::p1::{
     RailUvCurveIntersectEnfo, SeamDomain,
 };
 use crate::curve::curve::p1::GlobalPointSolveOptions;
+use crate::curve::curve::p3::PointSolveOptions;
 use crate::curve::curve::Curve;
 use crate::curve::line::Line;
 use crate::error::blend::{AnalyticShape, BlendFailure, SolverFailure};
@@ -720,6 +721,69 @@ fn run_tangent_seam_on_in_its_surface(
         Extent1d::from_min_max(edge_ivl.min() - before, edge_ivl.max() + after),
     );
     Ok(true)
+}
+
+/// Not upstream (#32021): the side edge's trim curve `uv_trim` on `base`, moved in the
+/// surface's parameters so that it passes through the edge's own point nearest the one it has
+/// at `at` (near the edge's parameter `t`). `None` where the point lies on the edge to a
+/// thousandth of the edge's tolerance, and where the edge has no such point: past its ends, or
+/// farther than its tolerance.
+///
+/// # Errors
+/// Those of the evaluations, the point solve and the move.
+fn trim_moved_onto_edge(
+    k: &Kernel,
+    b: &Brep,
+    edge: EdgeId,
+    uv_trim: &Curve,
+    base: &Surface,
+    t: f64,
+    at: Point2,
+) -> Result<Option<Curve>> {
+    let ivl = edge::interval(b, edge)?;
+    let Some(curve) = edge::curve(b, edge)? else {
+        return Ok(None);
+    };
+    if t <= ivl.min()
+        || t >= ivl.max()
+        || !base.natural_uv_domain_with_nurb(k)?.contains_point(at, 0.0)
+    {
+        return Ok(None);
+    }
+    let (p, du, dv) = base.evaluate_1st_derivatives(k, at, true, true)?;
+    let (found, nearest) = curve.local_point_solve::<()>(
+        k,
+        &ivl,
+        SolverOperation::Minimize,
+        p,
+        &PointSolveOptions::default(),
+        t,
+    )?;
+    if !found {
+        return Ok(None);
+    }
+    let off = curve.evaluate_point(k, nearest.start.param(0)?)? - p;
+    let gap = off.length();
+    let tol = edge::tolerance(b, edge)?;
+    if gap <= tol / 1000.0 || gap > tol {
+        return Ok(None);
+    }
+    // the step in the surface's parameters that `off` is, in its tangent plane
+    let (uu, uv, vv) = (du.dot(du), du.dot(dv), dv.dot(dv));
+    let det = uu * vv - uv * uv;
+    if det <= EFF_ZERO * uu * vv {
+        return Ok(None);
+    }
+    let (a, c) = (off.dot(du), off.dot(dv));
+    let mut step = Axis2Placement::default();
+    step.translate(Vec3::new(
+        (a * vv - c * uv) / det,
+        (c * uu - a * uv) / det,
+        0.0,
+    ));
+    let mut moved = uv_trim.clone();
+    moved.transform(k, &step, None)?;
+    Ok(Some(moved))
 }
 
 /// Which end of the tangent seam meets the filleted edge at the corner.
@@ -2169,7 +2233,13 @@ impl FilletSolver {
 
         // extend angle span when requested - limit extent to 360 degrees
         let mut extend_flag = false;
-        let extension_angle = (360.0 - angle_span) / 4.0;
+        // Not upstream (#32020): half of what is left where the blend runs on to the blend that
+        // faces it, so each reaches the middle of the gap between them
+        let extension_angle = if s.extend_to_facing_end {
+            (360.0 - angle_span) / 2.0
+        } else {
+            (360.0 - angle_span) / 4.0
+        };
         if angle_span < 350.0 {
             if s.extend_after {
                 angle_span += extension_angle;
@@ -2939,19 +3009,42 @@ impl FilletSolver {
         let tol = ops.solver().approx_tol_3d + side_tol;
 
         // specify the rail/curve intersection evaluate function for the NewtonRaphson Solver
-        let ivl = uv_trim.natural_interval();
-        let mut enfo = RailUvCurveIntersectEnfo::new(&uv_trim, ivl, rail_index, ops);
-        enfo.seam = seam_uv.as_ref();
-        let mut eval = RailUvEval(enfo, k);
-        let mut ls = LocalSolveNd::new(&mut eval, Some(&intervals), Some(&periodicities));
-        ls.set_desired_accuracy(EFF_ZERO_SQ);
-        ls.set_boundary_handler(BoundaryHandler::TotalBoundaryHits, 8);
-        ls.set_maximum_iterations(30);
-
-        // Solve it
-        let sol = ls.solve_it(&guess_t, tol)?;
+        // and solve it
+        let solve = |ops: &mut dyn FilletSolverOps, uv_trim: &Curve, guess: &[f64]| {
+            let ivl = uv_trim.natural_interval();
+            let mut enfo = RailUvCurveIntersectEnfo::new(uv_trim, ivl, rail_index, ops);
+            enfo.seam = seam_uv.as_ref();
+            let mut eval = RailUvEval(enfo, k);
+            let mut ls = LocalSolveNd::new(&mut eval, Some(&intervals), Some(&periodicities));
+            ls.set_desired_accuracy(EFF_ZERO_SQ);
+            ls.set_boundary_handler(BoundaryHandler::TotalBoundaryHits, 8);
+            ls.set_maximum_iterations(30);
+            ls.solve_it(guess, tol)
+        };
+        let mut sol = solve(&mut *ops, &uv_trim, &guess_t)?;
         if !sol.found {
             return Ok(None);
+        }
+        // Not upstream (#32021): the trim curve is the side edge only to the tolerance it was
+        // made to, and the crossing found lies that far off the edge, so off the end face,
+        // where the blend's section on the end face starts on it. Solved again with the trim
+        // curve moved onto the edge there.
+        let side_id = side_edge.ok_or_else(|| invalid("edge use without edge"))?;
+        if seam_uv.is_none() {
+            let at = Point2::new(
+                sol_at(&sol.x, surf1_index)?,
+                sol_at(&sol.x, surf1_index + 1)?,
+            );
+            let moved =
+                trim_moved_onto_edge(k, b, side_id, &uv_trim, &base, sol_at(&sol.x, 0)?, at)?;
+            if let Some(moved) = moved {
+                // A miss keeps the first crossing: refusing here would end the caller's other
+                // guesses and its doubled-extension retry.
+                let again = solve(&mut *ops, &moved, &sol.x)?;
+                if again.found {
+                    sol = again;
+                }
+            }
         }
         // `RailUvCurveIntersectEnfo` equates `side_eu`'s trim curve (on its face's surface) with
         // the rail surface's UV coordinates. After a rollover onto a sharp edge (`onto_edge`),

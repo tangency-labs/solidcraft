@@ -675,7 +675,12 @@ comparing the two normals. Upstream reads the new normal at the middle of the ne
 domain; for a full cylinder given to a round that point is across the axis, where the normal
 opposes the old round's though both face out, and the round came back inside out. The new normal
 is read where the new surface passes nearest the old face's middle (the domain middle when that
-drop fails or there is no normal at the nearest point, as at a cone's apex).
+drop fails or there is no normal at the nearest point, as at a cone's apex). An old and a new
+cylinder (analytic, or a cone of semi-angle 0) are compared without a shared point, by whether each
+normal points away from its own axis: once a bore moves sideways toward the old face's middle by
+more than its radius, that middle lies across the new axis and the normal at the nearest point
+opposes the old one though both face their axes. Where that sign is not clear (its product with the
+radial offset under half the radius) or a point does not evaluate, the nearest-point rule decides.
 
 **Moving faces** (`offset/offset_faces.rs`, `OffsetFacesExecutive`): the tangent blends on the
 named faces are taken off, the faces moved by a local operation onto their offset surfaces, and the
@@ -885,8 +890,14 @@ notch edge whose angles span half a turn or more about the face's axis (a frustu
 a notch's wall round 187° of it) is enclosed piece by piece. Before those turns, two faces on one cone that its seam splits apart (a
 notch's wall crossing its own seam) are joined into one face on the surface turned clear of both:
 one of them can be a sliver whose offset is empty. A joined face the shell keeps is split at its
-seam again. The second shell is the same solid as the first would be, and the first refusal stands
-where the second is refused too. A face that is not such a band is left, and the reason is kept as
+seam again. Last, a sphere whose rims do not run round its axis (a ball halved by a block's side
+that its axis runs along, both poles on the rim) is placed about the axis through its centre along
+the face's area vector, which puts a plane rim on a parallel: the offset's rim no longer meets a
+pole. This is done on a fresh copy, because a turn can run the sphere's seam across its face, pole to
+pole, and split it in two. That sphere is not put back, and that shell is kept only where it passes
+the full check. A shell made with the seam turned so keeps the poles on its rim, and stands only
+where the one with the sphere placed is refused. The second shell is the same solid as the first would be, and the first refusal stands where the
+second is refused too. A face that is not such a band is left, and the reason is kept as
 a value (`Leave`), not as an error. A turn that is tried and fails is a failure: the face keeps
 the seam it had, and the turn's typed cause goes into the shell's `SeamReport`
 (`shell_brep_simple_reporting`). It does not refuse the shell, because a seam turn moves no point

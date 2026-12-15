@@ -259,6 +259,33 @@ fn visual_style(ui: &mut egui::Ui, label: &str, style: VisualStyle) {
     choice(ui, label, selected, &visual_style_labels());
 }
 
+/// A view's scale as Edit View reads it: what it draws at, whether that is its own, and the scale of
+/// its sheet a base or flat pattern view follows when it has none of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ViewScale {
+    drawn: Scale,
+    own: bool,
+    sheet: Option<Scale>,
+}
+
+impl ViewScale {
+    /// What the Scale field shows: nothing, with the sheet's scale greyed out, while the view follows it.
+    fn text(self) -> String {
+        if self.sheet.is_some() && !self.own { String::new() } else { self.drawn.to_string() }
+    }
+
+    /// The field's text as `drawing.view.edit` takes it: none when it can't be read, `Some(None)` when
+    /// it changes nothing, and null to follow the sheet.
+    fn change(self, text: &str) -> Option<Option<Value>> {
+        let follows = self.sheet.is_some() && !self.own;
+        if text.trim().is_empty() && self.sheet.is_some() {
+            return Some((!follows).then_some(Value::Null));
+        }
+        let typed = text.trim().parse::<Scale>().ok()?;
+        Some((follows || typed != self.drawn).then(|| json!(typed)))
+    }
+}
+
 pub(super) struct ViewEdit {
     view: u64,
     /// Chosen named orientation for a base view (`None` for non-base views or an unreplaced custom direction).
@@ -274,7 +301,7 @@ pub(super) struct ViewEdit {
     /// The view's scale, visual style, tangent edges, assembly state and base orientation the
     /// fields above were read from. When an Apply, an undo or another command changes them, the
     /// fields are read again, so OK never writes back a value the view no longer has.
-    read: (Scale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>, String),
+    read: (ViewScale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>, String),
     /// What the person named the view, as the Name field shows it; empty: the name the app gives it.
     name: String,
     /// The components and bodies the view's source places, each ticked when the view draws it
@@ -425,7 +452,12 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             let display = (settings.visual_style.value, settings.tangent_edges.value);
             let number = drawing.views.iter().filter(|other| other.sheet == view.sheet).position(|other| other.id == view.id).unwrap_or_default() + 1;
             let names = (view.name.clone(), super::browser::given_view_name(app, drawing, view, number));
-            (view.id, settings.scale.value, display, from, inherited, settings.flat.is_some(), has_parent, exploded, base_direction, names)
+            let scale = ViewScale {
+                drawn: settings.scale.value,
+                own: view.settings.scale.is_some(),
+                sheet: if has_parent { None } else { drawing.own_scale(view.sheet) },
+            };
+            (view.id, scale, display, from, inherited, settings.flat.is_some(), has_parent, exploded, base_direction, names)
         })
     });
     // A flat pattern view draws one body's flat, not the model's bodies: it has no list to choose from.
@@ -453,7 +485,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             name: name.clone(),
             orientation,
             angle,
-            scale: scale.to_string(),
+            scale: scale.text(),
             style,
             tangent,
             exploded,
@@ -515,8 +547,16 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             }
         }
         ui_kit::section_heading(ui, tr!("ui.scale"));
-        ui_kit::text_row(ui, tr!("ui.scale"), &mut edit.scale, "1:1");
-        let scale_read = edit.scale.trim().parse::<Scale>().is_ok();
+        // A view that can follow its sheet's scale does while the field is empty, which shows that scale.
+        let hint = scale.sheet.map_or_else(|| "1:1".to_owned(), |sheet| sheet.to_string());
+        let (_, field) = ui_kit::row(ui, tr!("ui.scale"), |ui| ui_kit::text_field_reserving(ui, &mut edit.scale, &hint, 0.0));
+        crate::scenario::publish_target("drawing:edit:scale", field.rect);
+        if scale.sheet.is_some() {
+            ui_kit::below_row_control(ui, tr!("ui.scale"), ui.available_width(), |ui| {
+                settings_note(ui, "ui.drawing_settings.view_scale_help");
+            });
+        }
+        let scale_read = scale.change(&edit.scale).is_some();
         valid &= scale_read;
         // Say why Apply is greyed out, as the bodies checks below do.
         if !scale_read {
@@ -606,10 +646,8 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     {
         settings.insert("view".into(), json!(ViewDirection::rotated(named, degrees)));
     }
-    if let Ok(value) = edit.scale.trim().parse::<Scale>()
-        && value != scale
-    {
-        settings.insert("scale".into(), json!(value));
+    if let Some(Some(value)) = scale.change(&edit.scale) {
+        settings.insert("scale".into(), value);
     }
     if edit.style != style {
         settings.insert("visual_style".into(), json!(edit.style));
@@ -1334,6 +1372,33 @@ fn change_drawing(app: &mut SolveApp, key: &str, value: Value) {
     }
 }
 
+/// The scale the sheet's views follow: empty for none. An entry that can't be read is dropped.
+fn sheet_scale_field(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
+    let context = ui.ctx().clone();
+    let id = ui.make_persistent_id(("sheet_settings_scale", app.session.uid, sheet.id));
+    let saved = || sheet.scale.map(|scale| scale.to_string()).unwrap_or_default();
+    let mut text = context.data(|data| data.get_temp::<String>(id)).unwrap_or_else(saved);
+    let label = tr!("ui.scale");
+    let (enter, response) = ui_kit::row(ui, label, |ui| ui_kit::text_field_reserving(ui, &mut text, tr!("ui.drawing_panel.none"), 0.0));
+    crate::scenario::publish_target("drawing:settings:scale", response.rect);
+    ui_kit::below_row_control(ui, label, ui.available_width(), |ui| {
+        settings_note(ui, "ui.drawing_settings.sheet_scale_help");
+    });
+    if enter || response.lost_focus() {
+        let typed = text.trim();
+        if typed.is_empty() && sheet.scale.is_some() {
+            change_sheet(app, sheet.id, "scale", Value::Null);
+        } else if let Ok(scale) = typed.parse::<Scale>()
+            && sheet.scale != Some(scale)
+        {
+            change_sheet(app, sheet.id, "scale", json!(scale));
+        }
+        context.data_mut(|data| data.remove::<String>(id));
+    } else if response.changed() {
+        context.data_mut(|data| data.insert_temp(id, text));
+    }
+}
+
 fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     let context = ui.ctx().clone();
     let name_id = ui.make_persistent_id(("sheet_settings_name", app.session.uid, sheet.id));
@@ -1416,6 +1481,7 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     } else if response.changed() {
         context.data_mut(|data| data.insert_temp(dpi_id, dpi));
     }
+    sheet_scale_field(app, ui, sheet);
     next_sheet_section(ui, "ui.drawing_panel.border_title");
     paper_border(ui, Some(sheet.sheet), sheet.border.as_ref());
     let built_in = tr!("ui.drawing_panel.built_in");

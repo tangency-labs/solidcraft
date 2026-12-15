@@ -430,13 +430,23 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
         // the paste's shift along it (a point on the plane is then that far from it).
         // One the paste turns onto no origin plane goes, and so does one held to a plane
         // or face of the design it came from (#10616), which this design does not have.
-        solidcraft_sketch::WireConstraintKind::ParallelToPlane { line, plane } => {
+        solidcraft_sketch::WireConstraintKind::ParallelToPlane { line, plane }
+        | solidcraft_sketch::WireConstraintKind::PerpendicularToPlane { line, plane } => {
             match plane.origin_plane().and_then(|o| onto_plane(matrix(line), o)) {
                 Some((to, _, _)) => {
                     *plane = to.into();
                     true
                 }
                 None => false,
+            }
+        }
+        solidcraft_sketch::WireConstraintKind::TangentToPlane { curve, plane, .. } => {
+            match plane.origin_plane().and_then(|o| onto_plane(matrix(curve), o)) {
+                Some((to, _, shift)) if shift.abs() <= 1e-9 => {
+                    *plane = to.into();
+                    true
+                }
+                _ => false,
             }
         }
         solidcraft_sketch::WireConstraintKind::PlaneAngle { line, plane, reversed, .. } => {

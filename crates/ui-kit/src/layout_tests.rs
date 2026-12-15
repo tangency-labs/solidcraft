@@ -464,6 +464,49 @@ fn layout_picture_choices_wrap_inside_the_indexed_row_and_keep_real_targets() {
 }
 
 #[test]
+fn a_narrow_tree_row_keeps_the_instance_number_of_a_long_part_name() {
+    let ctx = context();
+    let shown = |width, keep_name_end: Option<(&str, &str)>, label: &str| {
+        let out = frame_output(&ctx, vec![], |ui| {
+            ui.set_width(width);
+            let row = Row {
+                depth: 1,
+                fold: Some(false),
+                eye: Some(true),
+                radio: Some(false),
+                icon: "component",
+                name: true,
+                label,
+                keep_name_end,
+                ..Default::default()
+            };
+            tree_row(ui, ui.scope_id().with("placement"), &row);
+        });
+        // The galley keeps the whole label even when its painted row ends in an ellipsis.
+        text_shapes(&out).find_map(|t| t.galley.rows.first().map(|row| row.text())).unwrap()
+    };
+    for number in [1, 2, 12] {
+        let end = format!("1/2-13 UNC x 2:{number}");
+        let name = format!("Hex Cap Screw {end}");
+        let label = format!("{name} [1/2-13 UNC×2 in]");
+        let narrow = shown(210.0, Some((&name, &end)), &label);
+        assert!(narrow.ends_with(&format!(":{number}")), "{narrow}");
+        assert!(shown(210.0, None, &label).ends_with('…'));
+    }
+    for length in [20, 30, 35] {
+        let end = format!("M6x{length}:1");
+        let name = format!("SHCS {end}");
+        let label = format!("{name} [M6×{length}]");
+        let keep = Some((name.as_str(), end.as_str()));
+        let narrow = shown(173.0, keep, &label);
+        assert!(narrow.ends_with(&end), "{narrow}");
+        assert_eq!(shown(280.0, keep, &label), label);
+        // When just the bracketed size is clipped, keep the same text as any other row.
+        assert_eq!(shown(225.0, keep, &label), shown(225.0, None, &label));
+    }
+}
+
+#[test]
 fn row_label_tooltips_override_full_label_text_only_inside_their_scope() {
     let label = "A long parameter label that must elide";
     let tip = "What this parameter controls";
@@ -627,6 +670,42 @@ fn short_labels_keep_the_designs_label_column_and_long_ones_widen_it_for_every_r
     let (a, b) = widths(["Edges", "Counterbore depth"]);
     assert_eq!(a, b, "one column per form");
     assert!(a > t.form_label_width && a <= t.form_label_width * 1.6, "{a}");
+}
+
+/// #32529: a form whose widest label comes below shorter ones (Move's X Distance under Object,
+/// Selection and Move Type, in a wide font) lines its rows up on the very frame it opens. The
+/// rows above the long label were laid out with the narrower column and drawn so for a frame,
+/// their boxes wider than the rest. A settled form takes one pass a frame again.
+#[test]
+fn a_new_form_lines_its_rows_up_on_its_first_frame() {
+    let ctx = crate::test_support::context();
+    let labels = ["Object", "Selection", "Counterbore depth", "Radius"];
+    let mut value = String::new();
+    let mut frame_once = || {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(300.0);
+            scope(ui, |ui| {
+                for label in labels {
+                    row(ui, label, |ui| {
+                        field(ui, &mut value);
+                    });
+                }
+            });
+        });
+        output.textures_delta.clear();
+    };
+    frame_once();
+    let column = |label: &str| registry::rect_of(&format!("dialog:label:{label}")).unwrap().width();
+    let control = |label: &str| registry::rect_of(&format!("dialog:control:{label}")).unwrap().left();
+    let t = Tokens::get();
+    assert!(column("Counterbore depth") > t.form_label_width, "the long label widens the column: {}", column("Counterbore depth"));
+    for label in labels {
+        assert_eq!(column(label), column("Counterbore depth"), "{label}: one column on the first frame");
+        assert_eq!(control(label), control("Counterbore depth"), "{label}: its box starts where the others do");
+    }
+    let before = ctx.cumulative_pass_nr();
+    frame_once();
+    assert_eq!(ctx.cumulative_pass_nr() - before, 1, "a settled form is not laid out twice");
 }
 
 /// An action row is a button across the control column, lined up with the field rows above it,

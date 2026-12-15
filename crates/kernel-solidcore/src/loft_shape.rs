@@ -20,207 +20,93 @@ use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 
 use crate::{KernelError, Result};
 
-/// A point on a loft section as the app gives it: the section's piece (its segment index, as
-/// the section is given) and the fraction of that piece's own parameter, 0 at its start and 1 at
-/// its end.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LoftPoint {
-    pub piece: usize,
-    pub fraction: f64,
+pub use solidcraft_kernel_api::op_values::{LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown};
+
+/// An end as solidcore takes it: the angle in radians. The one place degrees become radians.
+fn leave_ops(leave: LoftLeave) -> OpsLeave {
+    OpsLeave { angle: leave.angle.to_radians(), strength: leave.strength }
 }
 
-/// How a loft leaves its first section or arrives at its last, against the loft without it:
-/// the direction it leaves in turned by `angle` (degrees, within 85 either way; positive from
-/// the section plane's normal towards the section's outward normal) and its strength scaled by
-/// `strength` (above 0, below 3). The default, angle 0 and strength 1, is the loft as without it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LoftLeave {
-    pub angle: f64,
-    pub strength: f64,
-}
-
-impl Default for LoftLeave {
-    fn default() -> Self {
-        Self { angle: 0.0, strength: 1.0 }
-    }
-}
-
-impl LoftLeave {
-    /// The most an end's angle turns, either way (degrees).
-    pub const MOST_ANGLE: f64 = 85.0;
-    /// An end's strength is below this (and above 0).
-    pub const STRENGTH_BELOW: f64 = 3.0;
-
-    /// Whether it leaves as the loft without it does: angle 0 and strength 1.
-    pub fn is_default(&self) -> bool {
-        self.angle == 0.0 && self.strength == 1.0
-    }
-
-    /// Whether its numbers are in range: a finite angle within [`Self::MOST_ANGLE`] either way,
-    /// a strength above 0 and below [`Self::STRENGTH_BELOW`].
-    pub fn in_range(&self) -> bool {
-        self.angle.is_finite()
-            && self.angle.abs() <= Self::MOST_ANGLE
-            && self.strength.is_finite()
-            && self.strength > 0.0
-            && self.strength < Self::STRENGTH_BELOW
-    }
-
-    /// As solidcore takes it: the angle in radians. The one place degrees become radians.
-    fn ops(self) -> OpsLeave {
-        OpsLeave { angle: self.angle.to_radians(), strength: self.strength }
-    }
-}
-
-/// A loft's shape control: its connectors, each one point on every section in the order the
-/// sections are given, how it leaves its first and arrives at its last section given, and how
-/// smoothly it meets each end section's extrusion (`continuity`, `g0` at both ends: as without
-/// it).
-#[derive(Clone, Debug, PartialEq)]
-pub struct LoftShape {
-    pub connectors: Vec<Vec<LoftPoint>>,
-    pub leave: [LoftLeave; 2],
-    pub continuity: [Continuity; 2],
-    /// The draft (radians) each end above `g0` leaves along: 0 square to the section's plane,
-    /// otherwise along the section's extrusion drafted by it, outward from its inside when
-    /// positive (a body's drafted walls, where the section is its face).
-    pub draft: [f64; 2],
-}
-
-impl Default for LoftShape {
-    fn default() -> Self {
-        Self { connectors: Vec::new(), leave: [LoftLeave::default(); 2], continuity: [Continuity::G0; 2], draft: [0.0; 2] }
-    }
-}
-
-impl LoftShape {
-    /// Whether it changes nothing: no connector, both ends at their default and at `g0`.
-    pub fn is_plain(&self) -> bool {
-        self.connectors.is_empty() && self.leaves_default() && self.free_ends()
-    }
-
-    /// Whether both ends only pass through their sections (`g0`).
-    pub fn free_ends(&self) -> bool {
-        self.continuity == [Continuity::G0; 2]
-    }
-
-    /// The ends' continuity as solidcore takes it, in the order the loft is built (as
-    /// [`Self::leaves`]): `g0` free, `g1` to `g3` square to the section's plane (or along its
-    /// extrusion drafted by [`Self::draft`]) with that many derivatives across it, at the
-    /// straight row's speed. Refused past `g3`, and beside an end
-    /// angle or strength or connectors, which measure against the free loft.
-    pub(crate) fn ends(&self, reversed: bool) -> Result<[OpsEnd; 2]> {
-        let mut ends = [OpsEnd::Free; 2];
-        for ((end, g), angle) in ends.iter_mut().zip(self.continuity).zip(self.draft) {
-            let g = crate::continuity_order::built_by(g, Construction::LoftEnds)?;
-            if g != Continuity::G0 {
-                *end = if angle == 0.0 {
-                    OpsEnd::Square { weight: 1.0, order: g.order() }
-                } else {
-                    OpsEnd::Drafted { angle, weight: 1.0, order: g.order() }
-                };
-            }
+/// A loft's ends' continuity as solidcore takes it, in the order the loft is built (as
+/// [`leaves`]): `g0` free, `g1` to `g3` square to the section's plane (or along its extrusion
+/// drafted by the shape's `draft`) with that many derivatives across it, at the straight row's
+/// speed. Refused past `g3`, and beside an end angle or strength or connectors, which measure
+/// against the free loft.
+pub(crate) fn ends(shape: &LoftShape, reversed: bool) -> Result<[OpsEnd; 2]> {
+    let mut ends = [OpsEnd::Free; 2];
+    for ((end, g), angle) in ends.iter_mut().zip(shape.continuity).zip(shape.draft) {
+        let g = crate::continuity_order::built_by(g, Construction::LoftEnds)?;
+        if g != Continuity::G0 {
+            *end = if angle == 0.0 {
+                OpsEnd::Square { weight: 1.0, order: g.order() }
+            } else {
+                OpsEnd::Drafted { angle, weight: 1.0, order: g.order() }
+            };
         }
-        if !self.free_ends() {
-            if !self.leaves_default() {
-                return Err(KernelError::Invalid(
-                    "an end angle or strength needs both ends of the loft at g0: set the continuity to g0, or set both ends back to angle 0 and strength 1"
-                        .into(),
-                ));
-            }
-            if !self.connectors.is_empty() {
-                return Err(KernelError::Invalid("not supported yet: loft connectors on a loft whose ends are above g0".into()));
-            }
-        }
-        let [a, b] = ends;
-        Ok(if reversed { [b, a] } else { [a, b] })
     }
-
-    /// Whether both ends leave as the loft without them does.
-    pub fn leaves_default(&self) -> bool {
-        self.leave.iter().all(LoftLeave::is_default)
-    }
-
-    /// The ends as solidcore takes them, in the order the loft is built: the last section given
-    /// first when the loft is built `reversed`. Each end's numbers are checked first, so a
-    /// refusal names the end as the app gave it.
-    pub(crate) fn leaves(&self, reversed: bool) -> Result<[OpsLeave; 2]> {
-        for (end, leave) in self.leave.iter().enumerate() {
-            if !leave.in_range() {
-                let which = if end == 0 { "first" } else { "last" };
-                return Err(KernelError::Invalid(format!(
-                    "the loft's {which} section takes an angle within 85 degrees either way and a strength above 0 and below 3"
-                )));
-            }
-        }
-        let [a, b] = self.leave;
-        Ok(if reversed { [b.ops(), a.ops()] } else { [a.ops(), b.ops()] })
-    }
-
-    /// The refusal of end angles and strengths, and of ends above `g0`, on a loft that follows
-    /// guide rails.
-    pub(crate) fn refuse_leave_with_rails(&self, rails: usize) -> Result<()> {
-        if rails > 0 && !self.leaves_default() {
+    if !shape.free_ends() {
+        if !shape.leaves_default() {
             return Err(KernelError::Invalid(
-                "a loft that follows guide rails takes no end angle or strength: remove the rails, or set both ends back to angle 0 and strength 1"
+                "an end angle or strength needs both ends of the loft at g0: set the continuity to g0, or set both ends back to angle 0 and strength 1"
                     .into(),
             ));
         }
-        if rails > 0 && !self.free_ends() {
-            return Err(KernelError::Invalid("not supported yet: guide rails on a loft whose ends are above g0".into()));
-        }
-        Ok(())
-    }
-}
-
-/// What a loft with no end condition does at a point of its first or last section (#16528): what
-/// an end's angle and strength act on there.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LoftEndFrame {
-    /// The point, on the loft.
-    pub foot: Vec3,
-    /// The unit direction the loft leaves the section in, into the loft.
-    pub leaving: Vec3,
-    /// The length of the loft's derivative across the sections there, the parameter across them
-    /// running from 0 to 1.
-    pub speed: f64,
-    /// The section's unit tangent there.
-    pub tangent: Vec3,
-    /// The section plane's unit normal towards the loft; `None` where the section does not lie
-    /// in a plane.
-    pub normal: Option<Vec3>,
-    /// The section's unit outward normal in its plane there (the side a positive angle turns
-    /// to); `None` with `normal`.
-    pub outward: Option<Vec3>,
-}
-
-impl LoftEndFrame {
-    /// solidcore's frame as the kernel's.
-    pub(crate) fn of(f: solidcore_ops::sweep::LoftEndFrame) -> Self {
-        LoftEndFrame {
-            foot: Vec3::from(f.foot),
-            leaving: Vec3::from(f.leaving),
-            speed: f.speed,
-            tangent: Vec3::from(f.tangent),
-            normal: f.normal.map(Vec3::from),
-            outward: f.outward.map(Vec3::from),
+        if !shape.connectors.is_empty() {
+            return Err(KernelError::Invalid("not supported yet: loft connectors on a loft whose ends are above g0".into()));
         }
     }
+    let [a, b] = ends;
+    Ok(if reversed { [b, a] } else { [a, b] })
+}
 
-    /// The frames of the ends of a loft built `reversed` (its last section given first), in the
-    /// order the sections are given.
-    pub(crate) fn given(frames: [LoftEndFrame; 2], reversed: bool) -> [LoftEndFrame; 2] {
-        let [a, b] = frames;
-        if reversed { [b, a] } else { [a, b] }
+/// A loft's ends as solidcore takes them, in the order the loft is built: the last section given
+/// first when the loft is built `reversed`. Each end's numbers are checked first, so a refusal
+/// names the end as the app gave it.
+pub(crate) fn leaves(shape: &LoftShape, reversed: bool) -> Result<[OpsLeave; 2]> {
+    for (end, leave) in shape.leave.iter().enumerate() {
+        if !leave.in_range() {
+            let which = if end == 0 { "first" } else { "last" };
+            return Err(KernelError::Invalid(format!(
+                "the loft's {which} section takes an angle within 85 degrees either way and a strength above 0 and below 3"
+            )));
+        }
+    }
+    let [a, b] = shape.leave;
+    Ok(if reversed { [leave_ops(b), leave_ops(a)] } else { [leave_ops(a), leave_ops(b)] })
+}
+
+/// The refusal of end angles and strengths, and of ends above `g0`, on a loft that follows guide
+/// rails.
+pub(crate) fn refuse_leave_with_rails(shape: &LoftShape, rails: usize) -> Result<()> {
+    if rails > 0 && !shape.leaves_default() {
+        return Err(KernelError::Invalid(
+            "a loft that follows guide rails takes no end angle or strength: remove the rails, or set both ends back to angle 0 and strength 1"
+                .into(),
+        ));
+    }
+    if rails > 0 && !shape.free_ends() {
+        return Err(KernelError::Invalid("not supported yet: guide rails on a loft whose ends are above g0".into()));
+    }
+    Ok(())
+}
+
+/// solidcore's end frame as the kernel's.
+pub(crate) fn end_frame(f: solidcore_ops::sweep::LoftEndFrame) -> LoftEndFrame {
+    LoftEndFrame {
+        foot: Vec3::from(f.foot),
+        leaving: Vec3::from(f.leaving),
+        speed: f.speed,
+        tangent: Vec3::from(f.tangent),
+        normal: f.normal.map(Vec3::from),
+        outward: f.outward.map(Vec3::from),
     }
 }
 
-/// A connector the loft shows: one given (its place in the list), or a pair of vertices the
-/// matching found by itself (`None`), with its point on every section in the order given.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LoftShown {
-    pub connector: Option<usize>,
-    pub points: Vec<LoftPoint>,
+/// The frames of the ends of a loft built `reversed` (its last section given first), in the
+/// order the sections are given.
+pub(crate) fn frames_given(frames: [LoftEndFrame; 2], reversed: bool) -> [LoftEndFrame; 2] {
+    let [a, b] = frames;
+    if reversed { [b, a] } else { [a, b] }
 }
 
 /// What turns a loft's matching, on the sections as given, in the order given: connectors and
@@ -379,20 +265,7 @@ pub fn loft_outline_place(points: &[Vec3], lengths: &[f64], point: Vec3) -> f64 
     solidcore_ops::sweep::loft_outline_place(&given, lengths, point.into())
 }
 
-/// What a loft end's arrows are drawn from: their foot, the other end's foot, the kernel's frame
-/// there ([`LoftEndFrame`]; each part `None` where it gives none), and the section's outline with
-/// its [`loft_outline_lengths`].
-#[derive(Clone, Copy, Debug)]
-pub struct LoftArrowsGiven<'a> {
-    pub foot: Vec3,
-    pub other: Option<Vec3>,
-    pub leaving: Option<Vec3>,
-    pub normal: Option<Vec3>,
-    pub tangent: Option<Vec3>,
-    pub outward: Option<Vec3>,
-    pub outline: &'a [Vec3],
-    pub lengths: &'a [f64],
-}
+pub use solidcraft_kernel_api::op_values::LoftArrowsGiven;
 
 /// The directions a loft end's arrows stand in: the unit direction of the strength arrow at
 /// angle 0, and the unit direction square to it a positive angle turns it towards (`None` where

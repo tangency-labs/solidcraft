@@ -448,7 +448,7 @@ fn sheet_sketch_strokes_keep_fit_periodic_and_quintic_splines_exact() {
 }
 
 #[test]
-fn sheet_sketch_strokes_omit_construction_and_refuse_centerlines_by_name() {
+fn sheet_sketch_strokes_omit_construction_and_name_invalid_centerlines() {
     let (mut s, owner, id) = stroke_editor();
     run(&mut s, "sketch.line", json!({"points":[[10,10],[30,10]],"infer":false}));
     let mut solved = s.doc.solve_sheet_sketch(owner, id).unwrap();
@@ -460,10 +460,14 @@ fn sheet_sketch_strokes_omit_construction_and_refuse_centerlines_by_name() {
     solved.sketch.curves[0].construction = true;
     solved.sketch.curves[0].infinite = true;
     assert!(sketch::paper_group(&solved, 0.5).unwrap().items.is_empty());
-    for construction in [false, true] {
-        solved.sketch.curves[0].infinite = false;
+    solved.sketch.curves[0].infinite = false;
+    assert!(sketch::paper_group(&solved, 0.5).unwrap().items.is_empty());
+    for construction in [true, false] {
         solved.sketch.curves[0].construction = construction;
         solved.sketch.curves[0].centerline = true;
+        if !construction {
+            solved.sketch.curves[0].kind = solidcraft_sketch::CurveKind::Circle { c: 1, r: 10.0 };
+        }
         let why = sketch::paper_group(&solved, 0.5).unwrap_err().to_string();
         assert!(
             why.contains(&ids::encode(owner)) && why.contains(&ids::encode(solved.sheet)) && why.contains(&ids::encode(id)) && why.contains(&curve),
@@ -3774,6 +3778,37 @@ fn todays_sheets_paint_every_kind_in_the_same_order() {
     let block = built.scene.groups.last().unwrap();
     assert!(views.iter().all(|view| pictures(group_of(&built.scene, *view)) > 0) && pictures(block) == 1, "pictures inside their groups");
     assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built.scene));
+}
+
+/// Each placement is picked within its saved rectangle. Overlap follows the shared hit rule:
+/// the smaller box wins, then the image painted last, even when both use the same file.
+#[test]
+fn sheet_image_hits_follow_the_placement_rectangle_and_paint_order() {
+    let (mut s, sheet, _) = front_and_top();
+    let folder = crate::tests::Folder::new("pick-sheet-images");
+    let file = folder.path("red-blue.png");
+    std::fs::write(&file, crate::drawing_pictures::tests::red_blue()).unwrap();
+    let mut add =
+        |rect: [i32; 4]| id_in(run(&mut s, "drawing.image.add", json!({"sheet": ids::encode(sheet), "file": file, "rect_mm": rect})), "image");
+    let big = add([30, 50, 90, 90]);
+    let first = add([40, 60, 65, 75]);
+    let second = add([40, 60, 65, 75]);
+    let built = built(&s, sheet);
+    let cached = settled(&mut s, sheet);
+    assert_eq!(&*cached.objects, built.objects.as_slice());
+    let painted: Vec<_> = built.scene.groups.iter().filter(|group| group.kind == ObjectKind::SheetImage).map(|g| g.object).collect();
+    let objects: Vec<_> = built.objects.iter().filter(|object| object.kind == ObjectKind::SheetImage).collect();
+    assert_eq!(objects.iter().map(|one| one.object).collect::<Vec<_>>(), painted);
+    assert_eq!(objects.len(), 3);
+    for one in objects {
+        let expected = if one.object == big { ([30., 50.], [90., 90.]) } else { ([40., 60.], [65., 75.]) };
+        assert_eq!(one.bounds_mm, Aabb2 { min: Vec2::from(expected.0), max: Vec2::from(expected.1) });
+    }
+    let top = *painted.iter().rev().find(|id| **id == first || **id == second).unwrap();
+    let pick = |x, y| hit(&built.objects, Vec2::new(x, y), 0.0).map(|object| object.object);
+    assert_eq!(pick(41.0, 61.0), Some(top));
+    assert_eq!(pick(35.0, 55.0), Some(big));
+    assert_eq!(pick(29.0, 55.0), None);
 }
 
 /// Groups paint by their band, not by when they join (#4890): a sheet's note that joins before a
@@ -8607,23 +8642,60 @@ fn sheet_spline_handles_are_retained_and_bounded() {
 }
 
 #[test]
-fn sheet_centerline_refusal_preserves_exportable_strokes_and_history() {
+fn sheet_centerline_survives_reopen_undo_redo_and_export() {
     let (mut s, owner, id) = stroke_editor();
-    let line = run(&mut s, "sketch.line", json!({"points":[[10,10],[30,10]],"infer":false}))["curves"][0].clone();
-    let original = sketch::paper_group(&s.doc.solve_sheet_sketch(owner, id).unwrap(), 0.5).unwrap();
-    let before = s.doc.clone();
-    let history = (s.undo.len(), s.redo.len(), s.evaluations);
-    for params in [json!({"curves":[line],"value":true}), json!({"curves":[line]})] {
-        let why = s.execute("sketch.centerline", &params).unwrap_err().to_string();
-        assert!(why.contains("centerline"), "{why}");
-        assert!(Arc::ptr_eq(&before, &s.doc));
-        assert_eq!((s.undo.len(), s.redo.len(), s.evaluations), history);
-        let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-        let group = sketch::paper_group(&reopened.solve_sheet_sketch(owner, id).unwrap(), 0.5).unwrap();
-        assert_eq!(group, original);
-        let scene = Scene::new(Vec2::new(420.0, 297.0), vec![group]);
-        let svg = solidcraft_io::paper::paper_svg(&scene.prepare().unwrap(), &NoPictures, DEFAULT_DPI).unwrap().0;
-        assert!(String::from_utf8(svg).unwrap().contains("data-kind=\"sketch\""));
+    let line = run(&mut s, "sketch.line", json!({"points":[[50,50],[150,50]],"infer":false}))["curves"][0].clone();
+    let strokes = |s: &Session| sketch::paper_group(&s.doc.solve_sheet_sketch(owner, id).unwrap(), 0.5).unwrap();
+    let original = strokes(&s);
+    let history = (s.undo.len(), s.evaluations);
+    run(&mut s, "sketch.centerline", json!({"curves":[line],"value":true}));
+    assert_eq!((s.undo.len(), s.evaluations), (history.0 + 1, history.1));
+    let centerline = strokes(&s);
+    assert!(matches!(centerline.items.as_slice(), [Item::Stroke { pattern: Some(_), .. }]));
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(sketch::paper_group(&reopened.solve_sheet_sketch(owner, id).unwrap(), 0.5).unwrap(), centerline);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(strokes(&s), original);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(strokes(&s), centerline);
+    run(&mut s, "sketch.centerline", json!({"curves":[line]}));
+    assert_eq!(strokes(&s), original);
+    run(&mut s, "sketch.centerline", json!({"curves":[line],"value":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sheet = s.doc.solve_sheet_sketch(owner, id).unwrap().sheet;
+    run(&mut s, "drawing.sheet.set", json!({"sheet":ids::encode(sheet),"line_group":"0.7"}));
+    let shown = settled(&mut s, sheet);
+    assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene));
+    let group = cached_sketch_group(&shown.scene, id);
+    let [Item::Stroke { width_mm, pattern: Some(dashes), .. }] = group.items.as_slice() else { panic!("{group:?}") };
+    assert_eq!(*width_mm, 0.35);
+    assert_eq!(dashes.lengths_mm, [24.0 * 0.35, 3.0 * 0.35, 0.5 * 0.35, 3.0 * 0.35]);
+    let export = run(&mut s, "drawing.export", json!({"sheet": ids::encode(sheet)}));
+    let svg = export["svg"].as_str().unwrap();
+    let sketch = svg.split_once("data-kind=\"sketch\"").unwrap().1.split_once("</g>").unwrap().0;
+    assert!(sketch.contains("stroke-dasharray="), "{sketch}");
+}
+
+#[test]
+fn sheet_centerline_in_a_scaled_view_centers_the_pattern_in_paper_mm() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let made = run(&mut s, "drawing.sketch.create", json!({"owner":ids::encode(front)}));
+    let id = ids::decode(made["sketch"].as_str().unwrap()).unwrap();
+    let line = run(&mut s, "sketch.line", json!({"points":[[0,0],[50,0]],"infer":false}))["curves"][0].clone();
+    run(&mut s, "sketch.centerline", json!({"curves":[line],"value":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "drawing.view.edit", json!({"view":ids::encode(front),"set":{"line_group":"0.5"}}));
+    for (scale, length) in [("1:4", 12.5), ("1:1", 50.0)] {
+        run(&mut s, "drawing.view.edit", json!({"view":ids::encode(front),"set":{"scale":scale}}));
+        let shown = settled(&mut s, sheet);
+        assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene));
+        let group = cached_sketch_group(&shown.scene, id);
+        let [Item::Stroke { path, width_mm, pattern: Some(dashes), .. }] = group.items.as_slice() else { panic!("{group:?}") };
+        assert!((path[0].length() - length).abs() < 1e-9);
+        assert_eq!(*width_mm, 0.25);
+        assert_eq!(dashes.lengths_mm, [6.0, 0.75, 0.125, 0.75]);
+        let middle = (dashes.phase_mm + length / 2.0).rem_euclid(7.625);
+        assert!((middle - 3.0).abs() < 1e-9, "{scale}: {middle}");
     }
 }
 

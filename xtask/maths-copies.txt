@@ -17,7 +17,6 @@ crates/engine/src/cmd/component_matrix.rs:orthonormal named like cad-geom/src/ve
 crates/engine/src/cmd/face.rs:circumcircle named like cad-geom/src/constraint.rs:circumcenter
 crates/engine/src/cmd/mass_properties.rs:det3 named like cad-geom/src/vector.rs:triple_product
 crates/engine/src/cmd/sketch.rs:circumcircle named like cad-geom/src/constraint.rs:circumcenter
-crates/engine/src/cmd/sketch_inspect.rs:closest_on_triangle named like cad-geom/src/simplify/nearest.rs:closest_on_triangle
 crates/feature-frames/src/prism_member.rs:line_line_closest_point named like solidcore-kernel/src/geom/geom_utility/p1.rs:line_line_closest_point
 crates/feature-frames/src/prism_member.rs:line_plane_intersect named like solidcore-ops/src/measure.rs:line_plane_point
 crates/feature-holes/src/bore_copies.rs:angle_between named like cad-geom/src/vector.rs:angle_between

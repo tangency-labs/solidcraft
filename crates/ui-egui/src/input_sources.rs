@@ -842,7 +842,7 @@ mod tests {
                 let ctx = egui::Context::default();
                 let press = Event::PointerButton { pos: P, button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
                 ctx.begin_pass(egui::RawInput { events: vec![press.clone()], ..Default::default() });
-                let _ = ctx.end_pass();
+                ctx.end_pass().textures_delta.clear();
                 let mirrored = vec![press, events[0].clone()];
                 let mut raw = egui::RawInput { events: mirrored.clone(), ..Default::default() };
                 crate::window_chrome::release_stale_input_with_tracked_buttons_and_pen_touches(&ctx, &mut raw, &before);

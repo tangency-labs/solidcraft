@@ -287,6 +287,18 @@ pub fn save_waits(pending: &[(String, String)], name: &str) -> Option<String> {
     renaming(pending, name).then(|| format!("{name} is being renamed: save again in a moment"))
 }
 
+/// Why the stored file `from` can't be renamed to `to`, if the new extension would change what
+/// it is read as: a design keeps a design's extension and a drawing a drawing's, as the desktop
+/// library's rename requires. Other files take any name.
+pub fn rename_kind_refusal(from: &str, to: &str) -> Option<String> {
+    use solidcraft_engine::io;
+    if io::is_design_path(from) && !io::is_design_path(to) {
+        let extensions = io::DESIGN_EXTS.iter().copied().chain(["json"]).map(|ext| format!(".{ext}")).collect::<Vec<_>>().join(", ");
+        return Some(format!("keep a design's extension ({extensions})"));
+    }
+    (io::is_drawing_path(from) && !io::is_drawing_path(to)).then(|| format!("keep a drawing's extension (.{})", io::DRAWING_EXT))
+}
+
 #[cfg(target_arch = "wasm32")]
 pub use web::*;
 
@@ -742,6 +754,21 @@ mod tests {
         assert_eq!(same_file_repeats(&recent, same), [("/disk/b/Flute key.sc".to_string(), "/disk/a/Flute key.sc".to_string())]);
         // Nothing is one file when the handles say no.
         assert!(same_file_repeats(&recent, |_, _| false).is_empty());
+    }
+
+    /// A design renamed to `part.step` or `part.scdwg` no longer opens: it is read as what its
+    /// new name says.
+    #[test]
+    fn a_renamed_design_or_drawing_keeps_its_kind() {
+        for to in ["part.step", "part.STL", "part.dxf", "part.scdwg", "part v2", "part v1.2"] {
+            assert!(rename_kind_refusal("part.sc", to).is_some(), "a design is not renamed to {to}");
+        }
+        for to in ["other.sc", "OTHER.SC", "other.scprt", "other.scasm", "other.solidcraft", "other.json"] {
+            assert_eq!(rename_kind_refusal("part.sc", to), None, "{to} is a design's name");
+        }
+        assert!(rename_kind_refusal("plate.scdwg", "plate.sc").is_some(), "a drawing is not renamed to a design");
+        assert_eq!(rename_kind_refusal("plate.scdwg", "sheet.scdwg"), None);
+        assert_eq!(rename_kind_refusal("notes.txt", "notes"), None, "other files take any name");
     }
 
     #[test]

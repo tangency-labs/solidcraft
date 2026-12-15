@@ -609,6 +609,76 @@ fn rect_at(s: &mut Session, name: &str, z: f64, rect: [[f64; 2]; 2]) {
     run(s, "sketch.finish", json!({}));
 }
 
+fn project_rectangle(s: &mut Session) {
+    run(
+        s,
+        "sketch.project",
+        json!({"refs":[
+            {"sketch":"BaseSketch","curve":"l1"},{"sketch":"BaseSketch","curve":"l2"},
+            {"sketch":"BaseSketch","curve":"l3"},{"sketch":"BaseSketch","curve":"l4"}
+        ]}),
+    );
+}
+
+/// The default join still fills the centre, but tells the caller how to pick the rim (#32645).
+#[test]
+fn a_default_join_explains_the_offset_inside_a_projected_outline() {
+    for (project, pick_rim, expected) in [(true, false, 49_072.0), (true, true, 42_928.0), (false, false, 42_928.0)] {
+        let mut s = Session::default();
+        let rectangle = json!({"center":[0,0],"corner":[40,25]});
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"BaseSketch"}));
+        run(&mut s, "sketch.rectangle.center", rectangle.clone());
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance":"10 mm","body_name":"Bracket"}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","offset":"10 mm","name":"RimSketch"}));
+        if project {
+            project_rectangle(&mut s);
+        } else {
+            run(&mut s, "sketch.rectangle.center", rectangle);
+        }
+        run(&mut s, "sketch.offset", json!({"curves":["l1","l2","l3","l4"],"distance":"4 mm","side":[0,0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = json!({"sketch":"RimSketch","distance":"3 mm","operation":"join"});
+        if pick_rim {
+            params["profiles"] = json!([{"point":[38,0]}]);
+        }
+        let reply = s.execute("solid.extrude", &params).unwrap();
+        let actual = volume_of(&s, "Bracket");
+        assert!((actual - expected).abs() < 1e-6, "project={project}, pick_rim={pick_rim}: {actual}");
+        if project && !pick_rim {
+            let warning = reply["warning"].as_str().unwrap();
+            assert!(warning.contains("projected outline") && warning.contains("profiles") && warning.contains("point"), "{warning}");
+        } else {
+            assert!(reply["warning"].is_null(), "{reply}");
+        }
+        if pick_rim {
+            let mut edit =
+                json!({"feature":reply["feature"],"command":"solid.extrude","params":{"sketch":"RimSketch","distance":"3 mm","operation":"join"}});
+            let centre = s.execute("timeline.redefine", &edit).unwrap();
+            assert!(centre["warning"].as_str().is_some_and(|w| w.contains("projected outline")), "{centre}");
+            assert!((volume_of(&s, "Bracket") - 49_072.0).abs() < 1e-6);
+            edit["params"] = params;
+            let rim = s.execute("timeline.redefine", &edit).unwrap();
+            assert!(rim["warning"].is_null(), "{rim}");
+            assert!((volume_of(&s, "Bracket") - 42_928.0).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn a_default_join_ignores_a_disjoint_projected_outline() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":80,"width":50,"height":10,"corner":[-40,-25,0],"body_name":"Bracket"}));
+    rect_at(&mut s, "BaseSketch", 0.0, [[-30.0, -10.0], [-10.0, 10.0]]);
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":"10 mm","name":"Pad"}));
+    project_rectangle(&mut s);
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,-10],"p1":[30,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let reply = s.execute("solid.extrude", &json!({"sketch":"Pad","distance":3,"operation":"join"})).unwrap();
+    assert!(reply["warning"].is_null(), "{reply}");
+    assert!((volume_of(&s, "Bracket") - 41_200.0).abs() < 1e-6);
+}
+
 #[test]
 fn extrude_to_next_ends_at_the_first_face_in_its_way() {
     let mut s = Session::default();

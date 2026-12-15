@@ -1263,3 +1263,43 @@ fn a_body_or_a_curved_face_measures_to_the_datum_plane_not_to_its_origin() {
     let (d, r) = to(&mut s, body("Split"), "XY");
     assert!((d - 8.0).abs() < 1e-6 && (at(&r, "from").z + 8.0).abs() < 1e-6, "{r}");
 }
+
+/// The greatest distance to a datum plane is the height of the item's farthest point off it, not
+/// the way to where the plane is drawn (its origin).
+#[test]
+fn the_farthest_distance_to_a_datum_plane_is_the_height_above_it() {
+    let mut s = Session::default();
+    let cube = |s: &mut Session, name: &str, z: f64| {
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 40, z], "operation": "new", "body_name": name}));
+    };
+    cube(&mut s, "Above", 5.0);
+    cube(&mut s, "Below", -18.0);
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [90, -40, 20], "operation": "new", "body_name": "Turned"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Turned"], "axis": [1, 0, 0], "angle": "17.3 deg"}));
+    run(&mut s, "solid.cylinder", json!({"base": [-30, 40, 10], "radius": 3, "height": 10, "operation": "new", "body_name": "Pin"}));
+    let measure = |s: &mut Session, a: Value, b: Value| run(s, "inspect.measure", json!({"items": [a, b]}));
+    let body = |name: &str| json!({"type": "body", "name": name});
+    let plane = |name: &str| json!({"type": "plane", "name": name});
+    let at = |r: &Value, key: &str| {
+        let k = |i: usize| r[key][i].as_f64().unwrap_or(f64::NAN);
+        Vec3::new(k(0), k(1), k(2))
+    };
+    let max = |r: &Value| r["max"].as_f64().unwrap_or(f64::NAN);
+    let (sin, cos) = 17.3_f64.to_radians().det_sin_cos();
+    for (name, on, want) in [("Above", "XY", 15.0), ("Below", "XY", 18.0), ("Turned", "XY", 20.0 * cos - 40.0 * sin + 5.0), ("Pin", "XZ", 43.0)] {
+        let r = measure(&mut s, body(name), plane(on));
+        assert!((max(&r) - want).abs() < 1e-6, "{name}: {r}");
+        // Both ends are on their items: one on the plane, straight below or above the other.
+        let (from, to) = (at(&r, "max_from"), at(&r, "max_to"));
+        assert!((from.dist(to) - want).abs() < 1e-6, "{name}: {r}");
+        assert!(if on == "XY" { to.z.abs() < 1e-9 } else { to.y.abs() < 1e-9 }, "{name}: {r}");
+        // The plane named first reads the same, its end first.
+        let back = measure(&mut s, plane(on), body(name));
+        assert!((max(&back) - want).abs() < 1e-6 && at(&back, "max_to").dist(from) < 1e-6, "{name}: {back}");
+    }
+    // A face and a corner against the plane, read the same way.
+    let r = measure(&mut s, json!({"type": "face", "body": "Pin", "point": [-27, 40, 15]}), plane("XZ"));
+    assert!((max(&r) - 43.0).abs() < 0.1, "{r}");
+    let r = measure(&mut s, json!({"type": "vertex", "body": "Above", "point": [40, 50, 15]}), plane("XY"));
+    assert!((max(&r) - 15.0).abs() < 1e-9, "{r}");
+}

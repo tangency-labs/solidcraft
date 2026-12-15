@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import sys
+from contextlib import closing
 
 from ._daemon import Remote, daemon_running, serve, session_file
 
@@ -39,7 +40,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if op == "stop":
         if daemon_running():
-            Remote().stop()
+            with closing(Remote()) as remote:
+                remote.stop()
         return 0
     if op == "status":
         up = daemon_running()

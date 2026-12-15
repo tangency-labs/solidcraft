@@ -1,1 +1,0 @@
-sketch: a plane's trim of a surface intersection at zero tolerance keeps only the stretches inside the domain, no longer the whole curve (#32305)

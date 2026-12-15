@@ -1,1 +1,0 @@
-offset: Move/Offset Faces putting back a round or chamfer that is trimmed at its creases takes off whole the faces it cuts and rolls past, no longer refused when one of them reaches past the box of its edges (#32370)

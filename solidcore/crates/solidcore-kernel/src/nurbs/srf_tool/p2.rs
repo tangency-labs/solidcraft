@@ -38,6 +38,8 @@
 //!   [`SolidError::InvalidInput`]. `N_SrfRemoveOneKnot`'s guard `off > last + 1`
 //!   (an error flag without an error number) also returns `InvalidInput`.
 
+use std::borrow::Cow;
+
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};
 use crate::math::max2;
 use crate::nurbs::basis_basic::find_global_max;
@@ -66,7 +68,7 @@ pub struct KnotRemoval {
 }
 
 /// `w[j][i]` from `w[i][j]` (rows of the u direction).
-fn transpose(w: &Net) -> Net {
+fn transpose(w: &[Vec<CPoint>]) -> Net {
     let cols = w.first().map_or(0, Vec::len);
     (0..cols)
         .map(|j| w.iter().filter_map(|row| row.get(j).copied()).collect())
@@ -166,10 +168,11 @@ pub(crate) fn remove_knot_conditional_with_status(
         nt = mlt;
     }
 
-    // Rows in the removal direction, their highest index, degree and knots.
+    // Rows in the removal direction, their highest index, degree and knots (the
+    // removal changes them in place: an owned copy).
     let (mut lines, hi, deg, mut kq, rk) = match dir {
         Direction::U => (transpose(&pw), n, p, up.to_vec(), r),
-        _ => (pw, m, q, vp.to_vec(), s),
+        _ => (pw.into_owned(), m, q, vp.to_vec(), s),
     };
     let a = p.max(q);
     let (removed, error) = remove_conditional_rows(
@@ -623,7 +626,7 @@ pub fn elevate_degree(sur: &Surface, t: usize, dir: Direction) -> Result<Surface
     } = Local::of(sur, OP)?;
 
     let (lines, hi, deg, kn, rk) = match dir {
-        Direction::U => (transpose(&pw), n, p, up, r),
+        Direction::U => (Cow::Owned(transpose(&pw)), n, p, up, r),
         Direction::V => (pw, m, q, vp, s),
         Direction::UV => return Err(SolidError::nurbs(OP, NurbsFailure::CallFailed)),
     };
@@ -643,7 +646,7 @@ pub fn elevate_degree(sur: &Surface, t: usize, dir: Direction) -> Result<Surface
 
     let (qlines, kq) = if t == 0 {
         // No elevation required: copy.
-        (lines, kn.to_vec())
+        (lines.into_owned(), kn.to_vec())
     } else {
         elevate_rows(
             &lines,
@@ -692,7 +695,7 @@ struct ElevateArgs {
 /// The elevation loop of `N_SrfElevateDegree` for one direction: the new rows
 /// (`hi + 1` points each) and knots from the old rows `pw[row][i]` and knots `up`.
 fn elevate_rows(
-    pw: &Net,
+    pw: &[Vec<CPoint>],
     args: ElevateArgs,
     up: &[f64],
     op: &'static str,

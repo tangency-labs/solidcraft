@@ -16,7 +16,7 @@ const UP: [f64; 3] = [0.0, 0.0, 1.0];
 
 /// What a body is: its record.
 fn record(b: &Body) -> Brep {
-    b.record().clone()
+    b.try_record().unwrap().clone()
 }
 
 /// A box from corner `a` to corner `b`.

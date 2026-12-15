@@ -321,6 +321,27 @@ fn couplings_refuse_what_they_cannot_couple() {
     assert_eq!(s.doc.assembly, before);
 }
 
+/// `ib: 0.7` was cut to value 0, and `joint.delete` with `link: 0.7` deleted motion link 0.
+#[test]
+fn a_fraction_is_not_the_index_of_a_value_or_a_link() {
+    let mut s = gear_train();
+    let before = s.doc.assembly.clone();
+    for (id, p, key) in [
+        ("joint.motion_link", json!({"a": "G1", "b": "G2", "ratio": 1, "link": 0, "ia": 0.5}), "ia"),
+        ("joint.motion_link", json!({"a": "G1", "b": "G2", "ratio": 1, "link": 0, "ib": 0.7}), "ib"),
+        ("joint.limits", json!({"joint": "G1", "index": 0.7, "min": 0, "max": 10}), "index"),
+        ("joint.delete", json!({"link": 0.7}), "link"),
+    ] {
+        let e = s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(&format!("`{key}` must be a whole number")), "{id} {p}: {e}");
+    }
+    assert_eq!(s.doc.assembly, before);
+    // A whole number written with a point is the same index.
+    run(&mut s, "joint.limits", json!({"joint": "G1", "index": 0.0, "min": 0, "max": 10}));
+    run(&mut s, "joint.delete", json!({"link": 1.0}));
+    assert_eq!(s.doc.assembly.links.len(), 1);
+}
+
 /// Gears of radii 10 and 20 on the grounded base, turned to 30° and 40° before they are coupled.
 fn meshed_at_30_and_40() -> Session {
     let mut s = Session::default();
@@ -549,4 +570,61 @@ fn a_joint_in_a_motion_link_keeps_the_values_the_link_ties() {
     run(&mut s, "joint.screw", json!({"joint": "Thread", "pitch": 2}));
     let e = refused(&mut s, "Thread", "revolute");
     assert!(e.contains("motion link 0 (screw) ties its distance to its other value, and a revolute joint has no distance"), "{e}");
+}
+
+/// G2 follows G1 through a gear: tracing or playing G2's own value moves nothing, and the reply
+/// said nothing about why.
+#[test]
+fn a_trace_or_study_of_a_linked_value_says_a_motion_link_sets_it() {
+    let mut s = gear_train();
+    let why = "G2's angle follows G1's angle through a motion link (gears)";
+    let r = run(&mut s, "motion.trace", json!({"occurrence": "G2", "point": [50, 0, 2.5], "joint": "G2", "from": 0, "to": 90, "samples": 3}));
+    assert_eq!(r["unmoved"][0]["reason"], why, "{r}");
+    run(&mut s, "motion.study", json!({"name": "Follower", "steps": 10, "keys": [{"joint": "G2", "points": [[0, 0], [10, 30]]}]}));
+    for p in [json!({"study": "Follower", "step": 10}), json!({"study": "Follower", "step": 10, "preview": true})] {
+        let r = run(&mut s, "motion.play", p);
+        assert_eq!((&r["moved"], &r["unmoved"][0]["reason"]), (&json!(false), &json!(why)), "{r}");
+    }
+    let r = run(&mut s, "motion.export", json!({"study": "Follower", "samples": 2}));
+    assert_eq!(r["unmoved"][0]["reason"], why, "{r}");
+    let e = s.execute("motion.trace.keep", &json!({"occurrence": "G2", "point": [50, 0, 2.5], "study": "Follower"})).unwrap_err().to_string();
+    assert!(e.contains(why), "{e}");
+    // A study that keys the driver too moves the follower: nothing is unmoved.
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "Both", "steps": 10, "keys": [{"joint": "G1", "points": [[0, 0], [10, 30]]}, {"joint": "G2", "points": [[0, 0], [10, 30]]}]}),
+    );
+    let r = run(&mut s, "motion.play", json!({"study": "Both", "step": 10}));
+    assert_eq!(r["moved"], true, "{r}");
+    assert!(r["unmoved"].as_array().is_none_or(Vec::is_empty), "{r}");
+}
+
+/// G1 turns G3 through G2: keying the two ends moves G3, though G2's angle is not keyed. Keying
+/// G2 and G3 without G1 moves neither, and both are said to stand still.
+#[test]
+fn a_study_keying_the_ends_of_a_gear_chain_moves_the_far_gear() {
+    let mut s = gear_train();
+    let keys =
+        |joints: &[&str]| json!({"steps": 10, "keys": joints.iter().map(|j| json!({"joint": j, "points": [[0, 0], [10, 30]]})).collect::<Vec<_>>()});
+    let mut study = |name: &str, joints: &[&str]| {
+        let mut k = keys(joints);
+        k["name"] = json!(name);
+        run(&mut s, "motion.study", k);
+    };
+    study("Ends", &["G1", "G3"]);
+    study("Followers", &["G2", "G3"]);
+    // Played for real the discs turn; the preview after it starts from that pose, so it shows no
+    // further move.
+    for (preview, turns) in [(false, true), (true, false)] {
+        let r = run(&mut s, "motion.play", json!({"study": "Ends", "step": 10, "preview": preview}));
+        assert_eq!(r["moved"], turns, "{r}");
+        assert!(r["unmoved"].as_array().is_none_or(Vec::is_empty), "{r}");
+    }
+    let r = run(&mut s, "motion.export", json!({"study": "Ends", "samples": 2}));
+    assert!(r["unmoved"].as_array().is_none_or(Vec::is_empty), "{r}");
+    let r = run(&mut s, "motion.play", json!({"study": "Followers", "step": 10}));
+    assert_eq!(r["moved"], false, "{r}");
+    let named: Vec<&str> = r["unmoved"].as_array().into_iter().flatten().filter_map(|u| u["name"].as_str()).collect();
+    assert_eq!(named, ["G2", "G3"], "{r}");
 }

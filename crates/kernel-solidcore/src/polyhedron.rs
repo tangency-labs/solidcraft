@@ -277,15 +277,17 @@ pub fn offset_tool(b: &Body, faces: Option<&[Vec3]>, distance: f64, round: Optio
 }
 
 /// Tilt the faces near `faces` by `angle` about their line on the neutral plane, so that they
-/// lean in (positive angle) going along `pull` (SMLib's draft).
+/// lean in (positive angle) going along `pull` (SMLib's draft). The lines `b`'s faces were split
+/// along on purpose stay on the result, as a shell's do.
 pub fn draft(b: &Body, faces: &[Vec3], neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "draft");
     b.require_brep("draft")?;
-    crate::offset_backend::draft(b, faces, neutral, pull, angle)
+    Ok(crate::offset_backend::draft(b, faces, neutral, pull, angle)?.inherit_split_lines(&[b]))
 }
 
 /// Move the faces at the given points along their outward normals by `distance` (negative: into
 /// the body), SMLib's offset of faces: the faces around them are extended or trimmed to meet them.
+/// The lines `b`'s faces were split along on purpose stay on the result, as a shell's do.
 pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "offset_faces");
     b.require_brep("offset faces")?;
@@ -294,5 +296,5 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     }
     let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
     let (moved, _) = crate::offset_backend::offset_faces(&healed, at, distance)?;
-    Ok(crate::record::after(moved, &healed, &crate::record::counts(&[b])))
+    Ok(crate::record::after(moved, &healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]))
 }

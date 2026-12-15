@@ -81,6 +81,49 @@ fn a_sheet_sets_its_own_line_group_or_follows_the_drawing() {
     }
 }
 
+/// A sheet sets a scale for its views, or `null` takes it away, each one undo step; the title block
+/// shows it, a view with its own scale keeps that, and one that followed the sheet keeps its size.
+#[test]
+fn a_sheet_sets_the_scale_its_views_follow() {
+    let (mut s, [front, ..]) = three_views();
+    let steps = s.undo.len();
+    let drawn = |s: &Session| s.drawing("test").unwrap().resolve_view(front).unwrap().scale.value.to_string();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "1:5"}));
+    assert_eq!(s.undo.len(), steps + 1);
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["sheets"][0]["scale"], "1:5");
+    assert_eq!((cells(&mut s)["scale"].0.as_str(), drawn(&s).as_str()), ("1:5", "1:2"), "the front view has its own");
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": null}}));
+    assert_eq!(drawn(&s), "1:5");
+    // At 20:1 the 100 mm block is far past the paper: the views it leaves outside are listed.
+    let large = run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "20:1"}));
+    assert!(large["outside"].as_array().is_some_and(|views| !views.is_empty()), "{large}");
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "1:10"}));
+    assert_eq!(drawn(&s), "1:10");
+    let steps = s.undo.len();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": null}));
+    assert_eq!((sheets(&s)[0].scale, s.undo.len()), (None, steps + 1));
+    assert_eq!((drawn(&s).as_str(), cells(&mut s)["scale"].0.as_str()), ("1:10", "1:10"), "nothing was resized");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.drawing("test").unwrap().view(front).unwrap().settings.scale.is_none(), "one undo brings both back");
+    assert_eq!(sheets(&s)[0].scale, Some("1:10".parse().unwrap()));
+    for bad in [json!("big"), json!(0), json!([]), json!("0:1"), json!("")] {
+        let why = refused(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": bad}));
+        assert!(why.contains("`drawing.sheet.set`: `scale`: "), "{bad}: {why}");
+    }
+}
+
+/// A new sheet takes the scale of the sheet it follows, unless told another or none.
+#[test]
+fn a_new_sheet_takes_the_scale_of_the_sheet_it_follows() {
+    let mut s = drawing_session();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "1:5"}));
+    run(&mut s, "drawing.sheet.add", json!({}));
+    run(&mut s, "drawing.sheet.add", json!({"scale": "2:1"}));
+    run(&mut s, "drawing.sheet.add", json!({"scale": null}));
+    let scales: Vec<Option<String>> = sheets(&s).iter().map(|sheet| sheet.scale.map(|scale| scale.to_string())).collect();
+    assert_eq!(scales, [Some("1:5".into()), Some("1:5".into()), Some("2:1".into()), None]);
+}
+
 /// A new sheet takes the line group of the sheet it follows, unless told another or none.
 #[test]
 fn a_new_sheet_takes_the_line_group_of_the_sheet_it_follows() {

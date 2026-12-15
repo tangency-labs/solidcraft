@@ -62,15 +62,53 @@
 //! bulge past each other. The witness lies off the band's middle on the side away from `g`:
 //! towards the sphere's centre from the cone, away from it from the sphere.
 //!
+//! **A plane crossing a plane at a small angle** ([`plane_strip_witness`], #32349). A plane
+//! face that crosses a plane face of the other operand along a line, and on one side of the
+//! crossing runs on within the intersection tolerance of it to an edge of its own (a block's
+//! side drafted until the top edge stops a hair inside a box's wall: the side crosses the wall
+//! `δ / sin θ` below the edge, the edge `δ` inside it), leaves a strip between the crossing and
+//! that edge, and the other operand's plane a strip beside it. The edge lies on the other
+//! face by the summed tolerances and is imprinted there, so each strip is bounded by two edges
+//! on the other face's boundary, and the radial sector at either, stepped off within the
+//! tolerance, reads past the strip's far edge to where the planes have crossed: the strips
+//! were kept, four faces met at the crossing line, and the merge refused. The distance to a
+//! plane is affine, so a plane face whose edges are lines lies between its vertices'
+//! distances from the other plane: where every vertex lies within the intersection tolerance
+//! of it, all on one side past the rounding (the crossing's vertices on it to the contact
+//! tolerance), and some edge of the face lies on it to the contact tolerance (the crossing),
+//! the whole face does. Its vertices' feet must fall within the other face's box, so that face
+//! is the one the strip lies along. Unlike two cylinders crossing, where each strip lies inside
+//! the other operand, the two strips here lie on opposite sides: the side is read from the
+//! vertices, and the witness lies a hundred intersection tolerances off a point of the strip
+//! on that side. That point is the crossing's middle stepped across it, in the face's plane,
+//! half the way to the nearest other edge of the face that line meets, so it lies in the face
+//! whatever its outline (the vertices' mean of a U-shaped face, notched where the other
+//! operand's face has a notch, lies over the notch, where the other operand has no material:
+//! #32502's review). The point must classify into the face and its foot into the other face,
+//! against their loops; a face whose point does not is left to the radial sector. The planes
+//! must cross: two parallel planes within the tolerance are the coincident case of
+//! docs/booleans.md §5, and so are two whose gap changes by no more than the intersection
+//! tolerance across both faces' box (the sine of their angle times its diagonal): they part
+//! nowhere either face reaches (two ribs' sides drawn at one angle from rounded points, 1.3e-7
+//! rad apart, which taken for strips lost the ring's rib side from a union). And the two faces
+//! must bound their bodies on the same side (outward normals within a quarter turn): each body
+//! then runs on into the other
+//! past the strip, as the block's top runs into the box. Two faces facing each other are two
+//! bodies touching along a sliver within the tolerance (two cubes, one turned a few degrees,
+//! whose faces stay within the tolerance across a strip), which stays a contact: their overlap
+//! is under the tolerance everywhere.
+//!
 //! | Rust | What |
 //! |------|------|
 //! | [`strip_witness`] | where a face is such a strip or band of a wall of the other operand, the point whose class it takes |
 //!
 //! Deviations: not upstream. Two cylinders only from outside each other (two bosses, two holes
 //! or a boss and a hole crossing by a hair, not one cylinder inside another); a cone only with a
-//! sphere centred on its axis, and only bands all round (not one a plane cuts through).
+//! sphere centred on its axis, and only bands all round (not one a plane cuts through); two
+//! planes only where every edge of the strip is a line.
 
-use crate::curve::curve::CurveKind;
+use crate::boolean::merge::p4::points_in_face;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::geom::tol::{contact_tol_3d, within_contact_tol, xsect_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
@@ -129,6 +167,9 @@ pub(crate) fn strip_witness(
     opposite: &Brep,
 ) -> Result<Option<Point3>> {
     if let Some(witness) = band_witness(k, source, f, opposite)? {
+        return Ok(Some(witness));
+    }
+    if let Some(witness) = plane_strip_witness(k, source, f, opposite)? {
         return Ok(Some(witness));
     }
     let Some(own) = cylinder(source, f)? else {
@@ -207,6 +248,190 @@ pub(crate) fn strip_witness(
         let step = (WITNESS_STEP * reach).min(0.5 * wall.radius);
         let middle = own.origin + (0.5 * (lo + hi)) * own.axis;
         return Ok(Some(middle + (own.radius + step) * towards));
+    }
+    Ok(None)
+}
+
+/// A plane face's plane: a point of it and its unit normal out of the material (the face
+/// use's orientation applied); `None` for a face on another surface or without a face use.
+///
+/// # Errors
+///
+/// Those of reading the face and its face use.
+fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
+    let Some(SurfaceKind::Plane(plane)) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
+        return Ok(None);
+    };
+    let Some(fu) = crate::topology::face::p2::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    let normal = plane.evaluate_normal();
+    let length = normal.length();
+    if length.is_nan() || length <= 0.0 {
+        return Ok(None);
+    }
+    let same =
+        b.faceuse(fu)?.orientation == crate::nurbs::b_spline_surface_n_lib::p2::OrientType::Same;
+    let sense = if same { 1.0 } else { -1.0 };
+    Ok(Some((plane.position().origin(), normal * (sense / length))))
+}
+
+/// Where face `f` of `source` is a plane strip along a plane face of `opposite` that it crosses
+/// at a small angle (the module's proof, "A plane crossing a plane at a small angle"): the point
+/// whose class it takes, a hundred intersection tolerances off a point of the face (its
+/// crossing's middle stepped into it) on the side of that face it lies; `None` where it is not
+/// proved to be one, or that point does not classify into `f` and its foot into the face.
+///
+/// # Errors
+///
+/// Those of the queries of the faces, edges, vertices and the boxes.
+fn plane_strip_witness(
+    k: &Kernel,
+    source: &Brep,
+    f: FaceId,
+    opposite: &Brep,
+) -> Result<Option<Point3>> {
+    let Some((_, own)) = outward_plane(source, f)? else {
+        return Ok(None);
+    };
+    // the face's vertices, and its line edges' ends: every edge a line, so the face lies
+    // within the hull of its vertices
+    let mut vertices: Vec<Point3> = Vec::new();
+    let mut lines: Vec<(Point3, Point3)> = Vec::new();
+    for e in face4::edges(source, f, None, false, None)? {
+        let data = source.edge(e)?;
+        if !matches!(
+            data.curve.as_ref().map(Curve::kind),
+            Some(CurveKind::Line(_))
+        ) {
+            return Ok(None);
+        }
+        let (Some(s), Some(z)) = edge::start_end_vertices(source, e)? else {
+            return Ok(None);
+        };
+        let (s, z) = (source.vertex(s)?.point, source.vertex(z)?.point);
+        lines.push((s, z));
+        vertices.extend([s, z]);
+    }
+    if lines.len() < 3 {
+        return Ok(None);
+    }
+    let contact = contact_tol_3d(k);
+    let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
+    let size = vertices
+        .iter()
+        .fold(0.0_f64, |m, p| m.max(p.max_dimension()));
+    let own_box = crate::query::api_queries::face_bounding_box(k, source, f, false)?;
+    for g in bp1::faces(opposite, None)? {
+        let Some((origin, normal)) = outward_plane(opposite, g)? else {
+            continue;
+        };
+        // the planes cross (parallel ones within the tolerance are coincident faces), and the
+        // two faces bound their bodies on the same side: each body runs on into the other past
+        // the strip, a real overlap; two faces facing each other are bodies touching along a
+        // sliver within the tolerance (docs/booleans.md §5, near-coincident strips), which
+        // stays a contact
+        if own.cross(normal).length() <= PARALLEL || own.dot(normal) <= 0.0 {
+            continue;
+        }
+        // the planes part across the two faces by more than the intersection tolerance: two
+        // planes whose gap changes by less over both faces' box stand within the tolerance of
+        // each other everywhere either face reaches, the coincident case of §5, not a crossing
+        // (two ribs' sides drawn at the same angle from rounded points, 1.3e-7 rad apart over
+        // 80 mm, are 1e-5 apart at most: taken for a strip, the ring's rib side took the class
+        // of a point past the tube's and the union deleted it,
+        // `a_rounded_tube_rib_root_joins_a_ring_with_the_same_ribs`)
+        let bounds = crate::query::api_queries::face_bounding_box(k, opposite, g, false)?;
+        let gap = own.cross(normal).length() * bounds.union(&own_box).size().length();
+        // (a NaN gap is not proved to part)
+        if gap.is_nan() || gap <= reach {
+            continue;
+        }
+        let size = size.max(origin.max_dimension());
+        let offset = |p: &Point3| (*p - origin).dot(normal);
+        let offsets: Vec<f64> = vertices.iter().map(offset).collect();
+        // every vertex within the intersection tolerance of the plane
+        if !offsets
+            .iter()
+            .all(|d| within_contact_tol(d.abs(), reach, size))
+        {
+            continue;
+        }
+        // an edge on the plane: the crossing (the longest, where the face has more)
+        let Some((crossing, &(start, end))) = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, (s, z))| {
+                within_contact_tol(offset(s).abs(), contact, size)
+                    && within_contact_tol(offset(z).abs(), contact, size)
+            })
+            .max_by(|(_, a), (_, b)| a.0.distance(a.1).total_cmp(&b.0.distance(b.1)))
+        else {
+            continue;
+        };
+        // one side: the farthest vertex past the rounding, none on the other side past the
+        // contact tolerance
+        let far = offsets
+            .iter()
+            .copied()
+            .fold(0.0_f64, |m, d| if d.abs() > m.abs() { d } else { m });
+        if within_contact_tol(far.abs(), 0.0, size)
+            || offsets
+                .iter()
+                .any(|d| d * far < 0.0 && !within_contact_tol(d.abs(), contact, size))
+        {
+            continue;
+        }
+        // the strip lies along `g`: every vertex's foot within `g`'s box (the cheap test; the
+        // witness's own foot is classified against `g` below)
+        if !vertices
+            .iter()
+            .zip(&offsets)
+            .all(|(p, d)| bounds.contains_point(*p - *d * normal, reach))
+        {
+            continue;
+        }
+        // the witness: from the crossing's middle, across it in the face's plane towards the
+        // strip (the way the distance from `g`'s plane grows), half the way to the nearest
+        // other edge that line meets; then a point of the face, whatever its outline (the
+        // vertices' mean of a U-shaped or holed face can lie in its notch or hole)
+        let side = if far > 0.0 { 1.0 } else { -1.0 };
+        let along = end - start;
+        let length = along.length();
+        let across = normal - normal.dot(own) * own;
+        let across = across - across.dot(along) * along / (length * length);
+        let width = across.length();
+        // (a NaN is no direction)
+        if !(length > 0.0 && width > 0.0) {
+            continue;
+        }
+        let (along, across) = (along / length, across * (side / width));
+        let middle = start + 0.5 * (end - start);
+        let mut depth = f64::INFINITY;
+        for (i, &(s, z)) in lines.iter().enumerate() {
+            let (xs, xz) = ((s - middle).dot(along), (z - middle).dot(along));
+            if i == crossing || (xs <= 0.0) == (xz <= 0.0) {
+                continue;
+            }
+            let (ys, yz) = ((s - middle).dot(across), (z - middle).dot(across));
+            let y = ys + (yz - ys) * xs / (xs - xz);
+            if y > 0.0 {
+                depth = depth.min(y);
+            }
+        }
+        if !depth.is_finite() {
+            continue;
+        }
+        let inside = middle + (0.5 * depth) * across;
+        // the point lies in the face and its foot in `g` (classified against their loops, not
+        // their boxes), or the face is left to the radial sector
+        let foot = inside - offset(&inside) * normal;
+        if !points_in_face(k, source, f, &[inside], contact)?
+            || !points_in_face(k, opposite, g, &[foot], contact)?
+        {
+            continue;
+        }
+        return Ok(Some(inside + (side * WITNESS_STEP * reach) * normal));
     }
     Ok(None)
 }

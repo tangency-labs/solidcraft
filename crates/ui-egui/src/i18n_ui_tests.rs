@@ -367,7 +367,7 @@ fn tab_menu_close_is_not_the_close_clearance_fit() {
 fn the_measure_command_is_not_labelled_as_the_jogs_measure_row() {
     // The harness installs the catalogs.
     let _h = Harness::new();
-    for language in ["ja", "zh", "ar", "he", "vi"] {
+    for language in ["ja", "zh", "ar", "he", "vi", "de"] {
         let locale = solidcraft_ui_text::Locale::for_language(language);
         let jog = locale.text("ui.sheet_jog.measure");
         assert_ne!(jog, "ui.sheet_jog.measure", "{language}: the Jog row is translated");
@@ -380,7 +380,7 @@ fn the_measure_command_is_not_labelled_as_the_jogs_measure_row() {
     assert_eq!(solidcraft_ui_text::Locale::for_language("en").label("ui.sheet_jog.measure"), "Measure");
     // The row's id by language: its own where the language has a text for it (and in English);
     // a language without one keeps its word for Measure instead of the English one.
-    for (language, id) in [("en", "ui.sheet_jog.measure"), ("ja", "ui.sheet_jog.measure"), ("de", "ui.measure"), ("fr", "ui.measure")] {
+    for (language, id) in [("en", "ui.sheet_jog.measure"), ("ja", "ui.sheet_jog.measure"), ("de", "ui.sheet_jog.measure"), ("fr", "ui.measure")] {
         let _language = solidcraft_ui_text::scope(language);
         assert_eq!(crate::dialogs_sheet::jog_measure_label(), id, "{language}");
         assert_ne!(solidcraft_ui_text::tr_label(id), id, "{language}");

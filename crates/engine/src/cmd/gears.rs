@@ -188,7 +188,7 @@ fn sketch_profile(s: &mut Session, g: &GearSpec, teeth: bool, circle: Option<(f6
 
 /// Turn a profile sketch into material: straight for a spur gear; for a helical one, a sweep along
 /// the gear's axis that turns the profile. A double helical gear is one half and its mirror.
-fn solidify(s: &mut Session, g: &GearSpec, e: &Extent, profile: u64, operation: &str) -> Result<()> {
+fn solidify(s: &mut Session, g: &GearSpec, e: &Extent, profile: u64, operation: &str, cmd: &str) -> Result<()> {
     if e.helix == 0.0 {
         let distance = format!("{} mm", e.width);
         s.execute("solid.extrude", &json!({"sketch": profile, "distance": distance, "direction": "positive", "operation": operation}))?;
@@ -204,7 +204,13 @@ fn solidify(s: &mut Session, g: &GearSpec, e: &Extent, profile: u64, operation: 
     let swept =
         s.execute("solid.sweep", &json!({"sketch": profile, "path_sketch": path, "path": [curve], "twist": twist, "operation": operation}))?;
     if e.double {
-        let body = swept["bodies"][0].clone();
+        // The half just swept, by the name the sweep made it under: the reply's `bodies` lists
+        // every body in the design, so its first may be another gear's (or, in an edit's probe,
+        // the old gear itself, which mirrored onto itself is a union of two whole gears).
+        let body = match swept["created_bodies"].as_array().map(Vec::as_slice) {
+            Some([made]) if made.is_string() => made.clone(),
+            _ => return Err(bad(cmd, format!("the double helical gear's half should be one new body, the sweep made {}", swept["created_bodies"]))),
+        };
         let plane = json!({"origin": [0, 0, length], "normal": [0, 0, 1]});
         s.execute("solid.mirror", &json!({"bodies": [body], "plane": plane, "combine": true}))?;
     }
@@ -218,15 +224,15 @@ fn build(s: &mut Session, g: &GearSpec, e: &Extent, cmd: &str) -> Result<()> {
     let straight = Extent { helix: 0.0, double: false, ..*e };
     if g.internal {
         let disc = sketch_profile(s, g, false, Some((g.root_radius() + e.rim, 0.0)), cmd)?;
-        solidify(s, g, &straight, disc, "new")?;
+        solidify(s, g, &straight, disc, "new", cmd)?;
         let teeth = sketch_profile(s, g, true, None, cmd)?;
-        solidify(s, g, e, teeth, "cut")?;
+        solidify(s, g, e, teeth, "cut", cmd)?;
     } else {
         let teeth = sketch_profile(s, g, true, None, cmd)?;
-        solidify(s, g, e, teeth, "new")?;
+        solidify(s, g, e, teeth, "new", cmd)?;
         if e.bore > 0.0 {
             let hole = sketch_profile(s, g, false, Some((e.bore / 2.0, e.bore_offset)), cmd)?;
-            solidify(s, g, &straight, hole, "cut")?;
+            solidify(s, g, &straight, hole, "cut", cmd)?;
         }
     }
     Ok(())
@@ -405,6 +411,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     // What the configurations say of the old teeth goes to the new ones.
     let held = s.doc.hold_feature_configuration(&ids);
     let old_kinds = super::parts::feature_kinds(s, &ids);
+    let drawn = super::parts::outlines(s, &ids);
     for id in ids.iter().rev() {
         // A sketch goes with its extrude, so one already gone is no failure; any other is.
         if s.doc.feature(*id).is_none() {
@@ -419,8 +426,12 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     s.execute("component.activate", &json!({"component": comp}))?;
     build(s, &g, &ext, cmd)?;
     let made: Vec<u64> = s.doc.features.iter().filter(|f| f.component == comp).map(|f| f.id).collect();
-    let rebuilt = super::parts::same_kinds_map(&old_kinds, &super::parts::feature_kinds(s, &made));
-    s.doc_mut().restore_feature_configuration(held, &rebuilt);
+    let new_kinds = super::parts::feature_kinds(s, &made);
+    s.doc_mut().restore_feature_configuration(held, &super::parts::same_kinds_map(&old_kinds, &new_kinds));
+    // Joints on the old faces follow to the new ones, except across turning the gear inside out.
+    if was.internal == g.internal {
+        super::parts::follow_rebuilt_faces(s, &old_kinds, &new_kinds, &drawn);
+    }
     s.doc_mut().gears.insert(comp, record(&g, &ext));
     // A name the user chose stays; the default one follows the values.
     let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();

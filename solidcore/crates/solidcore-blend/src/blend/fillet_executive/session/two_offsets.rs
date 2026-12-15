@@ -177,7 +177,13 @@ fn section_bends(
         // towards the other face: the part of its direction square to this one
         let toward = (other.binormal - along * other.binormal.dot(along)).unitize()?;
         let (c1, c2) = (along.dot(p.d1), along.dot(p.d2));
-        let convex = p.k1 * c1 * c1 + p.k2 * c2 * c2;
+        // a sphere bends alike every way, by its mean curvature: its two principal ones are apart
+        // by the root of a difference that is nothing but rounding, 1e-8 of them, other at each
+        // edge of a rim, which the offsets magnify past what its edges may differ by
+        let convex = match symmetry(b, u)? {
+            Some(Symmetry::Sphere { .. }) => p.mean,
+            _ => p.k1 * c1 * c1 + p.k2 * c2 * c2,
+        };
         *slot = -convex * p.normal.dot(toward);
     }
     Ok(Some(bends))

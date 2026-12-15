@@ -85,7 +85,7 @@ use solidcraft_smlib::trim::Continuation;
 
 use crate::body::Body;
 use crate::history::{Change, FaceOrigin, FaceProv};
-use crate::native::{body_from_smlib_ordered, smlib_body_ordered};
+use crate::native::{body_from_smlib_ordered, smlib_body_ordered, smlib_operand_ordered};
 use crate::surface_trim::TrimKeep;
 use crate::surfaces::Parts;
 use crate::{KernelError, Result, SplitTool, record};
@@ -100,63 +100,17 @@ const REACH: f64 = 50.0;
 /// Samples along an edge that find the edge nearest a pick.
 const PICK_SAMPLES: usize = 32;
 
-/// How a surface continues past its edge.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ExtendMode {
-    /// The surface itself, continued.
-    #[default]
-    Natural,
-    /// Continued tangent to the surface across the edge (G1).
-    Tangent,
-    /// Continued keeping the surface's curvature across the edge (G2).
-    Curvature,
-    /// A strip built from the picked edges themselves, ruled by straight lines leaving each edge
-    /// at [`ExtendOptions::angle`] to the surface (0: tangent to it, square to the edge), so a
-    /// trimmed edge extends too.
-    Law,
-}
+pub use solidcraft_kernel_api::op_values::ExtendMode;
 
 /// The largest law-extension angle (radians, either way) short of a right angle: at 90° the
 /// strip would stand along the surface's normal, no longer an extension of it
 /// ([`solidcore_ops::ruled_strip::ANGLE_LIMIT`]).
 pub const LAW_ANGLE_LIMIT: f64 = solidcore_ops::ruled_strip::ANGLE_LIMIT;
 
-/// How far an extension goes.
-#[derive(Clone, Copy, Debug)]
-pub enum ExtendLimit<'a> {
-    /// This far from the edge, measured across the surface.
-    Distance(f64),
-    /// To where it meets a plane, or the surface of a face (extended).
-    UpTo(&'a SplitTool<'a>),
-    /// To where it first runs into a whole body (natural or law): its faces as they are where they
-    /// stop all of the extension; where the body is smaller than the extension, the surfaces of
-    /// the faces it meets first, extended (as up to one face). An extension that meets no face of
-    /// the body from in front, or runs on past those surfaces too, is refused.
-    UpToBody(&'a Body),
-    /// Back to the surface's own bounds (natural only), undoing a trim: a free-form surface's
-    /// parameter box, an analytic surface's the box of the face's own span.
-    Bounds,
-    /// Two faces at each other: two edges picked, the end edge of each of two faces at a corner
-    /// they share; each face continued past its edge until it reaches the other's surface, both
-    /// cut where they meet and sewn there (natural, tangent or curvature; not law, which builds
-    /// a new strip). See [`each_other`].
-    EachOther,
-}
-
-/// What [`extend_surface`] does.
-#[derive(Clone, Copy, Debug)]
-pub struct ExtendOptions<'a> {
-    pub mode: ExtendMode,
-    pub limit: ExtendLimit<'a>,
-    /// Lengthen the edges next to an extended edge to meet the extension. On a face that is its
-    /// surface's whole box those edges are parameter lines, which the extension continues.
-    pub neighbours: bool,
-    /// The law extension's angle to the surface at the edge (radians, between −90° and 90°
-    /// exclusive): 0 continues the surface tangent to it; positive turns the strip toward the
-    /// side the face's normal points to, negative away. The other modes ignore it.
-    pub angle: f64,
-}
-
+/// How far an extension goes, over solidcore's body.
+pub type ExtendLimit<'a> = solidcraft_kernel_api::op_values::ExtendLimit<'a, Body>;
+/// What [`extend_surface`] does, over solidcore's body.
+pub type ExtendOptions<'a> = solidcraft_kernel_api::op_values::ExtendOptions<'a, Body>;
 /// The boundary edges of `body` picked by points on them, extended as `opts` says. The result is
 /// a surface body whose history is over `[body]`: an extended face is the face it was (bounded
 /// differently) and its edges the edges they continue.
@@ -1135,7 +1089,7 @@ fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode) -> Result
         ExtendMode::Law => return Err(failed("extend", "a law extension is built from its edges, not by SMLib's continuation")),
     };
     let reach = body.size() * 0.05 + 1e-6;
-    let (sb, ob) = smlib_body_ordered(body)?;
+    let (sb, ob) = smlib_operand_ordered(body)?;
     let mut sheet = sb.tagged(0).map_err(|e| failed("tag", e))?;
     for p in at {
         sheet = sheet.extend_sheet([p.x, p.y, p.z], reach, distance, how).map_err(|e| match e {
@@ -1349,7 +1303,8 @@ fn cut_back(body: &Body, long: &Body, grown: &[usize], tool: &SplitTool) -> Resu
         }
     }
     let dropped: Vec<usize> = kept.iter().enumerate().filter(|(_, k)| !**k).map(|(i, _)| i).collect();
-    let trimmed = if dropped.is_empty() { split.clone() } else { crate::remove_faces(&split, &dropped)? };
+    // The split's lines are the cut back, which the pieces kept do not keep.
+    let trimmed = if dropped.is_empty() { split.clone() } else { crate::surfaces::faces_taken_away(&split, &dropped)? };
     Ok(crate::record::after(trimmed, &split, &crate::record::counts(&[long])))
 }
 
@@ -2524,6 +2479,26 @@ mod tests {
         // The one edge that reaches the other face leaves two faces as well.
         let inner = extend_surface(&first, &[Vec3::new(-1.5, 0.0, 5.0)], &natural(1.5)).unwrap();
         assert_eq!((inner.face_count(), edges(&inner)), (2, 8));
+    }
+
+    /// An extension cut back by its target keeps none of the lines its split cut along (they are
+    /// the cut, not lines split on purpose) and is not protected from regularisation, as a Surface
+    /// Trim's result ([`crate::surface_trim`]'s `a_trim_keeps_no_split_lines`): the square of
+    /// [`a_planar_extension_is_unchanged`] extended up to the plane x = 15, with or without
+    /// lines of its own (split at y = 5), 150 mm^2 either way.
+    #[test]
+    fn an_extension_cut_back_keeps_no_split_lines() {
+        let s = square();
+        let across = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 5.0, 0.0), Vec3::Y).unwrap());
+        let split = crate::split_faces(&s, &[0], &across).unwrap();
+        assert!(split.split_lines().is_some());
+        let tool = SplitTool::Plane(Plane::from_normal(Vec3::new(15.0, 0.0, 0.0), Vec3::X).unwrap());
+        for (what, sheet, at) in [("plain", &s, Vec3::new(10.0, 5.0, 0.0)), ("split", &split, Vec3::new(10.0, 2.5, 0.0))] {
+            let up = extend_surface(sheet, &[at], &with(ExtendMode::Natural, ExtendLimit::UpTo(&tool), true)).unwrap();
+            assert!(rel(area(&up), 150.0) < 1e-9, "{what}: {}", area(&up));
+            assert!(up.split_lines().is_none(), "{what}: {:?}", up.split_lines());
+            assert!(!up.regularization_protected, "{what}");
+        }
     }
 
     /// The default (natural, by a distance, neighbours lengthened) on a plane's straight edges

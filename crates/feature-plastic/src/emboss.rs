@@ -715,13 +715,16 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 face_axial_bounds(body, fi, o, axis)?.ok_or_else(|| fail("cylindrical face bounds"))?
             }
         };
-        // A complete cylinder or sleeve is the same solid at any turn about its axis, so where its
-        // wall face has its seam is a detail of how it was built: profiles that would cross the
-        // seam are wrapped onto the body turned so the face's angles centre on theirs
-        // (tangency-labs/solidcore#3409). Profiles already clear of it are wrapped as they were.
+        // A body whose every face is the same at any turn about the axis (a complete cylinder or
+        // sleeve, a cup) is the same solid turned, so where its wall face has its seam is a detail
+        // of how it was built: profiles that would cross the seam are wrapped onto the body turned
+        // so the face's angles centre on theirs (tangency-labs/solidcore#3409, #32002). Profiles
+        // already clear of it are wrapped as they were. A wall face of a whole turn is tried too;
+        // the turn itself refuses a body that is not the same turned.
         let s0 = (plane.origin - o).dot(tangent);
         let z0 = (plane.origin - o).dot(axis);
-        let turned = match whole.and_then(|_| wall_segments(plane, regions, s0, z0, tangent, axis)) {
+        let full_turn = outline.is_none() && ahi - alo >= std::f64::consts::TAU * (1.0 - 1e-9);
+        let turned = match (whole.is_some() || full_turn).then(|| wall_segments(plane, regions, s0, z0, tangent, axis)).flatten() {
             Some(segs) => turned_clear(body, &surfaces, fi, &flat::Axes { o, axis, radial, tangent, r }, (alo, ahi), &segs, tol)?,
             None => None,
         };
@@ -762,9 +765,10 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             // pick lies on it wherever it is on the cylinder between the endcaps (#3782). On a
             // partial wall, on the picked face itself: between its ends and within its angles,
             // so a pick on a neighbouring face of the same cylinder names that face, not this one.
+            // A face of a whole turn has no such neighbour, so any angle, its seam's too, is on it.
             let h = (at - o).dot(axis);
             let v = at - o - axis * h;
-            let off_face = whole.is_none() && outline.is_none() && {
+            let off_face = whole.is_none() && outline.is_none() && !full_turn && {
                 // Onto the turn the face's angles start (a whole-turn face's run past ±π).
                 let angle = alo + (v.dot(tangent).det_atan2(v.dot(radial)) - alo).rem_euclid(std::f64::consts::TAU);
                 angle <= alo + tol / r || angle >= ahi - tol / r
@@ -1383,16 +1387,16 @@ fn wall_segments(plane: &Plane, regions: &[Region2], s0: f64, z0: f64, tangent: 
     Some(out)
 }
 
-/// For profile segments `segs` (wall coordinates) on a complete cylinder's wall face `face` of
-/// `body`, whose faces lie on `surfaces` and whose angles are `angles` (from `axes.radial` towards
-/// `axes.tangent`): when a segment reaches the face's seam, as the wrap's own check finds it, and
-/// the profiles' span overlaps the face's angles and is narrower than the face, the record of the
-/// body turned about the axis so the face's angles centre on the span, with the face's angles
-/// read again from the turned body (on the span's turn). `None` when the profiles keep clear of
-/// the seam, lie off the face's angles or cannot fit between them, when a cylinder of the body is
-/// in more than one face, or when a face of the turned body is not on its surface in `surfaces`
-/// to `tol` (a cap off square or a wall off the axis by more, or faces numbered afresh): the wrap
-/// then goes on, or refuses, as before.
+/// For profile segments `segs` (wall coordinates) on a wall face `face` of a whole turn of `body`
+/// (a complete cylinder's, a sleeve's, a cup's), whose faces lie on `surfaces` and whose angles are
+/// `angles` (from `axes.radial` towards `axes.tangent`): when a segment reaches the face's seam, as
+/// the wrap's own check finds it, and the profiles' span overlaps the face's angles and is narrower
+/// than the face, the record of the body turned about the axis so the face's angles centre on the
+/// span, with the face's angles read again from the turned body (on the span's turn). `None` when
+/// the profiles keep clear of the seam, lie off the face's angles or cannot fit between them, when
+/// a cylinder of the body is in more than one face, or when a face of the turned body is not on its
+/// surface in `surfaces` to `tol` (a cap off square or a wall off the axis by more, or faces
+/// numbered afresh): the wrap then goes on, or refuses, as before.
 fn turned_clear(
     body: &Body,
     surfaces: &[Option<Surf>],
@@ -3740,6 +3744,72 @@ mod tests {
             }
         }
         assert!(crossed > 0);
+    }
+
+    /// A cup (a Ø80 ring 100 tall on a Ø74 floor 3 thick: three planes across the axis, so not a
+    /// plain cylinder or sleeve) is the same at any turn about its axis, so a profile across its
+    /// outer wall's seam is wrapped onto the cup turned clear of it, as on a tube (#32002). Two
+    /// 20 by 20 outlines, one across the seam and one well away, are embossed and debossed 1 deep.
+    #[test]
+    fn a_cup_wall_wraps_profiles_across_its_seam() {
+        let r = 40.;
+        let xy = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+        let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes: vec![Loop2::circle(Vec2::ZERO, 37.)] };
+        let floor = Region2 { outer: Loop2::circle(Vec2::ZERO, 37.), holes: vec![] };
+        let wall = solidcraft_kernel::extrude(&xy, &[ring], 0., 100.).unwrap().remove(0);
+        let floor = solidcraft_kernel::extrude(&xy, &[floor], 0., 3.).unwrap().remove(0);
+        let cup = solidcraft_kernel::boolean(&wall, &floor, solidcraft_kernel::BoolOp::Union).unwrap().unwrap();
+        let rec = record(&cup).unwrap();
+        let caps = (0..rec.faces.len()).filter(|f| matches!(surf_of(&rec, *f), Some(Surf::Plane { .. }))).count();
+        assert!(caps >= 3, "a cup, not a sleeve: {caps} planes");
+        let before = volume(&cup);
+        let base_faces = cup.face_count();
+        // The outer wall's seam, at angle `seam` about the axis; the sketch touches the wall a
+        // radian on, so the seam is at sketch x = -r.
+        let seam = rec
+            .vertices
+            .iter()
+            .map(|v| Vec3::from(v.point))
+            .find(|p| (Vec2::new(p.x, p.y).len() - r).abs() < 1e-6)
+            .map(|p| p.y.det_atan2(p.x))
+            .unwrap();
+        let phi = seam + 1.;
+        let (d, t) = (Vec3::new(phi.det_cos(), phi.det_sin(), 0.), Vec3::new(-phi.det_sin(), phi.det_cos(), 0.));
+        let sketch = Plane::new(d * r, t, Vec3::Z).unwrap();
+        // The wall point at sketch x, height y and radius `rho` about the axis.
+        let at = |x: f64, y: f64, rho: f64| {
+            let a = phi + x / r;
+            Vec3::new(rho * a.det_cos(), rho * a.det_sin(), y)
+        };
+        let rect = |x0: f64| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x0, 40.), Vec2::new(x0 + 20., 40.), Vec2::new(x0 + 20., 60.), Vec2::new(x0, 60.)]),
+            holes: vec![],
+        };
+        for depth in [-1., 1.] {
+            let rr = r + depth;
+            let per_area = depth.signum() * (rr * rr - r * r).abs() / (2. * r);
+            // Across the seam, with one away from it; and one alone clear of it, as before.
+            for regions in [vec![rect(-r - 10.), rect(20.)], vec![rect(20.)]] {
+                let case = format!("depth {depth}, {} outlines", regions.len());
+                let result = emboss_cylinder_at(&cup, at(30., 50., r), &sketch, &regions, depth).unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert!(result.validity().is_empty(), "{case}");
+                assert_eq!(result.shell_count(), 1, "{case}");
+                assert_eq!(result.face_count(), base_faces + 5 * regions.len(), "{case}");
+                let want = regions.iter().map(|g| g.area().abs() * per_area).sum::<f64>();
+                let got = volume(&result) - before;
+                assert!((got - want).abs() < 4e-7 * before, "{case}: {got} vs {want}");
+                // A saved pick on the seam still names the wall: no other face is on its cylinder.
+                let on_seam =
+                    emboss_cylinder_at(&cup, at(-r, 50., r), &sketch, &regions, depth).unwrap_or_else(|e| panic!("{case}, picked on the seam: {e}"));
+                assert!((volume(&on_seam) - volume(&result)).abs() < 4e-7 * before, "{case}, picked on the seam");
+                let mesh = result.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
+                let rho = r + 0.5 * depth;
+                for x in regions.iter().map(|g| g.outer.segs[0].start().x + 10.) {
+                    assert_eq!(mesh.contains(at(x, 50., rho)), depth > 0., "{case}: inside the outline at {x}");
+                }
+                assert_eq!(mesh.contains(at(0., 50., rho)), depth < 0., "{case}: between the outlines");
+            }
+        }
     }
 
     /// The face of `body` on the surface `which` picks.
