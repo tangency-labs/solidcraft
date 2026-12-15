@@ -291,8 +291,9 @@ fn nearer_end(c: &CylinderFace, pick: Vec3) -> (f64, f64) {
 
 /// The end a named round face takes without an `end` (a design saved before origins named
 /// it): the one nearer the pick along the exact axis, with the canonical start on a tie.
-/// For a cone, uses `raw_pick` directly so a centre pick on a
-/// chamfer's wide rim isn't pulled axially toward its narrower rim.
+/// Uses `raw_pick` directly: the named-face lookup point lies on display triangles,
+/// whose projection can shift a midpoint pick along a cylinder or pull a pick on a
+/// chamfer's wide rim toward its narrower rim.
 fn end_by_pick(nf: &NamedFace, own: &RoundFace, raw_pick: Vec3) -> (f64, f64) {
     if own.is_cone() {
         let candidates = own.valid_ends(nf.body.body.size());
@@ -301,7 +302,7 @@ fn end_by_pick(nf: &NamedFace, own: &RoundFace, raw_pick: Vec3) -> (f64, f64) {
             _ => nearer_end(&own.cyl, nf.local(raw_pick)),
         };
     }
-    nearer_end(&own.cyl, nf.local(nf.point))
+    nearer_end(&own.cyl, nf.local(raw_pick))
 }
 
 /// A round joint origin worked out: its cylinder, and the centre and outward axis of the end
