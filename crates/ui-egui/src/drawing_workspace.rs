@@ -1809,7 +1809,8 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(mut placement) = app.drawing_workspace.placement.take() {
         let mut picked = None;
         let finished = inset(ui, |ui| {
-            picked = placement.fields(ui, &app.session.doc);
+            let scale = app.session.drawing("drawing.view.base").ok().and_then(|drawing| placement.sheet_scale(drawing));
+            picked = placement.fields(ui, &app.session.doc, scale);
             panels::finish_placement(ui)
         });
         if let Some((parent, named, degrees)) = picked {
@@ -4812,6 +4813,63 @@ mod tests {
         assert_eq!(direction, ViewDirection::rotated(NamedView::IsoFrontLeft, 90.0));
         let projected = drawing.views.iter().find(|view| view.kind.parent() == Some(base.id)).unwrap();
         assert!(matches!(projected.place, ViewPlace::Aligned(_)), "projected view stays aligned to rotated base view");
+    }
+
+    /// Sheet Settings sets the scale the sheet's views follow. Edit View shows a view that follows it
+    /// with an empty Scale field: typing gives it its own scale, and emptying the field follows again.
+    #[test]
+    fn the_panels_set_and_follow_a_sheets_scale() {
+        use serde_json::json;
+        use solidcraft_engine::geom::drawing_view::Scale;
+
+        let scale = |text: &str| Some(text.parse::<Scale>().unwrap());
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let click = |h: &mut Harness, target: &str| {
+            let center = crate::scenario::rect_of(target).unwrap_or_else(|| panic!("missing target {target}")).center();
+            h.step(&json!({"click":[center.x, center.y]})).unwrap();
+            h.frames(3);
+        };
+        h.app.drawing_workspace.settings_open = true;
+        h.frames(6);
+        click(&mut h, "drawing:settings:scale");
+        h.step(&json!({"text":"1:2"})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        let drawing = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().clone();
+        assert_eq!(drawing(&h).sheets[0].scale, scale("1:2"));
+        h.app.drawing_workspace.settings_open = false;
+
+        let made = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","position_mm":[150,150]})).unwrap();
+        let base = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let own = |h: &Harness| drawing(h).view(base).unwrap().settings.scale;
+        assert_eq!(own(&h), None);
+        let steps = h.app.session.undo.len();
+        edit(&mut h.app, base, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(2);
+        assert_eq!((own(&h), h.app.session.undo.len()), (None, steps), "OK with nothing typed changes nothing");
+
+        edit(&mut h.app, base, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        click(&mut h, "drawing:edit:scale");
+        h.step(&json!({"text":"1:5"})).unwrap();
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(own(&h), scale("1:5"));
+
+        edit(&mut h.app, base, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        click(&mut h, "drawing:edit:scale");
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"key":"Backspace"})).unwrap();
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(own(&h), None, "an empty field follows the sheet");
     }
 
     /// #31852: the Projected View panel's Orientation buttons turn the view it projects from. A

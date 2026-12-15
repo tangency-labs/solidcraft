@@ -2848,6 +2848,59 @@ mod native {
         code + format!("i32.const 2200 i32.const {} i32.const 2400 i32.const {} i32.const 2600 call $run\n", command.len(), args.len()).as_str()
     }
 
+    #[test]
+    fn dialog_hook_starts_from_data_saved_by_a_previous_plugin_run() {
+        // This tiny guest recognises the fixture's two-digit teeth setting in storage.get's
+        // JSON reply and copies it into a width default. No data means the fallback is 12.
+        let reply = r#"{"width":{"default":24},"size":{"choices":["large"]}}"#;
+        let digits = 8192 + reply.find("24").unwrap();
+        let mut code = String::from("(local $at i32) (local $end i32)\n");
+        code.push_str(&hook_runs("storage.get", "{}"));
+        code.push_str(&format!(
+            "i32.const {digits} i32.const 12849 i32.store16
+             i32.const 2600 i32.load if unreachable end
+             i32.const 2604 i32.load local.tee $at
+             i32.const 2608 i32.load i32.add local.set $end
+             block $done loop $scan
+               local.get $at i32.const 10 i32.add local.get $end i32.gt_u br_if $done
+               local.get $at i64.load i64.const {} i64.eq
+               if
+                 i32.const {digits} local.get $at i32.const 8 i32.add i32.load16_u i32.store16
+                 br $done
+               end
+               local.get $at i32.const 1 i32.add local.set $at
+               br $scan
+             end end",
+            u64::from_le_bytes(*b"\"teeth\":"),
+        ));
+        let f = dialog_fixture(&code);
+        let path = f.0.join("sample/plugin.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        m["capabilities"] = json!(["commands@0.1", "dialog@0.1", "storage@0.1"]);
+        m["runtime"]["data_format"] = json!(1);
+        m["runtime"]["commands"] = json!(["storage.get"]);
+        std::fs::write(&path, m.to_string()).unwrap();
+        let mut s = Session::default();
+        let package = read_package(&f.path()).unwrap();
+        let empty = BTreeSet::new();
+        assert_eq!(update_dialog(&s, &package, "make", &json!({}), &empty, false).unwrap().values["width"], 12);
+
+        // A separate edit entry of the same plugin saves its settings in an ordinary run.
+        let writer = Fixture::new("");
+        let mut wm = manifest();
+        wm["capabilities"] = json!(["commands@0.1", "storage@0.1"]);
+        wm["runtime"]["data_format"] = json!(1);
+        wm["runtime"]["commands"] = json!(["storage.set"]);
+        std::fs::write(writer.0.join("sample/plugin.json"), wm.to_string()).unwrap();
+        std::fs::write(writer.0.join("sample/plugin.wasm"), storage_component()).unwrap();
+        writer.run(&mut s).unwrap();
+        let before = (s.doc.to_json(), s.doc.plugin_data.clone(), s.undo.len());
+        assert_eq!(update_dialog(&s, &package, "make", &json!({}), &empty, false).unwrap().values["width"], 24);
+        let typed = BTreeSet::from(["width".into()]);
+        assert_eq!(update_dialog(&s, &package, "make", &json!({"width":18}), &typed, false).unwrap().values["width"], 18);
+        assert_eq!((s.doc.to_json(), s.doc.plugin_data.clone(), s.undo.len()), before);
+    }
+
     /// #22038: a dialog hook runs as a read entry. It can list the components and read its own
     /// data, and a write is still refused.
     #[test]
@@ -4579,6 +4632,43 @@ mod native {
         assert_eq!(s.execute("plugin.tools", &json!({})).unwrap()["tools"].as_array().unwrap().len(), 1);
         s.execute("plugin.remove", &json!({"id":"sample","remove_user_data":false})).unwrap();
         assert_eq!(s.execute("plugin.tools", &json!({})).unwrap()["tools"], json!([]));
+    }
+
+    #[test]
+    fn a_named_refusal_distinguishes_an_approved_folder_outside_the_session_from_a_missing_grant() {
+        use solidcraft_io::vfs::{PathScope, scoped};
+
+        let f = Fixture::new("call $box");
+        std::fs::write(f.0.join("sample/plugin.wasm"), file_component(true)).unwrap();
+        let mut m = manifest();
+        m["runtime"]["permissions"] = json!({"files":[{"name":"project","read":true,"write":true}]});
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let parent = f.0.join("projects");
+        let folder = parent.join("private-output");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut installer = Session::default();
+        installer.plugin_state.stored = Some(Default::default());
+        f.install(&mut installer, json!({"folders":[{"name":"project","path":folder,"read":true,"write":true}]}));
+
+        // A later agent session has to read the approval from the store.
+        let mut s = Session::default();
+        s.plugin_state.plugins_dir = installer.plugin_state.plugins_dir.clone();
+        s.plugin_state.stored = Some(Default::default());
+        let call = |s: &mut Session, scope| {
+            scoped(Some(scope), || {
+                let approval = s.execute("plugin.tools", &json!({"name":"sample.make"})).unwrap()["tools"][0]["approval"].clone();
+                s.execute("sample.make", &json!({"approval":approval}))
+            })
+        };
+        let target = folder.join("secret.txt");
+        let denied = call(&mut s, PathScope::default()).unwrap_err().to_string();
+        assert!(!target.exists());
+        assert!(denied.contains("this session"), "{denied}");
+        assert!(!denied.contains("private-output") && !denied.contains(tools::APPROVE), "{denied}");
+        assert!(structured_tool_error(&denied).is_none(), "{denied}");
+
+        call(&mut s, PathScope::new([parent])).unwrap();
+        assert_eq!(std::fs::read(target).unwrap(), b"changed");
     }
 
     /// Called by name, a refusal says which grant the plugin lacks and how to approve it, or
@@ -7266,6 +7356,32 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         m["runtime"]["permissions"] = json!({"command_groups":["app","file"],"files":[{"name":"project","read":true,"write":true}]});
         m["runtime"]["entries"] = json!([{"name":"make","slots":[{"kind":"menu","name":"File"},{"kind":"ribbon","name":"Model"}]}]);
         put(root, "requested.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"inert bytes")]))
+    }
+
+    #[test]
+    fn a_scoped_caller_can_check_installed_grants_without_access_to_the_package() {
+        use solidcraft_io::vfs::{PathScope, scoped};
+
+        let (mut s, root) = session("scoped-grants");
+        let path = requested_package(&root);
+        let approve = json!({"folders":[{"name":"project","path":root.join("zips"),"read":true,"write":true}]});
+        s.execute("plugin.install", &json!({"path":path,"approve":approve})).unwrap();
+        let package = root.join("plugins/sample");
+        let status = |s: &mut Session| {
+            scoped(Some(PathScope::default()), || {
+                let listed = s.execute("plugin.grants", &json!({})).unwrap();
+                assert!(read_package(&package.to_string_lossy()).is_err(), "the caller still cannot read the package");
+                listed["grants"][0]["status"].clone()
+            })
+        };
+        assert_eq!(status(&mut s), "current");
+        std::fs::write(package.join("plugin.wasm"), b"changed bytes").unwrap();
+        assert_eq!(status(&mut s), "changed");
+        std::fs::remove_file(package.join("plugin.json")).unwrap();
+        assert_eq!(status(&mut s), "unreadable");
+        std::fs::remove_dir_all(&package).unwrap();
+        assert_eq!(status(&mut s), "not_installed");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
