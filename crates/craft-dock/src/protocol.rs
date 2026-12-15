@@ -66,8 +66,23 @@ pub const CLIPBOARD: (&str, u32) = ("clipboard", 1);
 pub const IFRAME: (&str, u32) = ("iframe", 1);
 
 /// Every feature this crate speaks, at the version it speaks: what a host lists.
-pub const ALL: &[(&str, u32)] =
-    &[CORE, FRAMES, TOOL_SETS, CLIPBOARD, DOCUMENT, SURFACES, POPUPS, LAYER3D, COMMANDS, DESIGN, VIEW, LOOK, KEYS, crate::undock::UNDOCK, crate::mcp::MCP];
+pub const ALL: &[(&str, u32)] = &[
+    CORE,
+    FRAMES,
+    TOOL_SETS,
+    CLIPBOARD,
+    DOCUMENT,
+    SURFACES,
+    POPUPS,
+    LAYER3D,
+    COMMANDS,
+    DESIGN,
+    VIEW,
+    LOOK,
+    KEYS,
+    crate::undock::UNDOCK,
+    crate::mcp::MCP,
+];
 
 /// What a desktop host requires of a guest: it shows it through shared textures only.
 pub const DESKTOP_PRESENTATION: &[(&str, u32)] = &[FRAMES];

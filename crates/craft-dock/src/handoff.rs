@@ -267,12 +267,18 @@ mod tests {
         }
     }
 
-    /// A save handed to the app is answered with its outcome, and whether it has unsaved work and
-    /// the host's keys pressed in it follow, all in one pump.
+    /// A save handed to the app is answered with its outcome and the host's keys pressed in it
+    /// follow, in one pump. A `Saved` answer is the host's account that the work is on disk, so
+    /// the app's unsaved work is told again only when it still has some.
     #[test]
     fn a_save_reaches_the_app_and_its_answer_the_host() {
         let (ctx, wire) = (egui::Context::default(), Wire::default());
         let mut peer = running(&wire);
+        set_modified(&ctx, true);
+        pump(&ctx, &mut peer).expect("pumped");
+        assert!(
+            matches!(&wire.take()[..], [Envelope::Note(Note { note, params })] if note == "document.modified" && *params == json!({"modified": true}))
+        );
         let request = arrive(&mut peer, 1, "document.save");
         hand(&ctx, &mut peer, 1, request).expect("handed");
         assert_eq!(take_save_request(&ctx).map(|request| request.req), Some(1));
@@ -285,15 +291,25 @@ mod tests {
         assert!(
             matches!(&sent[..], [
                 Envelope::Response(Response { res: 1, outcome: Ok(answer) }),
-                Envelope::Note(Note { note: modified, params: unsaved }),
                 Envelope::Note(Note { note: pressed, params: action }),
             ] if *answer == serde_json::to_value(&saved).expect("written")
-                && modified == "document.modified" && *unsaved == json!({"modified": false})
                 && pressed == "keys.pressed" && *action == json!({"action": "file.save"})),
             "{sent:?}"
         );
         pump(&ctx, &mut peer).expect("pumped");
         assert!(wire.take().is_empty(), "each goes once");
+        // Saved while the app still holds changes: they are told again.
+        let request = arrive(&mut peer, 2, "document.save");
+        hand(&ctx, &mut peer, 2, request).expect("handed");
+        assert_eq!(take_save_request(&ctx).map(|request| request.req), Some(2));
+        answer_save(&ctx, 2, Ok(saved));
+        set_modified(&ctx, true);
+        pump(&ctx, &mut peer).expect("pumped");
+        assert!(
+            matches!(&wire.take()[..], [Envelope::Response(Response { res: 2, .. }), Envelope::Note(Note { note, params })]
+                if note == "document.modified" && *params == json!({"modified": true})),
+            "unsaved work after a save is told again"
+        );
     }
 
     /// A save withdrawn before the app took it is answered cancelled and never reaches the app; a

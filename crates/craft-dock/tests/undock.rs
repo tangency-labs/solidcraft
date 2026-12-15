@@ -227,7 +227,11 @@ fn a_minimised_window_still_answers_the_host() {
         (std::time::Instant::now() >= settle).then_some(())
     });
 
-    let look = craft_dock::protocol::Look { dark: false, colors: [("accent".to_owned(), vec!["#2050e0ff".to_owned()])].into_iter().collect() };
+    let look = craft_dock::protocol::Look {
+        dark: false,
+        colors: [("accent".to_owned(), vec!["#2050e0ff".to_owned()])].into_iter().collect(),
+        ..Default::default()
+    };
     let looked = host.set_look(&look).expect("a look sent");
     until_answered(&mut host, &mut seen, looked, "the look, minimised");
     let echo = host.run(craft_dock::commands::Run { name: "echo".into(), params: serde_json::json!({"n": 1}), origin: None, roots: None }, None);
