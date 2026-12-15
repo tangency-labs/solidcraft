@@ -1622,6 +1622,7 @@ impl<'a> Window<'a> {
         });
         if let Some(shown) = &shown {
             solidcraft_ui_registry::publish_rect("dialog:window", shown.response.rect);
+            self.track_keyboard(ctx, shown.response.layer_id);
             if let Some(before) = before.filter(|state| state.pivot_pos.is_some() && state.size.is_some()) {
                 // `Area::end` re-derived the response around the old centre with the new size;
                 // the card itself drew from the top-left it had, and that is the corner to keep.
@@ -1636,6 +1637,46 @@ impl<'a> Window<'a> {
         }
         shown.and_then(|r| r.inner).unwrap_or((false, super::Action::None))
     }
+
+    /// Whether a system window has the keyboard (#33290): one that just opened or was clicked
+    /// last, shown this frame or the one before (the view's keys may run before it draws).
+    pub fn holds_keyboard(ctx: &egui::Context) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data(|d| d.get_temp::<KeyboardOwner>(keyboard_owner_key())).is_some_and(|owner| owner.frame + 1 >= frame)
+    }
+
+    /// A window takes the keyboard when it opens or is pressed; a press on a panel or the view
+    /// behind it (egui's background layers) gives the keys back.
+    fn track_keyboard(&self, ctx: &egui::Context, layer: egui::LayerId) {
+        let frame = ctx.cumulative_frame_nr();
+        let seen = self.id.with("sc_keyboard_seen");
+        let opened = ctx.data(|d| d.get_temp::<u64>(seen)).is_none_or(|last| last + 1 < frame);
+        let pressed = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None });
+        let pressed_layer = pressed.and_then(|at| ctx.layer_id_at(at));
+        let key = keyboard_owner_key();
+        ctx.data_mut(|d| {
+            d.insert_temp(seen, frame);
+            let mine = d.get_temp::<KeyboardOwner>(key).is_some_and(|owner| owner.id == self.id);
+            if opened || pressed_layer == Some(layer) {
+                d.insert_temp(key, KeyboardOwner { id: self.id, frame });
+            } else if mine && pressed.is_some() && pressed_layer.is_none_or(|l| l.order == egui::Order::Background) {
+                d.remove::<KeyboardOwner>(key);
+            } else if mine {
+                d.insert_temp(key, KeyboardOwner { id: self.id, frame });
+            }
+        });
+    }
+}
+
+/// The system window that has the keyboard, and the last frame it was shown.
+#[derive(Clone, Copy)]
+struct KeyboardOwner {
+    id: egui::Id,
+    frame: u64,
+}
+
+fn keyboard_owner_key() -> egui::Id {
+    egui::Id::unique("sc_window_keyboard_owner")
 }
 
 /// A page's icon, translated label key, stable handle and draw callback.
