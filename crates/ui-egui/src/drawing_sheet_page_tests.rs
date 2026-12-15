@@ -3577,7 +3577,9 @@ fn a_balloon_tip_drag_edits_once_on_release() {
     assert_eq!(h.app.session.doc.to_json(), original, "one undo puts it back");
 
     // Rested part of the way, then moved on: the tip the drag shows is where the release puts it,
-    // its whole way from where it began, though the sheet already holds the rested part.
+    // its whole way from where it began, though the sheet already holds the rested part. The undo
+    // took the selection back too: the balloon is selected again, as its tip drags only then.
+    h.app.session.selection = vec![Sel::Drawing { drawing, object: balloon }];
     settle(&mut h);
     let (first, second) = (egui::vec2(-15.0, 10.0), egui::vec2(-10.0, 20.0));
     drag_in_frames(&mut h, from, first, 20);
