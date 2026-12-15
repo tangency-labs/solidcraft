@@ -3732,7 +3732,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         }
                     });
                 }
-                // Select All's key (Ctrl+A by default) works on the drawing's sheet.
+                // Select All's key (Ctrl+A by default) works on the drawing's sheet, and Print's
+                // (Ctrl+P) prints the drawing once per press, after the sheet tools (#32638).
                 // Save and Save As keep their own arms below: a drawing's sheet tools take no S chord (#29427); the Home screen handles its own Ctrl+S (home.rs).
                 // Ctrl+W on a sheet closes its view, as on the model (#31816): it goes on below,
                 // unless its chord is bound to a tool the sheet has.
@@ -3746,10 +3747,13 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         && sheet_tool(app, drawing_history, &crate::keymap::key_name(k, mods)).is_none()) =>
                 {
                     let key = crate::keymap::key_name(k, mods);
-                    if drawing_history && crate::keymap::command_for(app, &key) == Some("select.all") {
+                    let command = if drawing_history { crate::keymap::command_for(app, &key) } else { None };
+                    if command == Some("select.all") {
                         crate::keymap::press(app, &key, repeat);
                     } else if let Some(tool) = sheet_tool(app, drawing_history, &key) {
                         app.start(tool);
+                    } else if command == Some("drawing.print") && !repeat {
+                        crate::keymap::press(app, &key, repeat);
                     }
                 }
                 // Ctrl+W closes the view shown, and the design with it when that is its only view;

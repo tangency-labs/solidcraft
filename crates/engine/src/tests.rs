@@ -9739,6 +9739,55 @@ fn hole_to_a_construction_point_ends_level_with_it() {
     assert!(rel(v0 - volume(&mut s), PI * 4.0 * 7.0) < 1e-6, "{}", v0 - volume(&mut s));
 }
 
+/// A To point near a face but not on it (within the 5% of the body a click would take for that
+/// face) ends the hole level with the point, not on the face: typed coordinates, a construction
+/// point and a sketch point 2 mm above the floor of a 20 mm box all give 18 mm, 4 pi 18 mm³.
+#[test]
+fn hole_to_a_point_near_a_face_ends_level_with_it_not_on_the_face() {
+    let mut s = hole_reference_box();
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [30, 20, 2]}, "name": "Stop"}));
+    let side = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Side"}))["sketch"].as_u64().unwrap();
+    let point = run(&mut s, "sketch.point", json!({"point": [20, -2]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let v0 = volume(&mut s);
+    for to in [json!([20, 15, 2]), json!({"construct_point": "Stop"}), json!({"sketch": side, "point": point})] {
+        run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": to}));
+        assert!(rel(v0 - volume(&mut s), PI * 4.0 * 18.0) < 1e-6, "{to}: {}", (v0 - volume(&mut s)) / (4.0 * PI));
+        run(&mut s, "edit.undo", json!({}));
+    }
+    // A flat face on a small part, where the display tolerance is under the curved faces' band.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10}));
+    let v0 = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [5, 5, 10], "diameter": 2, "to": [5, 5, 0.02]}));
+    assert!(rel(v0 - volume(&mut s), PI * 9.98) < 1e-6, "{}", (v0 - volume(&mut s)) / PI);
+}
+
+/// A To point on a slanted floor under a roof: each hole ends where its axis meets the floor,
+/// though it meets the roof's underside first. A 60 x 40 x 40 block with a tunnel along Y whose
+/// floor rises 0.2 mm per mm from z = 5 and whose roof is 10 mm thick. A flat 4 mm drill from the
+/// top that ends on the floor at its axis removes the roof, 4 pi 10 mm³, and the sliver of the
+/// uphill half of the floor, 0.2 x (2/3) x 2³ mm³. Ending level with the To point instead, z = 10,
+/// would cut 3 mm into the floor at x = 45 and stop 3 mm short of it at x = 15.
+#[test]
+fn hole_to_a_slanted_floor_under_a_roof_ends_on_the_floor_at_each_axis() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "End"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, -40], [0, -40], [0, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[5, -5], [55, -15], [55, -30], [5, -30], [5, -5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "End", "distance": 40, "operation": "new"}));
+    let v0 = volume(&mut s);
+    assert!(rel(v0, 56000.0) < 1e-9, "{v0}");
+    let y = s.model.state().bodies[0].body.exact_bounds().unwrap().center().y;
+    for x in [15, 45] {
+        run(&mut s, "solid.hole", json!({"position": [x, y, 40], "diameter": 4, "to": [30, y, 10]}));
+        let removed = v0 - volume(&mut s);
+        assert!(rel(removed, PI * 4.0 * 10.0 + 16.0 / 15.0) < 1e-6, "x = {x}: {removed}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
 /// Hole To Object on a point of another sketch ends level with it where its part puts it, and
 /// follows the part (#29553). A 4 mm hole from the box's top at z = 20 removes 4 pi mm³ per mm.
 /// The point is 14 mm up in a part moved down 6: z = 8, 12 mm deep; the part moved down 4 more:
@@ -14496,4 +14545,67 @@ fn tangent_cylinder_legs_join_a_half_torus() {
     let want = PI * PI * 35.5 * 25.0 + 2.0 * PI * 25.0 * 30.0;
     let got = measured["total"]["volume_mm3"].as_f64().unwrap();
     assert!((got - want).abs() < 1e-4, "{got} vs {want}");
+}
+
+/// A command that sets what is already there is no edit: no undo step, and what was undone can
+/// still be redone.
+#[test]
+fn setting_a_value_it_already_has_adds_no_undo_step_and_keeps_redo() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let values = [
+        ("parameters.change", json!({"name": "w", "expression": "10 mm"})),
+        ("appearance.assign", json!({"bodies": ["Block"], "color": "#20a080"})),
+        ("material.assign", json!({"bodies": ["Block"], "material": "Steel"})),
+        ("occurrence.ground", json!({"occurrence": "Part:1", "grounded": true})),
+        ("body.collision", json!({"body": "Block", "shape": "box"})),
+        ("component.physical_override", json!({"component": "Part", "mass": 3.0})),
+    ];
+    // Once to give each its value; the second time changes nothing.
+    for (command, params) in &values {
+        run(&mut s, command, params.clone());
+    }
+    // A face look keeps its place when a later one follows it in the list.
+    let face = ("appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#ff0000"}));
+    run(&mut s, face.0, face.1.clone());
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 0, 5]], "color": "#0000ff"}));
+    let values = values.into_iter().chain([face]);
+    run(&mut s, "parameters.add", json!({"name": "later", "expression": "1 mm"}));
+    run(&mut s, "edit.undo", json!({}));
+    let (undo, redo, doc) = (s.undo.len(), s.redo.len(), s.doc.clone());
+    for (command, params) in values {
+        run(&mut s, command, params);
+        assert_eq!((s.undo.len(), s.redo.len()), (undo, redo), "{command}");
+        assert!(std::sync::Arc::ptr_eq(&s.doc, &doc), "{command}");
+    }
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.doc.params.iter().any(|p| p.name == "later"));
+}
+
+/// Of two assignments at different points of one face, the later one still wins.
+#[test]
+fn a_face_look_given_again_wins_over_a_later_one_on_the_same_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    for (x, color) in [(5, "#ff0000"), (6, "#0000ff"), (5, "#ff0000")] {
+        run(&mut s, "appearance.assign", json!({"faces": [[x, 5, 10]], "color": color}));
+    }
+    let shown = |s: &Session| {
+        let state = s.model.state();
+        s.doc.face_colors(&state.bodies[0]).into_iter().map(|(_, look)| look.color).collect::<Vec<_>>()
+    };
+    let mut red = Session::default();
+    run(&mut red, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut red, "appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#ff0000"}));
+    assert_eq!(shown(&s), shown(&red));
+    // A different colour at the first point wins as well, with a step of its own.
+    let mut green = Session::default();
+    run(&mut green, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut green, "appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#00ff00"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#00ff00"}));
+    assert_eq!(shown(&s), shown(&green));
 }

@@ -672,7 +672,9 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         crate::revision_dialog::open(app);
         return true;
     }
-    if id == "drawing.print" && active(app) && app.session.open_drawing.is_some() {
+    // Print works on the open drawing from any workspace: its key pressed in Design, with a drawing
+    // still open, prints that drawing too, rather than running the command with no file (#32638).
+    if id == "drawing.print" && app.session.open_drawing.is_some() {
         print::start(app);
         return true;
     }
