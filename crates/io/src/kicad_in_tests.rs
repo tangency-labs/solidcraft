@@ -1466,6 +1466,27 @@ fn a_trace_crossing_a_hole_is_cut_at_the_hole() {
     assert!(area > ring + strip - 0.1 && area < ring + strip + 1e-6, "{area} vs {}", ring + strip);
 }
 
+#[test]
+fn a_through_via_has_its_plated_barrel() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (via (at 5 5) (size 1.2) (drill 0.6) (layers "F.Cu" "B.Cu") (net 1))
+      (via (at 15 5) (size 1.2) (drill 0.6) (layers "F.Cu" "B.Cu") (net 1))
+      (via (at 25 5) (size 1.2) (drill 0.6) (layers "F.Cu" "B.Cu") (net 1)))"#;
+    let options = KicadOptions { holes: KicadHoles::All, copper: KicadCopper::Mesh, components: false, silkscreen: false, ..Default::default() };
+    let mut load = |_: &str| Err("not used".to_string());
+    let imported = read_kicad(source.as_bytes(), "vias.kicad_pcb", &options, &mut load).unwrap();
+    // Each via: a barrel of radius 0.3 outside and 0.3 − 0.025 = 0.275 inside, 1.6 high,
+    // π(0.3² − 0.275²)·1.6 = 0.023π mm³, and a ring on each face, π(0.6² − 0.3²)·0.035 =
+    // 0.00945π mm³. Three vias: 3·(0.023π + 2·0.00945π) = 0.1257π mm³.
+    let barrels = 3.0 * std::f64::consts::PI * (0.3 * 0.3 - 0.275 * 0.275) * 1.6;
+    let rings = 3.0 * 2.0 * std::f64::consts::PI * (0.6 * 0.6 - 0.3 * 0.3) * 0.035;
+    // Each copper body's volume: its area over a thickness of 1.
+    let volume: f64 = ["Copper vias", "Copper F.Cu", "Copper B.Cu"].iter().map(|name| layer_area(&imported, name, 1.0)).sum();
+    let want = barrels + rings;
+    assert!((volume - want).abs() < want * 0.01, "{volume} vs {want}");
+}
+
 /// The copper of one layer as area, over every piece of it: copper that touches itself at a single
 /// point has to be more than one body to stay manifold.
 fn layer_area(imported: &KicadImport, layer: &str, thickness: f64) -> f64 {

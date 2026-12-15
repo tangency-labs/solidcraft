@@ -616,11 +616,16 @@ fn finish(app: &mut SolveApp, ctx: &egui::Context) {
     let (mut req, _rx) = crate::control::ControlRequest::new(job.method, params);
     req.chat_turn = job.chat_turn;
     req.app_only = job.app_only;
-    // What was computed ahead while the pointer glided is found rather than computed again here.
-    let out = app.run_with_kept(job.ahead.map(|a| a.kept), |app| match crate::control::handle(app, ctx, &req) {
+    // What was computed ahead while the pointer glided is found rather than computed again here,
+    // and the readings a batch starts with take the answers computed there.
+    let run = |app: &mut SolveApp| match crate::control::handle(app, ctx, &req) {
         crate::control::Outcome::Done(v) => v,
         crate::control::Outcome::Screenshot { .. } | crate::control::Outcome::Deferred => json!({"ok": false, "error": "not a command"}),
-    });
+    };
+    let out = match job.ahead {
+        Some(ahead) => app.run_with_ahead(ahead.kept, ahead.answers, run),
+        None => run(app),
+    };
     let ran = out.get("ok").and_then(Value::as_bool).unwrap_or(false);
     if follow && ran {
         if id == "sketch.create" {
