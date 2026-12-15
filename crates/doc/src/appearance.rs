@@ -119,12 +119,6 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// Are two face looks the same stroke of paint: the same body, face name and point (their looks
-/// may differ)? A face can hold several strokes, at different points, and each is its own.
-fn same_stroke(a: &FaceLook, b: &FaceLook) -> bool {
-    a.body == b.body && a.name == b.name && a.point == b.point
-}
-
 /// The look a body was imported with, carried through later features (which build new kernel
 /// bodies without it): its colour and opacity, and its faces' colours by persistent face name.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -175,30 +169,6 @@ pub struct Appearances {
 impl Appearances {
     pub fn is_empty(&self) -> bool {
         self.bodies.is_empty() && self.faces.is_empty() && self.components.is_empty()
-    }
-
-    /// `current` with the looks this value holds put on it: each body, component and face this
-    /// one has a look for takes it; a body, component or face it has none for keeps its look in
-    /// `current`. A saved display state applies its looks this way, as it shows bodies made since:
-    /// what was painted after it was saved stays painted.
-    pub fn put_over(&self, current: &Appearances) -> Appearances {
-        let mut out = current.clone();
-        out.bodies.extend(self.bodies.iter().map(|(body, look)| (body.clone(), look.clone())));
-        out.components.extend(self.components.iter().map(|(id, look)| (*id, look.clone())));
-        // The face paints are a stack, the later one over the earlier: the state's own come back in
-        // their order, and the paints made since (none of the state's is the same stroke) follow
-        // them, over the state's.
-        out.faces = self.faces.clone();
-        out.faces.extend(current.faces.iter().filter(|have| !self.faces.iter().any(|held| same_stroke(held, have))).cloned());
-        out
-    }
-
-    /// Does `current` already have every look this value holds ([`Self::put_over`] would change
-    /// nothing)?
-    pub fn shows_in(&self, current: &Appearances) -> bool {
-        self.bodies.iter().all(|(body, look)| current.bodies.get(body) == Some(look))
-            && self.components.iter().all(|(id, look)| current.components.get(id) == Some(look))
-            && self.faces.iter().all(|face| current.faces.iter().any(|have| have == face))
     }
 
     /// Bound bulk appearance operations, including designs read from untrusted files.

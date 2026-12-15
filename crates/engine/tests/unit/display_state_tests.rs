@@ -462,78 +462,47 @@ fn a_state_keeps_the_opacity_of_a_renamed_body() {
     assert_eq!(s.visibility.opacity.bodies().get("Faded body"), Some(&25));
 }
 
-/// Applying a state puts its looks over the design's: what was painted after the state was saved
-/// keeps its paint, as a body made since is shown. What the state knows is restored.
+/// A display state is a complete snapshot of the looks: applying it restores exactly what it saved.
+/// A body or face painted after saving, and not kept with Update to What Is Shown Now, is gone
+/// when the state comes back. That is a conscious choice of the design's author: the state is what
+/// it was saved as, and Update is how new paint is kept.
 #[test]
-fn applying_a_state_keeps_what_was_painted_after_it_was_saved() {
-    let (mut s, n) = session();
-    s.execute("appearance.assign", &json!({"bodies": [&n[0]], "color": "#ff0000"})).unwrap();
-    s.execute("display.save", &json!({"name": "Red first"})).unwrap();
-    let red = s.doc.appearances.bodies[&n[0]].clone();
-
-    // A body painted after the state was saved, and one the state knows painted another colour.
-    s.execute("appearance.assign", &json!({"bodies": [&n[1]], "color": "#00ff00"})).unwrap();
-    s.execute("appearance.assign", &json!({"bodies": [&n[0]], "color": "#0000ff"})).unwrap();
-    let green = s.doc.appearances.bodies[&n[1]].clone();
-
-    s.execute("display.apply", &json!({"state": "Red first"})).unwrap();
-    assert_eq!(s.doc.appearances.bodies[&n[0]], red, "the state's look is restored");
-    assert_eq!(s.doc.appearances.bodies[&n[1]], green, "the body painted since keeps its paint");
-    assert_eq!(s.active_display_state(), Some("Red first"), "the state is the active one with more looks around");
-
-    // One undo puts back what the apply changed, and only that.
-    s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(s.doc.appearances.bodies[&n[1]], green);
-    assert_ne!(s.doc.appearances.bodies[&n[0]], red);
-}
-
-/// The same for a face painted after the state was saved: the state's face looks are restored,
-/// another face keeps its paint.
-#[test]
-fn applying_a_state_keeps_a_face_painted_after_it_was_saved() {
+fn applying_a_state_restores_its_looks_exactly() {
     use solidcraft_doc::appearance::FaceLook;
     let (mut s, n) = session();
     let face = |point: [f64; 3], color: [u8; 3]| -> FaceLook {
         serde_json::from_value(json!({"body": &n[0], "point": point, "look": {"name": "Paint", "color": color, "opacity": 1.0}})).unwrap()
     };
+    s.execute("appearance.assign", &json!({"bodies": [&n[0]], "color": "#ff0000"})).unwrap();
     std::sync::Arc::make_mut(&mut s.doc).appearances.faces.push(face([1.0, 2.0, 3.0], [255, 0, 0]));
-    s.execute("display.save", &json!({"name": "One face"})).unwrap();
+    s.execute("display.save", &json!({"name": "First"})).unwrap();
+    let first = s.doc.appearances.clone();
 
+    // Painted after saving: a body, a new face, and a saved face repainted. Kept as another state.
+    s.execute("appearance.assign", &json!({"bodies": [&n[1]], "color": "#00ff00"})).unwrap();
     let doc = std::sync::Arc::make_mut(&mut s.doc);
     doc.appearances.faces[0] = face([1.0, 2.0, 3.0], [0, 0, 255]);
     doc.appearances.faces.push(face([4.0, 5.0, 6.0], [0, 255, 0]));
-    s.execute("display.apply", &json!({"state": "One face"})).unwrap();
+    s.execute("display.save", &json!({"name": "Second"})).unwrap();
+    let second = s.doc.appearances.clone();
 
-    let faces = &s.doc.appearances.faces;
-    assert_eq!(faces.len(), 2, "no face paint was lost or doubled");
-    assert_eq!(faces[0].look.color, [255, 0, 0], "the state's face look is restored");
-    assert_eq!(faces[1].look.color, [0, 255, 0], "the face painted since keeps its paint");
-}
+    // Back to the first: its looks exactly, the paint made since is gone.
+    s.execute("display.apply", &json!({"state": "First"})).unwrap();
+    assert_eq!(s.doc.appearances, first);
+    assert_eq!(s.active_display_state(), Some("First"));
+    // And the second brings its own back, whole.
+    s.execute("display.apply", &json!({"state": "Second"})).unwrap();
+    assert_eq!(s.doc.appearances, second);
+    s.execute("display.apply", &json!({"state": "First"})).unwrap();
+    assert_eq!(s.doc.appearances, first, "paint that was not saved with the state does not come back with it");
 
-/// A face can hold several strokes of paint, one over another, at different points of the same
-/// named face. Applying a state brings them all back, in their order: none is taken for another.
-#[test]
-fn a_state_keeps_every_stroke_of_paint_on_one_named_face() {
-    use solidcraft_doc::appearance::FaceLook;
-    let (mut s, n) = session();
-    let stroke = |point: [f64; 3], color: [u8; 3]| -> FaceLook {
-        serde_json::from_value(json!({"body": &n[0], "name": "F1:face:7", "point": point, "look": {"name": "Paint", "color": color, "opacity": 1.0}}))
-            .unwrap()
-    };
-    let strokes = vec![stroke([1.0, 2.0, 3.0], [184, 115, 72]), stroke([4.0, 5.0, 6.0], [34, 34, 36])];
-    std::sync::Arc::make_mut(&mut s.doc).appearances.faces = strokes.clone();
-    s.execute("display.save", &json!({"name": "Two strokes"})).unwrap();
-    // The first stroke is repainted after saving, so applying has something to put back.
-    std::sync::Arc::make_mut(&mut s.doc).appearances.faces[0].look.color = [0, 0, 255];
-    s.execute("display.apply", &json!({"state": "Two strokes"})).unwrap();
-    assert_eq!(s.doc.appearances.faces, strokes, "both strokes, in order");
-    assert_eq!(s.active_display_state(), Some("Two strokes"), "the state is the active one");
-
-    // A stroke made since follows them, over them.
-    let later = stroke([7.0, 8.0, 9.0], [255, 0, 0]);
-    std::sync::Arc::make_mut(&mut s.doc).appearances.faces.push(later.clone());
-    s.execute("display.apply", &json!({"state": "Two strokes"})).unwrap();
-    assert_eq!(s.doc.appearances.faces, [strokes[0].clone(), strokes[1].clone(), later]);
+    // Update to What Is Shown Now keeps new paint with the state.
+    s.execute("appearance.assign", &json!({"bodies": [&n[1]], "color": "#ff00ff"})).unwrap();
+    s.execute("display.save", &json!({"name": "First"})).unwrap();
+    let updated = s.doc.appearances.clone();
+    s.execute("display.apply", &json!({"state": "Second"})).unwrap();
+    s.execute("display.apply", &json!({"state": "First"})).unwrap();
+    assert_eq!(s.doc.appearances, updated, "an updated state keeps the new paint");
 }
 
 /// A saved state that held a stale entry under the name a body is renamed to does not hold the
