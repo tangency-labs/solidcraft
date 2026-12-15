@@ -1,0 +1,427 @@
+//! A closed loft section drawn in space (a loop of 3D sketch curves) as a loft pairs it: in a
+//! frame of its own, the mean plane of its control points, where it is matched as a planar
+//! section is ([`section_frame`]); its spans in a form whose projection into that frame is a
+//! plane segment of the same parameter ([`frame_spans`], [`span_in_frame`]); and the part of a
+//! span under a part of its projection the matching cut ([`span_part`]). The pairing is decided
+//! on the projection; the loft's geometry is the spans' own, split where the pairing cut them.
+
+use cad_values::{Plane, Seg2, Vec2, Vec3};
+
+use crate::bezier::{HPoint, SpaceBezier, split};
+use crate::loop_flatten::newell_plane;
+use crate::path::{PathSpan, rotate_about};
+use crate::profile::{Seg2Geom as _, bezier};
+use crate::sketch::{plane_new, plane_normal, plane_to_world};
+use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
+
+/// How far from square to the frame's normal an arc's axis may lean, as the sine of the angle,
+/// and still be a circle in the frame.
+const PARALLEL: f64 = 1e-9;
+
+/// The least share of a span's parameter a part takes, and how near an end a cut counts as it.
+const END: f64 = 1e-12;
+
+/// The least length (mm) a span's projection has, and how far off its span a part may lie: the
+/// join tolerance of a sketch chain, below which the matcher takes a piece for none.
+const JOIN: f64 = 1e-6;
+
+/// The largest angle (radians) of one rational quadratic piece of an arc that leans to the frame.
+const CONIC_ANGLE: f64 = std::f64::consts::FRAC_PI_2;
+
+/// A closed section in its own frame ([`frame_section`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FramedSection {
+    /// The frame ([`section_frame`]).
+    pub frame: Plane,
+    /// The section's spans as [`frame_spans`] gives them, in order.
+    pub spans: Vec<PathSpan>,
+    /// For each of `spans`, the given span it is (or is a piece of).
+    pub of: Vec<usize>,
+    /// Each of `spans` projected into the frame ([`span_in_frame`]): the loop a loft pairs.
+    pub segs: Vec<Seg2>,
+}
+
+/// Why a closed section has no frame its spans project into on their own parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameRefusal {
+    /// Its control points enclose no area.
+    NoArea,
+    /// A span that does not evaluate (a point not finite, a weight not positive).
+    NotFinite,
+    /// A rational span of degree three or more: no plane segment holds its projection.
+    Rational,
+    /// The given span (its index) square to the frame: its projection is shorter than a sketch
+    /// chain's join tolerance.
+    Square(usize),
+}
+
+/// The closed section `spans` in its frame: the frame ([`section_frame`]), its spans there
+/// ([`frame_spans`], each with the given span it comes from) and their projections
+/// ([`span_in_frame`]), each longer than a sketch chain's join tolerance.
+///
+/// # Errors
+/// The [`FrameRefusal`] that says why there is none.
+pub fn frame_section(spans: &[PathSpan]) -> Result<FramedSection, FrameRefusal> {
+    if !spans.iter().all(evaluates) {
+        return Err(FrameRefusal::NotFinite);
+    }
+    let frame = section_frame(spans).ok_or(FrameRefusal::NoArea)?;
+    let mut out = FramedSection {
+        frame,
+        spans: Vec::new(),
+        of: Vec::new(),
+        segs: Vec::new(),
+    };
+    for (k, s) in spans.iter().enumerate() {
+        let these = frame_spans(std::slice::from_ref(s), &frame).ok_or(FrameRefusal::Rational)?;
+        for span in these {
+            let seg = span_in_frame(&span, &frame).ok_or(FrameRefusal::Rational)?;
+            let length = seg.length();
+            if !length.is_finite() || length <= JOIN {
+                return Err(FrameRefusal::Square(k));
+            }
+            out.spans.push(span);
+            out.of.push(k);
+            out.segs.push(seg);
+        }
+    }
+    Ok(out)
+}
+
+/// The frame of a closed section: through the centroid of its spans' control points, square to
+/// their Newell normal (so the section winds counter-clockwise about it), its x axis towards
+/// where the section starts. A planar section's frame is its own plane, since every control
+/// point of a planar curve (a rational arc's too) lies in it. `None` for a section whose control
+/// points enclose no area, or a span that is not finite.
+#[must_use]
+pub fn section_frame(spans: &[PathSpan]) -> Option<Plane> {
+    let mut ring: Vec<Vec3> = Vec::new();
+    for s in spans {
+        for piece in in_space(s)? {
+            match piece {
+                PathSpan::Line { a, .. } => ring.push(a),
+                PathSpan::Bezier(b) => {
+                    let pts: Vec<Vec3> = b
+                        .ctrl()
+                        .iter()
+                        .map(|q| q.project())
+                        .collect::<Option<_>>()?;
+                    ring.extend(pts.iter().take(pts.len().saturating_sub(1)));
+                }
+                PathSpan::Arc {
+                    a,
+                    center,
+                    axis,
+                    angle,
+                } => {
+                    for c in arc_conics(a, center, axis, angle)? {
+                        ring.extend(c.ctrl().iter().take(2).filter_map(|q| q.project()));
+                    }
+                }
+                PathSpan::Curve { .. } => return None,
+            }
+        }
+    }
+    let (origin, normal) = newell_plane(&ring)?;
+    let start = spans.first()?.start();
+    let toward = start - origin;
+    let x = toward - normal * toward.dot(normal);
+    let x = if x.len() > 1e-9 * (1.0 + toward.len()) {
+        x
+    } else {
+        normal.any_perp()
+    };
+    plane_new(origin, x, normal.cross(x))
+}
+
+/// `spans` as spans whose projections into `frame` are plane segments of the same parameter
+/// ([`span_in_frame`]): a line; an arc whose axis is square to the frame; an arc that leans to
+/// it as rational quadratic pieces of at most a quarter turn; a non-rational Bézier, its weights
+/// one; a rational quadratic in standard form (end weights one, the same curve); a planar sketch
+/// curve in space as one of these. `None` for a rational span of degree three or more (the plane
+/// segments hold none), or a span that is not finite.
+#[must_use]
+pub fn frame_spans(spans: &[PathSpan], frame: &Plane) -> Option<Vec<PathSpan>> {
+    let normal = plane_normal(frame);
+    let mut out = Vec::new();
+    for s in spans {
+        for piece in in_space(s)? {
+            match piece {
+                PathSpan::Arc {
+                    a,
+                    center,
+                    axis,
+                    angle,
+                } if axis.cross(normal).len() > PARALLEL => out.extend(
+                    arc_conics(a, center, axis, angle)?
+                        .into_iter()
+                        .map(PathSpan::Bezier),
+                ),
+                PathSpan::Bezier(b) => out.push(standard(&b)?),
+                other => out.push(other),
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The span `span` (one of [`frame_spans`]) projected into `frame`: the plane segment of its
+/// projection, on the same parameter.
+#[must_use]
+pub fn span_in_frame(span: &PathSpan, frame: &Plane) -> Option<Seg2> {
+    let at = |p: Vec3| {
+        let d = p - frame.origin;
+        Vec2::new(d.dot(frame.x), d.dot(frame.y))
+    };
+    match *span {
+        PathSpan::Line { a, b } => Some(Seg2::Line { a: at(a), b: at(b) }),
+        PathSpan::Arc {
+            a,
+            center,
+            axis,
+            angle,
+        } => {
+            let normal = plane_normal(frame);
+            if axis.cross(normal).len() > PARALLEL {
+                return None;
+            }
+            let c = at(center);
+            let r = at(a) - c;
+            let turn = if axis.dot(normal) > 0.0 {
+                angle
+            } else {
+                -angle
+            };
+            Some(Seg2::Arc {
+                center: c,
+                radius: r.length(),
+                start: r.angle(),
+                sweep: turn,
+            })
+        }
+        PathSpan::Bezier(b) => {
+            let pts: Vec<Vec2> = b
+                .ctrl()
+                .iter()
+                .map(|q| q.project().map(at))
+                .collect::<Option<_>>()?;
+            match (pts.as_slice(), b.ctrl()) {
+                ([a, apex, end], [_, w, _]) => Some(Seg2::Conic {
+                    a: *a,
+                    apex: *apex,
+                    b: *end,
+                    w: w.w,
+                }),
+                _ => bezier(&pts),
+            }
+        }
+        PathSpan::Curve { .. } => None,
+    }
+}
+
+/// The part of `span` (one of [`frame_spans`]) whose projection is `part`, a piece the matching
+/// cut from `given`, the span's projection ([`span_in_frame`]), run either way: the span split at
+/// the parameters of `part`'s ends on `given`, exactly, and turned to run as `part` does. A part
+/// across the start of a closed arc (a full circle) is taken round it. `None` where an end of
+/// `part` lies off `given` (by more than a sketch chain's join tolerance), or `part` has no
+/// length on it, or runs across the start of a closed span other than an arc.
+#[must_use]
+pub fn span_part(span: &PathSpan, given: &Seg2, part: &Seg2) -> Option<PathSpan> {
+    let (t0, t1) = (
+        given.closest_param(part.start()),
+        given.closest_param(part.end()),
+    );
+    // A part lies along its span, its ends on it.
+    let off = JOIN + 1e-9 * given.length();
+    if given.distance_to(part.start()) > off || given.distance_to(part.end()) > off {
+        return None;
+    }
+    // An open span's part runs the way its ends' parameters do; on a closed one (a full circle)
+    // they say nothing, and its tangent does.
+    let closed = given.start().dist(given.end()) <= 1e-9 * (1.0 + given.length());
+    let forward = if closed {
+        part.start_tangent().dot(given.derivative(t0)) >= 0.0
+    } else {
+        t0 <= t1
+    };
+    let (mut lo, mut hi) = if forward { (t0, t1) } else { (t1, t0) };
+    if closed && hi <= lo {
+        // An end at the seam is the end there; both there, the whole turn.
+        if hi <= END {
+            hi = 1.0;
+        }
+        if lo >= 1.0 - END {
+            lo = 0.0;
+        }
+    }
+    let piece = match *span {
+        PathSpan::Line { a, b } => (hi - lo > END).then(|| PathSpan::Line {
+            a: a.lerp(b, lo),
+            b: a.lerp(b, hi),
+        })?,
+        PathSpan::Arc {
+            a,
+            center,
+            axis,
+            angle,
+        } => {
+            // Round the start of a closed arc where the part runs across it.
+            let share = if hi > lo {
+                hi - lo
+            } else if closed {
+                hi + 1.0 - lo
+            } else {
+                return None;
+            };
+            (share > END && share <= 1.0).then(|| PathSpan::Arc {
+                a: rotate_about(a, center, axis, angle * lo),
+                center,
+                axis,
+                angle: angle * share,
+            })?
+        }
+        PathSpan::Bezier(b) => {
+            if hi - lo <= END {
+                return None;
+            }
+            let ctrl = b.ctrl();
+            let head = if hi < 1.0 {
+                split(ctrl, hi).0
+            } else {
+                ctrl.to_vec()
+            };
+            let middle = if lo > 0.0 {
+                split(&head, lo / hi).1
+            } else {
+                head
+            };
+            PathSpan::Bezier(SpaceBezier::new(&middle)?)
+        }
+        PathSpan::Curve { .. } => return None,
+    };
+    Some(if forward { piece } else { piece.reversed() })
+}
+
+/// Whether the span evaluates: its points finite, a Bézier span's weights positive.
+fn evaluates(s: &PathSpan) -> bool {
+    let finite = Vec3::is_finite;
+    match *s {
+        PathSpan::Line { a, b } => finite(a) && finite(b),
+        PathSpan::Arc {
+            a,
+            center,
+            axis,
+            angle,
+        } => finite(a) && finite(center) && finite(axis) && angle.is_finite(),
+        PathSpan::Bezier(b) => b
+            .ctrl()
+            .iter()
+            .all(|q| q.w > 0.0 && q.project().is_some_and(finite)),
+        PathSpan::Curve { plane, seg } => {
+            finite(plane.origin) && seg.start().is_finite() && seg.end().is_finite()
+        }
+    }
+}
+
+/// The span as lines, arcs and Bézier spans in space: a planar sketch curve placed by its plane.
+fn in_space(s: &PathSpan) -> Option<Vec<PathSpan>> {
+    let PathSpan::Curve { plane, seg } = *s else {
+        return Some(vec![*s]);
+    };
+    let w = |p: Vec2| plane_to_world(&plane, p);
+    Some(vec![match seg {
+        Seg2::Line { a, b } => PathSpan::Line { a: w(a), b: w(b) },
+        Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } => {
+            let (s, c) = crate::det::sin_cos(start);
+            let normal = plane_normal(&plane);
+            PathSpan::Arc {
+                a: w(center + Vec2::new(c, s) * radius),
+                center: w(center),
+                axis: if sweep >= 0.0 { normal } else { normal * -1.0 },
+                angle: sweep.abs(),
+            }
+        }
+        Seg2::Conic { a, apex, b, w: k } => PathSpan::Bezier(SpaceBezier::new(&[
+            HPoint::weighted(w(a), 1.0),
+            HPoint::weighted(w(apex), k),
+            HPoint::weighted(w(b), 1.0),
+        ])?),
+        Seg2::Cubic { p0, p1, p2, p3 } => {
+            PathSpan::Bezier(SpaceBezier::cubic([w(p0), w(p1), w(p2), w(p3)])?)
+        }
+        Seg2::Bezier { n, ref p } => {
+            let pts: Vec<HPoint> = crate::sketch::bezier_controls(n, p)
+                .iter()
+                .map(|q| HPoint::weighted(w(*q), 1.0))
+                .collect();
+            PathSpan::Bezier(SpaceBezier::new(&pts)?)
+        }
+    }])
+}
+
+/// The arc from `a` turning by `angle` about the unit `axis` through `center` as rational
+/// quadratic spans of at most [`CONIC_ANGLE`] each, in standard form: each from its start
+/// through the meeting of its end tangents (weight the cosine of half its angle) to its end.
+fn arc_conics(a: Vec3, center: Vec3, axis: Vec3, angle: f64) -> Option<Vec<SpaceBezier>> {
+    if !(angle.is_finite() && angle > 0.0) {
+        return None;
+    }
+    // An arc of at most a whole turn: four pieces, five where rounding takes it past.
+    let n = (angle / CONIC_ANGLE).ceil().max(1.0);
+    if n > 5.0 {
+        return None;
+    }
+    let step = angle / n;
+    let w = crate::det::cos(0.5 * step);
+    (0..n as usize)
+        .map(|i| {
+            let from = step * i as f64;
+            let p0 = rotate_about(a, center, axis, from);
+            let p2 = rotate_about(a, center, axis, from + step);
+            let mid = rotate_about(a, center, axis, from + 0.5 * step);
+            let apex = center + (mid - center) * (1.0 / w);
+            SpaceBezier::new(&[
+                HPoint::weighted(p0, 1.0),
+                HPoint::weighted(apex, w),
+                HPoint::weighted(p2, 1.0),
+            ])
+        })
+        .collect()
+}
+
+/// The span `b` in a form a plane segment holds on the same parameter: weights one where they
+/// are all equal (a line of two points), a rational quadratic in standard form (end weights one:
+/// the same curve, its parameter moved), `None` for any other rational span.
+fn standard(b: &SpaceBezier) -> Option<PathSpan> {
+    let ctrl = b.ctrl();
+    let pts: Vec<Vec3> = ctrl.iter().map(|q| q.project()).collect::<Option<_>>()?;
+    let first = ctrl.first()?.w;
+    let even = ctrl
+        .iter()
+        .all(|q| (q.w - first).abs() <= 1e-15 * first.abs());
+    if let [a, b] = pts.as_slice() {
+        return Some(PathSpan::Line { a: *a, b: *b });
+    }
+    if even {
+        let one: Vec<HPoint> = pts.iter().map(|p| HPoint::weighted(*p, 1.0)).collect();
+        return SpaceBezier::new(&one).map(PathSpan::Bezier);
+    }
+    match (pts.as_slice(), ctrl) {
+        ([p0, p1, p2], [w0, w1, w2]) => {
+            let k = w1.w / (w0.w * w2.w).sqrt();
+            (k.is_finite() && k > 0.0).then_some(())?;
+            SpaceBezier::new(&[
+                HPoint::weighted(*p0, 1.0),
+                HPoint::weighted(*p1, k),
+                HPoint::weighted(*p2, 1.0),
+            ])
+            .map(PathSpan::Bezier)
+        }
+        _ => None,
+    }
+}

@@ -54,6 +54,7 @@ pub mod rolling_circle;
 pub mod run;
 pub mod simplify;
 pub mod sketch;
+pub mod space_section;
 pub mod surf;
 pub mod symmetry;
 pub mod values;
@@ -63,6 +64,8 @@ pub mod view_orientation;
 
 #[cfg(test)]
 mod plate_layout_tests;
+#[cfg(test)]
+mod space_section_tests;
 #[cfg(test)]
 mod unit_vec3_tests;
 

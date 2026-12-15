@@ -1,0 +1,290 @@
+//! The maths of a closed loft section drawn in space ([`crate::space_section`]): its frame, its
+//! spans projected on their own parameter, and the part of a span under a cut piece.
+
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+use cad_values::{Plane, Seg2, Vec2, Vec3};
+
+use crate::bezier::{HPoint, SpaceBezier};
+use crate::path::{PathSpan, rotate_about};
+use crate::profile::Seg2Geom as _;
+use crate::sketch::plane_normal;
+use crate::space_section::{
+    FrameRefusal, frame_section, frame_spans, section_frame, span_in_frame, span_part,
+};
+use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
+
+/// The point of `span` at its own parameter `t`: a line and an arc linear in `t` (by length and
+/// by angle), a Bézier span by de Casteljau.
+fn at(span: &PathSpan, t: f64) -> Vec3 {
+    match *span {
+        PathSpan::Line { a, b } => a.lerp(b, t),
+        PathSpan::Arc {
+            a,
+            center,
+            axis,
+            angle,
+        } => rotate_about(a, center, axis, angle * t),
+        PathSpan::Bezier(b) => b.point(t).unwrap(),
+        PathSpan::Curve { .. } => unreachable!("not a frame span"),
+    }
+}
+
+fn in_frame(frame: &Plane, p: Vec3) -> Vec2 {
+    let d = p - frame.origin;
+    Vec2::new(d.dot(frame.x), d.dot(frame.y))
+}
+
+fn line(a: [f64; 3], b: [f64; 3]) -> PathSpan {
+    PathSpan::Line {
+        a: Vec3::new(a[0], a[1], a[2]),
+        b: Vec3::new(b[0], b[1], b[2]),
+    }
+}
+
+/// A 20 × 20 square 5 above XY, wound counter-clockwise seen from above: its frame is its own
+/// plane, through its centre, normal +z, x towards its start; the issue's quad, its corners
+/// alternately 4 up, gets the mean plane z = 2 through the same corners' centre.
+#[test]
+fn a_closed_sections_frame_is_the_mean_plane_of_its_control_points() {
+    let square = [
+        line([0.0, 0.0, 5.0], [20.0, 0.0, 5.0]),
+        line([20.0, 0.0, 5.0], [20.0, 20.0, 5.0]),
+        line([20.0, 20.0, 5.0], [0.0, 20.0, 5.0]),
+        line([0.0, 20.0, 5.0], [0.0, 0.0, 5.0]),
+    ];
+    let f = section_frame(&square).unwrap();
+    assert!(f.origin.dist(Vec3::new(10.0, 10.0, 5.0)) < 1e-12, "{f:?}");
+    assert!(plane_normal(&f).dist(Vec3::Z) < 1e-12, "{f:?}");
+    let start = in_frame(&f, Vec3::new(0.0, 0.0, 5.0));
+    assert!(
+        start.y.abs() < 1e-12 && start.x > 0.0,
+        "x runs towards the start: {start:?}"
+    );
+    let quad = [
+        line([0.0, 0.0, 0.0], [20.0, 0.0, 4.0]),
+        line([20.0, 0.0, 4.0], [20.0, 20.0, 0.0]),
+        line([20.0, 20.0, 0.0], [0.0, 20.0, 4.0]),
+        line([0.0, 20.0, 4.0], [0.0, 0.0, 0.0]),
+    ];
+    let f = section_frame(&quad).unwrap();
+    assert!(f.origin.dist(Vec3::new(10.0, 10.0, 2.0)) < 1e-12, "{f:?}");
+    assert!(plane_normal(&f).dist(Vec3::Z) < 1e-12, "{f:?}");
+    // Out and back along one line: no area.
+    let flat = [
+        line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+        line([10.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+    ];
+    assert!(section_frame(&flat).is_none());
+}
+
+/// Every frame span projects to a plane segment of the same parameter: a line, an arc square to
+/// the frame (a circle there), an arc leaning to it (quarter-turn conics, an ellipse there), a
+/// cubic and a rational quadratic, each checked at nine parameters against its own point.
+#[test]
+fn frame_spans_project_on_their_own_parameter() {
+    let frame = Plane {
+        origin: Vec3::new(1.0, 2.0, 3.0),
+        x: Vec3::X,
+        y: Vec3::Y,
+    };
+    let flat_arc = PathSpan::Arc {
+        a: Vec3::new(11.0, 2.0, 3.0),
+        center: Vec3::new(1.0, 2.0, 3.0),
+        axis: Vec3::Z * -1.0,
+        angle: 1.5 * PI,
+    };
+    let tilt = Vec3::new(1.0, 0.0, 1.0).normalized().unwrap();
+    let leaning = PathSpan::Arc {
+        a: Vec3::new(0.0, 10.0, 0.0),
+        center: Vec3::ZERO,
+        axis: tilt,
+        angle: 1.9 * PI,
+    };
+    let cubic = PathSpan::Bezier(
+        SpaceBezier::cubic([
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(3.0, 5.0, 2.0),
+            Vec3::new(7.0, -5.0, -1.0),
+            Vec3::new(10.0, 0.0, 4.0),
+        ])
+        .unwrap(),
+    );
+    let rational = PathSpan::Bezier(
+        SpaceBezier::new(&[
+            HPoint::weighted(Vec3::new(0.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(5.0, 5.0, 3.0), 3.0),
+            HPoint::weighted(Vec3::new(10.0, 0.0, 0.0), 4.0),
+        ])
+        .unwrap(),
+    );
+    let given = [
+        line([0.0, 0.0, 9.0], [4.0, 3.0, -2.0]),
+        flat_arc,
+        leaning,
+        cubic,
+        rational,
+    ];
+    let spans = frame_spans(&given, &frame).unwrap();
+    // The leaning arc, of 1.9π, is four conics of at most a quarter turn.
+    assert_eq!(spans.len(), 1 + 1 + 4 + 1 + 1);
+    assert!(matches!(spans[1], PathSpan::Arc { .. }));
+    for s in &spans {
+        let seg = span_in_frame(s, &frame).unwrap();
+        for i in 0..=8 {
+            let t = f64::from(i) / 8.0;
+            let want = in_frame(&frame, at(s, t));
+            assert!(
+                seg.point_at(t).dist(want) < 1e-9,
+                "{s:?} at {t}: {:?} vs {want:?}",
+                seg.point_at(t)
+            );
+        }
+    }
+    // The leaning arc's conics run through the arc itself.
+    for s in &spans[2..6] {
+        let p = at(s, 0.37);
+        assert!(
+            (p.len() - 10.0).abs() < 1e-9 && p.dot(tilt).abs() < 1e-9,
+            "{p:?}"
+        );
+    }
+    // The rational quadratic in standard form: the same end points, weight 3 / √4.
+    let PathSpan::Bezier(b) = spans[7] else {
+        panic!("{:?}", spans[7])
+    };
+    let w: Vec<f64> = b.ctrl().iter().map(|q| q.w).collect();
+    assert_eq!(w, [1.0, 1.5, 1.0]);
+    // A rational cubic has no plane segment on its parameter.
+    let rational_cubic = PathSpan::Bezier(
+        SpaceBezier::new(&[
+            HPoint::weighted(Vec3::ZERO, 1.0),
+            HPoint::weighted(Vec3::X, 2.0),
+            HPoint::weighted(Vec3::Y, 1.0),
+            HPoint::weighted(Vec3::Z, 1.0),
+        ])
+        .unwrap(),
+    );
+    assert!(frame_spans(&[rational_cubic], &frame).is_none());
+}
+
+/// The part of a span under a cut piece of its projection is the span between the parameters
+/// of the piece's ends, exactly, run as the piece runs: a line's middle forwards and backwards,
+/// a cubic's middle (its ends the cubic's own points there), and a quarter of a full circle
+/// across the circle's start.
+#[test]
+fn a_spans_part_is_the_span_between_the_cut_pieces_ends() {
+    let frame = Plane {
+        origin: Vec3::ZERO,
+        x: Vec3::X,
+        y: Vec3::Y,
+    };
+    let l = line([0.0, 0.0, 0.0], [10.0, 0.0, 5.0]);
+    let given = span_in_frame(&l, &frame).unwrap();
+    let (a, b) = (Vec2::new(2.0, 0.0), Vec2::new(7.0, 0.0));
+    let PathSpan::Line { a: p, b: q } = span_part(&l, &given, &Seg2::Line { a, b }).unwrap() else {
+        panic!()
+    };
+    assert!(p.dist(Vec3::new(2.0, 0.0, 1.0)) < 1e-12 && q.dist(Vec3::new(7.0, 0.0, 3.5)) < 1e-12);
+    let PathSpan::Line { a: p, b: q } = span_part(&l, &given, &Seg2::Line { a: b, b: a }).unwrap()
+    else {
+        panic!()
+    };
+    assert!(p.dist(Vec3::new(7.0, 0.0, 3.5)) < 1e-12 && q.dist(Vec3::new(2.0, 0.0, 1.0)) < 1e-12);
+
+    let cubic = PathSpan::Bezier(
+        SpaceBezier::cubic([
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(3.0, 5.0, 2.0),
+            Vec3::new(7.0, 5.0, -1.0),
+            Vec3::new(10.0, 0.0, 4.0),
+        ])
+        .unwrap(),
+    );
+    let given = span_in_frame(&cubic, &frame).unwrap();
+    let piece = given.part(0.25, 0.6);
+    let part = span_part(&cubic, &given, &piece).unwrap();
+    assert!(
+        part.start().dist(at(&cubic, 0.25)) < 1e-9 && part.end().dist(at(&cubic, 0.6)) < 1e-9,
+        "{part:?}"
+    );
+    assert!(at(&part, 0.5).dist(at(&cubic, 0.425)) < 1e-9);
+
+    let circle = PathSpan::Arc {
+        a: Vec3::new(10.0, 0.0, 0.0),
+        center: Vec3::ZERO,
+        axis: Vec3::Z,
+        angle: TAU,
+    };
+    let given = span_in_frame(&circle, &frame).unwrap();
+    let across = Seg2::Arc {
+        center: Vec2::ZERO,
+        radius: 10.0,
+        start: -0.25 * FRAC_PI_2,
+        sweep: FRAC_PI_2,
+    };
+    let PathSpan::Arc { a, angle, .. } = span_part(&circle, &given, &across).unwrap() else {
+        panic!()
+    };
+    assert!((angle - FRAC_PI_2).abs() < 1e-12, "{angle}");
+    let want = rotate_about(
+        Vec3::new(10.0, 0.0, 0.0),
+        Vec3::ZERO,
+        Vec3::Z,
+        -0.25 * FRAC_PI_2,
+    );
+    assert!(a.dist(want) < 1e-9, "{a:?}");
+    // A piece off the span's projection has no part.
+    let off = Seg2::Line {
+        a: Vec2::new(0.0, 0.0),
+        b: Vec2::new(0.0, 0.0),
+    };
+    assert!(span_part(&l, &span_in_frame(&l, &frame).unwrap(), &off).is_none());
+}
+
+/// A closed section in its frame: each span with the given span it comes from and its
+/// projection; refused where the control points enclose no area, or a span stands square to the
+/// frame (a square with its two opposite sides raised 5 on posts: its mean plane is level, and
+/// the posts project to points).
+#[test]
+fn a_framed_section_says_why_it_has_no_frame() {
+    let square = [
+        line([0.0, 0.0, 0.0], [20.0, 0.0, 4.0]),
+        line([20.0, 0.0, 4.0], [20.0, 20.0, 0.0]),
+        PathSpan::Arc {
+            a: Vec3::new(20.0, 20.0, 0.0),
+            center: Vec3::new(10.0, 20.0, 0.0),
+            axis: Vec3::Y * -1.0,
+            angle: PI,
+        },
+        line([0.0, 20.0, 0.0], [0.0, 0.0, 0.0]),
+    ];
+    let f = frame_section(&square).unwrap();
+    // The half circle stands up out of the mean plane: two conics.
+    assert_eq!(f.of, [0, 1, 2, 2, 3]);
+    assert_eq!(f.spans.len(), f.segs.len());
+    let posts: Vec<[f64; 3]> = vec![
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 0.0, 5.0],
+        [10.0, 10.0, 5.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 10.0, 5.0],
+        [0.0, 0.0, 5.0],
+        [0.0, 0.0, 0.0],
+    ];
+    let raised: Vec<PathSpan> = posts.windows(2).map(|w| line(w[0], w[1])).collect();
+    assert_eq!(frame_section(&raised), Err(FrameRefusal::Square(1)));
+    let flat = [
+        line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+        line([10.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+    ];
+    assert_eq!(frame_section(&flat), Err(FrameRefusal::NoArea));
+    let lost = [
+        line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+        line([10.0, 0.0, 0.0], [5.0, f64::NAN, 0.0]),
+        line([5.0, 8.0, 0.0], [0.0, 0.0, 0.0]),
+    ];
+    assert_eq!(frame_section(&lost), Err(FrameRefusal::NotFinite));
+}

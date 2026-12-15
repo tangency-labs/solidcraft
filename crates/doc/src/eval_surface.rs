@@ -1068,10 +1068,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
             }
             // Sections drawn in a 3D sketch, both ends g0: the loft runs through their own curves,
-            // exactly, with guide rails or without (#32055). A loft saved before that, with no
-            // rails, keeps its sampled blend (`sampled_sections`), so what refers to its faces and
-            // edges still finds them.
-            let space_exact = in_space && sketch_only && *continuity == [G0, G0] && (!rails.is_empty() || !*sampled_sections);
+            // exactly, with guide rails or without (#32055), open or closed (#32025). A loft saved
+            // before that, with no rails, keeps its sampled blend (`sampled_sections`), so what
+            // refers to its faces and edges still finds them; closed sections the blend never
+            // built, so they are lofted exactly however the loft was saved.
+            let space = if in_space && sketch_only && *continuity == [G0, G0] { Some(space_loft_sections(doc, st, f, sections)?) } else { None };
+            let closed = space.as_ref().is_some_and(|(secs, _)| secs.iter().any(kernel::space_loft_section_closed));
+            let space_exact = space.is_some() && (!rails.is_empty() || !*sampled_sections || closed);
             let tangent_end = match *continuity {
                 [G1, G0] if planar && sections.len() == 2 => Some((0, crown[0])),
                 [G0, G1] if planar && sections.len() == 2 => Some((1, crown[1])),
@@ -1080,26 +1083,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if !plain && !space_exact && !rails.is_empty() {
                 return Err(DocError::Invalid("not supported yet: guide rails on a loft with edge sections or end continuity".into()));
             }
-            if space_exact {
-                let mut secs = Vec::with_capacity(sections.len());
-                let mut joins = Vec::with_capacity(sections.len());
-                for sec in sections {
-                    let raw = loft_section_sketch(doc, st, sec)?;
-                    if section_in_space(st, sec) {
-                        if sec.profiles.is_some() {
-                            return Err(loft_section_chain_error());
-                        }
-                        let mapped = path_in_frame(doc, raw, f.component)?;
-                        let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
-                            .ok_or_else(loft_section_chain_error)?;
-                        secs.push(kernel::SpaceLoftSection::Space(path));
-                        joins.push(Vec::new());
-                    } else {
-                        let (ss, chain) = planar_loft_section(doc, raw, f, sec)?;
-                        joins.push(section_joins(&ss, &chain));
-                        secs.push(kernel::SpaceLoftSection::Planar { plane: ss.plane, segs: chain });
-                    }
-                }
+            if let Some((secs, joins)) = space.filter(|_| space_exact) {
                 let start = secs
                     .first()
                     .and_then(|s| match s {
@@ -1119,14 +1103,15 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 // Where the exact loft has no answer yet and the sampled blend built one before
                 // #32055, the blend still builds it, saying why. With rails these were always
                 // refused, and still are.
+                // The blend refuses closed sections: theirs is the exact loft's answer.
                 let note = match made {
                     // Past its size limits: a section of more than 4096 pieces, or more curves in
                     // all than the skin takes.
-                    Err(kernel::KernelError::TooLarge(why)) if unrailed => {
+                    Err(kernel::KernelError::TooLarge(why)) if unrailed && !closed => {
                         format!("the sections are too large to loft through their own curves ({why})")
                     }
                     // A strip with no area (a section moved along its own straight piece).
-                    Err(kernel::KernelError::DegenerateStrip { section, curve }) if unrailed => format!(
+                    Err(kernel::KernelError::DegenerateStrip { section, curve }) if unrailed && !closed => format!(
                         "curve {} of sections {} and {} lies on one straight line, so the loft through the sections' own curves would have a strip with no area",
                         curve.saturating_add(1),
                         section.saturating_add(1),
@@ -2353,8 +2338,9 @@ fn loft_blend(
     // A body's edge chain and a 3D sketch chain run the way their edges or curves are listed
     // and joined, not the way a planar section is drawn, so each open section is turned to run
     // the way the section before it does, as the plain loft turns its open sections. A closed
-    // one would need its winding and seam matched, as the plain loft does: refused in a loft
-    // through 3D sketch curves, and left as it is otherwise.
+    // one would need its winding and seam matched, as the plain loft does: refused here in a
+    // loft through 3D sketch curves (the exact loft takes them, both ends g0, #32025), and left
+    // as it is otherwise.
     let end = |f: Option<&kernel::Frame>| f.map_or([f64::NAN; 3], |f| f.p.into());
     let ends: Vec<[[f64; 3]; 2]> = frames.iter().map(|s| [end(s.first()), end(s.last())]).collect();
     let turns = match solidcraft_kernel::sections::open_section_turns(&ends) {
@@ -2374,6 +2360,37 @@ fn loft_blend(
     let name = new_name(st, f, 0);
     st.bodies.push(ModelBody::new(name, body, f.id));
     Ok(())
+}
+
+/// A loft's sections as the loft through 3D sketch curves takes them: a 3D sketch chain as its
+/// path, a planar one as its chain in its sketch's plane, with which of its pieces come from the
+/// drawn curve of the piece before (a 3D chain's are its path's own).
+fn space_loft_sections(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    sections: &[SheetSection],
+) -> Result<(Vec<kernel::SpaceLoftSection>, Vec<Vec<bool>>)> {
+    let mut secs = Vec::with_capacity(sections.len());
+    let mut joins = Vec::with_capacity(sections.len());
+    for sec in sections {
+        let raw = loft_section_sketch(doc, st, sec)?;
+        if section_in_space(st, sec) {
+            if sec.profiles.is_some() {
+                return Err(loft_section_chain_error());
+            }
+            let mapped = path_in_frame(doc, raw, f.component)?;
+            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
+                .ok_or_else(loft_section_chain_error)?;
+            secs.push(kernel::SpaceLoftSection::Space(path));
+            joins.push(Vec::new());
+        } else {
+            let (ss, chain) = planar_loft_section(doc, raw, f, sec)?;
+            joins.push(section_joins(&ss, &chain));
+            secs.push(kernel::SpaceLoftSection::Planar { plane: ss.plane, segs: chain });
+        }
+    }
+    Ok((secs, joins))
 }
 
 /// The frames of a chain given by its points in space, at `stations` stations of even arc
