@@ -1,6 +1,7 @@
 //! solidcore's control nets ([`ControlNets`]): `solidcore_ops::surface_cvs::face_surface_net` on
 //! the body's record, its answer copied into the interface's types.
 
+use cad_geom::vec_geom::Vec3Geom;
 use solidcore_ops::surface_cvs::{
     CreaseRun as OpsRun, Direction, FaceNet as OpsNet, GapTrend as OpsTrend, KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck,
     NetRefusal, RemovedKnot as OpsRemoved, face_net_check, face_surface_net,
@@ -201,7 +202,7 @@ fn move_body(body: &Body, mv: &NetMove) -> Result<(Body, NetMoved), NetMoveRefus
         .map_err(|r| NetMoveRefused::Refused(refused(r).to_string()))?;
     let (mut moved_points, mut largest_move) = (0usize, 0.0f64);
     for (a, b) in read.net.points.iter().zip(&after.net.points) {
-        let d = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+        let d = solidcore_record::Vec3::from(*a).dist((*b).into());
         if d > 0.0 {
             moved_points += 1;
             largest_move = largest_move.max(d);
