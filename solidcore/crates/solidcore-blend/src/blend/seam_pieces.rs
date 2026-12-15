@@ -47,6 +47,9 @@
 //! pieces of each edge the seam split are one edge again. A sphere's split is read the same way
 //! ([`sphere_seam_split`]): a half sphere's cap left as two faces split along its seam meridian
 //! from its rim to its pole (solidcraft#20980).
+//! A split whose own edge is a seam laid on the surface, or whose faces go all the way round, is
+//! read by [`wrapping_split`]: the seam goes into the gap the two faces' other edges leave, and
+//! between their vertices only where they leave none (solidcraft#32169, solidcraft#31044).
 //!
 //! **A seam between two faces beside the chain.** Such a split can also run beside the chain:
 //! a tube that is two faces of one cylinder, split along a generator 0.224 from the rim the
@@ -1167,7 +1170,7 @@ fn split_of(k: &Kernel, b: &mut Brep, x: EdgeId) -> Result<Option<SeamSplit>> {
     } else {
         match seam_split(k, b, x, &[]) {
             Ok(Some(split)) => Ok(Some(split)),
-            Ok(None) => wrapping_cone_seam_split(k, b, x),
+            Ok(None) => wrapping_split(k, b, x),
             Err(err) => Err(err),
         }
     };
@@ -1176,6 +1179,55 @@ fn split_of(k: &Kernel, b: &mut Brep, x: EdgeId) -> Result<Option<SeamSplit>> {
         Err(c) if c.is_cancelled() => Err(c),
         Err(_) => Ok(None),
     }
+}
+
+/// Edge `x` as a seam split [`seam_split`] does not read ([`wrapping_cone_seam_split`]), its seam
+/// put where the joined face's boundary, every edge of the two faces but `x`, leaves room:
+/// - in the middle of the widest gap that boundary leaves round the axis, where it leaves one.
+///   [`seam_split`] wants `x` itself enclosed too, and a seam laid on the surface when two faces
+///   were merged has no B-spline to enclose it by. A hole open at a plate's side has such a gap;
+///   a seam anywhere else splits its rim in two (solidcraft#32169);
+/// - in the widest gap between the faces' vertices, where the boundary goes all the way round
+///   (solidcraft#31044).
+///
+/// `None` where the two go all the way round and meet again at a vertex off `x` (a
+/// countersink's, whose bottom circle touches the plate's side): joined, the face would touch
+/// itself there (solidcraft#32170).
+///
+/// # Errors
+/// Those of [`wrapping_cone_seam_split`], of the topology walks and of [`analytic_seam_in_gap`].
+fn wrapping_split(k: &Kernel, b: &mut Brep, x: EdgeId) -> Result<Option<SeamSplit>> {
+    let Some(mut split) = wrapping_cone_seam_split(k, b, x)? else {
+        return Ok(None);
+    };
+    let [f, g] = split.faces;
+    let mut boundary = crate::topology::face::p4::edges(b, f, None, false, None)?;
+    boundary.extend(crate::topology::face::p4::edges(b, g, None, false, None)?);
+    boundary.retain(|&e| e != x);
+    if let Some((_, middle)) = analytic_seam_in_gap(k, b, f, &boundary, b.tolerance())? {
+        let SurfaceKind::Cone(cone) = split.was.kind() else {
+            return Ok(None);
+        };
+        // the gap's middle is an angle from the X axis; the seam, which `x`'s ends lie on, need
+        // not be there (a wall merged from a STEP file's quarters starts its turn at any of them)
+        let position = *cone.rev().position();
+        let [end, _] = split.ends;
+        let Some(seam) = angle_about(&position, vertex::point(b, end)?) else {
+            return Ok(None);
+        };
+        split.turned = turned_by(k, &split.was, &position, middle.to_radians() - seam)?;
+        return Ok(Some(split));
+    }
+    for e in boundary {
+        let (s, z) = edge::start_end_vertices(b, e)?;
+        for v in [s, z].into_iter().flatten() {
+            let on = vertex::faces(b, v)?;
+            if !split.ends.contains(&v) && on.contains(&f) && on.contains(&g) {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(split))
 }
 
 /// Whether edge `x` lies between two faces on cones, or two on spheres.
