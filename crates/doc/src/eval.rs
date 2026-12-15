@@ -35328,8 +35328,6 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     moved.held_plan = placed.held_plan.clone();
     moved.component = b.component;
     moved.transferred = b.transferred;
-    // A closed surface is a sheet only by this.
-    moved.sheet = b.sheet;
     moved.source_name = b.source_name.clone();
     moved.source_transform = crate::mat_mul(m, &b.source_transform).into();
     moved.support_frame = b.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(m, s)));
