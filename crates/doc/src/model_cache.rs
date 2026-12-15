@@ -1480,7 +1480,9 @@ impl SavedModel {
                 blend_edges: decode(field("blend_edges")?).map_err(invalid)?,
                 fitted: decode(field("fitted")?).map_err(invalid)?,
                 tapered: decode(field("tapered")?).map_err(invalid)?,
-                // Older saved models have none: they are not adopted (`move_records`), so they rebuild.
+                // Older saved models have none. A design whose feature copies read them is not
+                // adopted without the `move_records` mark; any other reads none, and a copier
+                // added later changes its Moves' fingerprints, so they are evaluated again.
                 moved: match s.get("moved") {
                     Some(v) => decode(v).map_err(invalid)?,
                     None => BTreeMap::new(),
