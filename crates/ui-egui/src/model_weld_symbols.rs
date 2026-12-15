@@ -25,7 +25,7 @@ use std::sync::Arc;
 use cad_values::Vec3;
 use egui::{Color32, FontFamily, FontId, Pos2, Shape, Stroke, vec2};
 use solidcraft_engine::doc::weld::WeldRecord;
-use solidcraft_engine::doc::weld_symbol_place::{Font, Look, Resolved, Tie, spot_ties, weld_tie};
+use solidcraft_engine::doc::weld_symbol_place::{Font, Look, Resolved, Tie, float_tie, spot_ties, weld_tie};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_feature_weld::symbol_drawing as weld;
 use solidcraft_theme::Tokens;
@@ -139,7 +139,8 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             };
             let placement = record.symbol_place.unwrap_or_default();
             let stand = |tie: Tie| Stand { at: tie.resolve(&placement), tie };
-            let place = weld_tie(&record.settings, &parts).ok().flatten().map(stand);
+            // a floating weld (T79) is drawn on its sketch path
+            let place = weld_tie(&record.settings, &parts).ok().flatten().or_else(|| float_tie(&record.settings, &state)).map(stand);
             let spots = spot_ties(&record.settings).into_iter().map(stand).collect();
             let name = record.label.clone().unwrap_or_else(|| format!("W{}", record.number));
             let look = record.settings.symbol_look.unwrap_or_default();

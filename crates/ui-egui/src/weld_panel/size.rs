@@ -75,6 +75,7 @@ fn words(weld_type: WeldType, face: Face, letter: &str) -> &'static str {
         (WeldType::Surfacing, "o") => "Bead overlap",
         (_, "o") => "Toe overlap",
         (WeldType::Surfacing, "t") => "Layer height",
+        (WeldType::Butt, "t") => "Plate thickness",
         (_, "t") => "Layer thickness",
         (_, "l") => "Tack length",
         (_, "e") => "Spacing",
@@ -238,6 +239,31 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
         }
         if let Some(before) = before {
             follow_leg(state, &before);
+        }
+        // a floating weld (T79): its angle and which side of the sketch it stands on
+        if state.floating && state.weld_type.floats() {
+            let angle = match state.weld_type {
+                WeldType::Fillet => Some(("Angle between the legs, °", "90")),
+                WeldType::Butt => Some(("Groove angle (α or β), °", "ISO 9692-1")),
+                _ => None,
+            };
+            if let Some((label, placeholder)) = angle {
+                render(sink, [Field::text("float_angle", label, &mut state.float_angle, placeholder)]);
+            }
+            let hint = match state.weld_type {
+                WeldType::Fillet | WeldType::Butt => {
+                    "A floating weld runs along the sketch curves picked, left of the path; Other side flips it to the right."
+                }
+                WeldType::Edge => "A cap over plate edges whose tops are the sketch: type its width w.",
+                WeldType::Tack => "Domes laid along the sketch curves picked, by pitch or count.",
+                _ => "A layer on the closed profile the sketch curves picked make.",
+            };
+            render(sink, [Field::toggle("flip_up", "Below the sketch", &mut state.flip_up), Field::hint("float_hint", hint)]);
+            if state.weld_type == WeldType::Butt {
+                let groove = "Prepared as ISO 9692-1:2004 Table 1 (one side) or 2 (both) gives it; flare grooves between rounds t across.";
+                render(sink, [Field::hint("float_groove", groove)]);
+            }
+            return;
         }
         // what the sketch and the labels cannot say (English for now)
         match state.weld_type {

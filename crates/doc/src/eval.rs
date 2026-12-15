@@ -20606,6 +20606,19 @@ fn path_segments(ps: &SolvedSketch, ids: &[String], start: Vec3) -> Result<Vec<k
     path_segments_at(&curves_in(ps, ids), start, None)
 }
 
+/// A floating weld's path (T79): the curves `ids` of sketch `sketch` in `st`, chained from the
+/// first one's start as a sweep's path is, and the sketch's normal, the weld's up (Q19).
+pub(crate) fn weld_path(st: &ModelState, sketch: u64, ids: &[String]) -> Result<(Vec<kernel::PathSeg>, Vec3)> {
+    let ss = st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+    // a 3D curve has no planar segments: its chain starts at its end nearest the sketch's origin
+    let start = ids
+        .first()
+        .and_then(|id| ss.sketch.curve_index(id))
+        .and_then(|ci| ss.sketch.segs(ci).first().map(|seg| ss.plane.to_world(seg.start())))
+        .unwrap_or(ss.plane.origin);
+    Ok((path_segments(ss, ids, start)?, ss.plane.normal()))
+}
+
 /// The path segments of a sweep's path on a body's edges (#2216): the chain the picked edges
 /// make, each edge as the curve it is, reversed where the chain runs against it. An open chain
 /// runs from the end nearest the profile, so the profile is swept from where it stands. A

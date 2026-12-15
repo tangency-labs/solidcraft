@@ -37,10 +37,15 @@ use solidcraft_feature_weld::up_to;
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::bead::End;
-use solidcraft_kernel::{Body, BoolOp, Contour, FaceSurface, FillOptions, KernelError, extrude_planar_regions, face_surface, fill_channel, revolve};
+use solidcraft_kernel::{
+    Body, BoolOp, Contour, FaceSurface, FillOptions, KernelError, PathSeg, extrude_planar_regions, face_surface, fill_channel, revolve,
+};
 
+use crate::ModelState;
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
-use crate::weld_edge::{EdgeAsked, EdgeCorner, EdgeCorners, EdgeEnd, EdgeFace, EdgeNotice, EdgeRefusal, EdgeSide, edge_weld_found_as};
+use crate::weld_edge::{
+    EDGE_MELT, EdgeAsked, EdgeCorner, EdgeCorners, EdgeEnd, EdgeFace, EdgeNotice, EdgeRefusal, EdgeSide, edge_weld_found_as, proposed_height,
+};
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, OutsideCorner, OutsideCorners, Row, RowSection, fillet_weld};
 
 /// A fillet's corner as saved (`corners`): mitred, else wrapped (rounded is wrapped on a fillet,
@@ -50,6 +55,7 @@ fn fillet_corner(saved: &str) -> OutsideCorner {
 }
 use crate::weld_fillet_apart::fillet_weld_between;
 use crate::weld_flare::{FlareRefusal, rod_on_plate, rounds_side_by_side};
+use crate::weld_float::{FloatSection, edge_section, float_layer, float_tacks, float_weld, groove_sections, path_length};
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
 use crate::weld_groove::{Backing, GroovePick, GrooveRefusal, MARK_HEIGHT, NoGroove, WeldNote, groove_weld_on_backing, groove_weld_to_part_end};
 use crate::weld_groove_bent::{BentPick, BentRefusal, bent_groove_weld};
@@ -67,7 +73,7 @@ use crate::weld_stake::{StakeNotice, StakeRefusal, StakeTolerances, StakeWeld, s
 use crate::weld_stud::{StudNotice, StudProcess, StudRefusal, stud_site_at_point, stud_site_from_edge, stud_site_from_side};
 use crate::weld_surfacing::{LayerEdges, Rows, SurfacingNotice, SurfacingRefusal, SurfacingStyle, surfacing};
 use crate::weld_tab_slot::{SlotRefusal, TabInSlot, slot_cap, slot_cap_told, slot_groove, slot_groove_capped, tab_in_slot, tab_in_slot_by_edge};
-use crate::weld_tack::{TackJoint, TackNotice, TackPlacement, TackRefusal, tack_weld};
+use crate::weld_tack::{TackJoint, TackNotice, TackPlacement, TackRefusal, tack_spans, tack_weld};
 use crate::weld_tolerance::{Deviation, Family, Joint, Level, Sizes};
 
 /// A fusion weld's depth into the lower sheet when nothing else is given: half of it (Q134).
@@ -226,6 +232,8 @@ pub enum WeldNotice {
         legs: f64,
         thinner: f64,
     },
+    /// A floating weld's unusual corner (T79, Q199).
+    Float(crate::weld_float::FloatNote),
 }
 
 impl WeldNotice {
@@ -290,6 +298,13 @@ impl WeldNotice {
             Self::Fillet(crate::weld_fillet::FilletNotice::SectionNotInRow { number }) => {
                 Some(format!("Section {number} is set on its own, but the row has fewer lengths now: it is kept, not welded."))
             }
+            Self::Float(crate::weld_float::FloatNote::UTurn { .. }) => {
+                Some("The path doubles back on itself: the weld is split there into two.".to_owned())
+            }
+            Self::Float(crate::weld_float::FloatNote::CornerOutOfPlane { angle, .. }) => Some(format!(
+                "The path turns {:.0}° out of the sketch's plane: the weld's section is carried round the corner.",
+                angle.to_degrees()
+            )),
             _ => None,
         }
     }
@@ -339,6 +354,13 @@ pub enum WeldBuildRefusal {
     NoSize(&'static str),
     #[error("not built yet: {0}")]
     NotBuiltYet(&'static str),
+    /// A floating weld's path does not chain in the model (its sketch or a curve is gone, or the
+    /// curves do not join), in the model's words.
+    #[error("the weld's path: {0}")]
+    Path(String),
+    /// A floating weld's path or section refused (T79).
+    #[error(transparent)]
+    Float(#[from] crate::weld_float::FloatRefusal),
     /// The parts are farther apart than the weld may bridge ([`crate::weld_joints::max_gap`]):
     /// no bead across open space.
     // (not `source`: thiserror takes a field so named for the error's cause)
@@ -454,6 +476,10 @@ pub fn build_saving_start(settings: &mut WeldSettings, parts: &[(&str, &Body)]) 
 fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let _span = solidcraft_profile::span("weld", "build_weld");
     let s = settings;
+    // a floating weld reads its sketch, which only the model has ([`build_floating`])
+    if s.path.is_some() {
+        return Err(WeldBuildRefusal::NotBuiltYet("a floating weld without the model its sketch is in"));
+    }
     // a weld on both sides with its own weld on the other side: each side built as a weld of its
     // own, the other side's bead cut back where the arrow side's already fills
     if let Some((arrow, other)) = s.sides_apart() {
@@ -528,6 +554,122 @@ pub fn build_record(record: &mut WeldRecord, parts: &[(&str, &Body)]) -> Result<
         }
     }
     Ok(built)
+}
+
+/// A floating weld's path on `state` (T79): its sketch curves chained, and the sketch's normal,
+/// the weld's up (Q19). `None` for a weld picked on parts.
+pub fn float_path(s: &WeldSettings, state: &ModelState) -> Option<Result<(Vec<PathSeg>, [f64; 3])>> {
+    let path = s.path.as_ref()?;
+    Some(
+        crate::eval::weld_path(state, path.sketch, &path.curves)
+            .map(|(segs, up)| (segs, [up.x, up.y, up.z]))
+            .map_err(|e| WeldBuildRefusal::Path(e.to_string())),
+    )
+}
+
+/// Whether the floating weld `s` has the same path on `was` as on `now`, so beads built on `was`
+/// still hold: its parts are none, so a sketch edit changes only this. True for a weld picked on
+/// parts.
+pub fn same_float_path(s: &WeldSettings, was: &ModelState, now: &ModelState) -> bool {
+    s.path.is_none() || float_path(s, was).map(Result::ok) == float_path(s, now).map(Result::ok)
+}
+
+/// Builds the floating weld `s` describes (T79) along its sketch path on `state`, with no part:
+/// - a fillet ([`float_weld`]): its legs from its size, its first leg in the sketch's plane on
+///   the path's left (Q181), on its right for the other side, its second at its `angle` (90° by
+///   default, Q183) above the sketch, below it with `flip_up`;
+/// - a groove (a butt weld, [`groove_sections`]) in plates `t` thick (`s` deep, partial) whose
+///   top is the sketch, below it;
+/// - an edge weld ([`edge_section`]): a cap `w` wide over plate edges whose tops are the sketch,
+///   melted [`EDGE_MELT`] into them, its convex face [`proposed_height`] high unless `h` is given;
+/// - a tack weld ([`float_tacks`]): domes laid out as on parts (its length `l`, pitch `e` or
+///   count `n`), standing on the sketch;
+/// - a surfacing weld ([`float_layer`]): a layer `t` thick for each of its `n` layers on the
+///   closed profile its curves make.
+///
+/// Spot and seam welds join sheets and plug and stud welds stand on a part: a sketch only guides
+/// them on their parts (Alexander, 14 Dec 2026), so they do not float.
+///
+/// # Errors
+/// [`WeldBuildRefusal::Picks`] for a weld with no path, or a spot, seam, plug or stud weld;
+/// [`WeldBuildRefusal::Path`] for a path not in the model, [`WeldBuildRefusal::NoSize`] for a
+/// size the type needs, [`WeldBuildRefusal::NotBuiltYet`] for tacks at points,
+/// [`WeldBuildRefusal::Float`] and [`WeldBuildRefusal::Tack`] for what the builder refuses.
+pub fn build_floating(s: &WeldSettings, state: &ModelState) -> Result<BuiltWeld> {
+    let _span = solidcraft_profile::span("weld", "build_floating");
+    let (path, up) = float_path(s, state).ok_or(WeldBuildRefusal::Picks("a floating weld needs a path"))??;
+    let flip_side = s.side == "other";
+    let lift = if s.flip_up { -1.0 } else { 1.0 };
+    let standing = up.map(|v| v * lift);
+    let mut notices = Vec::new();
+    if s.extent.is_some() {
+        notices.push(WeldNotice::ExtentNotShown);
+    }
+    if s.spans.is_some() {
+        notices.push(WeldNotice::SpansNotShown);
+    }
+    let mut options = FillOptions { face: contour(s), second_face: None, depth: None };
+    let sections = match s.weld_type.as_str() {
+        "fillet" => {
+            let angle = s.angle.unwrap_or(90.0).to_radians();
+            let legs = match fillet_size(s)? {
+                FilletSize::Legs(legs) => legs,
+                // equal legs z about the angle θ have the throat z cos(θ / 2)
+                FilletSize::Throat(a) => [a / (angle / 2.0).cos(); 2],
+            };
+            vec![FloatSection::Fillet { legs, angle, flip_side, flip_up: s.flip_up }]
+        }
+        "butt" => {
+            // full penetration: the plates' thickness t; partial: the depth s it reaches
+            let depth = if s.penetration == "partial" { s.size.get("s") } else { s.size.get("t") };
+            let depth = *depth.ok_or(WeldBuildRefusal::NoSize("t (or s, partial): a floating groove has no plates to read its depth from"))?;
+            groove_sections(&s.groove, depth, s.root_gap, s.angle, flip_side, s.flip_up)?
+        }
+        "edge" => {
+            let w = *s.size.get("w").ok_or(WeldBuildRefusal::NoSize("w: a floating edge weld has no plates to take its width from"))?;
+            let h = s.size.get("h").copied().unwrap_or_else(|| proposed_height(w));
+            options.face = match s.face.as_str() {
+                "convex" => Contour::Convex { height: h },
+                "concave" => Contour::Concave { depth: h },
+                _ => Contour::Flat,
+            };
+            vec![edge_section(w, EDGE_MELT, s.flip_up)?]
+        }
+        "tack" => {
+            let length = size(s, "l")?;
+            let placement = match s.tack_mode.as_str() {
+                // validated a whole number; at most what a tack weld takes
+                "count" => TackPlacement::Count { count: size(s, "n")?.clamp(0.0, 1e6) as usize, length },
+                "points" => return Err(WeldBuildRefusal::NotBuiltYet("floating tacks at points: lay them by pitch or count")),
+                _ => TackPlacement::Pitch { length, pitch: size(s, "e")? },
+            };
+            let (spans, told) = tack_spans(path_length(&path)?, &placement)?;
+            notices.extend(told.into_iter().map(WeldNotice::Tack));
+            let bodies = float_tacks(&path, standing, &spans, crate::weld_tack::RADIUS)?;
+            return Ok(BuiltWeld { bodies, notices });
+        }
+        "surfacing" => {
+            let layers = s.size.get("n").copied().unwrap_or(1.0);
+            // shortcut: one flat slab of every layer, rows not split; split them as on parts when
+            // a floating layer needs its rows
+            let body = float_layer(&path, standing, size(s, "t")? * layers)?;
+            return Ok(BuiltWeld { bodies: vec![body], notices });
+        }
+        "spot" | "seam" => {
+            return Err(WeldBuildRefusal::Picks("a spot or seam weld joins sheets: pick them (sketch points or curves guide it on them)"));
+        }
+        _ => return Err(WeldBuildRefusal::Picks("a plug or stud weld stands on a part: pick it")),
+    };
+    let mut bodies = Vec::new();
+    for (k, section) in sections.iter().enumerate() {
+        let built = float_weld(&path, up, section, &options)?;
+        bodies.extend(built.welds);
+        // a groove prepared from both faces turns the same corners twice: told once
+        if k == 0 {
+            notices.extend(built.notes.into_iter().map(WeldNotice::Float));
+        }
+    }
+    Ok(BuiltWeld { bodies, notices })
 }
 
 /// The lengths a weld lays along its path: its intermittent lengths (T345, 6b) within its

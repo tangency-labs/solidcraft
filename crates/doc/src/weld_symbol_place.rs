@@ -271,6 +271,22 @@ fn prepared_toward(settings: &WeldSettings, parts: &[(&str, &Body)], tie: &Tie) 
     Some(across)
 }
 
+/// Where a floating weld (T79) is drawn: on the first piece of its sketch path as it is in
+/// `state`, a line's run (an arc's start, as a point), the leader from the side of the sketch its
+/// weld stands on (the sketch's normal; the other way with `flip_up`). None for a weld picked on
+/// parts, or a path that is not there.
+pub fn float_tie(settings: &WeldSettings, state: &crate::ModelState) -> Option<Tie> {
+    let (path, up) = crate::weld_build::float_path(settings, state)?.ok()?;
+    let [a, b] = match *path.first()? {
+        solidcraft_kernel::PathSeg::Line { a, b } => [a, b],
+        solidcraft_kernel::PathSeg::Arc { a, .. } => [a, a],
+        _ => return None,
+    };
+    let run = [[a.x, a.y, a.z], [b.x, b.y, b.z]];
+    let lift = if settings.flip_up { -1.0 } else { 1.0 };
+    Tie::new(run, up.map(|v| v * lift))
+}
+
 /// Where each spot of a spot weld is, in pick order: a tie at each saved point, leader from
 /// above, for a symbol per spot. Empty for another weld type.
 pub fn spot_ties(settings: &WeldSettings) -> Vec<Tie> {

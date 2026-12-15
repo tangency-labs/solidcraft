@@ -12,6 +12,7 @@
 //! | Rust              | What it is                                                          |
 //! |-------------------|---------------------------------------------------------------------|
 //! | [`FloatSection`]  | The weld's section: a fillet's legs, or a groove's two walls         |
+//! | [`groove_sections`] | A groove's walls from its shape and ISO 9692-1:2004 Tables 1 and 2   |
 //! | [`float_weld`]    | The weld carried along the path                                      |
 //! | [`FloatWeld`]     | What [`float_weld`] gives: one body per weld, the fill, the notes    |
 //! | [`FloatNote`]     | What the weld tool tells the user about a weld that built            |
@@ -49,8 +50,8 @@
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{
-    Body, BoolOp, ChannelFill, FillFailure, FillOptions, KernelError, PathSeg, affine, extrude_planar_regions, fill_channel, planar_regions_boolean,
-    profiles, revolve_whole, sweep, union_all,
+    Body, BoolOp, ChannelFill, FillFailure, FillOptions, KernelError, PathSeg, affine, extrude_planar_regions, fill_channel, half_space,
+    planar_regions_boolean, profiles, revolve_whole, sweep, union_all,
 };
 
 /// A floating weld's section, in the plane square to the path at its start (`x` left of the path,
@@ -231,6 +232,342 @@ pub fn float_weld(path: &[PathSeg], up: [f64; 3], section: &FloatSection, option
     }
     welds.push(united(&bodies)?);
     Ok(FloatWeld { welds, fill, notes })
+}
+
+/// A groove's preparation (ISO 9692-1:2004 Tables 1 and 2).
+struct Preparation {
+    /// The flank's angle from square to the plates (degrees): β, or half of a V's α.
+    flank: f64,
+    /// The root gap `b` (mm).
+    gap: f64,
+    /// The root face `c` (mm), the whole of it for a groove prepared from both faces.
+    root_face: f64,
+    /// The radius at a U's or J's root (mm).
+    radius: Option<f64>,
+    /// Both plates prepared (V, Y, U, X, double U), or the left one only (bevel, half-Y, J, K,
+    /// double J); none: square.
+    both: Option<bool>,
+    /// Prepared from both faces (X, K, double U, double J; Table 2), each to half the plates'
+    /// thickness less half the root face (`h ≈ t/2`, `h = (t - c)/2`).
+    double: bool,
+}
+
+/// A floating groove weld's sections (T79): the groove `groove` (one of [`crate::weld::GROOVES`]
+/// or [`crate::weld::FLARE_GROOVES`]) in plates `depth` thick, with root gap `gap` and angle
+/// `angle` (degrees: a V's, Y's or X's opening α, the β of the rest) where given. One section,
+/// or two for a groove prepared from both faces, one from each. The rest is ISO 9692-1:2004
+/// Table 1's (welded from one side) or Table 2's (from both), the middle of each range it gives:
+///
+/// | groove | ref.  | α or β              | b                  | c              | R                |
+/// |--------|-------|---------------------|--------------------|----------------|------------------|
+/// | square | 1.2   | -                   | ≈ t to 4, then 7 (6 to 8, 1.2.2) | -  | -                |
+/// | v      | 1.3   | α 50 (40 to 60)     | 2 (≤ 4)            | 1 (≤ 2)        | -                |
+/// | y      | 1.5   | α 60 (≈ 60)         | 2.5 (1 to 4)       | 3 (2 to 4)     | -                |
+/// | u      | 1.8   | β 10 (8 to 12)      | 2 (≤ 4)            | 1.5 (≤ 3)      | 6 (≈ 6)          |
+/// | bevel  | 1.9   | β 47.5 (35 to 60)   | 3 (2 to 4)         | 1.5 (1 to 2)   | -                |
+/// | hy     | 1.9   | β 47.5              | 3                  | 3 (1.5's broad root face, 2 to 4) | - |
+/// | j      | 1.11  | β 15 (10 to 20)     | 3 (2 to 4)         | 1.5 (1 to 2)   | 6 (1.8's: 1.11 draws none) |
+/// | x      | 2.5.1 | α 50 (40 to 60)     | 2 (1 to 3)         | 1 (≤ 2)        | -                |
+/// | k      | 2.9.1 | β 47.5 (35 to 60)   | 2.5 (1 to 4)       | 1 (≤ 2)        | -                |
+/// | uu     | 2.7   | β 10 (8 to 12)      | 1.5 (≤ 3)          | 3 (≈ 3)        | 6 (≈ 6)          |
+/// | jj     | 2.11  | β 15 (10 to 20)     | 1.5 (≤ 3)          | 2 (≥ 2)        | 6 (2.7's: 2.11 draws none) |
+///
+/// A flare groove ([`flare_section`]) lies between rounds `depth` across.
+///
+/// The plates' top is the sketch's plane and the groove below it (above with `flip_up`); a
+/// bevel's, half-Y's, J's, K's or double J's prepared plate on the path's left (right with
+/// `flip_side`).
+///
+/// # Errors
+/// [`FloatRefusal::Invalid`] for an unknown groove, a depth, gap or angle out of range, a square
+/// groove with no gap, or a depth no deeper than the root face, or too shallow for the radius.
+pub fn groove_sections(groove: &str, depth: f64, gap: Option<f64>, angle: Option<f64>, flip_side: bool, flip_up: bool) -> Result<Vec<FloatSection>> {
+    let (sx, sy) = (if flip_side { -1.0 } else { 1.0 }, if flip_up { -1.0 } else { 1.0 });
+    match groove {
+        "flare_v" => return Ok(vec![flare_section(false, depth, gap, sx, sy)?]),
+        "flare_bevel" => return Ok(vec![flare_section(true, depth, gap, sx, sy)?]),
+        _ => {}
+    }
+    let prep = |flank: f64, gap: f64, root_face: f64, radius: Option<f64>, both: Option<bool>, double: bool| Preparation {
+        flank,
+        gap,
+        root_face,
+        radius,
+        both,
+        double,
+    };
+    let p = match groove {
+        "square" => prep(0.0, if depth <= 4.0 { depth } else { 7.0 }, 0.0, None, None, false),
+        "v" => prep(25.0, 2.0, 1.0, None, Some(true), false),
+        "y" => prep(30.0, 2.5, 3.0, None, Some(true), false),
+        "u" => prep(10.0, 2.0, 1.5, Some(6.0), Some(true), false),
+        "bevel" => prep(47.5, 3.0, 1.5, None, Some(false), false),
+        "hy" => prep(47.5, 3.0, 3.0, None, Some(false), false),
+        "j" => prep(15.0, 3.0, 1.5, Some(6.0), Some(false), false),
+        "x" => prep(25.0, 2.0, 1.0, None, Some(true), true),
+        "k" => prep(47.5, 2.5, 1.0, None, Some(false), true),
+        "uu" => prep(10.0, 1.5, 3.0, Some(6.0), Some(true), true),
+        "jj" => prep(15.0, 1.5, 2.0, Some(6.0), Some(false), true),
+        _ => return Err(FloatRefusal::Invalid("an unknown groove")),
+    };
+    // a V's, Y's or X's α opens both plates: each flank takes half
+    let flank = match (angle, p.both) {
+        (Some(a), Some(true)) if p.radius.is_none() => a / 2.0,
+        (Some(a), _) => a,
+        (None, _) => p.flank,
+    };
+    let gap = gap.unwrap_or(p.gap);
+    if !(depth.is_finite() && depth > 0.0) || !(gap.is_finite() && gap >= 0.0) || !(0.0..90.0).contains(&flank) {
+        return Err(FloatRefusal::Invalid("a groove needs a positive depth, a gap not negative, and flanks under 90 degrees from square"));
+    }
+    if p.both.is_some() && depth <= p.root_face {
+        return Err(FloatRefusal::Invalid("a groove no deeper than its root face"));
+    }
+    if p.both.is_none() && gap <= 0.0 {
+        return Err(FloatRefusal::Invalid("a square groove needs a gap"));
+    }
+    // from both faces: each face's half of the plates, with half the root face
+    let (half, c) = if p.double { (depth / 2.0, p.root_face / 2.0) } else { (depth, p.root_face) };
+    let g = gap / 2.0;
+    // with no gap the root faces touch: the weld stops at their top
+    let bottom = if g > 0.0 { -half } else { c - half };
+    let square = |x: f64| vec![Seg2::Line { a: Vec2::new(x, 0.0), b: Vec2::new(x, bottom) }];
+    let prepared = || prepared_wall(g, half, c, flank.to_radians(), p.radius);
+    let (left, right) = match p.both {
+        None => (square(-g), square(g)),
+        Some(true) => {
+            let wall = prepared()?;
+            (mirrored(&wall, -1.0, 1.0), wall)
+        }
+        Some(false) => (mirrored(&prepared()?, -1.0, 1.0), square(g)),
+    };
+    let mut sections = vec![placed(&left, &right, 1.0, sx, sy)];
+    if p.double {
+        // the other face's: the first mirrored about the plates' middle
+        let under = |wall: &[Seg2]| shifted(&mirrored(wall, 1.0, -1.0), -depth);
+        sections.push(placed(&under(&left), &under(&right), -1.0, sx, sy));
+    }
+    Ok(sections)
+}
+
+/// A flare groove's section (T350): between two rounds `depth` across (bars or tubes of that
+/// diameter; flare-V) or a round on the left and a flat plate's face (flare-bevel), their tops in
+/// the sketch's plane, filled flush with them. ISO 9692-1 gives no flare preparation: the rounds
+/// touch unless a gap is typed. Flipped by `sx` and `sy` as [`placed`].
+///
+/// # Errors
+/// [`FloatRefusal::Invalid`] for a depth that is not positive or a gap that is negative.
+fn flare_section(bevel: bool, depth: f64, gap: Option<f64>, sx: f64, sy: f64) -> Result<FloatSection> {
+    let gap = gap.unwrap_or(0.0);
+    if !(depth.is_finite() && depth > 0.0) || !(gap.is_finite() && gap >= 0.0) {
+        return Err(FloatRefusal::Invalid("a flare groove needs rounds of a positive diameter and a gap not negative"));
+    }
+    let (r, g) = (depth / 2.0, gap / 2.0);
+    let half_turn = std::f64::consts::FRAC_PI_2;
+    // from the round's top down to where it comes nearest the middle
+    let left = vec![Seg2::Arc { center: Vec2::new(-(g + r), -r), radius: r, start: half_turn, sweep: -half_turn }];
+    let right = if bevel {
+        vec![Seg2::Line { a: Vec2::new(g, 0.0), b: Vec2::new(g, -r) }]
+    } else {
+        vec![Seg2::Arc { center: Vec2::new(g + r, -r), radius: r, start: half_turn, sweep: half_turn }]
+    };
+    Ok(placed(&left, &right, 1.0, sx, sy))
+}
+
+/// The groove between walls `left` and `right` (from their toes; the face along `(0, normal)`),
+/// mirrored across the path by `sx` and through the sketch by `sy` (each 1 or -1). A mirror makes
+/// the left wall seen from the face the right one (as a fillet's flips).
+fn placed(left: &[Seg2], right: &[Seg2], normal: f64, sx: f64, sy: f64) -> FloatSection {
+    let (l, r) = (mirrored(left, sx, sy), mirrored(right, sx, sy));
+    let swap = (sx * sy < 0.0) != (normal < 0.0);
+    let walls = if swap { [r, l] } else { [l, r] };
+    FloatSection::Groove { walls, depth_normal: Some(Vec2::new(0.0, normal * sy)) }
+}
+
+/// `wall` moved `dy` along y.
+fn shifted(wall: &[Seg2], dy: f64) -> Vec<Seg2> {
+    let up = Vec2::new(0.0, dy);
+    wall.iter()
+        .map(|&seg| match seg {
+            Seg2::Line { a, b } => Seg2::Line { a: a + up, b: b + up },
+            Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: center + up, radius, start, sweep },
+            other => other,
+        })
+        .collect()
+}
+
+/// The wall of the plate prepared on the right of a groove `depth` deep, from its toe on top to
+/// the root: its flank at `flank` (radians) from square to the plates, down to a root face `c`
+/// high at `g` right of the middle, through a radius `radius` there where it has one (a U's or a
+/// J's, its lowest point on the root face's top edge).
+fn prepared_wall(g: f64, depth: f64, c: f64, flank: f64, radius: Option<f64>) -> Result<Vec<Seg2>> {
+    let land = Vec2::new(g, c - depth);
+    let (sin, cos) = flank.sin_cos();
+    let up = Vec2::new(sin, cos);
+    let mut wall = match radius {
+        None => vec![Seg2::Line { a: land + up * (-land.y / cos), b: land }],
+        Some(r) => {
+            let center = Vec2::new(g, c - depth + r);
+            // where the flank leaves the radius, square to it
+            let leave = center + Vec2::new(cos, -sin) * r;
+            if leave.y >= 0.0 {
+                return Err(FloatRefusal::Invalid("a groove too shallow for the radius at its root"));
+            }
+            vec![
+                Seg2::Line { a: leave + up * (-leave.y / cos), b: leave },
+                Seg2::Arc { center, radius: r, start: -flank, sweep: -(std::f64::consts::FRAC_PI_2 - flank) },
+            ]
+        }
+    };
+    // with no gap the root faces touch: no root face is welded
+    if c > 0.0 && g > 0.0 {
+        wall.push(Seg2::Line { a: land, b: Vec2::new(g, -depth) });
+    }
+    Ok(wall)
+}
+
+/// A floating edge weld's section (T79): a cap `width` wide over plate edges not modelled, the
+/// sketch's plane their tops, melted `melt` into them; below it with `flip_up`. Its face is the
+/// fill's.
+///
+/// # Errors
+/// [`FloatRefusal::Invalid`] for a width or melt that is not finite and positive.
+pub fn edge_section(width: f64, melt: f64, flip_up: bool) -> Result<FloatSection> {
+    if !(width.is_finite() && width > 0.0 && melt.is_finite() && melt > 0.0) {
+        return Err(FloatRefusal::Invalid("an edge weld's width and melt must be finite and positive"));
+    }
+    let side = |x: f64| vec![Seg2::Line { a: Vec2::new(x, 0.0), b: Vec2::new(x, -melt) }];
+    Ok(placed(&side(-width / 2.0), &side(width / 2.0), 1.0, 1.0, if flip_up { -1.0 } else { 1.0 }))
+}
+
+/// How long `path` is (mm), every piece a line or an arc as [`float_weld`] takes them.
+///
+/// # Errors
+/// As [`float_weld`]'s for a path of free curves it cannot follow.
+pub fn path_length(path: &[PathSeg]) -> Result<f64> {
+    let (path, _) = lines_and_arcs(path)?;
+    path.iter().map(piece_length).sum()
+}
+
+/// One piece's length: a line's, or an arc's radius times its turn.
+fn piece_length(piece: &PathSeg) -> Result<f64> {
+    match *piece {
+        PathSeg::Line { a, b } => Ok(len(b - a)),
+        PathSeg::Arc { a, center, angle, .. } => Ok(len(a - center) * angle.abs()),
+        PathSeg::Curve { .. } | PathSeg::Bezier(_) => Err(FloatRefusal::Invalid("a free curve left in a weld's path")),
+    }
+}
+
+/// The point `s` mm along `path` (lines and arcs end to end) and the path's direction there.
+fn station(path: &[PathSeg], s: f64) -> Result<(Vec3, Vec3)> {
+    let mut rest = s;
+    for (i, piece) in path.iter().enumerate() {
+        let l = piece_length(piece)?;
+        if rest <= l || i + 1 == path.len() {
+            let f = if l > 0.0 { (rest / l).clamp(0.0, 1.0) } else { 0.0 };
+            return match *piece {
+                PathSeg::Line { a, b } => Ok((a + (b - a) * f, b - a)),
+                PathSeg::Arc { a, center, axis, angle } => {
+                    let at = affine::apply_point(&affine::rotation(center.into(), axis.into(), angle * f)?, a.into());
+                    let start = arc_tangent(a, center, axis, angle)?;
+                    let along = affine::apply_point(&affine::rotation([0.0; 3], axis.into(), angle * f)?, start.into());
+                    Ok((at.into(), along.into()))
+                }
+                PathSeg::Curve { .. } | PathSeg::Bezier(_) => Err(FloatRefusal::Invalid("a free curve left in a weld's path")),
+            };
+        }
+        rest -= l;
+    }
+    Err(FloatRefusal::Invalid("a floating weld needs a path"))
+}
+
+/// Floating tacks (T79): at each of `spans` along `path` (from its start, mm) a dome, the half of
+/// the ellipsoid tacks on parts are ([`crate::weld_tack`]: the span's length along the path,
+/// `radius` across) standing on the sketch on its `up` side.
+///
+/// # Errors
+/// [`FloatRefusal::Invalid`] for a radius that is not finite and positive; as [`float_weld`]'s for
+/// the path; the kernel's refusals otherwise.
+pub fn float_tacks(path: &[PathSeg], up: [f64; 3], spans: &[[f64; 2]], radius: f64) -> Result<Vec<Body>> {
+    if !(radius.is_finite() && radius > 0.0) {
+        return Err(FloatRefusal::Invalid("a tack's radius must be finite and positive"));
+    }
+    let (path, _) = lines_and_arcs(path)?;
+    let axis = |v: Vec3, k: f64| [v.x * k, v.y * k, v.z * k, 0.0];
+    let mut out = Vec::with_capacity(spans.len());
+    for &[a, b] in spans {
+        let (p, along) = station(&path, (a + b) / 2.0)?;
+        let [t, n] = affine::orthonormal_axes(along.into(), up)?;
+        let (t, n): (Vec3, Vec3) = (t.into(), n.into());
+        let place = [axis(t, (b - a) / 2.0), axis(left_of(t, n)?, radius), axis(n, radius), [p.x, p.y, p.z, 1.0]];
+        let ball = profiles::ball([0.0; 3], 1.0, Some(&place))?;
+        let plane = Plane::from_normal(p, n).ok_or(FloatRefusal::Invalid("a sketch plane the kernel cannot make"))?;
+        out.push(half_space(&ball, &plane, true)?.0.ok_or(FloatRefusal::Invalid("a tack with nothing on the sketch's side"))?);
+    }
+    Ok(out)
+}
+
+/// A floating surfacing layer (T79): the region the closed `path` bounds, in the plane through
+/// its start square to `up`, laid `thickness` thick on its `up` side.
+///
+/// # Errors
+/// [`FloatRefusal::Invalid`] for a thickness that is not finite and positive, a path that does
+/// not close or leaves its plane; as [`float_weld`]'s for the path; the kernel's otherwise.
+pub fn float_layer(path: &[PathSeg], up: [f64; 3], thickness: f64) -> Result<Body> {
+    if !(thickness.is_finite() && thickness > 0.0) {
+        return Err(FloatRefusal::Invalid("a layer's thickness must be finite and positive"));
+    }
+    let (path, _) = lines_and_arcs(path)?;
+    let zone = profiles::zone_tolerance()?;
+    let (origin, along) = station(&path, 0.0)?;
+    let [t, n] = affine::orthonormal_axes(along.into(), up)?;
+    let (t, n): (Vec3, Vec3) = (t.into(), n.into());
+    let plane = Plane { origin, x: t, y: left_of(t, n)? };
+    let flat = |v: Vec3| -> Result<Vec2> {
+        if plane.height(v).abs() > zone {
+            return Err(FloatRefusal::Invalid("a surfacing layer's profile leaves the sketch's plane"));
+        }
+        Ok(plane.to_local(v))
+    };
+    let mut segs = Vec::with_capacity(path.len());
+    let mut end: Option<Vec3> = None;
+    for piece in &path {
+        let seg = match *piece {
+            PathSeg::Line { a, b } => {
+                end = Some(b);
+                Seg2::Line { a: flat(a)?, b: flat(b)? }
+            }
+            PathSeg::Arc { a, center, axis, angle } => {
+                end = Some(affine::apply_point(&affine::rotation(center.into(), axis.into(), angle)?, a.into()).into());
+                let (c, from) = (flat(center)?, flat(a)? - flat(center)?);
+                // the arc's turn seen from the layer's side: against it, the other way
+                let toward = axis.x * n.x + axis.y * n.y + axis.z * n.z;
+                Seg2::Arc { center: c, radius: len(a - center), start: from.y.atan2(from.x), sweep: angle * toward.signum() }
+            }
+            PathSeg::Curve { .. } | PathSeg::Bezier(_) => return Err(FloatRefusal::Invalid("a free curve left in a weld's path")),
+        };
+        segs.push(seg);
+    }
+    if end.is_none_or(|e| len(e - origin) > zone) {
+        return Err(FloatRefusal::Invalid("a surfacing layer needs a closed sketch profile"));
+    }
+    // counter-clockwise seen from the layer's side, as a region's outer loop runs
+    let region = Region2 { outer: Loop2 { segs }.ccw(), holes: Vec::new() };
+    Ok(extrude_planar_regions(&plane, std::slice::from_ref(&region), 0.0, thickness)?)
+}
+
+/// `wall` with x scaled by `sx` and y by `sy` (each 1 or -1).
+fn mirrored(wall: &[Seg2], sx: f64, sy: f64) -> Vec<Seg2> {
+    let m = |p: Vec2| Vec2::new(sx * p.x, sy * p.y);
+    wall.iter()
+        .map(|&seg| match seg {
+            Seg2::Line { a, b } => Seg2::Line { a: m(a), b: m(b) },
+            Seg2::Arc { center, radius, start, sweep } => {
+                Seg2::Arc { center: m(center), radius, start: (sy * start.sin()).atan2(sx * start.cos()), sweep: sweep * sx * sy }
+            }
+            other => other,
+        })
+        .collect()
 }
 
 /// `path` with every piece a line or an arc: a sketch's line or arc as itself, its spline or conic

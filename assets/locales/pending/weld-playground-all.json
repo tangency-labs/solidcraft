@@ -9,6 +9,7 @@
     "ui.weld.builds_as.none": "This process does not build a bead yet",
     "ui.weld.passes_layout": "Passes per layer",
     "ui.weld.passes_layout.hint": "Root first, e.g. 1, 2, 3",
-    "ui.weld.passes_layout.invalid": "Passes per layer: whole numbers above zero, e.g. 1, 2, 3"
+    "ui.weld.passes_layout.invalid": "Passes per layer: whole numbers above zero, e.g. 1, 2, 3",
+    "ui.weld.path.one_sketch": "A floating weld runs along the curves of one sketch: pick them all in one sketch."
   }
 }

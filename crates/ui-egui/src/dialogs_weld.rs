@@ -685,12 +685,14 @@ fn collect_for_type(d: &mut Dialog) {
     let accept = {
         use crate::selection::{EDGES, FACES, POINTS, VERTICES};
         let accept = match state.panel.weld_type {
-            WeldType::Surfacing => FACES,
+            // sketch curves too where the type floats: a weld along them with no part (T79)
+            WeldType::Surfacing => FACES | crate::selection::SKETCH_LINES,
             WeldType::Plug => FACES | EDGES,
             WeldType::Spot => FACES | VERTICES | POINTS,
             WeldType::Stud => FACES | EDGES | VERTICES | POINTS,
             WeldType::Tack if state.panel.tack_mode == 2 => FACES | EDGES | VERTICES | POINTS,
-            WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Seam | WeldType::Tack => FACES | EDGES,
+            WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Tack => FACES | EDGES | crate::selection::SKETCH_LINES,
+            WeldType::Seam => FACES | EDGES,
         };
         // Size up to armed: the weld may reach an edge, a face or a corner
         if state.size_from.is_some() { accept | EDGES | FACES | VERTICES | POINTS } else { accept }
@@ -702,6 +704,18 @@ fn collect_for_type(d: &mut Dialog) {
     if !places {
         let mut faces = crate::selection::ItemSet::default();
         input.items.retain(|sel| !matches!(sel, Sel::Face { .. }) || faces.insert(sel));
+    }
+    let floating = input.items.iter().any(|sel| sketch_curve(sel).is_some());
+    if let Kind::Weld(state) = &mut d.kind {
+        state.panel.floating = floating;
+    }
+}
+
+/// A sketch curve picked in the view, with its sketch: a floating weld's path (T79).
+fn sketch_curve(sel: &Sel) -> Option<(u64, &str)> {
+    match sel {
+        Sel::ExternalSketchCurve { sketch, id } | Sel::SketchCurve { id, sketch: Some(sketch) } => Some((*sketch, id.as_str())),
+        _ => None,
     }
 }
 
@@ -755,7 +769,12 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
                     _ => false,
                 }
             }
-            WeldType::Butt => key != "s" || p.partial_penetration,
+            // t: a floating groove's plate thickness (T79)
+            WeldType::Butt => match key {
+                "s" => p.partial_penetration,
+                "t" => p.floating && !p.partial_penetration,
+                _ => true,
+            },
             WeldType::Tack => key == "l" || (key == "e" && p.tack_mode == 0) || (key == "n" && p.tack_mode == 1),
             // one smooth layer has no row width
             WeldType::Surfacing => key != "w" || p.surfacing_rows,
@@ -874,6 +893,14 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         let note = line(&p.ndt_note);
         if !p.ndt_methods.is_empty() || note.is_some() {
             object.insert("ndt".into(), json!({"methods":p.ndt_methods,"note":note}));
+        }
+        // a floating weld's angle and side of the sketch (T79); an angle that is no number goes
+        // as typed, for weld.create to refuse
+        if p.floating && p.weld_type.floats() {
+            object.insert("flip_up".into(), json!(p.flip_up));
+            if let Some(text) = line(&p.float_angle).filter(|_| matches!(p.weld_type, WeldType::Fillet | WeldType::Butt)) {
+                object.insert("angle".into(), crate::ui_kit::parse_number(&text).map_or_else(|| json!(text), |v| json!(v)));
+            }
         }
         object.retain(|key, value| key == "symbol" || !value.is_null());
     }
@@ -1034,6 +1061,14 @@ pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
             size.insert("a".into(), json!(3.0));
         }
     }
+    // sketch curves picked: a floating weld along them (T79), all of one sketch, in pick order
+    let curves: Vec<(u64, &str)> = d.inputs.first().map(|i| i.items.iter().filter_map(sketch_curve).collect()).unwrap_or_default();
+    if let Some(&(sketch, _)) = curves.first() {
+        if curves.iter().any(|&(other, _)| other != sketch) {
+            return Err(tr!("ui.weld.path.one_sketch").into());
+        }
+        p["path"] = json!({"sketch": sketch, "curves": curves.iter().map(|&(_, id)| id).collect::<Vec<_>>()});
+    }
     let mut picks = d.inputs.first().map(|i| grouped(state, &row_items(state, &i.items))).unwrap_or_default();
     // an edited weld keeps its saved start; one no longer at the joint's end is chosen afresh
     if let Some(start) = &state.start
@@ -1056,6 +1091,7 @@ fn chip(sel: &Sel) -> Option<String> {
         Sel::Face { body, index, .. } => Some(tr!("ui.weld.pick.face", body = body, index = &index.to_string()).to_string()),
         Sel::Edge { body, index, .. } => Some(tr!("ui.weld.pick.edge", body = body, index = &index.to_string()).to_string()),
         Sel::Vertex { point, .. } => Some(format!("{:.1}, {:.1}, {:.1}", point.x, point.y, point.z)),
+        Sel::SketchCurve { id, .. } | Sel::ExternalSketchCurve { id, .. } => Some(id.clone()),
         _ => None,
     }
 }
@@ -1185,7 +1221,7 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     let order = ["ring", "groove", "line", "hole", "point", "area", "backing"];
     let mut groups: Vec<_> = s.picks.iter().filter(|(g, _)| g.as_str() != "start").collect();
     groups.sort_by_key(|(g, _)| order.iter().position(|o| *o == g.as_str()).unwrap_or(order.len()));
-    let items: Vec<Sel> = groups
+    let mut items: Vec<Sel> = groups
         .into_iter()
         .flat_map(|(_, list)| list)
         .filter_map(|k| match (k.edge, k.face, k.point, k.body.clone(), k.index) {
@@ -1195,6 +1231,13 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
             _ => None,
         })
         .collect();
+    // a floating weld (T79): its sketch curves, its angle and its side of the sketch
+    if let Some(path) = &s.path {
+        items.extend(path.curves.iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: Some(path.sketch) }));
+        p.floating = true;
+        p.float_angle = s.angle.map(|a| a.to_string()).unwrap_or_default();
+        p.flip_up = s.flip_up;
+    }
     if let Some(input) = d.inputs.first_mut() {
         input.items = items;
     }

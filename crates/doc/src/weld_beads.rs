@@ -27,8 +27,8 @@ use solidcraft_kernel::Body;
 use cad_values::Vec3;
 
 use crate::weld::{WeldRecord, WeldSettings};
-use crate::weld_build::WeldNotice;
-use crate::weld_follow::{WeldStatus, follow_weld};
+use crate::weld_build::{WeldNotice, same_float_path};
+use crate::weld_follow::{WeldStatus, follow_floating, follow_weld};
 use crate::{Document, Mat, ModelBody, ModelState};
 
 /// The colour a weld bead is shown and exported in when the design gives it no look of its own
@@ -94,14 +94,14 @@ impl Beads {
         // a suppressed weld lays no bead (W87)
         for record in doc.welds.iter().filter(|w| !w.suppressed) {
             let read = parts_read(record, base);
-            let kept = self.built.remove(&record.id).filter(|b| b.settings == record.settings);
+            let kept = self.built.remove(&record.id).filter(|b| b.settings == record.settings && same_float_path(&record.settings, &b.on, base));
             let (beads, notices) = match kept {
                 Some(b) if same_parts(&b.parts, &read) => (b.beads, b.notices),
                 Some(b) => match carried_motion(&record.settings, &b.on, base).and_then(|m| moved(&b.beads, &m)) {
                     Some(beads) => (beads, b.notices),
-                    None => build(record, &parts),
+                    None => build(record, &parts, base),
                 },
-                None => build(record, &parts),
+                None => build(record, &parts, base),
             };
             let stem = format!("{} bead", record.label.clone().unwrap_or_else(|| format!("W{}", record.number)));
             for bead in beads.iter() {
@@ -117,10 +117,10 @@ impl Beads {
     }
 }
 
-/// The weld `record` built on `parts`, its beads in [`BEAD_COLOR`] and its notices; no beads and
-/// no notices when it does not build.
-fn build(record: &WeldRecord, parts: &[&ModelBody]) -> (Arc<[Body]>, Option<Arc<[WeldNotice]>>) {
-    let followed = follow_weld(&record.settings, parts);
+/// The weld `record` built on `parts` (a floating weld along its sketch in `base`), its beads in
+/// [`BEAD_COLOR`] and its notices; no beads and no notices when it does not build.
+fn build(record: &WeldRecord, parts: &[&ModelBody], base: &ModelState) -> (Arc<[Body]>, Option<Arc<[WeldNotice]>>) {
+    let followed = if record.settings.path.is_some() { follow_floating(&record.settings, base) } else { follow_weld(&record.settings, parts) };
     match (followed.status, followed.built) {
         (WeldStatus::Built, Some(built)) => (built.bodies.into_iter().map(|b| b.with_color(Some(BEAD_COLOR))).collect(), Some(built.notices.into())),
         _ => (Arc::from([]), None),

@@ -58,6 +58,12 @@ types! {
 }
 
 impl WeldType {
+    /// Whether the type floats on sketch curves with no part (T79): spot and seam welds join
+    /// sheets and plug and stud welds stand on a part, so a sketch only guides them.
+    pub fn floats(self) -> bool {
+        matches!(self, WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Tack | WeldType::Surfacing)
+    }
+
     pub fn info(self) -> &'static TypeInfo {
         // Exhaustive table above; use a safe fallback if a future variant omits its row.
         TYPES.iter().find(|t| t.weld_type == self).unwrap_or(&TYPES[0])
@@ -371,6 +377,13 @@ pub struct WeldPanelState {
     pub will_create: Vec<(String, bool)>,
     /// The picks of those that no weld takes, each with why.
     pub left_out: Vec<String>,
+    /// The picks are sketch curves: a floating weld along them (T79). The dialog fills it.
+    pub floating: bool,
+    /// A floating weld's angle as typed, degrees: a fillet's between its legs, a groove's α or β;
+    /// empty: 90 for a fillet, ISO 9692-1's for a groove.
+    pub float_angle: String,
+    /// A floating weld's second leg, or its groove, below the sketch's plane.
+    pub flip_up: bool,
 }
 
 impl Default for WeldPanelState {
@@ -469,6 +482,9 @@ impl Default for WeldPanelState {
             editing: false,
             will_create: Vec::new(),
             left_out: Vec::new(),
+            floating: false,
+            float_angle: String::new(),
+            flip_up: false,
         }
     }
 }
@@ -673,6 +689,9 @@ impl WeldPanelState {
                 }
                 if self.partial_penetration {
                     letters.push("s");
+                } else if self.floating {
+                    // a floating groove has no plates: their thickness is its depth
+                    letters.push("t");
                 }
             }
             WeldType::Spot | WeldType::Stud => {

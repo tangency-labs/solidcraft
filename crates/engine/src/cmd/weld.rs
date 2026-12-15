@@ -139,9 +139,9 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         }
     }
     // A weld placed on the model must build: one whose bead cannot is refused, never saved. A weld
-    // without picks is a symbol only.
+    // without picks or a path (a floating weld's, T79) is a symbol only.
     let mut placed = None;
-    if settings.picks.values().any(|group| !group.is_empty()) {
+    if settings.picks.values().any(|group| !group.is_empty()) || settings.path.is_some() {
         let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
         // the bead the weld tool previewed for exactly this weld on this model is placed as it
         // is: building it again here would hold the window for as long as the preview took
@@ -153,10 +153,7 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
                 }
                 beads
             }
-            None => {
-                let parts: Vec<(&str, &solidcraft_doc::kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-                crate::weld_beads::build_saving_start(&mut settings, &parts).map_err(|why| bad(CMD, why))?
-            }
+            None => crate::weld_beads::build_saving_start(&mut settings, &state).map_err(|why| bad(CMD, why))?,
         };
         placed = Some((state.clone(), beads));
     }
