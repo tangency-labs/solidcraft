@@ -32,6 +32,34 @@ use crate::SolveApp;
 use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
 
+/// How much of a dimension value's box shows over the model (a finished sketch's shown
+/// dimensions, the ones a click shows, a feature's values, #6642): a tenth, so the model reads
+/// through them. A sketch being edited keeps its nearly opaque boxes.
+pub(crate) const MODEL_VALUE_BACK: f32 = 0.1;
+/// How far a value's box reaches round its words, over the model.
+pub(crate) const MODEL_VALUE_PAD: egui::Vec2 = vec2(3.0, 1.0);
+/// A dimension's lines over the model (screen points).
+pub(crate) const MODEL_LINE_PX: f32 = 1.0;
+
+/// The font a dimension's value is written in over the model: a finished sketch's shown
+/// dimensions (`browser::sketch_dims`) and a feature's values (`feature_dims`) alike.
+pub(crate) fn model_value_font(app: &SolveApp) -> FontId {
+    FontId::proportional(Tokens::get().font_caption * crate::prefs::dimension_text_scale(&app.preferences))
+}
+
+/// The size of a value's box over the model, its words `galley` inside.
+pub(crate) fn model_value_size(galley: &egui::Galley) -> egui::Vec2 {
+    galley.size() + MODEL_VALUE_PAD * 2.0
+}
+
+/// A value over the model in its box `r`: the view's colour at [`MODEL_VALUE_BACK`] (faded by
+/// `fade`) behind its words `galley` in `col`.
+pub(crate) fn paint_model_value(painter: &egui::Painter, r: Rect, galley: Arc<egui::Galley>, col: egui::Color32, fade: f32) {
+    let tk = Tokens::get();
+    painter.rect_filled(r, tk.radius_sm / 2, tk.viewport_top.gamma_multiply(MODEL_VALUE_BACK * fade));
+    painter.galley(r.min + MODEL_VALUE_PAD, galley, col);
+}
+
 mod gap;
 mod name_prompt;
 pub(crate) mod tap_size;

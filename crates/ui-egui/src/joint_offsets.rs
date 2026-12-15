@@ -14,7 +14,7 @@ use std::f64::consts::PI;
 
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
-use egui::{Align2, Color32, CursorIcon, FontId, Painter, Pos2, Stroke, vec2};
+use egui::{Align2, CursorIcon, Painter, Pos2, Stroke, vec2};
 use serde_json::json;
 use solidcraft_theme::Tokens;
 
@@ -31,10 +31,9 @@ const STUB_PX: f32 = 34.0;
 const ARC_PX: f32 = 58.0;
 /// How far a handle keeps from the joint's symbol (screen points): past a badge's rim.
 const CLEAR_PX: f32 = 26.0;
-/// The arrowhead at a dimension's moving end, which is the handle (screen points).
-const HANDLE_PX: f32 = 18.0;
-/// A dimension line's width (screen points).
-const LINE_PX: f32 = 3.0;
+/// The arrowhead at a dimension's moving end, which is the handle: the shared dimension arrow
+/// (`icons::markers::dimension_arrow`), this long (screen points).
+const ARROW_PX: f32 = 9.0;
 
 /// One of a joint's offsets, or its angle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,7 +264,7 @@ fn handles(app: &SolveApp, proj: &Proj) -> Option<(u64, Vec<Handle>)> {
 
 /// The middle of a handle's arrow: where it is grabbed.
 fn grip(h: &Handle) -> Pos2 {
-    h.at - h.toward * (HANDLE_PX * 0.5)
+    h.at - h.toward * (ARROW_PX * 0.5)
 }
 
 fn hit(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Handle> {
@@ -405,36 +404,29 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
     let doc = &app.session.doc;
     for h in &hs {
         let lit = drag == Some(h.axis) || (drag.is_none() && under == Some(h.axis));
-        // The sketch dimensions' colour (the theme's, or the one Preferences sets), the accent
-        // while hovered or dragged; no rim round the lines and marks.
+        // Drawn as every dimension over the model is (`feature_dims`, `browser::sketch_dims`): the
+        // sketch dimensions' colour (the theme's, or the one Preferences sets), the accent while
+        // hovered or dragged, thin lines, the shared arrow and value box; no rim.
         let colour = if lit { tk.accent } else { crate::prefs::dimension_colour(&app.preferences, false) };
         // The dimension: its line out to the handle (an offset's from where it starts, the
-        // angle's arc after the spoke from the axis), a point at the fixed start, and the
-        // arrowhead at the moving end, which is the handle.
+        // angle's arc after the spoke from the axis) and the arrowhead at the moving end, which
+        // is the handle.
         let mut run = h.line.clone();
         if let Some([a, b]) = h.stub.filter(|[a, b]| apart(*a, *b) > 0.5) {
             if run.last().is_some_and(|l| apart(*l, a) < 0.5) {
                 run.push(b);
             } else {
-                painter.line_segment([a, b], Stroke::new(LINE_PX, colour));
+                painter.line_segment([a, b], Stroke::new(crate::dim_view::MODEL_LINE_PX, colour));
             }
         }
         if run.len() >= 2 && run.windows(2).any(|w| apart(w[0], w[1]) > 0.5) {
-            painter.add(egui::Shape::line(run, Stroke::new(LINE_PX, colour)));
+            painter.add(egui::Shape::line(run, Stroke::new(crate::dim_view::MODEL_LINE_PX, colour)));
         }
-        let ends = if h.axis == Axis::Angle { &h.line[1..] } else { &h.line[..] };
-        if let Some(&first) = ends.first()
-            && apart(first, h.at) > HANDLE_PX
-        {
-            painter.circle_filled(first, LINE_PX + 1.5, colour);
-        }
-        arrowhead(painter, h.at, h.toward, HANDLE_PX, colour);
+        crate::icons::markers::dimension_arrow(painter, h.at, h.at - h.toward * ARROW_PX, colour);
         let value = if h.axis == Axis::Angle { degrees(h.value, app.preferences.angle_decimals) } else { crate::length_input::shown(doc, h.value) };
-        // A small value on a light backing, so it hides as little of the model as it can.
-        let galley = painter.layout_no_wrap(format!("{} {value}", h.axis.letter()), FontId::proportional(tk.font_small), colour);
-        let rect = Align2::LEFT_CENTER.anchor_size(h.label, galley.size()).expand(2.0);
-        painter.rect_filled(rect, 2.0, tk.panel.gamma_multiply(if lit { 0.9 } else { 0.6 }));
-        painter.galley(rect.min + vec2(2.0, 2.0), galley, Color32::PLACEHOLDER);
+        let galley = painter.layout_no_wrap(format!("{} {value}", h.axis.letter()), crate::dim_view::model_value_font(app), colour);
+        let rect = Align2::LEFT_CENTER.anchor_size(h.label, crate::dim_view::model_value_size(&galley));
+        crate::dim_view::paint_model_value(painter, rect, galley, colour, 1.0);
         crate::scenario::publish_handle(&format!("joint_offset_{}", h.axis.key()), grip(h));
     }
     if drag.or(under).is_some() {
@@ -444,11 +436,6 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
 }
 
 /// A filled arrowhead `len` long with its tip at `tip`, pointing along `dir` (screen points).
-fn arrowhead(painter: &Painter, tip: Pos2, dir: egui::Vec2, len: f32, colour: Color32) {
-    let Some(corners) = cad_geom::view_handle::arrowhead(tip.into(), dir.into(), len, len * 0.42) else { return };
-    painter.add(egui::Shape::convex_polygon(corners.map(Pos2::from).to_vec(), colour, Stroke::NONE));
-}
-
 /// The box a click opened: Enter changes the joint, Escape or a click elsewhere closes it.
 fn edit_box(app: &mut SolveApp, ui: &egui::Ui, joint: u64) {
     let Some(mut edit) = EDIT.with(|e| e.borrow().clone()) else { return };
