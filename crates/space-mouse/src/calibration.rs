@@ -360,7 +360,21 @@ impl Recording {
     /// How far raw axis `source` went from `rest` with a hand on the cap: the [`TOUCH_PERCENTILE`]th
     /// of its distances, so the jolt of a few frames doesn't count; 0 without readings.
     fn touch_wander(&self, source: usize, rest: f64) -> f64 {
-        let mut away: Vec<f64> = self.touch.iter().filter_map(|raw| raw.get(source)).map(|&value| (f64::from(value) - rest).abs()).collect();
+        self.touch_percentile(source, |value| (value - rest).abs())
+    }
+
+    /// How far raw axis `source` went below and above `rest` with a hand on the cap: each way the
+    /// [`TOUCH_PERCENTILE`]th of its distances that way, a reading on the other side counting as
+    /// none. A hand leaning one way then doesn't hide a push the other way, which can be shorter
+    /// than the lean on a device that goes further one way; 0 without readings.
+    fn touch_range(&self, source: usize, rest: f64) -> [f64; 2] {
+        [self.touch_percentile(source, |value| (rest - value).max(0.0)), self.touch_percentile(source, |value| (value - rest).max(0.0))]
+    }
+
+    /// The [`TOUCH_PERCENTILE`]th of `distance` over raw axis `source`'s readings with a hand on
+    /// the cap; 0 without readings.
+    fn touch_percentile(&self, source: usize, distance: impl Fn(f64) -> f64) -> f64 {
+        let mut away: Vec<f64> = self.touch.iter().filter_map(|raw| raw.get(source)).map(|&value| distance(f64::from(value))).collect();
         away.sort_by(f64::total_cmp);
         let index = (away.len() as f64 * TOUCH_PERCENTILE).ceil() as usize;
         index.checked_sub(1).and_then(|index| away.get(index)).copied().unwrap_or(0.0)
@@ -596,8 +610,9 @@ pub struct Wizard {
     stage: Stage,
     kind: Kind,
     recording: Recording,
-    /// How far a resting hand moved each raw axis. Zero for a trackball, which skips Touch.
-    touch_wander: [f64; 6],
+    /// How far below and above rest a resting hand moved each raw axis. Zero for a trackball,
+    /// which skips Touch.
+    touch_range: [[f64; 2]; 6],
     /// Seconds spent in the current stage: at rest, or held out.
     seconds: f64,
     /// The dead zone the user set while calibrating, which the result carries.
@@ -630,7 +645,7 @@ impl Default for Wizard {
             stage: Stage::Rest,
             kind: Kind::default(),
             recording: Recording::default(),
-            touch_wander: [0.0; 6],
+            touch_range: [[0.0; 2]; 6],
             seconds: 0.0,
             dead_zone_share: 0.0,
             run: Samples::default(),
@@ -780,9 +795,9 @@ impl Wizard {
                 self.seconds += seconds;
                 if self.seconds >= TOUCH_SECONDS {
                     // Compute the same percentile as the dead zone once, not on every reading.
-                    self.touch_wander = std::array::from_fn(|r| {
+                    self.touch_range = std::array::from_fn(|r| {
                         let rest = self.recording.rest.rest_and_wander(r).map_or(0.0, |(rest, _)| rest);
-                        self.recording.touch_wander(r, rest)
+                        self.recording.touch_range(r, rest)
                     });
                     let first = self.next_step(0);
                     self.enter(first);
@@ -947,12 +962,16 @@ impl Wizard {
         }
     }
 
-    /// A resting hand counts as rest for the hold and the peak used to detect release (#32862).
+    /// A resting hand counts as rest for the hold and the peak used to detect release (#32862):
+    /// a reading no further from rest than the hand went that way during Touch. The other way
+    /// stays a push, so a lean towards the long side of a device that goes further one way
+    /// doesn't swallow the whole of its short side.
     fn offsets(&self, raw: [i16; 6]) -> [f64; 6] {
         std::array::from_fn(|r| {
             let rest = self.recording.rest.rest_and_wander(r).map_or(0.0, |(rest, _)| rest);
-            let offset = (f64::from(raw[r]) - rest).abs();
-            if offset <= self.touch_wander[r] { 0.0 } else { offset }
+            let offset = f64::from(raw[r]) - rest;
+            let [below, above] = self.touch_range[r];
+            if (-below..=above).contains(&offset) { 0.0 } else { offset.abs() }
         })
     }
 
@@ -1319,6 +1338,29 @@ mod tests {
         assert_eq!(wizard.stage(), Stage::Step(0));
         hold(&mut wizard, [0; 6], 0.1);
         assert_eq!(wizard.stage(), Stage::Step(1));
+    }
+
+    #[test]
+    fn resting_on_the_long_side_does_not_hide_the_short_push() {
+        for sign in [1, -1] {
+            let hand = [60 * sign, 0, 0, 0, 0, 0];
+            let mut wizard = Wizard::default();
+            hold(&mut wizard, [0; 6], REST_SECONDS + 0.02);
+            hold(&mut wizard, hand, TOUCH_SECONDS + 0.5);
+            hold(&mut wizard, [0; 6], 0.1);
+            assert_eq!(wizard.stage(), Stage::Step(0));
+            let mut steps = PRO;
+            steps[0] = [500 * sign, 0, 0, 0, 0, 0];
+            steps[1] = [-50 * sign, 0, 0, 0, 0, 0];
+            for (index, reading) in steps.into_iter().enumerate() {
+                assert_eq!(wizard.stage(), Stage::Step(index));
+                hold(&mut wizard, reading, 0.5);
+                hold(&mut wizard, [0; 6], 0.1);
+            }
+            let calibration = wizard.result().unwrap().unwrap();
+            assert_eq!(calibration.apply(steps[1])[0], -FULL_SCALE);
+            assert!(calibration.axes[0].dead_zone <= 12);
+        }
     }
 
     #[test]
