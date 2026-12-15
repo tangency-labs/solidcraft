@@ -4,7 +4,7 @@
 //! broken one fails its import with the reason, never a panic.
 
 use super::super::{IDENTITY, StepMetadata, StepNode, step_import};
-use super::{ImportRecords, RecordBody, RecordMesh, SharedRecords, records_import, records_noted, records_text};
+use super::{ImportRecords, RecordBody, RecordMesh, SharedRecords, records_digest, records_import, records_noted, records_text};
 use crate::measure;
 use solidcore_record::brep::{self, Brep};
 
@@ -221,7 +221,7 @@ fn a_copy_of_nothing_it_can_use_is_left_out_with_why() {
         (vec![records.bodies[0].clone(), copy(usize::MAX)], "does not come before it"),
     ] {
         let n = bodies.len();
-        let r = ImportRecords { bodies, tree: Vec::new(), ..records.clone() };
+        let r = ImportRecords::new(bodies, Vec::new(), records.warnings.clone(), records.system.clone());
         let imp = records_import(&r).unwrap();
         assert!(imp.warnings.iter().any(|w| w.contains(why)), "{why}: {:?}", imp.warnings);
         assert!(!imp.bodies.is_empty() && imp.bodies.len() < n, "{why}: {}", imp.bodies.len());
@@ -231,14 +231,14 @@ fn a_copy_of_nothing_it_can_use_is_left_out_with_why() {
     if let Some(b) = broken.brep.as_mut() {
         b.edges.clear();
     }
-    let r = ImportRecords { bodies: vec![broken, copy(0)], tree: Vec::new(), ..records.clone() };
+    let r = ImportRecords::new(vec![broken, copy(0)], Vec::new(), records.warnings.clone(), records.system.clone());
     let imp = records_import(&r).unwrap();
     assert!(imp.bodies.is_empty() && imp.warnings.iter().any(|w| w.contains("was not imported")), "{:?}", imp.warnings);
     // A copy of an original whose own placement is refused still comes in where it is placed,
     // the part counted once.
     let mut unplaced = records.bodies[0].clone();
     unplaced.placement = Some([[f64::NAN; 4]; 4]);
-    let r = ImportRecords { bodies: vec![unplaced, copy(0)], tree: Vec::new(), ..records.clone() };
+    let r = ImportRecords::new(vec![unplaced, copy(0)], Vec::new(), records.warnings.clone(), records.system.clone());
     let imp = records_import(&r).unwrap();
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
     assert!(imp.warnings.iter().any(|w| w.contains("not finite")), "{:?}", imp.warnings);
@@ -468,7 +468,7 @@ fn shared_records_wire_compatible_and_ptr_eq_short_circuit() {
     assert_ne!(nan_a, nan_b);
 }
 
-/// The zero-allocation streaming digest on [`ImportRecords`] matches
+/// The zero-allocation streaming digest of [`ImportRecords`] ([`records_digest`]) matches
 /// `text_key(&serde_json::to_string(r))` and SHA-256 of the serialised bytes bit-for-bit, caches
 /// lazily, starts fresh on [`Clone`], and refreshes after [`ImportRecords::invalidate_digest`].
 #[test]
@@ -516,17 +516,17 @@ fn streaming_digest_matches_serialized_text_key_and_sha256_bit_for_bit() {
     let (want_hash, want_len, _) = super::super::text_key(&text, None);
     let want_sha = format!("{:x}", Sha256::digest(text.as_bytes()));
 
-    let first = records.digest().unwrap();
+    let first = records_digest(&records).unwrap();
     assert_eq!(first.hash, want_hash);
     assert_eq!(first.bytes, want_len);
     assert_eq!(first.sha256, want_sha);
-    assert!(std::ptr::eq(first, records.digest().unwrap()), "subsequent calls return the cached digest");
+    assert!(std::ptr::eq(first, records_digest(&records).unwrap()), "subsequent calls return the cached digest");
 
     // Cloning does not carry a stale cache into a mutated clone.
     let mut cloned = records.clone();
     cloned.warnings.push("clone note".into());
     let cloned_text = records_text(&cloned).unwrap();
-    let cloned_digest = cloned.digest().unwrap();
+    let cloned_digest = records_digest(&cloned).unwrap();
     assert_eq!((cloned_digest.hash, cloned_digest.bytes, None), super::super::text_key(&cloned_text, None));
     assert_eq!(cloned_digest.sha256, format!("{:x}", Sha256::digest(cloned_text.as_bytes())));
     assert_ne!(cloned_digest.sha256, want_sha);
@@ -535,7 +535,7 @@ fn streaming_digest_matches_serialized_text_key_and_sha256_bit_for_bit() {
     records.warnings.push("mutated note".into());
     records.invalidate_digest();
     let mutated_text = records_text(&records).unwrap();
-    let mutated_digest = records.digest().unwrap();
+    let mutated_digest = records_digest(&records).unwrap();
     assert_eq!((mutated_digest.hash, mutated_digest.bytes, None), super::super::text_key(&mutated_text, None));
     assert_eq!(mutated_digest.sha256, format!("{:x}", Sha256::digest(mutated_text.as_bytes())));
 }
