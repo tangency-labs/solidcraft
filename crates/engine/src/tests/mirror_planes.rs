@@ -273,6 +273,28 @@ fn a_mirrored_combine_follows_its_target_not_a_body_beside_it() {
     assert_eq!(hole_centres(&mut s), vec![[-20.0, 20.0], [20.0, 20.0]]);
 }
 
+/// #32379 review: a Cylinder placed by a reference edge is rebuilt where the edge is now, so a
+/// Move of its plate and of it is not carried a second time. The peg stands 120 from the plate's
+/// left edge (x = 20); both move -50, so the peg's axis is at x = -30 and its mirror over YZ at
+/// x = 30, the copy's lowest x 27. Carried once more, the copy lands at x = 80 (lowest x 77).
+#[test]
+fn a_mirrored_cylinder_placed_by_an_edge_is_moved_once() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-100, 0, 0], "length": 200, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 3, "height": 5, "base": [20, 20, 10], "axis": "Z", "body_name": "Peg",
+               "references": [{"edge": [-100, 10, 10], "distance": 120}]}),
+    );
+    let peg = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": ["Plate", "Peg"], "translate": [-50, 0, 0]}));
+    assert!((min_x(&s, "Peg") + 33.0).abs() < 1e-6, "{}", min_x(&s, "Peg"));
+    run(&mut s, "solid.mirror", json!({"features": [peg], "plane": "YZ"}));
+    let copy = last_body(&s);
+    assert!((min_x(&s, &copy) - 27.0).abs() < 1e-6, "{copy} at {}", min_x(&s, &copy));
+}
+
 /// The hole centres `inspect.holes` reports, sorted by x then y, rounded to 1e-6.
 fn hole_centres(s: &mut Session) -> Vec<[f64; 2]> {
     let report = run(s, "inspect.holes", json!({}));

@@ -18215,6 +18215,25 @@ fn hole_spots_before_moves<'a>(
     Ok((spots, dir))
 }
 
+/// A Cylinder or Cone placed by reference edges is rebuilt where its edges are now, so the Moves
+/// of `carried` already took its base there: the shift that takes the rebuilt base back to where
+/// they found it, so that the carry moves it once, and turns its drawn axis as it turns any other
+/// copy (#32379 review). `None` for any other source.
+fn referenced_base_back(vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature, carried: &Mat) -> Result<Option<Mat>> {
+    let (FeatureKind::Cylinder { base, axis, references, .. } | FeatureKind::Cone { base, axis, references, .. }) = &src.kind else {
+        return Ok(None);
+    };
+    if references.is_empty() {
+        return Ok(None);
+    }
+    let Some(undo) = crate::mat_inverse(carried) else { return Ok(None) };
+    let now = cylinder_base(vals, st, src, base, direction(vals, axis, "axis")?)?;
+    let shift = crate::apply_point(&undo, now) - now;
+    let mut back = crate::IDENTITY;
+    back[3] = [shift.x, shift.y, shift.z, 1.0];
+    Ok(Some(back))
+}
+
 fn hole_references(f: &Feature) -> &[crate::HoleReference] {
     match &f.kind {
         FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } => references,
@@ -26271,6 +26290,10 @@ fn copy_plan<'a>(
                 within.filter(|_| depth > 0).and_then(|from| motion_after(doc, st, src, own, from, top)).and_then(|m| crate::mat_inverse(&m))
             } else {
                 moves_since(doc, st, src, own, within)
+            };
+            let carried = match carried {
+                Some(c) => Some(referenced_base_back(vals, st, src, &c)?.map_or(c, |back| crate::mat_mul(&c, &back))),
+                None => None,
             };
             let carry = |m: Mat| carried.map_or(m, |c| crate::mat_mul(&m, &c));
             let Some((inner, inner_mats, excluded)) = copied_features(doc, vals, st, src)? else {
