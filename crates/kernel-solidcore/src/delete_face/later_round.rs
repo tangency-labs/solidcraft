@@ -238,20 +238,36 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
     let Some(h3) = rounded.history().cloned() else { return Ok(None) };
     steps.push(h3);
 
-    // The names: each face of the result followed back through the three steps, a face of the
-    // round put back to the face of the later round where it lies.
+    // The round put back is the later round done again only where, away from the deleted corner,
+    // each of its faces is the later round's face it replaces: through the same point and on the
+    // same surface. A later round with other options than this one rebuild (its own radii per
+    // edge, a varying radius, a swept turn) differs there, and is refused rather than changed.
+    // A face whose surface is free-form cannot be told the same exactly: refused too.
+    let tol = crate::body::round_edge_tolerance_at(body.size());
     let mut remade: BTreeMap<usize, usize> = BTreeMap::new();
     for &(f, p) in &marks {
-        if let Some((_, g)) = rounded.nearest_face(p) {
-            remade.entry(g).or_insert(f);
+        let Some((d, g)) = rounded.nearest_face(p) else { return Ok(None) };
+        // an analytic surface (a round's net of an exact class is one: a cylinder, a torus),
+        // compared over the old face's box; else the same net or blend definition
+        let region = crate::surfaces::face_sheet(body, f).and_then(|s| s.exact_bounds()).ok();
+        let same = match (crate::surface_kind::face_surface(&rounded, g), crate::surface_kind::face_surface(body, f), region) {
+            (Some(now), Some(was), Some(region)) => crate::surface_kind::same_surface(&now, &was, tol, &region),
+            (None, None, _) => match (rounded.record().faces.get(g), rec.faces.get(f)) {
+                (Some(now), Some(was)) => same_round(now, was, tol),
+                _ => false,
+            },
+            _ => false,
+        };
+        if d > tol || !same {
+            return Ok(None);
         }
+        remade.entry(g).or_insert(f);
     }
     let steps: Vec<&History> = steps.iter().collect();
     // A face a later feature's piece put back (done again after the selection went): the face
     // of the body on its surface that no other face of the result comes from.
     let mut reached: BTreeSet<usize> = (0..rounded.face_count()).filter_map(|g| traced_face(&steps, g)).flat_map(|(o, _)| o).collect();
     reached.extend(remade.values().copied());
-    let tol = crate::body::round_edge_tolerance_at(body.size());
     for g in 0..rounded.face_count() {
         if traced_face(&steps, g).is_some() || remade.contains_key(&g) {
             continue;
@@ -419,28 +435,19 @@ fn undo_near(body: &Body, made: &BTreeSet<usize>, margin: f64, earlier: &Body, a
     let mut steps = Vec::new();
     let mut redo = Vec::new();
     // what the feature added, then what it removed
-    for (from, less, op, again, operand) in
-        [(body, earlier, crate::BoolOp::Cut, crate::BoolOp::Union, 0), (earlier, body, crate::BoolOp::Union, crate::BoolOp::Cut, 1)]
+    // The surfaces of the faces of `apart`: a piece with a face on one was bounded by it (in
+    // `body`, or in `earlier`, where a convex round's face bounds what a later cut took off its
+    // corner). A free-form face of `apart` cannot be told exactly: nothing is done again then.
+    let mut apart_surfaces = Vec::new();
+    for &a in apart {
+        let Some(s) = surf_of(rec, a) else { return Ok(None) };
+        apart_surfaces.push(s);
+    }
+    for (from, less, op, again) in
+        [(body, earlier, crate::BoolOp::Cut, crate::BoolOp::Union), (earlier, body, crate::BoolOp::Union, crate::BoolOp::Cut)]
     {
         let Some(diff) = boolean(from, less, crate::BoolOp::Cut)? else { return Ok(None) };
         let Some(diff) = diff else { continue };
-        // Points inside the faces of the change that lie on a face of `apart`, by the boolean's
-        // history (exact: the face is that face's surface).
-        let mut on_apart = Vec::new();
-        if !apart.is_empty() {
-            let Some(h) = diff.history() else { return Ok(None) };
-            for (g, prov) in h.faces.iter().enumerate() {
-                let from_apart =
-                    prov.origins.iter().any(|o| matches!(*o, FaceOrigin::Face { operand: op_i, face } if op_i == operand && apart.contains(&face)));
-                if from_apart {
-                    match crate::surface_untrim::face_point(&diff, g) {
-                        Ok(p) => on_apart.push(p),
-                        Err(e) if stopped() => return Err(e),
-                        Err(_) => return Ok(None),
-                    }
-                }
-            }
-        }
         let Some(part) = boolean(&diff, &near, crate::BoolOp::Intersect)? else { return Ok(None) };
         let Some(part) = part else { continue };
         let Ok(pieces) = part.lumps() else { return Ok(None) };
@@ -448,7 +455,9 @@ fn undo_near(body: &Body, made: &BTreeSet<usize>, margin: f64, earlier: &Body, a
             if !touch.iter().any(|&p| piece.nearest_face(p).is_some_and(|(d, _)| d <= tol)) {
                 continue;
             }
-            if on_apart.iter().any(|&p| piece.nearest_face(p).is_some_and(|(d, _)| d <= tol)) {
+            // every face of the piece as it is done again, so none is missed by where it lies
+            let prec = piece.record();
+            if (0..prec.faces.len()).any(|g| surf_of(prec, g).is_some_and(|s| apart_surfaces.iter().any(|a| a.same(&s, tol)))) {
                 return Ok(None);
             }
             let Some(Some(next)) = boolean(&undone, &piece, op)? else { return Ok(None) };
@@ -540,6 +549,37 @@ fn mark(body: &Body, rec: &Brep, later: &BTreeSet<usize>, f: usize) -> Option<Ve
         return Some(p);
     }
     across(rec, f).into_iter().filter(|(_, g)| !later.contains(g)).find_map(|(e, _)| crate::curvature_comb::edge_middle(body, e).ok().flatten())
+}
+
+/// Whether the free-form faces `a` and `b` lie on one surface: the same net within `tol`
+/// ([`crate::surface_kind::same_face_record_surface`]), or rolling-ball blends of one
+/// definition. Such a blend's surface is fixed by its supports, the ball's sides of them, its
+/// radius (or radius law), its section and thumbweight; its leader and seeds only parameterize
+/// it, and differ where the round runs farther (to a sharp edge it now meets). Compared exactly.
+fn same_round(a: &solidcore_record::brep::Face, b: &solidcore_record::brep::Face, tol: f64) -> bool {
+    use solidcore_record::brep::Surface;
+    use solidcore_record::brep::blend::BlendDefinition;
+    if crate::surface_kind::same_face_record_surface(a, b, tol) {
+        return true;
+    }
+    match (&a.surface, &b.surface) {
+        (Surface::Blend { definition: da }, Surface::Blend { definition: db }) => match (da.as_ref(), db.as_ref()) {
+            (BlendDefinition::Procedural(x), BlendDefinition::Procedural(y)) => {
+                x.supports == y.supports && x.sides == y.sides && x.radius == y.radius && x.order == y.order && x.thumbweight == y.thumbweight
+            }
+            (BlendDefinition::ExactRound(x), BlendDefinition::ExactRound(y)) => {
+                x.class == y.class
+                    && x.supports == y.supports
+                    && x.radius == y.radius
+                    && x.order == y.order
+                    && x.inputs == y.inputs
+                    && x.chamfer == y.chamfer
+                    && x.net_kind == y.net_kind
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// The middle of edge `e` of `body` ([`crate::curvature_comb::edge_middle`]); `None` where it is

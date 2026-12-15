@@ -937,17 +937,22 @@ fn heal_selection_joining(body: &Body, faces: &[usize], join: Join<'_>) -> Resul
         // own surface to meet, as for a flat face. So do rounds whose removal the blend
         // cannot rebuild (a corner it cannot drop onto a side edge): extending the neighbours,
         // capping a round that runs on, may still close them; if not, the blend's error stands.
-        // Not where a round ends in a later round's free-form corner patch: no neighbour
-        // extension closes that (the patch was made for the round's own surface), and trying
-        // every distance takes minutes on a real part. The later round comes off and goes back
-        // on round the sharp edge instead ([`later_round`]), or the selection is refused at once.
+        // Where a round ends in a later round's free-form corner patch, the later round comes
+        // off and goes back on round the sharp edge first ([`later_round`]). Where that does not
+        // go, the neighbours' extensions are still tried, as for any other round, before the
+        // refusal names the later round.
         let patch = later_round::corner_patch(body, &rec, &del);
         let stopped = || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped());
         return match delete_rounds(body, &del, refused) {
             Err(e) if stopped() => Err(e),
-            Err(_) if let Some((f, by)) = patch => {
-                guard("delete face", || later_round::heal_through_later_round(body, &rec, &del, f))?.ok_or_else(|| corner_patch_refusal(&rec, by, f))
-            }
+            Err(_) if let Some((f, by)) = patch => match guard("delete face", || later_round::heal_through_later_round(body, &rec, &del, f))? {
+                Some(healed) => Ok(healed),
+                None => match guard("delete face", || heal_extending_curved(body, &rec, &del)) {
+                    Ok(Some(healed)) => without_slits(body, healed)?.ok_or_else(|| corner_patch_refusal(&rec, by, f)),
+                    Err(e) if stopped() => Err(e),
+                    _ => Err(corner_patch_refusal(&rec, by, f)),
+                },
+            },
             Err(e) => match guard("delete face", || heal_extending_curved(body, &rec, &del))? {
                 Some(healed) => without_slits(body, healed)?.ok_or(e),
                 None => Err(e),
@@ -5135,6 +5140,38 @@ mod tests {
         let (got, want) = (healed.volume_at(1e-8).unwrap(), expected.volume_at(1e-8).unwrap());
         assert!((got - want).abs() < 1e-6, "volume {got} against {want}");
         assert_eq!(healed.face_count(), expected.face_count());
+    }
+
+    /// A block's upright round (R3, convex) with a later notch cut into its corner, reaching into
+    /// the volume the round took away, and a later round along the side's bottom edges ending in
+    /// the upright's corner patch. The notch's piece of the body before it lies on the upright
+    /// round's cylinder: done again once the corner is sharp, it would leave the sharp corner's
+    /// material inside the notch. So Delete Face refuses rather than undo and redo the notch.
+    #[test]
+    fn deleting_a_round_a_later_cut_reaches_into_refuses_rather_than_cut_short() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 30.0)).unwrap();
+        let bottom = fillet(&block, &[Vec3::new(20.0, 0.0, 0.0)], 5.0).unwrap();
+        let upright = fillet(&bottom, &[Vec3::new(0.0, 0.0, 15.0)], 3.0).unwrap();
+        let notch = box_solid(Vec3::new(-1.0, -1.0, 15.0), Vec3::new(2.0, 2.0, 20.0)).unwrap();
+        let notched = boolean(&upright, &notch, BoolOp::Cut).unwrap().unwrap();
+        let chain = crate::tangent_chain(&notched, &[Vec3::new(0.0, 4.0, 0.101)]).unwrap();
+        let input = fillet(&notched, &chain, 1.0).unwrap();
+        let round = input.nearest_face(Vec3::new(0.879, 0.879, 10.0)).unwrap().1;
+        // timeline positions: the upright round 2, the notch 3, the later round 4
+        let rounded = input.history().unwrap();
+        let cut_by = notched.history().unwrap();
+        let before: Vec<Option<(usize, crate::Body)>> = (0..input.face_count())
+            .map(|f| match rounded.faces[f].origins.first() {
+                _ if f == round => Some((2, bottom.clone())),
+                Some(crate::history::FaceOrigin::Face { operand: 0, face }) => match cut_by.faces[*face].origins.first() {
+                    Some(crate::history::FaceOrigin::Face { operand: 1, .. }) => Some((3, upright.clone())),
+                    _ => None,
+                },
+                _ => Some((4, notched.clone())),
+            })
+            .collect();
+        let refused = crate::knowing_earlier_bodies(before, || delete_faces(&input, &[round])).unwrap_err().to_string();
+        assert!(refused.contains("the corner of a round made after it"), "{refused}");
     }
 
     /// The lines a box's sides were split along (at z = 5) stay through deleting the +X side's
