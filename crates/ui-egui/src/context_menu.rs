@@ -923,6 +923,8 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                     }),
                 );
             }
+            // FieldCraft in a window of its own: docked back, or closed, from here.
+            items.extend(crate::dock_workspace::workspace_items(app));
             items.extend(crate::plugin_workspaces::switcher_items(app));
             items
         }
