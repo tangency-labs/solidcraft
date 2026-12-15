@@ -4041,6 +4041,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // design that comes out differently says so.
         "rib-end-fill-31260".hash(&mut h);
     }
+    if matches!(&f.kind, FeatureKind::Dogbone { edges, .. } if !edges.is_empty()) {
+        // Saved dogbones on picked edges predating #32693 could sit on an edge beside the one
+        // picked (a pick at an edge's end, the body's box as it was): they rebuild once. A
+        // dogbone runs no blend, so the blend result version does not reach it.
+        "dogbone-edge-pick-off-its-ends-32693".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::FrameMember { .. }) {
         // Older cached member bodies do not have line provenance; rebuild them once.
         "frame-member-line".hash(&mut h);
