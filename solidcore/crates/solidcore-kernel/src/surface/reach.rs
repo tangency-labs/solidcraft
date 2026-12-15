@@ -72,6 +72,13 @@ const FOLD_STEPS: usize = 64;
 /// Halvings of a fold's bracket: to the rounding of the distance.
 const FOLD_HALVINGS: usize = 60;
 
+/// How short the normal is, against its length at the side, where a ruling's normal turns
+/// against the side's for that to be a fold ([`fold_on_rulings`]): along a straight ruling the
+/// normal is `a + λ b` (`a` the side's), so it turns past a right angle only once, and either
+/// vanishes there (a fold: `b` against `a`, its bracket halved down to rounding, far below this)
+/// or is `tan θ` of `a`'s length there (`θ` between `a` and `−b`): a regular twist.
+const FOLD_VANISHES: f64 = 1e-6;
+
 /// Why a side of a surface is not continued ([`continued_across`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NotContinued {
@@ -80,7 +87,7 @@ pub enum NotContinued {
     /// The surface turns round an axis there.
     RoundAxis,
     /// Continued straight on, it folds back on itself this far past the side, before it
-    /// leaves the region.
+    /// leaves the region: its normal vanishes there, on a ruling.
     Folds(f64),
     /// Continued straight on, it is proved free of folds only this far past the side, short
     /// of leaving the region, though no fold was found: every piece of the strip nearer the side
@@ -439,11 +446,16 @@ fn unproved_span(unproved: &[Extent2d], side: BoxSide, at: f64) -> Option<[f64; 
 
 /// A fold of the strip `whole` past `side`, where pieces of it from `span[0]` to `span[1]`
 /// (across the side, [`unproved_span`]) are not proved regular: on [`FOLD_RULINGS`] rulings
-/// across the whole strip, each looked along from the side as far as `span[1]`, the first point
-/// where the normal turns against the side's normal there (bracketed in [`FOLD_STEPS`] steps,
-/// then halved), and its distance from the side, the least on any of them
-/// ([`NotContinued::Folds`]); none found, the distance from the side to `span[0]` on the middle
-/// ruling ([`NotContinued::NotProvedRegular`]).
+/// across the whole strip, each looked along from the side as far as `span[1]`, the point where
+/// the normal turns against the side's normal there (bracketed in [`FOLD_STEPS`] steps, then
+/// halved), where the normal has vanished there ([`FOLD_VANISHES`]), and its distance from the
+/// side, the least on any of them ([`NotContinued::Folds`]); none found, the distance from the
+/// side to `span[0]` on the middle ruling ([`NotContinued::NotProvedRegular`]).
+///
+/// A turn alone is no fold: along a straight ruling the normal is `a + λ b`, and where `b` is
+/// not against `a` it turns past a right angle without ever vanishing, the strip twisting but
+/// regular. On a ruling the turn is passed once at most, so one whose normal is still there
+/// where it turns has no fold.
 fn fold_on_rulings(
     k: &Kernel,
     grown: &Surface,
@@ -502,6 +514,11 @@ fn fold_on_rulings(
             } else {
                 lo = m;
             }
+        }
+        // a fold only where the normal is gone: past the turn it is a twist
+        let gone = normal(uv(t, hi)).is_some_and(|n| n.length() <= FOLD_VANISHES * n0.length());
+        if !gone {
+            continue;
         }
         let p0 = grown.evaluate_point(k, uv(t, at))?;
         let p = grown.evaluate_point(k, uv(t, hi))?;
@@ -660,6 +677,56 @@ mod tests {
         .unwrap();
         match r {
             Err(NotContinued::Folds(d)) => assert!((d - 10.0).abs() <= 1e-6, "{d}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A strip that twists is not a fold. `S(u, v) = (u, (1 − u) v, u (v − 1)²)` over u −1…1,
+    /// v 0…1 (straight in u: degree 1 by 2), its strip past u = 0 (`UMax` of u −1…0) looked
+    /// along for folds out to u = 1. Its normal is `(−2uv(v − 1) − (1 − u)(v − 1)², −2u(v − 1),
+    /// 1 − u)`, which vanishes only at (1, 1), √2 past the side on the ruling v = 1: there it
+    /// folds. On every other ruling the normal turns past a right angle without vanishing
+    /// (v = ½: at u = 17/19, its length 0.99 against 1.03 at the side; v = ⅜: 0.98 past the
+    /// side, which a turn alone took for the fold). On v 0…⅞ alone nothing folds, and the
+    /// strip is not proved regular from u = ½ (`span[0]`): on the middle ruling v = 7/16 that is
+    /// ½ |(1, −v, (1 − v)²)| past the side.
+    #[test]
+    fn a_strip_that_only_twists_is_not_taken_for_a_fold() {
+        let p = |x: f64, y: f64, z: f64| CPoint::new(x, y, z, NOW);
+        // the controls in v of y = (1 − u) v and z = u (v − 1)² at u = −1 and u = 1
+        let rows = vec![
+            vec![p(-1.0, 0.0, -1.0), p(-1.0, 1.0, 0.0), p(-1.0, 2.0, 0.0)],
+            vec![p(1.0, 0.0, 1.0), p(1.0, 0.0, 0.0), p(1.0, 0.0, 0.0)],
+        ];
+        let n = Net::new(
+            rows,
+            1,
+            2,
+            vec![-1.0, -1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let net = BSplineSurface::from_gw_nurb(&n);
+        let s = Surface::from(net.clone());
+        let kk = k();
+        let source = Extent2d::from_bounds(-1.0, 0.0, 0.0, 1.0);
+        let whole = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let on = |u: f64, v: f64| s.evaluate_point(&kk, Point2::new(u, v)).unwrap();
+        assert!(on(0.5, 0.5).distance(Vec3::new(0.5, 0.25, 0.125)) <= 1e-12);
+        assert!(on(-1.0, 1.0).distance(Vec3::new(-1.0, 2.0, 0.0)) <= 1e-12);
+        match fold_on_rulings(&kk, &s, &net, &source, &whole, [0.5, 1.0], BoxSide::UMax).unwrap() {
+            NotContinued::Folds(d) => assert!((d - 2.0_f64.sqrt()).abs() <= 1e-9, "{d}"),
+            other => panic!("{other:?}"),
+        }
+        let twisting = Extent2d::from_bounds(0.0, 0.0, 1.0, 0.875);
+        let v: f64 = 7.0 / 16.0;
+        let w = 1.0 - v;
+        let expected = 0.5 * (1.0 + v * v + w * w * w * w).sqrt();
+        match fold_on_rulings(&kk, &s, &net, &source, &twisting, [0.5, 1.0], BoxSide::UMax).unwrap()
+        {
+            NotContinued::NotProvedRegular(d) => {
+                assert!((d - expected).abs() <= 1e-9, "{d} vs {expected}");
+            }
             other => panic!("{other:?}"),
         }
     }

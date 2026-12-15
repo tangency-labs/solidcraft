@@ -1105,11 +1105,13 @@ fn new_lines(split: &Body, h: &History) -> Result<Vec<Vec<Vec3>>> {
 /// A face tool goes in stages, given geometry before made geometry: its surface as it reaches
 /// by itself; its smooth sheet as it is; the whole sheet as it is (#17250); and where none of
 /// those cuts the body into closed solids, a face alone on its surface continued straight past
-/// the sides of its box that end inside the body ([`split_continued`], #15508). Where that last
-/// stage is needed and the surface can't be continued, the body comes back whole, and
-/// [`split_body_not_continued`] says why; a sheet of several surfaces is not continued (it
-/// comes back whole). Each part's history is over `[body]`: its faces the body's (or pieces of
-/// them), the section new.
+/// the sides of its box that end inside the body ([`split_continued`], #15508). A face of a
+/// sheet of several surfaces (smooth, or across a crease) is never continued. Where the last
+/// stage is not tried, or is needed and the surface can't be continued, the result is what the
+/// earlier stages gave: the body whole where they left it whole, or the error of the cut by
+/// the face as it reaches where that failed ([`continued_or`]); [`split_body_not_continued`]
+/// says why a face alone wasn't continued. Stopped work is passed on as stopped. Each part's
+/// history is over `[body]`: its faces the body's (or pieces of them), the section new.
 pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
     let _span = solidcraft_profile::span("kernel", "split_body");
     body.require_brep(SPLIT_BODY)?;
@@ -1737,6 +1739,30 @@ mod tests {
         assert_eq!(sheet.face_count(), 1);
         let cube = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
         let parts = split_body(&cube, &SplitTool::Face { body: &sheet, face: 0 }).unwrap();
+        let v = volumes(&parts);
+        assert!(closed_solids(&parts).unwrap() && v.len() == 2, "{v:?}");
+        assert!(rel(v[0], 405.625) < 1e-9 && rel(v[1], 594.375) < 1e-9, "{v:?}");
+    }
+
+    /// The span of [`a_face_that_ends_inside_the_body_splits_with_its_surface_continued`] as a
+    /// face of a solid (closed by lines down to y = −20, extruded over z −5…15) splits the cube
+    /// the same, 405.625 and 594.375: a solid's face is a tool on its own surface, extended
+    /// (`SplitTool::Face`), alone as a one-face sheet's is, and the last stage continues it so.
+    #[test]
+    fn a_solids_face_that_ends_inside_the_body_splits_with_its_surface_continued() {
+        use solidcore_record::{Loop2, Region2};
+        let p = Vec2::new;
+        let segs = vec![
+            Seg2::Cubic { p0: p(-3.0, 5.0), p1: p(-1.0, 5.0), p2: p(1.0, 4.0), p3: p(3.0, 4.0) },
+            Seg2::Line { a: p(3.0, 4.0), b: p(3.0, -20.0) },
+            Seg2::Line { a: p(3.0, -20.0), b: p(-3.0, -20.0) },
+            Seg2::Line { a: p(-3.0, -20.0), b: p(-3.0, 5.0) },
+        ];
+        let solid = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], -5.0, 15.0).unwrap().remove(0);
+        assert!(!solid.is_surface());
+        let face = solid.faces(0.01).unwrap().iter().position(|f| f.plane_normal.is_none()).unwrap();
+        let cube = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let parts = split_body(&cube, &SplitTool::Face { body: &solid, face }).unwrap();
         let v = volumes(&parts);
         assert!(closed_solids(&parts).unwrap() && v.len() == 2, "{v:?}");
         assert!(rel(v[0], 405.625) < 1e-9 && rel(v[1], 594.375) < 1e-9, "{v:?}");

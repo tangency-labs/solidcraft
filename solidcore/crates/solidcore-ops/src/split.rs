@@ -583,9 +583,10 @@ pub struct FaceTool {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reached {
     /// No side needs continuing: the tool as given (an unbounded surface runs on by itself;
-    /// a bounded one whose sides meet the target only on its rim, or not at all).
+    /// a bounded one whose sides meet the target only on its rim, or not at all, or only
+    /// where its surface closes on itself, as along a closed tube's seam).
     AsItIs,
-    /// Continued past the sides that needed it.
+    /// Continued past the sides that needed it: at least one ([`FaceTool::reach`]).
     Continued(Box<FaceTool>),
     /// A side needs continuing and can't be: why.
     Refused(NotContinued),
@@ -695,6 +696,11 @@ pub fn face_tool(
             }
             sides.extend(new);
         };
+        // every side asked was left (closed in its direction, a seam, or unbounded): nothing
+        // was continued, so the tool is as it is, not "continued" past no side
+        if c.reach.iter().all(Option::is_none) {
+            return Ok(Ok(Reached::AsItIs));
+        }
         let record = |k: &Kernel, s: &Surface| -> solidcore::Result<Result<Tool>> {
             let dom = s.natural_uv_domain_with_nurb(k)?;
             let rf = solidcore::surface::face_surface::record_face(k, s, &dom)?;

@@ -256,11 +256,16 @@ pub enum SplitTool<'a, F> {
     /// that can't be continued there (a round, a sweep or a ball patch is never continued)
     /// leaves the face as it reaches: a cut that then stops short is refused with the reason.
     /// Split Body by a face of a surface body joined tangentially to others cuts with their
-    /// smooth sheet as it is, or with the whole sheet where that does not cut through, and only
-    /// then with the face continued. Where that last stage is needed and the face can't be
-    /// continued, Split Body returns the body whole rather than an error, as it does for a tool
-    /// that misses it; `split_body_not_continued` (the kernel's unrouted call) says why, and the
-    /// Split Body command refuses with it.
+    /// smooth sheet as it is, or with the whole sheet where that does not cut through. Only
+    /// then, and only for a face alone (a one-face surface body, or a solid's face), does it
+    /// cut with the face continued; a face of a sheet of several surfaces (smooth, or joined
+    /// across a crease) is never continued. Where the continued stage is not tried, or is
+    /// needed and the face can't be continued, Split Body returns what the earlier stages gave:
+    /// the body whole where they left it whole, as for a tool that misses it, or the error of
+    /// the cut by the face as it reaches where that failed. Work stopped (cancelled, or out of
+    /// fuel) is passed on as stopped either way. `split_body_not_continued` (the kernel's
+    /// unrouted call) says why a face alone wasn't continued, and the Split Body command
+    /// refuses with it.
     Face {
         /// The body the face is on.
         body: &'a F,
