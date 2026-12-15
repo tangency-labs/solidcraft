@@ -363,7 +363,8 @@ pub(crate) fn make_cylinder(origin: [f64; 3], radius: f64, height: f64) -> Resul
 
 /// A sheet of one face on the B-spline surface a control net gives
 /// ([`solidcore_ops::net_sheet::sheet_from_net`]), taken as a body with the record's order: the
-/// outer error is the call's (a cancel, a panic), the inner one the net's typed refusal.
+/// outer error is the call's (a cancel, a panic, the kernel failing while it builds the sheet or
+/// reads it back as a body), the inner one the net's typed refusal.
 #[allow(clippy::type_complexity)]
 pub(crate) fn sheet_from_net(
     degree: [usize; 2],
@@ -373,10 +374,14 @@ pub(crate) fn sheet_from_net(
 ) -> Result<std::result::Result<(Body, solidcore_ops::net_sheet::NetSheet), solidcore_ops::net_sheet::NetSheetRefusal>> {
     use solidcore_ops::net_sheet::{NetSheetRefusal, sheet_from_net};
     call::ops("sheet_from_net", || {
-        Ok(sheet_from_net(degree, knots, points, weights).and_then(|(record, sheet)| {
-            let (body, _) = Body::from_record(&record, true).map_err(NetSheetRefusal::Failed)?;
-            Ok((body, sheet))
-        }))
+        let (record, sheet) = match sheet_from_net(degree, knots, points, weights) {
+            Ok(made) => made,
+            // The kernel's own failure, a stop among them, is the call's, not a refusal of the net.
+            Err(NetSheetRefusal::Failed(e)) => return Err(e),
+            Err(why) => return Ok(Err(why)),
+        };
+        let (body, _) = Body::from_record(&record, true)?;
+        Ok(Ok((body, sheet)))
     })
 }
 
