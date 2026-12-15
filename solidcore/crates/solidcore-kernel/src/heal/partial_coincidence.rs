@@ -3739,7 +3739,7 @@ mod tests {
         let mut records = NotifyRecords::new();
         let mut attributes = AttributeStore::default();
         let key_of = |_: crate::error::EntityRef| ObjectRef {
-            type_code: crate::topology::edge::TYPE,
+            type_code: edge::TYPE,
             key: ObjectKey(7),
         };
         let mut env = NotifyEnv {
