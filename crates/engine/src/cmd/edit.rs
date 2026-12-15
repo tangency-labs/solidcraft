@@ -774,6 +774,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     s.pin_body_names();
     let feature_bodies: Vec<(u64, Vec<String>)> =
         s.doc.features.iter().filter(|f| !f.body_names.is_empty()).map(|f| (f.id, f.body_names.clone())).collect();
+    let inputs: Vec<(u64, Vec<String>)> = s.doc.features.iter().map(|f| (f.id, f.param_names.clone())).collect();
     let mut removed_capture_joints = std::collections::BTreeSet::new();
     for &id in &ids {
         if let Some(f) = s.doc.feature(id)
@@ -792,6 +793,8 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let gone_ids: std::collections::BTreeSet<u64> = gone.iter().copied().collect();
+    let gone_inputs: Vec<String> = inputs.into_iter().filter(|(id, _)| gone_ids.contains(id)).flat_map(|(_, names)| names).collect();
+    s.doc_mut().forget_input_marks(&gone_inputs);
     let deleted_bodies: std::collections::BTreeSet<String> =
         feature_bodies.into_iter().filter(|(id, _)| gone_ids.contains(id)).flat_map(|(_, names)| names).filter(|name| !name.is_empty()).collect();
     if !deleted_bodies.is_empty() {
