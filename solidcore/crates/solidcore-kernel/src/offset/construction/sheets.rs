@@ -94,6 +94,7 @@ pub const MAX_ROUNDS: usize = 14;
 pub const MAX_SPANS: usize = 2048;
 /// The most patches [`certify_regular`] examines.
 pub const MAX_REGULARITY_PATCHES: usize = 20_000;
+
 /// The degree of a certified offset in both directions.
 const DEGREE: usize = 3;
 
@@ -143,6 +144,8 @@ struct Patch {
     p: Bernstein3,
     /// `None` for a non-rational patch (`w = 1`).
     w: Option<Bernstein2>,
+    /// The original net has an exact collapsed side, before decomposition or restriction.
+    exact_bilinear_triangle: bool,
 }
 
 /// A net's parameter map in one direction: the base's parameter is `a + b t` for the net's `t`
@@ -190,12 +193,23 @@ fn coordinates(c: CPoint, rational: bool) -> Result<(Vec3, f64)> {
     Ok((Vec3::new(c.x, c.y, c.z), c.w))
 }
 
+/// A nonrational bilinear net with one repeated side has at most three distinct
+/// control points and lies in their plane. This tests the original coefficients.
+pub fn is_exact_bilinear_triangle(s: &Nurb) -> Result<bool> {
+    if s.degrees() != (1, 1) || s.n() != 1 || s.m() != 1 || s.is_rational() {
+        return Ok(false);
+    }
+    let [a, b, c, d] = [s.cpt(0, 0)?, s.cpt(0, 1)?, s.cpt(1, 0)?, s.cpt(1, 1)?];
+    Ok(a == b || a == c || b == d || c == d)
+}
+
 /// The Bezier patches of `s`, `[iu][iv]`, with the breakpoints they span.
 fn patches(s: &Nurb) -> Result<Patches> {
     let (p, q) = s.degrees();
     let (ub, _) = breakpoints(s.u_knots(), p)?;
     let (vb, _) = breakpoints(s.v_knots(), q)?;
     let rational = s.is_rational();
+    let exact_bilinear_triangle = is_exact_bilinear_triangle(s)?;
     let bez = decompose_srf(s)?;
     if bez.len() + 1 != ub.len() {
         return Err(invalid("Bezier patches do not match the u breakpoints"));
@@ -244,6 +258,7 @@ fn patches(s: &Nurb) -> Result<Patches> {
             ];
             prow.push(Patch {
                 range,
+                exact_bilinear_triangle,
                 p: [
                     Bernstein2::new(pp, pq, xs)?,
                     Bernstein2::new(pp, pq, ys)?,
@@ -801,10 +816,8 @@ fn smooth_pole_boundary(ps: &[Vec<Patch>], side: PoleSide) -> Result<Option<(Vec
     Ok(Some((pole, n_hat)))
 }
 
-/// The point `S` and unit normal `n` (`S_u x S_v`, normalised) of the surface whose
-/// patches are `ps` at `(u, v)`. On a patch with a collapsed boundary side (order-1 pole),
-/// factors out the vanishing boundary parameter so the exact limit normal is evaluated all
-/// the way to the pole.
+/// [`PatchEval::point_and_normal`] on the patch of `ps` holding `(u, v)`.
+#[cfg(test)]
 fn point_and_normal(
     ub: &[f64],
     vb: &[f64],
@@ -816,62 +829,163 @@ fn point_and_normal(
         .get(span_of(ub, u))
         .and_then(|r| r.get(span_of(vb, v)))
         .ok_or_else(|| invalid("no patch at the parameter"))?;
-    let (s, t) = local(patch.range, u, v);
-    if let Some((side, pole)) = detect_pole(patch) {
-        let (p_shifted, _) = shift_and_zero_pole(patch, side, pole)?;
-        let p_v1 = side.to_v1_vec(&p_shifted);
-        let w_v1 = patch.w.as_ref().map(|w| side.to_v1_scalar(w));
-        if let Some(q) = div_v1_3(&p_v1) {
-            let (sc, tc) = side.to_v1_uv(s, t);
-            let l = 1.0 - tc;
-            let qv_pt = eval3(&q, sc, tc);
-            let qu = eval3(&deriv_u3(&q), sc, tc);
-            let qdv = eval3(&deriv_v3(&q), sc, tc);
-            let (point, au_tilde, av) = match &w_v1 {
-                None => (pole + qv_pt * l, qu, qdv * l - qv_pt),
-                Some(w) => {
-                    let wv = w.eval(sc, tc);
-                    let wu = w.deriv_u().eval(sc, tc);
-                    let wdv = w.deriv_v().eval(sc, tc);
-                    (
-                        pole + qv_pt * (l / wv),
-                        qu * wv - qv_pt * wu,
-                        (qdv * wv - qv_pt * wdv) * l - qv_pt * wv,
-                    )
-                }
+    PatchEval::of(patch).point_and_normal(u, v)
+}
+
+/// [`PatchEval::point_and_normal`] on the patch holding `(u, v)`, its [`PatchEval`] made once
+/// for every point a net samples on it.
+fn point_and_normal_in(
+    ub: &[f64],
+    vb: &[f64],
+    evals: &[Vec<PatchEval>],
+    u: f64,
+    v: f64,
+) -> Result<(Vec3, Vec3)> {
+    evals
+        .get(span_of(ub, u))
+        .and_then(|r| r.get(span_of(vb, v)))
+        .ok_or_else(|| invalid("no patch at the parameter"))?
+        .point_and_normal(u, v)
+}
+
+/// A rational patch's weight and its two first derivatives.
+type WeightDerivs = (Bernstein2, Bernstein2, Bernstein2);
+
+/// What [`PatchEval::point_and_normal`] evaluates on one patch, made once per patch: the
+/// derivative patches, and on a patch with a pole the shifted patch divided by the vanishing
+/// parameter.
+struct PatchEval {
+    range: [f64; 4],
+    /// The patch's own form; the error a pole's shift gives, returned at every point of the
+    /// patch as before.
+    form: Result<PatchForm>,
+}
+
+enum PatchForm {
+    /// A pole at `side`, in its `V1` coordinates: `q`, `q_u`, `q_v`, and the weight's.
+    Pole {
+        side: PoleSide,
+        pole: Vec3,
+        q: Bernstein3,
+        qu: Bernstein3,
+        qdv: Bernstein3,
+        w: Option<WeightDerivs>,
+    },
+    /// `P`, `P_u`, `P_v`, and the weight's.
+    Plain {
+        p: Bernstein3,
+        pu: Bernstein3,
+        pv: Bernstein3,
+        w: Option<WeightDerivs>,
+    },
+}
+
+impl PatchEval {
+    fn of(patch: &Patch) -> Self {
+        let weight = |w: &Bernstein2| (w.clone(), w.deriv_u(), w.deriv_v());
+        let pole_form = || -> Result<Option<PatchForm>> {
+            let Some((side, pole)) = detect_pole(patch) else {
+                return Ok(None);
             };
-            let n = au_tilde.cross(av) * side.normal_sign();
-            let len = n.length();
-            if !positive(len) {
-                return Err(SolidError::Degenerate {
-                    operation: OP,
-                    entity: None,
-                });
-            }
-            return Ok((point, n * (1.0 / len)));
+            let (p_shifted, _) = shift_and_zero_pole(patch, side, pole)?;
+            let p_v1 = side.to_v1_vec(&p_shifted);
+            let w_v1 = patch.w.as_ref().map(|w| side.to_v1_scalar(w));
+            Ok(div_v1_3(&p_v1).map(|q| PatchForm::Pole {
+                side,
+                pole,
+                qu: deriv_u3(&q),
+                qdv: deriv_v3(&q),
+                q,
+                w: w_v1.as_ref().map(weight),
+            }))
+        };
+        let form = pole_form().map(|f| {
+            f.unwrap_or_else(|| PatchForm::Plain {
+                pu: deriv_u3(&patch.p),
+                pv: deriv_v3(&patch.p),
+                p: patch.p.clone(),
+                w: patch.w.as_ref().map(weight),
+            })
+        });
+        Self {
+            range: patch.range,
+            form,
         }
     }
-    let p = eval3(&patch.p, s, t);
-    let pu = eval3(&deriv_u3(&patch.p), s, t);
-    let pv = eval3(&deriv_v3(&patch.p), s, t);
-    let (point, au, av) = match &patch.w {
-        None => (p, pu, pv),
-        Some(w) => {
-            let wv = w.eval(s, t);
-            let wu = w.deriv_u().eval(s, t);
-            let wdv = w.deriv_v().eval(s, t);
-            (p * (1.0 / wv), pu * wv - p * wu, pv * wv - p * wdv)
-        }
-    };
-    let n = au.cross(av);
-    let len = n.length();
-    if !positive(len) {
-        return Err(SolidError::Degenerate {
+
+    /// The point `S` and unit normal `n` (`S_u x S_v`, normalised) of the surface at `(u, v)`
+    /// on this patch. On a patch with a collapsed boundary side (order-1 pole), factors out
+    /// the vanishing boundary parameter so the exact limit normal is evaluated all the way to
+    /// the pole.
+    fn point_and_normal(&self, u: f64, v: f64) -> Result<(Vec3, Vec3)> {
+        let (s, t) = local(self.range, u, v);
+        let degenerate = || SolidError::Degenerate {
             operation: OP,
             entity: None,
-        });
+        };
+        match self.form.as_ref().map_err(Clone::clone)? {
+            PatchForm::Pole {
+                side,
+                pole,
+                q,
+                qu,
+                qdv,
+                w,
+            } => {
+                let (sc, tc) = side.to_v1_uv(s, t);
+                let l = 1.0 - tc;
+                let qv_pt = eval3(q, sc, tc);
+                let qu = eval3(qu, sc, tc);
+                let qdv = eval3(qdv, sc, tc);
+                let (point, au_tilde, av) = match w {
+                    None => (*pole + qv_pt * l, qu, qdv * l - qv_pt),
+                    Some((w, wu, wdv)) => {
+                        let wv = w.eval(sc, tc);
+                        let wu = wu.eval(sc, tc);
+                        let wdv = wdv.eval(sc, tc);
+                        (
+                            *pole + qv_pt * (l / wv),
+                            qu * wv - qv_pt * wu,
+                            (qdv * wv - qv_pt * wdv) * l - qv_pt * wv,
+                        )
+                    }
+                };
+                let n = au_tilde.cross(av) * side.normal_sign();
+                let len = n.length();
+                if !positive(len) {
+                    return Err(degenerate());
+                }
+                Ok((point, n * (1.0 / len)))
+            }
+            PatchForm::Plain { p, pu, pv, w } => {
+                let p = eval3(p, s, t);
+                let pu = eval3(pu, s, t);
+                let pv = eval3(pv, s, t);
+                let (point, au, av) = match w {
+                    None => (p, pu, pv),
+                    Some((w, wu, wdv)) => {
+                        let wv = w.eval(s, t);
+                        let wu = wu.eval(s, t);
+                        let wdv = wdv.eval(s, t);
+                        (p * (1.0 / wv), pu * wv - p * wu, pv * wv - p * wdv)
+                    }
+                };
+                let n = au.cross(av);
+                let len = n.length();
+                if !positive(len) {
+                    return Err(degenerate());
+                }
+                Ok((point, n * (1.0 / len)))
+            }
+        }
     }
-    Ok((point, n * (1.0 / len)))
+}
+
+/// Each patch's [`PatchEval`], as `ps` is laid out.
+fn patch_evals(ps: &[Vec<Patch>]) -> Vec<Vec<PatchEval>> {
+    ps.iter()
+        .map(|row| row.iter().map(PatchEval::of).collect())
+        .collect()
 }
 
 /// A certified offset: the B-spline and the bound on its distance from the exact
@@ -998,24 +1112,33 @@ fn joint_pairs(
 /// Whether `s` closes on itself in u (`along_u`) or v: its last row (column) of control
 /// points is its first, and the joint where they meet, its last patches' high end against
 /// its first patches' low end, is proved tangent continuous as [`joint_meets`] proves an
-/// interior one (to half `tol` at the distance `d`). Its offset is then closed and tangent
-/// continuous across that seam, as the offset of any other proved joint is, and
-/// [`certified_offset`] builds it so ([`close_seam`]): the seam is the parametrisation's,
-/// not the surface's (a closed outline's sweep, drafted or not).
+/// interior one (to half `tol` at the distance `d`), with its two boundary curves within
+/// half `tol` of each other (`BSplineSurface::boundary_gap_bound`). Its offset is then
+/// closed and tangent continuous across that seam, as the offset of any other proved joint
+/// is, and [`certified_offset`] builds it so ([`close_seam`]): the seam is the
+/// parametrisation's, not the surface's (a closed outline's sweep or closed-form round,
+/// even when its endpoints differ by floating-point rounding, #29345).
 ///
 /// # Errors
 ///
-/// Those of the joint's test.
+/// Those of the closure bound and the joint's test.
 fn seam_meets(s: &Nurb, along_u: bool, d: f64, tol: f64) -> Result<bool> {
-    let closed = if along_u {
-        match (s.rows().next(), s.rows().last()) {
-            (Some(first), Some(last)) => first == last,
-            _ => false,
-        }
+    if !positive(tol) {
+        return Ok(false);
+    }
+    let bs = crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(s.clone(), false);
+    let param = if along_u {
+        crate::nurbs::b_spline_surface::SurfParamType::U
     } else {
-        s.rows().all(|row| row.first() == row.last())
+        crate::nurbs::b_spline_surface::SurfParamType::V
     };
-    if !closed {
+    let Some(gap) = bs.boundary_gap_bound(param)? else {
+        return Ok(false);
+    };
+    if !matches!(
+        gap.partial_cmp(&(0.5 * tol)),
+        Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
+    ) {
         return Ok(false);
     }
     seam_normals_within(s, along_u, d, tol)
@@ -2023,6 +2146,7 @@ fn restrict_patch(spatch: &Patch, sub: [f64; 4]) -> Patch {
     let (s1, t1) = local(spatch.range, bb, e);
     Patch {
         range: sub,
+        exact_bilinear_triangle: spatch.exact_bilinear_triangle,
         p: restrict3(&spatch.p, s0, s1, t0, t1),
         w: spatch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
     }
@@ -2469,12 +2593,12 @@ pub fn sampled_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<(Certifi
 ///
 /// # Errors
 ///
-/// `InvalidInput` for a distance that is not finite; those of [`point_and_normal`].
+/// `InvalidInput` for a distance that is not finite; those of [`PatchEval::point_and_normal`].
 #[allow(clippy::too_many_arguments)]
 fn sampled_patch_bound(
     ub: &[f64],
     vb: &[f64],
-    ps: &[Vec<Patch>],
+    evals: &[Vec<PatchEval>],
     sub: [f64; 4],
     gpatch: &Bernstein3,
     d: f64,
@@ -2492,7 +2616,7 @@ fn sampled_patch_bound(
         for (j, o) in row.iter_mut().enumerate() {
             let t = at(j);
             let v = c + (e - c) * t;
-            let (point, n) = point_and_normal(ub, vb, ps, u, v)?;
+            let (point, n) = point_and_normal_in(ub, vb, evals, u, v)?;
             *o = point + n * d;
             let gap = (eval3(gpatch, s, t) - *o).length();
             if !gap.is_finite() {
@@ -2543,6 +2667,7 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
     let (sub, sub_mults) = breakpoints(s.u_knots(), p)?;
     let (svb, svb_mults) = breakpoints(s.v_knots(), q)?;
     let (ub, vb, ps) = patches(s)?;
+    let evals = patch_evals(&ps);
     // the joints at multiplicity p (q) proved tangent continuous (an exact extension's)
     let smooth = |mults: &[usize], deg: usize, along_u: bool| -> Result<Vec<bool>> {
         mults
@@ -2595,7 +2720,7 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                 let pt = if let Some(q) = clamped {
                     q
                 } else {
-                    let (point, n) = point_and_normal(&ub, &vb, &ps, u, v)?;
+                    let (point, n) = point_and_normal_in(&ub, &vb, &evals, u, v)?;
                     point + n * d
                 };
                 row.push(pt);
@@ -2632,9 +2757,16 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                         proofs.push(proof);
                         (proof.bound, proof.splits)
                     }
-                    Judge::Sampled => {
-                        sampled_patch_bound(&ub, &vb, &ps, [a, bb, c, e], gpatch, d, tol, (um, vm))?
-                    }
+                    Judge::Sampled => sampled_patch_bound(
+                        &ub,
+                        &vb,
+                        &evals,
+                        [a, bb, c, e],
+                        gpatch,
+                        d,
+                        tol,
+                        (um, vm),
+                    )?,
                 };
                 split_u.extend(splits[0]);
                 split_v.extend(splits[1]);
@@ -3024,10 +3156,20 @@ impl RegularityForms {
         let qu_x_qv = cross_bounded(&qu, &qv, b)?;
         let q_x_qv = cross_bounded(&q, &qv, b)?;
 
-        // Since q[2] == 0 on v = 1, g = Q_uu . (Q x Q_u) vanishes identically on v = 1.
-        let g = dot_bounded(&quu, &q_x_qu, b)?;
-        let Some(g_tilde) = g.div_v1() else {
-            return Ok(None);
+        // Since q[2] == 0 on v = 1, g = Q_uu . (Q x Q_u) vanishes there.
+        let g_tilde = if dv_q == 0 {
+            // An exact polynomial bilinear triangle is planar and Q is linear in u.
+            // A side collapsed only within rounding can instead have high curvature.
+            if !s.exact_bilinear_triangle || pole_residual != 0.0 {
+                return Ok(None);
+            }
+            Bounded::exact(Bernstein2::constant(0.0))
+        } else {
+            let g = dot_bounded(&quu, &q_x_qu, b)?;
+            let Some(quotient) = g.div_v1() else {
+                return Ok(None);
+            };
+            quotient
         };
 
         let (au_tilde, av, n_tilde, r_vec, w2, l_form, m_form, n_form) = if let Some(w) =
@@ -3274,6 +3416,7 @@ fn patches_in(s: &Nurb, uv_box: Option<[f64; 4]>) -> Result<Vec<Patch>> {
         let (s1, t1) = local(patch.range, hi_u, hi_v);
         out.push(Patch {
             range: [lo_u, hi_u, lo_v, hi_v],
+            exact_bilinear_triangle: patch.exact_bilinear_triangle,
             p: restrict3(&patch.p, s0, s1, t0, t1),
             w: patch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
         });
@@ -3358,8 +3501,30 @@ impl FaceRegion for WholeBox {
 }
 
 /// A patch waiting in [`certify_regular_on`]: `Q` at its middle, its forms and geometry, its
-/// parameter box, whether it lies on the face whole, and its first box's larger side.
-type RegularityEntry = (f64, RegularityForms, Option<Geometry>, [f64; 4], bool, f64);
+/// parameter box, whether it lies on the face whole, its first box's larger side, and the
+/// narrow patch it is a half of (its count of splits in [`certify_regular_counted`]), if any.
+type RegularityEntry = (
+    f64,
+    RegularityForms,
+    Option<Geometry>,
+    [f64; 4],
+    bool,
+    f64,
+    Option<usize>,
+);
+
+/// How many splits one narrow patch of [`certify_regular_on`] is given: a box as narrow as the
+/// parameters go in one direction (#3447), and all the quarters split from it. Such a box's
+/// middle rounds to an end there, so its range is kept whole in that direction, while its forms
+/// are still quartered in their own parameters: they are true quarters of the patch in both
+/// directions, so a narrow patch that is regular still proves regular, whichever direction its
+/// forms vary along. Next to a point where the normal vanishes none of them certifies, and the
+/// splits would go on until the budget is spent; past this many, a quarter of that patch is left
+/// uncertified. The count is kept per narrow patch, shared by all its quarters (each split makes
+/// four, so a count per chain of splits would let the work grow as four to the power of the
+/// cap): each patch searches at most four times this many quarters, and a face with many narrow
+/// patches gives each the same room, the proof's patch budget capping the whole.
+const MAX_COLLAPSED_SPLITS: usize = 32;
 
 /// [`certify_regular_knowing`] over the part of the parameter box `uv_box` that `face`
 /// covers: the patches proved off the face are left out, a fold counts only at a point
@@ -3379,6 +3544,20 @@ pub fn certify_regular_on(
     uv_box: Option<[f64; 4]>,
     face: &dyn FaceRegion,
     least: Option<f64>,
+) -> Result<Regularity> {
+    certify_regular_counted(k, s, d, uv_box, face, least, &mut 0)
+}
+
+/// [`certify_regular_on`], adding to `examined` each box it searches: the tests bound with it
+/// the work spent next to a point the parameters cannot split.
+fn certify_regular_counted(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    uv_box: Option<[f64; 4]>,
+    face: &dyn FaceRegion,
+    least: Option<f64>,
+    examined: &mut usize,
 ) -> Result<Regularity> {
     let b = Binomials::new();
     let keep = face.needs_reach();
@@ -3409,17 +3588,29 @@ pub fn certify_regular_on(
             Place::Inside => true,
             Place::Unknown => false,
         };
-        stack.push((forms.middle(), forms, geometry, patch.range, inside, scale));
+        stack.push((
+            forms.middle(),
+            forms,
+            geometry,
+            patch.range,
+            inside,
+            scale,
+            None,
+        ));
         region.push((patch, inside));
     }
     // the face's net, for the fold witness (none: no fold is proved)
     let net = witness_net(s).ok();
-    let mut examined = 0usize;
     // the point of the face where a fold is proved
     let mut fold: Option<[f64; 2]> = None;
-    while let Some((middle, forms, geometry, range, inside, scale)) = stack.pop() {
+    // a patch left uncertified: its box is as small as the parameters go in both directions, or
+    // in one once its narrow patch has made MAX_COLLAPSED_SPLITS splits
+    let mut unsplittable = false;
+    // each narrow patch's count of splits, its halves naming it by index
+    let mut narrow_splits: Vec<usize> = Vec::new();
+    while let Some((middle, forms, geometry, range, inside, scale, patch)) = stack.pop() {
         k.check_cancelled(OP)?;
-        examined += 1;
+        *examined += 1;
         if forms.certified(&b)? {
             continue;
         }
@@ -3433,29 +3624,72 @@ pub fn certify_regular_on(
             fold = Some([um, vm]);
             break;
         }
-        if examined > MAX_REGULARITY_PATCHES {
+        if *examined > MAX_REGULARITY_PATCHES {
             // the budget spent: not certified, and no fold proved
             return Ok(Regularity::NotCertified);
         }
+        let (split_u, split_v) = (u0 < um && um < u1, v0 < vm && vm < v1);
+        // A box the parameters cannot split in one direction or in both is narrow: its forms
+        // are still quartered, under its narrow patch's cap (#3447: where a round runs out its
+        // net has no normal, and 59,868 copies of that one patch spent the budget, 12 s a proof).
+        let narrow = !(split_u && split_v);
+        // the narrow patch this box is a half of, or a new one where it first became narrow
+        let patch = if narrow {
+            let at = patch.unwrap_or_else(|| {
+                narrow_splits.push(0);
+                narrow_splits.len() - 1
+            });
+            match narrow_splits.get_mut(at) {
+                Some(n) if *n < MAX_COLLAPSED_SPLITS => *n += 1,
+                _ => {
+                    unsplittable = true;
+                    continue;
+                }
+            }
+            Some(at)
+        } else {
+            None
+        };
+        // Quartered in the forms' own parameters, also where the box is narrow: its forms halve
+        // there as anywhere, so a patch whose forms vary along its narrow direction is still
+        // refined (#3447 review). The range is halved only where the parameters split it, and
+        // kept whole in the narrow direction, so the trim checks stay conservative.
+        let (u_low, u_high) = if split_u {
+            ((u0, um), (um, u1))
+        } else {
+            ((u0, u1), (u0, u1))
+        };
+        let (v_low, v_high) = if split_v {
+            ((v0, vm), (vm, v1))
+        } else {
+            ((v0, v1), (v0, v1))
+        };
         let ranges = [
-            [u0, um, v0, vm],
-            [um, u1, v0, vm],
-            [u0, um, vm, v1],
-            [um, u1, vm, v1],
+            [u_low.0, u_low.1, v_low.0, v_low.1],
+            [u_high.0, u_high.1, v_low.0, v_low.1],
+            [u_low.0, u_low.1, v_high.0, v_high.1],
+            [u_high.0, u_high.1, v_high.0, v_high.1],
         ];
-        let mut quarters: Vec<RegularityEntry> = Vec::with_capacity(4);
-        let parts = geometry
+        let geometries = geometry
             .as_ref()
             .map(|g| g.quarters().map(Some))
             .unwrap_or_default();
-        for ((q, g), r) in forms.quarters().into_iter().zip(parts).zip(ranges) {
+        let parts: Vec<(RegularityForms, Option<Geometry>, [f64; 4])> = forms
+            .quarters()
+            .into_iter()
+            .zip(geometries)
+            .zip(ranges)
+            .map(|((q, g), r)| (q, g, r))
+            .collect();
+        let mut quarters: Vec<RegularityEntry> = Vec::new();
+        for (q, g, r) in parts {
             let place = if inside {
                 Place::Inside
             } else {
                 face.place(r, &reach(&q, &g, scale))
             };
             if place != Place::Outside {
-                quarters.push((q.middle(), q, g, r, place == Place::Inside, scale));
+                quarters.push((q.middle(), q, g, r, place == Place::Inside, scale, patch));
             }
         }
         // the least middle first: a fold is found before the budget runs out along Q = 0
@@ -3463,7 +3697,11 @@ pub fn certify_regular_on(
         stack.extend(quarters);
     }
     let Some(fold) = fold else {
-        return Ok(Regularity::Regular);
+        return Ok(if unsplittable {
+            Regularity::NotCertified
+        } else {
+            Regularity::Regular
+        });
     };
     let found = match least {
         Some(largest) => largest,
@@ -5244,6 +5482,62 @@ mod tests {
         }
     }
 
+    /// A line ruled to a point has a bilinear net with a collapsed side. The face is a
+    /// triangle, so its principal curvatures are both zero and either offset is regular.
+    #[test]
+    fn a_bilinear_triangle_has_a_regular_offset_at_its_apex() {
+        let net = vec![
+            vec![
+                CPoint::new(-1.0, 0.0, 2.0, NOW),
+                CPoint::new(1.0, 0.0, 2.0, NOW),
+            ],
+            vec![CPoint::new(0.0, 1.0, 0.0, NOW); 2],
+        ];
+        let s = Nurb::new(
+            net,
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let k = Kernel::default();
+        for d in [-2.0, 0.0, 2.0] {
+            assert_eq!(
+                certify_regular(&k, &s, d, None).unwrap(),
+                Regularity::Regular
+            );
+        }
+    }
+
+    #[test]
+    fn a_bilinear_side_one_ulp_wide_is_not_an_exact_apex() {
+        let l: f64 = 1024.0;
+        let next = l.next_up();
+        let s = Nurb::new(
+            vec![
+                vec![CPoint::new(l, l, l, NOW), CPoint::new(l + 1.0, l, l, NOW)],
+                vec![
+                    CPoint::new(l, l + 1.0, l, NOW),
+                    CPoint::new(l, l + 1.0, next, NOW),
+                ],
+            ],
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let (_, _, patches) = patches(&s).unwrap();
+        assert!(detect_pole(&patches[0][0]).is_some());
+        for d in [-2.0, 2.0] {
+            assert_ne!(
+                certify_regular(&Kernel::default(), &s, d, None).unwrap(),
+                Regularity::Regular
+            );
+        }
+    }
+
     /// A sharp conical apex (whose leaving tangents span a 45-degree cone rather than a single
     /// tangent plane) must NOT be falsely certified regular by pole factoring: inward toward
     /// the axis it folds (unbounded curvature at the apex), and outward it stays uncertified.
@@ -5268,6 +5562,184 @@ mod tests {
             certify_regular(&k, &cone, -0.5, None).unwrap(),
             Regularity::Folds { largest, .. } if largest < 1e-6
         ));
+    }
+
+    /// #3447: where a net's normal vanishes at one point (here the corner of the plane patch
+    /// x = u² - v², y = 2uv in its local parameters, whose normal is 4(u² + v²) long; a round's
+    /// run-out in the issue), the boxes about it shrink until the parameters cannot split them,
+    /// and such a box was put back to search as a copy of itself, again and again (on the
+    /// issue's round, 59,868 copies of one patch, 12 s a proof). Here the patch is one step of
+    /// the parameters wide in both directions, so its first box is already one the parameters
+    /// cannot split: its forms are quartered under the narrow patch's cap, the quarter holding
+    /// the corner never certifies, and the face is not proved regular after at most the root and
+    /// four quarters a split. The old search, which quartered every box with no cap, put back
+    /// copies of it until its 20,000-patch budget was spent, so the bound fails there.
+    #[test]
+    fn a_box_the_parameters_cannot_split_is_not_searched_again() {
+        // u² and v² in the quadratic Bernstein basis are [0, 0, 1]; u and v are [0, 1/2, 1]
+        let square = [0.0, 0.0, 1.0];
+        let linear = [0.0, 0.5, 1.0];
+        let net = (0..3)
+            .map(|i| {
+                (0..3)
+                    .map(|j| {
+                        CPoint::new(square[i] - square[j], 2.0 * linear[i] * linear[j], 0.0, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let h = 1.0_f64.next_up();
+        let knots = vec![1.0, 1.0, 1.0, h, h, h];
+        let patch = Nurb::new(net, 2, 2, knots.clone(), knots).unwrap();
+        let k = Kernel::default();
+        let mut examined = 0;
+        assert_eq!(
+            certify_regular_counted(&k, &patch, 0.5, None, &WholeBox, None, &mut examined).unwrap(),
+            Regularity::NotCertified
+        );
+        assert!(
+            examined <= 1 + 4 * MAX_COLLAPSED_SPLITS,
+            "{examined} boxes examined"
+        );
+    }
+
+    /// #3447 review: a patch one parameter step wide in u, with the vanishing normal of the plane
+    /// patch above at its corner. Its middle in u rounds to an end, so its range stays whole in u,
+    /// and the quarter holding the corner never certifies: after [`MAX_COLLAPSED_SPLITS`] splits of
+    /// that one patch it is left, and the face is not proved regular, after at most the root and
+    /// four quarters a split. `main` gives the same answer (`NotCertified`) only once its
+    /// 20,000-patch budget is spent, in about 8.6 s in a debug test build.
+    #[test]
+    fn a_patch_with_a_vanishing_normal_corner_stays_not_certified_after_a_bounded_search() {
+        let square = [0.0, 0.0, 1.0];
+        let linear = [0.0, 0.5, 1.0];
+        let net = (0..3)
+            .map(|i| {
+                (0..3)
+                    .map(|j| {
+                        CPoint::new(square[i] - square[j], 2.0 * linear[i] * linear[j], 0.0, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let h = 1.0_f64.next_up();
+        let u = vec![1.0, 1.0, 1.0, h, h, h];
+        let v = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let patch = Nurb::new(net, 2, 2, u, v).unwrap();
+        let k = Kernel::default();
+        let mut examined = 0;
+        assert_eq!(
+            certify_regular_counted(&k, &patch, 0.5, None, &WholeBox, None, &mut examined).unwrap(),
+            Regularity::NotCertified
+        );
+        assert!(
+            examined <= 1 + 4 * MAX_COLLAPSED_SPLITS,
+            "{examined} boxes examined"
+        );
+    }
+
+    /// #3447 review (bherbruck): a patch one parameter step wide in v whose offset is regular
+    /// still proves `Regular`, as on `main`. Its forms prove positive only once split in u,
+    /// while its middle in v rounds to an end; its quarters keep its range in v, and their
+    /// forms are true quarters of the patch. The parabola's apex radius is 10, so the offsets
+    /// at 5 and 9.5 towards the centre are regular. A version that left out a collapsed
+    /// quarter and gave up on the box answers `NotCertified` here.
+    #[test]
+    fn a_patch_narrow_in_one_direction_still_proves_regular() {
+        let h = 1.0_f64.next_up();
+        let pts = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)];
+        let net = pts
+            .iter()
+            .map(|&(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 20.0, NOW)])
+            .collect();
+        let narrow =
+            Nurb::new(net, 2, 1, vec![0., 0., 0., 1., 1., 1.], vec![1., 1., h, h]).unwrap();
+        let k = Kernel::default();
+        for d in [5.0, 9.5] {
+            assert_eq!(
+                certify_regular(&k, &narrow, d, None).unwrap(),
+                Regularity::Regular,
+                "d {d}"
+            );
+        }
+        assert!(matches!(
+            certify_regular(&k, &narrow, 11.0, None).unwrap(),
+            Regularity::Folds { .. }
+        ));
+    }
+
+    /// #3447 review (bherbruck): a face of many narrow patches whose offset is regular proves
+    /// `Regular`, each patch given its own [`MAX_COLLAPSED_SPLITS`] splits. The parabola strip of
+    /// the test above, made of 40 spans one parameter step wide in v: each span is a narrow patch
+    /// whose forms prove positive only once split in u. A cap shared by the whole proof runs out
+    /// over the 40 patches and answers `NotCertified`.
+    #[test]
+    fn a_face_of_many_narrow_patches_still_proves_regular() {
+        let spans = 40;
+        let mut v = vec![1.0];
+        let mut at = 1.0_f64;
+        for _ in 0..=spans {
+            v.push(at);
+            at = at.next_up();
+        }
+        v.push(v.last().copied().unwrap_or(1.0));
+        let pts = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)];
+        let net = pts
+            .iter()
+            .map(|&(x, y)| {
+                (0..=spans)
+                    .map(|j| CPoint::new(x, y, 20.0 * f64::from(j), NOW))
+                    .collect()
+            })
+            .collect();
+        let strip = Nurb::new(net, 2, 1, vec![0., 0., 0., 1., 1., 1.], v).unwrap();
+        let k = Kernel::default();
+        assert_eq!(
+            certify_regular(&k, &strip, 9.5, None).unwrap(),
+            Regularity::Regular
+        );
+    }
+
+    /// #3447 review (CodeRabbit): the patch of `a_patch_narrow_in_one_direction_still_proves_regular`
+    /// turned over, one parameter step wide in u with its parabola along u. Its forms vary only
+    /// along the narrow direction, so splits in v alone never certify them; quartered in their
+    /// own parameters they prove positive, and the offset at 9.5 (inside the apex radius 10)
+    /// proves `Regular`. A search that split such a box in its wide direction only answers
+    /// `NotCertified` here, once the patch's splits run out.
+    #[test]
+    fn a_patch_narrow_along_its_curved_direction_still_proves_regular() {
+        let h = 1.0_f64.next_up();
+        let pts = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)];
+        let net = pts
+            .iter()
+            .map(|&(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 20.0, NOW)])
+            .collect();
+        let narrow = Nurb::new(net, 2, 1, vec![1., 1., 1., h, h, h], vec![0., 0., 1., 1.]).unwrap();
+        let k = Kernel::default();
+        assert_eq!(
+            certify_regular(&k, &narrow, 9.5, None).unwrap(),
+            Regularity::Regular
+        );
+    }
+
+    /// #3447 review (bherbruck): the patch above made one parameter step wide in v as well. Its
+    /// root box cannot be split by the parameters in either direction, yet its forms vary along u
+    /// and prove positive once quartered in their own parameters, as on `main`: the offset at 9.5
+    /// proves `Regular`. A search that left such a box at once answers `NotCertified` here.
+    #[test]
+    fn a_patch_narrow_in_both_directions_still_proves_regular() {
+        let h = 1.0_f64.next_up();
+        let pts = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)];
+        let net = pts
+            .iter()
+            .map(|&(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 20.0, NOW)])
+            .collect();
+        let narrow = Nurb::new(net, 2, 1, vec![1., 1., 1., h, h, h], vec![1., 1., h, h]).unwrap();
+        let k = Kernel::default();
+        assert_eq!(
+            certify_regular(&k, &narrow, 9.5, None).unwrap(),
+            Regularity::Regular
+        );
     }
 
     /// A closed full-turn cylinder net (`u` periodic, degree 2 rational) has continuous
@@ -5315,6 +5787,64 @@ mod tests {
         .unwrap();
         assert!(!seam_normals_within(&sq_nurb, true, 0.25, 1e-4).unwrap());
         assert!(seam_normals_within(&sq_nurb, true, 0.0, 1e-4).unwrap());
+    }
+
+    /// Regression for solidcraft#29345: a smooth closed surface whose seam endpoints differ by
+    /// floating-point rounding (within `tol / 2`) still triggers `close_seam` during
+    /// `certified_offset`, closing the offset seam bit-for-bit so `AssertValid` Test #5 does not
+    /// read a tiny overshoot across the seam as a 180-degree reversal. A genuinely open seam
+    /// (gap > `tol / 2`) is not closed.
+    #[test]
+    fn seam_meets_closes_offset_when_base_seam_differs_by_rounding() {
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let circle = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, c),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, c),
+            (-1.0, 0.0, 1.0),
+            (-1.0, -1.0, c),
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, c),
+            (1.0, 0.0, 1.0),
+        ];
+        let pt = |x: f64, y: f64, z: f64, w: f64| CPoint::new(x * w, y * w, z * w, w);
+        let mut net: Vec<Vec<CPoint>> = circle
+            .iter()
+            .map(|&(x, y, w)| vec![pt(x, y, 0.0, w), pt(x, y, 2.0, w)])
+            .collect();
+        // Perturb the last seam row by 1e-11 (well within tol / 2 = 5e-5, past bit equality).
+        net[8][1] = pt(1.0, 1.0e-11, 2.0, 1.0);
+        let ku = vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        let kv = vec![0.0, 0.0, 1.0, 1.0];
+        let cyl = Nurb::new(net.clone(), 2, 1, ku.clone(), kv.clone()).unwrap();
+        assert!(seam_meets(&cyl, true, -0.5, 1e-4).unwrap());
+
+        let k = Kernel::default();
+        let co = certified_offset(&k, &cyl, -0.5, 1e-4).unwrap();
+        assert_eq!(
+            co.surface.rows().next(),
+            co.surface.rows().last(),
+            "offset seam should be closed bit-for-bit"
+        );
+        let bs = crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(co.surface, false);
+        let cnet = bs.control_point_net().unwrap();
+        assert!(
+            !crate::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding(
+                &cnet.points,
+                cnet.v_count,
+                true,
+                false,
+            )
+            .unwrap()
+        );
+
+        // A genuinely open gap past tol / 2 must not be treated as closed.
+        net[8][1] = pt(1.0, 1.0e-3, 2.0, 1.0);
+        let open = Nurb::new(net, 2, 1, ku, kv).unwrap();
+        assert!(!seam_meets(&open, true, -0.5, 1e-4).unwrap());
     }
 
     /// `boundary_lies_on_quadric` certifies a revolved boundary curve on its coaxial cylinder

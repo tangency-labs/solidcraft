@@ -10,6 +10,7 @@
 //! the joint, a gap wider than the tack and a path inside a part
 //! refused, a stem sunk into its plate tacked in the corner it shows; and the tack's weld symbol.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::Vec3;
@@ -184,14 +185,14 @@ fn tacks_follow_a_tube_standing_on_a_plate() {
     let tacks = tack_weld(&joint, &TackPlacement::Count { count: 3, length: 10.0 }).unwrap();
     assert_eq!(tacks.bodies.len(), 3);
     // no closed form: the tube curving away leaves a little more room than a flat wall
-    let flat = PI * 5.0 * (10.0 / LENGTH_OVER_RADIUS).powi(2) / 3.0;
+    let flat = PI * 5.0 * (10.0 / LENGTH_OVER_RADIUS).det_powi(2) / 3.0;
     for b in &tacks.bodies {
         let v = vol(b);
         assert!(v > 0.5 * flat && v < 1.5 * flat, "a tack by the tube: {v} against {flat}");
     }
     // the middle tack (centred at y = 10) meets the tube 4 either side, not only at its middle
     for side in [-1.0, 1.0] {
-        let (sin, cos) = (side * 0.4_f64).sin_cos();
+        let (sin, cos) = (side * 0.4_f64).det_sin_cos();
         let on = [-10.0 * sin, 10.0 * cos, 1.0];
         let by = [-10.05 * sin, 10.05 * cos, 1.0];
         assert_eq!(tacks.bodies[1].classify_point(on.into()).unwrap(), PointClass::OnBoundary, "on the tube at {side}");
@@ -259,7 +260,7 @@ fn tacks_on_a_found_joint_follow_the_parts_turned_and_read_back() {
     let (plate, stem, _) = tee(8.0);
     let m = solidcraft_kernel::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 37f64.to_radians()).unwrap();
     let m = [m[0], m[1], m[2], [m[3][0] + 10.0, m[3][1] - 20.0, m[3][2] + 5.0, 1.0]];
-    let moved = |b: &Body| Body::from_record(solidcraft_kernel::transform_matrix(b, m).unwrap().record().clone()).unwrap();
+    let moved = |b: &Body| Body::from_record(solidcraft_kernel::transform_matrix(b, m).unwrap().try_record().unwrap().clone()).unwrap();
     let at = |p: [f64; 3]| solidcraft_kernel::affine::apply_point(&m, p);
     let placement = TackPlacement::Pitch { length: L, pitch: 50.0 };
     let here = tack_weld(&TackJoint::found([&plate, &stem], &found_at([&plate, &stem], [0.0, -4.0, 0.0])).unwrap(), &placement).unwrap();
@@ -354,7 +355,7 @@ fn tacks_across_a_gap_follow_the_parts_turned_and_read_back() {
     let (plate, stem) = lifted(1.0);
     let m = solidcraft_kernel::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 37f64.to_radians()).unwrap();
     let m = [m[0], m[1], m[2], [m[3][0] + 10.0, m[3][1] - 20.0, m[3][2] + 5.0, 1.0]];
-    let moved = |b: &Body| Body::from_record(solidcraft_kernel::transform_matrix(b, m).unwrap().record().clone()).unwrap();
+    let moved = |b: &Body| Body::from_record(solidcraft_kernel::transform_matrix(b, m).unwrap().try_record().unwrap().clone()).unwrap();
     let placement = TackPlacement::Count { count: 2, length: L };
     let tacks = |p: &Body, s: &Body, mid: [f64; 3]| tack_weld(&TackJoint::found([p, s], &found_at([p, s], mid)).unwrap(), &placement).unwrap();
     let here = tacks(&plate, &stem, [0.0, -4.0, 1.0]);

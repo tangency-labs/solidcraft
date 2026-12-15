@@ -1,6 +1,7 @@
 //! Straight-sided splines and serrations: every piece exact, every piece where its construction
 //! puts it, the hub at the clearance asked for all round, and the turning play the same as the play
 //! found by turning the hub.
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use super::common::{HOSTILE, HOSTILE_COUNTS, check_outline, dist, sound};
@@ -134,7 +135,7 @@ fn on_construction(name: &str, outline: &Outline, normal: Point, level: f64, maj
                 let way = [on_circle[0] - on_line[0], on_circle[1] - on_line[1]];
                 let upper = off_line(on_line, level, normal).abs() < 1e-9;
                 let flank_way = if upper { [-normal[1], normal[0]] } else { [-normal[1], -normal[0]] };
-                let cos = (way[0] * flank_way[0] + way[1] * flank_way[1]).abs() / way[0].hypot(way[1]);
+                let cos = (way[0] * flank_way[0] + way[1] * flank_way[1]).abs() / way[0].det_hypot(way[1]);
                 assert!((cos - 0.5f64.sqrt()).abs() < 1e-9, "{name}: chamfer not at 45 degrees");
             }
             other => panic!("{name}: a piece that should not be there: {other:?}"),
@@ -176,11 +177,11 @@ fn every_piece_of_a_serration_is_exact_and_where_its_construction_puts_it() -> c
         check_outline(name, &outline);
         all_exact(name, &outline);
         let half = shaft.flank_angle.to_radians() / 2.0;
-        let normal = [half.sin(), half.cos()];
+        let normal = [half.det_sin(), half.det_cos()];
         // The flank crosses the mean circle a quarter of a pitch from the middle of the tooth.
         let mean = (shaft.major_diameter + shaft.minor_diameter) / 4.0;
         let quarter = PI / (2.0 * f64::from(shaft.teeth));
-        let level = normal[0] * mean * quarter.cos() + normal[1] * mean * quarter.sin();
+        let level = normal[0] * mean * quarter.det_cos() + normal[1] * mean * quarter.det_sin();
         on_construction(name, &outline, normal, level, shaft.major_diameter / 2.0, shaft.minor_diameter / 2.0);
         // Where the flanks would meet: on the x axis, on both flank lines.
         let apex = shaft.sharp_tip_radius()?;

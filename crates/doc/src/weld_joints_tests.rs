@@ -3,7 +3,8 @@
 //! turning with the parts (T216); plates edge to edge at a box corner, each corner once; a plate
 //! standing in a wall's corner on a base cutting the wall's run and taking a run of its own away;
 //! welds on every found joint, their picks on their faces, each finding its own joint again; a tab
-//! through a slot, no corner found in the clearance.
+//! through a slot, no corner found in the clearance; flanges bent round one corner, flush round
+//! the bend and joined into one run (T347).
 
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
@@ -24,7 +25,7 @@ fn cuboid(a: [f64; 3], b: [f64; 3]) -> Body {
 
 /// The face of box `b` whose outward normal is `n`.
 fn face(b: &Body, n: [f64; 3]) -> usize {
-    (0..b.record().faces.len()).find(|&f| normal(b, f).is_some_and(|m| m.dot(Vec3::from(n)) > 1.0 - 1e-9)).unwrap()
+    (0..b.try_record().unwrap().faces.len()).find(|&f| normal(b, f).is_some_and(|m| m.dot(Vec3::from(n)) > 1.0 - 1e-9)).unwrap()
 }
 
 fn length(j: &FoundJoint) -> f64 {
@@ -319,7 +320,7 @@ fn a_weld_on_a_run_another_part_cuts_keeps_its_stretch_and_builds_only_there() {
     for (got, want) in stretches.iter().flatten().zip([0.0, 55.0 / 120.0, 65.0 / 120.0, 1.0]) {
         close(*got, want);
     }
-    let (ra, rb) = (base.record().clone(), wall.record().clone());
+    let (ra, rb) = (base.try_record().unwrap().clone(), wall.try_record().unwrap().clone());
     for (i, w) in &front {
         // Saved and read back with its stretch.
         let saved: WeldSettings = serde_json::from_value(serde_json::to_value(w).unwrap()).unwrap();
@@ -335,7 +336,7 @@ fn a_weld_on_a_run_another_part_cuts_keeps_its_stretch_and_builds_only_there() {
         let volume = bead.body.volume_at(1e-9).unwrap();
         assert!((volume - 18.0 * 55.0).abs() < 1e-6 * volume, "volume {volume}");
     }
-    assert_eq!((base.record(), wall.record()), (&ra, &rb), "a part changed");
+    assert_eq!((base.try_record().unwrap(), wall.try_record().unwrap()), (&ra, &rb), "a part changed");
     // A weld on the whole run saves no stretch.
     let whole = welds.welds.iter().find(|(i, _)| joints[*i].stretch.is_none()).unwrap();
     assert!(serde_json::to_value(&whole.1).unwrap().get("stretch").is_none());
@@ -394,6 +395,73 @@ fn a_weld_on_one_of_two_contacts_of_the_same_faces_finds_its_own_again() {
         let shifted = WeldSettings { contact: Some([place, 3]), ..saved };
         assert_eq!(joint_of(&shifted, [&base, &wall], DEFAULT_REACH_MM).unwrap(), None);
     }
+}
+
+/// A 20 mm high flange from `inner` to `outer` round the z axis, bent a quarter turn: a straight
+/// arm 40 mm down -y at x inner..outer, the bend round the corner, and an arm 40 mm along -x.
+fn flanged(inner: f64, outer: f64) -> Body {
+    use solidcraft_kernel::cylinder;
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let ring = boolean(
+        &cylinder(Vec3::new(0.0, 0.0, 0.0), z, outer, 20.0).unwrap(),
+        &cylinder(Vec3::new(0.0, 0.0, -1.0), z, inner, 22.0).unwrap(),
+        BoolOp::Cut,
+    )
+    .unwrap()
+    .unwrap();
+    let bend = boolean(&ring, &cuboid([0.0, 0.0, -1.0], [30.0, 30.0, 21.0]), BoolOp::Intersect).unwrap().unwrap();
+    let one = boolean(&bend, &cuboid([inner, -40.0, 0.0], [outer, 0.0, 20.0]), BoolOp::Union).unwrap().unwrap();
+    boolean(&one, &cuboid([-40.0, inner, 0.0], [0.0, outer, 20.0]), BoolOp::Union).unwrap().unwrap()
+}
+
+#[test]
+fn flanges_side_by_side_round_a_corner_are_one_run_straight_and_round_the_bend() {
+    // T347: two flanges 1 mm apart, bent round the same corner. Flush along both arms' tops and
+    // bottoms, round the bend top and bottom, and up both arms' ends: one run all the way round,
+    // its two bends 13 mm round a quarter turn. A bend's edge may come in more than one piece (the
+    // kernel can split the cylinder's edge at its seam): the pieces follow each other in the run.
+    let (inside, outside) = (flanged(10.0, 13.0), flanged(14.0, 17.0));
+    let joints = find_joints_among(&[&inside, &outside], DEFAULT_REACH_MM).unwrap();
+    assert!(joints.iter().all(|j| j.joint.kind == JointKind::Flush), "{joints:?}");
+    let bends: Vec<&RunArc> = joints.iter().filter_map(|j| j.joint.arc.as_ref()).collect();
+    assert!(!bends.is_empty(), "{joints:?}");
+    bends.iter().for_each(|b| close(b.radius, 13.0));
+    close(bends.iter().map(|b| b.sweep).sum(), std::f64::consts::PI);
+    // Straight: both arms' tops and bottoms, and the two flange ends.
+    assert_eq!(joints.iter().filter(|j| j.joint.arc.is_none()).count(), 6, "{joints:?}");
+    let runs = joined_runs(&joints, 1e-6);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let mut all: Vec<usize> = runs[0].iter().map(|&(i, _)| i).collect();
+    all.sort_unstable();
+    assert_eq!(all, (0..joints.len()).collect::<Vec<_>>());
+    // Two bends, each a stretch of arc pieces a quarter turn round between two straight runs.
+    let run = &runs[0];
+    let arc = |n: usize| joints[run[n % run.len()].0].joint.arc.as_ref();
+    let Some(start) = (0..run.len()).find(|&n| arc(n).is_none()) else { panic!("no straight run: {run:?}") };
+    let mut turns = Vec::new();
+    let mut turn: Option<f64> = None;
+    for n in start + 1..=start + run.len() {
+        match (arc(n), turn) {
+            (Some(a), t) => turn = Some(t.unwrap_or(0.0) + a.sweep),
+            (None, Some(t)) => {
+                turns.push(t);
+                turn = None;
+            }
+            (None, None) => {}
+        }
+    }
+    assert_eq!(turns.len(), 2, "{run:?}");
+    turns.iter().for_each(|&t| close(t, std::f64::consts::FRAC_PI_2));
+    // Welds go only on the straight runs for now; the bends wait for the edge weld along a run.
+    let welds = welds_of("edge", &joints, &[&inside, &outside], &["Inside", "Outside"]);
+    let of = |bent: bool| joints.iter().enumerate().filter(|(_, j)| j.joint.arc.is_some() == bent).map(|(i, _)| i).collect::<Vec<_>>();
+    let round: Vec<usize> = welds.not_applied.iter().filter(|(_, why)| *why == NotApplied::RoundABend).map(|&(i, _)| i).collect();
+    assert_eq!(round, of(true));
+    // Every straight run gets its weld.
+    let mut welded: Vec<usize> = welds.welds.iter().map(|(i, _)| *i).collect();
+    welded.sort_unstable();
+    welded.dedup();
+    assert_eq!(welded, of(false), "{:?}", welds.not_applied);
 }
 
 #[test]

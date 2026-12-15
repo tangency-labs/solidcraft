@@ -45,6 +45,7 @@
 //! | [`OffsetFailure::TubeNotCertified`]    | `SM_ERR` (#13685, solidcore-native)       |
 //! | [`OffsetFailure::Unsound`]             | `SM_ERR` (solidcore-native)               |
 //! | [`OffsetFailure::WallsMeetAcross`]     | `SM_ERR` (#18239, solidcore-native)       |
+//! | [`OffsetFailure::BossInsetsPart`]      | `SM_ERR` (#18284, solidcore-native)       |
 //! | [`OffsetFailure::WallsTouch`]          | `SM_ERR_OFFSET_WALLS_TOUCH` (fork a759622) |
 //! | the other causes of `offset_geometry_creation` ([`OffsetFailure::VertexCurveNotArc`] to [`OffsetFailure::VertexArcsNotOneSphere`]) | `SM_ERR` |
 //! | [`OffsetFailure::OffsetBaseKindUnsupported`], [`OffsetFailure::GapCornerBlendNotMade`] | `SM_ERR` (`offset_executive::p1`) |
@@ -506,7 +507,10 @@ pub enum OffsetFailure {
     /// The two met at an angle before the move (a plane moved off a round it was tangent to
     /// is not this: a wall closes that gap). `largest` is how far the plane could move and
     /// still meet the side: the distance from its old place to the side's extent there
-    /// (#18564). Refused before anything changes.
+    /// (#18564). Also the plane of `face` moved past where two kept cones or cylinders beside it,
+    /// square to it, no longer cross in it (a cone's top raised past the end of a notch in its
+    /// rim): `side` is the one of the smaller section, and `largest` how far the plane could move
+    /// before their circles there part (solidcraft#29693). Refused before anything changes.
     PastSide {
         /// The moved face, of the operation's input.
         face: FaceId,
@@ -562,6 +566,20 @@ pub enum OffsetFailure {
     SeamOpened {
         /// The face, of the operation's input.
         face: FaceId,
+    },
+    /// Periodic thread sections first cease to bound two ordered lands. The
+    /// offset refuses this topology change; it does not assert that the entire
+    /// threaded void has disappeared. All requested displacements are scaled
+    /// together from the input body when locating this event.
+    SectionOrderLost {
+        /// The two retained screw faces whose neighboring sections meet.
+        faces: [FaceId; 2],
+        /// Magnitude of the largest requested face displacement.
+        distance: f64,
+        /// Certified magnitude enclosure of the first boundary-extinction event.
+        /// Its lower endpoint is a lower bound on the supremum of the regular
+        /// ordered thread-band offsets; the limiting zero-width land is refused.
+        limit: [f64; 2],
     },
     /// A curve where the offset surface meets itself came without its UV curve on one side
     /// (the intersection leaves the entry null), which the merge of the self-intersections
@@ -774,6 +792,21 @@ pub enum OffsetFailure {
         /// The largest wall that fits.
         largest: f64,
     },
+    /// Not upstream (solidcraft#18284): an inward shell of a closed solid with two bosses whose
+    /// sides cross, on cylinders of radii `r_a` and `r_b` with parallel axes `d` apart, by a
+    /// wall at which their insets (radii `r_a - distance` and `r_b - distance`) miss each other
+    /// or touch along one line: the reflex edge where the sides cross has no offset, and the
+    /// hollow would split under the bosses' shared top, which the offset does not build. Every
+    /// wall thinner than `below`, `(r_a + r_b - d) / 2`, keeps the insets crossing; `below`
+    /// itself does not (the limit is open). Named only once the shell has been refused.
+    BossInsetsPart {
+        /// The side face of the first boss of the narrowest such pair.
+        face: FaceId,
+        /// The wall asked for.
+        distance: f64,
+        /// The wall must be thinner than this.
+        below: f64,
+    },
     /// Loops of the offset of `face` touch without crossing, so the offset walls they
     /// come from meet there.
     WallsTouch {
@@ -905,7 +938,11 @@ impl OffsetFailure {
             | Self::NotCertified { face, .. }
             | Self::Collapses { face, .. }
             | Self::WallsMeetAcross { face, .. }
+            | Self::BossInsetsPart { face, .. }
             | Self::SeamOpened { face }
+            | Self::SectionOrderLost {
+                faces: [face, _], ..
+            }
             | Self::FacesApart { face }
             | Self::PastSide { face, .. }
             | Self::SideMissesFace { face, .. }
@@ -1148,6 +1185,7 @@ impl OffsetFailure {
             | Self::RailIntervalsDiffer { .. }
             | Self::ReachUncertified { .. }
             | Self::SeamOpened { .. }
+            | Self::SectionOrderLost { .. }
             | Self::SelfIntersectionWithoutUvCurve { .. }
             | Self::ShellFaceNotOfBody { .. }
             | Self::ShellFeatureOverhangsRound { .. }
@@ -1175,6 +1213,7 @@ impl OffsetFailure {
             | Self::VertexCurveNotArc
             | Self::VertexNotGiven
             | Self::WallsMeetAcross { .. }
+            | Self::BossInsetsPart { .. }
             | Self::WallsTouch { .. } => false,
             Self::Failed(_) | Self::Missing(_) | Self::InvalidValue(_) | Self::Inconsistent(_) => {
                 true
@@ -1250,6 +1289,7 @@ impl OffsetFailure {
             | Self::RailIntervalsDiffer { .. }
             | Self::ReachUncertified { .. }
             | Self::SeamOpened { .. }
+            | Self::SectionOrderLost { .. }
             | Self::SelfIntersectionWithoutUvCurve { .. }
             | Self::ShellFaceNotOfBody { .. }
             | Self::ShellFeatureOverhangsRound { .. }
@@ -1275,6 +1315,7 @@ impl OffsetFailure {
             | Self::VertexCurveNotArc
             | Self::VertexNotGiven
             | Self::WallsMeetAcross { .. }
+            | Self::BossInsetsPart { .. }
             | Self::WallsTouch { .. } => false,
             Self::Defect { .. }
             | Self::Inconsistent(_)
@@ -1361,7 +1402,8 @@ impl OffsetFailure {
             | Self::VertexArcMissesPlane { .. }
             | Self::VertexArcsNotOneSphere
             | Self::VertexCurveNotArc
-            | Self::WallsMeetAcross { .. } => SM_ERR,
+            | Self::WallsMeetAcross { .. }
+            | Self::BossInsetsPart { .. } => SM_ERR,
             Self::DistanceUnresolved { .. } | Self::ToleranceUnresolved { .. } => {
                 SM_ERR_INVALID_INPUT
             }
@@ -1376,7 +1418,7 @@ impl OffsetFailure {
             | Self::ShellWallUnresolved { .. } => SM_ERR_INVALID_INPUT,
             Self::Inconsistent(_) => SM_ERR_ASSERT_FAILURE,
             Self::LoopsCross { .. } => SM_ERR_BAD_INTERSECTIONS,
-            Self::WallsTouch { .. } => SM_ERR_OFFSET_WALLS_TOUCH,
+            Self::SectionOrderLost { .. } | Self::WallsTouch { .. } => SM_ERR_OFFSET_WALLS_TOUCH,
         }
     }
 
@@ -1427,7 +1469,8 @@ impl OffsetFailure {
             | Self::ExtendedFaceCollapses { .. }
             | Self::MoveCollapses { .. }
             | Self::ShellLeavesNoCavity { .. }
-            | Self::WallsMeetAcross { .. } => ErrorKind::OffsetCollapses,
+            | Self::WallsMeetAcross { .. }
+            | Self::BossInsetsPart { .. } => ErrorKind::OffsetCollapses,
             Self::Defect { .. }
             | Self::LoopGapEndsAmbiguous { .. }
             | Self::LoopGapPassLimit { .. }
@@ -1474,7 +1517,7 @@ impl OffsetFailure {
             | Self::TubeNotCertified { .. } => ErrorKind::OffsetFolds,
             Self::LoopsCross { .. } => ErrorKind::OffsetLoopsCross,
             Self::Missing(_) => ErrorKind::Missing,
-            Self::WallsTouch { .. } => ErrorKind::OffsetWallsTouch,
+            Self::SectionOrderLost { .. } | Self::WallsTouch { .. } => ErrorKind::OffsetWallsTouch,
         }
     }
 
@@ -1666,6 +1709,16 @@ impl core::fmt::Display for OffsetFailure {
                  between two opposite faces (the largest wall that fits is {largest})",
                 face.index()
             ),
+            Self::BossInsetsPart {
+                face,
+                distance,
+                below,
+            } => write!(
+                f,
+                "the offset of face {} by {distance} leaves no edge where two bosses' sides \
+                 cross: their insets part there (a wall must be thinner than {below})",
+                face.index()
+            ),
             Self::WallsTouch { face, contact } => {
                 let how = match contact {
                     WallContact::RunAlong => "run along one another",
@@ -1709,6 +1762,18 @@ impl core::fmt::Display for OffsetFailure {
                  curve on the surface it is given (not closed that way, or the lines not on \
                  its seam one period apart): the seam would have no edge",
                 face.index()
+            ),
+            Self::SectionOrderLost {
+                faces: [a, b],
+                distance,
+                limit: [lo, hi],
+            } => write!(
+                f,
+                "thread faces {} and {} lose their section ordering at offset magnitude {distance}: \
+                 the largest offset preserving their ordered lands is bounded by [{lo}, {hi}] \
+                 (the limiting zero-width land is refused)",
+                a.index(),
+                b.index()
             ),
             Self::FacesApart { face } => write!(
                 f,
@@ -2359,6 +2424,17 @@ mod tests {
                 false,
                 false,
                 true,
+            ),
+            (
+                O::BossInsetsPart {
+                    face,
+                    distance: 2.0,
+                    below: 1.0,
+                },
+                ErrorKind::OffsetCollapses,
+                false,
+                false,
+                false,
             ),
             (O::BrepNotGiven, ErrorKind::InvalidInput, false, false, true),
             (
@@ -3123,6 +3199,7 @@ mod tests {
                 O::RailIntervalsDiffer { .. } => "RailIntervalsDiffer",
                 O::ReachUncertified { .. } => "ReachUncertified",
                 O::SeamOpened { .. } => "SeamOpened",
+                O::SectionOrderLost { .. } => "SectionOrderLost",
                 O::SelfIntersectionWithoutUvCurve { .. } => "SelfIntersectionWithoutUvCurve",
                 O::ShellFaceNotOfBody { .. } => "ShellFaceNotOfBody",
                 O::ShellFeatureOverhangsRound { .. } => "ShellFeatureOverhangsRound",
@@ -3151,6 +3228,7 @@ mod tests {
                 O::VertexCurveNotArc => "VertexCurveNotArc",
                 O::VertexNotGiven => "VertexNotGiven",
                 O::WallsMeetAcross { .. } => "WallsMeetAcross",
+                O::BossInsetsPart { .. } => "BossInsetsPart",
                 O::WallsTouch { .. } => "WallsTouch",
             }
         };

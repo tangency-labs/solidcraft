@@ -423,6 +423,13 @@ impl Pointers {
         self.held_tool_tap_release.is_some()
     }
 
+    /// Identify mirrored pen touches before window recovery reads their duplicate presses.
+    /// Use the same contact matching as source filtering, without advancing the frame.
+    pub fn pen_touch_ids(&self, frame: &PointerFrame, events: &[Event]) -> Vec<egui::TouchId> {
+        let mut eraser_contact = self.eraser_contact;
+        stylus_touches(&self.contacts, self.pen_contact.map(|(id, _)| id), &mut eraser_contact, frame, events)
+    }
+
     /// Take in a frame's pointer events and work out what Pencil mode and the click logic need
     /// to know about this frame's taps. `events` is egui's input for the frame so far: a pen's
     /// lift is matched to the primary release eframe made for it.
@@ -598,8 +605,9 @@ fn stylus_touches(
         if stylus.contains(&id) || frame.touch_sources.iter().any(|(t, source)| *t == id && *source != Source::Unknown) {
             continue;
         }
-        // Mirrored starts coincide; allow only sub-point rounding, not release-click drift.
-        let at = |pen: Pos2| pen.is_finite() && pos.is_finite() && pen.distance(pos) <= 0.5;
+        // Touch client coordinates are integers; pointer coordinates keep their fractions.
+        // Allow that conversion on each axis, without using the pen click's wider drift.
+        let at = |pen: Pos2| pen.is_finite() && pos.is_finite() && (pen.x - pos.x).abs() < 1.0 && (pen.y - pos.y).abs() < 1.0;
         let held = contacts.iter().any(|c| {
             matches!(c.source, Source::Pen | Source::Eraser)
                 && (tip_contact == Some(c.id) || *eraser_contact == Some(c.id))
@@ -813,6 +821,38 @@ mod tests {
             let taps = if together { moved } else { pointers.begin_frame(PointerFrame::default(), &[start]) };
             assert!(taps.stylus.contains(&egui::TouchId(7)), "same frame {together}: a mirror starts where the pen landed");
         }
+    }
+
+    #[test]
+    fn unnamed_pen_mirrors_match_before_recovery_with_integer_touch_coordinates() {
+        for held in [false, true] {
+            for offset in [vec2(0.0, 0.0), vec2(0.9, 0.8), vec2(-0.9, -0.8)] {
+                let mut pointers = Pointers::default();
+                let down = frame(vec![pen(1, Phase::Down, P + offset, 1, true)]);
+                let input = if held {
+                    pointers.begin_frame(down, &[]);
+                    PointerFrame::default()
+                } else {
+                    down
+                };
+                let events = vec![touch_start(7, P)];
+                let before = pointers.pen_touch_ids(&input, &events);
+                assert_eq!(before, vec![egui::TouchId(7)], "held {held}, offset {offset:?}");
+                assert_eq!(pointers.pen_touch_ids(&input, &events), before, "inspection does not consume the contact");
+                let ctx = egui::Context::default();
+                let press = Event::PointerButton { pos: P, button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+                ctx.begin_pass(egui::RawInput { events: vec![press.clone()], ..Default::default() });
+                let _ = ctx.end_pass();
+                let mirrored = vec![press, events[0].clone()];
+                let mut raw = egui::RawInput { events: mirrored.clone(), ..Default::default() };
+                crate::window_chrome::release_stale_input_with_tracked_buttons_and_pen_touches(&ctx, &mut raw, &before);
+                assert_eq!(raw.events, mirrored, "a pen mirror must not insert an offscreen release");
+                assert_eq!(pointers.begin_frame(input, &events).stylus, before, "recovery and source filtering agree");
+            }
+        }
+        let mut named_finger = frame(vec![pen(1, Phase::Down, P, 1, true)]);
+        named_finger.note_touch_source(egui::TouchId(7), Source::Touch);
+        assert!(Pointers::default().pen_touch_ids(&named_finger, &[touch_start(7, P)]).is_empty());
     }
 
     #[test]

@@ -56,7 +56,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::{line_point_distance, StartPlanePoint};
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
-use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject};
+use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, SolutionType};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::Point3;
 use crate::kernel::Kernel;
@@ -139,6 +139,76 @@ impl SolutionObject for CurveHandle {
     fn natural_interval(&self) -> Option<Extent1d> {
         Some(self.0)
     }
+}
+
+/// Not upstream (solidcraft#28696): the stretch of an offset generator `curve` over
+/// `domain` to keep where it meets the axis more than once (`crossings`, its
+/// intersections with the axis). Those within `tol` of an end of the curve are where the
+/// curve starts or ends on the axis (the offset of a smooth pole) and cut nothing; the
+/// others cut the curve into stretches, each wholly on one side of the axis, its side
+/// read at its middle along `x_axis` from `origin`. Where exactly one stretch lies on the
+/// generatrix's side (positive radius), that stretch is kept: past a crossing the offset
+/// sweeps a surface folded through the axis (the inward offset of a sharp pole meets the
+/// axis short of it, `d / sin(a)` short for a cone of half angle `a`), as past the one
+/// crossing above. `None` where nothing is cut: no crossing inside, a crossing that
+/// runs along the axis (no point to cut at), or no or several stretches on the
+/// generatrix's side, which one surface cannot keep.
+///
+/// # Errors
+///
+/// Those of the curve's evaluations and of the solutions' parameters.
+fn generatrix_side_between_crossings<O>(
+    k: &Kernel,
+    curve: &Curve,
+    domain: &Extent1d,
+    crossings: &[Solution<O>],
+    origin: Point3,
+    x_axis: crate::geom::vector3d::Vec3,
+    tol: f64,
+) -> Result<Option<Extent1d>> {
+    let ends = [
+        curve.evaluate_point(k, domain.min())?,
+        curve.evaluate_point(k, domain.max())?,
+    ];
+    let mut cuts = Vec::new();
+    for crossing in crossings {
+        if crossing.solution_type == SolutionType::RangeOfValues {
+            return Ok(None);
+        }
+        let t = crossing.start.param(0)?;
+        if !(t > domain.min() && t < domain.max()) {
+            continue;
+        }
+        let at = curve.evaluate_point(k, t)?;
+        if ends.iter().any(|end| end.distance(at) <= tol) {
+            continue;
+        }
+        cuts.push(t);
+    }
+    if cuts.is_empty() {
+        return Ok(None);
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    let mut bounds = vec![domain.min()];
+    bounds.extend(cuts);
+    bounds.push(domain.max());
+    let mut kept = None;
+    for (&lo, &hi) in bounds.iter().zip(bounds.iter().skip(1)) {
+        let middle = curve.evaluate_point(k, 0.5 * (lo + hi))?;
+        if (middle - origin).dot(x_axis) > 0.0 {
+            if kept.is_some() {
+                return Ok(None);
+            }
+            kept = Some((lo, hi));
+        }
+    }
+    let Some((min, max)) = kept else {
+        return Ok(None);
+    };
+    let mut stretch = *domain;
+    stretch.set_min_max(min, max)?;
+    Ok(Some(stretch))
 }
 
 impl SurfOfRevolution {
@@ -949,6 +1019,20 @@ impl SurfOfRevolution {
                     // may snap the interval by tol to existing knots (status ignored)
                     ignore_status(off_curve.trim(k, &mut domain, TrimMode::Notify))?;
                 }
+            } else if let Some(kept) = generatrix_side_between_crossings(
+                k,
+                &off_curve,
+                &domain,
+                sols.as_slice(),
+                origin,
+                self.position.x_axis(),
+                approx_tol_3d,
+            )? {
+                // (not upstream, solidcraft#28696) a generator from the axis back to the
+                // axis (one face from nose to tip) has an offset that meets the axis at its
+                // pole end and crosses it once more before the other; it is cut there too
+                domain = kept;
+                ignore_status(off_curve.trim(k, &mut domain, TrimMode::Notify))?;
             }
         }
 
@@ -1397,6 +1481,83 @@ mod tests {
             Vec3::new(4.0 + h, 0.0, -5.0 + h),
             Vec3::new(0.0, 0.0, -1.0 - 2.0 * h),
             Vec3::new(4.0 - h, 0.0, -5.0 - h),
+        ];
+        assert_eq!(ends.len(), 4);
+        for w in want {
+            assert!(
+                ends.iter().any(|e| e.distance(w) <= 1e-6),
+                "{w:?} is no end of {ends:?}"
+            );
+        }
+    }
+
+    /// solidcraft#28696: a generator from the axis back to the axis, the quadratic Bézier
+    /// (0, 0, 0), (4, 0, 0), (0, 0, 8) in the x-z plane about +z: it leaves the axis square
+    /// to it (a smooth pole, curvature radius 4 there) and comes back to it at a sharp tip
+    /// whose tangent (-4, 0, 8) makes the half angle a with sin(a) = 1/sqrt(5). Offset by 1
+    /// away from the axis it runs from (0, 0, -1) to the tip moved along (2, 0, 1)/sqrt(5)
+    /// and meets the axis once, at its start. Offset by 1 towards it, it starts on the axis
+    /// at (0, 0, 1) and crosses it again short of the tip, where it is cut: past it the
+    /// offset ran on to the tip moved along -(2, 0, 1)/sqrt(5), a negative radius, which
+    /// swept a surface folded through the axis (one crossing besides the end's was not cut).
+    /// The crossing: c(t) = (8t(1 - t), 0, 8t^2), c'(t) = (8 - 16t, 0, 16t), and the offset
+    /// c + n with n = (-16t, 0, 8 - 16t)/|c'| has radius 0 where |c'| (1 - t) = 2, at
+    /// t = 0.86728... (the root in (1/2, 1), by bisection), z = 8t^2 + (8 - 16t)/|c'|
+    /// = 5.62746..., short of 8 - sqrt(5), where the straight cone of the tip's tangent
+    /// would meet it.
+    #[test]
+    fn issue_28696_offset_from_axis_to_axis_cut_at_second_crossing() {
+        let gen = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, NOW),
+                    CPoint::new(4.0, 0.0, 0.0, NOW),
+                    CPoint::new(0.0, 0.0, 8.0, NOW),
+                ],
+                2,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            3,
+            false,
+        ));
+        let k = Kernel::default();
+        let mut surface = SurfOfRevolution::new(
+            &k,
+            gen,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0),
+            false,
+        )
+        .unwrap();
+        surface.make_nurb(&k).unwrap();
+        let s = 5.0_f64.sqrt();
+        let speed = |t: f64| {
+            let (a, b) = (8.0 - 16.0 * t, 16.0 * t);
+            (a * a + b * b).sqrt()
+        };
+        let (mut lo, mut hi) = (0.5_f64, 1.0_f64);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if speed(mid) * (1.0 - mid) > 2.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let t = 0.5 * (lo + hi);
+        let crossing = 8.0 * t * t + (8.0 - 16.0 * t) / speed(t);
+        let ends: Vec<Point3> = [1.0, -1.0]
+            .into_iter()
+            .flat_map(|d| end_points(&k, &surface.create_offset_surface(&k, d, 1e-6).unwrap()))
+            .collect();
+        let want = [
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::new(2.0 / s, 0.0, 8.0 + 1.0 / s),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, crossing),
         ];
         assert_eq!(ends.len(), 4);
         for w in want {
