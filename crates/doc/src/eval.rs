@@ -17978,10 +17978,8 @@ pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
         if b.body.is_mesh() {
             return matches!(b.body.classify_point(p), Ok(kernel::PointClass::OnBoundary));
         }
-        let reach = b.body.tolerance().max(1e-9).max(CURVED_FACE_BAND);
-        if surely_clear(b, |bounds| bounds.inflated(reach).contains(p))
-            || b.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(reach).contains(p))
-        {
+        let tol = b.body.tolerance().max(1e-9);
+        if b.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(tol.max(CURVED_FACE_BAND)).contains(p)) {
             return false;
         }
         match b.body.classify_point(p) {
@@ -18863,6 +18861,10 @@ fn surely_clear(b: &ModelBody, meets: impl FnOnce(&solidcraft_geom::Aabb3) -> bo
     b.body.enclosing_bounds().is_some_and(|bb| !meets(&bb))
 }
 
+/// The scale a hole's tools are sized by: the largest body the hole's axis meets (#2904), so a
+/// large body elsewhere in the model changes neither the tool's reach above the face nor its
+/// depth. A hole whose axis meets no body is sized by the
+/// largest body of the model, as before.
 /// Whether `p` may lie in or on `b`: within its exact box grown by the display tolerance, as
 /// [`hole_axis_size`] reads it. A point beyond is outside the body.
 fn may_hold(b: &ModelBody, p: Vec3) -> bool {
@@ -18936,10 +18938,6 @@ fn hole_axis_met_size(st: &ModelState, position: &Vec3, dir: Vec3, slack: f64) -
     st.bodies.iter().filter(|b| hole_axis_meets(b, position, dir, slack)).map(|b| b.body.size()).fold(0.0, f64::max)
 }
 
-/// The scale a hole's tools are sized by: the largest body the hole's axis meets (#2904), so a
-/// large body elsewhere in the model changes neither the tool's reach above the face nor its
-/// depth. A hole whose axis meets no body is sized by the
-/// largest body of the model, as before.
 fn hole_axis_size(st: &ModelState, position: &Vec3, dir: Vec3) -> f64 {
     // The axis (an unbounded line) against the bodies' exact boxes, grown by the display tolerance.
     let met = hole_axis_met_size(st, position, dir, 0.0);
@@ -19045,7 +19043,8 @@ fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, ri
         // holds it, wholly at or below the face or clear of the run-on's axis cylinder, tells so
         // without measuring the exact box or building the column.
         if surely_clear(b, |e| {
-            !solidcraft_feature_holes::entry_rise_body::box_all_corners_below(e.min, e.max, o, n, 2.0 * slack)
+            let g = e.inflated(slack);
+            !solidcraft_feature_holes::entry_rise_body::box_all_corners_below(g.min, g.max, o, n, 2.0 * slack)
                 && line_meets_box(o, n, &e.inflated(reach + slack))
         }) {
             continue;

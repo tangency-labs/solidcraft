@@ -18691,9 +18691,8 @@ fn hole_into_the_plate(doc: &mut Document, comp: u64) -> u64 {
 
 /// What drilling [`hole_into_the_plate`] beside `parts` parts costs and makes: the bodies beside
 /// the plate whose exact box the hole measured first (no other step of the design had), the
-/// bodies beside the plate, the time of the evaluation that drills it, and the drilled plate's
-/// measure as bits.
-fn drill_beside_parts(parts: usize) -> (usize, usize, f64, [u64; 11]) {
+/// bodies beside the plate, and the drilled plate's measure as bits.
+fn drill_beside_parts(parts: usize) -> (usize, usize, [u64; 11]) {
     let (mut doc, comp) = parts_beside_a_plate(parts);
     let mut model = Model::new();
     model.evaluate(&doc);
@@ -18701,9 +18700,7 @@ fn drill_beside_parts(parts: usize) -> (usize, usize, f64, [u64; 11]) {
     let before: Vec<kernel::Body> = model.state().bodies.iter().filter(|b| b.name != "Plate").map(|b| b.body.clone()).collect();
     let unmeasured: Vec<&kernel::Body> = before.iter().filter(|b| !b.has_cached_exact_bounds()).collect();
     hole_into_the_plate(&mut doc, comp);
-    let start = std::time::Instant::now();
     model.evaluate(&doc);
-    let ms = start.elapsed().as_secs_f64() * 1e3;
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
     let read = unmeasured.iter().filter(|b| b.has_cached_exact_bounds()).count();
     let m = kernel::measure(&model.state().body("Plate").unwrap().body).unwrap();
@@ -18720,7 +18717,7 @@ fn drill_beside_parts(parts: usize) -> (usize, usize, f64, [u64; 11]) {
         m.bbox.max.y.to_bits(),
         m.faces as u64,
     ];
-    (read, before.len(), ms, bits)
+    (read, before.len(), bits)
 }
 
 /// A hole into a plate beside parts inserted as components drills the plate as it does alone, and
@@ -18729,27 +18726,10 @@ fn drill_beside_parts(parts: usize) -> (usize, usize, f64, [u64; 11]) {
 /// parts. A box that holds each part's, known without measuring it, shows it clear.
 #[test]
 fn a_hole_beside_inserted_parts_measures_none_of_them() {
-    let (read, beside, _, bits) = drill_beside_parts(6);
+    let (read, beside, bits) = drill_beside_parts(6);
     assert_eq!(beside, 12, "a bracket and a pin in each part");
-    let (_, alone, _, by_itself) = drill_beside_parts(0);
+    let (_, alone, by_itself) = drill_beside_parts(0);
     assert_eq!(alone, 0);
     assert_eq!(bits, by_itself, "the plate is drilled as it is alone");
     assert_eq!(read, 0, "no part beside the plate is measured");
-}
-
-/// Bench of a hole drilled into a plate beside many inserted parts, in the dev profile (the
-/// counts are the same in every profile; the time is only indicative):
-/// `cargo test -p solidcraft-doc --lib -- eval::cost_tests::bench_hole_beside_many_parts --exact --ignored --nocapture`
-/// The bodies whose exact box the hole measured first, of those beside the plate, the time of the
-/// evaluation that drills it, and a digest of the drilled plate's measure (the same before and
-/// after a change that keeps the result).
-#[test]
-#[ignore = "bench"]
-fn bench_hole_beside_many_parts() {
-    for parts in [40usize, 200] {
-        let (read, beside, ms, bits) = drill_beside_parts(parts);
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        bits.hash(&mut h);
-        println!("HOLESIZE parts={parts} bodies_beside={beside} bounds_read={read} ms={ms:.1} plate={:016x}", h.finish());
-    }
 }
