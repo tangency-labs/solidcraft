@@ -1557,12 +1557,13 @@ fn issue_32352_equal_radius_corner_rounds_far_from_origin() {
 
     // 4. A second-stage round a hair under the uprights' radius (r_top = 0.04999 on
     //    r_upright = 0.05): each upright's rail is a circle of radius 0.00001, inside the
-    //    part's resolution, and the round builds, far from the origin and at it. Past the axis
-    //    (r_top = 0.051) it is refused far from the origin. (At the origin that request builds;
-    //    this test does not settle which answer is right.)
+    //    part's resolution, and the round builds, far from the origin and at it. A top round
+    //    wider than the 0.4 side allows with the uprights (r_top = 0.2) is refused at both.
+    //    Top rounds just past the uprights' radius are left to #33211.
     let pi4 = 1.0 - 0.25 * pi;
     let far = [100_000.0, -200_000.0, 50_000.0];
-    for ([x, y, z], r_top) in [(far, 0.04999), (far, 0.051), ([0.0, 0.0, 0.0], 0.04999)] {
+    let origin = [0.0, 0.0, 0.0];
+    for ([x, y, z], r_top) in [(far, 0.04999), (far, 0.2), (origin, 0.04999), (origin, 0.2)] {
         let (a, b, c, r) = (0.6, 0.4, 0.25, 0.05);
         let label = format!("top rounds r_top={r_top} on r={r} at ({x}, {y}, {z})");
         let body = make_box([x, y, z], [a, b, c]).unwrap();
