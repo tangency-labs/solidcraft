@@ -403,6 +403,35 @@ pub fn body_distance(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result
 /// is what `a.mesh_closest(b, limit + 2 * (a.chord() + b.chord()))` returned (`f64::INFINITY`
 /// for any limit), so the meshes are not walked again for the nearest pair.
 pub fn body_distance_from_mesh(a: &DistanceShape, b: &DistanceShape, m: MeshClosest) -> Result<BodyDistance> {
+    distance_from_mesh(a, b, m, Search::WithCores)
+}
+
+/// Whether two pieces of a join's result touch, to `tol`, as far as the projection rounds alone
+/// show. Two pieces that touch along a line where they are curved apart (a spoke against a round
+/// hub) are told to touch or not by how near the line their meshes start the rounds: the rounds
+/// run out before they reach it. Designs are built on those answers (which pieces become bodies
+/// of their own, and so which one later features join), so this keeps them. To measure, use
+/// [`body_distance`].
+///
+/// # Errors
+///
+/// As [`body_distance`].
+pub fn pieces_touch(a: &DistanceShape, b: &DistanceShape, tol: f64) -> Result<bool> {
+    let Some(m) = a.mesh_closest(b, tol + 2.0 * (a.chord + b.chord)) else { return Ok(false) };
+    let d = distance_from_mesh(a, b, m, Search::RoundsOnly)?;
+    Ok(d.exact && d.distance <= tol)
+}
+
+/// How a pair of features whose projection rounds ran out is measured.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Search {
+    /// From the features' cores as well ([`settle_from_cores`]).
+    WithCores,
+    /// Where the rounds left it.
+    RoundsOnly,
+}
+
+fn distance_from_mesh(a: &DistanceShape, b: &DistanceShape, m: MeshClosest, search: Search) -> Result<BodyDistance> {
     let slack = 2.0 * (a.chord + b.chord);
     let mesh = BodyDistance { distance: m.distance, from: m.a, to: m.b, exact: false };
     if a.body.is_mesh() || b.body.is_mesh() {
@@ -435,9 +464,12 @@ pub fn body_distance_from_mesh(a: &DistanceShape, b: &DistanceShape, m: MeshClos
                         Feature::Face(i) => s.on_face(i as u32, x),
                         Feature::Edge(_) => Ok(true),
                     };
-                    let more = if rested { Vec::new() } else { settle_from_cores(a, xa, b, xb, settled) };
+                    let more = if rested || search == Search::RoundsOnly { Vec::new() } else { settle_from_cores(a, xa, b, xb, settled) };
                     for Pair { distance, on_a, on_b } in std::iter::once(settled).chain(more) {
-                        if best.is_none_or(|bd| distance < bd.distance) && holds(a, xa, on_a)? && holds(b, xb, on_b)? {
+                        // Whether a point is on its face is the dear part: asked only of a nearer pair,
+                        // save where a design's answer, its refusals too, must stay as it was.
+                        let nearer = best.is_none_or(|bd| distance < bd.distance);
+                        if (nearer || search == Search::RoundsOnly) && holds(a, xa, on_a)? && holds(b, xb, on_b)? && nearer {
                             best = Some(BodyDistance { distance, from: on_a, to: on_b, exact: true });
                             if distance <= contact_tol {
                                 break 'search;
