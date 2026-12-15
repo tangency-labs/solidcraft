@@ -19,8 +19,14 @@ use crate::blend::fillet_section::interval::{sin_cos_certified, Ivl};
 use crate::geom::expansion as ex;
 use crate::math::Vec3;
 use crate::surface::plane::Plane;
+use crate::kernel::Kernel;
+use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::local_operation::FaceMotion;
+use crate::topology::face::p2 as face_ops;
+use crate::topology::face::p4 as face4;
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 use crate::Result;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How a motion's fraction `t` enters a quantity: the basis `(g1, g2)` of its waves.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -271,16 +277,280 @@ pub(crate) fn vertex_track(moved: &Plane, fixed: [&Plane; 2], motion: &FaceMotio
     Ok(PlaneTrack::of([&m, &a, &b], path.basis))
 }
 
+/// What a move of faces does to the topology, as far as L2 can tell.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EventReport {
+    /// The events in `(0, 1]`, in order of their fraction of the move.
+    pub events: Vec<LocalEvent>,
+    /// What the classifier could not decide, each once.
+    pub unclassified: Vec<Unclassified>,
+}
+
+/// One topology event and the fraction of the move at which it occurs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalEvent {
+    /// What happens.
+    pub kind: EventKind,
+    /// The fraction of the move, enclosed.
+    pub at: Ivl,
+    /// How the event was decided.
+    pub decided: Decision,
+}
+
+/// The events of solidcore #3608 §3.2 that L2 reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    /// E1: an edge shrinks to a point (and, past it, E2: it would turn inside out).
+    EdgeVanishes {
+        /// The edge.
+        edge: EdgeId,
+    },
+    /// E3: a face closes to an edge.
+    FaceToEdge {
+        /// The face.
+        face: FaceId,
+    },
+    /// E4: a face closes to a point.
+    FaceToPoint {
+        /// The face.
+        face: FaceId,
+    },
+    /// E7: two faces come to lie on one plane.
+    Cosurface {
+        /// The faces.
+        faces: [FaceId; 2],
+    },
+}
+
+/// How an event was decided (§3.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// By exact signs.
+    Exact,
+    /// By a certified enclosure of a single root.
+    Certified,
+    /// Its enclosure still straddles the threshold: the construction treats it as an event.
+    Ambiguous,
+}
+
+/// What the classifier could not decide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unclassified {
+    /// A face of a moved vertex is not a plane.
+    NotPlanar {
+        /// The face.
+        face: FaceId,
+    },
+    /// A moved vertex where other than three faces meet: its path is not one closed form.
+    VertexDegree {
+        /// The vertex.
+        vertex: VertexId,
+        /// The number of faces there.
+        degree: usize,
+    },
+    /// The planes at a moved vertex become parallel during the move, so it leaves for
+    /// infinity.
+    Degenerate {
+        /// The vertex.
+        vertex: VertexId,
+    },
+    /// An edge whose length is not of the closed form here (its line turns, or both its ends
+    /// move under a turn).
+    NotClosedForm {
+        /// The edge.
+        edge: EdgeId,
+    },
+    /// A turn and a move together.
+    Motion,
+}
+
+/// A vertex's path: where it is at each fraction of the move.
+enum VertexPath {
+    /// It moves along a track; `all_moved` when every face there moves, so it moves rigidly.
+    Moving { track: PlaneTrack, all_moved: bool },
+    /// It moves, but the classifier has reported why it cannot follow it.
+    Unknown,
+}
+
+/// The unit normal and origin of `f`'s plane, or `None` for a face that is not a plane.
+fn face_plane(b: &Brep, f: FaceId) -> Result<Option<(Vec3, Vec3)>> {
+    let Some(s) = face_ops::surface(b, f)? else {
+        return Ok(None);
+    };
+    Ok(match s.kind() {
+        SurfaceKind::Plane(p) => Some(plane_parts(p)),
+        _ => None,
+    })
+}
+
+/// The fractions in `(0, 1]` at which `w` changes sign, with how each was decided.
+fn sign_changes(w: &Wave, basis: Basis) -> Vec<(Ivl, Decision)> {
+    match basis {
+        Basis::Translation => {
+            let start = ex::sign(&w.0[0]);
+            let end = ex::sign(&ex::add(&w.0[0], &w.0[1]));
+            if start == 0 {
+                Vec::new()
+            } else if end == 0 {
+                vec![(Ivl::from(1.0), Decision::Exact)]
+            } else if end == -start {
+                let t = Ivl::from(0.0) - enclose(&w.0[0]) / enclose(&w.0[1]);
+                vec![(Ivl::new(t.lo.max(0.0), t.hi.min(1.0)), Decision::Exact)]
+            } else {
+                Vec::new()
+            }
+        }
+        Basis::Turn { .. } => Vec::new(),
+    }
+}
+
+/// The topology events of moving the planar faces `faces` of `b` by `motion`, without
+/// building anything: each edge at a moved vertex whose length reaches zero in `(0, 1]` of
+/// the move (E1), and what could not be decided.
+///
+/// # Errors
+///
+/// Those of the face, edge and vertex reads; a cancellation.
+pub fn classify_planar(k: &Kernel, b: &Brep, faces: &[FaceId], motion: &FaceMotion) -> Result<EventReport> {
+    const OP: &str = "topology::brep::local_events::classify_planar";
+    let mut report = EventReport::default();
+    let Some(path) = Path::of(motion) else {
+        report.unclassified.push(Unclassified::Motion);
+        return Ok(report);
+    };
+    let moved: BTreeSet<FaceId> = faces.iter().copied().collect();
+    let mut planes: BTreeMap<FaceId, Option<PlaneWave>> = BTreeMap::new();
+    let mut plane_wave = |f: FaceId, report: &mut EventReport| -> Result<Option<PlaneWave>> {
+        if let Some(p) = planes.get(&f) {
+            return Ok(p.clone());
+        }
+        let wave = match face_plane(b, f)? {
+            None => {
+                report.unclassified.push(Unclassified::NotPlanar { face: f });
+                None
+            }
+            Some((n, q)) if moved.contains(&f) => PlaneWave::moved(n, q, &path),
+            Some((n, q)) => PlaneWave::fixed(n, q),
+        };
+        planes.insert(f, wave.clone());
+        Ok(wave)
+    };
+
+    // every vertex of a moved face, with its path
+    let mut paths: BTreeMap<VertexId, VertexPath> = BTreeMap::new();
+    for &f in &moved {
+        for v in face4::vertices(b, f, None, false, None)? {
+            if paths.contains_key(&v) {
+                continue;
+            }
+            k.check_cancelled(OP)?;
+            let around = vertex::faces(b, v)?;
+            let [f1, f2, f3] = around[..] else {
+                report.unclassified.push(Unclassified::VertexDegree {
+                    vertex: v,
+                    degree: around.len(),
+                });
+                paths.insert(v, VertexPath::Unknown);
+                continue;
+            };
+            let waves = [plane_wave(f1, &mut report)?, plane_wave(f2, &mut report)?, plane_wave(f3, &mut report)?];
+            let [Some(w1), Some(w2), Some(w3)] = waves else {
+                paths.insert(v, VertexPath::Unknown);
+                continue;
+            };
+            let all_moved = around.iter().all(|f| moved.contains(f));
+            let track = PlaneTrack::of([&w1, &w2, &w3], path.basis);
+            let path_of_v = match track {
+                Some(track) => {
+                    if !track.denominator.is_constant() && !sign_changes(&track.denominator, path.basis).is_empty() {
+                        report.unclassified.push(Unclassified::Degenerate { vertex: v });
+                    }
+                    VertexPath::Moving { track, all_moved }
+                }
+                None => VertexPath::Unknown,
+            };
+            paths.insert(v, path_of_v);
+        }
+    }
+
+    // every edge at a moved vertex
+    let mut edges: BTreeSet<EdgeId> = BTreeSet::new();
+    for (&v, p) in &paths {
+        if !matches!(p, VertexPath::Unknown) {
+            edges.extend(vertex::edges(b, v, None)?);
+        }
+    }
+    for e in edges {
+        k.check_cancelled(OP)?;
+        let ends = edge::vertices(b, e, None)?;
+        let [Some(v1), Some(v2)] = ends[..] else {
+            continue;
+        };
+        let end = |v: VertexId| -> Result<Option<(WVec, Wave, bool)>> {
+            Ok(match paths.get(&v) {
+                Some(VertexPath::Moving { track, all_moved }) => {
+                    Some((track.numerator.clone(), track.denominator.clone(), *all_moved))
+                }
+                Some(VertexPath::Unknown) => None,
+                None => {
+                    let p = vertex::point(b, v)?;
+                    Some((constant_vec(p), Wave::constant(vec![1.0]), false))
+                }
+            })
+        };
+        let (Some((x1, d1, rigid1)), Some((x2, d2, rigid2))) = (end(v1)?, end(v2)?) else {
+            continue;
+        };
+        let sides = edge::faces(b, e, None)?;
+        let [g1, g2] = sides[..] else {
+            continue;
+        };
+        if rigid1 && rigid2 && moved.contains(&g1) && moved.contains(&g2) {
+            continue;
+        }
+        let (Some(p1), Some(p2)) = (plane_wave(g1, &mut report)?, plane_wave(g2, &mut report)?) else {
+            continue;
+        };
+        // the signed length along the edge's direction, times the two denominators
+        let length = cross(&p1.normal, &p2.normal).and_then(|dir| {
+            Some(dot(&x1, &dir)?.mul(&d2)?.sub(&dot(&x2, &dir)?.mul(&d1)?))
+        });
+        let Some(length) = length else {
+            report.unclassified.push(Unclassified::NotClosedForm { edge: e });
+            continue;
+        };
+        for (at, decided) in sign_changes(&length, path.basis) {
+            report.events.push(LocalEvent {
+                kind: EventKind::EdgeVanishes { edge: e },
+                at,
+                decided,
+            });
+        }
+    }
+    report.events.sort_by(|a, b| {
+        a.at.lo
+            .total_cmp(&b.at.lo)
+            .then_with(|| event_key(&a.kind).cmp(&event_key(&b.kind)))
+    });
+    Ok(report)
+}
+
+/// A total order of event kinds, for a deterministic report.
+fn event_key(kind: &EventKind) -> (u8, u32) {
+    match *kind {
+        EventKind::EdgeVanishes { edge } => (0, edge.index()),
+        EventKind::FaceToEdge { face } => (1, face.index()),
+        EventKind::FaceToPoint { face } => (2, face.index()),
+        EventKind::Cosurface { faces } => (3, faces[0].index()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernel::Kernel;
-    use crate::math::{Point3, Vec3};
+    use crate::math::Point3;
     use crate::primitive::api_primitives::create_box;
-    use crate::surface::surface::SurfaceKind;
     use crate::topology::brep::p1 as bp1;
-    use crate::topology::face::p2 as face_ops;
-    use crate::topology::{Brep, FaceId};
 
     /// The face of `b` whose plane holds `at`, and that plane.
     fn face_plane_at(b: &Brep, at: Point3) -> (FaceId, Plane) {
@@ -301,7 +571,7 @@ mod tests {
     /// Whether `at` is inside the box of the face's vertices (enough for boxes).
     fn on_face(b: &Brep, f: FaceId, at: Point3) -> bool {
         let vs = crate::topology::face::p4::vertices(b, f, None, false, None).unwrap();
-        let ps: Vec<Point3> = vs.into_iter().map(|v| crate::topology::vertex::point(b, v).unwrap()).collect();
+        let ps: Vec<Point3> = vs.into_iter().map(|v| vertex::point(b, v).unwrap()).collect();
         let lo = |g: fn(&Point3) -> f64| ps.iter().map(g).fold(f64::INFINITY, f64::min) - 1e-9;
         let hi = |g: fn(&Point3) -> f64| ps.iter().map(g).fold(f64::NEG_INFINITY, f64::max) + 1e-9;
         [(lo(|p| p.x), hi(|p| p.x), at.x), (lo(|p| p.y), hi(|p| p.y), at.y), (lo(|p| p.z), hi(|p| p.z), at.z)]
@@ -329,5 +599,95 @@ mod tests {
                 assert!(got.hi - got.lo <= 1e-12, "t = {t}: {got:?} is too wide");
             }
         }
+    }
+
+    /// The events and unclassified items of moving the box's top by `(0, 0, dz)`.
+    fn box_top_moved(dz: f64) -> (Brep, EventReport) {
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 15.0).unwrap();
+        let top = face_plane_at(&b, Point3::new(5.0, 5.0, 15.0)).0;
+        let motion = FaceMotion::new(Vec3::new(0.0, 0.0, dz), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let report = classify_planar(&k, &b, &[top], &motion).unwrap();
+        (b, report)
+    }
+
+    /// The box's four vertical edges.
+    fn vertical_edges(b: &Brep) -> Vec<EdgeId> {
+        let mut out: Vec<EdgeId> = bp1::edges(b, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&e| {
+                let vs = edge::vertices(b, e, None).unwrap();
+                let [Some(v), Some(w)] = vs[..] else { return false };
+                let (p, q) = (
+                    vertex::point(b, v).unwrap(),
+                    vertex::point(b, w).unwrap(),
+                );
+                p.x == q.x && p.y == q.y
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn assert_vanish_at(report: &EventReport, edges: &[EdgeId], t: f64) {
+        let mut got: Vec<EdgeId> = report
+            .events
+            .iter()
+            .map(|e| match e.kind {
+                EventKind::EdgeVanishes { edge } => edge,
+                ref other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        got.sort();
+        assert_eq!(got, edges, "{report:?}");
+        for e in &report.events {
+            assert!(e.at.lo <= t && t <= e.at.hi && e.at.hi - e.at.lo <= 1e-12, "{e:?} misses {t}");
+            assert_eq!(e.decided, Decision::Exact, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn a_box_top_moved_past_the_bottom_makes_its_side_edges_vanish() {
+        let (b, report) = box_top_moved(-20.0);
+        assert_vanish_at(&report, &vertical_edges(&b), 0.75);
+        assert!(report.unclassified.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn a_box_top_moved_less_than_its_height_has_no_event() {
+        let (_, report) = box_top_moved(-10.0);
+        assert!(report.events.is_empty() && report.unclassified.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn an_event_at_the_end_of_the_move_is_reported() {
+        let (b, report) = box_top_moved(-15.0);
+        assert_vanish_at(&report, &vertical_edges(&b), 1.0);
+    }
+
+    #[test]
+    fn a_vertex_of_four_faces_is_unclassified() {
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_pyramid(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0)
+            .unwrap();
+        let base = face_plane_at(&b, Point3::new(0.0, 0.0, 0.0)).0;
+        let down = FaceMotion::new(Vec3::new(0.0, 0.0, -1.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let report = classify_planar(&k, &b, &[base], &down).unwrap();
+        assert!(report.events.is_empty() && report.unclassified.is_empty(), "{report:?}");
+
+        // the side through (5, 0, 0) and the apex: its middle is the triangle's centroid
+        let middle = Point3::new(10.0 / 3.0, 0.0, 10.0 / 3.0);
+        let (side, plane) = face_plane_at(&b, middle);
+        let (n, _) = plane_parts(&plane);
+        let out = FaceMotion::new(n, Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let report = classify_planar(&k, &b, &[side], &out).unwrap();
+        assert!(
+            report
+                .unclassified
+                .iter()
+                .any(|u| matches!(u, Unclassified::VertexDegree { degree: 4, .. })),
+            "{report:?}"
+        );
     }
 }
