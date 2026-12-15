@@ -111,7 +111,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_offset")
         .contract(&OFFSET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("faces: [[x,y,z]] (points on the faces); body?; distance: expr (signed, along the faces' normals; 0 copies the faces); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape). Every face moves to its exact offset, none is fitted: a sphere stays a sphere, a spline face keeps its exact offset surface, and an offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
+        .params("faces: [[x,y,z]] (points on the faces); body?; distance: expr (signed, along the faces' normals; 0 copies the faces); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape). Every face moves to its offset: a sphere stays a sphere, and a spline face keeps its offset as its definition, its net within the body's tolerance of the exact offset (proved; with Certify geometry off, sampled until proved). A spline face with a crease inside it is fitted to its offset instead, and inspect.face_kernel_info says so. An offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.midsurface", "Midsurface", crate::checked!("surface.midsurface", midsurface)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_midsurface")
@@ -2273,10 +2273,10 @@ mod tests {
         }
     }
 
-    /// #32056: every face goes to its exact offset, none is fitted, and `tolerance` only says how
-    /// far apart neighbouring offsets' edges may be and still be joined. So a lofted spline face
-    /// offset by 2 is the same face at any tolerance, a sphere of radius 10 offset by 2 is the
-    /// sphere of radius 12, and the help says that and no longer speaks of fitted faces.
+    /// #32056: `tolerance` only says how far apart neighbouring offsets' edges may be and still be
+    /// joined. So a lofted spline face offset by 2 is the same face at any tolerance, a sphere of
+    /// radius 10 offset by 2 is the sphere of radius 12, and the help says what tolerance does. It
+    /// no longer says no face is fitted: a spline face with a crease inside it is (#32919).
     #[test]
     fn an_offset_is_exact_at_any_tolerance_and_the_help_says_what_tolerance_does() {
         let mut s = Session::default();
@@ -2309,8 +2309,123 @@ mod tests {
         assert!(skins.iter().all(|a| *a == skins[0]), "one face at every tolerance: {skins:?}");
 
         let help = crate::cmd::find_command("surface.offset").unwrap().params;
-        assert!(help.contains("joined into one edge") && help.contains("none is fitted"), "{help}");
+        assert!(help.contains("joined into one edge") && help.contains("keeps its offset as its definition"), "{help}");
+        assert!(!help.contains("none is fitted"), "a creased spline face is fitted: {help}");
         assert!(!help.contains("fitted face may stray") && !help.contains("other faces are fitted"), "{help}");
+    }
+
+    /// The two sections and the loft of [`an_offset_is_exact_at_any_tolerance_and_the_help_says_what_tolerance_does`]:
+    /// one bicubic spline face, "Skin".
+    fn lofted_skin(s: &mut Session) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+        run(s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 6], [20, -4], [30, 3]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 30], "normal": [0, 0, 1], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S2"}));
+        run(s, "sketch.spline.fit_point", json!({"points": [[0, 5], [12, -3], [22, 7], [30, 0]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.loft", json!({"sections": [{"sketch": "S1", "curves": ["s1"]}, {"sketch": "S2", "curves": ["s1"]}], "body_name": "Skin"}));
+    }
+
+    /// #32919: a lofted spline face moved by 5 is a net kept with its offset as its definition:
+    /// `face_kernel_info` says `blend: offset`, names the loft's own net as the base and 5 as the
+    /// distance (on the face's side), and gives the net's bound off the exact offset, within the
+    /// body's tolerance. With Certify geometry on the bound is proved; off (a new design's
+    /// default, followed) it is sampled, and says so.
+    #[test]
+    fn a_lofted_face_offset_keeps_its_definition_and_says_how_sure_its_bound_is() {
+        let info = |s: &mut Session, body: &str| run(s, "inspect.face_kernel_info", json!({"body": body, "face": 0}));
+        let check = |s: &mut Session, proved: bool| {
+            lofted_skin(s);
+            run(s, "surface.offset", json!({"body": "Skin", "faces": [[15, 1, 15]], "distance": 5, "body_name": "Off"}));
+            let skin = info(s, "Skin");
+            let off = info(s, "Off");
+            assert_eq!((off["kind"].as_str(), off["blend"].as_str()), (Some("blend"), Some("offset")), "{off}");
+            assert_eq!(off["offset"]["distance"].as_f64().map(f64::abs), Some(5.0), "{off}");
+            assert_eq!(off["offset"]["base"]["points"], skin["net"]["points"], "the loft's own net is the base: {off} {skin}");
+            let bound = off["bound"].as_f64().unwrap();
+            assert!(bound > 0.0 && bound <= off["tolerance"].as_f64().unwrap(), "{off}");
+            assert_eq!(off["proved"], json!(proved), "{off}");
+        };
+        let mut on = Session::default();
+        run(&mut on, "document.certify_geometry", json!({"on": true}));
+        check(&mut on, true);
+        solidcraft_kernel::rigor::following_designs(|| check(&mut Session::default(), false));
+    }
+
+    /// A STEP file of one face over the cubic profile (0,0) (10,8) (20,12) (30,`ridge`) (40,12)
+    /// (50,8) (60,0) in x and y, its middle knot 0.5 of multiplicity 3, straight up z from 0 to
+    /// 30: with `ridge` other than 12 the face creases along x = 30.
+    fn ridge_step(ridge: f64) -> String {
+        let profile = [(0.0, 0.0), (10.0, 8.0), (20.0, 12.0), (30.0, ridge), (40.0, 12.0), (50.0, 8.0), (60.0, 0.0)];
+        let mut e: Vec<String> = Vec::new();
+        let mut add = |t: String| {
+            e.push(t);
+            e.len()
+        };
+        let p: Vec<[usize; 2]> =
+            profile.iter().map(|(x, y)| [0.0, 30.0].map(|z: f64| add(format!("CARTESIAN_POINT('',({x:?},{y:?},{z:?}))")))).collect();
+        let vertex = |add: &mut dyn FnMut(String) -> usize, at: usize| add(format!("VERTEX_POINT('',#{at})"));
+        let [v00, v01, v60, v61] = [p[0][0], p[0][1], p[6][0], p[6][1]].map(|at| vertex(&mut add, at));
+        let list = |ids: Vec<usize>| ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(",");
+        let curve = |add: &mut dyn FnMut(String) -> usize, j: usize| {
+            add(format!(
+                "B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,3,4),(0.,0.5,1.),.UNSPECIFIED.)",
+                list(p.iter().map(|q| q[j]).collect())
+            ))
+        };
+        let (bottom, top) = (curve(&mut add, 0), curve(&mut add, 1));
+        let line = |add: &mut dyn FnMut(String) -> usize, at: usize| {
+            let d = add("DIRECTION('',(0.,0.,1.))".into());
+            let v = add(format!("VECTOR('',#{d},30.)"));
+            add(format!("LINE('',#{at},#{v})"))
+        };
+        let (left, right) = (line(&mut add, p[0][0]), line(&mut add, p[6][0]));
+        let eb = add(format!("EDGE_CURVE('',#{v00},#{v60},#{bottom},.T.)"));
+        let et = add(format!("EDGE_CURVE('',#{v01},#{v61},#{top},.T.)"));
+        let el = add(format!("EDGE_CURVE('',#{v00},#{v01},#{left},.T.)"));
+        let er = add(format!("EDGE_CURVE('',#{v60},#{v61},#{right},.T.)"));
+        let uses = [(eb, "T"), (er, "T"), (et, "F"), (el, "F")].map(|(edge, sense)| add(format!("ORIENTED_EDGE('',*,*,#{edge},.{sense}.)")));
+        let lp = add(format!("EDGE_LOOP('',({}))", list(uses.to_vec())));
+        let bound = add(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
+        let net = p.iter().map(|[a, b]| format!("(#{a},#{b})")).collect::<Vec<_>>().join(",");
+        let surface =
+            add(format!("B_SPLINE_SURFACE_WITH_KNOTS('',3,1,({net}),.UNSPECIFIED.,.F.,.F.,.F.,(4,3,4),(2,2),(0.,0.5,1.),(0.,1.),.UNSPECIFIED.)"));
+        let face = add(format!("ADVANCED_FACE('',(#{bound}),#{surface},.T.)"));
+        let shell = add(format!("OPEN_SHELL('',(#{face}))"));
+        add(format!("SHELL_BASED_SURFACE_MODEL('Creased',(#{shell}))"));
+        let data = e.iter().enumerate().map(|(i, t)| format!("#{}={t};", i + 1)).collect::<Vec<_>>().join("\n");
+        format!("ISO-10303-21;HEADER;FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;DATA;{data}ENDSEC;END-ISO-10303-21;")
+    }
+
+    /// #32919: a face with a crease inside it (its profile turning by about 1e-4 rad) has no
+    /// certified offset sheet. Its offset builds as before, a net fitted to the offset, and says
+    /// so: no `offset`, the fit's tolerance as its `bound`, not `proved`. Saved and opened again,
+    /// the design builds the same and says the same.
+    #[test]
+    fn a_creased_face_offset_builds_as_before_reported_as_fitted_and_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let step = dir.path().join("creased.step");
+        std::fs::write(&step, ridge_step(12.0005)).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": step.to_string_lossy()}));
+        run(&mut s, "surface.offset", json!({"body": "Creased", "faces": [[20, 11.5, 15]], "distance": 2, "body_name": "Off"}));
+        let info = |s: &mut Session| run(s, "inspect.face_kernel_info", json!({"body": "Off", "face": 0}));
+        let before = info(&mut s);
+        assert!(before.get("offset").is_none() && before.get("blend").is_none(), "{before}");
+        let bound = before["bound"].as_f64().unwrap();
+        assert!(bound > 0.0 && bound <= before["tolerance"].as_f64().unwrap(), "{before}");
+        assert_eq!(before["proved"], json!(false), "{before}");
+        let fitted = |s: &Session| s.world_state().unwrap().body("Off").unwrap().body.fitted_faces();
+        assert_eq!(fitted(&s), [(0, bound)]);
+        let design = dir.path().join("creased.solidcraft");
+        run(&mut s, "file.save_as", json!({"path": design.to_string_lossy()}));
+        let mut back = Session::default();
+        run(&mut back, "doc.open", json!({"path": design.to_string_lossy()}));
+        let after = info(&mut back);
+        for key in ["kind", "net", "bound", "proved", "offset", "blend"] {
+            assert_eq!(after.get(key), before.get(key), "{key}: {after} against {before}");
+        }
+        assert_eq!(fitted(&back), [(0, bound)]);
     }
 
     /// As Surface Extrude's: a feature after a Surface Sweep's joined wall that picked its face (an

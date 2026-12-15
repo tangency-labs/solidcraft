@@ -229,7 +229,10 @@ pub(crate) fn body_from_smlib_ordered(brep: &solidcraft_smlib::Brep) -> Result<(
     // The faces built fast, or carried from an operand built fast, as the kernel reports them.
     let fast =
         if crate::rigor::results_may_be_unchecked() { brep.unchecked_faces(&order).map_err(|e| crate::smlib_error("SMLib", e))? } else { Vec::new() };
-    Ok((Body::from_smlib_record_unchecked(record, fast)?, Some(order)))
+    // The faces the record holds as a net fitted to a surface SMLib kept and the record cannot (an
+    // offset with no certified sheet, #32919), so the body says they are fitted.
+    let fitted = brep.fitted_faces(&order).map_err(|e| crate::smlib_error("SMLib", e))?;
+    Ok((Body::from_smlib_record_unchecked(record, fast)?.with_fitted_faces(fitted), Some(order)))
 }
 
 /// With healing off, a complete trusted import (or its copy) keeps the record's
@@ -332,6 +335,22 @@ pub(crate) fn smlib_record_ordered(
     record: &solidcore_record::brep::Brep,
 ) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
     smlib_record_ordered_with(record, false)
+}
+
+/// [`smlib_record_ordered`], the blend faces `unchecked` (record face indices, sorted) taken as
+/// built with "Certify geometry" off: with their stated bounds, marked, never refused for want of
+/// a proof ([`solidcraft_smlib::Brep::from_record_unchecked`]). None: [`smlib_record_ordered`].
+pub(crate) fn smlib_record_ordered_unchecked(
+    record: &solidcore_record::brep::Brep,
+    unchecked: &[usize],
+) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
+    if unchecked.is_empty() {
+        return smlib_record_ordered(record);
+    }
+    let _span = solidcraft_profile::span("kernel", "smlib_record_ordered");
+    let brep = solidcraft_smlib::Brep::from_record_unchecked(record, true, unchecked).map_err(|e| crate::smlib_error("SMLib", e))?;
+    let order = numbering(record, &brep);
+    Ok((brep, order))
 }
 
 /// [`smlib_record_ordered`], keeping the record's shell order as proven where `enclosing_first`

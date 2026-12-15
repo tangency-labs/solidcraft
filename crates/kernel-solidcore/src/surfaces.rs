@@ -1213,16 +1213,37 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
 /// within `tolerance` (neighbours meeting smoothly stay joined; across a sharp edge they come
 /// apart): see [`crate::offset_surface`]. A distance of zero copies the faces. Each face is the
 /// offset of the one it came from.
+///
+/// Each face keeps its offset as its definition: the face it came from, the distance and the net's
+/// bound off the exact offset, proved, or with "Certify geometry" off ([`crate::rigor`]) sampled
+/// and the face unchecked ([`Body::unchecked_faces`]); a picked face built so goes in with its bound
+/// as stated, never proved on the way (#32919). A face whose offset has no certified sheet (a
+/// crease inside it) is a net fitted to the offset, as every offset face was before, and says so
+/// ([`Body::fitted_faces`]).
 pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
     let r = body.record();
     if distance == 0.0 {
         return taken(body, r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>());
     }
     // SMLib offsets along the surface's normal, which its import turns to the face's side.
-    let moved = picked.iter().map(|f| imp::offset_face(r, *f, distance)).collect::<Result<Vec<_>>>()?;
-    let (parts, offsets) = Parts::joined(&moved.iter().collect::<Vec<_>>())?;
+    let unchecked = body.unchecked_faces();
+    let moved = picked.iter().map(|f| imp::offset_face(r, *f, distance, unchecked.contains(f))).collect::<Result<Vec<_>>>()?;
+    let (parts, offsets) = Parts::joined(&moved.iter().map(|(m, _, _)| m).collect::<Vec<_>>())?;
     let c = parts.canonical()?;
-    let (result, h) = imp::stitched_offsets(&c.brep, tolerance.max(c.brep.tolerance))?;
+    // each offset's unchecked and fitted faces, as faces of the joined record
+    let joined = |part: usize| c.faces.iter().position(|p| *p == part);
+    let mut fast: Vec<usize> =
+        moved.iter().zip(&offsets).flat_map(|((_, fast, _), o)| fast.iter().map(move |f| o[0] + f)).filter_map(joined).collect();
+    fast.sort_unstable();
+    let fitted: Vec<(usize, f64)> = moved
+        .iter()
+        .zip(&offsets)
+        .flat_map(|((_, _, fitted), o)| fitted.iter().map(move |&(f, tol)| (o[0] + f, tol)))
+        .filter_map(|(part, tol)| joined(part).map(|f| (f, tol)))
+        .collect();
+    let (result, h) = imp::stitched_offsets(&c.brep, tolerance.max(c.brep.tolerance), &fast)?;
+    let fitted = fitted_after_stitch(&c.brep, result.record(), h.as_ref(), &fitted);
+    let result = result.with_fitted_faces(fitted);
     let offset = |k: usize, _: usize| FaceOrigin::Offset { operand: 0, face: picked.get(k).copied().unwrap_or(0) };
     let faces = h
         .and_then(|h| carried(&h, &c, &offsets, 1, offset))
@@ -1230,6 +1251,37 @@ pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64
     let rec = result.record();
     let h = faces.map(|faces| record_history(rec, 1, faces, |_, between, faces| record::meeting(between, faces)));
     Ok(result.with_checked_history(h, &record::counts(&[body])))
+}
+
+/// The faces of `sewn`, the stitch of `joined`, that are faces `fitted` of `joined` (each with its
+/// fit's tolerance): by the stitch's history `h`, else by their surface, which a stitch keeps.
+fn fitted_after_stitch(joined: &Brep, sewn: &Brep, h: Option<&History>, fitted: &[(usize, f64)]) -> Vec<(usize, f64)> {
+    if fitted.is_empty() {
+        return Vec::new();
+    }
+    let of = |j: usize| fitted.iter().find(|(f, _)| *f == j).map(|&(_, tol)| tol);
+    match h {
+        Some(h) => h
+            .faces
+            .iter()
+            .enumerate()
+            .filter_map(|(i, prov)| {
+                prov.origins
+                    .iter()
+                    .find_map(|o| match o {
+                        FaceOrigin::Face { operand: 0, face } => of(*face),
+                        _ => None,
+                    })
+                    .map(|tol| (i, tol))
+            })
+            .collect(),
+        None => sewn
+            .faces
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| fitted.iter().find(|(j, _)| joined.faces.get(*j).is_some_and(|g| g.surface == f.surface)).map(|&(_, tol)| (i, tol)))
+            .collect(),
+    }
 }
 
 /// A planar surface extended: the chosen straight edges (picked by points on them) move outward in
@@ -2732,13 +2784,19 @@ mod imp {
     /// and edges by their index in `r`); none where SMLib's import of `r` does not number it as
     /// `r` does.
     pub(super) fn stitched(r: &Brep, tol: f64) -> Result<(Body, Option<History>)> {
-        stitched_with(r, tol, true, |_, sewn| checked_stitched(sewn, "stitch").map(|_| ()))
+        stitched_with(r, tol, true, &[], |_, sewn| checked_stitched(sewn, "stitch").map(|_| ()))
     }
 
     /// [`stitched`] for Surface Offset's faces, not checked when the evaluation's validation mode
     /// is off (`crate::validation`). Under the other modes the stitch is checked here, as before.
-    pub(super) fn stitched_offsets(r: &Brep, tol: f64) -> Result<(Body, Option<History>)> {
-        if crate::validation::skipped() { stitched_with(r, tol, true, |_, _| Ok(())) } else { stitched(r, tol) }
+    /// The faces `unchecked` (of `r`) were built with "Certify geometry" off: they go into the
+    /// stitch with their bounds as stated and come out unchecked (#32919).
+    pub(super) fn stitched_offsets(r: &Brep, tol: f64, unchecked: &[usize]) -> Result<(Body, Option<History>)> {
+        if crate::validation::skipped() {
+            stitched_with(r, tol, true, unchecked, |_, _| Ok(()))
+        } else {
+            stitched_with(r, tol, true, unchecked, |_, sewn| checked_stitched(sewn, "stitch").map(|_| ()))
+        }
     }
 
     /// [`stitched`], taking a result whose check fails no more tests outside `exempt` than the
@@ -2752,7 +2810,7 @@ mod imp {
         exempt: &[u32],
     ) -> Result<(Body, Option<History>, Option<crate::GapRepair>)> {
         let mut checks = None;
-        let (body, h) = stitched_with(r, tol, false, |before, after| {
+        let (body, h) = stitched_with(r, tol, false, &[], |before, after| {
             let before_check = before.check(CheckLevel::All).map_err(sm("stitch"))?;
             let before_failure = crate::validation::check_failure_of(&before_check);
             let was = crate::tolerance_heal::non_exempt_failures(before_failure.as_ref(), exempt);
@@ -2825,17 +2883,25 @@ mod imp {
 
     /// The record `r` sewn at `tol`, the result taken when `accept` (given SMLib's input and
     /// result) does; sewn with the body's tolerance raised over its widest item when `cover`.
-    fn stitched_with(r: &Brep, tol: f64, cover: bool, mut accept: impl FnMut(&SmBrep, &SmBrep) -> Result<()>) -> Result<(Body, Option<History>)> {
+    fn stitched_with(
+        r: &Brep,
+        tol: f64,
+        cover: bool,
+        unchecked: &[usize],
+        mut accept: impl FnMut(&SmBrep, &SmBrep) -> Result<()>,
+    ) -> Result<(Body, Option<History>)> {
         // Import can rotate a loop's start, reverse a support's orientation, or
         // choose a different canonical traversal without changing its topology.
         // Use the same verified record/native correspondence as booleans.
-        let (brep, order) = crate::native::smlib_record_ordered(r)?;
+        let (brep, order) = crate::native::smlib_record_ordered_unchecked(r, unchecked)?;
         let tagged = brep.tagged(0).map_err(sm("stitch"))?;
         let (sewn, _closed) = if cover { tagged.stitch(tol) } else { tagged.stitch_uncovered(tol) }.map_err(sm("stitch"))?;
         accept(&brep, &sewn)?;
         let (record, kept) = sewn.to_native_ordered().map_err(|e| failed(format!("SMLib stitch: {e}")))?;
         let h = order.and_then(|order| sewn.history().ok().and_then(|raw| raw.history(&[order], &kept).ok()));
-        Ok((Body::from_smlib_record(record)?, h))
+        // the faces that went in unchecked come out so, wherever the stitch put them
+        let fast = if unchecked.is_empty() { Vec::new() } else { sewn.unchecked_faces(&kept).map_err(sm("stitch"))? };
+        Ok((Body::from_smlib_record_unchecked(record, fast)?, h))
     }
 
     pub(super) fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
@@ -2876,12 +2942,28 @@ mod imp {
     }
 
     /// The face `f` of `r` alone, offset by `d` along its normal (`smlib_offset_sheet`), checked
-    /// unless the evaluation's validation mode is off (`crate::validation`).
-    pub(super) fn offset_face(r: &Brep, f: usize, d: f64) -> Result<Brep> {
+    /// unless the evaluation's validation mode is off (`crate::validation`), with the faces of
+    /// the offset built with "Certify geometry" off and not proved (#32919). `unchecked`: `f` was
+    /// built so itself, and goes in with its bound as stated. With them, the faces the record
+    /// holds as a net fitted to the offset (a crease inside the face), each with its fit's
+    /// tolerance (`solidcraft_smlib::Brep::fitted_faces`).
+    #[allow(clippy::type_complexity)]
+    pub(super) fn offset_face(r: &Brep, f: usize, d: f64, unchecked: bool) -> Result<(Brep, Vec<usize>, Vec<(usize, f64)>)> {
         let one = Parts::of(r, &[(f, false)])?.canonical()?;
-        let sheet = SmBrep::from_record(&one.brep, true).map_err(sm("offset"))?;
+        let sheet = if unchecked { SmBrep::from_record_unchecked(&one.brep, true, &[0]) } else { SmBrep::from_record(&one.brep, true) }
+            .map_err(sm("offset"))?;
         let moved = sheet.offset_sheet(d).map_err(|e| offset_refused(d, e))?;
-        if crate::validation::skipped() { moved.to_native().map_err(|e| failed(format!("SMLib offset: {e}"))) } else { checked(&moved, "offset") }
+        if !crate::validation::skipped() {
+            let check = moved.check(CheckLevel::All).map_err(sm("offset"))?;
+            if !check.is_valid() {
+                return Err(failed(format!("SMLib offset: SMLib's check refuses the result: {check}")));
+            }
+        }
+        let (record, order) = moved.to_native_ordered().map_err(|e| failed(format!("SMLib offset: {e}")))?;
+        let fast =
+            if unchecked || crate::rigor::results_may_be_unchecked() { moved.unchecked_faces(&order).map_err(sm("offset"))? } else { Vec::new() };
+        let fitted = moved.fitted_faces(&order).map_err(sm("offset"))?;
+        Ok((record, fast, fitted))
     }
 
     pub(super) fn curves(plane: &Plane, chain: &[Numbered]) -> Result<Vec<Curve>> {

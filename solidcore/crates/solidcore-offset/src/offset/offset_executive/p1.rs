@@ -1462,6 +1462,32 @@ impl OffsetExecutive {
         approximation_tol_3d: f64,
         notifications: &mut NotificationStores<'_>,
     ) -> Result<()> {
+        Self::replace_implicit_offsets_where(
+            kernel,
+            brep,
+            approximation_tol_3d,
+            Uncertifiable::Refuse,
+            notifications,
+        )
+    }
+
+    /// [`OffsetExecutive::replace_implicit_offsets`], a face whose offset has no certified
+    /// sheet handled as `uncertifiable` says (not upstream, solidcraft#32919): refused, as the
+    /// shell's and the thicken's are, or left the implicit offset it is
+    /// ([`Uncertifiable::KeepImplicit`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`OffsetExecutive::replace_implicit_offsets`]; under
+    /// [`Uncertifiable::KeepImplicit`] a face's own certificate failure only where
+    /// [`SolidError::is_unported_or_cancelled`] says so.
+    pub fn replace_implicit_offsets_where(
+        kernel: &mut Kernel,
+        brep: &mut Brep,
+        approximation_tol_3d: f64,
+        uncertifiable: Uncertifiable,
+        notifications: &mut NotificationStores<'_>,
+    ) -> Result<()> {
         // remove curve and surface portions not used by edges and faces (status
         // ignored upstream)
         shrink_geometry(kernel, brep)?;
@@ -1478,8 +1504,29 @@ impl OffsetExecutive {
             };
             // (with "Certify geometry" off the net is sampled, not proved: the shell's and the
             // thicken's sheets are its main cost)
-            let (approximation, bound) =
-                offset_sheet_surface(kernel, offset, approximation_tol_3d, kernel.uncertified())?;
+            let made =
+                offset_sheet_surface(kernel, offset, approximation_tol_3d, kernel.uncertified());
+            let (approximation, bound) = match made {
+                // a net with a full-multiplicity interior knot is left for the writer to fit, as
+                // it always has been ([`has_interior_c0_knot`])
+                Ok((net, _))
+                    if uncertifiable == Uncertifiable::KeepImplicit
+                        && has_interior_c0_knot(kernel, &net)? =>
+                {
+                    continue
+                }
+                Ok(made) => made,
+                // the face stays the exact offset it is, for its writer to stand a net in for
+                // it as it always has; a cancel, an empty tank and an unported step end the
+                // work, as they end the writer's
+                Err(e)
+                    if uncertifiable == Uncertifiable::KeepImplicit
+                        && !e.is_unported_or_cancelled() =>
+                {
+                    continue
+                }
+                Err(e) => return Err(e),
+            };
             // remember face/surface pair, with the net's bound off the exact offset
             fix.push((f, approximation, bound));
         }
@@ -4102,6 +4149,58 @@ fn defect(why: &'static str, status: i32) -> SolidError {
     Failure::new(OP, OffsetFailure::Defect { why })
         .with_status(status)
         .into_error()
+}
+
+/// What [`OffsetExecutive::replace_implicit_offsets_where`] does with a face whose offset has
+/// no certified sheet (a crease inside it, a base with no B-spline form, a net the budget does
+/// not certify). Not upstream (solidcraft#32919).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Uncertifiable {
+    /// The replacement fails with the certificate's error: the shell's and the thicken's.
+    Refuse,
+    /// The face keeps its implicit offset, exact, and the body's writer stands a net in for
+    /// it as it does for any implicit offset: a sheet or solid offset, whose faces were left
+    /// so before every offset face kept its definition, builds as it did.
+    KeepImplicit,
+}
+
+/// Whether `net`, a B-spline, has an interior knot of multiplicity its degree or more in either
+/// direction, where it is only `C0` in its parameter. A surface with no NURB has none.
+///
+/// A certified offset net with such a knot is not written as the face (the body's writer fits
+/// the offset instead; [`Uncertifiable::KeepImplicit`] leaves the face for it): there the base
+/// is only `C0` in its parameter (a revolution's circle at its quarter knots) though tangent
+/// continuous, and the net keeps the knot `C0`. Its certificate bounds the net's distance from
+/// the offset, not its normal, so the net can turn its normal at that knot, and an offset of the
+/// written face (a thicken of an offset sheet: an emboss's slab) would meet a knot it cannot
+/// prove tangent continuous and refuse the face as creased, though the face is smooth.
+///
+/// # Errors
+///
+/// Those of making the surface's NURB ([`crate::topology::brep::p3::with_nurb`]).
+pub fn has_interior_c0_knot(kernel: &Kernel, net: &Surface) -> Result<bool> {
+    let Some(part) = crate::topology::brep::p3::with_nurb(kernel, net)? else {
+        return Ok(false);
+    };
+    let Some(nurb) = part.gw_nurb() else {
+        return Ok(false);
+    };
+    let (p, q) = nurb.degrees();
+    let c0 = |knots: &[f64], deg: usize| {
+        let (Some(&lo), Some(&hi)) = (
+            knots.get(deg),
+            knots.len().checked_sub(deg + 1).and_then(|i| knots.get(i)),
+        ) else {
+            return false;
+        };
+        let interior: Vec<f64> = knots
+            .iter()
+            .copied()
+            .filter(|&x| x > lo && x < hi)
+            .collect();
+        deg > 0 && interior.chunk_by(|a, b| a == b).any(|run| run.len() >= deg)
+    };
+    Ok(c0(nurb.u_knots(), p) || c0(nurb.v_knots(), q))
 }
 
 /// The certified B-spline of the implicit offset surface `offset`: a bicubic B-spline within

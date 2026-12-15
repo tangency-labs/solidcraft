@@ -1,0 +1,1 @@
+offset: a sheet or solid offset keeps each spline face's offset as its definition, a certified net within the body's tolerance, instead of a net fitted on export; a face whose offset has no certified sheet is fitted as before and named fitted (#32919)

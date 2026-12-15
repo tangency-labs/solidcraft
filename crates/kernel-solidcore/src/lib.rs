@@ -456,6 +456,7 @@ pub use face_debug::BlendKind;
 pub use face_debug::CurveKind;
 pub use face_debug::FaceDebug;
 pub use face_debug::FaceKind;
+pub use face_debug::OffsetOf;
 pub use face_debug::SplineNet;
 pub use face_debug::face_debug;
 pub use face_debug::face_kinds;

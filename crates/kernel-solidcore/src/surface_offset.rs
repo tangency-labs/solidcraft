@@ -4,7 +4,9 @@
 //! meet within the tolerance, so neighbouring faces moved to the same place along their shared
 //! edge (meeting smoothly) keep sharing it, and across a sharp edge they come apart. Faces that
 //! close up make a solid. An offset SMLib cannot make (one that would fold a face over) is its
-//! error, never a fitted surface.
+//! error. A spline face's offset is a certified net that keeps the offset as its definition (base,
+//! distance, bound); one with no certified sheet (a crease inside the face) is a net fitted to it,
+//! as every offset face was before #32919, and the body names it ([`Body::fitted_faces`]).
 
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -167,3 +169,7 @@ mod tests {
         assert_eq!(edges(&out), 3, "the offset closes on its seam");
     }
 }
+
+#[cfg(test)]
+#[path = "surface_offset_definition_tests.rs"]
+mod definition_tests;

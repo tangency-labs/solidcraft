@@ -904,6 +904,12 @@ impl Body {
         Vec::new()
     }
 
+    /// The faces held as a net fitted to a surface the kernel could not keep: the stub fits none.
+    #[must_use]
+    pub fn fitted_faces(&self) -> Vec<(usize, f64)> {
+        Vec::new()
+    }
+
     /// Whether the forward ray from `origin` along `dir` meets its box: true where no box is
     /// known, as in the solidcore build, so a cull never skips it.
     #[must_use]
@@ -1689,6 +1695,12 @@ impl Body {
     /// The same body: the stub checks no faces, so it keeps no list of faces to skip.
     #[must_use]
     pub fn with_unchecked_faces(self, _faces: Vec<usize>) -> Body {
+        self
+    }
+
+    /// The same body: the stub fits no faces, so it keeps no list of them.
+    #[must_use]
+    pub fn with_fitted_faces(self, _faces: Vec<(usize, f64)>) -> Body {
         self
     }
 

@@ -118,7 +118,34 @@ impl crate::Body {
         if faces == self.placing.fast {
             return self;
         }
-        crate::Body { placing: std::sync::Arc::new(crate::body::Placing::unchecked(faces)), ..self }
+        let fitted = self.placing.fitted.clone();
+        crate::Body { placing: std::sync::Arc::new(crate::body::Placing::marked(faces, fitted)), ..self }
+    }
+
+    /// The faces (indices in the body's face order, sorted) its record holds as a net fitted to a
+    /// surface the kernel could not keep, each with the tolerance the net is fitted to, checked at
+    /// samples, not proved: an offset face whose offset has no certified sheet (a crease inside its
+    /// base, #32919). Every other face of an offset keeps its offset as its definition. Empty for a
+    /// body no offset made so.
+    #[must_use]
+    pub fn fitted_faces(&self) -> Vec<(usize, f64)> {
+        self.placing.fitted.clone()
+    }
+
+    /// This body with `faces` (record face indices, each with its fit's tolerance) fitted, as the
+    /// kernel reported them when it made the body: what a saved model gives back with the body's
+    /// record. A face past the body's or a tolerance not positive and finite is left out.
+    #[must_use]
+    pub fn with_fitted_faces(self, mut faces: Vec<(usize, f64)>) -> crate::Body {
+        let count = self.face_count();
+        faces.retain(|&(f, tol)| f < count && tol.is_finite() && tol > 0.0);
+        faces.sort_unstable_by_key(|&(f, _)| f);
+        faces.dedup_by_key(|&mut (f, _)| f);
+        if faces == self.placing.fitted {
+            return self;
+        }
+        let fast = self.placing.fast.clone();
+        crate::Body { placing: std::sync::Arc::new(crate::body::Placing::marked(fast, faces)), ..self }
     }
 
     /// The body's SMLib form made from its record, its unchecked faces taken as built.

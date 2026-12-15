@@ -90,12 +90,18 @@ pub(crate) struct Placing {
     /// faces. Handed to the kernel whenever the record goes in again, so the kernel takes those
     /// faces as built and never refuses them for want of a proof.
     pub(crate) fast: Vec<usize>,
+    /// The faces (indices in the record's face order, sorted) the record holds as a net fitted
+    /// to a surface it could not keep, each with the tolerance the net is fitted to, checked at
+    /// samples, not proved ([`Body::fitted_faces`]): an offset face whose offset has no certified
+    /// sheet (a crease inside its base, #32919). Kept here for the reason `fast` is.
+    pub(crate) fitted: Vec<(usize, f64)>,
 }
 
 impl Placing {
-    /// A record's placing, nothing worked out yet, its faces `fast` unchecked.
-    pub(crate) fn unchecked(fast: Vec<usize>) -> Placing {
-        Placing { fast, ..Placing::default() }
+    /// A record's placing, nothing worked out yet, its faces `fast` unchecked and `fitted`
+    /// fitted.
+    pub(crate) fn marked(fast: Vec<usize>, fitted: Vec<(usize, f64)>) -> Placing {
+        Placing { fast, fitted, ..Placing::default() }
     }
 }
 

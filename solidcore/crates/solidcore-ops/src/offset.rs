@@ -28,10 +28,11 @@ use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
 use solidcore::offset::draft::{draft_surface, refuse_closing_wall, Draft, DraftRefusal};
 use solidcore::offset::offset_executive::by_shell::offset_by_shell;
+use solidcore::offset::offset_executive::certified_sheets::replace_implicit_offsets_simple;
 use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
 };
-use solidcore::offset::offset_executive::p1::certified_offset_surface;
+use solidcore::offset::offset_executive::p1::{certified_offset_surface, Uncertifiable};
 use solidcore::offset::offset_executive::p2::{
     local_operation_simple, offset_brep_simple, shell_brep_simple, OffsetOptions, ShellOptions,
 };
@@ -1015,7 +1016,10 @@ pub fn offset_sheet_with(body: &Body, distance: f64, contract: Contract) -> Resu
     }
     with_body_proof("SmApiOffsetBrepFull", body, |k, b, proof, kept| {
         let expect = Expect::under(k, b, proof, contract)?;
-        match offset_brep_simple(k, b, offset_options(distance)) {
+        let tolerance = b.tolerance();
+        match offset_brep_simple(k, b, offset_options(distance))
+            .and_then(|made| certified_sheets(k, made, tolerance))
+        {
             Ok(made) => match contract {
                 Contract::Proved => replace_keeping(k, b, made, expect, kept),
                 Contract::Closed => replace_closed(k, b, made, expect),
@@ -1045,8 +1049,8 @@ fn sheet_status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>
 /// shrunk): the convex edges extended until the moved faces meet, or (`round`) rounded with
 /// `distance` as the radius, which leaves every point of the result's surface `distance` from
 /// the body's (`SmApiOffsetBrepFull` with the results merged). A solid gives a closed manifold solid
-/// (the plain call's contract, [`finish_closed`]: its faces are offset surfaces, as
-/// [`thicken`]'s are).
+/// (the plain call's contract, [`finish_closed`]: a face with no certified sheet stays an offset
+/// surface). Each spline face's offset is its certified sheet, keeping its definition (#32919).
 ///
 /// # Errors
 /// [`Error::Argument`] for a distance not finite, zero or past 1e6, or a body that is not a
@@ -1063,6 +1067,7 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
             extend_convex_edges: !round,
             ..offset_options(distance)
         };
+        let tolerance = b.tolerance();
         let made = match torus_grown_past_its_hole(k, b, distance) {
             Ok(Some(made)) => Ok(made),
             Ok(None) => match offset_by_shell(k, b, options) {
@@ -1072,11 +1077,25 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
             },
             Err(e) => Err(e),
         };
-        match made {
+        match made.and_then(|made| certified_sheets(k, made, tolerance)) {
             Ok(made) => replace_closed(k, b, made, Expect::SOLID),
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
+}
+
+/// `made`, an offset's result, with each face the executive left on an implicit offset surface
+/// given its certified sheet within `tolerance` (the input body's), which keeps the face's
+/// definition: its base, distance and bound (solidcraft#32919, as the shell's and the closed
+/// thicken's faces are; `replace_implicit_offsets_simple`). A face with no certified sheet (a
+/// crease inside it) stays the exact implicit offset it is, which the body's writer fits as
+/// it always has, so nothing that built before is refused.
+///
+/// # Errors
+/// A cancel, an empty fuel tank and an unported step; those of replacing a face's surface.
+fn certified_sheets(k: &mut Kernel, mut made: Brep, tolerance: f64) -> solidcore::Result<Brep> {
+    replace_implicit_offsets_simple(k, &mut made, tolerance, Uncertifiable::KeepImplicit)?;
+    Ok(made)
 }
 
 /// The largest draft angle a draft takes, radians, not included (SolidCraft's: a turn short of
