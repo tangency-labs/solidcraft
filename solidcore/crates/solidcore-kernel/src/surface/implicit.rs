@@ -3542,6 +3542,11 @@ impl AnalyticSupport {
             Ok(surface) if implicit_ok && evaluates_as(k, surface, &form)? => {
                 return Ok(surface.clone());
             }
+            Ok(surface) if implicit_ok => {
+                if let Some(reknotted) = proved_with_form_knots(k, surface.clone(), &form)? {
+                    return Ok(reknotted);
+                }
+            }
             Err(e) if e.is_unported_or_cancelled() => return surface,
             _ => {}
         }
@@ -3623,6 +3628,11 @@ impl AnalyticSupport {
         let surface = self.on_form(k, form, Reading::Recognised);
         match &surface {
             Ok(surface) if evaluates_as(k, surface, form)? => return Ok(surface.clone()),
+            Ok(surface) => {
+                if let Some(reknotted) = proved_with_form_knots(k, surface.clone(), form)? {
+                    return Ok(reknotted);
+                }
+            }
             Err(e) if e.is_unported_or_cancelled() => return surface,
             _ => {}
         }
@@ -3642,18 +3652,7 @@ impl AnalyticSupport {
         }
         match self.on_form(k, form, Reading::AboutAxis) {
             Ok(about) if evaluates_as(k, &about, form)? => Ok(Some(about)),
-            // knots the canonical ones to rounding are kept canonical (`exact_form_converter`);
-            // where those do not prove the form, its own knots are tried (#25712)
-            Ok(mut about) => {
-                if let SurfaceKind::Cone(c) = about.kind_mut() {
-                    match exact_form_converter(c, form, true) {
-                        Ok(true) if evaluates_as(k, &about, form)? => return Ok(Some(about)),
-                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                        _ => {}
-                    }
-                }
-                Ok(None)
-            }
+            Ok(about) => proved_with_form_knots(k, about, form),
             Err(e) if e.is_unported_or_cancelled() => Err(e),
             Err(_) => Ok(None),
         }
@@ -4100,6 +4099,32 @@ fn own_converter(k: &Kernel, c: &mut Cone, form: &BSplineSurface) -> Result<()> 
     Ok(())
 }
 
+/// Not upstream (#25712, solidcraft#32347 follow-up): `surface`, a reading of a cylinder or
+/// cone off `form` whose canonical polar knots do not prove the form ([`evaluates_as`]), with
+/// the form's own sweep knots instead, when those prove it. `exact_form_converter` keeps
+/// knots that are the canonical ones to `are_same`; a form whose knots lie between that and
+/// what [`evaluates_as`] allows (a B-spline cylinder written to 12 digits) is proved here by
+/// its own knots, as every reading took them before. `None` for another kind of surface, or
+/// when the form's knots do not prove it either.
+///
+/// # Errors
+///
+/// Those of [`exact_form_converter`] and [`evaluates_as`].
+fn proved_with_form_knots(
+    k: &Kernel,
+    mut surface: Surface,
+    form: &BSplineSurface,
+) -> Result<Option<Surface>> {
+    let SurfaceKind::Cone(c) = surface.kind_mut() else {
+        return Ok(None);
+    };
+    match exact_form_converter(c, form, true) {
+        Ok(true) if evaluates_as(k, &surface, form)? => Ok(Some(surface)),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        _ => Ok(None),
+    }
+}
+
 /// Keep a cylinder or cone's exact canonical polar circle (its control points, weights, frame,
 /// angles and exact-conversion flags), updating only its knot vector (the polar circle's NURB,
 /// its own polar converter and `c.rev.polar.natural_knots`) to the retained form's clamped
@@ -4137,8 +4162,8 @@ fn exact_form_converter(c: &mut Cone, form: &BSplineSurface, rounding_too: bool)
     // them by a unit in the last place on every cylinder a screw sweep makes (knots of arc
     // length 400 to 2200 apart by 1e-13 to 9e-13), which changed where a later boolean split
     // its proto edges: a box screwed inside a rod a hundred times larger was refused.
-    // `AnalyticSupport::proved_about_axis` passes `rounding_too` when the canonical knots do
-    // not prove the form (#25712).
+    // `proved_with_form_knots` passes `rounding_too` when the canonical knots do not prove the
+    // form (#25712), for both readings.
     if knots.len() != c.rev.polar.natural_knots.len()
         || knots == c.rev.polar.natural_knots
         || (!rounding_too
@@ -8006,5 +8031,76 @@ mod tests {
             turned.build(&k, form).is_err(),
             "turned frame must still be refused"
         );
+    }
+
+    /// The band between `are_same` and `evaluates_as` (solidcraft#32347 follow-up): a cylinder
+    /// of radius 1000 whose form's interior sweep knots (arc lengths 1571 to 4712) are moved by
+    /// 1e-10, inside `are_same`'s `EFF_ZERO * (1 + |knot|)` (about 2e-9) but past the rounding
+    /// `evaluates_as` allows. Kept canonical, the knots do not prove the form; both readings
+    /// then take the form's own knots (`proved_with_form_knots`), so `build` and `place_on`
+    /// give back the support, valid.
+    #[test]
+    fn cylinder_knots_between_are_same_and_evaluates_as_build_with_the_forms_knots() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        let k = Kernel::default();
+        let (origin, x, y) = (
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let radius = 1000.0_f64;
+        let mut cyl =
+            Cone::new_cylinder_bounded(origin, x, y, radius, 0.0, 360.0, 10.0, false, false, false);
+        cyl.make_nurb(&k).unwrap();
+        let nurb = cyl.rev.base().gw_nurb().unwrap();
+        let (u_deg, v_deg) = nurb.degrees();
+        let canonical = nurb.u_knots().to_vec();
+        let mut u_knots = canonical.clone();
+        for (idx, shift) in [(3, -1.0e-10), (4, -1.0e-10), (5, 1.0e-10), (6, 1.0e-10)] {
+            u_knots[idx] += shift;
+        }
+        assert!(
+            canonical
+                .iter()
+                .zip(&u_knots)
+                .all(|(&a, &b)| crate::geom::tol::are_same(a, b)),
+            "the moved knots are the canonical ones to are_same"
+        );
+        let moved = NurbSurface::new(
+            nurb.cpts().clone(),
+            u_deg,
+            v_deg,
+            u_knots,
+            nurb.v_knots().to_vec(),
+        )
+        .unwrap();
+        let form = BSplineSurface::from_nurb(moved, false);
+        let support = AnalyticSupport::Cylinder {
+            placement: Axis2Placement::new(origin, x, y),
+            radius,
+        };
+        let kept = support.on_form(&k, &form, Reading::Recognised).unwrap();
+        assert!(
+            !evaluates_as(&k, &kept, &form).unwrap(),
+            "with the canonical knots kept the form is not proved: the band is real"
+        );
+
+        for (how, built) in [
+            ("build", support.build(&k, form.copy()).unwrap()),
+            ("place_on", support.place_on(&k, &form).unwrap()),
+        ] {
+            assert_eq!(AnalyticSupport::of(&built), Some(support), "{how}");
+            assert!(
+                evaluates_as(&k, &built, &form).unwrap(),
+                "{how} evaluates as the form"
+            );
+            let mut report = AssertArray::new();
+            let valid = built
+                .assert_valid(&k, Some(&mut report), 2, ObjectKey(1))
+                .unwrap();
+            assert!(valid, "{how}: assert_valid failed: {report:?}");
+        }
     }
 }
