@@ -6017,7 +6017,7 @@ fn flat_pattern_dimensions_refuse_what_the_flat_has_not() {
     assert_eq!(far["status"], "ok", "{far}");
     // A record saved by hand with a direction longer than a unit, or a place not finite, is refused.
     use solidcraft_doc::drawing::flat_ref::FlatRef;
-    for bad in [FlatRef::Edge { at: [0.0, 0.0], away: [5.0, 0.0] }, FlatRef::Hole { at: [f64::INFINITY, 0.0] }] {
+    for bad in [FlatRef::Edge { at: [0.0, 0.0], away: [5.0, 0.0] }, FlatRef::Hole { apart: None, at: [f64::INFINITY, 0.0] }] {
         let mut d = (**s.drawing("test").unwrap()).clone();
         let at = d.dimensions.len() - 1;
         Arc::make_mut(&mut d.dimensions[at]).kind =

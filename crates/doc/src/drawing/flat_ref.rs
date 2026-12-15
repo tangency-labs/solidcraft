@@ -4,10 +4,13 @@
 //! lay and which way it faced: it is found again as the nearest one of its kind that faces the
 //! same way, within [`REACH_THICKNESSES`] of where it was. An edge or a corner that is the only one
 //! facing its way is found however far it moved, so a dimension follows a flange's free edge when
-//! the flange gets taller. A dimension is lost when the flat has no such place, and ambiguous when
-//! two are as near, or when the nearest of several facing the same way is beyond the reach: it
-//! never quietly measures another place. Coordinates are the flat's own,
-//! as `sheet.flat_pattern` reports them, before the view's quarter turn.
+//! the flange gets taller. A bend line or a cut-out also saves how far its nearest neighbour of its
+//! kind was, and is followed only less than half that far, so a removed one is never taken for the
+//! next of a row or of a close pair. A dimension is lost when the flat has no such place, and
+//! ambiguous when two are as near, when the nearest of several facing the same way is beyond the
+//! reach, or when a bend line or cut-out is half way to a neighbour or more: it never quietly
+//! measures another place. Coordinates are the flat's own, as `sheet.flat_pattern` reports them,
+//! before the view's quarter turn.
 
 use cad_geom::loop_lines::{LoopCorner, StraightRun, circle_marks, facing, foot, loop_circle, parallel, same_way, straight_runs};
 use cad_geom::vec_geom::reading_way;
@@ -27,13 +30,24 @@ pub enum FlatRef {
     /// A straight edge of the flat's outline or of a cut-out that isn't round: a point on it, and
     /// its unit normal pointing away from the material.
     Edge { at: [f64; 2], away: [f64; 2] },
-    /// A bend line: a point on it, and its unit direction (either way along it).
-    Bend { at: [f64; 2], along: [f64; 2] },
+    /// A bend line: a point on it, and its unit direction (either way along it). `apart`: how far
+    /// the nearest other bend line along the same way was when it was saved, if there was one.
+    Bend {
+        at: [f64; 2],
+        along: [f64; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        apart: Option<f64>,
+    },
     /// Where two straight edges meet at an angle: the point, and each edge's normal away from the
     /// material, in the outline's order.
     Corner { at: [f64; 2], away: [[f64; 2]; 2] },
-    /// A round cut-out: its centre.
-    Hole { at: [f64; 2] },
+    /// A round cut-out: its centre. `apart`: how far the nearest other round cut-out's centre was
+    /// when it was saved, if there was one.
+    Hole {
+        at: [f64; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        apart: Option<f64>,
+    },
 }
 
 /// What a [`FlatRef`] is on the flat as it is now.
@@ -83,23 +97,36 @@ impl FlatRef {
     /// Where it was saved.
     pub fn at(&self) -> [f64; 2] {
         match self {
-            FlatRef::Edge { at, .. } | FlatRef::Bend { at, .. } | FlatRef::Corner { at, .. } | FlatRef::Hole { at } => *at,
+            FlatRef::Edge { at, .. } | FlatRef::Bend { at, .. } | FlatRef::Corner { at, .. } | FlatRef::Hole { at, .. } => *at,
         }
     }
 
-    /// A saved reference's rules: finite coordinates of at most [`MAX_REAL`], and directions of
-    /// at most 1 a component.
+    /// How far its nearest neighbour of its kind was when it was saved: a bend line's or a round
+    /// cut-out's, when it had one.
+    pub fn apart(&self) -> Option<f64> {
+        match self {
+            FlatRef::Bend { apart, .. } | FlatRef::Hole { apart, .. } => *apart,
+            FlatRef::Edge { .. } | FlatRef::Corner { .. } => None,
+        }
+    }
+
+    /// A saved reference's rules: finite coordinates of at most [`MAX_REAL`], directions of at most
+    /// 1 a component, and a neighbour's distance positive and at most [`MAX_REAL`].
     pub fn check(&self) -> Result<()> {
         let real = |v: [f64; 2]| v.iter().all(|c| c.is_finite() && c.abs() <= MAX_REAL);
         let unit = |v: [f64; 2]| v.iter().all(|c| c.is_finite() && c.abs() <= 1.0);
+        let apart = self.apart().is_none_or(|d| d.is_finite() && d > 0.0 && d <= MAX_REAL);
         let ok = real(self.at())
+            && apart
             && match self {
                 FlatRef::Edge { away, .. } => unit(*away),
                 FlatRef::Bend { along, .. } => unit(*along),
                 FlatRef::Corner { away, .. } => away.iter().all(|v| unit(*v)),
                 FlatRef::Hole { .. } => true,
             };
-        require(ok, || format!("its flat pattern {} is finite, its directions at most 1 a component", self.kind().name()))
+        require(ok, || {
+            format!("its flat pattern {} is finite, its directions at most 1 a component, its neighbour's distance positive", self.kind().name())
+        })
     }
 }
 
@@ -128,7 +155,9 @@ pub struct FlatFeatures {
 
 /// How far, in sheet thicknesses, a bend line or a round cut-out may lie from where a reference
 /// saved it and still be found as the one it names. A change of K-factor, bend radius or thickness
-/// moves them by less than a thickness; a removed one is then lost, never taken for another.
+/// moves them by less than a thickness; a removed one is then lost, never taken for another. Nor
+/// may one have moved half the way to its nearest neighbour, as it was when saved or as it is now
+/// ([`clearly_one`]): past that a removed one's neighbour could be taken for it, so it is ambiguous.
 /// An edge or a corner has no such reach while it is the only one facing its way (a taller flange
 /// moves its free edge as far as it grows); with others facing that way, one beyond the reach is
 /// ambiguous ([`followed`]).
@@ -139,14 +168,35 @@ pub const REACH_THICKNESSES: f64 = 5.0;
 const TIE: f64 = 1e-6;
 
 /// The one of `found` nearest, within `reach`: lost when none is, ambiguous when two tie.
-fn one<T: Copy>(mut found: Vec<(f64, T)>, reach: f64, lost: impl FnOnce() -> Status) -> std::result::Result<T, Status> {
+fn one<T: Copy>(found: Vec<(f64, T)>, reach: f64, lost: impl FnOnce() -> Status) -> std::result::Result<T, Status> {
+    nearest_within(found, reach, lost).map(|(_, place)| place)
+}
+
+/// [`one`], with how far it is.
+fn nearest_within<T: Copy>(mut found: Vec<(f64, T)>, reach: f64, lost: impl FnOnce() -> Status) -> std::result::Result<(f64, T), Status> {
     found.retain(|(d, _)| *d <= reach);
     found.sort_by(|p, q| p.0.total_cmp(&q.0));
     match found.as_slice() {
         [] => Err(lost()),
         [first, second, ..] if second.0 - first.0 <= TIE => Err(Status::Ambiguous(Vec::new())),
-        [first, ..] => Ok(first.1),
+        [first, ..] => Ok(*first),
     }
+}
+
+/// The bend line or cut-out of `found` a reference names: the nearest within `reach` ([`one`]), and
+/// only while it lies less than half way to its nearest neighbour, both the one the reference saved
+/// (`apart`) and the found place's own now (`gap`). Further, a removed place's neighbour, a hole of a
+/// row or one of a pair of close bends, could be the one found, so it is ambiguous, never taken.
+fn clearly_one<T: Copy>(
+    found: Vec<(f64, T)>,
+    reach: f64,
+    apart: Option<f64>,
+    gap: impl Fn(T) -> Option<f64>,
+    lost: impl FnOnce() -> Status,
+) -> std::result::Result<T, Status> {
+    let (moved, place) = nearest_within(found, reach, lost)?;
+    let half_way = [apart, gap(place)].into_iter().flatten().map(|d| d / 2.0).fold(f64::INFINITY, f64::min);
+    if moved < half_way { Ok(place) } else { Err(Status::Ambiguous(Vec::new())) }
 }
 
 /// The edge or corner of `found` (all facing the saved way) that a reference names: the only one,
@@ -197,10 +247,11 @@ impl FlatFeatures {
                 let found = self.edges.iter().filter(|e| same_way(e.away, v(*away))).map(|e| (to_line([e.a, e.b]), FlatPlace::Line([e.a, e.b])));
                 followed(found.collect(), self.reach(), lost("straight edge facing that way"))
             }
-            FlatRef::Bend { along, .. } => {
+            FlatRef::Bend { along, apart, .. } => {
                 let way = [Vec2::ZERO, v(*along)];
-                let found = self.bends.iter().filter(|(_, b)| parallel(*b, way)).map(|(_, b)| (to_line(*b), FlatPlace::Line(*b)));
-                one(found.collect(), self.reach(), lost("bend line there"))
+                let found = self.bends.iter().filter(|(_, b)| parallel(*b, way)).map(|(_, b)| (to_line(*b), *b));
+                let gap = |line: [Vec2; 2]| self.bend_gap(line);
+                clearly_one(found.collect(), self.reach(), *apart, gap, lost("bend line there")).map(FlatPlace::Line)
             }
             FlatRef::Corner { away, .. } => {
                 let found = self.corners.iter().filter(|c| same_way(c.away[0], v(away[0])) && same_way(c.away[1], v(away[1])));
@@ -215,12 +266,34 @@ impl FlatFeatures {
     }
 
     /// The round cut-out `r` names, as its centre and radius: the nearest one to where it was, within
-    /// [`REACH_THICKNESSES`]. Unmeasurable for a reference that isn't a hole.
+    /// [`REACH_THICKNESSES`] and less than half way to its neighbour ([`clearly_one`]). Unmeasurable
+    /// for a reference that isn't a hole.
     pub fn hole(&self, r: &FlatRef) -> std::result::Result<(Vec2, f64), Status> {
-        let FlatRef::Hole { at } = r else { return Err(Status::Unmeasurable(format!("a flat pattern {} isn't round", r.kind().name()))) };
+        let FlatRef::Hole { at, apart } = r else {
+            return Err(Status::Unmeasurable(format!("a flat pattern {} isn't round", r.kind().name())));
+        };
         let at = v(*at);
         let found = self.holes.iter().map(|(c, radius)| (c.dist(at), (*c, *radius))).collect();
-        one(found, self.reach(), || Status::lost("the flat pattern has no round cut-out there now"))
+        let gap = |(centre, _): (Vec2, f64)| self.hole_gap(centre);
+        clearly_one(found, self.reach(), *apart, gap, || Status::lost("the flat pattern has no round cut-out there now"))
+    }
+
+    /// How far the nearest other round cut-out's centre is from `centre`.
+    fn hole_gap(&self, centre: Vec2) -> Option<f64> {
+        self.holes.iter().map(|(c, _)| c.dist(centre)).filter(|d| *d > TIE).min_by(f64::total_cmp)
+    }
+
+    /// How far the nearest other bend line along the same way is from `line`'s middle.
+    fn bend_gap(&self, line: [Vec2; 2]) -> Option<f64> {
+        let middle = line[0].lerp(line[1], 0.5);
+        let others = self.bends.iter().filter(|(_, b)| parallel(*b, line));
+        others.map(|(_, b)| Seg2::Line { a: b[0], b: b[1] }.distance_to(middle)).filter(|d| *d > TIE).min_by(f64::total_cmp)
+    }
+
+    /// A bend line named by its middle, its way and how far its nearest neighbour is; `None` for
+    /// one with no length.
+    fn bend_ref(&self, [s, e]: [Vec2; 2]) -> Option<FlatRef> {
+        Some(FlatRef::Bend { at: a(s.lerp(e, 0.5)), along: a(reading_way(s, e)?), apart: self.bend_gap([s, e]) })
     }
 
     /// How far a bend line or a cut-out may have moved: [`REACH_THICKNESSES`] of the sheet.
@@ -236,26 +309,26 @@ impl FlatFeatures {
             out.extend(self.edges.iter().map(|e| (FlatRef::Edge { at: a(e.a.lerp(e.b, 0.5)), away: a(e.away) }, FlatShape::Line([e.a, e.b]))));
         }
         if kinds.contains(&FlatKind::Bend) {
-            out.extend(self.bends.iter().filter_map(|(_, line)| Some((bend_ref(*line)?, FlatShape::Line(*line)))));
+            out.extend(self.bends.iter().filter_map(|(_, line)| Some((self.bend_ref(*line)?, FlatShape::Line(*line)))));
         }
         if kinds.contains(&FlatKind::Corner) {
             out.extend(self.corners.iter().map(|c| (FlatRef::Corner { at: a(c.at), away: [a(c.away[0]), a(c.away[1])] }, FlatShape::Point(c.at))));
         }
         if kinds.contains(&FlatKind::Hole) {
-            out.extend(self.holes.iter().map(|(c, r)| (FlatRef::Hole { at: a(*c) }, FlatShape::Circle(*c, *r))));
+            out.extend(self.holes.iter().map(|(c, r)| (FlatRef::Hole { at: a(*c), apart: self.hole_gap(*c) }, FlatShape::Circle(*c, *r))));
         }
         out
     }
 
     /// Bend `number` of the bend table, named as a [`FlatRef`].
     pub fn bend(&self, number: usize) -> Option<FlatRef> {
-        self.bends.iter().find(|(n, _)| *n == number).and_then(|(_, line)| bend_ref(*line))
+        self.bends.iter().find(|(n, _)| *n == number).and_then(|(_, line)| self.bend_ref(*line))
     }
 
     /// The round cut-out whose centre is nearest `p`, named as a [`FlatRef`].
     pub fn hole_at(&self, p: Vec2) -> Option<FlatRef> {
         let nearest = self.holes.iter().min_by(|x, y| x.0.dist(p).total_cmp(&y.0.dist(p)));
-        nearest.map(|(c, _)| FlatRef::Hole { at: a(*c) })
+        nearest.map(|(c, _)| FlatRef::Hole { at: a(*c), apart: self.hole_gap(*c) })
     }
 
     /// The place of one of `kinds` nearest `p`, within `reach` ([`FlatShape::gap_to`]), the first
@@ -284,11 +357,6 @@ impl FlatShape {
             FlatShape::Point(q) => q.dist(p),
         }
     }
-}
-
-/// A bend line named by its middle and its way; `None` for one with no length.
-fn bend_ref([s, e]: [Vec2; 2]) -> Option<FlatRef> {
-    Some(FlatRef::Bend { at: a(s.lerp(e, 0.5)), along: a(reading_way(s, e)?) })
 }
 
 /// The two points a distance between `a` and `b` is measured between: a point to a point, a
@@ -344,10 +412,10 @@ mod tests {
     #[test]
     fn a_bend_or_a_hole_is_lost_beyond_its_reach() {
         let f = flat();
-        assert!(f.find(&FlatRef::Bend { at: [50.0, 29.0], along: [1.0, 0.0] }).is_ok());
-        assert!(matches!(f.find(&FlatRef::Bend { at: [50.0, 31.0], along: [-1.0, 0.0] }), Err(Status::Lost(..))));
-        assert_eq!(f.hole(&FlatRef::Hole { at: [39.0, 35.0] }), Ok((Vec2::new(30.0, 35.0), 5.0)));
-        assert!(matches!(f.hole(&FlatRef::Hole { at: [50.0, 46.0] }), Err(Status::Lost(..))));
+        assert!(f.find(&FlatRef::Bend { at: [50.0, 29.0], along: [1.0, 0.0], apart: None }).is_ok());
+        assert!(matches!(f.find(&FlatRef::Bend { at: [50.0, 31.0], along: [-1.0, 0.0], apart: None }), Err(Status::Lost(..))));
+        assert_eq!(f.hole(&FlatRef::Hole { at: [39.0, 35.0], apart: None }), Ok((Vec2::new(30.0, 35.0), 5.0)));
+        assert!(matches!(f.hole(&FlatRef::Hole { at: [50.0, 46.0], apart: None }), Err(Status::Lost(..))));
     }
 
     /// A stepped outline, the review's case: two edges face +y, at y = 40 (x 50 to 100) and y = 60
@@ -376,6 +444,51 @@ mod tests {
     fn a_place_between_two_is_ambiguous() {
         let mut f = flat();
         f.thickness = 20.0;
-        assert_eq!(f.hole(&FlatRef::Hole { at: [50.0, 35.0] }), Err(Status::Ambiguous(Vec::new())));
+        assert_eq!(f.hole(&FlatRef::Hole { at: [50.0, 35.0], apart: None }), Err(Status::Ambiguous(Vec::new())));
+    }
+
+    /// A 2 mm flat (reach 10 mm) with a row of Ø4 cut-outs at an 8 mm pitch, from x = 10.
+    fn perforated(first: f64, count: usize) -> FlatFeatures {
+        let holes = (0..count).map(|k| (Vec2::new(first + 8.0 * k as f64, 35.0), 2.0)).collect();
+        FlatFeatures { holes, thickness: 2.0, ..FlatFeatures::default() }
+    }
+
+    /// The end cut-out of a row at an 8 mm pitch, removed: its neighbour is 8 mm away, inside the
+    /// 10 mm reach and nearer than the next (16 mm), but it is half the row's pitch or more away, so
+    /// the dimension reads ambiguous and never measures the neighbour. Saved before the pitch was
+    /// known (`apart` none), the neighbour's own spacing says the same. The whole row moved 3 mm
+    /// (a flange made taller) is followed.
+    #[test]
+    fn a_removed_hole_of_a_row_is_never_taken_for_its_neighbour() {
+        let row = perforated(10.0, 4);
+        let end = row.hole_at(Vec2::new(10.0, 35.0)).unwrap();
+        assert_eq!(end, FlatRef::Hole { at: [10.0, 35.0], apart: Some(8.0) });
+        let without_it = perforated(18.0, 3);
+        assert_eq!(without_it.hole(&end), Err(Status::Ambiguous(Vec::new())));
+        assert_eq!(without_it.hole(&FlatRef::Hole { at: [10.0, 35.0], apart: None }), Err(Status::Ambiguous(Vec::new())));
+        assert_eq!(perforated(13.0, 4).hole(&end), Ok((Vec2::new(13.0, 35.0), 2.0)));
+    }
+
+    /// Two bend lines 6 mm apart (a jog) on a 2 mm flat: with one removed, the other is within the
+    /// 10 mm reach but as far as the pair's spacing, so the dimension on the removed one is ambiguous,
+    /// never the other's. Both moved 1 mm, each is followed.
+    #[test]
+    fn a_removed_bend_of_a_close_pair_is_never_taken_for_the_other() {
+        let line = |y: f64| [Vec2::new(0.0, y), Vec2::new(100.0, y)];
+        let bends = |ys: &[f64]| FlatFeatures { bends: ys.iter().enumerate().map(|(n, y)| (n + 1, line(*y))).collect(), thickness: 2.0, ..FlatFeatures::default() };
+        let pair = bends(&[20.0, 26.0]);
+        let second = pair.bend(2).unwrap();
+        assert_eq!(second.apart(), Some(6.0));
+        assert_eq!(bends(&[20.0]).find(&second), Err(Status::Ambiguous(Vec::new())));
+        assert_eq!(bends(&[21.0, 27.0]).find(&second), Ok(FlatPlace::Line(line(27.0))));
+    }
+
+    /// A saved neighbour's distance must be a positive real number.
+    #[test]
+    fn a_saved_neighbours_distance_is_checked() {
+        for apart in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(FlatRef::Hole { at: [0.0, 0.0], apart: Some(apart) }.check().is_err(), "{apart}");
+        }
+        assert!(FlatRef::Bend { at: [0.0, 0.0], along: [1.0, 0.0], apart: Some(6.0) }.check().is_ok());
     }
 }
