@@ -3597,6 +3597,13 @@ pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     let broken = newly_broken_in_history_with_left_out(&s.doc, &s.model, &next, &after, true);
     // `allow_errors`: made anyway, with what it broke said (#5962).
     let allow = allow_errors(p, cmd)?;
+    // A feature put ahead of one it uses, which the build alone may not show (#9622).
+    let ahead = ahead_of_what_they_use(&s.doc, &next);
+    if broken.is_empty() && !ahead.is_empty() && !allow {
+        return Err(bad(cmd, ahead_refusal(&format!("moving {name} to position {to}"), &ahead)));
+    }
+    // A move the build check refuses keeps its message: the features now ahead of what they use
+    // are added only to what a move made with `allow_errors` reports.
     if !broken.is_empty() && !allow {
         // The moved feature itself failing: say why, and only when it moved earlier suggest that
         // it now comes before something it uses, such as an extrude ahead of its sketch (#12140).
@@ -3612,6 +3619,7 @@ pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
         let list: Vec<String> = broken.iter().map(|(n, e)| format!("{n} ({e})")).collect();
         return Err(bad(cmd, format!("moving {name} there breaks {}", list.join("; "))));
     }
+    let broken = with_ahead(broken, &ahead);
     let marker = next.marker;
     place_marker(s, &mut next, &[id], active, cmd)?;
     // Never report a move that didn't happen (#12140): the reply gives where the feature is now.
@@ -3749,11 +3757,87 @@ fn reorder_features(
     let mut after = s.model.clone();
     after.evaluate(&next);
     let broken = if unchanged { Vec::new() } else { newly_broken_in_history_with_left_out(&s.doc, &s.model, &next, &after, true) };
+    // A feature put ahead of one it uses, which the build alone may not show (#9622).
+    let ahead = if unchanged { Vec::new() } else { ahead_of_what_they_use(&s.doc, &next) };
+    if broken.is_empty() && !ahead.is_empty() && !allow_errors {
+        return Err(bad(cmd, ahead_refusal("moving the selected features there", &ahead)));
+    }
+    // A move the build check refuses keeps its message; `allow_errors` reports both kinds.
     if !broken.is_empty() && !allow_errors {
         let list: Vec<String> = broken.iter().map(|(name, error)| format!("{name} ({error})")).collect();
         return Err(bad(cmd, format!("moving the selected features there breaks {}", list.join("; "))));
     }
+    let broken = with_ahead(broken, &ahead);
     Ok((next, ordered, broken, Some(after)))
+}
+
+/// The features a reorder from `before` to `after` puts ahead of features they use, each with the
+/// names of those it would come before: a pattern or mirror ahead of a feature it copies, a feature
+/// ahead of its sketch, a plane ahead of the plane it is built on, a Move ahead of a construction it
+/// carries or leaves. It reads every reference the design's reference walk records
+/// ([`solidcraft_doc::FeatureKind::referenced_features`] and
+/// [`solidcraft_doc::FeatureKind::referenced_feature_names`]). It does not see references by body
+/// name or by persistent face or edge name (left to the build check, which finds a missing body or
+/// face), nor sketch links to construction geometry (the walk skips sketches; such a link is marked
+/// lost with a warning). Evaluating the new order does not always show these: a pattern whose seed
+/// has not run yet builds the seed from its own inputs, so a pattern moved above its seed still
+/// built, copying a boss that came after it (#9622). Only an order the move makes counts: a design
+/// saved with a feature ahead of one it uses can still be reordered in other ways.
+fn ahead_of_what_they_use(before: &solidcraft_doc::Document, after: &solidcraft_doc::Document) -> Vec<(String, Vec<String>)> {
+    let places = |doc: &solidcraft_doc::Document| -> std::collections::HashMap<u64, usize> {
+        doc.features.iter().enumerate().map(|(k, f)| (f.id, k)).collect()
+    };
+    let (was, now) = (places(before), places(after));
+    let newly_ahead = |user: u64, used: u64| match (was.get(&user), was.get(&used), now.get(&user), now.get(&used)) {
+        (Some(a), Some(b), Some(c), Some(d)) => b < a && d > c,
+        _ => false,
+    };
+    let mut out = Vec::new();
+    for f in &after.features {
+        // A name is found as `resolve_feature_name_in` finds it: the feature's own component first,
+        // an exact name before the id it reads as (#9748, #11258), so a frame called "1" naming
+        // itself is not feature 1. An ambiguous name is left to the build check.
+        let named = f.kind.referenced_feature_names().into_iter().filter_map(|n| after.resolve_feature_name_in(&n, f.component).ok().map(|g| g.id));
+        let mut used: Vec<u64> = f.kind.referenced_features().into_iter().chain(named).filter(|id| *id != f.id && newly_ahead(f.id, *id)).collect();
+        used.sort_unstable_by_key(|id| now.get(id).copied());
+        used.dedup();
+        let used: Vec<String> = used.iter().filter_map(|id| after.feature(*id).map(|g| g.name.clone())).collect();
+        if !used.is_empty() {
+            out.push((f.name.clone(), used));
+        }
+    }
+    out
+}
+
+/// "A and B" for a list of feature names.
+fn and_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Why a move that puts features ahead of features they use ([`ahead_of_what_they_use`]) is
+/// refused, naming each pair.
+fn ahead_refusal(moving: &str, ahead: &[(String, Vec<String>)]) -> String {
+    let why: Vec<String> = ahead
+        .iter()
+        .map(|(user, used)| format!("{user} uses {}, so it must come after {}", and_list(used), if used.len() == 1 { "it" } else { "them" }))
+        .collect();
+    format!("{moving} would put a feature before one it uses: {}", why.join("; "))
+}
+
+/// `broken` with each feature of `ahead` it doesn't already name, for a move made with
+/// `allow_errors` to report.
+fn with_ahead(mut broken: Vec<(String, String)>, ahead: &[(String, Vec<String>)]) -> Vec<(String, String)> {
+    for (user, used) in ahead {
+        if !broken.iter().any(|(name, _)| name == user) {
+            let verb = if used.len() == 1 { "comes" } else { "come" };
+            broken.push((user.clone(), format!("it uses {}, which now {verb} after it", and_list(used))));
+        }
+    }
+    broken
 }
 
 /// The edge a `sheet.flange` input's key names: the persistent name of the edge its pick stored
