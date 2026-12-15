@@ -35,10 +35,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("{} → commands: FieldCraft's catalogue (name, title, description, params and result as JSON Schema, effect, long, enabled with its reason); what app.dock.run runs; refused when none is open"),
     CommandSpec::new("app.dock.undock", "Open FieldCraft in its own window", crate::checked!("app.dock.undock", undock))
         .icon("display").noundo().doc_only().contract(&MOVE_CONTRACT).output(output_schema_for::<DockReply>)
-        .params("{} → undocked: true; the FieldCraft open in this window moves into a top-level window of its own, where its panel was, keeping its model, selection, undo and running job; this window shows the 3D view meanwhile; refused when none is open"),
+        .params("{} → undocked: true; the FieldCraft open in this window moves into a top-level window of its own, where its panel was, keeping its model, selection, undo and running job; this window shows the 3D view meanwhile; a control request is answered once FieldCraft shows in its own window, and stopping it docks FieldCraft back; refused when none is open"),
     CommandSpec::new("app.dock.dock", "Dock FieldCraft", crate::checked!("app.dock.dock", dock))
         .icon("display").noundo().doc_only().contract(&MOVE_CONTRACT).output(output_schema_for::<DockReply>)
-        .params("{} → undocked: false; FieldCraft's own window closes and it shows in this window again, as it was; refused when none is open"),
+        .params("{} → undocked: false; FieldCraft's own window closes and it shows in this window again, as it was; a control request is answered once it does; refused when none is open"),
 ];
 
 fn list(_s: &mut Session, p: &Value) -> Result<Value> {
