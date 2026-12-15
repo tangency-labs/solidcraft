@@ -4828,9 +4828,9 @@ fn a_cylinders_drag_on_undrawn_or_invalid_section_is_refused() {
 fn a_cylinders_line_can_run_across_it_between_its_ends() {
     let (mut s, _, _, section, on_boss, on_bore) = sectioned_cylinder_views();
     let sec = ids::encode(section);
-    // The boss's line is vertical across it (x 320 to 340), the bore's horizontal (y 130 to 160).
+    // The boss's line is vertical across it (x 310 to 330), the bore's horizontal (y 130 to 160).
     let cases = [
-        (on_boss, 10.0, "Ø10.00", [330.0, 145.0], [332.0, 145.0], [380.0, 145.0]),
+        (on_boss, 10.0, "Ø10.00", [320.0, 145.0], [322.0, 145.0], [380.0, 145.0]),
         (on_bore, 12.0, "Ø12.00", [260.0, 145.0], [260.0, 147.0], [260.0, 200.0]),
     ];
     for (face, value, text, at, nudged, past_end) in cases {
