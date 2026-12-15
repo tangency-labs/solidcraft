@@ -14,8 +14,8 @@ mod external;
 
 const CMD: &str = "component.paste_new";
 const MAX_WORK: usize = 10_000;
-/// Triangle-probe budget of the copy's geometry check. Seven 8 mm spheres meshed at the check's
-/// chord tolerance need about 60 million, so 50 million refused an ordinary component (#32994).
+/// Triangle-probe budget of the copy's geometry check. Seven 8 mm spheres went over the 50 million
+/// it had, so an ordinary component was refused (#32994).
 const MAX_PROOF_WORK: usize = 200_000_000;
 
 fn mesh_distance(mesh: &solidcraft_geom::Mesh, point: cad_values::Vec3) -> f64 {
