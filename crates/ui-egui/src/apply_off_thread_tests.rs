@@ -1491,3 +1491,155 @@ fn a_batch_of_readings_the_agent_cursor_acts_out_is_answered_beside_the_window()
     assert!(*h.app.session.doc == *twin.app.session.doc, "the same design");
     assert_eq!(h.app.session.undo.len(), twin.app.session.undo.len(), "the same history");
 }
+
+/// A model render (`ui.render`) of the active design, with its bodies labelled or not, and of a
+/// design in a background tab: the desktop app draws it beside the window. The frames that take
+/// it answer nothing, the render waiting beside the window; its answer, once in, is the one the
+/// window gave drawing it itself, and so is its picture.
+#[test]
+fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::Value;
+
+    use crate::control::ControlRequest;
+
+    crate::gpu::install_cpu_picture_renderer();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.session.settle_feature_checks(true);
+    h.frames(1);
+    let design = h.app.session.document_id.clone();
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-render-beside-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    // The reply without the file it names.
+    let unnamed = |mut v: Value| {
+        if let Some(r) = v.get_mut("result").and_then(Value::as_object_mut) {
+            r.remove("path");
+        }
+        if let Some(o) = v.as_object_mut() {
+            o.remove("path");
+        }
+        v
+    };
+    // Other tests install their renderers for the whole process: a case drawn by two is drawn again.
+    let renderer = || solidcraft_engine::capture::installed().map(|r| Arc::as_ptr(&r).cast::<()>().addr());
+    for (case, extra) in [("active", json!({})), ("labelled", json!({"labels": "bodies"})), ("background", json!({"document": design}))] {
+        if case == "background" {
+            crate::documents::new_tab(&mut h.app);
+            h.frames(1);
+            assert_ne!(h.app.session.document_id, design);
+        }
+        let ask = |name: &str| {
+            let mut p = json!({"path": dir.join(format!("{case}-{name}.png")).to_string_lossy(), "width": 32, "height": 32});
+            for (k, v) in extra.as_object().into_iter().flatten() {
+                p[k.as_str()] = v.clone();
+            }
+            p
+        };
+        for attempt in 0.. {
+            let drawn_by = renderer();
+            // Drawn on the window's thread, in the frame that takes it, as before.
+            h.app.apply_off_thread = None;
+            h.app.apply_gate = None;
+            let (req, reply) = ControlRequest::new("ui.render", ask("here"));
+            tx.send(req).unwrap();
+            h.frames(1);
+            let here = reply.try_recv().unwrap_or_else(|_| panic!("{case}: not answered in the frame"));
+            // The desktop app, the render held beside the window until the test lets it go on.
+            h.app.apply_off_thread = Some(Duration::ZERO);
+            let (go_on, gate) = std::sync::mpsc::channel();
+            h.app.apply_gate = Some(Arc::new(Mutex::new(gate)));
+            let (req, reply) = ControlRequest::new("ui.render", ask("beside"));
+            tx.send(req).unwrap();
+            h.frames(2);
+            assert!(reply.try_recv().is_err(), "{case}: the window drew the render itself");
+            let waiting = h.app.control_answering.len() + h.app.docs.background_slots().map(|s| s.jobs.chat_jobs.answering.len()).sum::<usize>();
+            assert_eq!(waiting, 1, "{case}: the render waits beside the window");
+            go_on.send(()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let beside = loop {
+                h.frames(1);
+                if let Ok(v) = reply.try_recv() {
+                    break v;
+                }
+                assert!(std::time::Instant::now() < deadline, "{case}: no answer from beside the window");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            h.app.apply_gate = None;
+            if renderer() != drawn_by && attempt < 5 {
+                continue;
+            }
+            assert_eq!(here["ok"], true, "{case}: {here}");
+            assert_eq!(beside["ok"], true, "{case}: {beside}");
+            assert_eq!(unnamed(beside.clone()), unnamed(here.clone()), "{case}: another answer beside the window");
+            let picture = |name: &str| std::fs::read(dir.join(format!("{case}-{name}.png"))).unwrap();
+            assert!(picture("beside") == picture("here"), "{case}: another picture beside the window");
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cancelling a `ui.render` waiting beside the window (active design or background tab): when the
+/// request names a `path`, the stopped reply warns that its file may still be written; without a
+/// `path`, it reports that nothing was applied.
+#[test]
+fn a_cancelled_gated_model_render_with_path_says_file_may_be_written() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::control::ControlRequest;
+    use crate::control_job::Cancel;
+
+    crate::gpu::install_cpu_picture_renderer();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.session.settle_feature_checks(true);
+    h.frames(1);
+    let design = h.app.session.document_id.clone();
+    let dir = h.dir.join("render-beside-cancel");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    for (case, writes_file, params) in [
+        ("active-path", true, json!({"path": dir.join("active.png").to_string_lossy(), "width": 32, "height": 32})),
+        ("active-inline", false, json!({"width": 32, "height": 32})),
+        ("background-path", true, json!({"document": design, "path": dir.join("background.png").to_string_lossy(), "width": 32, "height": 32})),
+        ("background-inline", false, json!({"document": design, "width": 32, "height": 32})),
+    ] {
+        if case == "background-path" {
+            crate::documents::new_tab(&mut h.app);
+            h.frames(1);
+            assert_ne!(h.app.session.document_id, design);
+        }
+        let (go_on, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(Mutex::new(gate)));
+        let (req, reply) = ControlRequest::new("ui.render", params);
+        let ticket = req.ticket.clone();
+        tx.send(req).unwrap();
+        h.frames(2);
+        assert!(reply.try_recv().is_err(), "{case}: the window drew the render itself");
+        let waiting = h.app.control_answering.len() + h.app.docs.background_slots().map(|s| s.jobs.chat_jobs.answering.len()).sum::<usize>();
+        assert_eq!(waiting, 1, "{case}: the render waits beside the window");
+        assert_eq!(ticket.cancel(), Cancel::Stopped { writes_file }, "{case}: ticket cancel");
+        h.frames(1);
+        let stopped = reply.try_recv().unwrap_or_else(|_| panic!("{case}: cancelled render was not answered"));
+        assert_eq!(stopped["ok"], false, "{case}: {stopped}");
+        assert_eq!(stopped["stopped"], true, "{case}: {stopped}");
+        let err = stopped["error"].as_str().unwrap_or("");
+        if writes_file {
+            assert!(err.contains("file may still be written"), "{case}: {stopped}");
+            assert!(!err.contains("nothing was applied"), "{case}: {stopped}");
+        } else {
+            assert!(err.contains("nothing was applied"), "{case}: {stopped}");
+            assert!(!err.contains("file may still be written"), "{case}: {stopped}");
+        }
+        let _ = go_on.send(());
+        h.app.apply_gate = None;
+    }
+}
