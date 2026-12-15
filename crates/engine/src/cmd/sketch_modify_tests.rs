@@ -5185,6 +5185,102 @@ fn offset_refuses_the_combinations_that_would_be_guesswork() {
     assert_eq!(o["sides"].as_array().map(Vec::len), Some(2), "{o}");
 }
 
+/// #32535: a 62 x 48 rectangle with one corner cut off by 0.8 mm, offset inward by 4.5 mm. The
+/// cut's 1.13 mm line has no copy at that distance: the copies of the sides beside it meet at
+/// (57.5, 43.5) before it starts. The whole offset was refused as "larger than the shape allows",
+/// though the shape is 48 mm wide. The short line is left out now and its neighbours meet at their
+/// crossing: the offset is the rectangle (4.5, 4.5) … (57.5, 43.5), four lines. At 0.3 mm the cut
+/// still has its copy (five lines), and a distance the outline has no room for is refused as before.
+#[test]
+fn offset_leaves_out_a_short_line_its_neighbours_run_over() {
+    let outline = |s: &mut Session| run(s, "sketch.line", json!({"points": [[0, 0], [62, 0], [62, 47.2], [61.2, 48], [0, 48]], "closed": true}));
+    let mut s = new_sketch();
+    outline(&mut s);
+    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 4.5, "side": [47, 6], "chain": true}));
+    let made: Vec<String> = o["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect();
+    assert_eq!(made.len(), 4, "{o}");
+    let sk = sketch(&s);
+    let mut corners: Vec<(f64, f64)> = Vec::new();
+    for id in &made {
+        let CurveKind::Line { a, b } = sk.curves[sk.curve_index(id).unwrap()].kind else { panic!("{id} is no line") };
+        for p in [sk.point(a).unwrap(), sk.point(b).unwrap()] {
+            if !corners.iter().any(|c| (c.0 - p.x).abs() < 1e-9 && (c.1 - p.y).abs() < 1e-9) {
+                corners.push((p.x, p.y));
+            }
+        }
+    }
+    corners.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let want = [(4.5, 4.5), (4.5, 43.5), (57.5, 4.5), (57.5, 43.5)];
+    assert_eq!(corners.len(), 4, "{corners:?}");
+    for (got, want) in corners.iter().zip(want) {
+        assert!((got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9, "{corners:?}");
+    }
+    // The offset still follows its outline: the bottom side 2 mm lower takes the copy with it.
+    run(&mut s, "sketch.drag", json!({"entity": "l1.start", "from": [0, 0], "to": [0, -2]}));
+    let mut moved = sketch(&s).clone();
+    assert!(moved.refresh_offsets().is_ok(), "{:?}", moved.refresh_offsets());
+
+    // The line left out stays out only while it is run over. At 0.3 mm its copy has room, and
+    // the copies of the sides beside it would meet at (61.7, 47.7), outside the outline (past the
+    // cut, x + y = 109.2): the change is refused and the offset stays as it was.
+    let param = o["param"].as_str().unwrap().to_string();
+    let e = s.execute("parameters.change", &json!({"name": param, "expression": "0.3 mm"})).unwrap_err().to_string();
+    assert!(e.contains("left out has room for a copy now"), "{e}");
+    let corner = |s: &Session| {
+        let sk = sketch(s);
+        made.iter().any(|id| {
+            let CurveKind::Line { a, b } = sk.curves[sk.curve_index(id).unwrap()].kind else { panic!("{id} is no line") };
+            [a, b].iter().any(|p| sk.point(*p).unwrap().dist(Vec2::new(57.5, 43.5)) < 1e-9)
+        })
+    };
+    assert!(corner(&s), "the offset is still the one made at 4.5 mm");
+    // 4 mm still runs the cut over: its copy would be 1.131 - 2 · 4 · tan 22.5° = -2.18 mm long.
+    run(&mut s, "parameters.change", json!({"name": param, "expression": "4 mm"}));
+    assert!(!corner(&s));
+    // The same for a cut made long enough to keep a copy at 4.5 mm: with 10 mm legs, from
+    // (62, 38) to (52, 48), its copy is 14.142 - 2 · 4.5 · tan 22.5° = 10.41 mm long.
+    let mut s = new_sketch();
+    outline(&mut s);
+    run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 4.5, "side": [47, 6], "chain": true}));
+    let mut longer = sketch(&s).clone();
+    let CurveKind::Line { a, b } = longer.curves[longer.curve_index("l3").unwrap()].kind else { panic!("l3 is the cut") };
+    assert!(longer.point(a).unwrap().dist(Vec2::new(62.0, 47.2)) < 1e-9 && longer.point(b).unwrap().dist(Vec2::new(61.2, 48.0)) < 1e-9);
+    longer.points[a].pos = Vec2::new(62.0, 38.0);
+    longer.points[b].pos = Vec2::new(52.0, 48.0);
+    let e = longer.refresh_offsets().unwrap_err().to_string();
+    assert!(e.contains("left out has room for a copy now"), "{e}");
+
+    // Started from the cut itself, the line that is left out: the same four corners. The pick
+    // counted as one the offset never took, and the command failed.
+    let mut s = new_sketch();
+    outline(&mut s);
+    let o = run(&mut s, "sketch.offset", json!({"curves": ["l3"], "distance": 4.5, "side": [47, 6], "chain": true}));
+    let made: Vec<&str> = o["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+    assert_eq!(made.len(), 4, "{o}");
+    let sk = sketch(&s);
+    for want in [(4.5, 4.5), (4.5, 43.5), (57.5, 4.5), (57.5, 43.5)] {
+        let ends = made.iter().filter(|id| {
+            let CurveKind::Line { a, b } = sk.curves[sk.curve_index(id).unwrap()].kind else { panic!("{id} is no line") };
+            [a, b].iter().any(|p| sk.point(*p).unwrap().dist(Vec2::new(want.0, want.1)) < 1e-9)
+        });
+        assert_eq!(ends.count(), 2, "two of the four lines end at {want:?}: {o}");
+    }
+
+    // Near enough from the start, the cut keeps its copy.
+    let mut s = new_sketch();
+    outline(&mut s);
+    let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 0.3, "side": [47, 6], "chain": true}));
+    assert_eq!(o["curves"].as_array().map(Vec::len), Some(5), "{o}");
+
+    // No room at all: every side is run over, none is left out, and the offset is refused.
+    let mut s = new_sketch();
+    outline(&mut s);
+    let before = sketch(&s).curves.len();
+    let e = s.execute("sketch.offset", &json!({"curves": ["l1"], "distance": 30, "side": [47, 6], "chain": true})).unwrap_err().to_string();
+    assert!(e.contains("larger than the shape allows"), "{e}");
+    assert_eq!(sketch(&s).curves.len(), before);
+}
+
 /// An outline with a neck: an inward offset wider than half the neck would pinch it into two,
 /// which one outline can't be. The offset is refused, and the sketch keeps what it had, where
 /// it used to be drawn as a loop back over itself (found by fuzzing). Narrower, it is made; an
@@ -7855,6 +7951,86 @@ fn trim_cuts_a_circle_or_arc_with_an_offset_and_keeps_the_gap_driving() {
     }
 }
 
+/// Deleting a curve that an offset follows was refused ("offset source vanished"), though Trim
+/// takes the same whole curve away. Delete now releases the offset: its curves stay where they are
+/// as ordinary geometry, and undo, redo and reopening agree.
+#[test]
+fn deleting_a_source_of_an_offset_keeps_the_copies_as_ordinary_curves() {
+    let cases = [
+        (
+            "a chain of lines",
+            "sketch.line",
+            json!({"points": [[0, 0], [20, 0], [20, 10], [0, 10]], "closed": true, "ids": ["a", "b", "c", "d"]}),
+            4,
+            false,
+        ),
+        ("a line", "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a"]}), 1, false),
+        ("a line by its end point", "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a"]}), 1, true),
+        ("a circle", "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "a"}), 1, false),
+        ("an arc", "sketch.arc.center_point", json!({"center": [0, 0], "start": [5, 0], "end": [0, 5], "id": "a"}), 1, false),
+    ];
+    for (name, command, draw, copies, by_point) in cases {
+        let mut s = new_sketch();
+        run(&mut s, command, draw);
+        let made = ids(&run(&mut s, "sketch.offset", json!({"curves": ["a"], "distance": 2, "param": "gap"}))["curves"]);
+        assert_eq!(made.len(), copies, "{name}");
+        let id = s.active_sketch.unwrap();
+        let drawn = |s: &Session| s.world_state().unwrap().sketch(id).unwrap().sketch.clone();
+        let shape = |s: &Session| -> Vec<Vec2> {
+            let sk = drawn(s);
+            made.iter()
+                .flat_map(|copy| {
+                    let c = sk.curve_index(copy).unwrap();
+                    let mut v: Vec<Vec2> = sk.curves[c].kind.point_ids().into_iter().filter_map(|p| sk.point(p)).collect();
+                    v.push(Vec2::new(sk.radius(c).unwrap_or(0.0), 0.0));
+                    v
+                })
+                .collect()
+        };
+        let (before, at) = (s.doc.to_json(), shape(&s));
+        let target = if by_point {
+            let sk = drawn(&s);
+            let end = sk.curves[sk.curve_index("a").unwrap()].kind.point_ids()[0];
+            sk.points[end].id.clone()
+        } else {
+            "a".to_string()
+        };
+        let r = run(&mut s, "sketch.delete", json!({"entities": [target]}));
+        assert_eq!(r["sketch"]["solved"], json!(true), "{name}: {r}");
+        let check = |s: &Session, tag: &str| {
+            let sk = drawn(s);
+            assert!(sk.curve_index("a").is_none() && sk.offsets.is_empty(), "{name} {tag}: the source is gone and the offset released");
+            let now = shape(s);
+            assert!(at.len() == now.len() && at.iter().zip(&now).all(|(x, y)| x.dist(*y) < 1e-9), "{name} {tag}: the copies stay where they were");
+        };
+        check(&s, "deleted");
+        let after = s.doc.to_json();
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "{name}: one undo restores the offset");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.to_json(), after, "{name}: redo");
+        check(&Session::new(solidcraft_doc::Document::from_json(&after).unwrap()), "reopened");
+    }
+}
+
+/// A curve and its copy deleted together, as a cut does: the copy's dimension goes with the
+/// released offset, while another offset of the sketch stays driven.
+#[test]
+fn deleting_a_source_and_its_offset_copy_together_leaves_other_offsets_driven() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 5, "id": "c"}));
+    let made = ids(&run(&mut s, "sketch.offset", json!({"curves": ["a"], "distance": 2, "param": "gap"}))["curves"]);
+    run(&mut s, "sketch.offset", json!({"curves": ["c"], "distance": 1, "param": "rim"}));
+    let id = s.active_sketch.unwrap();
+    let mut gone = vec!["a".to_string()];
+    gone.extend(made);
+    run(&mut s, "sketch.delete", json!({"entities": gone}));
+    let sk = s.world_state().unwrap().sketch(id).unwrap().sketch.clone();
+    assert_eq!(sk.offsets.len(), 1);
+    assert_eq!(sk.constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::OffsetDistance { .. })).count(), 1);
+}
+
 /// #26522: a trim that takes a whole source of an offset mixing lines with arcs, or a whole
 /// curve of a copy that has an offset of its own, failed with "offset source vanished".
 #[test]
@@ -10144,6 +10320,26 @@ fn bench_offset_leaves_out_corner_tests() {
     }
 }
 
+/// Refs #3281: rounding a corner of the enlarged offset must trim the corner,
+/// rather than adding an untrimmed circle at it.
+#[test]
+fn enlarged_square_offset_corner_fillets_to_a_closed_profile() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.center", json!({"center":[0,0],"corner":[12.5,12.5]}));
+    run(&mut s, "sketch.offset", json!({"curves":["l1","l2","l3","l4"],"distance":-2}));
+    let rounded = run(&mut s, "sketch.fillet", json!({"a":"l7","b":"l8","radius":2}));
+    assert_eq!(ids(&rounded["curves"]), vec!["a1"]);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":5}));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["body_count"], 1);
+    assert_eq!(measured["bodies"][0]["closed"], true);
+    // The inner 25 mm square is a hole. One outer r=2 corner loses a square
+    // minus its quarter-disc; a stray full circle cannot produce this area.
+    let expected = (cad_geom::det::powi(29.0_f64, 2) - cad_geom::det::powi(25.0_f64, 2) - (4.0 - std::f64::consts::PI)) * 5.0;
+    assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-6, "{measured}");
+}
+
 /// #9015: a sketch command reads a bare number beside a parameter as the rebuild does. In an
 /// inch design with `w` at 0.2 in, `1 - w` is 0.8 in (20.32 mm), not 1 mm less 5.08 mm.
 #[test]
@@ -10264,4 +10460,25 @@ fn a_saved_text_parameter_line_break_drawn_as_a_question_mark_says_it_came_out_d
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently"), "{said}");
     assert!((volume(&opened) - saved).abs() < 1e-6, "kept as saved");
+}
+
+/// Refs #5977: rounding an offset square must leave a closed, extrudable profile.
+#[test]
+fn an_offset_square_takes_a_fillet_and_extrudes_the_rounded_frame() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[100,100]}));
+    run(&mut s, "sketch.offset", json!({"curves":["l1","l2","l3","l4"],"distance":5}));
+    run(&mut s, "sketch.fillet", json!({"a":"l5","b":"l6","radius":10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":10}));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let body = &measured["bodies"][0];
+    assert_eq!(measured["body_count"], 1);
+    assert_eq!(body["closed"], true);
+    // The 100-square frame has a 90-square hole. Rounding one inner corner with
+    // r=10 adds the 10-square minus its quarter circle, through a height of 10.
+    let expected = (10000.0 - 8100.0 + 100.0 - 25.0 * std::f64::consts::PI) * 10.0;
+    let actual = body["volume_mm3"].as_f64().unwrap();
+    assert!((actual - expected).abs() < 1e-6, "{measured}");
 }

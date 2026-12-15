@@ -448,7 +448,7 @@ pub fn point_path(path: &crate::PointPath) -> solidcraft_kernel_api::PointPath {
 /// # Errors
 /// A path with no segment, or one that is not finite.
 pub fn point_path_segs(path: &crate::PointPath) -> crate::Result<Vec<crate::PathSeg>> {
-    path.segs()
+    crate::point_path::path_segs(path)
 }
 
 /// The lines a sweep follows along a 3D polyline through `points`, repeated points dropped.
