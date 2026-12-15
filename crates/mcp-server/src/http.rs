@@ -298,8 +298,20 @@ fn fallback_session_id() -> Option<String> {
     Some(out)
 }
 
+struct SessionActivity {
+    last_used: Instant,
+    // Includes both jobs waiting behind another client and calls running on the dispatch thread.
+    pending: usize,
+}
+
+impl SessionActivity {
+    fn live(&self, now: Instant, idle: Duration) -> bool {
+        self.pending != 0 || now.saturating_duration_since(self.last_used) < idle
+    }
+}
+
 struct SessionStore {
-    sessions: HashMap<String, Instant>,
+    sessions: HashMap<String, SessionActivity>,
     max_sessions: usize,
     generator: Option<SessionIdGenerator>,
 }
@@ -329,12 +341,12 @@ impl SessionStore {
             }
             if !self.sessions.contains_key(&candidate) {
                 if self.sessions.len() >= self.max_sessions {
-                    let longest_unused = self.sessions.iter().min_by_key(|(_, last_used)| **last_used).map(|(id, _)| id.clone());
+                    let longest_unused = self.sessions.iter().min_by_key(|(_, activity)| activity.last_used).map(|(id, _)| id.clone());
                     if let Some(id) = longest_unused {
                         self.sessions.remove(&id);
                     }
                 }
-                self.sessions.insert(candidate.clone(), Instant::now());
+                self.sessions.insert(candidate.clone(), SessionActivity { last_used: Instant::now(), pending: 0 });
                 return Some(candidate);
             }
         }
@@ -343,12 +355,34 @@ impl SessionStore {
 
     fn expire(&mut self, idle: Duration) {
         let now = Instant::now();
-        self.sessions.retain(|_, last_used| now.saturating_duration_since(*last_used) < idle);
+        self.sessions.retain(|_, activity| activity.live(now, idle));
+    }
+
+    fn accepts(&self, id: &str, idle: Duration) -> bool {
+        self.sessions.get(id).is_some_and(|activity| activity.live(Instant::now(), idle))
+    }
+
+    fn reserve(&mut self, id: &str, idle: Duration) -> bool {
+        let Some(activity) = self.sessions.get_mut(id) else { return false };
+        if !activity.live(Instant::now(), idle) {
+            return false;
+        }
+        // Each connection can have at most one outstanding job.
+        activity.pending += 1;
+        true
+    }
+
+    fn finish(&mut self, id: &str) {
+        // DELETE can remove a session while a call is running. Never recreate it here.
+        if let Some(activity) = self.sessions.get_mut(id) {
+            activity.pending = activity.pending.saturating_sub(1);
+            activity.last_used = Instant::now();
+        }
     }
 
     fn touch(&mut self, id: &str) -> bool {
-        if let Some(last_used) = self.sessions.get_mut(id) {
-            *last_used = Instant::now();
+        if let Some(activity) = self.sessions.get_mut(id) {
+            activity.last_used = Instant::now();
             true
         } else {
             false
@@ -425,7 +459,7 @@ impl HttpShared {
         // In separate-design mode only dispatch refreshes a session. A malformed request
         // or a request between timer ticks must not keep an abandoned design alive.
         match self.design_idle {
-            Some(idle) => store.sessions.get(id).is_some_and(|last| last.elapsed() < idle),
+            Some(idle) => store.accepts(id, idle),
             None => store.touch(id),
         }
     }
@@ -515,7 +549,7 @@ impl<T: Tools> Server<T> {
                         Some(server) => {
                             let value = server.handle_value(job.value);
                             // Time spent on a long tool call is not idle time.
-                            shared.sessions().touch(&id);
+                            shared.sessions().finish(&id);
                             DispatchReply::Message(value, Some(id))
                         }
                     },
@@ -1286,8 +1320,20 @@ fn handle_post(
         return write_json_response(writer, 400, "Bad Request", None, &json!({"error": "missing Mcp-Session-Id header"}), keep_alive).is_ok();
     }
 
+    // Recheck after reading the body, and keep the design alive from admission until
+    // dispatch finishes. A slow call from another client can occupy the queue for hours.
+    if let (Some(id), Some(idle)) = (req_session_id.as_deref(), shared.design_idle)
+        && !shared.sessions().reserve(id, idle)
+    {
+        return write_json_response(writer, 404, "Not Found", None, &json!({"error": "session not found"}), keep_alive).is_ok();
+    }
     let (reply_tx, reply_rx) = mpsc::channel();
-    if work_tx.send(DispatchJob { session_id: req_session_id, value: parsed, reply_tx }).is_err() {
+    if let Err(failed) = work_tx.send(DispatchJob { session_id: req_session_id, value: parsed, reply_tx }) {
+        if shared.design_idle.is_some()
+            && let Some(id) = failed.0.session_id
+        {
+            shared.sessions().finish(&id);
+        }
         let _ = write_json_response(writer, 503, "Service Unavailable", None, &json!({"error": "server shutting down"}), false);
         return false;
     }
@@ -1791,12 +1837,36 @@ mod tests {
     }
 
     #[test]
+    fn queued_and_running_calls_keep_a_design_alive_until_the_last_call_finishes() {
+        let mut store = SessionStore::new(1, None);
+        let id = store.create().unwrap();
+        let ttl = Duration::from_secs(60);
+        assert!(store.reserve(&id, ttl));
+        // A different client occupies the dispatch thread past the idle deadline.
+        store.sessions.get_mut(&id).unwrap().last_used = Instant::now() - ttl;
+        store.expire(ttl);
+        // This design is still active, so a second call can arrive while the first runs.
+        assert!(store.accepts(&id, ttl));
+        assert!(store.reserve(&id, ttl));
+        store.finish(&id);
+        store.sessions.get_mut(&id).unwrap().last_used = Instant::now() - ttl;
+        store.expire(ttl);
+        assert!(store.accepts(&id, ttl));
+        store.finish(&id);
+        assert!(store.accepts(&id, ttl));
+        store.sessions.get_mut(&id).unwrap().last_used = Instant::now() - ttl;
+        assert!(!store.reserve(&id, ttl));
+        store.expire(ttl);
+        assert!(!store.sessions.contains_key(&id));
+    }
+
+    #[test]
     fn only_idle_sessions_are_retired() {
         let mut store = SessionStore::new(2, None);
         let idle = store.create().unwrap();
         let live = store.create().unwrap();
         let ttl = Duration::from_secs(60);
-        store.sessions.insert(idle.clone(), Instant::now() - ttl);
+        store.sessions.get_mut(&idle).unwrap().last_used = Instant::now() - ttl;
         store.expire(ttl);
         assert!(!store.touch(&idle));
         assert!(store.touch(&live));
