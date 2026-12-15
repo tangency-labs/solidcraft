@@ -3518,7 +3518,7 @@ fn a_command_run_during_a_rested_drag_keeps_its_own_undo_step() {
 }
 
 /// On a provisional design (its tab still rebuilding), a resting drag moves nothing: commands
-/// asked of it wait for the rebuild, where Esc couldn't take them back. Esc leaves nothing
+/// asked of it wait for the rebuild, where Esc couldn't take them back. Esc leaves no move
 /// waiting, and a release leaves one move for the whole way.
 #[test]
 fn a_drag_on_a_provisional_design_moves_only_on_release() {
@@ -3529,14 +3529,16 @@ fn a_drag_on_a_provisional_design_moves_only_on_release() {
     let from = screen_of(&mut h, table);
     let (original, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
     let by = egui::vec2(40.0, 25.0);
+    // The moves waiting for the rebuild (picking the table may queue its selection too).
+    let moves = |h: &Harness| h.app.rebuild_queue.iter().filter(|(_, id, _)| id == "drawing.object.move").count();
     h.app.session.provisional = true;
     drag_in_frames(&mut h, from, by, 20);
     h.frames(3);
-    assert!(h.app.rebuild_queue.is_empty(), "a rest queues nothing");
+    assert_eq!(moves(&h), 0, "a rest queues no move: {:?}", h.app.rebuild_queue);
     let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
     h.frame_with(vec![esc]);
     release(&mut h, from + by);
-    assert!(h.app.rebuild_queue.is_empty(), "Esc left nothing waiting for the rebuild");
+    assert_eq!(moves(&h), 0, "Esc left no move waiting for the rebuild");
     h.app.session.provisional = false;
     crate::file_load::run_after_rebuild(&mut h.app);
     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (original.clone(), undo), "nothing moved");
@@ -3546,7 +3548,7 @@ fn a_drag_on_a_provisional_design_moves_only_on_release() {
     drag_in_frames(&mut h, from, by, 20);
     h.frames(3);
     release(&mut h, from + by);
-    assert_eq!(h.app.rebuild_queue.len(), 1, "one move waits for the rebuild");
+    assert_eq!(moves(&h), 1, "one move waits for the rebuild: {:?}", h.app.rebuild_queue);
     h.app.session.provisional = false;
     crate::file_load::run_after_rebuild(&mut h.app);
     assert_eq!(h.app.session.undo.len(), undo + 1, "it ran as one step");
