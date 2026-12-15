@@ -999,6 +999,7 @@ pub(super) fn fields(host: &mut impl ToolBody, state: &mut WeldPanelState, can_p
     // how it looks and how it is made, last (the symbol has a window of its own)
     look::show(host, state);
     look::process(host, state);
+    look::bead(host, state);
     look::symbol(host, state, &mut event);
     // a box asked for that this pass did not show is not waited for
     state.focus_dimension = None;

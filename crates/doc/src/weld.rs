@@ -357,6 +357,10 @@ pub struct WeldSettings {
     /// ([`crate::weld_process::look_of`]). Left out of the file when off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub plain_texture: bool,
+    /// The colour its beads are shown and exported in (W68), sRGB; it replaces the process's
+    /// tints, not its ripples. None: weld blue. Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bead_colour: Option<[u8; 3]>,
     /// A spot weld's spots labelled once, d ○ n (e) (ISO 2553:2019 5.8), where they lie evenly
     /// spaced in a row ([`WeldSettings::spot_row`]); otherwise, and by default, one symbol per
     /// spot. Left out of the file when off.
@@ -465,6 +469,7 @@ impl Default for WeldSettings {
             tail_text: None,
             filler: None,
             plain_texture: false,
+            bead_colour: None,
             spots_grouped: false,
             symbol_look: None,
             stretch: None,

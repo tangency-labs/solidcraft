@@ -306,6 +306,10 @@ pub struct WeldPanelState {
     pub symbol_look: solidcraft_engine::doc::weld_symbol_place::Look,
     /// The 3D symbol's own colour as typed, #RRGGBB; empty: the design's.
     pub symbol_colour: String,
+    /// The beads' own colour as typed, #RRGGBB (W68); empty: weld blue.
+    pub bead_colour: String,
+    /// The beads without their process's texture (W73).
+    pub plain_texture: bool,
     pub passes_shown: bool,
     /// Passes per layer, root first, as typed ("1, 2, 3"); empty: one pass.
     pub passes_layout: String,
@@ -425,6 +429,8 @@ impl Default for WeldPanelState {
             spot_points: Vec::new(),
             symbol_look: Default::default(),
             symbol_colour: String::new(),
+            bead_colour: String::new(),
+            plain_texture: false,
             passes_shown: false,
             passes_layout: String::new(),
             penetration_shown: false,

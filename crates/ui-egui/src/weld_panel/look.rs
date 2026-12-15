@@ -1,10 +1,51 @@
 //! Process textures and the six spot appearance specimens.
 use super::*;
-use crate::tool_form::{Content, Control, Field, Report};
+use crate::tool_form::{Accessory, Content, Control, Field, Report, Swatch};
+use crate::weld_panel::symbol::{bead_colour, hex, look as symbol_look};
+
+/// The colours a click picks, after the usual one.
+const COLOURS: [(&str, [u8; 3]); 8] = [
+    ("Steel", [138, 145, 153]),
+    ("Black", [32, 34, 38]),
+    ("White", [240, 242, 245]),
+    ("Yellow", [245, 203, 45]),
+    ("Orange", [240, 130, 30]),
+    ("Red", [200, 30, 30]),
+    ("Green", [47, 150, 82]),
+    ("Purple", [130, 80, 180]),
+];
+
+/// The swatches of colour box `id`: the `usual` colour, which leaves the box empty, then
+/// [`COLOURS`].
+fn swatches(id: &str, current: Option<[u8; 3]>, usual: (&str, [u8; 3])) -> Vec<Swatch> {
+    let swatch = |name: &str, [r, g, b]: [u8; 3], selected: bool| Swatch {
+        key: format!("{id}:{name}"),
+        rgba: [r, g, b, 255],
+        tip: name.into(),
+        enabled: true,
+        selected,
+        target: Some(format!("{id}:{name}")),
+    };
+    std::iter::once(swatch(usual.0, usual.1, current.is_none()))
+        .chain(COLOURS.iter().map(|(name, c)| swatch(name, *c, current == Some(*c))))
+        .collect()
+}
+
+/// The colour box's text after a swatch was clicked (`chosen`), or the colour field moved from
+/// `before` to `after`.
+fn take_colour(text: &mut String, id: &str, chosen: Option<&str>, before: [u8; 3], after: [u8; 3]) {
+    if let Some(name) = chosen.and_then(|key| key.strip_prefix(id)).and_then(|key| key.strip_prefix(':')) {
+        // the usual colour is none of the list
+        *text = COLOURS.iter().find(|(n, _)| *n == name).map(|(_, c)| hex(*c)).unwrap_or_default();
+    } else if after != before {
+        *text = hex(after);
+    }
+}
 
 // Name, stable ISO 4063 number, process family. Checked-only proposals are excluded.
 const PROCESSES: &[(&str, &str, &str)] = &[
     ("ui.weld.process.stick", "111", "ui.weld.process.group.arc"),
+    ("ui.weld.process.114", "114", "ui.weld.process.group.arc"),
     ("ui.weld.process.saw", "121", "ui.weld.process.group.arc"),
     ("ui.weld.process.131", "131", "ui.weld.process.group.arc"),
     ("ui.weld.process.135", "135", "ui.weld.process.group.arc"),
@@ -18,24 +59,34 @@ const PROCESSES: &[(&str, &str, &str)] = &[
     ("ui.weld.process.21", "21", "ui.weld.process.group.resistance"),
     ("ui.weld.process.22", "22", "ui.weld.process.group.resistance"),
     ("ui.weld.process.23", "23", "ui.weld.process.group.resistance"),
+    ("ui.weld.process.24", "24", "ui.weld.process.group.resistance"),
+    ("ui.weld.process.25", "25", "ui.weld.process.group.resistance"),
     ("ui.weld.process.41", "41", "ui.weld.process.group.solid"),
     ("ui.weld.process.42", "42", "ui.weld.process.group.solid"),
     ("ui.weld.process.fsw", "43", "ui.weld.process.group.solid"),
     ("ui.weld.process.441", "441", "ui.weld.process.group.solid"),
+    ("ui.weld.process.45", "45", "ui.weld.process.group.solid"),
+    ("ui.weld.process.47", "47", "ui.weld.process.group.solid"),
+    ("ui.weld.process.48", "48", "ui.weld.process.group.solid"),
+    ("ui.weld.process.71", "71", "ui.weld.process.group.other"),
+    ("ui.weld.process.72", "72", "ui.weld.process.group.other"),
     ("ui.weld.process.78", "78", "ui.weld.process.group.stud"),
     ("ui.weld.process.311", "311", "ui.weld.process.group.gas"),
 ];
 
 pub(in crate::weld_panel) fn numbers(kind: WeldType) -> &'static [&'static str] {
     match kind {
-        WeldType::Fillet => &["111", "121", "131", "135", "136", "138", "141", "311", "51", "52"],
-        WeldType::Butt => &["111", "121", "131", "135", "136", "138", "141", "311", "51", "52", "42", "43", "185"],
+        WeldType::Fillet => &["111", "114", "121", "131", "135", "136", "138", "141", "15", "311", "51", "52"],
+        WeldType::Butt => &[
+            "111", "114", "121", "131", "135", "136", "138", "141", "15", "311", "51", "52", "42", "43", "185", "24", "25", "45", "47", "48", "71",
+            "72",
+        ],
         WeldType::Edge => &["141", "131", "135", "311", "15", "52"],
         WeldType::Plug | WeldType::Tack => &["111", "131", "135", "141"],
         WeldType::Spot => &["21", "23", "52", "51", "41", "135", "141"],
         WeldType::Seam => &["22", "23", "52", "51", "41", "43", "135", "141"],
         WeldType::Stud => &["78"],
-        WeldType::Surfacing => &["111", "121", "131", "135", "136", "138", "141", "15", "52", "441"],
+        WeldType::Surfacing => &["111", "114", "121", "131", "135", "136", "138", "141", "15", "52", "441"],
     }
 }
 
@@ -178,6 +229,29 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     });
 }
 
+/// How the beads look: a colour of their own (W68) and their process's texture (W73). English for
+/// now, as the rest of the panel's new rows.
+pub(super) fn bead(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    const ID: &str = "weld:bead_colour";
+    let usual = solidcraft_engine::doc::weld_process::BLUE;
+    let current = bead_colour(state).ok().flatten();
+    let before = current.unwrap_or(usual);
+    let mut rgb = before;
+    let caption = current.map_or_else(|| "Weld blue".to_owned(), hex);
+    let (mut texture, mut chosen, mut dragged) = (!state.plain_texture, None, None);
+    let rows = vec![
+        Field::accessory(
+            "bead_swatches",
+            Accessory::Swatches { items: swatches(ID, current, ("Weld blue", usual)), chosen: &mut chosen, dragged: &mut dragged },
+        ),
+        Field::accessory("bead_colour", Accessory::Paint { rgb: &mut rgb, alpha: None, label: "Other colour", caption: &caption }),
+        Field::toggle("bead_texture", "Process texture", &mut texture),
+    ];
+    host.show([Field::section("bead_look", "Bead look", true, rows)]);
+    state.plain_texture = !texture;
+    take_colour(&mut state.bead_colour, ID, chosen.as_deref(), before, rgb);
+}
+
 /// The 3D symbol's look sizes the panel offers, screen points (any size in range comes by
 /// `weld.symbol.look`).
 const FONT_SIZES: [f64; 8] = [10.0, 12.0, 14.0, 16.0, 20.0, 24.0, 32.0, 48.0];
@@ -196,6 +270,14 @@ fn nearest(values: &[f64], value: Option<f64>) -> usize {
 /// new rows.
 pub(super) fn symbol(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldPanelEvent) {
     use solidcraft_engine::doc::weld_symbol_place::Font;
+    const ID: &str = "weld:symbol_colour";
+    let ink = solidcraft_theme::Tokens::get().text;
+    let usual = [ink.r(), ink.g(), ink.b()];
+    let current = symbol_look(state).ok().and_then(|look| look.colour);
+    let before = current.unwrap_or(usual);
+    let mut rgb = before;
+    let caption = current.map_or_else(|| "Default".to_owned(), hex);
+    let (mut chosen, mut dragged) = (None, None);
     let look = &mut state.symbol_look;
     let mut font = match look.font {
         None => 0,
@@ -206,7 +288,11 @@ pub(super) fn symbol(host: &mut impl ToolBody, state: &mut WeldPanelState, event
     let shown = (font, size, line);
     let (mut reset, mut make_default) = (false, false);
     let rows = vec![
-        Field::text("symbol_colour", "Colour", &mut state.symbol_colour, "Default (#RRGGBB)"),
+        Field::accessory(
+            "symbol_swatches",
+            Accessory::Swatches { items: swatches(ID, current, ("Default", usual)), chosen: &mut chosen, dragged: &mut dragged },
+        ),
+        Field::accessory("symbol_colour", Accessory::Paint { rgb: &mut rgb, alpha: None, label: "Other colour", caption: &caption }),
         Field::choice("symbol_font", "Font", &mut font, &FONT_LABELS),
         Field::choice("symbol_font_size", "Font size", &mut size, &FONT_SIZE_LABELS),
         Field::choice("symbol_line_width", "Line width", &mut line, &LINE_WIDTH_LABELS),
@@ -214,6 +300,7 @@ pub(super) fn symbol(host: &mut impl ToolBody, state: &mut WeldPanelState, event
         Field::action("symbol_look_default", "Make this the design's default", true, &mut make_default),
     ];
     host.show([Field::section("symbol_look", "Symbol look", false, rows)]);
+    take_colour(&mut state.symbol_colour, ID, chosen.as_deref(), before, rgb);
     // only what was changed is written back: a size set by command stays as it is
     if font != shown.0 {
         look.font = [None, Some(Font::Proportional), Some(Font::Monospace)].get(font).copied().flatten();

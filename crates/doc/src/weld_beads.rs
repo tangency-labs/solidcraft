@@ -122,7 +122,11 @@ impl Beads {
 fn build(record: &WeldRecord, parts: &[&ModelBody], base: &ModelState) -> (Arc<[Body]>, Option<Arc<[WeldNotice]>>) {
     let followed = if record.settings.path.is_some() { follow_floating(&record.settings, base) } else { follow_weld(&record.settings, parts) };
     match (followed.status, followed.built) {
-        (WeldStatus::Built, Some(built)) => (built.bodies.into_iter().map(|b| b.with_color(Some(BEAD_COLOR))).collect(), Some(built.notices.into())),
+        (WeldStatus::Built, Some(built)) => {
+            // the weld's own colour (W68), else the beads'
+            let colour = record.settings.bead_colour.map_or(BEAD_COLOR, |c| c.map(|v| f32::from(v) / 255.0));
+            (built.bodies.into_iter().map(|b| b.with_color(Some(colour))).collect(), Some(built.notices.into()))
+        }
         _ => (Arc::from([]), None),
     }
 }
@@ -185,9 +189,9 @@ fn same_motion(a: &Mat, b: &Mat) -> bool {
     a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= SAME * (1.0 + x.abs()))
 }
 
-/// `beads` moved by `m`, in [`BEAD_COLOR`]; `None` when one cannot be placed.
+/// `beads` moved by `m`, each in its colour; `None` when one cannot be placed.
 fn moved(beads: &[Body], m: &Mat) -> Option<Arc<[Body]>> {
-    beads.iter().map(|b| crate::kernel::place_matrix(b, *m).ok().map(|b| b.with_color(Some(BEAD_COLOR)))).collect()
+    beads.iter().map(|b| crate::kernel::place_matrix(b, *m).ok().map(|placed| placed.with_color(b.color().or(Some(BEAD_COLOR))))).collect()
 }
 
 fn same_parts(a: &[Body], b: &[Body]) -> bool {

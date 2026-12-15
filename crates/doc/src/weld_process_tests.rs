@@ -99,3 +99,32 @@ fn a_weld_s_texture_can_be_switched_off_and_is_saved_only_when_off() {
     assert_eq!(back, weld);
     assert_eq!(look_of(&WeldSettings::default()), None, "no process, no look");
 }
+
+#[test]
+fn every_look_gives_the_shader_its_numbers_scaled_to_the_bead() {
+    let numbers = |process: &str, face: f64, own: bool| process_look(process).unwrap().shader_numbers(face, own);
+    // MIG / MAG: coarse ripples, 2.4 mm apart on a 12 mm face and twice that on 24
+    let (small, large) = (numbers("135", 12.0, false), numbers("135", 24.0, false));
+    assert_eq!((small[0], small[1], small[11]), (1.0, 2.4, 6.0));
+    assert_eq!((large[0], large[1], large[11]), (1.0, 4.8, 12.0));
+    // each pattern has a kind of its own; satin and grain have none
+    let kinds = ["135", "42", "141", "41", "743", "441", "52", "45"].map(|p| numbers(p, 12.0, false)[0]);
+    assert_eq!(kinds, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 0.0]);
+    // an electron beam's bands, from the middle to the toe; a colour of the user's own has none
+    let beam = numbers("51", 12.0, false);
+    assert_eq!((beam[1], beam[7]), (0xc4_db_f5 as f32, 0xc8_a8_70 as f32));
+    assert_eq!(numbers("51", 12.0, true)[0], 0.0);
+}
+
+#[test]
+fn a_bead_takes_its_own_colour_before_the_process_s_tint_and_saves_it() {
+    let mut weld = WeldSettings { process: Some("135".into()), ..Default::default() };
+    assert_eq!(bead_colour(&weld), BLUE);
+    assert!(serde_json::to_value(&weld).unwrap().get("bead_colour").is_none(), "weld blue is not saved");
+    weld.process = Some("136".into());
+    assert!(bead_colour(&weld) != BLUE, "slag tints a flux-cored bead");
+    weld.bead_colour = Some([200, 30, 30]);
+    assert_eq!(bead_colour(&weld), [200, 30, 30]);
+    let back: WeldSettings = serde_json::from_value(serde_json::to_value(&weld).unwrap()).unwrap();
+    assert_eq!(back, weld);
+}

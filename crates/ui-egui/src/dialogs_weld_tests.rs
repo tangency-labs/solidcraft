@@ -229,6 +229,23 @@ fn weld_clicks_choose_the_type_and_the_panel_previews_its_bead() {
     let beads = state.preview.0.lock().unwrap().beads.len();
     assert!(beads > 0, "the fillet is previewed: {:?}", d.error);
     assert!(app.session.doc.welds.is_empty(), "a preview places nothing");
+    // a colour picked shows on the beads previewed, with no build, and the ghost keeps its
+    // process's texture until that is switched off
+    let held = |d: &Dialog| {
+        let Kind::Weld(state) = &d.kind else { panic!() };
+        let held = state.preview.0.lock().unwrap();
+        (held.beads[0].body.clone(), held.style)
+    };
+    let (ghost, style) = held(&d);
+    assert_eq!(ghost.color(), Some(PREVIEW_WHITE));
+    assert!(style.1.is_some(), "a fillet starts as 135, which has a texture");
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.bead_colour = "#c81e1e".into();
+    state.panel.plain_texture = true;
+    follow_picks(&mut app, &mut d);
+    let (red, style) = held(&d);
+    assert_eq!(red.color(), Some([0xc8, 0x1e, 0x1e].map(|c: u8| f32::from(c) / 255.0)));
+    assert!(red.same_shape(&ghost) && style.1.is_none());
     // two plates side by side: a butt weld
     d.inputs[0].items = plates;
     follow_picks(&mut app, &mut d);
@@ -296,6 +313,28 @@ fn weld_panel_saves_the_symbol_look_and_makes_it_the_designs_default() {
     assert_eq!(app.session.doc.weld_symbol_look, Some(saved));
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(app.session.doc.weld_symbol_look, None, "one undo step");
+}
+
+/// W68, W73: the panel's bead colour and texture switch are saved with the weld (a colour that is
+/// not #RRGGBB refused) and open again with it.
+#[test]
+fn weld_panel_saves_the_bead_colour_and_the_texture_switch() {
+    let mut app = app();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.bead_colour = "red".into();
+    assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
+    assert!(app.session.doc.welds.is_empty() && d.error.is_some(), "a bad colour is refused, nothing saved");
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.bead_colour = "#c81e1e".into();
+    state.panel.plain_texture = true;
+    assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
+    let saved = &app.session.doc.welds[0];
+    assert_eq!((saved.settings.bead_colour, saved.settings.plain_texture), (Some([0xc8, 0x1e, 0x1e]), true));
+    let id = saved.id;
+    assert!(event(&mut app, &mut d, WeldPanelEvent::EditMade(id)));
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!((state.panel.bead_colour.as_str(), state.panel.plain_texture), ("#C81E1E", true));
 }
 
 /// W17: "Reset symbol position" puts the edited weld's dragged 3D symbol back in its default

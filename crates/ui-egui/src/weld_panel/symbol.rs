@@ -285,10 +285,15 @@ pub(super) fn paint(ui: &Ui, rect: Rect, state: &WeldPanelState, t: &Tokens) -> 
 /// The 3D symbol look the panel stands for (W79): its font, size and line width, and the colour
 /// typed, #RRGGBB (empty: the design's).
 pub(crate) fn look(state: &WeldPanelState) -> Result<solidcraft_engine::doc::weld_symbol_place::Look, String> {
-    Ok(solidcraft_engine::doc::weld_symbol_place::Look { colour: colour(&state.symbol_colour)?, ..state.symbol_look })
+    Ok(solidcraft_engine::doc::weld_symbol_place::Look { colour: colour("symbol", &state.symbol_colour)?, ..state.symbol_look })
 }
 
-fn colour(text: &str) -> Result<Option<[u8; 3]>, String> {
+/// The beads' own colour as the panel has it (W68), #RRGGBB (empty: weld blue).
+pub(crate) fn bead_colour(state: &WeldPanelState) -> Result<Option<[u8; 3]>, String> {
+    colour("bead", &state.bead_colour)
+}
+
+fn colour(what: &str, text: &str) -> Result<Option<[u8; 3]>, String> {
     let hex = text.trim().trim_start_matches('#');
     if hex.is_empty() {
         return Ok(None);
@@ -296,7 +301,7 @@ fn colour(text: &str) -> Result<Option<[u8; 3]>, String> {
     let byte = |at: usize| hex.get(at..at + 2).and_then(|b| u8::from_str_radix(b, 16).ok());
     match (hex.len(), hex.bytes().all(|b| b.is_ascii_hexdigit()), byte(0), byte(2), byte(4)) {
         (6, true, Some(r), Some(g), Some(b)) => Ok(Some([r, g, b])),
-        _ => Err("The symbol colour must be #RRGGBB, for example #1F6FD1.".to_owned()),
+        _ => Err(format!("The {what} colour must be #RRGGBB, for example #1F6FD1.")),
     }
 }
 

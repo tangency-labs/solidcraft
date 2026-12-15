@@ -173,6 +173,71 @@ impl Look {
         self.swells *= k;
         self
     }
+
+    /// The look on a bead face `face_mm` across, as the twelve numbers the viewport's shader
+    /// reads (`strip_look` in `viewport.wgsl`): the pattern's kind and its own seven, then the
+    /// grain's and the swells' relief, the gloss, and half the face's width. Temper bands are the
+    /// seven, sRGB packed as `0xRRGGBB` at even steps from the middle to the toe; `own_colour`
+    /// leaves them out (W68: a colour of the user's own replaces the process's tints).
+    #[must_use]
+    pub fn shader_numbers(&self, face_mm: f64, own_colour: bool) -> [f32; 12] {
+        let k = texture_scale(face_mm);
+        let look = self.scaled(k);
+        let mut kind = [0.0; 8];
+        if let Some(r) = look.ripple {
+            let arc = r.weave == Weave::Arc;
+            kind = [if arc { 2.0 } else { 1.0 }, r.pitch, r.amp, r.curve, r.irregular, r.sharp, r.lines, 0.0];
+        } else if let Some(c) = look.cup {
+            kind = [3.0, c.rock, c.sway, c.radius, c.amp, c.lines, 0.0, 0.0];
+        } else if let Some(pitch) = look.pyramid {
+            kind[..2].copy_from_slice(&[4.0, pitch]);
+        } else if let Some(pitch) = look.along {
+            kind[..2].copy_from_slice(&[5.0, pitch]);
+        } else if look.hooked {
+            kind[..2].copy_from_slice(&[6.0, HOOKED_PITCH * k]);
+        } else if let (Colour::Temper { bands, mixed }, false) = (look.colour, own_colour) {
+            kind[0] = 7.0;
+            for (i, slot) in kind[1..].iter_mut().enumerate() {
+                let at = i as f64 / 6.0;
+                let base = band_at(bands, at);
+                let [r, g, b] = mixed.map_or(base, |(other, share)| mix(base, band_at(other, at), share)).map(u32::from);
+                *slot = f64::from(r << 16 | g << 8 | b);
+            }
+        }
+        let [a, b, c, d, e, f, g, h] = kind;
+        [a, b, c, d, e, f, g, h, look.noise, look.swells, look.gloss, face_mm * 0.5].map(|v| v as f32)
+    }
+}
+
+/// The length of an explosion weld's hooked waves at [`REFERENCE_FACE_MM`].
+const HOOKED_PITCH: f64 = 2.4;
+
+/// `a` toward `b` by `share`.
+fn mix(a: [u8; 3], b: [u8; 3], share: f64) -> [u8; 3] {
+    let [(ar, br), (ag, bg), (ab, bb)] = [(a[0], b[0]), (a[1], b[1]), (a[2], b[2])];
+    [(ar, br), (ag, bg), (ab, bb)].map(|(a, b)| (f64::from(a) + (f64::from(b) - f64::from(a)) * share).round() as u8)
+}
+
+/// The colour of `bands` at `at`, 0 the middle and 1 the toe.
+fn band_at(bands: &[(f64, [u8; 3])], at: f64) -> [u8; 3] {
+    for pair in bands.windows(2) {
+        if let [(from, a), (to, b)] = pair
+            && at <= *to
+        {
+            return mix(*a, *b, ((at - from) / (to - from)).clamp(0.0, 1.0));
+        }
+    }
+    bands.last().map_or(BLUE, |(_, c)| *c)
+}
+
+/// The colour a weld's bead is shown in: the user's own (W68), else weld blue with its process's
+/// slag tint.
+#[must_use]
+pub fn bead_colour(weld: &WeldSettings) -> [u8; 3] {
+    weld.bead_colour.unwrap_or_else(|| match look_of(weld).map(|l| l.colour) {
+        Some(Colour::Slag(share)) => mix(BLUE, SLAG, share),
+        _ => BLUE,
+    })
 }
 
 /// The process families with a look (T214), each with its decided texture.

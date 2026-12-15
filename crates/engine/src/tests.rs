@@ -279,6 +279,23 @@ mod weld_tests {
             assert_eq!(bead.body.color(), Some([r, g, b]));
         }
         assert!(Arc::ptr_eq(&s.with_weld_beads(world.clone()), &shown), "unchanged welds draw the same world");
+        // W68: another colour recolours the beads as they are, with no build; none is weld blue again
+        for (colour, seen) in [(Some([200u8, 30, 30]), [200u8, 30, 30]), (None, solidcraft_doc::weld_process::BLUE)] {
+            s.doc_mut().welds[0].settings.bead_colour = colour;
+            let recoloured = s.with_weld_beads(world.clone());
+            for (bead, was) in recoloured.bodies.iter().skip(2).zip(&beads) {
+                assert_eq!(bead.body.color(), Some(seen.map(|c| f32::from(c) / 255.0)));
+                assert!(bead.body.same_shape(&was.body), "the same bead, not built again");
+            }
+        }
+        // W73: its process's look, for the view; none with the texture off
+        assert!(s.weld_bead_looks().is_empty(), "no process, no look");
+        s.doc_mut().welds[0].settings.process = Some("135".into());
+        let _ = s.with_weld_beads(world.clone());
+        assert_eq!(s.weld_bead_looks().len(), beads.len());
+        s.doc_mut().welds[0].settings.plain_texture = true;
+        let _ = s.with_weld_beads(world.clone());
+        assert!(s.weld_bead_looks().is_empty());
         s.set_weld_hidden(id, true);
         assert!(Arc::ptr_eq(&s.with_weld_beads(world.clone()), &world));
         s.set_weld_hidden(id, false);
