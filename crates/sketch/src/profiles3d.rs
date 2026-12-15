@@ -45,6 +45,9 @@ const MERGE_TOL: f64 = 1e-5;
 const MAX_EDGES: usize = crate::profiles::MAX_PROFILE_EDGES;
 /// Distinct planes considered.
 const MAX_PLANES: usize = 256;
+/// An exact arc lies in a plane when its normal is within this (degrees) of the plane's, either
+/// way: 1e-9 rad.
+const ARC_PLANE_DEG: f64 = 5.729_577_951_308_232e-8;
 /// A face smaller than this (mm²) is round-off, not a profile.
 const MIN_AREA: f64 = 1e-9;
 
@@ -187,19 +190,18 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
         let mut bad = false;
         // The exact arcs that lie in this plane (their own plane is it: the centre on it, the
         // normal along its normal), each as the arc it is; its samples are left out below.
-        let in_plane: Vec<&(&str, WireArc, usize, usize)> = arcs
+        // With each, whether its normal points against the plane's.
+        let plane_normal = basis.normal();
+        let in_plane: Vec<(&str, WireArc, usize, usize, bool)> = arcs
             .iter()
-            .filter(|(id, arc, a, b)| {
-                a != b
-                    && arc.radius.is_finite()
-                    && arc.radius > MERGE_TOL
-                    && on(arc.center)
-                    && arc.normal.cross(cand.n).len() <= 1e-9 * arc.normal.len()
-                    && edges_on.iter().any(|e| e.id == *id)
+            .filter_map(|&(id, arc, a, b)| {
+                let fits = a != b && arc.radius.is_finite() && arc.radius > MERGE_TOL && on(arc.center) && edges_on.iter().any(|e| e.id == id);
+                let (parallel, against) = cad_geom::vector::parallel_sense(arc.normal.into(), plane_normal.into(), ARC_PLANE_DEG, cad_geom::vector::EFF_ZERO_SQ);
+                (fits && parallel).then_some((id, arc, a, b, against?))
             })
             .collect();
         let project = |p: Vec3| Vec2 { x: (p - basis.origin).dot(basis.x), y: (p - basis.origin).dot(basis.y) };
-        for &&(id, arc, a, b) in &in_plane {
+        for &(id, arc, a, b, against) in &in_plane {
             // Its ends are the nodes its neighbours end at, one sketch point each.
             let mut ends = [0usize; 2];
             for (slot, end) in ends.iter_mut().zip([a, b]) {
@@ -227,7 +229,7 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
             let [a, b] = ends;
             // Counter-clockwise about the arc's normal: the other way round seen from the plane's
             // other side.
-            let (a, b) = if arc.normal.dot(basis.x.cross(basis.y)) >= 0.0 { (a, b) } else { (b, a) };
+            let (a, b) = if against { (b, a) } else { (a, b) };
             temp.curves.push(Curve {
                 id: id.to_owned(),
                 kind: CurveKind::Arc { c, a, b },
