@@ -437,18 +437,27 @@ pub(crate) fn given_net(v: Option<&Value>) -> Result<GivenNet, NetProblem> {
             return Err(NetProblem::new("knots_disagree", format!("`count` is not the grid of `control_points`, {rows} × {cols}")));
         }
     }
-    match o.get("surface").and_then(Value::as_str) {
-        None => {}
-        Some("spline") if weights.is_none() => {}
-        Some("rational_spline") if weights.is_some() => {}
-        Some(s) => return Err(NetProblem::new("knots_disagree", format!("`surface` {s:?} does not agree with `weights`"))),
+    match o.get("surface") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if s == "spline" && weights.is_none() => {}
+        Some(Value::String(s)) if s == "rational_spline" && weights.is_some() => {}
+        Some(Value::String(s)) if s == "spline" || s == "rational_spline" => {
+            return Err(NetProblem::new("knots_disagree", format!("`surface` {s:?} does not agree with `weights`")));
+        }
+        Some(_) => return Err(NetProblem::new("net", "`surface` must be \"spline\" or \"rational_spline\"")),
     }
+    let flag = |k: &str| match o.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(NetProblem::new("net", format!("`{k}` must be true or false"))),
+    };
+    let (trimmed, same_sense) = (flag("trimmed")?, flag("same_sense")?);
     let frame = super::control_net::net_frame(o.get("frame")).ok_or_else(|| NetProblem::new("net", "`frame` must be \"world\" or \"component\""))?;
     let mut warnings = Vec::new();
-    if o.get("trimmed").and_then(Value::as_bool) == Some(true) {
+    if trimmed == Some(true) {
         warnings.push("the net came from a trimmed face: the sheet is its surface's whole box, not the face".to_owned());
     }
-    if o.get("same_sense").and_then(Value::as_bool) == Some(false) {
+    if same_sense == Some(false) {
         warnings.push("the face the net came from faced the other way: run surface.reverse_normal on the new sheet to face it the same".to_owned());
     }
     Ok(GivenNet { degree, knots, control_points, weights, frame, warnings })
@@ -530,8 +539,9 @@ pub struct FromNetResult {
     pub degree: Uv<usize>,
     pub count: Uv<usize>,
     pub knots: Uv<Vec<f64>>,
-    /// Whether the knots given were not clamped at the domain's ends and were clamped exactly
-    /// (knot insertion): the face's net is then the clamped net of the same surface.
+    /// Whether the knots given were not clamped at the domain's ends and were clamped by knot
+    /// insertion (no refit): the face's net is then the clamped net of the same surface, up to
+    /// the insertion's rounding.
     pub clamped_input: Uv<bool>,
     /// Whether the face closes on itself along u and along v (a seam edge used twice).
     pub closed: Uv<bool>,

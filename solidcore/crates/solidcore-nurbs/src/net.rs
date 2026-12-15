@@ -1,14 +1,16 @@
 //! A B-spline given as data (degrees, full knot vectors, control points, optional weights) as the
-//! record's spline: the checks a net must pass, the homogeneous products `[x·w, y·w, z·w, w]`, and
-//! unclamped knot vectors clamped exactly by knot insertion ([`crate::knot_cut::segment_data`]).
+//! record's spline: the checks a net must pass, the homogeneous products `[x·w, y·w, z·w, w]` (one
+//! rounding each), and unclamped knot vectors clamped by knot insertion
+//! ([`crate::knot_cut::segment_data`]): no refit, the same surface up to the rounding of the
+//! insertion's affine combinations.
 //!
 //! Moved from `solidcore-step`'s `assembly` (`spline_curve`, `spline_surface` and their helpers)
-//! unchanged, so STEP import and a net given to the kernel (`solidcore_ops::surface::sheet_from_net`)
+//! unchanged, so STEP import and a net given to the kernel (`solidcore_ops::net_sheet::sheet_from_net`)
 //! make one record from one net by one implementation. The refusals are typed ([`NetFault`]); their
 //! text is the words STEP import gave, so its messages are unchanged too.
 //!
-//! [`knot_spacing`] holds the checks a net given to make a face meets that a file is not held to:
-//! knots the kernel reads as one, and an interior knot that splits the surface in two.
+//! [`split_knots`] holds the check a net given to make one face meets that a file is not held to:
+//! no interior knot that splits the surface in two.
 
 use cad_values::brep::{Surface, MAX_SPLINE_CONTROLS, MAX_SPLINE_DEGREE};
 
@@ -74,6 +76,15 @@ pub enum NetFault {
         /// Why.
         why: ClampFault,
     },
+    /// A record spline whose knot vector is not clamped at its domain's ends (`degree + 1` equal
+    /// knots at each end), as a face is made on (not a STEP message: STEP clamps first).
+    Unclamped,
+    /// A control point with a coordinate farther than `bound` from the origin (not a STEP
+    /// message).
+    TooFar {
+        /// The bound, in the net's length unit.
+        bound: f64,
+    },
 }
 
 impl std::fmt::Display for NetFault {
@@ -112,14 +123,22 @@ impl std::fmt::Display for NetFault {
                 "a B-spline whose weighted control points are not finite numbers"
             ),
             Self::Clamp { surface, why } => write!(f, "an unclamped {}: {why}", what(*surface)),
+            Self::Unclamped => write!(
+                f,
+                "a B-spline whose knots are not clamped at the ends of its domain"
+            ),
+            Self::TooFar { bound } => write!(
+                f,
+                "a B-spline control point with a coordinate farther than {bound} from the origin"
+            ),
         }
     }
 }
 
 /// A B-spline curve of `degree` on its full knot vector `knots` over `points`, rational with
 /// `weights` when given, as the record holds it: the knots and the homogeneous control points
-/// `[x·w, y·w, z·w, w]` (`w` 1 without weights), an unclamped knot vector clamped exactly
-/// ([`clamped`]).
+/// `[x·w, y·w, z·w, w]` (`w` 1 without weights), an unclamped knot vector clamped by knot
+/// insertion ([`clamped`]: no refit, the same curve up to the insertion's rounding).
 ///
 /// # Errors
 /// The [`NetFault`] the net meets first.
@@ -162,7 +181,8 @@ pub fn curve_net(
 
 /// A B-spline surface of degrees `[u, v]` on full knot vectors `[u, v]` over `points` (row i
 /// along u, entry j along v), rational with `weights` when given: the record's spline surface,
-/// unclamped knots in either direction clamped exactly, line by line. A polynomial net's points
+/// unclamped knots in either direction clamped by knot insertion, line by line (no refit: the
+/// same surface up to the insertion's rounding). A polynomial net's points
 /// and knots go into the record as they are given (clamped knots), a rational one's as the
 /// products `x·w`, one IEEE multiplication each.
 ///
@@ -223,7 +243,7 @@ pub fn tensor_net(
                 .collect()
         })
         .collect();
-    // Unclamped knots in either direction are clamped exactly, line by line: every row is a
+    // Unclamped knots in either direction are clamped by knot insertion, line by line: every row is a
     // spline in v on the v knots, every column one in u on the u knots, and inserting the same
     // knots into each gives the surface's.
     finite_homogeneous(rows.iter().flatten())?;
@@ -304,9 +324,107 @@ fn check_spline(degree: usize, knots: usize, count: usize) -> Result<(), NetFaul
     Ok(())
 }
 
+/// The degrees `[u, v]` of the record's B-spline surface `surface`, polynomial or rational
+/// (`None`: another surface), once it is one a face is made on as it is: rows of equal length,
+/// degrees from the knot counts within the record's budgets, knots finite, not decreasing and
+/// clamped at the domain's ends, a domain of some width, control points finite with every
+/// coordinate within `bound` of the origin (a rational point's `x·w` within `bound·w`), weights
+/// finite and above zero. Comparisons and products only: nothing is changed or made, and the
+/// work is one pass over the net.
+///
+/// # Errors
+/// The [`NetFault`] the first offending part meets.
+pub fn record_spline(surface: &Surface, bound: f64) -> Result<Option<[usize; 2]>, NetFault> {
+    let (u, v, rows) = match surface {
+        Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        } => (
+            u_knots,
+            v_knots,
+            points.iter().map(Vec::len).collect::<Vec<_>>(),
+        ),
+        Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        } => (
+            u_knots,
+            v_knots,
+            homogeneous.iter().map(Vec::len).collect::<Vec<_>>(),
+        ),
+        _ => return Ok(None),
+    };
+    let nu = rows.len();
+    let nv = rows.first().copied().unwrap_or(0);
+    if rows.iter().any(|n| *n != nv) {
+        return Err(NetFault::Ragged);
+    }
+    let degree_of = |knots: &[f64], count: usize| {
+        knots
+            .len()
+            .checked_sub(count.saturating_add(1))
+            .ok_or(NetFault::KnotCount {
+                knots: knots.len(),
+                count,
+                degree: 0,
+            })
+    };
+    let (du, dv) = (degree_of(u, nu)?, degree_of(v, nv)?);
+    check_spline(du, u.len(), nu)?;
+    check_spline(dv, v.len(), nv)?;
+    let no_points = std::iter::empty::<&[f64; 3]>();
+    check_values(du, nu, u, no_points.clone(), std::iter::empty())?;
+    check_values(dv, nv, v, no_points, std::iter::empty())?;
+    for (knots, d) in [(u, du), (v, dv)] {
+        let ends = |run: &[f64]| {
+            run.windows(2)
+                .all(|w| matches!(w, [a, b] if a.to_bits() == b.to_bits()))
+        };
+        let head = knots.get(..=d).ok_or(NetFault::Knots)?;
+        let tail = knots
+            .len()
+            .checked_sub(d + 1)
+            .and_then(|i| knots.get(i..))
+            .ok_or(NetFault::Knots)?;
+        if !ends(head) || !ends(tail) {
+            return Err(NetFault::Unclamped);
+        }
+    }
+    let within = |x: f64, scale: f64| x.abs() <= bound * scale;
+    match surface {
+        Surface::Spline { points, .. } => {
+            for p in points.iter().flatten() {
+                if p.iter().any(|x| !x.is_finite()) {
+                    return Err(NetFault::Point);
+                }
+                if !p.iter().all(|x| within(*x, 1.0)) {
+                    return Err(NetFault::TooFar { bound });
+                }
+            }
+        }
+        Surface::RationalSpline { homogeneous, .. } => {
+            finite_homogeneous(homogeneous.iter().flatten())?;
+            for h in homogeneous.iter().flatten() {
+                let [x, y, z, w] = *h;
+                if !(w > 0.0) {
+                    return Err(NetFault::Weight);
+                }
+                if ![x, y, z].iter().all(|c| within(*c, w)) {
+                    return Err(NetFault::TooFar { bound });
+                }
+            }
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some([du, dv]))
+}
+
 /// A spline of `degree` on `knots` over `homogeneous` control points with an unclamped knot
 /// vector (a periodic spline written with uniform knots, its first points repeated at its end) as
-/// the same spline over [knots[degree], knots[n]] clamped there, exactly (knot insertion): its
+/// the same spline over [knots[degree], knots[n]] clamped there by knot insertion (no refit: the
+/// same spline up to the rounding of the insertion's affine combinations): its
 /// parameters unchanged, its ends its own points, as every evaluator and pcurve takes a spline,
 /// and a closed one's first and last points one. A clamped one comes back as it is.
 ///
@@ -361,11 +479,12 @@ pub fn transposed(grid: &[Vec<[f64; 4]>]) -> Vec<Vec<[f64; 4]>> {
         .collect()
 }
 
-/// Why a clamped knot vector cannot bound one face ([`knot_spacing`]).
+/// Why a clamped knot vector cannot bound one face as given ([`split_knots`], and the kernel's
+/// knot rule the caller applies).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SpacingFault {
-    /// Two knots that differ by less than `resolution`, which the kernel reads as one knot: the
-    /// multiplicity it sees is not the one given.
+    /// Two knots that differ but that the kernel's constructors would merge into one or spread
+    /// apart (closer than its parameter tolerance), so a face would not be on the knots given.
     TooClose {
         /// The two knots' values.
         values: [f64; 2],
@@ -385,7 +504,7 @@ impl std::fmt::Display for SpacingFault {
         match self {
             Self::TooClose { values: [a, b] } => write!(
                 f,
-                "knots {a} and {b} are different but closer than the kernel tells knots apart"
+                "knots {a} and {b} are different but closer than the kernel keeps knots apart (1.2e-8 of the parameter)"
             ),
             Self::Split {
                 value,
@@ -398,21 +517,15 @@ impl std::fmt::Display for SpacingFault {
     }
 }
 
-/// The checks a clamped knot vector of `degree` (as [`tensor_net`] leaves it) meets to bound one
-/// face: no two knots differ by more than nothing and at most `resolution` (the kernel's knot
-/// resolution: its knot reading takes such knots as one), and no interior knot is repeated
-/// `degree + 1` times or more. Comparisons only: no knot is changed.
+/// The check a clamped knot vector of `degree` (as [`tensor_net`] leaves it) meets to bound one
+/// face: no interior knot is repeated `degree + 1` times or more. Knots the kernel would read
+/// apart from how they are given (too close to tell apart) are the kernel's own rule
+/// (`solidcore::nurbs::nurbs_crv::knots_fixup_would_move`), which the caller applies and reports
+/// as [`SpacingFault::TooClose`]. Comparisons only: no knot is changed.
 ///
 /// # Errors
-/// The [`SpacingFault`] the first offending knots meet.
-pub fn knot_spacing(knots: &[f64], degree: usize, resolution: f64) -> Result<(), SpacingFault> {
-    for w in knots.windows(2) {
-        if let [a, b] = *w {
-            if a != b && b - a <= resolution {
-                return Err(SpacingFault::TooClose { values: [a, b] });
-            }
-        }
-    }
+/// [`SpacingFault::Split`] for the first such knot.
+pub fn split_knots(knots: &[f64], degree: usize) -> Result<(), SpacingFault> {
     let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
         return Ok(());
     };

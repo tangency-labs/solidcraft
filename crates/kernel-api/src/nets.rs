@@ -556,7 +556,8 @@ pub struct NetSheet {
     pub count: [usize; 2],
     pub knots: [Vec<f64>; 2],
     /// Whether the knots given along u and v were not clamped at the domain's ends, so the
-    /// face's net there is the clamped net of the same surface (exact knot insertion).
+    /// face's net there is the clamped net of the same surface (knot insertion: no refit, the
+    /// same surface up to rounding).
     pub clamped_input: [bool; 2],
     /// Whether the face closes on itself along u and along v (a seam edge used twice).
     pub closed: [bool; 2],
@@ -651,8 +652,9 @@ pub trait ControlNets: Backend {
     /// natural box: its sides are its edges, a side collapsed to a point has none, a closed
     /// direction has one seam edge used twice, and the face faces the surface's natural normal
     /// (`∂S/∂u × ∂S/∂v`). A polynomial net's knots and points are the face's exactly; a rational
-    /// one's are `[x·w, y·w, z·w, w]`; unclamped knots are clamped exactly first (knot
-    /// insertion), so the face's net is then the clamped net of the same surface. The sheet
+    /// one's are `[x·w, y·w, z·w, w]`; unclamped knots are clamped first (knot
+    /// insertion, no refit), so the face's net is then the clamped net of the same surface up to
+    /// rounding. The sheet
     /// passes the kernel's body check; kinks (a crease at a knot) are allowed. With the sheet,
     /// what it is.
     ///

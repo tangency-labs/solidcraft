@@ -245,7 +245,7 @@ fn a_crease_is_built_and_reported() {
     assert!((area(&r) - 40.0).abs() < 1e-6);
 }
 
-/// M7: a cubic on uniform knots 0…7 is clamped exactly to its domain [3, 4]: the face's net is
+/// M7: a cubic on uniform knots 0…7 is clamped to its domain [3, 4] by knot insertion: the face's net is
 /// the Bézier net of that span, B0 = (P0 + 4P1 + P2)/6, B1 = (2P1 + P2)/3, B2 = (P1 + 2P2)/3,
 /// B3 = (P1 + 4P2 + P3)/6, and the reply says the knots were clamped.
 #[test]
@@ -475,52 +475,142 @@ fn a_net_read_back_makes_the_same_record() {
 /// Q8, the exactness claim's open case: a rational coefficient that rounds onto a power of two
 /// (here x·w onto 128) can come back one step lower after its first read (the kernel's
 /// Euclidean net divides by the weight); that value is no power of two, so the next round trip
-/// gives it again, bit for bit. Every other coefficient comes back as it was.
+/// gives it again, bit for bit. Each round trip gives back the whole net as `model.control_net`
+/// reads it (every point and weight, its knots) and builds again from that: every other
+/// coefficient comes back as it was the first time.
 #[test]
 fn a_rational_round_trip_is_exact_but_on_a_power_of_two_once() {
     let (x, w) = (13.620532604247336_f64, 9.397576711507254_f64);
-    let p = |x: f64| {
-        net(&[
-            &[[x, 0.0, 0.0], [0.0, 10.0, 0.0]],
-            &[[10.0, 0.0, 0.0], [10.0, 10.0, 3.0]],
-        ])
-    };
+    let p = net(&[
+        &[[x, 0.0, 0.0], [0.0, 10.0, 0.0]],
+        &[[10.0, 0.0, 0.0], [10.0, 10.0, 3.0]],
+    ]);
     let weights = vec![vec![w, 1.5], vec![0.75, 1.0]];
-    let first = |x: f64| -> (Record, f64) {
-        let (r, _) = built([1, 1], None, &p(x), Some(&weights));
+    let homogeneous = |r: &Record| -> Vec<Vec<[f64; 4]>> {
         let Surface::RationalSpline { homogeneous, .. } = &r.faces[0].surface else {
             panic!("rational")
         };
-        let h = homogeneous[0][0][0];
-        (r, h)
+        homogeneous.clone()
     };
-    let readback = |r: &Record| face_surface_net(r, 0, MAX_NET_POINTS).unwrap().net.points[0][0];
-    let (r1, h1) = first(x);
-    assert_eq!(h1, 128.0);
-    let (r2, h2) = first(readback(&r1));
-    assert_eq!(h2.to_bits(), 128.0_f64.to_bits() - 1, "one step below 128");
-    let (r3, h3) = first(readback(&r2));
+    let again = |r: &Record| -> Record {
+        let read = face_surface_net(r, 0, MAX_NET_POINTS).unwrap().net;
+        let rows: Vec<Vec<[f64; 3]>> = read.points.chunks(read.cols).map(<[_]>::to_vec).collect();
+        let weights: Vec<Vec<f64>> = read.weights.chunks(read.cols).map(<[_]>::to_vec).collect();
+        built(read.degree, Some(read.knots.clone()), &rows, Some(&weights)).0
+    };
+    let (r1, _) = built([1, 1], None, &p, Some(&weights));
+    assert_eq!(homogeneous(&r1)[0][0][0], 128.0);
+    let r2 = again(&r1);
     assert_eq!(
-        h3.to_bits(),
-        h2.to_bits(),
+        homogeneous(&r2)[0][0][0].to_bits(),
+        128.0_f64.to_bits() - 1,
+        "one step below 128"
+    );
+    let r3 = again(&r2);
+    let all_bits = |h: &[Vec<[f64; 4]>]| {
+        h.iter()
+            .flatten()
+            .flat_map(|c| bits(c))
+            .collect::<Vec<u64>>()
+    };
+    assert_eq!(
+        all_bits(&homogeneous(&r3)),
+        all_bits(&homogeneous(&r2)),
         "a fixed point after one round trip"
     );
-    assert_eq!(r3.faces[0].surface, r2.faces[0].surface);
-    // the coefficients on no power of two came back as they were the first time
-    let (
-        Surface::RationalSpline { homogeneous: a, .. },
-        Surface::RationalSpline { homogeneous: b, .. },
-    ) = (&r1.faces[0].surface, &r2.faces[0].surface)
-    else {
-        panic!("rational")
-    };
-    for (i, (ra, rb)) in a.iter().zip(b).enumerate() {
+    let (a, b) = (homogeneous(&r1), homogeneous(&r2));
+    for (i, (ra, rb)) in a.iter().zip(&b).enumerate() {
         for (j, (ca, cb)) in ra.iter().zip(rb).enumerate() {
             if (i, j) != (0, 0) {
                 assert_eq!(bits(ca), bits(cb), "({i}, {j})");
+            } else {
+                assert_eq!(bits(&ca[1..]), bits(&cb[1..]), "(0, 0)'s y, z and w");
             }
         }
     }
+}
+
+/// Fable finding 1: knots the kernel's constructors would move are refused rather than built on
+/// other knots, by the kernel's own rule (closer than its parameter tolerance, 1.2e-8); knots
+/// 2e-8 apart are kept, and the face built on them has the knots given bit for bit.
+#[test]
+fn knots_the_kernel_would_move_are_refused_and_kept_knots_are_the_faces() {
+    let three = net(&[
+        &[[0.0, 0.0, 0.0], [0.0, 4.0, 0.0]],
+        &[[5.0, 0.0, 0.0], [5.0, 4.0, 0.0]],
+        &[[9.0, 0.0, 0.0], [9.0, 4.0, 0.0]],
+    ]);
+    let k = || vec![0.0, 0.0, 1.0, 1.0];
+    assert_eq!(
+        refused(
+            [1, 1],
+            Some([vec![0.0, 0.0, 0.5, 0.5 + 1e-9, 1.0], k()]),
+            &three,
+            None
+        ),
+        "knots_too_close"
+    );
+    let four = net(&[
+        &[[0.0, 0.0, 0.0], [0.0, 4.0, 0.0]],
+        &[[3.0, 0.0, 0.0], [3.0, 4.0, 0.0]],
+        &[[6.0, 0.0, 0.0], [6.0, 4.0, 0.0]],
+        &[[9.0, 0.0, 0.0], [9.0, 4.0, 0.0]],
+    ]);
+    let given = vec![0.0, 0.0, 0.5, 0.5 + 2e-8, 1.0, 1.0];
+    let (r, s) = built([1, 1], Some([given.clone(), k()]), &four, None);
+    assert_eq!(bits(&s.knots[0]), bits(&given));
+    let Surface::Spline { u_knots, .. } = &r.faces[0].surface else {
+        panic!("polynomial")
+    };
+    assert_eq!(bits(u_knots), bits(&given));
+}
+
+/// Fable finding 4: a record surface given straight to `sheet_from_surface` meets the same
+/// checks as a net: unclamped knots, a point past the coordinate bound and knots the kernel
+/// would move are each refused by their code, nothing built.
+#[test]
+fn a_record_surface_is_checked_before_it_is_built() {
+    let square = |u_knots: Vec<f64>, far: f64| Surface::Spline {
+        u_knots,
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: net(&[
+            &[[0.0, 0.0, 0.0], [0.0, 10.0, 0.0]],
+            &[[far, 0.0, 0.0], [10.0, 10.0, 0.0]],
+        ]),
+    };
+    let code = |s: &Surface| sheet_from_surface(s).map(|_| ()).unwrap_err().code();
+    assert_eq!(code(&square(vec![0.0, 0.5, 1.0, 1.5], 10.0)), "knots");
+    assert_eq!(code(&square(vec![0.0, 0.0, 1.0, 1.0], 2e9)), "point");
+    assert_eq!(code(&square(vec![0.0, 0.0, 1.0, 1.0], f64::NAN)), "point");
+    let rational = Surface::RationalSpline {
+        u_knots: vec![0.0, 0.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        homogeneous: vec![
+            vec![[0.0, 0.0, 0.0, 1.0], [0.0, 10.0, 0.0, 1.0]],
+            vec![[10.0, 0.0, 0.0, 0.0], [10.0, 10.0, 0.0, 1.0]],
+        ],
+    };
+    assert_eq!(code(&rational), "weight");
+    let ragged = Surface::Spline {
+        u_knots: vec![0.0, 0.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![vec![[0.0; 3], [0.0, 10.0, 0.0]], vec![[10.0, 0.0, 0.0]]],
+    };
+    assert_eq!(code(&ragged), "ragged");
+}
+
+/// M14: a net that doubles back on itself (its u rows go out 10 mm and come back, turning by
+/// nearly 180°) is refused by the body check's monotone-net test (B-spline surface test 5) as
+/// `invalid_sheet`: the body check catches a net folded this sharply, not every surface that
+/// crosses itself (solidcraft#32924's known limit).
+#[test]
+fn a_net_that_doubles_back_is_refused_by_the_body_check() {
+    let folded = net(&[
+        &[[0.0, 0.0, 0.0], [0.0, 10.0, 0.0]],
+        &[[10.0, 0.0, 0.0], [10.0, 10.0, 0.0]],
+        &[[0.0, 0.0, 1.0], [0.0, 10.0, 1.0]],
+    ]);
+    assert_eq!(refused([2, 1], None, &folded, None), "invalid_sheet");
 }
 
 /// #13619: any B-spline surface of the record becomes a one-face sheet on its whole box; another

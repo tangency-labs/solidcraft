@@ -505,6 +505,9 @@ fn a_net_that_does_not_hold_together_is_refused_with_its_code() {
     let mut extra = square_net();
     extra["colour"] = json!("red");
     assert!(from_net_refused(&mut s, json!({"net": extra})).contains("colour"));
+    let mut typed = square_net();
+    typed["trimmed"] = json!("yes");
+    assert!(from_net_refused(&mut s, json!({"net": typed})).contains("trimmed"));
     let ragged = json!({"degree": {"u": 1, "v": 1}, "control_points": [[[0, 0, 0], [0, 10, 0]], [[10, 0, 0]]]});
     assert!(from_net_refused(&mut s, json!({"net": ragged})).contains("ragged"));
     let point = json!({"degree": {"u": 1, "v": 1}, "control_points": [[[1, 1, 1], [1, 1, 1]], [[1, 1, 1], [1, 1, 1]]]});

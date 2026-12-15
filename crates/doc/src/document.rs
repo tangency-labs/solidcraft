@@ -4020,7 +4020,8 @@ pub enum FeatureKind {
     /// A sheet body of one face on the B-spline surface `net` gives, over the surface's whole
     /// natural box (`surface.from_net`): the net as it was given, in the feature's component's
     /// frame. A polynomial net's knots and points are the face's exactly; a rational one's are
-    /// the products `x·w`; unclamped knots are clamped exactly first. The net is data, not
+    /// the products `x·w` (one rounding each); unclamped knots are clamped first by knot insertion
+    /// (no refit). The net is data, not
     /// expressions: it does not follow the design's parameters.
     SurfaceFromNet {
         net: SharedNet,

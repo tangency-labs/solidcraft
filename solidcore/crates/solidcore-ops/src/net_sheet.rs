@@ -4,7 +4,7 @@
 //! a closed direction has one seam edge used twice (the kernel's `face_on`).
 //!
 //! A net becomes the record's spline by the one conversion STEP import makes
-//! (`solidcore_nurbs::net::tensor_net`: its checks, the products `x·w`, exact clamping), so a
+//! (`solidcore_nurbs::net::tensor_net`: its checks, the products `x·w`, clamping by knot insertion), so a
 //! polynomial net's points and knots are the face's bit for bit. The sheet must pass the body
 //! check, kinks allowed (`solidcore::topology::brep::validity_allowing_kinks`, the rule a
 //! control-net edit's result meets): a net with a crease is a legitimate surface, and every
@@ -14,24 +14,24 @@
 //! `solidcore-nurbs`' and the kernel's.
 
 use solidcore::geom::assert_array::labels::{DEGENERATE_FACES, INTERNAL_POLES};
-use solidcore::geom::tol::{scaled_zero, USE_DEFAULT};
 use solidcore::kernel::Kernel;
-use solidcore::math::EFF_ZERO_DEG;
+use solidcore::math::{EFF_ZERO_DEG, EFF_ZERO_PARAM};
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::knots::clamped_uniform;
+use solidcore::nurbs::nurbs_crv::knots_fixup_would_move;
 use solidcore::surface::side::BoxSide;
 use solidcore::surface::surface::p1::DEGENERATE_TOL_3D;
 use solidcore::surface::surface::Surface as KernelSurface;
-use solidcore::topology::brep::p3::new_brep;
-use solidcore::topology::brep::sheet::{face_on, loop_sides};
+use solidcore::topology::brep::sheet::loop_sides;
 use solidcore::topology::brep::{Finding, KinkedValidity};
 use solidcore::topology::{Brep, EdgeId};
-use solidcore_nurbs::net::{knot_spacing, tensor_net, NetFault, SpacingFault};
+use solidcore_nurbs::net::{record_spline, split_knots, tensor_net, NetFault, SpacingFault};
 use solidcore_record::brep::{Brep as Record, Surface};
 
-use crate::body::{finish, Body, Expect};
+use crate::body::Body;
 use crate::session::run;
-use crate::surface_cvs::{kernel_surface, RecordNet};
+use crate::surface::sheet_starting;
+use crate::surface_cvs::{kernel_surface, untrimmed, RecordNet};
 use crate::sweep::coord_ok;
 use crate::Error;
 
@@ -81,14 +81,24 @@ impl Side {
 /// (0: u, 1: v): the surface may be only position-continuous across it there (a crease).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Crease {
+    /// 0: u, 1: v.
     pub direction: usize,
+    /// The knot's value.
     pub value: f64,
+    /// How many times it is repeated.
     pub multiplicity: usize,
 }
 
 /// What a sheet made on a surface is, read back from what was built.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SheetFacts {
+    /// The face's degrees, control-point counts and knots along u and v, read from the built
+    /// record.
+    pub degree: [usize; 2],
+    /// Its control points along u and along v.
+    pub count: [usize; 2],
+    /// Its knot vectors along u and v.
+    pub knots: [Vec<f64>; 2],
     /// Whether the face closes on itself along u and along v: a seam edge whose two uses run
     /// along opposite sides of its box.
     pub closed: [bool; 2],
@@ -98,8 +108,9 @@ pub struct SheetFacts {
     pub creases: Vec<Crease>,
     /// How many of the body check's findings are kinks (allowed).
     pub kink_findings: usize,
-    /// Its edges and vertices.
+    /// Its edges.
     pub edges: usize,
+    /// Its vertices.
     pub vertices: usize,
 }
 
@@ -108,10 +119,11 @@ pub struct SheetFacts {
 pub struct NetSheet {
     /// Whether its surface is rational (weights were given).
     pub rational: bool,
-    /// Its degrees, control-point counts and knots along u and v, as the face has them (after
-    /// clamping).
+    /// Its degrees along u and v, as the face has them.
     pub degree: [usize; 2],
+    /// Its control points along u and v, as the face has them (after clamping).
     pub count: [usize; 2],
+    /// Its knots along u and v, read from the built face (after clamping).
     pub knots: [Vec<f64>; 2],
     /// Whether the knots given (or made: clamped uniform) along u and v were clamped to the
     /// domain's ends, so the face's net there is the clamped net of the same surface.
@@ -125,20 +137,33 @@ pub struct NetSheet {
 pub enum NetSheetRefusal {
     /// More control points than [`MAX_NET_POINTS`] in all, or [`MAX_LINE_POINTS`] along a
     /// direction.
-    TooManyPoints { count: [usize; 2], total: usize },
+    TooManyPoints {
+        /// The control points along u and v (the first row's length along v).
+        count: [usize; 2],
+        /// The control points in all.
+        total: usize,
+    },
     /// Along `direction` (0: u, 1: v), fewer than 2 or `degree + 1` control points.
     Count {
+        /// 0: u, 1: v.
         direction: usize,
+        /// The control points along it.
         count: usize,
+        /// The degree along it.
         degree: usize,
     },
     /// A control-point coordinate not finite or past `crate::sweep::MAX_COORD`.
     Point,
     /// The net is not a record spline: its own reason (`solidcore_nurbs::net::NetFault`).
     Net(NetFault),
-    /// The (clamped) knots cannot bound one face: knots the kernel reads as one, or an interior
-    /// knot that splits the surface (`direction` 0: u, 1: v).
-    Spacing { direction: usize, why: SpacingFault },
+    /// The (clamped) knots cannot bound one face as given: knots the kernel's constructors would
+    /// merge or spread apart, or an interior knot that splits the surface.
+    Spacing {
+        /// 0: u, 1: v.
+        direction: usize,
+        /// Which.
+        why: SpacingFault,
+    },
     /// The surface is not a B-spline surface of the record.
     NotSpline,
     /// The surface spans no area: its net is one point or lies on one curve.
@@ -162,9 +187,9 @@ impl NetSheetRefusal {
                 NetFault::Degree(_) => "degree",
                 NetFault::Count(_) => "count",
                 NetFault::KnotCount { .. } => "knot_count",
-                NetFault::Knots | NetFault::Clamp { .. } => "knots",
+                NetFault::Knots | NetFault::Clamp { .. } | NetFault::Unclamped => "knots",
                 NetFault::EmptyDomain => "empty_domain",
-                NetFault::Point => "point",
+                NetFault::Point | NetFault::TooFar { .. } => "point",
                 NetFault::Weight | NetFault::NotFinite => "weight",
                 NetFault::Ragged | NetFault::WeightLayout { .. } => "ragged",
             },
@@ -232,15 +257,25 @@ enum Built {
 }
 
 /// A sheet of one face on the record's B-spline surface `surface` (polynomial or rational), over
-/// its whole natural box, its knots as they are (a surface on unclamped knots is clamped first
-/// by the caller, as [`sheet_from_net`] does: the kernel reads a domain's ends clamped). The face
-/// faces the surface's natural normal, ∂S/∂u × ∂S/∂v. With the record, what the sheet is,
-/// read back from what was built.
+/// its whole natural box, on its knots and points exactly as they are. The face faces the
+/// surface's natural normal, ∂S/∂u × ∂S/∂v. With the record, what the sheet is, read back from
+/// what was built.
+///
+/// Every surface is checked before anything is made of it, so a caller holding a record surface
+/// from anywhere (a net, a file, another operation) gets a typed refusal, never another face:
+/// sizes ([`MAX_NET_POINTS`], [`MAX_LINE_POINTS`]), the record's own rules
+/// (`solidcore_nurbs::net::record_spline`: degrees, finite clamped knots, finite points within
+/// `crate::sweep::MAX_COORD`, positive weights), knots the kernel's constructors would merge or
+/// spread apart (the kernel's own rule, `knots_fixup_would_move`, so the face is on the knots
+/// given bit for bit) and an interior knot that splits the surface. A surface on unclamped
+/// knots is refused ([`NetSheetRefusal::Net`]); [`sheet_from_net`] clamps a net's first.
 ///
 /// # Errors
-/// [`NetSheetRefusal::NotSpline`] for another surface; [`NetSheetRefusal::Degenerate`],
-/// [`NetSheetRefusal::InternalPole`] and [`NetSheetRefusal::Invalid`] for a sheet the body check
-/// fails other than by kinks; [`NetSheetRefusal::Failed`] when the kernel fails.
+/// [`NetSheetRefusal::NotSpline`] for another surface; [`NetSheetRefusal::TooManyPoints`],
+/// [`NetSheetRefusal::Net`] and [`NetSheetRefusal::Spacing`] for one the checks above refuse;
+/// [`NetSheetRefusal::Degenerate`], [`NetSheetRefusal::InternalPole`] and
+/// [`NetSheetRefusal::Invalid`] for a sheet the body check fails other than by kinks;
+/// [`NetSheetRefusal::Failed`] when the kernel fails.
 pub fn sheet_from_surface(surface: &Surface) -> Result<(Record, SheetFacts), NetSheetRefusal> {
     let (u, v, net) = match surface {
         Surface::Spline {
@@ -255,8 +290,24 @@ pub fn sheet_from_surface(surface: &Surface) -> Result<(Record, SheetFacts), Net
         } => (u_knots, v_knots, RecordNet::Rational(homogeneous)),
         _ => return Err(NetSheetRefusal::NotSpline),
     };
+    let rows: Vec<usize> = match net {
+        RecordNet::Plain(n) => n.iter().map(Vec::len).collect(),
+        RecordNet::Rational(n) => n.iter().map(Vec::len).collect(),
+    };
+    too_many(&rows)?;
+    let degree = record_spline(surface, crate::sweep::MAX_COORD)
+        .map_err(NetSheetRefusal::Net)?
+        .ok_or(NetSheetRefusal::NotSpline)?;
+    for (direction, (k, d)) in [u, v].into_iter().zip(degree).enumerate() {
+        if let Some(values) = knots_fixup_would_move(k, EFF_ZERO_PARAM) {
+            return Err(NetSheetRefusal::Spacing {
+                direction,
+                why: SpacingFault::TooClose { values },
+            });
+        }
+        split_knots(k, d).map_err(|why| NetSheetRefusal::Spacing { direction, why })?;
+    }
     let nurb = kernel_surface(u, v, net).map_err(NetSheetRefusal::Failed)?;
-    let degree = [nurb.p(), nurb.q()];
     let built = run("net_sheet::sheet_from_surface", |k: &mut Kernel| {
         let s = KernelSurface::from(BSplineSurface::from_gw_nurb(&nurb));
         if s.is_degenerate_point(k, DEGENERATE_TOL_3D, None)?
@@ -264,12 +315,15 @@ pub fn sheet_from_surface(surface: &Surface) -> Result<(Record, SheetFacts), Net
         {
             return Ok(Ok(Built::Degenerate));
         }
-        let bx = s.natural_uv_domain_with_nurb(k)?;
-        let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
-        let f = face_on(k, &mut b, s, &bx)?;
-        b.refresh_cached_topology();
+        let mut b = match sheet_starting(k, BSplineSurface::from_gw_nurb(&nurb), None)? {
+            Ok(b) => b,
+            Err(e) => return Ok(Err(e)),
+        };
+        let Some(f) = b.face_list().first().copied() else {
+            return Ok(Err(Error::Empty));
+        };
         let sides = loop_sides(k, &mut b, f)?;
-        Ok(finish(k, b, Expect::FACES)?.map(|brep| Built::Sheet { brep, sides }))
+        Ok(Ok(Built::Sheet { brep: b, sides }))
     })
     .map_err(NetSheetRefusal::Failed)?
     .map_err(NetSheetRefusal::Failed)?;
@@ -286,15 +340,42 @@ pub fn sheet_from_surface(surface: &Surface) -> Result<(Record, SheetFacts), Net
         KinkedValidity::Invalid(findings) => return Err(refusal_of(findings)),
     };
     let (record, _) = body.to_record().map_err(NetSheetRefusal::Failed)?;
+    // What the face is, read from the built record: its knots and its net's counts (an
+    // untrimmed face, as `model.control_net` reads it).
+    let ((bu, bv), built_net) = untrimmed(&record).map_err(NetSheetRefusal::Failed)?;
+    let knots = [bu.to_vec(), bv.to_vec()];
+    let count = [built_net.rows(), built_net.cols()];
+    let degree = [
+        bu.len().saturating_sub(count[0].saturating_add(1)),
+        bv.len().saturating_sub(count[1].saturating_add(1)),
+    ];
     let facts = SheetFacts {
         closed: closed(&sides),
         poles: poles(&sides),
-        creases: creases(&[u, v], degree),
+        creases: creases(&knots, degree),
         kink_findings: kinks,
         edges: record.edges.len(),
         vertices: record.vertices.len(),
+        degree,
+        count,
+        knots,
     };
     Ok((record, facts))
+}
+
+/// [`NetSheetRefusal::TooManyPoints`] for rows of these lengths past [`MAX_NET_POINTS`] in all
+/// or [`MAX_LINE_POINTS`] along either way (along v: the longest row).
+fn too_many(rows: &[usize]) -> Result<(), NetSheetRefusal> {
+    let nu = rows.len();
+    let nv = rows.iter().copied().max().unwrap_or(0);
+    let total = rows.iter().fold(0usize, |n, r| n.saturating_add(*r));
+    if total > MAX_NET_POINTS || nu > MAX_LINE_POINTS || nv > MAX_LINE_POINTS {
+        return Err(NetSheetRefusal::TooManyPoints {
+            count: [nu, nv],
+            total,
+        });
+    }
+    Ok(())
 }
 
 /// The body check's findings as the refusal they name: a face of no area, an internal pole, or
@@ -333,7 +414,7 @@ fn poles(sides: &[(Option<EdgeId>, Option<BoxSide>)]) -> Vec<Side> {
 }
 
 /// The interior knots repeated `degree` times or more, along u then v.
-fn creases(knots: &[&Vec<f64>; 2], degree: [usize; 2]) -> Vec<Crease> {
+fn creases(knots: &[Vec<f64>; 2], degree: [usize; 2]) -> Vec<Crease> {
     let mut out = Vec::new();
     for (direction, (knots, degree)) in knots.iter().zip(degree).enumerate() {
         let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
@@ -360,7 +441,7 @@ fn creases(knots: &[&Vec<f64>; 2], degree: [usize; 2]) -> Vec<Crease> {
 /// degree + 1 long; `None`: clamped uniform, the kernel's `clamped_uniform`), rational with
 /// `weights` (laid out as `points`) when given. The net becomes the record's spline as STEP
 /// import makes it (`solidcore_nurbs::net::tensor_net`): a polynomial net's points and knots
-/// as given, a rational one's products `x·w`, unclamped knots clamped exactly. Then
+/// as given, a rational one's products `x·w`, unclamped knots clamped by knot insertion (no refit). Then
 /// [`sheet_from_surface`].
 ///
 /// # Errors
@@ -374,14 +455,12 @@ pub fn sheet_from_net(
     points: &[Vec<[f64; 3]>],
     weights: Option<&[Vec<f64>]>,
 ) -> Result<(Record, NetSheet), NetSheetRefusal> {
+    let rows: Vec<usize> = points.iter().map(Vec::len).collect();
+    too_many(&rows)?;
     let nu = points.len();
     let nv = points.first().map_or(0, Vec::len);
-    let total = points.iter().fold(0usize, |n, r| n.saturating_add(r.len()));
-    if total > MAX_NET_POINTS || nu > MAX_LINE_POINTS || nv > MAX_LINE_POINTS {
-        return Err(NetSheetRefusal::TooManyPoints {
-            count: [nu, nv],
-            total,
-        });
+    if rows.iter().any(|n| *n != nv) {
+        return Err(NetSheetRefusal::Net(NetFault::Ragged));
     }
     for (direction, (count, d)) in [nu, nv].into_iter().zip(degree).enumerate() {
         if !(1..=solidcore_record::brep::MAX_SPLINE_DEGREE).contains(&d) {
@@ -411,45 +490,21 @@ pub fn sheet_from_net(
     };
     let surface =
         tensor_net(degree, given.clone(), points, weights).map_err(NetSheetRefusal::Net)?;
-    let (u, v, rational, count) = match &surface {
-        Surface::Spline {
-            u_knots,
-            v_knots,
-            points,
-        } => (
-            u_knots,
-            v_knots,
-            false,
-            [points.len(), points.first().map_or(0, Vec::len)],
-        ),
-        Surface::RationalSpline {
-            u_knots,
-            v_knots,
-            homogeneous,
-        } => (
-            u_knots,
-            v_knots,
-            true,
-            [homogeneous.len(), homogeneous.first().map_or(0, Vec::len)],
-        ),
-        _ => return Err(NetSheetRefusal::NotSpline),
-    };
-    let resolution = scaled_zero();
-    for (direction, (k, d)) in [u, v].into_iter().zip(degree).enumerate() {
-        knot_spacing(k, d, resolution)
-            .map_err(|why| NetSheetRefusal::Spacing { direction, why })?;
-    }
-    let [gu, gv] = &given;
-    let clamped_input = [gu != u, gv != v];
-    let knots = [u.clone(), v.clone()];
+    let rational = matches!(surface, Surface::RationalSpline { .. });
     let (record, facts) = sheet_from_surface(&surface)?;
+    // Knots given that were not the face's: clamped by knot insertion (the face's are read from
+    // the built record, and the kernel's knot rule kept them bit for bit from the conversion).
+    let bits = |k: &[f64]| k.iter().map(|x| x.to_bits()).collect::<Vec<u64>>();
+    let [gu, gv] = &given;
+    let [fu, fv] = &facts.knots;
+    let clamped_input = [bits(gu) != bits(fu), bits(gv) != bits(fv)];
     Ok((
         record,
         NetSheet {
             rational,
-            degree,
-            count,
-            knots,
+            degree: facts.degree,
+            count: facts.count,
+            knots: facts.knots.clone(),
             clamped_input,
             facts,
         },

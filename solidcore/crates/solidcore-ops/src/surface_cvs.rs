@@ -1917,14 +1917,14 @@ pub(crate) enum RecordNet<'a> {
 }
 
 impl RecordNet<'_> {
-    fn rows(self) -> usize {
+    pub(crate) fn rows(self) -> usize {
         match self {
             Self::Plain(n) => n.len(),
             Self::Rational(n) => n.len(),
         }
     }
 
-    fn cols(self) -> usize {
+    pub(crate) fn cols(self) -> usize {
         match self {
             Self::Plain(n) => n.first().map_or(0, Vec::len),
             Self::Rational(n) => n.first().map_or(0, Vec::len),

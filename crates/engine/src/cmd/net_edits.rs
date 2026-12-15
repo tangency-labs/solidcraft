@@ -6,7 +6,7 @@
 //!
 //! Surface from Net takes `model.control_net`'s reply as it prints (`net`), so a face's net read
 //! out can be given back. The handler reads and cross-checks the net and keeps it as given: the
-//! kernel makes the record spline (exact clamping, weighted products), and the reply reads back
+//! kernel makes the record spline (clamping by knot insertion, weighted products), and the reply reads back
 //! what was built.
 //!
 //! The feature's own evaluation is the one edit: a refusal is the feature's error, which leaves the
@@ -52,13 +52,14 @@ pub static COMMANDS: &[CommandSpec] = &[
              index i and v index j, mm; at most 65536 in all and 16384 along u or v), degree: {u, v} (1…16), knots?: {u: […], v: […]} \
              (count + degree + 1 each; left out: clamped uniform), distinct_knots?: {u: [{value, multiplicity}], v: […]}, \
              weights?: [[w, …], …] (laid out as the points: a rational surface), frame?: world (default) | component}; name?; \
-             body_name?. Makes a sheet body of one face on exactly that surface over its whole parameter box: a polynomial net's \
-             points and knots, as stored in the active component's frame, are the face's bit for bit, a rational one's x·w; unclamped knots are clamped exactly first \
+             body_name?. Makes a sheet body of one face on that surface over its whole parameter box: a polynomial net's \
+             points and knots, as stored in the active component's frame, are the face's bit for bit, a rational one's stored as x·w (one rounding each); unclamped knots are clamped first by knot insertion, no refit \
              (clamped_input). The sheet faces ∂S/∂u × ∂S/∂v. A crease (an interior knot repeated degree times) is allowed and \
              reported. The net is data, not expressions: it does not follow parameters. Refused with a code: too_many_points, \
              count, degree, knot_count, knots, empty_domain, point (not finite or past 1e9 mm), weight, ragged, knots_too_close, \
-             split_knot, knots_disagree (knots and distinct_knots, count or surface not agreeing with the net), degenerate, \
-             internal_pole, invalid_sheet. → the feature's result, plus body, face_name, surface, degree {u,v}, count {u,v}, \
+             split_knot, knots_disagree (knots and distinct_knots, count or surface not agreeing with the net), net (a field \
+             no net has, or of the wrong type), degenerate, internal_pole, invalid_sheet (the body check, which also refuses a \
+             net that doubles back on itself). → the feature's result, plus body, face_name, surface, degree {u,v}, count {u,v}, \
              knots {u,v}, clamped_input {u,v}, closed {u,v}, poles [u_min|u_max|v_min|v_max], creases [{direction, value, \
              multiplicity}], kink_findings, faces, edges, vertices, area_mm2, frame",
         ),

@@ -4180,7 +4180,7 @@ pub fn hyperbola_curve(center: P3, axis: P3, reference: P3, radii: [f64; 2], int
 /// A B-spline curve of `degree` on its full knot vector `knots` (one knot per entry, `points`
 /// plus `degree` plus one of them) over `points`, rational with `weights` when given: the
 /// record's spline, an unclamped knot vector (a periodic spline written with uniform knots)
-/// clamped exactly ([`clamped`]). The conversion is `solidcore_nurbs::net::curve_net`, which a
+/// clamped by knot insertion ([`clamped`]). The conversion is `solidcore_nurbs::net::curve_net`, which a
 /// net given to the kernel shares.
 pub fn spline_curve(degree: usize, knots: Vec<f64>, points: &[[f64; 3]], weights: Option<&[f64]>) -> R<BCurve> {
     let (knots, homogeneous) = solidcore_nurbs::net::curve_net(degree, knots, points, weights).map_err(|e| e.to_string())?;
@@ -4192,7 +4192,7 @@ pub fn spline_curve(degree: usize, knots: Vec<f64>, points: &[[f64; 3]], weights
 
 /// A B-spline surface of degrees `[u, v]` on full knot vectors `[u, v]` over `points` (row i
 /// along u, entry j along v), rational with `weights` when given: the record's spline surface,
-/// unclamped knots in either direction clamped exactly, line by line. Within the reader's budget
+/// unclamped knots in either direction clamped by knot insertion, line by line. Within the reader's budget
 /// of points, the conversion is `solidcore_nurbs::net::tensor_net`, which a net given to the
 /// kernel (`surface.from_net`) shares, so one net makes one record either way.
 pub fn spline_surface(degrees: [usize; 2], knots: [Vec<f64>; 2], points: &[Vec<[f64; 3]>], weights: Option<&[Vec<f64>]>) -> R<BSurface> {

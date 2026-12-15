@@ -124,6 +124,20 @@ pub(super) fn eval_from_net(f: &Feature, st: &mut ModelState) -> Result<()> {
     let FeatureKind::SurfaceFromNet { net } = &f.kind else {
         return Err(DocError::Invalid("Surface from Net: not a net".into()));
     };
+    // A saved net past the kernel's sizes is refused before it is copied for the kernel (a
+    // design file is input like any other); the kernel checks the same sizes again.
+    let total = net.control_points.iter().fold(0usize, |n, row| n.saturating_add(row.len()));
+    let longest = net.control_points.iter().map(Vec::len).max().unwrap_or(0);
+    if total > kernel::nets::MAX_NET_POINTS
+        || net.control_points.len() > kernel::nets::MAX_NET_LINE_POINTS
+        || longest > kernel::nets::MAX_NET_LINE_POINTS
+    {
+        return Err(DocError::Invalid(format!(
+            "Surface from Net: a net of {total} control points, more than {} in all or {} along u or v (too_many_points)",
+            kernel::nets::MAX_NET_POINTS,
+            kernel::nets::MAX_NET_LINE_POINTS
+        )));
+    }
     let (body, sheet) =
         kernel::nets::sheet_from_net(&net_input(net)).map_err(|why| DocError::Invalid(format!("Surface from Net: {why} ({})", why.code())))?;
     let traced = crate::lineage::Traced::made(body, Some(vec![vec!["face:0".to_owned()]]));

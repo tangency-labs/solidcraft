@@ -330,6 +330,14 @@ mod tests {
 
     use crate::backend::Solidcore;
 
+    /// The API's net limits are the kernel's own: a net the API lets through is one the kernel
+    /// takes by size, and the other way round.
+    #[test]
+    fn the_net_limits_are_the_kernels() {
+        assert_eq!(MAX_NET_POINTS, solidcore_ops::net_sheet::MAX_NET_POINTS);
+        assert_eq!(solidcraft_kernel_api::nets::MAX_NET_LINE_POINTS, solidcore_ops::net_sheet::MAX_LINE_POINTS);
+    }
+
     /// A box's faces are planes: each is refused by its kind, and a face past the six by its
     /// index; a mesh body has no exact face to read.
     #[test]

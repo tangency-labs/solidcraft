@@ -208,32 +208,21 @@ fn the_refusals_keep_step_import_s_words() {
     );
 }
 
-/// Knots the kernel reads as one are refused, as is an interior knot that splits the surface;
-/// clamped ends, an interior knot of full multiplicity `degree` (a crease), and knots exactly
-/// `resolution` and more apart pass.
+/// An interior knot that splits the surface is refused; clamped ends and an interior knot of
+/// full multiplicity `degree` (a crease) pass. (Knots too close to keep apart are the kernel's
+/// rule, `knots_fixup_would_move`, tested there and in solidcore-ops' net_sheet tests.)
 #[test]
-fn knots_too_close_or_splitting_the_surface_are_refused() {
-    let r = 1e-12;
+fn an_interior_knot_splitting_the_surface_is_refused() {
     assert_eq!(
-        knot_spacing(&[0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0], 2, r),
+        split_knots(&[0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0], 2),
         Ok(())
     );
     assert_eq!(
-        knot_spacing(&[0.0, 0.0, 0.5, 0.5, 1.0, 1.0], 1, r),
+        split_knots(&[0.0, 0.0, 0.5, 0.5, 1.0, 1.0], 1),
         Err(SpacingFault::Split {
             value: 0.5,
             multiplicity: 2
         })
-    );
-    assert_eq!(
-        knot_spacing(&[0.0, 0.0, 0.5, 0.5 + 1e-13, 1.0, 1.0], 1, r),
-        Err(SpacingFault::TooClose {
-            values: [0.5, 0.5 + 1e-13]
-        })
-    );
-    assert_eq!(
-        knot_spacing(&[0.0, 0.0, 0.5, 0.5 + 1e-9, 1.0, 1.0], 1, r),
-        Ok(())
     );
     assert!(SpacingFault::Split {
         value: 0.5,
