@@ -1,9 +1,23 @@
 //! Exact evaluation of a portable curve in its record parameters.
 
-use solidcore::eval::CurveEval;
+use solidcore::eval::{CurveEval, EvalError};
+use solidcore_convert::record_vec3;
 use solidcore_record::{brep::Curve, Vec3};
 
 use crate::{Error, Result};
+
+/// A curve's differential geometry at one parameter, in the record's vectors
+/// ([`solidcore::eval::CurveJet`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CurveJet {
+    /// The point.
+    pub point: Vec3,
+    /// The unit tangent, along the curve's parameter.
+    pub tangent: Vec3,
+    /// The curvature vector `κ N`, 1/mm: towards the centre of curvature, its length the
+    /// curvature; zero where the curve is straight.
+    pub curvature: Vec3,
+}
 
 /// A curve evaluator that owns its geometry.
 #[derive(Clone, Debug)]
@@ -12,10 +26,19 @@ pub struct ExactCurve(CurveEval);
 impl ExactCurve {
     /// Read a portable curve record.
     pub fn new(curve: &Curve) -> Result<Self> {
-        let curve = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
-        CurveEval::new(&curve)
-            .map(Self)
-            .map_err(|_| Error::Argument)
+        Self::read(curve).map_err(|_| Error::Argument)
+    }
+
+    /// Read a portable curve record, saying why one is refused.
+    pub fn read(curve: &Curve) -> std::result::Result<Self, EvalError> {
+        let curve =
+            solidcore_convert::curve(curve).map_err(|e| EvalError::Invalid(e.0.to_string()))?;
+        CurveEval::new(&curve).map(Self)
+    }
+
+    /// The kernel's evaluator.
+    pub fn eval(&self) -> &CurveEval {
+        &self.0
     }
 
     /// Whether the curve has linear geometry.
@@ -31,9 +54,31 @@ impl ExactCurve {
             .map(solidcore_convert::record_pair)
     }
 
+    /// The first derivative at parameter `t` on the curve itself, in its record parameter (a
+    /// traced intersection's along its leader's normal planes); `None` for a parameter that is
+    /// not finite or a derivative the curve does not give.
+    pub fn derivative(&self, t: f64) -> Option<[f64; 3]> {
+        self.0.parameter_derivs(t).map(|(_, d)| [d.x, d.y, d.z])
+    }
+
     /// The point at parameter `t` on the curve itself (not an interval's fraction); `None` for
     /// a parameter that is not finite or a point the curve does not give.
-    pub fn point(&self, t: f64) -> Option<[f64; 3]> {
-        self.0.point(t).map(|p| [p.x, p.y, p.z])
+    pub fn point(&self, t: f64) -> Option<Vec3> {
+        self.0.point(t).map(record_vec3)
+    }
+
+    /// The point and first derivative at parameter `t`; `None` for a traced intersection (its
+    /// tangent is not held) or a parameter that is not finite.
+    pub fn derivs(&self, t: f64) -> Option<(Vec3, Vec3)> {
+        self.0.derivs(t).map(solidcore_convert::record_pair)
+    }
+
+    /// The point, unit tangent and curvature vector at `t` ([`CurveEval::jet`]).
+    pub fn jet(&self, t: f64) -> Option<CurveJet> {
+        self.0.jet(t).map(|j| CurveJet {
+            point: record_vec3(j.point),
+            tangent: record_vec3(j.tangent),
+            curvature: record_vec3(j.curvature),
+        })
     }
 }

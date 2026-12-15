@@ -1166,7 +1166,3 @@ impl<'de> Deserialize<'de> for FixParams {
         read().map_err(D::Error::custom)
     }
 }
-
-#[cfg(test)]
-#[path = "sketch_tests.rs"]
-mod tests;

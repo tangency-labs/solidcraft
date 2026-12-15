@@ -198,6 +198,9 @@ pub struct SheetTemplateChange {
     pub border: bool,
     /// It takes the template sheet's title block.
     pub title_block: bool,
+    /// It takes the sketches and notes of the template sheet's format, in place of its own. Not given when it doesn't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub format: bool,
     /// The cells whose typed text is dropped: the new block has no text cell of their name.
     pub lost: Vec<String>,
 }
@@ -270,7 +273,3 @@ pub struct TemplateListResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "drawing_tests.rs"]
-mod tests;

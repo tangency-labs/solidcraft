@@ -1,0 +1,319 @@
+//! The orders of geometric continuity, G0 to G4, and the constructions that build geometry to
+//! one: the vocabulary a kernel and the app share. Which orders a construction builds is a
+//! kernel's capability ([`crate::HeldKernel::continuity_levels`]): the router asks the active
+//! kernel, and a dialog offers what it answers.
+//!
+//! Each order adds one condition across a seam: G0 the position, G1 the tangent plane, G2 the
+//! curvature, G3 how the curvature changes across the seam (its first derivative by arc length),
+//! G4 how that change itself changes (the second derivative). An order's word (`g0` … `g4`) is
+//! what a command parameter and a design use; its code (`G0` … `G4`) is for hover texts, help and
+//! messages; its label and tip are message ids.
+
+/// How smoothly a surface or curve continues across a seam: the number of derivatives it shares.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Continuity {
+    /// The position alone: the surfaces meet, with a crease where they do.
+    G0,
+    /// Position and tangent plane.
+    #[default]
+    G1,
+    /// Position, tangent plane and curvature.
+    G2,
+    /// Position, tangent plane, curvature and the change of curvature across the seam.
+    G3,
+    /// All of G3, and how that change of curvature itself changes.
+    G4,
+}
+
+/// One row of the table: what an order is called where.
+struct Words {
+    /// The command parameter and design-file word.
+    word: &'static str,
+    /// The code, for hover texts, help and messages only.
+    code: &'static str,
+    /// The message id of the plain word a control shows.
+    label: &'static str,
+    /// The message id of the hover text, which names the code.
+    tip: &'static str,
+}
+
+/// The table, indexed by [`Continuity::order`].
+const WORDS: [Words; 5] = [
+    Words { word: "g0", code: "G0", label: "ui.continuity_position", tip: "ui.continuity_position_tip" },
+    Words { word: "g1", code: "G1", label: "ui.continuity_tangent", tip: "ui.continuity_tangent_tip" },
+    Words { word: "g2", code: "G2", label: "ui.continuity_curvature", tip: "ui.continuity_curvature_tip" },
+    Words { word: "g3", code: "G3", label: "ui.continuity_curvature_change", tip: "ui.continuity_curvature_change_tip" },
+    Words { word: "g4", code: "G4", label: "ui.continuity_smooth_curvature_change", tip: "ui.continuity_smooth_curvature_change_tip" },
+];
+
+impl Continuity {
+    /// Every order, from G0 up.
+    pub const ALL: [Continuity; 5] = [Continuity::G0, Continuity::G1, Continuity::G2, Continuity::G3, Continuity::G4];
+
+    /// The number of derivatives across the seam it fixes: 0 (G0) up to 4 (G4).
+    pub fn order(self) -> usize {
+        self as usize
+    }
+
+    /// The order with `order` derivatives, `None` past G4.
+    pub fn from_order(order: usize) -> Option<Continuity> {
+        Continuity::ALL.get(order).copied()
+    }
+
+    /// Conditions a side carries: the position and one per derivative, 1 (G0) up to 5 (G4).
+    pub fn conditions(self) -> usize {
+        self.order() + 1
+    }
+
+    /// The word a command parameter and a design use: `g0` … `g4`.
+    pub fn as_str(self) -> &'static str {
+        self.row().word
+    }
+
+    /// The code `G0` … `G4`: for hover texts, help and messages, never a label.
+    pub fn code(self) -> &'static str {
+        self.row().code
+    }
+
+    /// The message id of the plain word a control shows for this order.
+    pub fn label_id(self) -> &'static str {
+        self.row().label
+    }
+
+    /// The message id of this order's hover text (which names its code).
+    pub fn tip_id(self) -> &'static str {
+        self.row().tip
+    }
+
+    /// Parse a word (`g0` … `g4`, either case, surrounding blanks ignored); `None` for anything else.
+    pub fn parse(s: &str) -> Option<Continuity> {
+        let s = s.trim();
+        Continuity::ALL.into_iter().find(|g| g.as_str().eq_ignore_ascii_case(s))
+    }
+
+    /// The words of `from` up to `to` for a message: "g0, g1 or g2".
+    pub fn words(from: Continuity, to: Continuity) -> String {
+        let words: Vec<&str> = Continuity::ALL.into_iter().filter(|g| (from..=to).contains(g)).map(Continuity::as_str).collect();
+        match words.split_last() {
+            Some((last, [])) => (*last).to_string(),
+            Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+            None => String::new(),
+        }
+    }
+
+    fn row(self) -> &'static Words {
+        // `WORDS` has a row for every variant (`order` is at most 4).
+        &WORDS[self.order()]
+    }
+}
+
+/// What builds geometry to a continuity order.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Construction {
+    /// A patch filling a loop of edges (`surface.patch`).
+    Patch,
+    /// A bridge of Hermite rows: a blend surface, a boundary patch on a loop of sketch curves, a
+    /// match surface's seam, and a surface loft's ends through a body's edges (or saved with
+    /// sampled ends).
+    Bridge,
+    /// A surface through a curve network (`surface.boundary` with `u` and `v` curves).
+    Network,
+    /// A match surface: a bridge that must at least share the tangent plane.
+    Match,
+    /// A sketch blend curve (`sketch.blend_curve`): one Bézier through G1 … G4.
+    BlendCurve,
+    /// A constant radius fillet's section (`solid.fillet`): the circular round meets its faces
+    /// tangent (G1), the curvature continuous one (`type: curvature`) at G2.
+    Fillet,
+    /// A fillet's corners where three or more rounded edges meet (`solid.fillet` `corner`): a
+    /// rolling ball (G1) or a smooth patch set back along each edge (`corner: g2`).
+    FilletCorner,
+    /// A surface extension that continues its surface (`surface.extend` `mode`): tangent (G1) or
+    /// curvature continuous (G2). A natural extension (the surface itself) is not an order.
+    Extend,
+    /// A loft's ends (`solid.loft`, and `surface.loft` through planar sketch sections) `continuity`:
+    /// how many derivatives the skin holds across its first and last section, square to the
+    /// section (or along the walls drafted beside it). Not a bridge: a kernel may build bridges
+    /// and not this skin, or the other way round.
+    LoftEnds,
+}
+
+impl Construction {
+    /// The lowest order the construction means at all, whatever the kernel: a match surface, a
+    /// blend curve, a fillet, its corners and a surface extension are at least tangent.
+    pub fn lowest(self) -> Continuity {
+        match self {
+            Construction::Match | Construction::BlendCurve | Construction::Fillet | Construction::FilletCorner | Construction::Extend => {
+                Continuity::G1
+            }
+            Construction::Patch | Construction::Bridge | Construction::Network | Construction::LoftEnds => Continuity::G0,
+        }
+    }
+
+    /// What it is called in a message.
+    pub fn what(self) -> &'static str {
+        match self {
+            Construction::Patch => "a patch",
+            Construction::Bridge => "a blend, boundary or match surface, or a surface loft through edges",
+            Construction::Network => "a curve network",
+            Construction::Match => "a match surface",
+            Construction::BlendCurve => "a blend curve",
+            Construction::Fillet => "a fillet",
+            Construction::FilletCorner => "a fillet's corners",
+            Construction::Extend => "a surface extension",
+            Construction::LoftEnds => "a loft's ends",
+        }
+    }
+}
+
+/// The kernel an order falls back to when the active kernel does not build it: the kernel we
+/// ship, by name, with the orders it builds for the construction. kernel-api holds no kernel's
+/// table (`docs/design/kernel-layer.md` §3, step 6): the router passes the shipped kernel's, which
+/// its adapter answers, and the adapter passes its own for its own entry checks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Shipped {
+    /// The kernel's name, as a refusal gives it.
+    pub kernel: &'static str,
+    /// The orders it builds.
+    pub levels: ContinuityLevels,
+}
+
+/// An order neither the active kernel nor the kernel we ship builds for a construction: the
+/// refusal names the kernel, the orders it builds and the one asked for.
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NotBuilt(pub String);
+
+impl Continuity {
+    /// This order if it can be built for `by`: by the active kernel ([`crate::asked::active`]),
+    /// or else by `shipped`, the kernel we ship, which then builds it and counts the fallback
+    /// ([`crate::asked::fell_back`]). Otherwise a refusal naming the kernel and the order. Never a
+    /// silent downgrade. `shipped` is `None` in a build without the kernel we ship: with no kernel
+    /// active either, every order is refused.
+    pub fn built_by(self, by: Construction, shipped: Option<Shipped>) -> Result<Continuity, NotBuilt> {
+        let Some(kernel) = crate::asked::active() else {
+            return match shipped {
+                Some(shipped) => shipped.levels.check(self, by, shipped.kernel).map_err(NotBuilt),
+                None => Err(NotBuilt(format!("not supported yet: no kernel in this build builds {} at {}", by.what(), self.as_str()))),
+            };
+        };
+        let levels = kernel.continuity_levels(by);
+        if levels.builds(self) {
+            return Ok(self);
+        }
+        let name = kernel.backend().to_string();
+        if shipped.is_some_and(|shipped| shipped.levels.builds(self)) {
+            crate::asked::fell_back(&format!("{} at {}: {name} does not build it", by.what(), self.as_str()));
+            return Ok(self);
+        }
+        levels.check(self, by, &name).map_err(NotBuilt)
+    }
+}
+
+/// The orders a kernel builds exactly for a construction: every order from `lowest` to `highest`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ContinuityLevels {
+    pub lowest: Continuity,
+    pub highest: Continuity,
+}
+
+impl ContinuityLevels {
+    /// `lowest` to `highest` (a reversed run is `lowest` alone).
+    pub fn new(lowest: Continuity, highest: Continuity) -> Self {
+        Self { lowest, highest: highest.max(lowest) }
+    }
+
+    /// What a kernel that says nothing builds: the construction's lowest order up to tangent (G1).
+    pub fn default_for(by: Construction) -> Self {
+        Self::new(by.lowest(), Continuity::G1.max(by.lowest()))
+    }
+
+    /// The orders offered for `by`: the active kernel's ([`crate::asked::active`]), else
+    /// `shipped`'s (the kernel we ship, when no other is active), else what a kernel that says
+    /// nothing builds.
+    pub fn asked(by: Construction, shipped: Option<Shipped>) -> Self {
+        match crate::asked::active() {
+            Some(kernel) => kernel.continuity_levels(by),
+            None => shipped.map_or_else(|| Self::default_for(by), |shipped| shipped.levels),
+        }
+    }
+
+    /// Whether `g` is one of them.
+    pub fn builds(self, g: Continuity) -> bool {
+        (self.lowest..=self.highest).contains(&g)
+    }
+
+    /// The orders, from the lowest up: what a dialog offers.
+    pub fn offered(self) -> Vec<Continuity> {
+        Continuity::ALL.into_iter().filter(|g| self.builds(*g)).collect()
+    }
+
+    /// `g` if these levels build it, else why not, for `by` built by `kernel`: an order below the
+    /// lowest is not what the construction takes, one above the highest is "not supported yet".
+    pub fn check(self, g: Continuity, by: Construction, kernel: &str) -> Result<Continuity, String> {
+        let words = Continuity::words(self.lowest, self.highest);
+        if g < self.lowest {
+            return Err(format!("{} takes {words}", by.what()));
+        }
+        if g > self.highest {
+            return Err(format!("not supported yet: {} is built with {words} by {kernel}, not {}", by.what(), g.as_str()));
+        }
+        Ok(g)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_order_round_trips_through_its_word_and_serde() {
+        for (k, g) in Continuity::ALL.into_iter().enumerate() {
+            assert_eq!(g.order(), k);
+            assert_eq!(Continuity::from_order(k), Some(g));
+            assert_eq!(g.conditions(), k + 1);
+            assert_eq!(g.as_str(), format!("g{k}"));
+            assert_eq!(g.code(), format!("G{k}"));
+            assert_eq!(Continuity::parse(g.as_str()), Some(g));
+            assert_eq!(Continuity::parse(&format!(" {} ", g.code())), Some(g));
+            assert_eq!(serde_json::to_value(g).ok(), Some(serde_json::json!(g.as_str())));
+            assert_eq!(serde_json::from_value::<Continuity>(serde_json::json!(g.as_str())).ok(), Some(g));
+        }
+        assert_eq!(Continuity::from_order(5), None);
+        for word in ["", "g5", "G-1", "curvature", "g 1"] {
+            assert_eq!(Continuity::parse(word), None, "{word:?}");
+        }
+    }
+
+    #[test]
+    fn a_kernel_that_says_nothing_builds_up_to_tangent() {
+        assert_eq!(ContinuityLevels::default_for(Construction::Patch).offered(), [Continuity::G0, Continuity::G1]);
+        assert_eq!(ContinuityLevels::default_for(Construction::Match).offered(), [Continuity::G1]);
+        assert_eq!(ContinuityLevels::default_for(Construction::LoftEnds).offered(), [Continuity::G0, Continuity::G1]);
+        for by in [Construction::Fillet, Construction::FilletCorner, Construction::Extend] {
+            assert_eq!(ContinuityLevels::default_for(by).offered(), [Continuity::G1], "{by:?}");
+        }
+        let levels = ContinuityLevels::new(Continuity::G0, Continuity::G2);
+        assert_eq!(levels.check(Continuity::G2, Construction::Network, "solidcore"), Ok(Continuity::G2));
+        let e = levels.check(Continuity::G3, Construction::Network, "probe").err().unwrap_or_default();
+        assert!(e.contains("not supported yet") && e.contains("g0, g1 or g2") && e.contains("probe") && e.contains("g3"), "{e}");
+        let e =
+            ContinuityLevels::new(Continuity::G1, Continuity::G3).check(Continuity::G0, Construction::Match, "solidcore").err().unwrap_or_default();
+        assert!(e.contains("a match surface takes g1, g2 or g3"), "{e}");
+    }
+
+    /// With no kernel active, an order is checked against the kernel we ship, by its name; a build
+    /// without one refuses every order and offers what a kernel that says nothing builds.
+    #[test]
+    fn with_no_kernel_active_the_shipped_kernel_answers() {
+        let shipped = Some(Shipped { kernel: "shipped", levels: ContinuityLevels::new(Continuity::G0, Continuity::G2) });
+        assert_eq!(Continuity::G2.built_by(Construction::Network, shipped), Ok(Continuity::G2));
+        let e = Continuity::G3.built_by(Construction::Network, shipped).err().map(|e| e.0).unwrap_or_default();
+        assert!(e.contains("not supported yet") && e.contains("by shipped") && e.contains("g3"), "{e}");
+        assert_eq!(ContinuityLevels::asked(Construction::Network, shipped).offered(), [Continuity::G0, Continuity::G1, Continuity::G2]);
+        let e = Continuity::G0.built_by(Construction::Patch, None).err().map(|e| e.0).unwrap_or_default();
+        assert!(e.contains("no kernel in this build builds a patch at g0"), "{e}");
+        assert_eq!(ContinuityLevels::asked(Construction::Patch, None), ContinuityLevels::default_for(Construction::Patch));
+    }
+}

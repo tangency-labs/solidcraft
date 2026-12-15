@@ -1,0 +1,1 @@
+exchange: account for rational pole coordinate rounding in Surface::find_singularities so imported rational surfaces with poles far from the origin pass pole validation and healing (#29999)

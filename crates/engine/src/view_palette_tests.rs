@@ -2,7 +2,7 @@
 //! while `solidcraft-cli snapshot`, MCP screenshots and thumbnails keep [`Palette::DEFAULT`].
 
 use super::*;
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_derive::json;
 use solidcraft_sketch::{LinkGeom, LinkKind, LinkSource};
 
@@ -218,6 +218,7 @@ const MARK: Palette = Palette {
         curvature: [[0.17, 0.18, 0.19], [0.21, 0.22, 0.23], [0.24, 0.25, 0.26]],
         hatch: true,
     },
+    kernel_kinds: solidcraft_color::KernelKindColors::DEFAULT,
 };
 
 /// Each curve's lines at x = its index, so a line tells which curve it draws.

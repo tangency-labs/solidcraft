@@ -34,6 +34,7 @@ mod face_surface;
 pub mod faces_continue;
 pub mod flush_contact;
 pub mod joint_offset;
+pub mod like_features;
 mod line_meeting;
 pub mod r#loop;
 pub mod normal;
@@ -49,6 +50,7 @@ pub mod tangent_edge;
 pub mod tangent_side;
 pub mod tess;
 pub mod vertex_meet;
+pub mod walls_square;
 
 pub use face_surface::{
     face_line_hits, face_surface_feet, face_surface_intersect, FaceLineHit, SurfaceFoot,

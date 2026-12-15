@@ -1,1 +1,1 @@
-# Hole matrix cases that fail today (crates/engine/src/hole_matrix_tests.rs). A fix takes its case off.
+# Hole matrix cases that fail today (crates/engine/tests/unit/hole_matrix_tests.rs). A fix takes its case off.

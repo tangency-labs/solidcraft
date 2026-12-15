@@ -28,22 +28,44 @@ name = "solidcraft-cli-bundle"
 path = "src/bundle_stub.rs"
 
 [features]
-default = ["raytrace-cpu", "profile"]
+default = ["raytrace-cpu", "profile", "mesh-convert", "cadir", "solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-engine/solidcore", "solidcraft-engine-app/solidcore"]
 bundled-render-library = ["solidcraft-engine/bundled-render-library"]
 raytrace-cpu = ["solidcraft-engine/raytrace-cpu"]
 # The probe kernel (crates/kernel-probe) compiled in, chosen with SOLIDCRAFT_KERNEL=probe: for
 # testing the kernel layer's seam only, never in a release build.
 kernel-probe = ["dep:solidcraft-kernel-probe"]
+# The loopback kernel compiled in, chosen with SOLIDCRAFT_KERNEL=loopback (`cargo xtask
+# kernel-cases --kernel loopback --cli <a build with this>`, the naming corpus on the loopback):
+# for measurement only, never in a release build. `--features solidcraft-kernel/backend-loopback`
+# reaches only the test builds, where solidcraft-kernel is a dev-dependency.
+kernel-loopback = ["solidcraft-engine/kernel-loopback"]
 # The profiler, compiled in so any build can say where its time goes (`--profile`,
 # SOLIDCRAFT_PROFILE=1); it records nothing until asked.
 profile = ["solidcraft-engine/profile"]
+# Convert Mesh's Standard method and its Repair option, which still need solidcore (#25258's
+# mesh-fit port is not done); left out of the kernel stub build.
+mesh-convert = ["solidcraft-engine/mesh-convert"]
+# FreeCAD, Rhino, OpenUSD and IGES bodies as exact shapes, which need solidcore-cadir (RFC 0021);
+# left out of the kernel stub build.
+cadir = ["solidcraft-engine/cadir"]
+# The build `cargo xtask kernel-stub` reads (docs/design/kernel-layer.md §3, the acceptance
+# test): `--no-default-features --features kernel-stub`, so without what still needs solidcore
+# outside the kernel router (`mesh-convert`, `cadir`). The stub kernel itself comes with step 10d.
+kernel-stub = []
 # Solidcore's own profiler, dumped to the file SOLIDCRAFT_KERNEL_PROFILE names.
 solidcore-profile = ["solidcraft-engine/solidcore-profile"]
 
 [dependencies]
+# det: the transcendental functions, the same bits on every platform (#13866).
+cad-geom = { workspace = true }
+cad-values = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
 solidcraft-viewport = { workspace = true }
 solidcraft-engine = { workspace = true }
+solidcraft-engine-app = { workspace = true }
 solidcraft-exchange = { workspace = true }
 solidcraft-gpu = { workspace = true }
 solidcraft-mcp = { workspace = true }
@@ -58,6 +80,9 @@ serde_json = { workspace = true }
 signal-hook = { version = "0.4.5", default-features = false }
 
 [dev-dependencies]
+# Every command family installed when a test binary loads (engine-app's `test-support`), so no
+# test has to call solidcraft_engine_app::install() itself.
+solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 # Snapshot tests decode the pictures to compare them with a tolerance.
 image = { workspace = true }
 # Tests measure meshes at their own tolerances.

@@ -47,7 +47,8 @@ pub struct ParamAddParams {
     pub value: Option<Value>,
     /// The unit: a unit expressions know (`mm`, `in`, `deg`, `kg`, `mm³`, `m²`…; each is listed in
     /// docs/book/src/guide/parameters.md), `""` (no unit) or `text` (a text parameter, whose
-    /// expression is its text). Default: the expression's own unit, a length in the design's units.
+    /// expression is its text, or a words expression it is built from, such as
+    /// `'STRIP-' + number(k, 0)`). Default: the expression's own unit, a length in the design's units.
     #[serde(default)]
     pub unit: Option<String>,
     /// A note to show with it.
@@ -382,7 +383,8 @@ pub struct ParamChangeKeys {
     #[schemars(with = "String", length(min = 1))]
     pub name: Option<String>,
     /// The new value: a number, or an expression as text (`25 mm`, `W / 2`). A text
-    /// parameter's expression is its text, quotes round it optional. `name = value` renames
+    /// parameter's expression is its text, quotes round it optional, or a words expression it is
+    /// built from (`'STRIP-' + number(k, 0)`). `name = value` renames
     /// the parameter to `name` and sets the value (or sets `name` when the value is just
     /// `name`). Needed unless `new_name`, `favorite` or `comment` is given.
     #[serde(default, deserialize_with = "expression")]
@@ -813,6 +815,8 @@ pub enum ParameterUser {
     Rule { kind: String, name: String, field: String },
     /// The plane a canvas lies on (`input` is its label, e.g. `Offset`).
     Canvas { canvas: u64, name: String, input: String },
+    /// The plane a mirrored occurrence is placed across (`input` is its label, e.g. `Offset`).
+    Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
     /// A part number built from an expression (its `part_number_expression`): a component's, or
@@ -831,6 +835,7 @@ impl From<ParamUser> for ParameterUser {
             ParamUser::Quantity { component, name } => ParameterUser::Quantity { component, name },
             ParamUser::Rule { kind, name, field } => ParameterUser::Rule { kind, name, field },
             ParamUser::Canvas { canvas, name, input } => ParameterUser::Canvas { canvas, name, input },
+            ParamUser::Mirror { occurrence, name, input } => ParameterUser::Mirror { occurrence, name, input },
             ParamUser::Occurrence { occurrence, name, input } => ParameterUser::Occurrence { occurrence, name, input },
             ParamUser::PartNumber { component, name } => ParameterUser::PartNumber { component, name },
         }
@@ -1139,9 +1144,9 @@ pub enum ExprEvaluatedBody {
         ok: bool,
         /// Always `text`.
         kind: String,
-        /// The text, without the quotes round it.
+        /// The text, without the quotes round it, or what a words expression comes to.
         text: String,
-        /// Always empty.
+        /// The parameters a words expression names; empty for a text as typed.
         references: Vec<String>,
     },
     /// The expression evaluated.
@@ -1223,7 +1228,3 @@ pub struct ExprCompletions {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "parameters_tests.rs"]
-mod tests;

@@ -93,9 +93,11 @@ pub struct ConfigConfigureParams {
     /// Parameters to configure, by name, as `parameters.list` gives them.
     #[serde(default)]
     pub params: Option<NameList>,
-    /// Features whose suppression to configure, by name.
-    #[serde(default)]
-    pub features: Option<NameList>,
+    /// Features whose suppression to configure, each by name or id (a name two features share is
+    /// refused).
+    #[serde(default, deserialize_with = "feature_keys", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "feature_keys_schema")]
+    pub features: Option<Vec<FeatureKey>>,
     /// Joints whose suppression to configure, each by id or name. At most 500.
     #[serde(default, deserialize_with = "joint_keys", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "joint_keys_schema")]
@@ -133,10 +135,10 @@ pub struct ConfigColumnParams {
     #[serde(default, deserialize_with = "target_name", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub param: Option<String>,
-    /// A feature, by name: whether each row suppresses it.
-    #[serde(default, deserialize_with = "target_name", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub feature: Option<String>,
+    /// A feature, by name or id (a name two features share is refused): whether each row suppresses it.
+    #[serde(default, deserialize_with = "some_feature_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FeatureKey")]
+    pub feature: Option<FeatureKey>,
     /// A joint, by id or name: whether each row suppresses it.
     #[serde(default, deserialize_with = "some_joint_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointKey")]
@@ -201,6 +203,22 @@ pub struct ConfigRowEditParams {
     #[serde(default, deserialize_with = "rule_index", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u64", range(min = 0))]
     pub index: Option<u64>,
+    /// What the edit replies with: `full`, the whole table as `config.table` gives it, or
+    /// `short`, an acknowledgment of the one row whose size doesn't grow with the table (for a
+    /// script that adds many rows). Default: full.
+    #[serde(default)]
+    pub reply: Option<RowReplyKind>,
+}
+
+/// How `config.row` replies.
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RowReplyKind {
+    /// The whole table, as `config.table` gives it.
+    #[default]
+    Full,
+    /// An acknowledgment of the row edited.
+    Short,
 }
 
 /// Add, replace, delete or move the configuration table's rules, which drive parameters and
@@ -271,6 +289,67 @@ impl JsonSchema for NameList {
             "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "maxItems": MAX_STRING_LIST}]
         })
     }
+}
+
+/// A feature, by its name or id, as `config.column` (`feature`) and `config.configure`
+/// (`features`) read it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FeatureKey {
+    Id(u64),
+    Name(String),
+}
+
+impl FeatureKey {
+    fn read(v: &Value) -> Option<Self> {
+        v.as_u64().map(FeatureKey::Id).or_else(|| v.as_str().map(|name| FeatureKey::Name(name.to_string())))
+    }
+}
+
+impl<'de> Deserialize<'de> for FeatureKey {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        FeatureKey::read(&Value::deserialize(d)?).ok_or_else(|| D::Error::custom(whole("give `param` or `feature`")))
+    }
+}
+
+impl JsonSchema for FeatureKey {
+    fn schema_name() -> Cow<'static, str> {
+        "FeatureKey".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "A feature's name or id.",
+            "anyOf": [{"type": "string"}, {"type": "integer", "minimum": 0}]
+        })
+    }
+}
+
+fn some_feature_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FeatureKey>, D::Error> {
+    FeatureKey::deserialize(d).map(Some)
+}
+
+/// `features`: a name or id, or a list of at most 10 000 of them, as `config.configure` reads it,
+/// with its messages ([`NameList`]'s, with ids). `null` is left out.
+fn feature_keys<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<FeatureKey>>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Array(list) if list.len() > MAX_STRING_LIST => Err(D::Error::custom(format!("must list at most {MAX_STRING_LIST} names"))),
+        Value::Array(list) => list
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                FeatureKey::read(v).ok_or_else(|| D::Error::custom(format!("must list names or ids; the entry {} is {}", i + 1, json_brief(v))))
+            })
+            .collect::<Result<_, _>>()
+            .map(Some),
+        v => FeatureKey::read(&v)
+            .map(|key| Some(vec![key]))
+            .ok_or_else(|| D::Error::custom(format!("must be a list of names; it is {}", json_brief(&v)))),
+    }
+}
+
+fn feature_keys_schema(generator: &mut SchemaGenerator) -> Schema {
+    let key = generator.subschema_for::<FeatureKey>();
+    json_schema!({"anyOf": [key.clone(), {"type": "array", "items": key, "maxItems": MAX_STRING_LIST}]})
 }
 
 /// A component's name or id, or an occurrence's name, as `config.column` reads
@@ -722,6 +801,30 @@ pub struct ConfigTableRow {
     pub values: BTreeMap<String, String>,
 }
 
+/// What `config.row` returns: the whole table, or with `reply: short` an acknowledgment of the row.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ConfigRowOutput {
+    /// The whole table (the default).
+    Table(ConfigTableReply),
+    /// `reply: short`: the row edited.
+    Short(ConfigRowReply),
+}
+
+/// Compact acknowledgment of a configuration row edit (`reply: short`). Use config.table for cells.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfigRowReply {
+    pub id: u64,
+    pub name: String,
+    /// Zero-based position after the edit; null for deletion.
+    pub index: Option<usize>,
+    pub deleted: bool,
+    pub row_count: usize,
+    pub active: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `config.table` and `config.rules` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConfigTableReply {
@@ -777,7 +880,3 @@ pub struct ConfigActivation {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "config_tests.rs"]
-mod tests;

@@ -423,16 +423,30 @@ impl FaceNames {
     }
 }
 
-/// The faces' names of a font file, read once per process (a lookup that finds nothing reads
-/// every installed font once, not on every try).
+/// What a font file read once is kept against: its length and when it last changed. A file
+/// written since (a copy that was still being written when it was read, a font replaced by
+/// another) no longer matches and is read again, as the HDR file cache keys its files.
+type FileStamp = (u64, Option<std::time::SystemTime>);
+
+/// The [`FileStamp`] of the file at `path`; `None` when the disk cannot say (nothing is kept then).
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+/// The faces' names of a font file, read once per process while the file stays the same (a
+/// lookup that finds nothing reads every installed font once, not on every try).
 fn face_names(path: &Path) -> Arc<Vec<FaceNames>> {
     if check_font_file(path).is_err() {
         return Arc::new(Vec::new());
     }
-    static NAMES: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<FaceNames>>>>> = OnceLock::new();
+    static NAMES: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, Arc<Vec<FaceNames>>)>>> = OnceLock::new();
     let cache = NAMES.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(c) = cache.lock()
-        && let Some(n) = c.get(path)
+    let stamp = file_stamp(path);
+    if let Some(stamp) = stamp
+        && let Ok(c) = cache.lock()
+        && let Some((kept, n)) = c.get(path)
+        && *kept == stamp
     {
         return n.clone();
     }
@@ -460,10 +474,11 @@ fn face_names(path: &Path) -> Arc<Vec<FaceNames>> {
         }
     }
     let faces = Arc::new(faces);
-    if let Ok(mut c) = cache.lock()
-        && c.len() < MAX_FONT_FILES
+    if let Some(stamp) = stamp
+        && let Ok(mut c) = cache.lock()
+        && (c.len() < MAX_FONT_FILES || c.contains_key(path))
     {
-        c.insert(path.to_path_buf(), faces.clone());
+        c.insert(path.to_path_buf(), (stamp, faces.clone()));
     }
     faces
 }
@@ -797,22 +812,28 @@ fn read_file(path: &Path) -> std::result::Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| e.to_string())
 }
 
-/// A font file's bytes, from the cache when it was read before.
+/// A font file's bytes, from the cache when it was read before and has not changed since.
 fn read_font(path: &Path) -> std::result::Result<Arc<Vec<u8>>, String> {
     check_font_file(path)?;
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<u8>>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, Arc<Vec<u8>>)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(c) = cache.lock()
-        && let Some(b) = c.get(path)
+    let stamp = file_stamp(path);
+    if let Some(stamp) = stamp
+        && let Ok(c) = cache.lock()
+        && let Some((kept, b)) = c.get(path)
+        && *kept == stamp
     {
         return Ok(b.clone());
     }
     let bytes = Arc::new(read_file(path)?);
-    if let Ok(mut c) = cache.lock() {
-        if c.len() >= MAX_CACHED_FONTS || c.values().map(|b| b.len()).sum::<usize>() + bytes.len() > MAX_CACHED_BYTES {
+    if let Some(stamp) = stamp
+        && let Ok(mut c) = cache.lock()
+    {
+        c.remove(path);
+        if c.len() >= MAX_CACHED_FONTS || c.values().map(|(_, b)| b.len()).sum::<usize>() + bytes.len() > MAX_CACHED_BYTES {
             c.clear();
         }
-        c.insert(path.to_path_buf(), bytes.clone());
+        c.insert(path.to_path_buf(), (stamp, bytes.clone()));
     }
     Ok(bytes)
 }

@@ -3,6 +3,7 @@
 
 use crate::error::blend::BlendFailure;
 use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, EFF_ZERO};
 use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
@@ -23,6 +24,80 @@ pub fn missing_defect(op: &'static str, why: &'static str) -> SolidError {
         .into_error()
 }
 
+/// The foot's normal equations at `uv`: `S` and its first partials there, `r = point - S`,
+/// `[a b; b c] = [Su·Su Su·Sv; Su·Sv Sv·Sv]` and `(ru, rv) = (Su·r, Sv·r)`.
+struct FootEquations {
+    a: f64,
+    b: f64,
+    c: f64,
+    ru: f64,
+    rv: f64,
+}
+
+impl FootEquations {
+    fn at(k: &Kernel, surface: &Surface, point: Point3, uv: Point2) -> Result<Self> {
+        let flags = EvaluateFlags {
+            u_side: Side::Left,
+            v_side: Side::Left,
+            only_upper_half: true,
+            non_zero_tangents: false,
+        };
+        let d = surface.evaluate(k, uv, 1, 1, flags)?;
+        let at = |i: usize, j: usize| {
+            d.get(i).and_then(|row| row.get(j)).copied().ok_or_else(|| {
+                missing_defect(
+                    OP_EXACT,
+                    "the surface's evaluation to first order returned fewer derivatives than asked",
+                )
+            })
+        };
+        let r = point - at(0, 0)?;
+        let su = at(1, 0)?;
+        let sv = at(0, 1)?;
+        Ok(Self {
+            a: su.dot(su),
+            b: su.dot(sv),
+            c: sv.dot(sv),
+            ru: su.dot(r),
+            rv: sv.dot(r),
+        })
+    }
+
+    /// The Newton step; `None` where the equations are singular. A determinant past
+    /// `EFF_ZERO a c` makes `a c > b^2 >= 0`, so `a` and `c` are positive.
+    fn step(&self) -> Option<(f64, f64)> {
+        let Self { a, b, c, ru, rv } = *self;
+        let det = a * c - b * b;
+        if det <= EFF_ZERO * a * c {
+            return None;
+        }
+        Some(((c * ru - b * rv) / det, (a * rv - b * ru) / det))
+    }
+
+    /// The step from `uv`, a point of `domain`, towards the point of the surface over
+    /// `domain` nearest `point`. A parameter at a side of `domain` where the distance falls
+    /// outward (`ru > 0` at the upper side, `< 0` at the lower: `ru` is minus the
+    /// distance's half-squared gradient) is held, and the other takes its own Newton step,
+    /// `rv / c` or `ru / a`; both held is the corner, no step. `None` where the equations
+    /// are singular.
+    fn held_step(&self, uv: Point2, domain: &Extent2d) -> Option<(f64, f64)> {
+        let full = self.step()?;
+        let (lo, hi) = (domain.min(), domain.max());
+        let out = |x: f64, g: f64, lo: f64, hi: f64| (x <= lo && g < 0.0) || (x >= hi && g > 0.0);
+        Some(
+            match (
+                out(uv.x, self.ru, lo.x, hi.x),
+                out(uv.y, self.rv, lo.y, hi.y),
+            ) {
+                (false, false) => full,
+                (true, false) => (0.0, self.rv / self.c),
+                (false, true) => (self.ru / self.a, 0.0),
+                (true, true) => (0.0, 0.0),
+            },
+        )
+    }
+}
+
 /// One Newton step of the foot's normal equations at `uv`: the change of `uv` towards the
 /// point of `surface` nearest `point`. On a surface affine in its parameters (a plane's) the
 /// step from any `uv` lands on the foot, also where the foot is past the surface's box.
@@ -33,52 +108,46 @@ pub fn foot_step(
     point: Point3,
     uv: Point2,
 ) -> Result<Option<(f64, f64)>> {
-    let flags = EvaluateFlags {
-        u_side: Side::Left,
-        v_side: Side::Left,
-        only_upper_half: true,
-        non_zero_tangents: false,
-    };
-    let d = surface.evaluate(k, uv, 1, 1, flags)?;
-    let at = |i: usize, j: usize| {
-        d.get(i).and_then(|row| row.get(j)).copied().ok_or_else(|| {
-            missing_defect(
-                OP_EXACT,
-                "the surface's evaluation to first order returned fewer derivatives than asked",
-            )
-        })
-    };
-    let r = point - at(0, 0)?;
-    let su = at(1, 0)?;
-    let sv = at(0, 1)?;
-    let a = su.dot(su);
-    let b = su.dot(sv);
-    let c = sv.dot(sv);
-    let det = a * c - b * b;
-    if det <= EFF_ZERO * a * c {
-        return Ok(None);
-    }
-    let ru = su.dot(r);
-    let rv = sv.dot(r);
-    Ok(Some(((c * ru - b * rv) / det, (a * rv - b * ru) / det)))
+    Ok(FootEquations::at(k, surface, point, uv)?.step())
 }
 
 /// `sm_FootOnSurface`: the point of `surface` nearest `point` (on it), from the guess
 /// `uv`: Newton on the foot's normal equations, to rounding. `None` where it does not
 /// converge in 40 steps (or the normal equations are singular).
+///
+/// Deviation (#29960): where the surface's evaluation clamps its parameters into a
+/// domain ([`Surface::evaluation_domain`]), the iterate is held in that domain, starting
+/// with the guess, and the foot is the nearest point of the surface over it
+/// ([`FootEquations::held_step`]). Past the domain the evaluation gives the point and
+/// partials on its side, so upstream's step there stays the same from one iterate to the
+/// next and never comes down to rounding: a point a rounding past a side or corner of the
+/// domain, such as a section's end on a round, had no foot. A step the domain cuts short
+/// never ends the search. Inside the domain the steps, and when they stop, are upstream's.
 pub fn foot_on_surface(
     k: &Kernel,
     surface: &Surface,
     point: Point3,
     mut uv: Point2,
 ) -> Result<Option<Point2>> {
+    let domain = surface.evaluation_domain(k)?;
+    if let Some(d) = &domain {
+        uv = d.clamp_point(uv);
+    }
     for _ in 0..40 {
-        let Some((du, dv)) = foot_step(k, surface, point, uv)? else {
+        let equations = FootEquations::at(k, surface, point, uv)?;
+        let step = match &domain {
+            Some(d) => equations.held_step(uv, d),
+            None => equations.step(),
+        };
+        let Some((du, dv)) = step else {
             return Ok(None);
         };
-        uv.x += du;
-        uv.y += dv;
-        if du.abs() + dv.abs() <= 4.0 * EFF_ZERO * (1.0 + uv.x.abs() + uv.y.abs()) {
+        let free = Point2::new(uv.x + du, uv.y + dv);
+        let next = domain.as_ref().map_or(free, |d| d.clamp_point(free));
+        uv = next;
+        // a step the domain cut short ends on a side the held step has not been taken from:
+        // the next iterate takes it (the cut is no measure of how near the foot is)
+        if next == free && du.abs() + dv.abs() <= 4.0 * EFF_ZERO * (1.0 + uv.x.abs() + uv.y.abs()) {
             return Ok(Some(uv));
         }
     }
@@ -117,4 +186,96 @@ pub fn rational_span(
         weights: Some(weights),
         trim: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::math::CPoint;
+    use crate::nurbs::srf_basic::Surface as NlSurface;
+
+    /// `S(u, v) = (u + v, v, u^2 / 2)` over the unit square: quadratic in `u`, and its partials
+    /// are not orthogonal (`Su . Sv = 1`), so a step that held one parameter and kept the
+    /// other's full Newton step would not end at the nearest point.
+    fn sheared() -> Surface {
+        let rows = [[0.0, 0.0], [0.5, 0.0], [1.0, 0.5]]
+            .iter()
+            .map(|&[x, z]| {
+                vec![
+                    CPoint::new(x, 0.0, z, 1.0),
+                    CPoint::new(x + 1.0, 1.0, z, 1.0),
+                ]
+            })
+            .collect();
+        let net = NlSurface::new(
+            rows,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        Surface::from(BSplineSurface::from_nurb(net, false))
+    }
+
+    /// `S(u, v) = (u - v, v, 0)` over the unit square: affine, so Newton's full step lands on
+    /// the unconstrained foot.
+    fn skewed() -> Surface {
+        let rows = vec![
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, 1.0),
+                CPoint::new(-1.0, 1.0, 0.0, 1.0),
+            ],
+            vec![
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+                CPoint::new(0.0, 1.0, 0.0, 1.0),
+            ],
+        ];
+        let net = NlSurface::new(
+            rows,
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        Surface::from(BSplineSurface::from_nurb(net, false))
+    }
+
+    /// A step the domain cuts short does not end the search. From just inside the corner
+    /// `(1, 1)`, the full step to the unconstrained foot `(1.1, 1.2)` of `(-0.1, 1.2, 0)` is cut
+    /// back to the corner by a rounding. The nearest point over the domain is on the side
+    /// `v = 1`, where the distance falls outward (`Sv . r = u - 0.7 > 0`) and
+    /// `|S(u, 1) - p|^2 = (u - 0.9)^2 + 0.04` is least at `u = 0.9`.
+    #[test]
+    fn a_step_cut_short_by_the_domain_does_not_end_the_search() {
+        let k = Kernel::default();
+        let guess = Point2::new(1.0 - 1e-13, 1.0 - 1e-13);
+        let foot = foot_on_surface(&k, &skewed(), Point3::new(-0.1, 1.2, 0.0), guess)
+            .unwrap()
+            .unwrap();
+        assert!((foot.x - 0.9).abs() < 1e-12 && foot.y == 1.0, "{foot:?}");
+    }
+
+    /// A point a rounding past the domain's corner (a section's end on a round, #29960) has
+    /// the corner for its foot: the evaluation clamps there, so the step past it never
+    /// came down to rounding. A point past a side has the nearest point along that side: at
+    /// `S(1/2, 1)` the distance to `(3/2, 3/2, 1/8)` falls only outward in `v`, and along the
+    /// side `|S(u, 1) - p|^2 = (u - 1/2)^2 + 1/4 + (u^2/2 - 1/8)^2` is least at `u = 1/2`.
+    #[test]
+    fn a_foot_past_the_domain_is_the_nearest_point_over_it() {
+        let k = Kernel::default();
+        let surface = sheared();
+        let corner = Point3::new(2.0 + 1e-10, 1.0 + 1e-10, 0.5);
+        let foot = foot_on_surface(&k, &surface, corner, Point2::new(0.5, 0.5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(foot, Point2::new(1.0, 1.0));
+        let past = Point3::new(1.5, 1.5, 0.125);
+        let foot = foot_on_surface(&k, &surface, past, Point2::new(0.5, 0.5))
+            .unwrap()
+            .unwrap();
+        assert!((foot.x - 0.5).abs() < 1e-12 && foot.y == 1.0, "{foot:?}");
+    }
 }

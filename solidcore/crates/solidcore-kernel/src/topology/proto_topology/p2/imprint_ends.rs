@@ -52,6 +52,14 @@ use crate::surface::surface::p4::NoObject;
 
 const OP: &str = "topology::proto_topology::p2::imprint_ends";
 
+/// Continued 3d/UV curves and extended interval computed by
+/// `plan_extend_end_to_proto_vertex`.
+struct PlannedExtension {
+    curve_3d: Curve,
+    uv_curves: [Option<Curve>; 2],
+    interval: Extent1d,
+}
+
 /// How far ahead of a curve's end, as a fraction of the interval, a proto vertex may lie
 /// for the curve to be continued to it.
 const MAX_EXTENSION_FRACTION: f64 = 0.05;
@@ -673,6 +681,85 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         self.install_end_fit(brep, ed, None, new_uv, trimmed)
     }
 
+    /// Not upstream (#27975): whether every proto-edge curve end attached to `pv` either
+    /// already lies within half of `limit` (`Test #82`'s ratio limit) of `at`, or will be
+    /// extended/trimmed onto `at` by [`Self::plan_extend_end_to_proto_vertex`] or
+    /// [`Self::trim_end_to_proto_vertex`].
+    pub(super) fn attached_ends_fit_within_limit(
+        &self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        pv: ProtoVertexId,
+        at: Point3,
+        limit: f64,
+    ) -> Result<bool> {
+        let Some(p) = self.proto_vertex(pv) else {
+            return Ok(false);
+        };
+        for &pe in p.proto_edges() {
+            let Some(e) = self.proto_edge(pe) else {
+                return Ok(false);
+            };
+            let at_start = e.start_proto_vertex() == Some(pv);
+            let at_end = e.end_proto_vertex() == Some(pv);
+            for &ed in e.edge_definitions() {
+                let d = self.ed_ref(ed)?;
+                let curve = curve_of(brep, d.xsect_curve_3d())?;
+                let interval = d.xsect_interval();
+                let tol = d.raw_tolerance();
+                for (attached, is_end) in [(at_start, false), (at_end, true)] {
+                    if !attached {
+                        continue;
+                    }
+                    let end_param = if is_end {
+                        interval.max()
+                    } else {
+                        interval.min()
+                    };
+                    let Some(end_pt) = ignore_soft(curve.evaluate_point(k, end_param))? else {
+                        return Ok(false);
+                    };
+                    let gap = end_pt.distance(at);
+                    if !gap.is_finite() {
+                        return Ok(false);
+                    }
+                    if crate::geom::tol::vertex_tol_covering_gap(gap, at) < limit {
+                        continue;
+                    }
+                    let can_extend = match self
+                        .plan_extend_end_to_proto_vertex(k, brep, ed, is_end, at, end_pt, gap)
+                    {
+                        Ok(Some(_)) => true,
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Ok(None) | Err(_) => false,
+                    };
+                    if can_extend {
+                        continue;
+                    }
+                    let can_trim = ignore_soft(curve.drop_point(
+                        k,
+                        &interval,
+                        at,
+                        None,
+                        tol,
+                        Some(end_param),
+                        SolverOperation::Minimize,
+                    ))?
+                    .is_some_and(|dropped| {
+                        dropped.success
+                            && dropped.distance < gap
+                            && dropped.distance <= tol
+                            && interval.contains_value(dropped.parameter, -EFF_ZERO)
+                    });
+                    if !can_trim {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// WR-453 (a8caccd, `SmEdgeDefinition::ExtendEndToProtoVertex`): continues the 3d
     /// and both UV curves past an end where they stop short of `pv_pos`, each by the
     /// polynomial of its own end span, to the parameter where the continued 3d curve
@@ -692,6 +779,34 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         end_pt: Point3,
         gap: f64,
     ) -> Result<bool> {
+        let Some(planned) =
+            self.plan_extend_end_to_proto_vertex(k, &*brep, ed, at_end, pv_pos, end_pt, gap)?
+        else {
+            return Ok(false);
+        };
+        self.install_end_fit(
+            brep,
+            ed,
+            Some(planned.curve_3d),
+            planned.uv_curves,
+            planned.interval,
+        )?;
+        Ok(true)
+    }
+
+    /// Read-only core of [`Self::extend_end_to_proto_vertex`]: computes the continued 3d
+    /// curve, continued UV curves, and extended interval without modifying `brep`.
+    #[allow(clippy::too_many_arguments)] // matches `extend_end_to_proto_vertex`
+    fn plan_extend_end_to_proto_vertex(
+        &self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        ed: EdgeDefId,
+        at_end: bool,
+        pv_pos: Point3,
+        end_pt: Point3,
+        gap: f64,
+    ) -> Result<Option<PlannedExtension>> {
         let d = self.ed_ref(ed)?;
         let interval = d.xsect_interval();
         let tol = d.raw_tolerance();
@@ -700,18 +815,18 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         } else {
             interval.min()
         };
-        let curve = curve_of(&*brep, d.xsect_curve_3d())?;
+        let curve = curve_of(brep, d.xsect_curve_3d())?;
         let natural_end = |c: &Curve| {
             let n = c.natural_interval();
             are_same(end_param, if at_end { n.max() } else { n.min() })
         };
         if !natural_end(curve) {
-            return Ok(false);
+            return Ok(None);
         }
         let uv_handles = [d.xsect_uv_curve(1), d.xsect_uv_curve(2)];
         for h in uv_handles.into_iter().flatten() {
-            if !natural_end(curve_of(&*brep, Some(h))?) {
-                return Ok(false);
+            if !natural_end(curve_of(brep, Some(h))?) {
+                return Ok(None);
             }
         }
 
@@ -719,11 +834,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let Some(tangent) = ignore_soft(curve.evaluate(k, end_param, 1, at_end, false))?
             .and_then(|v| v.get(1).copied())
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let speed2 = tangent.length_squared();
         if !(speed2 > 0.0) {
-            return Ok(false);
+            return Ok(None);
         }
         let mut ahead = (pv_pos - end_pt).dot(tangent) / speed2;
         if !at_end {
@@ -732,7 +847,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         if !(ahead > EFF_ZERO * (1.0 + end_param.abs()))
             || !(ahead <= MAX_EXTENSION_FRACTION * interval.length())
         {
-            return Ok(false);
+            return Ok(None);
         }
 
         // The 3d curve continued twice as far, and the parameter on it nearest the vertex.
@@ -742,14 +857,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             end_param - 2.0 * ahead
         };
         let Some(far_curve) = extended_curve(k, curve, at_end, far) else {
-            return Ok(false);
+            return Ok(None);
         };
         let mut far_interval = Extent1d::new();
         if far_interval
             .set_min_max(end_param.min(far), end_param.max(far))
             .is_err()
         {
-            return Ok(false);
+            return Ok(None);
         }
         let guess = if at_end {
             end_param + ahead
@@ -766,7 +881,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             SolverOperation::Minimize,
         ))?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let new_param = dropped.parameter;
         if !dropped.success
@@ -778,25 +893,25 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 new_param < end_param
             })
         {
-            return Ok(false);
+            return Ok(None);
         }
 
         // All three curves continued to the new end.
         let Some(new_3d) = extended_curve(k, curve, at_end, new_param) else {
-            return Ok(false);
+            return Ok(None);
         };
         let mut new_uv: [Option<Curve>; 2] = [None, None];
         for (slot, h) in new_uv.iter_mut().zip(uv_handles) {
             let Some(h) = h else { continue };
-            match extended_curve(k, curve_of(&*brep, Some(h))?, at_end, new_param) {
+            match extended_curve(k, curve_of(brep, Some(h))?, at_end, new_param) {
                 Some(c) => *slot = Some(c),
-                None => return Ok(false),
+                None => return Ok(None),
             }
         }
 
         // Each UV curve's new end must lie on its face's surface at the new 3d end.
         let Some(new_end_pt) = ignore_soft(new_3d.evaluate_point(k, new_param))? else {
-            return Ok(false);
+            return Ok(None);
         };
         for (uv, which) in new_uv.iter().zip([1, 2]) {
             let Some(uv) = uv else { continue };
@@ -809,17 +924,17 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 .flatten()
                 .and_then(|s| brep.surface(s))
             else {
-                return Ok(false);
+                return Ok(None);
             };
             let Some(p) = ignore_soft(uv.evaluate_point(k, new_param))? else {
-                return Ok(false);
+                return Ok(None);
             };
             let Some(on_face) = ignore_soft(surface.evaluate_point(k, Point2::new(p.x, p.y)))?
             else {
-                return Ok(false);
+                return Ok(None);
             };
             if !(on_face.distance(new_end_pt) <= tol) {
-                return Ok(false);
+                return Ok(None);
             }
             // Not upstream (#16637): a continued UV curve whose end leaves its surface's
             // domain across a side the surface collapses on (a pole) is no trim of the face:
@@ -829,7 +944,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // (across a periodic seam, or a hair past an open side) is left to the checks
             // that follow, as before.
             let Some(dom) = ignore_soft(surface.natural_uv_domain_with_nurb(k))? else {
-                return Ok(false);
+                return Ok(None);
             };
             let uv_zero = EFF_ZERO * (1.0 + dom.max_dimension());
             let sides =
@@ -841,7 +956,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 (SS_VMAX, p.y > dom.max().y + uv_zero),
             ];
             if past.iter().any(|&(bit, out)| out && sides & bit != 0) {
-                return Ok(false);
+                return Ok(None);
             }
         }
 
@@ -881,10 +996,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             ivl.set_min(new_param)
         };
         if set.is_err() {
-            return Ok(false);
+            return Ok(None);
         }
-        self.install_end_fit(brep, ed, Some(new_3d), new_uv, ivl)?;
-        Ok(true)
+        Ok(Some(PlannedExtension {
+            curve_3d: new_3d,
+            uv_curves: new_uv,
+            interval: ivl,
+        }))
     }
 
     /// Replaces the definition's 3d curve (when given), its UV curves (those given) and

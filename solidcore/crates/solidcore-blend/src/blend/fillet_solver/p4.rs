@@ -674,8 +674,9 @@ fn add_fillet_geom(ops: &mut dyn FilletSolverOps, id: FilletGeomId) {
 /// the section solve seeded there, where the longitude is undetermined, finds no section).
 /// There the step is taken to the surface in 3D, as the point of `base0` nearest the
 /// binormal's point stepped along it, solved from its UV point (as
-/// `FilletBrep::calc_join_section` finds a join's feet, #18826). Elsewhere the step is the
-/// fork's, as it is where the predicate cannot evaluate.
+/// `FilletBrep::calc_join_section` finds a join's feet, #18826), over `within` (the
+/// trace's extended domain of `base0`; its natural domain for `None`). Elsewhere the step
+/// is the fork's, as it is where the predicate cannot evaluate.
 ///
 /// # Errors
 ///
@@ -687,6 +688,7 @@ fn binormal_guess_point(
     base0: &Surface,
     t: f64,
     half: bool,
+    within: Option<&Extent2d>,
 ) -> Result<(Point3, Vec3)> {
     let eu0 = ops
         .solver()
@@ -707,7 +709,10 @@ fn binormal_guess_point(
         Err(_) => false,
     };
     let uv = if singular {
-        let domain = base0.natural_uv_domain_with_nurb(cx.k)?;
+        let domain = match within {
+            Some(domain) => *domain,
+            None => base0.natural_uv_domain_with_nurb(cx.k)?,
+        };
         let dropped = base0.drop_point::<NoObject>(
             cx.k,
             b.point + bin_vec,
@@ -906,7 +911,7 @@ fn c1_collect_points(
 
         // guess point: GetSurface(0) point nearest to the end of the binormal (half
         // the second offset) dropped onto pBaseSrf1; tangent in edgeuse direction
-        let (pnt, tangent) = binormal_guess_point(ops, cx, &st.base_surfaces[0], knot, true)?;
+        let (pnt, tangent) = binormal_guess_point(ops, cx, &st.base_surfaces[0], knot, true, None)?;
 
         // Build a SmTsectPnt for each to-be-filleted curve g1 points.
         let mut new_pnt = TsectPnt::new();
@@ -1866,13 +1871,6 @@ fn c2_edge_end_section(
 
     let end_param = if end == 0 { st.ivl.min() } else { st.ivl.max() };
     let base0 = st.base_surfaces[0].clone();
-    let (pnt, tangent) = binormal_guess_point(ops, cx, &base0, end_param, true)?;
-    // The section at the edge's end is in the plane through that end, square to the edge. The
-    // guess is a first-order step in the face's parameters: on a twisted patch (a loft's side,
-    // its rows fanning out) it lands far along the edge, and a plane through it is another
-    // section altogether.
-    let on_edge = st.edge_curve.evaluate_point(cx.k, end_param)?;
-    let pnt = pnt - tangent * ((pnt - on_edge).dot(tangent) / tangent.length_squared());
     // solved where the trace itself runs (its base surfaces' extended domains), or on the
     // faces' own surfaces
     let mut domain1 = st.base_surfaces[0].natural_uv_domain_if_built();
@@ -1883,6 +1881,16 @@ fn c2_edge_end_section(
         ops.solver()
             .setup_offset_extension(cx.k, &st.base_surfaces[1], &mut domain2)?;
     }
+    // at a pole the guess is dropped where the section is solved (#7859: the section square to
+    // an edge ending at a pole holds the meridian a quarter turn round, past a narrow face)
+    let within = on_extended.then_some(&domain1);
+    let (pnt, tangent) = binormal_guess_point(ops, cx, &base0, end_param, true, within)?;
+    // The section at the edge's end is in the plane through that end, square to the edge. The
+    // guess is a first-order step in the face's parameters: on a twisted patch (a loft's side,
+    // its rows fanning out) it lands far along the edge, and a plane through it is another
+    // section altogether.
+    let on_edge = st.edge_curve.evaluate_point(cx.k, end_param)?;
+    let pnt = pnt - tangent * ((pnt - on_edge).dot(tangent) / tangent.length_squared());
     let mut end_tsect = TsectPnt::new();
     match super::p3::find_fillet_tsect_pnt_in(
         ops,
@@ -3178,7 +3186,7 @@ fn c4_cusp_recovery(
         // Cross-sectional guess point from the surface offset (no 0.5 here, unlike
         // the G1-knot points)
         let [base1, base2] = &st.base_surfaces;
-        let (pt, tangent) = binormal_guess_point(ops, cx, base1, next_t, false)?;
+        let (pt, tangent) = binormal_guess_point(ops, cx, base1, next_t, false, None)?;
 
         // Adjust tracing direction
         st.trace.dir = tangent;

@@ -249,6 +249,22 @@ pub fn is_abort(error_name: &str) -> bool {
     error_name == "AbortError"
 }
 
+/// Why a design stored in the browser can't take the name `name` (trimmed), if it can't: a name
+/// with a slash, `.` or `..` (which the browser's storage refuses), or one SolidCraft keeps for its
+/// own files: `reserved` (the recovered design) and the kept copies.
+pub fn stored_name_refusal(name: &str, reserved: &[&str]) -> Option<String> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.len() > 200 {
+        return Some("give a file name without slashes".into());
+    }
+    if name == "." || name == ".." {
+        return Some(format!("`{name}` is not a file name"));
+    }
+    if reserved.contains(&name) || crate::keep::parse_name(name).is_some() {
+        return Some(format!("`{name}` is a name SolidCraft keeps for its own files"));
+    }
+    None
+}
+
 #[cfg(target_arch = "wasm32")]
 pub use web::*;
 
@@ -656,6 +672,21 @@ mod web {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A renamed design is refused a name the browser's storage can't hold or the app keeps for
+    /// its own files, so the rename can't lose it.
+    #[test]
+    fn a_stored_design_is_refused_names_that_are_not_its_own() {
+        let reserved = ["recovery.sc", "recovery.json"];
+        let (kept, kept_meta) = (crate::keep::design_file("p1-a1"), crate::keep::meta_file("p1-a1"));
+        for name in ["", "a/b.sc", "a\\b.sc", ".", "..", "recovery.sc", "recovery.json", &kept, &kept_meta] {
+            assert!(stored_name_refusal(name, &reserved).is_some(), "`{name}` is refused");
+        }
+        assert!(stored_name_refusal(&"x".repeat(201), &reserved).is_some(), "a name past 200 bytes is refused");
+        for name in ["Bracket v2.sc", "..sc", ".hidden.sc", "recovery copy.sc", "keep-notes.sc"] {
+            assert_eq!(stored_name_refusal(name, &reserved), None, "`{name}` is a design's own name");
+        }
+    }
 
     #[test]
     fn a_file_picked_twice_is_listed_once_under_its_newest_entry() {

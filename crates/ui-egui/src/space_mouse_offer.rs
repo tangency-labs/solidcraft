@@ -11,10 +11,10 @@ use crate::SolveApp;
 /// has no calibration saved, the offer has not been made (and dismissed) for it, and the user has
 /// not asked never to see it (`never`, one flag for every device, not kept per device). The 3Dconnexion
 /// driver (macOS, key `3dxware`) already applies its own settings, so calibration isn't offered
-/// for it.
+/// for it, and neither is it for a 3D mouse another program reads (`bridge …`, `openaxis …`), which sends calibrated motion.
 pub fn should_offer(device: Option<&str>, calibrated: bool, offered: &BTreeSet<String>, enabled: bool, never: bool) -> bool {
     let Some(device) = device else { return false };
-    enabled && !never && !calibrated && !offered.contains(device) && !device.starts_with("3dxware")
+    enabled && !never && !calibrated && !offered.contains(device) && !device.starts_with("3dxware") && !crate::space_mouse::read_by_device_app(device)
 }
 
 /// Whether the card offers to swap to the direct (hidraw) reader: the user chose spacenavd, it is
@@ -261,6 +261,10 @@ mod tests {
         }
         // The driver on macOS has its own settings; there is nothing to calibrate.
         assert!(!should_offer(Some("3dxware"), false, &none, true));
+        // Nor has a device app's 3D mouse: its app sends calibrated motion.
+        for device in [crate::space_mouse::bridge_device("Rotatrix"), crate::space_mouse::openaxis_device("Rotatrix")] {
+            assert!(!super::should_offer(Some(&device), false, &none, true, false), "{device}");
+        }
     }
 
     #[test]

@@ -1,7 +1,13 @@
 //! Modal tool previews are computed on copies and accepted only for current inputs.
 use super::*;
 
+mod mirror_panel;
 mod pipe_panel;
+
+/// What Match builds, Position (G0) to Curvature (G2), and Surface, Position (G0) or Tangent (G1),
+/// in the shared continuity picker. A level is the number the commands take (`order`, `continuity`).
+const MATCH_LEVELS: crate::ui_kit::continuity::Levels = crate::ui_kit::continuity::Levels::new(0, 2);
+const SURFACE_LEVELS: crate::ui_kit::continuity::Levels = crate::ui_kit::continuity::Levels::new(0, 1);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Mode {
@@ -10,6 +16,7 @@ pub(super) enum Mode {
     EraseFill,
     Fill,
     Flatten,
+    MakeSymmetric,
     Match,
     Pipe,
     Straighten,
@@ -26,6 +33,7 @@ impl Mode {
             Self::EraseFill => "forms.prototype.erase_and_fill",
             Self::Fill => "forms.prototype.fill_hole",
             Self::Flatten => "forms.prototype.flatten",
+            Self::MakeSymmetric => "forms.symmetry.make_symmetric",
             Self::Match => "forms.prototype.match",
             Self::Pipe => "cmd.form.pipe",
             Self::Straighten => "forms.prototype.straighten",
@@ -67,6 +75,7 @@ pub(super) struct State {
     repair: bool,
     surface_mapping: usize,
     pipe: Option<pipe_panel::Inputs>,
+    mirror: Option<mirror_panel::Inputs>,
     surface_partition: bool,
     surface_segments: [String; 2],
     match_adjacent: usize,
@@ -215,6 +224,14 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
     let Some(form) = &app.session.forms_prototype else { return Some("forms.prototype.active_form_required") };
     if let Some(reason) = form_state_unavailable(form, Some(mode)) {
         return Some(reason);
+    }
+    if mode == Mode::MakeSymmetric {
+        if form.hierarchy.is_some() {
+            return Some("forms.symmetry.unrefined_required");
+        }
+        if form.matching.is_some() {
+            return Some("forms.symmetry.detach_match");
+        }
     }
     if matches!(mode, Mode::Flatten | Mode::Straighten) && surface::cap_selected(app) {
         return Some("forms.fill.cap_rim_editing");
@@ -416,6 +433,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         repair: form.repair.is_some(),
         surface_mapping: 0,
         pipe: (mode == Mode::Pipe).then(|| pipe_panel::Inputs::new(app)),
+        mirror: (mode == Mode::MakeSymmetric).then(|| mirror_panel::Inputs::new(app)),
         surface_partition: form.profile.as_ref().map_or(app.preferences.forms_surface_partition, |p| p.partition),
         surface_segments: form.profile.as_ref().map_or(["2".into(), "2".into()], |p| p.segments.map(|v| v.to_string())),
         match_adjacent: usize::from(form.matching.as_ref().map_or(app.preferences.forms_match_adjacent, |m| m.adjacent_faces)),
@@ -483,6 +501,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     if state.mode == Mode::Pipe {
         return pipe_panel::params(app, state);
     }
+    if state.mode == Mode::MakeSymmetric {
+        return mirror_panel::params(app, state);
+    }
     if state.mode == Mode::Surface {
         let (body, _) = state.supports.get(state.support).ok_or_else(|| tr!(app, "forms.prototype.surface_required").to_owned())?;
         let mut segments = [2usize; 2];
@@ -492,7 +513,7 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
                 .ok_or_else(|| tr!(app, "forms.prototype.invalid_number").to_owned())?;
             segments[i] = n as usize;
         }
-        let mut given = json!({"surface":{"partition":state.surface_partition,"body":body,"face":state.support_face,"segments":segments,"continuity":state.match_order.min(1)}});
+        let mut given = json!({"surface":{"partition":state.surface_partition,"body":body,"face":state.support_face,"segments":segments,"continuity":crate::ui_kit::continuity::word(state.match_order.min(1))}});
         if state.repair {
             let bits = state.surface_mapping.checked_sub(1).filter(|n| *n < 8).ok_or_else(|| tr!(app, "forms.repair.choose_mapping").to_owned())?;
             given["surface"]["reattach"] = json!({"swap":bits & 4 != 0,"reverse_u":bits & 1 != 0,"reverse_v":bits & 2 != 0});
@@ -522,7 +543,7 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
                 tolerances[i] = tolerances[i].to_degrees();
             }
         }
-        let mut given = json!({"matching":{"adjacent_faces":state.match_adjacent==1 && !state.match_wire,"body":body,"face":state.support_face,"wire_from_face":state.match_wire,"edge":[ring[0],ring[1]],"order":state.match_order,"position_mm":tolerances[0],"tangent_deg":tolerances[1],"curvature_relative":tolerances[2],"tolerance":controls::tolerance(app).unwrap_or(0.01)}});
+        let mut given = json!({"matching":{"adjacent_faces":state.match_adjacent==1 && !state.match_wire,"body":body,"face":state.support_face,"wire_from_face":state.match_wire,"edge":[ring[0],ring[1]],"order":crate::ui_kit::continuity::word(state.match_order),"position_mm":tolerances[0],"tangent_deg":tolerances[1],"curvature_relative":tolerances[2],"tolerance":controls::tolerance(app).unwrap_or(0.01)}});
         if state.match_wire && !state.support_edges.is_empty() {
             given["matching"].as_object_mut().ok_or_else(|| tr!(app, "forms.prototype.invalid_number").to_owned())?.remove("face");
             given["matching"]["wire_from_face"] = json!(false);
@@ -615,6 +636,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     if state.mode == Mode::Pipe {
         pipe_panel::show(app, ui, &mut state);
     }
+    if state.mode == Mode::MakeSymmetric {
+        mirror_panel::show(app, ui, &mut state);
+    }
     if matches!(state.mode, Mode::Match | Mode::Surface) {
         let bodies: Vec<_> = state.supports.iter().map(|(name, _)| name.as_str()).collect();
         let old = state.support;
@@ -657,8 +681,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 &openings.iter().map(String::as_str).collect::<Vec<_>>(),
             );
             crate::scenario::publish_handle("forms_match_opening", r.rect.center());
-            let orders = ["G0", "G1", "G2"];
-            let r = crate::ui_kit::choice_row(ui, tr!(app, "forms.prototype.continuity"), "forms_match_order", &mut state.match_order, &orders);
+            // The shared continuity picker: Position (G0) to Curvature (G2), sent as `order` 0 to 2.
+            let r = crate::ui_kit::continuity::row_ui(
+                ui,
+                tr!(app, "forms.prototype.continuity"),
+                "forms_match_order",
+                &mut state.match_order,
+                MATCH_LEVELS,
+            );
             crate::scenario::publish_handle("forms_match_order", r.rect.center());
             if state.match_order > 0 && !state.match_wire {
                 let modes: [String; 2] =
@@ -743,13 +773,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 );
                 crate::scenario::publish_handle("forms_repair_mapping", response.rect.center());
             }
-            let r = crate::ui_kit::choice_row(
-                ui,
-                tr!(app, "forms.prototype.continuity"),
-                "forms_surface_continuity",
-                &mut state.match_order,
-                &[tr!(app, "forms.prototype.continuity_g0"), tr!(app, "forms.prototype.continuity_g1")],
-            );
+            // The shared continuity picker: Position (G0) or Tangent (G1), sent as `continuity` 0
+            // or 1. Match's Curvature (G2) is kept for Match and shows here as the G1 it sends.
+            let mut level = state.match_order.min(SURFACE_LEVELS.highest());
+            let r =
+                crate::ui_kit::continuity::row_ui(ui, tr!(app, "forms.prototype.continuity"), "forms_surface_continuity", &mut level, SURFACE_LEVELS);
+            if r.changed() {
+                state.match_order = level;
+            }
             crate::scenario::publish_handle("forms_surface_continuity", r.rect.center());
             let response = crate::ui_kit::checkbox(ui, tr!(app, "forms.prototype.surface_partition"), &mut state.surface_partition);
             crate::scenario::publish_handle("forms_surface_partition", response.rect.center());
@@ -912,6 +943,11 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
     let Some(mut state) = app.forms_prototype.tool_panel.take() else {
         return;
     };
+    if state.mode == Mode::MakeSymmetric {
+        mirror_panel::pointer(app, ui, proj, input, &mut state);
+        app.forms_prototype.tool_panel = Some(state);
+        return;
+    }
     if state.mode == Mode::Pipe {
         pipe_panel::overlay(app, ui, proj, &state);
         if !pipe_panel::cad(&state) {
@@ -1005,15 +1041,18 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
                     entry_faces(&entry.mesh, edge, state.support_face)
                 };
             if hover || highlight {
-                for pair in curve.windows(2) {
-                    if let (Some(a), Some(b)) = (proj.to_screen(pair[0]), proj.to_screen(pair[1])) {
-                        ui.painter().line_segment([a, b], Stroke::new(if hover { 3.0 } else { 2.0 }, Tokens::get().accent));
-                    }
-                }
+                outline(ui, proj, curve, hover);
             }
         }
     }
     app.forms_prototype.tool_panel = Some(state);
+}
+fn outline(ui: &egui::Ui, proj: &Proj, curve: &[Vec3], hover: bool) {
+    for pair in curve.windows(2) {
+        if let (Some(a), Some(b)) = (proj.to_screen(pair[0]), proj.to_screen(pair[1])) {
+            ui.painter().line_segment([a, b], Stroke::new(if hover { 3.0 } else { 2.0 }, Tokens::get().accent));
+        }
+    }
 }
 fn entry_faces(mesh: &Mesh, edge: usize, face: usize) -> bool {
     mesh.edge_faces.get(edge).is_some_and(|faces| faces.contains(&(face as u32)))
@@ -1633,7 +1672,7 @@ mod tests {
     #[test]
     fn pipe_panel_requires_reselection_for_missing_saved_sketches_and_edges() {
         use solidcraft_engine::doc::forms::{NamedEdge, Pipe, PipeSource};
-        use solidcraft_engine::geom::subdivision::pipe_network::PipeSettings;
+        use solidcraft_feature_forms::pipe_network::PipeSettings;
 
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.run("solid.box", json!({"length":20,"width":20,"height":20,"body_name":"Support"})).unwrap();
@@ -1734,6 +1773,86 @@ mod tests {
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), original);
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect()["undo"], 0);
         assert!(!active(&app));
+    }
+    #[test]
+    fn make_symmetric_panel_requests_each_plane_kind_and_applies_one_edit() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
+        let f = app.session.forms_prototype.as_ref().unwrap();
+        let corner = f.cage.points.iter().position(|p| p.x > 1.0).unwrap();
+        let p = f.cage.points[corner];
+        app.run("form.prototype.set_vertices", json!({"vertices":[corner],"positions":[[p.x + 4.0,p.y,p.z]]})).unwrap();
+        start(&mut app, Mode::MakeSymmetric);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        assert_eq!(params(&app, &state).unwrap(), json!({"make_symmetric":{"axis":0,"keep":"positive"}}));
+        let inputs = state.mirror.as_mut().unwrap();
+        inputs.plane = 3;
+        inputs.keep = 1;
+        assert_eq!(params(&app, &state).unwrap(), json!({"make_symmetric":{"plane":"YZ","keep":"negative"}}));
+        let inputs = state.mirror.as_mut().unwrap();
+        inputs.plane = 4;
+        assert!(params(&app, &state).is_err());
+        let inputs = state.mirror.as_mut().unwrap();
+        inputs.face = Some(("Body1".into(), 2, Vec3::new(1.0, 2.0, 3.0)));
+        inputs.keep = 2;
+        assert_eq!(
+            params(&app, &state).unwrap(),
+            json!({"make_symmetric":{"plane":{"face":[1.0,2.0,3.0],"body":"Body1","index":2},"keep":"average"}})
+        );
+        let inputs = state.mirror.as_mut().unwrap();
+        inputs.plane = 0;
+        inputs.keep = 1;
+        let given = params(&app, &state).unwrap();
+        update_request(&mut state, Ok(given.clone()), 0.0);
+        compute_sync(&mut app, &mut state, given);
+        assert!(can_apply(&state));
+        assert!(app.run("form.prototype.tool.apply", json!({})).is_ok());
+        let f = app.session.forms_prototype.as_ref().unwrap();
+        assert_eq!(f.cage.points[corner].x, p.x);
+        assert_eq!(f.symmetry.as_ref().map(|s| s.axis), Some(0));
+        assert_eq!(f.inspect()["undo"], 2);
+        let mut refined = SolveApp::new(Default::default(), Default::default());
+        refined.run("form.prototype.create", json!({"levels":1})).unwrap();
+        refined.run("form.prototype.refine", json!({"faces":[0],"counts":[2,1]})).unwrap();
+        assert_eq!(unavailable(&refined, Mode::MakeSymmetric), Some("forms.symmetry.unrefined_required"));
+    }
+    /// x = 5 is parallel to the Form's YZ plane.
+    #[test]
+    fn the_reopened_mirror_panel_keeps_a_plane_that_is_not_the_forms_own() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
+        let plane = json!({"origin":[5.0,0.0,0.0],"normal":[1.0,0.0,0.0]});
+        app.run("form.prototype.make_symmetric", json!({"plane":plane})).unwrap();
+        let symmetry = app.session.forms_prototype.as_ref().unwrap().symmetry.clone();
+        start(&mut app, Mode::MakeSymmetric);
+        let state = app.forms_prototype.tool_panel.take().unwrap();
+        let reopened = params(&app, &state).unwrap()["make_symmetric"].clone();
+        assert_eq!((&reopened["plane"], reopened.get("axis")), (&plane, None));
+        app.run("form.prototype.tool.cancel", json!({})).unwrap();
+        app.run("form.prototype.make_symmetric", reopened).unwrap();
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry, symmetry);
+    }
+    /// A construction plane called "1" in a design whose feature 1 is a box: a command given that
+    /// name finds the box, so the panel gives the plane's feature id.
+    #[test]
+    fn the_mirror_panel_gives_a_construction_plane_by_its_feature_id() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("solid.box", json!({"corner":[0,-50,-50],"length":20,"width":100,"height":100,"operation":"new"})).unwrap();
+        app.run("construct.plane.offset", json!({"base":"YZ","offset":0,"name":"1"})).unwrap();
+        let (plane, name, _) = solidcraft_engine::view::construction_planes(&app.session).into_iter().next().unwrap();
+        assert_eq!(name, "1");
+        assert_ne!(app.session.doc.find_feature(&name).map(|feature| feature.id), Some(plane));
+        app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
+        start(&mut app, Mode::MakeSymmetric);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        let inputs = state.mirror.as_mut().unwrap();
+        // The first choice after YZ, XZ and XY.
+        (inputs.plane, inputs.name) = (3, 3);
+        let given = params(&app, &state).unwrap()["make_symmetric"].clone();
+        app.run("form.prototype.tool.cancel", json!({})).unwrap();
+        app.run("form.prototype.make_symmetric", given.clone()).unwrap();
+        assert_eq!(given, json!({"plane":plane.to_string(),"keep":"positive"}));
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().and_then(|s| s.own_plane()), Some(0));
     }
     #[test]
     fn late_results_cannot_replace_a_cancelled_and_reopened_tool() {

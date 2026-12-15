@@ -293,6 +293,11 @@ fn check_commands(cmds: &[(String, Value)], revision: u64, shown: Option<Vec<Str
         {
             was_new = op.as_str() == Some("new");
             *op = Value::from("join");
+            // Only a cut keeps the material it removes (#29393): the Join the check runs keeps none,
+            // and is refused with it.
+            if let Some(map) = p.as_object_mut() {
+                map.remove("keep_removed");
+            }
         }
         let Some(map) = p.as_object_mut() else { continue };
         // Extrude's New Body checks as the Join its window sends with Target Bodies at All, To
@@ -434,9 +439,19 @@ fn join_ahead(app: &mut SolveApp, d: &mut Dialog, op: usize) {
 /// Where a pick in an Operation row is noted for the next [`update`]. A Join, Cut or Intersect
 /// shows Target Bodies right under the row.
 pub fn op_row(host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str, operation: &mut usize, auto: &mut OpAuto) -> bool {
+    labelled_row(host, id, &crate::dialogs::OP_LABELS, operation, auto)
+}
+
+/// The Operation row of Extrude and Revolve, which also offers New Component. The window never chooses that one
+/// by itself.
+pub fn component_op_row(host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str, operation: &mut usize, auto: &mut OpAuto) -> bool {
+    labelled_row(host, id, &crate::dialogs_new_component::LABELS, operation, auto)
+}
+
+fn labelled_row(host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str, labels: &[&str], operation: &mut usize, auto: &mut OpAuto) -> bool {
     let mut picked = false;
     let reveals = [crate::dialogs::targets::TARGETS];
-    host.show([crate::tool_form::Field::pick_choice(id, "Operation", operation, &crate::dialogs::OP_LABELS, &mut picked).reveals(&reveals)]);
+    host.show([crate::tool_form::Field::pick_choice(id, "Operation", operation, labels, &mut picked).reveals(&reveals)]);
     auto.picked |= picked;
     picked
 }

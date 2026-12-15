@@ -799,19 +799,58 @@ fn weld_symbol_settings_change_painted_geometry_or_labels() {
 fn weld_standards_use_the_decided_identification_position_and_keep_the_arrow() {
     use solidcraft_feature_weld::symbol_drawing::{Convention, IdentificationLine};
     let mut state = WeldPanelState::default();
-    assert_eq!(symbol::convention(&state), Convention::Iso2553_2019A { identification: IdentificationLine::Above });
-    state.side = 1;
-    assert_eq!(symbol::convention(&state), Convention::Iso2553_2019A { identification: IdentificationLine::Below });
+    // ISO 2553:2019 4.7.1 A: the dashed line is drawn below for the arrow side and the other side alike.
+    for side in [0, 1] {
+        state.side = side;
+        assert_eq!(symbol::convention(&state), Convention::Iso2553_2019A { identification: IdentificationLine::Below }, "side {side}");
+    }
     for (name, convention) in [("iso2553_2019_b", Convention::Iso2553_2019B), ("aws_a2_4_2020", Convention::AwsA2_4_2020)] {
         state.symbol_standard = name.into();
         state.size_by_leg = true;
-        assert_eq!(symbol::convention(&state), convention);
+        for side in [0, 1] {
+            state.side = side;
+            assert_eq!(symbol::convention(&state), convention, "{name} side {side}");
+        }
         let (defined, _, shapes, _) = symbol_frame(&state, false);
         assert!(defined);
         assert!(
             shapes.iter().any(|shape| matches!(shape,egui::Shape::Path(path) if path.fill != egui::Color32::TRANSPARENT)),
             "{name} keeps the arrowhead"
         );
+    }
+}
+
+#[test]
+fn weld_symbol_iso_a_side_shows_by_the_line_the_symbol_sits_on() {
+    use solidcraft_engine::geom::paper::Item;
+    use solidcraft_feature_weld::symbol_drawing::{Style, TextRole};
+    use solidcraft_kernel::api::record::Seg2;
+    let h = Style::default().height_mm;
+    let mut state = WeldPanelState::default();
+    // Arrow side: the size sits above the continuous line (y = 0). Other side: below the dashed line.
+    for (side, size_baseline) in [(0, 0.25 * h), (1, -3.25 * h)] {
+        state.side = side;
+        let record = symbol::record(&state).expect("record");
+        let drawing = record
+            .draw(symbol::convention(&state), Style::default(), |v| Ok((v.to_string(), v)), |text, height| text.chars().count() as f64 * height * 0.6)
+            .expect("drawing");
+        let dashed: Vec<f64> = drawing
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Stroke { path, pattern: Some(_), .. } => Some(path),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|seg| match seg {
+                Seg2::Line { a, b } => Some([a.y, b.y]),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(!dashed.is_empty() && dashed.iter().all(|y| (y + 2.0 * h).abs() < 1e-9), "side {side}: dashed line below, {dashed:?}");
+        let size = drawing.text.iter().find(|text| matches!(text.role, TextRole::Size(_))).expect("size label");
+        assert!((size.baseline.y - size_baseline).abs() < 1e-9, "side {side}: size at {}", size.baseline.y);
     }
 }
 

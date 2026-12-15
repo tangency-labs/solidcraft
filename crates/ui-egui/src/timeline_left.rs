@@ -743,7 +743,13 @@ fn vertical_group_row(
         painter.line_segment([icon.left_bottom(), icon.right_top()], Stroke::new(1.5, t.text_dim));
     }
     // Folded, it carries the worst mark of its features, as a feature chip marks its own (#8592).
-    let (status, tip) = if open { (None, None) } else { crate::timeline::worst_status(app, contents) };
+    let (status, tip) = if open {
+        (None, None)
+    } else {
+        // And of its joints, at any depth (#27039).
+        let joints = crate::timeline_folders::joints_within(&app.session.doc, group.id);
+        crate::dialogs_assembly::worse_status(crate::timeline::worst_status(app, contents), crate::dialogs_assembly::worst_joint_status(app, &joints))
+    };
     if let Some(status) = status {
         let side = if names { t.space_12 } else { t.space_10 };
         let at =

@@ -1,0 +1,1 @@
+boolean: combine vertex images inside a proto vertex's absorbed ball without deleting live vertex definitions

@@ -4,7 +4,8 @@ use crate::ui_kit::BackingTooltipExt as _;
 use solidcraft_engine::doc::expr::Kind;
 use solidcraft_engine::schema::forms_prototype::FinishOptions;
 
-const OPERATIONS: [&str; 4] = ["new", "join", "cut", "intersect"];
+const OPERATIONS: [&str; 5] = ["new", "join", "cut", "intersect", "new_component"];
+const NEW_COMPONENT: usize = crate::dialogs_new_component::NEW_COMPONENT;
 
 #[derive(Clone, Copy)]
 struct Closure {
@@ -26,6 +27,7 @@ pub(super) struct Fields {
     scale: [String; 3],
     pub(super) tolerance: String,
     operation: usize,
+    component_name: String,
     projection_direction: usize,
     projection_controls: bool,
 }
@@ -45,6 +47,7 @@ impl Default for Fields {
             scale: std::array::from_fn(|_| "1".into()),
             tolerance: "0.01 mm".into(),
             operation: 0,
+            component_name: String::new(),
             projection_direction: 0,
             projection_controls: false,
         }
@@ -95,6 +98,14 @@ pub(super) fn load(app: &mut SolveApp) {
             solidcraft_engine::doc::Operation::Cut => 2,
             solidcraft_engine::doc::Operation::Intersect => 3,
         };
+    }
+    // A Form that started a component opens on New Component, with its name.
+    let doc = &app.session.doc;
+    if let Some(component) = form.editing_feature.and_then(|id| doc.component_started_by(id)) {
+        app.forms_prototype.controls.operation = NEW_COMPONENT;
+        if let Some(component) = doc.components.iter().find(|c| c.id == component) {
+            app.forms_prototype.controls.component_name.clone_from(&component.name);
+        }
     }
     let fields = &mut app.forms_prototype.controls;
     if let Some(tolerance) = &form.finish_options.tolerance {
@@ -176,16 +187,31 @@ pub(super) fn transform_frame(app: &mut SolveApp, ui: &mut egui::Ui) {
         _ => Axis::View,
     };
 }
+/// The choice in the symmetry row that only shows another plane.
+const OTHER_SYMMETRY: usize = 4;
+/// The symmetry row's choice: 0 off, 1 to 3 the Form's own YZ, XZ and XY planes.
+fn symmetry_choice(symmetry: Option<&solidcraft_feature_forms::symmetry::Symmetry>) -> usize {
+    symmetry.map_or(0, |s| s.own_plane().map_or(OTHER_SYMMETRY, |axis| axis + 1))
+}
 pub(super) fn symmetry(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let current = app.session.forms_prototype.as_ref().and_then(|f| f.symmetry.as_ref().map(|s| s.axis));
-    let mut selected = current.map_or(0, |n| n + 1);
-    let labels: [String; 4] = [msg!("forms.prototype.off"), msg!("forms.prototype.yz"), msg!("forms.prototype.xz"), msg!("forms.prototype.xy")]
-        .map(|s| app.tr(s).to_owned());
+    let symmetry = app.session.forms_prototype.as_ref().and_then(|f| f.symmetry.as_ref());
+    let current = symmetry_choice(symmetry);
+    let mut selected = current;
+    let mut labels: Vec<String> = [msg!("forms.prototype.off"), msg!("forms.prototype.yz"), msg!("forms.prototype.xz"), msg!("forms.prototype.xy")]
+        .map(|s| app.tr(s).to_owned())
+        .into();
+    if current == OTHER_SYMMETRY {
+        labels.push(tr!(app, "forms.symmetry.other_plane").to_owned());
+    }
     let label = tr!(app, "forms.prototype.symmetry").to_owned();
     crate::ui_kit::choice_row(ui, &label, "forms_symmetry", &mut selected, &labels.iter().map(String::as_str).collect::<Vec<_>>());
-    let axis = selected.checked_sub(1);
-    if axis != current {
-        run(app, "form.prototype.symmetry", json!({"axis":axis}));
+    if selected != current && selected != OTHER_SYMMETRY {
+        run(app, "form.prototype.symmetry", json!({"axis":selected.checked_sub(1)}));
+    }
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.symmetry.make_symmetric_button"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_make_symmetric", r.rect.center());
+    if r.clicked() {
+        tool_panel::start(app, tool_panel::Mode::MakeSymmetric);
     }
     ui.horizontal(|ui| {
         if crate::ui_kit::button(ui, tr!(app, "forms.prototype.pivot"), crate::ui_kit::Button::Normal).clicked() {
@@ -309,14 +335,24 @@ pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
     let profile = app.session.forms_prototype.as_ref().is_some_and(|f| f.profile.is_some());
     let tolerance = tr!(app, "forms.prototype.tolerance").to_owned();
     let operation = tr!(app, "forms.prototype.operation").to_owned();
-    let options: [String; 4] =
+    let mut options: Vec<String> =
         [msg!("forms.prototype.new_body"), msg!("forms.prototype.join"), msg!("forms.prototype.cut"), msg!("forms.prototype.intersect")]
-            .map(|s| app.tr(s).to_owned());
+            .map(|s| app.tr(s).to_owned())
+            .into();
+    options.push(app.tr(msg!("cmd.component_create")).to_owned());
+    // Staged Unweld and Weld objects must stay standalone New Body Forms.
+    if app.session.forms_prototype.as_ref().is_some_and(|f| !f.parts.is_empty() || f.consumed_features().next().is_some()) {
+        options.truncate(NEW_COMPONENT);
+    }
+    let name_label = tr!(app, "ui.component_name").to_owned();
+    let name_hint = tr!(app, "ui.component_name_hint").to_owned();
     let fields = &mut app.forms_prototype.controls;
     crate::ui_kit::expr_row(ui, &tolerance, &mut fields.tolerance);
     if !profile {
         crate::ui_kit::choice_row(ui, &operation, "forms_operation", &mut fields.operation, &options.iter().map(String::as_str).collect::<Vec<_>>());
-        if fields.operation != 0 {
+        if fields.operation == NEW_COMPONENT {
+            crate::ui_kit::text_row(ui, &name_label, &mut fields.component_name, &name_hint);
+        } else if fields.operation != 0 {
             let label = tr!(app, "forms.prototype.show_combination").to_owned();
             let response = crate::ui_kit::checkbox(ui, &label, &mut app.forms_prototype.show_combination);
             crate::scenario::publish_handle("forms_show_combination", response.rect.center());
@@ -481,8 +517,13 @@ pub(super) fn project(app: &mut SolveApp, ui: &mut egui::Ui) {
 pub(super) fn projection_settings(app: &SolveApp) -> (usize, bool) {
     (app.forms_prototype.controls.projection_direction, app.forms_prototype.controls.projection_controls)
 }
+/// The boolean the Form finishes with, as an index into [`OPERATIONS`]. New Component makes new
+/// bodies, so previews take it as New Body.
 pub(super) fn operation(app: &SolveApp) -> usize {
-    app.forms_prototype.controls.operation
+    match app.forms_prototype.controls.operation {
+        NEW_COMPONENT => 0,
+        operation => operation,
+    }
 }
 pub(super) fn commit_params(app: &SolveApp) -> Result<serde_json::Value, String> {
     let fields = &app.forms_prototype.controls;
@@ -491,7 +532,18 @@ pub(super) fn commit_params(app: &SolveApp) -> Result<serde_json::Value, String>
         return Ok(json!({"tolerance":tolerance}));
     }
     let operation = OPERATIONS.get(fields.operation).copied().unwrap_or("new");
-    let params = json!({"tolerance":tolerance,"operation":operation});
+    let mut params = json!({"tolerance":tolerance,"operation":operation});
+    let started = app.session.forms_prototype.as_ref().and_then(|f| f.editing_feature).and_then(|id| app.session.doc.component_started_by(id));
+    if let Some(map) = params.as_object_mut() {
+        let name = fields.component_name.trim();
+        if fields.operation == NEW_COMPONENT {
+            if !name.is_empty() {
+                map.insert("component_name".into(), json!(name));
+            }
+        } else if started.is_some() {
+            map.insert("new_component".into(), json!(false));
+        }
+    }
     Ok(params)
 }
 pub(super) fn finish_params(app: &mut SolveApp) -> Result<serde_json::Value, String> {
@@ -560,6 +612,21 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
+
+    #[test]
+    fn symmetry_row_names_only_the_forms_own_planes() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
+        let choice = |app: &SolveApp| symmetry_choice(app.session.forms_prototype.as_ref().and_then(|f| f.symmetry.as_ref()));
+        assert_eq!(choice(&app), 0);
+        app.run("form.prototype.make_symmetric", json!({"axis":1})).unwrap();
+        assert_eq!(choice(&app), 2);
+        // A plane at x = 5 has the YZ normal but is not the Form's YZ plane.
+        app.run("form.prototype.make_symmetric", json!({"plane":{"origin":[5,0,0],"normal":[1,0,0]}})).unwrap();
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().map(|s| (s.axis, s.origin)), Some((0, 5.0)));
+        assert_eq!(choice(&app), OTHER_SYMMETRY);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -586,7 +653,7 @@ mod tests {
                     match mode {
                         "move" => point + Vec3::Z * 0.15,
                         "rotate" => {
-                            let (sin, cos) = 5.0f64.to_radians().sin_cos();
+                            let (sin, cos) = 5.0f64.to_radians().det_sin_cos();
                             center + Vec3::new(delta.x * cos - delta.y * sin, delta.x * sin + delta.y * cos, delta.z)
                         }
                         "axis" => center + Vec3::new(delta.x * 1.05, delta.y, delta.z),
@@ -1009,6 +1076,7 @@ mod tests {
 #[cfg(test)]
 mod soft_transform_tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn plane() -> SolveApp {
         let mut app = SolveApp::new(Default::default(), Default::default());
@@ -1159,7 +1227,7 @@ mod soft_transform_tests {
                 .map(|(&p, &w)| {
                     let d = p - center;
                     let (a, b, z) = (d.x * (1.0 + w), d.y * (1.0 - 0.5 * w), d.z * (1.0 + 0.5 * w));
-                    let (sin, cos) = (std::f64::consts::FRAC_PI_2 * w).sin_cos();
+                    let (sin, cos) = (std::f64::consts::FRAC_PI_2 * w).det_sin_cos();
                     center + Vec3::new(a * cos - b * sin, a * sin + b * cos, z) + Vec3::new(1.0, 2.0, 3.0) * w
                 })
                 .collect();

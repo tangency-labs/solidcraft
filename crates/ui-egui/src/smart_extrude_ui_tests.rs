@@ -175,7 +175,7 @@ fn a_new_start_object_decides_the_operation_again() {
     let b = st.bodies.first().expect("the box");
     let bottom =
         (0..64).find(|i| b.body.planar_face(*i).is_some_and(|p| p.normal().z < -0.99 && p.origin.z.abs() < 1e-9)).expect("the box's bottom face");
-    let face = solidcraft_engine::Sel::Face { body: b.name.clone(), index: bottom, point: solidcore_record::Vec3::new(10.0, 10.0, 0.0) };
+    let face = solidcraft_engine::Sel::Face { body: b.name.clone(), index: bottom, point: cad_values::Vec3::new(10.0, 10.0, 0.0) };
     if let Some(d) = &mut h.app.dialog {
         let mut from = crate::selection::SelInput::new("From Object", crate::selection::FACES | crate::selection::VERTICES, false);
         from.items.push(face);
@@ -203,7 +203,7 @@ fn press_pull_drags_a_hole_wall() {
     h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
     h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
     h.settle();
-    let p = solidcore_record::Vec3::new(25.0, 15.0, 10.0);
+    let p = cad_values::Vec3::new(25.0, 15.0, 10.0);
     h.app.session.selection = vec![solidcraft_engine::Sel::Face { body: "Body1".into(), index: wall, point: p }];
     h.step(&json!({"start":"solid.press_pull"})).unwrap();
     h.frames(2);
@@ -262,7 +262,11 @@ fn a_pull_keeps_following_the_pointer_over_a_floating_panel() {
         .filter(|r| r.min.x > a.x && r.min.y < a.y - 120.0)
         .min_by(|p, q| p.min.x.total_cmp(&q.min.x))
         .expect("the Bill of Materials floats up and right of the face");
-    let b = egui::pos2(panel.center().x, panel.min.y + 60.0);
+    // Test change: aimed 200 px above the face, kept 20 to 60 px into the panel, not always 60 px
+    // into it. The panels below the view navigator put the panel's top at y 289 instead of 165, so
+    // the old aim gave only a 90 px pull that ended at 12 mm with and without the panel. A panel
+    // as high as before keeps the old aim.
+    let b = egui::pos2(panel.center().x, (a.y - 200.0).clamp(panel.min.y + 20.0, panel.min.y + 60.0));
     let mut tops = Vec::new();
     for open in [true, false] {
         let (mut h, a) = setup(open);

@@ -25,12 +25,14 @@
 //! | [`pair_at`]            | none     |
 
 use crate::{Refused, Result};
+use cad_geom::det;
+use cad_geom::det::DetMath;
 use cad_values::Plane as SketchPlane;
-use solidcore_record::brep::Loop;
 use solidcraft_kernel::affine::{LoopPlacement, loop_holds, loop_placement, region_extent_along, segment_crossings};
 use solidcraft_kernel::{Body, KernelError, extrude, faces_closest, planar_faces_on, plane_section_regions, regions_overlap};
 use solidcraft_math::prelude::*;
 use solidcraft_math::{Loop2, Region2, Seg2, Vec2, Vec3};
+use std::collections::BTreeMap;
 
 /// Two plane normals within this angle (radians) of each other are parallel; a normal within it
 /// of square to another is square. Picked well under any angle a person draws on purpose and well
@@ -113,7 +115,7 @@ pub fn bearing(a: Vec3, b: Vec3) -> Result<Bearing> {
     // where `acos` of the dot loses half the digits.
     let sin = a.cross(b).length();
     let cos = a.dot(b);
-    let angle = sin.atan2(cos);
+    let angle = sin.det_atan2(cos);
     let slack = SQUARE_SLACK;
     if angle <= slack {
         Ok(Bearing::Same)
@@ -206,11 +208,26 @@ pub fn plate_faces(
     }
     let mut best: Option<PlateFaces> = None;
     let mut tied = false;
+    // Every normal is a validated finite unit vector, so `bearing` cannot fail below. Opposite
+    // normals sum to within `SQUARE_SLACK` of zero, far inside one grid cell: the grid only
+    // pre-filters, `bearing` still decides.
+    let mut grid: BTreeMap<[i64; 3], Vec<usize>> = BTreeMap::new();
+    for (j, c) in candidates.iter().enumerate() {
+        grid.entry(normal_cell(c.normal)).or_default().push(j);
+    }
     for (i, a) in candidates.iter().enumerate() {
         if bearing(n, a.normal)? != Bearing::Square {
             continue;
         }
-        for b in candidates.iter().skip(i + 1) {
+        let [cx, cy, cz] = normal_cell(-a.normal);
+        let mut near: Vec<usize> = Vec::new();
+        for key in (-1..=1).flat_map(|x| (-1..=1).flat_map(move |y| (-1..=1).map(move |z| [cx + x, cy + y, cz + z]))) {
+            near.extend(grid.get(&key).into_iter().flatten().copied().filter(|&j| j > i));
+        }
+        near.sort_unstable();
+        for b in near.into_iter().map(|j| &candidates[j]) {
+            #[cfg(test)]
+            PAIR_TESTS.with(|c| c.set(c.get() + 1));
             if bearing(a.normal, b.normal)? != Bearing::Opposite {
                 continue;
             }
@@ -257,6 +274,22 @@ pub fn plate_faces(
         Some(p) => Ok(p),
     })
 }
+
+/// The grid cell of a unit normal, cells 1e-4 wide: a component difference under `SQUARE_SLACK`
+/// moves a normal at most one cell.
+fn normal_cell(v: Vec3) -> [i64; 3] {
+    [v.x, v.y, v.z].map(|c| (c * 1.0e4).floor() as i64)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Pairs `plate_faces` tested with `bearing` (test counter).
+    static PAIR_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "plate_contact_grid_tests.rs"]
+mod grid_tests;
 
 /// How far the strip `Σ` reaches along `m`, `Σ` being a region placed on `frame` (P's plane):
 /// `(lo, hi)`, the levels `m · X` of its outer loop's lowest and highest points. This is the
@@ -452,7 +485,7 @@ pub fn footprint_on(t: &Body, frame: &SketchPlane, tol: f64) -> Result<Vec<Regio
         return Err(invalid("tol must be positive and finite"));
     }
     let n = frame.normal();
-    let facing_down = -SQUARE_SLACK.cos();
+    let facing_down = -SQUARE_SLACK.det_cos();
     Ok(planar_faces_on(t, frame, tol).map_err(kernel)?.into_iter().filter(|f| f.outward.dot(n) <= facing_down).flat_map(|f| f.regions).collect())
 }
 
@@ -486,7 +519,7 @@ pub fn passes_through(s: &Body, t: &Body, frame: &SketchPlane, tol: f64) -> Resu
         return Err(invalid("tol must be positive and finite"));
     }
     let n = frame.normal();
-    let facing_down = -SQUARE_SLACK.cos();
+    let facing_down = -SQUARE_SLACK.det_cos();
     let far: Vec<(usize, f64)> = read_faces(s, frame)?
         .into_iter()
         .filter(|f| f.plane.is_some_and(|q| q.normal.dot(n) <= facing_down) && f.start_low.is_finite() && f.start_low < -tol)
@@ -635,26 +668,22 @@ struct FaceRead {
     start_low: f64,
 }
 
-/// Every face of `b` read over `frame` ([`FaceRead`]) from the body's record; nothing is changed
-/// and no region is built.
+/// Every face of `b` read over `frame` ([`FaceRead`]) from the body's topology and vertex points
+/// ([`Body::topology`], [`Body::vertex_point`]); nothing is changed and no region is built.
 fn read_faces(b: &Body, frame: &SketchPlane) -> Result<Vec<FaceRead>> {
-    let record = b.record();
-    let mut out = Vec::with_capacity(record.faces.len());
-    for (index, face) in record.faces.iter().enumerate() {
+    let topology = b.topology();
+    let mut out = Vec::with_capacity(topology.face_count());
+    for index in 0..topology.face_count() {
         let (mut high, mut start_low, mut at) = (f64::NEG_INFINITY, f64::INFINITY, None);
-        for lp in &face.loops {
-            let Loop::Edges { edges } = lp else {
-                continue;
-            };
-            for oe in edges {
-                let Some(edge) = record.edges.get(oe.edge as usize) else {
+        for edges in topology.face_edge_loops(index).unwrap_or_default() {
+            for (edge, _) in edges {
+                let Some(vertices) = topology.edge_vertices(edge as usize) else {
                     continue;
                 };
-                for (end, v) in edge.vertices.iter().enumerate() {
-                    let Some(vertex) = record.vertices.get(*v as usize) else {
+                for (end, v) in vertices.iter().enumerate() {
+                    let Some(q) = b.vertex_point(*v as usize) else {
                         continue;
                     };
-                    let q = Vec3::from(vertex.point);
                     let h = frame.height(q);
                     high = high.max(h);
                     if end == 0 {
@@ -702,7 +731,7 @@ fn kernel(e: KernelError) -> Refused {
 
 /// The regions of the planar faces of `s` in `frame` that face `n` (cosine at least `up`).
 fn face_regions_in(s: &Body, n: Vec3, frame: &SketchPlane, tol: f64) -> Result<Vec<Region2>> {
-    let up = SQUARE_SLACK.cos();
+    let up = SQUARE_SLACK.det_cos();
     Ok(planar_faces_on(s, frame, tol).map_err(kernel)?.into_iter().filter(|f| f.outward.dot(n) >= up).flat_map(|f| f.regions).collect())
 }
 
@@ -758,8 +787,8 @@ pub fn strip_direction(p: Plane, a: Plane) -> Result<Vec2> {
     let frame = frame_of(p)?;
     let m = a.normal;
     let (mu, mw) = (m.dot(frame.x), m.dot(frame.y));
-    let len = mu.hypot(mw);
-    if !(len.is_finite() && len > SQUARE_SLACK.sin()) {
+    let len = mu.det_hypot(mw);
+    if !(len.is_finite() && len > SQUARE_SLACK.det_sin()) {
         return Err(invalid("the plate face's normal has no part in p's plane"));
     }
     Ok(Vec2::new(-mw / len, mu / len))
@@ -775,7 +804,7 @@ pub fn strip_direction(p: Plane, a: Plane) -> Result<Vec2> {
 /// a strip whose extent cannot be found.
 pub fn strip_across(sigma: &Region2, d: Vec2, tol: f64) -> Result<(f64, f64)> {
     check_tol(tol)?;
-    if !(d.x.is_finite() && d.y.is_finite() && (d.x.hypot(d.y) - 1.0).abs() <= 1e-9) {
+    if !(d.x.is_finite() && d.y.is_finite() && (d.x.det_hypot(d.y) - 1.0).abs() <= 1e-9) {
         return Err(invalid("the strip's direction is not unit"));
     }
     region_extent_along(sigma, Vec2::new(-d.y, d.x), tol).ok_or_else(|| invalid("the strip's extent could not be found"))
@@ -794,7 +823,7 @@ pub fn slot_thickness(s: &Body, p: Plane, tol: f64) -> Result<Option<f64>> {
     }
     check_plane(p)?;
     let frame = frame_of(p)?;
-    let down = -SQUARE_SLACK.cos();
+    let down = -SQUARE_SLACK.det_cos();
     Ok(read_faces(s, &frame)?
         .into_iter()
         .filter(|f| f.plane.is_some_and(|q| q.normal.dot(p.normal) <= down) && f.high < -tol)
@@ -830,7 +859,7 @@ pub fn slot_thickness_under(s: &Body, p: Plane, outline: &Loop2, tol: f64) -> Re
     }
     check_plane(p)?;
     let frame = frame_of(p)?;
-    let down = -SQUARE_SLACK.cos();
+    let down = -SQUARE_SLACK.det_cos();
     let mut far: Vec<_> =
         read_faces(s, &frame)?.into_iter().filter(|f| f.plane.is_some_and(|q| q.normal.dot(p.normal) <= down) && f.high < -tol).collect();
     far.sort_by(|a, b| b.high.total_cmp(&a.high));
@@ -912,7 +941,7 @@ pub fn slot_prism(p: Plane, outline: &Region2, t_s: f64, over: f64) -> Result<Bo
 /// finite and ordered; those of the extrusion.
 pub fn tab_prism(p: Plane, d: Vec2, outline: &Region2, faces: (f64, f64)) -> Result<Body> {
     check_plane(p)?;
-    if !(d.x.is_finite() && d.y.is_finite() && (d.x.hypot(d.y) - 1.0).abs() <= 1e-9) {
+    if !(d.x.is_finite() && d.y.is_finite() && (d.x.det_hypot(d.y) - 1.0).abs() <= 1e-9) {
         return Err(invalid("the strip's direction is not unit"));
     }
     let (wa, wb) = faces;
@@ -1020,7 +1049,7 @@ pub fn pair_at(t: &Body, s: &Body, p: Plane, tol: f64) -> Result<core::result::R
 /// plate reading. `None` when the boxes are within `tol` of each other.
 #[must_use]
 pub fn boxes_gap(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3]), tol: f64) -> Option<f64> {
-    let gap = a.0.iter().zip(&a.1).zip(b.0.iter().zip(&b.1)).map(|((al, ah), (bl, bh))| (bl - ah).max(al - bh).max(0.0)).fold(0.0_f64, f64::hypot);
+    let gap = a.0.iter().zip(&a.1).zip(b.0.iter().zip(&b.1)).map(|((al, ah), (bl, bh))| (bl - ah).max(al - bh).max(0.0)).fold(0.0_f64, det::hypot);
     (gap > tol).then_some(gap)
 }
 
@@ -1044,17 +1073,17 @@ pub fn choose_contact(distances: &[f64], tol: f64) -> Option<usize> {
 /// The distance from `q` to segment `seg` of a region's loop: exact for lines and arcs; other
 /// segments are measured at their ends.
 fn seg_distance(seg: &Seg2, q: Vec2) -> f64 {
-    let d = |a: Vec2| (a.x - q.x).hypot(a.y - q.y);
+    let d = |a: Vec2| (a.x - q.x).det_hypot(a.y - q.y);
     match *seg {
         Seg2::Line { a, b } => {
             let (ex, ey) = (b.x - a.x, b.y - a.y);
             let l2 = ex * ex + ey * ey;
             let s = if l2 > 0.0 { (((q.x - a.x) * ex + (q.y - a.y) * ey) / l2).clamp(0.0, 1.0) } else { 0.0 };
-            (a.x + s * ex - q.x).hypot(a.y + s * ey - q.y)
+            (a.x + s * ex - q.x).det_hypot(a.y + s * ey - q.y)
         }
         Seg2::Arc { center, radius, start, sweep } => {
-            let at = |t: f64| Vec2::new(center.x + radius * t.cos(), center.y + radius * t.sin());
-            let ang = (q.y - center.y).atan2(q.x - center.x);
+            let at = |t: f64| Vec2::new(center.x + radius * t.det_cos(), center.y + radius * t.det_sin());
+            let ang = (q.y - center.y).det_atan2(q.x - center.x);
             let rel = if sweep >= 0.0 { (ang - start).rem_euclid(core::f64::consts::TAU) } else { (start - ang).rem_euclid(core::f64::consts::TAU) };
             if rel <= sweep.abs() { (d(center) - radius).abs() } else { d(at(start)).min(d(at(start + sweep))) }
         }
@@ -1092,7 +1121,7 @@ pub fn contact_distance(t: &Body, s: &Body, p: Plane, near: Vec3, tol: f64) -> R
     let height = v.dot(p.normal);
     let faces = face_regions_in(s, p.normal, &f, tol)?;
     let within = faces.iter().map(|r| clipped_distance(&sigma, r, q)).fold(f64::INFINITY, f64::min);
-    Ok(within.is_finite().then(|| height.hypot(within)))
+    Ok(within.is_finite().then(|| height.det_hypot(within)))
 }
 
 /// Whether `q` lies in the closed region `r` (its boundary counts as in).
@@ -1147,7 +1176,7 @@ fn param_on(g: &Seg2, c: Vec2) -> Option<f64> {
             (l2 > 0.0).then(|| ((c.x - a.x) * ex + (c.y - a.y) * ey) / l2)
         }
         Seg2::Arc { center, start, sweep, .. } => {
-            let ang = (c.y - center.y).atan2(c.x - center.x);
+            let ang = (c.y - center.y).det_atan2(c.x - center.x);
             let rel = if sweep >= 0.0 { (ang - start).rem_euclid(core::f64::consts::TAU) } else { (start - ang).rem_euclid(core::f64::consts::TAU) };
             (sweep != 0.0).then(|| rel / sweep.abs())
         }

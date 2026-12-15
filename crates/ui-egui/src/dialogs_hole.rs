@@ -9,6 +9,7 @@ use crate::dialogs::{HoleOpts, Kind};
 use crate::tool_form::{Accessory, Field};
 #[cfg(test)]
 use crate::ui_kit::hole_figure::paint;
+use cad_geom::det::DetMath;
 #[cfg(test)]
 use egui::{Pos2, Rect, Shape, pos2, vec2};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -343,7 +344,9 @@ fn section(doc: &solidcraft_engine::doc::Document, k: &Kind, to_object: bool, ev
             let recess = match kind {
                 1 => len(cb_depth.as_str()).unwrap_or(0.0),
                 2 => match (bore, len(cs_diameter.as_str())) {
-                    (Some(d), Some(top)) => hc + (top - d).max(0.0) / (2.0 * angle(cs_angle.as_str(), 0.35, 1.3, std::f64::consts::FRAC_PI_4).tan()),
+                    (Some(d), Some(top)) => {
+                        hc + (top - d).max(0.0) / (2.0 * angle(cs_angle.as_str(), 0.35, 1.3, std::f64::consts::FRAC_PI_4).det_tan())
+                    }
                     _ => 0.0,
                 },
                 _ => 0.0,

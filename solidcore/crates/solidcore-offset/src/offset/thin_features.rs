@@ -22,8 +22,10 @@
 //! is a feature only where its inset collapses and it meets the faces it stands on at creases
 //! (a dome, a sphere's cap on a face, inset by its radius or more): its offset has no surface
 //! at all, so the offset of the body is the offset of the body without it. One is taken off
-//! only where the room test finds no cavity in it ([`shell_wall_room`] shows no witness: the
-//! room test proves a cavity, it does not prove there is none), and the whole result stands
+//! only where the room test finds no cavity in it ([`feature_wall_room`] shows no witness: the
+//! room test proves a cavity, it does not prove there is none; it asks for a thousandth of the
+//! wall beyond it, so a feature a few micrometres wider than two walls is still one the wall
+//! fills, where a shell keeps a cavity from 1e-4 on), and the whole result stands
 //! only if every step builds; otherwise the caller's refusal stands. The features with a face
 //! whose inset collapses come off together, first, before one shell of what is left
 //! (solidcore#3353).
@@ -45,10 +47,11 @@ use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::offset::offset_executive::consumed::{beyond_shoulder, plane, within_width};
 use crate::offset::offset_executive::p2::{inset_face_collapses, shell_brep_simple, ShellOptions};
-use crate::offset::wall_room::{shell_wall_room, WallRoom};
+use crate::offset::wall_room::{feature_wall_room, WallRoom};
 use crate::primitive::api_primitives::create_sphere;
 use crate::query::distance_bound::face_distance_lower_bound;
 use crate::surface::surface::SurfaceKind;
+use crate::topology::brep::p2::is_manifold_solid;
 use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, FaceId};
@@ -413,7 +416,9 @@ fn steps(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<Vec<FaceId>>>> {
 }
 
 /// `b` with `faces` taken off as a feature: the base and the feature, each closed by a planar
-/// cap on the footprint. `None` when it does not come off, or has room for a cavity of `wall`.
+/// cap on the footprint. `None` when it does not come off, when the feature does not come off
+/// as a closed solid (the wall room test is for one, so such a feature shows no room and the
+/// search goes on to the next candidate), or has room for a cavity of `wall`.
 fn take_off(k: &mut Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<Option<(Brep, Brep)>> {
     // the footprint capped with its plane (the module's claim holds over a planar one only);
     // the base is shelled and the feature joined back, so both keep the faces' definitions
@@ -432,9 +437,14 @@ fn take_off(k: &mut Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<Opt
     base.refresh_cached_topology();
     feature.refresh_cached_topology();
     remove_cap_rims(k, b, &mut base, faces)?;
+    // a feature that does not come off as a closed solid has no wall room to show (the room
+    // test needs one), so it is not one taken off; the search goes on to the next candidate
+    if !is_manifold_solid(&feature)? {
+        return Ok(None);
+    }
     // a feature with room for a cavity is not one the wall fills
-    Ok(match shell_wall_room(k, &mut feature, &[], wall)? {
-        WallRoom::NotShown => Some((base, feature)),
+    Ok(match feature_wall_room(k, &mut feature, &[], wall)? {
+        WallRoom::NotShown { .. } => Some((base, feature)),
         _ => None,
     })
 }

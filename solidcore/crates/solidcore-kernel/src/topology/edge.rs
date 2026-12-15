@@ -679,13 +679,18 @@ pub fn create_trimmed_nurbs_curve(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Opt
     let Some(c) = b.edge(e)?.curve.as_ref() else {
         return Ok(None);
     };
-    // make temporary copy of Curve
+    create_trimmed_nurbs_curve_in_interval(k, c, b.edge(e)?.interval)
+}
+
+/// Trims a B-spline form of `c` to `ivl` without modifying any edge in a B-rep.
+pub(crate) fn create_trimmed_nurbs_curve_in_interval(
+    k: &Kernel,
+    c: &Curve,
+    mut ivl: Extent1d,
+) -> Result<Option<Curve>> {
     let Some(mut copy) = bspline_slice(c) else {
         return Ok(None);
     };
-
-    // Trim the CurveCopy to the EdgeInterval
-    let mut ivl = b.edge(e)?.interval; // may snap sIvl by tol to existing knots
     let status = copy.trim(k, &mut ivl, TrimMode::Notify);
     trimmed_nurbs_result(status, copy)
 }

@@ -71,10 +71,13 @@
 //!   An open arc's (WR-719, the fork's cbeb14b) end angles are its ends' own polar angles rather than
 //!   `STEPInversion`'s, whose seam rule turns an end just short of 360 into 0.
 //!   A NURB end angle keeps the STEP interval's end where the two are one point to the
-//!   scaled zero of the end point's coordinates (`SM_EFF_ZERO * (1 + |p|)`), as well as
-//!   where they are within upstream's 1e-9 degrees (#18461): a measured angle is off by the
-//!   rounding of the point's coordinates over the radius, which grows with the distance
-//!   from the origin, so a small arc far from it lost its own interval to rounding.
+//!   scaled zero of the end point's coordinates (`SM_EFF_ZERO * (1 + |p|)`), or where they
+//!   are within upstream's 1e-9 degrees (#18461) and the STEP end point itself lies within
+//!   `10 * SM_EFF_ZERO * (1 + |p|)` of the NURB end (solidcraft#27978: on a huge near-line
+//!   ellipse, 1e-9 degrees is tenths of a micrometre, so an affine-angle end must not
+//!   override the exact foot-angle end). A measured angle is off by the rounding of the
+//!   point's coordinates over the radius, which grows with the distance from the origin, so
+//!   a small arc far from it keeps its own interval through `same_point_angles`.
 //!   [`PolarConversion::angle_param_to_nurb_param`] takes the span's end weights and
 //!   maps the standard-form root to the span's own parameter, exact for a span whose
 //!   end weights differ (an arc split off a longer arc away from its middle); upstream
@@ -1520,10 +1523,14 @@ impl Ellipse {
             + self.radius_x * cos_u * self.position.x_axis()
             + self.radius_y * sin_u * self.position.y_axis();
 
-        // return min seam values for closed ellipses
+        // return min seam values for closed ellipses (only when min and max actually coincide
+        // in 3D, not on an open near-full arc such as [0, 359.9999] deg where the slit is
+        // wider than scaled zero, #30054)
+        let scale =
+            self.position.origin().max_dimension() + max2(self.radius_x.abs(), self.radius_y.abs());
         if is_zero_to_tol(end.distance(point), approx_tol)
             && are_same_to_tol(self.anal_domain.max(), angular_param, EFF_ZERO_DEG)
-            && are_same_to_tol(self.anal_domain.length(), 360.0, EFF_ZERO_DEG)
+            && same_point_angles(self, self.anal_domain.length(), 360.0, scale)
         {
             angular_param = self.anal_domain.min();
         }
@@ -2733,12 +2740,17 @@ pub(crate) fn set_up_polar_conversion(
             }
 
             // watch out for tolerance creep: a measured end that is the STEP end to rounding
-            // keeps the STEP end, by its angle (upstream) or, not upstream (#18461), where the
+            // keeps the STEP end, by its angle (upstream, guarded so a tiny angle change on
+            // a huge near-line ellipse does not keep an end point farther off the NURB end
+            // than scaled point zero, solidcraft#27978) or, not upstream (#18461), where the
             // two are one point to the scaled zero of the measured point's coordinates
             let same_end = |measured_deg: f64, step_deg: f64, pnt: Point3| {
                 let change_deg = measured_deg - step_deg;
-                (change_deg < EFF_ZERO * 1000.0 && change_deg > -EFF_ZERO * 1000.0)
-                    || same_point_angles(e, measured_deg, step_deg, pnt.max_dimension())
+                let within_angle = change_deg < EFF_ZERO * 1000.0
+                    && change_deg > -EFF_ZERO * 1000.0
+                    && (e.step_point(step_deg) - pnt).length()
+                        <= EFF_ZERO * 10.0 * (1.0 + pnt.max_dimension());
+                within_angle || same_point_angles(e, measured_deg, step_deg, pnt.max_dimension())
             };
             if same_end(lowest_deg, anal_ivl.min(), pnt1) {
                 lowest_deg = anal_ivl.min();
@@ -3546,6 +3558,68 @@ mod tests {
         assert!(off < 1e-6, "STEP and NURB points {off} apart");
     }
 
+    /// solidcraft#27978: an eccentric near-line ellipse (`rx ≈ 1.67e7`, `ry ≈ 4.5`) constructed
+    /// from an exact quadratic NURB with affine-angle input domain endpoints (`~7e-13°` off,
+    /// which is `~9.8e-8 mm` along the major axis) must keep the `foot_angle`-measured NURB ends
+    /// rather than letting the `1e-9°` tolerance-creep guard preserve the stale STEP ends.
+    #[test]
+    fn eccentric_ellipse_with_affine_end_angles_re_derives_exact_ends_from_nurb() {
+        use crate::geom::assert_array::ObjectKey;
+        use crate::nurbs::math::CPoint;
+
+        let k = kernel();
+        let w = |x: f64, y: f64, z: f64, wt: f64| CPoint::new(x * wt, y * wt, z * wt, wt);
+        let p0 = Point3::new(4.000_000_000_000_001, -16.282_48, 177.070_841_176_063_17);
+        let p2 = Point3::new(4.000_000_344_917_808, -15.0, 177.070_840_514_685_22);
+        let pw = [
+            w(p0.x, p0.y, p0.z, 1.0),
+            w(
+                4.000_000_172_458_889,
+                -15.641_240_000_931_274,
+                177.070_840_845_373_65,
+                0.999_999_999_999_996_4,
+            ),
+            w(p2.x, p2.y, p2.z, 1.0),
+        ];
+        let t0 = -1.774_456_497_133_454_2e-9;
+        let t1 = 1.000_000_001_452_377_6;
+        let nurb = BSplineCurve::from_data(3, 2, 5, 2, &pw, &[t0, t0, t0, t1, t1, t1]).unwrap();
+        let mut e = Ellipse::new(
+            &k,
+            Point3::new(
+                0.009_999_999_999_976_694,
+                -14_835_710.776_332_758,
+                174.990_000_000_000_04,
+            ),
+            Vec3::new(2.689_459_533_999_675_5e-7, 0.999_999_999_999_963_8, 0.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            Extent1d::from_min_max(-27.542_675_154_458_117, -27.542_665_657_174_176),
+            16_731_986.271_262_897,
+            4.499_999_999_999_968,
+            &EllipseOptions {
+                nurb: Some(&nurb),
+                ..EllipseOptions::default()
+            },
+        )
+        .expect("ellipse");
+        assert!(
+            e.assert_valid(&k, None, false, ObjectKey(0), ObjectKey(0))
+                .unwrap(),
+            "SmEllipse::assert_valid must accept re-derived near-line ellipse ends"
+        );
+        let step = e.step_interval();
+        assert!(
+            (e.step_point(step.min()) - p0).length() < 1e-8,
+            "start mismatch: {}",
+            (e.step_point(step.min()) - p0).length()
+        );
+        assert!(
+            (e.step_point(step.max()) - p2).length() < 1e-8,
+            "end mismatch: {}",
+            (e.step_point(step.max()) - p2).length()
+        );
+    }
+
     #[test]
     fn step_inversion_round_trips() {
         let k = kernel();
@@ -4164,5 +4238,32 @@ mod tests {
         assert_eq!(actual.natural_knots, expected.natural_knots);
         assert_eq!(actual.angles, expected.angles);
         assert_eq!(actual.exact_conversion, expected.exact_conversion);
+    }
+
+    /// Regression for #30054: `step_inversion` at the end of an open `[0, 359.9999]` deg arc
+    /// (radius 38 -> slit 6.63e-5 mm) must NOT wrap `angular_param` to `0.0`, while a genuinely
+    /// closed `[0, 360]` deg circle still wraps to `0.0`.
+    #[test]
+    fn step_inversion_does_not_wrap_open_near_full_arc_to_start() {
+        let k = kernel();
+        let open = circle(&k, 0.0, 359.9999, 38.0, false);
+        let end_pt = open.step_point(359.9999);
+        let (ang, _) = open.step_inversion(&k, end_pt, false, 0.0);
+        assert!(
+            (ang - 359.9999).abs() < 1e-9,
+            "open near-full arc end must invert to 359.9999, got {ang}"
+        );
+        let round_trip = open.step_point(ang);
+        assert!(
+            round_trip.distance(end_pt) < 1e-11,
+            "round-trip gap {} at angle {ang}",
+            round_trip.distance(end_pt)
+        );
+
+        let closed = circle(&k, 0.0, 360.0, 38.0, false);
+        let seam_pt = closed.step_point(360.0);
+        let (seam_ang, loc) = closed.step_inversion(&k, seam_pt, true, 0.0);
+        assert_eq!(seam_ang, 0.0, "closed circle end must wrap to 0.0");
+        assert_eq!(loc, Some(CurveLocationType::Seam));
     }
 }

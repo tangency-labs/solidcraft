@@ -890,6 +890,46 @@ fn a_void_goes_round_as_its_own_region_and_shell() {
     assert_eq!(back.region(region).unwrap().shells, before);
 }
 
+#[test]
+fn to_kernel_enclosing_first_matches_to_kernel_on_a_void_record() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::topology::brep::enclosing::containment_tests;
+    let mut k = kernel();
+    let outer = boxed(&mut k, [0.0; 3], 10.0);
+    let inner = boxed(&mut k, [3.0; 3], 4.0);
+    let mut b = boolean_difference(&mut k, outer, inner).unwrap();
+    let (record, _) = to_record(&mut k, &mut b).unwrap();
+
+    let before_ref = containment_tests();
+    let (ref_body, _) = to_kernel(&mut k, &record, true).unwrap();
+    assert!(
+        containment_tests() > before_ref,
+        "ordinary to_kernel should run containment tests on a voided solid"
+    );
+
+    let before_skip = containment_tests();
+    let (mut back, order) =
+        solidcore_convert::brep::to_kernel_enclosing_first(&mut k, &record, true).unwrap();
+    assert_eq!(
+        containment_tests() - before_skip,
+        0,
+        "to_kernel_enclosing_first must skip containment tests"
+    );
+    order_is_total(&order, &record, &back);
+    valid(&mut k, &mut back);
+
+    let ref_region = b_region_with_two_shells(&ref_body);
+    let back_region = b_region_with_two_shells(&back);
+    assert_eq!(
+        back.region(back_region).unwrap().shells.len(),
+        ref_body.region(ref_region).unwrap().shells.len()
+    );
+    let (again, _) = to_record(&mut k, &mut back).unwrap();
+    assert_eq!(again.regions, record.regions);
+    assert_eq!(again.shells.len(), record.shells.len());
+    assert!((volume(&k, &mut back) - 936.0).abs() < 1e-9);
+}
+
 /// The cup and lid on the default kernel: a 100-cube hollowed to an open cup (walls and floor
 /// 10) joined with a lid over its top 10 seals an 80-cube cavity, 1000000 − 512000. The union
 /// leaves the cavity's shell first in the solid region's list; the record still lists the

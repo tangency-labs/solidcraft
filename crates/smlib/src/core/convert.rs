@@ -24,6 +24,7 @@
 // The SmBrepData records are filled field by field, as FlatToBrepData fills them after ReSet.
 #![allow(clippy::field_reassign_with_default)]
 
+use cad_geom::det::DetMath;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -59,6 +60,7 @@ use solidcore::topology::brep_data_write::FromBrepEnv;
 use solidcore::topology::topology::NotifyRecords;
 use solidcore::topology::{Brep, EdgeId, EdgeuseId, FaceId, ShellId, VertexId, edge, shell, vertex};
 use solidcore::{EntityRef, Kernel, Point2, Point3, SolidError, Vec3};
+use solidcore_ops::pcurve::drop_unsupported_knots;
 use solidcore_record::brep::approximation_tolerance;
 
 use crate::flat::*;
@@ -307,10 +309,12 @@ struct NurbsOut<'a> {
 
 /// `smu_AddSmBSplineCurve3d`: the curve's NURB, its control points made cartesian.
 fn add_bspline_curve_3d(nurb: &NurbCurve, o: NurbsOut<'_>) -> Result<()> {
-    o.count.push(count(nurb.cpts().len())?);
+    let (mut knots, mut cpts) = (nurb.knots().to_vec(), nurb.cpts().to_vec());
+    drop_unsupported_knots(nurb.degree(), &mut knots, &mut cpts);
+    o.count.push(count(cpts.len())?);
     o.order.push(count(nurb.degree())?.saturating_add(1));
-    o.knots.extend_from_slice(nurb.knots());
-    for p in nurb.cpts() {
+    o.knots.extend(knots);
+    for p in &cpts {
         let (mut x, mut y, mut z, mut w) = (p.x, p.y, p.z, 1.0);
         if p.w != NOW {
             x /= p.w;
@@ -342,7 +346,9 @@ fn add_bspline_curve_2d(o: &mut Out, trim: Option<&NurbCurve>, same: bool, remap
         o.i(EDGEUSE_NURBS_ORDER).push(0);
         return Ok(());
     };
-    o.i(EDGEUSE_NURBS_VERTEX_COUNT).push(count(nurb.cpts().len())?);
+    let (mut knots, mut cpts) = (nurb.knots().to_vec(), nurb.cpts().to_vec());
+    drop_unsupported_knots(nurb.degree(), &mut knots, &mut cpts);
+    o.i(EDGEUSE_NURBS_VERTEX_COUNT).push(count(cpts.len())?);
     o.i(EDGEUSE_NURBS_ORDER).push(count(nurb.degree())?.saturating_add(1));
     let knot = |k: f64| match remap {
         Some(r) if k == r[1] => r[3],
@@ -350,11 +356,11 @@ fn add_bspline_curve_2d(o: &mut Out, trim: Option<&NurbCurve>, same: bool, remap
         None => k,
     };
     if same {
-        o.r(EDGEUSE_NURBS_KNOTS).extend(nurb.knots().iter().map(|k| knot(*k)));
+        o.r(EDGEUSE_NURBS_KNOTS).extend(knots.iter().map(|k| knot(*k)));
     } else {
-        o.r(EDGEUSE_NURBS_KNOTS).extend(nurb.knots().iter().rev().map(|k| -knot(*k)));
+        o.r(EDGEUSE_NURBS_KNOTS).extend(knots.iter().rev().map(|k| -knot(*k)));
     }
-    let points: Vec<_> = if same { nurb.cpts().iter().collect() } else { nurb.cpts().iter().rev().collect() };
+    let points: Vec<_> = if same { cpts.iter().collect() } else { cpts.iter().rev().collect() };
     for p in points {
         let (mut x, mut y, mut w) = (p.x, p.y, 1.0);
         if p.w != NOW {
@@ -381,18 +387,25 @@ fn add_bspline_surface(o: &mut Out, nurb: &NurbSurface) -> Result<()> {
     if !spans(u) || !spans(v) {
         return Err(bad("NURBS surface has degenerate knots and can't be converted"));
     }
-    let (nu, nv) = (nurb.n().saturating_add(1), nurb.m().saturating_add(1));
-    o.i(FACE_NURBS_U_VERTEX_COUNT).push(count(nu)?);
-    o.i(FACE_NURBS_V_VERTEX_COUNT).push(count(nv)?);
+    let nv = nurb.m().saturating_add(1);
+    // A knot of multiplicity above degree + 1 carries a row (column) of control points with no
+    // support, which the record refuses: both go, and the surface is the same.
+    let (mut u, mut v) = (u.to_vec(), v.to_vec());
+    let mut rows: Vec<_> = nurb.rows().collect();
+    if rows.iter().any(|row| row.len() != nv) {
+        return Err(bad("NURBS surface net"));
+    }
+    drop_unsupported_knots(nurb.p(), &mut u, &mut rows);
+    let mut columns: Vec<usize> = (0..nv).collect();
+    drop_unsupported_knots(nurb.q(), &mut v, &mut columns);
+    o.i(FACE_NURBS_U_VERTEX_COUNT).push(count(rows.len())?);
+    o.i(FACE_NURBS_V_VERTEX_COUNT).push(count(columns.len())?);
     o.i(FACE_NURBS_U_ORDER).push(count(nurb.p())?.saturating_add(1));
     o.i(FACE_NURBS_V_ORDER).push(count(nurb.q())?.saturating_add(1));
-    o.r(FACE_NURBS_U_KNOTS).extend_from_slice(u);
-    o.r(FACE_NURBS_V_KNOTS).extend_from_slice(v);
-    for row in nurb.rows() {
-        if row.len() != nv {
-            return Err(bad("NURBS surface net"));
-        }
-        for p in row {
+    o.r(FACE_NURBS_U_KNOTS).extend(u);
+    o.r(FACE_NURBS_V_KNOTS).extend(v);
+    for row in rows {
+        for p in columns.iter().filter_map(|&c| row.get(c)) {
             let (mut x, mut y, mut z, mut w) = (p.x, p.y, p.z, 1.0);
             if p.w != NOW {
                 w = p.w;
@@ -2248,8 +2261,8 @@ fn conic_domain_of_nurbs(nurbs: &BSplineCurve, o: Point3, z: &mut Vec3, x: &mut 
         let d = p - o;
         let (u, v) = (d.dot(*x) / rx, d.dot(y) / ry);
         // (hypot - 1) scaled by the larger radius bounds the point's distance off the conic in its plane
-        let on = ((u.hypot(v)) - 1.0).abs() * rx.max(ry) <= tol && d.dot(*z).abs() <= tol;
-        on.then(|| v.atan2(u) * 180.0 / std::f64::consts::PI)
+        let on = ((u.det_hypot(v)) - 1.0).abs() * rx.max(ry) <= tol && d.dot(*z).abs() <= tol;
+        on.then(|| v.det_atan2(u) * 180.0 / std::f64::consts::PI)
     };
     let n = 16;
     let (mut a0, mut prev) = (0.0, 0.0);
@@ -2471,7 +2484,7 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                 // the finite segment, built at its bottom and its axial parameter then [0, height]
                 let (vmin, vmax) = (domain.v_min(), domain.v_max());
                 let height = vmax - vmin;
-                let tan = deg2rad(semi).tan();
+                let tan = deg2rad(semi).det_tan();
                 let (bottom, top) = (radius + vmin * tan, radius + vmax * tan);
                 if height > EFF_ZERO && bottom >= -EFF_ZERO && top >= -EFF_ZERO {
                     origin += z * vmin;

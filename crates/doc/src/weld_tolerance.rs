@@ -5,15 +5,21 @@
 //!
 //! Each value comes from a standard, named in [`Band::source`], or is proposed where none gives one
 //! ([`Band::proposed`]). ISO 2553 documents take ISO 5817:2023 (Table 1 rows 1.10, 1.20, 3.1, 3.2),
-//! ISO 9692-1 and ISO 13920; AWS A2.4 documents take AWS D1.1 (2000 edition clause 5.22, 2020
-//! edition 7.21, 7.23 and Table 8.1).
+//! or ISO 10042:2018 (rows 1.12, 1.13, 3.1, 3.2) for a weld naming it, ISO 9692-1 and ISO 13920;
+//! AWS A2.4 documents take AWS D1.1:2025 (7.21, 7.23, Table 7.9, Table 8.1, 10.23; the 2000
+//! edition's numbers in brackets).
 //! Where only one family gives a value, both use it. The user can replace a silent band
 //! ([`Band::with_override`]).
 
 /// Lengths are millimetres, tilts degrees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
+    /// ISO 2553 documents: ISO 5817's rows.
     Iso,
+    /// ISO 2553 documents whose weld names ISO 10042 (arc-welded aluminium): its own rows where
+    /// they differ from ISO 5817 (convexity, throat, misalignment, fillet gap), the ISO rows
+    /// elsewhere.
+    IsoAluminium,
     Aws,
 }
 
@@ -22,9 +28,20 @@ impl Family {
     pub fn of(symbol_standard: &str) -> Self {
         if symbol_standard.starts_with("aws") { Self::Aws } else { Self::Iso }
     }
+
+    /// The family a weld's limits come from: its document's ([`Family::of`]), ISO 10042's in an
+    /// ISO document when the weld's quality names it (`ISO 10042-C`). An AWS document keeps AWS
+    /// D1.1's values whatever the quality names, as for ISO 5817.
+    pub fn of_weld(symbol_standard: &str, quality: Option<&str>) -> Self {
+        match Self::of(symbol_standard) {
+            Self::Iso if quality.is_some_and(|q| q.starts_with("ISO 10042-")) => Self::IsoAluminium,
+            family => family,
+        }
+    }
 }
 
-/// ISO 5817 / ISO 13919-1 quality level; C when the weld names none.
+/// ISO 5817 / ISO 10042 / ISO 13919-1 quality level; C when the weld names none, as BS EN
+/// 1090-2:2008+A1:2011 does: no execution class given is EXC2 (4.1.2), whose level is C (7.6).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Level {
     B,
@@ -142,16 +159,19 @@ pub const FILLET_T_DEGREES: [f64; 2] = [70.0, 100.0];
 pub const FILLET_CORNER_DEGREES: [f64; 2] = [60.0, 120.0];
 
 const ISO_5817_GAP: &str = "ISO 5817:2023 Table 1 row 3.2 (617)";
-const AWS_GAP: &str = "AWS D1.1:2020 7.21.1 (2000: 5.22.1)";
+const ISO_10042_GAP: &str = "ISO 10042:2018 Table 1 row 3.2 (617)";
+const AWS_GAP: &str = "AWS D1.1:2025 7.21.1 (2000: 5.22.1)";
 /// AWS D1.1 7.21.1's 1/16 in (1.6 mm): a fillet's root opening up to it needs no larger leg.
 const AWS_FILLET_GAP_SILENT: f64 = 1.6;
 /// AWS D1.1 7.21.1's 3/16 in [5 mm]: the most root opening a fillet may have.
 const AWS_FILLET_GAP_MAX: f64 = 5.0;
 const ISO_5817_CONVEXITY: &str = "ISO 5817:2023 Table 1 row 1.10 (503)";
-const AWS_CONVEXITY: &str = "AWS D1.1:2020 7.23.1, Figure 7.4";
-const CONCAVITY: &str = "ISO 5817:2023 Table 1 row 1.20 (5213) and AWS D1.1:2020 Table 8.1 (6): a throat short along the \
+const ISO_10042_CONVEXITY: &str = "ISO 10042:2018 Table 1 row 1.12 (503)";
+const AWS_CONVEXITY: &str = "AWS D1.1:2025 7.23.1, Table 7.9 Schedule C (2000: 5.24.3)";
+const CONCAVITY: &str = "ISO 5817:2023 Table 1 row 1.20 (5213) and AWS D1.1:2025 Table 8.1 (6): a throat short along the \
      whole weld is a long imperfection, not permitted";
-const ISO_13920: &str = "ISO 13920:2023 Table 2, class B";
+const CONCAVITY_10042: &str = "ISO 10042:2018 Table 1 row 1.13 (5213): a throat short along the whole weld is a long imperfection, not permitted";
+const ISO_13920: &str = "ISO 13920:1996 4.2 Table 2, class B";
 const ISO_13919: &str = "ISO 13919-1:2019 Table 1 row 3.2 (508)";
 
 fn band(silent: f64, outside: Option<f64>, source: &'static str, proposed: bool) -> Band {
@@ -162,7 +182,7 @@ fn accuracy() -> Band {
     band(ACCURACY, None, "proposed: the accuracy of a built bead", true)
 }
 
-/// ISO 13920 Table 2, class B, by the shorter leg: ±45′ to 400 mm, ±30′ to 1000, ±20′ above.
+/// ISO 13920:1996 4.2 Table 2, class B, by the shorter leg: ±45′ to 400 mm, ±30′ to 1000, ±20′ above.
 fn angle(l: Option<f64>) -> Band {
     let minutes = match l.unwrap_or(0.0) {
         l if l <= 400.0 => 45.0,
@@ -186,8 +206,16 @@ fn beam_angle(level: Level) -> Band {
     )
 }
 
-/// ISO 5817 row 3.2 (incorrect root gap of a fillet) at `level`.
-fn fillet_gap_iso(level: Level, t: f64, a: f64) -> f64 {
+/// ISO 5817 row 3.2 (incorrect root gap of a fillet, 617) at `level`; ISO 10042 row 3.2 for
+/// `aluminium`, which does not split by thickness.
+fn fillet_gap_iso(aluminium: bool, level: Level, t: f64, a: f64) -> f64 {
+    if aluminium {
+        return match level {
+            Level::B => (0.5 + 0.1 * a).min(3.0),
+            Level::C => (0.5 + 0.15 * a).min(4.0),
+            Level::D => (1.0 + 0.2 * a).min(5.0),
+        };
+    }
     match (level, t <= 3.0) {
         (Level::B, true) => 0.2 + 0.1 * a,
         (Level::C, true) => 0.3 + 0.1 * a,
@@ -198,18 +226,21 @@ fn fillet_gap_iso(level: Level, t: f64, a: f64) -> f64 {
     }
 }
 
-/// ISO 5817 row 1.10 (excessive convexity of a fillet, 503) at `level`, for a face `b` wide.
-fn convexity_iso(level: Level, b: f64) -> f64 {
+/// ISO 5817 row 1.10 (excessive convexity of a fillet, 503) at `level`, for a face `b` wide;
+/// ISO 10042 row 1.12 for `aluminium`: 1.5 mm in place of 1 mm, level D 0.3 b.
+fn convexity_iso(aluminium: bool, level: Level, b: f64) -> f64 {
     let (k, max) = match level {
         Level::B => (0.1, 3.0),
         Level::C => (0.15, 4.0),
+        Level::D if aluminium => (0.3, 5.0),
         Level::D => (0.25, 5.0),
     };
-    (1.0 + k * b).min(max)
+    let base = if aluminium { 1.5 } else { 1.0 };
+    (base + k * b).min(max)
 }
 
-/// AWS D1.1 Figure 7.4's convexity C by face width W: 1/16 in up to 5/16 in, 1/8 in below 1 in,
-/// 3/16 in from 1 in.
+/// AWS D1.1:2025 Table 7.9 Schedule C's convexity C by face width W (7.23.1): 1/16 in up to
+/// 5/16 in, 1/8 in below 1 in, 3/16 in from 1 in.
 fn convexity_aws(w: f64) -> f64 {
     let inch = 25.4;
     if w <= 5.0 * inch / 16.0 {
@@ -221,8 +252,18 @@ fn convexity_aws(w: f64) -> f64 {
     }
 }
 
-/// ISO 5817 row 3.1 (linear misalignment) at `level`: plates (5071) or tubes (5072).
-fn high_low_iso(level: Level, t: f64, tube: bool) -> f64 {
+/// ISO 5817 row 3.1 (linear misalignment) at `level`: plates (5071) or tubes (5072); ISO 10042
+/// row 3.1 (507) for `aluminium`, plates and longitudinal welds or circumferential welds, not split
+/// by thickness.
+fn high_low_iso(aluminium: bool, level: Level, t: f64, tube: bool) -> f64 {
+    if aluminium {
+        let (k, max, tube_max) = match level {
+            Level::B => (0.2, 2.0, 4.0),
+            Level::C => (0.3, 4.0, 6.0),
+            Level::D => (0.4, 8.0, 10.0),
+        };
+        return (k * t).min(if tube { tube_max } else { max });
+    }
     let (k, max, tube_max) = match level {
         Level::B => (0.1, 3.0, 2.0),
         Level::C => (0.15, 4.0, 3.0),
@@ -244,34 +285,43 @@ pub fn tolerance(family: Family, joint: Joint, deviation: Deviation, sizes: Size
     use Deviation as D;
     use Joint as J;
     let Sizes { t, reach, l, tube, .. } = sizes;
+    let aluminium = family == Family::IsoAluminium;
+    let iso = |iso_5817: &'static str, iso_10042: &'static str| if aluminium { iso_10042 } else { iso_5817 };
     Some(match (joint, deviation) {
         // a root gap (Alexander, 29 Nov): silent within the document's own limit, built with both
         // legs grown by the whole gap and a notice past it, refused past the standard's last limit
-        // (ISO 5817 level D; AWS's 5 mm), naming how far to close the gap
+        // (ISO 5817 / ISO 10042 level D; AWS's 5 mm), naming how far to close the gap
         (J::Fillet, D::Gap) => match family {
-            Family::Iso => {
+            Family::Iso | Family::IsoAluminium => {
                 let a = sizes.a.or(reach.map(|z| z / std::f64::consts::SQRT_2))?;
-                let past = fillet_gap_iso(Level::D, t, a);
-                Band { refused_past: Some(past), ..band(fillet_gap_iso(level, t, a), None, ISO_5817_GAP, false) }
+                let past = fillet_gap_iso(aluminium, Level::D, t, a);
+                let source = iso(ISO_5817_GAP, ISO_10042_GAP);
+                Band { refused_past: Some(past), ..band(fillet_gap_iso(aluminium, level, t, a), None, source, false) }
             }
             // shortcut: AWS's 8 mm for parts 75 mm or thicker on backing is not read, add it when backing is modelled
             Family::Aws => Band { refused_past: Some(AWS_FILLET_GAP_MAX), ..band(AWS_FILLET_GAP_SILENT, None, AWS_GAP, false) },
         },
         (J::Fillet, D::Tilt | D::Drift | D::Misalignment) => return None,
-        // a convex face (ISO 5817 503, AWS D1.1 Figure 7.4): silent within the document's level,
-        // "outside" past level D (ISO) or the one limit (AWS); never refused, the weld builds
+        // a convex face (ISO 5817 / ISO 10042 503, AWS D1.1 Table 7.9 Schedule C): silent within
+        // the document's level, "outside" past level D (ISO) or the one limit (AWS); never refused,
+        // the weld builds
         (J::Fillet, D::Convexity) => {
             let b = sizes.b?;
             match family {
-                Family::Iso => band(convexity_iso(level, b), Some(convexity_iso(Level::D, b)), ISO_5817_CONVEXITY, false),
+                Family::Iso | Family::IsoAluminium => band(
+                    convexity_iso(aluminium, level, b),
+                    Some(convexity_iso(aluminium, Level::D, b)),
+                    iso(ISO_5817_CONVEXITY, ISO_10042_CONVEXITY),
+                    false,
+                ),
                 Family::Aws => band(convexity_aws(b), Some(convexity_aws(b)), AWS_CONVEXITY, false),
             }
         }
-        // a concave face that takes the throat below the weld's size: ISO 5817 and AWS D1.1 allow
-        // a short throat only over part of the weld (ISO: short imperfections, 25 % of it; AWS: 10 %),
-        // so a modelled face, the whole weld long, is outside at any depth past the accuracy of a
-        // built bead; a concave face whose legs keep the size takes nothing
-        (J::Fillet, D::Concavity) => band(ACCURACY, Some(ACCURACY), CONCAVITY, false),
+        // a concave face that takes the throat below the weld's size: ISO 5817, ISO 10042 and AWS
+        // D1.1 allow a short throat only over part of the weld (ISO: short imperfections, 25 % of
+        // it; AWS: 10 %), so a modelled face, the whole weld long, is outside at any depth past the
+        // accuracy of a built bead; a concave face whose legs keep the size takes nothing
+        (J::Fillet, D::Concavity) => band(ACCURACY, Some(ACCURACY), iso(CONCAVITY, CONCAVITY_10042), false),
         (_, D::Convexity | D::Concavity) => return None,
         // shortcut: "outside" on the throat a shortened leg loses (ISO 5817 5213, AWS Table 8.1) comes with the leg shortening
         (J::Fillet | J::Butt | J::Edge, D::Toe) => accuracy(),
@@ -282,25 +332,37 @@ pub fn tolerance(family: Family, joint: Joint, deviation: Deviation, sizes: Size
             band(
                 past,
                 Some(past),
-                "proposed: filled as modelled; outside past AWS D1.1 5.22.4.3's correction limit (2000), also for ISO documents",
+                "proposed: filled as modelled; outside past AWS D1.1:2025 7.21.4.2's correction limit (2000: 5.22.4.3), also for \
+                 ISO documents",
                 true,
             )
         }
         (J::Butt | J::Edge | J::Plug, D::Tilt) => angle(l),
-        (J::Butt, D::Drift) => band(25.4 / 16.0, None, "AWS D1.1 Figure 5.3, root opening as fit-up, also for ISO documents", false),
+        (J::Butt, D::Drift) => {
+            band(25.4 / 16.0, None, "AWS D1.1:2025 Figure 7.3 (2000: Figure 5.3), root opening as fit-up, also for ISO documents", false)
+        }
         (J::Butt | J::Edge, D::Misalignment) => {
             // an edge stack's proud end takes a butt's high-low by analogy
             let edge = joint == J::Edge;
             match family {
-                Family::Iso => band(high_low_iso(level, t, tube), Some(high_low_iso(Level::D, t, tube)), "ISO 5817:2023 Table 1 row 3.1", edge),
+                Family::Iso | Family::IsoAluminium => band(
+                    high_low_iso(aluminium, level, t, tube),
+                    Some(high_low_iso(aluminium, Level::D, t, tube)),
+                    iso("ISO 5817:2023 Table 1 row 3.1", "ISO 10042:2018 Table 1 row 3.1 (507)"),
+                    edge,
+                ),
+                Family::Aws if tube => {
+                    let v = (0.2 * t).min(6.0);
+                    band(v, Some(v), "AWS D1.1:2025 10.23.1 (2000: 5.22.3.1)", edge)
+                }
                 Family::Aws => {
-                    let v = if tube { (0.2 * t).min(6.0) } else { (0.1 * t).min(3.0) };
-                    band(v, Some(v), "AWS D1.1 7.21.3 (2000: 5.22.3)", edge)
+                    let v = (0.1 * t).min(3.0);
+                    band(v, Some(v), "AWS D1.1:2025 7.21.3 (2000: 5.22.3)", edge)
                 }
             }
         }
         (J::Edge, D::Gap) => Band { refused_past: reach, ..band(0.1 * t, None, "proposed: TWI's 10 % of t for thin-sheet fusion joints", true) },
-        (J::Plug, D::Gap) => band(0.0, Some(2.0), "Q122: a notice at any gap; AWS D1.1 7.21.1.1 (2000: 5.22.1.1): 2 mm", false),
+        (J::Plug, D::Gap) => band(0.0, Some(2.0), "Q122: a notice at any gap; AWS D1.1:2025 7.21.1.1 (2000: 5.22.1.1): 2 mm", false),
         (J::Plug, D::Drift | D::Toe | D::Misalignment) => return None,
         (J::Resistance, D::Gap) => Band {
             refused_past: Some(reach.unwrap_or(t)),

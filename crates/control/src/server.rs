@@ -879,6 +879,7 @@ impl Subscription {
         let lines = Arc::new(Lines { socket: out.try_clone().ok()?, turn: Mutex::new(()) });
         let stop = Arc::new(AtomicBool::new(false));
         let (from, changes) = (counted.from(), counted.changes());
+        let seen = (seen, in_progress_of(reply));
         let seat = Arc::new(Seat::new(counted));
         let first = lines.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let (l, s, watch_seat) = (lines.clone(), stop.clone(), Arc::clone(&seat));
@@ -899,6 +900,11 @@ fn document_of(reply: &Value) -> Option<(String, u64)> {
     Some((result.get("document_id")?.as_str()?.to_string(), result.get("revision")?.as_u64()?))
 }
 
+/// Whether a `control.subscribe` reply says a live edit (a sketch drag) is open (#25965).
+fn in_progress_of(reply: &Value) -> bool {
+    reply.get("result").and_then(|result| result.get("in_progress")).and_then(Value::as_bool) == Some(true)
+}
+
 impl Drop for Subscription {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -914,10 +920,12 @@ impl Drop for Subscription {
 /// The events of a subscribed connection, until `stop`. From `cursor` (the subscriber's first
 /// posted event), each round sends `events.dropped` if the connection fell behind the watch's
 /// bound, then the one-off events posted since, in order; then the `design.changed` line if the
-/// design differs from the last one the connection was told of (`seen`), after those events. With
-/// `changes` (`control.subscribe {"changes": true}`, #25222) that line also carries `changes`: the
-/// revision they count from (`since`, the one in `seen`) and the features created, changed and
-/// deleted since then, or null where the watch does not know them.
+/// design differs from the last one the connection was told of (`seen`, with whether a live edit
+/// was open), after those events. With `changes` (`control.subscribe {"changes": true}`, #25222)
+/// that line also carries `changes`: the revision they count from (`since`, the one in `seen`)
+/// and the features created, changed and deleted since then, or null where the watch does not
+/// know them. While a live edit (a sketch drag) is open, the line carries `"in_progress": true`;
+/// its end is a line without it, even when the revision did not move (#25965).
 /// Holds the connection's seat on the watch (`seat`), which it leaves when the thread ends: on
 /// `stop`, or on the first write a closed client refuses (#7226).
 #[allow(clippy::too_many_arguments)]
@@ -926,13 +934,14 @@ fn send_events(
     event: &str,
     lines: &Lines,
     stop: &AtomicBool,
-    mut seen: (String, u64),
+    seen: ((String, u64), bool),
     mut cursor: u64,
     changes: bool,
     seat: Arc<Seat>,
 ) {
+    let (mut seen, mut seen_in_progress) = seen;
     'events: while !stop.load(Ordering::Relaxed) {
-        let n = watch.next(&seen, cursor, stop, Duration::from_secs(1));
+        let n = watch.next_live(&seen, seen_in_progress, cursor, stop, Duration::from_secs(1));
         cursor = n.cursor;
         if n.dropped > 0 && lines.send(&json!({"event": "events.dropped", "params": {"count": n.dropped}})).is_err() {
             break;
@@ -942,16 +951,21 @@ fn send_events(
                 break 'events;
             }
         }
-        let Some(now) = n.design.filter(|now| *now != seen) else { continue };
+        let Some(now) = n.design.filter(|now| *now != seen || n.in_progress != seen_in_progress) else { continue };
         let mut params = json!({"document_id": now.0, "revision": now.1});
         if changes && let Some(fields) = params.as_object_mut() {
             let since = seen.1;
             fields.insert("changes".into(), watch.changes(&seen, &now).map_or(Value::Null, |c| json!({"since": since, "features": c.to_json()})));
         }
+        if n.in_progress
+            && let Some(fields) = params.as_object_mut()
+        {
+            fields.insert("in_progress".into(), Value::Bool(true));
+        }
         if lines.send(&json!({"event": event, "params": params})).is_err() {
             break;
         }
-        seen = now;
+        (seen, seen_in_progress) = (now, n.in_progress);
         std::thread::sleep(EVENT_GAP);
     }
     // The client is gone: it is not counted on the watch any more, whatever the connection's own
@@ -993,8 +1007,8 @@ impl Hub {
             if reader.get_ref().stop_requested() {
                 break;
             }
-            let line = match input {
-                Ok(Some(l)) => String::from_utf8_lossy(&l).into_owned(),
+            let raw = match input {
+                Ok(Some(l)) => l,
                 Ok(None) => break,
                 // Closed without a word: a client that connected early and only now sends its first
                 // request would read a line here as the reply to it. It finds the connection closed
@@ -1005,6 +1019,10 @@ impl Hub {
                     break;
                 }
             };
+            // Bytes that are not UTF-8 are replaced only to find a blank line and the token, so a
+            // request in another encoding is told what is wrong with it, not that it is
+            // unauthorized. The request itself is read from the bytes, below.
+            let line = String::from_utf8_lossy(&raw);
             if line.trim().is_empty() {
                 continue;
             }
@@ -1023,7 +1041,14 @@ impl Hub {
                     }
                 }
             }
-            let reply = match serde_json::from_str::<Value>(&line) {
+            // A line that is not UTF-8 is not JSON. Read with its other bytes replaced it was run
+            // with text the client never sent: `file.save_as` with a path in a legacy code page
+            // saved under another name.
+            let request = match std::str::from_utf8(&raw) {
+                Ok(text) => serde_json::from_str::<Value>(text).map_err(|e| e.to_string()),
+                Err(_) => Err("the request is not UTF-8".to_string()),
+            };
+            let reply = match request {
                 Ok(msg) => {
                     let id = msg.get("id").cloned().unwrap_or(Value::Null);
                     let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1719,6 +1744,63 @@ mod tests {
         assert!(!WATCH.subscribed());
     }
 
+    /// #25965: while a live edit (a sketch drag) is open, each `design.changed` line carries
+    /// `"in_progress": true`, the latest of a burst too. The end of the drag is one more line
+    /// without it, at the same revision. Nothing else changes.
+    #[test]
+    fn a_drag_in_progress_is_marked_and_its_end_is_a_line_of_its_own() {
+        static WATCH: DocumentWatch = DocumentWatch::new();
+        let token = "0123456789abcdef0123456789abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ControlRequest>();
+        std::thread::spawn(move || {
+            for req in rx {
+                WATCH.publish("d-1", 3);
+                let _ = req.reply.send(json!({"ok": true, "result": {"document_id": "d-1", "revision": 3}}));
+            }
+        });
+        let hub = hub(Waits::default(), &WATCH);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (tx, hub) = (tx.clone(), Arc::clone(&hub));
+                std::thread::spawn(move || hub.serve(stream, token, tx, false));
+            }
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (mut out, mut lines) = (stream.try_clone().unwrap(), BufReader::new(stream));
+        let mut next = || -> Value {
+            let mut l = String::new();
+            lines.read_line(&mut l).unwrap();
+            serde_json::from_str(&l).unwrap()
+        };
+        let changed = |revision: u64| json!({"event": "design.changed", "params": {"document_id": "d-1", "revision": revision}});
+        let dragged = |revision: u64| json!({"event": "design.changed", "params": {"document_id": "d-1", "revision": revision, "in_progress": true}});
+        writeln!(out, "{}", json!({"id": 1, "method": "control.subscribe", "token": token})).unwrap();
+        assert_eq!(next()["result"]["revision"], 3);
+
+        WATCH.publish_live("d-1", 4, true);
+        assert_eq!(next(), dragged(4));
+        // A burst of frames: every line is marked, up to the latest.
+        for revision in 5..=9 {
+            WATCH.publish_live("d-1", revision, true);
+        }
+        let mut last = 4;
+        while last < 9 {
+            let e = next();
+            assert_eq!(e["params"]["in_progress"], true, "{e}");
+            last = e["params"]["revision"].as_u64().unwrap();
+        }
+        // The drag ends: the revision stays, and one line without the mark says so.
+        WATCH.publish_live("d-1", 9, false);
+        assert_eq!(next(), changed(9));
+        // The same design again is no news; the next edit is a plain line, as before.
+        WATCH.publish("d-1", 9);
+        WATCH.publish("d-1", 10);
+        assert_eq!(next(), changed(10));
+    }
+
     /// #25222: a connection that subscribes with `changes: true` is told, on each `design.changed`
     /// line, which features were created, changed and deleted since the line before; `null` where
     /// the watch does not know (a revision published without its features, another design).
@@ -2149,6 +2231,52 @@ mod tests {
         let replies = [read_reply(&mut reader), read_reply(&mut reader)];
         assert!(replies.iter().all(|r| r["ok"] == true), "{replies:?}");
         assert_eq!(*ran.lock().unwrap(), ["ui.inspect", "engine.commands"]);
+    }
+
+    /// A request line that is not UTF-8 is not JSON: it is refused as any other bad line, and
+    /// the connection goes on serving. Read with its other bytes replaced it was run instead, so
+    /// `file.save_as` with a path in a legacy code page (`café` as Latin-1) saved under a name
+    /// the client never sent.
+    #[test]
+    fn a_request_that_is_not_utf8_is_refused_not_run_with_its_text_changed() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ControlRequest>();
+        let ran = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = ran.clone();
+        std::thread::spawn(move || {
+            for req in rx {
+                seen.lock().unwrap().push(req.method.clone());
+                let _ = req.reply.send(json!({"ok": true, "result": null}));
+            }
+        });
+        let hub = hub(Waits::default(), &DOCUMENT_WATCH);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (tx, hub) = (tx.clone(), Arc::clone(&hub));
+                std::thread::spawn(move || hub.serve(stream, token, tx, false));
+            }
+        });
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let save = json!({"id": 1, "method": "engine.execute", "token": token, "params": {"command": "file.save_as", "params": {"path": "caf?.sc"}}});
+        // 0xE9 is `é` in Latin-1, and on its own it is not UTF-8.
+        let mut bytes: Vec<u8> = save.to_string().bytes().map(|b| if b == b'?' { 0xE9 } else { b }).collect();
+        bytes.push(b'\n');
+        s.write_all(&bytes).unwrap();
+        writeln!(s, "{}", json!({"id": 2, "method": "ui.inspect"})).unwrap();
+        let mut reader = BufReader::new(s);
+        let mut read_reply = || {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0, "expected a reply");
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let refused = read_reply();
+        assert_eq!((&refused["ok"], &refused["error"]), (&json!(false), &json!("bad JSON: the request is not UTF-8")), "{refused}");
+        let next = read_reply();
+        assert_eq!((&next["id"], &next["ok"]), (&json!(2), &json!(true)), "the connection keeps serving: {next}");
+        assert_eq!(*ran.lock().unwrap(), ["ui.inspect"], "the request that was not UTF-8 never reached the app");
     }
 
     /// A request longer than the cap is refused instead of allocated.

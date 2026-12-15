@@ -5,6 +5,7 @@
 //! file says is named in a warning, with both figures: a face left out, a hole not cut or a part
 //! placed wrong shows there, where the import would otherwise look whole.
 
+use cad_geom::det::DetMath;
 use std::collections::{HashMap, HashSet};
 
 use cadmpeg_ir::declared_measures::{DeclaredMeasureProvenance, DeclaredQuantity, DeclaredTarget};
@@ -133,10 +134,10 @@ pub(crate) fn check(ir: &CadIr, records: &ImportRecords, origins: &[Origin], imp
                 return None;
             }
             let c: [f64; 3] = std::array::from_fn(|i| ps.iter().map(|p| weight(p) * p.centroid[i]).sum::<f64>() / w);
-            let off = (0..3).map(|i| (c[i] - stated[i]).powi(2)).sum::<f64>().sqrt();
+            let off = (0..3).map(|i| (c[i] - stated[i]).det_powi(2)).sum::<f64>().sqrt();
             // A part's size, to scale the allowance: the side of a cube of its volume, else the
             // side of a square of its area.
-            let size = if w == total(&|p| p.volume) { w.cbrt() } else { w.sqrt() };
+            let size = if w == total(&|p| p.volume) { w.det_cbrt() } else { w.sqrt() };
             (off > error + RELATIVE * size).then(|| {
                 format!(
                     "{label}: the file states its {what} at ({:.4}, {:.4}, {:.4}) mm; it imported at ({:.4}, {:.4}, {:.4}) mm, {off:.4} mm away",

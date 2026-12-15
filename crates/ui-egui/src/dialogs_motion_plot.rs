@@ -6,6 +6,7 @@
 use crate::dialogs_assembly::stop_text;
 #[cfg(test)]
 use crate::tool_form::motion_controls::value_at;
+use cad_geom::det::DetMath;
 use std::hash::{Hash, Hasher};
 
 use serde_json::{Value, json};
@@ -117,7 +118,7 @@ pub fn line(v: &Value, what: Plotted, quantity: usize) -> Option<(Vec<f64>, Vec<
             let at = |p: &Value| [0, 1, 2].map(|c| p[c].as_f64().unwrap_or(f64::NAN));
             let pts: Vec<[f64; 3]> = series["position"].as_array()?.iter().map(at).collect();
             let start = *pts.first()?;
-            pts.iter().map(|p| p.iter().zip(&start).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt()).collect()
+            pts.iter().map(|p| p.iter().zip(&start).map(|(a, b)| (a - b).det_powi(2)).sum::<f64>().sqrt()).collect()
         }
         (Plotted::Point, 1) => nums(&series["speed"]),
         (Plotted::Point, _) => nums(&series["acceleration_norm"]),

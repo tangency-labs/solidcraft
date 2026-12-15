@@ -10,6 +10,9 @@
 # A kernel test compares this STEP file, read with include_str!, with the block it builds as a Rust
 # string (always LF), so a CRLF checkout must not change it.
 /tests/step-regressions/block_edge_off_its_face.step text eol=lf
+# The kernel's PMI sample test compares this file, read with include_str!, with what the writer
+# writes (always LF), so a CRLF checkout must not change it.
+/docs/formats/samples/pmi-block.step text eol=lf
 # solidcore's build.rs turns each UpstreamFixes flag file into that field's doc, so a CRLF
 # checkout must not change it.
 solidcore/crates/solidcore-kernel/src/kernel/fixes/*.md text eol=lf
@@ -25,4 +28,4 @@ solidcore/** linguist-vendored
 # The thread tests check every file of their oracle data byte for byte (length and hash), and the
 # database writes them with CRLF line ends: git stores and checks them out unchanged, on every
 # platform.
-solidcore/crates/solidcore/tests/data/threads/** -text
+solidcore/crates/solidcore-threads/tests/data/threads/** -text

@@ -1,6 +1,6 @@
 //! At a vertex where edges meet: the direction an edge leaves it in, how far one edge turns
-//! from running straight on into another there, and whether an edge is convex there. The
-//! measures a tangent-chain walk takes at each vertex.
+//! from running straight on into another there, whether an edge is convex there, and where a
+//! crease closes. The measures a tangent-chain walk takes at each vertex.
 //!
 //! Upstream: none (not in SMLib).
 //!
@@ -9,6 +9,8 @@
 //! | [`leaving`], [`leaving_derivative`] | (none) |
 //! | [`turn_at`]   | (none)   |
 //! | [`convex_at`] | (none)   |
+//! | [`crease_closings`] | (none) |
+//! | [`cylinders_touch`] | (none) |
 //! | [`joint_turn`] | (none)  |
 //! | [`turn_to_parallel`] | (none) |
 //!
@@ -26,7 +28,7 @@ use crate::nurbs::math::UNIT;
 use crate::query::tangent_edge::face_use_normal;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
-use crate::topology::{edge, Brep, EdgeId, VertexId};
+use crate::topology::{edge, vertex, Brep, EdgeId, VertexId};
 
 const OP: &str = "query::edge_turn";
 
@@ -237,6 +239,125 @@ pub fn convex_at(
         return Ok(None);
     }
     Ok(Some(side.lo > 0.0))
+}
+
+/// Whether the two faces of edge `e` have normals within `angle` radians of one line at its
+/// parameter `t`, either way round (`|F_a x F_c| <= tan(angle) |F_a . F_c|`, the face use normals
+/// of its two uses there, from the middles of their enclosures). `None` for an edge not between
+/// two face uses, or where a normal is not proved non-zero; an error the kernel gives for a
+/// normal is `None` too, but a cancel.
+///
+/// # Errors
+///
+/// [`SolidError::Cancelled`] (and running out of fuel) from the evaluations; those of the
+/// topology walks.
+fn faces_touch(k: &Kernel, b: &mut Brep, e: EdgeId, t: f64, angle: f64) -> Result<Option<bool>> {
+    if !edge::is_manifold(b, e)? || eu1::edge_is_lamina(b, e)? {
+        return Ok(None);
+    }
+    let Some(eu0) = eu1::primary_edgeuse(b, e)? else {
+        return Ok(None);
+    };
+    let Some(eu_r) = eu1::radial(b, eu0)? else {
+        return Ok(None);
+    };
+    let normal = |b: &mut Brep, eu| match face_use_normal(k, b, eu, t) {
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+        Ok(n) => Ok(n),
+    };
+    let (Some(na), Some(nc)) = (normal(b, eu0)?, normal(b, eu_r)?) else {
+        return Ok(None);
+    };
+    let (c, d) = (norm_ivl(cross_ivl(na, nc)).mid(), dot_ivl(na, nc).mid());
+    Ok(Some(c <= det::tan(angle) * d.abs()))
+}
+
+/// The vertices where a crease closes: where exactly two edges that are not seams meet (each
+/// between two face uses, a seam having both its uses on one face), the faces of the first have
+/// normals within `angle` radians of one line there ([`faces_touch`]), and the faces of one edge
+/// or the other part by more than `angle` at its middle. Two tubes meeting at a mitre are
+/// tangent at two points of the mitre's ellipse, and the edges on either side of such a point
+/// are a convex and a concave edge, each blended on its own; an edge whose faces are tangent
+/// all along (a round's side) has no crease to close. Each vertex once, in the body's vertex
+/// order.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for an `angle` not in `(0, pi / 2)`; [`SolidError::Cancelled`]
+/// when the kernel's cancel token is cancelled; those of the topology walks.
+pub fn crease_closings(k: &Kernel, b: &mut Brep, angle: f64) -> Result<Vec<VertexId>> {
+    if !(angle > 0.0 && angle < std::f64::consts::FRAC_PI_2) {
+        return Err(invalid("an angle not in (0, pi / 2)"));
+    }
+    let mut out = Vec::new();
+    for v in b.vertex_list().to_vec() {
+        k.check_cancelled(OP)?;
+        let mut creases: Vec<EdgeId> = Vec::new();
+        let mut other = false;
+        for x in vertex::edges(b, v, None)? {
+            if creases.contains(&x) {
+                continue;
+            }
+            match edge::faces(b, x, None)?.len() {
+                1 => {}
+                2 => creases.push(x),
+                _ => other = true,
+            }
+        }
+        let [a, c] = *creases.as_slice() else {
+            continue;
+        };
+        if other {
+            continue;
+        }
+        let Some((t, _)) = end_at(b, a, v)? else {
+            continue;
+        };
+        if faces_touch(k, b, a, t, angle)? != Some(true) {
+            continue;
+        }
+        let mut crosses = false;
+        for x in [a, c] {
+            let mid = edge::interval(b, x)?.mid();
+            crosses |= faces_touch(k, b, x, mid, angle)? == Some(false);
+        }
+        if crosses {
+            out.push(v);
+        }
+    }
+    Ok(out)
+}
+
+/// A cylinder for [`cylinders_touch`]: a point of its axis, its frame's x and y axes (the axis
+/// along their cross product) and its radius.
+pub type CylinderFrame = (Vec3, Vec3, Vec3, f64);
+
+/// Whether two cylinders can touch: have parallel normals at a common point. Both normals are
+/// square to both axes there, so for axes not parallel the normal lies along their cross
+/// product `n`, and the cylinders touch only where their axes lie `r1 + r2` or `|r1 - r2|`
+/// apart along `n` (two equal tubes whose axes meet, as at a mitre, touch so). Within a
+/// ten-thousandth of the larger radius counts as touching. Two cylinders with parallel axes
+/// meet along lines, each with one pair of normals all along it, and are given as not
+/// touching: no crease between them turns over. `None` for a frame whose axes give no
+/// direction, a point that is not finite, or a radius that is not finite and non-zero.
+#[must_use]
+pub fn cylinders_touch(a: CylinderFrame, b: CylinderFrame) -> Option<bool> {
+    let usable = |(origin, x, y, radius): CylinderFrame| {
+        let axis = x.cross(y).unitize().ok()?;
+        let r = radius.abs();
+        let finite = origin.to_array().iter().all(|c| c.is_finite());
+        (finite && r.is_finite() && r > 0.0).then_some((origin, axis, r))
+    };
+    let ((o1, z1, r1), (o2, z2, r2)) = (usable(a)?, usable(b)?);
+    let n = z1.cross(z2);
+    if n.length() <= 1e-9 {
+        return Some(false);
+    }
+    let n = n.unitize().ok()?;
+    let apart = (o2 - o1).dot(n).abs();
+    let tol = 1e-4 * r1.max(r2);
+    Some((apart - (r1 + r2)).abs() <= tol || (apart - (r1 - r2).abs()).abs() <= tol)
 }
 
 /// The angle in radians, in `[0, PI]`, between the planar directions `before` (the first

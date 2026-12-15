@@ -91,7 +91,7 @@ struct Host {
     ribbon_view_workspace: &'static str,
     ribbon_context: Option<String>,
     ribbon_popup: Option<egui::Id>,
-    sketch_return_tab: Option<String>,
+    mode_return_tab: Option<String>,
     ready: bool,
     startup: Option<f64>,
     /// macOS: the traffic lights are hidden with a collapsed edge top bar.
@@ -768,7 +768,7 @@ pub(crate) fn with_strip<T>(
     }
     let ribbon = std::mem::replace(&mut app.ui.tab, host.ribbon_tab.clone());
     std::mem::swap(&mut app.ui.ribbon_context, &mut host.ribbon_context);
-    std::mem::swap(&mut app.ui.sketch_return_tab, &mut host.sketch_return_tab);
+    std::mem::swap(&mut app.ui.mode_return_tab, &mut host.mode_return_tab);
     crate::drawing_workspace::swap_selection(app);
     crate::workspace::sync_history(app);
     documents::show_active_look(app);
@@ -787,7 +787,7 @@ pub(crate) fn with_strip<T>(
     host.ribbon_tab = std::mem::replace(&mut app.ui.tab, ribbon);
     host.ribbon_view_workspace = documents::view_workspace(app.docs.views.active().kind);
     std::mem::swap(&mut app.ui.ribbon_context, &mut host.ribbon_context);
-    std::mem::swap(&mut app.ui.sketch_return_tab, &mut host.sketch_return_tab);
+    std::mem::swap(&mut app.ui.mode_return_tab, &mut host.mode_return_tab);
     crate::drawing_workspace::swap_selection(app);
     crate::workspace::sync_history(app);
     app.view_windows.painting = None;
@@ -1672,7 +1672,7 @@ impl Host {
             ribbon_view_workspace: "",
             ribbon_context: None,
             ribbon_popup: None,
-            sketch_return_tab: None,
+            mode_return_tab: None,
             ready: false,
             startup: None,
             buttons_hidden: false,
@@ -1979,7 +1979,7 @@ pub fn show(app: &mut SolveApp, ctx: &Context, render_state: Option<&egui_wgpu::
             let child_tab = if options.ribbon { host.ribbon_tab.clone() } else { workspace.into() };
             let ribbon = std::mem::replace(&mut app.ui.tab, child_tab);
             std::mem::swap(&mut app.ui.ribbon_context, &mut host.ribbon_context);
-            std::mem::swap(&mut app.ui.sketch_return_tab, &mut host.sketch_return_tab);
+            std::mem::swap(&mut app.ui.mode_return_tab, &mut host.mode_return_tab);
             crate::drawing_workspace::swap_selection(app);
             crate::workspace::sync_history(app);
             if app.preferences.workspace_follows_view && app.docs.views.active().kind == ViewKind::Sheet {
@@ -2034,7 +2034,7 @@ pub fn show(app: &mut SolveApp, ctx: &Context, render_state: Option<&egui_wgpu::
                 host.ribbon_view_workspace = documents::view_workspace(app.docs.views.active().kind);
             }
             std::mem::swap(&mut app.ui.ribbon_context, &mut host.ribbon_context);
-            std::mem::swap(&mut app.ui.sketch_return_tab, &mut host.sketch_return_tab);
+            std::mem::swap(&mut app.ui.mode_return_tab, &mut host.mode_return_tab);
             crate::drawing_workspace::swap_selection(app);
             crate::workspace::sync_history(app);
             app.home.open = home;
@@ -2127,6 +2127,10 @@ pub fn show(app: &mut SolveApp, ctx: &Context, render_state: Option<&egui_wgpu::
     }
     let root_focus = returned_focus_tab;
     documents::select_tab(app, root_focus.unwrap_or(root));
+    // Closed from one of its windows, whose view was in place of the main window's.
+    if !app.docs.tab_open(root) {
+        documents::forget_closed(app);
+    }
     app.home.open = root_focus.is_none() && root_home;
     crate::view_window_drag::show_native_preview(app, ctx);
     for host in old {

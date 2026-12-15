@@ -1,0 +1,1 @@
+blend: chamfer wedge bounds centre rational surface partials about each box middle far from the origin (#29954)

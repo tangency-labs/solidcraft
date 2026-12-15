@@ -1,0 +1,5 @@
+{
+  "issue": "tangency-labs/solidcore#3437",
+  "reason": "curve end at the singular contact, part 2",
+  "fails": "call 2 (boolean) refused: solidcore failed (status 1001)"
+}

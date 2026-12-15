@@ -410,6 +410,15 @@ pub enum IntersectFailure {
         /// The number of touches.
         count: usize,
     },
+    /// The trace's last `points` points walk at least ten times as far as the farthest of them
+    /// gets from where they began, and that within a thousandth of the trace's own reach: they
+    /// go back and forth and the trace no longer advances along the curve, so it stops as
+    /// [`IntersectFailure::TraceTooLong`] would, only sooner.
+    /// Not upstream (#26784). [`ErrorKind::Unsupported`].
+    TraceStalled {
+        /// The number of points in the window that went back and forth.
+        points: usize,
+    },
     /// The trace reached `limit` points, more than it builds: the tolerance is too small for
     /// the curve, or a surface is poorly defined. [`ErrorKind::Unsupported`].
     TraceTooLong {
@@ -498,6 +507,7 @@ impl IntersectFailure {
             | Self::TangentAlongNormal { .. }
             | Self::ThroughPointNotEvaluated
             | Self::TooManyControlPoints { .. }
+            | Self::TraceStalled { .. }
             | Self::TraceTooLong { .. }
             | Self::TracerHasNoBoundaryDrop
             | Self::TracerHasNoPointSolve
@@ -557,6 +567,7 @@ impl IntersectFailure {
             | Self::SingularPointInside
             | Self::SurfaceNotOffset { .. }
             | Self::TooManyControlPoints { .. }
+            | Self::TraceStalled { .. }
             | Self::TraceTooLong { .. }
             | Self::TracerHasNoBoundaryDrop
             | Self::TracerHasNoPointSolve
@@ -849,6 +860,11 @@ impl core::fmt::Display for IntersectFailure {
             Self::TouchesUnpaired { count } => write!(
                 f,
                 "the {count} touches of the curve against the loops do not pair into arrivals and departures"
+            ),
+            Self::TraceStalled { points } => write!(
+                f,
+                "the trace's last {points} points go back and forth, walking ten times as far as \
+                 they get: it no longer advances along the curve"
             ),
             Self::TraceTooLong { limit } => write!(
                 f,
@@ -1292,6 +1308,7 @@ pub(super) mod tests {
                 SM_ERR,
                 K::OutsideDomain,
             ),
+            (F::TraceStalled { points: 200 }, SM_ERR, K::Unsupported),
             (F::TraceTooLong { limit: 5000 }, SM_ERR, K::Unsupported),
             (F::PointCountNotTaken { given: 1 }, SM_ERR, K::InvalidInput),
             (
@@ -1355,6 +1372,12 @@ pub(super) mod tests {
             assert!(!e.is_defect() && !e.is_refusal(), "{failure:?}");
             assert!(!e.to_string().is_empty());
         }
+        // one sentence, no run of spaces from a broken line continuation
+        assert_eq!(
+            F::TraceStalled { points: 200 }.to_string(),
+            "the trace's last 200 points go back and forth, walking ten times as far as they \
+             get: it no longer advances along the curve"
+        );
         // a cache build or a through point's evaluation keeps the error it chains as its
         // cause, which decides defect or not, and its own status
         let why = "a step the kernel got wrong";

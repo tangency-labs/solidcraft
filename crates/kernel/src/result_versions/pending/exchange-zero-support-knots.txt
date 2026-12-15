@@ -1,0 +1,1 @@
+exchange: a spline surface or curve with a knot repeated past degree + 1 is written without the unused control points, so its solid is kept on import, and a STEP seam moved to within rounding of a knot goes on that knot

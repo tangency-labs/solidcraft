@@ -2,6 +2,7 @@
 //! with no picks, its own thickness and modelled bends measured exactly from its faces; a body of
 //! two thicknesses, and a surface body, are no sheet to recognize.
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
@@ -260,7 +261,7 @@ fn a_slot_through_a_modelled_bend_stays_a_cut_out_when_the_body_is_recognized() 
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "L", "distance": 100, "body_name": "Angle"}));
     // The wedge from the bend's axis (4, 4) out past r 8, at 200° and 220°.
-    let at = |deg: f64| [4.0 + 8.0 * deg.to_radians().cos(), 4.0 + 8.0 * deg.to_radians().sin()];
+    let at = |deg: f64| [4.0 + 8.0 * deg.to_radians().det_cos(), 4.0 + 8.0 * deg.to_radians().det_sin()];
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Slot"}));
     run(&mut s, "sketch.line", json!({"points": [[4, 4], at(200.0), at(220.0)], "closed": true}));
     run(&mut s, "sketch.finish", json!({}));
@@ -736,7 +737,7 @@ fn polyhedron_step(faces: &[([f64; 3], Vec<[f64; 3]>)]) -> String {
         let lp = s.edge_loop(&walk);
         let bound = s.add(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
         let (a, b) = (ring[0], ring[1]);
-        let l = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+        let l = ((b[0] - a[0]).det_powi(2) + (b[1] - a[1]).det_powi(2) + (b[2] - a[2]).det_powi(2)).sqrt();
         let x = [(b[0] - a[0]) / l, (b[1] - a[1]) / l, (b[2] - a[2]) / l];
         let frame = s.frame(a, *normal, x);
         let plane = s.add(format!("PLANE('',#{frame})"));
