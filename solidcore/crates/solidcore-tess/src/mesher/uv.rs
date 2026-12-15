@@ -65,7 +65,7 @@ fn split(starts: &[f64], limits: &Limits, max_lines: usize) -> Vec<f64> {
 /// Whether the surface between the parameter points `a` and `b` is within the tolerance (at
 /// their middle), the side length `h` and the facet angle: no point is needed between them.
 pub(crate) fn fine_between(s: &EvalSurface, rules: &Rules, h: f64, a: [f64; 2], b: [f64; 2]) -> bool {
-    let at = |q: [f64; 2]| s.derivs(q[0], q[1]);
+    let at = |q: [f64; 2]| s.derivs(q[0], q[1]).map(crate::vec::k3);
     let (Some((pa, sua, sva)), Some((pb, sub, svb))) = (at(a), at(b)) else { return true };
     if pa.dist(pb) > h * (1.0 + 1e-9) {
         return false;
@@ -129,7 +129,7 @@ impl<'a> Limits<'a> {
     /// The surface's point and derivatives at `x` along the division's direction and `y` across.
     fn derivs(&self, x: f64, y: f64) -> Option<(Vec3, Vec3, Vec3)> {
         let (u, v) = if self.d == 0 { (x, y) } else { (y, x) };
-        self.s.derivs(u, v)
+        self.s.derivs(u, v).map(crate::vec::k3)
     }
 
     /// Whether the surface between the iso-lines `from` and `to` is within the tolerance, the side
@@ -139,13 +139,13 @@ impl<'a> Limits<'a> {
     fn hold(&self, from: &Line, to: &Line) -> bool {
         let (a, b, tol) = (from.x, to.x, self.rules.tol);
         self.ys.iter().zip(from.at.iter().zip(&to.at)).all(|(&y, (at_a, at_b))| {
-            let on = |known: &OnceCell<_>, x: f64| *known.get_or_init(|| self.derivs(x, y));
+            let on = |known: &OnceCell<_>, x: f64| *known.get_or_init(|| self.derivs(x, y).map(crate::vec::k3));
             let (Some((pa, sua, sva)), Some((pb, sub, svb))) = (on(at_a, a), on(at_b, b)) else { return true };
             if pa.dist(pb) > self.h * (1.0 + 1e-9) {
                 return false;
             }
             // At the middle, then the quarters; the first point off the chord settles it.
-            let at = |x: f64| self.derivs(x, y).map(|(p, _, _)| p);
+            let at = |x: f64| self.derivs(x, y).map(crate::vec::k3).map(|(p, _, _)| p);
             let pm = at(a + (b - a) * 0.5);
             let quarters = [0.25, 0.75].into_iter().map(|f| at(a + (b - a) * f));
             let mut sag = 0.0f64;
@@ -166,7 +166,7 @@ impl<'a> Limits<'a> {
             }
             let Some(t) = self.rules.turn else { return true };
             // At a pole the normal is undefined: take it from just inside the segment.
-            let normal = |x: f64| self.derivs(x, y).and_then(|(_, su, sv)| su.cross(sv).normalized());
+            let normal = |x: f64| self.derivs(x, y).map(crate::vec::k3).and_then(|(_, su, sv)| su.cross(sv).normalized());
             let na = sua.cross(sva).normalized().or_else(|| normal(a + 1e-4 * (b - a)));
             let nb = sub.cross(svb).normalized().or_else(|| normal(b - 1e-4 * (b - a)));
             match (na, nb) {
@@ -185,8 +185,8 @@ mod tests {
     fn cylinder() -> Face {
         let s = EvalSurface::Revolved {
             profile: EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[3.0, 0.0, 0.0, 1.0], [3.0, 0.0, 4.0, 1.0]] },
-            origin: Vec3::ZERO,
-            axis: Vec3::Z,
+            origin: (Vec3::ZERO).into(),
+            axis: (Vec3::Z).into(),
             transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
             swap: false,
         };

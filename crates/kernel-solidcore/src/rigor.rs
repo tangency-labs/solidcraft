@@ -21,7 +21,7 @@
 //! open say.
 
 pub use solidcraft_kernel_api::rigor::{
-    CertifiedRetry, certified_retry_follows, follow_designs, following_designs, for_design, rigor, worded_by_rigor,
+    CertifiedRetry, certified_retry_follows, follow_designs, following_designs, for_design, retry_follows, rigor, within_retry, worded_by_rigor,
 };
 use solidcraft_kernel_api::runtime::Runtime;
 pub use solidcraft_kernel_api::{Certainty, Rigor};
@@ -128,6 +128,17 @@ impl crate::Body {
             CARRIED.with(|c| c.set(true));
         }
         solidcraft_smlib::Brep::from_record_unchecked(self.record(), true, &fast)
+    }
+
+    /// Disposable SMLib round shaft stock, preserving its certified cylinders.
+    pub(crate) fn smlib_import_round_shaft(&self) -> solidcraft_smlib::Result<Option<solidcraft_smlib::Brep>> {
+        let own = self.own().unwrap_or(self);
+        let fast = own.unchecked_faces();
+        let shaft = solidcraft_smlib::Brep::from_round_shaft_record(own.record(), true, &fast)?;
+        if shaft.is_some() && !fast.is_empty() {
+            CARRIED.with(|c| c.set(true));
+        }
+        Ok(shaft)
     }
 
     /// Proves the body's unchecked faces, `faces` of them (record face indices) or every one,

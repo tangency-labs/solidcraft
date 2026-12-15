@@ -14,10 +14,10 @@
 //! skips the geometric tests of the entities whose digests are clean, since they would
 //! pass again. Its structural tests (links, owners, counts) and the body-wide tests
 //! still run every time.
-//! The face geometry checks use the vertex positions, tolerances and UV points.
-//! The tolerance pass also reads the vertex-to-face gap slots, so a separate key
-//! for that pass includes them. Measuring a gap can move it to a sibling use of
-//! the same vertex and face without changing the geometry.
+//! The face geometry key uses the vertex positions, tolerances and UV points.
+//! Seam classification and the tolerance pass also read the vertex-to-face gap
+//! slots, so they use the key that includes them. Measuring a gap can move it to
+//! a sibling use of the same vertex and face without changing the geometry.
 //! A face lacking trims uses the full key for both checks: giving it a trim can
 //! clear a gap before the tolerance pass reads it.
 //!
@@ -63,6 +63,9 @@ pub struct CheckMemo {
     current: Option<Stars>,
     last_clean: [usize; 3],
     update_skips: usize,
+    /// The orientations the 3D walk of a face loop found (upstream's `SmOrientType` codes), by
+    /// the digest of what it reads ([`crate::topology::face::p3`]'s `loop_walk_key`).
+    walks: HashMap<ContentId, u8>,
 }
 
 impl std::fmt::Debug for CheckMemo {
@@ -107,8 +110,7 @@ impl CheckMemo {
         self.clean = Arc::clone(clean);
     }
 
-    /// How many faces, edges and vertices the last check began found clean, and so skipped
-    /// the geometric tests of.
+    /// How many face, edge and vertex geometry keys the last check found clean at its start.
     #[must_use]
     pub fn last_clean(&self) -> [usize; 3] {
         self.last_clean
@@ -233,9 +235,28 @@ pub(crate) fn salt(k: &Kernel, stitched: bool) -> Option<ContentId> {
     d.tag(0x5A18);
     d.bool(stitched);
     // the kernel inputs are plain numbers and flags; their derived form writes every one
-    let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
+    kernel.write_debug(k, &mut d);
     d.f64(k.blend_net_tolerance.get());
     Some(d.finish())
+}
+
+/// The most loop orientations [`CheckMemo`] keeps from the 3D walk; past it the map starts
+/// again.
+const MOST_WALKS: usize = 4096;
+
+/// Not upstream: the orientation code the 3D walk of a face loop keyed `key` found before, if
+/// kept.
+pub(crate) fn loop_walk(k: &Kernel, key: ContentId) -> Option<u8> {
+    k.check_memo.borrow().walks.get(&key).copied()
+}
+
+/// Not upstream: keeps the orientation code the 3D walk of a face loop keyed `key` found.
+pub(crate) fn keep_loop_walk(k: &Kernel, key: ContentId, found: u8) {
+    let mut memo = k.check_memo.borrow_mut();
+    if memo.walks.len() >= MOST_WALKS {
+        memo.walks.clear();
+    }
+    memo.walks.insert(key, found);
 }
 
 /// The clean-set key of neighbourhood digest `d` for a check at `level`.
@@ -295,7 +316,7 @@ pub(crate) fn end(k: &Kernel, passed: bool, after: Option<&Stars>) {
     }
 }
 
-/// Whether face `f`'s geometric tests passed on a body before (and so are skipped).
+/// Whether the tests using face `f`'s geometry key passed on a body before.
 pub(crate) fn face_clean(k: &Kernel, f: FaceId) -> bool {
     k.check_memo
         .borrow()
@@ -304,7 +325,7 @@ pub(crate) fn face_clean(k: &Kernel, f: FaceId) -> bool {
         .is_some_and(|s| s.clean_faces.contains(&f))
 }
 
-/// Whether the tolerance pass has seen this face with the same cached gaps.
+/// Whether a previous clean body check recorded this face's gap-sensitive key.
 pub(crate) fn face_tolerances_clean(k: &Kernel, f: FaceId) -> bool {
     k.check_memo
         .borrow()
@@ -374,9 +395,9 @@ struct FaceDigests {
 
 /// The geometry digest of face `f`'s neighbourhood: its surface, tolerance and parameter
 /// domain, and for each loop and edge use, the use's sense and trim, its edge's curve, interval
-/// and tolerance, and the vertex it starts at. Seam classification runs with large-gap
-/// processing off (`topology::face::p4::classify_seam`). The tolerance key also names the
-/// vertex-to-face gap slots read by the tolerance pass.
+/// and tolerance, and the vertex it starts at. The tolerance key also names the
+/// vertex-to-face gap slots read by the tolerance pass and by seam classification,
+/// which enables large-gap processing.
 fn face_digest(b: &Brep, f: FaceId, salt: ContentId, parts: &Parts) -> Option<FaceDigests> {
     use crate::topology::edgeuse::p1 as eu1;
     let mut d = Digest::new();
@@ -664,7 +685,7 @@ impl Parts {
     }
 }
 
-fn edge_geometry_id(b: &Brep, e: EdgeId) -> Option<ContentId> {
+pub(crate) fn edge_geometry_id(b: &Brep, e: EdgeId) -> Option<ContentId> {
     let mut d = Digest::new();
     d.tag(0xE6);
     edge_geometry(b, e, &mut d)?;
@@ -682,7 +703,7 @@ fn trim_id(b: &Brep, eu: crate::topology::EdgeuseId) -> Option<ContentId> {
 }
 
 /// Face `f`'s surface, tolerance, parameter domain and whether its domain is its trim.
-fn surface_id(b: &Brep, f: FaceId) -> Option<ContentId> {
+pub(crate) fn surface_id(b: &Brep, f: FaceId) -> Option<ContentId> {
     let mut d = Digest::new();
     d.tag(0x5F);
     let face = b.face(f).ok()?;

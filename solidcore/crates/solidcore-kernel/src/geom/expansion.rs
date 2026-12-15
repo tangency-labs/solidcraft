@@ -17,7 +17,8 @@
 //!
 //! Deviations: out-of-range products are `None` rather than an inexact value. Zero
 //! components are eliminated in-place during grow-expansion (Shewchuk 1997, Theorem 12)
-//! while preserving exact non-overlapping sums. No recursion. Shared by the local
+//! while preserving exact non-overlapping sums. `two_sum` takes Dekker's `Fast2Sum` when
+//! Knuth's `s - a` overflows under a finite sum. No recursion. Shared by the local
 //! operation's exact plane and axis tests and the native affine trim's exact corner products.
 
 use crate::math::Vec3;
@@ -31,11 +32,21 @@ use crate::math::Vec3;
 const LEAST_EXACT_PRODUCT: f64 = f64::MIN_POSITIVE * 18_014_398_509_481_984.0;
 
 /// `a + b` as `(s, e)`: `s = fl(a + b)` and its rounding error (Knuth's `TwoSum`).
+///
+/// Whenever `s` is finite, so is `e`, and `s + e = a + b` exactly. Knuth's `s - a` can
+/// round past `f64::MAX` while `s` itself is finite (`a = -3 * 2^970`, `b = f64::MAX`:
+/// `s - a` is the tie `f64::MAX + 2^970`, which rounds to infinity), so that case takes
+/// Dekker's `Fast2Sum` with the larger magnitude first, whose `s - big` is exact.
 #[inline]
 pub fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
     let bb = s - a;
-    (s, (a - (s - bb)) + (b - bb))
+    let e = (a - (s - bb)) + (b - bb);
+    if e.is_finite() || !s.is_finite() {
+        return (s, e);
+    }
+    let (big, small) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+    (s, small - (s - big))
 }
 
 /// `a b` as `(err, prod)` on the stack without allocating: `(0.0, 0.0)` when either factor
@@ -433,6 +444,23 @@ pub fn to_f64(e: &[f64]) -> f64 {
 mod tests {
     use super::*;
     use crate::math::det;
+
+    #[test]
+    fn two_sum_error_stays_finite_when_s_minus_a_rounds_past_max() {
+        let pow2 = |k: i32| f64::from_bits(((1023 + k) as u64) << 52);
+        let a = -3.0 * pow2(970);
+        let b = f64::MAX;
+        // `s` rounds up to the even neighbour, `(2^53 - 2) 2^971`, so the exact error is
+        // `-2^970`; Knuth's `s - a` alone would be the tie `f64::MAX + 2^970`, which is infinite.
+        let s = f64::MAX - pow2(971);
+        assert_eq!(two_sum(a, b), (s, -pow2(970)));
+        assert_eq!(two_sum(b, a), (s, -pow2(970)));
+        // `grow_into` calls `two_sum(new, existing)`, the order that used to fail.
+        let sum = add(&[b], &[a]);
+        assert!(sum.iter().all(|c| c.is_finite()));
+        assert_eq!(sum, vec![-pow2(970), s]);
+        assert_eq!(sign(&sum), 1);
+    }
 
     #[test]
     fn two_product_keeps_positive_and_negative_exact_residuals() {

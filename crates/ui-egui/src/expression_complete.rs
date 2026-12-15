@@ -24,7 +24,8 @@ struct Popup {
     /// and Tab reach the editor as if it were not there, and an arrow key arms it (#3663). A
     /// unit means something only after a value: after a number no popup opens, after a name or
     /// constant (`pi mm`) it is a complete name as above (#8862). A unit typed anywhere else
-    /// (`rad` on the way to `radius`) is a prefix like any other and the popup is armed.
+    /// (`rad` on the way to `radius`) is a prefix like any other and the popup is armed, unless
+    /// Enter would turn it into a function: `2 * m` is two metres, not `2 * min(` (#8862).
     /// A press on a row inserts it whether or not the list is armed.
     armed: bool,
     /// A key armed the list (an arrow, or Ctrl+Space). Otherwise `armed` is worked out again
@@ -282,6 +283,10 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
     popup.frame = ctx.cumulative_frame_nr();
     popup.count = list.len();
     popup.selected = popup.selected.min(list.len().saturating_sub(1));
+    // A unit Enter would turn into a function submits as typed: `2 * m` is two metres, and
+    // `min(` is one arrow key away. A longer parameter (`2 * mm`, `mm_wall`) still completes (#8862).
+    let unit_to_function = unit_token(&ctx, &popup.word) && list.get(popup.selected).is_some_and(|s| s.kind == "function");
+    popup.armed = popup.keyed || (armed && !unit_to_function);
     if list.is_empty() || popup.dismissed {
         // Nothing drawn: a press where the rows were is not on one, and a stale accept must
         // never carry over to a later repaint with a different list.
@@ -724,6 +729,30 @@ mod tests {
                     assert_eq!(e.text, text);
                     assert!(!e.accepted && e.leaked.contains(&Key::Enter), "{text}");
                 }
+            }
+        }
+    }
+
+    /// A unit after an operator whose first longer name is a function is a unit: Enter submits
+    /// `2 * m` as typed instead of writing `2 * min(`. The functions are listed unarmed, and Down
+    /// then Enter still completes one (#8862).
+    #[test]
+    fn a_unit_that_would_become_a_function_submits_as_typed() {
+        for arrow in [false, true] {
+            let mut e = Editor::new("2 * m");
+            let first = suggestions(&e.ctx, "m").first().cloned().expect("`m` starts a longer name");
+            assert_eq!(first.kind, "function", "{}", first.text);
+            assert_eq!(e.popup().map(|(_, armed)| armed), Some(false));
+            if arrow {
+                e.key(Key::ArrowDown);
+            }
+            e.key(Key::Enter);
+            if arrow {
+                assert_eq!(e.text, format!("2 * {}", first.text));
+                assert!(e.accepted && e.leaked.is_empty());
+            } else {
+                assert_eq!(e.text, "2 * m");
+                assert!(!e.accepted && e.leaked.contains(&Key::Enter));
             }
         }
     }

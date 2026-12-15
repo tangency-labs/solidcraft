@@ -32,11 +32,13 @@ mod overhang;
 pub mod p1;
 pub mod p2;
 pub mod past_axis;
+mod past_opening;
 mod periodic_boundary;
 pub mod reach;
 mod spline_seams;
 mod spurs;
 mod step_gaps;
+pub mod tube_pinch;
 mod vertex;
 
 // Supported public paths; numbered modules are implementation partitions.

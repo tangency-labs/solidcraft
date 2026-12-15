@@ -33,5 +33,9 @@
   "zh": {
     "prefs.pen.buttons_empty": "尚未报告笔按钮。",
     "prefs.pen.input_readings": "输入读数"
+  },
+  "uk": {
+    "prefs.pen.buttons_empty": "Кнопки пера ще не виявлено.",
+    "prefs.pen.input_readings": "Показники введення"
   }
 }

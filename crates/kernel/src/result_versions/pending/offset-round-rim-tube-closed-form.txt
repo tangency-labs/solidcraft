@@ -1,0 +1,1 @@
+offset: a rounded outset of a round rim between surfaces turned about its axis is decided by the tube's exact fold distance, so outsets near the rim's radius that the interval check could not prove (2.97 to 2.999 on a radius-3 hole) now build
