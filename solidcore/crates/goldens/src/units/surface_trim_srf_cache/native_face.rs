@@ -265,9 +265,9 @@ fn probes(k: &Kernel, brep: &Brep, face: FaceId, input: &Inputs) -> SolidResult<
 
 fn status(error: SolidError) -> SolidResult<f64> {
     match error {
-        e if solidcore::error::upstream_status(&e).is_some() => Ok(f64::from(
-            solidcore::error::upstream_status(&e).unwrap_or(-1),
-        )),
+        e if solidcore::error::upstream_status(&e).is_some() => {
+            Ok(f64::from(solidcore::error::upstream_status(&e).unwrap_or(-1)))
+        }
         SolidError::InvalidInput { .. } | SolidError::PortInvariant { .. } => Ok(1007.0),
         other => Err(other),
     }
@@ -465,7 +465,8 @@ pub(super) fn run_rust(value: &Value) -> Result<Output, HarnessError> {
         }
         occurrence -= 1;
     }
-    let face = selected.ok_or_else(|| harness("native_face selector did not match a face"))?;
+    let face = selected
+        .ok_or_else(|| harness("native_face selector did not match a face"))?;
     match rust_record(&input, &mut brep, face) {
         Ok(flat) => output(&flat),
         Err(error) => Output::unported(&error).map_or_else(
@@ -527,14 +528,9 @@ mod tests {
         use solidcore::surface::surface_cache::face_context::FaceQueries;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let fx: Value = serde_json::from_str(
-            &std::fs::read_to_string(
-                root.join("fixtures/surface.trim_srf_cache/native_faces.json"),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let mut culled_in: std::collections::BTreeMap<String, usize> =
-            std::collections::BTreeMap::new();
+            &std::fs::read_to_string(root.join("fixtures/surface.trim_srf_cache/native_faces.json")).unwrap(),
+        ).unwrap();
+        let mut culled_in: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
         let (mut faces, mut culled) = (0usize, 0usize);
         for case in fx["cases"].as_array().unwrap() {
             // every step fails the test by the case's name: a case that cannot run is not
@@ -547,40 +543,18 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{name}: inputs: {e:?}"));
             let input = parse(&raw).unwrap_or_else(|e| panic!("{name}: parse: {e:?}"));
             let mut k = Kernel::default();
-            let built = crate::own_builder::read_as(
-                &mut k,
-                &input.path,
-                false,
-                false,
-                false,
-                &crate::own_builder::Conventions::TOPOLOGY_FIXTURE,
-            )
-            .unwrap_or_else(|e| panic!("{name}: read: {e:?}"));
+            let built = crate::own_builder::read_as(&mut k, &input.path, false, false, false, &crate::own_builder::Conventions::TOPOLOGY_FIXTURE)
+                .unwrap_or_else(|e| panic!("{name}: read: {e:?}"));
             let crate::own_builder::Built::Brep(b) = built else {
                 panic!("{name}: the read built no B-rep");
             };
             let mut brep = *b;
-            let mut occ = input.occurrence;
-            let mut sel = None;
+            let mut occ = input.occurrence; let mut sel = None;
             for (face, rec) in brep.faces().iter() {
-                let Some(sf) = rec.surface.as_ref() else {
-                    continue;
-                };
-                if sf.type_code() != i64::from(input.surface_type) {
-                    continue;
-                }
-                if face_p4::upward_loopuses(&brep, face, false, None)
-                    .unwrap()
-                    .len()
-                    != input.loops as usize
-                {
-                    continue;
-                }
-                if occ == 0 {
-                    sel = Some(face);
-                    break;
-                }
-                occ -= 1;
+                let Some(sf) = rec.surface.as_ref() else { continue };
+                if sf.type_code() != i64::from(input.surface_type) { continue; }
+                if face_p4::upward_loopuses(&brep, face, false, None).unwrap().len() != input.loops as usize { continue; }
+                if occ == 0 { sel = Some(face); break; } occ -= 1;
             }
             let face = sel.unwrap_or_else(|| panic!("{name}: no face matches the selector"));
             let flat = rust_record(&input, &mut brep, face)
@@ -595,29 +569,18 @@ mod tests {
             let q = PreparedFaceQueries::new(&brep, face, &handle_of).unwrap();
             for (pi, p) in flat[HEADER..].chunks(PROBE).enumerate() {
                 let uv = Point2::new(p[2], p[3]);
-                let tol = if input.test_tol {
-                    p[4]
-                } else {
-                    q.face_zone_tol_3d(EntityRef::Face(face)).unwrap()
-                };
-                let (class, obj) = q
-                    .face_point_classify(&k, EntityRef::Face(face), uv, tol)
-                    .unwrap();
+                let tol = if input.test_tol { p[4] } else { q.face_zone_tol_3d(EntityRef::Face(face)).unwrap() };
+                let (class, obj) = q.face_point_classify(&k, EntityRef::Face(face), uv, tol).unwrap();
                 let mut want = vec![SUCCESS, flag(matches!(class, 102..=104))];
                 object(&mut want, obj);
                 for off in [5usize, 13] {
                     assert_eq!(&p[off..off + 4], &want[..], "{name} probe {pi} off {off}");
-                    if p[off + 1] == 0.0 {
-                        culled += 1;
-                        *mine += 1;
-                    }
+                    if p[off + 1] == 0.0 { culled += 1; *mine += 1; }
                 }
             }
         }
         for name in MOVED {
-            let n = culled_in
-                .get(name)
-                .unwrap_or_else(|| panic!("{name}: not judged (setup failed or skipped)"));
+            let n = culled_in.get(name).unwrap_or_else(|| panic!("{name}: not judged (setup failed or skipped)"));
             assert!(*n > 0, "{name}: no probe is culled");
         }
         assert!(faces >= MOVED.len(), "{faces} faces with loop uses");

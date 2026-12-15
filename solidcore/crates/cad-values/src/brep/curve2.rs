@@ -3,7 +3,7 @@
 //! quadratic splines. Evaluating one is the kernel's.
 use serde::{Deserialize, Serialize};
 
-use super::{knots, numbers, require, Budget, Result};
+use super::{Budget, Result, knots, numbers, require};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

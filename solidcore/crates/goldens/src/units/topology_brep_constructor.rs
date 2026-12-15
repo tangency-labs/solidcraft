@@ -24,12 +24,14 @@
 // The shape builders index the vectors they have just built.
 #![allow(clippy::indexing_slicing)]
 
-use crate::script::{self, FromBodyOptions, Node, Op, Orient, RegionRef, Script, ScriptCurve};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use solidcore_record::step::model::{
     BSplineCurve, Body, BodyKind, Bound, Curve, Edge, Face, Frame, Loop, OrientedEdge, Shell,
     Surface, Vertex, P3,
+};
+use crate::script::{
+    self, FromBodyOptions, Node, Op, Orient, RegionRef, Script, ScriptCurve,
 };
 
 use crate::constructor::{self, blocks, Deferred};
@@ -224,13 +226,7 @@ fn face(surface: Surface, loops: Vec<Loop>) -> Face {
     }
 }
 
-fn body(
-    kind: BodyKind,
-    faces: Vec<Face>,
-    edges: Vec<Edge>,
-    vertices: Vec<P3>,
-    closed: bool,
-) -> Body {
+fn body(kind: BodyKind, faces: Vec<Face>, edges: Vec<Edge>, vertices: Vec<P3>, closed: bool) -> Body {
     let n = faces.len();
     Body {
         step_id: 0,
@@ -280,20 +276,10 @@ fn prism(polys: &[Vec<[f64; 2]>], h: f64, scale: f64, offset: P3, top: bool) -> 
         let (bv, tv) = (|j: usize| v0 + j % n, |j: usize| v0 + n + j % n);
         let e0 = edges.len();
         for j in 0..n {
-            edges.push(line_edge(
-                bv(j),
-                bv(j + 1),
-                vertices[bv(j)],
-                vertices[bv(j + 1)],
-            ));
+            edges.push(line_edge(bv(j), bv(j + 1), vertices[bv(j)], vertices[bv(j + 1)]));
         }
         for j in 0..n {
-            edges.push(line_edge(
-                tv(j),
-                tv(j + 1),
-                vertices[tv(j)],
-                vertices[tv(j + 1)],
-            ));
+            edges.push(line_edge(tv(j), tv(j + 1), vertices[tv(j)], vertices[tv(j + 1)]));
         }
         for j in 0..n {
             edges.push(line_edge(bv(j), tv(j), vertices[bv(j)], vertices[tv(j)]));
@@ -304,10 +290,7 @@ fn prism(polys: &[Vec<[f64; 2]>], h: f64, scale: f64, offset: P3, top: bool) -> 
     // bottom, normal -Z: every polygon reversed
     let mut loops = Vec::new();
     for (i, &(e0, n)) in idx.iter().enumerate() {
-        loops.push(edge_loop(
-            i == 0,
-            (0..n).rev().map(|j| oe(e0 + j, false)).collect(),
-        ));
+        loops.push(edge_loop(i == 0, (0..n).rev().map(|j| oe(e0 + j, false)).collect()));
     }
     faces.push(face(
         plane(at([0.0, 0.0], 0.0), [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]),
@@ -335,12 +318,7 @@ fn prism(polys: &[Vec<[f64; 2]>], h: f64, scale: f64, offset: P3, top: bool) -> 
                 plane(origin, dir, [0.0, 0.0, 1.0]),
                 vec![edge_loop(
                     true,
-                    vec![
-                        oe(b, true),
-                        oe(v(j + 1), true),
-                        oe(t, false),
-                        oe(v(j), false),
-                    ],
+                    vec![oe(b, true), oe(v(j + 1), true), oe(t, false), oe(v(j), false)],
                 )],
             ));
         }
@@ -537,13 +515,7 @@ fn ellipse_disk(a: f64, c: f64) -> Body {
         plane([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
         vec![edge_loop(true, vec![oe(0, true)])],
     )];
-    body(
-        BodyKind::ShellModel,
-        faces,
-        edges,
-        vec![[a, 0.0, 0.0]],
-        false,
-    )
+    body(BodyKind::ShellModel, faces, edges, vec![[a, 0.0, 0.0]], false)
 }
 
 fn cubic(points: Vec<P3>) -> Curve {
@@ -585,11 +557,7 @@ fn bspline_face(bump: bool) -> Body {
             (0..4)
                 .map(|j| {
                     let (x, y) = (i as f64 * 2.0 / 3.0, j as f64 / 3.0);
-                    let y = if !bump && j == 0 {
-                        [0.0, -0.5, 0.5, 0.0][i]
-                    } else {
-                        y
-                    };
+                    let y = if !bump && j == 0 { [0.0, -0.5, 0.5, 0.0][i] } else { y };
                     [x, y, z(i, j)]
                 })
                 .collect()
@@ -653,39 +621,21 @@ fn reverse_plane(b: &mut Body, fi: usize) {
 const TETRA_STEP: &str = include_str!("topology_brep_constructor_tetra.stp");
 
 fn step_bodies() -> Vec<Body> {
-    solidcore_step_export::import(
-        TETRA_STEP.as_bytes(),
-        &solidcore_step_export::Limits::default(),
-    )
-    .map(|m| m.bodies)
-    .unwrap_or_default()
+    solidcore_step_export::import(TETRA_STEP.as_bytes(), &solidcore_step_export::Limits::default())
+        .map(|m| m.bodies)
+        .unwrap_or_default()
 }
 
 fn shapes() -> Vec<(String, Body)> {
     let o = [0.0, 0.0, 0.0];
     let mut v = vec![
-        (
-            "cube".to_string(),
-            prism(&[square(0.0, 0.0, 1.0, 1.0)], 1.0, 1.0, o, true),
-        ),
+        ("cube".to_string(), prism(&[square(0.0, 0.0, 1.0, 1.0)], 1.0, 1.0, o, true)),
         (
             "box_offset".to_string(),
-            prism(
-                &[square(-2.0, 0.5, 3.0, 2.0)],
-                0.7,
-                1.0,
-                [10.0, -5.0, 3.0],
-                true,
-            ),
+            prism(&[square(-2.0, 0.5, 3.0, 2.0)], 0.7, 1.0, [10.0, -5.0, 3.0], true),
         ),
-        (
-            "triangle_prism".to_string(),
-            prism(&[ngon(3, 1.0, 0.3)], 2.0, 1.0, o, true),
-        ),
-        (
-            "hexagon_prism".to_string(),
-            prism(&[ngon(6, 2.0, 0.0)], 0.5, 1.0, o, true),
-        ),
+        ("triangle_prism".to_string(), prism(&[ngon(3, 1.0, 0.3)], 2.0, 1.0, o, true)),
+        ("hexagon_prism".to_string(), prism(&[ngon(6, 2.0, 0.0)], 0.5, 1.0, o, true)),
         (
             "box_square_hole".to_string(),
             prism(
@@ -742,45 +692,21 @@ fn shapes() -> Vec<(String, Body)> {
                 true,
             ),
         ),
-        (
-            "cube_tiny".to_string(),
-            prism(&[square(0.0, 0.0, 1.0, 1.0)], 1.0, 1e-4, o, true),
-        ),
-        (
-            "cube_huge".to_string(),
-            prism(&[square(0.0, 0.0, 1.0, 1.0)], 1.0, 1e4, o, true),
-        ),
+        ("cube_tiny".to_string(), prism(&[square(0.0, 0.0, 1.0, 1.0)], 1.0, 1e-4, o, true)),
+        ("cube_huge".to_string(), prism(&[square(0.0, 0.0, 1.0, 1.0)], 1.0, 1e4, o, true)),
         (
             "cube_far".to_string(),
-            prism(
-                &[square(0.0, 0.0, 1.0, 1.0)],
-                1.0,
-                1.0,
-                [1e5, -2e5, 3e4],
-                true,
-            ),
+            prism(&[square(0.0, 0.0, 1.0, 1.0)], 1.0, 1.0, [1e5, -2e5, 3e4], true),
         ),
-        (
-            "open_box".to_string(),
-            prism(&[square(0.0, 0.0, 2.0, 1.0)], 1.0, 1.0, o, false),
-        ),
+        ("open_box".to_string(), prism(&[square(0.0, 0.0, 2.0, 1.0)], 1.0, 1.0, o, false)),
         ("cylinder".to_string(), cylinder(1.0, 2.0, o)),
-        (
-            "cylinder_offset".to_string(),
-            cylinder(0.25, 0.1, [3.0, 4.0, -1.0]),
-        ),
+        ("cylinder_offset".to_string(), cylinder(0.25, 0.1, [3.0, 4.0, -1.0])),
         ("sphere_vertex_loop".to_string(), sphere(2.0, o)),
         (
             "box_with_void".to_string(),
             with_void(
                 prism(&[square(0.0, 0.0, 4.0, 4.0)], 4.0, 1.0, o, true),
-                prism(
-                    &[square(1.0, 1.0, 2.0, 2.0)],
-                    1.0,
-                    1.0,
-                    [0.0, 0.0, 1.5],
-                    true,
-                ),
+                prism(&[square(1.0, 1.0, 2.0, 2.0)], 1.0, 1.0, [0.0, 0.0, 1.5], true),
             ),
         ),
         ("fan_three".to_string(), fan(&[0.0, 120.0, 240.0])),
@@ -826,34 +752,18 @@ fn random_shape(rng: &mut Rng) -> Body {
         0 => {
             let w = 0.2 + rng.unit() * 3.0;
             let d = 0.2 + rng.unit() * 3.0;
-            prism(
-                &[square(0.0, 0.0, w, d)],
-                0.1 + rng.unit(),
-                scale,
-                offset,
-                rng.chance(0.8),
-            )
+            prism(&[square(0.0, 0.0, w, d)], 0.1 + rng.unit(), scale, offset, rng.chance(0.8))
         }
         1 => {
             let n = 3 + rng.below(6) as usize;
-            prism(
-                &[ngon(n, 1.0, rng.unit())],
-                0.1 + rng.unit() * 2.0,
-                scale,
-                offset,
-                true,
-            )
+            prism(&[ngon(n, 1.0, rng.unit())], 0.1 + rng.unit() * 2.0, scale, offset, true)
         }
         2 => {
             let mut h = square(0.3, 0.3, 0.7, 0.6);
             h.reverse();
             prism(&[square(0.0, 0.0, 1.0, 1.0), h], 0.5, scale, offset, true)
         }
-        3 => cylinder(
-            scale * (0.1 + rng.unit()),
-            scale * (0.1 + rng.unit() * 3.0),
-            offset,
-        ),
+        3 => cylinder(scale * (0.1 + rng.unit()), scale * (0.1 + rng.unit() * 3.0), offset),
         4 => sphere(scale * (0.1 + rng.unit()), offset),
         5 => {
             let a = rng.unit() * 90.0;
@@ -861,13 +771,7 @@ fn random_shape(rng: &mut Rng) -> Body {
         }
         _ => with_void(
             prism(&[square(0.0, 0.0, 3.0, 3.0)], 3.0, scale, offset, true),
-            prism(
-                &[square(1.0, 1.0, 2.0, 2.0)],
-                1.0,
-                scale,
-                [offset[0], offset[1], offset[2] + scale],
-                true,
-            ),
+            prism(&[square(1.0, 1.0, 2.0, 2.0)], 1.0, scale, [offset[0], offset[1], offset[2] + scale], true),
         ),
     };
     let n = b.faces.len();
@@ -1015,8 +919,7 @@ fn uv_square(bspline: bool, limits_by_point: bool) -> Script {
                 Node::Parameter(norm([q[0] - p[0], q[1] - p[1], 0.0])),
             ));
         } else {
-            s.ops
-                .push(Op::SetLimits(Node::Parameter(0.0), Node::Parameter(1.0)));
+            s.ops.push(Op::SetLimits(Node::Parameter(0.0), Node::Parameter(1.0)));
         }
         s.ops.push(Op::EndEdge);
     }
@@ -1097,10 +1000,7 @@ fn malformed() -> Vec<(String, Script)> {
     };
     let mut v = vec![
         ("empty".to_string(), Script::default()),
-        (
-            "end_brep_without_start".to_string(),
-            only(vec![Op::EndBrep]),
-        ),
+        ("end_brep_without_start".to_string(), only(vec![Op::EndBrep])),
         (
             "start_brep_twice".to_string(),
             only(vec![Op::StartBrep, Op::StartBrep, Op::EndBrep]),
@@ -1360,10 +1260,7 @@ fn malformed() -> Vec<(String, Script)> {
         "square_set_limits_after_end_loop".to_string(),
         square_script(|ops| {
             let i = position(ops, |o| matches!(o, Op::EndLoop));
-            ops.insert(
-                i + 1,
-                Op::SetLimits(Node::Parameter(0.0), Node::Parameter(1.0)),
-            );
+            ops.insert(i + 1, Op::SetLimits(Node::Parameter(0.0), Node::Parameter(1.0)));
             ops.insert(i + 2, Op::EndEdge);
             ops.insert(
                 i + 3,
@@ -1400,8 +1297,10 @@ fn malformed() -> Vec<(String, Script)> {
             name.to_string(),
             square_script(|ops| {
                 let i = position(ops, |o| matches!(o, Op::SetLimits(..)));
-                ops[i] =
-                    Op::SetLimits(Node::Point([0.0, -off, off]), Node::Point([1.0, off, -off]));
+                ops[i] = Op::SetLimits(
+                    Node::Point([0.0, -off, off]),
+                    Node::Point([1.0, off, -off]),
+                );
             }),
         ));
     }
@@ -1448,14 +1347,8 @@ fn malformed() -> Vec<(String, Script)> {
     ));
     v.push(("uv_square_lines_param".to_string(), uv_square(false, false)));
     v.push(("uv_square_lines_points".to_string(), uv_square(false, true)));
-    v.push((
-        "uv_square_bspline_param".to_string(),
-        uv_square(true, false),
-    ));
-    v.push((
-        "uv_square_bspline_points".to_string(),
-        uv_square(true, true),
-    ));
+    v.push(("uv_square_bspline_param".to_string(), uv_square(true, false)));
+    v.push(("uv_square_bspline_points".to_string(), uv_square(true, true)));
     v
 }
 
@@ -1566,11 +1459,7 @@ mod wr446_tests {
             root: crate::case::repo_root(),
             seeds: 16,
         };
-        let moved = [
-            "fan_four_shared_stitched",
-            "fan_three_shared_stitched",
-            "gen0011",
-        ];
+        let moved = ["fan_four_shared_stitched", "fan_three_shared_stitched", "gen0011"];
         let (mut bodies, mut seen) = (0, 0);
         let mut unbuilt = Vec::new();
         let mut check_failed: Vec<String> = Vec::new();
@@ -1588,10 +1477,7 @@ mod wr446_tests {
             let (before, missing) = trims(&b);
             if moved.contains(&name) {
                 seen += 1;
-                assert!(
-                    missing > 0,
-                    "{name}: every neighbour has its trim: the check made them"
-                );
+                assert!(missing > 0, "{name}: every neighbour has its trim: the check made them");
             }
             // a check that fails still must not have stored a trim; which cases fail it is
             // pinned by name below
@@ -1602,14 +1488,8 @@ mod wr446_tests {
             assert_eq!(before, after, "{name}: the pointer check stored UV trims");
         }
         assert_eq!(seen, moved.len(), "the moved rows ran");
-        assert_eq!(
-            unbuilt, UNBUILT,
-            "the cases that build no body are exactly the expected ones"
-        );
-        assert_eq!(
-            check_failed, CHECK_FAILED,
-            "the bodies the pointer check refuses are exactly the expected ones"
-        );
+        assert_eq!(unbuilt, UNBUILT, "the cases that build no body are exactly the expected ones");
+        assert_eq!(check_failed, CHECK_FAILED, "the bodies the pointer check refuses are exactly the expected ones");
         assert!(bodies > 100, "{bodies} bodies");
     }
 }

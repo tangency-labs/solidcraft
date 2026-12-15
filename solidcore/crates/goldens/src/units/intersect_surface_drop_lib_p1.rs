@@ -43,8 +43,8 @@ use solidcore::geom::solution_array::{Solution, SolutionArray};
 use solidcore::geom::vector2d::{Point2, Vec2};
 use solidcore::geom::vector3d::Vec3;
 use solidcore::intersect::surface_drop_lib::p1::{
-    fix_boundary_curves, pop_stack, push_point, remove_duplicate_drop_point_solutions, stack_look,
-    DropPt,
+    fix_boundary_curves, pop_stack, push_point, remove_duplicate_drop_point_solutions,
+    stack_look, DropPt,
 };
 use solidcore::kernel::Kernel;
 use solidcore::math::{EFF_ZERO, UNDEF_DOUBLE};
@@ -140,7 +140,9 @@ enum SurfIn {
         swap: bool,
     },
     /// An upstream `.dat` file read as `SmBSplineSurface::ReadFromFile` does.
-    File { file: String },
+    File {
+        file: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,10 +334,7 @@ fn read_file_db(path: &str, header: u8) -> Result<DatabaseReader, HarnessError> 
     match rest.first() {
         Some(b'O') => return Err(harness(format!("{path}: versioned file not supported"))),
         Some(&c) if c == header => {
-            let at = rest
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(rest.len(), |p| p + 1);
+            let at = rest.iter().position(|&b| b == b'\n').map_or(rest.len(), |p| p + 1);
             rest = rest.get(at..).unwrap_or(&[]);
         }
         _ => {}
@@ -364,11 +363,7 @@ fn rust_surface(k: &Kernel, s: &SurfIn) -> Result<Option<Surface>, HarnessError>
         SurfIn::Bspline { p, q, net, u, v } => {
             let net = net
                 .iter()
-                .map(|r| {
-                    r.iter()
-                        .map(|c| CPoint::new(c[0], c[1], c[2], c[3]))
-                        .collect()
-                })
+                .map(|r| r.iter().map(|c| CPoint::new(c[0], c[1], c[2], c[3])).collect())
                 .collect();
             let sur = NurbSurface::new(net, *p, *q, u.clone(), v.clone())
                 .map_err(|e| harness(format!("surface: {e}")))?;
@@ -549,8 +544,7 @@ fn closure(c: u8) -> SurfParamType {
 
 /// The shim's `span_undefined`: a Hermite sample outside the domain whose point or
 /// clamped point does not evaluate.
-fn span_undefined(
-    k: &Kernel,
+fn span_undefined(k: &Kernel, 
     s: &Surface,
     d: &Extent2d,
     a: &DropPt,
@@ -610,8 +604,7 @@ fn run_op(k: &Kernel, i: &Inputs, o: &mut Vec<f64>) -> Result<(), Fail> {
             };
             let p = pt_in(pt)?;
             match st(p.is_moving_along_boundary(
-                k,
-                &s,
+                k, &s,
                 &ext(*domain),
                 tol[0],
                 tol[1],
@@ -644,8 +637,7 @@ fn run_op(k: &Kernel, i: &Inputs, o: &mut Vec<f64>) -> Result<(), Fail> {
                 o.push(REJECTED);
                 return Ok(());
             }
-            match st(a.test_span_accuracy(k, &s, &d, &c, &e, *tol, uv_tol[0], uv_tol[1], *refine))?
-            {
+            match st(a.test_span_accuracy(k, &s, &d, &c, &e, *tol, uv_tol[0], uv_tol[1], *refine))? {
                 Ok(r) => o.extend([
                     0.0,
                     b(r.passes),
@@ -715,12 +707,7 @@ fn run_op(k: &Kernel, i: &Inputs, o: &mut Vec<f64>) -> Result<(), Fail> {
             poly,
         } => {
             let mut pts: Vec<Vec3> = poly.iter().map(|p| v3(*p)).collect();
-            match st(fix_boundary_curves(
-                &mut pts,
-                &ext(*domain),
-                uv_tol[0],
-                uv_tol[1],
-            ))? {
+            match st(fix_boundary_curves(&mut pts, &ext(*domain), uv_tol[0], uv_tol[1]))? {
                 Ok(ch) => {
                     o.push(b(ch));
                     for p in pts {
@@ -763,8 +750,7 @@ fn run_op(k: &Kernel, i: &Inputs, o: &mut Vec<f64>) -> Result<(), Fail> {
             };
             let c = rust_curve(k, curve)?;
             let r = s.drop_iso_curve(
-                k,
-                &ext(*domain),
+                k, &ext(*domain),
                 &c,
                 &Extent1d::from_min_max(interval[0], interval[1]),
                 p2(*start_uv),
@@ -800,12 +786,7 @@ fn run_op(k: &Kernel, i: &Inputs, o: &mut Vec<f64>) -> Result<(), Fail> {
                 return Ok(());
             };
             let c = rust_curve(k, curve)?;
-            let dom = match domain {
-                Some(d) => ext(*d),
-                None => s
-                    .natural_uv_domain_with_nurb(k)
-                    .map_err(|e| HarnessError::new(e.to_string()))?,
-            };
+            let dom = match domain { Some(d) => ext(*d), None => s.natural_uv_domain_with_nurb(k).map_err(|e| HarnessError::new(e.to_string()))? };
             let ivl = interval.map_or_else(
                 || c.natural_interval(),
                 |i| Extent1d::from_min_max(i[0], i[1]),
@@ -871,11 +852,7 @@ pub fn result_breps(case: &Case) -> Result<super::surface_surface_p2::Drawn, Har
         Inputs::Trim {
             surface, domain, ..
         } => (surface, domain),
-        _ => {
-            return Err(cannot(
-                "the op has no surface (only iso and trim do)".into(),
-            ))
-        }
+        _ => return Err(cannot("the op has no surface (only iso and trim do)".into())),
     };
     let s = rust_surface(&k, &surface)?
         .ok_or_else(|| cannot("the surface of revolution cannot be made".into()))?;
@@ -962,42 +939,22 @@ fn gen_pt(rng: &mut Rng, uv: [f64; 2], duv: [f64; 2], crv: [[f64; 3]; 3], t: f64
     v.extend(duv);
     let undef = rng.chance(0.3);
     for _ in 0..6 {
-        v.push(if undef {
-            UNDEF_DOUBLE
-        } else {
-            rng.uniform(-5.0, 5.0)
-        });
+        v.push(if undef { UNDEF_DOUBLE } else { rng.uniform(-5.0, 5.0) });
     }
     for _ in 0..3 {
-        v.push(if undef {
-            UNDEF_DOUBLE
-        } else {
-            rng.uniform(-1.0, 1.0)
-        });
+        v.push(if undef { UNDEF_DOUBLE } else { rng.uniform(-1.0, 1.0) });
     }
     v.push(rflag(rng));
     v.push(rflag(rng));
     v.push(rng.uniform(0.0, 1.0));
     v.push(rng.uniform(0.0, 1.0));
     v.push(rng.uniform(0.0, 180.0));
-    v.push(pick(
-        rng,
-        &[0.0, 1.0, 2.9, 3.0, 3.1, 10.0, 14.9, 15.0, 40.0],
-        1.0,
-    ));
-    v.push(pick(
-        rng,
-        &[0.1, 0.25, 0.26, 0.5, 0.51, 1.0, 1.99, 2.0, 3.99, 4.0, 9.0],
-        1.0,
-    ));
+    v.push(pick(rng, &[0.0, 1.0, 2.9, 3.0, 3.1, 10.0, 14.9, 15.0, 40.0], 1.0));
+    v.push(pick(rng, &[0.1, 0.25, 0.26, 0.5, 0.51, 1.0, 1.99, 2.0, 3.99, 4.0, 9.0], 1.0));
     for _ in 0..6 {
         v.push(rflag(rng));
     }
-    v.push(pick(
-        rng,
-        &[0.0, 1000.0, 1001.0, 1032.0, 99_999_999.0],
-        1000.0,
-    ));
+    v.push(pick(rng, &[0.0, 1000.0, 1001.0, 1032.0, 99_999_999.0], 1000.0));
     v
 }
 
@@ -1037,12 +994,7 @@ fn gen_plane(rng: &mut Rng, s: f64) -> SurfIn {
             pick(rng, &[1.0, 0.5, 2.0, -1.0], 1.0),
             pick(rng, &[1.0, 0.25, 3.0], 1.0),
         ],
-        domain: [
-            u0,
-            v0,
-            u0 + rng.uniform(0.5, 3.0) * s,
-            v0 + rng.uniform(0.5, 3.0) * s,
-        ],
+        domain: [u0, v0, u0 + rng.uniform(0.5, 3.0) * s, v0 + rng.uniform(0.5, 3.0) * s],
     }
 }
 
@@ -1097,9 +1049,7 @@ fn gen_bspline_surface(rng: &mut Rng, s: f64) -> SurfIn {
             p: 2,
             q: 1,
             net,
-            u: vec![
-                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
-            ],
+            u: vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0],
             v: vec![0.0, 0.0, 1.0, 1.0],
         };
     }
@@ -1232,10 +1182,7 @@ fn uv_on_boundary(rng: &mut Rng, d: [f64; 4], tol: [f64; 2]) -> [f64; 2] {
 
 fn gen_uv_tol(rng: &mut Rng, d: [f64; 4]) -> [f64; 2] {
     let f = pick(rng, &[1.0e-12, 1.0e-9, 1.0e-6, 1.0e-3, 0.0], 1.0e-9);
-    [
-        f * (1.0 + (d[2] - d[0]).abs()),
-        f * (1.0 + (d[3] - d[1]).abs()),
-    ]
+    [f * (1.0 + (d[2] - d[0]).abs()), f * (1.0 + (d[3] - d[1]).abs())]
 }
 
 fn gen_moving(rng: &mut Rng, k: &Kernel) -> Option<Inputs> {
@@ -1273,13 +1220,7 @@ fn gen_moving(rng: &mut Rng, k: &Kernel) -> Option<Inputs> {
 }
 
 /// A curve near the surface: through surface points (perhaps offset).
-fn gen_curve_near(
-    k: &Kernel,
-    rng: &mut Rng,
-    srf: &Surface,
-    d: [f64; 4],
-    s: f64,
-) -> Option<CurveIn> {
+fn gen_curve_near(k: &Kernel, rng: &mut Rng, srf: &Surface, d: [f64; 4], s: f64) -> Option<CurveIn> {
     let n = 2 + rng.below(4) as usize;
     let off = pick(rng, &[0.0, 0.0, 1.0e-9, 1.0e-6, 1.0e-3, 0.1], 0.0) * s;
     let mut cpts = Vec::new();
@@ -1455,13 +1396,7 @@ fn gen_fix_curves(rng: &mut Rng) -> Inputs {
         .map(|_| {
             let mut p = [rng.uniform(-0.3, 2.3) * s, rng.uniform(-1.3, 1.3) * s, 0.0];
             match rng.below(5) {
-                0 => {
-                    p[0] = pick(
-                        rng,
-                        &[0.0, 2.0 * s, 0.5 * tol[0], 2.0 * s - 0.5 * tol[0]],
-                        0.0,
-                    )
-                }
+                0 => p[0] = pick(rng, &[0.0, 2.0 * s, 0.5 * tol[0], 2.0 * s - 0.5 * tol[0]], 0.0),
                 1 => p[1] = pick(rng, &[-s, s, -s + 0.5 * tol[1]], s),
                 _ => {}
             }
@@ -1528,15 +1463,11 @@ fn gen_iso(rng: &mut Rng, k: &Kernel) -> Option<Inputs> {
         2 => end[1] += frac * w[1],
         _ => end[1] -= frac * w[1],
     }
-    let pa = arr3(
-        srf.evaluate_point(k, Point2::new(start[0], start[1]))
-            .ok()?,
-    );
+    let pa = arr3(srf.evaluate_point(k, Point2::new(start[0], start[1])).ok()?);
     let pb = arr3(srf.evaluate_point(k, Point2::new(end[0], end[1])).ok()?);
     let nrm = arr3(
         srf.evaluate_normal(
-            k,
-            Point2::new(start[0], start[1]),
+            k, Point2::new(start[0], start[1]),
             solidcore::nurbs::knots::Side::Left,
             solidcore::nurbs::knots::Side::Left,
         )
@@ -1576,10 +1507,7 @@ fn gen_iso(rng: &mut Rng, k: &Kernel) -> Option<Inputs> {
         [ivl.min(), ivl.max()]
     } else {
         let l = ivl.max() - ivl.min();
-        [
-            ivl.min() + 0.1 * l,
-            ivl.max() - pick(rng, &[0.0, 0.2], 0.0) * l,
-        ]
+        [ivl.min() + 0.1 * l, ivl.max() - pick(rng, &[0.0, 0.2], 0.0) * l]
     };
     Some(Inputs::Iso {
         surface,
@@ -1683,8 +1611,7 @@ fn gen_trim_bspline_iso_line(rng: &mut Rng, k: &Kernel) -> Option<Inputs> {
     let pa = arr3(srf.evaluate_point(k, Point2::new(ua[0], ua[1])).ok()?);
     let pb = arr3(srf.evaluate_point(k, Point2::new(ub[0], ub[1])).ok()?);
     let nrm = arr3(
-        srf.evaluate_normal(
-            k,
+        srf.evaluate_normal(k, 
             Point2::new(ua[0], ua[1]),
             solidcore::nurbs::knots::Side::Left,
             solidcore::nurbs::knots::Side::Left,
@@ -1700,11 +1627,7 @@ fn gen_trim_bspline_iso_line(rng: &mut Rng, k: &Kernel) -> Option<Inputs> {
         surface,
         curve: CurveIn::Line { a: pa, b: pb },
         domain: Some(domain),
-        interval: Some(if rng.chance(0.8) {
-            [0.0, 1.0]
-        } else {
-            [0.1, 0.9]
-        }),
+        interval: Some(if rng.chance(0.8) { [0.0, 1.0] } else { [0.1, 0.9] }),
         tol: pick(rng, &[1.0e-6, 1.0e-3, 0.0, 1.0e-12], 1.0e-6) * s,
         keep_all: rng.chance(0.5),
         on_surface: rng.chance(0.5),
@@ -1827,6 +1750,7 @@ impl UnitDiff for Runner {
     }
 }
 
+
 /// Certificates of the `DropAndTrimCurve` rows that WR-455's contact move changed
 /// (tangency-labs/solidcraft#17404: `Curve::global_curve_intersect` now always moves a point
 /// contact to a curve's end when the curves are certified to stay within tolerance of each
@@ -1890,11 +1814,7 @@ mod wr455_trim {
             drop.drop_trace(&k, &mut cache, (*tol != 0.0).then_some(*tol), None, None)
                 .unwrap();
             let at = drop.base.approx_tol_3d;
-            let iso = cache
-                .iso_boundary_curves(&k, &dom, at / 3.0)
-                .unwrap()
-                .curves
-                .to_vec();
+            let iso = cache.iso_boundary_curves(&k, &dom, at / 3.0).unwrap().curves.to_vec();
             (at, drop.curve_breaks.clone().unwrap(), iso)
         };
         let rec = rust(&inputs).unwrap().values.get("rec").cloned().unwrap();
@@ -1969,17 +1889,9 @@ mod wr455_trim {
     /// interval`), with its knots and multiplicities.
     fn cubic_piece(rec: &[f64], at: usize) -> (Vec<[f64; 2]>, Vec<f64>, Vec<f64>) {
         let head = rec.get(at..at + 3).unwrap();
-        assert_eq!(
-            head,
-            [14033.0, 3.0, 7.0],
-            "a cubic piece of 7 control points"
-        );
-        let pts: Vec<[f64; 2]> = rec
-            .get(at + 3..at + 31)
-            .unwrap()
-            .chunks(4)
-            .map(|c| [c[0], c[1]])
-            .collect();
+        assert_eq!(head, [14033.0, 3.0, 7.0], "a cubic piece of 7 control points");
+        let pts: Vec<[f64; 2]> =
+            rec.get(at + 3..at + 31).unwrap().chunks(4).map(|c| [c[0], c[1]]).collect();
         let n = rec.get(at + 31).copied().unwrap();
         assert_eq!(n, 3.0, "three distinct knots");
         let knots = rec.get(at + 32..at + 35).unwrap().to_vec();
@@ -2039,10 +1951,7 @@ mod wr455_trim {
                 hi[a] = hi[a].max(x / wc);
             }
         }
-        let diag = (0..3)
-            .map(|a| det::powi(hi[a] - lo[a], 2))
-            .sum::<f64>()
-            .sqrt();
+        let diag = (0..3).map(|a| det::powi(hi[a] - lo[a], 2)).sum::<f64>().sqrt();
         let h_min = |knots: &[f64]| {
             knots
                 .windows(2)
@@ -2058,8 +1967,7 @@ mod wr455_trim {
     }
 
     /// Main's record of `trim0041` (merge base ada55bdad).
-    const MAIN_TRIM0041: &str =
-        "[0.0, 1.540549292218044, 0.6477656531906973, 4.0, 14033.0, 1.0, 2.0, 0.8099930304431764,
+    const MAIN_TRIM0041: &str = "[0.0, 1.540549292218044, 0.6477656531906973, 4.0, 14033.0, 1.0, 2.0, 0.8099930304431764,
 0.04483711937998038, 1.7976931348623157e+308, -1.7976931348623157e+308, 0.8099927814150117,
 0.04483711937998038, 1.7976931348623157e+308, -1.7976931348623157e+308, 2.0, 2.0,
 2.0000062216107315, 2.0, 2.0, 2.0, 2.0000062216107315, 14033.0, 1.0, 2.0,
@@ -2087,8 +1995,7 @@ mod wr455_trim {
 9.415200699179575, 4.0, 3.0, 3.0, 3.0, 3.0, 3.0, 4.0, 2.0000062216107315, 9.415200699179575]";
 
     /// Main's record of `trim0248` (merge base ada55bdad).
-    const MAIN_TRIM0248: &str =
-        "[0.0, 0.021791374733099694, 0.0009911724651202995, 5.0, 14033.0, 1.0, 2.0,
+    const MAIN_TRIM0248: &str = "[0.0, 0.021791374733099694, 0.0009911724651202995, 5.0, 14033.0, 1.0, 2.0,
 0.5188545896105052, 0.6958014875742085, 1.7976931348623157e+308, -1.7976931348623157e+308,
 0.5188545292606881, 0.6958014875742085, 1.7976931348623157e+308, -1.7976931348623157e+308,
 2.0, -1.0, -0.9999992203222092, 2.0, 2.0, -1.0, -0.9999992203222092, 14033.0, 1.0, 2.0,
@@ -2131,13 +2038,7 @@ mod wr455_trim {
         assert!(matches!(r.surface.kind(), SurfaceKind::SurfOfRevolution(_)));
         assert_eq!(
             r.breaks,
-            [
-                2.0,
-                2.000_006_221_610_731_5,
-                9.415_200_699_179_575,
-                9.415_211_055_639_727,
-                12.0
-            ]
+            [2.0, 2.000_006_221_610_731_5, 9.415_200_699_179_575, 9.415_211_055_639_727, 12.0]
         );
         let new = contacts(&r, 3)
             .into_iter()
@@ -2274,10 +2175,7 @@ mod wr455_trim {
         );
         for p in new_pts.iter().chain(&old_pts).chain([&l0, &l1]) {
             assert!(
-                nat.u_min() <= p[0]
-                    && p[0] <= nat.u_max()
-                    && nat.v_min() <= p[1]
-                    && p[1] <= nat.v_max(),
+                nat.u_min() <= p[0] && p[0] <= nat.u_max() && nat.v_min() <= p[1] && p[1] <= nat.v_max(),
                 "{p:?} outside the net"
             );
         }
