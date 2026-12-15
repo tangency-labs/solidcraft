@@ -1212,6 +1212,83 @@ mod tests {
         assert_eq!(p1::faces(&body, None).unwrap().len(), 6);
     }
 
+    /// The reported line/arc prism: the cap round trims the radius 8 wall;
+    /// it must not replace that wall by a tangent extension of its spline net.
+    #[test]
+    fn fillet_cap_end_keeps_neighbouring_arc_wall_cylindrical() {
+        use crate::curve::curve::Curve;
+        use crate::primitive::api_curves::{create_arc, create_line_segment};
+        use crate::query::api_queries::edge_closest_point;
+        use crate::surface::surface::SurfaceKind;
+        use crate::sweep::api_brep::create_taper_extrude;
+
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let y = -6.928203230275509;
+        let points = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(30.0, 0.0, 0.0),
+            Vec3::new(34.0, y, 0.0),
+            Vec3::new(50.0, y, 0.0),
+            Vec3::new(50.0, 20.0, 0.0),
+            Vec3::new(0.0, 20.0, 0.0),
+        ];
+        let curves: Vec<Curve> = (0..6)
+            .map(|i| {
+                if i == 1 {
+                    Curve::from(create_arc(Vec3::new(38.0, 0.0, 0.0), 8.0, 180.0, 240.0).unwrap())
+                } else {
+                    Curve::from(create_line_segment(points[i], points[(i + 1) % 6]).unwrap())
+                }
+            })
+            .collect();
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        let mut body = create_taper_extrude(&mut k, &refs, 12.0, 0.0, 3, false).unwrap();
+        let edge = body
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| {
+                edge_closest_point(&k, &body, e, Vec3::new(15.0, 0.0, 12.0))
+                    .unwrap()
+                    .closest
+                    .distance
+                    < 1e-9
+            })
+            .unwrap();
+        fillet_edges(&mut k, &mut body, &[edge], 1.0, 1, 1, 1.0).unwrap();
+        let mut radii = Vec::new();
+        let mut planes = 0;
+        for face in p1::faces(&body, None).unwrap() {
+            match body.face(face).unwrap().surface.as_ref().unwrap().kind() {
+                SurfaceKind::Plane(_) => planes += 1,
+                SurfaceKind::Cone(c) if c.is_cylinder() => {
+                    radii.push(c.radius(0.0));
+                    if (c.radius(0.0) - 8.0).abs() < 1e-9 {
+                        let frame = c.rev().position();
+                        assert!((frame.origin().x - 38.0).abs() < 1e-9);
+                        assert!(frame.origin().y.abs() < 1e-9);
+                        assert!((frame.z_axis().z.abs() - 1.0).abs() < 1e-9);
+                    }
+                }
+                other => panic!("unexpected fillet face: {other:?}"),
+            }
+        }
+        radii.sort_by(f64::total_cmp);
+        assert_eq!(planes, 7);
+        assert_eq!(radii.len(), 2);
+        assert!((radii[0] - 1.0).abs() < 1e-9);
+        assert!((radii[1] - 8.0).abs() < 1e-9);
+        crate::topology::integrity::check(&body).unwrap();
+        assert!(is_manifold_solid(&body).unwrap());
+        // Command-level volume recorded on main before this change.
+        let before = 13559.622805255469;
+        let after = volume(&k, &mut body);
+        assert!((after - before).abs() <= 1e-6 * before, "{after} vs {before}");
+    }
+
     fn volume(k: &Kernel, body: &mut Brep) -> f64 {
         use crate::geom::attribute::{AttributeStore, ObjectKey};
         use crate::mass::integrator::properties::{brep_volume, PropertyAttributes};

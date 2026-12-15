@@ -1747,7 +1747,16 @@ impl FilletCorner {
             // there depends on how its curvature differs from the rail's face across the
             // seam, which a linear (G1) extension would not keep (tangency-labs/smlib@856b54e).
             let tangent_end = mixed && (tangent_side[0] || tangent_side[1]);
-            let extension = if tangent_end {
+            // An analytic end wall is trimmed, not reshaped. Mirroring its circular
+            // boundary span would replace the wall by a different spline surface.
+            // Continue its definition exactly wherever that continuation exists.
+            let end_surface = need(
+                target.face(face)?.surface.as_ref(),
+                "end face without surface",
+            )?;
+            let extension = if tangent_end
+                || crate::surface::offset_surface::OffsetSurface::continues_as_itself(end_surface)
+            {
                 crate::surface::extend::Continuity::Natural
             } else {
                 crate::surface::extend::Continuity::Tangent
