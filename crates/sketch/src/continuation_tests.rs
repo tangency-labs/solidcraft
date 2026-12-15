@@ -1039,3 +1039,26 @@ fn listing_the_sides_stops_at_its_cap_and_does_not_scan_every_pair() {
     assert_eq!(sides, 256, "the listing is capped at 256");
     assert!(scans <= 4 * 256, "{scans} looks to list 256 sides of 400 lines");
 }
+
+/// Rule 3 and rule 8 at small sizes (Soren's tiny steps): P slides along a line through Q (a miss
+/// of exactly none), so the line passes zero length. From 0.001 and from 0.016 to the same on the
+/// other side, the line turns and R stays where it was (main swings it to the mirror place). Smaller
+/// steps (0.0002) keep today's way, inside the bar, and are not tested.
+#[test]
+fn a_line_that_passes_zero_in_a_tiny_step_turns_and_its_point_stays() {
+    for size in [16.0, 0.016, 0.001] {
+        for sign in [1.0, -1.0] {
+            let (from, to) = (sign * size, -sign * size);
+            let mut sk = Sketch::new();
+            let (l, r, k) = add_near_miss(&mut sk, Vec2::new(0.0, 0.0), from, 0.0);
+            assert!(solve(&mut sk).ok());
+            let (before, name) = (sk.points[r].pos, format!("{} turned round; check the sketch", sk.curves[l].id));
+            let old = sk.driving_values();
+            sk.constraints[k].kind.set_value(100.0 + to);
+            let rep = solve_after_value_edit(&mut sk, &old);
+            let at = sk.points[r].pos;
+            assert!(rep.keeps_orientation() && at.dist(before) < 1e-5, "P from {from} to {to}: R at {at:?}, stays at {before:?}; {rep:?}");
+            assert!(rep.turned.contains(&name), "P from {from} to {to}: {:?}", rep.turned);
+        }
+    }
+}

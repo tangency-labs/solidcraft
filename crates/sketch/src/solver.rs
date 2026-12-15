@@ -4335,16 +4335,24 @@ fn base_line(o: Orient) -> Option<usize> {
 /// centre it has a distance to (a line's end or a point at an offset from the line, on a circle
 /// or at a distance from a point), and the turn of a point at two distances from two points that
 /// have no distance between them. They count only in the walk that follows the lines and in
-/// the decision to ask for it: a change of one never refuses an edit by itself.
+/// the decision to ask for it: a change of one never refuses an edit by itself. A line of a given
+/// length held level or plumb adds the way it runs along x or y, so a line that passes through zero
+/// length in a small step is seen to turn.
 fn soft_sides(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> {
     const CAP: usize = 256;
     let mut on: Vec<(usize, usize, f64)> = Vec::new();
     let mut dists: Vec<(usize, usize, f64)> = Vec::new();
     let mut offsets: Vec<(usize, usize)> = Vec::new();
     let mut edges: Vec<(usize, usize)> = Vec::new();
+    // The ends of a line of a given length, the way along x or y it runs when it is held level or
+    // plumb (the end it runs to is on one side of the other).
+    let (mut level, mut plumb): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+    let mut lengths: Vec<(usize, usize, usize, f64)> = Vec::new();
     for (b, _) in sub {
         let (Block::User(_, kind) | Block::TangentAt(_, kind, _)) = b else { continue };
         match **kind {
+            ConstraintKind::Horizontal { l } => level.push(l),
+            ConstraintKind::Vertical { l } => plumb.push(l),
             ConstraintKind::PointOnCurve { p, c } => {
                 match s.sk.curves.get(c).map(|x| &x.kind) {
                     Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) => on.push((p, *centre, s.round(c).1)),
@@ -4358,9 +4366,10 @@ fn soft_sides(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>
                 dists.push((q, p, value));
                 edges.push((p, q));
             }
-            ConstraintKind::Length { l, .. } => {
+            ConstraintKind::Length { l, value } => {
                 if let Some(CurveKind::Line { a, b }) = s.sk.curves.get(l).map(|x| &x.kind) {
                     edges.push((*a, *b));
+                    lengths.push((l, *a, *b, value));
                 }
             }
             ConstraintKind::PointLineDistance { p, l, .. } => offsets.push((p, l)),
@@ -4399,6 +4408,16 @@ fn soft_sides(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>
                     out.push((Orient::Along(centre, p, l, size), Vec::new()));
                 }
             }
+        }
+    }
+    for &(l, a, b, value) in &lengths {
+        if out.len() >= CAP {
+            break;
+        }
+        if level.contains(&l) {
+            out.push((Orient::SideX(a, b, value), Vec::new()));
+        } else if plumb.contains(&l) {
+            out.push((Orient::SideY(a, b, value), Vec::new()));
         }
     }
     // A point at two distances from two points that have none between them.
