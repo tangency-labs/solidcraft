@@ -29,7 +29,9 @@ mod solidcraft_fixes;
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::sweep::controlled::{sweep_controlled, ControlledSweep, Piece, SweptFaces};
 use solidcore_ops::sweep::Curve;
-use solidcore_ops::{make_box, make_cylinder, session, Body, BooleanOp, CheckLevel, Error};
+use solidcore_ops::{
+    make_box, make_cylinder, make_sphere, session, Body, BooleanOp, CheckLevel, Error,
+};
 use solidcore_record::brep::{Brep as Record, Curve2, Loop, Surface};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -421,6 +423,74 @@ fn twisted_sweep_new_body_then_combine_cut_matches_direct_cut() {
         "Combine Cut volume {combined_volume}, direct Cut volume {direct_volume}"
     );
     assert_eq!(combined.counts().unwrap(), direct.counts().unwrap());
+}
+
+/// A ball of radius 40 about (0, 0, 50) cut by a 20 mm square swept 100 mm up z with a half
+/// turn. One side of the square is a degree-1 curve whose middle control point sits at 9/10 of
+/// the side on a knot at 1/2: straight in space, but 19 times faster in its parameter after the
+/// knot than before it. The ball crosses that knot line on the swept wall, and its trims must
+/// pass the body check (on main each crossing left a near kink, `Bad CurveCusp`).
+#[test]
+fn twisted_sweep_cuts_a_ball_across_a_knot_with_a_speed_jump() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let (s, length, radius, centre) = (10.0, 100.0, 40.0, 50.0);
+    let mut profile: Vec<Curve> = square()
+        .into_iter()
+        .map(|c| match c {
+            Curve::Line { start, end } => Curve::Line {
+                start: start.map(|x| s * x),
+                end: end.map(|x| s * x),
+            },
+            other => other,
+        })
+        .collect();
+    profile[0] = Curve::Nurbs {
+        degree: 1,
+        points: vec![
+            [-s, -s, 0.0, 1.0],
+            [0.9 * s, -s, 0.0, 1.0],
+            [s, -s, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+    };
+    let path = [Piece::Line {
+        a: [0.0; 3],
+        b: [0.0, 0.0, length],
+    }];
+    let laws = ControlledSweep {
+        twist: PI,
+        ..ControlledSweep::default()
+    };
+    let (tool, _) = sweep_controlled(&profile, [0.0, 0.0, 1.0], &path, &laws).unwrap();
+    let ball = || make_sphere([0.0, 0.0, centre], radius).unwrap();
+    let cut = boolean(ball(), tool, BooleanOp::Subtract).unwrap().unwrap();
+
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    // The same check on the body read back from its record, as every later step reads it.
+    let (record, _) = cut.to_record().unwrap();
+    let (reread, _) = Body::from_record(&record, true).unwrap();
+    let report = reread.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "read back: {}", report.text);
+    assert!(cut.is_manifold_solid().unwrap());
+    assert_eq!(cut.solid_count().unwrap(), 1);
+    // The ball's face and the four walls. Each mouth of the hole is four edges and four
+    // vertices, the walls meet in four edges, and the ball's seam runs from mouth to mouth,
+    // splitting one edge of each: V - E + F = 10 - 15 + 5 = 0, a body with one hole.
+    assert_eq!(cut.counts().unwrap(), [5, 15, 10]);
+
+    // The ball is round about the path, so turning each section about it removes the same area
+    // at every height: the twisted cut keeps the volume of the cut by the untwisted square prism.
+    let prism = make_box([-s, -s, 0.0], [2.0 * s, 2.0 * s, length]).unwrap();
+    let straight = boolean(ball(), prism, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let want = straight.volume(1e-8).unwrap();
+    let got = cut.volume(1e-8).unwrap();
+    assert!(
+        (got - want).abs() <= VOLUME_TOL,
+        "volume {got}, expected {want}"
+    );
 }
 
 fn has_trim_knot_at(record: &Record, crossing: Vec3) -> bool {
