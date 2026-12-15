@@ -6407,3 +6407,14 @@ fn loft_cylinder_top_and_offset_circle_keep_sections_not_hidden_origin() {
     apex.pick(&h.app.session, Sel::Profile { sketch, index: 0 });
     assert_eq!(apply_commands(&h.app, &apex).unwrap()[0].1["sections"][0], json!({"sketch":sketch,"point":"origin"}));
 }
+
+/// #32840: Edit Feature on a Plane at Angle about a construction axis shows that axis.
+#[test]
+fn edit_feature_shows_a_plane_at_angles_construction_axis() {
+    let mut h = Harness::new();
+    h.app.run("construct.axis.two_planes", json!({"a": "XZ", "b": "YZ"})).unwrap();
+    h.app.run("construct.plane.at_angle", json!({"base": "XY", "axis": "Axis1", "angle": "30 deg"})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let d = crate::dialogs::for_feature(&h.app, id, None).expect("the plane opens for editing");
+    assert!(matches!(d.inputs[1].items.as_slice(), [Sel::Axis { .. }]), "{:?}", d.inputs[1].items);
+}

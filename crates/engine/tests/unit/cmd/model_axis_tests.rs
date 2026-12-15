@@ -497,3 +497,18 @@ fn offset_plane_hinged_on_a_box_edge_splits_at_the_edited_height() {
     // Height now equals width, giving two equal triangular prisms.
     check(&mut s, [40.0 * 30.0 * 30.0 / 2.0; 2]);
 }
+
+/// #32840: the form a design stores for a construction axis is taken back, on creating and on
+/// redefining.
+#[test]
+fn plane_at_angle_takes_a_construction_axis_as_saved() {
+    let mut s = Session::default();
+    run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "XY"}));
+    let axis = json!({"type": "axis", "feature": s.doc.features.last().unwrap().id});
+    run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": axis, "angle": "45 deg", "name": "Turned"}));
+    let id = s.doc.features.last().unwrap().id;
+    let redefine = json!({"base": "XY", "axis": axis, "angle": "30 deg", "direction_only": false});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "construct.plane.at_angle", "params": redefine}));
+    let plane = construction_planes(&s).into_iter().find(|p| p.1 == "Turned").map(|p| p.2).unwrap();
+    assert!((plane.normal().dot(Vec3::Z).abs() - (PI / 6.0).cos()).abs() < 1e-9, "turned 30 degrees: {plane:?}");
+}

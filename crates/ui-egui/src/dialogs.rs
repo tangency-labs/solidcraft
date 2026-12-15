@@ -14871,6 +14871,9 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 Some(solidcraft_engine::doc::construct::GeoRef::SketchCurve { sketch, curve }) => {
                     Some(crate::selection::curve_pick(curve, *sketch, s.active_sketch))
                 }
+                // A construction or origin axis shows as that axis (#32840).
+                Some(solidcraft_engine::doc::construct::GeoRef::Axis { feature }) => construction_pick(s, feature.0, gone_axis),
+                Some(solidcraft_engine::doc::construct::GeoRef::Datum { datum }) => Some(Sel::Axis { name: datum.key(), feature: None }),
                 Some(g) => model_axis_sel(s, g),
                 None => world_axis(*axis_dir).filter(|_| at_zero).map(|name| Sel::Axis { name, feature: None }),
             };
