@@ -1,7 +1,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::NodeId;
+use crate::{Availability, NodeId, Text};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -74,6 +74,12 @@ pub struct Continuous(pub bool);
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Hints {
+    /// Applies to the whole node. Absent keeps the action or value's own state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability: Option<Availability>,
+    /// Help when enabled. A disabled reason takes precedence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<Text>,
     pub priority: Option<Priority>,
     pub emphasis: Option<Emphasis>,
     pub tint: Option<Tint>,

@@ -12,6 +12,7 @@ use solidcraft_engine::doc::{
 use solidcraft_engine::schema::edit::PlaybackAction;
 
 use crate::SolveApp;
+use crate::context_menu::Row;
 use crate::history_bar;
 use crate::ui_kit::Item;
 use solidcraft_engine::doc::Document;
@@ -105,9 +106,9 @@ pub(crate) fn transport_effect(app: &SolveApp, control: crate::ui_kit::HistoryTr
 /// The History folder's menu, with History in the browser: the History controls (first,
 /// previous, Play History when shown, next, last), each greyed out while it would do nothing,
 /// then the controls' own menu.
-pub(crate) fn history_folder_items(app: &SolveApp) -> Vec<Item> {
+pub(crate) fn history_folder_items(app: &SolveApp) -> Vec<Row> {
     let playing = app.timeline_playback.is_some();
-    let mut items: Vec<Item> = crate::ui_kit::HistoryTransport::shown(app.preferences.history_play_button)
+    let mut items: Vec<Row> = crate::ui_kit::HistoryTransport::shown(app.preferences.history_play_button)
         .iter()
         .map(|&control| {
             let icon = match control {
@@ -115,13 +116,13 @@ pub(crate) fn history_folder_items(app: &SolveApp) -> Vec<Item> {
                 _ => format!("timeline_{}", control.id()),
             };
             let effect = transport_effect(app, control);
-            Item::action("ui.historyTransport", control.label(playing, play_labels(app)), &icon)
+            Row::action("ui.historyTransport", control.label(playing, play_labels(app)), &icon)
                 .with(json!({ "control": control.id() }))
                 .on(effect.is_ok())
                 .off_because(effect.err().flatten())
         })
         .collect();
-    items.push(Item::sep());
+    items.push(Row::sep());
     items.extend(transport_items(app));
     items
 }
@@ -166,18 +167,18 @@ fn transport_view(app: &SolveApp) -> crate::timeline_fold::View {
 /// The History controls' menu: shows or hides the Play button, and — when the design marks any
 /// component out of the bar — shows or hides those components' entries (#10393); then Clear
 /// History, greyed out while the History shows nothing to delete (#15969).
-pub(crate) fn transport_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
+pub(crate) fn transport_items(app: &SolveApp) -> Vec<Row> {
     let show = !app.preferences.history_play_button;
     let label = if show { tr!("ui.history_play_button_show") } else { tr!("ui.history_play_button_hide") };
-    let mut items = vec![crate::ui_kit::Item::action("ui.historyPlayButton", label, "timeline_play").with(json!({ "show": show }))];
+    let mut items = vec![Row::action("ui.historyPlayButton", label, "timeline_play").with(json!({ "show": show }))];
     if app.session.doc.components.iter().any(|c| c.history_hidden) {
         let show_hidden = !app.tree.history_show_hidden;
         let label = if show_hidden { tr!("ui.history_show_hidden") } else { tr!("ui.history_hide_hidden") };
-        items.push(crate::ui_kit::Item::action("ui.historyShowHidden", label, "eye").with(json!({ "show": show_hidden })));
+        items.push(Row::action("ui.historyShowHidden", label, "eye").with(json!({ "show": show_hidden })));
     }
     let (features, groups) = clear_targets(app);
-    items.push(crate::ui_kit::Item::sep());
-    items.push(crate::ui_kit::Item::action("ui.historyClear", tr!("ui.history_clear"), "delete").on(!features.is_empty() || !groups.is_empty()));
+    items.push(Row::sep());
+    items.push(Row::action("ui.historyClear", tr!("ui.history_clear"), "delete").on(!features.is_empty() || !groups.is_empty()));
     items
 }
 
@@ -391,8 +392,10 @@ pub(crate) fn sketch_users(app: &SolveApp, sketch: u64) -> Vec<u64> {
 
 /// An Edit Profile Sketch entry that names its sketch on hover. A reason the entry is off, set
 /// after this, takes the hover's place.
-pub(crate) fn naming_profile_sketch(app: &SolveApp, item: Item, sketch: Option<u64>) -> Item {
-    Item { tip: sketch.and_then(|sketch| profile_sketch_tip(app, sketch)), ..item }
+pub(crate) fn naming_profile_sketch(app: &SolveApp, item: Row, sketch: Option<u64>) -> Row {
+    let mut item = item;
+    item.tip = sketch.and_then(|sketch| profile_sketch_tip(app, sketch));
+    item
 }
 
 /// The History menus' edit item, label and icon: a sketch says Edit Sketch, as its Browser row
@@ -682,7 +685,7 @@ pub(crate) fn menu_rule(app: &SolveApp, id: u64) -> MenuRule {
 impl MenuRule {
     /// An entry that takes one feature: off with the reason while the menu acts on several. It
     /// stays in the menu, so the entries below keep their places when the selection grows.
-    pub(crate) fn one(&self, item: Item) -> Item {
+    pub(crate) fn one(&self, item: Row) -> Row {
         item.off_because(self.one_off.clone())
     }
 }
@@ -748,6 +751,10 @@ pub(crate) fn delete_after_marker_item(app: &SolveApp, id: u64, index: usize, ma
 /// A History bar feature's menu (`Target::Timeline`): edit, rename, group, suppress, roll back,
 /// find, the clipboard and delete.
 pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
+    crate::context_menu::project(feature_rows(app, id))
+}
+
+pub(crate) fn feature_rows(app: &SolveApp, id: u64) -> Vec<Row> {
     let doc = &app.session.doc;
     let (Some(feature), Some(index)) = (doc.feature(id), doc.feature_index(id)) else { return Vec::new() };
     let rule = menu_rule(app, id);
@@ -755,71 +762,71 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let mut v = Vec::new();
     if !refined_weld {
         let (edit, icon) = edit_label(TimelineKind::of(&feature.kind));
-        v.push(rule.one(Item::action("ui.editFeature", edit, icon).with(json!({ "feature": id }))));
+        v.push(rule.one(Row::action("ui.editFeature", edit, icon).with(json!({ "feature": id }))));
     }
     if matches!(feature.kind, FeatureKind::Sketch { .. }) {
         // Redefine Sketch Plane and the sketch's own colour (#18115), from the sketch's own menu,
         // which already has the rule on it.
-        let from_sketch = crate::context_menu::items(app, &crate::context_menu::Target::Sketch { id })
+        let from_sketch = crate::context_menu::rows(app, &crate::context_menu::Target::Sketch { id })
             .into_iter()
             .filter(|item| item.id == "ui.redefineSketch" || item.id == "sketch.set_color");
         v.extend(from_sketch);
     }
     if let Some(sketch) = TimelineKind::of(&feature.kind).profile_sketch() {
-        let item = Item::action("ui.editSketch", "Edit Profile Sketch", "sketch").with(json!({ "sketch": sketch.0 }));
+        let item = Row::action("ui.editSketch", "Edit Profile Sketch", "sketch").with(json!({ "sketch": sketch.0 }));
         v.push(rule.one(naming_profile_sketch(app, item, Some(sketch.0))));
-        v.push(rule.one(Item::action("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": sketch.0 }))));
+        v.push(rule.one(Row::action("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": sketch.0 }))));
     }
     // Its own message, not a literal: no catalog held the literal, so the item stayed English
     // in every language (#8301).
     let suppress = if feature.suppressed { tr!("timeline.unsuppress_features") } else { tr!("timeline.suppress_features") };
     let targets = menu_targets(app, id);
     let parent = crate::timeline_folders::group_parent(&doc.timeline_groups, &targets);
-    v.push(rule.one(Item::action("ui.rename", "Rename", "rename").with(json!({ "feature": id, "dialog": true }))));
+    v.push(rule.one(Row::action("ui.rename", "Rename", "rename").with(json!({ "feature": id, "dialog": true }))));
     // A new folder of the selected features, or of this one when it isn't selected.
     v.push(
-        Item::action("ui.groupFeatures", "Group Features", "feature_group")
+        Row::action("ui.groupFeatures", "Group Features", "feature_group")
             .with(json!({ "features": targets, "parent": parent }))
             .off_because(app.session.group_refusal(&targets, parent)),
     );
     // On several selected features the entry for them all takes this one's place. With the
     // rule off it is an extra entry, and this one still acts on this feature alone.
     if !rule.many {
-        v.push(Item::action("timeline.suppress", solidcraft_ui_text::tr_by_id(suppress), "suppress").with(json!({ "feature": id })));
+        v.push(Row::action("timeline.suppress", solidcraft_ui_text::tr_by_id(suppress), "suppress").with(json!({ "feature": id })));
     }
     if let Some((label, params)) = suppress_selected(app, id) {
-        v.push(Item::action("timeline.suppress", &label, "suppress").with(params));
+        v.push(Row::action("timeline.suppress", &label, "suppress").with(params));
     }
-    v.push(rule.one(Item::action("timeline.roll_to", "Roll History Marker Here", "rollback").with(json!({ "feature": id }))));
+    v.push(rule.one(Row::action("timeline.roll_to", "Roll History Marker Here", "rollback").with(json!({ "feature": id }))));
     // What every selected feature made, under the rule.
     let find = if rule.many { json!({ "features": targets }) } else { json!({ "feature": id }) };
-    v.push(Item::action("ui.findBrowser", "Find in Browser", "list").with(find));
+    v.push(Row::action("ui.findBrowser", "Find in Browser", "list").with(find));
     if !rule.many {
         v.extend(transfer_items(&feature.kind, id));
     }
     v.extend([
-        Item::sep(),
-        Item::action("timeline.copy", "Copy", "copy").with(json!({ "features": targets })),
-        Item::action("timeline.paste", "Paste", "paste").with(json!({})).on_if(!app.session.clipboard.is_empty()),
+        Row::sep(),
+        Row::action("timeline.copy", "Copy", "copy").with(json!({ "features": targets })),
+        Row::action("timeline.paste", "Paste", "paste").with(json!({})).on(!app.session.clipboard.is_empty()),
     ]);
     // One feature's message: not offered for several.
     if !rule.many && feature_message(app, id).is_some() {
         let failed = app.session.model.result(id).is_some_and(|r| r.error.is_some());
         let label = if failed { "Copy Error Message" } else { "Copy Warning Message" };
-        v.push(Item::action("ui.copyMessage", label, "copy").with(json!({ "feature": id })));
+        v.push(Row::action("ui.copyMessage", label, "copy").with(json!({ "feature": id })));
     }
-    v.push(Item::sep());
+    v.push(Row::sep());
     if refined_weld && targets.as_slice() == [id] {
-        v.push(Item::action("form.refined_weld.remove", tr!(app, "cmd.form.refined_weld.remove"), "delete").with(json!({ "feature": id })));
+        v.push(Row::action("form.refined_weld.remove", tr!(app, "cmd.form.refined_weld.remove"), "delete").with(json!({ "feature": id })));
     } else {
-        v.push(Item::action("ui.deleteFeatures", &delete_label(targets.len()), "delete").with(json!({ "features": targets })));
+        v.push(Row::action("ui.deleteFeatures", &delete_label(targets.len()), "delete").with(json!({ "features": targets })));
     }
     let marker = doc.marker.unwrap_or(doc.features.len());
     // The features the bar shows (`timeline_scope`), less those another component owns (#25288).
     let view = crate::timeline_fold::owned_view(app);
     if let Some((label, ids)) = after_marker(app, id, index, marker, view.shown()) {
         // Its own id, so `ui.menuPick` can tell it from Delete.
-        v.push(Item::action("ui.deleteAfterMarker", &label, "delete").with(json!({ "features": ids })));
+        v.push(Row::action("ui.deleteAfterMarker", &label, "delete").with(json!({ "features": ids })));
     }
     v
 }
@@ -878,13 +885,13 @@ pub(crate) fn transfer_tip(doc: &Document, kind: &FeatureKind) -> Option<String>
 /// the component it took its bodies from (none for the design itself, whose row is always open),
 /// and Find in Timeline for the features that built them, which sit in that component's history.
 /// None for any other feature.
-pub(crate) fn transfer_items(kind: &FeatureKind, id: u64) -> Vec<Item> {
+pub(crate) fn transfer_items(kind: &FeatureKind, id: u64) -> Vec<Row> {
     let FeatureKind::BodyTransfer { from, .. } = kind else { return Vec::new() };
     let mut v = Vec::new();
     if *from != 0 {
-        v.push(Item::action("ui.findBrowser", "Find Source Component in Browser", "list").with(json!({ "component": from })));
+        v.push(Row::action("ui.findBrowser", "Find Source Component in Browser", "list").with(json!({ "component": from })));
     }
-    v.push(Item::action("ui.findTimeline", "Find Body Features in Timeline", "rollback").with(json!({ "transfer": id })));
+    v.push(Row::action("ui.findTimeline", "Find Body Features in Timeline", "rollback").with(json!({ "transfer": id })));
     v
 }
 

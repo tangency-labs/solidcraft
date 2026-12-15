@@ -1,9 +1,9 @@
 //! Classic notice placements. The returned-views card has its own window anchor.
-use super::super::text::resolve;
+use super::super::text::{availability, help, reason, resolve};
 use crate::{Container, Surface, toast};
 use egui::{Context, Rect, Ui};
 use solidcraft_theme::Tokens;
-use solidcraft_ui_intent::{Act, Action, Described, Emphasis, Intent, IntentSink, Lifetime, Node, NodeId, NodeKind, Phase, Severity};
+use solidcraft_ui_intent::{Act, Action, Availability, Described, Emphasis, Intent, IntentSink, Lifetime, Node, NodeId, NodeKind, Phase, Severity};
 use std::time::Duration;
 
 pub fn source(id: &NodeId) -> &str {
@@ -71,6 +71,9 @@ pub fn stack<'a>(
     remaining: impl Fn(&str) -> Option<f32>,
 ) -> (Vec<Painted<'a>>, bool) {
     let NodeKind::Feed { entries } = &module.root.kind else { return (Vec::new(), false) };
+    if *availability(&module.root) == Availability::Hidden {
+        return (Vec::new(), false);
+    }
     let mut shown = Vec::new();
     let mut activated = false;
     for name in ["safe_graphics", "stand_up", "usage_stats", "space_mouse_offer", "pen_offer", "wheel_hint", "placement", "status", "computing"] {
@@ -79,12 +82,15 @@ pub fn stack<'a>(
         }
         let Some(node) = entries.iter().find(|node| source(&node.id) == name) else { continue };
         let NodeKind::Notice { actions, text, severity, lifetime } = &node.kind else { continue };
-        let close = actions.iter().find(|a| leaf(&a.id) == "dismiss" && !matches!(name, "placement" | "computing"));
-        let card = actions.iter().find(|a| leaf(&a.id) == "messages");
-        let card_hint = card.and_then(action).map(|a| resolve(&a.label));
+        if *availability(node) == Availability::Hidden {
+            continue;
+        }
+        let visible = actions.iter().filter(|n| *availability(n) != Availability::Hidden);
+        let close = visible.clone().find(|a| leaf(&a.id) == "dismiss" && !matches!(name, "placement" | "computing"));
+        let card = visible.clone().find(|a| leaf(&a.id) == "messages");
+        let card_hint = reason(availability(node)).or_else(|| help(node).map(resolve)).or_else(|| card.and_then(action).map(|a| resolve(&a.label)));
         let close_handle = close.map(|_| format!("toast:{name}:close"));
-        let buttons: Vec<_> =
-            actions.iter().filter(|n| !matches!(leaf(&n.id), "dismiss" | "messages")).filter_map(|n| Some((n, action(n)?))).collect();
+        let buttons: Vec<_> = visible.filter(|n| !matches!(leaf(&n.id), "dismiss" | "messages")).filter_map(|n| Some((n, action(n)?))).collect();
         let labels: Vec<_> = buttons
             .iter()
             .map(|(n, a)| {
@@ -99,7 +105,8 @@ pub fn stack<'a>(
             })
             .collect();
         let labels: Vec<_> = labels.iter().map(|(s, k)| (s.as_str(), *k)).collect();
-        let tips: Vec<_> = buttons.iter().map(|(_, a)| a.help.as_ref().map(resolve).unwrap_or_default()).collect();
+        let tips: Vec<_> =
+            buttons.iter().map(|(node, _)| reason(availability(node)).or_else(|| help(node).map(resolve)).unwrap_or_default()).collect();
         let tips: Vec<_> = tips.iter().map(String::as_str).collect();
         let countdown = match lifetime {
             Lifetime::Timed { ms } => remaining(name).map(|left| (left, *ms as f64 / 1000.0)),
@@ -122,7 +129,9 @@ pub fn stack<'a>(
         } else {
             toast.clicked.and_then(|i| buttons.get(i).map(|b| b.0))
         };
-        if let Some(target) = clicked {
+        if let Some(target) = clicked
+            && [&module.root, node, target].into_iter().all(|n| *availability(n) == Availability::Enabled)
+        {
             post(sink, module, &target.id);
             activated = true;
         }

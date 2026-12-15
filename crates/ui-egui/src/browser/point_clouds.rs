@@ -12,9 +12,9 @@ use solidcraft_engine::view::POINT_CLOUDS_FOLDER;
 
 use super::{Actions, Row, Rows, Spec, is_open, node_row, rows_start_open, toggle, toggle_folder};
 use crate::SolveApp;
+use crate::context_menu::Row as MenuRow;
 use crate::context_menu::Target;
 use crate::ui_kit;
-use crate::ui_kit::Item;
 
 #[path = "point_cloud_tracks.rs"]
 pub(crate) mod point_cloud_tracks;
@@ -250,15 +250,15 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
 }
 
 /// The menu of a point cloud.
-pub fn items(app: &SolveApp, id: u64) -> Vec<Item> {
+pub fn items(app: &SolveApp, id: u64) -> Vec<MenuRow> {
     let visible = app.session.doc.point_clouds.iter().find(|c| c.id == id).is_some_and(|c| c.visible);
     vec![
-        Item::action("ui.editPointCloud", "Edit Point Cloud", "edit").with(json!({ "cloud": id })),
-        Item::action("scan.align", "Align Scan", "align").with(json!({ "cloud": id })),
-        Item::sep(),
-        Item::action("pointcloud.delete", "Delete", "delete").with(json!({ "cloud": id })),
-        Item::sep(),
-        Item::action("pointcloud.edit", "Show/Hide", "eye").key("V").with(json!({ "cloud": id, "visible": !visible })),
+        MenuRow::action("ui.editPointCloud", "Edit Point Cloud", "edit").with(json!({ "cloud": id })),
+        MenuRow::action("scan.align", "Align Scan", "align").with(json!({ "cloud": id })),
+        MenuRow::sep(),
+        MenuRow::action("pointcloud.delete", "Delete", "delete").with(json!({ "cloud": id })),
+        MenuRow::sep(),
+        MenuRow::action("pointcloud.edit", "Show/Hide", "eye").key("V").with(json!({ "cloud": id, "visible": !visible })),
     ]
 }
 

@@ -421,10 +421,11 @@ pub(crate) struct Screenshot {
     pub path: Option<String>,
 }
 
-/// `ui.menuPick {item}`.
+/// `ui.menuPick {item, instance?}` accepts a node ID, legacy ID or label.
 #[derive(Deserialize)]
 pub(crate) struct MenuPick {
     pub item: String,
+    pub instance: Option<crate::ui_intent::InstanceEpoch>,
 }
 
 /// `ui.rename {text?, commit?}`.

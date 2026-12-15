@@ -83,6 +83,7 @@ fn validate_nodes<'a>(
             continue;
         }
         check_id(id, module, &mut seen, &mut errors);
+        check_texts(id, node.hints.help.iter().chain(node.hints.availability.as_ref().and_then(disabled_reason)), &mut errors);
         match &node.kind {
             NodeKind::Group { label, .. } => {
                 check_texts(id, label, &mut errors);

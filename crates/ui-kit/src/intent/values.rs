@@ -64,7 +64,7 @@ impl Presenter<'_> {
             (ValueType::Bool, ValueData::Bool(on)) => {
                 let mut on = *on;
                 let r = crate::checkbox(ui, label, &mut on);
-                self.value_control(id, v, &r, label, Role::CheckBox);
+                self.value_control(node, &r, label, Role::CheckBox);
                 if r.changed() {
                     self.post(id, Act::Set(ValueData::Bool(on)), Phase::Commit);
                 }
@@ -74,7 +74,7 @@ impl Presenter<'_> {
                 let mut rgb = [*r, *g, *b];
                 let mut opacity = f64::from(*a) / 255.0;
                 let response = value_row(ui, widget_id(self.instance, id), label, |ui| crate::color_field_with_opacity(ui, &mut rgb, &mut opacity));
-                self.value_control(id, v, &response, label, Role::ColorWell);
+                self.value_control(node, &response, label, Role::ColorWell);
                 let rgba = [rgb[0], rgb[1], rgb[2], (opacity * 255.0).round() as u8];
                 if ValueData::Color(rgba) != v.value {
                     self.post(id, Act::Set(ValueData::Color(rgba)), Phase::Commit);
@@ -90,7 +90,7 @@ impl Presenter<'_> {
                             (crate::selection_field(ui, &picks.join(", "), crate::Selection { active: false, filled: !picks.is_empty() }), clear)
                         })
                         .inner;
-                    self.value_control(id, v, &r, label, Role::Button);
+                    self.value_control(node, &r, label, Role::Button);
                     if r.clicked() {
                         self.post(id, Act::Activate, Phase::Commit);
                     }
@@ -109,13 +109,13 @@ impl Presenter<'_> {
         }
     }
 
-    fn value_control(&mut self, id: &NodeId, v: &ValueNode, r: &Response, label: &str, role: Role) {
+    fn value_control(&mut self, node: &Node, r: &Response, label: &str, role: Role) {
         semantics(r, role, label);
-        self.control(id, r);
-        if let Some(help) = &v.help {
+        self.control(&node.id, r);
+        if let Some(help) = super::text::help(node) {
             r.clone().backing_on_hover_text(resolve(help));
         }
-        if let Some(why) = reason(&v.availability) {
+        if let Some(why) = reason(super::text::availability(node)) {
             r.clone().backing_on_disabled_hover_text(why);
         }
     }
@@ -152,7 +152,7 @@ impl Presenter<'_> {
             edit.focused = false;
             r.surrender_focus();
         }
-        self.value_control(&node.id, v, &r, title, Role::TextInput);
+        self.value_control(node, &r, title, Role::TextInput);
         if let Some(edit) = self.state.edits.get_mut(&node.id) {
             edit.focused = r.has_focus();
             edit.completion = (edit.focused && !escape && !lost && v.commit == CommitPolicy::OnSubmit).then(|| match &set {
@@ -214,7 +214,7 @@ impl Presenter<'_> {
         };
         let changed =
             r.changed() && *current != value && (r.has_focus() || r.dragged() || (r.contains_pointer() && ui.input(|i| i.pointer.any_released())));
-        self.value_control(&node.id, v, &r, title, Role::SpinButton);
+        self.value_control(node, &r, title, Role::SpinButton);
         self.number_change(ui, &node.id, &r, value, changed, v);
         if r.has_focus() {
             ui.memory_mut(|m| m.request_focus(id));
@@ -265,7 +265,7 @@ impl Presenter<'_> {
             _ => return false,
         };
         let edited = r.changed() && *current != changed;
-        self.value_control(&node.id, v, &r, title, Role::Slider);
+        self.value_control(node, &r, title, Role::Slider);
         self.number_change(ui, &node.id, &r, changed, edited, v);
         true
     }

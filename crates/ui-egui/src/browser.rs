@@ -370,8 +370,7 @@ use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::{BrowserEntry, Document, FeatureKind};
 
 use crate::browser_search::Placed;
-use crate::context_menu::{Target, isolate_bodies_item};
-use crate::ui_kit::Item;
+use crate::context_menu::{Row as MenuRow, Target, isolate_bodies_item};
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
@@ -881,8 +880,8 @@ pub(crate) fn scope_shows(app: &SolveApp, scope: &str, component: u64) -> bool {
 
 /// Paste on a Bodies or Sketches folder or group: copied (or cut) bodies, or copied sketches and
 /// features, go into its component (that placement), and into the group.
-fn paste_item(app: &SolveApp, component: u64, scope: &str, folder: &str, group: Option<ObjectId>) -> Item {
-    let mut item = Item::action("ui.paste", "Paste", "paste")
+fn paste_item(app: &SolveApp, component: u64, scope: &str, folder: &str, group: Option<ObjectId>) -> MenuRow {
+    let mut item = MenuRow::action("ui.paste", "Paste", "paste")
         .key(&crate::ui_kit::chord_label("Ctrl+V"))
         .with(json!({ "component": component, "path": scope_path(scope), "group": group, "folder": folder }));
     item.enabled = if folder == "sketches" { crate::edit_clipboard::pasting_features(app) } else { crate::edit_clipboard::pasting_bodies(app) };
@@ -890,7 +889,7 @@ fn paste_item(app: &SolveApp, component: u64, scope: &str, folder: &str, group: 
 }
 
 /// The menu of a group row.
-pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<Item> {
+pub(crate) fn group_menu_rows(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<MenuRow> {
     let Some(g) = find_group(app, id) else { return Vec::new() };
     let mut v = Vec::new();
     // Paste beside Rename, as the clipboard sits beside Delete and Rename in every menu.
@@ -900,16 +899,16 @@ pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<Item> {
     // A group inside this one, unless it is already as deep as groups go.
     if app.session.doc.group_level(id) < solidcraft_engine::doc::MAX_GROUP_NESTING {
         v.push(
-            Item::action("ui.newGroup", "New Group", "folder")
+            MenuRow::action("ui.newGroup", "New Group", "folder")
                 .with(json!({ "component": g.component, "folder": g.folder, "parent": id, "path": scope_path(scope) })),
         );
     }
     v.extend([
-        Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "group": id })),
-        Item::action("ui.ungroup", "Ungroup", "folder").with(json!({ "group": id })),
-        Item::sep(),
+        MenuRow::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "group": id })),
+        MenuRow::action("ui.ungroup", "Ungroup", "folder").with(json!({ "group": id })),
+        MenuRow::sep(),
         // The group itself: its items keep their own state.
-        Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/g{id}") })),
+        MenuRow::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/g{id}") })),
     ]);
     // One index of the design's names serves both the label and Isolate below.
     let path = scope_path(scope);
@@ -919,33 +918,33 @@ pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<Item> {
     // Everything in the group at once; Alt-click on the group's eye does the same (#26012).
     let label =
         if group_contents_shown_placed(app, id, scope, placed) { tr!("browser.group_contents_hide") } else { tr!("browser.group_contents_show") };
-    let mut contents = Item::action("ui.groupContentsVisible", label, "eye").with(json!({ "group": id, "scope": scope }));
+    let mut contents = MenuRow::action("ui.groupContentsVisible", label, "eye").with(json!({ "group": id, "scope": scope }));
     contents.tip = Some(tr!("browser.group_contents_tip").into());
     v.push(contents);
     if g.folder == "bodies" {
         v.push(isolate_bodies_item(app, &group_bodies(app, &state, id, placed)));
     }
     let fold_params = if path.is_empty() { json!({ "group": id }) } else { json!({ "path": path, "group": id }) };
-    v.push(Item::sep());
-    v.push(Item::action("browser.expand_all", tr!("ui.browser_expand_below"), "folder").with(fold_params.clone()));
-    v.push(Item::action("browser.collapse_all", tr!("ui.browser_collapse_below"), "folder").with(fold_params));
+    v.push(MenuRow::sep());
+    v.push(MenuRow::action("browser.expand_all", tr!("ui.browser_expand_below"), "folder").with(fold_params.clone()));
+    v.push(MenuRow::action("browser.collapse_all", tr!("ui.browser_collapse_below"), "folder").with(fold_params));
     v
 }
 
 /// Move Sketches to Their Parts (`component.move_sketches.to_parts`) for `sketches` (ids). They
 /// go as numbers: a string is a name first, and a sketch may be named like another one's id.
-pub(crate) fn sketches_to_parts_item(sketches: Vec<String>) -> Item {
+pub(crate) fn sketches_to_parts_item(sketches: Vec<String>) -> MenuRow {
     let ids: Vec<u64> = sketches.iter().filter_map(|k| k.parse().ok()).collect();
-    Item::action("component.move_sketches.to_parts", "Move Sketches to Their Parts", "move").with(json!({ "sketches": ids }))
+    MenuRow::action("component.move_sketches.to_parts", "Move Sketches to Their Parts", "move").with(json!({ "sketches": ids }))
 }
 
 /// The menu of a folder row (Bodies, Sketches, Construction).
-pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -> Vec<Item> {
+pub(crate) fn folder_menu_rows(app: &SolveApp, component: u64, folder: &str, scope: &str) -> Vec<MenuRow> {
     if folder == "annotations" {
-        return crate::model_annotations::folder_items(app, component);
+        return crate::model_annotations::folder_items(app, component).into_iter().map(crate::context_menu::Row::from).collect();
     }
     if folder == "origin" {
-        return vec![Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({"key":format!("{scope}/origin")}))];
+        return vec![MenuRow::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({"key":format!("{scope}/origin")}))];
     }
     let sel: Vec<String> = selected_keys(app, component, folder);
     let all = entries(app, component, folder);
@@ -953,7 +952,7 @@ pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -
     if folder == "bodies" {
         let bodies: Vec<String> = all.iter().map(|e| e.key.clone()).collect();
         v.push(paste_item(app, component, scope, folder, None));
-        v.push(Item::action("component.from_bodies", "Create Components from Bodies", "component").with(json!({ "bodies": bodies })));
+        v.push(MenuRow::action("component.from_bodies", "Create Components from Bodies", "component").with(json!({ "bodies": bodies })));
     }
     if folder == "sketches" {
         v.push(paste_item(app, component, scope, folder, None));
@@ -964,36 +963,36 @@ pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -
         }
     }
     let path = scope_path(scope);
-    v.push(Item::action("ui.newGroup", "New Group", "folder").with(json!({ "component": component, "folder": folder, "path": path })));
+    v.push(MenuRow::action("ui.newGroup", "New Group", "folder").with(json!({ "component": component, "folder": folder, "path": path })));
     if sel.len() > 1 {
         v.push(
-            Item::action("ui.groupSelected", "Group Selected", "folder")
+            MenuRow::action("ui.groupSelected", "Group Selected", "folder")
                 .with(json!({ "component": component, "folder": folder, "items": sel, "path": path })),
         );
     }
-    v.push(Item::sep());
-    v.push(Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/{folder}") })));
+    v.push(MenuRow::sep());
+    v.push(MenuRow::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/{folder}") })));
     if folder == "bodies" {
         // Every body in the folder at once; Alt-click on the folder's eye does the same (#29120).
         let label = if bodies_folder_shown(app, component, scope) { tr!("browser.bodies_hide_all") } else { tr!("browser.bodies_show_all") };
-        let mut contents = Item::action("ui.bodiesFolderVisible", label, "eye").with(json!({ "component": component, "scope": scope }));
+        let mut contents = MenuRow::action("ui.bodiesFolderVisible", label, "eye").with(json!({ "component": component, "scope": scope }));
         contents.tip = Some(tr!("browser.bodies_all_tip").into());
         v.push(contents);
     }
     if folder == "sketches" {
         // Every sketch in the folder at once; Alt-click on the folder's eye does the same (#29117).
         let label = if sketches_folder_shown(app, component, scope) { tr!("browser.sketches_hide_all") } else { tr!("browser.sketches_show_all") };
-        let mut contents = Item::action("ui.sketchesFolderVisible", label, "eye").with(json!({ "component": component, "scope": scope }));
+        let mut contents = MenuRow::action("ui.sketchesFolderVisible", label, "eye").with(json!({ "component": component, "scope": scope }));
         contents.tip = Some(tr!("browser.sketches_all_tip").into());
         v.push(contents);
     }
-    v.push(Item::action("ui.showAll", "Show All", "eye"));
+    v.push(MenuRow::action("ui.showAll", "Show All", "eye"));
     if matches!(folder, "bodies" | "sketches" | "construction") {
         let fold_params =
             if path.is_empty() { json!({ "component": component, "folder": folder }) } else { json!({ "path": path, "folder": folder }) };
-        v.push(Item::sep());
-        v.push(Item::action("browser.expand_all", tr!("ui.browser_expand_below"), "folder").with(fold_params.clone()));
-        v.push(Item::action("browser.collapse_all", tr!("ui.browser_collapse_below"), "folder").with(fold_params));
+        v.push(MenuRow::sep());
+        v.push(MenuRow::action("browser.expand_all", tr!("ui.browser_expand_below"), "folder").with(fold_params.clone()));
+        v.push(MenuRow::action("browser.collapse_all", tr!("ui.browser_collapse_below"), "folder").with(fold_params));
     }
     v
 }
@@ -1001,7 +1000,7 @@ pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -
 /// A component's or placement's menu, while its Bodies folder is folded away (#4217), takes the
 /// folder's items it lacks: Create Components from Bodies and Group Selected (New Group and Show
 /// All are on every component's menu).
-pub fn folded_folder_items(app: &SolveApp, target: &Target) -> Vec<Item> {
+pub(crate) fn folded_folder_items(app: &SolveApp, target: &Target) -> Vec<MenuRow> {
     let (comp, scope) = match target {
         Target::Component { id } => (*id, format!("c{id}")),
         Target::Occurrence { path } => match app.session.occurrence_placement(path) {
@@ -1015,26 +1014,27 @@ pub fn folded_folder_items(app: &SolveApp, target: &Target) -> Vec<Item> {
         return Vec::new();
     }
     // Components from a component's only body would just nest it one level deeper.
-    let items: Vec<_> = folder_items(app, comp, "bodies", &scope)
+    let items: Vec<_> = folder_menu_rows(app, comp, "bodies", &scope)
         .into_iter()
         .filter(|i| i.id == "ui.groupSelected" || (i.id == "component.from_bodies" && count > 1))
         .collect();
     if items.is_empty() {
         return items;
     }
-    std::iter::once(Item::sep()).chain(items).collect()
+    std::iter::once(MenuRow::sep()).chain(items).collect()
 }
 
 /// The menu of the Origin folder.
-pub fn origin_items(app: &SolveApp) -> Vec<Item> {
+pub(crate) fn origin_menu_rows(app: &SolveApp) -> Vec<MenuRow> {
     let planes = ["XY", "XZ", "YZ"].iter().all(|p| !app.session.visibility.hidden_origin.iter().any(|h| h == p));
     let axes = ["X", "Y", "Z"].iter().all(|p| !app.session.visibility.hidden_origin.iter().any(|h| h == p));
     vec![
-        Item::action("ui.origin", "Show/Hide", "eye").key("V"),
-        Item::action("ui.originAll", "Show All", "eye"),
-        Item::action("ui.originPart", if planes { "Hide Planes" } else { "Show Planes" }, "plane")
+        MenuRow::action("ui.origin", "Show/Hide", "eye").key("V"),
+        MenuRow::action("ui.originAll", "Show All", "eye"),
+        MenuRow::action("ui.originPart", if planes { "Hide Planes" } else { "Show Planes" }, "plane")
             .with(json!({ "keys": ["XY", "XZ", "YZ"], "show": !planes })),
-        Item::action("ui.originPart", if axes { "Hide Axes" } else { "Show Axes" }, "axis").with(json!({ "keys": ["X", "Y", "Z"], "show": !axes })),
+        MenuRow::action("ui.originPart", if axes { "Hide Axes" } else { "Show Axes" }, "axis")
+            .with(json!({ "keys": ["X", "Y", "Z"], "show": !axes })),
     ]
 }
 
@@ -3216,16 +3216,14 @@ pub fn selection_savable(app: &SolveApp, target: &Target) -> bool {
 }
 
 /// The menu of a named selection.
-pub fn named_selection_items(app: &SolveApp, name: &str) -> Vec<Item> {
+pub(crate) fn named_selection_menu_rows(app: &SolveApp, name: &str) -> Vec<MenuRow> {
     let something = selection_savable(app, &Target::Viewport);
     vec![
-        Item::action("named_selection.apply", solidcraft_ui_text::tr("ui.named_selection_select"), "select").with(json!({ "selection": name })),
-        Item::action("named_selection.update", solidcraft_ui_text::tr("ui.named_selection_update"), "refresh")
-            .with(json!({ "selection": name }))
-            .on_if(something),
-        Item::sep(),
-        Item::action("ui.rename", "Rename", "rename").with(json!({ "selection": name })),
-        Item::action("named_selection.delete", "Delete", "delete").with(json!({ "selection": name })),
+        MenuRow::action("named_selection.apply", tr!("ui.named_selection_select"), "select").with(json!({ "selection": name })),
+        MenuRow::action("named_selection.update", tr!("ui.named_selection_update"), "refresh").with(json!({ "selection": name })).on(something),
+        MenuRow::sep(),
+        MenuRow::action("ui.rename", "Rename", "rename").with(json!({ "selection": name })),
+        MenuRow::action("named_selection.delete", "Delete", "delete").with(json!({ "selection": name })),
     ]
 }
 
@@ -3262,14 +3260,14 @@ pub fn save_view(app: &mut SolveApp, name: Option<&str>) -> Option<String> {
 }
 
 /// The menu of a named view.
-pub fn view_items(app: &SolveApp, name: &str) -> Vec<Item> {
+pub(crate) fn view_menu_rows(app: &SolveApp, name: &str) -> Vec<MenuRow> {
     let saved = app.session.doc.named_views.iter().any(|v| v.name == name);
     vec![
-        Item::action("ui.restoreView", "Restore", "home").with(json!({ "view": name })),
-        Item::action("ui.updateView", "Update to Current View", "perspective").with(json!({ "view": name })).on_if(saved),
-        Item::sep(),
-        Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "view": name })).on_if(saved),
-        Item::action("view.delete", "Delete", "delete").with(json!({ "view": name })).on_if(saved),
+        MenuRow::action("ui.restoreView", "Restore", "home").with(json!({ "view": name })),
+        MenuRow::action("ui.updateView", "Update to Current View", "perspective").with(json!({ "view": name })).on(saved),
+        MenuRow::sep(),
+        MenuRow::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "view": name })).on(saved),
+        MenuRow::action("view.delete", "Delete", "delete").with(json!({ "view": name })).on(saved),
     ]
 }
 
@@ -3408,15 +3406,15 @@ pub fn save_section_plane(app: &mut SolveApp, plane: u64) -> Option<String> {
 }
 
 /// The menu of a saved section's row.
-pub fn saved_section_items(app: &SolveApp, name: &str) -> Vec<Item> {
+pub(crate) fn saved_section_menu_rows(app: &SolveApp, name: &str) -> Vec<MenuRow> {
     let shown = saved_section_shown(app, name);
     vec![
-        Item::action("ui.editSavedSection", "Edit Section Analysis", "section").with(json!({ "section": name })),
-        Item::sep(),
-        Item::action("ui.rename", "Rename", "rename").with(json!({ "section": name })),
-        Item::action("ui.deleteSavedSection", "Delete", "delete").with(json!({ "section": name })),
-        Item::sep(),
-        Item::action("ui.savedSectionVisible", "Show/Hide", "eye").key("V").with(json!({ "section": name, "visible": !shown })),
+        MenuRow::action("ui.editSavedSection", "Edit Section Analysis", "section").with(json!({ "section": name })),
+        MenuRow::sep(),
+        MenuRow::action("ui.rename", "Rename", "rename").with(json!({ "section": name })),
+        MenuRow::action("ui.deleteSavedSection", "Delete", "delete").with(json!({ "section": name })),
+        MenuRow::sep(),
+        MenuRow::action("ui.savedSectionVisible", "Show/Hide", "eye").key("V").with(json!({ "section": name, "visible": !shown })),
     ]
 }
 
@@ -3443,26 +3441,26 @@ pub fn set_analysis_shown(app: &mut SolveApp, shown: bool) {
 }
 
 /// The Analysis folder's menu: its eye, and turning the whole section off, hidden planes too.
-pub fn analysis_items(app: &SolveApp) -> Vec<Item> {
+pub(crate) fn analysis_menu_rows(app: &SolveApp) -> Vec<MenuRow> {
     let any = !app.session.section.is_empty() || !app.session.section_hidden.is_empty();
     vec![
-        Item::action("ui.analysisVisible", "Show/Hide", "eye").on_if(any),
-        Item::sep(),
-        Item::action("ui.unsection", "Turn Off Section View", "section").on_if(any),
+        MenuRow::action("ui.analysisVisible", "Show/Hide", "eye").on(any),
+        MenuRow::sep(),
+        MenuRow::action("ui.unsection", "Turn Off Section View", "section").on(any),
     ]
 }
 
 /// The menu of a section plane's row.
-pub fn section_items(app: &SolveApp, plane: u64) -> Vec<Item> {
+pub(crate) fn section_menu_rows(app: &SolveApp, plane: u64) -> Vec<MenuRow> {
     let cutting = app.session.section.iter().any(|c| c.id == plane);
     let visible = section_plane_shown(app, plane, cutting);
     vec![
-        Item::action("ui.editSection", "Edit Section Analysis", "section").with(json!({ "plane": plane })),
-        Item::action("ui.saveSection", "Save", "section").with(json!({ "plane": plane })),
-        Item::sep(),
-        Item::action("ui.removeSectionPlane", "Delete", "delete").with(json!({ "plane": plane })),
-        Item::sep(),
-        Item::action("ui.sectionVisible", "Show/Hide", "eye").key("V").with(json!({ "plane": plane, "visible": !visible })),
+        MenuRow::action("ui.editSection", "Edit Section Analysis", "section").with(json!({ "plane": plane })),
+        MenuRow::action("ui.saveSection", "Save", "section").with(json!({ "plane": plane })),
+        MenuRow::sep(),
+        MenuRow::action("ui.removeSectionPlane", "Delete", "delete").with(json!({ "plane": plane })),
+        MenuRow::sep(),
+        MenuRow::action("ui.sectionVisible", "Show/Hide", "eye").key("V").with(json!({ "plane": plane, "visible": !visible })),
     ]
 }
 
@@ -3563,12 +3561,12 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
 }
 
 /// The menu of a point cloud.
-pub fn point_cloud_items(app: &SolveApp, id: u64) -> Vec<Item> {
+pub(crate) fn point_cloud_menu_rows(app: &SolveApp, id: u64) -> Vec<MenuRow> {
     point_clouds::items(app, id)
 }
 
 /// The menu of a canvas.
-pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
+pub(crate) fn canvas_menu_rows(app: &SolveApp, id: u64) -> Vec<MenuRow> {
     let canvas = app.session.doc.canvases.iter().find(|c| c.id == id);
     // A locked canvas (#12310) is not moved, calibrated or deleted until it is unlocked.
     let locked = canvas.is_some_and(|c| c.locked);
@@ -3590,18 +3588,18 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let (show, lock) = (!set.iter().any(|c| c.visible), !set.iter().all(|c| c.locked));
     let set: Vec<u64> = set.iter().map(|c| c.id).collect();
     vec![
-        Item::action("ui.editCanvas", "Edit Canvas", "canvas").with(json!({ "canvas": id })).off_because(why.clone()),
-        Item::action("ui.calibrateCanvas", "Calibrate", "measure").with(json!({ "canvas": id })).off_because(placed.clone()),
-        Item::action("ui.straightenCanvas", "Straighten", "canvas").with(json!({ "canvas": id })).off_because(placed.clone()),
-        Item::action("canvas.frame_sketch", "Frame Sketch", "canvas").with(json!({ "canvas": id })).off_because(placed),
-        Item::action("canvas.to_sketch", "Canvas to Sketch", "canvas").with(json!({ "canvas": id })),
-        Item::action("ui.traceCanvasRegion", "Trace Region...", "canvas").with(json!({ "canvas": id })),
-        Item::sep(),
-        Item::action("ui.delete", "Delete", "delete").with(json!({ "canvases": doomed })).off_because(why.filter(|_| doomed.is_empty())),
-        Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "canvas": id })),
-        Item::action("ui.canvasLocked", if lock { "Lock" } else { "Unlock" }, "ground").with(json!({ "canvases": set, "locked": lock })),
-        Item::sep(),
-        Item::action("ui.canvasVisible", "Show/Hide", "eye").key("V").with(json!({ "canvases": set, "visible": show })),
+        MenuRow::action("ui.editCanvas", "Edit Canvas", "canvas").with(json!({ "canvas": id })).off_because(why.clone()),
+        MenuRow::action("ui.calibrateCanvas", "Calibrate", "measure").with(json!({ "canvas": id })).off_because(placed.clone()),
+        MenuRow::action("ui.straightenCanvas", "Straighten", "canvas").with(json!({ "canvas": id })).off_because(placed.clone()),
+        MenuRow::action("canvas.frame_sketch", "Frame Sketch", "canvas").with(json!({ "canvas": id })).off_because(placed),
+        MenuRow::action("canvas.to_sketch", "Canvas to Sketch", "canvas").with(json!({ "canvas": id })),
+        MenuRow::action("ui.traceCanvasRegion", "Trace Region...", "canvas").with(json!({ "canvas": id })),
+        MenuRow::sep(),
+        MenuRow::action("ui.delete", "Delete", "delete").with(json!({ "canvases": doomed })).off_because(why.filter(|_| doomed.is_empty())),
+        MenuRow::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "canvas": id })),
+        MenuRow::action("ui.canvasLocked", if lock { "Lock" } else { "Unlock" }, "ground").with(json!({ "canvases": set, "locked": lock })),
+        MenuRow::sep(),
+        MenuRow::action("ui.canvasVisible", "Show/Hide", "eye").key("V").with(json!({ "canvases": set, "visible": show })),
     ]
 }
 
@@ -5094,3 +5092,18 @@ mod card_tests;
 #[cfg(test)]
 #[path = "browser_placement_paint_tests.rs"]
 mod placement_paint_tests;
+
+#[cfg(test)]
+pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<crate::ui_kit::Item> {
+    crate::context_menu::project(group_menu_rows(app, id, scope))
+}
+
+#[cfg(test)]
+pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -> Vec<crate::ui_kit::Item> {
+    crate::context_menu::project(folder_menu_rows(app, component, folder, scope))
+}
+
+#[cfg(test)]
+pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<crate::ui_kit::Item> {
+    crate::context_menu::project(canvas_menu_rows(app, id))
+}

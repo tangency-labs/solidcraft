@@ -34,7 +34,7 @@
 //!   `{}` observes the current host, probe and Session without ticking or model commands
 //! - `ui.menu {x?, y?, target?, close?}`: open a context menu at a point (the viewport's marking
 //!   menu, or a browser menu with `target: {type: body|sketch|component, …}`); without a point,
-//!   the open menu and its items. `ui.menuPick {item}` runs an item by id or label;
+//!   the open menu and its items. `ui.menuPick {item, instance?}` runs an item by node, legacy id or label.
 //!   `ui.rename {text?, commit?}` finishes the rename box
 //! - `ui.window {action: minimize|maximize|restore|toggle|close}`: what the title bar's buttons do
 //! - `ui.confirm {accept?}`: the Delete confirmation (without `accept`: what it lists)
@@ -1398,7 +1398,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         "assistant.reset" => with(p, |q| wrap(crate::agent_chat::bridge::reset(app, q))),
         "ui.help" => with(p, |q| ui_help(app, ctx, q)),
         "ui.selectOther" => wrap(crate::select_other::control(app, p)),
-        "ui.menuPick" => with(p, |q: params::MenuPick| wrap(crate::context_menu::pick(app, &q.item))),
+        "ui.menuPick" => with(p, |q: params::MenuPick| wrap(crate::context_menu::pick_instance(app, &q.item, q.instance.as_ref()))),
         "ui.rename" => with(p, |q: params::Rename| match crate::context_menu::finish_rename(app, q.text.as_deref(), q.commit) {
             Ok(()) => ok(json!({"done": true})),
             Err(e) => err(e),

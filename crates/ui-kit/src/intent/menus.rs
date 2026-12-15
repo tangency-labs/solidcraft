@@ -1,5 +1,5 @@
 use super::intent::*;
-use super::text::{availability, label, reason, resolve};
+use super::text::{availability, help, label, reason, resolve};
 use super::{Presenter, widget_id};
 use crate::{GridPin, Item, Menu, MenuAnchor};
 use egui::Ui;
@@ -23,11 +23,14 @@ impl<'a> Entries<'a> {
                 item.checked = a.checked;
                 item.selected = a.pressed;
                 item.shortcut = a.shortcut.clone().unwrap_or_default();
-                item.tip = a.help.as_ref().map(resolve);
                 item
             }
             NodeKind::Menu { children, icon, .. } => {
-                Item::submenu(id, &title, icon.as_ref().map_or("", |i| &i.0), children.iter().filter_map(|n| self.item(n)).collect())
+                let mut row = Item::submenu(id, &title, icon.as_ref().map_or("", |i| &i.0), children.iter().filter_map(|n| self.item(n)).collect());
+                if node.hints.availability.is_some() {
+                    row.enabled = *availability(node) == Availability::Enabled;
+                }
+                row
             }
             NodeKind::Group { children, .. } | NodeKind::ActionSet { children, .. } => {
                 Item::submenu(id, &title, "", children.iter().filter_map(|n| self.item(n)).collect())
@@ -44,6 +47,7 @@ impl<'a> Entries<'a> {
             }
             _ => Item::action(id, &title, ""),
         };
+        item.tip = help(node).map(resolve);
         item.widget_id = Some(widget_id(self.instance, &node.id));
         self.nodes.insert(id.to_owned(), node);
         Some(item.off_because(reason(availability(node))).alias(&format!("intent:{id}")))
@@ -114,5 +118,29 @@ impl Presenter<'_> {
         if output.close {
             self.state.open_menus.remove(&owner.id);
         }
+    }
+}
+
+// Context popups, marking menus and embedded menu buttons use the same node conversion.
+// The callback restores legacy routing handles after the presenter has resolved each node.
+impl Menu {
+    pub fn intent_rows(instance: &InstanceEpoch, menu: &Node, mut decorate: impl FnMut(&Node, &mut Item)) -> Vec<Item> {
+        let NodeKind::Menu { children, .. } = &menu.kind else { return Vec::new() };
+        let mut entries = Entries { instance, nodes: Default::default() };
+        fn bind(entries: &Entries<'_>, item: &mut Item, decorate: &mut impl FnMut(&Node, &mut Item)) {
+            for child in &mut item.children {
+                bind(entries, child, decorate);
+            }
+            if let Some(node) = entries.nodes.get(&item.id) {
+                item.activation =
+                    Some(std::sync::Arc::new(crate::menu::MenuActivation { node: node.id.clone(), instance: entries.instance.clone() }));
+                decorate(node, item);
+            }
+        }
+        let mut items: Vec<_> = children.iter().filter_map(|node| entries.item(node)).collect();
+        for item in &mut items {
+            bind(&entries, item, &mut decorate);
+        }
+        items
     }
 }

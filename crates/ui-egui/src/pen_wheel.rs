@@ -54,6 +54,7 @@ pub(crate) fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::He
     if app.viewport.context_menu == Some(at) && app.menu.target == crate::context_menu::Target::Viewport {
         app.menu.wheel = Some(Wheel { flick });
         app.menu.radial = false;
+        crate::context_menu::capture(app, at);
     }
 }
 
@@ -186,8 +187,8 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[It
                 return None;
             }
             Menu::dismiss(ctx, id);
-            crate::context_menu::close(app);
             if let Some(command) = app.preferences.pen_wheel_slots.get(k).cloned().flatten() {
+                crate::context_menu::close(app);
                 app.start(&command);
                 return None;
             }
