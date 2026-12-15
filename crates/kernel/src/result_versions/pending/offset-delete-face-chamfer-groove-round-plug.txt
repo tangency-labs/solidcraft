@@ -1,0 +1,1 @@
+offset: Delete Face of a chamfer left as a groove round a plug in a hole or notch fills the groove where it was refused (#32604)

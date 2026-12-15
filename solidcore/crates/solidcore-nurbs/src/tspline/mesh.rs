@@ -9,7 +9,8 @@
 //! corners), and at least one edge on every index line. A *vertex* is a point on both a column
 //! edge and a row edge; every vertex carries a control point.
 
-use crate::bspline::{Dir, SplineError, SplineResult, check_knots, invalid};
+use super::{invalid, Dir, SplineError, SplineResult};
+use crate::parameter_line::check_knots;
 
 /// Most index lines in either direction.
 pub const MAX_INDEX_LINES: usize = 1 << 12;
@@ -53,15 +54,26 @@ impl Grid {
                 return invalid("a T-mesh needs at least two index lines each way");
             }
             if k.len() > MAX_INDEX_LINES {
-                return Err(SplineError::TooLarge(format!("{} index lines (at most {MAX_INDEX_LINES})", k.len())));
+                return Err(SplineError::TooLarge(format!(
+                    "{} index lines (at most {MAX_INDEX_LINES})",
+                    k.len()
+                )));
             }
             check_knots(k)?;
         }
         if s.len() * t.len() > MAX_GRID_POINTS {
-            return Err(SplineError::TooLarge(format!("{} grid points (at most {MAX_GRID_POINTS})", s.len() * t.len())));
+            return Err(SplineError::TooLarge(format!(
+                "{} grid points (at most {MAX_GRID_POINTS})",
+                s.len() * t.len()
+            )));
         }
         let (ns, nt) = (s.len(), t.len());
-        Ok(Grid { h: vec![false; (ns - 1) * nt], v: vec![false; ns * (nt - 1)], s, t })
+        Ok(Grid {
+            h: vec![false; (ns - 1) * nt],
+            v: vec![false; ns * (nt - 1)],
+            s,
+            t,
+        })
     }
 
     pub(crate) fn ns(&self) -> usize {
@@ -73,26 +85,36 @@ impl Grid {
 
     /// Row edge from `(i, j)` to `(i+1, j)`.
     pub(crate) fn h(&self, i: usize, j: usize) -> bool {
-        i + 1 < self.ns() && self.h.get(j * (self.ns() - 1) + i).copied().unwrap_or(false)
+        i + 1 < self.ns()
+            && self
+                .h
+                .get(j * (self.ns() - 1) + i)
+                .copied()
+                .unwrap_or(false)
     }
     /// Column edge from `(i, j)` to `(i, j+1)`.
     pub(crate) fn v(&self, i: usize, j: usize) -> bool {
-        j + 1 < self.nt() && self.v.get(i * (self.nt() - 1) + j).copied().unwrap_or(false)
+        j + 1 < self.nt()
+            && self
+                .v
+                .get(i * (self.nt() - 1) + j)
+                .copied()
+                .unwrap_or(false)
     }
     pub(crate) fn set_h(&mut self, i: usize, j: usize) {
         let ns = self.ns();
-        if i + 1 < ns
-            && let Some(e) = self.h.get_mut(j * (ns - 1) + i)
-        {
-            *e = true;
+        if i + 1 < ns {
+            if let Some(e) = self.h.get_mut(j * (ns - 1) + i) {
+                *e = true;
+            }
         }
     }
     pub(crate) fn set_v(&mut self, i: usize, j: usize) {
         let nt = self.nt();
-        if j + 1 < nt
-            && let Some(e) = self.v.get_mut(i * (nt - 1) + j)
-        {
-            *e = true;
+        if j + 1 < nt {
+            if let Some(e) = self.v.get_mut(i * (nt - 1) + j) {
+                *e = true;
+            }
         }
     }
 
@@ -109,7 +131,14 @@ impl Grid {
     /// blending function are read off rays cast from its anchor). Along s it crosses columns
     /// carrying an edge at row `j`; along t, rows carrying an edge at column `i`. Nearest
     /// first; a ray that leaves the mesh repeats the boundary line (clamped ends).
-    pub(crate) fn ray(&self, i: usize, j: usize, dir: Dir, forward: bool, count: usize) -> Vec<usize> {
+    pub(crate) fn ray(
+        &self,
+        i: usize,
+        j: usize,
+        dir: Dir,
+        forward: bool,
+        count: usize,
+    ) -> Vec<usize> {
         let (start, last) = dir.pick((i, self.ns() - 1), (j, self.nt() - 1));
         let hit = |x: usize| match dir {
             Dir::S => self.on_column(x, j),
@@ -118,7 +147,11 @@ impl Grid {
         let mut out = Vec::with_capacity(count);
         let mut x = start;
         while out.len() < count {
-            let next = if forward { (x < last).then(|| x + 1) } else { x.checked_sub(1) };
+            let next = if forward {
+                (x < last).then(|| x + 1)
+            } else {
+                x.checked_sub(1)
+            };
             match next {
                 Some(n) => {
                     x = n;
@@ -148,16 +181,24 @@ impl Grid {
     /// The face containing the unit cell whose lower-left corner is `(ci, cj)`.
     pub(crate) fn face_of_cell(&self, ci: usize, cj: usize) -> IndexRect {
         let i0 = (0..=ci).rev().find(|&x| self.v(x, cj)).unwrap_or(0);
-        let i1 = (ci + 1..self.ns()).find(|&x| self.v(x, cj)).unwrap_or(self.ns() - 1);
+        let i1 = (ci + 1..self.ns())
+            .find(|&x| self.v(x, cj))
+            .unwrap_or_else(|| self.ns() - 1);
         let j0 = (0..=cj).rev().find(|&y| self.h(ci, y)).unwrap_or(0);
-        let j1 = (cj + 1..self.nt()).find(|&y| self.h(ci, y)).unwrap_or(self.nt() - 1);
+        let j1 = (cj + 1..self.nt())
+            .find(|&y| self.h(ci, y))
+            .unwrap_or_else(|| self.nt() - 1);
         IndexRect { i0, i1, j0, j1 }
     }
 
     /// Split a face with a full-height column edge at `x` so that the point `(x, y)` lies on
     /// a column edge (the face above the point, or below it on the top row).
     pub(crate) fn split_column_at(&mut self, x: usize, y: usize) {
-        let cj = if y + 1 < self.nt() { y } else { y.saturating_sub(1) };
+        let cj = if y + 1 < self.nt() {
+            y
+        } else {
+            y.saturating_sub(1)
+        };
         let f = self.face_of_cell(x.min(self.ns() - 2), cj);
         for j in f.j0..f.j1 {
             self.set_v(x, j);
@@ -166,7 +207,11 @@ impl Grid {
     /// Split a face with a full-width row edge at `y` so that `(x, y)` lies on a row edge (the
     /// face to the right of the point, or to its left on the last column).
     pub(crate) fn split_row_at(&mut self, x: usize, y: usize) {
-        let ci = if x + 1 < self.ns() { x } else { x.saturating_sub(1) };
+        let ci = if x + 1 < self.ns() {
+            x
+        } else {
+            x.saturating_sub(1)
+        };
         let f = self.face_of_cell(ci, y.min(self.nt() - 2));
         for i in f.i0..f.i1 {
             self.set_h(i, y);
@@ -178,7 +223,9 @@ impl Grid {
     pub(crate) fn insert_column(&mut self, at: usize, value: f64) -> SplineResult<()> {
         let (ns, nt) = (self.ns(), self.nt());
         if at == 0 || at >= ns || ns + 1 > MAX_INDEX_LINES || (ns + 1) * nt > MAX_GRID_POINTS {
-            return Err(SplineError::TooLarge("refinement needs too many index lines".into()));
+            return Err(SplineError::TooLarge(
+                "refinement needs too many index lines".into(),
+            ));
         }
         let mut h = Vec::with_capacity(ns * nt);
         for j in 0..nt {
@@ -213,7 +260,12 @@ impl Grid {
     /// The grid transposed (s ↔ t), so row operations can reuse column code.
     pub(crate) fn transposed(&self) -> Grid {
         let (ns, nt) = (self.ns(), self.nt());
-        let mut g = Grid { s: self.t.clone(), t: self.s.clone(), h: vec![false; (nt - 1) * ns], v: vec![false; nt * (ns - 1)] };
+        let mut g = Grid {
+            s: self.t.clone(),
+            t: self.s.clone(),
+            h: vec![false; (nt - 1) * ns],
+            v: vec![false; nt * (ns - 1)],
+        };
         for i in 0..ns {
             for j in 0..nt {
                 if self.h(i, j) {
@@ -242,8 +294,16 @@ impl TMesh {
     pub fn tensor(s: Vec<f64>, t: Vec<f64>) -> SplineResult<TMesh> {
         let (ns, nt) = (s.len(), t.len());
         let segs: Vec<Segment> = (0..ns)
-            .map(|i| Segment::Column { i, j0: 0, j1: nt.saturating_sub(1) })
-            .chain((0..nt).map(|j| Segment::Row { j, i0: 0, i1: ns.saturating_sub(1) }))
+            .map(|i| Segment::Column {
+                i,
+                j0: 0,
+                j1: nt.saturating_sub(1),
+            })
+            .chain((0..nt).map(|j| Segment::Row {
+                j,
+                i0: 0,
+                i1: ns.saturating_sub(1),
+            }))
             .collect();
         TMesh::from_segments(s, t, &segs)
     }
@@ -259,13 +319,17 @@ impl TMesh {
             match *seg {
                 Segment::Column { i, j0, j1 } => {
                     if i >= ns || j0 >= j1 || j1 >= nt {
-                        return invalid(format!("column segment {i}: rows {j0}..{j1} are not inside the mesh"));
+                        return invalid(format!(
+                            "column segment {i}: rows {j0}..{j1} are not inside the mesh"
+                        ));
                     }
                     (j0..j1).for_each(|j| g.set_v(i, j));
                 }
                 Segment::Row { j, i0, i1 } => {
                     if j >= nt || i0 >= i1 || i1 >= ns {
-                        return invalid(format!("row segment {j}: columns {i0}..{i1} are not inside the mesh"));
+                        return invalid(format!(
+                            "row segment {j}: columns {i0}..{i1} are not inside the mesh"
+                        ));
                     }
                     (i0..i1).for_each(|i| g.set_h(i, j));
                 }
@@ -277,7 +341,9 @@ impl TMesh {
     /// Validate a grid as a T-mesh.
     pub(crate) fn from_grid(g: Grid) -> SplineResult<TMesh> {
         let (ns, nt) = (g.ns(), g.nt());
-        if (0..ns - 1).any(|i| !g.h(i, 0) || !g.h(i, nt - 1)) || (0..nt - 1).any(|j| !g.v(0, j) || !g.v(ns - 1, j)) {
+        if (0..ns - 1).any(|i| !g.h(i, 0) || !g.h(i, nt - 1))
+            || (0..nt - 1).any(|j| !g.v(0, j) || !g.v(ns - 1, j))
+        {
             return invalid("the T-mesh's outer rectangle is not closed");
         }
         if let Some(i) = (0..ns).find(|&i| !(0..nt - 1).any(|j| g.v(i, j))) {
@@ -297,8 +363,14 @@ impl TMesh {
                 let n = [l, r, d, u].iter().filter(|&&e| e).count();
                 let corner = (i == 0 || i == ns - 1) && (j == 0 || j == nt - 1);
                 match n {
-                    1 => return invalid(format!("an edge ends without meeting another at ({i}, {j})")),
-                    2 if (l != r) && !corner => return invalid(format!("a face is not rectangular at ({i}, {j})")),
+                    1 => {
+                        return invalid(format!(
+                            "an edge ends without meeting another at ({i}, {j})"
+                        ))
+                    }
+                    2 if (l != r) && !corner => {
+                        return invalid(format!("a face is not rectangular at ({i}, {j})"))
+                    }
                     _ => {}
                 }
                 if (l || r) && (d || u) {
@@ -309,7 +381,11 @@ impl TMesh {
                 }
             }
         }
-        Ok(TMesh { grid: g, vertices, vid })
+        Ok(TMesh {
+            grid: g,
+            vertices,
+            vid,
+        })
     }
 
     /// Knot values of the columns.
@@ -330,7 +406,10 @@ impl TMesh {
         if i >= self.grid.ns() {
             return None;
         }
-        self.vid.get(j * self.grid.ns() + i).filter(|&&k| k != u32::MAX).map(|&k| k as usize)
+        self.vid
+            .get(j * self.grid.ns() + i)
+            .filter(|&&k| k != u32::MAX)
+            .map(|&k| k as usize)
     }
     /// The parameter point `(s, t)` of vertex `k`.
     pub fn vertex_param(&self, k: usize) -> Option<(f64, f64)> {
@@ -393,13 +472,25 @@ impl TMesh {
                 if count == 0 {
                     return dir.pick(i, j);
                 }
-                g.ray(i, j, dir, forward, count).last().copied().unwrap_or(0)
+                g.ray(i, j, dir, forward, count)
+                    .last()
+                    .copied()
+                    .unwrap_or(0)
             };
             let face = reach(missing_forward, p.div_ceil(2));
             let edge = reach(!missing_forward, p / 2);
-            let range = if face < edge { [face, edge] } else { [edge, face] };
+            let range = if face < edge {
+                [face, edge]
+            } else {
+                [edge, face]
+            };
             let at = dir.pick(j, i);
-            out.push(Extension { dir, at, range, from: (i, j) });
+            out.push(Extension {
+                dir,
+                at,
+                range,
+                from: (i, j),
+            });
         }
         out
     }
@@ -425,7 +516,10 @@ impl TMesh {
         }
         ext.iter()
             .filter(|e| e.dir == Dir::T)
-            .find_map(|e| (e.range[0]..=e.range[1]).find_map(|y| covered.get(y * ns + e.at).copied().flatten()))
+            .find_map(|e| {
+                (e.range[0]..=e.range[1])
+                    .find_map(|y| covered.get(y * ns + e.at).copied().flatten())
+            })
             .and_then(|k| ext.get(k).copied())
     }
 }
