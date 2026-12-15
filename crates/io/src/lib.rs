@@ -2673,6 +2673,15 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
     Ok((object, notes))
 }
 
+/// Which product heads the STEP assembly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepAssemblyRoot {
+    /// Keep the design and all its children.
+    Design,
+    /// Use the design's only child, when the design adds neither geometry nor a placement.
+    Component,
+}
+
 /// STEP assembly of a design with components: a product per component holding its bodies in
 /// the component's own frame (`local` is the model before placing occurrences), and an
 /// assembly occurrence per component occurrence. A body with an offset (an imported assembly's
@@ -2682,6 +2691,12 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
 /// Mesh bodies are left out with a note each, led by the body's name, as
 /// [`export_with_parts_noted`] leaves them out of a STEP of bodies (#24825).
 pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<(Vec<u8>, Vec<String>)> {
+    step_assembly_from(doc, local, name, StepAssemblyRoot::Design)
+}
+
+/// As [`step_assembly`], optionally starting at the sole component of an otherwise empty design.
+/// This removes just the wrapper around an inserted STEP file, never a level inside that file.
+pub fn step_assembly_from(doc: &Document, local: &ModelState, name: &str, root: StepAssemblyRoot) -> Result<(Vec<u8>, Vec<String>)> {
     let _span = solidcraft_profile::span("io", "step_assembly");
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let mut index: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
@@ -2700,6 +2715,10 @@ pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<(
         })
         .collect::<std::result::Result<_, _>>()?;
     let owners = doc.model_body_components(local);
+    // Check ownership before skipping meshes.
+    if root == StepAssemblyRoot::Component && owners.contains(&0) {
+        return Err(IoError::Invalid("`structure: component` needs a design with no bodies at the root".into()));
+    }
     let all: Vec<&solidcraft_doc::ModelBody> = local.bodies.iter().collect();
     let (_, notes) = exact_bodies(&all, "STEP")?;
     for ((b, framed), comp) in local.bodies.iter().zip(&framed).zip(owners) {
@@ -2715,13 +2734,25 @@ pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<(
     // children: such an occurrence gets products of its own.
     let mut posed = Posed::of(doc, &index);
     for o in doc.active_occurrences() {
+        if root == StepAssemblyRoot::Component && o.parent == 0 && o.transform != solidcraft_doc::IDENTITY {
+            return Err(IoError::Invalid("`structure: component` needs a top-level occurrence without translation or rotation".into()));
+        }
         let (Some(&parent), Some(&child)) = (index.get(&o.parent), index.get(&o.component)) else { continue };
         let child = if posed.poses.contains_key(&o.id) { posed.product(&mut products, o.component, &[o.id], 0)? } else { child };
         if let Some(p) = products.get_mut(parent) {
             p.children.push((child, step_placement(&o.transform), o.name.clone()));
         }
     }
-    Ok((solidcraft_kernel::step_export_products(&products, 0, &step_header(format!("{name}.step"), &doc.metadata))?.into_bytes(), notes))
+    // Count placements, not component definitions. The resolved child also carries any
+    // occurrence-specific poses. The writer emits only products reachable from this root.
+    let start = match root {
+        StepAssemblyRoot::Design => 0,
+        StepAssemblyRoot::Component => match products.first().map(|p| p.children.as_slice()) {
+            Some([(child, _, _)]) => *child,
+            _ => return Err(IoError::Invalid("`structure: component` needs exactly one top-level occurrence".into())),
+        },
+    };
+    Ok((solidcraft_kernel::step_export_products(&products, start, &step_header(format!("{name}.step"), &doc.metadata))?.into_bytes(), notes))
 }
 
 /// An occurrence's placement as the STEP writer takes it: its rotation made exact
