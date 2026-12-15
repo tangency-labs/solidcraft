@@ -455,6 +455,45 @@ fn a_hidden_body_does_not_take_a_pick() {
     assert_eq!(r["body"], json!("Shadow"), "{r}");
 }
 
+/// T15b: the body a point picks is decided on the exact faces, not the display meshes. A point
+/// exactly on the lens's curved wall lies off the wall's display triangles (by `sag`); a copy of
+/// the lens moved half that out along the wall's normal has its mesh nearer the point than the
+/// lens's own, but its wall does not hold the point. The lens is the one rebuilt.
+#[test]
+fn a_point_on_a_curved_face_picks_its_body_not_a_nearer_mesh() {
+    let mut s = Session::default();
+    lens(&mut s);
+    // a point on the wall between the fit points (60, 0) and (70, 8), where the mesh cuts the
+    // curve's chord, and the wall's outward normal there
+    let (on, out, sag) = {
+        let world = s.world_state().unwrap();
+        let b = world.body("Lens").unwrap();
+        let wall = solidcraft_doc::appearance::one_face_at(b, Vec3::new(LENS_WALL[0], LENS_WALL[1], LENS_WALL[2])).unwrap();
+        let q = [63.0, 6.0, 10.0];
+        let c = b.body.closest_to_point(&[wall], &[], q).unwrap().unwrap();
+        let on = Vec3::new(c.to[0], c.to[1], c.to[2]);
+        let n = [q[0] - c.to[0], q[1] - c.to[1], q[2] - c.to[2]];
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        let (sag, _) = solidcraft_doc::appearance::nearest_face(b, on).unwrap();
+        (on, [n[0] / len, n[1] / len, n[2] / len], sag)
+    };
+    assert!(sag > 1e-5, "the point lies off the wall's display triangles: {sag}");
+    run(&mut s, "solid.extrude", json!({"sketch": "Lens sketch", "distance": 20, "operation": "new", "body_name": "Shadow"}));
+    let shift = sag / 2.0;
+    run(&mut s, "solid.move", json!({"bodies": ["Shadow"], "translate": [out[0] * shift, out[1] * shift, out[2] * shift]}));
+    {
+        let world = s.world_state().unwrap();
+        let mesh = |name: &str| solidcraft_doc::appearance::nearest_face(world.body(name).unwrap(), on).unwrap().0;
+        assert!(mesh("Shadow") < mesh("Lens"), "the copy's mesh is the nearer: {} against {}", mesh("Shadow"), mesh("Lens"));
+    }
+    let r = run(
+        &mut s,
+        "surface.rebuild",
+        json!({"faces": [[on.x, on.y, on.z]], "degree": {"u": 3, "v": 1}, "spans": {"u": 4, "v": 1}, "tolerance": 1e-6}),
+    );
+    assert_eq!(r["body"], json!("Lens"), "{r}");
+}
+
 /// T16: a point picked on a shown body is read in that body's own frame, even where a hidden
 /// body in another frame lies at the same place. A component's lens, moved 100 back in its own
 /// frame and its component 100 on, is shown where a root lens is; with either hidden, the wall

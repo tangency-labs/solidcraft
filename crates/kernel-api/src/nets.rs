@@ -337,8 +337,10 @@ pub enum Continuity {
     /// or inner edge is one curve of its uses; a followed edge moves by at most its face's
     /// certified bound (the bound holds at every parameter of the face's box, its boundary
     /// included) and stays on the unpicked neighbour's surface within the body's tolerance.
-    /// Tangency and curvature are neither kept nor measured (each edge reports how far it
-    /// moved, [`EdgeEdited`]).
+    /// Tangency and curvature are not kept: an edge that loses them is not refused. They are
+    /// still measured: each edge between two faces, and each closed face's seam, reports how far
+    /// it moved and the largest angle between its faces' normals after the edit
+    /// ([`EdgeEdited::angle_after_deg`]), as under [`Continuity::Keep`].
     G0,
 }
 

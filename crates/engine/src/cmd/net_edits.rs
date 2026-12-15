@@ -88,14 +88,33 @@ fn net(shape: NetShape) -> RebuiltNet {
     RebuiltNet { degree: Uv::from(shape.degree), count: Uv::from(shape.count) }
 }
 
-/// The body with a face at `at` among `bodies`, within each body's pick tolerance: the nearest.
+/// The body with a face at `at` among `bodies`, decided on their exact faces, never their
+/// display meshes: a body with a face that holds the point (at the body's tolerance,
+/// [`solidcraft_doc::appearance::faces_within`]) first, the nearest by mesh among several such;
+/// else the body whose exact faces come nearest it within its pick tolerance. A point on a
+/// curved face lies off that face's display triangles, so another body's mesh can be nearer it.
+/// The meshes only narrow the bodies looked at, to those within twice their pick tolerance (more
+/// than any mesh lies off its faces).
 fn face_near<'a>(bodies: impl Iterator<Item = &'a solidcraft_doc::ModelBody>, at: Vec3) -> Option<&'a solidcraft_doc::ModelBody> {
-    bodies
+    use solidcraft_doc::appearance::{faces_within, nearest_face, pick_tolerance};
+    let near: Vec<(f64, &solidcraft_doc::ModelBody)> = bodies
         .filter_map(|b| {
-            let (d, _) = solidcraft_doc::appearance::nearest_face(b, at)?;
-            (d <= solidcraft_doc::appearance::pick_tolerance(b)).then_some((d, b))
+            let (d, _) = nearest_face(b, at)?;
+            (d <= 2.0 * pick_tolerance(b)).then_some((d, b))
         })
-        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .collect();
+    let holding = near.iter().filter(|(_, b)| !faces_within(b, at, b.body.tolerance()).is_empty()).min_by(|x, y| x.0.total_cmp(&y.0));
+    if let Some(&(_, b)) = holding {
+        return Some(b);
+    }
+    let p = [at.x, at.y, at.z];
+    near.into_iter()
+        .filter_map(|(_, b)| {
+            let faces: Vec<usize> = (0..b.body.face_count()).collect();
+            let d = b.body.closest_to_point(&faces, &[], p).ok().flatten()?.distance;
+            (d <= pick_tolerance(b)).then_some((d, b))
+        })
+        .min_by(|x, y| x.0.total_cmp(&y.0))
         .map(|(_, b)| b)
 }
 

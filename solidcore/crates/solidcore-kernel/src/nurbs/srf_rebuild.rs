@@ -16,10 +16,11 @@
 //! the refit too, exactly.
 //!
 //! [`held_row`] answers whether a boundary row of the surface lies in the space of a refit
-//! along that boundary, and gives it there: the surface raised to the refit's degree and refined
+//! along that boundary, and gives it there: the boundary raised to the refit's degree and refined
 //! to its knots, exactly ([`elevate_degree`], [`insert_knots`]), when its knots are a part of
-//! the refit's. A refit that takes that row for its own boundary leaves the boundary where it
-//! was.
+//! the refit's. Whether they are is read from the knots alone, before anything is raised, and
+//! only the boundary is raised, never the whole net. A refit that takes that row for its own
+//! boundary leaves the boundary where it was.
 //!
 //! Deviations: none (no upstream counterpart).
 
@@ -30,6 +31,7 @@ use crate::nurbs::crv_basic::Boundary;
 use crate::nurbs::crv_fit::p1::approx_knots;
 use crate::nurbs::knots::{clamped_uniform, KnotVector, Side, MAX_DEGREE};
 use crate::nurbs::math::CPoint;
+use crate::nurbs::nurbs_crv::is_clamped as clamped;
 use crate::nurbs::srf_basic::{Direction, Surface};
 use crate::nurbs::srf_deviation::patch_points;
 use crate::nurbs::srf_tool::p1::insert_knots;
@@ -123,17 +125,6 @@ pub fn uniform_on(count: usize, degree: usize, [a, b]: [f64; 2]) -> Result<Vec<f
         ));
     }
     Ok(placed)
-}
-
-/// Whether the first and last `degree + 1` of `knots` are each one value.
-fn clamped(knots: &[f64], degree: usize) -> bool {
-    let flat = |ends: Option<&[f64]>| {
-        ends.is_some_and(|e| e.windows(2).all(|w| matches!(w, [x, y] if x == y)))
-    };
-    let Some(last) = knots.len().checked_sub(degree.saturating_add(1)) else {
-        return false;
-    };
-    flat(knots.get(..=degree)) && flat(knots.get(last..))
 }
 
 /// The domain `[first, last]` of a clamped knot vector.
@@ -345,14 +336,18 @@ pub struct HeldRow {
 
 /// The boundary row of `s` along `side` (its control points, in the order of the other
 /// parameter) in the space of `degree` on `knots` (a clamped knot vector along that side, on the
-/// same domain), when that space holds it: `s` raised to `degree` and refined to `knots`
-/// exactly. A knot of `s` counts as one of `knots` within the rounding of placing it
-/// ([`uniform_on`]: eight units in the last place of the domain's largest end); its own value is
-/// kept, so the row is `s`'s boundary exactly on the knots returned with it, which are `knots`
-/// with those values in place of the ones they matched. A caller installs the row on those
-/// knots, never on `knots`. `None` when the space does not hold the row: a degree of `s` above
-/// `degree`, a knot of `s` that `knots` lacks, or one more often in `s` once raised than in
-/// `knots`.
+/// same domain), when that space holds it: the row raised to `degree` and refined to `knots`
+/// exactly. Whether the space holds it is decided from the knots alone (raising a degree by `t`
+/// adds `t` to each interior knot's multiplicity) before anything is raised, and then only the
+/// boundary row is raised and refined, as a one-span strip of the row and a copy of it: each row
+/// of a net is raised and refined on its own, so the row is the very numbers raising `s` would
+/// give it, at the cost of one row. A knot of `s` counts as one of `knots` within the rounding
+/// of placing it ([`uniform_on`]: eight units in the last place of the domain's largest end);
+/// its own value is kept, so the row is `s`'s boundary exactly on the knots returned with it,
+/// which are `knots` with those values in place of the ones they matched. A caller installs the
+/// row on those knots, never on `knots`. `None` when the space does not hold the row: a degree
+/// of `s` above `degree`, a knot of `s` that `knots` lacks, or one more often in `s` once raised
+/// than in `knots`.
 ///
 /// # Errors
 /// `InvalidInput` for a rational surface or knots not clamped; those of the elevation and the
@@ -378,21 +373,22 @@ pub fn held_row(
     if own_degree > degree {
         return Ok(None);
     }
-    let raised = if degree > own_degree {
-        elevate_degree(s, degree - own_degree, dir)?
-    } else {
-        s.clone()
+    let raise = degree - own_degree;
+    let own_knots = match dir {
+        Direction::V => s.v_knots(),
+        _ => s.u_knots(),
     };
-    let raised_knots = match dir {
-        Direction::V => raised.v_knots(),
-        _ => raised.u_knots(),
-    };
+    // raising keeps the ends and adds `raise` to each interior knot's multiplicity, so the
+    // raised knots are known before anything is raised
     let [a, b] = ends(knots)?;
-    if ends(raised_knots)? != [a, b] {
+    if ends(own_knots)? != [a, b] {
         return Ok(None);
     }
     let slack = placement_slack(a, b);
-    let own = inner(raised_knots);
+    let own: Vec<(f64, usize)> = inner(own_knots)
+        .into_iter()
+        .map(|(x, m)| (x, m.saturating_add(raise)))
+        .collect();
     let target = inner(knots);
     // each own knot must be a target knot at least as often: an exact match first, then one
     // within the slack in knot order, each target knot taken by one own knot only
@@ -448,25 +444,27 @@ pub fn held_row(
         let (value, have) = found.unwrap_or((y, 0));
         insert.extend(std::iter::repeat_n(value, wanted.saturating_sub(have)));
     }
+    // the space holds the row: raise and refine the row alone
+    let strip = boundary_strip(s, side)?;
+    let raised = if raise > 0 {
+        elevate_degree(&strip, raise, dir)?
+    } else {
+        strip
+    };
     let refined = if insert.is_empty() {
         raised
     } else {
         insert_knots(&raised, &insert, dir)?
     };
     let count = knots.len().saturating_sub(degree.saturating_add(1));
-    let row: Vec<CPoint> = match side {
-        Boundary::Left => refined.row(0)?.to_vec(),
-        Boundary::Right => refined.row(refined.n())?.to_vec(),
-        Boundary::Bottom => (0..=refined.n())
-            .map(|i| refined.cpt(i, 0))
-            .collect::<Result<_>>()?,
-        Boundary::Top => (0..=refined.n())
-            .map(|i| refined.cpt(i, refined.m()))
-            .collect::<Result<_>>()?,
-    };
-    let refined_knots = match dir {
-        Direction::V => refined.v_knots(),
-        _ => refined.u_knots(),
+    let (row, refined_knots): (Vec<CPoint>, &[f64]) = match dir {
+        Direction::V => (refined.row(0)?.to_vec(), refined.v_knots()),
+        _ => (
+            (0..=refined.n())
+                .map(|i| refined.cpt(i, 0))
+                .collect::<Result<_>>()?,
+            refined.u_knots(),
+        ),
     };
     if row.len() != count || refined_knots.len() != knots.len() {
         return Err(SolidError::invalid_input(
@@ -478,6 +476,35 @@ pub fn held_row(
         points: row,
         knots: refined_knots.to_vec(),
     }))
+}
+
+/// The boundary row of `s` along `side` as a surface of its own: the row and a copy of it, one
+/// straight span across on `s`'s own domain that way, the row's degree and knots along it as
+/// `s`'s. Its first row (u = const sides) or first column (v = const sides) is the boundary, and
+/// raising or refining it along the boundary does to that row exactly what doing so to `s` does
+/// to `s`'s boundary row, since each row of a net is raised and refined on its own.
+fn boundary_strip(s: &Surface, side: Boundary) -> Result<Surface> {
+    let across = |k: &[f64]| ends(k).map(|[a, b]| vec![a, a, b, b]);
+    match side {
+        Boundary::Left | Boundary::Right => {
+            let i = if side == Boundary::Left { 0 } else { s.n() };
+            let row = s.row(i)?.to_vec();
+            Surface::new(
+                vec![row.clone(), row],
+                1,
+                s.q(),
+                across(s.u_knots())?,
+                s.v_knots().to_vec(),
+            )
+        }
+        Boundary::Bottom | Boundary::Top => {
+            let j = if side == Boundary::Bottom { 0 } else { s.m() };
+            let net = (0..=s.n())
+                .map(|i| s.cpt(i, j).map(|c| vec![c, c]))
+                .collect::<Result<Vec<_>>>()?;
+            Surface::new(net, s.p(), 1, s.u_knots().to_vec(), across(s.v_knots())?)
+        }
+    }
 }
 
 /// `knots`, a knot vector, carried affinely onto the domain of `onto` (its first knot to its
@@ -857,6 +884,62 @@ mod tests {
             .expect("the row on its own knots");
         assert_eq!(held.knots, v);
         assert_eq!(held.points.as_slice(), s.row(0).unwrap());
+    }
+
+    /// On every side, the held row is the very row raising and refining the whole surface gives,
+    /// bit for bit, with the same knots: only the row is raised, and raising it alone changes
+    /// no number.
+    #[test]
+    fn a_held_row_is_the_whole_surface_s_row_raised_and_refined() {
+        let s = insert_knots(&bent(), &[2.5], Direction::V).unwrap();
+        let s = insert_knots(&s, &[1.0], Direction::U).unwrap();
+        for (side, dir, extra) in [
+            (Boundary::Left, Direction::V, 3.25),
+            (Boundary::Right, Direction::V, 3.25),
+            (Boundary::Bottom, Direction::U, 0.5),
+            (Boundary::Top, Direction::U, 0.5),
+        ] {
+            let raised = elevate_degree(&s, 2, dir).unwrap();
+            let whole = insert_knots(&raised, &[extra], dir).unwrap();
+            let (knots, row): (&[f64], Vec<CPoint>) = match side {
+                Boundary::Left => (whole.v_knots(), whole.row(0).unwrap().to_vec()),
+                Boundary::Right => (whole.v_knots(), whole.row(whole.n()).unwrap().to_vec()),
+                Boundary::Bottom => (
+                    whole.u_knots(),
+                    (0..=whole.n()).map(|i| whole.cpt(i, 0).unwrap()).collect(),
+                ),
+                Boundary::Top => (
+                    whole.u_knots(),
+                    (0..=whole.n())
+                        .map(|i| whole.cpt(i, whole.m()).unwrap())
+                        .collect(),
+                ),
+            };
+            let held = held_row(&s, side, 5, knots)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{side:?}: the raised and refined space holds its row"));
+            assert_eq!(held.knots, knots, "{side:?}");
+            assert_eq!(held.points, row, "{side:?}");
+        }
+    }
+
+    /// Whether the space holds a row is read from the knots before anything is raised: a space
+    /// with no interior knot cannot hold a row with one, and is turned away even at a degree
+    /// raising could not reach (raising first refused it as an error, after raising the net).
+    #[test]
+    fn a_row_the_space_cannot_hold_is_turned_away_before_raising() {
+        let with_knot = insert_knots(&bent(), &[2.5], Direction::V).unwrap();
+        let degree = MAX_DEGREE + 1;
+        let bezier: Vec<f64> = std::iter::repeat_n(1.0, degree + 1)
+            .chain(std::iter::repeat_n(4.0, degree + 1))
+            .collect();
+        for side in [Boundary::Left, Boundary::Right] {
+            assert_eq!(
+                held_row(&with_knot, side, degree, &bezier).unwrap(),
+                None,
+                "{side:?}"
+            );
+        }
     }
 
     /// A row with an inner knot the space lacks is not held; one whose knot the space has is.
