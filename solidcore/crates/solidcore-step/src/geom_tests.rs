@@ -833,6 +833,10 @@ fn zero_support_normalization_keeps_invalid_knots_refused() {
         ("2,2", "1.,0.", "must not decrease"),
         ("3,2", "0.,1.", "do not match"),
         ("1,3,1", "0.,0.5,1.", "interior exceeds"),
+        // More knots than two control points of degree 1 can have (#32001).
+        ("1,1,1,1,1", "0.,1.,2.,3.,4.", "too many knots"),
+        ("2,2", "0.,1.,2.,3.,4.", "too many knots"),
+        ("4294967298,2", "0.,1.", "bad knot multiplicity"),
     ] {
         let ex = file(&format!(
             "#1=CARTESIAN_POINT('',(0.,0.,0.));

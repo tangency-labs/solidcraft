@@ -393,7 +393,8 @@ pub struct StepInserted {
     pub bodies: Vec<String>,
     /// The same names as `bodies`.
     pub created_bodies: Vec<String>,
-    /// What the file reader noticed and put right.
+    /// What the file reader noticed and put right, then each part SMLib's check of the parts
+    /// finds needs repair (when the session waits for that check).
     pub warnings: Vec<String>,
     /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
     /// `"sketches"` when its solids came in as one Import feature with its sketches beside them;
@@ -433,7 +434,8 @@ pub struct StepInserted {
     /// With `folder: true`: the history folder the import's feature went into. Only for an
     /// assembly's import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<u64>,
+    #[schemars(with = "Option<u64>")]
+    pub group: Option<solidcraft_doc::ids::ObjectId>,
     /// With `matrix`: the import's placement in the active component after the move, as the design
     /// stores a placement: 4 rows of 4 numbers, its translation in the last row.
     #[serde(default, skip_serializing_if = "Option::is_none")]

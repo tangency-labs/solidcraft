@@ -1323,6 +1323,53 @@ fn a_pasted_outline_offset_brings_its_own_corner_arcs_back() {
     assert_moved_copies(&solved(&s), &outline(&s, &all).1, &outline(&s, &first).1, Vec2::new(100.0, 0.0));
 }
 
+/// A distance change can give a rounded outline's offset its corner arcs, or take them away, before
+/// the stored sketch has them so. Copy and Cut take the curves the sketch shows: all of them keep
+/// the offset, and without the arcs it is copied in part, so as plain geometry.
+#[test]
+fn an_outline_offset_is_copied_as_shown_after_its_distance_changes() {
+    for (from, to, shown_outputs) in [(3, 1, 8), (1, 3, 4)] {
+        let changed = || {
+            let mut s = crate::session();
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            let sid = s.active_sketch.unwrap();
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, -15], "p1": [20, 15]}));
+            run(&mut s, "sketch.fillet", json!({"points": ["l1.start", "l1.end", "l2.end", "l3.end"], "radius": 2}));
+            let outputs = strs(&run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": from, "side": [0, 0]}))["curves"]);
+            let name = offset_param(&s, sid, &outputs);
+            run(&mut s, "parameters.change", json!({"name": name, "expression": to.to_string()}));
+            let sk = s.model.state().sketch(sid).unwrap().sketch.clone();
+            let all: Vec<String> = sk.curves.iter().map(|c| c.id.clone()).collect();
+            let made = sk.offsets[0].outputs.clone();
+            assert_eq!(made.len(), shown_outputs);
+            (s, sid, all, made)
+        };
+        for command in ["sketch.copy", "sketch.cut"] {
+            let (mut s, sid, all, _) = changed();
+            run(&mut s, command, json!({"entities": all}));
+            assert_eq!(sketch(&s, sid).curves.is_empty(), command == "sketch.cut");
+            let pasted = strs(&run(&mut s, "sketch.paste", json!({"translate": [100, 0]}))["curves"]);
+            assert_eq!(pasted.len(), 8 + shown_outputs);
+            let name = offset_param(&s, sid, &pasted);
+            // Its own offset still gains and loses its arcs.
+            run(&mut s, "parameters.change", json!({"name": name, "expression": from.to_string()}));
+            let sk = s.model.state().sketch(sid).unwrap().sketch.clone();
+            let record = sk.offsets.iter().find(|o| pasted.contains(&o.sources[0].0)).unwrap();
+            assert_eq!(record.outputs.len(), 12 - shown_outputs, "{command} {from} to {to}");
+        }
+        if shown_outputs == 8 {
+            let (mut s, sid, all, made) = changed();
+            let part: Vec<String> = all.iter().filter(|c| !(made.contains(c) && c.starts_with('a'))).cloned().collect();
+            assert_eq!(part.len(), 12);
+            run(&mut s, "sketch.copy", json!({"entities": part}));
+            let pasted = strs(&run(&mut s, "sketch.paste", json!({"translate": [100, 0]}))["curves"]);
+            assert_eq!(pasted.len(), 12);
+            assert!(offset_dims(sketch(&s, sid), &pasted).is_empty());
+            assert_eq!(sketch(&s, sid).curves.len(), all.len() + 12, "no arcs that were not copied");
+        }
+    }
+}
+
 /// Part of an offset is copied as plain geometry, free to move: the output without its source, and
 /// an outline that misses one line of its sources or of its offset.
 #[test]

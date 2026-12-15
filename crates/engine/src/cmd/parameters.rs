@@ -119,7 +119,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_CONTRACT)
         .output(output_schema_for::<ParamExportResult>)
-        .params("format?: csv|json (default csv, or from the path), path?: write to a file → text"),
+        .params(
+            "format?: csv|json (default csv, or from the path), path?: write to a file, include_model?: bool (default false: user parameters only; \
+             true: also report sketch dimensions, named driven dimensions and feature inputs, with source, owner and input) → text",
+        ),
     CommandSpec::new("parameters.import", "Import Parameters", crate::checked!("parameters.import", import))
         .icon("import")
         .contract(&IMPORT_CONTRACT)
@@ -810,6 +813,39 @@ fn graph(s: &mut Session, _p: &Value) -> Result<Value> {
     reply(cmd, ParamGraphResult { nodes, edges, cycles: cycles.into_iter().collect(), errors: errs, param_warnings: Vec::new() })
 }
 
+/// The report needs the live driven values, as completions do. Feature inputs and driven
+/// dimensions already carry their owner. The sketch that binds a driving dimension owns it.
+fn export_rows(s: &Session, include_model: bool) -> Vec<solidcraft_doc::ParamRow> {
+    let mut rows = if include_model {
+        let mut owners = HashMap::new();
+        for f in &s.doc.features {
+            if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+                for name in sketch.dimension_params() {
+                    owners.entry(name.as_str()).or_insert(f.name.as_str());
+                }
+            }
+        }
+        let mut rows = completion_rows(s);
+        for row in &mut rows {
+            if row.source == "sketch" {
+                row.feature = owners.get(row.name.as_str()).copied().map(str::to_string);
+            }
+        }
+        rows
+    } else {
+        s.doc.param_rows().into_iter().filter(|r| r.source == "user").collect()
+    };
+    // A text that reads like one built from parameters is written so an import gives it back (#26038).
+    for row in &mut rows {
+        if row.text.is_some()
+            && let Some(p) = s.doc.text_param(&row.name)
+        {
+            row.expression = solidcraft_doc::text_params::exported(&p.text, p.built);
+        }
+    }
+    rows
+}
+
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.export";
     let path = str_(p, "path");
@@ -817,22 +853,45 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         Some(x) if x.to_ascii_lowercase().ends_with(".json") => "json".into(),
         _ => "csv".into(),
     });
+    let include_model = match p.get("include_model") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`include_model` must be true or false")),
+    };
+    // In both formats `value` is in the parameter's own unit, rounded for reading (#10747).
     let text = match format.as_str() {
-        "csv" => s.doc.params_csv(),
+        "csv" if !include_model => s.doc.params_csv(),
+        "csv" => {
+            let q = solidcraft_doc::csv::field;
+            let mut out = String::from("name,unit,expression,value,comment,favorite,source,owner,input\n");
+            for r in export_rows(s, true) {
+                out += &format!(
+                    "{},{},{},{},{},{},{},{},{}\n",
+                    q(&r.name),
+                    q(&r.unit),
+                    q(&r.expression),
+                    r.display_value.or(r.value).map(|v| v.to_string()).unwrap_or_default(),
+                    q(&r.comment),
+                    r.favorite,
+                    q(r.source),
+                    q(r.feature.as_deref().unwrap_or_default()),
+                    q(r.input.unwrap_or_default())
+                );
+            }
+            out
+        }
         "json" => {
-            let rows: Vec<Value> = s
-                .doc
-                .param_rows()
+            let rows: Vec<Value> = export_rows(s, include_model)
                 .into_iter()
-                .filter(|r| r.source == "user")
-                // The `value` field keeps the number in the parameter's own unit, as the CSV
-                // column does, rounded for reading (#10747).
                 .map(|r| {
-                    // A text that reads like one built from parameters is written so an import gives it back (#26038).
-                    let text = s.doc.text_param(&r.name);
-                    let expression = text.map_or_else(|| r.expression.clone(), |p| solidcraft_doc::text_params::exported(&p.text, p.built));
-                    json!({"name": r.name, "expression": expression, "unit": r.unit, "value": r.display_value.or(r.value),
-                        "comment": r.comment, "favorite": r.favorite})
+                    let mut row = json!({"name": r.name, "expression": r.expression, "unit": r.unit, "value": r.display_value.or(r.value),
+                        "comment": r.comment, "favorite": r.favorite});
+                    if include_model {
+                        row["source"] = json!(r.source);
+                        row["owner"] = json!(r.feature);
+                        row["input"] = json!(r.input);
+                    }
+                    row
                 })
                 .collect();
             serde_json::to_string_pretty(&rows).map_err(|e| bad(cmd, e.to_string()))?

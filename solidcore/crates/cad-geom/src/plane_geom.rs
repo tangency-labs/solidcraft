@@ -30,6 +30,9 @@ pub trait PlaneGeom {
     fn height(&self, p: Vec3) -> f64;
     /// The plane moved along its normal by `d`.
     fn offset(&self, d: f64) -> Plane;
+    /// The plane turned about its normal by `angle` (radians, from its x axis towards its y axis):
+    /// the same origin and normal.
+    fn turned(&self, angle: f64) -> Plane;
     /// Intersection of the ray `o + t·dir` with the plane (t may be negative).
     fn intersect_ray(&self, o: Vec3, dir: Vec3) -> Option<Vec3>;
 }
@@ -82,6 +85,14 @@ impl PlaneGeom for Plane {
         Plane {
             origin: self.origin + self.normal() * d,
             ..*self
+        }
+    }
+    fn turned(&self, angle: f64) -> Plane {
+        let (s, c) = crate::det::DetMath::det_sin_cos(angle);
+        Plane {
+            origin: self.origin,
+            x: self.x * c + self.y * s,
+            y: self.y * c - self.x * s,
         }
     }
     fn intersect_ray(&self, o: Vec3, dir: Vec3) -> Option<Vec3> {
@@ -206,6 +217,321 @@ pub fn flush_gap(
     gap.is_finite().then_some((gap, n))
 }
 
+/// The gap between a plane that runs on for ever (through `point`, facing the unit `normal`) and
+/// a shape given as triangles (a segment is `[a, b, b]`, a point `[p, p, p]`): 0 where one of
+/// them reaches both sides of the plane or has a corner on it, else the height of the nearest
+/// corner. Pieces on opposite sides that never meet the plane are not a crossing. Returns the
+/// distance, the point on the plane and the point on the shape (the two are one where a triangle
+/// crosses). `None` for no triangles or a corner that isn't finite.
+pub fn gap_to_plane(
+    point: Vec3,
+    normal: Vec3,
+    triangles: impl IntoIterator<Item = [Vec3; 3]>,
+) -> Option<(f64, Vec3, Vec3)> {
+    let mut nearest: Option<(f64, Vec3)> = None;
+    let mut crossing: Option<Vec3> = None;
+    for [a, b, c] in triangles {
+        let [ha, hb, hc] = [a, b, c].map(|v| (v - point).dot(normal));
+        for (v, h) in [(a, ha), (b, hb), (c, hc)] {
+            if !h.is_finite() {
+                return None;
+            }
+            if nearest.is_none_or(|(best, _)| h.abs() < best.abs()) {
+                nearest = Some((h, v));
+            }
+        }
+        let sides = [((a, ha), (b, hb)), ((b, hb), (c, hc)), ((c, hc), (a, ha))];
+        for ((p, hp), (q, hq)) in sides {
+            if crossing.is_none() && ((hp < 0.0 && hq > 0.0) || (hp > 0.0 && hq < 0.0)) {
+                crossing = Some(p + (q - p) * (hp / (hp - hq)));
+            }
+        }
+    }
+    let (h, v) = nearest?;
+    if let Some(x) = crossing {
+        return Some((0.0, x, x));
+    }
+    Some((h.abs(), v - normal * h, v))
+}
+
+/// Whether two cutting planes, each a point on it and its unit normal, are one cut as stored: the
+/// points within 1e-9 of each other, relative to how far from the origin they lie, and the
+/// normals within 1e-9. Planes copied from one another, or read back from a saved number, are;
+/// the same plane through another of its points is not.
+#[must_use]
+pub fn same_cut(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
+    let tol = 1e-9 * (1.0 + a.0.len().max(b.0.len()));
+    (a.0 - b.0).len() <= tol && (a.1 - b.1).len() <= 1e-9
+}
+
+/// The point of a shape given as points (its corners, or samples along it) farthest from a plane
+/// that runs on for ever (through `point`, facing the unit `normal`), on either side. Returns the
+/// distance, the point on the plane and the point on the shape. `None` for no points or one that
+/// isn't finite.
+pub fn farthest_from_plane(
+    point: Vec3,
+    normal: Vec3,
+    points: impl IntoIterator<Item = Vec3>,
+) -> Option<(f64, Vec3, Vec3)> {
+    let mut farthest: Option<(f64, Vec3)> = None;
+    for v in points {
+        let h = (v - point).dot(normal);
+        if !h.is_finite() {
+            return None;
+        }
+        if farthest.is_none_or(|(best, _)| h.abs() > best.abs()) {
+            farthest = Some((h, v));
+        }
+    }
+    farthest.map(|(h, v)| (h.abs(), v - normal * h, v))
+}
+
+/// [`farthest_from_plane`] of a surface inside the box `min`..`max` that reaches from level `low`
+/// to level `high` along `normal`, searched on the surface itself (`closest`, as in
+/// [`lowest_point`]). `None` where the search finds no point at the farther level.
+pub fn farthest_from_plane_in_box(
+    point: Vec3,
+    normal: Vec3,
+    bounds: (Vec3, Vec3),
+    (low, high): (f64, f64),
+    closest: impl Fn(Vec3) -> Option<Vec3>,
+) -> Option<(f64, Vec3, Vec3)> {
+    let far = if high.abs() >= low.abs() { high } else { low };
+    // The farthest point is the one nearest a plane through that level, facing back.
+    let toward = if far < 0.0 { normal } else { -normal };
+    let x = lowest_point_in_box(point + normal * far, toward, bounds, 0.0, closest)?;
+    farthest_from_plane(point, normal, [x])
+}
+
+/// The gap to a plane of a connected shape that reaches from level `low` to level `high` along
+/// the plane's normal, and the side it stands on (1 above, -1 below). `(0, 0)` where the reach
+/// spans the plane.
+pub fn gap_of_levels(low: f64, high: f64) -> (f64, f64) {
+    if low > 0.0 {
+        (low, 1.0)
+    } else if high < 0.0 {
+        (-high, -1.0)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+/// The point of a surface nearest a plane, where the surface is known to come down to `level`
+/// above it (`normal` faces the surface's side). `closest` gives the surface's nearest point to
+/// a point in space: asked from far behind the plane, under the best point so far, it steps down
+/// to the surface's lowest point. Starts at `start`, a point of the surface, and returns the
+/// lowest point reached.
+pub fn lowest_point(
+    point: Vec3,
+    normal: Vec3,
+    start: Vec3,
+    level: f64,
+    closest: impl Fn(Vec3) -> Option<Vec3>,
+) -> Vec3 {
+    let height = |v: Vec3| (v - point).dot(normal);
+    let mut x = start;
+    for _ in 0..32 {
+        if height(x) - level <= 1e-9 {
+            break;
+        }
+        match closest(x - normal * (height(x) + BEHIND)) {
+            Some(next) if height(next) < height(x) => x = next,
+            _ => break,
+        }
+    }
+    x
+}
+
+/// Far enough behind a plane (mm) that the step across a surface is small beside the step down.
+const BEHIND: f64 = 1e4;
+
+/// Points to search a surface from: the middle and the corners of the box `min`..`max` round it.
+fn seeds(min: Vec3, max: Vec3) -> [Vec3; 9] {
+    let corner = |x: Vec3, y: Vec3, z: Vec3| Vec3::new(x.x, y.y, z.z);
+    [
+        (min + max) * 0.5,
+        min,
+        max,
+        corner(max, min, min),
+        corner(min, max, min),
+        corner(min, min, max),
+        corner(max, max, min),
+        corner(max, min, max),
+        corner(min, max, max),
+    ]
+}
+
+/// [`lowest_point`] of a surface inside the box `min`..`max`, started from below the box's middle
+/// and then its corners until one search comes down to `level`. `None` where none does.
+pub fn lowest_point_in_box(
+    point: Vec3,
+    normal: Vec3,
+    (min, max): (Vec3, Vec3),
+    level: f64,
+    closest: impl Fn(Vec3) -> Option<Vec3>,
+) -> Option<Vec3> {
+    let height = |v: Vec3| (v - point).dot(normal);
+    seeds(min, max).into_iter().find_map(|seed| {
+        let start = closest(seed - normal * (height(seed) + BEHIND))?;
+        let x = lowest_point(point, normal, start, level, &closest);
+        ((height(x) - level).abs() <= 1e-6).then_some(x)
+    })
+}
+
+/// [`point_on_both`] for a surface inside the box `min`..`max`, started under the box's middle and
+/// then its corners until one search meets. `None` where none does.
+pub fn point_on_both_in_box(
+    point: Vec3,
+    normal: Vec3,
+    (min, max): (Vec3, Vec3),
+    closest: impl Fn(Vec3) -> Option<Vec3>,
+) -> Option<Vec3> {
+    let height = |v: Vec3| (v - point).dot(normal);
+    seeds(min, max)
+        .into_iter()
+        .find_map(|seed| point_on_both(point, normal, seed - normal * height(seed), &closest))
+}
+
+/// A point of a surface that lies on a plane, near `start`: the surface's nearest point
+/// (`closest`) and the plane's are taken in turn until they are one. `None` where they don't
+/// come together.
+pub fn point_on_both(
+    point: Vec3,
+    normal: Vec3,
+    start: Vec3,
+    closest: impl Fn(Vec3) -> Option<Vec3>,
+) -> Option<Vec3> {
+    let height = |v: Vec3| (v - point).dot(normal);
+    let mut from = start;
+    for _ in 0..32 {
+        let on_surface = closest(from)?;
+        let h = height(on_surface);
+        if h.abs() <= 1e-7 {
+            return Some(on_surface);
+        }
+        from = on_surface - normal * h;
+    }
+    None
+}
+
+/// How a flat face is carried onto a target plane (Replace Face with a plane target).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FaceOntoPlane {
+    /// The target is parallel to the face: move the face this far along its normal.
+    Offset(f64),
+    /// The target is at an angle: turn the face by `angle` radians about `axis` through
+    /// `origin` (right-handed), then move it by `translate`.
+    Turn {
+        /// A point on the turn's axis: the point of the face that was given.
+        origin: Vec3,
+        /// The turn's unit axis.
+        axis: Vec3,
+        /// The turn, in radians, under a quarter turn.
+        angle: f64,
+        /// The move after the turn, along the face's new normal.
+        translate: Vec3,
+    },
+}
+
+/// The motion that puts the flat face through `at`, with unit normal `normal`, onto `target`.
+///
+/// A target within 1e-9 of parallel (either way round) gives [`FaceOntoPlane::Offset`], with
+/// the arithmetic Replace Face has always used for it. Any other target gives
+/// [`FaceOntoPlane::Turn`]: the face turns about `at` by the smaller angle that makes it
+/// parallel to the target, so it keeps facing out of its body, then moves along its new normal
+/// onto the target. `None` for a zero normal.
+pub fn face_onto_plane(at: Vec3, normal: Vec3, target: &Plane) -> Option<FaceOntoPlane> {
+    let tn = target.normal();
+    if normal.dot(tn).abs() >= 1.0 - 1e-9 {
+        return Some(FaceOntoPlane::Offset((target.origin - at).dot(normal)));
+    }
+    let n = normal.normalized()?;
+    let along = n.dot(tn);
+    // The target's side that the face already faces: a turn under a quarter turn.
+    let to = if along < 0.0 { -tn } else { tn };
+    let across = n.cross(to);
+    let axis = across.normalized()?;
+    let angle = crate::det::atan2(across.length(), n.dot(to));
+    Some(FaceOntoPlane::Turn {
+        origin: at,
+        axis,
+        angle,
+        translate: to * (target.origin - at).dot(to),
+    })
+}
+
+#[cfg(test)]
+mod face_onto_plane_tests {
+    use super::*;
+
+    /// `p` turned by `angle` about the unit `axis` through `origin` (Rodrigues).
+    fn turned(p: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Vec3 {
+        let v = p - origin;
+        let (s, c) = crate::det::sin_cos(angle);
+        origin + v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1.0 - c))
+    }
+
+    fn target(origin: Vec3, normal: Vec3) -> Plane {
+        Plane::from_normal(origin, normal).expect("plane")
+    }
+
+    /// A parallel target, facing either way, is a plain offset along the face's normal.
+    #[test]
+    fn a_parallel_target_is_an_offset() {
+        let at = Vec3::new(5.0, 5.0, 10.0);
+        for n in [Vec3::Z, -Vec3::Z] {
+            let t = target(Vec3::new(0.0, 0.0, 15.0), n);
+            assert_eq!(
+                face_onto_plane(at, Vec3::Z, &t),
+                Some(FaceOntoPlane::Offset(5.0))
+            );
+        }
+    }
+
+    /// A target at 45°: the face turns a quarter of a half turn, whichever way the target's
+    /// normal points, and three points of the face land on the target plane.
+    #[test]
+    fn a_tilted_target_turns_the_face_onto_it() {
+        let at = Vec3::new(5.0, 5.0, 15.0);
+        for n in [
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(-1.0, 0.0, -1.0),
+            Vec3::new(-1.0, 0.0, 1.0),
+        ] {
+            let t = target(Vec3::new(0.0, 0.0, 15.0), n);
+            let Some(FaceOntoPlane::Turn {
+                origin,
+                axis,
+                angle,
+                translate,
+            }) = face_onto_plane(at, Vec3::Z, &t)
+            else {
+                panic!("a turn for {n:?}");
+            };
+            assert!(
+                (angle - std::f64::consts::FRAC_PI_4).abs() < 1e-12,
+                "{angle}"
+            );
+            let moved_normal = turned(Vec3::Z, Vec3::ZERO, axis, angle);
+            assert!(
+                moved_normal.dot(Vec3::Z) > 0.0,
+                "still faces up: {moved_normal:?}"
+            );
+            for p in [at, Vec3::new(0.0, 0.0, 15.0), Vec3::new(10.0, 10.0, 15.0)] {
+                let q = turned(p, origin, axis, angle) + translate;
+                assert!(t.height(q).abs() < 1e-9, "{p:?} lands at {q:?}");
+            }
+        }
+    }
+
+    /// A zero normal has no motion.
+    #[test]
+    fn a_zero_normal_has_no_motion() {
+        let t = target(Vec3::ZERO, Vec3::Z);
+        assert_eq!(face_onto_plane(Vec3::ZERO, Vec3::ZERO, &t), None);
+    }
+}
+
 #[cfg(test)]
 mod flush_tests {
     use super::*;
@@ -311,5 +637,216 @@ mod outline_tests {
             "the outer circle's reach"
         );
         assert_eq!(FlatOutline::default().centre(), None);
+    }
+}
+
+#[cfg(test)]
+mod turned_tests {
+    use super::*;
+
+    /// `turned(a)` turns the frame about its normal from x towards y:
+    /// x' = x·cos a + y·sin a, y' = y·cos a − x·sin a. On XY (x = X, y = Y, normal Z):
+    /// a = 90° gives x' = Y, y' = −X; a = 30° gives x' = (√3/2, 1/2, 0), y' = (−1/2, √3/2, 0).
+    /// The normal x' × y' = (x × y)(cos² a + sin² a) and the origin stay as they were, so the
+    /// turned plane's local (1, 0) is the world point origin + x'.
+    #[test]
+    fn a_turned_plane_keeps_its_origin_and_normal_and_turns_x_towards_y() {
+        let near = |a: Vec3, b: Vec3| {
+            (a.x - b.x).abs() < 1e-12 && (a.y - b.y).abs() < 1e-12 && (a.z - b.z).abs() < 1e-12
+        };
+        let base = Plane {
+            origin: Vec3::new(1.0, 2.0, 3.0),
+            ..Plane::XY
+        };
+        let quarter = base.turned(std::f64::consts::FRAC_PI_2);
+        assert!(near(quarter.x, Vec3::Y), "{:?}", quarter.x);
+        assert!(
+            near(quarter.y, Vec3::new(-1.0, 0.0, 0.0)),
+            "{:?}",
+            quarter.y
+        );
+        assert!(near(quarter.origin, base.origin) && near(quarter.normal(), Vec3::Z));
+        let local = quarter.to_local(Vec3::new(1.0, 3.0, 3.0));
+        assert!(
+            (local.x - 1.0).abs() < 1e-12 && local.y.abs() < 1e-12,
+            "{local:?}"
+        );
+        let h = 3f64.sqrt() / 2.0;
+        let third = base.turned(std::f64::consts::FRAC_PI_6);
+        assert!(near(third.x, Vec3::new(h, 0.5, 0.0)), "{:?}", third.x);
+        assert!(near(third.y, Vec3::new(-0.5, h, 0.0)), "{:?}", third.y);
+        assert!(near(third.normal(), Vec3::Z));
+    }
+}
+
+#[cfg(test)]
+mod gap_to_plane_tests {
+    use super::*;
+
+    fn points<const N: usize>(p: [Vec3; N]) -> [[Vec3; 3]; N] {
+        p.map(|p| [p, p, p])
+    }
+
+    #[test]
+    fn the_farthest_point_is_the_highest_off_the_plane_on_either_side() {
+        let pts = [
+            Vec3::new(30.0, 40.0, 5.0),
+            Vec3::new(0.0, 0.0, -8.0),
+            Vec3::new(500.0, 0.0, 1.0),
+        ];
+        let (d, on_plane, on_item) =
+            farthest_from_plane(Vec3::ZERO, Vec3::Z, pts).expect("farthest");
+        assert_eq!((d, on_item), (8.0, pts[1]));
+        assert_eq!(on_plane, Vec3::ZERO);
+        assert!(farthest_from_plane(Vec3::ZERO, Vec3::Z, []).is_none());
+        assert!(
+            farthest_from_plane(Vec3::ZERO, Vec3::Z, [Vec3::new(0.0, 0.0, f64::NAN)]).is_none()
+        );
+        // A ball of radius 5 about (0, 0, -20), and one farther off than the search's step.
+        for (centre, want) in [
+            (Vec3::new(0.0, 0.0, -20.0), 25.0),
+            (Vec3::new(3.0, 0.0, 2e4), 2e4 + 5.0),
+        ] {
+            let closest = |p: Vec3| (p - centre).normalized().map(|to| centre + to * 5.0);
+            let reach = (centre.z - 5.0, centre.z + 5.0);
+            let bounds = (
+                centre - Vec3::new(5.0, 5.0, 5.0),
+                centre + Vec3::new(5.0, 5.0, 5.0),
+            );
+            let (d, _, x) = farthest_from_plane_in_box(Vec3::ZERO, Vec3::Z, bounds, reach, closest)
+                .expect("ball");
+            assert!(
+                (d - want).abs() < 1e-6 && (x.dist(centre) - 5.0).abs() < 1e-6,
+                "{d} {x:?}"
+            );
+        }
+    }
+
+    /// The XY plane drawn at the origin, and points far from it.
+    #[test]
+    fn a_plane_runs_on_for_ever_so_its_gap_is_the_height_of_the_nearest_point() {
+        let above = [Vec3::new(30.0, 40.0, 5.0), Vec3::new(40.0, 50.0, 15.0)];
+        let (d, on_plane, on_item) = gap_to_plane(Vec3::ZERO, Vec3::Z, points(above)).expect("gap");
+        assert_eq!(d, 5.0);
+        assert_eq!(on_plane, Vec3::new(30.0, 40.0, 0.0));
+        assert_eq!(on_item, above[0]);
+        let below = [Vec3::new(1.0, 2.0, -7.0), Vec3::new(1.0, 2.0, -3.0)];
+        assert_eq!(
+            gap_to_plane(Vec3::ZERO, Vec3::Z, points(below)).map(|g| g.0),
+            Some(3.0)
+        );
+        // A plane through (0, 0, 2) facing -Z: the same heights, mirrored.
+        let normal = Vec3::new(0.0, 0.0, -1.0);
+        assert_eq!(
+            gap_to_plane(
+                Vec3::new(0.0, 0.0, 2.0),
+                normal,
+                points([Vec3::new(9.0, 9.0, 5.0)])
+            )
+            .map(|g| g.0),
+            Some(3.0)
+        );
+    }
+
+    /// A triangle that reaches both sides meets the plane: the gap is 0 and both points are
+    /// where its side crosses.
+    #[test]
+    fn a_triangle_across_the_plane_has_no_gap() {
+        let across = [[
+            Vec3::new(30.0, 40.0, -5.0),
+            Vec3::new(30.0, 40.0, 5.0),
+            Vec3::new(36.0, 40.0, 5.0),
+        ]];
+        let (d, a, b) = gap_to_plane(Vec3::ZERO, Vec3::Z, across).expect("gap");
+        assert_eq!(d, 0.0);
+        assert_eq!(a, b);
+        assert_eq!(a, Vec3::new(30.0, 40.0, 0.0));
+        // A corner on the plane and the rest above it: touching.
+        let touching = points([Vec3::new(1.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 4.0)]);
+        assert_eq!(
+            gap_to_plane(Vec3::ZERO, Vec3::Z, touching).map(|g| g.0),
+            Some(0.0)
+        );
+    }
+
+    /// Pieces on opposite sides that never meet the plane stand off it by the nearer one.
+    #[test]
+    fn pieces_on_both_sides_are_not_a_crossing() {
+        let apart = points([Vec3::new(1.0, 1.0, -3.0), Vec3::new(1.0, 1.0, 2.0)]);
+        let (d, on_plane, on_item) = gap_to_plane(Vec3::ZERO, Vec3::Z, apart).expect("gap");
+        assert_eq!(d, 2.0);
+        assert_eq!(on_plane, Vec3::new(1.0, 1.0, 0.0));
+        assert_eq!(on_item, Vec3::new(1.0, 1.0, 2.0));
+    }
+
+    /// No triangles, or a corner that isn't a number, gives no gap.
+    #[test]
+    fn nothing_to_measure_gives_no_gap() {
+        assert!(gap_to_plane(Vec3::ZERO, Vec3::Z, []).is_none());
+        let nan = points([Vec3::new(0.0, 0.0, f64::NAN)]);
+        assert!(gap_to_plane(Vec3::ZERO, Vec3::Z, nan).is_none());
+    }
+
+    #[test]
+    fn levels_give_the_gap_and_the_side() {
+        assert_eq!(gap_of_levels(2.0, 5.0), (2.0, 1.0));
+        assert_eq!(gap_of_levels(-5.0, -2.0), (2.0, -1.0));
+        assert_eq!(gap_of_levels(-1.0, 1.0), (0.0, 0.0));
+    }
+
+    /// A ball of radius 5 centred at (7, 0, `z`).
+    fn ball(z: f64) -> impl Fn(Vec3) -> Option<Vec3> {
+        let centre = Vec3::new(7.0, 0.0, z);
+        move |p| Some(centre + (p - centre) * (5.0 / p.dist(centre)))
+    }
+
+    #[test]
+    fn the_nearest_point_of_a_ball_is_found_from_any_point_of_it() {
+        let start = Vec3::new(12.0, 0.0, 20.0);
+        let x = lowest_point(Vec3::ZERO, Vec3::Z, start, 15.0, ball(20.0));
+        assert!(x.dist(Vec3::new(7.0, 0.0, 15.0)) < 1e-3, "{x:?}");
+        assert!((x.z - 15.0).abs() <= 1e-8, "{x:?}");
+    }
+
+    #[test]
+    fn a_point_on_both_a_ball_and_a_plane() {
+        let x = point_on_both(Vec3::ZERO, Vec3::Z, Vec3::new(12.0, 1.0, 0.0), ball(3.0))
+            .expect("they meet");
+        assert!(x.z.abs() <= 1e-7, "{x:?}");
+        assert!(
+            (x.dist(Vec3::new(7.0, 0.0, 3.0)) - 5.0).abs() <= 1e-7,
+            "{x:?}"
+        );
+        assert!(point_on_both(Vec3::ZERO, Vec3::Z, Vec3::ZERO, ball(30.0)).is_none());
+    }
+
+    #[test]
+    fn a_surface_is_searched_from_its_box() {
+        let around = |z: f64| (Vec3::new(2.0, -5.0, z - 5.0), Vec3::new(12.0, 5.0, z + 5.0));
+        let x = lowest_point_in_box(Vec3::ZERO, Vec3::Z, around(20.0), 15.0, ball(20.0));
+        assert!(
+            x.is_some_and(|x| x.dist(Vec3::new(7.0, 0.0, 15.0)) < 1e-3),
+            "{x:?}"
+        );
+        // A level the surface never comes down to.
+        assert!(lowest_point_in_box(Vec3::ZERO, Vec3::Z, around(20.0), 1.0, ball(20.0)).is_none());
+        let x = point_on_both_in_box(Vec3::ZERO, Vec3::Z, around(3.0), ball(3.0));
+        assert!(x.is_some_and(|x| x.z.abs() <= 1e-7), "{x:?}");
+    }
+}
+
+#[cfg(test)]
+mod same_cut_tests {
+    use super::*;
+
+    /// A cut is the same as itself read back with a rounding, and not the same moved by a
+    /// micrometre, turned over, or through another point of the same plane.
+    #[test]
+    fn a_cut_is_the_same_to_a_rounding_only() {
+        let cut = (Vec3::new(20.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+        assert!(same_cut(cut, (Vec3::new(20.0 + 1e-12, 0.0, 0.0), cut.1)));
+        assert!(!same_cut(cut, (Vec3::new(20.001, 0.0, 0.0), cut.1)));
+        assert!(!same_cut(cut, (cut.0, Vec3::new(-1.0, 0.0, 0.0))));
+        assert!(!same_cut(cut, (Vec3::new(20.0, 5.0, 0.0), cut.1)));
     }
 }

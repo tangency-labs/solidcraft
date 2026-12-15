@@ -1,1 +1,0 @@
-blend: a round's edge with the face it runs into, left undecided by the exact smoothness test, is skipped with a note beside edges that can be blended, where the whole chamfer or round was refused (#25628)
