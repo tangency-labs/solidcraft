@@ -166,6 +166,9 @@ fn apply_recommended(app: &mut SolveApp) {
     let defaults = crate::prefs::Prefs::default();
     for lock in LOCKS.iter().filter(|lock| recommendable(lock.pref)) {
         let pref = lock.pref;
+        if !app.policy.recommended.settings.contains_key(pref) && !app.policy.untouched.contains_key(pref) {
+            continue;
+        }
         if app.policy.chosen.contains(pref) || app.policy.own.contains_key(pref) {
             continue;
         }
@@ -827,7 +830,7 @@ fn enforce_keeping(app: &mut SolveApp, keep_own: bool) {
         crate::prefs::default_units_changed(app);
     }
     // Dark or light follows the theme in force (a theme file's palette follows it in the frame).
-    if theme || app.policy.untouched.contains_key("theme") {
+    if (theme && app.policy.locks("theme")) || app.policy.untouched.contains_key("theme") {
         let id = app.preferences.theme.clone();
         app.ui.dark = crate::theme_files::find(&id, &app.preferences.custom_themes).map_or(id == "dark", |f| f.base.is_dark());
     }
@@ -870,12 +873,15 @@ pub fn keep_own(app: &SolveApp, saved: &mut serde_json::Value) {
         // Omit untouched defaults: their presence on reload would claim a user choice.
         let defaults = crate::prefs::Prefs::default();
         for lock in LOCKS.iter().filter(|lock| recommendable(lock.pref)) {
-            if app.policy.chosen.contains(lock.pref) {
+            if app.policy.chosen.contains(lock.pref)
+                || app.policy.own.contains_key(lock.pref)
+                || !app.policy.recommended.settings.contains_key(lock.pref)
+            {
                 continue;
             }
             let baseline = app.policy.untouched.get(lock.pref).cloned().or_else(|| get(&defaults, lock.pref));
             let current = app.policy.own.get(lock.pref).cloned().or_else(|| get(&app.preferences, lock.pref));
-            if current == baseline || (app.policy.locks(lock.pref) && !app.policy.chosen.contains(lock.pref)) {
+            if current == baseline {
                 prefs.remove(lock.pref);
             }
         }
@@ -1081,6 +1087,33 @@ mod tests {
     fn one(policy: &str, value: Value) -> Option<Setting> {
         let pref = LOCKS.iter().find(|lock| lock.policy == policy).map(|lock| lock.pref)?;
         layer(&[(policy, value)]).settings.get(pref).cloned()
+    }
+
+    #[test]
+    fn recommendations_leave_unrelated_runtime_state_and_saved_preferences_alone() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.policy = Policy::from_json(r#"{"Recommended":{"DefaultUnits":"in"}}"#);
+        h.app.ui.layout = crate::ui_kit::LayoutMode::Docked;
+        h.app.ui.dark = !h.app.ui.dark;
+        let dark = h.app.ui.dark;
+        let original = serde_json::to_value(&h.app.preferences).unwrap();
+        enforce(&mut h.app);
+        assert_eq!(h.app.preferences.default_units, "in");
+        assert_eq!(h.app.ui.layout, crate::ui_kit::LayoutMode::Docked);
+        assert_eq!(h.app.ui.dark, dark);
+        let mut expected = original;
+        expected.as_object_mut().unwrap().remove("default_units");
+        assert_eq!(saved(&h.app), expected);
+    }
+
+    #[test]
+    fn mandatory_policy_keeps_the_persons_default_valued_choice_when_saving() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.default_units = "mm".into();
+        h.app.policy = Policy::from_json(r#"{"DefaultUnits":"ft","Recommended":{"DefaultUnits":"in"}}"#);
+        enforce(&mut h.app);
+        assert_eq!(h.app.preferences.default_units, "ft");
+        assert_eq!(saved(&h.app)["default_units"], "mm");
     }
 
     #[test]
