@@ -2086,17 +2086,22 @@ fn ruled_with_proved_analytic(
     tol: f64,
 ) -> Result<Surface> {
     // Where the recogniser proves no plane, the plane the rails' nets lie in (a step wall's
-    // trapezoid, a triangle to an apex): a step wall records 0 for a plane, so only a net flat
-    // to rounding is taken there; a corner step (no cone) records `tol`, so `tol` is.
-    let mut net = rail_net_points(&r1)?;
-    net.extend(rail_net_points(&r2)?);
-    let flat_within = if cone {
-        64.0 * f64::EPSILON
-            * net.iter().fold(1.0_f64, |m, p| {
-                m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
-            })
-    } else {
-        tol
+    // trapezoid, a triangle to an apex): a step wall records 0 for a plane, so its net must be
+    // flat to rounding; a corner step (no cone) records `tol`, so within `tol` is enough. Only
+    // nets of positive weights (whose curves lie in their hulls) are read.
+    let net = match (rail_net_points(&r1)?, rail_net_points(&r2)?) {
+        (Some(mut a), Some(b)) => {
+            a.extend(b);
+            Some(a)
+        }
+        _ => None,
+    };
+    let exact = cone;
+    let flat = |surf: Surface| -> Result<Surface> {
+        Ok(match net.as_deref() {
+            Some(points) => plane_of_ruled_net(points, exact, tol)?.unwrap_or(surf),
+            None => surf,
+        })
     };
     let ruled = BSplineSurface::create_ruled_surface(&r1, &r2, SurfParamType::U)?;
     let mid_u = ruled.natural_uv_domain().u_interval().mid();
@@ -2153,39 +2158,41 @@ fn ruled_with_proved_analytic(
             if proved {
                 Ok(analytic)
             } else {
-                Ok(plane_of_ruled_net(&net, flat_within, tol)?.unwrap_or(surf))
+                flat(surf)
             }
         }
         Err(e) if e.is_cancelled() => Err(e),
-        Ok(_) | Err(_) => Ok(plane_of_ruled_net(&net, flat_within, tol)?.unwrap_or(surf)),
+        Ok(_) | Err(_) => flat(surf),
     }
 }
 
-/// The Euclidean control points of `rail`.
+/// The Euclidean control points of `rail`, or `None` where a weight of a rational rail is not
+/// finite and positive (its curve then need not lie in the points' hull).
 ///
 /// # Errors
 ///
 /// Propagates the rail's NURB access errors.
-fn rail_net_points(rail: &BSplineCurve) -> Result<Vec<Point3>> {
+fn rail_net_points(rail: &BSplineCurve) -> Result<Option<Vec<Point3>>> {
     let rational = rail.is_rational()?;
-    Ok(rail
-        .nurb_ref()?
-        .cpts()
-        .iter()
-        .map(|c| {
-            if rational && c.w != 0.0 {
-                Point3::new(c.x / c.w, c.y / c.w, c.z / c.w)
-            } else {
-                Point3::new(c.x, c.y, c.z)
+    let mut out = Vec::new();
+    for c in rail.nurb_ref()?.cpts() {
+        if rational {
+            if !(c.w.is_finite() && c.w > 0.0) {
+                return Ok(None);
             }
-        })
-        .collect())
+            out.push(Point3::new(c.x / c.w, c.y / c.w, c.z / c.w));
+        } else {
+            out.push(Point3::new(c.x, c.y, c.z));
+        }
+    }
+    Ok(Some(out))
 }
 
-/// The plane through the control points `net` of a ruled surface's two rails, when every one
-/// is within `flat_within` of it, else `None` (also for a net with no two directions). A ruled
-/// surface lies in the convex hull of its control points (weights positive), so it lies within
-/// `flat_within` of the plane: the plane is made from the points rather than recognised from
+/// The plane through the control points `net` of a ruled surface's two rails (weights
+/// positive), when every one is on it: to the rounding of the deviation in the net's own frame
+/// (`64 ε` times its extent from its first point) where `exact`, else within `tol` less that
+/// rounding; else `None` (also for a net with no two directions). A ruled surface of positive
+/// weights lies in the convex hull of its control points, so it lies as near the plane: the plane is made from the points rather than recognised from
 /// the net, whose recogniser needs square corners (a trapezoid or a rail collapsed onto an
 /// apex has none) and which the kernel's face caches would otherwise subdivide. Its frame is the
 /// first point, the direction to the point furthest from it and the square direction towards
@@ -2195,7 +2202,7 @@ fn rail_net_points(rail: &BSplineCurve) -> Result<Vec<Point3>> {
 /// # Errors
 ///
 /// Propagates the plane's NURB construction errors.
-fn plane_of_ruled_net(net: &[Point3], flat_within: f64, tol: f64) -> Result<Option<Surface>> {
+fn plane_of_ruled_net(net: &[Point3], exact: bool, tol: f64) -> Result<Option<Surface>> {
     let Some(&origin) = net.first() else {
         return Ok(None);
     };
@@ -2229,6 +2236,11 @@ fn plane_of_ruled_net(net: &[Point3], flat_within: f64, tol: f64) -> Result<Opti
     }
     let y = side * (1.0 / h);
     let n = x.cross(y);
+    let rounding = 64.0 * f64::EPSILON * len;
+    let flat_within = if exact { rounding } else { tol - rounding };
+    if flat_within <= 0.0 {
+        return Ok(None);
+    }
     let (mut u0, mut v0, mut u1, mut v1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     for &p in net {
         let d = p - origin;
