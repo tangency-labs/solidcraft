@@ -24,6 +24,14 @@ Add and edit user parameters through the existing **Change Parameters** command.
 **3** Model parameters, grouped by the sketch or feature they belong to · **4** An expression ·
 **5** The value it works out to
 
+To reorder user parameters, drag a name onto another user parameter in the same section.
+Drop on the top half of the row to place it above, or the bottom half to place it below.
+The line shows where it will go. One **Undo** reverses the move. You can also use **Move up**
+or **Move down** in the row menu.
+
+If **Name** shows a sort arrow, click the heading until the arrow disappears to restore manual
+order. When **Select cell ranges** is on, dragging selects cells. Turn it off to drag names.
+
 ## Naming a value as you type it
 
 Any value input can name its value: type `width = 40` (or `#width = 40`) for a dimension, a
