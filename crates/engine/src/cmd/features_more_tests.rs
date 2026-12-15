@@ -4904,14 +4904,34 @@ fn modelled_shaft_thread_keeps_the_filleted_head_curved() {
     assert_eq!(m["body_count"], 1, "{m}");
     let b = &m["bodies"][0];
     assert_eq!(b["closed"], true, "{b}");
-    // Both the head wall and the unthreaded shaft retain cylinders.
-    assert!(b["face_types"]["cylinder"].as_u64().unwrap_or(0) >= 2, "{b}");
-    assert!(b["face_types"]["other"].as_u64().unwrap_or(0) >= 1, "the round must remain curved: {b}");
-    // The head contains a radius-10, height-6 cylinder even after its R2 round.
-    // Thread and round remove material from the original two cylinders:
-    // pi * (5^2 * 20 + 12^2 * 6). These bounds are independent of tessellation.
+    // Three cylindrical faces: the head wall, the untouched shaft above the
+    // thread, and the thread's cylindrical crests. The R2 head round is one torus.
+    assert_eq!(b["face_types"]["cylinder"], 3, "{b}");
+    // inspect.measure groups toroidal faces under "other"; model.faces exposes
+    // their exact surface type (as in the existing round tests).
+    let faces = run(&mut s, "model.faces", json!({"body":"Body1"}));
+    let mut face_types = std::collections::BTreeMap::new();
+    for face in faces["faces"].as_array().unwrap() {
+        *face_types.entry(face["surface_type"].as_str().unwrap()).or_insert(0) += 1;
+    }
+    assert_eq!(face_types.get("torus"), Some(&1), "{faces}");
+    // Ten merged faces (also measured with the released CLI): those four,
+    // four planes (head top, underside, shaft end, and thread end), and the
+    // two helical groove flanks. Splitting any of them must fail this check.
+    assert_eq!(b["faces"], 10, "{b}");
+    use std::f64::consts::PI;
+    // Pappus: the removed corner has area (1 - pi/4) r² and its centroid
+    // revolves at radius 12 - r(10 - 3pi)/(3(4 - pi)), with r = 2 mm.
+    let r = 2.0;
+    let round_ring = (1.0 - PI / 4.0) * r * r * 2.0 * PI * (12.0 - r * (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI)));
+    let unthreaded = PI * (5.0 * 5.0 * 20.0 + 12.0 * 12.0 * 6.0) - round_ring;
+    // ISO metric M10 coarse pitch is 1.5 mm; its external minor diameter
+    // is d - 1.226869 P, using metric::K_MINOR_EXTERNAL's profile value.
+    let minor_radius = (10.0 - 1.226869 * 1.5) / 2.0;
+    let thread_band = PI * (5.0 * 5.0 - minor_radius * minor_radius) * 12.0;
     let v = b["volume_mm3"].as_f64().unwrap();
-    assert!(v > 600.0 * std::f64::consts::PI && v < 1364.0 * std::f64::consts::PI, "{b}");
+    assert!(v >= unthreaded - thread_band, "thread removed more than its radial band: {b}");
+    assert!(v < unthreaded, "thread must remove material from the rounded part: {b}");
 }
 
 #[test]
