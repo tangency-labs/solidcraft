@@ -278,7 +278,7 @@ impl Document {
         let after = || -> &ModelState {
             match &after {
                 After::Now(state) => state,
-                After::Later(make) => later.get_or_init(|| make()).as_ref(),
+                After::Later(make) => later.get_or_init(make).as_ref(),
             }
         };
         use crate::config::FaceCertificate;
@@ -1468,6 +1468,14 @@ pub fn feature_face_anchor_bodies(feature: &crate::Feature) -> Vec<String> {
     feature_face_anchor_targets(feature).into_iter().map(|(body, _)| body).collect()
 }
 
+/// The design state after a face rebinding: at hand, or built only if a face needs it.
+pub enum After<'a> {
+    /// The state, already evaluated.
+    Now(&'a ModelState),
+    /// How to evaluate it; called at most once, and not at all when no attachment is moved.
+    Later(&'a dyn Fn() -> std::sync::Arc<ModelState>),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1764,12 +1772,4 @@ mod tests {
         assert!((plane.origin - warm_state.sketch(sk).unwrap().plane.origin).len() < 1e-9);
         assert!((warm_state.sketch(sk).unwrap().plane.origin - cold_state.sketch(sk).unwrap().plane.origin).len() < 1e-9);
     }
-}
-
-/// The design state after a face rebinding: at hand, or built only if a face needs it.
-pub enum After<'a> {
-    /// The state, already evaluated.
-    Now(&'a ModelState),
-    /// How to evaluate it; called at most once, and not at all when no attachment is moved.
-    Later(&'a dyn Fn() -> std::sync::Arc<ModelState>),
 }
