@@ -67,7 +67,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "view: a saved view's id; kind: {linear: {a, b: corners, direction?: aligned (default), horizontal, vertical or {along: [x, y]}, \
              reading?: projected (default) or true}}, {length: {edge, direction?, reading?}}, {angle: {a, b: straight edges, reading?, \
              other_side?}}, {radial: {edge: a circle or an arc the view sees face on, diameter?: by default for a whole circle or \
-             half a turn or more}}, {cylinder: {face: a face of a whole cylinder the view doesn't see end-on, read as Ø between its \
+             half a turn or more, linear?: a diameter shown as a linear dimension, horizontal, vertical or {along: [x, y]}}}, {cylinder: {face: a face of a whole cylinder the view doesn't see end-on, read as Ø between its \
              silhouettes}}, {sphere: {face: a face of a sphere, read as SØ when the body's faces on it are the whole sphere, else as SR \
              on the arc of its outline in the view that is on them}}, {cone: {face: a face of a cone whose two silhouettes in the view \
              are on it, read as its included angle, foreshortened unless the view's plane holds its axis}}, {silhouettes: {a, b: {face, side: near or far, the silhouette nearer the other cylinder or farther}, \
@@ -97,7 +97,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<EditResult>)
         .params(
-            "dimension: its id; set: {offset_mm?: signed, as add's, on the view's own axes (positive above or left, and a turned view turns those sides with it; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper), text?: centred or {at: [x, y]}, decimals?: 0..6, text_height?: the height its text is set at, in millimetres, 1 to 50, or null to set it at the drawing's again, length_format?: decimal or fractional_inch, or null to write its length as the drawing does again, fraction_denominator?: 2, 4, 8, 16, 32 or 64 (alone, the fraction of a fractional one), override_text?: its text ({value} is its measured number as it reads alone, {{ and }} \n             a brace each; without {value} it is shown instead of the number), or null to show the number again; tolerance?: {plus, minus}, {upper, lower}, {fit: \"H7\"}, or null to remove it; direction?, reading?: a linear or length dimension's, reading? and other_side?: an angle's, diameter?: a \n             radial dimension's, direction?: a chain's, a set's or a silhouettes one's, targets?: a set's {remove?: [numbers from 0, \n             each once], add?: [corners]}, taken out first, then added after the rest, the set kept as one dimension; a drag (not a \n             set's yet), instead of offset_mm and text: text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], \n             a point its line, arc or leader (a baseline set's nearest line, the end of an ordinate set's leaders) passes through, each in paper mm from the sheet's lower-left corner, as inspect's layout} → \n             {dimension, changed: [fields]}. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. What it measures stays, a set's targets aside: to measure something else, add a new \n             one; a set its view can't measure after the change, or a target on a part the view doesn't draw, is refused. One undo \n             step, none when nothing changes; no model is evaluated.",
+            "dimension: its id; set: {offset_mm?: signed, as add's, on the view's own axes (positive above or left, and a turned view turns those sides with it; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper), text?: centred or {at: [x, y]}, decimals?: 0..6, text_height?: the height its text is set at, in millimetres, 1 to 50, or null to set it at the drawing's again, length_format?: decimal or fractional_inch, or null to write its length as the drawing does again, fraction_denominator?: 2, 4, 8, 16, 32 or 64 (alone, the fraction of a fractional one), override_text?: its text ({value} is its measured number as it reads alone, {{ and }} \n             a brace each; without {value} it is shown instead of the number), or null to show the number again; tolerance?: {plus, minus}, {upper, lower}, {fit: \"H7\"}, or null to remove it; direction?, reading?: a linear or length dimension's, reading? and other_side?: an angle's, diameter?: a \n             radial dimension's, linear?: a diameter's way as a linear dimension, or null for a leader again, direction?: a chain's, a set's or a silhouettes one's, targets?: a set's {remove?: [numbers from 0, \n             each once], add?: [corners]}, taken out first, then added after the rest, the set kept as one dimension; a drag (not a \n             set's yet), instead of offset_mm and text: text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], \n             a point its line, arc or leader (a baseline set's nearest line, the end of an ordinate set's leaders) passes through, each in paper mm from the sheet's lower-left corner, as inspect's layout} → \n             {dimension, changed: [fields]}. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. What it measures stays, a set's targets aside: to measure something else, add a new \n             one; a set its view can't measure after the change, or a target on a part the view doesn't draw, is refused. One undo \n             step, none when nothing changes; no model is evaluated.",
         ),
     CommandSpec::new(REPAIR, "Repair Drawing Dimension", crate::checked!("drawing.dimension.repair", repair)).begins_edit()
         .icon("dimension")
@@ -173,7 +173,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
             .map_err(|why| bad(ADD, why.to_string()))
     };
     let face = |f: &FaceParam| doc.face_reference(model, &f.pick, &f.path).map_err(|why| bad(ADD, why.to_string()));
-    let choose_diameter = matches!(request.kind, KindParam::Radial { diameter: None, .. });
+    let choose_diameter = matches!(request.kind, KindParam::Radial { diameter: None, linear: None, .. });
     let kind = match request.kind {
         KindParam::Linear { a, b, direction, reading } => DimensionKind::Linear {
             a: corner(&a)?,
@@ -189,7 +189,10 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         KindParam::Angle { a, b, reading, other_side } => {
             DimensionKind::Angle { a: edge(&a)?, b: edge(&b)?, reading: reading.unwrap_or(Reading::Projected), other_side }
         }
-        KindParam::Radial { edge: e, diameter } => DimensionKind::Radial { edge: edge(&e)?, diameter: diameter.unwrap_or(false) },
+        KindParam::Radial { edge: e, diameter, linear } => {
+            // A linear one is a diameter: asking for it says which.
+            DimensionKind::Radial { edge: edge(&e)?, diameter: diameter.unwrap_or(linear.is_some()), linear }
+        }
         KindParam::Cylinder { face: f } => DimensionKind::Cylinder { face: face(&f)? },
         KindParam::Sphere { face: f } => DimensionKind::Sphere { face: face(&f)? },
         KindParam::Cone { face: f } => DimensionKind::Cone { face: face(&f)? },
@@ -890,8 +893,12 @@ fn change(
     if let Some(tol) = tolerance {
         dimension.tolerance = tol;
     }
-    if set.diameter.is_some() && !matches!(dimension.kind, DimensionKind::Radial { .. }) {
+    let radial = matches!(dimension.kind, DimensionKind::Radial { .. });
+    if set.diameter.is_some() && !radial {
         return Err(bad(EDIT, "`diameter` is a radial dimension's"));
+    }
+    if set.linear.is_some() && !radial {
+        return Err(bad(EDIT, "`linear` is a radial diameter's"));
     }
     match &mut dimension.kind {
         DimensionKind::Linear { direction, reading, .. } | DimensionKind::Length { direction, reading, .. } => {
@@ -908,11 +915,13 @@ fn change(
             *reading = set.reading.unwrap_or(*reading);
             *other_side = set.other_side.unwrap_or(*other_side);
         }
-        DimensionKind::Radial { diameter, .. } => {
+        DimensionKind::Radial { diameter, linear, .. } => {
             if set.direction.is_some() || set.reading.is_some() || set.other_side.is_some() {
-                return Err(bad(EDIT, "a radial dimension has only `diameter`: it reads its circle as the view sees it face on"));
+                let only = "a radial dimension has only `diameter` and `linear`: it reads its circle as the view sees it face on";
+                return Err(bad(EDIT, only));
             }
             *diameter = set.diameter.unwrap_or(*diameter);
+            *linear = set.linear.unwrap_or(*linear);
         }
         DimensionKind::Chain { direction, .. } => {
             if set.reading.is_some() || set.other_side.is_some() {
@@ -1014,6 +1023,14 @@ fn targets_of(kind: &DimensionKind) -> &[ModelPoint] {
     }
 }
 
+/// The way a diameter runs as a linear dimension; none for a leader or another kind.
+fn linear_of(kind: &DimensionKind) -> Option<LinearDirection> {
+    match kind {
+        DimensionKind::Radial { linear, .. } => *linear,
+        _ => None,
+    }
+}
+
 /// The names of the fields that differ between `a` and `b`, two states of one dimension.
 fn changed_fields(a: &Dimension, b: &Dimension) -> Vec<String> {
     let (x, y) = (kind_settings(&a.kind), kind_settings(&b.kind));
@@ -1029,6 +1046,7 @@ fn changed_fields(a: &Dimension, b: &Dimension) -> Vec<String> {
         ("reading", x.1 != y.1),
         ("other_side", x.2 != y.2),
         ("diameter", x.3 != y.3),
+        ("linear", linear_of(&a.kind) != linear_of(&b.kind)),
         ("targets", targets_of(&a.kind) != targets_of(&b.kind)),
     ];
     fields.into_iter().filter(|(_, changed)| *changed).map(|(name, _)| name.to_string()).collect()
