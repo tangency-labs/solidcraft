@@ -890,10 +890,6 @@ fn slab_depth(face: &FacePieces, piece: &Piece, slabs: &[(Vec3, f64, f64)]) -> R
     Ok(upper.max(0.0))
 }
 
-/// Clearance to a cylinder enclosing the target. For a parallel cylindrical
-/// source face, its radius minus the axis offset bounds its distance from the
-/// enclosing axis. This holds over the whole face, including a coaxial side
-/// whose clearance is constant over a region.
 /// Lower bound against the trimmed face. Subdivide only while a piece could
 /// defeat the requested bound, and discard it only where the trim proves it
 /// lies off the face. The nearest remaining piece bounds even an unfinished search.
@@ -964,11 +960,7 @@ fn signed_depth_at(
     let mut upper = f64::INFINITY;
     for face in &prepared.faces {
         k.check_cancelled("query::contact::penetration")?;
-        let near = match closest_on(k, target, face, point)? {
-            Some((p, _)) => Some(p),
-            None => nearest_edge_point(k, target, face.face, point)?,
-        };
-        if let Some(near) = near {
+        if let Some((near, _)) = closest_on(k, target, face, point)? {
             upper = upper.min(distance_up(point, near));
         }
     }
