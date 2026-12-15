@@ -3852,35 +3852,34 @@ impl SurfaceSheet {
     /// shorten it, so one made before must not either, or the part would depend on the order the
     /// two were made in.
     pub fn bend_setbacks_at_ends(&self, edge: &FreeEdge) -> [f64; 2] {
-        let Ok((a, b, d)) = straight(edge) else { return [0.0; 2] };
+        let Ok((a, b, _)) = straight(edge) else { return [0.0; 2] };
         let t = self.sheet.thickness;
         let made = |k: usize| self.sheet.panels.get(k).and_then(|p| self.recipes.iter().find(|(key, _)| *key == p.name)).map(|(_, m)| m);
         let one_contour = |x: usize, y: usize| match (made(x), made(y)) {
             (Some(PanelMade::Contour { feature: f, .. }), Some(PanelMade::Contour { feature: g, .. })) => f == g,
             _ => false,
         };
-        let back = |p: Vec2| {
+        // A contour flange's walls are rectangles whose free edges run square to its bends, so
+        // the setback along such an edge is the bend's own. An end lies on a bend that crosses
+        // the edge when it is on the bend's anchor on the edge's panel and the other end is not
+        // (an edge along the anchor would have both).
+        let on =
+            |p: Vec2, an: &solidcraft_feature_sheet_metal::Anchor, length: f64| dist_to_segment(p, an.origin, an.origin + an.dir * length) <= 1e-6;
+        let back = |p: Vec2, other: Vec2| {
             self.sheet
                 .joints
                 .iter()
                 .filter_map(|j| match &j.kind {
                     JointKind::Bend(bend) if bend.datum == Datum::Sharp && one_contour(j.a.panel, j.b.panel) => [&j.a, &j.b]
                         .into_iter()
-                        .find(|an| {
-                            let along = (p - an.origin).dot(an.dir);
-                            an.panel == edge.panel
-                                && an.dir.cross(d).abs() > 1e-6
-                                && an.dir.cross(p - an.origin).abs() <= 1e-6
-                                && along >= -1e-6
-                                && along <= bend.length + 1e-6
-                        })
-                        .map(|an| bend.setback(t) / an.dir.cross(d).abs()),
+                        .find(|an| an.panel == edge.panel && on(p, an, bend.length) && !on(other, an, bend.length))
+                        .map(|_| bend.setback(t)),
                     _ => None,
                 })
                 .filter(|s| s.is_finite())
                 .fold(0.0, f64::max)
         };
-        [back(a), back(b)]
+        [back(a, b), back(b, a)]
     }
 
     /// [`SurfaceSheet::add_hem`] on an edge already found.
