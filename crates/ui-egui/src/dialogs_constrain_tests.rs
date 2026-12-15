@@ -155,9 +155,9 @@ fn two_faces_picked_make_a_mate() {
     assert!(crate::dialogs_assembly::world_preview(&app.session, &cmds, COLORS).is_some(), "the constraint is previewed on the placed model");
 }
 
-/// The Mate has its own centre-to-centre option: it is shown for a mate between two faces, off
-/// by default, and what it says goes to the command and stays on the mate; no other rule has one
-/// (#14939).
+/// The Mate has its own centre-to-centre option: it is shown for a mate between two planar faces,
+/// off by default, and what it says goes to the command and stays on the mate; no other rule and
+/// no other reference has one (#14939).
 #[test]
 fn a_mate_has_a_centre_to_centre_option() {
     let mut app = plate_and_block();
@@ -177,7 +177,7 @@ fn a_mate_has_a_centre_to_centre_option() {
         app.run(&id, p).unwrap();
     }
     let j = app.session.doc.assembly.joints.first().unwrap();
-    assert!(j.center_faces && !j.old_placement, "the mate keeps its option: {j:?}");
+    assert!(j.center_faces, "the mate keeps its option: {j:?}");
     // Another rule has no such option to show.
     let mut app = plate_and_block();
     picked(&mut app);
@@ -564,9 +564,9 @@ fn center_mode_accepts_a_round_face_and_restores_ordinary_picking_when_switched_
 /// wants the plane first (a point picked before the plate's face for a distance).
 #[test]
 fn the_freedom_line_follows_the_moving_part() {
-    let r = Refs { shapes: [RefShape::Point, RefShape::Plane], parts: [7, 3], params: None };
+    let r = Refs { shapes: [RefShape::Point, RefShape::Plane], faces: [false, false], parts: [7, 3], params: None };
     assert_eq!(held_and_moving(&r, Some(Constraint::Distance)), (3, 7), "swapped: the point's part moves");
-    let r = Refs { shapes: [RefShape::Plane, RefShape::Plane], parts: [3, 7], params: None };
+    let r = Refs { shapes: [RefShape::Plane, RefShape::Plane], faces: [true, true], parts: [3, 7], params: None };
     assert_eq!(held_and_moving(&r, Some(Constraint::Mate)), (3, 7));
     assert_eq!(held_and_moving(&r, None), (3, 7));
 }

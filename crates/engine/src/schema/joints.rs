@@ -975,7 +975,8 @@ pub struct CreateConstraintParams {
     #[serde(default)]
     pub flip: Option<bool>,
     /// A mate between two planar faces: true brings the two faces' centres together, so b moves
-    /// sideways as well as across the gap. Default: false, b keeps its place in the plane.
+    /// sideways as well as across the gap. Default: false, b keeps its place in the plane. Any
+    /// other rule or reference is refused.
     #[serde(default)]
     pub center_faces: Option<bool>,
     /// The constraint's name. Default: the rule and the first free number (Mate1).
@@ -1025,7 +1026,7 @@ pub struct EditConstraintParams {
     pub flip: Option<bool>,
     /// A mate between two planar faces: true brings the two faces' centres together (b moves
     /// sideways as well as across the gap), false leaves b where it is in the plane. Default: as
-    /// it is.
+    /// it is. Any other rule or reference is refused.
     #[serde(default, deserialize_with = "present")]
     pub center_faces: Option<bool>,
     /// The constraint's new name, at most 128 characters once surrounding spaces are cut (the

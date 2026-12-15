@@ -1008,11 +1008,6 @@ pub struct Joint {
     /// The assembly constraint it was made as; `None` for a joint made as a joint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constraint: Option<Constraint>,
-    /// The mate keeps the placement it was saved with: the two faces stay as they were, apart as
-    /// they were saved. Set for the mates of a design saved before the Mate's centre-to-centre
-    /// option (#14939), by the format step that marks them; a mate made now leaves it off.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub old_placement: bool,
     /// A mate between two planar faces asked to centre them: the two faces' centres meet, as a
     /// Planar joint puts them, so the part moves sideways as well as across the gap. Off by
     /// default: a mate only closes the gap along the faces' normal and keeps the part's in-plane
@@ -5663,7 +5658,6 @@ mod tests {
                 base_exprs: Vec::new(),
                 starts_at: None,
                 constraint: None,
-                old_placement: false,
                 center_faces: false,
                 dynamics: Vec::new(),
             })

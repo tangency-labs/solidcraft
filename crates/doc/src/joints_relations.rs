@@ -94,12 +94,10 @@ pub(super) fn values_between(j: &Joint, fa: &Mat, fb: &Mat, size: f64) -> Option
 
 /// A mate between two planar faces whose centre-to-centre option is on: the rule then makes the
 /// faces coincident, so the faces' centres meet. A datum side has no face centre to meet, so the
-/// part keeps its place on the datum, and a mate of a design saved before the option keeps the
-/// placement it was saved with.
+/// part keeps its place on the datum.
 fn centers_its_faces(j: &Joint) -> bool {
     j.constraint == Some(Constraint::Mate)
         && j.center_faces
-        && !j.old_placement
         && matches!(j.a.snap, Snap::FaceCenter { .. })
         && matches!(j.b.snap, Snap::FaceCenter { .. })
 }
@@ -133,7 +131,6 @@ mod tests {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
-            old_placement: false,
             center_faces: false,
             dynamics: Vec::new(),
         }

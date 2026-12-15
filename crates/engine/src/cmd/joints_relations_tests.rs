@@ -264,7 +264,6 @@ fn a_panel_full_of_parts_placed_by_relations_stays_solved() {
                 base_exprs: Vec::new(),
                 starts_at: None,
                 constraint: None,
-                old_placement: false,
                 center_faces: false,
                 dynamics: Vec::new(),
             };
@@ -585,15 +584,9 @@ fn saved_by_an_older_build(s: &Session) -> solidcraft_doc::Document {
     solidcraft_doc::Document::from_json(&old.to_string()).unwrap()
 }
 
-/// The `old_placement` mark of a design's first joint, as its JSON saves it: `None` when it
-/// has none, which is how a mate made now is saved.
-fn old_placement_mark(doc: &solidcraft_doc::Document) -> Option<bool> {
-    serde_json::to_value(&doc.assembly.joints[0]).unwrap()["old_placement"].as_bool()
-}
-
-/// A design saved before the change opens with its parts where they were: its mate keeps the
-/// placement it was saved with. Turning the centre option on afterwards is a new choice for that
-/// mate, and centres the two faces (#14939).
+/// A design saved before the change opens with its parts where they were: the mate's own values
+/// keep the placement it was saved with. Turning the centre option on afterwards is a new choice
+/// for that mate, and centres the two faces (#14939).
 #[test]
 fn a_design_saved_before_the_change_opens_with_its_parts_where_they_were() {
     let mut s = plate_and_block_beside();
@@ -616,24 +609,6 @@ fn a_design_saved_before_the_change_opens_with_its_parts_where_they_were() {
     assert!(clean(&r), "{r}");
     let centred = place(&opened, "Block", corner);
     assert!(near(centred, corner - Vec3::new(90.0, 0.0, 40.0), 1e-6), "the faces' centres meet: {centred:?}");
-}
-
-/// The pending format step marks every mate of a design saved before the change, and no mate of
-/// a design saved now (#14939).
-#[test]
-fn the_format_step_marks_the_mates_of_an_older_design() {
-    let mut s = plate_and_block_beside();
-    let r = constrain(
-        &mut s,
-        "mate",
-        json!({"occurrence": "Plate", "face": [50, 50, 10]}),
-        json!({"occurrence": "Block", "face": [140, 50, 50]}),
-        json!({}),
-    );
-    assert!(clean(&r), "{r}");
-    assert_eq!(old_placement_mark(&saved_by_an_older_build(&s)), Some(true), "the mate of the older design is marked");
-    let fresh = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-    assert_eq!(old_placement_mark(&fresh), None, "the mate of a design saved now has no mark");
 }
 
 /// A part's own datum plane and axis are references too: a block mated onto the plate's XY plane

@@ -1037,7 +1037,6 @@ mod tests {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
-            old_placement: false,
             center_faces: false,
             dynamics: Vec::new(),
         }
