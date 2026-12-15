@@ -97,7 +97,7 @@ impl Meshing {
     }
 
     fn start_inner(world: Arc<ModelState>, caps: Caps, browser: bool, seed_ready: bool) -> Meshing {
-        let Caps { plans, shared, edges, quality } = caps;
+        let quality = caps.quality;
         let n = world.bodies.len();
         let mut already = Vec::new();
         // The first placement of each part first: the others only move its mesh.
@@ -124,31 +124,38 @@ impl Meshing {
         let (done, stop) = (Arc::new(AtomicUsize::new(seeded)), Arc::new(AtomicBool::new(false)));
         let repeated = repeated_parts(&world);
         let parts = crate::viewport::WarmedParts::default();
-        let job = (world.clone(), ready.clone(), done.clone(), stop.clone(), repeated, parts.clone());
         let todo = first.clone();
-        let spawned = !browser
-            && threads()
-            && std::thread::Builder::new()
-                .name("open-meshing".into())
-                .spawn(move || {
-                    let (world, ready, done, stop, repeated, parts) = job;
-                    solidcraft_engine::kernel::for_each_on_threads(&todo, 16, |&i| {
-                        if stop.load(Ordering::Relaxed) {
+        let spawned = !browser && threads() && {
+            let worker_ready = ready.clone();
+            let worker_done = done.clone();
+            let worker_stop = stop.clone();
+            let worker_parts = parts.clone();
+            let spawn = if todo.len() <= 64 {
+                let bodies: Vec<(usize, ModelBody)> = todo.iter().filter_map(|&i| world.bodies.get(i).cloned().map(|b| (i, b))).collect();
+                std::thread::Builder::new().name("open-meshing".into()).spawn(move || {
+                    solidcraft_engine::kernel::for_each_on_threads(&bodies, 16, |(i, b)| {
+                        if worker_stop.load(Ordering::Acquire) {
                             return;
                         }
-                        if let Some(b) = world.bodies.get(i) {
-                            warm(b, plans, shared, &repeated, quality);
-                            if shared && b.placed_definition().is_some_and(|id| repeated.contains(&id)) {
-                                warm_part(b, &parts, edges, quality);
-                            }
-                        }
-                        if let Ok(mut r) = ready.lock() {
-                            r.push(i);
-                        }
-                        done.fetch_add(1, Ordering::Release);
+                        warm_index(*i, b, caps, &repeated, &worker_parts, &worker_ready, &worker_done);
                     });
                 })
-                .is_ok();
+            } else {
+                let weak_world = Arc::downgrade(&world);
+                std::thread::Builder::new().name("open-meshing".into()).spawn(move || {
+                    solidcraft_engine::kernel::for_each_on_threads(&todo, 16, |&i| {
+                        if worker_stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let Some(b) = weak_world.upgrade().and_then(|w| w.bodies.get(i).cloned()) else {
+                            return;
+                        };
+                        warm_index(i, &b, caps, &repeated, &worker_parts, &worker_ready, &worker_done);
+                    });
+                })
+            };
+            spawn.is_ok()
+        };
         if !spawned && !browser {
             // No thread (the web build): the viewport meshes as it draws, as before. Every body
             // is listed ready too, or the picture stays empty with "Loading parts n/n" (#10198).
@@ -203,8 +210,27 @@ impl Meshing {
 
 impl Drop for Meshing {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
     }
+}
+
+fn warm_index(
+    i: usize,
+    b: &ModelBody,
+    caps: Caps,
+    repeated: &std::collections::HashSet<usize>,
+    parts: &crate::viewport::WarmedParts,
+    ready: &Mutex<Vec<usize>>,
+    done: &AtomicUsize,
+) {
+    warm(b, caps.plans, caps.shared, repeated, caps.quality);
+    if caps.shared && b.placed_definition().is_some_and(|id| repeated.contains(&id)) {
+        warm_part(b, parts, caps.edges, caps.quality);
+    }
+    if let Ok(mut r) = ready.lock() {
+        r.push(i);
+    }
+    done.fetch_add(1, Ordering::Release);
 }
 
 /// Start meshing the session's world off the UI thread (an opened design), framing the view from
