@@ -635,6 +635,33 @@ fn failing_shell(suppressed: bool) -> Value {
     json!({"feature": {"type": "shell", "name": "Thin", "faces": [[5, 5, 10]], "thickness": "6 mm", "suppressed": suppressed}})
 }
 
+/// A run whose only change is which component is active or which drawing is open keeps it.
+#[test]
+fn a_transaction_that_only_activates_or_opens_something_keeps_it() {
+    let design = || {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+        s.execute("component.create", &json!({"name": "Part"})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        s.execute("drawing.close", &json!({})).unwrap();
+        s
+    };
+    let drawing = design().doc.drawings[0].name.clone();
+    let cases = [("drawing.open", json!({"drawing": drawing})), ("component.activate", json!({"component": "Part"}))];
+    for (command, params) in cases {
+        let mut direct = design();
+        direct.execute(command, &params).unwrap();
+        let mut host = design_host(design());
+        host.begin_transaction().unwrap();
+        host.run_command(command, &params).unwrap();
+        host.commit_transaction().unwrap();
+        assert_eq!(host.session.active_component, direct.active_component, "{command}");
+        let open = |s: &Session| s.open_drawing.and_then(|id| s.doc.drawing(id)).map(|d| d.name.clone());
+        assert_eq!(open(&host.session), open(&direct), "{command}");
+    }
+}
+
 /// A feature that fails to compute comes back in the command's reply, as it does from a script,
 /// and the run goes on (#24815). The run may not commit while that feature still fails.
 #[test]
