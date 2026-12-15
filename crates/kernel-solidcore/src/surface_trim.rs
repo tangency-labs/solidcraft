@@ -872,7 +872,18 @@ fn unmeasured() -> KernelError {
 /// the tool first (when `extend`) where it stops short of it.
 fn cut_by(x: &Body, tool: &SplitTool, keep: TrimKeep, extend: bool, name: &str) -> Result<Body> {
     match face_meet(x, tool, false)? {
-        FaceMeet::Split(split) => return keep_pieces(x, &split, tool, keep, nearest_faces),
+        FaceMeet::Split(split) => {
+            // A tangent tool can split a face along its contact line without
+            // crossing it. Only pieces on both sides require a side selection;
+            // otherwise the original surface ends on the tool and stays whole.
+            let side = ToolSide::of(tool, x)?;
+            let sides = face_sides(&split, &side)?;
+            let touch = touch_of(x);
+            if sides.iter().any(|s| *s > touch) && sides.iter().any(|s| *s < -touch) {
+                return keep_pieces(x, &split, tool, keep, nearest_faces);
+            }
+            return Ok(whole(x));
+        }
         FaceMeet::Ends => return Ok(whole(x)),
         FaceMeet::Short => {}
     }
