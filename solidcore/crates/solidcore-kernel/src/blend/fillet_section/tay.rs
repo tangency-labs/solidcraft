@@ -428,9 +428,19 @@ const AREA_MOST_THREADS: usize = 8;
 #[must_use]
 pub fn gn_area_sum_shared(n: usize, w: Tay<Ivl>) -> Tay<Ivl> {
     let nodes = area_nodes(n);
-    let items: Vec<&[AreaNode<Tay<Ivl>>]> = nodes.chunks(AREA_NODES_PER_ITEM).collect();
-    let terms = solidcore_par::map("solidcore-area", &items, AREA_MOST_THREADS, |item| {
-        item.iter()
+    // each item's first node
+    let mut items = Vec::new();
+    let mut first = 0;
+    while first < nodes.len() {
+        items.push(first);
+        first += AREA_NODES_PER_ITEM;
+    }
+    let terms = solidcore_par::map("solidcore-area", &items, AREA_MOST_THREADS, |&first| {
+        let end = nodes.len().min(first + AREA_NODES_PER_ITEM);
+        nodes
+            .get(first..end)
+            .unwrap_or_default()
+            .iter()
             .map(|node| area_term_at(n, node, w))
             .collect::<Vec<_>>()
     });
