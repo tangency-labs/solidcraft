@@ -342,6 +342,15 @@ impl CertifiedCoincidence {
 }
 
 impl AffineMap {
+    /// Whether the map keeps the parameters' orientation: its Jacobian's determinant, `au av`
+    /// without the swap and `-au av` with it, is positive. Where `A = B o phi`, `A`'s normal
+    /// `A_u x A_v` is that determinant times `B`'s `B_s x B_t`, so it runs `B`'s way exactly when
+    /// this holds.
+    #[must_use]
+    pub fn keeps_orientation(&self) -> bool {
+        (self.au * self.av > 0.0) != self.swap_uv
+    }
+
     /// Applies `phi(u, v) -> (s, t)` in `B`'s parameter space.
     #[must_use]
     pub fn apply(&self, u: f64, v: f64) -> (f64, f64) {
@@ -1204,11 +1213,22 @@ pub fn certify_nurbs_full_coincidence(
     b: &NurbSurface,
     whole_surface: bool,
 ) -> Option<bool> {
+    certify_nurbs_full_coincidence_map(a, b, whole_surface).map(|_| true)
+}
+
+/// [`certify_nurbs_full_coincidence`] with its proof's parameter map `phi: A -> B`
+/// (`A = B o phi`): `Some` ONLY when certified wholly coincident, `None` otherwise.
+#[must_use]
+pub fn certify_nurbs_full_coincidence_map(
+    a: &NurbSurface,
+    b: &NurbSurface,
+    whole_surface: bool,
+) -> Option<AffineMap> {
     let net_a = SurfaceNet::from_nurb(a)?;
     let net_b = SurfaceNet::from_nurb(b)?;
     let cert = certify_bspline_coincidence_inner(&net_a, &net_b, true, Some(whole_surface))?;
     cert.qualifies_as_full_coincidence(whole_surface)
-        .then_some(true)
+        .then_some(cert.map)
 }
 
 /// Maximum number of adaptive sub-cells explored by [`certify_nurbs_within_tolerance`].

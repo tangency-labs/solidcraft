@@ -24,7 +24,7 @@ fn coderabbit_review_alignment_accepts_circular_edges_without_a_cylindrical_wall
     app.run("component.activate", json!({"component":"root"})).unwrap();
     let state = app.session.model.state();
     let body = state.body("Body3").unwrap();
-    let record = body.body.record();
+    let record = body.body.try_record().unwrap();
     let index = record
         .edges
         .iter()
@@ -102,7 +102,7 @@ fn coderabbit_review_no_cylinder_circle_marker_uses_edge_axis() {
     app.run("component.activate", json!({"component":"root"})).unwrap();
     let state = app.session.model.state();
     let body = state.body("Body3").unwrap();
-    let record = body.body.record();
+    let record = body.body.try_record().unwrap();
     let index = record
         .edges
         .iter()
@@ -1965,6 +1965,83 @@ fn edit_joint_shows_both_sides_and_a_repick_sends_only_that_side() {
     assert_eq!(after.a, before.a);
     assert_eq!(after.b.occurrence, b);
     assert_ne!(after.b, before.b);
+}
+
+/// A joint whose side can't be found any more says so in Edit Joint: that the joint is in error,
+/// why, and which side to pick again (#32614). The line goes once that side is picked again, and
+/// a joint that holds shows none.
+#[test]
+fn edit_joint_names_the_side_of_a_joint_in_error_until_it_is_picked_again() {
+    for lost in ["A", "B"] {
+        let mut h = crate::scenario::Harness::new();
+        *h.app = two_boxes();
+        h.app.home.open = false;
+        // Each part gets a pad of its own, and the hinge stands on the pads.
+        for (part, corner) in [("A", [2, 2, 9]), ("B", [32, 2, -2])] {
+            h.app.run("component.activate", json!({"component": part})).unwrap();
+            let pad = json!({"length": 6, "width": 6, "height": 3, "corner": corner, "operation": "join", "name": format!("Pad {part}")});
+            h.app.run("solid.box", pad).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let (a, b) = (occ(&h.app, "A"), occ(&h.app, "B"));
+        let hinge = json!({"type": "revolute", "name": "Hinge",
+            "a": {"occurrence": a, "face": [5, 5, 12]}, "b": {"occurrence": b, "face": [35, 5, -2]}});
+        h.app.run("joint.create", hinge).unwrap();
+        let id = h.app.session.doc.assembly.joints[0].id;
+        let errors = |h: &crate::scenario::Harness| -> Vec<String> {
+            harness_text(h).into_iter().filter(|t| t.starts_with("Hinge is in error") || t.starts_with("Hinge doesn't hold")).collect()
+        };
+        h.app.dialog = edit_joint(&h.app, id);
+        h.settle();
+        assert_eq!(errors(&h), [""; 0], "the joint holds");
+
+        h.app.dialog = None;
+        h.app.run("timeline.suppress", json!({"feature": format!("Pad {lost}")})).unwrap();
+        h.app.dialog = edit_joint(&h.app, id);
+        h.settle();
+        let shown = errors(&h);
+        let (side, other) = if lost == "A" { ("Component 1", "Component 2") } else { ("Component 2", "Component 1") };
+        let [line] = shown.as_slice() else { panic!("one line for the lost side on {lost}: {shown:?}") };
+        assert!(line.contains(&format!("Pick {side} again")) && !line.contains(other), "{line}");
+        assert!(line.contains("no longer exists"), "it says why: {line}");
+
+        // The face that is there now, picked where the dialog shows the side.
+        let z = if lost == "A" { 10.0 } else { 14.0 };
+        let face = face_sel(&h.app.session, Vec3::new(5.0, 5.0, z)).unwrap();
+        let Sel::Face { body, .. } = &face else { panic!("{face:?}") };
+        assert_eq!(occurrence_of_body(&h.app.session, body), Some(occ(&h.app, lost)), "{face:?}");
+        let mut d = h.app.dialog.take().unwrap();
+        d.active = usize::from(lost == "B");
+        d.pick(&h.app.session, face);
+        h.app.dialog = Some(d);
+        h.settle();
+        assert_eq!(errors(&h), [""; 0], "{side} is picked again");
+        for (id, p) in apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap() {
+            h.app.run(&id, p).unwrap();
+        }
+        assert!(h.app.session.joint_issues().is_empty(), "{:?}", h.app.session.joint_issues());
+    }
+}
+
+/// A joint in error over something other than a side (here an offset whose parameter is gone)
+/// gives the solver's reason and asks for no pick (#32614).
+#[test]
+fn edit_joint_says_why_a_joint_is_in_error_when_both_sides_are_found() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    let (a, b) = (occ(&h.app, "A"), occ(&h.app, "B"));
+    let glue = json!({"type": "rigid", "name": "Glue", "a": {"occurrence": a, "face": [10, 10, 10]}, "b": {"occurrence": b, "face": [40, 10, 0]}});
+    h.app.run("joint.create", glue).unwrap();
+    h.app.session.doc_mut().assembly.joints[0].exprs.offset = Some("gone * 2".into());
+    h.app.session.refresh();
+    let id = h.app.session.doc.assembly.joints[0].id;
+    let why = h.app.session.joint_issues().errors.get(&id).cloned().expect("the solve leaves the joint out");
+    h.app.dialog = edit_joint(&h.app, id);
+    h.settle();
+    let text = harness_text(&h);
+    assert!(text.contains(&format!("Glue doesn't hold: {why}")), "{text:?}");
+    assert!(!text.iter().any(|t| t.starts_with("Glue is in error")), "{text:?}");
 }
 
 /// Point and frame origins have no face pick, but Edit Joint must still identify their

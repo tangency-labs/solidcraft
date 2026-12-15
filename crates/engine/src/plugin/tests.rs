@@ -635,6 +635,33 @@ fn failing_shell(suppressed: bool) -> Value {
     json!({"feature": {"type": "shell", "name": "Thin", "faces": [[5, 5, 10]], "thickness": "6 mm", "suppressed": suppressed}})
 }
 
+/// A run whose only change is which component is active or which drawing is open keeps it.
+#[test]
+fn a_transaction_that_only_activates_or_opens_something_keeps_it() {
+    let design = || {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+        s.execute("component.create", &json!({"name": "Part"})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        s.execute("drawing.close", &json!({})).unwrap();
+        s
+    };
+    let drawing = design().doc.drawings[0].name.clone();
+    let cases = [("drawing.open", json!({"drawing": drawing})), ("component.activate", json!({"component": "Part"}))];
+    for (command, params) in cases {
+        let mut direct = design();
+        direct.execute(command, &params).unwrap();
+        let mut host = design_host(design());
+        host.begin_transaction().unwrap();
+        host.run_command(command, &params).unwrap();
+        host.commit_transaction().unwrap();
+        assert_eq!(host.session.active_component, direct.active_component, "{command}");
+        let open = |s: &Session| s.open_drawing.and_then(|id| s.doc.drawing(id)).map(|d| d.name.clone());
+        assert_eq!(open(&host.session), open(&direct), "{command}");
+    }
+}
+
 /// A feature that fails to compute comes back in the command's reply, as it does from a script,
 /// and the run goes on (#24815). The run may not commit while that feature still fails.
 #[test]
@@ -1076,6 +1103,70 @@ fn read_only_folder_allows_step_insert_but_refuses_file_writes() {
     assert!(host.run_command("file.export_stl", &json!({"path":output})).is_err(), "export also requires write authority");
     assert!(!output.exists());
     assert!(source_path.exists(), "the imported STEP is unchanged");
+    host.rollback_transaction().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A STEP insert reads from a folder granted for reading only, but its `split_to_files` writes
+/// `.sc` files: they go only to a folder granted for writing. Into the read-only folder (the
+/// STEP's own, by default, or named in `split_folder`) the run is refused, naming the folder that
+/// needs write access, and nothing is written there.
+#[test]
+fn read_only_grant_refuses_step_split_to_files() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-split-read-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (outbox, input) = (root.join("outbox"), root.join("input"));
+    std::fs::create_dir_all(&outbox).unwrap();
+    std::fs::create_dir_all(&input).unwrap();
+    let source_path = input.join("source.step");
+    let mut source = Session::default();
+    source.execute("solid.box", &json!({"length":10,"width":20,"height":5})).unwrap();
+    source.execute("file.export_step", &json!({"path":source_path})).unwrap();
+    let source_bytes = std::fs::read(&source_path).unwrap();
+    let mut host = SolidCraftHost {
+        session: Session::default(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::from(["file".into()]),
+        file_folders: vec![outbox.clone()],
+        file_read_folders: vec![outbox.clone(), input.clone()],
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        input_folders: Vec::new(),
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+    };
+    host.session.plugin_state.file_grants = vec![
+        FileGrant { name: "outbox".into(), folder: outbox.clone(), read: true, write: true },
+        FileGrant { name: "input".into(), folder: input.clone(), read: true, write: false },
+    ];
+    let input_shown = input.canonicalize().unwrap().display().to_string();
+    host.begin_transaction().unwrap();
+    for split in [
+        json!({"path":"grant:input/source.step","split_to_files":true}),
+        json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:input"}),
+        json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:input/parts"}),
+        json!({"path":"grant:input/source.step","split_to_files":true,"overwrite":true}),
+    ] {
+        let refused = host.run_command("file.insert_step", &split);
+        assert!(
+            matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains(&format!("needs write access to {input_shown}"))),
+            "{split}: {refused:?}"
+        );
+    }
+    let mut left: Vec<_> = std::fs::read_dir(&input).unwrap().map(|e| e.unwrap().file_name()).collect();
+    left.sort();
+    assert_eq!(left, vec![std::ffi::OsString::from("source.step")], "nothing was written in the read-only folder");
+    assert_eq!(std::fs::read(&source_path).unwrap(), source_bytes, "the STEP is unchanged");
+    // With a folder granted for writing the split works as before.
+    let split = host.run_command("file.insert_step", &json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:outbox"}));
+    assert!(split.is_ok(), "a write grant still splits: {split:?}");
+    assert!(outbox.join("source.sc").is_file(), "{:?}", std::fs::read_dir(&outbox).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>());
+    // A plain insert from the read-only folder still works.
+    assert!(host.run_command("file.insert_step", &json!({"path":"grant:input/source.step"})).is_ok());
     host.rollback_transaction().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -2848,6 +2939,59 @@ mod native {
         code + format!("i32.const 2200 i32.const {} i32.const 2400 i32.const {} i32.const 2600 call $run\n", command.len(), args.len()).as_str()
     }
 
+    #[test]
+    fn dialog_hook_starts_from_data_saved_by_a_previous_plugin_run() {
+        // This tiny guest recognises the fixture's two-digit teeth setting in storage.get's
+        // JSON reply and copies it into a width default. No data means the fallback is 12.
+        let reply = r#"{"width":{"default":24},"size":{"choices":["large"]}}"#;
+        let digits = 8192 + reply.find("24").unwrap();
+        let mut code = String::from("(local $at i32) (local $end i32)\n");
+        code.push_str(&hook_runs("storage.get", "{}"));
+        code.push_str(&format!(
+            "i32.const {digits} i32.const 12849 i32.store16
+             i32.const 2600 i32.load if unreachable end
+             i32.const 2604 i32.load local.tee $at
+             i32.const 2608 i32.load i32.add local.set $end
+             block $done loop $scan
+               local.get $at i32.const 10 i32.add local.get $end i32.gt_u br_if $done
+               local.get $at i64.load i64.const {} i64.eq
+               if
+                 i32.const {digits} local.get $at i32.const 8 i32.add i32.load16_u i32.store16
+                 br $done
+               end
+               local.get $at i32.const 1 i32.add local.set $at
+               br $scan
+             end end",
+            u64::from_le_bytes(*b"\"teeth\":"),
+        ));
+        let f = dialog_fixture(&code);
+        let path = f.0.join("sample/plugin.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        m["capabilities"] = json!(["commands@0.1", "dialog@0.1", "storage@0.1"]);
+        m["runtime"]["data_format"] = json!(1);
+        m["runtime"]["commands"] = json!(["storage.get"]);
+        std::fs::write(&path, m.to_string()).unwrap();
+        let mut s = Session::default();
+        let package = read_package(&f.path()).unwrap();
+        let empty = BTreeSet::new();
+        assert_eq!(update_dialog(&s, &package, "make", &json!({}), &empty, false).unwrap().values["width"], 12);
+
+        // A separate edit entry of the same plugin saves its settings in an ordinary run.
+        let writer = Fixture::new("");
+        let mut wm = manifest();
+        wm["capabilities"] = json!(["commands@0.1", "storage@0.1"]);
+        wm["runtime"]["data_format"] = json!(1);
+        wm["runtime"]["commands"] = json!(["storage.set"]);
+        std::fs::write(writer.0.join("sample/plugin.json"), wm.to_string()).unwrap();
+        std::fs::write(writer.0.join("sample/plugin.wasm"), storage_component()).unwrap();
+        writer.run(&mut s).unwrap();
+        let before = (s.doc.to_json(), s.doc.plugin_data.clone(), s.undo.len());
+        assert_eq!(update_dialog(&s, &package, "make", &json!({}), &empty, false).unwrap().values["width"], 24);
+        let typed = BTreeSet::from(["width".into()]);
+        assert_eq!(update_dialog(&s, &package, "make", &json!({"width":18}), &typed, false).unwrap().values["width"], 18);
+        assert_eq!((s.doc.to_json(), s.doc.plugin_data.clone(), s.undo.len()), before);
+    }
+
     /// #22038: a dialog hook runs as a read entry. It can list the components and read its own
     /// data, and a write is still refused.
     #[test]
@@ -4202,6 +4346,124 @@ mod native {
     }
 
     #[test]
+    fn check_reports_panel_button_package_icon_problems_and_ignores_registry_icons() {
+        let valid = br#"<svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="8" fill="currentColor"/></svg>"#;
+        let valid_alt = br#"<svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="12" fill="currentColor"/></svg>"#;
+        let invalid = br#"<svg viewBox="0 0 64 64"><rect width="64" height="64"/></svg>"#;
+        let colour = br##"<svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="8" fill="#ff00ff"/></svg>"##;
+        let small = br#"<svg viewBox="0 0 32 32"></svg>"#;
+        let large = vec![b' '; images::MAX_BYTES + 1];
+        let f = Fixture::new("unreachable");
+        let mut s = Session::default();
+        let (package, version) = API.split_once('@').unwrap();
+        let command = wat::parse_str(
+            include_str!("../../../craft-plugin-wasm/src/ui_fixture.wat")
+                .replace("__PACKAGE__", package)
+                .replace("__VERSION__", version)
+                .replace("__COMMAND__", "solid.box")
+                .replace("__COMMAND_LEN__", "9")
+                .replace("__ARGS__", "{}")
+                .replace("__ARGS_LEN__", "2"),
+        )
+        .unwrap();
+        std::fs::write(f.0.join("sample/plugin.wasm"), &command).unwrap();
+        let files = [
+            ("icons/up.svg", valid.as_slice()),
+            ("icons/invalid.svg", invalid.as_slice()),
+            ("icons/colour.svg", colour.as_slice()),
+            ("icons/small.svg", small.as_slice()),
+            ("icons/large.svg", large.as_slice()),
+        ];
+        std::fs::create_dir_all(f.0.join("sample/icons")).unwrap();
+        for (name, bytes) in &files {
+            std::fs::write(f.0.join("sample").join(name), bytes).unwrap();
+        }
+        let panel_manifest = |toolbar_icon: serde_json::Value, button_icon: serde_json::Value| {
+            let mut m = manifest();
+            m["capabilities"] = json!(["commands@0.2", "ui@0.1"]);
+            m["runtime"]["entries"] = json!([{"name":"make","kind":"command","input_schema":{"type":"object"}}]);
+            m["runtime"]["ui"] = json!({
+                "ui_version": 1,
+                "panels": [{
+                    "id": "ops",
+                    "title": "Operations",
+                    "zones": ["right"],
+                    "layout": {
+                        "root": 0,
+                        "nodes": [
+                            {"widget": {"group": [1, 2]}},
+                            {"widget": {"toolbar": [
+                                {"label": "Up", "icon": toolbar_icon, "entry": "make"},
+                                {"label": "Stock", "icon": "box", "entry": "make"},
+                                {"label": "Plain", "icon": null, "entry": "make"}
+                            ]}},
+                            {"widget": {"button": {"label": "Run", "icon": button_icon, "entry": "make"}}}
+                        ]
+                    }
+                }]
+            });
+            m
+        };
+        for (toolbar_icon, button_icon, expected_field) in [
+            (json!("icons/up.svg"), json!("icons/up.svg"), None),
+            (json!("box"), json!(null), None),
+            (json!("icons/missing.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/invalid.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/colour.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/small.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/large.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("../up.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/up.svg"), json!("icons/missing.svg"), Some("runtime.ui.panels.ops.layout.nodes.2.widget.button.icon")),
+        ] {
+            let m = panel_manifest(toolbar_icon, button_icon);
+            let bytes = serde_json::to_vec(&m).unwrap();
+            std::fs::write(f.0.join("sample/plugin.json"), &bytes).unwrap();
+            let folder = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
+            assert_eq!(folder["ok"], true, "{folder}");
+            let problems = folder["problems"].as_array().unwrap();
+            assert_eq!(problems.len(), usize::from(expected_field.is_some()), "{folder}");
+            if let Some(field) = expected_field {
+                assert_eq!(problems[0]["severity"], "warning");
+                assert_eq!(problems[0]["field"], field);
+            }
+            let mut zipped = vec![("plugin.json", bytes.as_slice()), ("plugin.wasm", command.as_slice())];
+            zipped.extend(files.iter().copied());
+            let zip_path = f.0.join("panel-icons.zip");
+            std::fs::write(&zip_path, solidcraft_io::safe_zip::write(&zipped).unwrap()).unwrap();
+            let zip = s.execute("plugin.check", &json!({"path":zip_path})).unwrap();
+            assert_eq!(zip["problems"], folder["problems"], "a folder and its zip use the same panel icon checks");
+        }
+
+        // Changing a package SVG icon does not alter the plugin's approval hash.
+        let m = panel_manifest(json!("icons/up.svg"), json!("box"));
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let before = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        std::fs::write(f.0.join("sample/icons/up.svg"), valid_alt).unwrap();
+        let after = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        assert_eq!(before, after, "panel icons are excluded from the approval hash like entry icons");
+
+        // Panel icons share the 64-image cap with entry icons.
+        let options: Vec<_> = (0..images::MAX_IMAGES)
+            .map(|index| {
+                let name = format!("a-{index:02}.svg");
+                std::fs::write(f.0.join("sample").join(&name), valid).unwrap();
+                json!({"const":index.to_string(),"x-solidcraft-icon":name})
+            })
+            .collect();
+        std::fs::write(f.0.join("sample/z-panel.svg"), valid).unwrap();
+        let mut crowded_manifest = panel_manifest(json!("z-panel.svg"), json!(null));
+        crowded_manifest["runtime"]["entries"][0]["input_schema"] =
+            json!({"type":"object","properties":{"choice":{"type":"string","oneOf":options}}});
+        std::fs::write(f.0.join("sample/plugin.json"), crowded_manifest.to_string()).unwrap();
+        let crowded = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
+        assert_eq!(crowded["ok"], true);
+        let problems = crowded["problems"].as_array().unwrap();
+        assert_eq!(problems.len(), 1, "{crowded}");
+        assert_eq!(problems[0]["field"], "runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon");
+        assert!(problems[0]["problem"].as_str().unwrap().contains("more than 64 images"), "{crowded}");
+    }
+
+    #[test]
     fn installed_plugins_run_with_only_the_approved_folders() {
         let f = Fixture::new("call $box");
         std::fs::write(f.0.join("secret.txt"), "{}").unwrap();
@@ -4579,6 +4841,43 @@ mod native {
         assert_eq!(s.execute("plugin.tools", &json!({})).unwrap()["tools"].as_array().unwrap().len(), 1);
         s.execute("plugin.remove", &json!({"id":"sample","remove_user_data":false})).unwrap();
         assert_eq!(s.execute("plugin.tools", &json!({})).unwrap()["tools"], json!([]));
+    }
+
+    #[test]
+    fn a_named_refusal_distinguishes_an_approved_folder_outside_the_session_from_a_missing_grant() {
+        use solidcraft_io::vfs::{PathScope, scoped};
+
+        let f = Fixture::new("call $box");
+        std::fs::write(f.0.join("sample/plugin.wasm"), file_component(true)).unwrap();
+        let mut m = manifest();
+        m["runtime"]["permissions"] = json!({"files":[{"name":"project","read":true,"write":true}]});
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let parent = f.0.join("projects");
+        let folder = parent.join("private-output");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut installer = Session::default();
+        installer.plugin_state.stored = Some(Default::default());
+        f.install(&mut installer, json!({"folders":[{"name":"project","path":folder,"read":true,"write":true}]}));
+
+        // A later agent session has to read the approval from the store.
+        let mut s = Session::default();
+        s.plugin_state.plugins_dir = installer.plugin_state.plugins_dir.clone();
+        s.plugin_state.stored = Some(Default::default());
+        let call = |s: &mut Session, scope| {
+            scoped(Some(scope), || {
+                let approval = s.execute("plugin.tools", &json!({"name":"sample.make"})).unwrap()["tools"][0]["approval"].clone();
+                s.execute("sample.make", &json!({"approval":approval}))
+            })
+        };
+        let target = folder.join("secret.txt");
+        let denied = call(&mut s, PathScope::default()).unwrap_err().to_string();
+        assert!(!target.exists());
+        assert!(denied.contains("this session"), "{denied}");
+        assert!(!denied.contains("private-output") && !denied.contains(tools::APPROVE), "{denied}");
+        assert!(structured_tool_error(&denied).is_none(), "{denied}");
+
+        call(&mut s, PathScope::new([parent])).unwrap();
+        assert_eq!(std::fs::read(target).unwrap(), b"changed");
     }
 
     /// Called by name, a refusal says which grant the plugin lacks and how to approve it, or
@@ -6504,7 +6803,7 @@ mod install_zip {
             assert!(installed.contains(&expected), "{installed}");
             assert!(!installed.contains("too large"), "{installed}");
             let checked = s.execute("plugin.check", &json!({"path": path})).unwrap();
-            assert!(checked.to_string().contains(&expected), "{checked}");
+            assert_eq!(checked["problems"][0]["problem"], expected, "{checked}");
         }
         assert!(!root.join("plugins").exists(), "nothing was installed");
         // A package with a plugin.json is told its size against the limit.
@@ -7266,6 +7565,32 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         m["runtime"]["permissions"] = json!({"command_groups":["app","file"],"files":[{"name":"project","read":true,"write":true}]});
         m["runtime"]["entries"] = json!([{"name":"make","slots":[{"kind":"menu","name":"File"},{"kind":"ribbon","name":"Model"}]}]);
         put(root, "requested.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"inert bytes")]))
+    }
+
+    #[test]
+    fn a_scoped_caller_can_check_installed_grants_without_access_to_the_package() {
+        use solidcraft_io::vfs::{PathScope, scoped};
+
+        let (mut s, root) = session("scoped-grants");
+        let path = requested_package(&root);
+        let approve = json!({"folders":[{"name":"project","path":root.join("zips"),"read":true,"write":true}]});
+        s.execute("plugin.install", &json!({"path":path,"approve":approve})).unwrap();
+        let package = root.join("plugins/sample");
+        let status = |s: &mut Session| {
+            scoped(Some(PathScope::default()), || {
+                let listed = s.execute("plugin.grants", &json!({})).unwrap();
+                assert!(read_package(&package.to_string_lossy()).is_err(), "the caller still cannot read the package");
+                listed["grants"][0]["status"].clone()
+            })
+        };
+        assert_eq!(status(&mut s), "current");
+        std::fs::write(package.join("plugin.wasm"), b"changed bytes").unwrap();
+        assert_eq!(status(&mut s), "changed");
+        std::fs::remove_file(package.join("plugin.json")).unwrap();
+        assert_eq!(status(&mut s), "unreadable");
+        std::fs::remove_dir_all(&package).unwrap();
+        assert_eq!(status(&mut s), "not_installed");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

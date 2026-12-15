@@ -2,7 +2,7 @@
 
 use solidcraft_geom::prelude::*;
 use std::cell::{Cell, OnceCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
@@ -149,7 +149,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_CONTRACT)
         .output(output_schema_for::<StudyExported>)
-        .params("study; samples? (default steps + 1); path? (.json or .csv) → occurrence positions per step (the design is not changed)"),
+        .params("study; samples? (default steps + 1); path? (.json or .csv) → occurrence positions per step, a part placed again with its sub-assembly named by its path, as `Sub:2/Part:1` (the design is not changed)"),
     CommandSpec::new("motion.export_animation", "Export Motion Animation", crate::checked!("motion.export_animation", animation::export))
         .icon("export")
         .noundo()
@@ -264,7 +264,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .read_only()
         .contract(&STUDY_LIST_CONTRACT)
-        .output(output_schema_for::<MotionStudies>),
+        .output(output_schema_for::<MotionStudies>)
+        .params(
+            "no parameters → studies: [{id, name, steps, keys: [{joint, joint_name, index, unit, points: [[step, value]], expressions?, easings?, curves?}], configs?, params?, errors?}], \
+             key values in the units motion.study takes (deg or mm), so a listed study's keys can go back to motion.study unchanged \
+             (to change that study, pass its id as study: motion.study takes no id key); \
+             traces: [{sketch, motion, samples, error}], the design's associative traces. Read-only",
+        ),
     CommandSpec::new("motion.delete", "Delete Motion Study", crate::checked!("motion.delete", delete_study))
         .icon("delete")
         .contract(&STUDY_DELETE_CONTRACT)
@@ -291,7 +297,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .read_only()
         .contract(&EXPLODE_LIST_CONTRACT)
-        .output(output_schema_for::<ExplodeViews>),
+        .output(output_schema_for::<ExplodeViews>)
+        .params("no parameters → views: [{id, name, moves: [[occurrence id, [x,y,z] mm]]}], the design's exploded views as the design saves them. Read-only"),
     CommandSpec::new("explode.delete", "Delete Exploded View", crate::checked!("explode.delete", explode_delete))
         .icon("delete")
         .contract(&EXPLODE_DELETE_CONTRACT)
@@ -909,6 +916,17 @@ enum Drive {
     Apply { stop_at_budget: bool },
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local!(static DRIVES_SOLVED: Cell<usize> = const { Cell::new(0) });
+
+/// Tests only: how many joint drives this thread has solved (`joint.drive`, a contact or motion
+/// drive). An app's tests count the ones its window thread solves.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn drives_solved() -> usize {
+    DRIVES_SOLVED.with(Cell::get)
+}
+
 /// [`drive_with_contact`], which with `stop_at_budget` stops at the last placement checked clear
 /// where a contact check runs out of samples or work, rather than failing (#5963):
 /// `stopped_by_budget` {budget, fraction}.
@@ -918,6 +936,8 @@ fn drive_with_contact_within(
     given: &BTreeSet<(u64, usize)>,
     drive: Drive,
 ) -> Result<(Value, joints::Solution)> {
+    #[cfg(any(test, feature = "test-support"))]
+    DRIVES_SOLVED.with(|n| n.set(n.get() + 1));
     let apply = matches!(drive, Drive::Apply { .. });
     let stop_at_budget = matches!(drive, Drive::Apply { stop_at_budget: true });
     let baseline = s.doc.clone();
@@ -1901,6 +1921,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let mut applier = StudyModelApplier::new(&t);
     let mut rows = Vec::new();
     let mut unmoved = Vec::new();
+    let mut left_out = false;
     for k in 0..samples {
         let step = f64::from(raw.steps) * k as f64 / (samples - 1) as f64;
         let rebuilt = applier.apply(&mut t, &raw, step, cmd)?;
@@ -1927,9 +1948,17 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             step,
             stopped_by_contact: r.stopped_by_contact,
             stopped_by_loop: r.stopped_by_loop,
-            positions: positions(&t).iter().map(|(n, x)| part_pose(n, x)).collect(),
+            positions: {
+                let (rows, short) = export_positions(&t, samples);
+                left_out |= short;
+                rows.iter().map(|(n, x)| part_pose(n, x)).collect()
+            },
         });
     }
+    let warnings: Vec<String> = left_out
+        .then(|| "the assembly has too many placements to list: further placements of its repeated parts have no row".to_string())
+        .into_iter()
+        .collect();
     if let Some(path) = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096) {
         let count = rows.len();
         let text = if path.to_ascii_lowercase().ends_with(".csv") {
@@ -1967,13 +1996,57 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_io::write_atomic(std::path::Path::new(path), text.as_bytes(), false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
         return typed_reply(
             cmd,
-            StudyExported { export: StudyExport::Written { path: path.to_string(), samples: count }, unmoved, param_warnings: Vec::new() },
+            StudyExported { export: StudyExport::Written { path: path.to_string(), samples: count }, unmoved, warnings, param_warnings: Vec::new() },
         );
     }
     typed_reply(
         cmd,
-        StudyExported { export: StudyExport::Samples { study: m.name, steps: m.steps, samples: rows }, unmoved, param_warnings: Vec::new() },
+        StudyExported {
+            export: StudyExport::Samples { study: m.name, steps: m.steps, samples: rows },
+            unmoved,
+            warnings,
+            param_warnings: Vec::new(),
+        },
     )
+}
+
+/// Most rows (samples × placements) an export adds placements up to: a few sub-assemblies placed
+/// again and again inside each other give many placements. The rows of [`positions`] are always
+/// written, past it too.
+const MAX_EXPORT_ROWS: usize = if cfg!(test) { 2_000 } else { 1_000_000 };
+
+/// [`positions`], and every other placement of the parts of a sub-assembly placed more than once:
+/// each named by its path of occurrences (`Sub:2/Part:1`), as the copies of a flexible occurrence
+/// are. [`positions`] has a shared occurrence only where the sub-assembly is placed first. An
+/// assembly with more placements than the walk reaches has [`positions`] alone, and the answer
+/// says whether that left rows out: it does where a sub-assembly is placed more than once.
+/// Placements past [`MAX_EXPORT_ROWS`] are left out, and the answer says so too.
+fn export_positions(s: &Session, samples: usize) -> (Vec<(String, Mat)>, bool) {
+    let mut all = positions(s);
+    if !s.doc.placements_complete() {
+        // Rows are missing where a sub-assembly, not a lone part, is placed more than once.
+        let holding: BTreeSet<u64> = s.doc.occurrences.iter().map(|o| o.parent).collect();
+        let mut placed = BTreeSet::new();
+        let short = s.doc.occurrences.iter().any(|o| holding.contains(&o.component) && !placed.insert(o.component));
+        return (all, short);
+    }
+    let occurrences: HashMap<u64, _> = s.doc.occurrences.iter().map(|o| (o.id, o)).collect();
+    let posed = s.doc.posed_paths();
+    let mut first: HashMap<u64, Vec<u64>> = HashMap::new();
+    for (_, path, world) in s.doc.placements() {
+        let Some((leaf, above)) = path.split_last() else { continue };
+        let Some(occurrence) = occurrences.get(leaf) else { continue };
+        // Listed by `positions` already: the first placement, and each flexible copy.
+        if first.entry(occurrence.parent).or_insert_with(|| s.doc.first_path(occurrence.parent)).as_slice() == above || posed.contains(&path) {
+            continue;
+        }
+        let names: Vec<&str> = path.iter().filter_map(|id| occurrences.get(id).map(|o| o.name.as_str())).collect();
+        if all.len().saturating_add(1).saturating_mul(samples) > MAX_EXPORT_ROWS {
+            return (all, true);
+        }
+        all.push((names.join("/"), world));
+    }
+    (all, false)
 }
 
 /// Most samples of a motion trace: each is a solve, and a kept trace keeps every one as a fit

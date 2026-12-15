@@ -1106,7 +1106,7 @@ pub(crate) fn gn_enclose_over_using(
     }
 }
 
-/// The feet over `at` (piecewise, no definitions, order `order_s` in s and 0 in tau) where
+/// The feet over `at` (piecewise, no definitions, order `order_s` in s and `n` in tau) where
 /// their first box crosses a face's knot line below [`FEET_BOX_CONTINUITY`] (T-4812): each
 /// face whose part of the box crosses such a line taken on the one polynomial piece the
 /// point `held` (its `(u, v)`) lies in, continued over the box; the other face as
@@ -1134,6 +1134,7 @@ pub(crate) fn gn_enclose_on_held_pieces(
     at: &SpanAt,
     r: [f64; 2],
     side: [f64; 2],
+    n: usize,
     order_s: usize,
     ends: [EndContinuation; 2],
     held: [[f64; 2]; 2],
@@ -1155,7 +1156,7 @@ pub(crate) fn gn_enclose_on_held_pieces(
     let [l0, l1] = low;
     let cells = [cell(n0, l0, u0, v0), cell(n1, l1, u1, v1)];
     match enclose_over_cells(
-        k, faces_n, leader_n, at, r, side, 0, order_s, None, None, ends, cells, None, false,
+        k, faces_n, leader_n, at, r, side, n, order_s, None, None, ends, cells, None, false,
     )? {
         Inner::Proved(e) => {
             let (enc, b) = *e;
@@ -7717,6 +7718,7 @@ mod tests {
                 &at,
                 rr,
                 side,
+                0,
                 2,
                 ends,
                 [[x(0.5), r], [u, 0.0]],
@@ -7753,6 +7755,7 @@ mod tests {
             &piece(0.0, 0.25),
             rr,
             side,
+            0,
             2,
             ends,
             [[x(0.1), r], [x(0.1), 0.0]],
@@ -7840,6 +7843,7 @@ mod tests {
             &at,
             [r, r],
             [-1.0, 1.0],
+            0,
             2,
             [EndContinuation::default(); 2],
             [[x(0.5), r], [x(0.5), 0.0]],
