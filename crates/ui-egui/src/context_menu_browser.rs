@@ -6,6 +6,7 @@ use crate::ui_kit::Item;
 use egui::Pos2;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::FeatureKind;
+use solidcraft_engine::doc::ids::ObjectId;
 
 pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String], at: Pos2) -> bool {
     match item.id.as_str() {
@@ -66,7 +67,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 let path = p.get("path").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect());
                 (c, path.unwrap_or_else(|| app.session.doc.first_path(c)))
             });
-            match id_of(p, "group") {
+            match p.get("group").and_then(ObjectId::from_json) {
                 // A Bodies group's menu: into the group too.
                 Some(group) => {
                     let folder = p.get("folder").and_then(Value::as_str).unwrap_or("bodies");
@@ -139,7 +140,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 RenameWhat::Feature(f)
             } else if let Some(c) = id_of(p, "component") {
                 RenameWhat::Component(c)
-            } else if let Some(g) = id_of(p, "group") {
+            } else if let Some(g) = p.get("group").and_then(ObjectId::from_json) {
                 RenameWhat::Group(g)
             } else if let Some(c) = id_of(p, "canvas") {
                 RenameWhat::Canvas(c)
@@ -194,7 +195,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         "ui.groupFeatures" => {
             let ids: Vec<u64> = p.get("features").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
             if !ids.is_empty() {
-                crate::timeline_folders::group(app, &ids, p.get("parent").and_then(Value::as_u64), at);
+                crate::timeline_folders::group(app, &ids, p.get("parent").and_then(ObjectId::from_json), at);
             }
         }
         "ui.repairLink" => {
