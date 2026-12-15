@@ -651,6 +651,17 @@ fn a_default_join_explains_the_offset_inside_a_projected_outline() {
         } else {
             assert!(reply["warning"].is_null(), "{reply}");
         }
+        if pick_rim {
+            let mut edit =
+                json!({"feature":reply["feature"],"command":"solid.extrude","params":{"sketch":"RimSketch","distance":"3 mm","operation":"join"}});
+            let centre = s.execute("timeline.redefine", &edit).unwrap();
+            assert!(centre["warning"].as_str().is_some_and(|w| w.contains("projected outline")), "{centre}");
+            assert!((volume_of(&s, "Bracket") - 49_072.0).abs() < 1e-6);
+            edit["params"] = params;
+            let rim = s.execute("timeline.redefine", &edit).unwrap();
+            assert!(rim["warning"].is_null(), "{rim}");
+            assert!((volume_of(&s, "Bracket") - 42_928.0).abs() < 1e-6);
+        }
     }
 }
 

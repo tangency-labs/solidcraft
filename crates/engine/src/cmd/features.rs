@@ -1985,18 +1985,29 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
         None if thin.is_some() => outline.unwrap_or(ProfileSel::All),
         None => profiles_or_default(s, &p, sketch, cmd)?,
     };
-    let default_join = operation == Operation::Join && thin.is_none() && p.get("profiles").is_none() && matches!(profiles, ProfileSel::All);
     let kind =
         FeatureKind::Extrude { sketch: SketchId(sketch), profiles, extent, operation, targets: targets.into_iter().map(BodyName).collect(), thin };
     let mut reply = add_feature(s, &p, kind)?;
-    if default_join && s.model.state().sketch(sketch).is_some_and(has_projected_rim) {
+    append_extrude_advice(s, &p, &mut reply);
+    Ok(reply)
+}
+
+/// A profile choice is advice for this call, separate from any warning on the evaluated
+/// feature. Both creation and redefinition report it alongside that warning.
+pub(super) fn append_extrude_advice(s: &Session, params: &Value, reply: &mut Value) {
+    if params.get("profiles").is_some() {
+        return;
+    }
+    let Some(feature) = reply.get("feature").and_then(Value::as_u64).and_then(|id| s.doc.feature(id)) else { return };
+    if let FeatureKind::Extrude { sketch, profiles: ProfileSel::All, operation: Operation::Join, thin: None, .. } = &feature.kind
+        && s.model.state().sketch(sketch.0).is_some_and(has_projected_rim)
+    {
         append_reply_warning(
-            &mut reply,
+            reply,
             "Join filled the area inside the offset. The projected outline is reference geometry. \
              To join the rim instead, set `profiles` to `[{\"point\":[x,y]}]` with a point between the two loops.",
         );
     }
-    Ok(reply)
 }
 
 /// A projected outline and its inward offset (#32645). The solved profiles must show just the
