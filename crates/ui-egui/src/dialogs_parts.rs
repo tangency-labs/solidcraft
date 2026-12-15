@@ -268,7 +268,7 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
         .filter(|(key, _)| !matches!(key.as_str(), "size" | "default_length" | "default_size" | "in_standard" | "lengths"))
         .map(|(key, value)| {
             let label = dimension_label(key).map_or_else(|| key.replace('_', " "), str::to_string);
-            let value = value.as_f64().map(|mm| crate::prefs::show_mm(app, mm, 1)).unwrap_or_else(|| value.to_string());
+            let value = dimension_text(value, &|mm| crate::prefs::show_mm(app, mm, 1));
             (key, label, value)
         })
         .collect();
@@ -316,6 +316,16 @@ pub fn commands(app: &SolveApp, k: &Pt, inputs: &[SelInput]) -> Result<Vec<(Stri
     Ok(vec![(id.into(), p)])
 }
 
+/// A library dimension as shown: a number in the design's length unit, a list of numbers (a drawer
+/// slide's hole spacings) joined with commas, text (an insert's thread) as is.
+fn dimension_text(value: &Value, mm: &dyn Fn(f64) -> String) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items.iter().map(|v| dimension_text(v, mm)).collect::<Vec<_>>().join(", "),
+        v => v.as_f64().map(&mm).unwrap_or_else(|| v.to_string()),
+    }
+}
+
 /// The message a size's dimension is labelled with, by its key in the library: "Head height",
 /// not `head_height`. A key the library adds later shows as it is until it has one here.
 fn dimension_label(key: &str) -> Option<&'static str> {
@@ -324,6 +334,8 @@ fn dimension_label(key: &str) -> Option<&'static str> {
         "barrel_diameter" => "parts.dimension.barrel_diameter",
         "bore" => "parts.dimension.bore",
         "boundary" => "parts.dimension.boundary",
+        "cup_depth" => "parts.dimension.cup_depth",
+        "cup_diameter" => "parts.dimension.cup_diameter",
         "d" => "parts.dimension.d",
         "dog_diameter" => "parts.dimension.dog_diameter",
         "dog_length" => "parts.dimension.dog_length",
@@ -333,14 +345,21 @@ fn dimension_label(key: &str) -> Option<&'static str> {
         "head_diameter" => "parts.dimension.head_diameter",
         "head_height" => "parts.dimension.head_height",
         "height" => "parts.dimension.height",
+        "hole_diameter" => "parts.dimension.hole_diameter",
+        "hole_spacings" => "parts.dimension.hole_spacings",
         "id_chamfer" => "parts.dimension.id_chamfer",
         "inner" => "parts.dimension.inner",
+        "length" => "parts.dimension.length",
         "lengths" => "parts.dimension.lengths",
         "max_round_length" => "parts.dimension.max_round_length",
+        "min_cabinet_depth" => "parts.dimension.min_cabinet_depth",
+        "min_hole_depth" => "parts.dimension.min_hole_depth",
+        "min_wall" => "parts.dimension.min_wall",
         "od_chamfer" => "parts.dimension.od_chamfer",
         "outer" => "parts.dimension.outer",
         "pitch" => "parts.dimension.pitch",
         "point_flat_diameter" => "parts.dimension.point_flat_diameter",
+        "screw_spacing" => "parts.dimension.screw_spacing",
         "shoulder" => "parts.dimension.shoulder",
         "socket" => "parts.dimension.socket",
         "socket_depth" => "parts.dimension.socket_depth",
@@ -697,6 +716,16 @@ mod tests {
         h.step(&json!({"click":{"handle":"dialog:Unit system:Metric"}})).unwrap();
         h.frames(2);
         assert_eq!(chosen(&h)["family"], "socket_head_cap_screw");
+    }
+
+    /// A number is shown in the length unit, a list item by item, text without JSON quotes.
+    #[test]
+    fn dimension_values_read_as_text() {
+        let mm = |v: f64| format!("{v} mm");
+        assert_eq!(dimension_text(&json!(12.5), &mm), "12.5 mm");
+        assert_eq!(dimension_text(&json!([64.0, 242.0]), &mm), "64 mm, 242 mm");
+        assert_eq!(dimension_text(&json!("M3"), &mm), "M3");
+        assert_eq!(dimension_text(&json!(null), &mm), "null");
     }
 
     /// Every dimension the library gives for a size is labelled in words, in each family.

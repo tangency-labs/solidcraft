@@ -139,7 +139,7 @@ impl Resize {
                 .is_some_and(|d| row.get("d").and_then(Value::as_f64) == Some(d)),
             "bearing" => s == part.size.trim(),
             // Sizes that are plain numbers, read as the engine reads them: `4.0` is the row `4`.
-            "wood_screw" => {
+            "wood_screw" | "concealed_hinge" | "drawer_slide" => {
                 let number = |x: &str| x.trim().trim_start_matches(['d', 'D', 'Ø']).trim().parse::<f64>().ok();
                 number(&part.size).is_some_and(|v| number(s) == Some(v))
             }
@@ -598,6 +598,9 @@ mod tests {
             ("washer_uss", "1/2", None),
             ("wood_screw", "4", Some(30.0)),
             ("tee_nut", "M6", Some(13.3)),
+            ("heat_set_insert", "M3x5.7", None),
+            ("concealed_hinge", "35", None),
+            ("drawer_slide", "400", None),
         ] {
             let (app, id) = part(family, size, length);
             let k = Resize::new(&app, id).unwrap();
@@ -647,6 +650,7 @@ mod tests {
             ("dowel_pin", "6.0", "6", Some(20.0)),
             ("bearing", " 608 ", "608", None),
             ("wood_screw", "4.0", "4", Some(30.0)),
+            ("drawer_slide", "400.0", "400", None),
         ] {
             let (mut app, id) = part(family, size, length);
             let before = app.session.doc.clone();
@@ -658,8 +662,8 @@ mod tests {
             apply(&mut app);
             assert_eq!(app.session.doc, before);
             assert_eq!(app.session.undo.len(), undo);
-            // A wood screw saves the table's spelling; the others keep the one asked for.
-            let saved = if family == "wood_screw" { canonical } else { size.trim() };
+            // A wood screw and a drawer slide save the table's spelling; the others keep the one asked for.
+            let saved = if matches!(family, "wood_screw" | "drawer_slide") { canonical } else { size.trim() };
             assert_eq!(app.session.doc.parts[&id].size, saved);
         }
     }

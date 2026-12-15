@@ -29,8 +29,9 @@ const TOUCHING_MM: f64 = 1e-6;
 /// plate is seated by a joint to either.
 const NEIGHBOURS: usize = 8;
 
-/// The standard-part family that is not hardware: a bearing is a part, not a fastener.
-const NOT_A_FASTENER: &str = "bearing";
+/// The standard-part families that are not hardware: a bearing, a hinge cup or a drawer slide is
+/// a part, not a fastener.
+const NOT_A_FASTENER: &[&str] = &["bearing", "concealed_hinge", "drawer_slide"];
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.free_occurrences", "Free Occurrences", crate::checked!("inspect.free_occurrences", free_occurrences))
     .icon("interference")
@@ -40,7 +41,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.free_occurrenc
     .params(
     "occurrences?: [id|name] (only these top-level occurrences; default: every one) → occurrences: [{occurrence, name, dof, joints (not suppressed, to \
      other occurrences), nearest_neighbor: {occurrence (0: a body of the design itself), name, distance_mm, touching} | null, is_fastener (a standard part \
-     of parts.library other than a bearing), unseated_fastener (a fastener with no joint to a part it touches or to its nearest neighbour, or with no joint at all and no neighbour)}] \
+     of parts.library other than a bearing, a hinge cup or a drawer slide), unseated_fastener (a fastener with no joint to a part it touches or to its nearest neighbour, or with no joint at all and no neighbour)}] \
      (top-level occurrences that are not grounded and have dof > 0, which includes those with no joint; a group nothing fixed reaches holds one of its own parts (dof 0), which is then not listed, as in joint.list); summary: {free, unseated_fasteners}; unchecked_count \
      (mesh bodies, which are not measured, plus pairs the distance check could not measure; 0 when nothing is free; non-zero means a neighbour may be missing); \
      driven (only when there are some): [{occurrence, name, follows, follows_name, by: mirror|pattern}], the occurrences the joints leave free but another \
@@ -184,7 +185,7 @@ fn free_occurrences(s: &mut Session, p: &Value) -> Result<Value> {
             NearestNeighbor { occurrence, name, distance_mm: *gap, touching: *gap <= TOUCHING_MM }
         });
         let joints = joint_count.get(&id).copied().unwrap_or(0);
-        let is_fastener = s.doc.parts.get(&component).is_some_and(|part| part.family != NOT_A_FASTENER);
+        let is_fastener = s.doc.parts.get(&component).is_some_and(|part| !NOT_A_FASTENER.contains(&part.family.as_str()));
         // Seated by a joint to any occurrence it touches, or to its nearest one.
         let seated = match &neighbor {
             Some(n) => {
