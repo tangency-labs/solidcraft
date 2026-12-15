@@ -816,7 +816,8 @@ fn penetration_decided(lower: f64, upper: f64, tol: f64) -> bool {
 ///
 /// # Errors
 ///
-/// Invalid tolerance, an operand that is not a closed manifold solid, cancellation or failure to prepare the faces.
+/// Invalid tolerance, unsupported surface definition, an operand that is not a closed manifold
+/// solid, cancellation or failure to prepare the faces.
 pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64, f64)> {
     const OP: &str = "query::contact::penetration";
     if !(tol.is_finite() && tol > 0.0) {
@@ -831,6 +832,16 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
             OP,
             "penetration requires closed manifold solids",
         ));
+    }
+    for body in [a, b] {
+        for &face in body.face_list() {
+            k.check_cancelled(OP)?;
+            if body.face(face)?.surface.as_ref().is_some_and(|s| {
+                matches!(s.kind(), SurfaceKind::BSpline(_)) && s.procedural_definition().is_some()
+            }) {
+                return Err(SolidError::invalid_input(OP, "the surface definition needs an exact depth enclosure"));
+            }
+        }
     }
     // Evaluate the faces on private copies about the common box centre, so
     // rounding in the distance proof follows the size of the parts.
