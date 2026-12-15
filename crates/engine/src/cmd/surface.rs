@@ -4591,6 +4591,61 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    #[test]
+    /// Closed 3D sketch sections whose seams the matcher turns (#32025, CodeRabbit): circles of
+    /// radius 10 of two 3D arcs each, 30 apart, the top one's seam where the bottom one's is, a
+    /// quarter turn on and 37° on, all loft to the cylinder, 600π. A closed section of a cubic
+    /// (0,0)(10,10)(0,20)(10,0), whose control polygon crosses itself to no area, and the line
+    /// back lofts to its copy 30 up: its walls 30 high.
+    fn surface_loft_through_closed_3d_sections_with_turned_seams() {
+        use std::f64::consts::PI;
+        let mut s = Session::default();
+        let space = |s: &mut Session, name: &str, draw: &[(&str, Value)]| -> Vec<String> {
+            run(s, "sketch.create3d", json!({"name": name}));
+            let mut ids = Vec::new();
+            for (cmd, p) in draw {
+                let made = run(s, cmd, p.clone());
+                ids.extend(made["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()));
+            }
+            run(s, "sketch.finish", json!({}));
+            ids
+        };
+        let curves = |sketch: &str, ids: &[String]| json!({"sketch": sketch, "curves": ids});
+        // The circle at height z seamed at (10c, 10s): its two halves through the quarter points.
+        let circle = |z: f64, c: f64, s: f64| -> Vec<(&'static str, Value)> {
+            vec![
+                ("sketch.arc3d", json!({"start": [10.0 * c, 10.0 * s, z], "through": [-10.0 * s, 10.0 * c, z], "end": [-10.0 * c, -10.0 * s, z]})),
+                ("sketch.arc3d", json!({"start": [-10.0 * c, -10.0 * s, z], "through": [10.0 * s, -10.0 * c, z], "end": [10.0 * c, 10.0 * s, z]})),
+            ]
+        };
+        let lo = space(&mut s, "Lo", &circle(0.0, 1.0, 0.0));
+        // cos and sin of 0°, 90° and 37°.
+        for (name, c, sn) in [("Aligned", 1.0, 0.0), ("Quarter", 0.0, 1.0), ("Odd", 0.798_635_510_047_292_9, 0.601_815_023_152_048_3)] {
+            let hi = space(&mut s, &format!("{name}Top"), &circle(30.0, c, sn));
+            let reply = run(&mut s, "surface.loft", json!({"sections": [curves("Lo", &lo), curves(&format!("{name}Top"), &hi)], "body_name": name}));
+            assert!(reply["warning"].is_null(), "{name}: {reply}");
+            let got = area(&s, name);
+            assert!((got - 600.0 * PI).abs() <= 600.0 * PI * 1e-6, "{name}: {got} vs {}", 600.0 * PI);
+            let bb = bbox(&s, name);
+            assert!((bb.min.x + 10.0).abs() < 1e-6 && (bb.max.y - 10.0).abs() < 1e-6 && (bb.max.z - 30.0).abs() < 1e-9, "{name}: {bb:?}");
+        }
+
+        let crossing = |z: f64| -> Vec<(&'static str, Value)> {
+            vec![
+                ("sketch.spline3d.control_point", json!({"points": [[0, 0, z], [10, 10, z], [0, 20, z], [10, 0, z]]})),
+                ("sketch.line3d", json!({"points": [[10, 0, z], [0, 0, z]]})),
+            ]
+        };
+        let c0 = space(&mut s, "Crossing0", &crossing(0.0));
+        let c1 = space(&mut s, "Crossing1", &crossing(30.0));
+        let reply = run(&mut s, "surface.loft", json!({"sections": [curves("Crossing0", &c0), curves("Crossing1", &c1)], "body_name": "Crossing"}));
+        assert!(reply["warning"].is_null(), "{reply}");
+        let bb = bbox(&s, "Crossing");
+        assert!(bb.min.z.abs() < 1e-9 && (bb.max.z - 30.0).abs() < 1e-9 && bb.max.y > 5.0 && bb.max.y < 20.0, "{bb:?}");
+        assert!(area(&s, "Crossing") > 30.0 * 30.0, "the walls: {}", area(&s, "Crossing"));
+    }
+
+    #[cfg(feature = "solidcore")]
     /// Surface Loft through 3D sketch sections (and mixed planar + 3D sketch sections) guided by
     /// 1, 2, and 3 guide rails (#15367): both `scale` and `stretch` follow every section and rail;
     /// edge sections + rails, non-G0 continuity + rails, and closed 3D sections + rails remain

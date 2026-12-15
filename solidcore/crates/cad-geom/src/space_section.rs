@@ -8,7 +8,6 @@
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 
 use crate::bezier::{HPoint, SpaceBezier, split};
-use crate::loop_flatten::newell_plane;
 use crate::path::{PathSpan, rotate_about};
 use crate::profile::{Seg2Geom as _, bezier};
 use crate::sketch::{plane_new, plane_normal, plane_to_world};
@@ -44,7 +43,7 @@ pub struct FramedSection {
 /// Why a closed section has no frame its spans project into on their own parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameRefusal {
-    /// Its control points enclose no area.
+    /// It encloses no area ([`vector_area`]).
     NoArea,
     /// A span that does not evaluate (a point not finite, a weight not positive).
     NotFinite,
@@ -88,11 +87,55 @@ pub fn frame_section(spans: &[PathSpan]) -> Result<FramedSection, FrameRefusal> 
     Ok(out)
 }
 
+/// The vector area (mm²) below which, relative to the square of a section's size, a closed
+/// section encloses none: rounding of its curves' points, not an area.
+const AREA: f64 = 1e-12;
+
+/// The vector area ½∮ (r − `about`) × dr of `spans`, each in turn: a line's and an arc's in closed
+/// form, a Bézier span's by Gauss–Legendre ([`SpaceBezier::vector_area`]). Of a closed section,
+/// its area along its normal, whatever its control points do: a cubic whose control polygon
+/// crosses itself to no area still encloses what its curve does. `None` for a span that is not
+/// finite.
+#[must_use]
+pub fn vector_area(spans: &[PathSpan], about: Vec3) -> Option<Vec3> {
+    let mut sum = Vec3::new(0.0, 0.0, 0.0);
+    for s in spans {
+        if !evaluates(s) {
+            return None;
+        }
+        for piece in in_space(s)? {
+            sum = sum
+                + match piece {
+                    PathSpan::Line { a, b } => (a - about).cross(b - about) * 0.5,
+                    PathSpan::Arc {
+                        a,
+                        center,
+                        axis,
+                        angle,
+                    } => {
+                        // About the axis the radius sweeps r² per radian; its part along the
+                        // axis, and the way from `about` to the centre, sweep the chord.
+                        let v = a - center;
+                        let along = axis * v.dot(axis);
+                        let across = v - along;
+                        let end = rotate_about(a, center, axis, angle);
+                        ((center - about + along).cross(end - a)
+                            + axis * (across.dot(across) * angle))
+                            * 0.5
+                    }
+                    PathSpan::Bezier(b) => b.vector_area(about)?,
+                    PathSpan::Curve { .. } => return None,
+                };
+        }
+    }
+    Some(sum)
+}
+
 /// The frame of a closed section: through the centroid of its spans' control points, square to
-/// their Newell normal (so the section winds counter-clockwise about it), its x axis towards
-/// where the section starts. A planar section's frame is its own plane, since every control
-/// point of a planar curve (a rational arc's too) lies in it. `None` for a section whose control
-/// points enclose no area, or a span that is not finite.
+/// the section's own vector area ([`vector_area`], so the section winds counter-clockwise about
+/// it), its x axis towards where the section starts. A planar section's frame is its own plane:
+/// every control point of a planar curve (a rational arc's too) lies in it, and its vector area
+/// is square to it. `None` for a section that encloses no area, or a span that is not finite.
 #[must_use]
 pub fn section_frame(spans: &[PathSpan]) -> Option<Plane> {
     let mut ring: Vec<Vec3> = Vec::new();
@@ -122,7 +165,18 @@ pub fn section_frame(spans: &[PathSpan]) -> Option<Plane> {
             }
         }
     }
-    let (origin, normal) = newell_plane(&ring)?;
+    if ring.is_empty() {
+        return None;
+    }
+    let n = ring.len() as f64;
+    let origin = ring.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p) * (1.0 / n);
+    let area = vector_area(spans, origin)?;
+    let size = ring.iter().map(|p| (*p - origin).len()).fold(0.0, f64::max);
+    let len = area.len();
+    if !(len > AREA * (1.0 + size * size)) {
+        return None;
+    }
+    let normal = area * (1.0 / len);
     let start = spans.first()?.start();
     let toward = start - origin;
     let x = toward - normal * toward.dot(normal);
@@ -304,6 +358,77 @@ pub fn span_part(span: &PathSpan, given: &Seg2, part: &Seg2) -> Option<PathSpan>
         PathSpan::Curve { .. } => return None,
     };
     Some(if forward { piece } else { piece.reversed() })
+}
+
+/// The parts of consecutive spans of a section a matched piece runs across, in the order the
+/// piece runs: `sources` are the spans (each with its projection into the frame, as
+/// [`frame_section`] gives them) in the order the section runs, and `part` is a piece of the
+/// frame loop from somewhere on the first to somewhere on the last (or back). The piece is cut
+/// where it crosses from one projection to the next, and each cut is placed on its own span
+/// ([`span_part`]). A cut no longer than the joint tolerance (a piece that only touches the
+/// next span) is left out. `None` when a cut cannot be placed: the piece does not run across
+/// the spans in turn.
+#[must_use]
+pub fn span_parts(sources: &[(PathSpan, Seg2)], part: &Seg2) -> Option<Vec<PathSpan>> {
+    let (first, last) = (sources.first()?, sources.last()?);
+    // The piece runs the section's way when it starts on the first span.
+    let forward = first.1.distance_to(part.start()) <= last.1.distance_to(part.start());
+    let ordered: Vec<&(PathSpan, Seg2)> = if forward {
+        sources.iter().collect()
+    } else {
+        sources.iter().rev().collect()
+    };
+    // Where the piece crosses each joint, along it.
+    let mut cuts = vec![0.0];
+    for pair in ordered.windows(2) {
+        let [(_, a), _] = pair else { return None };
+        let joint = if forward { a.end() } else { a.start() };
+        let t = part.closest_param(joint);
+        let off = JOIN + 1e-9 * part.length();
+        if part.point_at(t).dist(joint) > off || cuts.last().is_some_and(|l| t < *l) {
+            return None;
+        }
+        cuts.push(t);
+    }
+    cuts.push(1.0);
+    let mut out = Vec::with_capacity(ordered.len());
+    for (k, (span, given)) in ordered.iter().enumerate() {
+        let (t0, t1) = (*cuts.get(k)?, *cuts.get(k + 1)?);
+        let cut = part.part(t0, t1);
+        if cut.length() <= JOIN {
+            continue;
+        }
+        out.push(span_part(span, given, &cut)?);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// A span as rational Bézier pieces in space, end to end: a line as one of degree 1, an arc
+/// as quadratic pieces of at most a quarter turn, a Bézier span as itself, a planar curve's
+/// span as its curve in space. `None` for a span that is not finite.
+#[must_use]
+pub fn span_beziers(span: &PathSpan) -> Option<Vec<SpaceBezier>> {
+    if !evaluates(span) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for piece in in_space(span)? {
+        match piece {
+            PathSpan::Line { a, b } => out.push(SpaceBezier::new(&[
+                HPoint::weighted(a, 1.0),
+                HPoint::weighted(b, 1.0),
+            ])?),
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => out.extend(arc_conics(a, center, axis, angle)?),
+            PathSpan::Bezier(b) => out.push(b),
+            PathSpan::Curve { .. } => return None,
+        }
+    }
+    Some(out)
 }
 
 /// The parameters on the open segment `given` of the ends of `part`, a part of it: each end the

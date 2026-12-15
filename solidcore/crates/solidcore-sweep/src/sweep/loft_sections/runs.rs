@@ -684,6 +684,44 @@ pub fn joined_pieces(pieces: &[(usize, &[[f64; 4]])]) -> Result<WeightedCurve> {
     })
 }
 
+/// Rational Bézier pieces of any degrees, each its homogeneous control points (`[x·w, y·w, z·w,
+/// w]`), end to end, as the one B-spline they are, exactly: each raised to the highest degree
+/// among them (the same curve), then joined as [`joined_pieces`] joins pieces of one degree. A
+/// matched piece of a loft section that runs across spans of several kinds (a line into an arc)
+/// so becomes one curve.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for no pieces, a piece of no degree, above [`MAX_DEGREE`], with a
+/// weight that is not positive and finite, or a joint whose weights do not meet at a positive
+/// finite ratio.
+pub fn joined_any_degree(pieces: &[Vec<[f64; 4]>]) -> Result<WeightedCurve> {
+    let bad = || invalid("the pieces of one curve are not rational Béziers");
+    let top = pieces
+        .iter()
+        .map(|p| p.len().checked_sub(1))
+        .try_fold(0, |m, d| {
+            d.filter(|d| (1..=MAX_DEGREE).contains(d)).map(|d| m.max(d))
+        })
+        .ok_or_else(bad)?;
+    let mut raised: Vec<Vec<[f64; 4]>> = Vec::with_capacity(pieces.len());
+    for p in pieces {
+        if p.iter().any(|h| !(h[3].is_finite() && h[3] > 0.0)) {
+            return Err(bad());
+        }
+        let mut h: Vec<H> = p.clone();
+        while h.len() < top + 1 {
+            h = elevated(&h);
+        }
+        raised.push(
+            h.iter()
+                .map(|q| [q[0] / q[3], q[1] / q[3], q[2] / q[3], q[3]])
+                .collect(),
+        );
+    }
+    let given: Vec<(usize, &[[f64; 4]])> = raised.iter().map(|p| (top, p.as_slice())).collect();
+    joined_pieces(&given)
+}
+
 /// `c` with each knot of `breaks` removed as often as [`REMOVAL`] certifies.
 fn simplified(c: &SectionCurve, breaks: &[f64]) -> Result<SectionCurve> {
     if breaks.is_empty() {
