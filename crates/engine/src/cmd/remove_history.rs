@@ -327,7 +327,8 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     let broken = t.broken.iter().map(|(feature, error)| RemoveHistoryBroken { feature: feature.clone(), error: error.clone() }).collect();
     let base = t.base;
     // The trial already evaluated exactly this design: keep its model, so the refresh below
-    // finds every result current instead of walking the timeline again.
+    // finds every result in it and rebuilds nothing (it still walks the timeline to check them,
+    // as after a timeline reorder).
     s.model = t.model;
     s.set_doc(t.doc);
     s.selection.clear();
