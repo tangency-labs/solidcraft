@@ -6516,8 +6516,11 @@ fn solve_inner(
                     if !kept {
                         // The way before the walk ends as the walk's does: with the symmetry lengths
                         // kept, which can solve what it left or turn back what it had turned.
-                        let (_, again) = keep_symmetry_lengths(sk, &lay, &sub, vars, &mut probe, &x0, &col, Some(&*edit), &mut spare, give_up);
-                        kept = again.is_some() && edit.flipped(&State { sk, lay: &lay, x: &probe }).next().is_none();
+                        // It starts from the state that way ends in: its own result where it arrived,
+                        // else the one-jump state, as the way before the walk keeps it.
+                        let mut ends = if old { probe } else { x.clone() };
+                        let (_, again) = keep_symmetry_lengths(sk, &lay, &sub, vars, &mut ends, &x0, &col, Some(&*edit), &mut spare, give_up);
+                        kept = again.is_some() && edit.flipped(&State { sk, lay: &lay, x: &ends }).next().is_none();
                     }
                     edit.passed = passed;
                     walk_saved |= !kept;

@@ -1137,7 +1137,23 @@ pub(super) fn exact_regions(p: &Value) -> bool {
     bool_(p, "exact_regions").unwrap_or(false)
 }
 
+/// A pick a command is given is a pick made now: it never carries the mark of a pick from an older
+/// design (`before_two_parts`), which only the format step of an opened design sets.
+fn made_now(selection: &mut ProfileSel) {
+    match selection {
+        ProfileSel::Curves { before_two_parts, .. } | ProfileSel::SidedCurves { before_two_parts, .. } => *before_two_parts = false,
+        ProfileSel::Mixed { picks } => picks.iter_mut().for_each(made_now),
+        _ => {}
+    }
+}
+
 pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
+    let mut selection = profiles_given(p, cmd)?;
+    made_now(&mut selection);
+    Ok(selection)
+}
+
+fn profiles_given(p: &Value, cmd: &str) -> Result<ProfileSel> {
     let Some(v) = p.get("profiles") else { return Ok(ProfileSel::All) };
     match v {
         Value::Object(fields) => {

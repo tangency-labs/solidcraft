@@ -1052,6 +1052,41 @@ fn a_sided_pick_saved_by_the_last_release_opens_and_keeps_its_choice() {
     assert!(error.contains("two parts") && error.contains("pick again"), "{error:?}");
 }
 
+/// A command cannot ask for the older choice: the mark of a pick from an older design is set by the
+/// format step of an opened design alone. The strip extruded with explicit sided loops and the mark
+/// is a pick made now (refused for two parts after the edit, also reopened); a pick made in an
+/// opened older design is a pick made now too, while the older one in it keeps its choice.
+#[test]
+fn a_new_sided_pick_cannot_request_the_older_two_parts_choice() {
+    let edit = |s: &mut Session| run(s, "parameters.change", json!({"name": "H", "expression": "9 mm"}));
+    let loops = json!([[
+        {"curve": "a1", "side": "inside"}, {"curve": "c1", "side": "inside"}, {"curve": "l1", "side": "left"},
+        {"curve": "l2", "side": "right"}, {"curve": "l3", "side": "right"}
+    ]]);
+    let mut s = strip_cut_by_a_rising_line();
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"distance": "10 mm", "profiles": {"type": "sided_curves", "before_two_parts": true, "loops": loops}, "name": "E2"}),
+    );
+    let kind = serde_json::to_value(&s.doc.find_feature("E2").unwrap().kind).unwrap().to_string();
+    assert!(!kind.contains("before_two_parts"), "the pick made by the command is not marked: {kind}");
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut reopened] {
+        edit(s);
+        let error = result(s, "E2").0.unwrap_or_default();
+        assert!(error.contains("two parts") && error.contains("pick again"), "{error:?}");
+    }
+    // A pick made in an opened older design.
+    let mut older = strip_cut_by_a_rising_line();
+    from_an_older_file(&mut older);
+    run(&mut older, "solid.extrude", json!({"distance": "10 mm", "profiles": [{"curves": ["c1", "l2", "l3", "a1", "l1"]}], "name": "E2"}));
+    edit(&mut older);
+    assert_eq!(result(&older, "E1").0, None, "the older pick keeps its choice");
+    let error = result(&older, "E2").0.unwrap_or_default();
+    assert!(error.contains("two parts") && error.contains("pick again"), "the new pick is refused: {error:?}");
+}
+
 /// A 20 × 10 outline of loose lines `l1`..`l4` (`l1` along the bottom), the inside picked by a
 /// point and extruded 5 mm; then the sketch is edited as `steps` say.
 fn loose_outline(sides: &[[[f64; 2]; 2]], steps: &[(&str, Value)]) -> Session {
