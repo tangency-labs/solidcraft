@@ -1107,3 +1107,82 @@ fn a_rounded_block_slid_aslant() {
         zs + 2.0 * PI * belt + 4.0 * PI,
     );
 }
+
+/// A ball of radius 2 along a hairpin tool path (up 10, round a half circle of radius 2.5, down
+/// 10): its legs 5 apart, more than the ball's diameter, its turn wider than the ball, so the
+/// canal is certified embedded and is the tube `πr²L` with a ball's worth at its ends,
+/// `πr²L + 4πr³/3` and `2πrL + 4πr²`, L = 20 + 2.5π.
+#[test]
+fn a_ball_along_a_hairpin() {
+    let (r, bend) = (2.0, 2.5);
+    let ball = make_sphere([bend, -10.0, 0.0], r).unwrap();
+    let path = [
+        Curve::Line {
+            start: [bend, -10.0, 0.0],
+            end: [bend, 0.0, 0.0],
+        },
+        Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: bend,
+            start: 0.0,
+            end: PI,
+        },
+        Curve::Line {
+            start: [-bend, 0.0, 0.0],
+            end: [-bend, -10.0, 0.0],
+        },
+    ];
+    let swept = swept_volume_along_curve(&ball, &path).unwrap();
+    let l = 20.0 + bend * PI;
+    matches(
+        "ball along a hairpin",
+        &swept,
+        PI * r * r * l + 4.0 * PI * r * r * r / 3.0,
+        2.0 * PI * r * l + 4.0 * PI * r * r,
+    );
+}
+
+/// A coil tool path (three turns of radius 6, rational quadratic quarter arcs lifted evenly)
+/// rising 3 a turn carries a ball of radius 1 clear of itself; rising 1.5 a turn, less than the
+/// ball's diameter, its turns overlap and the canal would pass through itself: refused by name,
+/// never built.
+#[test]
+fn a_ball_along_a_coil_tighter_than_the_ball_is_refused() {
+    let coil = |pitch: f64| -> Vec<Curve> {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let mut points = Vec::new();
+        let corners = [
+            [6.0, 0.0, 1.0],
+            [6.0, 6.0, w],
+            [0.0, 6.0, 1.0],
+            [-6.0, 6.0, w],
+            [-6.0, 0.0, 1.0],
+            [-6.0, -6.0, w],
+            [0.0, -6.0, 1.0],
+            [6.0, -6.0, w],
+        ];
+        for i in 0..=24 {
+            let [x, y, weight] = corners[i % 8];
+            points.push([x, y, pitch * i as f64 / 8.0, weight]);
+        }
+        let mut knots = vec![0.0; 3];
+        for k in 1..12 {
+            knots.extend([f64::from(k); 2]);
+        }
+        knots.extend([12.0; 3]);
+        vec![Curve::Nurbs {
+            degree: 2,
+            points,
+            knots,
+        }]
+    };
+    let ball = make_sphere([6.0, 0.0, 0.0], 1.0).unwrap();
+    assert!(swept_volume_along_curve(&ball, &coil(3.0)).is_ok());
+    let r = swept_volume_along_curve(&ball, &coil(1.5));
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.contains("comes back")),
+        "{r:?}"
+    );
+}

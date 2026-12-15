@@ -935,6 +935,7 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
     let (record, _) = body.to_record()?;
     let (start, tangent) = path_start(path)?;
     if let Some((centre, radius)) = ball_of(&record) {
+        canal_clear(path, radius, record.tolerance)?;
         return ball_along(centre, radius, start, tangent, path);
     }
     let surfaces = record
@@ -948,6 +949,27 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
         ));
     };
     upright_along(body, &surfaces, point, axis, start, tangent, path)
+}
+
+/// The kernel's certificate that the canal of a ball of `radius` along `path` is embedded: the
+/// path bends nowhere as tight as the ball and comes nowhere back within its diameter of itself
+/// ([`solidcore::sweep::canal::canal_clear`], nothing sampled).
+///
+/// # Errors
+/// [`Error::Unsupported`] with the kernel's reason; those of
+/// [`crate::sweep::Curve::to_record`].
+fn canal_clear(path: &[crate::sweep::Curve], radius: f64, tolerance: f64) -> Result<()> {
+    let mut pieces = Vec::with_capacity(path.len());
+    for piece in path {
+        let held = piece.to_record()?;
+        // the curve its interval is in: its NURBS when it has one (an arc's is exact)
+        let curve = solidcore_convert::curve(held.nurbs.as_ref().unwrap_or(&held.curve))
+            .map_err(invalid)?;
+        pieces.push((curve, held.interval));
+    }
+    solidcore::sweep::canal::canal_clear(&pieces, radius, tolerance)
+        .map(|_| ())
+        .map_err(|r| Error::Unsupported(r.reason()))
 }
 
 /// [`swept_volume_along_curve`] of the ball about `centre` of `radius`.
