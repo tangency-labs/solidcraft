@@ -635,6 +635,7 @@ pub struct RolledEdge {
 
 /// The fillet solver base (`SmFilletSolver`).
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // upstream's independent SmBoolean members
 pub struct FilletSolver {
     /// `m_pEdgeuses`: the two radial edge uses of the sector being filleted.
     pub edgeuses: [Option<EdgeuseId>; 2],
@@ -678,6 +679,13 @@ pub struct FilletSolver {
     pub saved_offsets: [f64; 2],
     /// `m_dSurfaceExtensionFactor` (`0.5`).
     pub surface_extension_factor: f64,
+    /// Not upstream (#32020): the blend runs on past an end of its edge to where the blend of
+    /// the edge's chain from the other side meets it ([`FilletVertex::facing_end`]): a blend
+    /// revolved about an arc's axis then takes up to half of the turn its edge leaves open past
+    /// an end, not a quarter.
+    ///
+    /// [`FilletVertex::facing_end`]: crate::blend::fillet_geom::p1::FilletVertex::facing_end
+    pub extend_to_facing_end: bool,
     /// Fork `m_dTraceReach` (WR-609, `fixes.fillet_trace_reaches_rails`): how far (3D)
     /// the trace's base surface domains reach past their own at least, across the edge
     /// (`0` = by the extension factor alone; [`FilletSolver::domain_extension`]).
@@ -819,6 +827,7 @@ impl FilletSolver {
             lent_rollover: None,
             saved_offsets: [0.0, 0.0],
             surface_extension_factor: 0.5,
+            extend_to_facing_end: false,
             trace_reach: 0.0,
             trace_across: [[true, true], [true, true]],
             trace_reach_along: 0.0,
