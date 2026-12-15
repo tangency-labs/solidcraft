@@ -345,9 +345,24 @@ pub struct GeometryPick<'a> {
     /// Descriptions are resolved on demand for the range presented by the host.
     pub listed: Option<PickList<'a>>,
 }
+/// Visual tone of a row in a picked-item list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PickTone {
+    #[default]
+    Normal,
+    Warning,
+    Error,
+}
+
 pub struct PickList<'a> {
     pub count: usize,
     pub label: &'a dyn Fn(usize) -> String,
+    /// Optional secondary detail shown alongside `label` (or indented on a continuation line when
+    /// narrow), such as a picked feature's body count or a missing-body status.
+    pub detail: Option<&'a dyn Fn(usize) -> Option<String>>,
+    /// Visual tone for a row when it is not already counted in `missing` (e.g. a suppressed or
+    /// 0-body feature in `Warning`, or a missing body/feature in `Error`).
+    pub tone: Option<&'a dyn Fn(usize) -> PickTone>,
     /// The first `missing` rows are saved picks that no longer find their geometry: drawn as errors.
     pub missing: usize,
     /// The row whose item is lit from the view (under the pointer there, or clicked again): drawn

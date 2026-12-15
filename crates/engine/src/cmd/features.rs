@@ -4128,6 +4128,50 @@ pub(crate) fn resolved_body_names(s: &Session, explicit: &[String], features: &[
     out
 }
 
+/// Refuse when explicit + feature-resolved bodies span differently placed component frames so a
+/// single local Move, Scale, or Align motion never silently misplaces bodies across frames.
+pub(crate) fn check_feature_body_frames(
+    s: &Session,
+    cmd: &str,
+    bodies: &[String],
+    body_features: &[solidcraft_doc::FeatureId],
+    verb: &str,
+) -> Result<()> {
+    if s.doc.occurrences.is_empty() && s.doc.body_offsets.is_empty() {
+        return Ok(());
+    }
+    let st = s.model.state();
+    let resolved = resolved_body_names(s, bodies, body_features);
+    let body_frames = s.placed_document().body_frames_with_source(&st);
+    let find_frame = |name: &str| body_frames.iter().find(|(world, own, ..)| world == name || own == name).map(|(.., m)| *m);
+    let same_frame =
+        |a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9);
+    let Some(f0) = resolved.first().and_then(|first| find_frame(first)) else {
+        return Ok(());
+    };
+    for name in resolved.iter().skip(1) {
+        if let Some(m) = find_frame(name)
+            && !same_frame(&f0, &m)
+        {
+            return Err(bad(cmd, format!("{verb} bodies must share one component frame")));
+        }
+    }
+    // Check an empty feature only via its own component frame; a feature that already resolved to
+    // live bodies has its actual body frames checked above (e.g. a root Fillet on a placed part).
+    for fid in body_features {
+        if let Some(src) = s.doc.feature(fid.0)
+            && !src.suppressed
+            && st.feature_body_names(fid.0).is_empty()
+        {
+            let cf = s.doc.component_transform(src.component);
+            if !same_frame(&f0, &cf) {
+                return Err(bad(cmd, format!("{verb} bodies must share one component frame")));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 thread_local! {
     static COMBINE_DESIGN_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -4717,6 +4761,9 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() && body_features.is_empty() {
         return Err(bad(cmd, "`bodies` must list bodies"));
     }
+    if !body_features.is_empty() {
+        check_feature_body_frames(s, cmd, &bodies, &body_features, "moved")?;
+    }
     let translate = point_param(s, p, "translate", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
     let origin = point_param(s, p, "origin", cmd)?;
     let rotate_about = move_turn_about(s, p, cmd)?;
@@ -4810,7 +4857,7 @@ fn copy_keeps_appearance(s: &mut Session, reply: &Value, sources: &[String], cmd
 
 /// Seed bodies whose copies inherit body-level appearance, edge visibility, and collision shape
 /// from a copy feature (`Pattern`, `Mirror`, or `Move` copy).
-pub(crate) fn copy_sources_of(kind: &FeatureKind) -> Option<Vec<String>> {
+pub(crate) fn copy_sources_of(s: &Session, feature_id: Option<u64>, kind: &FeatureKind) -> Option<Vec<String>> {
     match kind {
         FeatureKind::Pattern { bodies, components, occurrences, join, .. }
             if !bodies.is_empty() && components.is_empty() && occurrences.is_empty() && (!*join || bodies.len() == 1) =>
@@ -4818,7 +4865,24 @@ pub(crate) fn copy_sources_of(kind: &FeatureKind) -> Option<Vec<String>> {
             Some(solidcraft_doc::plain(bodies))
         }
         FeatureKind::Mirror { bodies, combine, .. } if !bodies.is_empty() && (!*combine || bodies.len() == 1) => Some(solidcraft_doc::plain(bodies)),
-        FeatureKind::Move { bodies, copy: true, .. } if !bodies.is_empty() => Some(solidcraft_doc::plain(bodies)),
+        FeatureKind::Move { bodies, body_features, copy: true, .. } if !bodies.is_empty() || !body_features.is_empty() => {
+            if body_features.is_empty() {
+                Some(solidcraft_doc::plain(bodies))
+            } else {
+                let st = feature_id.map_or_else(|| s.model.state(), |id| s.model.state_before(id));
+                let mut out: Vec<String> = bodies.iter().map(|b| b.0.clone()).collect();
+                for id in body_features {
+                    if s.doc.feature(id.0).is_some_and(|f| !f.suppressed) {
+                        for name in st.feature_body_names(id.0) {
+                            if !out.iter().any(|n| n == name) {
+                                out.push(name.to_string());
+                            }
+                        }
+                    }
+                }
+                (!out.is_empty()).then_some(out)
+            }
+        }
         _ => None,
     }
 }
@@ -9291,6 +9355,9 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     let body_features = feature_body_refs(s, p, "body_features", cmd)?;
     if bodies.is_empty() && body_features.is_empty() {
         return Err(bad(cmd, "`bodies` must list bodies"));
+    }
+    if !body_features.is_empty() {
+        check_feature_body_frames(s, cmd, &bodies, &body_features, "scaled")?;
     }
     let factors = match p.get("factors").and_then(Value::as_array) {
         Some(a) if a.len() == 3 => {

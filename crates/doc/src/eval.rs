@@ -2367,42 +2367,12 @@ impl ModelState {
                 }
             }
         }
-        // Keep the target bodies of no-op modifying features (e.g. a Combine whose dynamic
-        // `tool_features` resolved to 0 tools, or an identity Move/Scale/Align) associated with
-        // the feature so downstream feature-body selections stay intact when upstream counts shrink.
+        // Keep the target bodies of no-op or metadata-only modifying features (e.g. a Combine
+        // whose dynamic `tool_features` resolved to 0 tools, an identity Move/Scale/Align, or a
+        // SheetPerforate whose holes live in `surface_sheets`) associated with the feature so
+        // downstream feature-body selections stay intact.
         if touched.is_empty() {
-            match &f.kind {
-                FeatureKind::Combine { target, .. } => {
-                    if let Some(b) = self.body(&target.0)
-                        && !b.envelope
-                    {
-                        touched.push(b.name.clone());
-                    }
-                }
-                FeatureKind::Move { bodies, body_features, copy: false, .. }
-                | FeatureKind::Scale { bodies, body_features, .. }
-                | FeatureKind::Align { bodies, body_features, .. } => {
-                    for name in bodies {
-                        if let Some(b) = self.body(&name.0)
-                            && !b.envelope
-                            && !touched.contains(&b.name)
-                        {
-                            touched.push(b.name.clone());
-                        }
-                    }
-                    for id in body_features {
-                        for name in before.feature_body_names(id.0) {
-                            if let Some(b) = self.body(name)
-                                && !b.envelope
-                                && !touched.contains(&b.name)
-                            {
-                                touched.push(b.name.clone());
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
+            fallback_feature_bodies(f, before, self, &mut touched);
         }
         if touched.is_empty() {
             self.feature_bodies.remove(&feature);
@@ -2415,6 +2385,93 @@ impl ModelState {
             self.sketch_keys.insert(feature, s.key());
         }
     }
+}
+
+/// Fallback body ownership for features that keep their input body untouched in `st.bodies`
+/// (no-op Combine, identity Move/Scale/Align, or SheetPerforate whose holes are stored on
+/// `surface_sheets`). Shared by [`ModelState::stamp`] and [`derive_feature_bodies`].
+fn fallback_feature_bodies(f: &Feature, before: &ModelState, after: &ModelState, touched: &mut Vec<String>) {
+    match &f.kind {
+        FeatureKind::Combine { target, .. } => {
+            if let Some(b) = after.body(&target.0)
+                && !b.envelope
+            {
+                touched.push(b.name.clone());
+            }
+        }
+        FeatureKind::Move { bodies, body_features, copy: false, .. }
+        | FeatureKind::Scale { bodies, body_features, .. }
+        | FeatureKind::Align { bodies, body_features, .. } => {
+            for name in bodies {
+                if let Some(b) = after.body(&name.0)
+                    && !b.envelope
+                    && !touched.contains(&b.name)
+                {
+                    touched.push(b.name.clone());
+                }
+            }
+            for id in body_features {
+                for name in before.feature_body_names(id.0) {
+                    if let Some(b) = after.body(name)
+                        && !b.envelope
+                        && !touched.contains(&b.name)
+                    {
+                        touched.push(b.name.clone());
+                    }
+                }
+            }
+        }
+        FeatureKind::SheetPerforate { body, .. } => {
+            for sk in &after.surface_sheets {
+                let before_len = before.surface_sheets.iter().find(|old| old.body == sk.body).map_or(0, |old| old.perforations.len());
+                if sk.perforations.len() > before_len
+                    && let Some(b) = after.body(&sk.body)
+                    && !b.envelope
+                    && !touched.contains(&b.name)
+                {
+                    touched.push(b.name.clone());
+                }
+            }
+            if touched.is_empty()
+                && let Some(name) = body
+                && let Some(b) = after.body(&name.0)
+                && !b.envelope
+            {
+                touched.push(b.name.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Derive the non-envelope body names created or modified by `f` between `before` and `after`,
+/// matching [`ModelState::stamp`]. Used when adopting saved models written before `feature_bodies`
+/// was persisted so feature-body picks on modifying features (Combine, Fillet, Shell, Move, etc.)
+/// resolve immediately on reopened designs.
+pub(crate) fn derive_feature_bodies(f: &Feature, before: &ModelState, after: &ModelState) -> Vec<String> {
+    let mut touched = Vec::new();
+    let bodies_differ = after.bodies.len() != before.bodies.len()
+        || after.bodies.iter().zip(&before.bodies).any(|(a, b)| a.name != b.name || a.key != b.key || !a.body.same(&b.body) || a.feature == f.id);
+    if bodies_differ {
+        let mut by_name: std::collections::HashMap<&str, Vec<&ModelBody>> = std::collections::HashMap::with_capacity(before.bodies.len());
+        for old in &before.bodies {
+            by_name.entry(old.name.as_str()).or_default().push(old);
+        }
+        for b in &after.bodies {
+            if b.envelope {
+                continue;
+            }
+            let olds: &[&ModelBody] = by_name.get(b.name.as_str()).map(Vec::as_slice).unwrap_or_default();
+            let unchanged = olds.iter().any(|old| old.key == b.key && old.body.same(&b.body));
+            if (!unchanged || b.feature == f.id) && !touched.contains(&b.name) {
+                touched.push(b.name.clone());
+            }
+        }
+    }
+    if touched.is_empty() {
+        fallback_feature_bodies(f, before, after, &mut touched);
+    }
+    touched
 }
 
 /// Whether Split Face by sketch `id` with no 3D curves named splits with its 3D curves: it has
@@ -6267,7 +6324,24 @@ impl PlacementReads {
     /// The same target selection as `apply_traced`, expanded only over the timeline input.
     fn drawn_targets(&mut self, st: Option<&ModelState>, f: &Feature) {
         match st {
-            Some(st) => self.targets(st, f, &feature_op(f).1),
+            Some(st) => {
+                let mut targets = feature_op(f).1;
+                let tf = f.kind.target_features();
+                if !tf.is_empty() {
+                    for id in tf {
+                        for name in st.feature_body_names(id.0) {
+                            if !targets.iter().any(|n| n == name) {
+                                targets.push(name.to_string());
+                            }
+                        }
+                    }
+                    for name in &targets {
+                        self.placed_body(Some(st), name);
+                    }
+                } else {
+                    self.targets(st, f, &targets);
+                }
+            }
             None => self.all = true,
         }
     }
@@ -9087,10 +9161,21 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             reads.placed_body(st, &b.body);
         }
         // A Stitch sews each body where it is shown from its first body's frame.
-        FeatureKind::Stitch { bodies, form_seam: None, .. } => {
-            frame = bodies.first().and_then(|name| st.and_then(|st| st.body(name))).map(|b| body_world(doc, b));
+        FeatureKind::Stitch { bodies, body_features, form_seam: None, .. } => {
+            let first = bodies
+                .first()
+                .map(|n| n.0.as_str())
+                .or_else(|| st.and_then(|st| body_features.iter().find_map(|id| st.feature_body_names(id.0).into_iter().next())));
+            frame = first.and_then(|name| st.and_then(|st| st.body(name))).map(|b| body_world(doc, b));
             for body in bodies {
                 reads.placed_body(st, body);
+            }
+            if let Some(st) = st {
+                for id in body_features {
+                    for name in st.feature_body_names(id.0) {
+                        reads.placed_body(Some(st), name);
+                    }
+                }
             }
         }
         // A plane taken from a face, or tool faces used as they are (#9305), is moved from the
@@ -9271,9 +9356,16 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             }
         }
         // A Thicken that cuts or joins also builds its slab where its surfaces are placed.
-        FeatureKind::Thicken { bodies, operation, .. } if *operation != Operation::NewBody => {
+        FeatureKind::Thicken { bodies, body_features, operation, .. } if *operation != Operation::NewBody => {
             for body in bodies {
                 reads.placed_body(st, body);
+            }
+            if let Some(st) = st {
+                for id in body_features {
+                    for name in st.feature_body_names(id.0) {
+                        reads.placed_body(Some(st), name);
+                    }
+                }
             }
             reads.drawn_targets(st, f);
         }
@@ -9291,10 +9383,23 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         }
         // And an emboss with no picked face, whose tools are built where its sketch is drawn. It
         // keeps its targets in its own kind, not in `feature_op`, so they are read from there.
-        FeatureKind::Emboss { sketch, face: None, targets, .. } => {
+        FeatureKind::Emboss { sketch, face: None, targets, target_features, .. } => {
             frame = doc.feature(sketch.0).map(|s| doc.component_transform(s.component));
             match st {
-                Some(st) => reads.targets(st, f, &crate::plain(targets)),
+                Some(st) => {
+                    if target_features.is_empty() {
+                        reads.targets(st, f, &crate::plain(targets));
+                    } else {
+                        for name in targets {
+                            reads.placed_body(Some(st), name);
+                        }
+                        for id in target_features {
+                            for name in st.feature_body_names(id.0) {
+                                reads.placed_body(Some(st), name);
+                            }
+                        }
+                    }
+                }
                 None => reads.all = true,
             }
         }
@@ -9318,11 +9423,30 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             }
         }
         // A carried construction is moved in its own component's frame, from the frame of the
-        // first moved body, so both placements are read.
-        FeatureKind::Move { bodies, carry, .. } if !carry.is_empty() => {
-            reads.components.extend(carry.iter().filter_map(|id| doc.feature(id.0)).map(|g| g.component));
-            if let Some(first) = bodies.first() {
-                reads.placed_body(st, first);
+        // first moved body, so both placements are read; a Move copy of `body_features` also maps
+        // each resolved source body into this feature's component frame.
+        FeatureKind::Move { bodies, body_features, copy, carry, .. } if !carry.is_empty() || (*copy && !body_features.is_empty()) => {
+            if !carry.is_empty() {
+                reads.components.extend(carry.iter().filter_map(|id| doc.feature(id.0)).map(|g| g.component));
+                if let Some(first) = bodies.first() {
+                    reads.placed_body(st, first);
+                } else if let Some(st) = st
+                    && let Some(first) = body_features.iter().find_map(|id| st.feature_body_names(id.0).into_iter().next())
+                {
+                    reads.placed_body(Some(st), first);
+                }
+            }
+            if *copy && !body_features.is_empty() {
+                frame = Some(doc.component_transform(f.component));
+                if let Some(st) = st {
+                    for id in body_features {
+                        for name in st.feature_body_names(id.0) {
+                            reads.placed_body(Some(st), name);
+                        }
+                    }
+                } else {
+                    reads.all = true;
+                }
             }
         }
         FeatureKind::Sketch { plane, sketch } => {
@@ -10309,7 +10433,7 @@ impl Model {
     /// with a placement, or its target is not in the model.
     pub fn combine_placement(&self, doc: &Document, id: u64) -> Option<Result<crate::joints::combine::ToolPlacement>> {
         let f = doc.features.iter().find(|f| f.id == id)?;
-        let FeatureKind::Combine { target, tools, placement, .. } = &f.kind else { return None };
+        let FeatureKind::Combine { target, tools, tool_features, placement, .. } = &f.kind else { return None };
         if placement.is_empty() {
             return None;
         }
@@ -10317,7 +10441,11 @@ impl Model {
         let target_body = st.body(target)?;
         // A tool of a further placement is not in the model: the size only scales the solver's
         // start values, so the target's does as well.
-        let size = tools.first().and_then(|t| st.body(t)).unwrap_or(target_body).body.size();
+        let first_tool = tools
+            .first()
+            .and_then(|t| st.body(t))
+            .or_else(|| tool_features.iter().find_map(|fid| st.feature_body_names(fid.0).into_iter().find_map(|n| st.body(n))));
+        let size = first_tool.unwrap_or(target_body).body.size();
         // The values the Combine itself is evaluated with: a driven dimension of a sketch at or
         // after it, or of one that did not solve, is refused as the feature refuses it.
         let driven = doc.driven_params();
@@ -10336,11 +10464,15 @@ impl Model {
     /// cuts. `None` without a placement, or when it can't be met.
     pub fn combine_tool_move(&self, doc: &Document, id: u64) -> Option<Mat> {
         let f = doc.features.iter().find(|f| f.id == id)?;
-        let FeatureKind::Combine { target, tools, .. } = &f.kind else { return None };
+        let FeatureKind::Combine { target, tools, tool_features, .. } = &f.kind else { return None };
         let placed = self.combine_placement(doc, id)?.ok()?;
         let st = self.state_before(id);
         let target_world = body_world(doc, st.body(target)?);
-        let tool_world = body_world(doc, st.body(tools.first()?)?);
+        let tool_body = tools
+            .first()
+            .and_then(|t| st.body(t))
+            .or_else(|| tool_features.iter().find_map(|fid| st.feature_body_names(fid.0).into_iter().find_map(|n| st.body(n))))?;
+        let tool_world = body_world(doc, tool_body);
         // The tool's coordinates into the target's, where the placement moves it, and back.
         let into_target = crate::mat_mul(&crate::mat_inverse(&target_world)?, &tool_world);
         let back = crate::mat_inverse(&into_target)?;
@@ -12912,7 +13044,7 @@ pub(crate) fn move_motion(
     f: &Feature,
     warning: &mut Option<String>,
 ) -> Result<(Vec3, Vec3, Vec3, f64)> {
-    let FeatureKind::Move { bodies, translate, rotate_axis, rotate_about, origin, angle, .. } = &f.kind else {
+    let FeatureKind::Move { bodies, body_features, translate, rotate_axis, rotate_about, origin, angle, .. } = &f.kind else {
         return Err(DocError::Invalid("not a move".into()));
     };
     let t = Vec3::new(val(vals, &translate[0], Kind::Length)?, val(vals, &translate[1], Kind::Length)?, val(vals, &translate[2], Kind::Length)?);
@@ -12923,7 +13055,20 @@ pub(crate) fn move_motion(
     let axis = rotate_axis.map(Vec3::from).unwrap_or(Vec3::Z);
     let origin = origin.as_ref().map(|p| point(vals, p)).transpose()?.unwrap_or(Vec3::ZERO);
     let (origin, axis) = match rotate_about {
-        Some(about) => move_turn_line(doc, st, f.component, bodies, about, origin, axis, warning)?,
+        Some(about) => {
+            let mut turn_bodies: Vec<crate::BodyName> = bodies.clone();
+            for id in body_features {
+                if doc.feature(id.0).is_some_and(|g| !g.suppressed) {
+                    for name in st.feature_body_names(id.0) {
+                        let bn = crate::BodyName(name.to_string());
+                        if !turn_bodies.contains(&bn) {
+                            turn_bodies.push(bn);
+                        }
+                    }
+                }
+            }
+            move_turn_line(doc, st, f.component, &turn_bodies, about, origin, axis, warning)?
+        }
         None => (origin, axis),
     };
     Ok((t, origin, axis, angle))
@@ -13773,14 +13918,18 @@ fn note_cut_removed(doc: &Document, before: &ModelState, after: &ModelState, f: 
         return;
     }
     // A Boundary Fill told to remove its tools takes them away on purpose.
-    let discarded: &[crate::BodyName] = match &f.kind {
-        FeatureKind::BoundaryFill { tools, remove_tools: true, .. } => tools,
-        _ => &[],
+    let (discarded, discarded_features): (&[crate::BodyName], &[FeatureId]) = match &f.kind {
+        FeatureKind::BoundaryFill { tools, tool_features, remove_tools: true, .. } => (tools, tool_features),
+        _ => (&[], &[]),
     };
     let after_by_name = after.bodies_by_name();
     let mut gone: Vec<&str> = Vec::new();
     for name in before.bodies.iter().map(|b| b.name.as_str()) {
-        if !after_by_name.contains_key(name) && !gone.contains(&name) && !discarded.iter().any(|t| *t == name) {
+        let removed_tool = discarded.iter().any(|t| *t == name)
+            || discarded_features
+                .iter()
+                .any(|id| doc.feature(id.0).is_some_and(|g| !g.suppressed) && before.feature_body_names(id.0).contains(&name));
+        if !after_by_name.contains_key(name) && !gone.contains(&name) && !removed_tool {
             gone.push(name);
         }
     }
@@ -14392,9 +14541,29 @@ pub(super) fn resolve_body_inputs(
     Ok(out)
 }
 
+/// Refuse when feature-resolved bodies sit in differently placed frames, since one local motion
+/// (Move, Scale, or Align) can only be mapped into a single frame.
+pub(super) fn check_same_body_frame(doc: &Document, st: &ModelState, bodies: &[crate::BodyName], verb: &str) -> Result<()> {
+    let mut first_frame: Option<crate::Mat> = None;
+    for n in bodies {
+        if let Some(mb) = st.body(&n.0) {
+            let cf = body_world(doc, mb);
+            match first_frame {
+                None => first_frame = Some(cf),
+                Some(ref f0) if f0.iter().flatten().zip(cf.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-9) => {
+                    return Err(DocError::Invalid(format!("{verb} bodies must share one component frame")));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Resolve boolean target body names plus dynamic `target_features`.
-/// Returns `Ok(None)` when `target_features` is non-empty and resolved to zero live bodies,
-/// so the caller does not fall back to targeting every body in the component.
+/// When `target_features` is non-empty and every explicit and feature target produces zero live
+/// bodies, [`resolve_body_inputs`] returns an error rather than falling back to automatic
+/// targeting of every body in the component.
 pub(super) fn resolve_target_inputs(
     doc: &Document,
     st: &ModelState,
@@ -14402,12 +14571,11 @@ pub(super) fn resolve_target_inputs(
     targets: &[crate::BodyName],
     target_features: &[FeatureId],
     warning: &mut Option<String>,
-) -> Result<Option<Vec<String>>> {
+) -> Result<Vec<String>> {
     if target_features.is_empty() {
-        return Ok(Some(crate::plain(targets)));
+        return Ok(crate::plain(targets));
     }
-    let resolved = resolve_body_inputs(doc, st, f, targets, target_features, warning)?;
-    if resolved.is_empty() { Ok(None) } else { Ok(Some(crate::plain(&resolved))) }
+    Ok(crate::plain(&resolve_body_inputs(doc, st, f, targets, target_features, warning)?))
 }
 
 /// The body a feature's target name `name` picks. Body names are unique, so a body of the
@@ -14716,7 +14884,12 @@ fn apply_traced_with(
                 // Thicken's source surfaces also stay intact for intersects (#17587).
                 if cuts_solids
                     || (!named
-                        && matches!(&f.kind, FeatureKind::Thicken { bodies, body_features, .. } if bodies.iter().any(|n| *n == b.name) || body_features.iter().any(|id| id.0 == b.feature)))
+                        && matches!(
+                            &f.kind,
+                            FeatureKind::Thicken { bodies, body_features, .. }
+                                if bodies.iter().any(|n| *n == b.name)
+                                    || body_features.iter().any(|id| state.feature_body_names(id.0).contains(&b.name.as_str()))
+                        ))
                 {
                     untouched.insert(i);
                     continue;
@@ -17080,14 +17253,18 @@ pub(crate) fn bodies_placed_before(doc: &Document, f: &Feature, mb: &ModelBody) 
     let mut names = std::collections::BTreeSet::from([mb.definition_name().to_string()]);
     for g in doc.features.iter().take(end).rev().filter(|g| !g.suppressed) {
         let output = g.body_names.iter().any(|n| names.contains(n));
-        let bodies = match &g.kind {
-            FeatureKind::Move { bodies, .. }
-            | FeatureKind::Align { bodies, .. }
-            | FeatureKind::BodyTransfer { bodies, .. }
-            | FeatureKind::Pattern { bodies, .. }
-            | FeatureKind::Mirror { bodies, .. } => Some(bodies),
-            _ => None,
+        let (bodies, has_dynamic) = match &g.kind {
+            FeatureKind::Move { bodies, body_features, .. } | FeatureKind::Align { bodies, body_features, .. } => {
+                (Some(bodies), !body_features.is_empty())
+            }
+            FeatureKind::BodyTransfer { bodies, .. } | FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. } => {
+                (Some(bodies), false)
+            }
+            _ => (None, false),
         };
+        if has_dynamic {
+            return true;
+        }
         if let Some(bodies) = bodies
             && !bodies.is_empty()
             && (output || bodies.iter().any(|n| names.contains(&n.0)))
@@ -23789,7 +23966,8 @@ fn surface_sheet_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
 /// makes of it. Each tool is moved into its target's frame and grown by a cut's clearance, as
 /// the Combine does. A tool of a suppressed feature is left out, as the Combine leaves it out.
 fn combine_copy_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<Vec<Traced>> {
-    let FeatureKind::Combine { target, tools, operation, offset, offset_edges, offset_faces, offset_radius, placement, .. } = &f.kind else {
+    let FeatureKind::Combine { target, tools, tool_features, operation, offset, offset_edges, offset_faces, offset_radius, placement, .. } = &f.kind
+    else {
         return Err(DocError::Invalid(format!("{} is not a Combine", f.name)));
     };
     if !placement.is_empty() {
@@ -23800,6 +23978,9 @@ fn combine_copy_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
         Some(e) => val(vals, e, Kind::Length)?,
         None => 0.0,
     };
+    let mut ignored_warning = None;
+    let resolved_tools = resolve_body_inputs(doc, st, f, tools, tool_features, &mut ignored_warning)?;
+    let tools = &resolved_tools;
     let target_world = st.body(target).map(|b| body_world(doc, b));
     // A tool of a further placement (`Drill (Hinge:2)`) is placed where its occurrence puts it, in
     // the target's frame, as the Combine places it (#20040).
@@ -28968,13 +29149,15 @@ fn replay_planned(
         // As a Combine's copies change its target, the copies sew into the same body, or into this
         // pattern's copy of it for the same instance where the pattern copies that body too. A
         // refined weld of two Forms is still refused.
-        if let FeatureKind::Stitch { bodies, tolerance, allow_open, form_seam: None, .. } = &src.kind {
+        if let FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, form_seam: None } = &src.kind {
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
             let tol = val(vals, tolerance, Kind::Length)?;
-            let Some((first, others)) = bodies.split_first() else { return Err(DocError::Invalid("pick the surfaces to stitch".into())) };
             let before = inputs.before(sources, src)?;
+            let mut stitch_warning = None;
+            let resolved_stitch = resolve_body_inputs(doc, &before, src, bodies, body_features, &mut stitch_warning)?;
+            let Some((first, others)) = resolved_stitch.split_first() else { return Err(DocError::Invalid("pick the surfaces to stitch".into())) };
             // Each body is copied from where the Stitch sewed it: placed from the first body.
             let kept = before.body(first).ok_or_else(|| DocError::Unknown(format!("body `{first}`, sewn by {}", src.name)))?;
             let baked = (kept.transferred || kept.component != src.component) && doc.model_body_offset(kept).is_some();
@@ -29576,14 +29759,21 @@ fn kept_in(doc: &Document, st: &ModelState, own: u64, src: &Feature) -> Option<M
 /// the Stitch sewed in (a new `Block` once `Block` is sewn into `Joined`) is neither. A rename
 /// changes a body's name in the Stitch's list too, never the feature that made it.
 fn stitch_result(doc: &Document, st: &ModelState, src: &Feature) -> Option<usize> {
-    let FeatureKind::Stitch { bodies, .. } = &src.kind else { return None };
+    let FeatureKind::Stitch { bodies, body_features, .. } = &src.kind else { return None };
     if src.body_names.first().is_some_and(|n| !n.trim().is_empty()) {
         return st.bodies.iter().position(|b| b.feature == src.id);
     }
-    let first = bodies.first()?;
     let at = doc.features.iter().position(|g| g.id == src.id)?;
     let earlier = |feature: u64| doc.features.iter().position(|g| g.id == feature).is_some_and(|i| i < at);
-    st.bodies.iter().position(|b| b.name == first.0 && earlier(b.feature))
+    if let Some(first) = bodies.first() {
+        return st.bodies.iter().position(|b| b.name == first.0 && earlier(b.feature));
+    }
+    let first = st
+        .feature_body_names(src.id)
+        .into_iter()
+        .next()
+        .or_else(|| body_features.iter().find_map(|id| st.feature_body_names(id.0).into_iter().next()))?;
+    st.bodies.iter().position(|b| b.name == first && earlier(b.feature))
 }
 
 /// The body `src`'s picks are kept in the frame of: the body it names; else, by box from its
@@ -32252,18 +32442,9 @@ fn eval_feature_kind(
         | FeatureKind::Coil { operation, targets, target_features, .. }
         | FeatureKind::Sweep { operation, targets, target_features, .. } => {
             let resolved_targets = if *operation == Operation::NewBody {
-                Some(crate::plain(targets))
+                crate::plain(targets)
             } else {
                 resolve_target_inputs(doc, st, f, targets, target_features, warning)?
-            };
-            let Some(resolved_targets) = resolved_targets else {
-                if *operation == Operation::Join {
-                    let mut constructor = None;
-                    let mut to_body = Vec::new();
-                    let tools = feature_tools_with_constructor(doc, vals, f, st, &mut constructor, ModelBody::traced, &mut to_body, warning, true)?;
-                    return apply_traced_with(doc, st, f, tools, Operation::NewBody, &[], &[], &[], &[], 0);
-                }
-                return Ok(());
             };
             let targets = &joined_face_targets(doc, st, f, *operation, resolved_targets);
             refuse_ambiguous_targets(doc, st, f, targets)?;
@@ -32350,16 +32531,7 @@ fn eval_feature_kind(
             };
             st.slow_cuts.remove(&f.id);
             let mut cells = 0;
-            let Some(resolved_targets) = resolve_target_inputs(doc, st, f, targets, target_features, warning)? else {
-                if op == Operation::Join {
-                    let tools = cell_grid::tools(doc, vals, f, st, warning, &mut cells)?;
-                    if cells > cell_grid::SLOW_CUT_CELLS {
-                        st.slow_cuts.insert(f.id, cells);
-                    }
-                    return apply_traced(doc, st, f, tools, Operation::NewBody, &[]);
-                }
-                return Ok(());
-            };
+            let resolved_targets = resolve_target_inputs(doc, st, f, targets, target_features, warning)?;
             let tools = cell_grid::tools(doc, vals, f, st, warning, &mut cells)?;
             if cells > cell_grid::SLOW_CUT_CELLS {
                 st.slow_cuts.insert(f.id, cells);
@@ -33960,6 +34132,9 @@ fn eval_feature_kind(
         }
         FeatureKind::Scale { bodies, body_features, origin, about, factor, factors, keeps_thread_records } => {
             let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+            if !body_features.is_empty() && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) && resolved_bodies.len() > 1 {
+                check_same_body_frame(doc, st, &resolved_bodies, "scaled")?;
+            }
             let k = match factors {
                 Some(fs) => [val(vals, &fs[0], Kind::Unitless)?, val(vals, &fs[1], Kind::Unitless)?, val(vals, &fs[2], Kind::Unitless)?],
                 None => {
@@ -34033,7 +34208,7 @@ fn eval_feature_kind(
             if !*keeps_thread_records {
                 drop_scaled_threads(st, &resolved_bodies, o, k, warning);
             }
-            scale_sheet_holes(st, bodies, &m);
+            scale_sheet_holes(st, &resolved_bodies, &m);
             Ok(())
         }
         FeatureKind::OffsetFace { faces, distance, body } => {
@@ -34138,6 +34313,9 @@ fn eval_feature_kind(
         }
         FeatureKind::Move { bodies, body_features, copy, copy_frames, carry, leave, .. } => {
             let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+            if !body_features.is_empty() && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) && resolved_bodies.len() > 1 {
+                check_same_body_frame(doc, st, &resolved_bodies, "moved")?;
+            }
             let expected_frames = if body_features.is_empty() { resolved_bodies.len() } else { bodies.len() };
             if !copy_frames.is_empty()
                 && (!*copy || copy_frames.len() != expected_frames || copy_frames.iter().any(|m| !crate::valid_transfer_matrix(m)))
@@ -34177,7 +34355,20 @@ fn eval_feature_kind(
                 }
             }
             let transform_one = |(_, output, mb): &(usize, usize, ModelBody)| -> Result<(Body, Mat)> {
-                if *copy && let Some(frame) = resolved_frames.get(*output).and_then(|f| *f).filter(|m| !crate::is_identity(m)) {
+                let copy_frame = if *copy {
+                    resolved_frames.get(*output).and_then(|fr| *fr).or_else(|| {
+                        if !body_features.is_empty() && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) {
+                            let src_world = body_world(doc, mb);
+                            let dst_world = doc.component_transform(f.component);
+                            crate::mat_inverse(&dst_world).map(|inv| crate::mat_mul(&inv, &src_world))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                if let Some(frame) = copy_frame.filter(|m| !crate::is_identity(m)) {
                     if !(t.is_finite() && origin.is_finite() && ang.is_finite()) {
                         return Err(kernel::KernelError::Invalid("non-finite transform".into()).into());
                     }

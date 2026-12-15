@@ -1001,59 +1001,61 @@ pub fn list_row(ui: &mut Ui, key: &str, text: &str) -> Response {
 }
 
 /// [`list_row`] with its text in `ink`: `form_error` for a saved pick that no longer finds its
-/// geometry (#26245). Plain labels stay on one line, eliding with a full-text hover tooltip when
-/// narrow; overflowing feature-body and status rows (`Name · Feature (...)` or `Name · missing...`)
-/// break onto an indented continuation line linked with a subtle branch connector.
-/// Tokens: `control_height, space_8, font_label; icon-button tokens`.
-pub fn list_row_inked(ui: &mut Ui, key: &str, text: &str, color: egui::Color32) -> Response {
+/// geometry (#26245). Tokens: `control_height, space_8, font_label; icon-button tokens`.
+pub fn list_row_inked(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32) -> Response {
+    let t = Tokens::get();
+    let (rect, row) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), egui::Sense::hover());
+    let remove = egui::Rect::from_min_max(egui::pos2((rect.right() - row_height()).max(rect.left()), rect.top()), rect.max);
+    let label = egui::Rect::from_min_max(rect.min, egui::pos2((remove.left() - t.space_8).max(rect.left()), rect.bottom()));
+    let elided = crate::text::paint_text_elided(ui, label, text, egui::FontId::proportional(t.font_label), ink, false);
+    let row = if elided { row.backing_on_hover_text(text) } else { row };
+    let response = ui.push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove")).inner;
+    solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}"), rect);
+    solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:remove"), remove.center());
+    response.union(row)
+}
+
+/// [`list_row_inked`] for an item that carries structured secondary detail (such as a picked
+/// feature's body count or a missing-body status). Shows `text · detail` on one line when it fits,
+/// and breaks `detail` onto an indented continuation line linked with a subtle branch connector
+/// when narrow, with the full combined text on hover.
+/// Tokens: `control_height, space_8, space_12, font_label, form_ink, text_dim; icon-button tokens`.
+pub fn list_row_with_detail(ui: &mut Ui, key: &str, text: &str, detail: &str, ink: egui::Color32) -> Response {
     let t = Tokens::get();
     let font = egui::FontId::proportional(t.font_label);
     let width = dimension(ui.available_width());
     let text_width = (width - row_height() - t.space_8).max(1.0);
-    let split = (!text.contains(" → ") && text.matches(" · ").count() == 1)
-        .then(|| text.split_once(" · "))
-        .flatten()
-        .filter(|(_, tail)| tail.starts_with("Feature") || tail.starts_with("missing"));
-
-    if let Some((head, tail)) = split
-        && ui.painter().layout_no_wrap(text.to_owned(), font.clone(), color).rect.width() > text_width
-    {
-        let indent = t.space_12 + 2.0;
-        let sub_width = (text_width - indent).max(1.0);
-        let head_galley = ui.painter().layout(head.to_owned(), font.clone(), color, text_width);
-        let tail_galley = ui.painter().layout(tail.to_owned(), font, color, sub_width);
-        let head_h = head_galley.rect.height();
-        let tail_h = tail_galley.rect.height();
-        let gap = 2.0_f32;
-        let content_h = head_h + gap + tail_h;
-        let height = row_height().max(content_h + t.space_8);
-        let (rect, row) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
-        let remove = egui::Rect::from_min_max(
-            egui::pos2((rect.right() - row_height()).max(rect.left()), rect.top()),
-            egui::pos2(rect.right(), rect.top() + row_height()),
-        );
-        let y0 = rect.top() + ((height - content_h) * 0.5).max(t.space_8 * 0.5);
-        ui.painter().galley(egui::pos2(rect.left(), y0), head_galley.clone(), color);
-        let sub_y = y0 + head_h + gap;
-        ui.painter().galley(egui::pos2(rect.left() + indent, sub_y), tail_galley.clone(), color);
-        let branch_color = if color == t.form_ink { t.text_dim } else { color.gamma_multiply(0.75) };
-        let stroke = egui::Stroke::new(1.0, branch_color);
-        let x_stem = rect.left() + 4.0;
-        let y_top = y0 + head_h - 1.0;
-        let y_mid = sub_y + (tail_galley.rows.first().map_or(tail_h, |r| r.height()) * 0.5);
-        ui.painter().vline(x_stem, y_top..=y_mid, stroke);
-        ui.painter().hline(x_stem..=(rect.left() + indent - 3.0), y_mid, stroke);
-        let response = ui.push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove")).inner;
-        solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}"), rect);
-        solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:remove"), remove.center());
-        return response.union(row);
+    let combined = format!("{text} · {detail}");
+    if ui.painter().layout_no_wrap(combined.clone(), font.clone(), ink).rect.width() <= text_width {
+        return list_row_inked(ui, key, &combined, ink);
     }
-
-    let (rect, row) = ui.allocate_exact_size(vec2(width, row_height()), egui::Sense::hover());
-    let remove = egui::Rect::from_min_max(egui::pos2((rect.right() - row_height()).max(rect.left()), rect.top()), rect.max);
-    let label = egui::Rect::from_min_max(rect.min, egui::pos2((remove.left() - t.space_8).max(rect.left()), rect.bottom()));
-    let elided = crate::text::paint_text_elided(ui, label, text, font, color, false);
-    let row = if elided { row.backing_on_hover_text(text) } else { row };
+    let indent = t.space_12 + 2.0;
+    let sub_width = (text_width - indent).max(1.0);
+    let head_galley = ui.painter().layout(text.to_owned(), font.clone(), ink, text_width);
+    let tail_galley = ui.painter().layout(detail.to_owned(), font, ink, sub_width);
+    let head_h = head_galley.rect.height();
+    let tail_h = tail_galley.rect.height();
+    let gap = 2.0_f32;
+    let content_h = head_h + gap + tail_h;
+    let height = row_height().max(content_h + t.space_8);
+    let (rect, row) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+    let remove = egui::Rect::from_min_max(
+        egui::pos2((rect.right() - row_height()).max(rect.left()), rect.top()),
+        egui::pos2(rect.right(), rect.top() + row_height()),
+    );
+    let y0 = rect.top() + ((height - content_h) * 0.5).max(t.space_8 * 0.5);
+    ui.painter().galley(egui::pos2(rect.left(), y0), head_galley, ink);
+    let sub_y = y0 + head_h + gap;
+    let first_line_h = tail_galley.rows.first().map_or(tail_h, |r| r.height());
+    ui.painter().galley(egui::pos2(rect.left() + indent, sub_y), tail_galley, ink);
+    let branch_color = if ink == t.form_ink { t.text_dim } else { ink.gamma_multiply(0.75) };
+    let stroke = egui::Stroke::new(1.0, branch_color);
+    let x_stem = rect.left() + 4.0;
+    let y_top = y0 + head_h - 1.0;
+    let y_mid = sub_y + first_line_h * 0.5;
+    ui.painter().vline(x_stem, y_top..=y_mid, stroke);
+    ui.painter().hline(x_stem..=(rect.left() + indent - 3.0), y_mid, stroke);
+    let row = row.backing_on_hover_text(combined);
     let response = ui.push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove")).inner;
     solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}"), rect);
     solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:remove"), remove.center());

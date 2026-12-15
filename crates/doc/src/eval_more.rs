@@ -24,7 +24,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 return Err(DocError::Invalid("the emboss depth must be positive".into()));
             }
             if let Some(face) = face {
-                let resolved = resolve_target_inputs(doc, st, f, targets, target_features, warning)?.unwrap_or_default();
+                let resolved = resolve_target_inputs(doc, st, f, targets, target_features, warning)?;
                 if !resolved.is_empty() && (resolved.len() != 1 || resolved.first().map(String::as_str) != Some(face.body.0.as_str())) {
                     return Err(DocError::Invalid("cylinder emboss must keep its selected target body".into()));
                 }
@@ -74,9 +74,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 return Ok(());
             }
-            let Some(resolved_targets) = resolve_target_inputs(doc, st, f, targets, target_features, warning)? else {
-                return Ok(());
-            };
+            let resolved_targets = resolve_target_inputs(doc, st, f, targets, target_features, warning)?;
             let (a, b) = if *deboss { (-d, 0.0) } else { (0.0, d) };
             let tools = kernel::extrude(&ss.plane, &regions, a, b)?;
             if st.bodies.is_empty() {
@@ -135,20 +133,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if resolved_bodies.is_empty() {
                 return Err(DocError::Invalid("no bodies to align".into()));
             }
-            if !doc.occurrences.is_empty() && resolved_bodies.len() > 1 {
-                let mut first_frame: Option<crate::Mat> = None;
-                for n in &resolved_bodies {
-                    if let Some(mb) = st.body(n) {
-                        let cf = doc.component_transform(doc.model_body_component(mb));
-                        match first_frame {
-                            None => first_frame = Some(cf),
-                            Some(ref f0) if f0.iter().flatten().zip(cf.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-9) => {
-                                return Err(DocError::Invalid("aligned bodies must share one component frame".into()));
-                            }
-                            Some(_) => {}
-                        }
-                    }
-                }
+            if !body_features.is_empty() && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) && resolved_bodies.len() > 1 {
+                super::check_same_body_frame(doc, st, &resolved_bodies, "aligned")?;
             }
             for n in &resolved_bodies {
                 let i = st.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;

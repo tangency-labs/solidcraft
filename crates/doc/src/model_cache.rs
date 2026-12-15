@@ -2052,6 +2052,7 @@ impl Model {
         let mut results = Vec::with_capacity(features.len());
         let mut construction = HashMap::new();
         let mut prepared_states = std::collections::HashSet::new();
+        let mut known_feature_bodies: BTreeMap<u64, Vec<String>> = BTreeMap::new();
         // The pose-only features saved at the pose `doc` gives them: their results stand.
         let mut poses = HashMap::new();
         let mut stepper = super::CaptureStepper::new(doc, &vals);
@@ -2111,9 +2112,12 @@ impl Model {
             if errored && !failed {
                 state = None;
             }
+            let skipped = r.get("skipped").and_then(Json::as_bool).ok_or_else(|| bad("saved model: skipped"))?;
+            let mut prepared_now = false;
             if let Some(at) = state
                 && prepared_states.insert(at)
             {
+                prepared_now = true;
                 let original = matches!(
                     &f.kind,
                     FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
@@ -2128,6 +2132,9 @@ impl Model {
                     }
                     body.names.cached_construction = construction.get(&key).copied();
                 }
+                if !skipped && !errored && exact {
+                    sync_adopted_feature_bodies(f, &before, &mut known_feature_bodies, current);
+                }
             }
             // A state saved before its feature's kind named its family (`required_family`) is not
             // known to be this build's result: never taken as this build's own. Another build's
@@ -2135,7 +2142,15 @@ impl Model {
             if fingerprints_match && state.is_some() && lacks_required_family(r, required_family(&f.kind)) {
                 return Err(bad("saved model: results saved before their family was numbered need reevaluation"));
             }
-            let state = state.map(|at| states.get(at).cloned().ok_or_else(|| bad("saved model: state"))).transpose()?;
+            let mut state = state.map(|at| states.get(at).cloned().ok_or_else(|| bad("saved model: state"))).transpose()?;
+            if !prepared_now
+                && !skipped
+                && !errored
+                && exact
+                && let Some(st) = state.as_mut()
+            {
+                sync_adopted_feature_bodies(f, &before, &mut known_feature_bodies, st);
+            }
             if exact
                 && pose_only(f)
                 && let Some(pose) = r.get("pose").map(unhex).transpose()?
@@ -2161,7 +2176,7 @@ impl Model {
                     None => None,
                 },
                 ms,
-                skipped: r.get("skipped").and_then(Json::as_bool).ok_or_else(|| bad("saved model: skipped"))?,
+                skipped,
                 stale: false,
                 fingerprint: prev,
                 results: saved_results(r, required_family(&f.kind)),
@@ -2285,6 +2300,20 @@ impl Model {
             // The features whose state the file did not keep, each evaluated again from the state
             // before it: nothing else in the model is missing then.
             model.evaluate(doc);
+            // Backfill `feature_bodies` on any reused saved states that followed an omitted state
+            // in a thinned file written before `feature_bodies` was saved.
+            {
+                let mut before = model.empty.clone();
+                let mut known = BTreeMap::new();
+                for (f, r) in doc.features.iter().zip(&mut model.results) {
+                    if !r.skipped {
+                        if r.error.is_none() {
+                            sync_adopted_feature_bodies(f, &before, &mut known, &mut r.state);
+                        }
+                        before = r.state.clone();
+                    }
+                }
+            }
             log::info!(
                 "the saved model kept the states of {} of {} features: {} evaluated again",
                 model.results.len().saturating_sub(unkept),
@@ -2336,6 +2365,29 @@ impl Model {
             model.component_keys = pass1_component_keys;
         }
         Ok(model)
+    }
+}
+
+/// Fill missing `feature_bodies` entries on an adopted saved state from `before` -> `state` so
+/// designs saved before `feature_bodies` existed resolve modifying features (Combine, Fillet,
+/// Shell, Move, etc.) immediately without waiting for an upstream rebuild.
+fn sync_adopted_feature_bodies(f: &Feature, before: &ModelState, known: &mut BTreeMap<u64, Vec<String>>, state: &mut Arc<ModelState>) {
+    if let Some(saved) = state.feature_bodies.get(&f.id) {
+        known.insert(f.id, saved.clone());
+    } else {
+        let touched = super::derive_feature_bodies(f, before, state);
+        if touched.is_empty() {
+            known.remove(&f.id);
+        } else {
+            known.insert(f.id, touched);
+        }
+    }
+    let needs_update = known.keys().any(|fid| !state.feature_bodies.contains_key(fid));
+    if needs_update {
+        let st = Arc::make_mut(state);
+        for (fid, names) in known.iter() {
+            st.feature_bodies.entry(*fid).or_insert_with(|| names.clone());
+        }
     }
 }
 

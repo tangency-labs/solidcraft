@@ -6135,6 +6135,54 @@ impl FeatureKind {
             _ => &[],
         }
     }
+
+    /// Every upstream feature id referenced dynamically as a body/tool/target input
+    /// (`body_features`, `tool_features`, `target_features`).
+    pub fn feature_body_ids(&self) -> Vec<FeatureId> {
+        match self {
+            FeatureKind::Combine { tool_features, .. } | FeatureKind::BoundaryFill { tool_features, .. } => tool_features.clone(),
+            FeatureKind::Move { body_features, .. }
+            | FeatureKind::Scale { body_features, .. }
+            | FeatureKind::Remove { body_features, .. }
+            | FeatureKind::Align { body_features, .. }
+            | FeatureKind::BoundingSolid { body_features, .. }
+            | FeatureKind::Stitch { body_features, .. } => body_features.clone(),
+            FeatureKind::Thicken { body_features, target_features, .. } => {
+                let mut ids = body_features.clone();
+                for id in target_features {
+                    if !ids.contains(id) {
+                        ids.push(*id);
+                    }
+                }
+                ids
+            }
+            FeatureKind::Extrude { target_features, .. }
+            | FeatureKind::Revolve { target_features, .. }
+            | FeatureKind::Loft { target_features, .. }
+            | FeatureKind::Sweep { target_features, .. }
+            | FeatureKind::Pipe { target_features, .. }
+            | FeatureKind::Emboss { target_features, .. }
+            | FeatureKind::Coil { target_features, .. }
+            | FeatureKind::CellGrid { target_features, .. } => target_features.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether a feature of this kind can ever produce or leave live bodies for downstream
+    /// feature-body picks (false for sketches, construction geometry, capture position, and
+    /// pure removal/check features).
+    pub fn can_supply_bodies(&self) -> bool {
+        !matches!(
+            self,
+            FeatureKind::Sketch { .. }
+                | FeatureKind::ConstructionPlane { .. }
+                | FeatureKind::ConstructionAxis { .. }
+                | FeatureKind::ConstructionPoint { .. }
+                | FeatureKind::CapturePosition { .. }
+                | FeatureKind::Remove { .. }
+                | FeatureKind::FrameMemberTurn { .. }
+        )
+    }
 }
 
 macro_rules! define_default_feature_kinds {

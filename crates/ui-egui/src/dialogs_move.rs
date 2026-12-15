@@ -1362,12 +1362,14 @@ pub fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
     } else {
         let keep = keeps_axes(app, d);
         let bodies = names(&p);
-        // An edited Move keeps the lists it was saved with while its bodies and the option are
-        // unchanged, so confirming it as it is replays the same constructions.
+        let body_features = feature_ids(&p);
         // An edited Move keeps the lists it was saved with while its bodies are unchanged: the
         // constructions it leaves behind whatever the option says, and those it carries while
         // the option stays as it was, so confirming it as it is replays the same constructions.
-        let saved = d.extra.get("saved_axes").filter(|s| s.get("bodies").is_some_and(|b| *b == json!(bodies)));
+        let saved = d.extra.get("saved_axes").filter(|s| {
+            s.get("bodies").is_some_and(|b| *b == json!(bodies))
+                && s.get("body_features").map_or(body_features.is_empty(), |bf| *bf == json!(body_features))
+        });
         let list = |key: &str| saved.and_then(|s| s.get(key)).filter(|l| l.as_array().is_some_and(|a| !a.is_empty())).cloned();
         if let Some(leave) = list("leave") {
             p["leave"] = leave;
@@ -1391,6 +1393,11 @@ pub fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
 /// The body names a solid.move parameter set lists.
 fn names(p: &Value) -> Vec<String> {
     p.get("bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+/// The feature ids a solid.move parameter set lists.
+fn feature_ids(p: &Value) -> Vec<u64> {
+    p.get("body_features").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect()
 }
 
 /// Whether Keep Axes With Body is ticked. It starts unticked, so an ordinary Move moves what it
@@ -1998,7 +2005,13 @@ pub fn for_feature(
     d.extra.insert("keep_axes".into(), json!(!carry.is_empty()));
     d.extra.insert(
         "saved_axes".into(),
-        json!({"keep": !carry.is_empty(), "bodies": bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>(), "carry": carry, "leave": leave}),
+        json!({
+            "keep": !carry.is_empty(),
+            "bodies": bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>(),
+            "body_features": body_features.iter().map(|id| id.0).collect::<Vec<_>>(),
+            "carry": carry,
+            "leave": leave,
+        }),
     );
 }
 

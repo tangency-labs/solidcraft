@@ -8409,6 +8409,91 @@ fn feature_body_selection_dialogs_emit_and_restore_mixed_picks() {
     assert_eq!(edit_params["body_features"], json!([combine_id]));
 }
 
+/// Multi-body feature-selection guards and Align feature resolution:
+/// - Non-body features (such as Sketch) are skipped by preselection and refused on `Dialog::pick`.
+/// - Editing a feature refuses picking itself or a downstream timeline feature.
+/// - `dialogs_align::command` resolves picked features into `moved` (enabling `from_frame` and
+///   refusing a `To` pick on a body owned by the picked feature), and `dialogs_align::world_motion`
+///   returns the eased preview transform for `body_features`-only Align commands.
+#[test]
+fn feature_body_selection_guards_and_align_feature_picks() {
+    let mut app = app_with(json!([
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "BaseSketch"}},
+        {"command": "sketch.rectangle.two_point", "params": {"p0": [0, 0], "p1": [10, 10]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Mover", "name": "MoverBox"}},
+        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Target", "name": "TargetBox"}},
+        {"command": "solid.move", "params": {"body_features": ["MoverBox"], "translate": [0, 5, 0], "name": "EarlyMove"}},
+        {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [80, 0, 0], "body_name": "Later", "name": "LaterBox"}}
+    ]));
+    let sketch_id = app.session.doc.find_feature("BaseSketch").unwrap().id;
+    let mover_id = app.session.doc.find_feature("MoverBox").unwrap().id;
+    let move_id = app.session.doc.find_feature("EarlyMove").unwrap().id;
+    let later_id = app.session.doc.find_feature("LaterBox").unwrap().id;
+
+    // 1. Preselecting a Sketch feature does not populate Move's body-or-feature input.
+    app.session.selection = vec![Sel::Feature { id: sketch_id }];
+    app.start("solid.move");
+    assert!(app.dialog.as_ref().unwrap().inputs[0].items.is_empty(), "Sketch must not preselect into Move");
+
+    // 2. Picking a Sketch feature interactively into Move is refused with a clear message.
+    {
+        let s = &app.session;
+        let d = app.dialog.as_mut().unwrap();
+        d.active = 0;
+        d.pick(s, Sel::Feature { id: sketch_id });
+        assert!(d.inputs[0].items.is_empty(), "Sketch must not be added to Move");
+        assert!(d.error.as_deref().is_some_and(|e| e.contains("produces no bodies")), "unexpected error: {:?}", d.error);
+    }
+    app.dialog = None;
+
+    // 3. Editing EarlyMove refuses picking itself or LaterBox (downstream in the timeline).
+    let mut edit_move = crate::dialogs::for_feature(&app, move_id, None).unwrap();
+    edit_move.editing = Some((move_id, None));
+    edit_move.active = 0;
+    edit_move.pick(&app.session, Sel::Feature { id: move_id });
+    assert!(edit_move.error.as_deref().is_some_and(|e| e.contains("must come before")), "self-pick error: {:?}", edit_move.error);
+    edit_move.error = None;
+    edit_move.pick(&app.session, Sel::Feature { id: later_id });
+    assert!(edit_move.error.as_deref().is_some_and(|e| e.contains("must come before")), "downstream-pick error: {:?}", edit_move.error);
+    assert_eq!(edit_move.inputs[0].items, vec![Sel::Feature { id: mover_id }]);
+
+    // 4. Align with `Sel::Feature { id: mover_id }`:
+    //    (a) a To pick on Mover's own face is refused because Mover is owned by MoverBox;
+    //    (b) a To pick on Target emits `from_frame` + `body_features` and `world_motion` returns Some.
+    app.session.selection.clear();
+    app.start("solid.align");
+    {
+        let d = app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Feature { id: mover_id }];
+        d.inputs[1].items = vec![Sel::Face { body: "Mover".into(), index: 0, point: Vec3::new(10.0, 10.0, 5.0) }];
+        d.inputs[2].items = vec![Sel::Face { body: "Mover".into(), index: 1, point: Vec3::new(0.0, 10.0, 5.0) }];
+        d.extra.insert("to_snap".into(), json!("origin"));
+    }
+    let self_to_err = crate::dialogs_align::command(&app, app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(self_to_err.contains("body that moves"), "expected self-target refusal, got: {self_to_err}");
+
+    {
+        let d = app.dialog.as_mut().unwrap();
+        d.extra.remove("to_snap");
+        // Align Mover's +X face (x=10, y=5..15, z=0..10 after EarlyMove +5 Y) to Target's -X face (x=40, y=0..10, z=0..10).
+        let from_face = crate::dialogs::face_sel(&app.session, Vec3::new(10.0, 10.0, 5.0)).expect("Mover +X face");
+        let to_face = crate::dialogs::face_sel(&app.session, Vec3::new(40.0, 5.0, 5.0)).expect("Target -X face");
+        d.inputs[1].items = vec![from_face];
+        d.inputs[2].items = vec![to_face];
+    }
+    let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].0, "solid.align");
+    assert!(cmds[0].1.get("bodies").is_none(), "feature-only align omits bodies: {}", cmds[0].1);
+    assert_eq!(cmds[0].1["body_features"], json!([mover_id]));
+    assert!(cmds[0].1.get("from_frame").is_some(), "resolved feature body must still emit from_frame: {}", cmds[0].1);
+    let preview = app.session.preview(&cmds).unwrap();
+    assert!(
+        crate::dialogs_align::world_motion(&app.session, &preview, &cmds).is_some(),
+        "Align preview world_motion must work for body_features-only picks"
+    );
+}
+
 /// #25827: Vertex Chamfer opens its panel with the selected corners and cuts nothing until OK,
 /// by the distance typed there; the finished feature opens in the same panel.
 #[test]

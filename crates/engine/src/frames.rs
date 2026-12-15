@@ -1797,6 +1797,49 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
 /// such as Edit Feature, its parameters are already in component frames). `to_local` leaves the
 /// parameters of a split move in the world, and `solid.move` asks for the parts. A model that
 /// cannot be placed is the error.
+/// Whether `params` carries any non-empty `body_features` entries.
+fn has_body_features(params: &Value) -> bool {
+    params.as_object().is_some_and(has_body_features_map)
+}
+
+fn has_body_features_map(obj: &Map<String, Value>) -> bool {
+    match obj.get("body_features") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(list)) => !list.is_empty(),
+        Some(Value::Number(_) | Value::String(_)) => true,
+        Some(_) => false,
+    }
+}
+
+/// The first explicit or feature-resolved live body name in a `solid.move` or `solid.scale` call,
+/// used to pick the component frame that world vectors/origins map into.
+fn first_moved_body(s: &Session, input: Option<&solidcraft_doc::ModelState>, obj: &Map<String, Value>) -> Option<String> {
+    if let Some(first) = obj.get("bodies").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str) {
+        return Some(first.to_string());
+    }
+    let items: Vec<&Value> = match obj.get("body_features") {
+        Some(Value::Array(list)) => list.iter().collect(),
+        Some(one @ (Value::Number(_) | Value::String(_))) => vec![one],
+        _ => return None,
+    };
+    let live = s.model.state();
+    let st = input.unwrap_or(&live);
+    for v in items {
+        let feat = match v {
+            Value::Number(n) => n.as_u64().and_then(|id| s.doc.feature(id)),
+            Value::String(name) => s.doc.find_feature(name),
+            _ => None,
+        };
+        if let Some(f) = feat
+            && !f.suppressed
+            && let Some(first) = st.feature_body_names(f.id).into_iter().next()
+        {
+            return Some(first.to_string());
+        }
+    }
+    None
+}
+
 pub(crate) fn split_move(s: &Session, params: &Value) -> crate::Result<Option<Vec<Value>>> {
     let outermost_move = DEPTH.with(std::cell::Cell::get) == 1 && OUTER_MOVE.with(std::cell::Cell::get);
     if !outermost_move || !placed(s) || placements_moved(s, params).is_some() {
@@ -1805,6 +1848,9 @@ pub(crate) fn split_move(s: &Session, params: &Value) -> crate::Result<Option<Ve
     // A matrix can turn about the world origin, so normalize it before grouping frames.
     let normalized = crate::cmd::move_matrix_params(params)?;
     let params = normalized.as_ref().unwrap_or(params);
+    if has_body_features(params) {
+        return Ok(None);
+    }
     let Some(names) = params.get("bodies").and_then(Value::as_array) else { return Ok(None) };
     let turns = params.get("axis").is_some() || params.get("angle").is_some();
     let alike = |a: &Mat, b: &Mat| {
@@ -2135,9 +2181,9 @@ fn map_local_with_input(
     } else {
         saved_copies.and_then(|copies| copies.first()).map(|m| solidcraft_doc::mat_mul(&command_frames.active, m)).or_else(|| {
             matches!(id, "solid.move" | "solid.scale")
-                .then(|| obj.get("bodies").and_then(Value::as_array)?.first()?.as_str())
+                .then(|| first_moved_body(s, input, obj))
                 .flatten()
-                .and_then(|b| command_frames.bodies(s).iter().find(|(world, own, _)| world == b || own == b).map(|(.., m)| *m))
+                .and_then(|b| command_frames.bodies(s).iter().find(|(world, own, _)| world == &b || own == &b).map(|(.., m)| *m))
         })
     };
     let world_axis;
@@ -2210,22 +2256,29 @@ fn map_local_with_input(
     let box_done = id == "solid.box" && m.world_box(obj, &mut out);
     if id == "solid.move" && obj.get("copy").and_then(Value::as_bool) == Some(true) {
         let copies = match saved_copies {
-            Some(copies) => copies.to_vec(),
-            None => {
-                let inverse = mat_inverse(&m.f.active)?;
-                obj.get("bodies")?
-                    .as_array()?
-                    .iter()
-                    .map(|name| {
-                        let name = name.as_str()?;
-                        let frame = m.f.bodies(s).iter().find(|(world, own, _)| world == name || own == name).map(|(.., frame)| frame)?;
-                        Some(solidcraft_doc::mat_mul(&inverse, frame))
-                    })
-                    .collect::<Option<Vec<_>>>()?
-            }
+            Some(copies) => Some(copies.to_vec()),
+            None => match obj.get("bodies").and_then(Value::as_array) {
+                Some(bodies) if !bodies.is_empty() => {
+                    let inverse = mat_inverse(&m.f.active)?;
+                    Some(
+                        bodies
+                            .iter()
+                            .map(|name| {
+                                let name = name.as_str()?;
+                                let frame = m.f.bodies(s).iter().find(|(world, own, _)| world == name || own == name).map(|(.., frame)| frame)?;
+                                Some(solidcraft_doc::mat_mul(&inverse, frame))
+                            })
+                            .collect::<Option<Vec<_>>>()?,
+                    )
+                }
+                _ if has_body_features_map(obj) => None,
+                _ => return None,
+            },
         };
-        out.insert("_copy_frames".into(), serde_json::json!(copies));
-        m.changed = true;
+        if let Some(copies) = copies {
+            out.insert("_copy_frames".into(), serde_json::json!(copies));
+            m.changed = true;
+        }
     }
     // Picks first: their frame turns the directions.
     for pass in [true, false] {
@@ -2482,7 +2535,7 @@ pub(crate) struct PlacementMove {
 }
 
 pub(crate) fn placements_moved(s: &Session, params: &Value) -> Option<PlacementMove> {
-    if params.get("copy").and_then(Value::as_bool) == Some(true) || !placed(s) {
+    if params.get("copy").and_then(Value::as_bool) == Some(true) || !placed(s) || has_body_features(params) {
         return None;
     }
     let names: Vec<&str> = params.get("bodies")?.as_array()?.iter().filter_map(Value::as_str).collect();

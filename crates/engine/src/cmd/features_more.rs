@@ -818,28 +818,8 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
     // is shown, not where its own frame has it.
     let body_frames = s.placed_document().body_frames_with_source(&s.model.state());
     let find_frame = |name: &str| body_frames.iter().find(|(world, own, ..)| world == name || own == name).map(|(.., m)| *m);
-    let same_frame =
-        |a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9);
     let frame = resolved.first().and_then(|first| find_frame(first));
-    if !s.doc.occurrences.is_empty()
-        && let Some(ref f0) = frame
-    {
-        for name in resolved.iter().skip(1) {
-            if let Some(m) = find_frame(name)
-                && !same_frame(f0, &m)
-            {
-                return Err(bad(cmd, "aligned bodies must share one component frame"));
-            }
-        }
-        for fid in &body_features {
-            if let Some(src) = s.doc.feature(fid.0) {
-                let cf = s.doc.component_transform(src.component);
-                if !same_frame(f0, &cf) {
-                    return Err(bad(cmd, "aligned bodies must share one component frame"));
-                }
-            }
-        }
-    }
+    super::features::check_feature_body_frames(s, cmd, &bodies, &body_features, "aligned")?;
     let inverse = frame.and_then(|m| solidcraft_doc::mat_inverse(&m)).unwrap_or(solidcraft_doc::IDENTITY);
     // A side is a plane (`from_plane`/`to_plane`: XY|XZ|YZ, a construction or offset plane, or
     // {origin, normal}), kept as a plane so the bodies follow it when it moves; or a point and, for

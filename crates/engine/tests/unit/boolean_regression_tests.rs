@@ -4185,7 +4185,7 @@ fn feature_body_selection_works_across_multi_body_commands_and_targets() {
     let bb2 = s4.model.state().body("Base").unwrap().mesh().bounds();
     assert!((bb2.min.y - 20.0).abs() < 1e-3 && (bb2.max.x - 50.0).abs() < 1e-3 && (bb2.max.z - 20.0).abs() < 1e-3, "got {bb2:?}");
 
-    // 5. NX-style partial failure tolerance: when one input produces 0 bodies (or is missing)
+    // 5. Partial failure tolerance: when one input produces 0 bodies (or is missing)
     //    while another input still has live bodies, the feature warns and processes the remaining
     //    bodies; it errors only when 0 live bodies remain.
     let mut s5 = {
@@ -4269,6 +4269,193 @@ fn feature_body_selection_preserves_material_saved_cache_and_guards() {
     s3.execute("sketch.finish", &json!({})).unwrap();
     let err = s3.execute("solid.emboss", &json!({"depth": 1, "face": [5, 5, 10], "target_features": [pat_id]})).unwrap_err();
     assert!(err.to_string().contains("no bodies"), "unexpected error: {err}");
+}
+
+/// Regression tests for review findings on feature-body selection:
+/// 1. Adopting a saved model written before `feature_bodies` existed derives `feature_bodies`
+///    from state diffs so modifying features (Combine, Fillet) resolve immediately.
+/// 2. Align's mixed-frame refusal only applies when `body_features` is non-empty, preserving
+///    pre-PR saved Aligns while refusing mixed-frame feature picks.
+/// 3. Move (in-place and copy) and Scale picked by feature in a rotated placed component map
+///    vectors and origins into the body's frame and refuse mixed-frame picks.
+/// 4. Scaling a perforated sheet metal body by `body_features` scales its sheet hole record.
+#[test]
+fn feature_body_selection_review_regressions() {
+    let strict = || {
+        let mut s = Session::default();
+        s.param_check = crate::schema::ParamCheck::Strict;
+        s
+    };
+
+    // 1. Saved model without `feature_bodies` derives modifying-feature ownership on adopt.
+    {
+        let mut s = strict();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Base"})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Add"})).unwrap();
+        let comb = s.execute("solid.combine", &json!({"target": "Base", "tools": ["Add"], "operation": "join", "name": "Comb1"})).unwrap();
+        let comb_id = comb["feature"].as_u64().unwrap();
+        let fil = s.execute("solid.fillet", &json!({"edges": [[10, 0, 10]], "radius": 1.0, "name": "Fil1"})).unwrap();
+        let fil_id = fil["feature"].as_u64().unwrap();
+
+        let mut saved = s.model.saved(&s.doc).expect("Model::saved");
+        let mut stripped = 0usize;
+        if let Some(states) = saved.records.get_mut("states").and_then(Value::as_array_mut) {
+            for state in states {
+                if state.as_object_mut().and_then(|o| o.remove("feature_bodies")).is_some() {
+                    stripped += 1;
+                }
+            }
+        }
+        assert!(stripped >= 1, "expected feature_bodies entries in saved states");
+
+        let mut reopened = strict();
+        reopened.doc = s.doc.clone();
+        reopened.model = solidcraft_doc::Model::adopt(&reopened.doc, &saved).expect("Model::adopt");
+        assert_eq!(reopened.model.state().feature_body_names(comb_id), vec!["Base"], "Combine derived on adopt");
+        assert_eq!(reopened.model.state().feature_body_names(fil_id), vec!["Base"], "Fillet derived on adopt");
+
+        let mv_comb = reopened.execute("solid.move", &json!({"body_features": [comb_id], "translate": [0, 25, 0], "name": "MoveComb"})).unwrap();
+        assert!(reopened.model.result(mv_comb["feature"].as_u64().unwrap()).and_then(|r| r.warning.as_ref()).is_none());
+        let bb1 = reopened.model.state().body("Base").unwrap().mesh().bounds();
+        assert!((bb1.min.y - 25.0).abs() < 1e-3 && (bb1.max.x - 30.0).abs() < 1e-3, "got {bb1:?}");
+
+        let mv_fil = reopened.execute("solid.move", &json!({"body_features": [fil_id], "translate": [0, 0, 15], "name": "MoveFil"})).unwrap();
+        assert!(reopened.model.result(mv_fil["feature"].as_u64().unwrap()).and_then(|r| r.warning.as_ref()).is_none());
+        let bb2 = reopened.model.state().body("Base").unwrap().mesh().bounds();
+        assert!((bb2.min.y - 25.0).abs() < 1e-3 && (bb2.min.z - 15.0).abs() < 1e-3, "got {bb2:?}");
+    }
+
+    // 2. Align: legacy explicit multi-frame bodies still evaluate; mixed-frame `body_features` is refused.
+    {
+        let mut s = strict();
+        s.execute("component.create", &json!({"name": "CompA", "grounded": false})).unwrap();
+        let a_id =
+            s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "BoxA"})).unwrap()["feature"].as_u64().unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("component.create", &json!({"name": "CompB", "grounded": false})).unwrap();
+        let b_id =
+            s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "BoxB"})).unwrap()["feature"].as_u64().unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence": "CompB:1", "translate": [100, 0, 0]})).unwrap();
+
+        let err = s.execute("solid.align", &json!({"body_features": [a_id, b_id], "from": [0, 0, 0], "to": [10, 0, 0]})).unwrap_err().to_string();
+        assert!(err.contains("component frame"), "mixed-frame Align feature pick must be refused: {err}");
+
+        // A pre-PR saved Align with explicit `bodies` across two placed components and empty
+        // `body_features` must continue to evaluate without a new mixed-frame error.
+        let mut legacy = (*s.doc).clone();
+        let align_id = legacy
+            .add_feature(
+                solidcraft_doc::FeatureKind::Align {
+                    bodies: vec![solidcraft_doc::BodyName("BoxA".into()), solidcraft_doc::BodyName("BoxB".into())],
+                    body_features: Vec::new(),
+                    from: solidcraft_doc::Position(Vec3::new(0.0, 0.0, 0.0)),
+                    to: solidcraft_doc::Position(Vec3::new(10.0, 0.0, 0.0)),
+                    from_normal: None,
+                    to_normal: None,
+                    flip: false,
+                    flip_moves_only: false,
+                    coaxial: false,
+                    from_plane: None,
+                    to_plane: None,
+                    axes: None,
+                    from_frame: None,
+                    to_frame: None,
+                    angle: None,
+                },
+                Some("LegacyAlign"),
+            )
+            .unwrap();
+        let mut model = solidcraft_doc::Model::default();
+        model.evaluate(&legacy);
+        assert!(
+            model.result(align_id).and_then(|r| r.error.as_ref()).is_none(),
+            "legacy Align must still evaluate: {:?}",
+            model.result(align_id).and_then(|r| r.error.as_ref())
+        );
+    }
+
+    // 3. Move (in-place + copy) and Scale picked by feature in a rotated placed component + mixed-frame refusal.
+    {
+        let mut s = strict();
+        s.execute("component.create", &json!({"name": "RotPart", "grounded": false})).unwrap();
+        let peg_id =
+            s.execute("solid.box", &json!({"length": 10, "width": 6, "height": 4, "corner": [0, 0, 0], "body_name": "Peg"})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        // Rotate 90 deg CCW about Z, then translate (+100, +20, 0): W(x, y, z) = (100 - y, 20 + x, z).
+        s.execute("occurrence.move", &json!({"occurrence": "RotPart:1", "axis": [0, 0, 1], "angle": "90 deg"})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence": "RotPart:1", "translate": [100, 20, 0]})).unwrap();
+
+        let world_bounds = |s: &Session, name: &str| {
+            let world = solidcraft_doc::world_state(&s.placed_document(), &s.model.state()).unwrap();
+            world.bodies.iter().find(|b| b.name == name || b.source_name.as_deref() == Some(name)).unwrap().mesh().bounds()
+        };
+        let b0 = world_bounds(&s, "Peg");
+        assert!(
+            (b0.min.x - 94.0).abs() < 1e-3 && (b0.max.x - 100.0).abs() < 1e-3 && (b0.min.y - 20.0).abs() < 1e-3 && (b0.max.y - 30.0).abs() < 1e-3,
+            "initial {b0:?}"
+        );
+
+        // Move by world +10 X: must move along world X to [104..110] x [20..30] x [0..4].
+        s.execute("solid.move", &json!({"body_features": [peg_id], "translate": [10, 0, 0]})).unwrap();
+        let b1 = world_bounds(&s, "Peg");
+        assert!(
+            (b1.min.x - 104.0).abs() < 1e-3 && (b1.max.x - 110.0).abs() < 1e-3 && (b1.min.y - 20.0).abs() < 1e-3 && (b1.max.y - 30.0).abs() < 1e-3,
+            "moved in rotated component: {b1:?}"
+        );
+
+        // Scale 2x about world corner [104, 20, 0]: must anchor at [104, 20, 0] and expand to [104..116] x [20..40] x [0..8].
+        s.execute("solid.scale", &json!({"body_features": [peg_id], "origin": [104, 20, 0], "factor": 2.0})).unwrap();
+        let b2 = world_bounds(&s, "Peg");
+        assert!(
+            (b2.min.x - 104.0).abs() < 1e-3
+                && (b2.max.x - 116.0).abs() < 1e-3
+                && (b2.min.y - 20.0).abs() < 1e-3
+                && (b2.max.y - 40.0).abs() < 1e-3
+                && (b2.max.z - 8.0).abs() < 1e-3,
+            "scaled in rotated component: {b2:?}"
+        );
+
+        // Move with copy: true from root by world +50 Y must land in root at [104..116] x [70..90] x [0..8].
+        let cp = s.execute("solid.move", &json!({"body_features": [peg_id], "translate": [0, 50, 0], "copy": true})).unwrap();
+        let copied_name = cp["created_bodies"][0].as_str().unwrap().to_string();
+        let bc = world_bounds(&s, &copied_name);
+        assert!(
+            (bc.min.x - 104.0).abs() < 1e-3
+                && (bc.max.x - 116.0).abs() < 1e-3
+                && (bc.min.y - 70.0).abs() < 1e-3
+                && (bc.max.y - 90.0).abs() < 1e-3
+                && (bc.max.z - 8.0).abs() < 1e-3,
+            "copied from rotated component into root: {bc:?}"
+        );
+
+        // Mixed-frame feature picks across root and RotPart are refused for both Move and Scale.
+        let root_box =
+            s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "body_name": "RootBox"})).unwrap()["feature"].as_u64().unwrap();
+        let mv_err = s.execute("solid.move", &json!({"body_features": [peg_id, root_box], "translate": [1, 0, 0]})).unwrap_err().to_string();
+        assert!(mv_err.contains("component frame"), "mixed-frame Move must be refused: {mv_err}");
+        let sc_err = s.execute("solid.scale", &json!({"body_features": [peg_id, root_box], "factor": 2.0})).unwrap_err().to_string();
+        assert!(sc_err.contains("component frame"), "mixed-frame Scale must be refused: {sc_err}");
+    }
+
+    // 4. Scaling a perforated sheet metal body via `body_features` scales its perforation record.
+    {
+        let mut s = strict();
+        s.execute("sheet.manage_rules", &json!({"name": "Panel 0.8", "thickness": "0.8", "active": true})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "Blank"})).unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("sheet.flange", &json!({"sketch": "Blank", "body_name": "Panel"})).unwrap();
+        let perf_id = s.execute("sheet.perforate", &json!({"diameter": "2", "pitch": "10", "margin": "1", "pattern": "square"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        assert!(s.model.state().surface_sheets[0].scaled.is_none(), "unscaled before solid.scale");
+        s.execute("solid.scale", &json!({"body_features": [perf_id], "factor": 2.0})).unwrap();
+        let scaled = s.model.state().surface_sheets[0].scaled.expect("sheet perforation record must scale when scaled by feature");
+        assert!((scaled[0][0] - 2.0).abs() < 1e-6 && (scaled[1][1] - 2.0).abs() < 1e-6, "got {scaled:?}");
+    }
 }
 
 /// #29925: a ball r 0.1 with a hole r 0.05 cut through it, the hole's axis 0.05001 from the

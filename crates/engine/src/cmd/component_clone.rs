@@ -1803,6 +1803,11 @@ fn build_to(
                 }
             }
         }
+        for id in feature.kind.feature_body_ids() {
+            if !features.contains_key(&id.0) {
+                notices.push(format!("{} retains external feature reference {id}", feature.name));
+            }
+        }
         for expression in feature.kind.expressions() {
             for name in solidcraft_doc::expr::references(expression) {
                 reference_work += 1;

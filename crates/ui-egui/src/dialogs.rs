@@ -2124,6 +2124,10 @@ impl Dialog {
                 Sel::Face { body, index, .. } => planar_face(s, body, *index).is_some(),
                 _ => true,
             };
+            let feature_body_ok = match sel {
+                Sel::Feature { id } => s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_bodies()),
+                _ => true,
+            };
             let takes = |i: &SelInput| {
                 fits(i.accept, sel)
                     && (as_curve.is_none() || i.accept & CURVES != 0)
@@ -2131,6 +2135,7 @@ impl Dialog {
                     && (i.multi || i.items.is_empty())
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
                     && (i.accept != AXIS_PICKS || takes_as_axis(s, sel))
+                    && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
                     && !i.rejects(sel)
             };
             if let Some(inp) = d.inputs.iter_mut().find(|i| takes(i)) {
@@ -3255,6 +3260,28 @@ impl Dialog {
         }
         if self.active_input().is_some_and(|i| i.rejects(&sel)) {
             return;
+        }
+        // A body-or-feature input only takes features that can supply bodies, and while editing a
+        // feature it cannot reference itself or a later timeline feature.
+        if let Sel::Feature { id } = sel
+            && self.active_input().is_some_and(|i| i.accept & BODIES != 0 && i.accept & selection::FEATURES != 0)
+        {
+            if let Some(f) = s.doc.feature(id)
+                && !f.kind.can_supply_bodies()
+            {
+                self.error = Some(format!("`{}` produces no bodies", f.name));
+                return;
+            }
+            if let Some((eid, _)) = self.editing
+                && let (Some(pick_pos), Some(edit_pos)) =
+                    (s.doc.features.iter().position(|f| f.id == id), s.doc.features.iter().position(|f| f.id == eid))
+                && pick_pos >= edit_pos
+            {
+                let pick_name = s.doc.feature(id).map_or("This feature", |f| f.name.as_str());
+                let edit_name = s.doc.feature(eid).map_or("this feature", |f| f.name.as_str());
+                self.error = Some(format!("`{pick_name}` must come before `{edit_name}` in the timeline"));
+                return;
+            }
         }
         // Move/Copy moves one kind at a time (`dialogs_move::admit`).
         let Some(sel) = crate::dialogs_move::admit(s, &mut *self, sel) else { return };
@@ -5375,23 +5402,11 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
             format!("{name} · {}", crate::snap_wake::label(*point))
         }
         Sel::Feature { id } => {
-            let name = s.doc.feature(*id).map(|f| f.name.clone()).unwrap_or_else(|| format!("Feature {id}"));
             if inp.accept & BODIES != 0 && inp.accept & selection::FEATURES != 0 {
-                let st = match d.editing {
-                    Some((eid, _)) => s.model.state_before(eid),
-                    None => s.model.state(),
-                };
-                match s.doc.feature(*id) {
-                    None => format!("{name} · missing feature"),
-                    Some(f) if f.suppressed => format!("{name} · Feature (suppressed)"),
-                    Some(_) => {
-                        let count = st.feature_body_names(*id).len();
-                        let unit = if count == 1 { "body" } else { "bodies" };
-                        format!("{name} · Feature ({count} {unit})")
-                    }
-                }
+                let (name, detail, _) = feature_body_row(s, d, *id);
+                format!("{name} · {detail}")
             } else {
-                name
+                s.doc.feature(*id).map(|f| f.name.clone()).unwrap_or_else(|| format!("Feature {id}"))
             }
         }
         Sel::Drawing { object, .. } => format!("Drawing object {object}"),
@@ -5846,19 +5861,16 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                 return missing_edge_label(s, *point);
             }
             let index = index.saturating_sub(gone);
-            let label = |item: &Sel| {
-                let mut text = selection_label(s, names, d, inp, item);
-                if let Some((Some(suffix), _)) = input_item_status(s, d, inp, item) {
-                    text = format!("{text} · {suffix}");
-                }
-                text
-            };
+            let label = |item: &Sel| selection_row_parts(s, names, d, inp, item).0;
             if let Some(listing) = &listing {
                 listing.label(index, &inp.items, label)
             } else {
                 faces.and_then(|rows| rows.get(index)).map(label).unwrap_or_default()
             }
         };
+        let detail_at = |index: usize| item_at(index).and_then(|item| selection_row_parts(s, names, d, inp, item).1);
+        let tone_at =
+            |index: usize| item_at(index).map_or(solidcraft_ui_intent::form::PickTone::Normal, |item| selection_row_parts(s, names, d, inp, item).2);
         let count = gone + faces.map_or_else(|| listing.as_ref().map_or(0, |rows| rows.len()), <[Sel]>::len);
         // The row of the item lit from the view (under the pointer there, or clicked again).
         let lit = d
@@ -5882,6 +5894,8 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             listed: (count != 0).then_some(solidcraft_ui_intent::form::PickList {
                 count,
                 label: &label_at,
+                detail: Some(&detail_at),
+                tone: Some(&tone_at),
                 missing: gone,
                 lit,
                 turn: Some(&turn_at),
@@ -5915,6 +5929,8 @@ struct PickSlot {
     single: Option<Sel>,
     listed: Vec<Sel>,
     list_label: Box<dyn Fn(usize) -> String>,
+    list_detail: Box<dyn Fn(usize) -> Option<String>>,
+    list_tone: Box<dyn Fn(usize) -> solidcraft_ui_intent::form::PickTone>,
     /// Each listed row's own turn, where it has one (`dialogs_frame::row_turn`).
     list_turn: Box<dyn Fn(usize) -> Option<f64>>,
 }
@@ -5934,6 +5950,8 @@ impl PickSlot {
             listed: (!self.listed.is_empty()).then_some(solidcraft_ui_intent::form::PickList {
                 count: self.listed.len(),
                 label: &*self.list_label,
+                detail: Some(&*self.list_detail),
+                tone: Some(&*self.list_tone),
                 missing: 0,
                 lit: None,
                 turn: Some(&*self.list_turn),
@@ -6007,8 +6025,10 @@ impl PickSlots {
             let rows = listing.as_ref().map_or(0, |l| l.len());
             let listed: Vec<Sel> = (0..rows).filter_map(|row| listing.as_ref()?.item(row, &inp.items).cloned()).collect();
             let labels: Vec<String> = listing.as_ref().map_or_else(Vec::new, |l| {
-                (0..rows).map(|row| l.label(row, &inp.items, |item: &Sel| selection_label(s, names, d, inp, item))).collect()
+                (0..rows).map(|row| l.label(row, &inp.items, |item: &Sel| selection_row_parts(s, names, d, inp, item).0)).collect()
             });
+            let details: Vec<Option<String>> = listed.iter().map(|item| selection_row_parts(s, names, d, inp, item).1).collect();
+            let tones: Vec<solidcraft_ui_intent::form::PickTone> = listed.iter().map(|item| selection_row_parts(s, names, d, inp, item).2).collect();
             let turns: Vec<Option<f64>> = listed.iter().map(|item| crate::dialogs_frame::row_turn(s, &d.kind, i, item)).collect();
             slots.push(PickSlot {
                 at: (i, inp.label),
@@ -6023,6 +6043,8 @@ impl PickSlots {
                 list_turn: Box::new(move |row| turns.get(row).copied().flatten()),
                 listed,
                 list_label: Box::new(move |row| labels.get(row).cloned().unwrap_or_default()),
+                list_detail: Box::new(move |row| details.get(row).cloned().flatten()),
+                list_tone: Box::new(move |row| tones.get(row).copied().unwrap_or_default()),
             });
         }
         let labels: Vec<&'static str> = slots.iter().map(|slot| slot.at.1).collect();
@@ -6244,7 +6266,13 @@ fn missing_pick(error: &str) -> bool {
 /// report (#10181): the command is not available here, the pick is in the sketch already, or
 /// Frame Member took back a pick that would make it fail.
 fn context_refusal(app: &SolveApp, d: &Dialog, error: &str) -> bool {
-    already_linked(error) || command_disabled(app, d, error) || crate::dialogs_frame::refused_pick(error)
+    already_linked(error) || command_disabled(app, d, error) || crate::dialogs_frame::refused_pick(error) || feature_pick_refusal(error)
+}
+
+/// A body-or-feature input's refusal of a feature that produces no bodies or comes at or after the
+/// edited feature in the timeline: guidance, not a failure of the design.
+fn feature_pick_refusal(error: &str) -> bool {
+    error.ends_with(" produces no bodies") || error.ends_with(" in the timeline")
 }
 
 /// Project's or Intersect's refusal of a pick the sketch already holds ("already intersected into
@@ -6595,31 +6623,53 @@ fn update_fill_cells(app: &SolveApp, d: &mut Dialog) {
     *of = tools;
 }
 
-/// Visual status of a picked body or feature in a dialog's picked-items list: missing static
-/// bodies and deleted features show in `Tokens::error`, while suppressed or 0-body features show
-/// in `Tokens::warning` so broken inputs stand out for one-click removal.
-fn input_item_status(s: &Session, d: &Dialog, inp: &SelInput, item: &Sel) -> Option<(Option<&'static str>, egui::Color32)> {
-    if inp.accept & BODIES == 0 {
-        return None;
-    }
-    let t = Tokens::get();
+/// Feature name, status detail, and visual tone for a picked feature in a body-or-feature input.
+fn feature_body_row(s: &Session, d: &Dialog, id: u64) -> (String, String, solidcraft_ui_intent::form::PickTone) {
+    use solidcraft_ui_intent::form::PickTone;
     let st = match d.editing {
         Some((eid, _)) => s.model.state_before(eid),
         None => s.model.state(),
     };
+    let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_else(|| format!("Feature {id}"));
+    match s.doc.feature(id) {
+        None => (name, "missing feature".into(), PickTone::Error),
+        Some(f) if f.suppressed => (name, "Feature (suppressed)".into(), PickTone::Warning),
+        Some(_) => {
+            let count = st.feature_body_names(id).len();
+            let unit = if count == 1 { "body" } else { "bodies" };
+            let tone = if count == 0 { PickTone::Warning } else { PickTone::Normal };
+            (name, format!("Feature ({count} {unit})"), tone)
+        }
+    }
+}
+
+/// Structured `(label, detail, tone)` for a row in an expanded picked-item list.
+/// Missing static bodies and deleted features show in `PickTone::Error`, while suppressed or
+/// 0-body features show in `PickTone::Warning` so broken inputs stand out for one-click removal.
+fn selection_row_parts(
+    s: &Session,
+    names: crate::prefs::OriginPlaneNames,
+    d: &Dialog,
+    inp: &SelInput,
+    item: &Sel,
+) -> (String, Option<String>, solidcraft_ui_intent::form::PickTone) {
+    use solidcraft_ui_intent::form::PickTone;
     match item {
-        Sel::Body { name } => {
+        Sel::Feature { id } if inp.accept & BODIES != 0 && inp.accept & selection::FEATURES != 0 => {
+            let (name, detail, tone) = feature_body_row(s, d, *id);
+            (name, Some(detail), tone)
+        }
+        Sel::Body { name } if inp.accept & BODIES != 0 => {
+            let st = match d.editing {
+                Some((eid, _)) => s.model.state_before(eid),
+                None => s.model.state(),
+            };
             let exists = st.body(name).is_some()
                 || (!s.doc.occurrences.is_empty() && s.placed_document().body_frames_with_source(&st).iter().any(|(w, ..)| w == name));
-            (!exists).then_some((Some("missing"), t.error))
+            let (detail, tone) = if exists { (None, PickTone::Normal) } else { (Some("missing".into()), PickTone::Error) };
+            (name.clone(), detail, tone)
         }
-        Sel::Feature { id } if inp.accept & selection::FEATURES != 0 => match s.doc.feature(*id) {
-            None => Some((None, t.error)),
-            Some(f) if f.suppressed => Some((None, t.warning)),
-            Some(_) if st.feature_body_names(*id).is_empty() => Some((None, t.warning)),
-            Some(_) => None,
-        },
-        _ => None,
+        _ => (selection_label(s, names, d, inp, item), None, PickTone::Normal),
     }
 }
 
