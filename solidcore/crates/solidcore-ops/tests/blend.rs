@@ -11496,6 +11496,74 @@ fn a_round_of_an_open_hole_s_rim_from_step_builds_past_half_a_turn() {
     }
 }
 
+/// The round of the end and of the foot of a tongue as thick as the rounds on its sides are wide
+/// together: its wall is two or four quarter cylinders, each with its own quarter of the turn for
+/// a surface, as a STEP file leaves a split wall. They are blended as they are, one round on each:
+/// joined first, as a file's halves are where they refuse a blend (#32012), the rim of four was
+/// refused ("Corner Edge Computation Failure") and that of two lost a face. Each takes off, or
+/// fills, the closed form: over the depth, the round's circle against the wall's, and the straight
+/// sides' strips.
+#[test]
+fn a_round_of_a_tongue_s_end_whose_sides_are_quarter_rounds_keeps_a_face_on_each() {
+    all_fixes();
+    let (r, size, top) = (5.0, 1.0, 13.0);
+    let edges_at = |b: &Body, on: &dyn Fn(Vec3) -> bool| -> Vec<usize> {
+        let (k, brep) = kernel_copy(b);
+        (0..brep.edge_list().len())
+            .filter(|&i| {
+                let e = brep.edge_list()[i];
+                let curve = edge::curve(&brep, e).unwrap().unwrap();
+                let middle = edge::interval(&brep, e).unwrap().mid();
+                on(curve.evaluate_point(&k, middle).unwrap())
+            })
+            .collect()
+    };
+    let mut faces = Vec::new();
+    for quarters in [4_u8, 2] {
+        for z in [top, 5.0] {
+            let case = format!("{quarters} quarters, the round at {z}");
+            let plate = make_box([-10.0, -10.0, 0.0], [30.0, 30.0, 5.0]).unwrap();
+            let tongue = make_box([0.0, 0.0, 5.0], [10.0, 10.0, 8.0]).unwrap();
+            let b = solidcore_ops::boolean::boolean(plate, tongue, solidcore_ops::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let on_tongue = |p: Vec3| p.x > -1.0 && p.x < 11.0 && p.y > -1.0 && p.y < 11.0;
+            let sides = edges_at(&b, &|p| {
+                on_tongue(p) && p.z > 5.5 && p.z < 12.5 && (quarters == 4 || p.y < 1.0)
+            });
+            assert_eq!(sides.len(), usize::from(quarters), "{case}");
+            let each = vec![r; sides.len()];
+            blend(&b, Blend::Round, &sides, &each, &[], Corners::Filled).unwrap();
+            // the straight edge across the tongue's square end is sharp at both its corners
+            let rim = edges_at(&b, &|p| {
+                on_tongue(p) && (p.z - z).abs() < 1e-6 && (quarters == 4 || p.y < 9.999)
+            });
+            assert_eq!(rim.len(), 4, "{case}");
+            let before = b.volume(RIM_VOLUME_ACCURACY).unwrap();
+            blend(&b, Blend::Round, &rim, &[size; 4], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: it does not build: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            faces.push(b.counts().unwrap()[0]);
+            // a quarter strip `size` wide, its centre of area `size (5/6 - pi/4) / (1 - pi/4)`
+            // short of the wall, turned about the axis (Pappus)
+            let strip = size * size * (1.0 - PI / 4.0);
+            let short = size * (5.0 / 6.0 - PI / 4.0) / (1.0 - PI / 4.0);
+            let at = if z == top { r - short } else { r + short };
+            let turned = 2.0 * PI * at * strip * f64::from(quarters) / 4.0;
+            let straight = if quarters == 4 { 0.0 } else { 2.0 * r * strip };
+            let want = if z == top { -1.0 } else { 1.0 } * (turned + straight);
+            let got = b.volume(RIM_VOLUME_ACCURACY).unwrap() - before;
+            assert!(
+                (got - want).abs() <= 1e-6 * want.abs(),
+                "{case}: {got}, not {want}"
+            );
+        }
+    }
+    // as many as before #32012
+    assert_eq!(faces, [13, 13, 15, 15]);
+}
+
 /// The wall of [`HOLE_FROM_STEP`] reads as one cylinder split along a ruling, and a wall of two
 /// cylinders does not: the second face's radius 5.001, or its axis moved by 0.001 along the
 /// split's own ruling (the split's corners stay at an end of both faces' turns either way).

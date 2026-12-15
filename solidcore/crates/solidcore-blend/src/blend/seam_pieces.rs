@@ -1193,8 +1193,35 @@ fn on_cones_or_spheres(b: &Brep, x: EdgeId) -> Result<bool> {
     Ok(cones || spheres)
 }
 
+std::thread_local! {
+    /// [`with_swept_walls`] is running on this thread.
+    static SWEPT_WALLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`with_swept_walls`] is running on this thread.
+#[must_use]
+pub fn swept_walls() -> bool {
+    SWEPT_WALLS.with(std::cell::Cell::get)
+}
+
+/// `f`, with the chains it blends on this thread taken across the split of a wall whose two faces
+/// each have their own part of the turn ([`swept_ruling_split`], #32012): for a blend that was
+/// refused with the wall left in two. A file's reader leaves such walls, and the quarter rounds
+/// of a tongue as thick as they are wide are the same to look at, and blend as they are.
+pub fn with_swept_walls<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            SWEPT_WALLS.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(SWEPT_WALLS.with(|c| c.replace(true)));
+    f()
+}
+
 /// [`split_of`] an edge the chain runs on across, where the two faces may also each have their own
-/// part of the turn for a surface ([`swept_ruling_split`], #32012). Beside the chain such a pair is
+/// part of the turn for a surface ([`swept_ruling_split`], #32012), under [`with_swept_walls`]. Beside the chain such a pair is
 /// left: the quarter rounds over and under a wall's middle are one, and a blend that ends on them
 /// is built on each.
 ///
@@ -1203,6 +1230,9 @@ fn on_cones_or_spheres(b: &Brep, x: EdgeId) -> Result<bool> {
 fn split_across(k: &Kernel, b: &mut Brep, x: EdgeId) -> Result<Option<SeamSplit>> {
     if let Some(split) = split_of(k, b, x)? {
         return Ok(Some(split));
+    }
+    if !swept_walls() {
+        return Ok(None);
     }
     match swept_ruling_split(k, b, x) {
         Err(c) if c.is_cancelled() => Err(c),
