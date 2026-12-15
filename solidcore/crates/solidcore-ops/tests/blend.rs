@@ -13987,6 +13987,318 @@ fn delete_fillet_chain_takes_separate_rounds_off_together() {
     assert!(rel(v, want) < 1e-9, "{v} {want}");
 }
 
+/// The area between a round of radius `r` and the two faces of its 90 degree edge, and how far
+/// its centroid lies from each face: `(1 - pi/4) r^2` and `(10 - 3 pi) / (3 (4 - pi)) r`.
+fn spandrel(r: f64) -> (f64, f64) {
+    (
+        r * r * (1.0 - PI / 4.0),
+        r * (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI)),
+    )
+}
+
+/// Resize the round made at native faces `made` of `b` (the first picked) to `r`, checked as a
+/// closed valid solid: its volume, and how many faces the chain held.
+fn resized(b: &Body, made: &[usize], r: f64) -> (f64, usize, usize) {
+    let order = b.own_order();
+    let out = blend::resize_blend(b, &order, &made[..1], r)
+        .unwrap_or_else(|e| panic!("r {r}: {e} {e:?}"));
+    let report = out.body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "r {r}: {}", report.text);
+    assert!(out.body.is_manifold_solid().unwrap(), "r {r}");
+    let faces = out.body.counts().unwrap()[0];
+    (out.body.volume(1e-10).unwrap(), out.chain.len(), faces)
+}
+
+/// Fillet radius change on a body with no history: a 20 mm cube with one edge rounded 2 is
+/// rounded 4 instead, and rounded 2 again (the same body: volume and face count). The volume
+/// is the cube less the spandrel's area along the edge: `8000 - (1 - pi/4) r^2 20`.
+#[test]
+fn resize_blend_changes_a_box_edge_round() {
+    all_fixes();
+    let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let made = blend(&cube, Blend::Round, &[0], &[2.0], &[], Corners::Filled)
+        .unwrap()
+        .made;
+    let faces = cube.counts().unwrap()[0];
+    for r in [4.0, 2.0, 1.0] {
+        let (v, chain, n) = resized(&cube, &made, r);
+        let want = 8000.0 - spandrel(r).0 * 20.0;
+        assert!(rel(v, want) < 1e-9, "r {r}: {v} {want}");
+        assert_eq!([chain, n], [1, faces], "r {r}");
+    }
+    // the body given is not changed
+    let v = cube.volume(1e-10).unwrap();
+    assert!(rel(v, 8000.0 - spandrel(2.0).0 * 20.0) < 1e-9, "{v}");
+}
+
+/// A boss's root round (a torus) resized: a cylinder of radius 5 and height 10 on a 40 x 40 x 5
+/// plate, its root rounded 1, then 2. By Pappus the round adds the spandrel's area turned about
+/// the axis at the boss's radius plus its centroid's distance.
+#[test]
+fn resize_blend_changes_a_boss_root_round() {
+    all_fixes();
+    let (big, h) = (5.0, 10.0);
+    let plate = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 5.0]).unwrap();
+    let boss = make_cylinder([0.0, 0.0, 5.0], big, h).unwrap();
+    let b = solidcore_ops::boolean::boolean(plate, boss, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let root = nearest_edge(&b, [big, 0.0, 5.0]);
+    let made = blend(&b, Blend::Round, &[root], &[1.0], &[], Corners::Filled)
+        .unwrap()
+        .made;
+    let sharp = 40.0 * 40.0 * 5.0 + PI * big * big * h;
+    for r in [2.0, 1.0, 0.5] {
+        let (a, c) = spandrel(r);
+        let want = sharp + 2.0 * PI * (big + c) * a;
+        let (v, _, _) = resized(&b, &made, r);
+        assert!(rel(v, want) < 1e-9, "r {r}: {v} {want}");
+    }
+}
+
+/// A tangent chain around a pocket's floor: a 20 x 20 x 5 pocket in a 40 x 40 x 10 plate, its
+/// upright corners rounded 4, then its floor rounded 1 all round (four straight rounds and four
+/// tori, one tangent chain). One of its faces picked takes the chain, rounded 1.5. The pocket's
+/// floor is the square less its corners' spandrels; the floor round adds the spandrel along the
+/// straight runs and, by Pappus, about each corner's axis at its radius less the centroid's
+/// distance.
+#[test]
+fn resize_blend_takes_a_pockets_floor_chain() {
+    all_fixes();
+    let (w, depth, corner) = (20.0, 5.0, 4.0);
+    let plate = make_box([0.0; 3], [40.0, 40.0, 10.0]).unwrap();
+    let cut = make_box([10.0, 10.0, 10.0 - depth], [w, w, 2.0 * depth]).unwrap();
+    let b = solidcore_ops::boolean::boolean(plate, cut, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let uprights: Vec<usize> = [[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]]
+        .iter()
+        .map(|&[x, y]| nearest_edge(&b, [x, y, 7.5]))
+        .collect();
+    blend(
+        &b,
+        Blend::Round,
+        &uprights,
+        &[corner; 4],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let floor = nearest_edge(&b, [20.0, 10.0, 5.0]);
+    let chain = tangent_chain(&b, None, &[floor], &[], PI / 90.0)
+        .unwrap()
+        .members;
+    assert_eq!(chain.len(), 8, "{chain:?}");
+    let made = blend(&b, Blend::Round, &chain, &[1.0; 8], &[], Corners::Filled)
+        .unwrap()
+        .made;
+    let pocket = (w * w - (4.0 - PI) * corner * corner) * depth;
+    let sharp = 40.0 * 40.0 * 10.0 - pocket;
+    for r in [1.5, 1.0] {
+        let (a, c) = spandrel(r);
+        let want = sharp + 4.0 * (w - 2.0 * corner) * a + 2.0 * PI * (corner - c) * a;
+        let (v, taken, _) = resized(&b, &made, r);
+        assert_eq!(taken, 8, "r {r}");
+        assert!(rel(v, want) < 1e-9, "r {r}: {v} {want}");
+    }
+}
+
+/// Three rounds of one radius meeting at a cube's corner, their corner a ball: one picked
+/// grows to the three and the ball, which the kernel's removal does not take yet (a three-sided
+/// corner face in the chain). It is refused, typed, with the kernel's reason, and the body given
+/// is left as it was.
+#[test]
+fn resize_blend_refuses_rounds_meeting_at_a_ball_corner_typed() {
+    all_fixes();
+    let l = 20.0;
+    let cube = make_box([0.0; 3], [l; 3]).unwrap();
+    let edges: Vec<usize> = [[10.0, 20.0, 20.0], [20.0, 10.0, 20.0], [20.0, 20.0, 10.0]]
+        .iter()
+        .map(|&p| nearest_edge(&cube, p))
+        .collect();
+    let made = blend(&cube, Blend::Round, &edges, &[2.0; 3], &[], Corners::Filled)
+        .unwrap()
+        .made;
+    let before = cube.volume(1e-10).unwrap();
+    let order = cube.own_order();
+    match blend::resize_blend(&cube, &order, &made[..1], 3.0) {
+        Err(blend::ResizeRefusal::NotABlend {
+            why: blend::NotABlendWhy::NotRemovable { reason },
+            ..
+        }) => assert!(reason.contains("AdjacentEdgesTangent"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(cube.volume(1e-10).unwrap().to_bits(), before.to_bits());
+}
+
+/// Delete on imported rounds gives the sharp body back: a 20 mm cube with its four upright
+/// edges rounded 2, all four picked, is the sharp cube (8000 exactly, 6 faces), and rounding
+/// the sharp edges it names again at 2 gives the rounded cube's volume back,
+/// `8000 - 4 (1 - pi/4) 2^2 20`.
+#[test]
+fn remove_blends_gives_the_sharp_body_and_rounding_it_again_gives_the_round_back() {
+    all_fixes();
+    let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let uprights: Vec<usize> = [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]
+        .iter()
+        .map(|&[x, y]| nearest_edge(&cube, [x, y, 10.0]))
+        .collect();
+    let made = blend(
+        &cube,
+        Blend::Round,
+        &uprights,
+        &[2.0; 4],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap()
+    .made;
+    assert_eq!(made.len(), 4, "{made:?}");
+    let rounded = 8000.0 - 4.0 * spandrel(2.0).0 * 20.0;
+    let order = cube.own_order();
+    let removed = blend::remove_blends(&cube, &order, &made).unwrap_or_else(|e| panic!("{e}"));
+    assert!(rel(removed.radius, 2.0) < 1e-9, "{}", removed.radius);
+    assert_eq!([removed.chain.len(), removed.sharp.len()], [4, 4]);
+    let report = removed.body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(removed.body.counts().unwrap()[0], 6);
+    let v = removed.body.volume(1e-10).unwrap();
+    assert!(rel(v, 8000.0) < 1e-9, "{v}");
+    // the input is as it was
+    assert!(rel(cube.volume(1e-10).unwrap(), rounded) < 1e-9);
+    blend(
+        &removed.body,
+        Blend::Round,
+        &removed.sharp,
+        &[2.0; 4],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let v = removed.body.volume(1e-10).unwrap();
+    assert!(rel(v, rounded) < 1e-9, "{v} {rounded}");
+}
+
+/// A resize that is stopped is a stop at every step, never a refusal of the step it stopped:
+/// cancelled before it starts, or at any poll of the copy, the recognition, the removal or the
+/// new round, it answers [`blend::ResizeRefusal::Cancelled`]; out of fuel in any of its calls,
+/// [`blend::ResizeRefusal::OutOfFuel`]. The body given is unchanged each time, and the same
+/// call without a stop resizes.
+#[test]
+#[allow(clippy::result_large_err)] // the refusal carries the kernel's typed cause
+fn a_stopped_resize_blend_is_a_stop() {
+    use solidcore_ops::cancel::{self, CancelToken};
+    use solidcore_ops::fuel::{self, Fuel};
+    all_fixes();
+    let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let made = blend(&cube, Blend::Round, &[0], &[2.0], &[], Corners::Filled)
+        .unwrap()
+        .made;
+    let order = cube.own_order();
+    let before = cube.volume(1e-10).unwrap().to_bits();
+    let resize = || blend::resize_blend(&cube, &order, &made[..1], 4.0);
+    // unstopped, counted: it resizes, and spends this many polls
+    let counted = CancelToken::after_polls(u64::MAX);
+    let out = cancel::within(&counted, resize).unwrap_or_else(|e| panic!("{e} {e:?}"));
+    let want = 8000.0 - spandrel(4.0).0 * 20.0;
+    assert!(rel(out.body.volume(1e-10).unwrap(), want) < 1e-9);
+    let polls = counted.polls().unwrap();
+    assert!(polls >= 64, "{polls}");
+    // cancelled before it starts
+    let token = CancelToken::new();
+    token.cancel();
+    match cancel::within(&token, resize) {
+        Err(blend::ResizeRefusal::Cancelled) => {}
+        other => panic!("cancelled first: {other:?}"),
+    }
+    assert_eq!(cube.volume(1e-10).unwrap().to_bits(), before);
+    // cancelled at polls spread over the whole call, so every step it runs: a cancel, or, where
+    // the cancel lands in a last poll nothing stops at, the resized body; never a refusal
+    let mut cancelled = 0;
+    for k in 0..=32 {
+        let n = (polls * k / 32).clamp(1, polls);
+        let token = CancelToken::after_polls(n);
+        match cancel::within(&token, resize) {
+            Err(blend::ResizeRefusal::Cancelled) => cancelled += 1,
+            Ok(out) => assert!(
+                rel(out.body.volume(1e-10).unwrap(), want) < 1e-9,
+                "poll {n}"
+            ),
+            other => panic!("cancelled at poll {n} of {polls}: {other:?}"),
+        }
+        assert_eq!(cube.volume(1e-10).unwrap().to_bits(), before, "poll {n}");
+    }
+    assert!(cancelled >= 24, "{cancelled} of 33 cancelled");
+    // out of fuel: each call's own limit, doubled until the resize fits; every one short of
+    // that is a stop, the first that fits resizes to the same body
+    let mut limit = 1;
+    loop {
+        match fuel::within(Fuel::Limit(limit), resize) {
+            Ok(out) => {
+                assert!(
+                    rel(out.body.volume(1e-10).unwrap(), want) < 1e-9,
+                    "limit {limit}"
+                );
+                break;
+            }
+            Err(blend::ResizeRefusal::OutOfFuel {
+                spent,
+                limit: given,
+            }) => {
+                assert_eq!(given, limit);
+                assert!(spent >= limit, "{spent} {limit}");
+            }
+            Err(other) => panic!("limit {limit}: {other} {other:?}"),
+        }
+        assert_eq!(
+            cube.volume(1e-10).unwrap().to_bits(),
+            before,
+            "limit {limit}"
+        );
+        assert!(limit <= polls, "{limit} {polls}");
+        limit *= 2;
+    }
+}
+
+/// A face that is no round between two faces is refused as such, typed: a cube's plane is not
+/// round, and a through hole's wall meets no face tangentially.
+#[test]
+fn resize_blend_refuses_what_is_no_round() {
+    all_fixes();
+    let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let order = cube.own_order();
+    assert!(matches!(
+        blend::resize_blend(&cube, &order, &[0], 2.0),
+        Err(blend::ResizeRefusal::NotABlend {
+            why: blend::NotABlendWhy::NotRound,
+            ..
+        })
+    ));
+    let rod = make_cylinder([10.0, 10.0, -5.0], 3.0, 30.0).unwrap();
+    let b = solidcore_ops::boolean::boolean(cube, rod, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let order = b.own_order();
+    let wall = (0..order.faces.len()).find(|&f| {
+        matches!(
+            blend::resize_blend(&b, &order, &[f], 2.0),
+            Err(blend::ResizeRefusal::NotABlend {
+                why: blend::NotABlendWhy::NoSupports { .. },
+                ..
+            })
+        )
+    });
+    assert!(wall.is_some());
+    assert!(matches!(
+        blend::resize_blend(&b, &order, &[], 2.0),
+        Err(blend::ResizeRefusal::Argument)
+    ));
+    assert!(matches!(
+        blend::resize_blend(&b, &order, &[0], -1.0),
+        Err(blend::ResizeRefusal::Argument)
+    ));
+}
+
 /// The record faces of `b` that `keep` takes, with the record and its order.
 fn record_faces_where(
     b: &Body,
