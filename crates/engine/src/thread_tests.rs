@@ -1511,7 +1511,8 @@ fn a_thread_saved_before_fit_face_rebuilds_as_it_did_until_edited() {
     let mut other = ask;
     other["designation"] = json!("M6");
     let feature = made["feature"].as_u64().unwrap();
-    run(&mut old, "timeline.redefine", json!({"feature": feature, "command": "solid.thread", "params": other}));
+    let edited = run(&mut old, "timeline.redefine", json!({"feature": feature, "command": "solid.thread", "params": other}));
+    assert!((edited["resized"]["to_mm"].as_f64().unwrap_or(0.0) - 6.0).abs() < 1e-6, "{edited}");
     assert!((over_crests(&old, "Shaft") - 6.0).abs() < 1e-6, "{}", over_crests(&old, "Shaft"));
     assert!(old.doc.to_json().contains("fit_face"));
 }

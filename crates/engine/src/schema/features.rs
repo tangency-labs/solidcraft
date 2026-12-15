@@ -2728,10 +2728,12 @@ pub struct ThreadFeatureResult {
 }
 
 /// A face a modelled thread set to its size (`fit_face`): its diameter before and after, in mm.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ThreadResized {
     pub from_mm: f64,
     pub to_mm: f64,
+    /// Whether the face is a hole's, rather than a shaft's.
+    pub hole: bool,
 }
 
 /// What `solid.mirror` returns.

@@ -1637,7 +1637,7 @@ pub(crate) fn resized_note(app: &crate::SolveApp, d: &Dialog, ui: &mut egui::Ui)
     let (Some(from), Some(to)) = (size("from_mm"), size("to_mm")) else { return };
     let from = crate::length_input::shown(&app.session.doc, from);
     let to = crate::length_input::shown(&app.session.doc, to);
-    let hole = reply.get("thread").and_then(|t| t.get("internal")).and_then(Value::as_bool).unwrap_or(false);
+    let hole = reply.get("resized").and_then(|r| r.get("hole")).and_then(Value::as_bool).unwrap_or(false);
     let note = if hole {
         tr!("thread.resized_hole", from = &from, to = &to).to_string()
     } else {
@@ -2180,7 +2180,8 @@ mod contribution_tests {
         let before = app.session.doc.to_json();
         for designation in ["G 1/4", "Rp 1/4"] {
             for modeled in [false, true] {
-                assert!(app.run("solid.thread", json!({"face":[13.4,10,5],"designation":designation,"modeled":modeled})).is_err());
+                let ask = json!({"face":[13.4,10,5],"designation":designation,"modeled":modeled,"fit_face":false});
+                assert!(app.run("solid.thread", ask).is_err());
                 assert_eq!(app.session.doc.to_json(), before);
             }
         }

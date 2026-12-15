@@ -790,7 +790,6 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
     if let Kind::Sheet(sheet) = &mut d.kind {
         crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, true);
     }
-    crate::dialogs_thread::resized_note(app, d, ui);
     error_rows(app, ctx, d, ui);
     enter
 }

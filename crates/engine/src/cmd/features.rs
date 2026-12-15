@@ -9106,7 +9106,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         let body = before.as_ref()?.body(&t.body)?;
         let from_mm = 2.0 * solidcraft_doc::kernel::cylinder_face_at(&body.body, *face)?.radius;
         let to_mm = 2.0 * t.radius;
-        ((to_mm - from_mm).abs() > 1e-6).then_some(ThreadResized { from_mm, to_mm })
+        ((to_mm - from_mm).abs() > 1e-6).then_some(ThreadResized { from_mm, to_mm, hole: t.internal })
     });
     let reply = ThreadFeatureResult {
         feature,

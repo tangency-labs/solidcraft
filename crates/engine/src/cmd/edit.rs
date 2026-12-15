@@ -5394,6 +5394,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         note,
         // The ends an Endplate Connector's constructor left out, and why.
         left_out: r.get("left_out").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default(),
+        resized: r.get("resized").and_then(|v| serde_json::from_value(v.clone()).ok()),
         param_warnings: Vec::new(),
     };
     reply(cmd, out)
