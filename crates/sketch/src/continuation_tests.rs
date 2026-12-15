@@ -627,15 +627,15 @@ const TANGENT_ANGLE: f64 = 40.0;
 /// Helper height at which the tangent line is exactly zero long.
 fn tangent_zero_height() -> f64 {
     let t = TANGENT_ANGLE.to_radians();
-    30.0 * t.tan() - 5.0 / t.cos()
+    30.0 * t.det_tan() - 5.0 / t.det_cos()
 }
 
 /// For helper height `h`: the x of the line's start on the x axis, and the line's signed length
 /// along its first direction (negative past zero).
 fn tangent_exact(h: f64) -> (f64, f64) {
     let t = TANGENT_ANGLE.to_radians();
-    let x = (5.0 + h * t.cos()) / t.sin();
-    let b = x * t.cos();
+    let x = (5.0 + h * t.det_cos()) / t.det_sin();
+    let b = x * t.det_cos();
     (x, -b + (b * b - x * x + 900.0).sqrt())
 }
 
@@ -645,7 +645,7 @@ fn tangent_exact(h: f64) -> (f64, f64) {
 /// the tangent line and the index of the height dimension.
 fn tangent_through_zero(h: f64) -> (Sketch, usize, usize) {
     let t = TANGENT_ANGLE.to_radians();
-    let d = Vec2::new(t.cos(), -t.sin());
+    let d = Vec2::new(t.det_cos(), -t.det_sin());
     let (x, s) = tangent_exact(h);
     let mut sk = Sketch::new();
     let o = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
@@ -691,7 +691,7 @@ fn tangent_edit(sk: &mut Sketch, tangent: usize, k: usize, h: f64) -> (bool, f64
     let rep = solve_after_value_edit(sk, &old);
     let t = TANGENT_ANGLE.to_radians();
     let (a, b) = sk.curves[tangent].kind.ends().unwrap();
-    let signed = (sk.points[b].pos - sk.points[a].pos).dot(Vec2::new(t.cos(), -t.sin()));
+    let signed = (sk.points[b].pos - sk.points[a].pos).dot(Vec2::new(t.det_cos(), -t.det_sin()));
     let (accepted, x) = (rep.keeps_orientation(), sk.points[a].pos.x);
     if !accepted {
         *sk = keep;
@@ -705,7 +705,8 @@ fn tangent_edit(sk: &mut Sketch, tangent: usize, k: usize, h: f64) -> (bool, f64
 #[test]
 fn a_tangent_line_shrunk_through_zero_grows_the_other_way() {
     let zero = tangent_zero_height();
-    for path in [vec![18.7], vec![19.0], vec![22.0], vec![26.0], vec![19.0, 10.0], vec![26.0, 18.0, 22.0, 10.0], vec![zero - 2e-6, zero + 2e-6, 19.0]] {
+    for path in [vec![18.7], vec![19.0], vec![22.0], vec![26.0], vec![19.0, 10.0], vec![26.0, 18.0, 22.0, 10.0], vec![zero - 2e-6, zero + 2e-6, 19.0]]
+    {
         let (mut sk, tangent, k) = tangent_through_zero(10.0);
         for &h in &path {
             let (accepted, x, signed) = tangent_edit(&mut sk, tangent, k, h);
@@ -715,7 +716,10 @@ fn a_tangent_line_shrunk_through_zero_grows_the_other_way() {
                 // A step this close to zero may be refused (rule "exactly zero"); the next one decides.
                 continue;
             }
-            assert!(accepted && (x - want_x).abs() < 1e-5 && (signed - want_signed).abs() < 1e-5, "{path:?} at {h}: accepted {accepted}, start x {x} for {want_x}, signed length {signed} for {want_signed}");
+            assert!(
+                accepted && (x - want_x).abs() < 1e-5 && (signed - want_signed).abs() < 1e-5,
+                "{path:?} at {h}: accepted {accepted}, start x {x} for {want_x}, signed length {signed} for {want_signed}"
+            );
         }
     }
 }
@@ -728,7 +732,10 @@ fn a_tangent_line_edited_on_one_side_of_zero_stays_right() {
         let (mut sk, tangent, k) = tangent_through_zero(from);
         let (accepted, x, signed) = tangent_edit(&mut sk, tangent, k, to);
         let (want_x, want_signed) = tangent_exact(to);
-        assert!(accepted && (x - want_x).abs() < 1e-5 && (signed - want_signed).abs() < 1e-5, "{from} to {to}: accepted {accepted}, {x} for {want_x}, {signed} for {want_signed}");
+        assert!(
+            accepted && (x - want_x).abs() < 1e-5 && (signed - want_signed).abs() < 1e-5,
+            "{from} to {to}: accepted {accepted}, {x} for {want_x}, {signed} for {want_signed}"
+        );
     }
     let (mut sk, tangent, k) = tangent_through_zero(10.0);
     let (accepted, _, _) = tangent_edit(&mut sk, tangent, k, tangent_zero_height());
@@ -903,7 +910,7 @@ fn a_turning_line_and_a_near_miss_in_one_edit_keep_every_point() {
         if rep.keeps_orientation() {
             let t = TANGENT_ANGLE.to_radians();
             let (a, b) = sk.curves[tangent].kind.ends().unwrap();
-            let signed = (sk.points[b].pos - sk.points[a].pos).dot(Vec2::new(t.cos(), -t.sin()));
+            let signed = (sk.points[b].pos - sk.points[a].pos).dot(Vec2::new(t.det_cos(), -t.det_sin()));
             assert!((signed - tangent_exact(h).1).abs() < 1e-5, "H {h}, miss {miss}: tangent signed length {signed}");
         }
     }
