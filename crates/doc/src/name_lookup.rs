@@ -1740,7 +1740,7 @@ impl FaceHit {
     /// face did not move, or the pick was made on one of its edges); else the face's point nearest
     /// `p`, so a move of any size is followed. A nearest point on an edge of the face (the face
     /// moved off the pick sideways, or shrank) picks the face beside it as well: then the point of
-    /// the face nearest `p` clear of its edges ([`pick_point`](Self::pick_point)). `None` for a mesh
+    /// an exact interior point of the trimmed face. `None` for a mesh
     /// body or when the exact query refuses.
     pub fn exact_pick(&self, st: &ModelState, p: Vec3) -> Option<Vec3> {
         use solidcraft_kernel::{Members, point_closest};
@@ -1755,7 +1755,7 @@ impl FaceHit {
             .filter(|&e| topology.edge_uses(e).is_some_and(|mut uses| uses.any(|u| u.face as usize == self.face)))
             .collect();
         let clear = edges.is_empty() || point_closest(nearest.to, &b.body, Members::Edges(&edges)).ok()??.distance > tolerance;
-        Some(if clear { nearest.to } else { self.pick_point(st, p) })
+        if clear { Some(nearest.to) } else { b.body.point_inside_face(self.face).ok() }
     }
 }
 

@@ -5431,6 +5431,30 @@ mod tests {
     use crate::construct::DatumItem;
     use std::cell::Cell;
 
+    #[test]
+    fn round_origin_ends_ignore_reference_tessellation() {
+        use std::sync::Arc;
+        let plate = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 8.0)).unwrap();
+        let tool = solidcraft_kernel::cylinder(Vec3::new(20.0, 20.0, -1.0), Vec3::Z, 3.0, 10.0).unwrap();
+        let shape = solidcraft_kernel::boolean(&plate, &tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+        let wall = (0..shape.face_count()).find(|&f| solidcraft_kernel::cylinder_between_rims(&shape, f).is_some()).unwrap();
+        // The hole axis is (20, 20, z); the plate bounds its circles at z = 0 and
+        // z = 8. A pick at z = 4 ties and takes the bottom; z = 7 takes the top.
+        // These exact centres come from the planes, independently of chord tolerance.
+        for chord in [0.5, 0.01, 0.001] {
+            let b = crate::ModelBody::new("Plate".into(), shape.clone(), 1);
+            let mesh = shape.mesh(&solidcraft_kernel::MeshTolerance { chord, angle: Some(0.4) }).unwrap();
+            b.mesh_cell().upgrade().unwrap().set(Arc::new(mesh)).unwrap();
+            for (z, expected, axis) in [(4.0, Vec3::new(20.0, 20.0, 0.0), -Vec3::Z), (7.0, Vec3::new(20.0, 20.0, 8.0), Vec3::Z)] {
+                let pick = Vec3::new(23.0, 20.0, z);
+                let nf = face::NamedFace { body: &b, face: wall, point: pick, offset: IDENTITY };
+                let end = nf.round(pick).unwrap();
+                assert_eq!(end.centre, expected, "chord {chord}, pick {z}");
+                assert_eq!(end.z, axis);
+            }
+        }
+    }
+
     thread_local! {
         pub(super) static PLACEMENT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static PLACEMENT_INSERTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

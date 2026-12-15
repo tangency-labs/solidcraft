@@ -269,10 +269,7 @@ crates/doc/src/joints_cam.rs:touches_turning dot=2,normalized=1
 crates/doc/src/joints_edge.rs:edge_axis dot=1,normalized=1
 crates/doc/src/joints_edge.rs:edge_frame cross=3,dot=4,normalized=2
 crates/doc/src/joints_edge.rs:leaving normalized=1
-crates/doc/src/joints_face.rs:end_by_pick dot=3
-crates/doc/src/joints_face.rs:face_name_at dot=3,triangles=1
-crates/doc/src/joints_face.rs:nearer_end components=2,dot=1
-crates/doc/src/joints_face.rs:rim_neighbour dot=1,triangles=2
+crates/doc/src/joints_face.rs:nearer_end components=2
 crates/doc/src/joints_face.rs:x_axis dot=1
 crates/doc/src/joints_handles.rs:axis_of atan2=1,components=5,cross=1,dot=2,normalized=2
 crates/doc/src/joints_handles.rs:motion_axes cross=1,dot=1

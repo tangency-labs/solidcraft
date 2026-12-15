@@ -875,7 +875,9 @@ fn a_round_origin_saved_without_an_end_takes_the_end_it_took_before() {
         for (name, want) in [("High", high), ("Low", Some(low))] {
             let Some((o, z)) = want else { continue };
             let got = origin_frame(&s, name);
-            assert!(got.is_some_and(|(go, gz)| near(go, o) && near(gz, z)), "T = {t}, {name}: {got:?}, expected {o:?} {z:?}");
+            // The exact boundary planes are z = 0 and z = T, and the hole axis
+            // is (20, 20, z); tessellation cannot move either end centre.
+            assert_eq!(got, Some((o, z)), "T = {t}, {name}");
         }
     }
 }
