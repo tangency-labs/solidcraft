@@ -323,7 +323,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 return Err(DocError::Invalid("Surface Fillet: the radius must be positive".into()));
             }
             // As Fillet builds it, so the round's face is named after the two faces it replaces.
-            let round = |body: &kernel::Body, seams: &[Vec3]| Ok(kernel::fillet_removing(body, seams, r, kernel::FilletTurn::Mitre)?.0);
+            // Where a seam turns at a sharp edge of one surface, the rounds run on and meet in a
+            // mitre, which carries that edge on through them: the edge is not rounded.
+            let round =
+                |body: &kernel::Body, seams: &[Vec<Vec3>]| Ok(kernel::fillet_removing(body, &seams.concat(), r, kernel::FilletTurn::Mitre)?.0);
             round_seam(doc, st, f, [a, b], *trim, *extend, &round)
         }
         FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, flip, trim, extend } => {
@@ -331,7 +334,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if !(d.is_finite() && d > 0.0) {
                 return Err(DocError::Invalid("Surface Chamfer: the distance must be positive".into()));
             }
-            let bevel = |body: &kernel::Body, seams: &[Vec3]| super::chamfer_with(vals, body, seams, d, distance2, angle, *flip);
+            let two_sided = distance2.is_some() || angle.is_some();
+            let bevel = |body: &kernel::Body, seams: &[Vec<Vec3>]| {
+                if two_sided {
+                    one_reference_along_each_seam(body, seams, *flip)?;
+                }
+                super::chamfer_with(vals, body, &seams.concat(), d, distance2, angle, *flip)
+            };
             round_seam(doc, st, f, [a, b], *trim, *extend, &bevel)
         }
         FeatureKind::SurfaceTrim { body, plane, tool, tool_body, keep, keep_more, curves, with, keep_with, stitch, extend } => {
@@ -1749,7 +1758,8 @@ fn boundary_frames(
 
 /// Surface Fillet and Surface Chamfer: the two surfaces of `a` and `b` cut each other (each keeping
 /// the side its point is on) and sewn into one body, every seam between them rounded or bevelled
-/// by `round`. With `trim` both, the result takes the place of `a`'s body and `b`'s is gone. With
+/// by `round` (each surface any number of faces: a seam runs across them, and their own edges are
+/// not rounded, [`round_the_seam`]). With `trim` both, the result takes the place of `a`'s body and `b`'s is gone. With
 /// `first`, `a`'s body is the cut-back `a` sewn to every round and `b`'s is as it was; with
 /// `none`, both are as they were and each round alone is a new surface body. When one of the two is a solid, its face at the point stands in
 /// for the second surface and the solid is left as it was ([`round_to_solid_face`]); two solids
@@ -1761,22 +1771,8 @@ fn round_seam(
     [a, b]: [&FaceAt; 2],
     trim: FilletTrim,
     extend: bool,
-    round: &dyn Fn(&kernel::Body, &[Vec3]) -> Result<kernel::Body>,
+    round: SeamBlend<'_>,
 ) -> Result<()> {
-    // Every seam of the sewn body is rounded: a surface's own joins would be rounded with the
-    // seams between the two (or refused, where smooth), so each surface is one face for now.
-    for x in [a, b] {
-        if let Some(m) = st.bodies.iter().find(|m| m.name == x.body.0)
-            && m.body.is_surface()
-            && m.body.face_count() > 1
-        {
-            return Err(DocError::Invalid(format!(
-                "not supported yet: Surface Fillet and Chamfer of a surface of more than one face (`{}` has {}): pick two surfaces of one face each",
-                x.body,
-                m.body.face_count()
-            )));
-        }
-    }
     let solid = |x: &FaceAt| st.bodies.iter().find(|m| m.name == x.body.0).is_some_and(|m| !m.body.is_surface());
     match (solid(a), solid(b)) {
         (true, true) => {
@@ -1846,28 +1842,33 @@ fn push_rounds(st: &mut ModelState, f: &Feature, rounded: &Traced, rounds: Vec<k
     }
 }
 
-/// The seams of a body sewn from surfaces: the edges two different faces share (not a periodic
-/// face's own seam, which has two uses on one face).
-fn seam_edges(body: &kernel::Body) -> Vec<usize> {
-    let topology = body.topology();
-    (0..topology.edge_count()).filter(|&k| topology.edge_face_pair(k).is_some_and(|[a, b]| a != b)).collect()
-}
+/// A blend of the seams of a body sewn from two surfaces: the body, and each seam's edges, each
+/// edge by its middle ([`round_the_seam`]); the body with every edge rounded or bevelled.
+type SeamBlend<'a> = &'a dyn Fn(&kernel::Body, &[Vec<Vec3>]) -> Result<kernel::Body>;
 
-/// Every seam of `sewn` (faces sewn along the edges where they were cut) rounded or bevelled by
-/// `round`, all in one blend, so that each trim makes the same rounds. Refused when they share no
-/// edge. When the seams don't blend together, the refusal names the first seam whose blend does
-/// not fit alone, or says that each fits alone but not with the others.
-fn round_the_seam(sewn: &Traced, round: &dyn Fn(&kernel::Body, &[Vec3]) -> Result<kernel::Body>) -> Result<Traced> {
-    let seams = seam_edges(&sewn.body);
+/// Every seam of `sewn` (two surfaces sewn along the edges where they were cut, by a stitch whose
+/// history it carries) rounded or bevelled by `round`, all in one blend, so that each trim makes
+/// the same rounds. A seam is a chain of the edges between a face of one surface and a face of
+/// the other ([`kernel::sewn_seams`]), so it runs across as many faces of each as it meets, one
+/// round face per edge; the surfaces' own edges (where two faces of one surface meet) are not
+/// rounded. Refused when they share no edge. When the seams don't blend together, the refusal
+/// names the first seam whose blend does not fit alone, or says that each fits alone but not
+/// with the others.
+fn round_the_seam(sewn: &Traced, round: SeamBlend<'_>) -> Result<Traced> {
+    let seams = kernel::sewn_seams(&sewn.body)?;
     if seams.is_empty() {
         return Err(DocError::Invalid("Surface Fillet and Chamfer: the two surfaces don't meet along an edge".into()));
     }
-    let mut picks = Vec::with_capacity(seams.len());
-    for k in seams {
-        let Some(p) = kernel::edge_middle(&sewn.body, k)? else {
-            return Err(DocError::Invalid("Surface Fillet and Chamfer: a seam has no middle".into()));
-        };
-        picks.push(p);
+    let mut picks: Vec<Vec<Vec3>> = Vec::with_capacity(seams.len());
+    for seam in seams {
+        let mut middles = Vec::with_capacity(seam.len());
+        for k in seam {
+            let Some(p) = kernel::edge_middle(&sewn.body, k)? else {
+                return Err(DocError::Invalid("Surface Fillet and Chamfer: a seam has no middle".into()));
+            };
+            middles.push(p);
+        }
+        picks.push(middles);
     }
     let rounded = match round(&sewn.body, &picks) {
         Ok(rounded) => rounded,
@@ -1899,32 +1900,26 @@ fn reworded(e: DocError, say: impl FnOnce(&str) -> String) -> DocError {
     }
 }
 
-/// The refusal when the blends of several seams (picked at `picks`, their middles) don't build
+/// The refusal when the blends of several seams (`seams`, each its edges' middles) don't build
 /// together (`together`, which [`does_not_fit`]): the first seam whose blend does not build
-/// alone, named by its middle, with `together`'s reason after it (its largest fit, if it names
+/// alone, named by its first edge's middle, with `together`'s reason after it (its largest fit, if it names
 /// one, is for all the seams; the seam's own is left out); or else that each builds alone but
 /// not all together. Either keeps `together`'s failure code, read before the seams are tried
 /// alone (their failures replace the kernel's last one), so the feature's failure keeps the code
 /// of the blend it made; where `together` had none, it has none (not a seam's tried alone). A
 /// blend tried alone that fails for another reason (a cancel) is returned as it is, with its own
 /// code.
-fn seam_that_does_not_fit(
-    sewn: &kernel::Body,
-    round: &dyn Fn(&kernel::Body, &[Vec3]) -> Result<kernel::Body>,
-    picks: &[Vec3],
-    together: DocError,
-) -> DocError {
+fn seam_that_does_not_fit(sewn: &kernel::Body, round: SeamBlend<'_>, seams: &[Vec<Vec3>], together: DocError) -> DocError {
     // The code of the blend of all the seams, before a blend tried alone fails and leaves its own.
     let code = match &together {
         DocError::Kernel(e) => kernel::failure::code_for(e),
         _ => None,
     };
-    // Shown to a thousandth of a mm, without a minus sign on a coordinate that rounds to zero.
-    let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
-    let n = picks.len();
+    let n = seams.len();
     let mut misfit = None;
-    for p in picks {
-        match round(sewn, &[*p]) {
+    for seam in seams {
+        let Some(p) = seam.first() else { continue };
+        match round(sewn, std::slice::from_ref(seam)) {
             Ok(_) => {}
             Err(alone) if does_not_fit(&alone) => {
                 let alone = match alone {
@@ -1934,7 +1929,7 @@ fn seam_that_does_not_fit(
                     }
                     other => other.to_string(),
                 };
-                misfit = Some((format!("[{}, {}, {}]", mm(p.x), mm(p.y), mm(p.z)), alone));
+                misfit = Some((seam_point(*p), alone));
                 break;
             }
             Err(other) => return other,
@@ -1960,6 +1955,33 @@ fn seam_that_does_not_fit(
     }
 }
 
+/// `p` as a seam is named by it in a refusal: `[x, y, z]`, each to a thousandth of a mm, without a
+/// minus sign on a coordinate that rounds to zero.
+fn seam_point(p: Vec3) -> String {
+    let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
+    format!("[{}, {}, {}]", mm(p.x), mm(p.y), mm(p.z))
+}
+
+/// A two-sided Surface Chamfer (`distance` along the reference surface, `distance2` or `angle` on
+/// the other) of the seams of `sewn` (each its edges' middles), refused where the reference
+/// surface would change partway along a seam. The reference is chosen at each edge (the face
+/// whose normal there points most upward, +Z, most downward with `flip`, as the chamfer builds
+/// it: [`kernel::sewn_seam_changing_chamfer_side`]); along a seam that crosses faces leaning in
+/// turn more and less than the other surface's, it would be one surface at some edges and the
+/// other at the rest, the two distances swapping sides partway along. Which way a sewn face
+/// points is the stitch's choice, so such a swap is no result to build: the seam is refused,
+/// naming it, and an equal bevel (`distance` alone) builds it.
+fn one_reference_along_each_seam(sewn: &kernel::Body, seams: &[Vec<Vec3>], flip: bool) -> Result<()> {
+    let Some(k) = kernel::sewn_seam_changing_chamfer_side(sewn, seams, flip)? else { return Ok(()) };
+    let at = seams.get(k).and_then(|seam| seam.first()).map(|p| seam_point(*p)).unwrap_or_default();
+    let way = if flip { "downward (-Z)" } else { "upward (+Z)" };
+    Err(DocError::Invalid(format!(
+        "Surface Chamfer: along the seam through {at} mm the reference surface (the one whose normal points most {way}, chosen at each \
+         edge of the seam) is one surface at some edges and the other at the rest, so the two distances would swap sides partway along \
+         the seam: give `distance` alone for an equal bevel, which builds it"
+    )))
+}
+
 /// Surface Fillet and Chamfer between a surface body (`sheet`) and a face of a solid body
 /// (`solid`, the face its point is on). The face is copied out of the solid, and the copy and the
 /// surface cut each other (each keeping the side its point is on), are sewn and every seam
@@ -1974,7 +1996,7 @@ fn round_to_solid_face(
     solid: &FaceAt,
     trim: FilletTrim,
     extend: bool,
-    round: &dyn Fn(&kernel::Body, &[Vec3]) -> Result<kernel::Body>,
+    round: SeamBlend<'_>,
 ) -> Result<()> {
     let i = st.bodies.iter().position(|x| x.name == sheet.body.0).ok_or_else(|| DocError::Unknown(format!("body `{}`", sheet.body)))?;
     let Some(sb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
@@ -1995,7 +2017,7 @@ fn round_to_solid_face(
     // stitch split it where the other's ends lie), where the round would have to end partway
     // along an edge; no seam at all is two that don't meet.
     let sewn = kernel::stitch(&[&ts.body, &tf.body], 0.0)?;
-    if seam_edges(&sewn).is_empty() || !kernel::sewn_along_whole_edges(&sewn)? {
+    if kernel::sewn_seams(&sewn)?.is_empty() || !kernel::sewn_along_whole_edges(&sewn)? {
         return Err(DocError::Invalid(format!(
             "Surface Fillet and Chamfer: `{}` doesn't meet the face of `{}` along whole edges: the surface must reach across the face \
              where they meet, each cut ending where the face's does (trim the surface to the face first; a surface narrower or wider than the face is not supported yet)",
@@ -2373,12 +2395,17 @@ mod tests {
         DocError::Kernel(kernel::KernelError::TooLarge(why.into()))
     }
 
-    /// A blend that fails as too large for the picks `refuse` says no to, naming its own largest
-    /// fit, and builds (the body back) otherwise.
-    fn blend_refusing(refuse: impl Fn(&[Vec3]) -> bool) -> impl Fn(&kernel::Body, &[Vec3]) -> Result<kernel::Body> {
-        move |body, picks| {
-            if refuse(picks) { Err(too_large("the radius is too large; the largest radius that fits is 9 mm")) } else { Ok(body.clone()) }
+    /// A blend that fails as too large for the picks `refuse` says no to (every seam's edges'
+    /// middles), naming its own largest fit, and builds (the body back) otherwise.
+    fn blend_refusing(refuse: impl Fn(&[Vec3]) -> bool) -> impl Fn(&kernel::Body, &[Vec<Vec3>]) -> Result<kernel::Body> {
+        move |body, seams| {
+            if refuse(&seams.concat()) { Err(too_large("the radius is too large; the largest radius that fits is 9 mm")) } else { Ok(body.clone()) }
         }
+    }
+
+    /// Each pick a seam of its own (one edge, by its middle).
+    fn one_edge_seams(picks: &[Vec3]) -> Vec<Vec<Vec3>> {
+        picks.iter().map(|p| vec![*p]).collect()
     }
 
     /// Several seams that don't blend together (#24347): the refusal names the first seam whose
@@ -2388,7 +2415,7 @@ mod tests {
     #[test]
     fn seams_that_do_not_blend_together_are_named() {
         let body = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
-        let picks = [Vec3::new(-4.0, 3.0, -0.0004), Vec3::new(4.0, 2.9996, 0.25)];
+        let picks = one_edge_seams(&[Vec3::new(-4.0, 3.0, -0.0004), Vec3::new(4.0, 2.9996, 0.25)]);
         let together = || too_large("the radius is too large; the largest radius that fits is 1.2 mm");
         let second = blend_refusing(|p| p.iter().any(|q| q.x > 0.0));
         let err = seam_that_does_not_fit(&body, &second, &picks, together());
@@ -2421,8 +2448,8 @@ mod tests {
         };
         assert!(does_not_fit(&wrapper()));
         let body = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
-        let picks = [Vec3::new(-4.0, 3.0, 0.0), Vec3::new(4.0, 3.0, 0.0)];
-        let fails = |b: &kernel::Body, p: &[Vec3]| if p.iter().any(|q| q.x > 0.0) { Err(wrapper()) } else { Ok(b.clone()) };
+        let picks = one_edge_seams(&[Vec3::new(-4.0, 3.0, 0.0), Vec3::new(4.0, 3.0, 0.0)]);
+        let fails = |b: &kernel::Body, p: &[Vec<Vec3>]| if p.iter().flatten().any(|q| q.x > 0.0) { Err(wrapper()) } else { Ok(b.clone()) };
         let err = seam_that_does_not_fit(&body, &fails, &picks, wrapper()).to_string();
         assert!(err.contains("the seam through [4, 3, 0] mm does not fit (SMLib fillet: operation: the blend failed (status 1001))"), "{err}");
         assert!(!does_not_fit(&DocError::Invalid("chamfer sizes must be positive".into())));
@@ -2451,13 +2478,13 @@ mod tests {
             coded(kernel::KernelError::Wrapper { call: "SMLib fillet: operation".into(), error, note: String::new() }, all.clone())
         };
         let body = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
-        let picks = [Vec3::new(-4.0, 3.0, 0.0), Vec3::new(4.0, 3.0, 0.0)];
+        let picks = one_edge_seams(&[Vec3::new(-4.0, 3.0, 0.0), Vec3::new(4.0, 3.0, 0.0)]);
         // The seam on the side `x > 0` says (the second, or the first) does not fit alone either,
         // with its own code; or every seam fits alone.
         let failing_where = |right: bool| {
             let alone = alone.clone();
-            move |b: &kernel::Body, p: &[Vec3]| {
-                if p.iter().any(|q| (q.x > 0.0) == right) {
+            move |b: &kernel::Body, p: &[Vec<Vec3>]| {
+                if p.iter().flatten().any(|q| (q.x > 0.0) == right) {
                     Err(coded(kernel::KernelError::TooLarge("the radius is too large; the largest radius that fits is 9 mm".into()), alone.clone()))
                 } else {
                     Ok(b.clone())
@@ -2465,10 +2492,10 @@ mod tests {
             }
         };
         let (second, first) = (failing_where(true), failing_where(false));
-        let each_alone = |b: &kernel::Body, _: &[Vec3]| Ok(b.clone());
+        let each_alone = |b: &kernel::Body, _: &[Vec<Vec3>]| Ok(b.clone());
         for together in [&refused as &dyn Fn() -> DocError, &wrapper] {
             for (round, says) in [
-                (&second as &dyn Fn(&kernel::Body, &[Vec3]) -> Result<kernel::Body>, "the seam through [4, 3, 0] mm"),
+                (&second as SeamBlend<'_>, "the seam through [4, 3, 0] mm"),
                 (&first, "the seam through [-4, 3, 0] mm"),
                 (&each_alone, "each builds alone"),
             ] {
@@ -2483,7 +2510,7 @@ mod tests {
         let err = seam_that_does_not_fit(&body, &second, &picks, uncoded());
         assert_eq!(code_of(&err), None, "{err}");
         // A blend tried alone that is refused for its input, not its size: returned with its code.
-        let bad = |b: &kernel::Body, p: &[Vec3]| {
+        let bad = |b: &kernel::Body, p: &[Vec<Vec3>]| {
             if p.len() == 1 { Err(coded(kernel::KernelError::Invalid("bad input".into()), other.clone())) } else { Ok(b.clone()) }
         };
         let err = seam_that_does_not_fit(&body, &bad, &picks, refused());
@@ -2503,7 +2530,7 @@ mod tests {
     /// A seam's blend tried alone that fails in the kernel after the blend of all the seams, as
     /// that one did (the same fillet again): its failure, an error of its own, replaces the
     /// kernel's record of the first.
-    fn fails_again(b: &kernel::Body, _: &[Vec3]) -> Result<kernel::Body> {
+    fn fails_again(b: &kernel::Body, _: &[Vec<Vec3>]) -> Result<kernel::Body> {
         Ok(kernel::fillet(b, &thin_wall().1, 1.5)?)
     }
 
@@ -2519,7 +2546,7 @@ mod tests {
         let together = kernel::fillet(&body, &picks, 1.5).unwrap_err();
         let all = kernel::failure::last().expect("the fillet of both edges records its code");
         assert_eq!(kernel::failure::code_for(&together), Some(all.clone()), "{together:?}");
-        let err = seam_that_does_not_fit(&body, &fails_again, &picks, DocError::Kernel(together));
+        let err = seam_that_does_not_fit(&body, &fails_again, &one_edge_seams(&picks), DocError::Kernel(together));
         assert!(err.to_string().contains("the seam through [15, 0, 10] mm does not fit"), "{err}");
         assert_eq!(super::super::feature_failure_code(&err), Some(all), "{err}");
         kernel::failure::clear();
@@ -2532,7 +2559,7 @@ mod tests {
         kernel::failure::clear();
         let (body, picks) = thin_wall();
         let uncoded = DocError::Kernel(kernel::KernelError::TooLarge("the rounds don't fit together".into()));
-        let err = seam_that_does_not_fit(&body, &fails_again, &picks, uncoded);
+        let err = seam_that_does_not_fit(&body, &fails_again, &one_edge_seams(&picks), uncoded);
         assert!(err.to_string().contains("the seam through [15, 0, 10] mm does not fit"), "{err}");
         assert_eq!(super::super::feature_failure_code(&err), None, "{err}");
         kernel::failure::clear();

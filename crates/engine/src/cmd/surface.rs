@@ -165,13 +165,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_fillet")
         .contract(&SURFACE_FILLET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of one face, or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, named in the order of the rounds' face names (each round's first by name), which follow the design's history, not the seams' order: tell the bodies apart by where they lie, not by their names' order; rounds that run into each other, as a closed seam's halves, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each kept piece must be one face (a surface cut into several pieces is refused with first or none, and with a solid under any trim). Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit"),
+        .params("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of any number of faces (the seam runs across them, one round face per stretch of it between one face of each; a surface's own edges are not rounded, and where the seam turns at a sharp edge of one surface the rounds meet in a mitre that carries that edge on), or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, named in the order of the rounds' face names (each round's first by name), which follow the design's history, not the seams' order: tell the bodies apart by where they lie, not by their names' order; rounds that run into each other, as a closed seam's halves or a seam's rounds across several faces, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each surface must be kept in one piece (a surface cut into several pieces is refused with first or none, and with a solid under any trim); a surface that ends inside the other without cutting it through is refused. Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit"),
     CommandSpec::new("surface.chamfer", "Surface Chamfer", crate::checked!("surface.chamfer", surface_chamfer)).begins_edit()
         .at("SURFACE", "MODIFY")
         .icon("surface_fillet")
         .contract(&SURFACE_CHAMFER_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("a, b: {body, point} (two bodies, in either order, a point [x,y,z] mm on each face: each a surface body of one face, or one of them a solid body, whose face at the point the bevel runs on, as surface.fillet; not both solids; the points pick the side of the other surface or face that is kept; a point the bevel would cut away is refused); distance: expr (length > 0; alone: how far back along each surface the bevel reaches; with distance2 or angle: along the reference surface); distance2?: expr (length > 0: how far back along the other surface, not the reference) or angle?: expr (strictly between 0 and 180 deg: the angle the bevel makes with the reference surface), not both; flip?: bool (default false: the reference surface is the face whose normal at the middle of the seam points most upward, +Z, whichever of a and b it is, chosen at each seam on its own where there are several, so it may be a at one and b at another; true: the one pointing most downward, -Z; no effect with distance alone); trim?: both|first|none (as surface.fillet: both: each surface is cut back and sewn to the bevel, one body under a's name; first: only a, whatever flip says; none: the bevel alone as a new surface body; with a solid, both and first alike cut back only the surface, and the solid is never changed); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own bevel under the same trim (none: one new body per bevel, as surface.fillet); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each kept piece must be one face, as surface.fillet. One undo step; nothing is made if they don't meet, or the bevel does not fit"),
+        .params("a, b: {body, point} (two bodies, in either order, a point [x,y,z] mm on each face: each a surface body of any number of faces, or one of them a solid body, whose face at the point the bevel runs on, as surface.fillet; not both solids; the points pick the side of the other surface or face that is kept; a point the bevel would cut away is refused); distance: expr (length > 0; alone: how far back along each surface the bevel reaches; with distance2 or angle: along the reference surface); distance2?: expr (length > 0: how far back along the other surface, not the reference) or angle?: expr (strictly between 0 and 180 deg: the angle the bevel makes with the reference surface), not both; flip?: bool (default false: the reference surface is the face whose normal at the middle of the seam points most upward, +Z, whichever of a and b it is, chosen at each seam on its own where there are several, so it may be a at one and b at another; a seam across several faces whose edges would not all choose the same surface is refused (distance alone builds it); a surface's normal points the way it was made or sewn; true: the one pointing most downward, -Z; no effect with distance alone); trim?: both|first|none (as surface.fillet: both: each surface is cut back and sewn to the bevel, one body under a's name; first: only a, whatever flip says; none: the bevel alone as a new surface body; with a solid, both and first alike cut back only the surface, and the solid is never changed); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own bevel under the same trim (none: one new body per bevel, as surface.fillet); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each surface must be kept in one piece, as surface.fillet. One undo step; nothing is made if they don't meet, or the bevel does not fit"),
 ];
 
 fn patch(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1535,28 +1535,308 @@ mod tests {
         assert!((area(&cold, "A") - got).abs() < 1e-6);
     }
 
-    /// Surface Fillet and Chamfer still take surfaces of one face: the seams they round are every
-    /// edge two faces of the sewn body share, which would take in a sheet's own joins. A sheet
-    /// stitched from two patches is refused as not supported yet, before anything is cut.
+    /// Surface Fillet and Chamfer of a surface of two faces (#32028): A is two coplanar patches
+    /// (x -10..0 and 0..10, y -10..10) stitched into one sheet, B the crossing sheet of
+    /// `surface_fillet_rounds_the_seam_of_two_crossing_sheets`. The seam (y = 0) runs across both
+    /// of A's faces, so it is two edges, rounded each with its own face of the one quarter
+    /// cylinder (radius 2, 20 long), A's own edge between its patches not rounded: the same 320 +
+    /// 20 pi as one face of A gives, in one shell. The chamfer's bevel is 2 sqrt 2 wide.
     #[test]
-    fn surface_fillet_refuses_a_sheet_of_two_faces() {
-        let mut s = Session::default();
-        sheet(&mut s, "XY", "A", [-10.0, -10.0], [0.0, 10.0]);
-        sheet(&mut s, "XY", "A2", [0.0, -10.0], [10.0, 10.0]);
-        run(&mut s, "surface.stitch", json!({"bodies": ["A", "A2"], "allow_open": true}));
-        sheet(&mut s, "XZ", "B", [-10.0, -10.0], [10.0, 10.0]);
-        for (command, size) in [("surface.fillet", "radius"), ("surface.chamfer", "distance")] {
+    fn surface_fillet_rounds_across_a_sheet_of_two_coplanar_faces() {
+        // Flush faces on one surface are joined into one: 3 faces with the fillet, 4 with the chamfer.
+        for (command, size, blend, faces) in
+            [("surface.fillet", "radius", std::f64::consts::FRAC_PI_2 * 2.0 * 20.0, 3), ("surface.chamfer", "distance", 2.0 * 2f64.sqrt() * 20.0, 4)]
+        {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "A", [-10.0, -10.0], [0.0, 10.0]);
+            sheet(&mut s, "XY", "A2", [0.0, -10.0], [10.0, 10.0]);
+            run(&mut s, "surface.stitch", json!({"bodies": ["A", "A2"], "allow_open": true}));
+            sheet(&mut s, "XZ", "B", [-10.0, -10.0], [10.0, 10.0]);
             let mut p = json!({"a": {"body": "A", "point": [5, 5, 0]}, "b": {"body": "B", "point": [5, 0, 5]}});
             p[size] = json!(2);
-            let e = s.execute(command, &p).unwrap_err().to_string();
-            assert!(
-                e.ends_with(
-                    "not supported yet: Surface Fillet and Chamfer of a surface of more than one face (`A` has 2): pick two surfaces of one face each"
-                ),
-                "{command}: {e}"
-            );
+            run(&mut s, command, p);
+            let st = s.world_state().unwrap();
+            let a = &st.body("A").unwrap().body;
+            assert!(st.body("B").is_none(), "{command}");
+            assert!(a.is_surface() && a.face_count() == faces && a.shell_count() == 1, "{command}: {} faces", a.face_count());
+            let want = 320.0 + blend;
+            assert!((area(&s, "A") - want).abs() < 1e-3 * want, "{command}: {} vs {want}", area(&s, "A"));
         }
-        assert!((area(&s, "A") - 400.0).abs() < 1e-9 && (area(&s, "B") - 400.0).abs() < 1e-9);
+    }
+
+    /// A wall standing on the XY plane: the straight lines through `points` in turn, extruded
+    /// up `height` from z = `z0`, one face per line (one surface body of several faces).
+    fn polyline_wall(s: &mut Session, name: &str, points: &[[f64; 2]], z0: f64, height: f64) {
+        let sk = format!("{name} sketch");
+        run(s, "sketch.create", json!({"plane": "XY", "name": sk}));
+        let mut ids = Vec::new();
+        for (k, pair) in points.windows(2).enumerate() {
+            let id = format!("l{k}");
+            run(s, "sketch.line", json!({"points": pair, "ids": [id]}));
+            ids.push(id);
+        }
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": sk, "curves": ids, "distance": height, "start_offset": z0, "body_name": name}));
+    }
+
+    /// The issue's L (#32028): a wall of two faces, (0, 0) to (20, 0) to (20, 20), 10 high,
+    /// standing on a floor at z = 0 (x 0..30, y -5..20) that ends where the L's legs end, so each
+    /// cuts the other through.
+    fn l_on_a_floor() -> Session {
+        let mut s = Session::default();
+        polyline_wall(&mut s, "L", &[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0]], 0.0, 10.0);
+        sheet(&mut s, "XY", "Floor", [0.0, -5.0], [30.0, 20.0]);
+        s
+    }
+
+    /// The body `name` is one surface of `faces` faces in one shell, `want` in area.
+    fn one_surface(s: &Session, name: &str, faces: usize, want: f64, case: &str) {
+        let st = s.world_state().unwrap();
+        let b = &st.body(name).unwrap().body;
+        assert!(b.is_surface() && b.shell_count() == 1, "{case}: {name} is not one surface");
+        assert_eq!(b.face_count(), faces, "{case}: {name}");
+        let got = area(s, name);
+        assert!((got - want).abs() < 1e-5 * want.max(1.0), "{case}: {name} {got} vs {want}");
+    }
+
+    /// Surface Fillet of the L on its floor (#32028), radius 2. The seam is the L's two legs at
+    /// z = 0, one seam of two edges, rounded each by a quarter cylinder; at the L's corner the
+    /// two rounds meet in a 45 degree mitre, which carries the L's own (sharp) edge on through
+    /// them: it is not rounded. Kept inside the L (the floor at x < 20, y > 0), the round on the
+    /// leg y = 0 is (x, 2 - 2 sin t, 2 - 2 cos t), t 0..pi/2, for x up to the mitre x + y = 20, so
+    /// 18 + 2 sin t long: 2 (18 pi/2 + 2) = 18 pi + 4, and the other leg's alike; the walls are
+    /// kept above z = 2 (2 x 20 x 8) and the floor is 20 x 20 less the strips the rounds stand on,
+    /// each the integral of 20 - y over y 0..2, 38 (324). Kept outside (x > 20 or y < 0), the mitre
+    /// is the same plane, x = 20 + |y| below the leg, and each round 22 - 2 sin t long: 2 (11 pi - 2) each, 44 pi - 8 together; the
+    /// floor keeps 30 x 25 less the L's 20 x 20 square and two strips of 42, 266. With `first` the L is cut
+    /// back and sewn to the rounds and the floor is whole (30 x 25); with `none` both are whole
+    /// and the two rounds are one new body (they meet in the mitre).
+    #[test]
+    fn surface_fillet_rounds_an_l_on_a_floor() {
+        let pi = std::f64::consts::PI;
+        let inside = 2.0 * (18.0 * pi + 4.0);
+        let outside = 44.0 * pi - 8.0;
+        for (floor_at, rounds, floor) in [([10, 10, 0], inside, 324.0), ([25, -3, 0], outside, 266.0)] {
+            let mut s = l_on_a_floor();
+            run(&mut s, "surface.fillet", json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": floor_at}, "radius": 2}));
+            assert!(s.world_state().unwrap().body("Floor").is_none());
+            one_surface(&s, "L", 5, 320.0 + floor + rounds, &format!("both, floor at {floor_at:?}"));
+            assert!(made_beside(&s, &["L"]).is_empty());
+        }
+        let first = |trim: &str| {
+            let mut s = l_on_a_floor();
+            let p = json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [10, 10, 0]}, "radius": 2, "trim": trim});
+            run(&mut s, "surface.fillet", p);
+            s
+        };
+        let s = first("first");
+        one_surface(&s, "L", 4, 320.0 + inside, "first");
+        one_surface(&s, "Floor", 1, 750.0, "first");
+        let s = first("none");
+        one_surface(&s, "L", 2, 400.0, "none");
+        one_surface(&s, "Floor", 1, 750.0, "none");
+        let made = made_beside(&s, &["L", "Floor"]);
+        assert_eq!(made.len(), 1, "{made:?}");
+        one_surface(&s, &made[0], 2, inside, "none");
+        // Undo brings both back whole; a cold reopen rebuilds the round.
+        let mut s = l_on_a_floor();
+        run(&mut s, "surface.fillet", json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [10, 10, 0]}, "radius": 2}));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        one_surface(&cold, "L", 5, 644.0 + inside, "reopened");
+        run(&mut s, "edit.undo", json!({}));
+        one_surface(&s, "L", 2, 400.0, "undone");
+        one_surface(&s, "Floor", 1, 750.0, "undone");
+    }
+
+    /// The bodies beside `kept`, by name.
+    fn made_beside(s: &Session, kept: &[&str]) -> Vec<String> {
+        s.world_state().unwrap().bodies.iter().filter(|b| !kept.contains(&b.name.as_str())).map(|b| b.name.clone()).collect()
+    }
+
+    /// A seam that runs on smoothly across a surface's faces (#32028): a wall of a line (0, 0) to
+    /// (20, 0), a quarter circle of radius 10 round (20, 10) and a line (30, 10) to (30, 20), on a
+    /// floor (x 0..40, y -5..20) kept inside. The rounds (radius 2) are two quarter cylinders, 20
+    /// and 10 long (20 pi and 10 pi), and between them a quarter torus round the arc's axis, its
+    /// tube's centre 8 from it: the points 8 + 2 sin t from the axis (t 0..pi/2) through a quarter
+    /// turn, (pi/2) 2 (8 pi/2 + 2) = 4 pi^2 + 2 pi; they run on into each other, no mitre. The
+    /// walls keep z 2..10: 8 (20 + 5 pi + 10). The floor is the region inside the wall less the
+    /// 2 mm strip along it.
+    #[test]
+    fn surface_fillet_runs_on_across_smooth_edges_of_a_surface() {
+        let pi = std::f64::consts::PI;
+        let mut s = Session::default();
+        let sk = "L sketch";
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": sk}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["a"]}));
+        let h = 5.0 * 2f64.sqrt();
+        let arc =
+            run(&mut s, "sketch.arc.three_point", json!({"start": [20, 0], "end": [30, 10], "through": [20.0 + h, 10.0 - h]}))["created"]["curves"]
+                [0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run(&mut s, "sketch.line", json!({"points": [[30, 10], [30, 20]], "ids": ["c"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": sk, "curves": ["a", arc, "c"], "distance": 10, "body_name": "L"}));
+        sheet(&mut s, "XY", "Floor", [0.0, -5.0], [40.0, 20.0]);
+        run(&mut s, "surface.fillet", json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [10, 10, 0]}, "radius": 2}));
+        let rounds = 20.0 * pi + (4.0 * pi * pi + 2.0 * pi) + 10.0 * pi;
+        let walls = 8.0 * (20.0 + 5.0 * pi + 10.0);
+        // The floor inside: the 30 x 20 rectangle (x 0..30, y 0..20) less the quarter disc
+        // outside the arc (its corner square less the quarter circle, 100 - 25 pi), less the strip
+        // the rounds stand on: 2 wide along the lines (20 and 10 long) and along the arc (radius
+        // 10 down to 8: (pi/4)(100 - 64)).
+        let floor = 600.0 - (100.0 - 25.0 * pi) - 2.0 * 20.0 - 2.0 * 10.0 - (pi / 4.0) * 36.0;
+        one_surface(&s, "L", 7, walls + floor + rounds, "smooth chain");
+    }
+
+    /// A closed seam across a surface's faces (#32028): a square tube (0, 0)..(20, 20), 10 high,
+    /// on a floor (x, y -10..30). Kept inside, four rounds of radius 2 meet in mitres at the four
+    /// corners, each (as the L's inside round, now with a mitre at both ends) 16 + 4 sin t long:
+    /// 2 (8 pi + 4), 4 (16 pi + 8) in all; the walls keep z 2..10 (4 x 160) and the floor
+    /// 16 x 16. Kept outside, each opens out to both mitres, 24 - 4 sin t long: 2 (12 pi - 4),
+    /// 96 pi - 32 in all; the floor keeps 40 x 40 less the 24 x 24 inside the rounds.
+    #[test]
+    fn surface_fillet_rounds_a_closed_seam_across_a_surfaces_faces() {
+        let pi = std::f64::consts::PI;
+        let square = [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0], [0.0, 0.0]];
+        for (floor_at, rounds, floor) in [([10, 10, 0], 4.0 * (16.0 * pi + 8.0), 256.0), ([-5, -5, 0], 96.0 * pi - 32.0, 1600.0 - 576.0)] {
+            let mut s = Session::default();
+            polyline_wall(&mut s, "T", &square, 0.0, 10.0);
+            sheet(&mut s, "XY", "Floor", [-10.0, -10.0], [30.0, 30.0]);
+            run(&mut s, "surface.fillet", json!({"a": {"body": "T", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": floor_at}, "radius": 2}));
+            let st = s.world_state().unwrap();
+            let t = &st.body("T").unwrap().body;
+            assert!(t.is_surface() && t.face_count() == 9 && t.shell_count() == 1, "{floor_at:?}: {} faces", t.face_count());
+            let want = 640.0 + floor + rounds;
+            assert!((area(&s, "T") - want).abs() < 1e-2, "{floor_at:?}: {} vs {want}", area(&s, "T"));
+        }
+    }
+
+    /// Surface Chamfer of the L on its floor (#32028), distance 2: each bevel is 2 sqrt 2 wide,
+    /// 20 long at the wall and 18 at the floor (the mitre), 38 sqrt 2, so 76 sqrt 2 both, with the
+    /// flats of the fillet (644). With `distance2` 1 the reference surface (the one whose normal points
+    /// most up) is the same at both edges of the seam: here the L, whose normal is level, as the
+    /// floor's points down once it is sewn to the L (the stitch's choice): 2 along the walls, 1
+    /// along the floor, so the walls keep 2 x 160, the floor 19 x 19 and the bevels, sqrt 5 wide,
+    /// 20 and 19 long, 39 sqrt 5 together.
+    #[test]
+    fn surface_chamfer_bevels_an_l_on_a_floor() {
+        let mut s = l_on_a_floor();
+        let at = json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [10, 10, 0]}, "distance": 2});
+        run(&mut s, "surface.chamfer", at.clone());
+        one_surface(&s, "L", 5, 644.0 + 76.0 * 2f64.sqrt(), "equal");
+        let mut s = l_on_a_floor();
+        let mut two = at;
+        two["distance2"] = json!(1);
+        run(&mut s, "surface.chamfer", two);
+        // Were the floor sewn pointing up, it would be the reference: 1 along the walls (2 x 180),
+        // 2 along the floor (18 x 18) and bevels 20 and 18 long, 38 sqrt 5 both.
+        one_surface(&s, "L", 5, 320.0 + 361.0 + 39.0 * 5f64.sqrt(), "two distances");
+    }
+
+    /// A two-sided Surface Chamfer whose reference surface would change partway along a seam is
+    /// refused, naming the seam (#32028). A is a fold of two faces, the lines (y, z) (0, 0) to
+    /// (10, 10) to (0, 20) drawn on the YZ plane and run out along x (-10..10): its faces lean
+    /// one up and one down. B is the sheet x = 0 (y -10..15, z 0..20), whose normal is level, so
+    /// along the seam (A's fold drawn on B) the face pointing most up is A's at one edge and B at
+    /// the other: the distances would swap sides at the fold. An equal bevel builds it.
+    #[test]
+    fn surface_chamfer_refuses_a_reference_that_changes_along_a_seam() {
+        let fold = || {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "A sketch"}));
+            // YZ sketches have u along Y and v along Z.
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 10]], "ids": ["l0"]}));
+            run(&mut s, "sketch.line", json!({"points": [[10, 10], [0, 20]], "ids": ["l1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "surface.extrude",
+                json!({"sketch": "A sketch", "curves": ["l0", "l1"], "distance": 20, "direction": "symmetric", "body_name": "A"}),
+            );
+            sheet(&mut s, "YZ", "B", [-10.0, 0.0], [15.0, 20.0]);
+            s
+        };
+        let faces = json!({"a": {"body": "A", "point": [5, 5, 5]}, "b": {"body": "B", "point": [0, -5, 10]}, "distance": 1});
+        for (extra, value) in [("distance2", json!(2)), ("angle", json!("30 deg"))] {
+            for flip in [false, true] {
+                let mut s = fold();
+                let before = s.doc.features.len();
+                let mut p = faces.clone();
+                p[extra] = value.clone();
+                p["flip"] = json!(flip);
+                let err = s.execute("surface.chamfer", &p).expect_err(extra).to_string();
+                assert!(err.contains("the seam through [0, 5, 5] mm") || err.contains("the seam through [0, 5, 15] mm"), "{extra} {flip}: {err}");
+                assert!(err.contains("give `distance` alone"), "{extra} {flip}: {err}");
+                assert_eq!(s.doc.features.len(), before);
+                assert!(s.world_state().unwrap().body("B").is_some());
+            }
+        }
+        let mut s = fold();
+        run(&mut s, "surface.chamfer", faces);
+        let st = s.world_state().unwrap();
+        let a = &st.body("A").unwrap().body;
+        assert!(a.is_surface() && a.face_count() == 5 && a.shell_count() == 1, "{} faces", a.face_count());
+    }
+
+    /// A two-sided Surface Chamfer of a closed seam between one face of each surface builds as it
+    /// did before surfaces of several faces were taken (#32028): a tube (radius 5, round the x
+    /// axis, x -8..8) and a disc of radius 5 at x = 0 drawn as two half circles (one face, its
+    /// edge in two), so the seam is two edges, whose normals lean up on the tube at one and down
+    /// at the other. The chamfer keeps one reference along the smooth seam: the tube, so 1 along
+    /// it and 2 along the disc: the tube kept at x 1..8 (70 pi), the disc of radius 3 (9 pi) and a
+    /// cone between radius 5 at x = 1 and 3 at x = 0, sqrt 5 slant (8 pi sqrt 5); with `flip` the
+    /// disc: 60 pi + 16 pi + 9 pi sqrt 5. As 0.64.0 builds them (304.3843 and 301.9844).
+    #[test]
+    fn surface_chamfer_of_a_closed_seam_between_one_face_each_keeps_its_result() {
+        let pi = std::f64::consts::PI;
+        let sqrt5 = 5f64.sqrt();
+        for (flip, want) in [(false, 79.0 * pi + 8.0 * pi * sqrt5), (true, 76.0 * pi + 9.0 * pi * sqrt5)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Tube sketch"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Tube sketch", "distance": 16, "direction": "symmetric", "body_name": "Tube"}));
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Disc sketch"}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [5, 0], "end": [-5, 0], "through": [0, 5]}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [-5, 0], "end": [5, 0], "through": [0, -5]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "Disc sketch", "body_name": "P"}));
+            let p = json!({"a": {"body": "Tube", "point": [5, 0, 5]}, "b": {"body": "P", "point": [0, 0, 0]}, "distance": 1, "distance2": 2, "flip": flip});
+            run(&mut s, "surface.chamfer", p);
+            one_surface(&s, "Tube", 4, want, &format!("flip {flip}"));
+        }
+    }
+
+    /// The L of `l_on_a_floor` standing on a solid's top face instead (#32028): a box x 0..30,
+    /// y -5..20, z -10..0, the L from z = -5 up to 10, its legs ending on the face's edges.
+    /// Rounded (radius 2) inside, the L keeps its walls above z = 2 and is sewn to the rounds
+    /// (320 + 2 (18 pi + 4)), and the box is as it was.
+    #[test]
+    fn surface_fillet_rounds_a_surface_of_several_faces_on_a_solid_face() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 30, "width": 25, "height": 10, "corner": [0, -5, -10], "body_name": "Box"}));
+        polyline_wall(&mut s, "L", &[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0]], -5.0, 15.0);
+        run(&mut s, "surface.fillet", json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Box", "point": [10, 10, 0]}, "radius": 2}));
+        let pi = std::f64::consts::PI;
+        one_surface(&s, "L", 4, 320.0 + 2.0 * (18.0 * pi + 4.0), "on a solid");
+        assert!((volume(&s, "Box") - 7500.0).abs() < 1e-9);
+    }
+
+    /// The issue's own repro (#32028) puts the L on a floor larger than it (x and y -5..30): the
+    /// L's legs end inside the floor without cutting it through, which the trim refuses before
+    /// any round, as it does for a wall of one face; the floor and the L are as they were.
+    #[test]
+    fn surface_fillet_refuses_an_l_ending_inside_a_larger_floor() {
+        let mut s = Session::default();
+        polyline_wall(&mut s, "L", &[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0]], 0.0, 10.0);
+        sheet(&mut s, "XY", "Floor", [-5.0, -5.0], [30.0, 30.0]);
+        let p = json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [10, 10, 0]}, "radius": 2});
+        let err = s.execute("surface.fillet", &p).expect_err("inside").to_string();
+        assert!(!err.contains("more than one face"), "{err}");
+        one_surface(&s, "L", 2, 400.0, "refused");
+        one_surface(&s, "Floor", 1, 1225.0, "refused");
     }
 
     /// Surface Fillet's `trim`: `first` cuts back and sews only the first surface, `none` leaves
