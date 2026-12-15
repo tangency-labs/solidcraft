@@ -1,1 +1,0 @@
-offset: Surface Extend up to a body smaller than the extension builds where the whole extension folds: the longest shortened extension is stopped by the faces it meets first, instead of being refused (CodeRabbit on #31359)

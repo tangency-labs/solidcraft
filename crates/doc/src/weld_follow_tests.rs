@@ -766,6 +766,39 @@ fn a_built_weld_s_beads_are_bodies_of_the_final_state() {
 }
 
 #[test]
+fn a_hole_notice_names_the_part_by_its_name_after_a_rename() {
+    // #24180 W19 item 2: a hole through the plate under the fillet's toe (x from -4 to -2, the toe
+    // at -5); renamed, the plate keeps its geometry and the model follows the rename without
+    // evaluating, and the weld's notice names the plate by its new name, not the old
+    let hole = json!({"id": 3, "name": "Hole", "type": "box", "corner": [-4.0, -5.0, -1.0],
+        "length": "2", "width": "10", "height": "10", "operation": "cut"});
+    let features = vec![boxed(1, [-30.0, -20.0, 0.0], [60.0, 40.0, 8.0]), hole, boxed(2, [0.0, -20.0, 8.0], [8.0, 40.0, 32.0])];
+    let mut doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), ..crate::Document::default() };
+    doc = crate::format::read(&doc.to_json()).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let st = model.state();
+    let old = part(&st, 1).name.clone();
+    doc.welds = vec![WeldRecord { id: 7, number: 1, label: None, settings: fillet(&st, 0.0), symbol: None, symbol_place: None }];
+    model.lay_weld_beads(&doc);
+    let part_named = |model: &Model| -> Option<String> {
+        let notices = model.weld_notices(7)?;
+        let told = notices.iter().filter_map(crate::weld_build::WeldNotice::told).find(|t| t.code == "hole_under_toe")?;
+        told.words.iter().find(|(n, _)| *n == "part").map(|(_, w)| w.clone())
+    };
+    assert_eq!(part_named(&model), Some(old.clone()));
+    let mut renamed = doc.clone();
+    renamed.feature_mut(1).unwrap().body_names = vec!["Plate".into()];
+    for pick in renamed.welds[0].settings.picks.values_mut().flatten() {
+        if pick.body.as_deref() == Some(old.as_str()) {
+            pick.body = Some("Plate".into());
+        }
+    }
+    assert!(model.rename_body(&renamed, &old, "Plate"), "followed without evaluating");
+    assert_eq!(part_named(&model), Some("Plate".to_owned()));
+}
+
+#[test]
 fn a_built_weld_s_notices_are_kept_with_its_beads() {
     // #24180 W19: a slot through the plate under the web's foot (y from -5 to 5) splits the
     // fillet's joint; the evaluation keeps the weld's notices with its beads, so the panel reads

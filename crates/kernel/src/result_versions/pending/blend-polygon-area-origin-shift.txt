@@ -1,1 +1,0 @@
-blend: planar face loop areas are shifted to the loop's first vertex before taking cross products, avoiding orientation flips on tiny planar loops far from the origin (#31749)

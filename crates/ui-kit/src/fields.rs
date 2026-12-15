@@ -2292,7 +2292,10 @@ pub fn expandable_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hin
     let mut open = focused && ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
     let width = dimension(ui.available_width());
     let anchor = egui::Rect::from_min_size(ui.cursor().min, vec2(width, height));
-    if open && !ui.is_rect_visible(anchor) {
+    // A pass being thrown away (a form's label column grew, #32529) shows nothing, so nothing
+    // in it is visible: that is no scroll out of view, and the editor stays open for the rerun.
+    let discarding = ui.ctx().will_discard();
+    if open && !discarding && !ui.is_rect_visible(anchor) {
         ui.memory_mut(|m| m.surrender_focus(id));
         open = false;
     }
@@ -2376,7 +2379,7 @@ pub fn expandable_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hin
         }
         solidcraft_ui_registry::publish_target(&format!("{handle}:popup"), response.rect.intersect(shown.response.rect));
         open = opening || ctx.memory(|m| m.has_focus(id));
-    } else {
+    } else if !(open && discarding) {
         open = opening;
     }
     ui.data_mut(|d| d.insert_temp(open_id, open));

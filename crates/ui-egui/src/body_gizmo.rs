@@ -502,6 +502,22 @@ mod tests {
     fn hovering_a_face_highlights_it_and_a_click_looks_straight_at_it() {
         let mut h = boxed();
         custom(&mut h);
+        check_face_clicks(&mut h);
+    }
+
+    #[test]
+    fn forms_viewport_navigator_looks_straight_at_box_faces() {
+        let mut h = boxed();
+        h.app.home.open = false;
+        h.app.ui.layout = crate::ui_kit::LayoutMode::Floating;
+        custom(&mut h);
+        assert!(!h.app.shell.cards.is_empty());
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
+        h.frames(3);
+        check_face_clicks(&mut h);
+    }
+
+    fn check_face_clicks(h: &mut crate::scenario::Harness) {
         let design = h.app.session.doc.to_json();
         let mut seen = 0;
         for face in 0..6_u32 {
@@ -512,7 +528,7 @@ mod tests {
             assert_eq!(crate::scenario::count_of("axis_view_highlights"), Some(1.0));
             assert_eq!(crate::scenario::count_of("body_gizmo:hovered"), Some(f64::from(face)));
             h.call("ui.click", json!({"x": p.x, "y": p.y}));
-            let (_, n) = crate::dialogs::planar_face(&h.app.session, &body_name(&h), face as usize).expect("box faces are planar");
+            let (_, n) = crate::dialogs::planar_face(&h.app.session, &body_name(h), face as usize).expect("box faces are planar");
             let back = h.app.cam.back();
             assert!(back.dist(n) < 1e-6, "face {face}: the view looks along its normal {n:?}, not {back:?}");
         }

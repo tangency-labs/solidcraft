@@ -4800,6 +4800,67 @@ fn full_turn_revolve_of_circle_about_normal_axis_is_refused() {
 }
 
 #[test]
+fn partial_revolve_closes_a_spline_at_the_axis() {
+    rig_fixes();
+    for (gap, angle) in [
+        (0.0, 1.2),
+        (1e-9, 1.2),
+        (1e-6, 40_f64.to_radians()),
+        (1e-9, TAU),
+    ] {
+        let profile = [
+            Curve::Nurbs {
+                degree: 3,
+                points: vec![
+                    [gap, 0.0, 8.0, 1.0],
+                    [3.0, 0.0, 9.0, 1.0],
+                    [6.0, 0.0, 9.0, 1.0],
+                    [9.0, 0.0, 8.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            },
+            line([9.0, 0.0, 8.0], [9.0, 0.0, 0.0]),
+            line([9.0, 0.0, 0.0], [0.0; 3]),
+            line([0.0; 3], [gap, 0.0, 8.0]),
+        ];
+        let body = revolve(&profile, [0.0; 3], Z, angle, true).unwrap();
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "gap {gap}, angle {angle}: {check}");
+        assert!(body.is_manifold_solid().unwrap());
+        // After closing the gap, r = 9t and z = 8 + 3t(1-t). Integrate angle * r * z dr.
+        let expected = angle * 81.0 * 4.25;
+        let volume = body.volume(1e-9).unwrap();
+        assert!(rel(volume, expected) < 1e-9, "{volume} != {expected}");
+    }
+}
+
+#[test]
+fn partial_revolve_closes_both_ends_of_a_bowed_spline() {
+    rig_fixes();
+    let gap = 1e-9;
+    let profile = [
+        Curve::Nurbs {
+            degree: 2,
+            points: vec![
+                [gap, 0.0, 0.0, 1.0],
+                [6.0, 0.0, 4.0, 1.0],
+                [gap, 0.0, 8.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        },
+        line([gap, 0.0, 8.0], [gap, 0.0, 0.0]),
+    ];
+    let angle = 1.2;
+    let body = revolve(&profile, [0.0; 3], Z, angle, true).unwrap();
+    let check = body.check(CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check}");
+    // r = 12t(1-t), z = 8t. The integral of t²(1-t)² on [0, 1] is 1/30.
+    let expected = 0.5 * angle * 144.0 * 8.0 / 30.0;
+    let volume = body.volume(1e-9).unwrap();
+    assert!(rel(volume, expected) < 1e-9, "{volume} != {expected}");
+}
+
+#[test]
 fn revolve_near_axis_profile_stays_valid_solid() {
     use solidcore_ops::session;
 
@@ -5163,6 +5224,32 @@ fn open_arc_and_circle_extrude_walls_follow_tangent_cross_sweep_direction() {
     }
 }
 
+/// #31048: the calls of the issue reach ops with the kernel's refusal still on them, so each is
+/// refused by name and not as a bare status.
+#[test]
+fn a_capped_turn_about_an_axis_square_to_its_profile_is_refused_by_name() {
+    rig_fixes();
+    let disc = vec![circle(
+        [5.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        1.0,
+    )];
+    for angle in [FRAC_PI_2, TAU] {
+        let e = revolve(&disc, [0.0; 3], [0.0, 0.0, 1.0], angle, true).unwrap_err();
+        assert_eq!(e, Error::AxisNormalToProfile, "angle {angle}");
+    }
+}
+
+#[test]
+fn a_loft_from_a_holed_section_to_a_plain_one_is_refused_by_name() {
+    rig_fixes();
+    let mut holed = square(-5.0, -5.0, 10.0, 0.0);
+    holed.push(circle([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], 2.0));
+    let e = loft(&[holed, square(-5.0, -5.0, 10.0, 10.0)], 1, true).unwrap_err();
+    assert_eq!(e, Error::SectionLayersDiffer { first: 2, this: 1 });
+}
+
 /// #31749: a full-turn revolve of a right triangle or rectangle leaving a tiny hole
 /// (`0.0001..0.0005` mm in radius) far from the origin (`(50_000, 50_000, 0)` and
 /// `(100_000, -200_000, 50_000)`) must build one valid solid (`CheckLevel::All`) matching
@@ -5288,4 +5375,33 @@ fn issue_31749_revolve_tiny_hole_far_from_origin() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+#[test]
+fn planar_faces_single_loop_off_origin_sliver_with_sub_tolerance_gap() {
+    let thin = |z: f64, gap: f64| {
+        vec![
+            line([0.0, 0.0, z], [7.0, 0.0, z]),
+            line([7.0, 0.0, z], [7.0, 1e-4, z]),
+            line([7.0, 1e-4, z], [0.0, gap, z]),
+        ]
+    };
+    let wide = |z: f64, gap: f64| {
+        vec![
+            line([0.0, 0.0, z], [7.0, 0.0, z]),
+            line([7.0, 0.0, z], [3.0, 4.0, z]),
+            line([3.0, 4.0, z], [0.0, gap, z]),
+        ]
+    };
+    for (label, curves) in [
+        ("thin z=0 gap=5e-6", thin(0.0, 5e-6)),
+        ("thin z=21 gap=0", thin(21.0, 0.0)),
+        ("wide z=21 gap=5e-6", wide(21.0, 5e-6)),
+        ("thin z=21 gap=5e-6", thin(21.0, 5e-6)),
+        ("thin z=1e4 gap=5e-6", thin(1e4, 5e-6)),
+    ] {
+        let body = planar_faces(&curves).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "{label}: invalid:\n{}", chk.text);
+    }
 }

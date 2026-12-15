@@ -268,25 +268,79 @@ fn unit_circle_chain(dirs: &[Vec3], weights: &[f64], axis: Vec3, tol: f64) -> bo
 }
 
 /// The certified offset of `s` by `d` built as a surface of revolution ([`recognise`]), within
-/// `tol` at every parameter, in `s`'s parametrisation; `None` where `s` is not one or where a
-/// pole of it has no offset (neither a common tangent plane nor a regular meridian): the general
-/// net is built then.
+/// `tol` at every parameter, in `s`'s parametrisation; `None` where the general net is built in
+/// its place: where `s` is not one, where a pole of it has no offset (neither a common tangent
+/// plane nor a regular meridian), and (#28777 review) where the turned construction fails for
+/// any other reason than its budget or a cancel ([`Refusal::Failed`]), as main built the general
+/// net for every surface.
 ///
 /// # Errors
 ///
-/// [`SolidError::NotConverged`] where the profile's net is not certified within `tol` in
-/// [`MAX_ROUNDS`] rounds, [`MAX_SPANS`] spans or [`MAX_REGULARITY_PATCHES`] patches (the general net is not tried in its place); a
-/// cancel; those of the decompositions and of the net's construction.
+/// [`SolidError::NotConverged`] where the base, or the spans its joints hold, is over
+/// [`MAX_SPANS`] spans or [`MAX_REGULARITY_PATCHES`] patches ([`Refusal::OverBudget`]: the net
+/// would be at least as large); a cancel or an empty fuel tank.
 pub(super) fn revolution_offset(
     k: &Kernel,
     s: &Nurb,
     d: f64,
     tol: f64,
 ) -> Result<Option<CertifiedOffset>> {
-    revolution_offset_within(k, s, d, tol, Budget::FULL)
+    revolution_offset_or_general(k, s, d, tol, Budget::FULL)
 }
 
-/// The rounds and spans [`revolution_offset_within`] may spend before it refuses; the patches
+/// [`revolution_offset`] within `budget`.
+///
+/// # Errors
+///
+/// Those of [`revolution_offset`], with `budget` for its.
+pub(super) fn revolution_offset_or_general(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    tol: f64,
+    budget: Budget,
+) -> Result<Option<CertifiedOffset>> {
+    match turned(k, s, d, tol, budget) {
+        Ok(made) => Ok(made),
+        Err(Refusal::Failed(_)) => Ok(None),
+        Err(Refusal::OverBudget(e) | Refusal::Stopped(e)) => Err(e),
+    }
+}
+
+/// Why [`turned`] made no net.
+#[derive(Debug)]
+enum Refusal {
+    /// (#28777 review) The base, or the spans its joints hold, is over the budget before a net is
+    /// built: every net of this construction would be at least as large, and the base is refused.
+    OverBudget(SolidError),
+    /// A cancel or an empty fuel tank.
+    Stopped(SolidError),
+    /// The construction failed otherwise (no certificate within the budget's rounds or spans, a
+    /// decomposition or a proof that fails): the general net is tried in its place.
+    Failed(#[cfg_attr(not(test), allow(dead_code))] SolidError),
+}
+
+impl From<SolidError> for Refusal {
+    fn from(e: SolidError) -> Self {
+        if e.is_cancelled() || e.is_out_of_fuel() {
+            Self::Stopped(e)
+        } else {
+            Self::Failed(e)
+        }
+    }
+}
+
+impl Refusal {
+    /// The error refused with.
+    #[cfg(test)]
+    fn into_error(self) -> SolidError {
+        match self {
+            Self::OverBudget(e) | Self::Stopped(e) | Self::Failed(e) => e,
+        }
+    }
+}
+
+/// The rounds and spans [`turned`] may spend before it refuses; the patches
 /// of the net are bounded as well, by [`MAX_REGULARITY_PATCHES`].
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Budget {
@@ -304,12 +358,16 @@ impl Budget {
     };
 }
 
-/// [`revolution_offset`] within `budget`, refused with [`SolidError::NotConverged`] where it is
-/// spent (a test spends a smaller one on the same path).
+/// The turned construction alone within `budget`, refused with [`SolidError::NotConverged`] where
+/// it is spent, and with the error of any step that fails, where [`revolution_offset`] builds the
+/// general net instead (a test spends a smaller budget on the same path).
 ///
 /// # Errors
 ///
-/// Those of [`revolution_offset`], with `budget` for its.
+/// [`SolidError::NotConverged`] where the profile's net is not certified within `tol` in the
+/// budget's rounds, its spans or [`MAX_REGULARITY_PATCHES`] patches; a cancel; those of the
+/// decompositions and of the net's construction.
+#[cfg(test)]
 pub(super) fn revolution_offset_within(
     k: &Kernel,
     s: &Nurb,
@@ -317,6 +375,17 @@ pub(super) fn revolution_offset_within(
     tol: f64,
     budget: Budget,
 ) -> Result<Option<CertifiedOffset>> {
+    turned(k, s, d, tol, budget).map_err(Refusal::into_error)
+}
+
+/// The turned construction within `budget`, saying why it made no net ([`Refusal`]).
+fn turned(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    tol: f64,
+    budget: Budget,
+) -> Result<Option<CertifiedOffset>, Refusal> {
     if !positive(d.abs()) || !positive(tol) {
         return Ok(None);
     }
@@ -336,7 +405,7 @@ pub(super) fn revolution_offset_within(
     let (base_u, base_v) = (base_spans(s.u_knots(), p)?, base_spans(s.v_knots(), q)?);
     if over_budget(base_u, base_v, budget) {
         return if poles_have_offsets(k, s, &rev, d, tol)? {
-            Err(not_converged(0))
+            Err(Refusal::OverBudget(not_converged(0)))
         } else {
             Ok(None)
         };
@@ -452,7 +521,7 @@ pub(super) fn revolution_offset_within(
     let held_knots = profile_net_knots(&pb, &joints, net_deg, &[])?;
     let held_spans = breakpoints(&held_knots, net_deg)?.0.len().saturating_sub(1);
     if over_budget(circle_spans, held_spans, budget) {
-        return Err(not_converged(0));
+        return Err(Refusal::OverBudget(not_converged(0)));
     }
     let mut extra_profile: Vec<f64> = Vec::new();
     let mut extra_circle: Vec<f64> = Vec::new();
@@ -571,7 +640,9 @@ pub(super) fn revolution_offset_within(
                     .map(|(bound, _)| (bound, j.mid))
             }) {
                 Ok(judged) => Some(judged),
-                Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+                Err(e) if e.is_cancelled() || e.is_out_of_fuel() => {
+                    return Err(Refusal::Stopped(e))
+                }
                 Err(_) => None,
             };
             walk?;
@@ -649,15 +720,15 @@ pub(super) fn revolution_offset_within(
             break;
         }
     }
-    // a recognised surface of revolution is offset as one: where its construction is not
-    // certified, that is the answer, with its reason, not another construction's attempt
-    Err(not_converged(proved_rounds))
+    // (#28777 review) not certified within the budget: [`revolution_offset`] builds the general
+    // net in its place, as main did
+    Err(Refusal::Failed(not_converged(proved_rounds)))
 }
 
 /// Whether every pole of `rev` has an offset in this construction: a common tangent plane
 /// ([`smooth_pole_boundary`]) or a meridian regular at the circles' start, read from the strip of
 /// `s` beside the pole alone ([`strip_of`], which polls the cancel token), as
-/// [`revolution_offset_within`] reads it from the patches of a base within its budget.
+/// [`turned`] reads it from the patches of a base within its budget.
 ///
 /// # Errors
 ///

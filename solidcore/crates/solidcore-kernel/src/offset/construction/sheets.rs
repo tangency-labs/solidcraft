@@ -101,6 +101,7 @@ pub const MAX_ROUNDS: usize = 14;
 pub const MAX_SPANS: usize = 2048;
 /// The most patches [`certify_regular`] examines, and a turned net's offset may hold in all.
 pub const MAX_REGULARITY_PATCHES: usize = 20_000;
+
 /// The degree of a certified offset in both directions (a turned net's along its circles; along
 /// its profile at least this).
 pub const DEGREE: usize = 3;
@@ -4205,8 +4206,30 @@ impl FaceRegion for WholeBox {
 }
 
 /// A patch waiting in [`certify_regular_on`]: `Q` at its middle, its forms and geometry, its
-/// parameter box, whether it lies on the face whole, and its first box's larger side.
-type RegularityEntry = (f64, RegularityForms, Option<Geometry>, [f64; 4], bool, f64);
+/// parameter box, whether it lies on the face whole, its first box's larger side, and the
+/// narrow patch it is a half of (its count of splits in [`certify_regular_counted`]), if any.
+type RegularityEntry = (
+    f64,
+    RegularityForms,
+    Option<Geometry>,
+    [f64; 4],
+    bool,
+    f64,
+    Option<usize>,
+);
+
+/// How many splits one narrow patch of [`certify_regular_on`] is given: a box as narrow as the
+/// parameters go in one direction (#3447), and all the quarters split from it. Such a box's
+/// middle rounds to an end there, so its range is kept whole in that direction, while its forms
+/// are still quartered in their own parameters: they are true quarters of the patch in both
+/// directions, so a narrow patch that is regular still proves regular, whichever direction its
+/// forms vary along. Next to a point where the normal vanishes none of them certifies, and the
+/// splits would go on until the budget is spent; past this many, a quarter of that patch is left
+/// uncertified. The count is kept per narrow patch, shared by all its quarters (each split makes
+/// four, so a count per chain of splits would let the work grow as four to the power of the
+/// cap): each patch searches at most four times this many quarters, and a face with many narrow
+/// patches gives each the same room, the proof's patch budget capping the whole.
+const MAX_COLLAPSED_SPLITS: usize = 32;
 
 /// [`certify_regular_knowing`] over the part of the parameter box `uv_box` that `face`
 /// covers: the patches proved off the face are left out, a fold counts only at a point
@@ -4226,6 +4249,20 @@ pub fn certify_regular_on(
     uv_box: Option<[f64; 4]>,
     face: &dyn FaceRegion,
     least: Option<f64>,
+) -> Result<Regularity> {
+    certify_regular_counted(k, s, d, uv_box, face, least, &mut 0)
+}
+
+/// [`certify_regular_on`], adding to `examined` each box it searches: the tests bound with it
+/// the work spent next to a point the parameters cannot split.
+fn certify_regular_counted(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    uv_box: Option<[f64; 4]>,
+    face: &dyn FaceRegion,
+    least: Option<f64>,
+    examined: &mut usize,
 ) -> Result<Regularity> {
     let b = Binomials::new();
     let keep = face.needs_reach();
@@ -4256,17 +4293,29 @@ pub fn certify_regular_on(
             Place::Inside => true,
             Place::Unknown => false,
         };
-        stack.push((forms.middle(), forms, geometry, patch.range, inside, scale));
+        stack.push((
+            forms.middle(),
+            forms,
+            geometry,
+            patch.range,
+            inside,
+            scale,
+            None,
+        ));
         region.push((patch, inside));
     }
     // the face's net, for the fold witness (none: no fold is proved)
     let net = witness_net(s).ok();
-    let mut examined = 0usize;
     // the point of the face where a fold is proved
     let mut fold: Option<[f64; 2]> = None;
-    while let Some((middle, forms, geometry, range, inside, scale)) = stack.pop() {
+    // a patch left uncertified: its box is as small as the parameters go in both directions, or
+    // in one once its narrow patch has made MAX_COLLAPSED_SPLITS splits
+    let mut unsplittable = false;
+    // each narrow patch's count of splits, its halves naming it by index
+    let mut narrow_splits: Vec<usize> = Vec::new();
+    while let Some((middle, forms, geometry, range, inside, scale, patch)) = stack.pop() {
         k.check_cancelled(OP)?;
-        examined += 1;
+        *examined += 1;
         if forms.certified(&b)? {
             continue;
         }
@@ -4280,29 +4329,72 @@ pub fn certify_regular_on(
             fold = Some([um, vm]);
             break;
         }
-        if examined > MAX_REGULARITY_PATCHES {
+        if *examined > MAX_REGULARITY_PATCHES {
             // the budget spent: not certified, and no fold proved
             return Ok(Regularity::NotCertified);
         }
+        let (split_u, split_v) = (u0 < um && um < u1, v0 < vm && vm < v1);
+        // A box the parameters cannot split in one direction or in both is narrow: its forms
+        // are still quartered, under its narrow patch's cap (#3447: where a round runs out its
+        // net has no normal, and 59,868 copies of that one patch spent the budget, 12 s a proof).
+        let narrow = !(split_u && split_v);
+        // the narrow patch this box is a half of, or a new one where it first became narrow
+        let patch = if narrow {
+            let at = patch.unwrap_or_else(|| {
+                narrow_splits.push(0);
+                narrow_splits.len() - 1
+            });
+            match narrow_splits.get_mut(at) {
+                Some(n) if *n < MAX_COLLAPSED_SPLITS => *n += 1,
+                _ => {
+                    unsplittable = true;
+                    continue;
+                }
+            }
+            Some(at)
+        } else {
+            None
+        };
+        // Quartered in the forms' own parameters, also where the box is narrow: its forms halve
+        // there as anywhere, so a patch whose forms vary along its narrow direction is still
+        // refined (#3447 review). The range is halved only where the parameters split it, and
+        // kept whole in the narrow direction, so the trim checks stay conservative.
+        let (u_low, u_high) = if split_u {
+            ((u0, um), (um, u1))
+        } else {
+            ((u0, u1), (u0, u1))
+        };
+        let (v_low, v_high) = if split_v {
+            ((v0, vm), (vm, v1))
+        } else {
+            ((v0, v1), (v0, v1))
+        };
         let ranges = [
-            [u0, um, v0, vm],
-            [um, u1, v0, vm],
-            [u0, um, vm, v1],
-            [um, u1, vm, v1],
+            [u_low.0, u_low.1, v_low.0, v_low.1],
+            [u_high.0, u_high.1, v_low.0, v_low.1],
+            [u_low.0, u_low.1, v_high.0, v_high.1],
+            [u_high.0, u_high.1, v_high.0, v_high.1],
         ];
-        let mut quarters: Vec<RegularityEntry> = Vec::with_capacity(4);
-        let parts = geometry
+        let geometries = geometry
             .as_ref()
             .map(|g| g.quarters().map(Some))
             .unwrap_or_default();
-        for ((q, g), r) in forms.quarters().into_iter().zip(parts).zip(ranges) {
+        let parts: Vec<(RegularityForms, Option<Geometry>, [f64; 4])> = forms
+            .quarters()
+            .into_iter()
+            .zip(geometries)
+            .zip(ranges)
+            .map(|((q, g), r)| (q, g, r))
+            .collect();
+        let mut quarters: Vec<RegularityEntry> = Vec::new();
+        for (q, g, r) in parts {
             let place = if inside {
                 Place::Inside
             } else {
                 face.place(r, &reach(&q, &g, scale))
             };
             if place != Place::Outside {
-                quarters.push((q.middle(), q, g, r, place == Place::Inside, scale));
+                quarters.push((q.middle(), q, g, r, place == Place::Inside, scale, patch));
             }
         }
         // the least middle first: a fold is found before the budget runs out along Q = 0
@@ -4310,7 +4402,11 @@ pub fn certify_regular_on(
         stack.extend(quarters);
     }
     let Some(fold) = fold else {
-        return Ok(Regularity::Regular);
+        return Ok(if unsplittable {
+            Regularity::NotCertified
+        } else {
+            Regularity::Regular
+        });
     };
     let found = match least {
         Some(largest) => largest,
@@ -4448,6 +4544,15 @@ fn proved_fold(net: &Nurbs, d: f64, u: f64, v: f64) -> bool {
 /// products cannot let a failing bound pass. Nearly parallel tangents, whose cross product's
 /// enclosure is as wide as the product itself, fail it: `None`, as for a numerator that may
 /// vanish. A box wider than its middle is long (`rho >= m`) proves nothing either, `d` or not.
+///
+/// With the normal, the partials of `s` there to the total order `order`, read from the same
+/// enclosures (their middles: `m[i][j]` the derivative `i` times in u and `j` times in v,
+/// `i + j <= order`; `m[0][0]` is the point less `about`). Where the numerator is short beside
+/// the coordinates, the partials an evaluation sums from the net about the origin carry the
+/// coordinates' rounding, as large as the numerator's derivatives beside a steep pole; these
+/// carry the net's size about the point. `None` also where the enclosure does not hold `order`
+/// (past the highest order a partials table holds).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn proved_normal(
     s: &Nurb,
     u: f64,
@@ -4456,7 +4561,8 @@ pub(crate) fn proved_normal(
     about: Vec3,
     d: f64,
     tol: f64,
-) -> Option<Vec3> {
+    order: usize,
+) -> Option<(Vec3, Vec<Vec<Vec3>>)> {
     let net = witness_net(s).ok()?;
     // the span on `side` of `x`: `knot_cuts` gives a point on an inner knot twice, the span
     // ending there first
@@ -4474,7 +4580,7 @@ pub(crate) fn proved_normal(
     // moved after, the sums' rounding is the coordinates', and a boundary of `2^-48` beside
     // coordinates of 1 proves nothing
     let about = Shift::ControlAbout([about.x, about.y, about.z]);
-    let p = partials_over_piece(&net, ku, kv, u, u, v, v, 1, None, about).ok()?;
+    let p = partials_over_piece(&net, ku, kv, u, u, v, v, order.max(1), None, about).ok()?;
     let n = ivl_cross(p.at(1, 0), p.at(0, 1));
     if !(n.x.mig() > 0.0 || n.y.mig() > 0.0 || n.z.mig() > 0.0) {
         return None;
@@ -4490,7 +4596,20 @@ pub(crate) fn proved_normal(
     let rho = r.length();
     let slack = 8.0 * f64::EPSILON;
     let bounded = 2.0 * d.abs() * rho * (1.0 + slack) <= tol * len * (1.0 - slack) && rho < len;
-    (bounded && rho.is_finite()).then_some(mid)
+    if !(bounded && rho.is_finite()) {
+        return None;
+    }
+    let partials = (0..=order)
+        .map(|i| {
+            (0..=order - i)
+                .map(|j| {
+                    let e = p.at(i, j);
+                    Vec3::new(e.x.mid(), e.y.mid(), e.z.mid())
+                })
+                .collect()
+        })
+        .collect();
+    Some((mid, partials))
 }
 
 /// A proof that the offset of `s` by `d` (along its NURB normal) over the parameter box
@@ -6443,6 +6562,184 @@ mod tests {
         }
     }
 
+    /// #3447: where a net's normal vanishes at one point (here the corner of the plane patch
+    /// x = u² - v², y = 2uv in its local parameters, whose normal is 4(u² + v²) long; a round's
+    /// run-out in the issue), the boxes about it shrink until the parameters cannot split them,
+    /// and such a box was put back to search as a copy of itself, again and again (on the
+    /// issue's round, 59,868 copies of one patch, 12 s a proof). Here the patch is one step of
+    /// the parameters wide in both directions, so its first box is already one the parameters
+    /// cannot split: its forms are quartered under the narrow patch's cap, the quarter holding
+    /// the corner never certifies, and the face is not proved regular after at most the root and
+    /// four quarters a split. The old search, which quartered every box with no cap, put back
+    /// copies of it until its 20,000-patch budget was spent, so the bound fails there.
+    #[test]
+    fn a_box_the_parameters_cannot_split_is_not_searched_again() {
+        // u² and v² in the quadratic Bernstein basis are [0, 0, 1]; u and v are [0, 1/2, 1]
+        let square = [0.0, 0.0, 1.0];
+        let linear = [0.0, 0.5, 1.0];
+        let net = (0..3)
+            .map(|i| {
+                (0..3)
+                    .map(|j| {
+                        CPoint::new(square[i] - square[j], 2.0 * linear[i] * linear[j], 0.0, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let h = 1.0_f64.next_up();
+        let knots = vec![1.0, 1.0, 1.0, h, h, h];
+        let patch = Nurb::new(net, 2, 2, knots.clone(), knots).unwrap();
+        let k = Kernel::default();
+        let mut examined = 0;
+        assert_eq!(
+            certify_regular_counted(&k, &patch, 0.5, None, &WholeBox, None, &mut examined).unwrap(),
+            Regularity::NotCertified
+        );
+        assert!(
+            examined <= 1 + 4 * MAX_COLLAPSED_SPLITS,
+            "{examined} boxes examined"
+        );
+    }
+
+    /// #3447 review: a patch one parameter step wide in u, with the vanishing normal of the plane
+    /// patch above at its corner. Its middle in u rounds to an end, so its range stays whole in u,
+    /// and the quarter holding the corner never certifies: after [`MAX_COLLAPSED_SPLITS`] splits of
+    /// that one patch it is left, and the face is not proved regular, after at most the root and
+    /// four quarters a split. `main` gives the same answer (`NotCertified`) only once its
+    /// 20,000-patch budget is spent, in about 8.6 s in a debug test build.
+    #[test]
+    fn a_patch_with_a_vanishing_normal_corner_stays_not_certified_after_a_bounded_search() {
+        let square = [0.0, 0.0, 1.0];
+        let linear = [0.0, 0.5, 1.0];
+        let net = (0..3)
+            .map(|i| {
+                (0..3)
+                    .map(|j| {
+                        CPoint::new(square[i] - square[j], 2.0 * linear[i] * linear[j], 0.0, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let h = 1.0_f64.next_up();
+        let u = vec![1.0, 1.0, 1.0, h, h, h];
+        let v = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let patch = Nurb::new(net, 2, 2, u, v).unwrap();
+        let k = Kernel::default();
+        let mut examined = 0;
+        assert_eq!(
+            certify_regular_counted(&k, &patch, 0.5, None, &WholeBox, None, &mut examined).unwrap(),
+            Regularity::NotCertified
+        );
+        assert!(
+            examined <= 1 + 4 * MAX_COLLAPSED_SPLITS,
+            "{examined} boxes examined"
+        );
+    }
+
+    /// #3447 review (bherbruck): a patch one parameter step wide in v whose offset is regular
+    /// still proves `Regular`, as on `main`. Its forms prove positive only once split in u,
+    /// while its middle in v rounds to an end; its quarters keep its range in v, and their
+    /// forms are true quarters of the patch. The parabola's apex radius is 10, so the offsets
+    /// at 5 and 9.5 towards the centre are regular. A version that left out a collapsed
+    /// quarter and gave up on the box answers `NotCertified` here.
+    #[test]
+    fn a_patch_narrow_in_one_direction_still_proves_regular() {
+        let h = 1.0_f64.next_up();
+        let pts = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)];
+        let net = pts
+            .iter()
+            .map(|&(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 20.0, NOW)])
+            .collect();
+        let narrow =
+            Nurb::new(net, 2, 1, vec![0., 0., 0., 1., 1., 1.], vec![1., 1., h, h]).unwrap();
+        let k = Kernel::default();
+        for d in [5.0, 9.5] {
+            assert_eq!(
+                certify_regular(&k, &narrow, d, None).unwrap(),
+                Regularity::Regular,
+                "d {d}"
+            );
+        }
+        assert!(matches!(
+            certify_regular(&k, &narrow, 11.0, None).unwrap(),
+            Regularity::Folds { .. }
+        ));
+    }
+
+    /// #3447 review (bherbruck): a face of many narrow patches whose offset is regular proves
+    /// `Regular`, each patch given its own [`MAX_COLLAPSED_SPLITS`] splits. The parabola strip of
+    /// the test above, made of 40 spans one parameter step wide in v: each span is a narrow patch
+    /// whose forms prove positive only once split in u. A cap shared by the whole proof runs out
+    /// over the 40 patches and answers `NotCertified`.
+    #[test]
+    fn a_face_of_many_narrow_patches_still_proves_regular() {
+        let spans = 40;
+        let mut v = vec![1.0];
+        let mut at = 1.0_f64;
+        for _ in 0..=spans {
+            v.push(at);
+            at = at.next_up();
+        }
+        v.push(v.last().copied().unwrap_or(1.0));
+        let pts = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)];
+        let net = pts
+            .iter()
+            .map(|&(x, y)| {
+                (0..=spans)
+                    .map(|j| CPoint::new(x, y, 20.0 * f64::from(j), NOW))
+                    .collect()
+            })
+            .collect();
+        let strip = Nurb::new(net, 2, 1, vec![0., 0., 0., 1., 1., 1.], v).unwrap();
+        let k = Kernel::default();
+        assert_eq!(
+            certify_regular(&k, &strip, 9.5, None).unwrap(),
+            Regularity::Regular
+        );
+    }
+
+    /// #3447 review (CodeRabbit): the patch of `a_patch_narrow_in_one_direction_still_proves_regular`
+    /// turned over, one parameter step wide in u with its parabola along u. Its forms vary only
+    /// along the narrow direction, so splits in v alone never certify them; quartered in their
+    /// own parameters they prove positive, and the offset at 9.5 (inside the apex radius 10)
+    /// proves `Regular`. A search that split such a box in its wide direction only answers
+    /// `NotCertified` here, once the patch's splits run out.
+    #[test]
+    fn a_patch_narrow_along_its_curved_direction_still_proves_regular() {
+        let h = 1.0_f64.next_up();
+        let pts = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)];
+        let net = pts
+            .iter()
+            .map(|&(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 20.0, NOW)])
+            .collect();
+        let narrow = Nurb::new(net, 2, 1, vec![1., 1., 1., h, h, h], vec![0., 0., 1., 1.]).unwrap();
+        let k = Kernel::default();
+        assert_eq!(
+            certify_regular(&k, &narrow, 9.5, None).unwrap(),
+            Regularity::Regular
+        );
+    }
+
+    /// #3447 review (bherbruck): the patch above made one parameter step wide in v as well. Its
+    /// root box cannot be split by the parameters in either direction, yet its forms vary along u
+    /// and prove positive once quartered in their own parameters, as on `main`: the offset at 9.5
+    /// proves `Regular`. A search that left such a box at once answers `NotCertified` here.
+    #[test]
+    fn a_patch_narrow_in_both_directions_still_proves_regular() {
+        let h = 1.0_f64.next_up();
+        let pts = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)];
+        let net = pts
+            .iter()
+            .map(|&(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 20.0, NOW)])
+            .collect();
+        let narrow = Nurb::new(net, 2, 1, vec![1., 1., 1., h, h, h], vec![1., 1., h, h]).unwrap();
+        let k = Kernel::default();
+        assert_eq!(
+            certify_regular(&k, &narrow, 9.5, None).unwrap(),
+            Regularity::Regular
+        );
+    }
+
     /// A closed full-turn cylinder net (`u` periodic, degree 2 rational) has continuous
     /// normals across its seam, while a square tube has a 90° crease at its seam:
     /// `seam_normals_within` certifies the cylinder and refuses the creased tube.
@@ -7011,14 +7308,15 @@ mod tests {
         }
     }
 
-    /// #28775 (review): a surface of revolution whose turned net cannot be certified within the
-    /// tolerance in the budget is refused with that reason, never handed to the general net (a
-    /// refusal is an error, so [`certified_offset`] returns it before it tries one): a tolerance
-    /// of 1e-30 mm is below what any net of these numbers can be proved within, and one round of
-    /// sampling and one of proofs spend the budget on the path the full one takes (the full
-    /// budget, 14 rounds of each, takes half an hour in a debug build).
+    /// #28777 (review): a surface of revolution whose turned net cannot be certified within the
+    /// tolerance in the budget is refused by the turned construction with that reason, and the
+    /// general net is built in its place ([`certified_offset`] gets `None`), as main built it for
+    /// every surface: a tolerance of 1e-30 mm is below what any net of these numbers can be proved
+    /// within, and one round of sampling and one of proofs spend the budget on the path the full
+    /// one takes (the full budget, 14 rounds of each, takes half an hour in a debug build). A base
+    /// over the budget stays refused (`a_base_past_the_budget_is_refused_before_its_patches_are_decomposed`).
     #[test]
-    fn a_turn_not_certified_in_the_budget_is_refused_not_fitted_otherwise() {
+    fn a_turn_not_certified_in_the_budget_leaves_the_base_to_the_general_net() {
         use core::f64::consts::PI;
         let k = Kernel::default();
         let profile = [
@@ -7039,6 +7337,21 @@ mod tests {
             matches!(refused, Err(SolidError::NotConverged { iterations: 1, .. })),
             "{:?}",
             refused.map(|m| m.map(|m| m.bound))
+        );
+        let general = revolution::revolution_offset_or_general(&k, &s, 0.5, 1e-30, budget);
+        assert!(
+            matches!(general, Ok(None)),
+            "{:?}",
+            general.map(|m| m.map(|m| m.bound))
+        );
+        // a cancel is no failure of the construction: it is returned, not handed on
+        let mut k = Kernel::default();
+        k.set_cancel_token(crate::kernel::CancelToken::after_polls(1));
+        let cancelled = revolution::revolution_offset_or_general(&k, &s, 0.5, 1e-30, budget);
+        assert!(
+            cancelled.as_ref().is_err_and(SolidError::is_cancelled),
+            "{:?}",
+            cancelled.map(|m| m.map(|m| m.bound))
         );
     }
 
@@ -7067,9 +7380,9 @@ mod tests {
         let about = Vec3::new(0.5, 0.5 * a, 0.0);
         let unit = |side| {
             // the numerator is about `2^-40` long, below `unitize`'s threshold
-            proved_normal(&s, 1.0, 0.5, [side, Side::Left], about, 1.0, 1e-9).map_or_else(
+            proved_normal(&s, 1.0, 0.5, [side, Side::Left], about, 1.0, 1e-9, 1).map_or_else(
                 || panic!("{side:?}: not proved"),
-                |n| n * (1.0 / n.length()),
+                |(n, _)| n * (1.0 / n.length()),
             )
         };
         let ending = unit(Side::Right);
@@ -7112,9 +7425,9 @@ mod tests {
         let about = Vec3::new(0.0, 0.0, 0.0);
         let sides = [Side::Left, Side::Left];
         let s = patch(a);
-        assert!(proved_normal(&s, 0.0, 0.0, sides, about, 1e3, 1e-9).is_none());
+        assert!(proved_normal(&s, 0.0, 0.0, sides, about, 1e3, 1e-9, 1).is_none());
         let straight = patch(1.0);
-        assert!(proved_normal(&straight, 0.0, 0.0, sides, about, 1e3, 1e-9).is_some());
+        assert!(proved_normal(&straight, 0.0, 0.0, sides, about, 1e3, 1e-9, 1).is_some());
     }
 
     /// #28775 (review): a turn is taken for a surface of revolution only where its circles are
