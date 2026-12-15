@@ -1897,20 +1897,55 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, TimelineInspectResult { inspected, param_warnings: Vec::new() });
     }
     let id = feature_id(s, p.get("feature"), cmd)?;
-    let f = s.doc.feature(id).ok_or_else(|| bad(cmd, "feature"))?;
-    // An import's B-rep records (a linked design's bodies) are its whole geometry: hundreds of MB
-    // as JSON for a large linked assembly. They are taken out before serialising, not after.
-    let without_records = match &f.kind {
-        FeatureKind::Import { records: Some(_), .. } => {
-            let mut light = f.clone();
-            if let FeatureKind::Import { records, .. } = &mut light.kind {
-                *records = None;
-            }
-            Some(light)
+    let i = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
+    let marker = s.doc.marker.unwrap_or(usize::MAX);
+    let info = feature_info(s, &s.doc.features[i], i >= marker)?;
+    reply(cmd, TimelineInspectResult { inspected: Inspected::Feature(Box::new(info)), param_warnings: Vec::new() })
+}
+
+/// Empties the payloads of `kind` that [`heavy_fields`] leaves out for their size, so that a
+/// definition is serialised without them instead of serialised and then cut (#31216): a
+/// sketch's geometry, an import's STEP text, product tree and B-rep records, and imported meshes.
+/// Returns the fields it emptied that held something, so that `omitted` still names them when
+/// the emptied field is no longer serialised at all.
+fn empty_payloads(kind: &mut FeatureKind) -> Vec<&'static str> {
+    let mut emptied = Vec::new();
+    match kind {
+        FeatureKind::Sketch { sketch, .. } => {
+            *sketch = Default::default();
+            emptied.push("sketch");
         }
-        _ => None,
-    };
-    let mut def = serde_json::to_value(without_records.as_ref().unwrap_or(f)).map_err(|e| EngineError::Other(e.to_string()))?;
+        FeatureKind::Import { step, components, records, .. } => {
+            *step = Arc::from("");
+            emptied.push("step");
+            if !std::mem::take(components).is_empty() {
+                emptied.push("components");
+            }
+            if records.take().is_some() {
+                emptied.push("records");
+            }
+        }
+        FeatureKind::MeshImport { meshes, .. } => {
+            meshes.clear();
+            emptied.push("meshes");
+        }
+        _ => {}
+    }
+    emptied
+}
+
+/// One feature as `timeline.inspect` describes it: the same for the read of one feature and for
+/// the read of a list. `rolled_back`: whether the feature is at or after the history marker.
+fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureInfo> {
+    // A copy is made only of a feature with payloads, whose shared parts (STEP text, records,
+    // meshes) it does not copy.
+    let light = (!heavy_fields(&f.kind).is_empty()).then(|| {
+        let mut light = f.clone();
+        let emptied = empty_payloads(&mut light.kind);
+        (light, emptied)
+    });
+    let emptied = light.as_ref().map_or(&[][..], |(_, emptied)| emptied.as_slice());
+    let mut def = serde_json::to_value(light.as_ref().map_or(f, |(light, _)| light)).map_err(|e| EngineError::Other(e.to_string()))?;
     let mut omitted = Vec::new();
     let mut pick_names = PickNames::default();
     if let Some(o) = def.as_object_mut() {
@@ -1924,7 +1959,7 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
             o.remove(*k);
         }
         for (k, why) in heavy_fields(&f.kind) {
-            if o.remove(*k).is_some() || (*k == "records" && without_records.is_some()) {
+            if o.remove(*k).is_some() || emptied.contains(k) {
                 omitted.push(OmittedField { field: k.to_string(), what: why.to_string() });
             }
         }
@@ -1946,10 +1981,8 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
             unit: k.default_unit().to_string(),
         })
         .collect();
-    let marker = s.doc.marker.unwrap_or(usize::MAX);
-    let rolled_back = s.doc.features.iter().position(|x| x.id == id).is_some_and(|i| i >= marker);
-    let r = s.model.result(id);
-    let info = FeatureInfo {
+    let r = s.model.result(f.id);
+    Ok(FeatureInfo {
         id: f.id,
         name: f.name.clone(),
         kind: f.kind.kind_key().to_string(),
@@ -1964,8 +1997,7 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
         error_code: r.and_then(|r| r.error_code.as_ref()).map(Into::into),
         warning: r.and_then(|r| r.warning.clone()),
         note: r.and_then(solidcraft_doc::FeatureResult::info_note),
-    };
-    reply(cmd, TimelineInspectResult { inspected: Inspected::Feature(Box::new(info)), param_warnings: Vec::new() })
+    })
 }
 
 /// `direction: null` on a hole feature (#24113) clears its direction, back to its face's normal: the
