@@ -8566,11 +8566,9 @@ fn a_line_shortened_on_the_piece_that_has_all_of_it_is_followed() {
     }
 }
 
-#[test]
-fn a_ring_groove_across_both_lines_builds_the_link_with_each_line_stopped_at_the_groove() {
-    // A ring groove parts the face into a lower piece, which the saved point lies on, and an upper
-    // one. Each line is stopped by the groove; the link is built, as it was before the pieces were
-    // read, and each line is whole between its saved ends.
+/// The slotted cylinder, older names, with a ring groove that parts its face in two, the saved
+/// point on the lower piece, which has both lines. `lose` is a curve of the link an update took.
+fn ringed_cylinder(lose: Option<&str>) -> (Session, u64) {
     let (s, cut, _, _) = slotted_cylinder(false);
     let mut s = plain_named(&s, cut, |_| {});
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
@@ -8587,7 +8585,22 @@ fn a_ring_groove_across_both_lines_builds_the_link_with_each_line_stopped_at_the
     let groove: Vec<_> = doc.features.split_off(doc.features.len() - 2);
     let at = doc.features.iter().position(|feature| feature.id == cut).unwrap();
     doc.features.splice(at..at, groove);
-    let s = Session::new(doc);
+    for feature in &mut doc.features {
+        if feature.id == cut
+            && let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
+        {
+            sketch.curves.retain(|curve| Some(curve.id.as_str()) != lose);
+        }
+    }
+    (Session::new(doc), cut)
+}
+
+#[test]
+fn a_ring_groove_across_both_lines_builds_the_link_with_each_line_stopped_at_the_groove() {
+    // The face is parted into a lower piece, which the saved point lies on, and an upper one. Each
+    // line is stopped by the groove; the link is built, as it was before the pieces were read, and
+    // each line is whole between its saved ends.
+    let (s, cut) = ringed_cylinder(None);
     assert!(!refused(&s, cut), "{:?}", s.model.result(cut));
     let ends: std::collections::BTreeMap<_, _> = section_line_ends(&s, cut).into_iter().collect();
     assert_eq!(ends.len(), 2, "{ends:?}");
@@ -8596,6 +8609,24 @@ fn a_ring_groove_across_both_lines_builds_the_link_with_each_line_stopped_at_the
         let [a, b] = ends[id];
         assert!((a.x - x).abs() < 1e-6 && (b.x - x).abs() < 1e-6 && a.y.abs() < 1e-6 && (b.y - 20.0).abs() < 1e-6, "{id}: {ends:?}");
     }
+}
+
+#[test]
+fn a_line_an_update_took_does_not_refuse_the_piece_that_has_both_sides_of_the_section() {
+    // The link saved two lines and holds one, `l1`; the piece the saved point lies on has a line on
+    // each side. Nothing is left out of what the link holds.
+    let (s, cut) = ringed_cylinder(Some("l2"));
+    assert!(!refused(&s, cut), "{:?}", s.model.result(cut));
+    let ends = section_line_ends(&s, cut);
+    // The held curve keeps its id and its own side; the line the link had no curve for is drawn as
+    // the face reads, as before the pieces were read.
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    let [a, b] = ends.iter().find(|(id, _)| id == "l1").unwrap().1;
+    assert!((a.x + 10.0).abs() < 1e-6 && (b.x + 10.0).abs() < 1e-6 && a.y.abs() < 1e-6 && (b.y - 20.0).abs() < 1e-6, "{ends:?}");
+    // Same ids and ends as before the pieces were read: the held curve and the one drawn anew.
+    assert_eq!(ends.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["l1", "l6"], "{ends:?}");
+    let [c, d] = ends.iter().find(|(id, _)| id == "l6").unwrap().1;
+    assert!((c.x - 10.0).abs() < 1e-6 && (d.x - 10.0).abs() < 1e-6 && c.y.abs() < 1e-6 && (d.y - 20.0).abs() < 1e-6, "{ends:?}");
 }
 
 /// The design of `s` with the sketches that draw the slotted cylinder moved along `y`.

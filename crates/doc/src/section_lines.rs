@@ -322,10 +322,9 @@ pub(crate) enum Kept {
 /// the only one saved and the only one here on its side. A line stopped by another face of the
 /// section, as a groove does, is still the line: it is followed to where it stops, as it was.
 pub(crate) fn kept_lines(saved: &[&SectionLine], held: &[&str], today: &[([Neighbour; 2], Vec2)]) -> Kept {
-    if !saved.iter().all(|line| held.contains(&line.curve.as_str())) {
-        return Kept::Short;
-    }
-    let one_each = saved.len() == held.len();
+    // Each curve the link holds is a saved line, and the other way round: only then does a proven
+    // piece say which line goes to which curve.
+    let one_each = saved.len() == held.len() && saved.iter().all(|line| held.contains(&line.curve.as_str()));
     if one_each && let Some(taken) = match_lines(saved, today) {
         return Kept::Proven(taken);
     }
@@ -371,7 +370,8 @@ fn piece_lines(st: &ModelState, plane: &Plane, sk: &Sketch, l: &Link, body: &str
     let target = st.body(body)?;
     let face = u32::try_from(face).ok()?;
     let lines = face_lines(target, plane, &[face])?;
-    let held = held_lines(sk, &l.id)?;
+    // Curves that are not lines say nothing of which line is which; the sides still do.
+    let held = held_lines(sk, &l.id).unwrap_or_default();
     let names = crate::naming::names(target);
     let topology = target.body.topology();
     let today: Vec<([Neighbour; 2], Vec2)> = lines
