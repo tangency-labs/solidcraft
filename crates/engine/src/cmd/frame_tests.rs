@@ -12468,6 +12468,30 @@ fn end_plate_edits_keep_the_mating_surface() {
     assert_eq!(mating_of(&s, "Plates"), None);
 }
 
+/// In an inch design a mating hole of `1 - w` is 1 in less `w` (0.2 in), as the rebuild reads it: the
+/// command accepts it, and the flange loses four holes of 0.8 in (20.32 mm), not a refusal for
+/// 1 mm less 5.08 mm.
+#[test]
+fn end_plate_mating_sizes_beside_a_parameter_read_in_the_designs_unit() {
+    let (mut s, end) = beam_onto_column();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+    let before = measured(&mut s, "C").1;
+    run(
+        &mut s,
+        "frame.end_plate",
+        json!({"faces": [end], "name": "Plates",
+            "plate": {"x0": "-80 mm", "x1": "80 mm", "y0": "-60 mm", "y1": "60 mm", "thickness": "10 mm"},
+            "holes": [{"x": "50 mm", "y": "30 mm"}, {"x": "-50 mm", "y": "30 mm"}, {"x": "50 mm", "y": "-30 mm"}, {"x": "-50 mm", "y": "-30 mm"}],
+            "mating": {"hole": "1 - w"}}),
+    );
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    assert_eq!(mating_of(&s, "Plates").and_then(|m| m.hole), Some("1 - w".into()));
+    let lost = before - measured(&mut s, "C").1;
+    let want = 4.0 * PI * 10.16 * 10.16 * 12.0;
+    assert!(rel(lost, want) < 1e-3, "{lost} vs {want}");
+}
+
 /// Mating numbers that won't do never drop the holes silently: a size out of range is a warning
 /// line, an expression that won't evaluate (a deleted parameter) fails the connector.
 #[test]
