@@ -8537,6 +8537,42 @@ fn a_loft_through_a_closed_spline_shows_the_square_corners_on_every_section() {
     assert_eq!(h["problems"], json!([]), "{h}");
 }
 
+#[cfg(feature = "solidcore")]
+/// Four closed control point splines of 40 points (uniform knots), a dome that shrinks and
+/// changes its proportions from section to section (#33254). With no connector, each section
+/// starts on the span end beside the point nearest the start of the section before, so the
+/// surface keeps the 40 equal spans the sections share: 4 by 43 control points, as with a
+/// connector at fraction 0 on every section. Started a little way into a span, it was 4 by 163.
+#[test]
+fn a_surface_loft_through_closed_splines_of_one_count_keeps_their_spans() {
+    let mut s = Session::default();
+    // (height, half width, height above, depth below)
+    let shapes = [(0.0, 100.0, 40.0, 10.0), (30.0, 95.0, 46.0, 12.0), (60.0, 84.0, 43.0, 8.0), (90.0, 68.0, 31.0, 6.0)];
+    let mut sections = Vec::new();
+    for (k, (z, a, up, down)) in shapes.into_iter().enumerate() {
+        let name = format!("S{k}");
+        let points: Vec<[f64; 2]> = (0..40u32)
+            .map(|i| {
+                let t = std::f64::consts::TAU * f64::from(i) / 40.0;
+                let sin = t.det_sin();
+                [a * t.det_cos(), if sin > 0.0 { up } else { down } * sin]
+            })
+            .collect();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": points, "periodic": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        sections.push(json!({"sketch": name}));
+    }
+    run(&mut s, "surface.loft", json!({"sections": sections, "name": "Dome", "body_name": "Dome"}));
+    let h = run(&mut s, "surface.loft.handles", json!({"feature": "Dome"}));
+    for p in h["connectors"][0]["points"].as_array().unwrap() {
+        let spans = p["fraction"].as_f64().unwrap() * 40.0;
+        assert!((spans - spans.round()).abs() < 1e-9, "a section starts inside a span: {h}");
+    }
+    let net = run(&mut s, "model.control_net", json!({"body": "Dome", "face": {"index": 0}}));
+    assert_eq!(net["count"], json!({"u": 4, "v": 43}), "{}", net["distinct_knots"]);
+}
+
 /// A redefine that swaps a loft's sections and names no connectors is refused with a sentence:
 /// the stored points name the curves of each section by its place, so they are never put on the
 /// other sections (#16528).
