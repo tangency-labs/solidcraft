@@ -175,7 +175,8 @@ pub struct EdgeEdited {
     pub edge: usize,
     /// How it took the edit.
     pub kind: EdgeKind,
-    /// The most it moved: the largest bound of its picked faces; 0 for a held edge.
+    /// The most the faces' boundary along it moved: the largest bound of its picked faces; 0 for
+    /// a held edge. Its stored curve moved at most that plus its tolerance before the edit.
     pub moved_at_most: f64,
     /// The largest angle between its two faces' normals after the edit, degrees, at the stations
     /// the continuity guard measures: for an edge between two faces and a closed face's own seam,
@@ -210,7 +211,8 @@ pub enum EditRefusal {
         /// The face.
         face: usize,
     },
-    /// A face's refit is further from it than the tolerance.
+    /// A face's refit could not be certified within the tolerance: its certified bound (an
+    /// upper bound, which can exceed how far the refit really is) is past it.
     PastTolerance {
         /// The face.
         face: usize,

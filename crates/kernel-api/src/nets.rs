@@ -402,11 +402,18 @@ impl EdgeEdit {
     }
 }
 
-/// One edge of an edited face: its index in the body's record, how it went into the result, the
-/// farthest it can have moved (the certified bound of the faces it bounds that were edited; 0
-/// where it was held), and the largest angle between its two faces' normals after the edit, in
-/// degrees, at the stations measured (`None` for an edge of one face), under either
-/// [`Continuity`].
+/// One edge of an edited face: its index in the body's record and how it went into the result.
+///
+/// `moved_at_most` bounds how far the faces' boundary along it moved: the certified bound of the
+/// edited faces it bounds, 0 where it was held. The edge's stored curve lay within its own
+/// tolerance of that boundary before the edit, and is that boundary after (within the tolerance
+/// the edge then carries), so the stored curve itself moved at most `moved_at_most` plus the
+/// edge's tolerance before the edit.
+///
+/// `angle_after_deg` is the largest angle between the normals of its two uses after the edit, in
+/// degrees, at the stations measured, under either [`Continuity`]: the two faces of an edge
+/// between two faces, or the two sides of a closed face's own seam (one face, two uses). `None`
+/// for a free edge (one use) and for an edge no station measured.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EdgeEdited {
     pub edge: usize,
@@ -442,9 +449,12 @@ pub enum NetEditRefused {
     /// surfaces only, so how far a refit moved could not be said.
     #[error("face {face} is on a rational surface, whose refit has no certified bound yet")]
     Rational { face: usize },
-    /// The edit moves the face farther than the tolerance: `bound` is the kernel's certified bound
-    /// the edit reaches, the best it does at the asked degrees and spans.
-    #[error("face {face} would move up to {bound:.3e}, past the tolerance")]
+    /// The kernel could not certify the face's refit within the tolerance: `bound` is its
+    /// certified bound of how far the face moved, an upper bound (the largest distance between
+    /// matching Bézier control points, with rounding allowed), which can exceed the tolerance
+    /// though every point of the refit lies within it. It is neither the distance the face moved
+    /// nor the best a fit at these degrees and spans could do.
+    #[error("face {face}'s refit could not be certified within the tolerance: its certified bound is {bound:.3e}")]
     PastTolerance { face: usize, bound: f64 },
     /// An edge between two edited faces has another degree or span count along it on each, or
     /// each face holds another of its edges exactly on knots spaced differently along it, so
