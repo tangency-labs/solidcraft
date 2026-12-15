@@ -5044,10 +5044,12 @@ fn horizontal_faces_on_slanted_walls_take_a_line_between_their_ends() {
     run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
     let kind = json!({"faces": {"a": [10, 20, 20], "b": [70, 20, 10], "direction": "horizontal"}});
     let usual = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": kind}));
+    reads(&usual, 70.0, "70.00");
     assert!(!layout_lines(&usual, "extension_lines").is_empty(), "{usual}");
     // Height 15 is 150 on the sheet (the box is centred on (200, 150), its middle at x 40, z 15): there the
     // walls are at x 5 and 75, that is 165 and 235.
     let added = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": kind, "line_through_mm": [200, 150]}));
+    reads(&added, 70.0, "70.00");
     assert!(layout_lines(&added, "extension_lines").is_empty(), "{added}");
     let lines = layout_lines(&added, "dimension_lines");
     assert!(!lines.is_empty() && lines.iter().all(|l| off_the_line(l, Vec2::new(200.0, 150.0)) < 1e-9), "{added}");
