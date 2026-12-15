@@ -298,7 +298,14 @@ pub(crate) fn retied_edge(b: &ModelBody, m: &Mesh, name: &str, found: Option<usi
     let j = edge_through(b, m, near).filter(|j| Some(*j) != found)?;
     let names = naming::edge_name_index(b);
     let current = names.names.get(j)?;
-    let current = without_face_ties(current).or_else(|| crate::persistent_name::EdgeName::parse(current).ok())?;
+    if let Some(current) = without_face_ties(current) {
+        // Retied pieces are identified by the exact pick and their unchanged face
+        // roles. Their positional numbers need not be verified history names.
+        return (current == wanted).then_some(j);
+    }
+    // Recovering an obsolete piece as a whole wall additionally requires verified
+    // faces: unlike retied pieces, the current name carries no piece numbers.
+    let current = crate::persistent_name::EdgeName::parse(current).ok()?;
     let faces = naming::names(b);
     (current == wanted && m.edge_faces.get(j)?.iter().all(|f| faces.verified(*f as usize))).then_some(j)
 }
