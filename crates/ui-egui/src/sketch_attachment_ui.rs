@@ -553,7 +553,8 @@ pub(crate) fn fields(app: &SolveApp, draft: &mut Draft, host: &mut impl ToolBody
             let mut choose = false;
             render(host, [Field::action(&format!("construction_plane_{}", feature.id), &feature.name, true, &mut choose)]);
             if choose {
-                draft.choose(json!(feature.name), feature.name.clone());
+                // Match a Browser pick even when two construction planes share a label.
+                draft.choose(json!(Sel::pick_key(&feature.name, Some(feature.id))), feature.name.clone());
             }
         }
     }
