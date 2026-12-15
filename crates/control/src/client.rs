@@ -27,8 +27,8 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(300);
 pub const PATIENT_MARGIN: Duration = Duration::from_secs(120);
 
 /// How long the app may take to answer a request sent [`Request::once`]: its control server's
-/// wait for a long request ([`crate::server::LONG_WAIT`]) and [`PATIENT_MARGIN`].
-pub const ONCE_TIMEOUT: Duration = Duration::from_secs(crate::server::LONG_WAIT.as_secs() + PATIENT_MARGIN.as_secs());
+/// wait for a long request ([`crate::LONG_WAIT`]) and [`PATIENT_MARGIN`].
+pub const ONCE_TIMEOUT: Duration = Duration::from_secs(crate::LONG_WAIT.as_secs() + PATIENT_MARGIN.as_secs());
 
 /// How long the app may take to answer `control.capabilities`, which its server answers at once.
 const CAPABILITIES_TIMEOUT: Duration = Duration::from_secs(2);

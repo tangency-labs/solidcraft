@@ -139,6 +139,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              (one level up a call; the design at the top); refused while the design itself is active",
         ),
     CommandSpec::new("component.edit_in_place", "Edit in Place", crate::checked!("component.edit_in_place", edit_in_place))
+        .switches_design()
         .icon("edit")
         .noundo()
         .doc_only()
@@ -152,6 +153,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              once the turn ends (queued: true); elsewhere it only checks",
         ),
     CommandSpec::new("component.finish_edit", "Finish Edit", crate::checked!("component.finish_edit", finish_edit))
+        .switches_design()
         .icon("finish_edit")
         .noundo()
         .doc_only()

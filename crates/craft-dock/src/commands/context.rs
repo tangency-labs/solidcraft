@@ -15,10 +15,12 @@ use crate::envelope::{Failure, Progress};
 pub struct RunRequest {
     /// The host's request, which the answer names.
     pub req: u64,
-    /// The name of one of the app's commands: it is in the app's catalogue and enabled there.
+    /// The name of one of the app's commands, in its catalogue: [`admit`] it before running it.
     pub command: String,
     pub params: Value,
     pub origin: Option<Origin>,
+    /// The folders the caller's files are kept to; `None`: not confined.
+    pub roots: Option<Vec<String>>,
 }
 
 /// The app's state of the feature, kept in its egui context between the runner and the app.
@@ -42,6 +44,19 @@ fn with<R>(ctx: &egui::Context, f: impl FnOnce(&mut State) -> R) -> R {
 /// The commands the host asked for that the app has not taken yet, oldest first.
 pub fn take_runs(ctx: &egui::Context) -> Vec<RunRequest> {
     with(ctx, |state| std::mem::take(&mut state.runs))
+}
+
+/// Whether `run` may run now, `enabled` being its command's state as the app has it at this
+/// moment (an earlier run may have changed it): a disabled one is answered with the refusal
+/// ([`super::admit`]) and is not to run.
+pub fn admit(ctx: &egui::Context, run: &RunRequest, enabled: &super::Enabled) -> bool {
+    match super::admit(&run.command, enabled) {
+        Ok(()) => true,
+        Err(refusal) => {
+            answer(ctx, run.req, Err(refusal));
+            false
+        }
+    }
 }
 
 /// The reply of command request `req`, or its failure: [`super::failed`] for one that ran and
@@ -107,7 +122,7 @@ mod tests {
     #[test]
     fn requests_reach_the_app_and_answers_the_runner_once() {
         let ctx = egui::Context::default();
-        let run = RunRequest { req: 7, command: "mesh.generate".into(), params: serde_json::json!({}), origin: None };
+        let run = RunRequest { req: 7, command: "mesh.generate".into(), params: serde_json::json!({}), origin: None, roots: None };
         give(&ctx, vec![run.clone()]);
         assert_eq!(take_runs(&ctx), vec![run]);
         assert!(take_runs(&ctx).is_empty());
@@ -123,7 +138,7 @@ mod tests {
     #[test]
     fn a_cancel_withdraws_a_run_not_taken_and_tells_the_app_of_one_taken() {
         let ctx = egui::Context::default();
-        let run = |req| RunRequest { req, command: "solve.run".into(), params: serde_json::json!({}), origin: None };
+        let run = |req| RunRequest { req, command: "solve.run".into(), params: serde_json::json!({}), origin: None, roots: None };
         give(&ctx, vec![run(1), run(2)]);
         assert!(cancel(&ctx, 1));
         assert_eq!(take_runs(&ctx), vec![run(2)]);

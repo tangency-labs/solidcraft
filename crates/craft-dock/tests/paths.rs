@@ -686,8 +686,8 @@ fn eframe_app_runs_the_hosts_command() {
         hidden(&mut host, &mut seen);
         host.is_connected().then_some(())
     });
-    let echo = host.run("echo", serde_json::json!({"mesh": 3}), None, None).expect("run");
-    let unknown = host.run("nothing", serde_json::json!({}), None, None).expect("run");
+    let echo = host.run(run_of("echo", serde_json::json!({"mesh": 3})), None).expect("run");
+    let unknown = host.run(run_of("nothing", serde_json::json!({})), None).expect("run");
     let answer = |seen: &[HostEvent], req: u64| {
         seen.iter().find_map(|event| match event {
             HostEvent::Ran { req: answered, result } if *answered == req => Some(result.clone()),
@@ -704,10 +704,19 @@ fn eframe_app_runs_the_hosts_command() {
     close(&mut host);
 }
 
+/// A run of command `name` with `params`, from no particular caller.
+fn run_of(name: &str, params: serde_json::Value) -> craft_dock::commands::Run {
+    craft_dock::commands::Run { name: name.into(), params, origin: None, roots: None }
+}
+
 /// The app's catalogue for [`CatalogueApp`]: `echo`, and `count`, a long command.
-fn catalogue_app_commands() -> Vec<craft_dock::commands::CommandSpec> {
-    let mut commands = commands_named(&["echo", "count"]);
+/// `open`, and `opened_only`, enabled once `open` ran (`opened`).
+fn catalogue_app_commands(opened: bool) -> Vec<craft_dock::commands::CommandSpec> {
+    let mut commands = commands_named(&["echo", "count", "open", "opened_only"]);
     commands[1].long = true;
+    if !opened {
+        commands[3].enabled = craft_dock::commands::Enabled::no("nothing is open");
+    }
     commands
 }
 
@@ -719,16 +728,27 @@ const COUNT_TO: f64 = 10_000.0;
 #[derive(Default)]
 struct CatalogueApp {
     counting: Option<(u64, f64)>,
+    opened: bool,
 }
 
 impl eframe::App for CatalogueApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         use craft_dock::commands;
         let ctx = ui.ctx().clone();
-        commands::publish(&ctx, catalogue_app_commands());
+        commands::publish(&ctx, catalogue_app_commands(self.opened));
         for run in commands::take_runs(&ctx) {
+            let now = catalogue_app_commands(self.opened);
+            // The guest's side handed on only runs of commands in the catalogue.
+            let command = now.iter().find(|command| command.name == run.command).expect("in the catalogue");
+            if !commands::admit_run(&ctx, &run, &command.enabled) {
+                continue;
+            }
             match run.command.as_str() {
                 "count" => self.counting = Some((run.req, 0.0)),
+                "open" => {
+                    self.opened = true;
+                    commands::answer(&ctx, run.req, Ok(serde_json::json!({})));
+                }
                 _ => commands::answer(&ctx, run.req, Ok(run.params)),
             }
         }
@@ -772,8 +792,8 @@ fn the_host_lists_and_runs_the_apps_commands() {
         seen.iter().any(|event| matches!(event, HostEvent::CommandsChanged { .. })).then_some(())
     });
     let listed = host.list_commands(None).expect("list");
-    let echo = host.run("echo", serde_json::json!({"y": 2}), None, None).expect("run");
-    let unknown = host.run("host.nothing", serde_json::json!({}), None, None).expect("run");
+    let echo = host.run(run_of("echo", serde_json::json!({"y": 2})), None).expect("run");
+    let unknown = host.run(run_of("host.nothing", serde_json::json!({})), None).expect("run");
     let answers = until("the answers", || {
         poll(&mut host, &mut seen);
         let catalogue = seen.iter().find_map(|event| match event {
@@ -789,10 +809,41 @@ fn the_host_lists_and_runs_the_apps_commands() {
         Some((catalogue, ran(echo)?, ran(unknown)?))
     });
     let (catalogue, echoed, refused) = answers;
-    assert_eq!(catalogue.expect("a catalogue").commands, catalogue_app_commands());
+    assert_eq!(catalogue.expect("a catalogue").commands, catalogue_app_commands(false));
     assert_eq!(echoed, Ok(serde_json::json!({"y": 2})));
     let refused = refused.expect_err("refused");
     assert_eq!((refused.class, refused.code.as_str()), (Class::Unavailable, "commands.unknown"));
+    close(&mut host);
+}
+
+/// A command an earlier run enabled runs straight after it: the guest's side holds the run, and the
+/// app admits it as it is when it runs it, not as its catalogue was last published.
+#[test]
+fn a_command_an_earlier_run_enabled_runs_straight_after() {
+    if craft_dock::is_docked() {
+        return run_catalogue_app();
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "a_command_an_earlier_run_enabled_runs_straight_after", config(SIZE.0, SIZE.1, Vec::new()));
+    let mut seen = Vec::new();
+    until("the app's catalogue", || {
+        poll(&mut host, &mut seen);
+        seen.iter().any(|event| matches!(event, HostEvent::CommandsChanged { .. })).then_some(())
+    });
+    let open = host.run(run_of("open", serde_json::json!({})), None).expect("run");
+    let after = host.run(run_of("opened_only", serde_json::json!({"x": 1})), None).expect("run");
+    let (opened, ran) = until("the two answers", || {
+        poll(&mut host, &mut seen);
+        let ran = |asked: u64| {
+            seen.iter().find_map(|event| match event {
+                HostEvent::Ran { req, result } if *req == asked => Some(result.clone()),
+                _ => None,
+            })
+        };
+        Some((ran(open)?, ran(after)?))
+    });
+    assert_eq!(opened, Ok(serde_json::json!({})));
+    assert_eq!(ran, Ok(serde_json::json!({"x": 1})));
     close(&mut host);
 }
 
@@ -870,7 +921,9 @@ fn a_long_command_reports_progress_and_stops_on_cancel() {
         pump(&mut host);
         host.is_connected().then_some(())
     });
-    let count = host.run("count", serde_json::json!({}), Some(craft_dock::commands::Origin::Agent), None).expect("run");
+    let count = host
+        .run(craft_dock::commands::Run { origin: Some(craft_dock::commands::Origin::Agent), ..run_of("count", serde_json::json!({})) }, None)
+        .expect("run");
     let progress = |seen: &[HostEvent]| {
         seen.iter()
             .filter_map(|event| match event {
@@ -888,7 +941,7 @@ fn a_long_command_reports_progress_and_stops_on_cancel() {
     assert!(frames >= 3, "{frames} frames while the run was open");
     let done = progress(&seen);
     assert!(done.windows(2).all(|pair| pair[0] < pair[1]), "the count rises: {done:?}");
-    assert!(host.cancel(count).expect("cancel"));
+    assert!(host.cancel_within(count, craft_dock::session::CANCEL_GRACE).expect("cancel"));
     let answer = until("the count's answer", || {
         seen.extend(pump(&mut host));
         seen.iter().find_map(|event| match event {
@@ -917,7 +970,7 @@ fn a_late_answer_after_a_timeout_keeps_the_session() {
         poll(&mut host, &mut seen);
         host.is_connected().then_some(())
     });
-    let slow = host.run("slow", serde_json::json!({"n": 1}), None, Some(SLOW / 8)).expect("run");
+    let slow = host.run(run_of("slow", serde_json::json!({"n": 1})), Some(SLOW / 8)).expect("run");
     let answers = |seen: &[HostEvent], req: u64| {
         seen.iter()
             .filter_map(|event| match event {
@@ -939,7 +992,7 @@ fn a_late_answer_after_a_timeout_keeps_the_session() {
     let timed_out = answers(&seen, slow);
     assert_eq!(timed_out.len(), 1, "the timed-out request is answered once: {timed_out:?}");
     assert_eq!(timed_out[0].as_ref().map_err(|failure| failure.class), Err(Class::Timeout));
-    let echo = host.run("echo", serde_json::json!({"after": true}), None, None).expect("run");
+    let echo = host.run(run_of("echo", serde_json::json!({"after": true})), None).expect("run");
     let echoed = until("the next answer", || {
         poll(&mut host, &mut seen);
         answers(&seen, echo).pop()
@@ -1731,8 +1784,8 @@ const APP_START: Duration = Duration::from_secs(180);
 
 /// The real FieldCraft, named by `CRAFT_DOCK_FIELDCRAFT`, docks: it says hello as `fieldcraft` with
 /// its tool sets and features, lists its catalogue (commands and jobs), draws its panel and its
-/// ribbon placed on its own, answers a command it does not have with a failure, and leaves on
-/// `session.close`. Skipped without the variable.
+/// ribbon placed on its own, answers a command it does not have with a failure, refuses a save
+/// outside its caller's roots, and leaves on `session.close`. Skipped without the variable.
 #[test]
 fn fieldcraft_docks() {
     if craft_dock::is_docked() {
@@ -1778,7 +1831,7 @@ fn fieldcraft_docks() {
         poll(&mut host, &mut seen);
         host.frame_of(Surface::Part(Role::Ribbon)).map(|_| ())
     });
-    let asked = host.run("no.such.method", serde_json::json!({}), None, None).expect("run");
+    let asked = host.run(run_of("no.such.method", serde_json::json!({})), None).expect("run");
     let answer = until("FieldCraft's answer", || {
         poll(&mut host, &mut seen);
         seen.iter().find_map(|event| match event {
@@ -1788,7 +1841,30 @@ fn fieldcraft_docks() {
     });
     let failure = answer.expect_err("a command FieldCraft does not have fails");
     assert_eq!(failure.class, Class::Unavailable, "{failure:?}");
-    eprintln!("FieldCraft {} docked; its answer to an unknown command: {failure}", app.version);
+    // A run kept to its caller's roots writes nowhere else.
+    let base = std::env::temp_dir().join(format!("craft-dock-roots-{}", std::process::id()));
+    let (inside, outside) = (base.join("inside"), base.join("outside"));
+    for folder in [&inside, &outside] {
+        std::fs::create_dir_all(folder).expect("a folder");
+    }
+    let target = outside.join("model.fieldcraft");
+    let save = craft_dock::commands::Run {
+        roots: Some(vec![inside.to_string_lossy().into_owned()]),
+        ..run_of("file.save_as", serde_json::json!({"path": target.to_string_lossy()}))
+    };
+    let saved = host.run(save, None).expect("run");
+    let answer = until("FieldCraft's save", || {
+        poll(&mut host, &mut seen);
+        seen.iter().find_map(|event| match event {
+            HostEvent::Ran { req, result } if *req == saved => Some(result.clone()),
+            _ => None,
+        })
+    });
+    let refused = answer.expect_err("a save outside the roots is refused");
+    assert_eq!((refused.class, refused.code.as_str()), (Class::Refused, "commands.failed"), "{refused:?}");
+    assert!(!target.exists(), "nothing was written outside the roots");
+    let _ = std::fs::remove_dir_all(&base);
+    eprintln!("FieldCraft {} docked; its answer to an unknown command: {failure}; to a save outside its roots: {refused}", app.version);
     close(&mut host);
 }
 

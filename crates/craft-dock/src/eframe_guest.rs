@@ -267,8 +267,8 @@ pub(crate) fn pace(
                     saves.push(req);
                     changed = true;
                 }
-                GuestEvent::Run { req, command, params, origin } => {
-                    runs.push(crate::commands::RunRequest { req, command, params, origin });
+                GuestEvent::Run { req, command, params, origin, roots } => {
+                    runs.push(crate::commands::RunRequest { req, command, params, origin, roots });
                     changed = true;
                 }
                 // Not taken yet (still queued here, or in the app's context): answered here; the app

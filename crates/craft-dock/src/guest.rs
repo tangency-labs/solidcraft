@@ -61,6 +61,8 @@ pub enum GuestEvent {
         command: String,
         params: Value,
         origin: Option<Origin>,
+        /// The folders the caller's files are kept to; `None`: not confined.
+        roots: Option<Vec<String>>,
     },
     /// The host named its design as the geometry, or closed it; answer an opened or changed one with
     /// [`Guest::design_answer`] (feature `design`).
@@ -373,7 +375,7 @@ impl Guest {
                         log::info!("the host's {req} was not answered: {e}");
                     }
                 }
-                Taken::Run { name, params, origin } => events.push(GuestEvent::Run { req, command: name, params, origin }),
+                Taken::Run(run) => events.push(GuestEvent::Run { req, command: run.name, params: run.params, origin: run.origin, roots: run.roots }),
             },
             Inbound::Request { req, request: AnyHostRequest::Base(request) } => events.push(match request {
                 HostRequest::Save(Empty {}) => GuestEvent::Save { req },

@@ -46,6 +46,10 @@ pub struct DockRunParams {
     /// Its parameters. Default: none.
     #[serde(default)]
     pub params: Option<serde_json::Value>,
+    /// How long the inside app has to answer, in ms; past it the run fails as timed out and the
+    /// app is told to stop. Default, and most: the control channel's ceiling for a long request.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
 /// `app.dock.commands`: the inside app's catalogue of commands.

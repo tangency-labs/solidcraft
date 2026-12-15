@@ -150,18 +150,24 @@ pub(crate) fn command(app: &mut SolveApp, command: &str, v: Value) -> Result<Val
     }
 }
 
-/// Take a control request for the app inside (`app.dock.run`, `app.dock.commands`), with its
-/// checked `params`: it is answered when the app answers, on a later frame, so the window goes on
-/// meanwhile ([`solidcraft_control::Delegations`]): its cancel reaches the app as `core.cancel`,
-/// and the app's progress shows in `control.pending` and the operations.
-pub(crate) fn start_control(app: &mut SolveApp, id: &'static str, params: Value, req: &crate::control::ControlRequest) -> Result<(), String> {
+/// Delegate control request `req` (`app.dock.run`, `app.dock.commands`, with `params`) to the app
+/// inside ([`solidcraft_control::Delegations`]), its files kept to `roots` and its params checked
+/// at `level`. Answered when the app answers.
+pub(crate) fn start_control(
+    app: &mut SolveApp,
+    id: &'static str,
+    params: Value,
+    roots: Option<Vec<String>>,
+    level: Option<solidcraft_engine::schema::ParamCheck>,
+    req: &crate::control::ControlRequest,
+) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        desktop::start_control(app, id, params, req)
+        desktop::start_control(app, id, params, roots, level, req)
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (app, params, req);
+        let _ = (app, params, roots, level, req);
         Err(format!("{id}: another app opens inside SolidCraft only in the desktop app"))
     }
 }
@@ -234,6 +240,8 @@ mod desktop {
         command: &'static str,
         /// The engine's reply to the request, which the app's answer completes.
         echo: Value,
+        /// The level the caller's params were checked at, which the reply names.
+        param_check: Option<&'static str>,
     }
 
     pub(super) struct Hosted {
@@ -327,11 +335,6 @@ mod desktop {
                 close(app);
                 Ok(v)
             }
-            // Answered when the app answers, so the window does not wait for it
-            // (`start_control`): only a control request carries them.
-            "app.dock.run" | "app.dock.commands" => {
-                Err(format!("{command}: the app inside answers it later; send it as a control request (engine.execute)"))
-            }
             other => Err(format!("{other}: not a docking command")),
         }
     }
@@ -401,22 +404,37 @@ mod desktop {
         }
     }
 
-    /// How long `app.dock.run` waits for the inside app's reply; past it the app is told to stop.
-    const RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
-
-    pub(super) fn start_control(app: &mut SolveApp, id: &'static str, params: Value, req: &crate::control::ControlRequest) -> Result<(), String> {
-        // What the engine checks and echoes, which the app's answer completes.
-        let echo = app.session.execute(id, &params).map_err(|e| e.to_string())?;
+    pub(super) fn start_control(
+        app: &mut SolveApp,
+        id: &'static str,
+        params: Value,
+        roots: Option<Vec<String>>,
+        level: Option<solidcraft_engine::schema::ParamCheck>,
+        req: &crate::control::ControlRequest,
+    ) -> Result<(), String> {
+        // What the engine checks (at the caller's level) and echoes, which the app's answer completes.
+        let own = app.session.param_check;
+        if let Some(level) = level {
+            app.session.param_check = level;
+        }
+        let echo = app.session.execute(id, &params);
+        app.session.param_check = own;
+        let echo = echo.map_err(|e| e.to_string())?;
         let Some(hosted) = &mut app.dock_workspace.desktop.hosted else {
             return Err(format!("{id}: no app is open inside SolidCraft (app.dock.open first)"));
         };
         let label = hosted.known.label;
-        // Every control request is an agent's or a script's; SolidCraft counts them as an agent's.
         let asked = match id {
             "app.dock.run" => {
-                let name = echo.get("command").and_then(Value::as_str).unwrap_or_default().to_owned();
-                let params = echo.get("params").cloned().unwrap_or(Value::Null);
-                hosted.host.run(&name, params, Some(craft_dock::commands::Origin::Agent), Some(RUN_WAIT))
+                let run = craft_dock::commands::Run {
+                    name: echo.get("command").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    params: echo.get("params").cloned().unwrap_or(Value::Null),
+                    // Every control request is an agent's or a script's; SolidCraft counts them as an agent's.
+                    origin: Some(craft_dock::commands::Origin::Agent),
+                    roots,
+                };
+                let timeout = params.get("timeout_ms").and_then(Value::as_u64).map(std::time::Duration::from_millis);
+                hosted.host.run(run, Some(timeout.map_or(solidcraft_control::LONG_WAIT, |t| t.min(solidcraft_control::LONG_WAIT))))
             }
             _ => hosted.host.list_commands(Some(LIST_WAIT)),
         };
@@ -429,7 +447,7 @@ mod desktop {
             }
         });
         if let Some(hosted) = &mut app.dock_workspace.desktop.hosted {
-            hosted.asking.push(Asking { key, req: asked, command: id, echo });
+            hosted.asking.push(Asking { key, req: asked, command: id, echo, param_check: level.map(|level| level.name()) });
         }
         Ok(())
     }
@@ -462,8 +480,8 @@ mod desktop {
         answer: Result<(&str, Value), craft_dock::envelope::Failure>,
     ) -> bool {
         let Some(index) = hosted.asking.iter().position(|asking| asking.req == req) else { return false };
-        let Asking { key, command, mut echo, .. } = hosted.asking.remove(index);
-        let response = match answer {
+        let Asking { key, command, mut echo, param_check, .. } = hosted.asking.remove(index);
+        let mut response = match answer {
             Ok((field, value)) => {
                 if let Some(fields) = echo.as_object_mut() {
                     fields.insert(field.into(), value);
@@ -472,15 +490,17 @@ mod desktop {
             }
             Err(failure) => json!({"ok": false, "error": format!("{command}: {}: {failure}", hosted.known.label), "failure": failure}),
         };
+        if let (Some(level), Some(fields)) = (param_check, response.as_object_mut()) {
+            fields.insert("param_check".into(), json!(level));
+        }
         delegated.answer(key, response)
     }
 
     /// How long `app.dock.commands` waits for the inside app's catalogue.
     const LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-    /// The commands SolidCraft lets the app inside run (feature `commands`): those that only read,
-    /// and those that change only what the user sees of the design (`shows_only`: the camera, the
-    /// selection); never one that switches the design shown. Their fixed parts are made once;
+    /// The commands SolidCraft lets the app inside run (feature `commands`,
+    /// [`solidcraft_engine::CommandSpec::docked_app_may_run`]). Their fixed parts are made once;
     /// whether each can run now follows the session.
     fn offered() -> &'static [(&'static solidcraft_engine::CommandSpec, craft_dock::commands::CommandSpec)] {
         static OFFERED: std::sync::OnceLock<Vec<(&'static solidcraft_engine::CommandSpec, craft_dock::commands::CommandSpec)>> =
@@ -491,7 +511,7 @@ mod desktop {
                 .into_iter()
                 .filter_map(|spec| {
                     let reads = spec.effect == craft_plugin::Effect::Read;
-                    ((reads || spec.shows_only) && !crate::control::switches_design_id(spec.id)).then(|| {
+                    spec.docked_app_may_run().then(|| {
                         let offered = CommandSpec {
                             name: spec.id.to_owned(),
                             title: spec.label.to_owned(),
@@ -516,14 +536,7 @@ mod desktop {
         if !hosted.host.is_connected() || !hosted.host.speaks(craft_dock::commands::COMMANDS) {
             return;
         }
-        let session = &app.session;
-        let enabled: Vec<craft_dock::commands::Enabled> = offered()
-            .iter()
-            .map(|(spec, _)| match spec.allowed(session) {
-                Ok(()) => craft_dock::commands::Enabled::YES,
-                Err(reason) => craft_dock::commands::Enabled::no(reason),
-            })
-            .collect();
+        let enabled: Vec<craft_dock::commands::Enabled> = offered().iter().map(|(spec, _)| enabled_now(spec, &app.session)).collect();
         if hosted.offered_enabled.as_ref() == Some(&enabled) {
             return;
         }
@@ -542,15 +555,26 @@ mod desktop {
         let Some(hosted) = &mut app.dock_workspace.desktop.hosted else { return };
         let runs = std::mem::take(&mut hosted.guest_runs);
         for (req, name, params) in runs {
-            // The session may have moved on since the catalogue said the command can run.
-            let allowed = solidcraft_engine::find_command(&name)
+            // The host's side handed on only offered commands; whether one can run is as the
+            // session is now, after the runs before it.
+            let result = offered()
+                .iter()
+                .find(|(spec, _)| spec.id == name)
                 .ok_or_else(|| craft_dock::commands::unknown(&name))
-                .and_then(|spec| spec.allowed(&app.session).map_err(|reason| craft_dock::commands::disabled(&name, &reason)));
-            let result = allowed.and_then(|()| app.run(&name, params).map_err(craft_dock::commands::failed));
+                .and_then(|(spec, _)| craft_dock::commands::admit(&name, &enabled_now(spec, &app.session)))
+                .and_then(|()| app.run(&name, params).map_err(craft_dock::commands::failed));
             let Some(hosted) = &mut app.dock_workspace.desktop.hosted else { return };
             if let Err(e) = hosted.host.answer_run(req, result) {
                 log::warn!("dock: the answer to {}'s run of {name} was not sent: {e}", hosted.known.label);
             }
+        }
+    }
+
+    /// Whether `spec` can run in `session` now.
+    fn enabled_now(spec: &solidcraft_engine::CommandSpec, session: &solidcraft_engine::Session) -> craft_dock::commands::Enabled {
+        match spec.allowed(session) {
+            Ok(()) => craft_dock::commands::Enabled::YES,
+            Err(reason) => craft_dock::commands::Enabled::no(reason),
         }
     }
 
@@ -1018,15 +1042,54 @@ mod desktop {
 
     #[cfg(test)]
     mod tests {
+        use serde_json::json;
+
+        /// A control request for the app inside meets the checks every control request meets
+        /// first: its caller's folders and its param check. Then, with no app open, it is answered
+        /// at once.
+        #[test]
+        fn a_docked_run_is_checked_as_any_control_request() {
+            let mut h = crate::scenario::Harness::new();
+            let run = json!({"command": "app.dock.run", "params": {"command": "solve.run"}});
+            let alone = h.call("engine.execute", run.clone());
+            assert!(alone["error"].as_str().is_some_and(|e| e.contains("app.dock.open first")), "{alone}");
+            let mut checked = run.clone();
+            checked["param_check"] = json!("sometimes");
+            let refused = h.call("engine.execute", checked);
+            assert!(refused["error"].as_str().is_some_and(|e| e.contains("`param_check` must be")), "{refused}");
+            h.app.session.path = Some("/elsewhere/plate.sc".into());
+            let mut scoped = run;
+            scoped["allow_paths"] = json!([std::env::temp_dir().to_string_lossy()]);
+            let refused = h.call("engine.execute", scoped);
+            assert_eq!(refused["error"], json!(crate::control::OUTSIDE_ACTIVE_DESIGN_ERR), "{refused}");
+        }
+
+        /// A batch holding a run in the app inside is refused before any step runs, and the
+        /// window's own run of one is refused with the same reason.
+        #[test]
+        fn a_docked_run_goes_alone() {
+            let mut h = crate::scenario::Harness::new();
+            let steps = json!({"commands": [
+                {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}},
+                {"command": "app.dock.run", "params": {"command": "solve.run"}},
+            ]});
+            let refused = h.call("engine.batch", steps);
+            let error = refused["error"].as_str().unwrap_or_default().to_owned();
+            assert!(error.starts_with("engine.batch unavailable: step 1:") && error.contains("send it on its own"), "{refused}");
+            assert!(h.app.session.world_state().is_ok_and(|world| world.bodies.is_empty()), "no step ran");
+            let alone = h.app.run("app.dock.run", json!({"command": "solve.run"})).expect_err("refused");
+            assert!(alone.contains("send it on its own"), "{alone}");
+        }
+
         /// The app inside is offered SolidCraft's reading commands and those that change only what
-        /// the user sees, never one that switches the design shown or changes a window or setting.
+        /// the user sees, never one that switches the design, changes a setting or is saved with it.
         #[test]
         fn the_docked_app_is_offered_no_command_that_switches_the_design_or_a_setting() {
             let offered: Vec<&str> = super::offered().iter().map(|(spec, _)| spec.id).collect();
             for kept in ["view.front", "view.fit", "select.all", "select.clear"] {
                 assert!(offered.contains(&kept), "{kept} is offered");
             }
-            for left in ["view.next_tab", "view.previous_tab", "view.layout", "view.toolbar_reset_all", "document.close"] {
+            for left in ["view.next_tab", "view.previous_tab", "view.layout", "view.toolbar_reset_all", "document.close", "view.frame"] {
                 assert!(!offered.contains(&left), "{left} is not offered");
             }
         }

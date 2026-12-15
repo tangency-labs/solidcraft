@@ -547,7 +547,8 @@ impl<S: MessageSender, K> Peer<S, K> {
         K: Clone,
     {
         let expired = self.outgoing.expired(now);
-        for gone in &expired {
+        // One cancelled with a grace was told to stop already.
+        for gone in expired.iter().filter(|gone| !gone.cancelled) {
             if let Err(e) = self.send_core(envelope::CANCEL, &Cancel { req: gone.req }) {
                 log::info!("request {} timed out, and its cancel was not sent: {e}", gone.req);
             }
