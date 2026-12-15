@@ -73,3 +73,18 @@ fn a_datum_triangle_beside_a_corner_points_at_the_corner() {
         assert!(p.x <= 1e-9 || p.y >= 7.0 - 1e-9, "{p:?} is inside the box");
     }
 }
+
+/// #31806: a datum on a dimension takes the point of its dimension lines nearest its box.
+#[test]
+fn a_datum_on_a_dimension_takes_the_nearest_point_of_its_dimension_lines() {
+    let line = vec![Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 5.0)];
+    let lines = [line, vec![Vec2::new(0.0, 20.0), Vec2::new(10.0, 20.0)]];
+    assert_eq!(foot_on_dimension(&lines, Vec2::new(4.0, 3.0)), Some(Vec2::new(4.0, 0.0)));
+    assert_eq!(foot_on_dimension(&lines, Vec2::new(14.0, 3.0)), Some(Vec2::new(10.0, 3.0)), "on a later piece of a run");
+    assert_eq!(foot_on_dimension(&lines, Vec2::new(4.0, 16.0)), Some(Vec2::new(4.0, 20.0)), "on the nearer line");
+    assert_eq!(foot_on_dimension(&lines, Vec2::new(-6.0, 1.0)), Some(Vec2::new(0.0, 0.0)), "past an end, the end");
+    let point = Vec2::new(3.0, 3.0);
+    assert_eq!(foot_on_dimension(&[vec![point, point], vec![point], Vec::new()], Vec2::new(4.0, 7.0)), None, "no piece with length");
+    assert_eq!(foot_on_dimension(&[], Vec2::new(4.0, 7.0)), None);
+    assert_eq!(foot_on_dimension(&lines, Vec2::new(f64::NAN, 7.0)), None);
+}

@@ -320,8 +320,8 @@ impl CurveLoops {
     }
 
     /// `FindAdjacentLoopCurve`: the index of the loop curve before `key` (when `param`
-    /// lies in the first half of its natural interval) or after it, cyclically in its
-    /// loop. Loops are bounded as [`CurveLoops::loop_start_end`] gives them (WR-96).
+    /// lies in the half of its natural interval the loop enters it by) or after it,
+    /// cyclically in its loop. Loops are bounded as [`CurveLoops::loop_start_end`] gives them (WR-96).
     ///
     /// # Errors
     ///
@@ -339,7 +339,10 @@ impl CurveLoops {
         // status ignored upstream
         let (_, start, end) = self.loop_start_end_raw(idx);
         let mid = curve_of(store, key)?.natural_interval().mid();
-        Ok(if param < mid {
+        // (not upstream, solidcraft#29698) the curve before is the one at the curve's
+        // start in loop order: its own end when the loop runs against it
+        let forward = get(&self.orients, idx)? == OrientType::Same;
+        Ok(if (param < mid) == forward {
             if idx == start {
                 end
             } else {
@@ -441,24 +444,22 @@ impl CurveLoops {
         let adj_crv = curve_of(store, get(&self.curves, adj)?)?;
         let adj_domain = adj_crv.natural_interval();
         let adj_orient = get(&self.orients, adj)?;
-
-        if param < domain.mid() {
-            let p1 = crv.evaluate_point(k, domain.evaluate(0.2))?;
-            let t = if adj_orient == OrientType::Same {
-                adj_domain.evaluate(0.8)
-            } else {
-                adj_domain.evaluate(0.2)
-            };
-            Ok((p1, adj_crv.evaluate_point(k, t)?))
-        } else {
-            let p1 = crv.evaluate_point(k, domain.evaluate(0.8))?;
-            let t = if adj_orient == OrientType::Same {
-                adj_domain.evaluate(0.2)
-            } else {
-                adj_domain.evaluate(0.8)
-            };
-            Ok((p1, adj_crv.evaluate_point(k, t)?))
-        }
+        // (not upstream, solidcraft#29698) the adjacent curve comes before this one in
+        // loop order when `find_adjacent_loop_curve` took the one before, and the two meet
+        // at its end in loop order (its natural end when the loop runs along it), else at
+        // its start; upstream read this curve as running along the loop
+        let forward = match self.curves.iter().position(|&c| c == key) {
+            Some(i) => get(&self.orients, i)? == OrientType::Same,
+            None => true,
+        };
+        let before = (param < domain.mid()) == forward;
+        let near_end = before == (adj_orient == OrientType::Same);
+        let p1 = crv.evaluate_point(
+            k,
+            domain.evaluate(if param < domain.mid() { 0.2 } else { 0.8 }),
+        )?;
+        let t = adj_domain.evaluate(if near_end { 0.8 } else { 0.2 });
+        Ok((p1, adj_crv.evaluate_point(k, t)?))
     }
 
     /// `IsSameSideIntersection`: whether the loop near `param` on `key` stays on one
@@ -543,8 +544,9 @@ impl CurveLoops {
         Ok(())
     }
 
-    /// `InsertIntoLoops`: inserts `new_curve` after `loop_curve`, with its orientation,
-    /// in the same loop (a split loop curve).
+    /// `InsertIntoLoops`: inserts `new_curve`, the part of a split `loop_curve` past the
+    /// split, beside `loop_curve` with its orientation, in the same loop: after it, or
+    /// before it when the loop runs against it (not upstream, solidcraft#29698).
     ///
     /// # Errors
     ///
@@ -558,11 +560,16 @@ impl CurveLoops {
             ));
         };
         let o = get(&self.orients, idx)?;
-        self.curves.insert(idx + 1, new_curve);
-        if idx + 1 > self.orients.len() {
+        // (not upstream, solidcraft#29698) the list runs in loop order: a curve the loop
+        // runs against is walked from its end, so the part past the split comes first.
+        // Upstream put it after the curve whatever its orientation, which broke the loop
+        // (a hole crossing a crease)
+        let at = if o == OrientType::Same { idx + 1 } else { idx };
+        self.curves.insert(at, new_curve);
+        if at > self.orients.len() {
             return Err(SolidError::invalid_input(OP, "orientation list too short"));
         }
-        self.orients.insert(idx + 1, o);
+        self.orients.insert(at, o);
 
         let mut total = 0usize;
         for c in &mut self.loop_counts {
@@ -591,6 +598,13 @@ impl CurveLoops {
         store: &mut Vec<Curve>,
         seg: &mut IsoXSectSegment,
     ) -> Result<()> {
+        // (not upstream, solidcraft#29698) a segment from one loop to another (a hole
+        // crossing a crease) joins them; upstream refused it and the face was lost
+        if let (Some(a), Some(b)) = (self.loop_of(seg.start_enter), self.loop_of(seg.end_enter)) {
+            if a != b {
+                return self.join_loops_by_iso_segment(k, store, seg, a, b);
+            }
+        }
         let mut new_loops: Vec<usize> = Vec::new();
         let mut new_curves: Vec<CurveKey> = Vec::new();
         let mut new_orients: Vec<OrientType> = Vec::new();
@@ -713,6 +727,128 @@ impl CurveLoops {
         }
 
         // Update the loop structure for return.
+        self.loop_counts = new_loops;
+        self.curves = new_curves;
+        self.orients = new_orients;
+        Ok(())
+    }
+
+    /// The loop holding curve index `index`, if any.
+    fn loop_of(&self, index: usize) -> Option<usize> {
+        let mut total = 0usize;
+        for (ii, &c) in self.loop_counts.iter().enumerate() {
+            total = total.checked_add(c)?;
+            if index < total {
+                return Some(ii);
+            }
+        }
+        None
+    }
+
+    /// (not upstream, solidcraft#29698) [`Self::insert_iso_xsect_segment`] for a segment
+    /// whose start lies on loop `a` and end on loop `b`: the two become one loop, in place
+    /// of the first of them, that runs the segment forward, `b` from `end_leave` round to
+    /// `end_enter`, the segment back, then `a` from `start_leave` round to `start_enter`.
+    /// The face between them is unchanged; a later segment across the joined loop splits
+    /// it as one loop. The copies are appended to `store`.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` when a junction pair is not within its loop; those of the copy and trim;
+    /// [`SolidError::InvalidInput`] for indices past the curves.
+    fn join_loops_by_iso_segment(
+        &mut self,
+        k: &Kernel,
+        store: &mut Vec<Curve>,
+        seg: &mut IsoXSectSegment,
+        a: usize,
+        b: usize,
+    ) -> Result<()> {
+        if self.loop_of(seg.start_leave) != Some(a) || self.loop_of(seg.end_leave) != Some(b) {
+            return Err(failure(TopologyFailure::CurvesNotInOneLoop));
+        }
+        let start_of = |l: usize| -> Result<usize> {
+            let mut s = 0usize;
+            for ii in 0..l {
+                s = s.wrapping_add(get(&self.loop_counts, ii)?);
+            }
+            Ok(s)
+        };
+        let (a_start, b_start) = (start_of(a)?, start_of(b)?);
+        let (a_count, b_count) = (get(&self.loop_counts, a)?, get(&self.loop_counts, b)?);
+
+        let mut forward = curve_of(store, seg.iso_curve)?.copy(k)?;
+        forward.trim(k, &mut seg.interval, TrimMode::Notify)?;
+        let back = forward.copy(k)?;
+        let key1 = CurveKey(store.len());
+        store.push(forward);
+        let key2 = CurveKey(store.len());
+        store.push(back);
+
+        // the joined loop
+        let mut curves = vec![key1];
+        let mut orients = vec![OrientType::Same];
+        // `from` round to `to` within the loop at `start` of `count` curves
+        let walk = |curves: &mut Vec<CurveKey>,
+                    orients: &mut Vec<OrientType>,
+                    from: usize,
+                    to: usize,
+                    start: usize,
+                    count: usize|
+         -> Result<()> {
+            let mut this = from;
+            for _ in 0..count {
+                curves.push(get(&self.curves, this)?);
+                orients.push(get(&self.orients, this)?);
+                if this == to {
+                    return Ok(());
+                }
+                this += 1;
+                if this >= start + count {
+                    this = start;
+                }
+            }
+            Err(failure(TopologyFailure::CurvesNotInOneLoop))
+        };
+        walk(
+            &mut curves,
+            &mut orients,
+            seg.end_leave,
+            seg.end_enter,
+            b_start,
+            b_count,
+        )?;
+        curves.push(key2);
+        orients.push(OrientType::Opposite);
+        walk(
+            &mut curves,
+            &mut orients,
+            seg.start_leave,
+            seg.start_enter,
+            a_start,
+            a_count,
+        )?;
+
+        // every other loop as it was, the joined one in place of the first of `a`, `b`
+        let first = a.min(b);
+        let mut new_loops = Vec::new();
+        let mut new_curves = Vec::new();
+        let mut new_orients = Vec::new();
+        let mut start = 0usize;
+        for (ii, &c) in self.loop_counts.iter().enumerate() {
+            if ii == first {
+                new_loops.push(curves.len());
+                new_curves.extend_from_slice(&curves);
+                new_orients.extend_from_slice(&orients);
+            } else if ii != a && ii != b {
+                new_loops.push(c);
+                for jj in start..start + c {
+                    new_curves.push(get(&self.curves, jj)?);
+                    new_orients.push(get(&self.orients, jj)?);
+                }
+            }
+            start += c;
+        }
         self.loop_counts = new_loops;
         self.curves = new_curves;
         self.orients = new_orients;
