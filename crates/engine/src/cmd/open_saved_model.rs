@@ -292,10 +292,8 @@ fn on_surface(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize
             guesses.push(between(*p, *q, 0.5));
         }
     }
-    let Ok(surface) = solidcraft_kernel::query::FaceSurface::of_body(body, face) else { return Vec::new() };
-    let [[u0, u1], [v0, v1]] = surface.domain();
-    let mid = [0.5 * (u0 + u1), 0.5 * (v0 + v1)];
-    guesses.iter().filter_map(|g| surface.closest_point(*g, mid).ok()).map(|on| on.point).collect()
+    let Ok(on) = solidcraft_kernel::query::face_surface_points(body, face, &guesses) else { return Vec::new() };
+    on.into_iter().flatten().collect()
 }
 
 /// Whether face `face` of `body` is a plane, cylinder, cone, sphere or torus: one that agrees with

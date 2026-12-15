@@ -14,15 +14,43 @@ pub use solidcraft_kernel_api::hlr::{
 
 use super::{NO_KERNEL, Never, unanswered};
 
-/// A body prepared for drawing: only a kernel prepares one, so none exists in the stub build.
+/// A body prepared for drawing: only a kernel prepares one, so none exists in the stub build. Its
+/// report is a field, as in the solidcore build, so its readers compile in both.
 #[derive(Debug)]
-pub enum Prepared {}
+pub struct Prepared {
+    /// What preparing found.
+    pub report: PrepareReport,
+    never: Never,
+}
+
+/// What preparing a body for drawing found, with the solidcore build's fields.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct PrepareReport {
+    /// Its faces.
+    pub faces: usize,
+    /// Its edges.
+    pub edges: usize,
+    /// Face counts by recognised surface: plane, cylinder, cone, sphere, torus, other.
+    pub surfaces: std::collections::BTreeMap<String, usize>,
+    /// Edge counts by record kind and recognition, e.g. `rational_spline/circle`.
+    pub curves: std::collections::BTreeMap<String, usize>,
+    /// Edges between faces that meet tangentially.
+    pub tangent_edges: usize,
+    /// Seam edges.
+    pub seam_edges: usize,
+    /// Faces whose trim could not be classified, with the reason.
+    pub unsupported_trims: Vec<(usize, String)>,
+    /// Largest distance between a boundary curve and the chords used for trimming (mm).
+    pub max_trim_chord: f64,
+    /// Faces outside the supported subset.
+    pub freeform_faces: Vec<usize>,
+}
 
 impl Prepared {
     /// The heap it holds.
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
-        match *self {}
+        match self.never {}
     }
 }
 
@@ -90,9 +118,17 @@ pub fn prepare_unless_freeform(b: &Brep, opts: &Options, cancel: &dyn Fn() -> bo
     Err(REFUSED)
 }
 
+/// [`prepare_unless_freeform`] of a body: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn prepare_body_unless_freeform(body: &crate::Body, opts: &Options, cancel: &dyn Fn() -> bool) -> Result<Option<Prepared>, HlrError> {
+    Err(REFUSED)
+}
+
 /// Apply the clips: no prepared body exists to clip.
 pub fn clip_silhouettes(prepared: &mut Prepared, clips: &[SilhouetteClip]) {
-    match *prepared {}
+    match prepared.never {}
 }
 
 /// The hidden-line drawing of the scene: refused.
@@ -129,7 +165,7 @@ pub fn hidden_lines_on(
 /// # Errors
 /// None: no prepared body exists.
 pub fn silhouettes(def: &Prepared, p: &Placement, view: &View, opts: &Options) -> Result<Vec<Silhouette>, HlrError> {
-    match *def {}
+    match def.never {}
 }
 
 /// [`silhouettes`] on `workers`: no prepared body exists to draw.
@@ -137,5 +173,5 @@ pub fn silhouettes(def: &Prepared, p: &Placement, view: &View, opts: &Options) -
 /// # Errors
 /// None: no prepared body exists.
 pub fn silhouettes_on(def: &Prepared, p: &Placement, view: &View, opts: &Options, workers: &dyn Workers) -> Result<Vec<Silhouette>, HlrError> {
-    match *def {}
+    match def.never {}
 }
