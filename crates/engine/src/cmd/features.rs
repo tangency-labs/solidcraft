@@ -1631,6 +1631,8 @@ fn number_taken_body_names(s: &mut Session, id: u64, asked: &[String]) -> bool {
     }
     let mut taken: std::collections::HashSet<String> = state.bodies.iter().filter(|b| b.feature != id).map(|b| b.name.clone()).collect();
     taken.extend(state.reserved_body_names.iter().cloned());
+    // With the history rolled back, the names features after the marker give their bodies too.
+    taken.extend(super::clipboard::later_body_names(s));
     for f in &s.doc.features {
         if let FeatureKind::Remove { bodies } = &f.kind {
             taken.extend(bodies.iter().map(|b| b.0.clone()));
