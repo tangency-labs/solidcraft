@@ -11410,6 +11410,156 @@ fn a_bored_balls_rim_chamfer_is_the_size_asked_where_its_offsets_change_sign() {
     }
 }
 
+/// What a two-distance round (a tangent conic) of the bored ball's upper rim takes off: the
+/// ball of radius 5 with a bore of radius 2, `on_ball` along the ball (the chord from the rim, as
+/// a chamfer's) and `down_bore` down the bore. In the half plane `(rho, z)` the region between
+/// the ball's meridian from the rim `A = (2, sqrt 21)` to the foot `F1` (`2 asin(on_ball / 10)`
+/// round the ball's centre), the conic from `F1` to the foot `F2 = (2, sqrt 21 - down_bore)` and
+/// the bore back up to `A`, turned about z. By Green's theorem `V = |∮ π ρ² dz|`:
+/// `125 π [sin ψ - sin³ ψ / 3]` along the meridian, `4 π down_bore` up the bore, and along the
+/// conic the integral of `π ρ(t)² z'(t)` over the rational quadratic with control points `F1`,
+/// the tangents' corner `T` and `F2`, middle weight `sqrt((1 + n1 . n2) / 2)` (`n` each face's
+/// unit normal at its foot, turned towards the other foot), by 64-point Gauss-Legendre on 32
+/// pieces: exact to rounding for this smooth integrand.
+fn bored_ball_rim_conic_takes(on_ball: f64, down_bore: f64) -> f64 {
+    let root21 = 21f64.sqrt();
+    let psi_a = root21.atan2(2.0);
+    let psi_f = psi_a - 2.0 * (on_ball / 10.0).asin();
+    let along = |psi: f64| psi.sin() - psi.sin().powi(3) / 3.0;
+    let meridian = 125.0 * PI * (along(psi_f) - along(psi_a));
+    let f1 = [5.0 * psi_f.cos(), 5.0 * psi_f.sin()];
+    let f2 = [2.0, root21 - down_bore];
+    // the offsets' meeting point: the ball's normal at F1 (through its centre) meets the bore's
+    // (level) at F2's height
+    let centre = [f1[0] * f2[1] / f1[1], f2[1]];
+    let unit = |v: [f64; 2]| {
+        let l = v[0].hypot(v[1]);
+        [v[0] / l, v[1] / l]
+    };
+    let dot = |a: [f64; 2], b: [f64; 2]| a[0] * b[0] + a[1] * b[1];
+    let inward = |n: [f64; 2], towards: [f64; 2]| {
+        if dot(n, towards) < 0.0 {
+            [-n[0], -n[1]]
+        } else {
+            n
+        }
+    };
+    let n1 = inward(
+        unit([centre[0] - f1[0], centre[1] - f1[1]]),
+        [f2[0] - f1[0], f2[1] - f1[1]],
+    );
+    let n2 = inward(
+        unit([centre[0] - f2[0], centre[1] - f2[1]]),
+        [f1[0] - f2[0], f1[1] - f2[1]],
+    );
+    let t1 = [-n1[1], n1[0]];
+    let s = dot([f2[0] - f1[0], f2[1] - f1[1]], n2) / dot(t1, n2);
+    let corner = [f1[0] + s * t1[0], f1[1] + s * t1[1]];
+    let w = (0.5 * (1.0 + dot(n1, n2))).sqrt();
+    let point = |t: f64| {
+        let (b0, b1, b2) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t) * w, t * t);
+        let d = b0 + b1 + b2;
+        [
+            (b0 * f1[0] + b1 * corner[0] + b2 * f2[0]) / d,
+            (b0 * f1[1] + b1 * corner[1] + b2 * f2[1]) / d,
+        ]
+    };
+    // z'(t) by the quotient rule on the rational form
+    let dz = |t: f64| {
+        let (b0, b1, b2) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t) * w, t * t);
+        let (d0, d1, d2) = (-2.0 * (1.0 - t), 2.0 * w * (1.0 - 2.0 * t), 2.0 * t);
+        let n = b0 * f1[1] + b1 * corner[1] + b2 * f2[1];
+        let dn = d0 * f1[1] + d1 * corner[1] + d2 * f2[1];
+        let (d, dd) = (b0 + b1 + b2, d0 + d1 + d2);
+        (dn * d - n * dd) / (d * d)
+    };
+    // Gauss-Legendre nodes by Newton on P_64
+    let order = 64;
+    let mut nodes = Vec::new();
+    for i in 1..=order {
+        let mut x = (PI * (f64::from(i) - 0.25) / (f64::from(order) + 0.5)).cos();
+        for _ in 0..100 {
+            let (mut p0, mut p1) = (1.0, x);
+            for k in 2..=order {
+                let p2 = (f64::from(2 * k - 1) * x * p1 - f64::from(k - 1) * p0) / f64::from(k);
+                p0 = p1;
+                p1 = p2;
+            }
+            let dp = f64::from(order) * (x * p1 - p0) / (x * x - 1.0);
+            let step = p1 / dp;
+            x -= step;
+            if step.abs() < 1e-16 {
+                let weight = 2.0 / ((1.0 - x * x) * dp * dp);
+                nodes.push((x, weight));
+                break;
+            }
+        }
+    }
+    let pieces = 32;
+    let mut conic = 0.0;
+    for j in 0..pieces {
+        let (a, b) = (
+            f64::from(j) / f64::from(pieces),
+            f64::from(j + 1) / f64::from(pieces),
+        );
+        for &(x, weight) in &nodes {
+            let t = 0.5 * (a + b) + 0.5 * (b - a) * x;
+            let rho = point(t)[0];
+            conic += 0.5 * (b - a) * weight * PI * rho * rho * dz(t);
+        }
+    }
+    let bore = 4.0 * PI * down_bore;
+    (meridian + conic + bore).abs()
+}
+
+/// A two-distance round (a tangent conic between the feet) of a bored ball's rim was refused at
+/// every size, even 0.5 and 0.5 (`rail_leaves_face`, status 1001). Two causes:
+/// - the conic's room check found a ball of size 0 at the bore's far rim, where the ball and the
+///   bore meet again: every ball through a point there touches both at once. An edge where a
+///   face meets the other face's surface again now bounds nothing
+///   (`fit_size::largest_size_on_its_faces`);
+/// - the exact conic was built only where both faces are straight in the section (#15243). A
+///   sphere on a circle about its axis bends in the section, but the section is exact, and the
+///   offsets are those whose feet are the sizes along its curve (`chamfer_section`), so the
+///   conic tangent to each face at its foot is the one asked there too.
+///
+/// Each size builds a valid solid that keeps the bored ball's volume less
+/// [`bored_ball_rim_conic_takes`], to 1e-9: 0.5 and 0.5, 1 and 1, 2 and 1, and 1 and 2 (whose
+/// offset on the ball is negative, #31223). The same round on a rod capped by the ball (the
+/// rod's far rim on the other cap) builds too.
+#[test]
+fn a_bored_balls_rim_takes_a_two_distance_round_to_its_closed_form() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+
+    all_fixes();
+    let root21 = 21f64.sqrt();
+    let whole = 28.0 * root21 * PI;
+    for (on_ball, down_bore) in [(0.5, 0.5), (1.0, 1.0), (2.0, 1.0), (1.0, 2.0)] {
+        let case = format!("{on_ball} on the ball, {down_bore} down the bore");
+        let ball = make_sphere([0.0; 3], 5.0).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();
+        let body = boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let rim = edge_at(&body, [0.0, 2.0, root21]);
+        fillet_two_distances(&body, &[rim], [on_ball, down_bore], false)
+            .unwrap_or_else(|e| panic!("{case}: the round does not build: {e:?}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        let (v, want) = (
+            body.volume(1e-12).unwrap(),
+            whole - bored_ball_rim_conic_takes(on_ball, down_bore),
+        );
+        assert!(rel(v, want) <= 1e-9, "{case}: volume {v}, not {want}");
+    }
+    let rod = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();
+    let ball = make_sphere([0.0; 3], 5.0).unwrap();
+    let rod = boolean(rod, ball, BooleanOp::Intersect).unwrap().unwrap();
+    let rim = edge_at(&rod, [0.0, 2.0, root21]);
+    fillet_two_distances(&rod, &[rim], [0.5, 0.5], false)
+        .unwrap_or_else(|e| panic!("the capped rod: {e:?}"));
+    assert!(rod.check(CheckLevel::All).unwrap().is_valid());
+}
+
 /// #32168 on balls of other sizes, as pockets and standing on the plate (the same section the
 /// other way up), their centre on the plate's face: a chamfer of the rim is refused at every
 /// size past the ball's radius `r`, where its line touches the ball at its foot there. Past it
