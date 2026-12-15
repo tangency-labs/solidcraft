@@ -48,10 +48,13 @@
 //! Deviations: no upstream counterpart.
 
 use crate::curve::curve::Curve;
+use crate::curve::ellipse::Ellipse;
 use crate::error::query::QueryFailure;
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+use crate::intersect::api_intersectors::curve_crossings;
 use crate::math::{det, Point2, Point3, Transform, Vec3, EFF_ZERO_SQRT};
 use crate::query::api_queries::face_parameters_at_point;
 use crate::surface::surface::p4::global_point_solve_starts;
@@ -64,7 +67,8 @@ use crate::{Kernel, Result, SolidError};
 /// The operation name of [`support`]'s refusals.
 const OP: &str = "query::extreme";
 
-/// How many points of a level ring are tried for lying in its face.
+/// How many points of a level ring are tried for lying in its face before the stretches its
+/// edges cut it into are.
 const RING_TRIES: u32 = 8;
 
 /// The direction a body is turned to: +z.
@@ -173,7 +177,7 @@ impl Support {
 /// # Errors
 ///
 /// [`SolidError::InvalidInput`] for a direction of no length or not finite, or a tolerance
-/// that is not finite and positive; [`QueryFailure::ExtremeUnsettled`] where the points found
+/// that is not finite or finer than [`EFF_ZERO_SQRT`]; [`QueryFailure::ExtremeUnsettled`] where the points found
 /// do not reach the proved top, or a face or edge that reaches it holds none of them; those
 /// of the transform, the tight boxes, the curve and surface solves and the face
 /// classification.
@@ -304,7 +308,8 @@ fn top_turned(
         return Err(SolidError::query(OP, QueryFailure::ExtremeUnsettled));
     }
     let at_top = |z: f64| z >= level - tol;
-    let flat = |x: &Extent3d| x.max().z - x.min().z <= tol;
+    // A whole part ties only where all of it is at the top: its lowest point is too.
+    let flat = |x: &Extent3d| at_top(x.min().z);
 
     let mut found = Found {
         touches: Vec::new(),
@@ -443,7 +448,8 @@ pub enum Measure {
 ///
 /// [`SolidError::InvalidInput`] for more directions than that, a direction of no length or
 /// not finite, a second direction parallel to the first or a third in their plane (within
-/// [`PARALLEL`]), a centre not finite, or a tolerance that is not finite and positive; those
+/// [`PARALLEL`]), a centre not finite, or a tolerance that is not finite or finer than
+/// [`EFF_ZERO_SQRT`]; those
 /// of [`support`], [`farthest`], [`nearest`] and [`refine`].
 pub fn extreme(
     k: &mut Kernel,
@@ -529,8 +535,8 @@ fn independent(directions: &[Vec3]) -> Result<Vec<Vec3>> {
 /// # Errors
 ///
 /// [`SolidError::InvalidInput`] for a direction of no length or not finite, or a tolerance
-/// that is not finite and positive; [`QueryFailure::ExtremeUnsettled`] where no touch is
-/// given; those of the transform, the tight boxes, the curve solves and the face
+/// that is not finite or finer than [`EFF_ZERO_SQRT`]; [`QueryFailure::ExtremeUnsettled`] where no touch is
+/// given, or none found reaches the proved top; those of the transform, the tight boxes, the curve solves and the face
 /// classification.
 pub fn refine(
     k: &mut Kernel,
@@ -550,6 +556,20 @@ pub fn refine(
 struct Offer {
     touch: Touch,
     level: f64,
+    /// The level of its lowest point, its own for a touch at one point: a whole part is kept
+    /// only where all of it reaches the top, so no later direction takes it out of the band.
+    low: f64,
+}
+
+impl Offer {
+    /// A touch at one level all over.
+    const fn level(touch: Touch, level: f64) -> Self {
+        Self {
+            touch,
+            level,
+            low: level,
+        }
+    }
 }
 
 /// [`refine`] in the frame `b` is turned to (`to_up` from the caller's, `back` to it).
@@ -567,38 +587,28 @@ fn refine_turned(
         match *t {
             Touch::Vertex { vertex, .. } => {
                 let point = b.vertex(vertex)?.point;
-                offers.push(Offer {
-                    touch: Touch::Vertex { vertex, point },
-                    level: point.z,
-                });
+                offers.push(Offer::level(Touch::Vertex { vertex, point }, point.z));
             }
             Touch::EdgePoint { edge, point } => {
                 let point = to_up.transform_point(point);
-                offers.push(Offer {
-                    touch: Touch::EdgePoint { edge, point },
-                    level: point.z,
-                });
+                offers.push(Offer::level(Touch::EdgePoint { edge, point }, point.z));
             }
             Touch::FacePoint { face, point } => {
                 let point = to_up.transform_point(point);
-                offers.push(Offer {
-                    touch: Touch::FacePoint { face, point },
-                    level: point.z,
-                });
+                offers.push(Offer::level(Touch::FacePoint { face, point }, point.z));
             }
-            Touch::Edge { edge } => offer_edge(k, b, edge, tol, &mut seen_edges, &mut offers)?,
+            Touch::Edge { edge } => offer_edge(k, b, edge, &mut seen_edges, &mut offers)?,
             Touch::Face { face } => {
                 for edge in face_edges(b, face)? {
-                    offer_edge(k, b, edge, tol, &mut seen_edges, &mut offers)?;
+                    offer_edge(k, b, edge, &mut seen_edges, &mut offers)?;
                 }
                 offer_inside(k, b, face, &mut offers)?;
                 let x = crate::query::face::p3::calculate_tight_bounding_box(k, &*b, face)?;
-                if x.max().z - x.min().z <= tol {
-                    offers.push(Offer {
-                        touch: Touch::Face { face },
-                        level: x.max().z,
-                    });
-                }
+                offers.push(Offer {
+                    touch: Touch::Face { face },
+                    level: x.max().z,
+                    low: x.min().z,
+                });
             }
             Touch::Ring {
                 face,
@@ -620,15 +630,13 @@ fn refine_turned(
                             radius,
                         },
                         level: c.z,
+                        low: c.z,
                     });
                 } else {
                     let point = c + across * (radius / reach);
                     let zone = b.face(face)?.tolerance.max(EFF_ZERO_SQRT);
                     if face_parameters_at_point(k, b, face, point, zone)?.is_some() {
-                        offers.push(Offer {
-                            touch: Touch::FacePoint { face, point },
-                            level: point.z,
-                        });
+                        offers.push(Offer::level(Touch::FacePoint { face, point }, point.z));
                     }
                 }
             }
@@ -647,7 +655,7 @@ fn refine_turned(
         tol,
     };
     for o in offers {
-        if o.level < level - tol {
+        if o.low < level - tol {
             continue;
         }
         if o.touch.point().is_some() {
@@ -656,18 +664,21 @@ fn refine_turned(
             found.touches.push(o.touch);
         }
     }
+    // A part's box proves how high it reaches: where no point found does, its top is unknown.
+    if found.touches.is_empty() {
+        return Err(SolidError::query(OP, QueryFailure::ExtremeUnsettled));
+    }
     let touches = found.touches.into_iter().map(|t| placed(back, t)).collect();
     Ok(Support { level, touches })
 }
 
 /// What a whole edge offers [`refine`] in the turned frame: its ends, the points its tight box
-/// takes its top from, and the edge itself where it is level. An edge already offered (two
+/// takes its top from, and the edge itself, kept where it is level. An edge already offered (two
 /// level faces share it) is offered once.
 fn offer_edge(
     k: &Kernel,
     b: &Brep,
     edge: EdgeId,
-    tol: f64,
     seen: &mut Vec<EdgeId>,
     offers: &mut Vec<Offer>,
 ) -> Result<()> {
@@ -678,29 +689,22 @@ fn offer_edge(
     let e = b.edge(edge)?;
     for &vertex in &e.vertices {
         let point = b.vertex(vertex)?.point;
-        offers.push(Offer {
-            touch: Touch::Vertex { vertex, point },
-            level: point.z,
-        });
+        offers.push(Offer::level(Touch::Vertex { vertex, point }, point.z));
     }
     let Some(curve) = e.curve.as_ref() else {
         return Ok(());
     };
     for point in Curve::top_candidates(curve, k, &e.interval, UP)? {
         if finite3(point) {
-            offers.push(Offer {
-                touch: Touch::EdgePoint { edge, point },
-                level: point.z,
-            });
+            offers.push(Offer::level(Touch::EdgePoint { edge, point }, point.z));
         }
     }
     if let Some(x) = crate::query::edge::calculate_tight_bounding_box(k, b, edge)? {
-        if x.max().z - x.min().z <= tol {
-            offers.push(Offer {
-                touch: Touch::Edge { edge },
-                level: x.max().z,
-            });
-        }
+        offers.push(Offer {
+            touch: Touch::Edge { edge },
+            level: x.max().z,
+            low: x.min().z,
+        });
     }
     Ok(())
 }
@@ -719,10 +723,7 @@ fn offer_inside(k: &Kernel, b: &mut Brep, face: FaceId, offers: &mut Vec<Offer>)
         match inside {
             Inside::Point(point) if finite3(point) => {
                 if face_parameters_at_point(k, b, face, point, zone)?.is_some() {
-                    offers.push(Offer {
-                        touch: Touch::FacePoint { face, point },
-                        level: point.z,
-                    });
+                    offers.push(Offer::level(Touch::FacePoint { face, point }, point.z));
                 }
             }
             Inside::Ring { centre, radius } => {
@@ -735,6 +736,7 @@ fn offer_inside(k: &Kernel, b: &mut Brep, face: FaceId, offers: &mut Vec<Offer>)
                             radius,
                         },
                         level: centre.z,
+                        low: centre.z,
                     });
                 }
             }
@@ -749,10 +751,16 @@ fn one_point(touches: &[Touch]) -> bool {
     !touches.iter().any(Touch::is_continuum) && touches.iter().filter_map(Touch::point).count() == 1
 }
 
-/// A tolerance that is finite and positive, else the refusal.
+/// A tolerance that is finite and no finer than [`EFF_ZERO_SQRT`], else the refusal: the tight
+/// boxes and tops the searches rest on leave out a rise smaller than that.
 fn check_tolerance(tol: f64) -> Result<()> {
-    if tol.is_finite() && tol > 0.0 {
+    if tol.is_finite() && tol >= EFF_ZERO_SQRT {
         Ok(())
+    } else if tol.is_finite() && tol > 0.0 {
+        Err(SolidError::invalid_input(
+            OP,
+            "the tolerance is finer than a body's tops are found to",
+        ))
     } else {
         Err(SolidError::invalid_input(
             OP,
@@ -766,9 +774,11 @@ fn unit_direction(direction: Vec3) -> Result<Vec3> {
     if !finite3(direction) {
         return Err(SolidError::invalid_input(OP, "the direction is not finite"));
     }
+    // However long or short it is: its squared length may not be a number.
     direction
-        .unitize()
-        .map_err(|_| SolidError::invalid_input(OP, "the direction has no length"))
+        .length_and_unit()
+        .map(|(_, unit)| unit)
+        .ok_or_else(|| SolidError::invalid_input(OP, "the direction has no length"))
 }
 
 /// Runs `f` on `b` turned rigidly so the unit `up` becomes +z ([`frame_up`]), with the map
@@ -972,7 +982,8 @@ fn inside_tops(
 }
 
 /// Whether the ring about `centre` of `radius`, square to the unit `axis`, lies in face `f`
-/// anywhere: any of [`RING_TRIES`] points spread round it does.
+/// anywhere: any of [`RING_TRIES`] points spread round it does, or the middle of any stretch
+/// of it between the places it meets the face's edges, as a stretch in the face ends there.
 fn ring_meets_face(
     k: &Kernel,
     b: &mut Brep,
@@ -983,11 +994,43 @@ fn ring_meets_face(
     zone: f64,
 ) -> Result<bool> {
     let (x, y) = square_pair(axis)?;
+    let at = |angle: f64| centre + (x * det::cos(angle) + y * det::sin(angle)) * radius;
     let step = std::f64::consts::TAU / f64::from(RING_TRIES);
     for i in 0..RING_TRIES {
-        let angle = step * f64::from(i);
-        let p = centre + (x * det::cos(angle) + y * det::sin(angle)) * radius;
-        if face_parameters_at_point(k, b, f, p, zone)?.is_some() {
+        if face_parameters_at_point(k, b, f, at(step * f64::from(i)), zone)?.is_some() {
+            return Ok(true);
+        }
+    }
+    if radius <= zone {
+        return Ok(false);
+    }
+    let placement = Axis2Placement::new(centre, x, y);
+    let ring = Curve::from(Ellipse::create_canonical_circle(
+        k, &placement, radius, None, None,
+    )?);
+    let round = ring.natural_interval();
+    let mut angles: Vec<f64> = Vec::new();
+    for e in face_edges(b, f)? {
+        let edge = b.edge(e)?;
+        let Some(curve) = edge.curve.as_ref() else {
+            continue;
+        };
+        for (t, _) in curve_crossings(k, &ring, &round, curve, &edge.interval, None, zone)? {
+            let v = ring.evaluate_point(k, t)? - centre;
+            angles.push(det::atan2(v.dot(y), v.dot(x)));
+        }
+    }
+    angles.sort_by(f64::total_cmp);
+    let Some(&first) = angles.first() else {
+        return Ok(false);
+    };
+    let ends = angles
+        .iter()
+        .skip(1)
+        .copied()
+        .chain([first + std::f64::consts::TAU]);
+    for (start, end) in angles.iter().zip(ends) {
+        if face_parameters_at_point(k, b, f, at((start + end) * 0.5), zone)?.is_some() {
             return Ok(true);
         }
     }
@@ -1357,7 +1400,45 @@ mod tests {
         assert!(near(corner, p(0.0, 20.0, 30.0)), "{e:?}");
     }
 
-    /// A direction of no length or not finite, and a tolerance not finite and positive, are
+    /// Two edges of a 10 mm cube along x, at y = 10 and z = 0 and z = 10, along
+    /// (7.5e-8, 1, 5e-8): the upper rises 0.75e-6 to the top, the lower as much to 0.5e-6 below
+    /// it, so its low end is 1.25e-6 below, outside the tolerance, and only its other end
+    /// ties. Then -x leaves the upper edge's end at x = 0, never the lower's.
+    #[test]
+    fn a_further_direction_stays_within_the_first_tops_tolerance() {
+        let mut k = kernel();
+        let mut b = create_box(&mut k, p(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let edges: Vec<EdgeId> = b
+            .edge_list()
+            .iter()
+            .copied()
+            .filter(|&e| {
+                let ends = b.edge(e).unwrap().vertices;
+                ends.iter()
+                    .all(|&v| (b.vertex(v).unwrap().point.y - 10.0).abs() < 1e-9)
+                    && ends
+                        .iter()
+                        .map(|&v| b.vertex(v).unwrap().point.x)
+                        .sum::<f64>()
+                        == 10.0
+            })
+            .collect();
+        assert_eq!(edges.len(), 2);
+        let scope = Scope {
+            edges,
+            ..Scope::default()
+        };
+        let first = Measure::Along(Vec3::new(7.5e-8, 1.0, 5e-8));
+        let then = [Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -1.0)];
+        let e = extreme(&mut k, &mut b, &scope, first, &then, TOL).unwrap();
+        assert!(e.is_one_point(), "{e:?}");
+        assert!(
+            near(e.touches[0].point().unwrap(), p(0.0, 10.0, 10.0)),
+            "{e:?}"
+        );
+    }
+
+    /// A direction of no length or not finite, and a tolerance not finite or too fine, are
     /// refused as input, the body untouched.
     #[test]
     fn a_bad_direction_or_tolerance_is_refused() {
@@ -1367,6 +1448,7 @@ mod tests {
             (Vec3::new(0.0, 0.0, 0.0), TOL),
             (Vec3::new(f64::NAN, 0.0, 1.0), TOL),
             (Vec3::new(0.0, 0.0, 1.0), 0.0),
+            (Vec3::new(0.0, 0.0, 1.0), 1e-8),
             (Vec3::new(0.0, 0.0, 1.0), f64::INFINITY),
         ] {
             let e = top(&mut k, body, d, tol).unwrap_err();
