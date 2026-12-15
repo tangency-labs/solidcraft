@@ -705,6 +705,10 @@ pub fn double_click_pattern(app: &mut SolveApp, pos: Pos2) -> bool {
 /// (#8390). The single-curve pick of the double-click's two clicks cancels itself out (each click
 /// toggles the same curve), so the chain toggle lands on the state before the double-click.
 pub fn double_click_entities(app: &mut SolveApp) -> bool {
+    // As for single picks and marquees, hold the submitted inputs until OK finishes.
+    if app.applying.is_some() {
+        return false;
+    }
     let Some(Hit::SketchCurve { sketch, id, .. }) = app.viewport.hover.clone() else {
         return false;
     };
@@ -718,31 +722,17 @@ pub fn double_click_entities(app: &mut SolveApp) -> bool {
             return false;
         }
         let Some(input) = dialog.inputs.get_mut(dialog.active) else { return false };
-        let Ok(sk) = app.session.doc.sketch(sketch) else { return false };
-        let items: Vec<Sel> = if let Some(index) = sk.curve_index(&id) {
-            sk.chain(index)
-                .into_iter()
-                .filter_map(|c| sk.curves.get(c))
-                .filter(|c| !c.construction)
-                .map(|c| crate::selection::curve_pick(&c.id, sketch, app.session.active_sketch))
-                .filter(|s| !input.rejects(s))
-                .collect()
-        } else {
-            // Wires have no planar point indices. Use the same solved, three-dimensional
-            // endpoint groups as Loft so crossings in the view never join separate paths.
-            let curves = crate::dialogs::sketch_path_curves(&app.session, sketch);
-            let Ok(groups) = crate::dialogs_surface::grouped(&app.session, &curves) else { return false };
-            let Some((_, indices)) =
-                groups.into_iter().find(|(chain, _)| matches!(chain, crate::dialogs_surface::Chain::Sketch { ids, .. } if ids.contains(&id)))
-            else {
-                return false;
-            };
-            indices.into_iter().filter_map(|i| curves.get(i)).filter(|s| !input.rejects(s)).cloned().collect()
-        };
-        if items.is_empty() {
+        // Group only eligible curves by their solved endpoints. A construction line must
+        // never bridge two paths, even if the sketch editor would chain through it.
+        let mut curves = crate::dialogs::sketch_path_curves(&app.session, sketch);
+        curves.retain(|s| !input.rejects(s));
+        let Ok(groups) = crate::dialogs_surface::grouped(&app.session, &curves) else { return false };
+        let Some((_, indices)) =
+            groups.into_iter().find(|(chain, _)| matches!(chain, crate::dialogs_surface::Chain::Sketch { ids, .. } if ids.contains(&id)))
+        else {
             return false;
-        }
-        input.toggle(items);
+        };
+        input.toggle(indices.into_iter().filter_map(|i| curves.get(i)).cloned().collect());
         return true;
     }
     // Project takes the curves of the other sketches, never the one being edited: the chain

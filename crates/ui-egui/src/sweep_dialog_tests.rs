@@ -588,7 +588,18 @@ fn double_click_selects_connected_sweep_path_curves() {
     let mut h = Harness::new();
     let profile = setup(&mut h);
     h.app.run("sketch.create", json!({"plane":"XZ","name":"Chain"})).unwrap();
-    h.app.run("sketch.line", json!({"points":[[0,0],[0,-20],[10,-40]],"ids":["seg1","seg2"]})).unwrap();
+    // Neither the centerline nor the construction bridge to "far" belongs to this path.
+    h.app
+        .run(
+            "sketch.line",
+            json!({
+                "points":[[-10,0],[0,0],[0,-20],[10,-40],[20,-40],[30,-40]],
+                "ids":["axis","seg1","seg2","bridge","far"]
+            }),
+        )
+        .unwrap();
+    h.app.run("sketch.centerline", json!({"curves":["axis"],"value":true})).unwrap();
+    h.app.run("sketch.construction", json!({"curves":["bridge"],"value":true})).unwrap();
     h.app.run("sketch.line", json!({"points":[[60,0],[60,10]],"ids":["lone"]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let sketch = h.app.session.doc.find_feature("Chain").unwrap().id;
