@@ -10,7 +10,7 @@ use solidcraft_engine::doc::drawing::{
 use solidcraft_engine::doc::drawing_view::ViewDirection;
 use solidcraft_engine::doc::ids::encode;
 use solidcraft_engine::geom::Vec3Geom;
-use solidcraft_engine::geom::drawing_view::{NamedView, ProjectedSide};
+use solidcraft_engine::geom::drawing_view::{NamedView, ProjectedSide, Scale};
 #[cfg(not(target_arch = "wasm32"))]
 use solidcraft_engine::geom::paper::Scene;
 use solidcraft_engine::render::VisualStyle;
@@ -36,7 +36,12 @@ pub(super) const ISOMETRIC_ORIENTATIONS: [(NamedView, &str, &str); 4] = [
 ];
 
 const QUARTER_TURNS: [(f64, &str); 4] = [(0.0, "0°"), (90.0, "90°"), (180.0, "180°"), (270.0, "270°")];
-const SCALES: [&str; 5] = ["1:4", "1:2", "1:1", "2:1", "4:1"];
+/// The scales the Base View panel lists: the reductions and enlargements drawings use, smallest
+/// first, round [`FULL_SIZE`]. After them the list has one more entry, for a scale typed in (#32932):
+/// with it the list is as long as opens without scrolling, so that entry is in sight.
+const SCALES: [&str; 11] = ["1:100", "1:50", "1:20", "1:10", "1:5", "1:4", "1:2", "1:1", "2:1", "4:1", "5:1"];
+/// Where `1:1` is in [`SCALES`]: the scale a placement starts at.
+const FULL_SIZE: usize = 7;
 const STYLES: [VisualStyle; 2] = [VisualStyle::Visible, VisualStyle::VisibleHidden];
 
 /// Parse an angle typed in degrees (with an optional `°` or `deg` suffix), normalized to
@@ -138,6 +143,8 @@ pub(super) struct Placement {
     orientation: NamedView,
     angle: String,
     scale: usize,
+    /// The scale typed in, used when `scale` is the entry after [`SCALES`].
+    typed_scale: String,
     style: usize,
     parent: Option<u64>,
     /// Whether the Orientation buttons can act: on the base view being placed, or on a parent that
@@ -158,7 +165,8 @@ impl Placement {
             owner: (app.session.uid, app.session.drawing("drawing.view.base").ok()?.id, super::active_sheet(app)?),
             orientation: NamedView::Front,
             angle: "0".into(),
-            scale: 2,
+            scale: FULL_SIZE,
+            typed_scale: String::new(),
             style: 0,
             parent: None,
             orientable: true,
@@ -217,8 +225,28 @@ impl Placement {
         Some(ViewDirection::rotated(self.orientation, degrees))
     }
 
-    fn scale(&self) -> &str {
-        SCALES.get(self.scale).copied().unwrap_or("1:1")
+    /// The scale a base view is placed at: the listed one chosen, or the one typed in when it
+    /// reads as a scale (`None` when it does not: nothing is previewed or placed until it does).
+    fn scale(&self) -> Option<String> {
+        match SCALES.get(self.scale) {
+            Some(listed) => Some((*listed).to_owned()),
+            None => self.typed_scale.trim().parse::<Scale>().ok().map(|scale| scale.to_string()),
+        }
+    }
+
+    /// Choose the list's last entry and type `text` as the scale.
+    #[cfg(test)]
+    pub(super) fn type_scale(&mut self, text: &str) {
+        self.scale = SCALES.len();
+        self.typed_scale = text.to_owned();
+    }
+
+    /// Choose a listed scale by its text.
+    #[cfg(test)]
+    pub(super) fn choose_scale(&mut self, listed: &str) -> bool {
+        let found = SCALES.iter().position(|scale| *scale == listed);
+        self.scale = found.unwrap_or(self.scale);
+        found.is_some()
     }
 
     fn style(&self) -> VisualStyle {
@@ -228,7 +256,7 @@ impl Placement {
     fn target(&self, drawing: &Drawing, cursor: Vec2) -> Option<(Vec2, Option<Beside>, Value)> {
         let Some(parent) = self.parent else {
             let direction = self.direction()?;
-            let mut request = json!({"view":direction,"scale":self.scale(),"visual_style":self.style()});
+            let mut request = json!({"view":direction,"scale":self.scale()?,"visual_style":self.style()});
             if let Some(path) = &self.source {
                 request["source"] = json!({"occurrences":[path]});
             }
@@ -290,7 +318,15 @@ impl Placement {
             let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
             ui_kit::choice_row(ui, tr!("ui.drawing_panel.model"), "base_view_model", &mut chosen, &labels);
             self.source = choices.get(chosen).and_then(|(_, path)| path.clone());
-            ui_kit::choice_row(ui, tr!("ui.scale"), "base_view_scale", &mut self.scale, &SCALES);
+            let other = tr!("ui.drawing_panel.scale_other");
+            let scales: Vec<&str> = SCALES.iter().copied().chain(std::iter::once(other)).collect();
+            ui_kit::choice_row(ui, tr!("ui.scale"), "base_view_scale", &mut self.scale, &scales);
+            if self.scale >= SCALES.len() {
+                ui_kit::text_row(ui, tr!("ui.drawing_panel.scale_typed"), &mut self.typed_scale, "1:50");
+                if self.scale().is_none() && !self.typed_scale.trim().is_empty() {
+                    ui_kit::text(ui, tr!("ui.drawing_panel.scale_unread"), ui_kit::Text::Error("ui.drawing_panel.scale_unread"));
+                }
+            }
             let styles = ["ui.drawing_panel.visible", "ui.drawing_panel.hidden"].map(tr_by_id);
             ui_kit::choice_row(ui, tr!("ui.drawing_panel.visual_style"), "base_view_style", &mut self.style, &styles);
         });
