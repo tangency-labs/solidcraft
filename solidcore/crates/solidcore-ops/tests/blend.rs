@@ -13987,6 +13987,100 @@ fn delete_fillet_chain_takes_separate_rounds_off_together() {
     assert!(rel(v, want) < 1e-9, "{v} {want}");
 }
 
+/// Three rounds of one radius meeting at a cube's corner, their corner a ball's patch, taken
+/// off together: each round's sharp edge runs on to the third face, where the three meet, and
+/// the corner's three vertices close to that point. The cube comes back, 8000, with its 6 faces
+/// and 12 edges. Every corner of the cube is tried, so the rounds meet in every orientation.
+#[test]
+fn delete_fillet_chain_takes_rounds_off_where_three_meet_at_a_ball_corner() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    for corner in 0..8 {
+        let at = |i: usize| if corner & (1 << i) != 0 { 20.0 } else { 0.0 };
+        let c = [at(0), at(1), at(2)];
+        let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+        let edges: Vec<usize> = (0..3)
+            .map(|axis| {
+                let mut p = c;
+                p[axis] = 10.0;
+                nearest_edge(&cube, p)
+            })
+            .collect();
+        blend(&cube, Blend::Round, &edges, &[2.0; 3], &[], Corners::Filled).unwrap();
+        let (record, order) = cube.to_record().unwrap();
+        let rounds: Vec<usize> = (0..record.faces.len())
+            .filter(|&i| {
+                !matches!(
+                    record.faces[i].surface,
+                    S::Plane { .. } | S::PlaneThrough { .. }
+                )
+            })
+            .collect();
+        assert_eq!(rounds.len(), 4, "corner {corner}: {rounds:?}");
+        let removed = blend::delete_fillet_chain(&cube, &order, &rounds)
+            .unwrap_or_else(|e| panic!("corner {corner}: {e}"))
+            .unwrap_or_else(|| panic!("corner {corner}: no removable rounds"));
+        assert_eq!(
+            [removed.record.faces.len(), removed.record.edges.len()],
+            [6, 12],
+            "corner {corner}"
+        );
+        let (back, _) = Body::from_record(&removed.record, true).unwrap();
+        let report = back.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "corner {corner}: {}", report.text);
+        assert!(back.is_manifold_solid().unwrap(), "corner {corner}");
+        let v = back.volume(1e-10).unwrap();
+        assert!(rel(v, 8000.0) < 1e-9, "corner {corner}: {v}");
+    }
+}
+
+/// The inside of a pocket with every edge rounded 1: its four upright edges and its floor's
+/// four, meeting at the floor's corners in four ball patches (concave corners), one chain of
+/// twelve faces. Taken off together it gives the sharp pocket back:
+/// `40 * 40 * 10 - 20 * 20 * 5`, with the plate's 11 faces.
+#[test]
+fn delete_fillet_chain_takes_a_pockets_rounds_off_with_their_ball_corners() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let plate = make_box([0.0; 3], [40.0, 40.0, 10.0]).unwrap();
+    let cut = make_box([10.0, 10.0, 5.0], [20.0, 20.0, 10.0]).unwrap();
+    let b = solidcore_ops::boolean::boolean(plate, cut, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let corners = [[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]];
+    let mut edges: Vec<usize> = corners
+        .iter()
+        .map(|&[x, y]| nearest_edge(&b, [x, y, 7.5]))
+        .collect();
+    edges.extend(
+        [[20.0, 10.0], [30.0, 20.0], [20.0, 30.0], [10.0, 20.0]]
+            .iter()
+            .map(|&[x, y]| nearest_edge(&b, [x, y, 5.0])),
+    );
+    blend(&b, Blend::Round, &edges, &[1.0; 8], &[], Corners::Filled).unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let rounds: Vec<usize> = (0..record.faces.len())
+        .filter(|&i| {
+            !matches!(
+                record.faces[i].surface,
+                S::Plane { .. } | S::PlaneThrough { .. }
+            )
+        })
+        .collect();
+    assert_eq!(rounds.len(), 12, "{rounds:?}");
+    let removed = blend::delete_fillet_chain(&b, &order, &rounds)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .expect("removable rounds");
+    assert_eq!(removed.record.faces.len(), 11);
+    let (back, _) = Body::from_record(&removed.record, true).unwrap();
+    let report = back.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(back.is_manifold_solid().unwrap());
+    let v = back.volume(1e-10).unwrap();
+    let want = 40.0 * 40.0 * 10.0 - 20.0 * 20.0 * 5.0;
+    assert!(rel(v, want) < 1e-9, "{v} {want}");
+}
+
 /// The record faces of `b` that `keep` takes, with the record and its order.
 fn record_faces_where(
     b: &Body,
