@@ -154,28 +154,6 @@ pub fn first_side(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<BoxSide>
     side_of_use(k, b, f, eu)
 }
 
-/// The side of face `f`'s box each edge use of its loop runs along, with the use's edge, in the
-/// loop's order (`None` for a use along no one side). On a sheet made on a surface's whole box
-/// ([`sheet_on`]), a side collapsed to a point (a pole) has no use, and a closed surface's seam
-/// is one edge whose two uses run along opposite sides, so a caller reads both off this list.
-///
-/// # Errors
-///
-/// As [`first_side`].
-pub fn loop_sides(
-    k: &Kernel,
-    b: &mut Brep,
-    f: FaceId,
-) -> Result<Vec<(Option<crate::topology::EdgeId>, Option<BoxSide>)>> {
-    let (_, uses) = outer_loop_uses(b, f)?;
-    let mut out = Vec::with_capacity(uses.len());
-    for eu in uses {
-        let edge = eu1::edge(b, eu)?;
-        out.push((edge, side_of_use(k, b, f, eu)?));
-    }
-    Ok(out)
-}
-
 /// The face's upward use's first loop use and its edge uses, as it lists them.
 fn outer_loop_uses(
     b: &Brep,
@@ -1185,12 +1163,17 @@ mod tests {
         let mut k = Kernel::default();
         let (mut b, _) = sheet_on(&mut k, of(&crease()), 1e-6).expect("a creased sheet");
         match validity_allowing_kinks(&mut k, &mut b).unwrap() {
-            KinkedValidity::Valid(kinks) => assert!(
-                kinks
-                    .iter()
-                    .all(|f| crate::geom::assert_array::labels::KINKS.contains(&f.code)),
-                "{kinks:?}"
-            ),
+            KinkedValidity::Valid(kinks) => {
+                // the crease is found (a check that dropped kink findings would pass an empty
+                // list), and every finding is a kink
+                assert!(!kinks.is_empty(), "the crease makes no kink finding");
+                assert!(
+                    kinks
+                        .iter()
+                        .all(|f| crate::geom::assert_array::labels::KINKS.contains(&f.code)),
+                    "{kinks:?}"
+                );
+            }
             other => panic!("{other:?}"),
         }
     }

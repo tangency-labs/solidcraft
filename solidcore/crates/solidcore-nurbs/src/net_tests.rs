@@ -270,3 +270,27 @@ fn a_rational_coefficient_on_a_power_of_two_can_come_back_one_step_lower_once() 
     let h3 = first(x3);
     assert_eq!(first(h3 / w).to_bits(), h3.to_bits());
 }
+
+/// Knots whose span overflows a float (here ±1e308) would make an insertion factor 0 and
+/// clamp to a wrong surface with finite points: the clamp refuses them instead (CodeRabbit on
+/// solidcraft#32946), and a span that fits (±1e100) still clamps.
+#[test]
+fn knots_spanning_past_a_float_are_refused_not_clamped_wrong() {
+    let rows = vec![
+        vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        vec![[2.0, 0.0, 0.0], [2.0, 1.0, 0.0]],
+        vec![[4.0, 0.0, 0.0], [4.0, 1.0, 0.0]],
+    ];
+    let v = vec![0.0, 0.0, 1.0, 1.0];
+    let wide = vec![-1e308, -1e308, 0.0, 1e308, 1e308, 1e308];
+    assert!(matches!(
+        tensor_net([2, 1], [wide, v.clone()], &rows, None),
+        Err(NetFault::Clamp { surface: true, .. })
+    ));
+    let fits = vec![-1e100, -1e100, 0.0, 1e100, 1e100, 1e100];
+    let Ok(Surface::Spline { points, .. }) = tensor_net([2, 1], [fits, v], &rows, None) else {
+        panic!("a span a float holds clamps")
+    };
+    // the start is the midpoint of the first two points: the insertion factor is ½
+    assert_eq!(points[0][0], [1.0, 0.0, 0.0]);
+}

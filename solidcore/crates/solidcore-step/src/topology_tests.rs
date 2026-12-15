@@ -6574,9 +6574,9 @@ fn a_rational_spline_surface_on_uniform_knots_imports_as_its_exact_clamped_recor
         rows.push(format!("({})", ids.join(",")));
         weights.push(format!("({},{})", real(w[i]), real(w[i])));
     }
-    write!(
+    writeln!(
         data,
-        "#10=(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,1,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((1,1,1,1,1,1,1),(2,2),(0.,1.,2.,3.,4.,5.,6.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE());\n",
+        "#10=(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,1,({}),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((1,1,1,1,1,1,1),(2,2),(0.,1.,2.,3.,4.,5.,6.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE());",
         rows.join(","),
         weights.join(",")
     )
@@ -6593,8 +6593,8 @@ fn a_rational_spline_surface_on_uniform_knots_imports_as_its_exact_clamped_recor
     assert_eq!(homogeneous.len(), 4);
     for j in 0..2 {
         let want = [mid(h(0, j), h(1, j)), h(1, j), h(2, j), mid(h(2, j), h(3, j))];
-        for (i, want) in want.iter().enumerate() {
-            assert_eq!(bits(&homogeneous[i][j]), bits(want), "({i}, {j})");
+        for (i, (row, want)) in homogeneous.iter().zip(&want).enumerate() {
+            assert_eq!(row.get(j).map(|c| bits(c)), Some(bits(want)), "({i}, {j})");
         }
     }
 }

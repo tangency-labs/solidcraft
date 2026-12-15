@@ -19,14 +19,12 @@ use solidcore::math::{EFF_ZERO_DEG, EFF_ZERO_PARAM};
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::knots::clamped_uniform;
 use solidcore::nurbs::nurbs_crv::knots_fixup_would_move;
-use solidcore::surface::side::BoxSide;
 use solidcore::surface::surface::p1::DEGENERATE_TOL_3D;
 use solidcore::surface::surface::Surface as KernelSurface;
-use solidcore::topology::brep::sheet::loop_sides;
 use solidcore::topology::brep::{Finding, KinkedValidity};
-use solidcore::topology::{Brep, EdgeId};
+use solidcore::topology::Brep;
 use solidcore_nurbs::net::{record_spline, split_knots, tensor_net, NetFault, SpacingFault};
-use solidcore_record::brep::{Brep as Record, Surface};
+use solidcore_record::brep::{Brep as Record, Curve2, Loop, Surface};
 
 use crate::body::Body;
 use crate::session::run;
@@ -64,15 +62,6 @@ impl Side {
             Side::UMax => "u_max",
             Side::VMin => "v_min",
             Side::VMax => "v_max",
-        }
-    }
-
-    fn of(side: BoxSide) -> Self {
-        match side {
-            BoxSide::UMin => Side::UMin,
-            BoxSide::UMax => Side::UMax,
-            BoxSide::VMin => Side::VMin,
-            BoxSide::VMax => Side::VMax,
         }
     }
 }
@@ -247,13 +236,10 @@ impl std::fmt::Display for NetSheetRefusal {
     }
 }
 
-/// What the kernel built: the sheet and its loop's sides, or a surface of no area.
+/// What the kernel built: the sheet, or a surface of no area.
 enum Built {
     Degenerate,
-    Sheet {
-        brep: Brep,
-        sides: Vec<(Option<EdgeId>, Option<BoxSide>)>,
-    },
+    Sheet(Box<Brep>),
 }
 
 /// A sheet of one face on the record's B-spline surface `surface` (polynomial or rational), over
@@ -315,22 +301,17 @@ pub fn sheet_from_surface(surface: &Surface) -> Result<(Record, SheetFacts), Net
         {
             return Ok(Ok(Built::Degenerate));
         }
-        let mut b = match sheet_starting(k, BSplineSurface::from_gw_nurb(&nurb), None)? {
-            Ok(b) => b,
-            Err(e) => return Ok(Err(e)),
-        };
-        let Some(f) = b.face_list().first().copied() else {
-            return Ok(Err(Error::Empty));
-        };
-        let sides = loop_sides(k, &mut b, f)?;
-        Ok(Ok(Built::Sheet { brep: b, sides }))
+        Ok(
+            sheet_starting(k, BSplineSurface::from_gw_nurb(&nurb), None)?
+                .map(|b| Built::Sheet(Box::new(b))),
+        )
     })
     .map_err(NetSheetRefusal::Failed)?
     .map_err(NetSheetRefusal::Failed)?;
-    let Built::Sheet { brep, sides } = built else {
+    let Built::Sheet(brep) = built else {
         return Err(NetSheetRefusal::Degenerate);
     };
-    let body = Body::new(brep);
+    let body = Body::new(*brep);
     let kinks = match body
         .validity_allowing_kinks()
         .map_err(NetSheetRefusal::Failed)?
@@ -344,6 +325,11 @@ pub fn sheet_from_surface(surface: &Surface) -> Result<(Record, SheetFacts), Net
     // untrimmed face, as `model.control_net` reads it).
     let ((bu, bv), built_net) = untrimmed(&record).map_err(NetSheetRefusal::Failed)?;
     let knots = [bu.to_vec(), bv.to_vec()];
+    let sides = record
+        .faces
+        .first()
+        .map(|face| record_sides(face, &knots))
+        .unwrap_or_default();
     let count = [built_net.rows(), built_net.cols()];
     let degree = [
         bu.len().saturating_sub(count[0].saturating_add(1)),
@@ -390,26 +376,63 @@ fn refusal_of(findings: Vec<Finding>) -> NetSheetRefusal {
     NetSheetRefusal::Invalid(findings)
 }
 
+/// The side of the face's box each edge use of its record's loop runs along, with its edge: a
+/// use whose pcurve's control points all lie on one side (`model.control_net`'s untrimmed test).
+/// Read from the record's pcurves, so a seam's two uses are told apart and a use that ends at a
+/// pole keeps its side (the box's corners are not projected back from the vertex).
+fn record_sides(face: &solidcore_record::brep::Face, knots: &[Vec<f64>; 2]) -> Vec<(u32, Side)> {
+    let [u, v] = knots;
+    let ends = |k: &[f64]| -> Option<[f64; 2]> {
+        let first = *k.first()?;
+        let last = *k.last()?;
+        Some([first, last])
+    };
+    let (Some([u0, u1]), Some([v0, v1])) = (ends(u), ends(v)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for l in &face.loops {
+        let Loop::Edges { edges } = l else {
+            continue;
+        };
+        for used in edges {
+            let Curve2::Spline { points, .. } = &used.pcurve else {
+                continue;
+            };
+            let on = |k: usize, at: f64| points.iter().all(|p| p.get(k) == Some(&at));
+            let side = if on(0, u0) {
+                Side::UMin
+            } else if on(0, u1) {
+                Side::UMax
+            } else if on(1, v0) {
+                Side::VMin
+            } else if on(1, v1) {
+                Side::VMax
+            } else {
+                continue;
+            };
+            out.push((used.edge, side));
+        }
+    }
+    out
+}
+
 /// Whether some edge runs along both sides of the box across u (`UMin` and `UMax`), and across
 /// v: a closed direction's seam.
-fn closed(sides: &[(Option<EdgeId>, Option<BoxSide>)]) -> [bool; 2] {
-    let seam = |a: BoxSide, b: BoxSide| {
-        sides.iter().any(|(e, s)| {
-            e.is_some() && *s == Some(a) && sides.iter().any(|(f, t)| f == e && *t == Some(b))
-        })
+fn closed(sides: &[(u32, Side)]) -> [bool; 2] {
+    let seam = |a: Side, b: Side| {
+        sides
+            .iter()
+            .any(|(e, s)| *s == a && sides.iter().any(|(f, t)| f == e && *t == b))
     };
-    [
-        seam(BoxSide::UMin, BoxSide::UMax),
-        seam(BoxSide::VMin, BoxSide::VMax),
-    ]
+    [seam(Side::UMin, Side::UMax), seam(Side::VMin, Side::VMax)]
 }
 
 /// The sides of the box no edge runs along.
-fn poles(sides: &[(Option<EdgeId>, Option<BoxSide>)]) -> Vec<Side> {
-    [BoxSide::UMin, BoxSide::UMax, BoxSide::VMin, BoxSide::VMax]
+fn poles(sides: &[(u32, Side)]) -> Vec<Side> {
+    [Side::UMin, Side::UMax, Side::VMin, Side::VMax]
         .into_iter()
-        .filter(|side| !sides.iter().any(|(_, s)| *s == Some(*side)))
-        .map(Side::of)
+        .filter(|side| !sides.iter().any(|(_, s)| s == side))
         .collect()
 }
 
@@ -477,16 +500,14 @@ pub fn sheet_from_net(
     if !points.iter().flatten().all(|p| coord_ok(p)) {
         return Err(NetSheetRefusal::Point);
     }
-    let given = match knots {
-        Some(k) => k,
-        None => {
-            let uniform = |count: usize, d: usize| {
-                clamped_uniform(count, d)
-                    .map_err(|e| NetSheetRefusal::Failed(crate::error::status(e)))
-            };
-            let [du, dv] = degree;
-            [uniform(nu, du)?, uniform(nv, dv)?]
-        }
+    let given = if let Some(k) = knots {
+        k
+    } else {
+        let uniform = |count: usize, d: usize| {
+            clamped_uniform(count, d).map_err(|e| NetSheetRefusal::Failed(crate::error::status(e)))
+        };
+        let [du, dv] = degree;
+        [uniform(nu, du)?, uniform(nv, dv)?]
     };
     let surface =
         tensor_net(degree, given.clone(), points, weights).map_err(NetSheetRefusal::Net)?;

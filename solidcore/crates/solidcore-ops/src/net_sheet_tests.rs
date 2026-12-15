@@ -190,9 +190,11 @@ fn a_rational_quarter_cylinder_is_exact() {
 }
 
 /// R2: a sphere octant of radius 10 (rows of the equator's quarter circle, at 45° and at the
-/// pole, weights wᵢwⱼ): area 50π = 157.079633 mm², S(0.5, 0.5) = (5, 5, 5√2), its outward normal
-/// the point over 10. Its last u row is one point, so that side is a pole with no edge: three
-/// edges, three vertices.
+/// pole, weights wᵢwⱼ): area 50π = 157.079633 mm², S(0.5, 0.5) = (5, 5, 5√2). u runs from the
+/// equator to the pole and v round the equator, so ∂S/∂u × ∂S/∂v points into the sphere: the
+/// face's normal there is minus the point over 10 (for P = r(cos φ cos θ, cos φ sin θ, sin φ),
+/// ∂P/∂φ × ∂P/∂θ = −r cos φ · P). Its last u row is one point, so that side is a pole with no
+/// edge: three edges, three vertices.
 #[test]
 fn a_sphere_octant_has_a_pole_and_no_edge_there() {
     let (r0, h) = (10.0, FRAC_1_SQRT_2);
@@ -214,7 +216,7 @@ fn a_sphere_octant_has_a_pole_and_no_edge_there() {
     assert!(near(point(&r, [0.5, 0.5]), at, 1e-9));
     assert!(near(
         outward(&r, [0.5, 0.5]),
-        [at[0] / r0, at[1] / r0, at[2] / r0],
+        [-at[0] / r0, -at[1] / r0, -at[2] / r0],
         1e-9
     ));
 }
@@ -243,6 +245,8 @@ fn a_crease_is_built_and_reported() {
         }]
     );
     assert!((area(&r) - 40.0).abs() < 1e-6);
+    // the body check finds the crease (allowed): a check that dropped kink findings would say 0
+    assert!(s.facts.kink_findings > 0, "{:?}", s.facts);
 }
 
 /// M7: a cubic on uniform knots 0…7 is clamped to its domain [3, 4] by knot insertion: the face's net is
@@ -323,7 +327,7 @@ fn a_full_circle_net_closes_on_one_seam() {
 }
 
 /// M10: a bilinear net whose last u row is one point is the triangle (0,0,0), (10,0,0),
-/// (0,10,0): area 50, a pole at u_max, three edges, three vertices.
+/// (0,10,0): area 50, a pole at `u_max`, three edges, three vertices.
 #[test]
 fn a_collapsed_row_is_a_pole() {
     let p = net(&[
@@ -521,10 +525,10 @@ fn a_rational_round_trip_is_exact_but_on_a_power_of_two_once() {
     let (a, b) = (homogeneous(&r1), homogeneous(&r2));
     for (i, (ra, rb)) in a.iter().zip(&b).enumerate() {
         for (j, (ca, cb)) in ra.iter().zip(rb).enumerate() {
-            if (i, j) != (0, 0) {
-                assert_eq!(bits(ca), bits(cb), "({i}, {j})");
-            } else {
+            if (i, j) == (0, 0) {
                 assert_eq!(bits(&ca[1..]), bits(&cb[1..]), "(0, 0)'s y, z and w");
+            } else {
+                assert_eq!(bits(ca), bits(cb), "({i}, {j})");
             }
         }
     }
@@ -635,4 +639,25 @@ fn a_record_surface_becomes_a_sheet() {
         v_axis: [0.0, 1.0, 0.0],
     };
     assert_eq!(sheet_from_surface(&plane).unwrap_err().code(), "not_spline");
+}
+
+/// A box far longer one way than the other (u over [0, 0.01], v over [0, 100000]) still has its
+/// four sides told apart: each edge's side is read from its pcurve on the record, not from a
+/// tolerance scaled by the longer range (`CodeRabbit` on solidcraft#32946). No pole, four edges.
+#[test]
+fn a_long_thin_box_has_four_sides_and_no_pole() {
+    let p = net(&[
+        &[[0.0, 0.0, 0.0], [0.0, 10.0, 0.0]],
+        &[[10.0, 0.0, 0.0], [10.0, 10.0, 0.0]],
+    ]);
+    let (r, s) = built(
+        [1, 1],
+        Some([vec![0.0, 0.0, 0.01, 0.01], vec![0.0, 0.0, 1e5, 1e5]]),
+        &p,
+        None,
+    );
+    assert_eq!(s.facts.poles, Vec::<Side>::new());
+    assert_eq!(s.facts.closed, [false, false]);
+    assert_eq!((s.facts.edges, s.facts.vertices), (4, 4));
+    assert!((area(&r) - 100.0).abs() < 1e-9, "{}", area(&r));
 }
