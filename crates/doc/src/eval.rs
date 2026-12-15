@@ -14160,6 +14160,8 @@ const MAX_JOINED_TOOLS: usize = 32;
 
 #[cfg(test)]
 thread_local! {
+    /// Inject one whole-set failure without changing the kernel or other cut calls.
+    static WHOLE_SET_CUT_ERROR: std::cell::RefCell<Option<DocError>> = const { std::cell::RefCell::new(None) };
     /// [`MAX_JOINED_TOOLS`] for this thread's tests: a test cuts the same tools in one go.
     static JOINED_TOOLS_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_JOINED_TOOLS) };
 }
@@ -14230,6 +14232,12 @@ fn clear_tools_as_one(tools: Vec<Traced>) -> Result<Vec<Traced>> {
             return Ok(vec![one]);
         }
     }
+    capped_cut_tools(tools)
+}
+
+/// The historical balanced groups, also used to retry a refused whole-set cut.
+fn capped_cut_tools(tools: Vec<Traced>) -> Result<Vec<Traced>> {
+    let limit = joined_tools_limit().max(1);
     if tools.len() <= limit {
         return clear_group_as_one(tools);
     }
@@ -14878,7 +14886,10 @@ fn apply_traced_with(
             // A cut that keeps what it removes (#29393): its tools as one body, which each target
             // meets in the material the cut takes away.
             let keep_tools = if op == Operation::Cut && f.keep_removed { Some(intersection_tool_union(tools.clone())?) } else { None };
+            let original_tools = (op == Operation::Cut && tools.len() > joined_tools_limit().max(1)).then(|| tools.clone());
             let tools = if op == Operation::Cut { clear_tools_as_one_slotted(tools, cut_slots)? } else { tools };
+            // Only the whole-set optimisation produces one tool from an over-cap set.
+            let retry_tools = original_tools.filter(|_| tools.len() == 1);
             let mut remove = Vec::new();
             // A cut hands a body its tools cannot reach back as it was, but only after a whole
             // boolean: in a design of many bodies that was most of a hole's time (#10225). A body
@@ -14939,7 +14950,29 @@ fn apply_traced_with(
                     }
                     None => None,
                 };
-                let acc = target.cut(local_tools, bop)?;
+                let attempt = || {
+                    #[cfg(test)]
+                    if retry_tools.is_some()
+                        && let Some(error) = WHOLE_SET_CUT_ERROR.with(|e| e.borrow_mut().take())
+                    {
+                        return Err(error);
+                    }
+                    target.cut(local_tools, bop)
+                };
+                let acc = match (attempt(), retry_tools.as_ref()) {
+                    (Err(error), Some(originals))
+                        if !matches!(&error, DocError::Kernel(kernel::KernelError::Stopped(_)))
+                            && !kernel::watch::cancelled()
+                            && !crate::progress::cancelled()
+                            && !kernel::stop_token().is_some_and(|token| token.is_cancelled()) =>
+                    {
+                        // Start again from this target, never from a partial boolean result.
+                        let groups = capped_cut_tools(originals.clone())?;
+                        let local_groups = groups.iter().map(|t| tool_in(t, into)).collect::<Result<Vec<_>>>()?;
+                        target.cut(&local_groups, bop)?
+                    }
+                    (result, _) => result?,
+                };
                 if op == Operation::Intersect && acc.as_ref().is_none_or(|b| b.body.face_count() == 0) {
                     // A tool that meets the body yet leaves nothing is a failed boolean, not an empty result.
                     let mut met = false;
