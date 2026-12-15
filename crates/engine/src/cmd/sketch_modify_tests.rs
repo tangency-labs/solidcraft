@@ -5467,6 +5467,63 @@ fn an_offsets_distance_turns_driven_and_other_constraints_set_it() {
     assert!(e.contains("over-constrain"), "{e}");
 }
 
+/// A 65 by 94 rectangle with its outline offset 4 inward, and the 94 deleted: one freedom, the
+/// height. The offset's upright side takes a driving dimension of 80, and the rectangle follows
+/// it to 88 high, the offset still 4 inside it (#32863). The offset's lines are held in place
+/// while a sketch solves, so the dimension was refused as over-constraining. A reference
+/// dimension there turns driving too, and with the dimension deleted the height is free again.
+#[test]
+fn an_offset_side_takes_a_driving_dimension_and_its_source_follows() {
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [32.5, 47]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 65}));
+        let height = run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 94}));
+        let o = run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": 4, "side": "inside"}));
+        assert_eq!(o["sketch"]["dof"], 0, "{o}");
+        let d = run(&mut s, "sketch.delete", json!({"entities": [height["created"]["dimensions"][0]]}));
+        assert_eq!(d["sketch"]["dof"], 1, "{d}");
+        s
+    };
+    let len = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        let c = sk.curves.iter().find(|c| c.id == id).unwrap();
+        let solidcraft_sketch::CurveKind::Line { a, b } = c.kind else { panic!("{id} is a line") };
+        sk.point(a).unwrap().dist(sk.point(b).unwrap())
+    };
+    let follows = |s: &Session, inner: f64| {
+        assert!(close(len(s, "l8"), inner) && close(len(s, "l2"), inner + 8.0), "{} {}", len(s, "l8"), len(s, "l2"));
+        assert!(close(len(s, "l1"), 65.0) && close(len(s, "l7"), 57.0), "{} {}", len(s, "l1"), len(s, "l7"));
+        assert!(close(sketch(s).offset_distance("l7").unwrap().abs(), 4.0));
+    };
+    let mut s = start();
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["l8"], "value": 80}));
+    assert_eq!(d["sketch"]["dof"], 0, "{d}");
+    follows(&s, 80.0);
+    run(&mut s, "parameters.change", json!({"name": d["param"], "expression": "70 mm"}));
+    follows(&s, 70.0);
+    // Saved and opened, it is as it was.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.active_sketch = s.active_sketch;
+    follows(&reopened, 70.0);
+    // A second height is one too many.
+    let e = s.execute("sketch.dimension", &json!({"entities": ["l2"], "value": 90})).unwrap_err().to_string();
+    assert!(e.contains("over-constrain"), "{e}");
+    // Without the dimension the height is free again and the offset is held as before.
+    let gone = run(&mut s, "sketch.delete", json!({"entities": [d["created"]["dimensions"][0]]}));
+    assert_eq!(gone["sketch"]["dof"], 1, "{gone}");
+    follows(&s, 70.0);
+
+    // A reference dimension there measures 86 and turns driving.
+    let mut s = start();
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["l8"], "driven": true}));
+    assert!(close(driven_value(&sketch(&s), r["created"]["dimensions"][0].as_str().unwrap()), 86.0), "{r}");
+    let t = run(&mut s, "sketch.toggle_driven", json!({"constraint": r["created"]["dimensions"][0], "driven": false}));
+    assert_eq!(t["sketch"]["dof"], 0, "{t}");
+    follows(&s, 86.0);
+}
+
 #[test]
 fn a_projected_outlines_offset_takes_its_distance_from_a_dimension_across_it() {
     let mut s = Session::default();
