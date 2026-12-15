@@ -507,7 +507,10 @@ name = "solidcore-faceted"
 version = "1.0.1"
 dependencies = [
  "cad-geom",
+ "cad-mesh",
+ "cad-values",
  "solidcore-kernel",
+ "solidcore-tess",
  "thiserror",
 ]
 

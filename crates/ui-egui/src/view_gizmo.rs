@@ -286,8 +286,7 @@ fn fitted<'a>(mesh: &'a Mesh, planar: &dyn Fn(u32) -> Option<bool>) -> Result<Co
 /// [`MAX_TRIANGLES`] triangles, by the least of [`THINNING`] that gets there (`None`: none does).
 /// The faces, their colours' keys and the edges' faces are the ones the body has.
 fn thinned(mesh: &Mesh, planar: &dyn Fn(u32) -> Option<bool>) -> Option<Mesh> {
-    let fill = |loops: &[Vec<[f64; 2]>]| solidcraft_kernel::tessellate::triangulate_planar(loops).ok();
-    cad_geom::feature_simplify::thin_mesh_to_fit(mesh, MAX_TRIANGLES, &THINNING, planar, &fill, &|candidate: &Mesh| refusal(candidate).is_none())
+    solidcraft_kernel::tessellate::thin_mesh_to_fit(mesh, MAX_TRIANGLES, &THINNING, planar, &|candidate: &Mesh| refusal(candidate).is_none())
 }
 
 /// The thinnest and the widest the points are across, measured along the three axes, the six

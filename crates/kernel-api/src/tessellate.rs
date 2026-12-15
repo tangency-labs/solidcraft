@@ -16,6 +16,15 @@ pub struct TessRefused(pub String);
 
 /// The planar fills of one kernel ([`crate::OpKind::Tessellate`]).
 pub trait Tessellate: Backend {
+    /// Thin a display mesh while preserving its faces and bounded surface error.
+    fn thin_mesh_to_fit(
+        &self,
+        mesh: &crate::Mesh,
+        max_triangles: usize,
+        fractions: &[f64],
+        planar: &dyn Fn(u32) -> Option<bool>,
+        accept: &dyn Fn(&crate::Mesh) -> bool,
+    ) -> Option<crate::Mesh>;
     /// Closed planar boundary loops filled, their holes kept: the first loop is the outer
     /// boundary, the rest are holes.
     fn triangulate_planar(&self, loops: &[Vec<[f64; 2]>]) -> Result<PlanarFill, TessRefused>;
