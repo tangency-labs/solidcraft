@@ -3042,7 +3042,9 @@ fn has_ahead(
 /// walk's rule ([`start_after`]) on the span before's latest certificate, or the guess
 /// before where it has none. Whether to go on working spans out ahead this round: not
 /// where the helper declined ([`crate::beside::work_beside`]), which leaves the spans to
-/// the walk.
+/// the walk. Each span's pieces are shared over the same workers once more, taken by those
+/// with no span left ([`crate::beside::work_beside_nesting`]): a round of a few long spans no
+/// longer certifies each one on a single thread.
 #[allow(clippy::too_many_arguments)]
 fn work_ahead(
     k: &Kernel,
@@ -3088,20 +3090,22 @@ fn work_ahead(
     if items.len() < 2 {
         return true;
     }
-    let Some(worked) = crate::beside::work_beside(k, items.len(), |wk, x| match items.get(x) {
-        Some((_, a, b, item)) => certify(wk, a, b, item),
-        None => SpanAhead {
-            start: 0,
-            bound: Err(SolidError::invalid_input(
-                OP_CERTIFY,
-                "a span worked out ahead past the round's",
-            )),
-            first: None,
-            kept: None,
-            vary: None,
-            counts: BlendCounts::default(),
-        },
-    }) else {
+    let Some(worked) =
+        crate::beside::work_beside_nesting(k, items.len(), |wk, x| match items.get(x) {
+            Some((_, a, b, item)) => certify(wk, a, b, item),
+            None => SpanAhead {
+                start: 0,
+                bound: Err(SolidError::invalid_input(
+                    OP_CERTIFY,
+                    "a span worked out ahead past the round's",
+                )),
+                first: None,
+                kept: None,
+                vary: None,
+                counts: BlendCounts::default(),
+            },
+        })
+    else {
         return false;
     };
     // the blend counts of every span worked out, taken or not: they count the work the
