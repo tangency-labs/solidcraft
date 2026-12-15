@@ -152,6 +152,8 @@
 //!   coincident proto edges are made.
 //! - **Recursion.** None.
 
+use cad_geom::interval::{box3, Ivl};
+
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p2::BSPLINE_CURVE_TYPE;
 use crate::curve::curve::p2::{Curve, CurveKind};
@@ -206,6 +208,36 @@ const OP_RESOLVE_PE: &str =
     "topology::proto_topology::p2::ProtoTopologyManager::resolve_proto_edge";
 const OP_RESOLVE_PV: &str =
     "topology::proto_topology::p2::ProtoTopologyManager::resolve_proto_vertex";
+
+/// A unit direction enclosed from the definition of a line seam.
+fn straight_seam_axis(curve: &Curve) -> Option<box3::Box3> {
+    let direction = match curve.kind() {
+        CurveKind::Line(line) => box3::boxed(line.line_vector().to_array()),
+        _ => return None,
+    };
+    let scale = direction
+        .into_iter()
+        .map(|x| x.lo.abs().max(x.hi.abs()))
+        .fold(0.0, f64::max);
+    if !(direction.iter().all(|x| x.is_finite()) && scale.is_finite() && scale > 0.0) {
+        return None;
+    }
+    let scaled = direction.map(|x| x.div_ulp(Ivl::from(scale)));
+    let length = box3::norm(scaled);
+    (length.is_finite() && length.lo > 0.0).then(|| scaled.map(|x| x.div_ulp(length)))
+}
+
+/// Twice this bound, maximised over the hull points, bounds the projected diameter.
+fn seam_projection_offset(axis: box3::Box3, centre: Point3, point: Point3, error: f64) -> f64 {
+    let delta = box3::subtract(
+        box3::boxed(point.to_array()),
+        box3::boxed(centre.to_array()),
+    );
+    // The error encloses each coordinate. Widen in the vertex's frame before projecting.
+    let delta = delta.map(|x| x + Ivl::new(-error, error));
+    let projection = box3::dot(delta, axis);
+    projection.lo.abs().max(projection.hi.abs())
+}
 
 /// `sdTolFactor` of `CanCombineVertexDefinitions`: the distance allowed between two
 /// combinable vertex definitions, in units of their summed tolerances. Upstream's, kept
@@ -2996,7 +3028,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ///
     /// Absorbs only when:
     /// - `vd0` lies on a face and at most one other proto edge meets `pv` (at least one end
-    ///   would have no other edge on the face), or a trim meets a straight seam at `vd0`
+    ///   would have no other edge on the face), or a trim meets a line seam at `vd0`
     ///   and the whole stretch projects to one point there within tolerance,
     /// - `pt0` and `pt1` are not proved apart by `pv`'s grazing uncertainty regions
     ///   ([`Self::points_not_proved_apart_at`]),
@@ -3021,7 +3053,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             || v0.src_topo_type(2) == PointClassType::Face;
         let centre = v0.position();
         let vd_tol = v0.tolerance(k);
-        let seam_axis = if on_face {
+        let seam = if on_face {
             let mut other_pes: Vec<ProtoEdgeId> = self
                 .proto_vertex(pv)
                 .ok_or(dangling("proto vertex is deleted"))?
@@ -3048,10 +3080,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
             let a = seam_curve(brep, v0.brep_point_classif(1))?;
             let b = seam_curve(brep, v0.brep_point_classif(2))?;
-            let Some(CurveKind::Line(line)) = a.xor(b).map(Curve::kind) else {
-                return Ok(None);
-            };
-            let Some((_, axis)) = line.line_vector().length_and_unit() else {
+            let Some(axis) = a.xor(b).and_then(straight_seam_axis) else {
                 return Ok(None);
             };
             Some(axis)
@@ -3083,13 +3112,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 {
                     return Ok(None);
                 }
-                if let Some(axis) = seam_axis {
-                    // Projection is linear. Twice the largest displacement bounds
-                    // the projected diameter, including hull error and rounding
-                    // of the unit direction, subtraction and dot product.
-                    let delta = hp - centre;
-                    let offset = delta.dot(axis).abs() + gamma(16) * delta.length() + err;
-                    if !offset.is_finite() || 2.0 * offset > min2(vd_tol, pe_tol) {
+                if let Some(axis) = seam {
+                    let offset = seam_projection_offset(axis, centre, hp, err);
+                    if !(offset.is_finite() && 2.0 * offset <= min2(vd_tol, pe_tol)) {
                         return Ok(None);
                     }
                 }
@@ -4540,6 +4565,23 @@ mod tests {
     use crate::surface::surface::Surface;
     use crate::surface::volume::Volume;
     use crate::topology::Brep;
+
+    #[test]
+    fn a_diagonal_seam_projects_the_error_in_every_coordinate() {
+        // The hull point's box projects to ±sqrt(3) times its coordinate error.
+        // The same bound applies at a large translation, where forming the box in
+        // world coordinates would lose the coordinate error to rounding.
+        let line = Curve::from(Line::from_points(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0), 3));
+        let axis = straight_seam_axis(&line).unwrap();
+        let tolerance = 3e-7;
+        for centre in [Vec3::ZERO, Vec3::new(1e12, 1e12, 1e12)] {
+            let offset = seam_projection_offset(axis, centre, centre, 1e-7);
+            assert!(offset.is_finite());
+            assert!(2.0 * offset > tolerance);
+            let offset = seam_projection_offset(axis, centre, centre, 5e-8);
+            assert!(2.0 * offset <= tolerance);
+        }
+    }
 
     /// #16640: the contract's `edge_tol + vertex_tol` at each end makes a closed edge's ends
     /// up to twice that apart; only a gap beyond it is a stretch.
