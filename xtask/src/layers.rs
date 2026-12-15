@@ -134,6 +134,10 @@ pub const TABLE: &[(&str, Class)] = &[
     ("theme", Class::Shared),
     // 3D mouse descriptors, reports and calibration (no workspace dependencies; the apps read the device); shared so FieldCraft reads devices the same way, through the kit (#23205)
     ("space-mouse", Class::Shared),
+    // Insert > McMaster-Carr: part names, the recent list, the window's line protocol and launcher (no
+    // workspace dependencies); its `webview` feature is the window itself on the system's web view (wry,
+    // GTK on Linux, winit on Windows and macOS), which only the app turns on
+    ("mcmaster", Class::Shared),
     // the UI kit and its components (ribbon, app bar, history and navigation bars, view compass, window chrome, theme files), drawn from host data (#14251)
     ("ui-kit", Class::Shared),
     // the app-neutral panel placement core: panels by id, dock, floating and window placement, saved layout values (#17363)
