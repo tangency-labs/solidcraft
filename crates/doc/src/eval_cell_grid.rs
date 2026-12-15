@@ -264,7 +264,7 @@ fn group_by_targets(tools: Vec<Traced>, shown: &ModelState, scope: &[String]) ->
     let mut met: Vec<Vec<usize>> = vec![Vec::new(); tools.len()];
     for (ti, target) in targets.iter().enumerate() {
         for (tool, hits) in tools.iter().zip(&mut met) {
-            if target.body.meets(&tool.body)? {
+            if super::meets_for_modelling(&target.body, &tool.body)? {
                 hits.push(ti);
             }
         }

@@ -873,8 +873,8 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
 
     /// Certified contact between two bodies held by this kernel. They meet if they share
     /// material or their boundaries come within `tol`, a finite positive length.
-    /// `Some(Err(_))` includes an undecided distance bracket. `None` lets the router ask
-    /// on the exchanged records.
+    /// [`BackendError::ContactUndecided`] reports an undecided contact. `None` lets the router
+    /// ask on the exchanged records.
     fn meets(&self, _other: &dyn HeldBody, _tol: f64) -> Option<Result<bool, BackendError>> {
         None
     }

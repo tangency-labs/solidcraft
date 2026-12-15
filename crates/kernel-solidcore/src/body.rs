@@ -5887,7 +5887,7 @@ impl Body {
     /// Whether the two bodies share material or come within twice a ten-thousandth
     /// of the larger body's size, with a minimum reach of 2e-6 mm.
     ///
-    /// An undecided distance bracket is returned as an error.
+    /// An undecided contact is returned as [`KernelError::ContactUndecided`].
     pub fn meets(&self, other: &Body) -> Result<bool> {
         const WHAT: &str = "contact test";
         crate::guard(WHAT, || {
@@ -5918,7 +5918,7 @@ impl Body {
         let a = self.exact_form(WHAT)?;
         let b = other.exact_form(WHAT)?;
         crate::watch::under_stop(|| a.0.meets(&b.0, reach)).map_err(|e| match e {
-            e @ solidcore_ops::Error::ContactUndecided { .. } => KernelError::Failed(format!("{WHAT} at {reach} mm: {e}")),
+            e @ solidcore_ops::Error::ContactUndecided { .. } => KernelError::ContactUndecided(format!("{WHAT} at {reach} mm: {e}")),
             e => ops_failure(WHAT, e),
         })
     }
