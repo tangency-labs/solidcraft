@@ -610,6 +610,8 @@ fn a_long_narrow_thread_band_s_display_triangles_all_face_the_surface_s_way() {
     let imp = ok(crate::step_import(include_str!("../../../tests/step-regressions/ball_screw_flank.step")));
     let body = &imp.bodies[0].body;
     let m = ok(body.mesh(&crate::display_tolerance(body.size())));
+    // A flank that lost its triangles would have none turned: it must be drawn at all.
+    assert!(!m.triangles.is_empty(), "the flank has no display triangles");
     let turned = m
         .triangles
         .iter()

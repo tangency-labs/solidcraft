@@ -40,6 +40,9 @@ pub(crate) struct Nodes {
     /// exceeds its rules (its sag over the tolerance, its length over the side asked, its turn
     /// over a quarter turn; past 1 for a rule broken).
     pub capped: Option<(crate::EdgeCap, f64, f64)>,
+    /// The chord tolerance the edge was sampled to (mm): the plan's, or a finer one where a
+    /// narrow band asked for it (#33085), so a capped edge is reported against its own.
+    pub tol: f64,
 }
 
 /// Nodes of edge `ei` of `b` from its start to its end: every chord within the tolerance of
@@ -92,7 +95,7 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
         // A line's chords lie on it; past the node bound its sides are longer than asked.
         let side = front.dist(back) / n as f64;
         let capped = (h > 0.0 && side > h * (1.0 + 1e-9)).then(|| (crate::EdgeCap::Nodes, 0.0, side / h));
-        return Ok(Nodes { points: pts, params, snapped: Vec::new(), capped });
+        return Ok(Nodes { points: pts, params, snapped: Vec::new(), capped, tol: rules.tol });
     }
     let curve_value = kernel::curve(edge.parameters()).map_err(|e| fail(e.to_string()))?;
     let curve = CurveEval::new(&curve_value).map_err(|e| fail(crate::eval_message(e)))?;
@@ -232,7 +235,7 @@ pub(crate) fn bisect_at(
         *p = (t1, back);
     }
     let capped = capped.map(|(c, _, x)| (c, worst_sag, x));
-    Ok(Nodes { points: out.iter().map(|p| p.1).collect(), params: out.iter().map(|p| p.0).collect(), snapped: Vec::new(), capped })
+    Ok(Nodes { points: out.iter().map(|p| p.1).collect(), params: out.iter().map(|p| p.0).collect(), snapped: Vec::new(), capped, tol })
 }
 
 /// Merge exact bounded display parameters once per native edge, preserving its
