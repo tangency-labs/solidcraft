@@ -922,15 +922,34 @@ fn dialog_layout_annotations_are_checked_at_load() {
         value["runtime"]["entries"] = json!([{"name":"make","input_schema":schema}]);
         parse(&value)
     };
-    let ok = json!({"x-solidcraft-section":"Size","x-solidcraft-unit-from":"units","x-solidcraft-help":"https://example.com/size"});
+    let ok = json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":false,"x-solidcraft-unit-from":"units","x-solidcraft-help":"https://example.com/size"});
     let entry = with(json!({"x-solidcraft-sections":"collapsible"}), ok).unwrap().runtime.unwrap().entries.remove(0);
     assert_eq!(entry.input_schema["properties"]["width"]["x-solidcraft-unit-from"], "units", "annotations reach the dialog unchanged");
+    assert_eq!(entry.input_schema["properties"]["width"]["x-solidcraft-section-open"], false);
+    assert!(with(json!({"x-solidcraft-sections":"collapsible"}), json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":true})).is_ok());
     assert!(with(json!({}), json!({"x-solidcraft-section":""})).is_ok(), "an empty heading is a divider");
     let refused =
         |root: Value, extra: Value, key: &str| matches!(with(root, extra), Err(HostError::InvalidManifest { field, .. }) if field.ends_with(key));
     assert!(refused(json!({"x-solidcraft-sections":"tabs"}), json!({}), "x-solidcraft-sections"));
     assert!(refused(json!({}), json!({"x-solidcraft-section":7}), "x-solidcraft-section"));
     assert!(refused(json!({}), json!({"x-solidcraft-section":"x".repeat(81)}), "x-solidcraft-section"));
+    assert!(refused(
+        json!({"x-solidcraft-sections":"collapsible"}),
+        json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":"false"}),
+        "x-solidcraft-section-open"
+    ));
+    assert!(refused(json!({}), json!({"x-solidcraft-section":"Size","x-solidcraft-section-open":false}), "x-solidcraft-section-open"));
+    assert!(refused(json!({"x-solidcraft-sections":"collapsible"}), json!({"x-solidcraft-section-open":false}), "x-solidcraft-section-open"));
+    assert!(refused(
+        json!({"x-solidcraft-sections":"collapsible"}),
+        json!({"x-solidcraft-section":"","x-solidcraft-section-open":false}),
+        "x-solidcraft-section-open"
+    ));
+    assert!(refused(
+        json!({"x-solidcraft-sections":"collapsible"}),
+        json!({"x-solidcraft-section":"   ","x-solidcraft-section-open":false}),
+        "x-solidcraft-section-open"
+    ));
     for source in [json!("missing"), json!("width"), json!(1)] {
         assert!(refused(json!({}), json!({"x-solidcraft-unit-from":source}), "x-solidcraft-unit-from"), "{source}");
     }
@@ -2759,4 +2778,41 @@ fn dialog_hook_metadata_key_is_reserved() {
     assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. }) if field.ends_with(".properties.$ui_locale")));
     value["runtime"]["entries"][0]["input_schema"]["properties"] = json!({"locale":{"type":"string"}});
     assert!(parse(&value).is_ok());
+}
+
+#[test]
+fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
+    let long_svg = format!("icons/{}.svg", "a".repeat(118));
+    assert_eq!(long_svg.len(), 128);
+    let mut value = manifest();
+    value["capabilities"] = json!(["commands@0.2", "ui@0.1"]);
+    value["runtime"]["entries"] = json!(["make"]);
+    value["runtime"]["ui"] = json!({
+        "ui_version": 1,
+        "panels": [{
+            "id": "ops",
+            "title": "Operations",
+            "zones": ["right"],
+            "layout": {
+                "root": 0,
+                "nodes": [
+                    {"widget": {"group": [1, 2]}},
+                    {"widget": {"toolbar": [
+                        {"label": "Up", "icon": "icons/up.svg", "entry": "make"},
+                        {"label": "Stock", "icon": "box", "entry": "make"},
+                        {"label": "Plain", "icon": null, "entry": "make"}
+                    ]}},
+                    {"widget": {"button": {"label": "Long", "icon": long_svg, "entry": "make"}}}
+                ]
+            }
+        }]
+    });
+    let ui = parse(&value).unwrap().runtime.unwrap().ui.unwrap();
+    assert_eq!(
+        ui.panel_icons(),
+        vec![
+            ("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon".into(), "icons/up.svg".into()),
+            ("runtime.ui.panels.ops.layout.nodes.2.widget.button.icon".into(), long_svg),
+        ]
+    );
 }

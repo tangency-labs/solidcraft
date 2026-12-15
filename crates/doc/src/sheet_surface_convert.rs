@@ -363,7 +363,15 @@ fn face_chart(b: &Body, q: &Query, shape: &Shape, f: usize, sag: f64, tol: f64) 
             }
             let exact = exact_edge(b, shape, e, &chart, tol);
             let start = segs.len();
-            segs.extend(if exact.is_empty() { curve_through(&chart) } else { exact });
+            segs.extend(if !exact.is_empty() {
+                exact
+            } else if let Some(line) =
+                helix_line(shape, &chart).filter(|_| q.edge_faces(e).into_iter().any(|g| g != f && face_surface(b, g).is_none()))
+            {
+                vec![line]
+            } else {
+                curve_through(&chart)
+            });
             uses.push(UseChart { edge: e, loop_index: 0, segments: (start..segs.len()).collect(), forward, ts, points, chart });
         }
         let ends = uses.first().and_then(|u| u.chart.first()).zip(uses.last().and_then(|u| u.chart.last()));
@@ -507,6 +515,24 @@ fn segments(pieces: &[solidcraft_kernel::PlanarPiece], tol: f64) -> Option<Vec<S
         }
     }
     Some(out)
+}
+
+/// How far (mm) a roll's edge may lie off a helix and still unroll to the straight line a helix
+/// unrolls to: the most the kernel's screw sweep leaves between a coil's wall and its true screw
+/// surface (`smlib_sweeps::screw`: a ten-thousandth of the pitch, 0.01 mm at most). An edge a
+/// coil cuts in a roll is a helix to that and no nearer, and a curve through its points gave the
+/// flat pattern a chain of arcs with radii of metres to kilometres (#32628).
+const HELIX_TOL: f64 = 1e-2;
+
+/// The straight line a roll's edge unrolls to where its points `chart` lie on one within
+/// [`HELIX_TOL`] on the cylinder: a helix, a ruling or a rim. None on a plane or a cone (a cone's
+/// chart is no unrolling), or for an edge off the line. [`face_chart`] takes it only for an edge
+/// the roll shares with a free-form face, as a coil's swept wall is: the band is that wall's
+/// error, and an edge a plane, cylinder or cone cuts keeps the curve through its points.
+fn helix_line(shape: &Shape, chart: &[Vec2]) -> Option<Seg2> {
+    let Shape::Cylinder { radius, .. } = *shape else { return None };
+    let (a, b) = (*chart.first()?, *chart.last()?);
+    (cad_geom::vec_geom::off_unrolled_chord(chart, radius)? <= HELIX_TOL).then_some(Seg2::Line { a, b })
 }
 
 /// Edge `e` of the body exactly in a planar face's parameters (lines, circular arcs, free-form
@@ -4245,6 +4271,11 @@ pub struct SurfaceSheet {
     /// feature builds the body from the sheet again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub altered_by: Option<String>,
+    /// What Scale did to the body while the sheet could not follow it (see `altered_by`): a map
+    /// in the body's frame, column-major. The perforation holes, which are not in the body, are
+    /// scaled by it (see [`crate::sheet_surface_perforation`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scaled: Option<crate::Mat>,
     /// Each face of its body's sketch frame, where the sheet gives one: a panel's cap's is the flat
     /// pattern's, as it is read (see [`cap_frame`]). What a sketch on the face is drawn in.
     #[serde(skip)]
@@ -4761,6 +4792,7 @@ impl SurfaceSheet {
             labels: Vec::new(),
             bores: Vec::new(),
             altered_by: None,
+            scaled: None,
             frames: Vec::new(),
             perforations: Vec::new(),
             perforation_joints: Vec::new(),
@@ -4997,6 +5029,7 @@ impl SurfaceSheet {
             labels: Vec::new(),
             bores: Vec::new(),
             altered_by: None,
+            scaled: None,
             frames: Vec::new(),
             perforations: Vec::new(),
             perforation_joints: Vec::new(),

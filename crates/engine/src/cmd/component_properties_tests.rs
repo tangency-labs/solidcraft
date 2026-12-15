@@ -449,6 +449,7 @@ fn tensor(v: &Value) -> [[f64; 3]; 3] {
     [0, 1, 2].map(|r| [0, 1, 2].map(|c| v[r][c].as_f64().unwrap_or_else(|| panic!("no [{r}][{c}] in {v}"))))
 }
 
+#[cfg(feature = "solidcore")]
 /// A perforation hole that a fold made after its field runs through is bent with the sheet, as a
 /// press brake bends perforated stock: what it takes off is the bend's own map of it. The sheet
 /// weighs as with the same hole cut into its flat and folded with it, which the kernel measures
@@ -511,6 +512,7 @@ fn perforated_sheet_hole_a_later_fold_runs_through_weighs_as_the_same_hole_cut_a
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// The session's first body's volume, centre and inertia at unit density, integrated by SMLib on
 /// its exact faces (at `solidcraft_smlib::MEASURE_ACCURACY`, 1e-8).
 fn exact_mass(s: &Session) -> solidcraft_geom::MassProperties {
