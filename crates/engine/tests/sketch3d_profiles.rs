@@ -253,3 +253,64 @@ fn a_solid_loft_through_3d_sketch_loops_refuses_what_it_cannot_build() {
     run(&mut s, "solid.loft", json!({ "sections": [{ "sketch": "S" }, { "sketch": "Hi" }], "operation": "new", "body_name": "Box" }));
     near(body_volume(&mut s, "Box"), 12_000.0, "the pyramid's square");
 }
+
+/// A solid loft section on a 3D sketch loop keeps its loop by the loop's curves: one more flat
+/// loop drawn in the sketch afterwards, in another plane, may take the loop's place in the
+/// sketch's list, and the loft still runs through it. A hole drawn with the sketch's own lines
+/// in a loop of 3D lines is the section's hole. With a guide rail down a corner, or g1 at both
+/// ends, the box is the box.
+#[test]
+fn a_solid_loft_keeps_its_3d_loop_and_takes_rails_holes_and_g1_ends() {
+    let mut s = crate::session();
+    let loft = |s: &mut Session, p: Value| run(s, "solid.loft", p);
+    loops_sketch(&mut s, "Lo", &[&square_at(0.0, 0.0)], &[]);
+    loops_sketch(&mut s, "Hi", &[&square_at(30.0, 0.0)], &[]);
+    loft(&mut s, json!({ "sections": [{ "sketch": "Lo" }, { "sketch": "Hi" }], "operation": "new", "body_name": "Box" }));
+    near(body_volume(&mut s, "Box"), 12_000.0, "box");
+    // A triangle in the plane x = −40, square to the square's: a second flat loop.
+    run(&mut s, "sketch.edit", json!({ "sketch": "Lo" }));
+    let tri = [[-40.0, 0.0, 0.0], [-40.0, 10.0, 0.0], [-40.0, 0.0, 10.0]];
+    for k in 0..3 {
+        run(&mut s, "sketch.line3d", json!({ "points": [tri[k], tri[(k + 1) % 3]] }));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.rollback", json!({}));
+    let si = run(&mut s, "sketch.inspect", json!({ "sketch": "Lo" }));
+    assert_eq!(si["profiles_3d"].as_array().unwrap().len(), 2, "{si}");
+    near(body_volume(&mut s, "Box"), 12_000.0, "the box, through the square still");
+
+    // A guide rail down one corner, and g1 at both ends: straight walls either way.
+    loops_sketch(&mut s, "Lo2", &[&square_at(0.0, 0.0)], &[]);
+    run(&mut s, "sketch.create3d", json!({ "name": "Rail" }));
+    let rail = run(&mut s, "sketch.line3d", json!({ "points": [[-10.0, -10.0, 0.0], [-10.0, -10.0, 30.0]] }))["curves"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let sections = json!([{ "sketch": "Lo2" }, { "sketch": "Hi" }]);
+    loft(&mut s, json!({ "sections": sections, "rails": [{ "sketch": "Rail", "curves": rail }], "operation": "new", "body_name": "Railed" }));
+    near(body_volume(&mut s, "Railed"), 12_000.0, "with a rail");
+    loft(&mut s, json!({ "sections": sections, "continuity": ["g1", "g1"], "operation": "new", "body_name": "Smooth" }));
+    near_to(body_volume(&mut s, "Smooth"), 12_000.0, 1e-6, "g1 ends");
+
+    // A square of 3D lines round a rectangle of the sketch's own lines, at z = 0 and 30.
+    for (name, z) in [("H0", 0.0), ("H1", 30.0)] {
+        run(&mut s, "sketch.create", json!({ "plane": "XY", "offset": z, "name": name }));
+        run(&mut s, "sketch.rectangle.two_point", json!({ "p0": [-4.0, -4.0], "p1": [4.0, 4.0] }));
+        run(&mut s, "sketch.options", json!({ "sketch": name, "sketch_3d": true }));
+        let sq = square_at(z, 0.0);
+        for k in 0..4 {
+            run(&mut s, "sketch.line3d", json!({ "points": [sq[k], sq[(k + 1) % 4]] }));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let holed = |s: &mut Session, name: &str| -> usize {
+        let si = run(s, "sketch.inspect", json!({ "sketch": name }));
+        let loops = si["profiles_3d"].as_array().unwrap();
+        loops.iter().position(|p| p["holes"].as_array().is_some_and(|h| !h.is_empty())).unwrap_or_else(|| panic!("{si}"))
+    };
+    let (h0, h1) = (holed(&mut s, "H0"), holed(&mut s, "H1"));
+    loft(
+        &mut s,
+        json!({ "sections": [{ "sketch": "H0", "profiles_3d": [h0] }, { "sketch": "H1", "profiles_3d": [h1], "profiles": null }], "operation": "new", "body_name": "Framed" }),
+    );
+    near(body_volume(&mut s, "Framed"), 30.0 * (400.0 - 64.0), "a square round a square hole");
+    assert_eq!(body_faces(&mut s, "Framed"), (10, 10));
+}

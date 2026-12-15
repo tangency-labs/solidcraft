@@ -1479,7 +1479,7 @@ fn flat_space_region_is_a_loft_section_in_its_own_plane() {
     let mut sections = Vec::new();
     let mut joins = Vec::new();
     for (z, order) in [(0.0, [0, 1, 2, 3]), (30.0, [2, 1, 0, 3])] {
-        let (plane, region, pieces) = flat_space_region(&square(order, z, 0.0), &[circle(z)]).unwrap();
+        let (plane, region, these, pieces) = flat_space_region(&square(order, z, 0.0), &[circle(z)]).unwrap();
         let normal = plane.x.cross(plane.y);
         assert!((normal.z.abs() - 1.0).abs() < 1e-12 && (plane.origin.z - z).abs() < 1e-12, "z = {z}: {plane:?}");
         assert!(close(region.outer.signed_area(), 400.0, 1e-12), "z = {z}: outline {}", region.outer.signed_area());
@@ -1492,10 +1492,11 @@ fn flat_space_region_is_a_loft_section_in_its_own_plane() {
         assert_eq!(drawn, [0, 1, 2, 3], "z = {z}: each line once");
         assert!(pieces[1].iter().all(|k| *k == 0), "z = {z}: the circle's pieces are the circle");
         for (lp, of) in std::iter::once(&region.outer).chain(&region.holes).zip(&pieces) {
-            let n = of.len();
-            joins.extend((0..n).map(|k| n > 1 && of[k] == of[(k + n - 1) % n]));
-            assert_eq!(lp.segs.len(), n);
+            assert_eq!(lp.segs.len(), of.len());
         }
+        // Four lines and a whole circle: nothing runs on from the segment before it.
+        assert_eq!(these, [false; 5], "z = {z}");
+        joins.extend(these);
         sections.push((plane, region));
     }
     let b = loft_regions_shaped(&sections, &joins, &LoftShape::default()).unwrap();
@@ -1515,4 +1516,33 @@ fn flat_space_region_is_a_loft_section_in_its_own_plane() {
     let open = PointPath { pieces: vec![PathPiece::Polyline(corners.to_vec())] };
     let gap = flat_space_region(&open, &[]).unwrap_err();
     assert!(matches!(&gap, KernelError::Invalid(m) if m.contains("not closed")), "{gap:?}");
+
+    // One polyline round the square keeps its corners; two half circles, each one drawn curve
+    // of two quarter turns, run on within each half and not across.
+    let ring = PointPath { pieces: vec![PathPiece::Polyline(corners.iter().chain(&corners[..1]).copied().collect())] };
+    let (_, _, these, pieces) = flat_space_region(&ring, &[]).unwrap();
+    assert_eq!((these, pieces), (vec![false; 4], vec![vec![0; 4]]));
+    let quarter = |a: Vec3| PathSeg::Arc { a, center: Vec3::ZERO, axis: Vec3::new(0.0, 0.0, 1.0), angle: PI / 2.0 };
+    let halves = PointPath {
+        pieces: vec![
+            PathPiece::Spans(vec![quarter(Vec3::new(5.0, 0.0, 0.0)), quarter(Vec3::new(0.0, 5.0, 0.0))]),
+            PathPiece::Spans(vec![quarter(Vec3::new(-5.0, 0.0, 0.0)), quarter(Vec3::new(0.0, -5.0, 0.0))]),
+        ],
+    };
+    let (_, region, these, pieces) = flat_space_region(&halves, &[]).unwrap();
+    assert!(close(region.outer.signed_area(), 25.0 * PI, 1e-9), "{}", region.outer.signed_area());
+    assert_eq!((these, pieces), (vec![false, true, false, true], vec![vec![0, 0, 1, 1]]));
+    // Lines whose ends are 1e-5 apart meet; 1e-4 apart they do not.
+    let nudged = |by: f64| PointPath {
+        pieces: (0..4)
+            .map(|k| {
+                let (a, b) = (corners[k], corners[(k + 1) % 4]);
+                PathPiece::Spans(vec![PathSeg::Line { a: a + Vec3::new(if k == 1 { by } else { 0.0 }, 0.0, 0.0), b }])
+            })
+            .collect(),
+    };
+    let (_, met, _, _) = flat_space_region(&nudged(1e-5), &[]).unwrap();
+    assert!(close(met.outer.signed_area(), 400.0, 1e-6), "{}", met.outer.signed_area());
+    let apart = flat_space_region(&nudged(1e-4), &[]).unwrap_err();
+    assert!(matches!(&apart, KernelError::Invalid(m) if m.contains("gap")), "{apart:?}");
 }

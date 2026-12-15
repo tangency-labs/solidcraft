@@ -10,8 +10,8 @@ use crate::path::{PathSpan, rotate_about};
 use crate::profile::Seg2Geom as _;
 use crate::sketch::plane_normal;
 use crate::space_section::{
-    FrameRefusal, farthest_off, frame_section, frame_spans, section_frame, section_in_frame,
-    span_in_frame, span_part,
+    FrameRefusal, close_joints, farthest_off, frame_section, frame_spans, section_frame,
+    section_in_frame, span_in_frame, span_part,
 };
 use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
 
@@ -343,4 +343,53 @@ fn a_loop_is_framed_in_another_loops_plane() {
         section_in_frame(&nan, &frame),
         Err(FrameRefusal::NotFinite)
     ));
+}
+
+/// Joints of a closed loop no wider than the given distance are closed by the control point of
+/// the segment after (of the one before when that is an arc); a wider one, or one between two
+/// arcs, is left open.
+#[test]
+fn a_loops_joints_close_within_a_distance() {
+    let l = |a: [f64; 2], b: [f64; 2]| Seg2::Line {
+        a: Vec2::new(a[0], a[1]),
+        b: Vec2::new(b[0], b[1]),
+    };
+    let mut square = [
+        l([0.0, 0.0], [10.0, 0.0]),
+        l([10.0, 1e-5], [10.0, 10.0]),
+        l([10.0, 10.0], [0.0, 10.0]),
+        l([0.0, 10.0], [0.0, -1e-5]),
+    ];
+    assert!(close_joints(&mut square, 2e-5));
+    for (i, s) in square.iter().enumerate() {
+        assert_eq!(s.end(), square[(i + 1) % 4].start(), "joint {i}");
+    }
+    assert_eq!(
+        square[1].end(),
+        Vec2::new(10.0, 10.0),
+        "only the end at the gap moves"
+    );
+    let mut wide = [l([0.0, 0.0], [10.0, 0.0]), l([10.0, 1e-4], [0.0, 0.0])];
+    assert!(!close_joints(&mut wide, 2e-5));
+    // A half circle after a line: the line's end moves to the arc's start.
+    let half = Seg2::Arc {
+        center: Vec2::ZERO,
+        radius: 5.0,
+        start: 0.0,
+        sweep: PI,
+    };
+    let mut d = [l([-5.0, 0.0], [5.0, 1e-6]), half];
+    assert!(close_joints(&mut d, 2e-5));
+    assert_eq!(d[0].end(), half.start());
+    assert_eq!(d[1], half);
+    let mut arcs = [
+        half,
+        Seg2::Arc {
+            center: Vec2::new(0.0, 1e-6),
+            radius: 5.0,
+            start: PI,
+            sweep: PI,
+        },
+    ];
+    assert!(!close_joints(&mut arcs, 2e-5), "two arcs cannot meet");
 }

@@ -138,6 +138,57 @@ pub fn farthest_off(spans: &[PathSpan], plane: &Plane) -> Option<f64> {
     )
 }
 
+/// Closes each joint of the closed loop `segs` (the last segment's end to the first's start
+/// too) where the two ends are apart by no more than `within`: the segment after it moved to
+/// start where the one before ends, by its first control point (an arc, which has none, the one
+/// before moved to end there instead). `false` when a joint is left open: wider than `within`,
+/// between two arcs, or not finite.
+#[must_use]
+pub fn close_joints(segs: &mut [Seg2], within: f64) -> bool {
+    let n = segs.len();
+    for i in 0..n {
+        let before = (i + n - 1) % n;
+        let (Some(end), Some(start)) = (
+            segs.get(before).map(Seg2::end),
+            segs.get(i).map(Seg2::start),
+        ) else {
+            return false;
+        };
+        let gap = end.dist(start);
+        if gap == 0.0 {
+            continue;
+        }
+        if !(gap <= within) {
+            return false;
+        }
+        if let Some(moved) = segs.get(i).and_then(|s| with_end(s, end, true)) {
+            segs[i] = moved;
+        } else if let Some(moved) = segs.get(before).and_then(|s| with_end(s, start, false)) {
+            segs[before] = moved;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// `seg` with its start (`first`) or its end moved to `p`, by the control point there; `None`
+/// for an arc.
+fn with_end(seg: &Seg2, p: Vec2, first: bool) -> Option<Seg2> {
+    let mut s = *seg;
+    match &mut s {
+        Seg2::Line { a, b } => *(if first { a } else { b }) = p,
+        Seg2::Cubic { p0, p3, .. } => *(if first { p0 } else { p3 }) = p,
+        Seg2::Conic { a, b, .. } => *(if first { a } else { b }) = p,
+        Seg2::Bezier { n, p: pts } => {
+            let k = if first { 0 } else { usize::from(*n) };
+            *pts.get_mut(k)? = p;
+        }
+        Seg2::Arc { .. } => return None,
+    }
+    Some(s)
+}
+
 /// The control points of a closed section's spans, each span's last left out (the next one's
 /// first): an arc's as its conics' ([`arc_conics`]).
 fn control_ring(spans: &[PathSpan]) -> Option<Vec<Vec3>> {

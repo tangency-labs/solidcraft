@@ -14594,6 +14594,11 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             d
         }
         FeatureKind::Loft { sections, operation, rails, rail_fit, centerline, connectors, leave, continuity, .. } => {
+            // A section on a flat 3D sketch loop (#32026) has no profile pick to show: the dialog
+            // would drop it on OK, so the loft is not edited here (timeline.redefine edits it).
+            if sections.iter().any(|sec| !sec.loop_3d.is_empty()) {
+                return None;
+            }
             let mut d = start("solid.loft")?;
             let tangent = sections.iter().any(|sec| sec.point.is_some() && sec.tip == solidcraft_engine::doc::LoftTip::Tangent);
             d.kind = Kind::Loft {

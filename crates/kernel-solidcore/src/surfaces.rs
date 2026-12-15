@@ -2301,26 +2301,32 @@ pub fn space_loft_section_closed(sec: &SpaceLoftSection) -> bool {
 /// flat: the tolerance a sketch's planar 3D loops are found to (`profiles_3d`).
 const FLAT_LOOP: f64 = 1e-5;
 
+/// How far apart (mm) the ends of two curves of a 3D sketch loop may be and still meet: two ends
+/// each within the 1e-5 a sketch's planar 3D loops merge ends to of the point they meet at.
+const LOOP_JOINT: f64 = 2e-5;
+
 /// The flat region a closed 3D sketch loop `outer` and the loops `holes` inside it bound
 /// (#32026): their plane (the outer loop's own, [`cad_geom::space_section::section_frame`]), the
 /// region there with its outline counter-clockwise and its holes clockwise, each segment the
-/// loop's exact curve in that plane (`cad_geom::space_section::section_in_frame`); and for each
-/// loop (outline, then holes) the path piece (drawn curve) each of its segments comes from.
+/// loop's exact curve in that plane (`cad_geom::space_section::section_in_frame`), joints no
+/// wider than 2e-5 mm closed; which segments run on from the one before as one curve, outline
+/// then holes, round each loop's seam too ([`drawn_runs`]); and for each
+/// loop the path piece (drawn curve) each of its segments comes from.
 ///
 /// # Errors
-/// [`KernelError::Invalid`] for a loop that is not closed, encloses no area, does not
-/// evaluate, or lies off the outline's plane by more than 1e-5 mm; [`KernelError::Failed`]
-/// ("not supported yet") for a rational curve of degree 3 or more; [`KernelError::TooLarge`] past
-/// 4096 pieces.
-pub fn flat_space_region(outer: &crate::PointPath, holes: &[crate::PointPath]) -> Result<(Plane, Region2, Vec<Vec<usize>>)> {
-    use cad_geom::space_section::{FrameRefusal, farthest_off, section_frame, section_in_frame};
+/// [`KernelError::Invalid`] for a loop that is not closed, encloses no area, does not evaluate,
+/// has a curve shorter than 1e-6 mm, or lies off the outline's plane by more than 1e-5 mm;
+/// [`KernelError::Failed`] ("not supported yet") for a rational curve of degree 3 or more;
+/// [`KernelError::TooLarge`] past 4096 pieces.
+pub fn flat_space_region(outer: &crate::PointPath, holes: &[crate::PointPath]) -> Result<(Plane, Region2, Vec<bool>, Vec<Vec<usize>>)> {
+    use cad_geom::space_section::{FrameRefusal, close_joints, farthest_off, section_frame, section_in_frame};
     let loops = std::iter::once(outer).chain(holes).map(crate::point_path::path_segs_by_piece).collect::<Result<Vec<_>>>()?;
     let spans_of = |l: &[(crate::PathSeg, usize)]| -> Vec<crate::PathSeg> { l.iter().map(|(s, _)| *s).collect() };
     for l in &loops {
         if l.len() > MAX_SPACE_SECTION_PIECES {
             return Err(too_many_pieces(l.len()));
         }
-        let closed = l.first().zip(l.last()).is_some_and(|(a, b)| a.0.start().dist(b.0.end()) <= 1e-6);
+        let closed = l.first().zip(l.last()).is_some_and(|(a, b)| a.0.start().dist(b.0.end()) <= LOOP_JOINT);
         if !closed {
             return Err(invalid("a 3D sketch loop of a loft section is not closed"));
         }
@@ -2328,8 +2334,9 @@ pub fn flat_space_region(outer: &crate::PointPath, holes: &[crate::PointPath]) -
     let first = spans_of(loops.first().map_or(&[][..], Vec::as_slice));
     let plane = section_frame(&first).ok_or_else(|| invalid("a 3D sketch loop of a loft section encloses no area"))?;
     let mut lps = Vec::with_capacity(loops.len());
+    let mut joins = Vec::new();
     let mut pieces = Vec::with_capacity(loops.len());
-    for (k, l) in loops.iter().enumerate() {
+    for (k, (l, path)) in loops.iter().zip(std::iter::once(outer).chain(holes)).enumerate() {
         let spans = spans_of(l);
         let off = farthest_off(&spans, &plane).ok_or_else(|| invalid("a 3D sketch loop of a loft section does not evaluate"))?;
         if off > FLAT_LOOP {
@@ -2341,23 +2348,45 @@ pub fn flat_space_region(outer: &crate::PointPath, holes: &[crate::PointPath]) -
             FrameRefusal::Rational => {
                 KernelError::Failed("not supported yet: a rational curve of degree 3 or more in a 3D sketch loop of a loft section".into())
             }
-            FrameRefusal::NoArea | FrameRefusal::NotFinite | FrameRefusal::Square(_) => {
-                invalid("a 3D sketch loop of a loft section does not evaluate")
+            FrameRefusal::Square(i) => {
+                invalid(format!("curve {} of a 3D sketch loop of a loft section is shorter than 1e-6 mm", l.get(i).map_or(i, |(_, c)| *c) + 1))
             }
+            FrameRefusal::NoArea | FrameRefusal::NotFinite => invalid("a 3D sketch loop of a loft section does not evaluate"),
         })?;
-        let mut lp = solidcore_record::Loop2 { segs: f.segs };
-        let mut of: Vec<usize> = f.of.iter().map(|g| l.get(*g).map_or(0, |(_, c)| *c)).collect();
+        let mut segs = f.segs;
+        if !close_joints(&mut segs, LOOP_JOINT) {
+            return Err(invalid("a 3D sketch loop of a loft section has a gap: its curves must run end to end"));
+        }
+        let mut of: Vec<usize> =
+            f.of.iter()
+                .map(|g| l.get(*g).map(|(_, c)| *c))
+                .collect::<Option<_>>()
+                .ok_or_else(|| invalid("a 3D sketch loop of a loft section lost a curve"))?;
+        let mut lp = solidcore_record::Loop2 { segs };
         // The outline counter-clockwise, the holes clockwise, as a sketch profile's.
         if (lp.signed_area() > 0.0) != (k == 0) {
             lp = lp.reversed();
             of.reverse();
         }
+        crate::checks::chains(std::slice::from_ref(&lp.segs), "loft")?;
+        joins.extend(drawn_runs(&of, path));
         lps.push(lp);
         pieces.push(of);
     }
     let mut lps = lps.into_iter();
     let outer = lps.next().ok_or_else(|| invalid("a loft section has no curves"))?;
-    Ok((plane, Region2 { outer, holes: lps.collect() }, pieces))
+    Ok((plane, Region2 { outer, holes: lps.collect() }, joins, pieces))
+}
+
+/// For each segment of a closed loop through `path`, `of` giving the path piece (drawn curve)
+/// each comes from: whether it runs on from the segment before it (the last, before the first)
+/// as one curve. It does when both are parts of one drawn curve that is not a polyline: a
+/// spline's spans, an arc's pieces. A polyline's corners stay corners, as a planar section's
+/// lines do. A lone segment runs on from nothing.
+fn drawn_runs(of: &[usize], path: &crate::PointPath) -> Vec<bool> {
+    let n = of.len();
+    let curve = |k: usize| path.pieces.get(k).is_some_and(|p| !matches!(p, crate::PathPiece::Polyline(_)));
+    (0..n).map(|i| n > 1 && of.get(i).is_some_and(|c| of.get((i + n - 1) % n) == Some(c) && curve(*c))).collect()
 }
 
 /// A planar section of a loft through 3D sketch curves, checked: its frame orthonormal, 1…4096
@@ -2424,11 +2453,10 @@ fn closed_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool
                 }
                 // The projected loop is a chain as a planar section's is.
                 crate::checks::chains(std::slice::from_ref(&f.segs), "loft")?;
-                // With joins, pieces of one drawn 3D sketch curve run on as one curve, round the
-                // seam too.
-                let n = f.segs.len();
-                let curve_of = |i: usize| f.of.get(i).map(|g| drawn(*g));
-                flat.extend((0..n).map(|i| joins.is_some() && n > 1 && curve_of(i).is_some() && curve_of(i) == curve_of((i + n - 1) % n)));
+                // With joins, pieces of one drawn 3D sketch curve (not a polyline's) run on as one
+                // curve, round the seam too.
+                let of: Vec<usize> = f.of.iter().map(|g| drawn(*g)).collect();
+                flat.extend(drawn_runs(&of, path).into_iter().map(|r| joins.is_some() && r));
                 loops.push((f.frame, solidcore_record::Loop2 { segs: f.segs.clone() }));
                 framed.push(Some(f));
             }

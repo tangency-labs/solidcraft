@@ -21864,7 +21864,7 @@ fn feature_tools_with_constructor(
         FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, continuity, .. }
             if sections.iter().any(|s| s.point.is_some()) =>
         {
-            if sections.iter().any(|s| !s.profiles_3d.is_empty()) {
+            if sections.iter().any(|s| !s.loop_3d.is_empty()) {
                 return Err(DocError::Invalid("not supported yet: a loft to a point from a 3D sketch loop".into()));
             }
             if centerline.is_some() {
@@ -22127,7 +22127,14 @@ fn feature_tools_with_constructor(
             // by its curves' ids.
             let mut loop_ids: Vec<Option<Vec<String>>> = Vec::with_capacity(sections.len());
             for (sec, ss) in sections.iter().zip(&mapped) {
-                if !sec.profiles_3d.is_empty() {
+                if !sec.loop_3d.is_empty() {
+                    // A section edited to a profile too (`timeline.edit` sets one field) says
+                    // which it is not.
+                    if !matches!(&sec.profiles, ProfileSel::Indices { indices } if indices.is_empty()) {
+                        return Err(DocError::Invalid(
+                            "a loft section takes a profile or a flat 3D loop, not both: set its `profiles` to [] or its `loop_3d` to []".into(),
+                        ));
+                    }
                     let raw = require_sketch(doc, st, sec.sketch.0, "sketch")?;
                     let (plane, region, these, ids) = loft_loop_3d(&*path_in_frame(doc, raw, f.component)?, sec)?;
                     joins.extend(these);
@@ -22165,7 +22172,7 @@ fn feature_tools_with_constructor(
                 let which = if end == 0 { "first" } else { "last" };
                 // A 3D sketch loop's end meets the extrusion square to the loop's own plane, not
                 // walls of a face its sketch may be on.
-                let a = match if sec.profiles_3d.is_empty() { loft_end_draft(doc, st, sec.sketch.0) } else { LoftEndDraft::Angle(0.0) } {
+                let a = match if sec.loop_3d.is_empty() { loft_end_draft(doc, st, sec.sketch.0) } else { LoftEndDraft::Angle(0.0) } {
                     LoftEndDraft::Angle(a) => a,
                     LoftEndDraft::UnsupportedWalls => {
                         return Err(DocError::Invalid(format!(
@@ -22734,14 +22741,16 @@ fn sweep_readers(doc: &Document, profile: u64, path: &[crate::PathEntry], path_s
 /// [`solidcraft_sketch::Wire::exact`]) as its path segments, and a
 /// linked curve known only as points as those points. `None` when the path is all planar curves.
 fn path_points(curves: &[PathCurve], start: Vec3) -> Result<Option<kernel::PointPath>> {
-    Ok(path_points_picked(curves, start)?.map(|(path, _)| path))
-}
-
-/// [`path_points`], with the index in `curves` of the curve each piece of the path is.
-fn path_points_picked(curves: &[PathCurve], start: Vec3) -> Result<Option<(kernel::PointPath, Vec<usize>)>> {
     if !curves.iter().any(|c| c.ss.sketch.wire_index(&c.id).is_some()) {
         return Ok(None);
     }
+    Ok(path_points_picked(curves, start)?.map(|(path, _)| path))
+}
+
+/// [`path_points`] whether or not a curve is a 3D sketch curve (a planar curve is its exact
+/// segments), with the index in `curves` of the curve each piece of the path is; `None` for no
+/// curves.
+fn path_points_picked(curves: &[PathCurve], start: Vec3) -> Result<Option<(kernel::PointPath, Vec<usize>)>> {
     if curves.is_empty() || curves.len() > 1000 {
         return Err(DocError::Invalid("the path needs 1…1000 curves".into()));
     }
@@ -22859,31 +22868,36 @@ fn path_points_picked(curves: &[PathCurve], start: Vec3) -> Result<Option<(kerne
 }
 
 /// A solid loft's section on a flat loop of a 3D sketch `ss` (already in the loft's frame,
-/// [`path_in_frame`]), `sec.profiles_3d` its one index (#32026): the loop's plane and its region
-/// there, the loop's exact curves with the loops inside it as holes (the kernel's
-/// `flat_space_region`); which segments come from the drawn curve of the segment before them,
-/// outline then holes, round each loop's seam too, as a planar section's
-/// ([`surface::section_joins`]); and each segment's curve id. The sketch's `profiles_3d` only
-/// says which curves bound the loop; its sampled region is not used.
+/// [`path_in_frame`]), `sec.loop_3d` the ids of its outline's curves (#32026): the loop's plane
+/// and its region there, the loop's exact curves with the loops inside it as holes (the kernel's
+/// `flat_space_region`); which segments run on from the segment before them as one curve,
+/// outline then holes, round each loop's seam too, as a planar section's; and each segment's
+/// curve id. The sketch's `profiles_3d` only says which curves bound the loop and which loops
+/// are its holes; its sampled region is not used.
 fn loft_loop_3d(ss: &SolvedSketch, sec: &crate::LoftSection) -> Result<(Plane, Region2, Vec<bool>, Vec<String>)> {
-    let &[i] = sec.profiles_3d.as_slice() else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
-    let found = ss.profiles_3d.get(i).ok_or_else(|| DocError::Invalid(format!("sketch {} has no 3D loop {i}", ss.name)))?;
+    let found = ss.profiles_3d.iter().find(|p| p.outline_ids() == sec.loop_3d).ok_or_else(|| {
+        DocError::Invalid(format!(
+            "{} has no flat 3D loop through the curves {} any more: pick the section's loop again with `profiles_3d`",
+            ss.name,
+            sec.loop_3d.join(", ")
+        ))
+    })?;
     let nowhere = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
     let path = |ids: &[String]| -> Result<(kernel::PointPath, Vec<String>)> {
         let (path, order) = path_points_picked(&curves_in(ss, ids), nowhere)?
-            .ok_or_else(|| DocError::Invalid(format!("3D loop {i} of {} has no 3D sketch curve", ss.name)))?;
-        Ok((path, order.iter().map(|k| ids.get(*k).cloned().unwrap_or_default()).collect()))
+            .ok_or_else(|| DocError::Invalid(format!("a flat 3D loop of {} has no curves", ss.name)))?;
+        let named = order.iter().map(|k| ids.get(*k).cloned()).collect::<Option<Vec<_>>>();
+        Ok((path, named.ok_or_else(|| DocError::Invalid(format!("a flat 3D loop of {} lost a curve", ss.name)))?))
     };
     let (outer, outer_ids) = path(&found.outer_curves)?;
     let holes = found.hole_curves.iter().map(|h| path(h.as_slice())).collect::<Result<Vec<_>>>()?;
     let hole_paths: Vec<kernel::PointPath> = holes.iter().map(|(p, _)| p.clone()).collect();
-    let (plane, region, pieces) = kernel::flat_space_region(&outer, &hole_paths)?;
-    let mut joins = Vec::new();
+    let (plane, region, joins, pieces) = kernel::flat_space_region(&outer, &hole_paths)?;
     let mut names = Vec::new();
     for (of, ids) in pieces.iter().zip(std::iter::once(&outer_ids).chain(holes.iter().map(|(_, ids)| ids))) {
-        let n = of.len();
-        joins.extend((0..n).map(|k| n > 1 && of.get(k) == of.get((k + n - 1) % n)));
-        names.extend(of.iter().map(|k| ids.get(*k).cloned().unwrap_or_default()));
+        for k in of {
+            names.push(ids.get(*k).cloned().ok_or_else(|| DocError::Invalid(format!("a flat 3D loop of {} lost a curve", ss.name)))?);
+        }
     }
     Ok((plane, region, joins, names))
 }
@@ -38354,7 +38368,7 @@ mod blend_failing_edge_diagnostic_tests {
                             profiles: crate::ProfileSel::All,
                             point: None,
                             tip: crate::LoftTip::Pointed,
-                            profiles_3d: Vec::new(),
+                            loop_3d: Vec::new(),
                         })
                         .collect(),
                     rails: Vec::new(),

@@ -8807,7 +8807,7 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
                 profiles: ProfileSel::Points { points: vec![inside] },
                 point: None,
                 tip: LoftTip::Pointed,
-                profiles_3d: Vec::new(),
+                loop_3d: Vec::new(),
             });
             continue;
         }
@@ -8833,7 +8833,7 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
                 profiles: solidcraft_doc::ProfileSel::All,
                 point: Some(pt.to_string()),
                 tip,
-                profiles_3d: Vec::new(),
+                loop_3d: Vec::new(),
             });
             continue;
         }
@@ -8841,25 +8841,36 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
             return Err(bad(cmd, "`tip` goes with a section's `point`"));
         }
         // A flat loop of a 3D sketch (#32026): picked by `profiles_3d`, or the sketch's only one
-        // where it has no profile of its own plane.
-        let mut profiles_3d = super::surface::profiles_3d_param(sec, cmd)?;
-        if profiles_3d.is_empty() && sec.get("profiles").is_none() {
-            profiles_3d.extend(lone_3d_loop(s, sketch, cmd)?);
+        // where it has no profile of its own plane. It is kept by its outline's curves, which
+        // find it again however the sketch's loops come to be numbered.
+        let mut picked = super::surface::profiles_3d_param(sec, cmd)?;
+        // `profiles` left out, null or empty says nothing beside a 3D loop.
+        let no_profiles = match sec.get("profiles") {
+            None | Some(Value::Null) => true,
+            Some(Value::Array(a)) => a.is_empty(),
+            Some(_) => false,
+        };
+        if picked.is_empty() && sec.get("profiles").is_none() {
+            picked.extend(lone_3d_loop(s, sketch, cmd)?);
         }
-        let profiles = if profiles_3d.is_empty() {
-            profiles_or_default(s, sec, sketch, cmd)?
+        let (profiles, loop_3d) = if picked.is_empty() {
+            (profiles_or_default(s, sec, sketch, cmd)?, Vec::new())
         } else {
-            if sec.get("profiles").is_some() {
+            if !no_profiles {
                 return Err(bad(cmd, "a section takes `profiles` or `profiles_3d`, not both"));
             }
-            let &[i] = profiles_3d.as_slice() else { return Err(bad(cmd, "a loft section takes one 3D loop: `profiles_3d: [index]`")) };
-            let loops = s.model.state().sketch(sketch).map_or(0, |ss| ss.profiles_3d.len());
-            if i >= loops {
-                return Err(bad(cmd, format!("the section's sketch has no 3D loop {i} (it has {loops}; sketch.inspect lists them as profiles_3d)")));
-            }
-            ProfileSel::Indices { indices: Vec::new() }
+            let &[i] = picked.as_slice() else { return Err(bad(cmd, "a loft section takes one 3D loop: `profiles_3d: [index]`")) };
+            let st = s.model.state();
+            let loops = st.sketch(sketch).map_or(&[][..], |ss| ss.profiles_3d.as_slice());
+            let Some(found) = loops.get(i) else {
+                return Err(bad(
+                    cmd,
+                    format!("the section's sketch has no 3D loop {i} (it has {}; sketch.inspect lists them as profiles_3d)", loops.len()),
+                ));
+            };
+            (ProfileSel::Indices { indices: Vec::new() }, found.outline_ids())
         };
-        sections.push(solidcraft_doc::LoftSection { sketch: SketchId(sketch), profiles, point: None, tip: LoftTip::Pointed, profiles_3d });
+        sections.push(solidcraft_doc::LoftSection { sketch: SketchId(sketch), profiles, point: None, tip: LoftTip::Pointed, loop_3d });
     }
     let (rails, rail_fit) = guide_rails(s, p, cmd, "loft", None)?;
     let centerline = loft_centerline(s, p, cmd)?;

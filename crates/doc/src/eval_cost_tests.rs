@@ -12196,8 +12196,8 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
         .add_feature(
             FeatureKind::Loft {
                 sections: vec![
-                    LoftSection { sketch: SketchId(s0), profiles: ProfileSel::All, point: None, tip: Default::default(), profiles_3d: Vec::new() },
-                    LoftSection { sketch: SketchId(s1), profiles: ProfileSel::All, point: None, tip: Default::default(), profiles_3d: Vec::new() },
+                    LoftSection { sketch: SketchId(s0), profiles: ProfileSel::All, point: None, tip: Default::default(), loop_3d: Vec::new() },
+                    LoftSection { sketch: SketchId(s1), profiles: ProfileSel::All, point: None, tip: Default::default(), loop_3d: Vec::new() },
                 ],
                 operation: Operation::NewBody,
                 targets: Vec::new(),
@@ -13193,13 +13193,8 @@ fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2])
     let xy = || PlaneRef::Origin { name: "XY".into() };
     let s0 = add_circle_sketch(&mut doc, 0, xy(), Vec2::ZERO, 10.0, "c0");
     let s1 = add_circle_sketch(&mut doc, 0, PlaneRef::Offset { base: Box::new(xy()), distance: "40 mm".into() }, Vec2::ZERO, 10.0, "c1");
-    let section = |sketch: u64| LoftSection {
-        sketch: SketchId(sketch),
-        profiles: ProfileSel::All,
-        point: None,
-        tip: Default::default(),
-        profiles_3d: Vec::new(),
-    };
+    let section =
+        |sketch: u64| LoftSection { sketch: SketchId(sketch), profiles: ProfileSel::All, point: None, tip: Default::default(), loop_3d: Vec::new() };
     let loft = doc
         .add_feature(
             FeatureKind::Loft {
