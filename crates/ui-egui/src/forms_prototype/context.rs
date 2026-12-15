@@ -18,9 +18,15 @@ impl Entry {
         self.color.map_or(tokens.body, solidcraft_theme::srgb)
     }
 }
+/// What the worker builds: the context bodies, and the ghosts of what later features made of
+/// the edited Form.
+struct Built {
+    entries: Vec<Entry>,
+    ghosts: Vec<Arc<Mesh>>,
+}
 struct Pending {
     key: u64,
-    done: std::sync::mpsc::Receiver<Result<Vec<Entry>, String>>,
+    done: std::sync::mpsc::Receiver<Result<Built, String>>,
 }
 #[derive(Default)]
 pub(super) struct State {
@@ -31,6 +37,9 @@ pub(super) struct State {
     ready: Option<u64>,
     pending: Option<Pending>,
     pub entries: Vec<Entry>,
+    /// The edited Form's bodies as the features after it leave them (a join, a fillet), drawn
+    /// as edges only: a ghost of the result, never picked and never hiding the cage.
+    pub ghosts: Vec<Arc<Mesh>>,
     pub error: Option<String>,
     pub version: u64,
 }
@@ -99,8 +108,8 @@ fn browser_simple_body(body: &doc::kernel::Body) -> bool {
         && record.edges.iter().all(|edge| edge.nurbs.is_none() && matches!(edge.curve, Curve::Line { .. }))
 }
 
-fn build(session: Session, other: Option<u64>, tolerance: f64, matching: bool) -> Result<Vec<Entry>, String> {
-    let Some(form) = &session.forms_prototype else { return Ok(Vec::new()) };
+fn build(session: Session, other: Option<u64>, tolerance: f64, matching: bool) -> Result<Built, String> {
+    let Some(form) = &session.forms_prototype else { return Ok(Built { entries: Vec::new(), ghosts: Vec::new() }) };
     let base = source(&session);
     let current = session.model.state();
     #[cfg(not(target_arch = "wasm32"))]
@@ -226,7 +235,18 @@ fn build(session: Session, other: Option<u64>, tolerance: f64, matching: bool) -
             push(mesh, body, None, None, false)?;
         }
     }
-    Ok(entries)
+    // Ghosts: when later features changed what the edited Form made (a join, a fillet), its
+    // bodies as they end up, so the edit can be judged against the finished part.
+    let mut ghosts = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(edited) = form.editing_feature
+        && session.model.result(edited).is_some_and(|result| !Arc::ptr_eq(&result.state, &current))
+    {
+        for body in final_state.bodies.iter().filter(|b| hidden_names.contains(&b.name) && session.body_visible(&b.name)) {
+            ghosts.push(context_mesh(body)?);
+        }
+    }
+    Ok(Built { entries, ghosts })
 }
 
 fn context_mesh(body: &doc::ModelBody) -> Result<Arc<Mesh>, String> {
@@ -263,6 +283,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         state._parts = app.session.forms_prototype.iter().flat_map(|f| f.parts.values().map(|p| p.definition.clone())).collect();
         state.desired = Some(requested);
         state.entries.clear();
+        state.ghosts.clear();
         state.error = None;
         state.ready = None;
         state.version = state.version.wrapping_add(1);
@@ -276,8 +297,9 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some(result) = result {
             if pending.key == requested {
                 match result {
-                    Ok(entries) => {
+                    Ok(Built { entries, ghosts }) => {
                         state.entries = entries;
+                        state.ghosts = ghosts;
                         state.error = None;
                         state.ready = Some(requested);
                     }
@@ -320,8 +342,9 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     {
         let _ = ctx;
         match build(session, other, tolerance, matching) {
-            Ok(entries) => {
+            Ok(Built { entries, ghosts }) => {
                 state.entries = entries;
+                state.ghosts = ghosts;
                 state.ready = Some(requested);
             }
             Err(e) if e == BROWSER_LIMIT => state.error = Some(solidcraft_ui_text::tr_by_id(BROWSER_LIMIT).to_owned()),
@@ -360,6 +383,16 @@ pub(super) fn occludes(app: &SolveApp, origin: Vec3, direction: Vec3, depth: f64
 
 pub(super) fn append(app: &SolveApp, scene: &mut GpuScene) {
     let tokens = Tokens::get();
+    let ghost = scene.color(tokens.text_dim.to_array());
+    for mesh in &app.forms_prototype.context.ghosts {
+        for (i, curve) in mesh.edges.iter().enumerate() {
+            if mesh.edge_visible(i) {
+                for pair in curve.windows(2) {
+                    scene.line(pair[0].to_f32(), pair[1].to_f32(), ghost, 1.0, false);
+                }
+            }
+        }
+    }
     let edge = scene.color(tokens.body_edge.to_array());
     for entry in render_entries(app) {
         let color = scene.color(entry.display_color(&tokens).to_array());
@@ -381,7 +414,7 @@ pub(super) fn append(app: &SolveApp, scene: &mut GpuScene) {
     }
 }
 pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
-    json!({"bodies":app.forms_prototype.context.entries.len(),"busy":busy(app),"ready":complete(app),"error":app.forms_prototype.context.error})
+    json!({"bodies":app.forms_prototype.context.entries.len(),"ghosts":app.forms_prototype.context.ghosts.len(),"busy":busy(app),"ready":complete(app),"error":app.forms_prototype.context.error})
 }
 
 #[cfg(test)]

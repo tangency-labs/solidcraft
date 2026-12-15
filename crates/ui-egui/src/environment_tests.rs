@@ -172,3 +172,48 @@ fn an_open_form_finishes_as_a_surface() {
     let body = state.bodies.iter().find(|b| !b.body.is_mesh()).expect("Finish made a body");
     assert!(body.body.is_surface(), "an open cage finishes as a surface");
 }
+
+/// A double-click on a face a Form made, after a join and a fillet changed its body, opens Form
+/// mode on that original Form feature, with what the later features made of it shown as ghosts.
+#[test]
+fn a_form_face_after_a_join_and_a_fillet_opens_the_original_form() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("form.prototype.create", json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":0})).unwrap();
+    let form = h.app.run("form.prototype.commit", json!({"tolerance":0.02})).unwrap()["feature"].as_u64().unwrap();
+    let name = h.app.session.model.state().bodies.iter().find(|b| b.feature == form).map(|b| b.name.clone()).unwrap();
+    h.app.run("solid.box", json!({"length":30,"width":30,"height":30,"corner":[0,0,0],"operation":"join","targets":[name]})).unwrap();
+    h.app.run("solid.fillet", json!({"edges":[[30,15,30]],"radius":2})).unwrap();
+    h.frames(2);
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
+
+    // The Form's far side (least x), which the box never reaches.
+    let state = h.app.session.model.state();
+    let body = state.bodies.iter().find(|b| b.name == name).unwrap();
+    let mesh = body.mesh();
+    let (triangle, point) = mesh
+        .triangle_indices()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| mesh.positions.get(t[0] as usize).map(|p| (i, *p)))
+        .min_by(|a, b| a.1.x.total_cmp(&b.1.x))
+        .unwrap();
+    assert!(point.x < -5.0, "a point on the Form's own surface: {point:?}");
+    let face = mesh.tri_face[triangle] as usize;
+    assert!(h.app.edit_feature_of_face(&name, face, point), "the face opens an editor");
+    h.frames(3);
+    assert_eq!(h.app.session.forms_prototype.as_ref().and_then(|f| f.editing_feature), Some(form), "the original Form is open");
+    assert_eq!(open(&h.app).map(|env| env.tab()), Some(FORM_TAB));
+    for _ in 0..600 {
+        if crate::forms_prototype::inspect(&h.app)["context"]["ready"] == true {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let context = &crate::forms_prototype::inspect(&h.app)["context"];
+    assert_eq!(context["ready"], true, "{context}");
+    assert_eq!(context["ghosts"], 1, "the joined and filleted body is shown as a ghost: {context}");
+    crate::test_support::click(&mut h, "button:form.prototype.close");
+    assert!(h.app.session.forms_prototype.is_none());
+}
