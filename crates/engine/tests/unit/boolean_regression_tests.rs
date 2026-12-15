@@ -2157,6 +2157,57 @@ fn noncoplanar_face_extrude_keeps_the_preview_notch_on_reopen() {
 }
 
 #[test]
+fn noncoplanar_face_extrude_review_edit_and_scope() {
+    use solidcraft_doc::{FeatureKind, Operation};
+    let base = || {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length":25,"width":20,"height":35,"body_name":"A"})).unwrap();
+        s
+    };
+    let params = json!({"faces":[[10,10,35],[25,10,15]],"face_body":"A","distance":10,"operation":"join"});
+    let volume = |s: &Session, name: &str| solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume;
+    let mut s = base();
+    s.execute("solid.extrude", &params).unwrap();
+    let members: Vec<_> = s.doc.features.iter().filter_map(|f| matches!(f.kind, FeatureKind::Extrude { .. }).then_some(f.id)).collect();
+    assert_eq!(members.len(), 2);
+    s.execute("timeline.edit", &json!({"feature":members[0],"set":{"extent.distance":"15 mm"}})).unwrap();
+    // The top adds 25*20*5 to the original 29,500 mm³.
+    assert!((volume(&s, "A") - 32_000.).abs() < 1e-6);
+    for id in members {
+        assert!(matches!(s.doc.feature(id).unwrap().kind, FeatureKind::Extrude { operation: Operation::Join, .. }));
+    }
+    assert!(!s.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Combine { .. })));
+    for scope in ["participants", "all_bodies_touched", "targets"] {
+        let mut s = base();
+        let distant = scope == "targets";
+        s.execute("solid.box", &json!({"corner":if distant {[100,0,40]} else {[0,0,40]},"length":40,"width":20,"height":5,"body_name":"B"})).unwrap();
+        let mut p = params.clone();
+        p[scope] = match scope {
+            "participants" => json!(["B"]),
+            "targets" => json!(["A", "B"]),
+            _ => json!(true),
+        };
+        s.execute("solid.extrude", &p).unwrap();
+        if scope == "participants" {
+            assert!((volume(&s, "A") - 17_500.).abs() < 1e-6, "source A must not participate");
+            assert!(volume(&s, "B") > 4_000.);
+        } else if distant {
+            // B is 40*20*5, and neither extrusion can reach x=100.
+            assert!((volume(&s, "B") - 4_000.).abs() < 1e-6);
+            assert!((volume(&s, "A") - 29_500.).abs() < 1e-6);
+        } else {
+            assert!(s.model.state().body("B").is_none(), "All must absorb the reached B");
+        }
+    }
+    let mut s = base();
+    let mut p = params;
+    p["to"] = json!([40, 10, 50]);
+    p["to_body_apart"] = json!(true);
+    s.execute("solid.extrude", &p).unwrap();
+    assert!(s.model.state().body("A").is_some());
+}
+
+#[test]
 fn imported_rotated_face_extrusions_preserve_other_operations_and_bodies() {
     use cad_values::Vec3;
     let mut source = crate::session();
