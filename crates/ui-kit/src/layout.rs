@@ -877,7 +877,8 @@ fn section_with_key_and_badge<R>(
     if let Some(checked) = check {
         // Drawn over the heading, so a click on the box ticks it instead of folding the section.
         let square = egui::Rect::from_center_size(egui::pos2(text_left + t.space_14 / 2.0, rect.center().y), vec2(t.space_14, t.space_14));
-        let check = super::checkbox_at(ui, square, title, checked);
+        // Its accessible name and hover text are the heading's words; the handles keep the title.
+        let check = super::checkbox_at(ui, square, solidcraft_ui_text::tr_label(title), checked);
         solidcraft_ui_registry::publish_handle(&format!("dialog:section:{title}:check"), check.rect.center());
         solidcraft_ui_registry::publish_rect(&format!("dialog:section:{title}:check"), check.rect);
         if check.changed() {
