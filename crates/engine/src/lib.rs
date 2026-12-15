@@ -7393,6 +7393,9 @@ impl Session {
             rebase_hidden(&mut before.visibility.disabled_occurrences, &live.disabled_occurrences, &start.disabled_occurrences);
             rebase_hidden(&mut before.visibility.hidden_folders, &live.hidden_folders, &start.hidden_folders);
         }
+        // The rest of what is shown, in the copy's names, before the remap below takes this
+        // session's hidden bodies into it.
+        let own = computed.visibility.clone();
         // This session's hidden bodies, and the computation's start, follow its renames; then
         // what the computation hid or showed is compared in its own names.
         // What the copy itself changed of the display opacity, in its names for the bodies, for
@@ -7574,12 +7577,7 @@ impl Session {
         self.row_models = computed.row_models;
         self.row_failures = computed.row_failures;
         self.kept_sketches = computed.kept_sketches;
-        // Joints the computation hid (an import's rigid group) stay hidden.
-        for j in computed.visibility.hidden_joints {
-            if !self.visibility.hidden_joints.contains(&j) {
-                self.visibility.hidden_joints.push(j);
-            }
-        }
+        merge_view(&mut self.visibility, &start, own);
         self.sketch_finish_pending = computed.sketch_finish_pending;
         self.sketch_by_person = computed.sketch_by_person;
         self.prepared_edit_source = computed.prepared_edit_source;
@@ -7973,6 +7971,26 @@ fn merge_hidden<T: Eq + std::hash::Hash + Clone>(live: &mut Vec<T>, start: &[T],
     let have: HashSet<&T> = live.iter().collect();
     let hid: Vec<T> = ran.iter().filter(|item| !started.contains(item) && !have.contains(item)).cloned().collect();
     live.extend(hid);
+}
+
+/// What a computation that began at `start` and ended at `ran` changed of the sketches, origin
+/// items, joints, profiles, dimensions, locks and Isolate, on top of `live`'s own.
+/// [`Session::accept_computed`] merges the hidden bodies, placements, folders and opacity itself.
+fn merge_view(live: &mut Visibility, start: &Visibility, ran: Visibility) {
+    merge_hidden(&mut live.hidden_origin, &start.hidden_origin, &ran.hidden_origin);
+    merge_hidden(&mut live.hidden_sketches, &start.hidden_sketches, &ran.hidden_sketches);
+    merge_hidden(&mut live.shown_sketches, &start.shown_sketches, &ran.shown_sketches);
+    merge_hidden(&mut live.hidden_joints, &start.hidden_joints, &ran.hidden_joints);
+    merge_hidden(&mut live.shown_component_origins, &start.shown_component_origins, &ran.shown_component_origins);
+    merge_hidden(&mut live.hidden_profiles, &start.hidden_profiles, &ran.hidden_profiles);
+    merge_hidden(&mut live.shown_dimensions, &start.shown_dimensions, &ran.shown_dimensions);
+    merge_hidden(&mut live.locked_bodies, &start.locked_bodies, &ran.locked_bodies);
+    if ran.origin_hidden != start.origin_hidden {
+        live.origin_hidden = ran.origin_hidden;
+    }
+    if ran.before_isolate != start.before_isolate {
+        live.before_isolate = ran.before_isolate;
+    }
 }
 
 /// A computation's undo snapshot `step` (which began at `start`) with `live`'s changes since:
