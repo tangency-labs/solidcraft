@@ -3691,7 +3691,7 @@ impl Dialog {
                         inp.chain_seeds.push((x, None));
                         continue;
                     }
-                    None => curve_edges(s, &x),
+                    None => input_curve_chain(s, &x),
                 };
                 if old && chain.iter().any(|y| gone.contains(y)) {
                     continue;
@@ -3855,10 +3855,8 @@ fn fillet_edges(s: &Session, sel: &Sel, chain: bool) -> Vec<Sel> {
     picked
 }
 
-/// What a pick into an input with Tangent Chain on stands for: an edge with every edge that
-/// continues it smoothly as a curve, from the model's exact edges
-/// ([`solidcraft_engine::doc::ModelBody::curve_chain`]), the pick first; anything else alone.
-fn curve_edges(s: &Session, sel: &Sel) -> Vec<Sel> {
+/// The pick first, then its smooth continuations on the same body or in the same sketch.
+fn input_curve_chain(s: &Session, sel: &Sel) -> Vec<Sel> {
     let mut out = vec![sel.clone()];
     if let Sel::Edge { body, index, .. } = sel
         && let Some(b) = crate::open_meshing::session_world(s).body(body)
@@ -3871,6 +3869,20 @@ fn curve_edges(s: &Session, sel: &Sel) -> Vec<Sel> {
                 out.push(Sel::Edge { body: body.clone(), index: i, point: polyline_mid(e) });
             }
         }
+    }
+    let (id, source) = match sel {
+        Sel::SketchCurve { id, sketch } => (id, sketch.or(s.active_sketch).or_else(|| curves_sketch_in(s, std::slice::from_ref(id), None))),
+        Sel::ExternalSketchCurve { id, sketch } => (id, Some(*sketch)),
+        _ => return out,
+    };
+    if let Some(source) = source {
+        let state = crate::open_meshing::session_world(s);
+        let chain = solidcraft_engine::doc::construct::sketch_curve_chain(&state, source, id);
+        // Preserve the active sketch's unnamed picks and Project's external references.
+        out.extend(chain.into_iter().filter(|other| other != id).map(|id| match sel {
+            Sel::SketchCurve { sketch, .. } => Sel::SketchCurve { id, sketch: *sketch },
+            _ => Sel::ExternalSketchCurve { id, sketch: source },
+        }));
     }
     out
 }

@@ -462,6 +462,66 @@ fn pipe_and_path_pattern_take_a_tangent_chain_of_body_edges() {
     }
 }
 
+#[test]
+fn sketch_tangent_chain_stops_at_corners_and_restores_the_pick() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Route"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,10],[0,0],[20,0]],"ids":["before","entry"]})).unwrap();
+    h.app.run("sketch.arc.center_point", json!({"center":[20,10],"start":[20,0],"sweep":90,"id":"bend"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[50,30],[30,30],[30,10]],"ids":["after","exit"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Route").unwrap().id;
+    let pick = |id| crate::selection::curve_pick(id, sketch, None);
+    for (command, input) in [
+        ("solid.sweep", 1),
+        ("solid.pipe", 0),
+        ("solid.pattern.path", 1),
+        ("surface.sweep", 1),
+        ("surface.loft", 0),
+        ("surface.boundary", 0),
+        ("surface.boundary", 1),
+        ("surface.patch", 0),
+    ] {
+        let s = &h.app.session;
+        let mut d = crate::dialogs::Dialog::for_command(&h.app, command).unwrap();
+        d.active = input;
+        d.set_input_chain(s, input, true);
+        d.pick(s, pick("bend"));
+        d.sync_input_chains(s);
+        assert_eq!(d.inputs[input].items, [pick("bend"), pick("entry"), pick("exit")], "{command}");
+        d.set_input_chain(s, input, false);
+        assert_eq!(d.inputs[input].items, [pick("bend")]);
+        d.set_input_chain(s, input, true);
+        d.pick(s, pick("exit"));
+        d.sync_input_chains(s);
+        assert!(d.inputs[input].items.is_empty(), "{command}");
+    }
+}
+
+#[test]
+fn pipe_reopens_with_the_selected_sketch_tangent_chain() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Route"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[20,0],[40,0],[40,20]],"ids":["a","b","c"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Route").unwrap().id;
+    let pick = |id| crate::selection::curve_pick(id, sketch, None);
+    h.app.start("solid.pipe");
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, pick("a"));
+    h.frames(3);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let feature = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(feature);
+    h.frames(3);
+    let path = &h.app.dialog.as_ref().unwrap().inputs[0];
+    assert_eq!(path.items, [pick("a"), pick("b")]);
+    assert_eq!(path.chain, Some(false));
+}
+
 /// Every input that takes a chain of edges offers Tangent Chain, off: both Sweeps' Path, the
 /// Surface Loft's sections, Blend's two edge sets, Boundary's curves, Patch's boundary and
 /// Ruled's edges.

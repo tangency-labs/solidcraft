@@ -44,6 +44,26 @@ pub fn tangent_chain_order(
     cos: f64,
     tolerance: impl Fn([f64; 3]) -> f64,
 ) -> Result<Option<Vec<(usize, bool)>>, Branches> {
+    tangent_chain_order_with(curves, i, cos, tolerance, AtBranch::Refuse)
+}
+
+/// What to do when two or more curves continue a walk tangentially.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtBranch {
+    /// A path measured by length needs a unique continuation.
+    Refuse,
+    /// A selection keeps the unambiguous stretch on either side of the pick.
+    Stop,
+}
+
+/// As [`tangent_chain_order`], choosing how to handle a branch at either end.
+pub fn tangent_chain_order_with(
+    curves: &[CurveEnds],
+    i: usize,
+    cos: f64,
+    tolerance: impl Fn([f64; 3]) -> f64,
+    branch: AtBranch,
+) -> Result<Option<Vec<(usize, bool)>>, Branches> {
     let Some(picked) = curves.get(i) else {
         return Ok(None);
     };
@@ -85,7 +105,7 @@ pub fn tangent_chain_order(
                 }
                 // Nothing on, or back to a curve the other walk took (a closed chain's end).
                 [] | [_] => return Ok(out),
-                // Two ways on.
+                _ if branch == AtBranch::Stop => return Ok(out),
                 _ => return Err(Branches),
             }
         }
@@ -238,6 +258,22 @@ mod tests {
         ];
         assert_eq!(tangent_chain_order(&fork, 0, 0.99, tol), Err(Branches));
         assert_eq!(tangent_chain_order(&fork, 7, 0.99, tol), Ok(None));
+    }
+
+    #[test]
+    fn stopping_at_a_fork_keeps_the_run_on_both_sides_of_the_pick() {
+        let curves = [
+            line([-1.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            line([0.0, 0.0, 0.0], X),
+            line(X, [2.0, 0.0, 0.0]),
+            line([2.0, 0.0, 0.0], [3.0, 0.0, 0.0]),
+            line([2.0, 0.0, 0.0], [3.0, 0.01, 0.0]),
+        ];
+        assert_eq!(tangent_chain_order(&curves, 1, 0.99, tol), Err(Branches));
+        assert_eq!(
+            tangent_chain_order_with(&curves, 1, 0.99, tol, AtBranch::Stop),
+            Ok(Some(vec![(0, false), (1, false), (2, false)]))
+        );
     }
 
     #[test]
