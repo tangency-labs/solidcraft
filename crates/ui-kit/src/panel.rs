@@ -1263,6 +1263,7 @@ pub struct Window<'a> {
     left_slot: bool,
     wrap_actions: bool,
     page_header_in_titlebar: bool,
+    takes_keyboard: bool,
 }
 
 impl<'a> Window<'a> {
@@ -1289,7 +1290,15 @@ impl<'a> Window<'a> {
             left_slot: false,
             wrap_actions: false,
             page_header_in_titlebar: false,
+            takes_keyboard: true,
         }
+    }
+
+    /// A window that appears on its own (an offer after a file opens, a status card) leaves the
+    /// view its keys when it opens; a press on it still takes them (#33290).
+    pub fn leave_keys_to_view(mut self) -> Self {
+        self.takes_keyboard = false;
+        self
     }
 
     /// Pin the card at `align` of the screen, `offset` away (it then no longer moves).
@@ -1390,7 +1399,7 @@ impl<'a> Window<'a> {
         // No footer handles either key, so leave both in the shared input queue.
         self.enter_submits = true;
         self.escape_closes = true;
-        self.actions("", "", None).show(ctx, true, body);
+        self.leave_keys_to_view().actions("", "", None).show(ctx, true, body);
     }
 
     /// Draw shared header, content and optional footer, retaining the caller's IDs.
@@ -1651,13 +1660,20 @@ impl<'a> Window<'a> {
         let frame = ctx.cumulative_frame_nr();
         let seen = self.id.with("sc_keyboard_seen");
         let opened = ctx.data(|d| d.get_temp::<u64>(seen)).is_none_or(|last| last + 1 < frame);
-        let pressed = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None });
+        // egui forgets `press_origin` when the release comes in the same frame (a quick tap), so
+        // the press event's own position is the one to read.
+        let pressed = ctx.input(|i| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::PointerButton { pos, pressed: true, .. } => Some(*pos),
+                _ => None,
+            })
+        });
         let pressed_layer = pressed.and_then(|at| ctx.layer_id_at(at));
         let key = keyboard_owner_key();
         ctx.data_mut(|d| {
             d.insert_temp(seen, frame);
             let mine = d.get_temp::<KeyboardOwner>(key).is_some_and(|owner| owner.id == self.id);
-            if opened || pressed_layer == Some(layer) {
+            if (opened && self.takes_keyboard) || pressed_layer == Some(layer) {
                 d.insert_temp(key, KeyboardOwner { id: self.id, frame });
             } else if mine && pressed.is_some() && pressed_layer.is_none_or(|l| l.order == egui::Order::Background) {
                 d.remove::<KeyboardOwner>(key);
