@@ -60,7 +60,12 @@ fn sync_inputs(d: &mut Dialog, has_cloud: bool) {
         form.mesh_draft = Some(d.inputs.remove(0));
         d.active = d.active.saturating_sub(1);
     } else if !has_cloud && d.inputs.len() == 3 {
-        d.inputs.insert(0, form.mesh_draft.take().unwrap_or_else(|| SelInput::new(MESH_OCCURRENCES, BODIES, true).follows_control()));
+        d.inputs.insert(
+            0,
+            form.mesh_draft
+                .take()
+                .unwrap_or_else(|| SelInput::new(MESH_OCCURRENCES, BODIES, true).tip("scan_align.mesh_occurrences_tip").follows_control()),
+        );
         d.active = 0;
     }
 }
@@ -99,11 +104,11 @@ fn build_dialog(target_cloud: Option<u64>) -> Dialog {
         ScanAlignForm { target_cloud, target_frame: "world".into(), flip_normal: false, flip_direction: false, mesh_draft: None, cached: None };
     let mut inputs = Vec::with_capacity(4);
     if target_cloud.is_none() {
-        inputs.push(SelInput::new(MESH_OCCURRENCES, BODIES, true).follows_control());
+        inputs.push(SelInput::new(MESH_OCCURRENCES, BODIES, true).tip("scan_align.mesh_occurrences_tip").follows_control());
     }
-    inputs.push(SelInput::new("Primary plane", PLANE_PICKS, true));
-    inputs.push(SelInput::new("Direction", DIR_PICKS, true));
-    inputs.push(SelInput::new("Origin", ORIGIN_PICKS, false));
+    inputs.push(SelInput::new("Primary plane", PLANE_PICKS, true).tip("scan_align.primary_plane_tip"));
+    inputs.push(SelInput::new("Direction", DIR_PICKS, true).tip("scan_align.direction_tip"));
+    inputs.push(SelInput::new("Origin", ORIGIN_PICKS, true).tip("scan_align.origin_tip"));
     Dialog::new(Kind::ScanAlign(Box::new(form)), inputs)
 }
 
@@ -220,13 +225,18 @@ pub(crate) fn build_params(app: &SolveApp, d: &Dialog, form: &ScanAlignForm, pre
         p["direction"] = json!({"from": a, "to": b});
     }
 
-    // Explicit origin point
+    // Explicit origin: one point, or several whose centroid the command takes (#32185).
     let origin_items = d.inputs.get(base + 2).map_or(&[][..], |i| i.items.as_slice());
-    let Some(first_origin) = origin_items.first() else {
-        return Err(tr!("scan_align.err_need_origin").to_string());
-    };
-    let origin_pt = sel_point(app, first_origin).ok_or_else(|| tr!("scan_align.err_need_origin").to_string())?;
-    p["origin"] = json!(origin_pt);
+    let origin_pts = origin_items
+        .iter()
+        .map(|sel| sel_point(app, sel))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| tr!("scan_align.err_need_origin").to_string())?;
+    match origin_pts.as_slice() {
+        [] => return Err(tr!("scan_align.err_need_origin").to_string()),
+        [one] => p["origin"] = json!(one),
+        several => p["origin"] = json!({"points": several}),
+    }
 
     Ok(p)
 }
@@ -305,7 +315,9 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
     let selected_idx = choices.iter().position(|(id, _)| *id == form_box.target_cloud).unwrap_or(choices.len().saturating_sub(1));
     let labels: Vec<&str> = choices.iter().map(|(_, s)| s.as_str()).collect();
     let mut picked = selected_idx;
-    host.show([Field::choice("scan_align_target", tr!("scan_align.target_label"), &mut picked, &labels).reveals(&[MESH_OCCURRENCES])]);
+    host.show([Field::choice("scan_align_target", tr!("scan_align.target_label"), &mut picked, &labels)
+        .reveals(&[MESH_OCCURRENCES])
+        .with_help(tr!("scan_align.target_tip"))]);
     if let Some((next_cloud, _)) = choices.get(picked)
         && *next_cloud != form_box.target_cloud
     {
@@ -325,7 +337,8 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
     let frame_idx = frames.iter().position(|(k, _)| *k == form_box.target_frame).unwrap_or(0);
     let frame_labels: Vec<&str> = frames.iter().map(|(_, l)| l.as_str()).collect();
     let mut picked_frame = frame_idx;
-    host.show([Field::choice("scan_align_frame", tr!("scan_align.target_frame_label"), &mut picked_frame, &frame_labels)]);
+    host.show([Field::choice("scan_align_frame", tr!("scan_align.target_frame_label"), &mut picked_frame, &frame_labels)
+        .with_help(tr!("scan_align.target_frame_tip"))]);
     if let Some((k, _)) = frames.get(picked_frame) {
         form_box.target_frame.clone_from(k);
     }
@@ -334,8 +347,8 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
     let flip_n_lbl = tr!("scan_align.flip_normal");
     let flip_d_lbl = tr!("scan_align.flip_direction");
     host.show([
-        Field::toggle("flip_normal", flip_n_lbl, &mut form_box.flip_normal),
-        Field::toggle("flip_direction", flip_d_lbl, &mut form_box.flip_direction),
+        Field::toggle("flip_normal", flip_n_lbl, &mut form_box.flip_normal).with_help(tr!("scan_align.flip_normal_tip")),
+        Field::toggle("flip_direction", flip_d_lbl, &mut form_box.flip_direction).with_help(tr!("scan_align.flip_direction_tip")),
     ]);
 
     // 4. Sync input rows if target kind changed, then evaluate cached non-mutating preview.
@@ -580,6 +593,69 @@ end_header
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.point_clouds[0].transform, initial_transform);
 
+        let _ = std::fs::remove_dir_all(tmp_dir);
+    }
+
+    /// #32184: every pick of the dialog, for a cloud or for mesh parts, says on hover what it
+    /// is for and what can be picked, and still does after the target is switched.
+    #[test]
+    fn every_pick_of_the_dialog_explains_itself_on_hover() {
+        // The app's messages are installed with it.
+        let _app = Harness::new();
+        let explained = |d: &Dialog| {
+            for input in &d.inputs {
+                let id = input.tip.unwrap_or_else(|| panic!("{} has no hover text", input.label));
+                let text = solidcraft_ui_text::tr_by_id(id);
+                assert!(text != id && text.len() > 40, "{}: {text}", input.label);
+            }
+        };
+        let mut meshes = build_dialog(None);
+        assert_eq!(meshes.inputs.len(), 4);
+        explained(&meshes);
+        explained(&build_dialog(Some(1)));
+        sync_inputs(&mut meshes, true);
+        sync_inputs(&mut meshes, false);
+        assert_eq!(meshes.inputs.len(), 4);
+        explained(&meshes);
+        // The pick of an axis or two points says which way the direction runs.
+        assert!(solidcraft_ui_text::tr_by_id("scan_align.direction_tip").contains("X axis"));
+    }
+
+    /// #32185: the Origin takes several points, and the command gets them all (it uses their
+    /// centroid); one point is passed as the point it is, as before.
+    #[test]
+    fn several_origin_points_are_passed_on_for_their_centre() {
+        let mut h = Harness::new();
+        let (cloud_id, tmp_dir) = insert_tilted_cloud(&mut h);
+        h.app.start("scan.align");
+        h.frames(2);
+        let picks: Vec<Sel> = (0..4)
+            .map(|idx| Sel::PointCloudPoint { cloud: cloud_id, index: idx, point: h.app.session.doc.point_clouds[0].world_point(idx).unwrap() })
+            .collect();
+        let point = |sel: &Sel| {
+            let Sel::PointCloudPoint { point, .. } = sel else { panic!("a cloud point") };
+            json!([point.x, point.y, point.z])
+        };
+        let params = |h: &Harness| {
+            let d = h.app.dialog.as_ref().unwrap();
+            let Kind::ScanAlign(form) = &d.kind else { panic!("expected ScanAlign") };
+            build_params(&h.app, d, form, true).unwrap()
+        };
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            assert!(d.inputs[2].multi, "the Origin takes more than one point");
+            d.inputs[0].items = picks.clone();
+            d.inputs[1].items = vec![picks[0].clone(), picks[1].clone()];
+            d.inputs[2].items = vec![picks[2].clone()];
+        }
+        assert_eq!(params(&h)["origin"], point(&picks[2]));
+        h.app.dialog.as_mut().unwrap().inputs[2].items = vec![picks[0].clone(), picks[2].clone(), picks[3].clone()];
+        assert_eq!(params(&h)["origin"], json!({"points": [point(&picks[0]), point(&picks[2]), point(&picks[3])]}));
+        // The preview the dialog shows is built from them without an error.
+        h.frames(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        let Kind::ScanAlign(form) = &d.kind else { panic!("expected ScanAlign") };
+        assert!(form.cached.as_ref().is_some_and(|(_, r)| r.is_ok()), "the preview of several origin points");
         let _ = std::fs::remove_dir_all(tmp_dir);
     }
 

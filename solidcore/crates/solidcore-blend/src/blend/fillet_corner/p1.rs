@@ -2393,6 +2393,14 @@ impl FilletCorner {
             // their section there is the vertex on both faces, so the position on the
             // other rail's face is the vertex's too (not left unset).
             if pinch {
+                // Not upstream (#31367): every rail end of a pinch is the merged point, the
+                // first corner vertex's own too (the upstream loop above marks only those
+                // it moves): which side's vertex is first is the ring's order, and a trace
+                // ending at an unmarked one runs past the pinch (`c3_trace_start`).
+                pseudo
+                    .fillet_vertexuse_mut(fil_vu)?
+                    .tsect_pnt_mut()
+                    .point_type = IntersectionPointType::Singularity;
                 let other_srf = if rail_index == 0 {
                     SrfIndex::Second
                 } else {

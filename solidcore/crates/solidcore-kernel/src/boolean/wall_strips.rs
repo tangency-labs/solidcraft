@@ -44,22 +44,41 @@
 //! before the edge points of a remaining face. A face that is no such strip is classified as
 //! before.
 //!
+//! **A ball centred on a cone's axis** ([`band_witness`], #29896). A sphere centred on the axis
+//! of a cone or a cylinder, whose radius `R` is a hair `δ` more than its centre's distance from
+//! the wall, crosses the wall in two circles about the axis, and between them each surface lies
+//! within `δ` of the other along a band all round. Every point of a band's edges lies on the
+//! other operand's boundary, as a strip's does. The proof is of the whole bands: `f` and the
+//! other operand's face `g` must each have just the same two circles for edges, each closed, and
+//! at most a seam from one to the other. A face is connected and crosses no edge of its own, so
+//! each is all of its surface between the circles. In a plane through the axis the cone's band
+//! is the chord of the two circles' points and the sphere's the arc over it (the one that meets
+//! no pole), so the farthest the two lie apart is the arc's sagitta, `δ = R − √(R² − c²/4)` for
+//! a chord `c`, and neither lies nearer the sphere's centre than the chord's middle. `δ` must be
+//! within twice the intersection tolerance: the points the radial sector steps to at a crossing
+//! circle are read to the tolerance of both surfaces. The circles must be the same, and on
+//! both surfaces, to half of `δ`: a sphere's rim beside a bore's, 1.5e-5 from it, with the
+//! circle the two cross in 2e-5 above, bounds two such bands that share one circle and do not
+//! bulge past each other. The witness lies off the band's middle on the side away from `g`:
+//! towards the sphere's centre from the cone, away from it from the sphere.
+//!
 //! | Rust | What |
 //! |------|------|
-//! | [`strip_witness`] | where a face is such a strip of a wall of the other operand, the point whose class it takes |
+//! | [`strip_witness`] | where a face is such a strip or band of a wall of the other operand, the point whose class it takes |
 //!
-//! Deviations: not upstream. The cylinders only (not cones), from outside each other (two
-//! bosses, two holes or a boss and a hole crossing by a hair, not one cylinder inside another).
+//! Deviations: not upstream. Two cylinders only from outside each other (two bosses, two holes
+//! or a boss and a hole crossing by a hair, not one cylinder inside another); a cone only with a
+//! sphere centred on its axis, and only bands all round (not one a plane cuts through).
 
 use crate::curve::curve::CurveKind;
 use crate::error::Result;
 use crate::geom::tol::{contact_tol_3d, within_contact_tol, xsect_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3};
+use crate::math::{det, Point3, Vec3};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::face::p4 as face4;
-use crate::topology::{edge, Brep, FaceId};
+use crate::topology::{edge, Brep, FaceId, VertexId};
 
 /// The length of the cross product of two unit axes, or of a unit axis and a ruling's unit
 /// direction, within which they are parallel.
@@ -109,6 +128,9 @@ pub(crate) fn strip_witness(
     f: FaceId,
     opposite: &Brep,
 ) -> Result<Option<Point3>> {
+    if let Some(witness) = band_witness(k, source, f, opposite)? {
+        return Ok(Some(witness));
+    }
     let Some(own) = cylinder(source, f)? else {
         return Ok(None);
     };
@@ -187,6 +209,153 @@ pub(crate) fn strip_witness(
         return Ok(Some(middle + (own.radius + step) * towards));
     }
     Ok(None)
+}
+
+/// A circle about a wall's axis, in the half plane of the axis: its distance from the axis and
+/// its height over the sphere's centre, and a point of it.
+#[derive(Clone, Copy)]
+struct Ring {
+    radius: f64,
+    height: f64,
+    point: Point3,
+}
+
+/// Where face `f` of `source` and a face of `opposite` are the two bands between the circles a
+/// cone and a sphere centred on its axis cross in (the module's proof): the point whose class
+/// `f` takes, a hundred intersection tolerances off its middle, away from the other band;
+/// `None` where they are not proved to be.
+///
+/// # Errors
+///
+/// Those of the queries of the faces, edges, vertices and curves.
+fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result<Option<Point3>> {
+    let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
+    let Some(own) = source.face(f)?.surface.as_ref().map(Surface::kind) else {
+        return Ok(None);
+    };
+    for g in bp1::faces(opposite, None)? {
+        let wall = opposite.face(g)?.surface.as_ref().map(Surface::kind);
+        let (cone, sphere, towards) = match (own, wall) {
+            (SurfaceKind::Cone(c), Some(SurfaceKind::Sphere(s))) => (c, s, -1.0),
+            (SurfaceKind::Sphere(s), Some(SurfaceKind::Cone(c))) => (c, s, 1.0),
+            _ => continue,
+        };
+        let (position, radius) = (cone.rev().position(), sphere.radius());
+        let (axis, centre) = (position.z_axis(), sphere.base().position().origin());
+        let over = centre - position.origin();
+        let up = over.dot(axis);
+        if (over - up * axis).length() > reach {
+            continue;
+        }
+        let Some([low, high]) = rings(k, source, f, centre, axis)? else {
+            continue;
+        };
+        let Some(others) = rings(k, opposite, g, centre, axis)? else {
+            continue;
+        };
+        let half = 0.5 * det::hypot(low.radius - high.radius, low.height - high.height);
+        let middle = (
+            0.5 * (low.radius + high.radius),
+            0.5 * (low.height + high.height),
+        );
+        let length = det::hypot(middle.0, middle.1);
+        // half² / (R + √(R² − half²)), the sagitta
+        let apart = half * half / (radius + (radius * radius - half * half).sqrt());
+        // (a NaN sagitta is none)
+        if apart.is_nan() || apart > 2.0 * reach || length <= 0.5 * radius {
+            continue;
+        }
+        // the same circles, each on both surfaces: closer than the bands are apart between
+        // them, or they are the rims of two faces that end beside each other
+        let same = |a: &Ring, b: &Ring| {
+            det::hypot(a.radius - b.radius, a.height - b.height) <= 0.5 * apart
+        };
+        let on_both = |r: &Ring| {
+            (det::hypot(r.radius, r.height) - radius).abs() <= 0.5 * apart
+                && (cone.radius(up + r.height) - r.radius).abs() <= 0.5 * apart
+        };
+        if !(same(&low, &others[0]) && same(&high, &others[1]) && on_both(&low) && on_both(&high)) {
+            continue;
+        }
+        let from = if towards > 0.0 { radius } else { length };
+        let to = from + towards * (WITNESS_STEP * reach).min(0.5 * radius);
+        let out = low.point - centre;
+        let out = (out - out.dot(axis) * axis) / low.radius;
+        return Ok(Some(
+            centre + (to * middle.0 / length) * out + (to * middle.1 / length) * axis,
+        ));
+    }
+    Ok(None)
+}
+
+/// The two circles about `axis` through `centre` that bound face `f`, the lower first, where
+/// its edges are those, each closed (one edge, or arcs that meet end to end all round), and at
+/// most one edge from one to the other, a seam; `None` otherwise.
+///
+/// # Errors
+///
+/// Those of the queries of the face's edges, their vertices and curves.
+fn rings(k: &Kernel, b: &Brep, f: FaceId, centre: Point3, axis: Vec3) -> Result<Option<[Ring; 2]>> {
+    let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
+    let mut found: Vec<(Ring, Vec<VertexId>)> = Vec::new();
+    let mut seams = Vec::new();
+    for e in face4::edges(b, f, None, false, None)? {
+        let (Some(s), Some(z)) = edge::start_end_vertices(b, e)? else {
+            return Ok(None);
+        };
+        let data = b.edge(e)?;
+        let Some(curve) = data.curve.as_ref() else {
+            return Ok(None);
+        };
+        let ring = match curve.kind() {
+            CurveKind::Ellipse(c) if c.is_circle() => {
+                let off = c.position().origin() - centre;
+                let height = off.dot(axis);
+                let about = axis.cross(c.position().z_axis()).length() <= PARALLEL
+                    && (off - height * axis).length() <= reach;
+                about.then_some((c.x_radius(), height))
+            }
+            _ => None,
+        };
+        let Some((radius, height)) = ring else {
+            seams.push([s, z]);
+            continue;
+        };
+        let point = curve.evaluate_point(k, data.interval.evaluate(0.5))?;
+        match found
+            .iter_mut()
+            .find(|(r, _)| det::hypot(r.radius - radius, r.height - height) <= reach)
+        {
+            Some((_, ends)) => ends.extend([s, z]),
+            None => found.push((
+                Ring {
+                    radius,
+                    height,
+                    point,
+                },
+                vec![s, z],
+            )),
+        }
+    }
+    found.sort_by(|a, b| a.0.height.total_cmp(&b.0.height));
+    let [(low, low_ends), (high, high_ends)] = found.as_slice() else {
+        return Ok(None);
+    };
+    let closed = |ends: &[VertexId]| {
+        ends.iter()
+            .all(|v| ends.iter().filter(|w| *w == v).count() == 2)
+    };
+    let across = |[s, z]: &[VertexId; 2]| {
+        (low_ends.contains(s) && high_ends.contains(z))
+            || (low_ends.contains(z) && high_ends.contains(s))
+    };
+    let whole = closed(low_ends)
+        && closed(high_ends)
+        && seams.len() <= 1
+        && seams.iter().all(across)
+        && low.radius > 0.0
+        && high.radius > 0.0;
+    Ok(whole.then_some([*low, *high]))
 }
 
 /// Face `f`'s cylinder, where its surface is one (a cone of zero half angle) of a positive,
