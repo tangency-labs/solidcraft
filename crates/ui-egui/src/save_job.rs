@@ -1645,12 +1645,13 @@ mod tests {
         let drawing_path = h.dir.join("Sheet.scdwg");
         let image_path = h.dir.join("Logo.png");
         image::RgbaImage::from_pixel(2, 1, image::Rgba([255, 0, 0, 255])).save(&image_path).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         h.app.run("file.save_as", json!({"path": path})).unwrap();
         h.app.run("drawing.create", json!({})).unwrap();
         let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("test").unwrap().sheets[0].id);
         h.app.run("drawing.image.add", json!({"sheet": sheet, "file": image_path, "rect_mm": [10, 20, 30, 40]})).unwrap();
 
-        // Embedded image bytes cannot go in JSON; the original empty design stays intact.
+        // Embedded image bytes cannot go in JSON; the saved design stays intact.
         let before = std::fs::read(&path).unwrap();
         assert!(!super::start(&mut h.app, "file.save", json!({})));
         assert!(h.app.saving.is_none());
