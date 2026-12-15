@@ -916,7 +916,13 @@ fn cone_box_gap(
 /// trimmed extent, not only on its surface. The classification builds the face's UV trim
 /// curves, so it runs on a scratch copy of `b`. A point the classification cannot place
 /// counts as outside.
-fn points_in_face(k: &Kernel, b: &Brep, f: FaceId, points: &[Vec3], tol: f64) -> Result<bool> {
+pub(crate) fn points_in_face(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    points: &[Vec3],
+    tol: f64,
+) -> Result<bool> {
     use crate::intersect::point_class::PointClassification;
     use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
     let mut scratch = b.clone_sharing_surface_caches();

@@ -56,6 +56,7 @@ pub mod simplify;
 pub mod sketch;
 pub mod surf;
 pub mod symmetry;
+pub mod torus_view;
 pub mod values;
 pub mod vec_geom;
 pub mod vector;
