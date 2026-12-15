@@ -417,9 +417,17 @@ fn moves_the_net_cannot_take_are_refused() {
     sheet(&mut s);
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box", "corner": [100, 0, 0]}));
     let features = s.doc.features.len();
-    let e = error(&mut s, "surface.move_control_points", json!({"body": "Box", "face": [105, 5, 10], "points": {"kind": "rows", "rows": [0]}, "offset": [0, 0, 1]}));
+    let e = error(
+        &mut s,
+        "surface.move_control_points",
+        json!({"body": "Box", "face": [105, 5, 10], "points": {"kind": "rows", "rows": [0]}, "offset": [0, 0, 1]}),
+    );
     assert!(e.contains("plane"), "{e}");
-    let e = error(&mut s, "surface.move_control_points", json!({"body": "Sheet", "face": [0, 0, 10], "points": {"kind": "points", "points": [[9, 0]]}, "offset": [0, 0, 1]}));
+    let e = error(
+        &mut s,
+        "surface.move_control_points",
+        json!({"body": "Sheet", "face": [0, 0, 10], "points": {"kind": "points", "points": [[9, 0]]}, "offset": [0, 0, 1]}),
+    );
     assert!(e.contains("[9, 0]") && e.contains("past"), "{e}");
     let mut base = json!({"body": "Sheet", "face": [0, 0, 10], "points": {"kind": "rows", "rows": [0]}, "offset": [0, 0, 1]});
     for (key, hostile) in [

@@ -233,7 +233,12 @@ fn rows<T: Copy>(flat: &[T], cols: usize) -> Vec<Vec<T>> {
 }
 
 /// The body and face `face` names in `st` (narrowed to `body` when given).
-pub(crate) fn locate<'a>(cmd: &str, st: &'a solidcraft_doc::ModelState, body: Option<&str>, face: &NetFace) -> Result<(&'a solidcraft_doc::ModelBody, usize)> {
+pub(crate) fn locate<'a>(
+    cmd: &str,
+    st: &'a solidcraft_doc::ModelState,
+    body: Option<&str>,
+    face: &NetFace,
+) -> Result<(&'a solidcraft_doc::ModelBody, usize)> {
     if let Some(name) = body
         && st.body(name).is_none()
     {
@@ -257,7 +262,11 @@ pub(crate) fn locate<'a>(cmd: &str, st: &'a solidcraft_doc::ModelState, body: Op
 
 /// The body shown as `b`, as its own component models it (in `model`): the same faces, in the same
 /// order, in the component's frame.
-pub(crate) fn in_component<'a>(cmd: &str, model: &'a solidcraft_doc::ModelState, b: &solidcraft_doc::ModelBody) -> Result<&'a solidcraft_doc::ModelBody> {
+pub(crate) fn in_component<'a>(
+    cmd: &str,
+    model: &'a solidcraft_doc::ModelState,
+    b: &solidcraft_doc::ModelBody,
+) -> Result<&'a solidcraft_doc::ModelBody> {
     model.body(b.definition_name()).ok_or_else(|| bad(cmd, format!("`{}` has no body of its own to read in its component's frame", b.name)))
 }
 

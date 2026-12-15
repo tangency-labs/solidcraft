@@ -29,17 +29,14 @@ const MAX_FALLOFF_RADIUS: u32 = 4096;
 /// The most picks a call lists (points, rows or columns).
 const MAX_PICKS: usize = 10_000;
 
-pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
-    "surface.move_control_points",
-    "Move Control Points",
-    crate::checked!("surface.move_control_points", move_points),
-)
-.begins_edit()
-.icon("spline_cv")
-.contract(&MOVE_CONTRACT)
-.output(output_schema_for::<MoveControlPointsResult>)
-.params(
-    "face: [x,y,z] a point on the face | {\"name\": face name from model.faces} | {\"index\": k} (needs `body`), \
+pub static COMMANDS: &[CommandSpec] =
+    &[CommandSpec::new("surface.move_control_points", "Move Control Points", crate::checked!("surface.move_control_points", move_points))
+        .begins_edit()
+        .icon("spline_cv")
+        .contract(&MOVE_CONTRACT)
+        .output(output_schema_for::<MoveControlPointsResult>)
+        .params(
+            "face: [x,y,z] a point on the face | {\"name\": face name from model.faces} | {\"index\": k} (needs `body`), \
      as model.control_net takes it; body?: name; points: {kind: points, points: [[u,v]…]} | {kind: rows, rows: [u…]} | \
      {kind: columns, columns: [v…]} | {kind: region, u: [first, last], v: [first, last]} (indices into the net \
      model.control_net reads, from 0); offset: [x, y, z] length exprs (how far the picked points move, in the body's \
@@ -51,7 +48,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
      later changes the face's net (size, degree or knots), or the named face is gone, the feature refuses rather \
      than move other points. → the feature's result, plus body, face, face_name, moved_points, largest_move_mm and \
      changed_faces (only these faces are marked modified; every face keeps its name)",
-)];
+        )];
 
 /// The design's picks for the contract's.
 fn picks(p: &ControlPointPicksParam) -> ControlPointPicks {
@@ -112,7 +109,9 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
         NetFace::Point(at) => *at,
         NetFace::Name(name) => solidcraft_doc::naming::named_face_point(&world, Some(shown.name.as_str()), name).map_err(|why| bad(cmd, why))?,
         NetFace::Index(k) => {
-            let name = face_name(shown, *k).filter(|n| !n.is_empty()).ok_or_else(|| bad(cmd, format!("face {k} has no name to find it by; pick it by a point")))?;
+            let name = face_name(shown, *k)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| bad(cmd, format!("face {k} has no name to find it by; pick it by a point")))?;
             solidcraft_doc::naming::named_face_point(&world, Some(shown.name.as_str()), &name).map_err(|why| bad(cmd, why))?
         }
     };

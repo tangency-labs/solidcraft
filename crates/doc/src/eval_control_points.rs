@@ -23,14 +23,11 @@ pub fn picks_problem(points: &ControlPointPicks, net: NetCounts) -> Option<Strin
         ControlPointPicks::Points { points } if points.is_empty() => Some("pick at least one control point".into()),
         ControlPointPicks::Rows { rows } if rows.is_empty() => Some("pick at least one row".into()),
         ControlPointPicks::Columns { columns } if columns.is_empty() => Some("pick at least one column".into()),
-        ControlPointPicks::Points { points } => points
-            .iter()
-            .find(|[i, j]| *i >= u || *j >= v)
-            .map(|[i, j]| format!("control point [{i}, {j}] is past the {u} by {v} net")),
-        ControlPointPicks::Rows { rows } => rows.iter().find(|&&i| i >= u).map(|i| format!("row {i} is past the net's {u} rows")),
-        ControlPointPicks::Columns { columns } => {
-            columns.iter().find(|&&j| j >= v).map(|j| format!("column {j} is past the net's {v} columns"))
+        ControlPointPicks::Points { points } => {
+            points.iter().find(|[i, j]| *i >= u || *j >= v).map(|[i, j]| format!("control point [{i}, {j}] is past the {u} by {v} net"))
         }
+        ControlPointPicks::Rows { rows } => rows.iter().find(|&&i| i >= u).map(|i| format!("row {i} is past the net's {u} rows")),
+        ControlPointPicks::Columns { columns } => columns.iter().find(|&&j| j >= v).map(|j| format!("column {j} is past the net's {v} columns")),
         ControlPointPicks::Region { u: [u0, u1], v: [v0, v1] } => {
             if u0 > u1 || v0 > v1 {
                 Some("a region's first index must not be past its last".into())

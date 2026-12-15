@@ -7,8 +7,8 @@ use solidcore_ops::surface_cvs::{
 };
 use solidcore_ops::surface_cvs::{Falloff as OpsFalloff, Picks as OpsPicks, Shape as OpsShape, move_face_net};
 use solidcraft_kernel_api::nets::{
-    CreaseRun, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, NearPair, NetCheck, NetDirection, NetFalloffShape, NetMove, NetMoveRefused, NetMoved, NetPicks,
-    RemovedKnot, RunGap,
+    CreaseRun, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, NearPair, NetCheck, NetDirection, NetFalloffShape, NetMove, NetMoveRefused,
+    NetMoved, NetPicks, RemovedKnot, RunGap,
 };
 use solidcraft_kernel_api::{ControlNets, FaceNet, NetRefused};
 
