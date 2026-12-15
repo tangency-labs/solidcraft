@@ -179,6 +179,17 @@ pub fn with_archive<T>(bytes: &[u8], selected: &Entry, f: impl FnOnce(&str) -> T
 #[cfg(not(target_arch = "wasm32"))]
 pub type ArchiveStaging = tempfile::TempDir;
 
+/// Whether a design's link `path`, absolute or beside the design, is one of the staged files.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn staging_holds(staging: &ArchiveStaging, path: &str) -> bool {
+    staging.path().join(path).starts_with(staging.path())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn staging_holds(staging: &ArchiveStaging, path: &str) -> bool {
+    !path.starts_with('/') || staging.paths.iter().any(|held| held == path)
+}
+
 #[cfg(target_arch = "wasm32")]
 #[derive(Debug)]
 pub struct ArchiveStaging {

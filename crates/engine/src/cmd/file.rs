@@ -3336,9 +3336,18 @@ fn write(
     sign: bool,
     signing_key: Option<&str>,
 ) -> Result<Value> {
-    if s.archive_staging.is_some() && !s.doc.links.is_empty() {
-        let links = s.doc.links.values().map(|link| link.path.as_str()).collect::<Vec<_>>().join(", ");
-        return Err(bad(cmd, format!("Cannot keep archive links when saving: {links}. Package the design before saving it outside the archive.")));
+    // A link into the zip the design was opened from names a file that goes when the design
+    // closes. A link to any other file is kept as usual.
+    if let Some(staging) = s.archive_staging.as_deref() {
+        let held: Vec<&str> =
+            s.doc.links.values().map(|link| link.path.as_str()).filter(|path| solidcraft_io::open_zip::staging_holds(staging, path)).collect();
+        if !held.is_empty() {
+            let names = held.iter().map(|path| path.rsplit(['/', '\\']).next().unwrap_or(path)).collect::<Vec<_>>().join(", ");
+            return Err(bad(
+                cmd,
+                format!("this design links to files inside the zip it was opened from: {names}. Use Package to save one file with everything in it"),
+            ));
+        }
     }
     // A path outside the agent's folders says so first, whatever its name.
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;

@@ -5198,9 +5198,29 @@ fn open_zip_linked_part_survives_open_and_rebuild() {
     let staging = opened.archive_staging.as_ref().unwrap().path().to_path_buf();
     assert!(staging.join("part.sc").exists());
     let error = opened.execute("file.save_as", &json!({"path": dir.path().join("saved.sc")})).unwrap_err().to_string();
-    assert!(error.contains("part.sc"), "{error}");
+    assert!(error.contains("part.sc") && error.contains("Package"), "{error}");
+    // The way out it names works: one file with the linked part in it, and no link to the zip.
+    let packaged = dir.path().join("packaged.sc");
+    run(&mut opened, "file.package", json!({"path": packaged}));
     drop(opened);
     assert!(!staging.exists());
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": packaged}));
+    assert!((volume(&mut reopened) - 6000.0).abs() < 1e-5);
+}
+
+#[test]
+fn open_zip_design_keeps_a_link_to_a_file_outside_the_zip() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("part.sc");
+    part(&source, 30);
+    let plain = solidcraft_io::write_design_container(&solidcraft_doc::Document::new("Plain")).unwrap();
+    let zip = dir.path().join("plain.zip");
+    std::fs::write(&zip, solidcraft_io::safe_zip::write(&[("plain.sc", &plain)]).unwrap()).unwrap();
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": zip}));
+    run(&mut opened, "component.insert_design", json!({"path": source}));
+    run(&mut opened, "file.save_as", json!({"path": dir.path().join("saved.sc")}));
 }
 
 #[test]
