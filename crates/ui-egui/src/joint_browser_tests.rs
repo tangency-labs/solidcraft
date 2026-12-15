@@ -1467,8 +1467,9 @@ fn a_note_written_in_annotate_mode_lies_on_its_plane() {
     assert!(at("Notes") < at("Loose note"), "a note on no plane stays in Notes");
     // Hiding the plane hides its note; the loose one stays.
     h.app.run("annotation.plane.edit", json!({"plane": plane, "set": {"hidden": true}})).unwrap();
-    let shown =
-        |h: &Harness, id: ObjectId| h.app.session.doc.notes.iter().find(|n| n.id == id).is_some_and(|n| crate::model_annotations::note_shown(&h.app, n));
+    let shown = |h: &Harness, id: ObjectId| {
+        h.app.session.doc.notes.iter().find(|n| n.id == id).is_some_and(|n| crate::model_annotations::note_shown(&h.app, n))
+    };
     let first = h.app.session.doc.notes[0].id;
     assert!(!shown(&h, first) && shown(&h, loose));
     // Deleting the plane takes its note, one step that Undo brings back.

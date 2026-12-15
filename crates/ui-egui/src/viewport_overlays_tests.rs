@@ -3453,7 +3453,12 @@ fn listed_notes(h: &mut Harness) -> Vec<(ObjectId, [f64; 3], String, bool)> {
         .flatten()
         .map(|n| {
             let a = |i: usize| n["anchor"][i].as_f64().unwrap_or(f64::NAN);
-            (ObjectId::from_json(&n["id"]).unwrap_or(ObjectId::numbered(0)), [a(0), a(1), a(2)], n["text"].as_str().unwrap_or("").to_string(), n["hidden"].as_bool().unwrap_or(false))
+            (
+                ObjectId::from_json(&n["id"]).unwrap_or(ObjectId::numbered(0)),
+                [a(0), a(1), a(2)],
+                n["text"].as_str().unwrap_or("").to_string(),
+                n["hidden"].as_bool().unwrap_or(false),
+            )
         })
         .collect()
 }
