@@ -22,7 +22,8 @@ use std::path::Path;
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcraft_doc::{DesignLink, Document, FeatureKind, ModelBody, ModelState, PlaneRef};
+use solidcraft_doc::metadata::{DESCRIPTION, FINISH, MATERIAL, PART_NUMBER, PART_NUMBER_EXPRESSION, REVISION};
+use solidcraft_doc::{DesignLink, Document, FeatureKind, Metadata, ModelBody, ModelState, PlaneRef};
 
 use super::{
     absolute, component_key, file_sha256, inherit_properties, link_mesh_feature, link_refused, link_target, reply, resolve, same_file,
@@ -186,6 +187,27 @@ fn unmatched(a: &[&ModelBody], b: &[&ModelBody]) -> Result<Option<String>> {
         }
     }
     Ok((!pieces.is_empty()).then(|| format!("{} more pieces of bodies", pieces.len())))
+}
+
+/// The new design is the component `comp` of `source`, so what a design says about its own part
+/// comes from that component, not from the assembly around it: part number, description,
+/// revision, material, finish and free properties. The rest (author, license and the like) stays.
+fn take_part_properties(source: &Document, comp: u64, metadata: &mut Metadata) {
+    let Some(c) = source.components.iter().find(|c| c.id == comp) else { return };
+    for key in [PART_NUMBER, PART_NUMBER_EXPRESSION, DESCRIPTION, REVISION, MATERIAL, FINISH] {
+        match c.metadata.0.get(key) {
+            Some(value) => metadata.0.insert(key.to_string(), value.clone()),
+            None => metadata.0.remove(key),
+        };
+    }
+    // A design holds no free properties of its own: they go where an imported part's are kept,
+    // which a design that links or inserts this one reads.
+    if c.properties.is_empty() {
+        metadata.0.remove("step.properties");
+    } else {
+        let properties: serde_json::Map<String, Value> = c.properties.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
+        metadata.0.insert("step.properties".to_string(), Value::Object(properties));
+    }
 }
 
 /// Remove the parameters nothing in `doc` uses any more, directly or through other parameters.
@@ -869,6 +891,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     let mut part = (**source).clone();
     part.name = stem.to_string();
     part.marker = None;
+    take_part_properties(source, comp, &mut part.metadata);
     part.features.retain(|f| sc.inside.contains(&f.id) || sc.carried.contains(&f.id));
     // A name may be used again after Remove. Follow each body from the feature that created it.
     let results = &s.model.results;
@@ -4330,5 +4353,35 @@ mod tests {
         assert_eq!(out["history"], true, "{out}");
         assert_eq!(skipped(&mut s), Some(1), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn the_new_design_has_the_components_part_properties_not_the_assemblys() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-extract-properties-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "document.metadata.set", json!({"values": {"part_number": "ASSY-1", "description": "Whole assembly", "author": "Jane"}}));
+        let unit = run(&mut s, "component.create", json!({"name": "Unit"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(
+            &mut s,
+            "component.metadata.set",
+            json!({"component": unit, "part_number": "UNIT-7", "revision": "B", "finish": "zinc plate", "properties": {"vendor": "Acme"}}),
+        );
+        let path = dir.join("unit.solidcraft");
+        run(&mut s, "component.extract", json!({"component": unit, "path": path}));
+
+        let mut new = Session::default();
+        run(&mut new, "doc.open", json!({"path": path}));
+        let m = run(&mut new, "component.metadata", json!({"component": 0}));
+        assert_eq!((&m["part_number"], &m["revision"], &m["finish"]), (&json!("UNIT-7"), &json!("B"), &json!("zinc plate")), "{m}");
+        assert_eq!(m["description"], Value::Null, "the component has none: {m}");
+        assert_eq!(m["metadata"]["author"], "Jane");
+
+        let mut other = Session::default();
+        run(&mut other, "component.insert_design", json!({"path": path}));
+        let bom = run(&mut other, "assembly.bom", json!({}));
+        let row = &bom["rows"][0];
+        assert_eq!((&row["part_number"], &row["description"], &row["properties"]["vendor"]), (&json!("UNIT-7"), &json!(""), &json!("Acme")), "{bom}");
     }
 }
