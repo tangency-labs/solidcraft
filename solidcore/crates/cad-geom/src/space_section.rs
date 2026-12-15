@@ -377,6 +377,11 @@ pub fn span_part(span: &PathSpan, given: &Seg2, part: &Seg2) -> Option<PathSpan>
     // An open span's part runs the way its ends' parameters do; on a closed one (a full circle)
     // they say nothing, and its tangent does.
     let closed = given.start().dist(given.end()) <= 1e-9 * (1.0 + given.length());
+    // A part of no length says nothing of where on a closed span it is (its equal ends would
+    // read as the whole turn), and an open span's would be refused below.
+    if closed && !(part.length() > JOIN) {
+        return None;
+    }
     let (t0, t1) = if closed {
         (
             given.closest_param(part.start()),
@@ -451,13 +456,26 @@ pub fn span_part(span: &PathSpan, given: &Seg2, part: &Seg2) -> Option<PathSpan>
 /// The parts of consecutive spans of a section a matched piece runs across, in the order the
 /// piece runs: `sources` are the spans (each with its projection into the frame, as
 /// [`frame_section`] gives them) in the order the section runs, and `part` is a piece of the
-/// frame loop from somewhere on the first to somewhere on the last (or back). The piece is cut
-/// where it crosses from one projection to the next, and each cut is placed on its own span
-/// ([`span_part`]). A cut no longer than the joint tolerance (a piece that only touches the
-/// next span) is left out. `None` when a cut cannot be placed: the piece does not run across
-/// the spans in turn.
+/// frame loop from somewhere on the first to somewhere on the last (or back). With `round`,
+/// `sources` are every span of the closed loop, so the piece may set off from any of them: each
+/// is tried as the first in turn. The piece is cut where it crosses from one projection to the
+/// next, and each cut is placed on its own span ([`span_part`]). A cut no longer than the joint
+/// tolerance (a piece that only touches the next span) is left out. `None` when a cut cannot be
+/// placed: the piece does not run across the spans in turn.
 #[must_use]
-pub fn span_parts(sources: &[(PathSpan, Seg2)], part: &Seg2) -> Option<Vec<PathSpan>> {
+pub fn span_parts(sources: &[(PathSpan, Seg2)], part: &Seg2, round: bool) -> Option<Vec<PathSpan>> {
+    if !round {
+        return parts_in_turn(sources, part);
+    }
+    (0..sources.len()).find_map(|k| {
+        let (head, tail) = sources.split_at(k);
+        let turned: Vec<(PathSpan, Seg2)> = tail.iter().chain(head).copied().collect();
+        parts_in_turn(&turned, part)
+    })
+}
+
+/// [`span_parts`] with the spans in the order given.
+fn parts_in_turn(sources: &[(PathSpan, Seg2)], part: &Seg2) -> Option<Vec<PathSpan>> {
     let (first, last) = (sources.first()?, sources.last()?);
     // The piece runs the section's way when it starts on the first span.
     let forward = first.1.distance_to(part.start()) <= last.1.distance_to(part.start());
@@ -519,18 +537,29 @@ pub fn span_beziers(span: &PathSpan) -> Option<Vec<SpaceBezier>> {
     Some(out)
 }
 
-/// The parameters on the open segment `given` of the ends of `part`, a part of it: each end the
-/// closest point to it, or the segment's own end it lies on. A segment that touches itself in the
-/// frame has a point at two parameters, and a closest-point search finds the first: of the
-/// pairings of those, the one whose part of `given` passes through `part`'s points a quarter,
-/// half and three quarters along it (within `off`, whatever either is parameterised by). `None`
-/// when none does: the part cannot be placed on its span.
+/// The parameters on the open segment `given` of the ends of `part`, a part of it. A segment that
+/// touches itself in the frame has a point at more than one parameter, so each end's candidates
+/// are the closest point, the closest on each eighth of the segment, and the segment's own end
+/// it lies on (each within `off`). Of the pairings of those, the one whose part of `given`, run
+/// from the start's parameter to the end's, passes through `part`'s points a quarter, half and
+/// three quarters along it (within `off`, whatever either is parameterised by) and sets off and
+/// arrives the way `part` does: its tangents at both ends not against `part`'s. `None` when none
+/// does: the part cannot be placed on its span.
 fn open_part_params(given: &Seg2, part: &Seg2, off: f64) -> Option<(f64, f64)> {
     let candidates = |p: Vec2| {
         let mut ts = vec![given.closest_param(p)];
-        for (end, t) in [(given.start(), 0.0), (given.end(), 1.0)] {
-            if p.dist(end) <= off && !ts.contains(&t) {
+        let mut add = |t: f64| {
+            if given.point_at(t).dist(p) <= off && !ts.iter().any(|u| (u - t).abs() <= END) {
                 ts.push(t);
+            }
+        };
+        for k in 0..8 {
+            let (a, b) = (f64::from(k) / 8.0, f64::from(k + 1) / 8.0);
+            add(a + (b - a) * given.part(a, b).closest_param(p));
+        }
+        for (end, t) in [(given.start(), 0.0), (given.end(), 1.0)] {
+            if p.dist(end) <= off {
+                add(t);
             }
         }
         ts
@@ -542,9 +571,14 @@ fn open_part_params(given: &Seg2, part: &Seg2, off: f64) -> Option<(f64, f64)> {
             if (t1 - t0).abs() <= END {
                 continue;
             }
-            let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
-            let along = given.part(lo, hi);
-            if inside.iter().all(|p| along.distance_to(*p) <= off) {
+            let along = if t0 <= t1 {
+                given.part(t0, t1)
+            } else {
+                given.part(t1, t0).reversed()
+            };
+            let along_way = !(along.start_tangent().dot(part.start_tangent()) < 0.0)
+                && !(along.end_tangent().dot(part.end_tangent()) < 0.0);
+            if along_way && inside.iter().all(|p| along.distance_to(*p) <= off) {
                 return Some((t0, t1));
             }
         }

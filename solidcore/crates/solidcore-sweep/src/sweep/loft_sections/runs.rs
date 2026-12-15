@@ -692,8 +692,9 @@ pub fn joined_pieces(pieces: &[(usize, &[[f64; 4]])]) -> Result<WeightedCurve> {
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for no pieces, a piece of no degree, above [`MAX_DEGREE`], with a
-/// weight that is not positive and finite, or a joint whose weights do not meet at a positive
-/// finite ratio.
+/// coordinate that is not finite or a weight that is not positive and finite, a joint whose
+/// weights do not meet at a positive finite ratio, or weights scaled at the joints past the
+/// range of the numbers.
 pub fn joined_any_degree(pieces: &[Vec<[f64; 4]>]) -> Result<WeightedCurve> {
     let bad = || invalid("the pieces of one curve are not rational Béziers");
     let top = pieces
@@ -705,7 +706,9 @@ pub fn joined_any_degree(pieces: &[Vec<[f64; 4]>]) -> Result<WeightedCurve> {
         .ok_or_else(bad)?;
     let mut raised: Vec<Vec<[f64; 4]>> = Vec::with_capacity(pieces.len());
     for p in pieces {
-        if p.iter().any(|h| !(h[3].is_finite() && h[3] > 0.0)) {
+        if p.iter()
+            .any(|h| !(h.iter().all(|v| v.is_finite()) && h[3] > 0.0))
+        {
             return Err(bad());
         }
         let mut h: Vec<H> = p.clone();
@@ -719,7 +722,18 @@ pub fn joined_any_degree(pieces: &[Vec<[f64; 4]>]) -> Result<WeightedCurve> {
         );
     }
     let given: Vec<(usize, &[[f64; 4]])> = raised.iter().map(|p| (top, p.as_slice())).collect();
-    joined_pieces(&given)
+    let joined = joined_pieces(&given)?;
+    // A weight scaled to meet the one before can leave the range of the numbers.
+    if joined
+        .points
+        .iter()
+        .any(|q| !(q.iter().all(|v| v.is_finite()) && q[3] > 0.0))
+    {
+        return Err(invalid(
+            "the joined curve's points or weights are not finite",
+        ));
+    }
+    Ok(joined)
 }
 
 /// `c` with each knot of `breaks` removed as often as [`REMOVAL`] certifies.

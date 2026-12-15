@@ -2273,9 +2273,9 @@ fn lofted_sheet_space(
     // Without rails the rows are the sections; with them (stations between) the skin's own
     // refusal stands, as it always did. The skin leaving such a strip out is #32998.
     if rails.is_empty()
-        && let Some((section, curve)) = imp::strip_without_area(&lofted)?
+        && let Some((section, curve, column)) = imp::strip_without_area(&lofted)?
     {
-        return Err(KernelError::DegenerateStrip { section, curve });
+        return Err(KernelError::DegenerateStrip { section, curve, column });
     }
     // The rows run as the sections were matched: last section first when `reversed`.
     let (r, sources) = imp::lofted(&lofted, [Default::default(); 2], reversed)?;
@@ -2390,9 +2390,11 @@ fn drawn_runs(of: &[usize], path: &crate::PointPath) -> Vec<bool> {
 }
 
 /// The places `ats` of a closed loop of `n` segments, distinct and each next to the one before,
-/// in the loop's order, round its seam when they run across it: `[5, 0, 1]` of six. `None` when
-/// they do not make one run.
-fn in_loop_order(ats: &[usize], n: usize) -> Option<Vec<usize>> {
+/// in the loop's order, round its seam when they run across it: `[5, 0, 1]` of six; and whether
+/// they are the whole loop (then where a piece across them sets off is the piece's to say, not
+/// theirs: [`cad_geom::space_section::span_parts`]' `round`). `None` when they do not make one
+/// run.
+fn in_loop_order(ats: &[usize], n: usize) -> Option<(Vec<usize>, bool)> {
     let mut sorted = ats.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
@@ -2401,13 +2403,14 @@ fn in_loop_order(ats: &[usize], n: usize) -> Option<Vec<usize>> {
     }
     let m = sorted.len();
     // The run starts after the one gap between neighbours (none: it starts at the first).
-    let gaps: Vec<usize> = (0..m).filter(|i| sorted.get((i + 1) % m).is_some_and(|next| *next != (sorted[*i] + 1) % n)).collect();
+    let gaps: Vec<usize> =
+        (0..m).filter(|i| sorted.get((i + 1) % m).zip(sorted.get(*i)).is_some_and(|(next, here)| *next != (here + 1) % n)).collect();
     let start = match gaps[..] {
         [] if m == n => 0,
         [g] => (g + 1) % m,
         _ => return None,
     };
-    Some((0..m).filter_map(|i| sorted.get((start + i) % m).copied()).collect())
+    Some(((0..m).filter_map(|i| sorted.get((start + i) % m).copied()).collect(), m == n))
 }
 
 /// A planar section of a loft through 3D sketch curves, checked: its frame orthonormal, 1…4096
@@ -2513,13 +2516,13 @@ fn closed_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool
                 // A piece the matcher laid across several spans (a seam turned against the
                 // other section's): each span's part of it, joined into one curve.
                 let ats: Vec<usize> = places.iter().map(|(_, at)| *at).collect();
-                let order = in_loop_order(&ats, f.segs.len()).ok_or_else(unpaired)?;
+                let (order, whole) = in_loop_order(&ats, f.segs.len()).ok_or_else(unpaired)?;
                 let sources = order
                     .iter()
                     .map(|at| f.spans.get(*at).copied().zip(f.segs.get(*at).copied()))
                     .collect::<Option<Vec<_>>>()
                     .ok_or_else(unpaired)?;
-                let parts = cad_geom::space_section::span_parts(&sources, s).ok_or_else(unpaired)?;
+                let parts = cad_geom::space_section::span_parts(&sources, s, whole).ok_or_else(unpaired)?;
                 let mut pieces: Vec<Vec<[f64; 4]>> = Vec::new();
                 for part in &parts {
                     let beziers = cad_geom::space_section::span_beziers(part).ok_or_else(unpaired)?;
@@ -2925,14 +2928,12 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
     if !raw.iter().any(|s| s.joined.contains(&true)) {
         let most = raw.iter().map(|s| s.items.len()).max().unwrap_or(0);
         for sec in &mut raw {
+            // Each piece's length, measured once and kept beside it as the pieces are halved: the
+            // longest found again at each halving without measuring every piece again.
+            let mut lengths: Vec<f64> =
+                if sec.items.len() < most { sec.items.iter().map(|it| crate::loft_rails::curve_length(&it.0)).collect() } else { Vec::new() };
             while sec.items.len() < most {
-                let Some(i) = sec
-                    .items
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| crate::loft_rails::curve_length(&a.1.0).total_cmp(&crate::loft_rails::curve_length(&b.1.0)))
-                    .map(|(i, _)| i)
-                else {
+                let Some(i) = lengths.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i) else {
                     break;
                 };
                 let Some((c, seg_opt, k)) = sec.items.get(i).cloned() else { break };
@@ -2948,7 +2949,11 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
                         [(ca, None, k), (cb, None, k)]
                     }
                 };
+                let halves = pair.each_ref().map(|it| crate::loft_rails::curve_length(&it.0));
                 sec.items.splice(i..=i, pair);
+                lengths.splice(i..=i, halves);
+            }
+            if !lengths.is_empty() {
                 sec.joined = vec![false; sec.items.len()];
             }
         }
@@ -3458,12 +3463,12 @@ mod imp {
     }
 
     /// The first strip of the sheet [`lofted`] skins through its rows `sections` that has no area,
-    /// as (row, curve) (`solidcore_ops::sweep::loft_strip_without_area`, at the model's zone
-    /// tolerance).
-    pub(super) fn strip_without_area(sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>]) -> Result<Option<(usize, usize)>> {
+    /// as (row, curve, whether the skin's degree is above 1, so the whole column is on the line)
+    /// (`solidcore_ops::sweep::loft_strip_without_area`, at the model's zone tolerance).
+    pub(super) fn strip_without_area(sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>]) -> Result<Option<(usize, usize, bool)>> {
         let (curves, degree) = sheet_skin(sections);
         let tol = solidcore_ops::sweep::zone_tolerance().map_err(|e| failed(format!("surface loft: {e}")))?;
-        Ok(solidcore_ops::sweep::loft_strip_without_area(&curves, degree, tol))
+        Ok(solidcore_ops::sweep::loft_strip_without_area(&curves, degree, tol).map(|(section, curve)| (section, curve, degree > 1)))
     }
 
     /// What the sheet [`lofted`] skins through its rows `sections` does where it leaves its first
