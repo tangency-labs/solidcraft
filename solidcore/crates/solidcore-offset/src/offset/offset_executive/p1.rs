@@ -2884,7 +2884,7 @@ impl OffsetExecutive {
                 .iter()
                 .all(|&faceuse| self.faceuse_to_faces.seconds(faceuse).len() == 1)
             && crate::topology::brep::p2::is_manifold_solid(original)?
-            && has_edge_within_vertex_pair_tolerance(kernel, result)?
+            && has_edge_within_merge_reach(kernel, result)?
         {
             if let Some(trimmed) = planar_inset_ready_for_stitch(kernel, result, &no_ssi)? {
                 self.offset_brep = Some(trimmed);
@@ -4050,8 +4050,9 @@ fn relates_mated_offsets(
     tangent_sector()
 }
 
-/// A constructed edge whose ends the merge could take for one within their summed zones.
-fn has_edge_within_vertex_pair_tolerance(kernel: &Kernel, body: &Brep) -> Result<bool> {
+/// A resolved edge close enough for the merge to see a coincidence in its endpoint
+/// or curve fits. Include the edge's zone when selecting insets for the trim proof.
+fn has_edge_within_merge_reach(kernel: &Kernel, body: &Brep) -> Result<bool> {
     use crate::nurbs::math::gamma;
 
     for &edge in body.edge_list() {
@@ -4069,7 +4070,8 @@ fn has_edge_within_vertex_pair_tolerance(kernel: &Kernel, body: &Brep) -> Result
         // The stored endpoints are exact inputs. The subtraction and scaled norm round
         // relative to their difference, even when both endpoints are far from the origin.
         let separation = length * (1.0 - gamma(12));
-        if separation > body.tolerance() && separation <= a.tolerance + z.tolerance {
+        let merge_reach = a.tolerance + z.tolerance + body.edge(edge)?.tolerance;
+        if separation > body.tolerance() && separation <= merge_reach {
             return Ok(true);
         }
     }
