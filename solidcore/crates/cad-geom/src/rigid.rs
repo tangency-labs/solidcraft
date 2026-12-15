@@ -475,6 +475,11 @@ mod tests {
         // Slanted segments are compared along their own line.
         let slant = seg(0.0, 0.0, 6.0, 8.0);
         assert!(segments_along(slant, seg(3.0, 4.0, 12.0, 16.0), 0.05, 1e-3));
-        assert!(!segments_along(slant, seg(3.0, 4.5, 12.0, 16.5), 0.05, 1e-3));
+        assert!(!segments_along(
+            slant,
+            seg(3.0, 4.5, 12.0, 16.5),
+            0.05,
+            1e-3
+        ));
     }
 }
