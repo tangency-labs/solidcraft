@@ -1,0 +1,1 @@
+blend: a chamfer whose sizes the exact section across a curved face has no chamfer for is refused, not measured on the straight section and built at another size (designs saved before keep the old build)
