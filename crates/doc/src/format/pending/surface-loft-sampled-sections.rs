@@ -44,7 +44,9 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
         let Some(sections) = feature.get("sections").and_then(Value::as_array) else { continue };
         // Only sketch sections: a body's edge chain kept the blend, and still does.
         let sketch_only = sections.iter().all(|s| s.get("body").is_none_or(Value::is_null));
-        if railed || above_g0 || !sketch_only {
+        // A loft that says already how it is built (a design written with the field) keeps it.
+        let said = feature.get("sampled_sections").is_some_and(|v| !v.is_null());
+        if railed || above_g0 || !sketch_only || said {
             continue;
         }
         let in_space = sections.iter().any(|s| {
@@ -99,5 +101,23 @@ mod tests {
         assert_eq!(empty, json!({"name": "Untitled"}));
         let too_many = vec![json!({"id": 1, "type": "box"}); crate::document::MAX_FEATURES + 1];
         assert!(super::step(&mut json!({"features": too_many})).is_err());
+    }
+
+    /// A surface loft that already says `sampled_sections`, either way, keeps what it says; one
+    /// without the field, or with null, is marked.
+    #[test]
+    fn a_surface_loft_that_says_sampled_sections_keeps_it() {
+        let space = json!({"id": 1, "type": "sketch", "sketch": {"wires": [{"id": "w1"}, {"id": "w2"}]}});
+        let loft = |id: u64, said: Option<serde_json::Value>| {
+            let mut f = json!({"id": id, "type": "surface_loft", "sections": [{"sketch": 1, "curves": ["w1"]}, {"sketch": 1, "curves": ["w2"]}]});
+            if let Some(v) = said {
+                f["sampled_sections"] = v;
+            }
+            f
+        };
+        let mut v = json!({"features": [space, loft(10, None), loft(11, Some(json!(false))), loft(12, Some(json!(true))), loft(13, Some(serde_json::Value::Null))]});
+        super::step(&mut v).unwrap();
+        let said: Vec<serde_json::Value> = v["features"].as_array().unwrap().iter().skip(1).map(|f| f["sampled_sections"].clone()).collect();
+        assert_eq!(said, [json!(true), json!(false), json!(true), json!(true)]);
     }
 }
