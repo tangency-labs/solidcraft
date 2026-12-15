@@ -13,9 +13,21 @@ pub struct Entry {
     pub bytes: Vec<u8>,
 }
 
-/// Future Pack Design recognition belongs here, before ordinary entry selection.
-/// Packs need a main design and a resolver for linked designs; ordinary zips never guess one.
 pub fn read(bytes: &[u8]) -> Result<Vec<Entry>, String> {
+    if crate::is_design_container(bytes) {
+        return Ok(vec![Entry { name: "design.sc".into(), size: bytes.len() as u64, format: "solidcraft", bytes: bytes.to_vec() }]);
+    }
+    let entries: Vec<_> = read_tree(bytes)?.into_iter().filter(|e| !e.format.is_empty()).collect();
+    if entries.is_empty() {
+        return Err(format!(
+            "No supported files in the zip. Found: {}",
+            read_tree(bytes)?.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    Ok(entries)
+}
+
+fn read_tree(bytes: &[u8]) -> Result<Vec<Entry>, String> {
     let mut total = 0;
     let mut count = 0;
     let mut found = Vec::new();
@@ -23,6 +35,10 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Entry>, String> {
     read_level(bytes, "", 0, &mut total, &mut count, &mut found, &mut entries)?;
     if entries.is_empty() {
         return Err(format!("No supported files in the zip. Found: {}", found.join(", ")));
+    }
+    let mut names = std::collections::HashSet::new();
+    if entries.iter().any(|entry| !names.insert(entry.name.clone())) {
+        return Err("Duplicate final names in zip".into());
     }
     Ok(entries)
 }
@@ -79,8 +95,9 @@ fn read_level(
                 return Err("Zip nesting exceeds one level".into());
             }
             read_level(&data, &format!("{name}/"), depth + 1, total, count, found, entries)?;
-        } else if let Some(format) = crate::formats::import_for_path(&name) {
-            entries.push(Entry { name, size: expected, format: format.id, bytes: data });
+        } else {
+            let format = crate::formats::import_for_path(&name).map_or("", |format| format.id);
+            entries.push(Entry { name, size: expected, format, bytes: data });
         }
     }
     Ok(())
@@ -104,4 +121,39 @@ pub fn with_entry<T>(entry: &Entry, f: impl FnOnce(&str) -> T) -> Result<T, Stri
         let _ = crate::vfs::remove(&path);
         Ok(result)
     }
+}
+
+/// Stage validated resources beside the selected file for path-based importers.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn with_archive<T>(bytes: &[u8], selected: &Entry, f: impl FnOnce(&str) -> T) -> Result<T, String> {
+    let entries = read_tree(bytes)?;
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    for entry in entries {
+        let relative = crate::safe_zip::checked_path(&entry.name).map_err(|e| e.to_string())?;
+        let path = dir.path().join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(path, entry.bytes).map_err(|e| e.to_string())?;
+    }
+    let scope = crate::vfs::current_scope().map(|scope| scope.with_staging_folder(dir.path()));
+    Ok(crate::vfs::scoped(scope, || f(&dir.path().join(&selected.name).to_string_lossy())))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn with_archive<T>(bytes: &[u8], selected: &Entry, f: impl FnOnce(&str) -> T) -> Result<T, String> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let root = format!("/zip-open/{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let entries = read_tree(bytes)?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = format!("{root}/{}", entry.name);
+        crate::vfs::insert(&path, entry.bytes);
+        paths.push(path);
+    }
+    let result = f(&format!("{root}/{}", selected.name));
+    for path in paths {
+        let _ = crate::vfs::remove(&path);
+    }
+    Ok(result)
 }

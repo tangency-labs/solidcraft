@@ -549,7 +549,8 @@ fn update_running_summary(file_load: &FileLoad) {
 }
 
 pub struct FileLoad {
-    zip_read: Option<Receiver<Result<(Request, Vec<solidcraft_engine::io::open_zip::Entry>), String>>>,
+    zip_read: std::collections::VecDeque<Receiver<Result<(Request, Vec<solidcraft_engine::io::open_zip::Entry>), String>>>,
+    zip_options: Vec<(String, Request)>,
     zip_pick: Option<(Request, Vec<solidcraft_engine::io::open_zip::Entry>, usize)>,
     summary_id: u64,
     import_questions: Option<Receiver<solidcraft_engine::plugin::import_consent::Question>>,
@@ -582,7 +583,8 @@ pub struct FileLoad {
 impl Default for FileLoad {
     fn default() -> Self {
         Self {
-            zip_read: None,
+            zip_read: Default::default(),
+            zip_options: Vec::new(),
             zip_pick: None,
             summary_id: SUMMARY_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             import_questions: None,
@@ -620,7 +622,7 @@ impl FileLoad {
     }
     /// A file operation is under way: the design waits for it.
     pub fn busy(&self) -> bool {
-        self.zip_read.is_some() || self.zip_pick.is_some() || self.running.as_ref().is_some_and(|r| !r.cancelled()) || !self.queued.is_empty()
+        !self.zip_read.is_empty() || self.zip_pick.is_some() || self.running.as_ref().is_some_and(|r| !r.cancelled()) || !self.queued.is_empty()
     }
     /// Whether a file operation is busy or has a ready in-place result waiting to land on `tab`,
     /// so new design mutations on that tab wait until it lands.
@@ -656,6 +658,9 @@ impl FileLoad {
     }
     /// Signal cancellation, release the import slot and drop queued requests.
     pub fn cancel(&mut self) {
+        self.zip_read.clear();
+        self.zip_pick = None;
+        self.zip_options.clear();
         self.cancel_running();
         for w in std::mem::take(&mut self.waiting) {
             w.request.answer(Err("file operation cancelled".into()));
@@ -914,8 +919,14 @@ pub(crate) fn preferred_options(app: &SolveApp, path: &str) -> serde_json::Map<S
 
 /// Queue a file operation; on the web (no threads) it runs now.
 pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), String> {
+    if let Some(index) = app.file_load.zip_options.iter().position(|(path, _)| path == &request.path) {
+        let (_, mut archive) = app.file_load.zip_options.remove(index);
+        archive.options.extend(request.options);
+        request = archive;
+    }
     if request.kind == Kind::Open
         && request.reply.is_none()
+        && !request.plugin_import
         && !request.options.contains_key("entry")
         && solidcraft_engine::io::is_zip_path(&request.path)
     {
@@ -933,7 +944,7 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
         std::thread::Builder::new().name("zip-open".into()).spawn(read).map_err(|e| e.to_string())?;
         #[cfg(target_arch = "wasm32")]
         read();
-        app.file_load.zip_read = Some(rx);
+        app.file_load.zip_read.push_back(rx);
         return Ok(());
     }
 
@@ -3427,14 +3438,23 @@ fn zip_entry_size(bytes: u64) -> String {
     }
 }
 
+fn begin_zip_entry(app: &mut SolveApp, request: Request, entry: &str) -> Result<(), String> {
+    if crate::mesh_units::ask(app, entry, false) || crate::import_options::ask(app, entry, false) {
+        app.file_load.zip_options.push((entry.into(), request));
+        Ok(())
+    } else {
+        begin_request(app, request)
+    }
+}
+
 fn show_zip(app: &mut SolveApp, ctx: &egui::Context) {
-    if let Some(rx) = app.file_load.zip_read.take() {
+    if let Some(rx) = app.file_load.zip_pick.is_none().then(|| app.file_load.zip_read.pop_front()).flatten() {
         match rx.try_recv() {
             Ok(Ok((mut request, entries))) => {
                 if entries.len() == 1 {
                     if let Some(entry) = entries.first() {
                         request.options.insert("entry".into(), json!(entry.name));
-                        if let Err(e) = begin_request(app, request) {
+                        if let Err(e) = begin_zip_entry(app, request, &entry.name) {
                             app.set_status(e, true);
                         }
                     }
@@ -3444,7 +3464,7 @@ fn show_zip(app: &mut SolveApp, ctx: &egui::Context) {
             }
             Ok(Err(e)) => app.set_status(e, true),
             Err(TryRecvError::Empty) => {
-                app.file_load.zip_read = Some(rx);
+                app.file_load.zip_read.push_front(rx);
                 ctx.request_repaint();
             }
             Err(TryRecvError::Disconnected) => app.set_status(tr!(app, "ui.open_zip.stopped"), true),
@@ -3469,7 +3489,7 @@ fn show_zip(app: &mut SolveApp, ctx: &egui::Context) {
         ui_kit::Action::Ok => {
             if let Some(entry) = entries.get(selected) {
                 request.options.insert("entry".into(), json!(entry.name));
-                if let Err(e) = begin_request(app, request) {
+                if let Err(e) = begin_zip_entry(app, request, &entry.name) {
                     app.set_status(e, true);
                 }
             }
@@ -3496,6 +3516,21 @@ mod tests {
         assert_eq!(super::zip_entry_size(1536), "1.5 KB");
         assert_eq!(super::zip_entry_size(3 * 1024 * 1024), "3.0 MB");
     }
+    #[test]
+    fn open_zip_cancel_disconnects_all_queued_reads() {
+        let mut load = FileLoad::default();
+        let (first, rx) = std::sync::mpsc::channel();
+        load.zip_read.push_back(rx);
+        let (second, rx) = std::sync::mpsc::channel();
+        load.zip_read.push_back(rx);
+        load.zip_pick = Some((Request::new("parts.zip", Kind::Open), Vec::new(), 0));
+        load.cancel();
+        assert!(load.zip_read.is_empty());
+        assert!(load.zip_pick.is_none());
+        assert!(first.send(Err("late first".into())).is_err());
+        assert!(second.send(Err("late second".into())).is_err());
+    }
+
     use super::*;
 
     /// A board picked in a design that is no longer the one being worked in is refused, and a

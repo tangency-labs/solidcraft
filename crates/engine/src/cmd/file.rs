@@ -2394,7 +2394,10 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("doc.open", NEW_TAB_NEEDS_TABS));
     }
     let path = path_arg(p, "doc.open")?;
-    if solidcraft_io::is_zip_path(path) {
+    if solidcraft_io::is_zip_path(path)
+        && !solidcraft_io::vfs::read(path, solidcraft_io::open_zip::MAX_TOTAL_BYTES as usize)
+            .is_ok_and(|bytes| solidcraft_io::is_design_container(&bytes))
+    {
         let bytes = solidcraft_io::vfs::read(path, solidcraft_io::open_zip::MAX_TOTAL_BYTES as usize).map_err(|e| bad("doc.open", e.to_string()))?;
         let entries = solidcraft_io::open_zip::read(&bytes).map_err(|e| bad("doc.open", &e))?;
         let selected = match p.get("entry") {
@@ -2402,15 +2405,21 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             None | Some(Value::Null) if entries.len() == 1 => entries.first().ok_or_else(|| bad("doc.open", "No supported zip entry"))?,
             _ => return Err(bad("doc.open", "Choose a zip entry with `entry`")),
         };
+        if p.get("split_to_files").and_then(Value::as_bool) == Some(true) && str_(p, "split_folder").is_none() {
+            return Err(bad("doc.open", "Archive split output requires a persistent split_folder"));
+        }
         let mut params = p.clone();
         if let Some(params) = params.as_object_mut() {
             params.remove("entry");
+            params.insert("archive_source".into(), json!(true));
         }
-        return solidcraft_io::open_zip::with_entry(selected, |path| {
+        return solidcraft_io::open_zip::with_archive(&bytes, selected, |path| {
             if let Some(params) = params.as_object_mut() {
                 params.insert("path".into(), json!(path));
             }
-            let result = solidcraft_io::vfs::scoped(None, || open(s, &params));
+            let scope = solidcraft_io::vfs::current_scope()
+                .map(|scope| scope.with_staging_folder(std::path::Path::new(path).parent().unwrap_or_else(|| std::path::Path::new(path))));
+            let result = solidcraft_io::vfs::scoped(scope, || open(s, &params));
             if result.is_ok() {
                 s.path = None;
             }
@@ -2526,7 +2535,8 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             // KiCad is read into a fresh design here, as a mesh file is.
             let mut fresh = Session::new(Document::new(&stem));
             fresh.set_validation(s.validation());
-            let r = add_kicad(&mut fresh, path, None, &kicad_options(p, "doc.open")?, true)?;
+            let r =
+                add_kicad(&mut fresh, path, None, &kicad_options(p, "doc.open")?, p.get("archive_source").and_then(Value::as_bool) != Some(true))?;
             // The caller named this board: Update Links may read it again in this session.
             if let Some(board) = r["board_path"].as_str() {
                 super::component_link::allow_linked_file(s, std::path::Path::new(board));
@@ -6609,6 +6619,50 @@ mod tests {
         let mut session = Session::default();
         session.execute("doc.open", &json!({"path": path})).unwrap();
         assert!(!session.model.state().bodies.is_empty());
+    }
+    #[test]
+    fn open_zip_native_container_and_confined_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = dir.path().join("native.zip");
+        std::fs::write(&native, solidcraft_io::write_design_container(&Document::new("Native")).unwrap()).unwrap();
+        let mut session = Session::default();
+        session.execute("doc.open", &json!({"path": native})).unwrap();
+        assert_eq!(session.doc.name, "Native");
+        let path = dir.path().join("part.zip");
+        let bytes = solidcraft_io::safe_zip::write(&[("part.step", solidcraft_kernel::STEP_PLATE_100_HOLES.as_bytes())]).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([dir.path().to_path_buf()])), || {
+            let error =
+                session.execute("doc.open", &json!({"path": path, "split_to_files": true, "split_folder": outside.path()})).unwrap_err().to_string();
+            assert!(error.contains("outside"), "{error}");
+        });
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn open_zip_second_entry_and_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = solidcraft_io::write_design_container(&Document::new("First")).unwrap();
+        let second = solidcraft_io::write_design_container(&Document::new("Second")).unwrap();
+        let path = dir.path().join("parts.zip");
+        std::fs::write(&path, solidcraft_io::safe_zip::write(&[("first.sc", first.as_slice()), ("second.sc", second.as_slice())]).unwrap()).unwrap();
+        let mut session = Session::default();
+        assert!(session.execute("doc.open", &json!({"path": path})).unwrap_err().to_string().contains("Choose a zip entry"));
+        session.execute("doc.open", &json!({"path": path, "entry": "second.sc"})).unwrap();
+        assert_eq!(session.doc.name, "Second");
+        let scope = solidcraft_io::vfs::PathScope::new([dir.path().to_path_buf()]);
+        let outside = dir.path().parent().unwrap().join("outside.sc");
+        solidcraft_io::vfs::scoped(Some(scope), || {
+            solidcraft_io::open_zip::with_entry(&solidcraft_io::open_zip::read(&std::fs::read(&path).unwrap()).unwrap()[0], |staged| {
+                let scope = solidcraft_io::vfs::current_scope().unwrap().with_staging_folder(std::path::Path::new(staged).parent().unwrap());
+                solidcraft_io::vfs::scoped(Some(scope), || {
+                    assert!(solidcraft_io::vfs::read(staged, 256 << 20).is_ok());
+                    assert!(solidcraft_io::vfs::check_new(&outside.to_string_lossy()).is_err());
+                });
+            })
+            .unwrap();
+        });
     }
     use super::*;
     use cad_geom::det::DetMath;

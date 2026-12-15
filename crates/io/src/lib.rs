@@ -2995,6 +2995,21 @@ mod tests {
     }
 
     #[test]
+    fn open_zip_sidecars_and_final_collisions() {
+        let nested = crate::safe_zip::write(&[("part.step", b"nested")]).unwrap();
+        let duplicate = crate::safe_zip::write(&[("inner.zip", nested.as_slice()), ("inner.zip/part.step", b"direct")]).unwrap();
+        assert!(crate::open_zip::read(&duplicate).unwrap_err().contains("Duplicate"));
+        let bytes = crate::safe_zip::write(&[("models/model.gltf", b"{}"), ("models/mesh.bin", b"buffer")]).unwrap();
+        let entries = crate::open_zip::read(&bytes).unwrap();
+        assert_eq!(entries.len(), 1);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::open_zip::with_archive(&bytes, &entries[0], |path| {
+            assert_eq!(std::fs::read(std::path::Path::new(path).with_file_name("mesh.bin")).unwrap(), b"buffer");
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn open_zip_hostile_inputs_are_errors() {
         assert!(crate::open_zip::read(b"garbage").is_err());
         let good = crate::safe_zip::write(&[("part.step", b"STEP")]).unwrap();
