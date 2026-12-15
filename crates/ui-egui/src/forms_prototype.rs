@@ -279,13 +279,19 @@ pub(crate) fn start_from_header(app: &mut SolveApp, id: &str) -> bool {
         "form.prototype.weld" => tool_panel::start(app, tool_panel::Mode::Weld),
         "form.prototype.unweld" => tool_panel::start(app, tool_panel::Mode::Unweld),
         "form.prototype.make_symmetric" => tool_panel::start(app, tool_panel::Mode::MakeSymmetric),
-        _ if changes_the_design(id) => {
-            // The design is in view and every tab is there, but a tool that changes it waits
-            // for the Form: the view's picks belong to the cage until Finish or Cancel.
-            app.set_status(tr!(app, "forms.prototype.finish_first").to_owned(), true);
-        }
         _ => return false,
     }
+    true
+}
+
+/// A tool started while a Form is open that would change the design waits for the Form, with a
+/// status saying so: the design is in view and every tab is there, but the view's picks belong
+/// to the cage until Finish or Cancel. `false` when no Form is open or the tool changes nothing.
+pub(crate) fn waits_for_form(app: &mut SolveApp, id: &str) -> bool {
+    if app.session.forms_prototype.is_none() || !changes_the_design(id) {
+        return false;
+    }
+    app.set_status(tr!(app, "forms.prototype.finish_first").to_owned(), true);
     true
 }
 
@@ -785,7 +791,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     if insertion_active && !busy {
         tools::pointer(app, ui, &proj, &input);
     }
-    crate::viewport::axis_view(app, ui, rect, true);
+    // The navigator and the view's controls are the main view's own (`viewport::show_host_controls`).
 }
 /// Where the Form panel goes in the main view: below the ribbon and above a timeline along the
 /// bottom, at the right.
@@ -1620,10 +1626,10 @@ mod tests {
         h.frames(3);
         // Form mode draws the ribbon (its FORM tab), which places the search box in its own row:
         // the stale place is gone and the box is above the Form panel and view, never over them.
-        let view = h.app.viewport.rect.unwrap();
+        let panel = h.app.shell.workspace_panels.get("forms:panel").copied().unwrap();
         let search = h.ctx.data(|d| d.get_temp::<egui::Rect>(slot));
         assert!(search.is_none_or(|search| search != egui::Rect::from_min_size(egui::pos2(900.0, 4.0), egui::vec2(200.0, 24.0))), "stale slot");
-        assert!(search.is_none_or(|search| search.bottom() <= view.top()), "the search box {search:?} is above the Form panel and view {view:?}");
+        assert!(search.is_none_or(|search| search.bottom() <= panel.top()), "the search box {search:?} is above the Form panel {panel:?}");
     }
 
     #[test]

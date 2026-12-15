@@ -4034,6 +4034,10 @@ impl SolveApp {
             }
             return;
         }
+        // Form mode: a tool that would change the design waits until the Form is finished.
+        if forms_prototype::waits_for_form(self, id) {
+            return;
+        }
         if id == "sketch.inspect" {
             sketch_report::open(self);
             return;
