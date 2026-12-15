@@ -60,7 +60,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .read_only()
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<SelectionListResult>)
-        .doc_only(),
+        .doc_only()
+        .params(
+            "no parameters → selections: [{name, items: [as select.set takes them], generated?}], the design's named selections in the order they were made. Read-only",
+        ),
 ];
 
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
