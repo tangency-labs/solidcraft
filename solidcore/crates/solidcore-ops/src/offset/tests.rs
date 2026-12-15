@@ -16974,6 +16974,247 @@ fn issue_32126_shell_open_narrow_cavity_on_large_block() {
         failures.join("\n")
     );
 }
+
+/// The rounded outset of a body whose round hole's rim tube pinches at the hole's axis (design
+/// note `offset-tube-pinch`): with `d >= rho` the wall's offset vanishes, the hole is filled,
+/// and over each rim the offset keeps the tube's part `v in [pi/2, v*]`, `cos v* = -rho/d`, a
+/// torus face of major radius `rho` and minor `d` closing at the apex on the axis at
+/// `h* = sqrt(d^2 - rho^2)` above the rim's plane, the dimple above it left out.
+mod tube_pinch {
+    use super::*;
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::vertex;
+
+    /// A box `a x b x c` grown by `d`, rounded: `(V0, A0)`.
+    fn grown_box(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
+        (
+            a * b * c
+                + 2.0 * (a * b + b * c + c * a) * d
+                + PI * (a + b + c) * d * d
+                + 4.0 * PI * d * d * d / 3.0,
+            2.0 * (a * b + b * c + c * a) + 2.0 * PI * (a + b + c) * d + 4.0 * PI * d * d,
+        )
+    }
+
+    /// The dimple over one rim, `(volume, torus area)`, its floor at `u` above the rim's plane
+    /// where it is kept (above the apex): the space `r < rho`, `(rho - r)^2 + z^2 > d^2`,
+    /// `max(u, .) < z <= d`, and the torus's area from `v = pi/2` to where it ends.
+    #[allow(clippy::disallowed_methods)] // closed-form oracle
+    fn dimple(rho: f64, d: f64, u: Option<f64>) -> (f64, f64) {
+        let q = (d * d - rho * rho).max(0.0).sqrt();
+        let phi = det::asin((rho / d).min(1.0));
+        // the whole dimple: (pi rho^2 d) less the solid of revolution under the torus arc
+        let whole = 2.0
+            * PI
+            * (d * rho * rho / 2.0 - rho / 2.0 * (rho * q + d * d * phi)
+                + (d * d * d - q * q * q) / 3.0);
+        let torus = |v: f64| 2.0 * PI * d * (rho * (v - PI / 2.0) - d * (1.0 - det::sin(v)));
+        match u {
+            Some(u) if u > q => {
+                // cut at z = u: the torus to v_f = pi - asin(u/d), the floor disc of radius r_f
+                let vf = PI - det::asin(u / d);
+                let rf = rho + d * det::cos(vf);
+                // the part of the dimple under u: r < rf at heights h(r)..u
+                // volume between the torus and z = u over r < rf: integral of 2 pi r (u - h(r))
+                // with h(r) = sqrt(d^2 - (rho - r)^2); as `whole` with d^2 - (rho-r)^2 bounds
+                let below = {
+                    // integral_0^rf 2 pi r sqrt(d^2 - (rho - r)^2) dr, t = rho - r
+                    let f = |t: f64| {
+                        // antiderivative of (rho - t) sqrt(d^2 - t^2) in t
+                        let w = (d * d - t * t).max(0.0).sqrt();
+                        rho * (t * w / 2.0 + d * d / 2.0 * det::asin((t / d).clamp(-1.0, 1.0)))
+                            + w * w * w / 3.0
+                    };
+                    let integral = 2.0 * PI * (f(rho) - f(rho - rf));
+                    PI * rf * rf * u - integral
+                };
+                (whole - below, torus(vf))
+            }
+            _ => (whole, torus(PI / 2.0 + phi)),
+        }
+    }
+
+    /// The plate `[-w/2, w/2]^2 x [0, t]` less the cylinder of radius `rho` on the z axis
+    /// from `z0` up past the top.
+    fn holed(w: f64, t: f64, rho: f64, z0: f64) -> Body {
+        let plate = make_box([-w / 2.0, -w / 2.0, 0.0], [w, w, t]).unwrap();
+        let drill = make_cylinder([0.0, 0.0, z0], rho, t - z0 + 5.0).unwrap();
+        crate::boolean::boolean(plate, drill, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Checks `b` (the outset) against `(v, a)` and its dimples: a valid manifold solid, its
+    /// torus faces of radii `(rho, d)` (`faces` of them), and a vertex on the z axis at each of
+    /// `apexes`.
+    fn assert_pinched(
+        b: &Body,
+        (v, a): (f64, f64),
+        rho: f64,
+        d: f64,
+        faces: usize,
+        apexes: &[f64],
+    ) {
+        let area = b.area(1e-10).unwrap();
+        assert!(rel(volume(b), v) < 1e-9, "V {} vs {v}", volume(b));
+        assert!(rel(area, a) < 1e-9, "A {area} vs {a}");
+        assert!(b.is_manifold_solid().unwrap());
+        assert!(b.check(crate::CheckLevel::All).unwrap().is_valid());
+        let brep = b.lock();
+        let tori = brep
+            .face_list()
+            .iter()
+            .filter(|&&f| {
+                brep.face(f).unwrap().surface.as_ref().is_some_and(|s| {
+                    matches!(s.kind(), SurfaceKind::Torus(t)
+                        if (t.major_radius() - rho).abs() < 1e-9
+                            && (t.minor_radius() - d).abs() < 1e-9)
+                })
+            })
+            .count();
+        assert_eq!(tori, faces, "torus faces");
+        for &z in apexes {
+            assert!(
+                brep.vertex_list().iter().any(|&x| {
+                    let p = vertex::point(&brep, x).unwrap();
+                    det::sqrt(p.x * p.x + p.y * p.y) < 1e-9 && (p.z - z).abs() < 1e-9
+                }),
+                "no apex at z {z}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form oracle
+    fn a_through_hole_grown_past_its_radius_fills_and_dimples_both_rims() {
+        all_fixes();
+        // spindle (d 4 > rho 3), horn (d = rho 3), and the horn at a wider scale
+        for (w, t, rho, d, want) in [
+            (20.0, 4.0, 3.0, 4.0, (8548.44724650172, 2430.166661073631)),
+            (20.0, 4.0, 3.0, 3.0, (6300.904006357122, 2070.4846720026976)),
+            (
+                60.0,
+                4.0,
+                20.0,
+                20.0,
+                (362114.3483693319, 29124.708959805027),
+            ),
+        ] {
+            let (v0, a0) = grown_box(w, w, t, d);
+            let (dv, ta) = dimple(rho, d, None);
+            let derived = (v0 - 2.0 * dv, a0 - 2.0 * PI * rho * rho + 2.0 * ta);
+            assert!(rel(derived.0, want.0) < 1e-12 && rel(derived.1, want.1) < 1e-12);
+            let x = holed(w, t, rho, -1.0);
+            offset_solid(&x, d, true).unwrap_or_else(|e| panic!("rho {rho} d {d}: {e}"));
+            let h = (d * d - rho * rho).sqrt();
+            assert_pinched(&x, want, rho, d, 2, &[t + h, -h]);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form oracle
+    fn a_blind_bore_and_a_recess_grown_past_their_radius() {
+        all_fixes();
+        let (rho, d) = (3.0f64, 4.0f64);
+        let h = (d * d - rho * rho).sqrt();
+        // a bore 8 deep in a block 10 high: its floor, raised to 4 below the top, is buried
+        let x = holed(20.0, 10.0, rho, 2.0);
+        let (v0, a0) = grown_box(20.0, 20.0, 10.0, d);
+        let (dv, ta) = dimple(rho, d, Some(d - 8.0));
+        let want = (v0 - dv, a0 - PI * rho * rho + ta);
+        assert!(rel(want.0, 13175.698418612252) < 1e-12 && rel(want.1, 3059.3310498558026) < 1e-12);
+        offset_solid(&x, d, true).unwrap();
+        assert_pinched(&x, want, rho, d, 1, &[10.0 + h]);
+        // a recess 1 deep in a plate 4 high: its floor, raised to 3 above the top, is above the
+        // apex (h* = sqrt 7): the floor's disc of radius 3 - sqrt 7 is kept
+        let x = holed(20.0, 4.0, rho, 3.0);
+        let (v0, a0) = grown_box(20.0, 20.0, 4.0, d);
+        let (dv, ta) = dimple(rho, d, Some(d - 1.0));
+        let rf = rho - (d * d - 9.0f64).sqrt();
+        let want = (v0 - dv, a0 - PI * rho * rho + ta + PI * rf * rf);
+        assert!(
+            rel(want.0, 8554.14919531404) < 1e-12 && rel(want.1, 2428.3825924296486) < 1e-12,
+            "{want:?}"
+        );
+        offset_solid(&x, d, true).unwrap();
+        assert_pinched(&x, want, rho, d, 1, &[]);
+    }
+
+    /// A through hole's rim with a 2 x 2 x 2 boss on the top 3.5 from the hole's axis, grown by
+    /// 4: the boss is within the distance of the dimple over the rim (its offset reaches into
+    /// it), so the dimple is not the space the rim leaves alone and the hole is not this event's.
+    /// Its tube folds: refused as the fold, naming the largest distance short of the hole's
+    /// radius, the body as it came in.
+    #[test]
+    fn a_boss_beside_a_pinched_rim_is_refused_as_the_fold() {
+        all_fixes();
+        let x = holed(20.0, 4.0, 3.0, -1.0);
+        let boss = make_box([3.5, -1.0, 4.0], [2.0, 2.0, 2.0]).unwrap();
+        let x = crate::boolean::boolean(x, boss, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let before = volume(&x);
+        let e = offset_solid(&x, 4.0, true).unwrap_err();
+        let Error::WallFolds {
+            largest: Some(largest),
+            ..
+        } = e
+        else {
+            panic!("{e:?}");
+        };
+        assert!(largest < 3.0 && largest > 3.0 - 1e-3, "largest {largest}");
+        assert!(rel(volume(&x), before) < 1e-12);
+    }
+
+    /// A plate with an elliptic hole (semi-axes 5 and 3) grown by 4: its rim is not a circle,
+    /// outside this event, and its offset stays refused.
+    #[test]
+    fn an_elliptic_rim_grown_past_its_curvature_stays_refused() {
+        all_fixes();
+        let s = core::f64::consts::FRAC_1_SQRT_2;
+        let (a, b) = (5.0, 3.0);
+        let pts = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, s),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, s),
+            (-1.0, 0.0, 1.0),
+            (-1.0, -1.0, s),
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, s),
+            (1.0, 0.0, 1.0),
+        ];
+        let ellipse = crate::sweep::Curve::Nurbs {
+            degree: 2,
+            points: pts
+                .iter()
+                .map(|&(x, y, w)| [a * x, b * y, -1.0, w])
+                .collect(),
+            knots: vec![
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ],
+        };
+        let drill = crate::sweep::extrude(
+            &[ellipse],
+            [0.0, 0.0, 1.0],
+            6.0,
+            0.0,
+            crate::sweep::DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let plate = make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 4.0]).unwrap();
+        let x = crate::boolean::boolean(plate, drill, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let before = volume(&x);
+        // refused as before (the tube's fold, under the executive's own status), the body as
+        // it came in
+        assert!(offset_solid(&x, 4.0, true).is_err());
+        assert!(rel(volume(&x), before) < 1e-12);
+    }
+}
+
 /// A body saved by SolidCraft for #20432, `b1` of `tests/data/issue_20432_<name>.bodies.json.gz`
 /// (the solid before the shell, as the app built it), with its record order.
 fn issue_20432_body(name: &str) -> (Body, Order) {
