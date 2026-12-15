@@ -223,10 +223,8 @@ pub fn chain_off_short_seam_pieces(
         if b.edge(found.edge).is_err() {
             continue;
         }
-        let split = match split_across(k, b, found.edge) {
-            Ok(Some(split)) => split,
-            Err(c) if c.is_cancelled() => return Err(c),
-            Ok(None) | Err(_) => continue,
+        let Some(split) = split_across(k, b, found.edge)? else {
+            continue;
         };
         let mut trial = b.clone_standing_for_self_keeping_definitions()?;
         let into = match join_across_seam(
@@ -1084,7 +1082,7 @@ fn seam_faces_at(
 /// surface's parameterisation: the chain is then blended across it as it is).
 ///
 /// # Errors
-/// A cancellation of reading the split; those of the topology walks and the tangent test.
+/// Those of reading the split ([`split_across`]), the topology walks and the tangent test.
 fn across_seam_split(
     k: &Kernel,
     b: &mut Brep,
@@ -1111,10 +1109,8 @@ fn across_seam_split(
         if !on_cones_or_spheres(b, x)? {
             continue;
         }
-        let split = match split_across(k, b, x) {
-            Ok(Some(split)) => split,
-            Err(c) if c.is_cancelled() => return Err(c),
-            Ok(None) | Err(_) => continue,
+        let Some(split) = split_across(k, b, x)? else {
+            continue;
         };
         if edge::is_closed(b, n)? {
             continue;
@@ -1226,7 +1222,7 @@ pub fn with_swept_walls<T>(f: impl FnOnce() -> T) -> T {
 /// is built on each.
 ///
 /// # Errors
-/// A cancellation of reading the split.
+/// A cancellation of [`split_of`]; those of [`swept_ruling_split`].
 fn split_across(k: &Kernel, b: &mut Brep, x: EdgeId) -> Result<Option<SeamSplit>> {
     if let Some(split) = split_of(k, b, x)? {
         return Ok(Some(split));
@@ -1234,11 +1230,7 @@ fn split_across(k: &Kernel, b: &mut Brep, x: EdgeId) -> Result<Option<SeamSplit>
     if !swept_walls() {
         return Ok(None);
     }
-    match swept_ruling_split(k, b, x) {
-        Err(c) if c.is_cancelled() => Err(c),
-        Ok(split) => Ok(split),
-        Err(_) => Ok(None),
-    }
+    swept_ruling_split(k, b, x)
 }
 
 /// Not upstream (solidcraft#20980): the seam splits beside chain edge `e` at its end `at`: for

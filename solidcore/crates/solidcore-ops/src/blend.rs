@@ -3108,7 +3108,7 @@ fn or_with_swept_walls<T>(
             | Error::OutOfFuel { .. }
             | Error::ChangedMeanwhile),
         ) => return Err(e),
-        Err(e) if !swept_walls() && beside_swept_walls(body, order, edges) => e,
+        Err(e) if !swept_walls() && beside_swept_walls(body, order, edges)? => e,
         made => return made,
     };
     match with_swept_walls(build) {
@@ -3120,8 +3120,12 @@ fn or_with_swept_walls<T>(
 
 /// Whether an edge at an end of one of `edges` splits a wall whose two faces each have their own
 /// part of the turn ([`swept_ruling_split`]). `false` where the question cannot be asked: asked
-/// only of a blend that has been refused, it decides whether that is built once more.
-fn beside_swept_walls(body: &Body, order: Option<&crate::Order>, edges: &[usize]) -> bool {
+/// only of a blend that has been refused, it decides whether that is built once more, and the
+/// refusal stands.
+///
+/// # Errors
+/// A cancellation, or the fuel run out.
+fn beside_swept_walls(body: &Body, order: Option<&crate::Order>, edges: &[usize]) -> Result<bool> {
     let run = |k: &mut Kernel, b: &mut Brep, list: &[EdgeId]| {
         let picked: Vec<EdgeId> = edges.iter().filter_map(|&i| list.get(i).copied()).collect();
         for &e in &picked {
@@ -3145,7 +3149,10 @@ fn beside_swept_walls(body: &Body, order: Option<&crate::Order>, edges: &[usize]
             run(k, b, &list)
         }),
     };
-    asked.unwrap_or(false)
+    match asked {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        asked => Ok(asked.unwrap_or(false)),
+    }
 }
 
 /// Whether `e` is the fillet executive's corner failure "Fillet Corner Error: Unable to Compute
@@ -5796,17 +5803,12 @@ fn splits_out_at(
     let mut walls: Vec<EdgeId> = free.iter().copied().filter(|_| swept_walls()).collect();
     walls.sort_unstable();
     for e in walls {
-        let split = match swept_ruling_split(k, &mut c, e) {
-            Ok(Some(split)) => split,
-            Err(err) if err.is_cancelled() => return Err(err),
-            Ok(None) | Err(_) => continue,
-        };
-        let mut joined = c.clone_standing_for_self_keeping_definitions()?;
-        match join_across_seam(k, &mut joined, e, split.faces, split.ends, &split.turned) {
-            Ok(_) => c = joined,
-            Err(err) if err.is_cancelled() => return Err(err),
-            // left to the removal below
-            Err(_) => {}
+        // a join before can have taken it out
+        if c.edge(e).is_err() {
+            continue;
+        }
+        if let Some(split) = swept_ruling_split(k, &mut c, e)? {
+            join_across_seam(k, &mut c, e, split.faces, split.ends, &split.turned)?;
         }
     }
     let keep_edges: Vec<EdgeId> = c
