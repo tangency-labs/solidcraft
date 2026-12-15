@@ -2958,7 +2958,9 @@ mod tests {
         assert!(handle("forms_check_cad").is_none());
     }
     #[test]
-    fn zoomed_viewport_points_tools_and_gizmo_stay_clipped_while_panel_and_visible_picks_work() {
+    fn the_card_takes_clicks_over_cage_points_drawn_under_it() {
+        // Form mode edits in the main view, as a sketch does: the view runs under the options
+        // card, and the card, drawn over it, keeps its clicks.
         let mut h = crate::scenario::Harness::new();
         h.app.run("form.prototype.create", json!({"primitive":"plane","size":4,"segments":[2,2,2],"levels":2})).unwrap();
         h.frames(3);
@@ -2967,111 +2969,22 @@ mod tests {
         h.app.cam.fov = 0.0;
         h.app.cam.distance = 8.0;
         h.app.cam.target = Vec3::ZERO;
-        live_cad::install_for_test(&mut h.app);
-        let descriptors = solidcraft_engine::forms_prototype::insertion_curves(&h.app.session, controls::tolerance(&h.app).unwrap(), &[]).unwrap();
-        curves::install_for_test(&mut h.app, Ok(descriptors));
-        h.frames(3);
-        let source = h.app.session.forms_prototype.as_ref().unwrap().inspect();
-        crate::test_support::click(&mut h, "forms_insert_points");
+        h.frames(2);
+        let pick = crate::scenario::handle_at("forms_pick_vertex").unwrap();
+        // Move the cage's centre under the card's Points button.
         let rect = h.app.viewport.rect.unwrap();
         let projection = crate::viewport::projection(&h.app, rect);
-        let (point, position) = h
-            .app
-            .session
-            .forms_prototype
-            .as_ref()
-            .unwrap()
-            .surface
-            .boundaries
-            .iter()
-            .map(|(edge, _)| {
-                let point = curves::get(&h.app, *edge).unwrap().at(0.37).unwrap();
-                (point, projection.to_screen(point).unwrap())
-            })
-            .max_by(|(_, a), (_, b)| a.x.total_cmp(&b.x))
-            .unwrap();
-        assert!(rect.shrink(10.0).contains(position));
-        let (_, _, marker) = curves::nearest(&h.app, &projection, position).unwrap();
-        assert!(point.dist(marker) < 0.01);
-        h.frame_with(crate::test_support::pointer(position, true));
-        h.frame_with(crate::test_support::pointer(position, false));
-        h.frames(3);
-        assert_eq!(tools::point_count_for_test(&h.app), 1);
-        // Pan the authored surface rather than fabricating an out-of-bounds paint shape.
-        // The placed Insert Point marker and source points now project over the panel.
-        let (right, _, _) = h.app.cam.basis();
-        let pixels = projection.to_screen(marker + right).unwrap().x - projection.to_screen(marker).unwrap().x;
-        h.app.cam.target += right * f64::from((position.x - (rect.right() + 35.0)) / pixels);
-        let panel_pick = crate::scenario::handle_at("forms_pick_vertex").unwrap();
-        assert!(panel_pick.x > rect.right());
-        h.frame_with(vec![egui::Event::PointerMoved(panel_pick)]);
+        let (origin, direction) = projection.ray(pick);
+        let under = origin + direction * (-origin.z / direction.z);
+        h.app.cam.target = h.app.cam.target - under;
         h.frames(2);
-        let projection = crate::viewport::projection(&h.app, rect);
-        let marker_screen = projection.to_screen(marker).unwrap();
-        assert!(marker_screen.x > rect.right() + 20.0);
-        let mut placed_marker = false;
-        let mut outside_point = false;
-        let mut crossing_mesh = false;
-        let mut panel_text = false;
-        for clipped in &h.shapes {
-            crate::test_support::each_shape(&clipped.shape, &mut |shape| {
-                let viewport_shape = match shape {
-                    egui::Shape::Circle(circle) => {
-                        let placed = circle.center.distance(marker_screen) < 0.1 && circle.radius == 5.0 && circle.fill == Tokens::get().accent;
-                        placed_marker |= placed;
-                        let outside = h.app.forms_prototype.projected.iter().any(|(_, _, p)| p.x > rect.right() && circle.center.distance(*p) < 0.1)
-                            && circle.radius >= 3.0;
-                        outside_point |= outside;
-                        placed || outside
-                    }
-                    egui::Shape::Mesh(mesh) => {
-                        let crossing = mesh.vertices.len() == 3
-                            && mesh.vertices.iter().all(|v| v.color == Tokens::get().body)
-                            && mesh.vertices.iter().any(|v| v.pos.x > rect.right())
-                            && mesh.vertices.iter().any(|v| v.pos.x < rect.right());
-                        crossing_mesh |= crossing;
-                        crossing
-                    }
-                    egui::Shape::Text(text) => {
-                        panel_text |= text.pos.x > rect.right() && clipped.clip_rect.contains(panel_pick);
-                        false
-                    }
-                    _ => false,
-                };
-                if viewport_shape {
-                    assert!(rect.contains_rect(clipped.clip_rect), "viewport paint leaked into the panel: {:?}", clipped.clip_rect);
-                }
-            });
-        }
-        assert!(placed_marker, "the placed marker must remain in the paint list while the pointer is over the panel");
-        assert!(outside_point && crossing_mesh && panel_text);
-        crate::test_support::click(&mut h, "forms_insert_points");
+        let projection = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        assert!(projection.to_screen(Vec3::ZERO).unwrap().distance(pick) < 2.0, "the cage's centre lies under the button");
+        assert!(rect.contains(pick), "the view runs under the card");
+        let source = h.app.session.forms_prototype.as_ref().unwrap().inspect();
         crate::test_support::click(&mut h, "forms_pick_vertex");
-        assert!(matches!(h.app.forms_prototype.pick, Pick::Vertex));
-        let (index, _, visible) = h.app.forms_prototype.projected.iter().copied().find(|(_, _, p)| rect.shrink(30.0).contains(*p)).unwrap();
-        h.frame_with(crate::test_support::pointer(visible, true));
-        h.frame_with(crate::test_support::pointer(visible, false));
-        h.frames(2);
-        assert_eq!(h.app.forms_prototype.elements, BTreeSet::from([Element::Vertex(index)]));
-        let border = egui::pos2(rect.right() - 3.0, rect.center().y);
-        let (origin, direction) = projection.ray(border);
-        let pivot = origin + direction * (-origin.z / direction.z);
-        h.app.forms_prototype.pivot = Some(pivot);
-        h.frame_with(vec![egui::Event::PointerMoved(panel_pick)]);
-        let center = projection.to_screen(pivot).unwrap();
-        let mut ball = false;
-        for clipped in &h.shapes {
-            crate::test_support::each_shape(&clipped.shape, &mut |shape| {
-                if let egui::Shape::Circle(circle) = shape
-                    && circle.center.distance(center) < 0.1
-                    && circle.radius == 6.0
-                {
-                    ball = true;
-                    assert!(rect.contains_rect(clipped.clip_rect));
-                }
-            });
-        }
-        assert!(ball, "the transform handle must still be painted at the custom pivot");
+        assert!(matches!(h.app.forms_prototype.pick, Pick::Vertex), "the card's button took the click");
+        assert!(h.app.forms_prototype.elements.is_empty(), "no cage point under the card was picked");
         assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().inspect(), source);
     }
     #[test]
