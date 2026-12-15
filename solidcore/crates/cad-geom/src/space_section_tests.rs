@@ -318,6 +318,13 @@ fn a_part_of_a_span_that_touches_itself_ends_where_it_does() {
         ("whole", given, 9.0),
         ("first half", given.part(0.0, 0.5), 4.5),
         ("whole, backwards", given.reversed(), 0.0),
+        // Its ends meet in the frame: only the way it runs tells which is which.
+        ("second half", given.part(0.5, 1.0), 9.0),
+        (
+            "second half, backwards",
+            given.part(0.5, 1.0).reversed(),
+            4.5,
+        ),
     ] {
         let got = span_part(&span, &given, &part).unwrap();
         assert!(
@@ -432,7 +439,7 @@ fn a_piece_across_two_spans_is_cut_at_their_joint() {
         start: FRAC_PI_2,
         sweep: PI,
     };
-    let parts = span_parts(&sources, &piece).unwrap();
+    let parts = span_parts(&sources, &piece, false).unwrap();
     assert_eq!(parts.len(), 2);
     let ends = |p: &PathSpan| (at(p, 0.0), at(p, 1.0));
     let (a0, a1) = ends(&parts[0]);
@@ -446,7 +453,7 @@ fn a_piece_across_two_spans_is_cut_at_their_joint() {
         "{b0:?} {b1:?}"
     );
     // Run the other way: the second span first.
-    let back = span_parts(&sources, &piece.reversed()).unwrap();
+    let back = span_parts(&sources, &piece.reversed(), false).unwrap();
     assert!(
         at(&back[0], 0.0).dist(Vec3::new(0.0, -5.0, 3.0)) < 1e-9,
         "{back:?}"
@@ -462,7 +469,41 @@ fn a_piece_across_two_spans_is_cut_at_their_joint() {
         start: FRAC_PI_2,
         sweep: PI,
     };
-    assert!(span_parts(&sources, &off).is_none());
+    assert!(span_parts(&sources, &off, false).is_none());
+
+    // Both halves, from three quarters of the way round, across the start, to a quarter: the
+    // second half first. In the loop's order it is not found; round the loop it is.
+    let across = Seg2::Arc {
+        center: Vec2::new(0.0, 0.0),
+        radius: 5.0,
+        start: -FRAC_PI_2,
+        sweep: PI,
+    };
+    assert!(span_parts(&sources, &across, false).is_none());
+    let round = span_parts(&sources, &across, true).unwrap();
+    assert_eq!(round.len(), 2);
+    assert!(
+        at(&round[0], 0.0).dist(Vec3::new(0.0, -5.0, 3.0)) < 1e-9,
+        "{round:?}"
+    );
+    assert!(
+        at(&round[0], 1.0).dist(Vec3::new(5.0, 0.0, 3.0)) < 1e-9,
+        "{round:?}"
+    );
+    assert!(
+        at(&round[1], 1.0).dist(Vec3::new(0.0, 5.0, 3.0)) < 1e-9,
+        "{round:?}"
+    );
+    // Round the loop the other way.
+    let back = span_parts(&sources, &across.reversed(), true).unwrap();
+    assert!(
+        at(&back[0], 0.0).dist(Vec3::new(0.0, 5.0, 3.0)) < 1e-9,
+        "{back:?}"
+    );
+    assert!(
+        at(&back[1], 1.0).dist(Vec3::new(0.0, -5.0, 3.0)) < 1e-9,
+        "{back:?}"
+    );
 
     let beziers = span_beziers(&parts[0]).unwrap();
     let first = beziers.first().unwrap().point(0.0).unwrap();
@@ -481,4 +522,32 @@ fn a_piece_across_two_spans_is_cut_at_their_joint() {
     let line = span_beziers(&line([0.0, 0.0, 0.0], [3.0, 4.0, 0.0])).unwrap();
     assert_eq!(line.len(), 1);
     assert_eq!(line[0].degree(), 1);
+}
+
+/// A part of no length on a full circle is refused, not read as the whole turn (its ends are
+/// equal, as the whole turn's are).
+#[test]
+fn a_part_of_no_length_on_a_closed_span_is_refused() {
+    let circle = PathSpan::Arc {
+        a: Vec3::new(5.0, 0.0, 0.0),
+        center: Vec3::new(0.0, 0.0, 0.0),
+        axis: Vec3::new(0.0, 0.0, 1.0),
+        angle: TAU,
+    };
+    let frame = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(1.0, 0.0, 0.0),
+        y: Vec3::new(0.0, 1.0, 0.0),
+    };
+    let given = span_in_frame(&circle, &frame).unwrap();
+    let dot = Seg2::Line {
+        a: Vec2::new(5.0, 0.0),
+        b: Vec2::new(5.0, 0.0),
+    };
+    assert!(span_part(&circle, &given, &dot).is_none());
+    let whole = span_part(&circle, &given, &given).unwrap();
+    assert!(
+        matches!(whole, PathSpan::Arc { angle, .. } if (angle - TAU).abs() < 1e-12),
+        "{whole:?}"
+    );
 }

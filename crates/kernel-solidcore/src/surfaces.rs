@@ -2298,9 +2298,11 @@ pub fn space_loft_section_closed(sec: &SpaceLoftSection) -> bool {
 }
 
 /// The places `ats` of a closed loop of `n` segments, distinct and each next to the one before,
-/// in the loop's order, round its seam when they run across it: `[5, 0, 1]` of six. `None` when
-/// they do not make one run.
-fn in_loop_order(ats: &[usize], n: usize) -> Option<Vec<usize>> {
+/// in the loop's order, round its seam when they run across it: `[5, 0, 1]` of six; and whether
+/// they are the whole loop (then where a piece across them sets off is the piece's to say, not
+/// theirs: [`cad_geom::space_section::span_parts`]' `round`). `None` when they do not make one
+/// run.
+fn in_loop_order(ats: &[usize], n: usize) -> Option<(Vec<usize>, bool)> {
     let mut sorted = ats.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
@@ -2309,13 +2311,14 @@ fn in_loop_order(ats: &[usize], n: usize) -> Option<Vec<usize>> {
     }
     let m = sorted.len();
     // The run starts after the one gap between neighbours (none: it starts at the first).
-    let gaps: Vec<usize> = (0..m).filter(|i| sorted.get((i + 1) % m).is_some_and(|next| *next != (sorted[*i] + 1) % n)).collect();
+    let gaps: Vec<usize> =
+        (0..m).filter(|i| sorted.get((i + 1) % m).zip(sorted.get(*i)).is_some_and(|(next, here)| *next != (here + 1) % n)).collect();
     let start = match gaps[..] {
         [] if m == n => 0,
         [g] => (g + 1) % m,
         _ => return None,
     };
-    Some((0..m).filter_map(|i| sorted.get((start + i) % m).copied()).collect())
+    Some(((0..m).filter_map(|i| sorted.get((start + i) % m).copied()).collect(), m == n))
 }
 
 /// A planar section of a loft through 3D sketch curves, checked: its frame orthonormal, 1…4096
@@ -2422,13 +2425,13 @@ fn closed_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool
                 // A piece the matcher laid across several spans (a seam turned against the
                 // other section's): each span's part of it, joined into one curve.
                 let ats: Vec<usize> = places.iter().map(|(_, at)| *at).collect();
-                let order = in_loop_order(&ats, f.segs.len()).ok_or_else(unpaired)?;
+                let (order, whole) = in_loop_order(&ats, f.segs.len()).ok_or_else(unpaired)?;
                 let sources = order
                     .iter()
                     .map(|at| f.spans.get(*at).copied().zip(f.segs.get(*at).copied()))
                     .collect::<Option<Vec<_>>>()
                     .ok_or_else(unpaired)?;
-                let parts = cad_geom::space_section::span_parts(&sources, s).ok_or_else(unpaired)?;
+                let parts = cad_geom::space_section::span_parts(&sources, s, whole).ok_or_else(unpaired)?;
                 let mut pieces: Vec<Vec<[f64; 4]>> = Vec::new();
                 for part in &parts {
                     let beziers = cad_geom::space_section::span_beziers(part).ok_or_else(unpaired)?;

@@ -4568,11 +4568,13 @@ mod tests {
         assert!((bb.max.z - 32.0).abs() < 0.5 && bb.min.z > -0.5, "{bb:?}");
 
         // After undo and redo, and reopened, the same.
-        let mixed = area(&s, "Mixed");
+        // Undo takes back the last loft, Reversed; redo makes it again.
+        let reversed = area(&s, "Reversed");
         run(&mut s, "edit.undo", json!({}));
-        assert!(s.world_state().unwrap().body("Mixed").is_none());
+        assert!(s.world_state().unwrap().body("Reversed").is_none());
+        assert!(s.world_state().unwrap().body("Mixed").is_some());
         run(&mut s, "edit.redo", json!({}));
-        assert_eq!(area(&s, "Mixed").to_bits(), mixed.to_bits());
+        assert_eq!(area(&s, "Reversed").to_bits(), reversed.to_bits());
         let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         for name in ["Quad", "Wound", "Seamed", "Square", "Cylinder", "Dee", "Mixed", "Split", "Aligned", "Shifted", "Reversed"] {
             assert_eq!(area(&cold, name).to_bits(), area(&s, name).to_bits(), "{name}");
