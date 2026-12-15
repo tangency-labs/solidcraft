@@ -144,6 +144,7 @@ impl GripSet for Placed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// A symbol whose insertion point is at (10, 20) on the sheet and whose box runs from there to
     /// (18, 22), kept at `scale` and `degrees`.
@@ -163,7 +164,7 @@ mod tests {
 
     /// `p` turned `degrees` anticlockwise about the insertion point (10, 20).
     fn turned(p: Vec2, degrees: f64) -> Vec2 {
-        let (sin, cos) = degrees.to_radians().sin_cos();
+        let (sin, cos) = degrees.to_radians().det_sin_cos();
         let d = p - Vec2::new(10.0, 20.0);
         Vec2::new(10.0 + d.x * cos - d.y * sin, 20.0 + d.x * sin + d.y * cos)
     }

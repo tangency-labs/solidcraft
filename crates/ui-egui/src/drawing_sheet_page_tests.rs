@@ -3428,7 +3428,7 @@ fn a_placed_symbols_scale_or_angle_that_is_no_number_is_refused_in_its_card() {
 
 /// Screen point `p` turned `degrees` anticlockwise on the paper about screen point `centre`.
 fn turned_on_screen(centre: [f32; 2], p: egui::Pos2, degrees: f32) -> [f32; 2] {
-    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (sin, cos) = degrees.to_radians().det_sin_cos();
     let (x, y) = (p.x - centre[0], p.y - centre[1]);
     // The screen's y runs down, the paper's up.
     [centre[0] + x * cos + y * sin, centre[1] - x * sin + y * cos]
