@@ -744,10 +744,12 @@ fn issue_30027_shell_one_round_a_hair_larger_than_the_wall() {
 fn issue_30027_shell_corpus_parts_with_a_round_a_hair_larger_than_the_wall() {
     let k = 1.0 - 0.25 * PI;
     // A 60 x 40 x 25 block with its four upright edges rounded r, open at the top, wall t.
-    let tray = |r: f64, t: f64| (2400.0 - (4.0 - PI) * r * r) * 25.0 - ((60.0 - 2.0 * t) * (40.0 - 2.0 * t) - (4.0 - PI) * (r - t) * (r - t)) * (25.0 - t);
+    let tray =
+        |r: f64, t: f64| (2400.0 - (4.0 - PI) * r * r) * 25.0 - ((60.0 - 2.0 * t) * (40.0 - 2.0 * t) - (4.0 - PI) * (r - t) * (r - t)) * (25.0 - t);
     // A cylinder (radius, height) with its bottom rim rounded rho: the ring the round takes off,
     // revolved, has area (1 - π/4)·rho² and moment rho³·(5/6 - π/4) from the side.
-    let cup = |radius: f64, h: f64, rho: f64| PI * radius * radius * h - 2.0 * PI * (radius * k * rho * rho - rho * rho * rho * (5.0 / 6.0 - 0.25 * PI));
+    let cup =
+        |radius: f64, h: f64, rho: f64| PI * radius * radius * h - 2.0 * PI * (radius * k * rho * rho - rho * rho * rho * (5.0 / 6.0 - 0.25 * PI));
     // A frustum (r0 at z = 0, r1 at z = h) with its top rim rounded rho.
     let frustum = |r0: f64, r1: f64, h: f64, rho: f64| {
         let theta = ((r0 - r1) / h).det_atan();
@@ -768,12 +770,14 @@ fn issue_30027_shell_corpus_parts_with_a_round_a_hair_larger_than_the_wall() {
     // A 60 x 40 x 25 block, uprights rounded 8, the top loop rho, open at the bottom, wall t.
     let crown = |rho: f64, t: f64| {
         let outer = (2400.0 - (4.0 - PI) * 64.0) * 25.0 - loop_round(60.0, 40.0, 8.0, rho);
-        let inner = ((60.0 - 2.0 * t) * (40.0 - 2.0 * t) - (4.0 - PI) * (8.0 - t) * (8.0 - t)) * (25.0 - t) - loop_round(60.0 - 2.0 * t, 40.0 - 2.0 * t, 8.0 - t, rho - t);
+        let inner = ((60.0 - 2.0 * t) * (40.0 - 2.0 * t) - (4.0 - PI) * (8.0 - t) * (8.0 - t)) * (25.0 - t)
+            - loop_round(60.0 - 2.0 * t, 40.0 - 2.0 * t, 8.0 - t, rho - t);
         outer - inner
     };
     let (r0, r1, hc, tc) = (30.0_f64, 21.0_f64, 40.0_f64, 2.0_f64);
     let theta = ((r0 - r1) / hc).det_atan();
-    let cone_cap = |d: f64| frustum(r0, r1, hc, tc + d) - frustum(r0 - tc / theta.det_cos(), r1 - tc * (1.0 - theta.det_sin()) / theta.det_cos(), hc - tc, d);
+    let cone_cap =
+        |d: f64| frustum(r0, r1, hc, tc + d) - frustum(r0 - tc / theta.det_cos(), r1 - tc * (1.0 - theta.det_sin()) / theta.det_cos(), hc - tc, d);
     // The corpus's exact volumes at d = 2e-5.
     assert!((tray(3.00002, 3.0) - 75.0 * PI - 19179.2363228153996663335).abs() < 1e-8);
     assert!((cup(20.0, 30.0, 3.00002) - cup(17.0, 27.0, 2e-5) - 12950.6843444391235072344).abs() < 1e-8);
@@ -807,5 +811,11 @@ fn issue_30027_shell_corpus_parts_with_a_round_a_hair_larger_than_the_wall() {
         let rounded = fillet(&crown_uprights, &crown_tops, 3.0 + d);
         shell_30027(&format!("crown d={d:e}"), rounded, Vec3::new(30.0, 20.0, 0.0), 3.0, crown(3.0 + d, 3.0), &mut failures);
     }
-    assert!(failures.is_empty(), "#30027 corpus parts, {} of {} refused or wrong:\n{}", failures.len(), 4 * INSIDE_ROUNDS_30027.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "#30027 corpus parts, {} of {} refused or wrong:\n{}",
+        failures.len(),
+        4 * INSIDE_ROUNDS_30027.len(),
+        failures.join("\n")
+    );
 }
