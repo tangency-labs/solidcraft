@@ -195,6 +195,9 @@ pub fn strip(
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
         // A plain mouse wheel scrolls the strip sideways too (#3356).
         ui.style_mut().always_scroll_the_only_direction = true;
+        // egui uses bar_width for the hit target even before hover. Keep it below the buttons.
+        let scroll_style = &mut ui.spacing_mut().scroll;
+        scroll_style.bar_width = scroll_style.floating_width;
         let area = egui::ScrollArea::horizontal().id_salt(scroll).auto_shrink([false, false]);
         area.show(ui, |ui| out = lay_out(ui, *bar, bar_rect, contents));
     });
@@ -272,6 +275,14 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
     // dragged steps show the closed hand.
     if let Some(active) = &drag {
         ui.ctx().set_cursor_icon(if matches!(active, Drag::Marker) { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::Grabbing });
+    }
+    // A drag held near an end of the strip scrolls it that way, faster the nearer the end
+    // (#28536).
+    if drag.is_some()
+        && let Some(pp) = pointer
+        && rect.y_range().contains(pp.y)
+    {
+        crate::held_drag_scroll(ui, pp, false);
     }
     // At the marker's slot, which side of the marker the pointer is on: before it, a dropped
     // step stays in the model; after it, the step is rolled back.

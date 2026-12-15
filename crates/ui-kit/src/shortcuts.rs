@@ -190,6 +190,13 @@ pub fn chord_label(key: &str) -> String {
     chord_label_for_platform(key, cfg!(target_os = "macos"))
 }
 
+/// Whether the key `key` reaches the app when `in_browser` says it runs in a browser. F11 toggles
+/// the browser's own fullscreen and the page leaves it to the browser (#26128), so the app must not
+/// offer it as a shortcut there; the desktop keeps it.
+pub fn key_reaches_the_app(key: &str, in_browser: bool) -> bool {
+    !in_browser || key != "F11"
+}
+
 pub fn chord_label_for_platform(key: &str, mac: bool) -> String {
     let both = key.starts_with("Ctrl+Cmd+");
     key.split('+')

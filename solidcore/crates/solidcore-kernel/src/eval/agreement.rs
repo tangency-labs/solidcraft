@@ -241,6 +241,61 @@ const PCURVE_POINTS: [&str; 3] = [
 /// # Errors
 /// The first record that disagrees, and how.
 pub fn check(brep: &View<'_>) -> Result<()> {
+    walk(brep, &mut within)
+}
+
+/// The largest distance [`check`] measures between two points of the record that should
+/// coincide (an edge's curve and its vertex, a pcurve lifted onto its surface and its edge's
+/// curve, a vertex loop's vertex and its surface), and where: how far the record's geometry
+/// strays from its topology, whatever tolerances it declares. `Ok(None)` for a record with no
+/// such point (no edges and no vertex loops).
+///
+/// The same samples as [`check`]; a gap past its tolerance is measured, not refused. A non-finite
+/// gap is the largest.
+///
+/// # Errors
+/// What [`check`] refuses other than a gap: a point that cannot be evaluated, a pcurve on
+/// another period, a loop that encloses nothing or runs the wrong way.
+pub fn largest_gap(brep: &View<'_>) -> Result<Option<Gap>> {
+    let mut largest: Option<Gap> = None;
+    walk(brep, &mut |record, what, gap, tolerance| {
+        // A NaN gap (a point that came out not a number) outranks every number.
+        let larger = match &largest {
+            None => true,
+            Some(g) => !g.gap.is_nan() && (gap.is_nan() || gap > g.gap),
+        };
+        if larger {
+            largest = Some(Gap {
+                record,
+                what,
+                gap,
+                tolerance,
+            });
+        }
+        Ok(())
+    })?;
+    Ok(largest)
+}
+
+/// A distance [`largest_gap`] measured: between which points, how far, against which tolerance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gap {
+    /// Where.
+    pub record: Record,
+    /// What should coincide.
+    pub what: &'static str,
+    /// How far apart, in mm.
+    pub gap: f64,
+    /// The tolerance the record holds it to, in mm.
+    pub tolerance: f64,
+}
+
+/// [`check`], each measured distance handed to `on_gap` (where, what, the distance, the
+/// tolerance) instead of held to its tolerance.
+fn walk(
+    brep: &View<'_>,
+    on_gap: &mut dyn FnMut(Record, &'static str, f64, f64) -> Result<()>,
+) -> Result<()> {
     // Each edge's curve at its interval's start, middle and end, shared by all its uses.
     let mut points = Vec::new();
     for (i, e) in brep.edges.iter().enumerate() {
@@ -264,7 +319,7 @@ pub fn check(brep: &View<'_>) -> Result<()> {
                 .and_then(|&v| brep.vertices.get(v as usize))
                 .ok_or_else(|| unevaluable(at, "edge vertices"))?;
             let q = if end == 0 { p[0] } else { p[2] };
-            within(at, what, q.dist(v3(v.point)), v.tolerance + e.tolerance)?;
+            on_gap(at, what, q.dist(v3(v.point)), v.tolerance + e.tolerance)?;
         }
         points.push(p);
     }
@@ -291,7 +346,7 @@ pub fn check(brep: &View<'_>) -> Result<()> {
                         .project(p, None, f64::INFINITY)
                         .and_then(|q| surface.point(q));
                     let gap = on.map_or(f64::INFINITY, |s| s.dist(p));
-                    within(at, "vertex lies off its face's surface", gap, v.tolerance)?;
+                    on_gap(at, "vertex lies off its face's surface", gap, v.tolerance)?;
                 }
                 Loop::Edges(edges) => {
                     // Where each use starts and ends in (u, v), in the loop's direction.
@@ -322,7 +377,7 @@ pub fn check(brep: &View<'_>) -> Result<()> {
                             else {
                                 return Err(unevaluable(at, "pcurve sample"));
                             };
-                            within(at, what, s.dist(*c), e.tolerance)?;
+                            on_gap(at, what, s.dist(*c), e.tolerance)?;
                             *slot = q;
                         }
                         ends.push(if u.forward {

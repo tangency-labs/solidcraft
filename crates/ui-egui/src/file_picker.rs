@@ -10,6 +10,40 @@ use serde_json::{Value, json};
 
 use crate::SolveApp;
 
+/// One group of the host's Open dialog: the label it shows for the group, and the extensions it
+/// offers (`*` for any file). A group with an empty label is the dialog's own first group, named
+/// after its extensions (the type the command reads).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OpenFilter {
+    pub label: String,
+    pub extensions: Vec<String>,
+}
+
+impl OpenFilter {
+    /// The group a command of `extensions` asks for: no label of its own, as its type names it.
+    pub(crate) fn unnamed(extensions: &[&str]) -> Self {
+        OpenFilter { label: String::new(), extensions: extensions.iter().map(|e| e.to_string()).collect() }
+    }
+
+    /// The group `label` asks for: the files a person picks by what they are, not by their type's
+    /// extensions.
+    pub(crate) fn named(label: &str, extensions: &[&str]) -> Self {
+        OpenFilter { label: label.to_string(), extensions: extensions.iter().map(|e| e.to_string()).collect() }
+    }
+
+    /// Every extension the groups offer, in order, each once: what a host whose dialog has one list
+    /// of types rather than a filter per kind of file offers (the browser).
+    pub fn every(filters: &[OpenFilter]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for extension in filters.iter().flat_map(|filter| filter.extensions.iter()) {
+            if !out.contains(extension) {
+                out.push(extension.clone());
+            }
+        }
+        out
+    }
+}
+
 /// A host picker answer: a selected path, or `None` when cancelled.
 pub type FilePickerFuture = Pin<Box<dyn Future<Output = Option<String>>>>;
 /// A host picker answer for several files: the selected paths, none when cancelled.
@@ -31,7 +65,7 @@ impl Wake for Repaint {
 }
 
 // AppKit can return nil when constructing a native panel. The Objective-C
-// binding panics in that case; treat just this known failure as cancellation.
+// binding panics in that case; turn just this known failure into a recoverable dialog error.
 fn guard_picker<T>(f: impl FnOnce() -> T) -> Result<T, ()> {
     #[cfg(any(target_os = "macos", test))]
     {
@@ -63,21 +97,50 @@ impl SolveApp {
         self.file_picker.is_some()
             || self.saving.is_some()
             || self.disk_prompt
+            || self.insert_design_options.is_some()
             || (crate::documents::saving_to_close(self) && crate::save_job::host_pending(self, self.session.uid))
     }
 
     pub(crate) fn pick_open(&mut self, complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
-        self.pick_open_for(&[], complete);
+        self.pick_open_filters(&[], complete);
     }
 
     /// Open a file of this type: the picker offers these extensions first (#1801).
     pub(crate) fn pick_open_for(&mut self, extensions: &[&str], complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
+        let filters: Vec<OpenFilter> = (!extensions.is_empty()).then(|| OpenFilter::unnamed(extensions)).into_iter().collect();
+        self.pick_open_filters(&filters, complete);
+    }
+
+    /// Open a file, with the picker's groups named: the dialog opens on the first group, and the
+    /// host adds the kinds of file every Open offers after them (Insert PCB picks a board by what
+    /// it is, not by its files' extensions).
+    pub(crate) fn pick_open_filters(&mut self, filters: &[OpenFilter], complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
         if self.file_picker_busy() {
             return;
         }
         // The dialog offers the files installed importer plugins read too.
         solidcraft_engine::io::formats::set_plugin_open_filters(solidcraft_engine::plugin::open_filters(&self.session));
-        self.begin_picker(|services| services.pick_open.as_ref().map(|pick| pick(extensions)), Box::new(complete));
+        self.begin_picker(|services| services.pick_open.as_ref().map(|pick| pick(filters)), Box::new(complete));
+    }
+
+    /// Open one or more files of this type. A host with [`crate::Services::pick_open_many`] shows
+    /// a dialog that allows several files. Without one, the ordinary open dialog answers one path.
+    pub(crate) fn pick_open_many_for(&mut self, extensions: &[&str], complete: impl FnOnce(&mut SolveApp, Vec<String>) + 'static) {
+        let filters: Vec<OpenFilter> = (!extensions.is_empty()).then(|| OpenFilter::unnamed(extensions)).into_iter().collect();
+        if self.services.pick_open_many.is_none() {
+            self.pick_open_for(extensions, move |app, path| complete(app, path.into_iter().collect()));
+            return;
+        }
+        if self.file_picker_busy() {
+            return;
+        }
+        solidcraft_engine::io::formats::set_plugin_open_filters(solidcraft_engine::plugin::open_filters(&self.session));
+        let future = guard_picker(|| self.services.pick_open_many.as_ref().map(|pick| pick(&filters)));
+        match future {
+            Ok(Some(future)) => self.begin_guarded_picker(Ok(future), complete),
+            Ok(None) => complete(self, Vec::new()),
+            Err(()) => self.begin_guarded_picker::<Vec<String>>(Err(()), complete),
+        }
     }
 
     /// Ask for one file of a kind (`label`, `extensions`), with the host's dialog for it, or the
@@ -91,7 +154,7 @@ impl SolveApp {
         self.begin_picker(
             |services| match services.pick_file.as_ref() {
                 Some(pick) => Some(pick(label, extensions)),
-                None => services.pick_open.as_ref().map(|pick| pick(extensions)),
+                None => services.pick_open.as_ref().map(|pick| pick(&[OpenFilter::named(label, extensions)])),
             },
             Box::new(complete),
         );
@@ -105,11 +168,11 @@ impl SolveApp {
     }
 
     /// Ask for a program (a slicer). Without a host dialog, the answer is a cancel.
-    pub(crate) fn pick_program(&mut self, complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
+    pub(crate) fn pick_program(&mut self, title: &str, complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
         if self.file_picker_busy() {
             return;
         }
-        self.begin_picker(|services| services.pick_program.as_ref().map(|pick| pick()), Box::new(complete));
+        self.begin_picker(|services| services.pick_program.as_ref().map(|pick| pick(title)), Box::new(complete));
     }
 
     /// Ask for files, several at once (the agent chat's files): the types `extensions` names listed
@@ -122,8 +185,8 @@ impl SolveApp {
         }
         match self.services.pick_files.as_ref() {
             Some(pick) => {
-                let future = pick(label, extensions);
-                self.begin_file_task(future, complete);
+                let future = guard_picker(|| pick(label, extensions));
+                self.begin_guarded_picker(future, complete);
             }
             None => self.pick_file(label, extensions, move |app, path| complete(app, path.into_iter().collect())),
         }
@@ -138,8 +201,8 @@ impl SolveApp {
         }
         match self.services.pick_folders.as_ref() {
             Some(pick) => {
-                let future = pick();
-                self.begin_file_task(future, complete);
+                let future = guard_picker(pick);
+                self.begin_guarded_picker(future, complete);
             }
             None => self.pick_folder("", move |app, path| complete(app, path.into_iter().collect())),
         }
@@ -154,8 +217,8 @@ impl SolveApp {
         }
         match self.services.pick_files_or_folders.as_ref() {
             Some(pick) => {
-                let future = pick();
-                self.begin_file_task(future, complete);
+                let future = guard_picker(pick);
+                self.begin_guarded_picker(future, complete);
             }
             None => complete(self, Vec::new()),
         }
@@ -173,15 +236,25 @@ impl SolveApp {
     }
 
     fn begin_picker(&mut self, open: impl FnOnce(&crate::Services) -> Option<FilePickerFuture>, complete: Completion) {
-        let mut future = match guard_picker(|| open(&self.services)) {
-            Ok(Some(future)) => future,
-            Ok(None) => {
-                complete(self, None);
-                return;
-            }
+        match guard_picker(|| open(&self.services)) {
+            Ok(Some(future)) => self.begin_guarded_picker(Ok(future), complete),
+            Ok(None) => complete(self, None),
+            Err(()) => self.begin_guarded_picker::<Option<String>>(Err(()), complete),
+        }
+    }
+
+    // Panel creation can happen either in the service call or on the first poll.
+    // All single and batch pickers must cross both boundaries.
+    fn begin_guarded_picker<T: Default + 'static>(
+        &mut self,
+        future: Result<Pin<Box<dyn Future<Output = T>>>, ()>,
+        complete: impl FnOnce(&mut SolveApp, T) + 'static,
+    ) {
+        let mut future = match future {
+            Ok(future) => future,
             Err(()) => {
-                complete(self, None);
-                self.set_status(tr!(self, "file.picker_unavailable").to_string(), true);
+                self.picker_unavailable();
+                complete(self, T::default());
                 return;
             }
         };
@@ -193,10 +266,27 @@ impl SolveApp {
         self.begin_file_task(future, move |app, result| match result {
             Ok(path) => complete(app, path),
             Err(()) => {
-                complete(app, None);
-                app.set_status(tr!(app, "file.picker_unavailable").to_string(), true);
+                app.picker_unavailable();
+                complete(app, T::default());
             }
         });
+    }
+
+    fn picker_unavailable(&mut self) {
+        let mut message = tr!(self, "file.picker_unavailable").to_string();
+        if self.session.is_dirty() {
+            if let Some(autosave) = self.autosave.as_mut() {
+                let dir = autosave.dir.display().to_string();
+                let result = autosave.save(&self.session);
+                message = match result {
+                    Ok(_) => format!("{message} {}", tr!(self, "file.picker_recovery_saved", path = &dir)),
+                    Err(error) => format!("{message} {} {error}", tr!(self, "file.picker_recovery_failed")),
+                };
+            } else {
+                message = format!("{message} {}", tr!(self, "file.picker_recovery_failed"));
+            }
+        }
+        self.set_status(message, true);
     }
 
     /// Keep the existing picker/input lock while asynchronous file work runs.
@@ -358,6 +448,101 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_native_panels_write_recovery_before_completion() {
+        // Nine host services, with both eager and lazy AppKit construction.
+        for kind in 0..9 {
+            for during_poll in [false, true] {
+                let mut h = crate::scenario::Harness::new();
+                h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+                let before = h.app.session.doc.to_json();
+                let dir = h.dir.join("panel-recovery");
+                crate::recovery_ui::start(&mut h.app, &dir, std::time::Duration::ZERO);
+                let fail = move || {
+                    if !during_poll {
+                        panic!("unexpected NULL returned from +[NSOpenPanel openPanel]");
+                    }
+                };
+                let single = move || -> FilePickerFuture {
+                    fail();
+                    Box::pin(async { panic!("unexpected NULL returned from +[NSSavePanel savePanel]") })
+                };
+                let batch = move || -> FilesPickerFuture {
+                    fail();
+                    Box::pin(async { panic!("unexpected NULL returned from +[NSOpenPanel openPanel]") })
+                };
+                let completed = Rc::new(Cell::new(false));
+                let done = completed.clone();
+                let check = move |app: &mut SolveApp| {
+                    // Recovery must already be durable when cancellation is delivered.
+                    let autosave = app.autosave.as_ref().unwrap();
+                    let saver = autosave.active.as_ref().unwrap();
+                    let (doc, _) = solidcraft_engine::recovery::load(&autosave.dir, &saver.id).unwrap();
+                    assert_eq!(doc.to_json(), app.session.doc.to_json());
+                    assert!(app.status.as_ref().is_some_and(|(message, _, error)| *error && message.contains(&autosave.dir.display().to_string())));
+                    done.set(true);
+                };
+                let one = move |app: &mut SolveApp, path: Option<String>| {
+                    assert!(path.is_none());
+                    check(app);
+                };
+                let done = completed.clone();
+                let many = move |app: &mut SolveApp, paths: Vec<String>| {
+                    assert!(paths.is_empty());
+                    let autosave = app.autosave.as_ref().unwrap();
+                    let saver = autosave.active.as_ref().unwrap();
+                    let (doc, _) = solidcraft_engine::recovery::load(&autosave.dir, &saver.id).unwrap();
+                    assert_eq!(doc.to_json(), app.session.doc.to_json());
+                    assert!(app.status.as_ref().is_some_and(|(message, _, error)| *error && message.contains(&autosave.dir.display().to_string())));
+                    done.set(true);
+                };
+                match kind {
+                    0 => {
+                        h.app.services.pick_save = Some(Box::new(move |_, _| single()));
+                        h.app.pick_save("part.sc", &["sc"], one);
+                    }
+                    1 => {
+                        h.app.services.pick_open = Some(Box::new(move |_| single()));
+                        h.app.pick_open(one);
+                    }
+                    2 => {
+                        h.app.services.pick_file = Some(Box::new(move |_, _| single()));
+                        h.app.pick_file("Files", &[], one);
+                    }
+                    3 => {
+                        h.app.services.pick_folder = Some(Box::new(move |_| single()));
+                        h.app.pick_folder("", one);
+                    }
+                    4 => {
+                        h.app.services.pick_program = Some(Box::new(move |_| single()));
+                        h.app.pick_program("Program", one);
+                    }
+                    5 => {
+                        h.app.services.pick_open_many = Some(Box::new(move |_| batch()));
+                        h.app.pick_open_many_for(&[], many);
+                    }
+                    6 => {
+                        h.app.services.pick_files = Some(Box::new(move |_, _| batch()));
+                        h.app.pick_files("Files", &[], many);
+                    }
+                    7 => {
+                        h.app.services.pick_folders = Some(Box::new(batch));
+                        h.app.pick_folders(many);
+                    }
+                    _ => {
+                        h.app.services.pick_files_or_folders = Some(Box::new(batch));
+                        h.app.pick_files_or_folders(many);
+                    }
+                }
+                tick(&mut h.app, &h.ctx);
+                assert!(completed.get());
+                assert!(!h.app.file_picker_busy());
+                assert!(h.app.session.is_dirty());
+                assert_eq!(h.app.session.doc.to_json(), before);
+            }
+        }
+    }
+
+    #[test]
     fn unavailable_native_save_panel_keeps_unsaved_design() {
         for during_poll in [false, true] {
             let mut h = crate::scenario::Harness::new();
@@ -392,6 +577,28 @@ mod tests {
         finish(&mut h.app, &answer, Some(path.to_string_lossy().into_owned()));
         assert!(path.is_file() && !h.app.session.is_dirty());
         assert_eq!(h.app.session.path.as_deref(), path.to_str());
+    }
+
+    /// Export DXF and SVG of a sketch from the window say what the flat file leaves out.
+    #[test]
+    fn a_sketch_export_shows_what_it_leaves_out() {
+        for (command, name) in [("sketch.export_dxf", "mixed.dxf"), ("sketch.export_svg", "mixed.svg")] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("sketch.create3d", json!({})).unwrap();
+            h.app.run("sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 5]]})).unwrap();
+            h.app.run("sketch.line", json!({"points": [[0, 0], [40, 10]]})).unwrap();
+            let sketch = h.app.session.active_sketch.unwrap();
+            let answer = picker(&mut h.app, true);
+            let path = h.dir.join(name);
+            h.app.pick_save_command(name, &[], command, json!({"sketch": sketch}));
+            finish(&mut h.app, &answer, Some(path.to_string_lossy().into_owned()));
+            assert!(path.is_file(), "{command}");
+            assert!(
+                h.app.status.as_ref().is_some_and(|(text, _, error)| text.contains("leaves out the sketch's 1 3D curve") && !error),
+                "{command}: {:?}",
+                h.app.status
+            );
+        }
     }
 
     /// The sheet-metal Output buttons must ask where to save, not discard the headless
@@ -562,8 +769,8 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         let asked: Rc<RefCell<Vec<Vec<String>>>> = Rc::default();
         let log = asked.clone();
-        h.app.services.pick_open = Some(Box::new(move |extensions| {
-            log.borrow_mut().push(extensions.iter().map(|e| e.to_string()).collect());
+        h.app.services.pick_open = Some(Box::new(move |filters: &[OpenFilter]| {
+            log.borrow_mut().push(filters.first().map(|filter| filter.extensions.clone()).unwrap_or_default());
             Box::pin(std::future::ready(None))
         }));
         h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
@@ -631,8 +838,8 @@ mod tests {
         h.app.home.open = false;
         let asked: Rc<RefCell<Vec<Vec<String>>>> = Rc::default();
         let log = asked.clone();
-        h.app.services.pick_open = Some(Box::new(move |types: &[&str]| {
-            log.borrow_mut().push(types.iter().map(|t| t.to_string()).collect());
+        h.app.services.pick_open = Some(Box::new(move |filters: &[OpenFilter]| {
+            log.borrow_mut().push(filters.first().map(|filter| filter.extensions.clone()).unwrap_or_default());
             Box::pin(std::future::ready(None))
         }));
         crate::params_dialog::open(&mut h.app);
@@ -792,6 +999,17 @@ mod tests {
             assert!(h.app.tool.is_none());
             assert!(!placement_hint_painted(&mut h, hint));
         }
+    }
+
+    #[test]
+    fn a_many_picker_returns_every_chosen_file() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.services.pick_open_many = Some(Box::new(|_| Box::pin(std::future::ready(vec!["a.stl".into(), "b.stl".into()]))));
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let slot = got.clone();
+        app.pick_open_many_for(&["stl"], move |_, paths| *slot.borrow_mut() = paths);
+        tick(&mut app, &crate::fonts::test_context());
+        assert_eq!(got.borrow().as_slice(), ["a.stl", "b.stl"]);
     }
 
     #[test]

@@ -5,6 +5,11 @@ use super::*;
 
 pub(crate) struct CatalogueLayoutStore<'a>(pub(crate) &'a mut dyn commands::LayoutCatalogue);
 
+/// The refusal of a panel command while a saved layout waits to be restored. It names the one
+/// command that ends the wait (#32618).
+const RESTORE_PENDING: &str =
+    "the saved panel layout could not be restored yet, so panels cannot be changed; run Reset Layout to go back to the default layout";
+
 impl PanelLayoutStore for CatalogueLayoutStore<'_> {
     fn remembered_key(&self, workspace: &WorkspaceId) -> Option<&[u8]> {
         self.0.state().remembered(workspace).map(commands::StoredEnvelope::bytes)
@@ -144,6 +149,12 @@ impl AppPanelRuntime {
             .ok_or_else(|| error(Rule::Availability, "shared panel host unavailable"))?
             .contextual_action(&self.runtime, action)
             .map(|_| ())
+    }
+
+    /// The design `document_id` closed: its panel content is released (#25366).
+    pub(crate) fn release_document(&mut self, document_id: &str) -> PanelResult<()> {
+        let document = DocumentId::new(document_id.to_string())?;
+        self.with_adapters(|runtime, _native, services| runtime.release_document(&document, services.local))
     }
 
     pub fn last_error(&self) -> Option<&PanelError> {
@@ -335,8 +346,11 @@ impl AppPanelRuntime {
         catalogue.remember(&envelope, None, registry)?;
         self.restore_preference_catalogue(session, catalogue.state().clone(), envelope)?;
         if let Some(state) = &mut self.preferences {
-            let original = record.value();
-            state.rejected = record.rejected.or(Some(original));
+            // The record that waited is not kept beside the reset layouts (#32618): the next
+            // start would read it there, restore it over whatever was saved since, and wait
+            // again where it still cannot be placed. Its named layouts and other workspaces are
+            // in the catalogue above; only the arrangement the reset replaces is let go.
+            state.rejected = record.rejected;
             state.legacy = record.legacy;
             state.unread = record.unread;
             state.pending = None;
@@ -455,7 +469,7 @@ impl AppPanelRuntime {
         }
         let command = commands::parse_command(id, params)?;
         if !matches!(id, "panel.list" | "layout.get" | "layout.reset") && self.preferences.as_ref().is_some_and(|state| state.pending.is_some()) {
-            return Err(error(Rule::Availability, "saved panel layout restoration is pending; reset explicitly to recover"));
+            return Err(error(Rule::Availability, RESTORE_PENDING));
         }
         self.reconcile(session)?;
         if !matches!(&command, commands::PanelCommand::HeaderAction(_)) {
@@ -476,7 +490,7 @@ impl AppPanelRuntime {
     }
     pub fn command_batch(&mut self, session: &Session, steps: &[serde_json::Value]) -> PanelResult<serde_json::Value> {
         if self.preferences.as_ref().is_some_and(|state| state.pending.is_some()) {
-            return Err(error(Rule::Availability, "saved panel layout restoration is pending"));
+            return Err(error(Rule::Availability, RESTORE_PENDING));
         }
         if let Some(host) = &mut self.host {
             host.cancel_gesture();
@@ -543,7 +557,7 @@ impl AppPanelRuntime {
     }
     pub fn dispatch(&mut self, session: &Session, action: LayoutAction) -> PanelResult<LayoutReply> {
         if action != LayoutAction::Inspect && self.preferences.as_ref().is_some_and(|state| state.pending.is_some()) {
-            return Err(error(Rule::Availability, "saved panel layout restoration is pending"));
+            return Err(error(Rule::Availability, RESTORE_PENDING));
         }
         if let Some(host) = &mut self.host {
             host.cancel_gesture();
@@ -584,6 +598,10 @@ impl AppPanelRuntime {
             self.desktop = Some(desktop);
         }
         Ok(())
+    }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn desktop_adapter(&self) -> Option<super::DesktopNativeAdapter> {
+        self.desktop.clone()
     }
 
     /// `drawn`: the windows that drew the open menu (#19364).
@@ -1535,6 +1553,17 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn show_desktop_windows(app: &mut crate::SolveApp, ctx: &egui::Context) {
+    if super::production::document_stale(app)
+        && let Err(reason) = super::production::refresh_production(app)
+        && let Some(integration) = &mut app.panel_runtime
+    {
+        integration.last_error = Some(reason);
+    }
+    if let Err(reason) = super::plugin::refresh_document_if_stale(app)
+        && let Some(integration) = &mut app.panel_runtime
+    {
+        integration.last_error = Some(reason);
+    }
     let Some(mut integration) = app.panel_runtime.take() else { return };
     let enabled = !crate::ui_kit::Container::modal_input_blocked(ctx);
     let mut drawn = Vec::new();
@@ -1773,14 +1802,20 @@ impl crate::SolveApp {
         let force_opaque = self.services.reduce_transparency.as_ref().and_then(|read| read(true)) == Some(true);
         let direction = crate::i18n::panel_direction(&self.preferences.language);
         let shortcuts = crate::keymap::panel_shortcuts(self);
+        let axis_home = crate::viewport::axis_home(self, ui.ctx(), render_domain, &chrome);
         if visible {
             self.shell.cards = cards;
             self.shell.status_bar = status_bar;
         }
-        // Home can open a document after the services tick. Bind the restored panel
-        // visibility to that document before the host delivers its lifecycle events.
+        // Home can open a document, or the app bar can switch tabs, after the
+        // services tick. Refresh the document snapshots before the host reconciles
+        // so docked and popped-out panels stay available on the switch frame.
         let restoring = self.panel_runtime.as_ref().and_then(|runtime| runtime.preferences.as_ref()).is_some_and(|prefs| prefs.pending.is_some());
-        let refresh = if restoring { super::production::refresh_production(self) } else { Ok(()) };
+        let refresh = if restoring || super::production::document_stale(self) {
+            super::production::refresh_production(self).and_then(|()| super::plugin::refresh_document_if_stale(self))
+        } else {
+            super::plugin::refresh_document_if_stale(self)
+        };
         match &mut self.panel_runtime {
             Some(integration) => {
                 let result = (|| {
@@ -1790,6 +1825,7 @@ impl crate::SolveApp {
                     if let Some(host) = &mut integration.host {
                         host.note_egui_context(ui.ctx(), force_opaque);
                         host.set_gap(gap)?;
+                        host.set_keep_clear(axis_home.map(|home| home.0), axis_home.map(|home| home.1));
                     }
                     integration.prepare_host_in_domain(&self.session, logical_rect(render_domain), logical_rect(placement), &chrome)
                 })();
@@ -1849,6 +1885,7 @@ impl crate::SolveApp {
         self.shell.browser = None;
         self.shell.history = None;
         self.shell.workspace_panels.clear();
+        crate::review_pins::register(self);
         self.publish_tab_accent(ui.ctx());
         crate::browser::publish_row_prefs(self, ui.ctx());
         let prepared = self.prepare_workspace_panels(ui, render_domain, true);
@@ -1908,6 +1945,7 @@ impl crate::SolveApp {
             crate::drawing_workspace::chrome(self, ui, render_domain);
         }
         crate::drawing_workspace::show_add_sheet(self, ui.ctx());
+        crate::drawing_workspace::tool_card(self, ui.ctx());
         if self.panel_runtime.as_ref().is_some_and(|integration| integration.production.is_some()) && !self.preferences.agent_chat_popped {
             crate::agent_chat::finish_shared(self, ui.ctx());
         }
@@ -1933,7 +1971,7 @@ impl AppPanelRuntime {
                     .find(|declared| declared.id == *panel)
                     .ok_or_else(|| error(Rule::MissingTarget, "workspace places an undeclared panel"))?;
                 let instance = self.plugins.ensure_registered(&mut self.runtime, &workspace.plugin.id, declared)?;
-                placed.push((crate::plugin_workspaces::zone(*dock), instance, declared.initially_visible));
+                placed.push((crate::plugin_workspaces::zone(*dock), instance, declared.initially_visible, declared.default_height.is_some()));
             }
         }
         if registered {
@@ -1957,10 +1995,12 @@ impl AppPanelRuntime {
         }
         layout.sections.retain(|section| !section.tabs.is_empty());
         layout.columns.retain(|column| layout.sections.iter().any(|section| section.column.as_ref() == Some(&column.id)));
-        for (zone, instance, shown) in placed {
+        for (zone, instance, shown, declared_height) in placed {
             let kind = PanelKind::new(&instance.0)?;
             let spec = registry.get(&kind)?;
             let size = spec.default_size;
+            // A side column shares its height out evenly; a panel that declares its height asks for it.
+            let preferred_extent = (zone.side() && declared_height).then_some(size.height);
             let section = SectionId::new(&instance.0)?;
             let location = SectionLocation::Dock { zone };
             let dock_key = format!("{}.{zone:?}", workspace.spec.id);
@@ -1992,7 +2032,9 @@ impl AppPanelRuntime {
                     column_index,
                     column_width: column.as_ref().map(|_| size.width),
                     weight: 1.0,
-                    preferred_extent: None,
+                    // A panel declared hidden claims its height when the plugin opens it; a remembered
+                    // extent here would block that claim.
+                    preferred_extent: preferred_extent.filter(|_| shown),
                     extent_priority: 0,
                 },
             });
@@ -2008,7 +2050,7 @@ impl AppPanelRuntime {
                 collapsed: false,
                 column,
                 weight: 1.0,
-                preferred_extent: None,
+                preferred_extent,
                 extent_priority: 0,
             });
         }

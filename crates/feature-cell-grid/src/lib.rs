@@ -58,6 +58,8 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing range tests, kept as written
 
+use cad_geom::det::DetMath;
+
 mod exact;
 mod free;
 mod gap;
@@ -612,7 +614,7 @@ fn flatten_conic(a: Vec2, apex: Vec2, b: Vec2, w: f64, tol: f64) -> Option<Vec<V
         let h = if d.x * d.x + d.y * d.y < f64::MIN_POSITIVE / f64::EPSILON {
             // The chord's squared length is too small to be a normal number, so `to_segment`'s
             // division is not within the bound of (c): the nearer end's distance stands in.
-            ((p1 - p0).x).hypot((p1 - p0).y).min(((p1 - p2).x).hypot((p1 - p2).y))
+            ((p1 - p0).x).det_hypot((p1 - p0).y).min(((p1 - p2).x).det_hypot((p1 - p2).y))
         } else {
             exact::to_segment(p1, p0, p2)
         };
@@ -641,7 +643,6 @@ fn flatten_conic(a: Vec2, apex: Vec2, b: Vec2, w: f64, tol: f64) -> Option<Vec<V
     Some(out)
 }
 pub mod api;
-pub mod backend;
 pub mod data;
 pub mod ops;
 pub mod route;

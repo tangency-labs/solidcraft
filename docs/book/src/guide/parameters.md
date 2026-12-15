@@ -3,7 +3,8 @@
 Every dimension and feature input is a **model parameter** (`d1`, `d2`, …). **User parameters**
 are ones you add yourself, with a unit, an expression and an optional comment. Change them in
 **Change Parameters** (`parameters.change`). The timeline rebuilds from the first feature that
-uses them.
+uses them. Rest the pointer on a parameter's name to read its comment, even while the table is too
+narrow to show it.
 
 When creating or editing a sketch dimension, its value editor shows its model parameter
 name (`d1`, `d2`, …). Double-click another dimension to edit it: the current value is applied,
@@ -55,7 +56,8 @@ you type, in any case. It also finds a name by the starts of its words, in order
 `toofla` and `outdia` all find `tooth_outward_flange_diameter`. Underscores, hyphens and
 camelCase (`boltHoleDepth`) separate the words. Autocomplete offers parameters the same way.
 
-Press **Enter** in the new parameter's name, expression or comment field to add it.
+Press **Enter** in the new parameter's name, expression or comment field to add it. While the table is too narrow
+for its Unit and Comment columns, both fields sit below the new row.
 Valid entries return focus to the name field for the next parameter; invalid entries remain
 editable. In expression fields, type a parameter or dimension name for autocomplete,
 or press **Ctrl+Space** to open suggestions, including in an empty field.
@@ -92,6 +94,16 @@ parameter names keep their spelling, so a unit such as `mm` is typed in ASCII le
 another kind), is an error, not a silent conversion. Cycles are reported with their path
 (`a → b → a`), renaming a parameter updates every expression, dimension and feature input that
 uses it, and a parameter in use can't be deleted (the error lists its users).
+
+A text parameter (unit `text`) holds a text, such as a part number. When its expression names a
+parameter and also has a text in quotes or a `number()` in it, the text parameter is built from
+that expression and follows it. With a count `k` of 5, `"STRIP-" + k` reads `STRIP-5`, and so does
+`'STRIP-' + number(k, 0)`. This is the language a sketch text's words use: `+` joins quoted texts
+and parameters, and `number(value, decimals)` shows a number without its unit. `number()` takes
+an expression too, so `'STRIP-' + number(if(gt(k, 9), k, 0), 0)` works. The Parameters list shows
+the expression and the text it reads now, a rename follows into the expression, and a parameter
+it reads can't be deleted. Any other text, a bare name such as `k` included, stays the text as
+typed. To keep a text that looks like an expression, put quotes round all of it (`'"A" + k'`).
 
 Masses, volumes and areas have units too: `50 g`, `0.5 kg`, `1 lb`, `500 ml`, `2 cm³`, `1 m³`,
 `3 mm²`, `1.5 m²` (`cm^3` works as well as `cm³`). A parameter can be a mass, a volume or an
@@ -134,7 +146,18 @@ preserves its physical size; an existing millimetre expression can still show `m
 an unchanged field cannot reinterpret it. Computed sizes and tolerances keep their full
 precision when written back into editable fields, independently of display precision.
 
-Parameters export to and import from CSV or JSON (`parameters.export`, `parameters.import`).
+By default, `parameters.export` writes user parameters to CSV or JSON for `parameters.import`.
+For a report that also includes sketch dimensions, named driven dimensions and feature inputs,
+call `parameters.export` with `{"include_model": true}`. Add `"format": "json"` for JSON.
+Each row then includes its `source` (`user`, `sketch`, `driven` or `feature`), its `owner` (the
+sketch or feature name) and its `input` label where applicable. The value uses the row's unit.
+A driven dimension shows `(driven)` as its expression and gives its measured value.
+
+Use this report for inspection. For import, use the default export or keep only rows whose
+`source` is `user`. `parameters.import` ignores the `source` column and processes every row.
+A matching feature parameter name can change an existing input, and a read-only driven dimension
+can cause the entire import to fail.
+
 In a CSV, a value that a spreadsheet would run as a formula is written with a `'` before it, so the
 spreadsheet shows it as text. That is a value that starts with `=`, `+`, `-` or `@`, their full-width
 forms, a tab or a line break, after any spaces and `'`; a plain number such as `-5` is left as it is.
@@ -165,7 +188,10 @@ expressions, patterns, texts and equation curves of the sketch can't use its own
 dimensions.
 
 While a dimension's value is typed, clicking a named driven dimension inserts its name, as it
-does for a driving one.
+does for a driving one. Clicking a driven dimension that has no name yet, in the sketch you are
+editing, asks for a name first, suggesting one from the sketch and what the dimension measures
+(`sketch1_length`, for example). Press Enter or OK to give the dimension that name and insert
+it, or Esc to go back to the value without it.
 
 ## Checking a design across a parameter's range
 

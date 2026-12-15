@@ -5,6 +5,62 @@ use egui::Ui;
 use solidcraft_ui_registry as registry;
 
 #[test]
+fn text_pair_stacks_named_endpoints_and_keeps_keyboard_focus_across_resize() {
+    registry::isolated(|| {
+        let ctx = context();
+        let mut start = String::new();
+        let mut end = String::new();
+        let names = std::cell::Cell::new(["Segment 2 start", "Segment 2 end"]);
+        let mut draw = |width: f32, events| {
+            let mut bounds = egui::Rect::NOTHING;
+            let output = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                scope(ui, |ui| {
+                    ui.set_width(width);
+                    bounds = ui.max_rect();
+                    text_pair(ui, "Range", [&mut start, &mut end], ["From", "To"], names.get(), ["0", "1"]);
+                })
+            });
+            let rects = names.get().map(|name| registry::rect_of(&format!("dialog:widget:{name}")).unwrap());
+            for rect in rects {
+                assert!(rect.is_positive() && bounds.contains_rect(rect), "{rect:?} outside {bounds:?}");
+            }
+            (rects, output)
+        };
+        let (wide, _) = draw(198.0, vec![]);
+        assert_eq!(wide[0].top(), wide[1].top());
+        assert!(wide[0].right() < wide[1].left());
+        draw(198.0, pointer(wide[0].center(), true));
+        draw(198.0, pointer(wide[0].center(), false));
+        let first = ctx.memory(|m| m.focused()).unwrap();
+        names.set(["Segment 1 start", "Segment 1 end"]);
+        let (compact, output) = draw(180.0, vec![egui::Event::Text("0.25".into())]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(first));
+        assert!(compact[0].bottom() <= compact[1].top());
+        assert_eq!(compact[0].left(), compact[1].left());
+        for caption in ["From", "To"] {
+            let mut shown = false;
+            for clipped in &output.shapes {
+                each_shape(&clipped.shape, &mut |shape| {
+                    if let egui::Shape::Text(t) = shape
+                        && t.galley.text() == solidcraft_ui_text::tr_label(caption)
+                    {
+                        shown |= clipped.clip_rect.contains_rect(t.galley.rect.translate(t.pos.to_vec2()));
+                    }
+                });
+            }
+            assert!(shown, "missing visible endpoint caption {caption}");
+        }
+        draw(180.0, pointer(compact[1].center(), true));
+        draw(180.0, pointer(compact[1].center(), false));
+        let second = ctx.memory(|m| m.focused()).unwrap();
+        assert_ne!(first, second);
+        draw(198.0, vec![egui::Event::Text("0.75".into())]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(second));
+        assert_eq!((start.as_str(), end.as_str()), ("0.25", "0.75"));
+    });
+}
+
+#[test]
 fn table_cell_borders_are_single_inside_rings_for_hover_focus_and_errors() {
     for dark in [false, true] {
         let t = solidcraft_theme::Tokens::themed(dark, solidcraft_theme::ColorVision::default());
@@ -2067,6 +2123,31 @@ fn bounded_dropdown_focus_announces_full_selected_source_with_a_nonempty_accessi
 }
 
 #[test]
+fn a_sign_typed_into_a_track_field_counts_from_the_value_the_edit_began_with() {
+    // Typed a key at a time, as a person types: the field reads its text at each key and on Enter.
+    for (typed, expected) in [("+30", 37.0), ("-2", 5.0), ("0-5", -5.0), ("12", 12.0), ("+1.5+1", 9.5)] {
+        let ctx = context();
+        let value = std::cell::Cell::new(7.0);
+        let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let mut draw = |ui: &mut Ui| {
+            let mut v = value.get();
+            rect.set(super::track_number(ui, &mut v, 0.1, 2).rect);
+            value.set(v);
+        };
+        frame(&ctx, vec![], &mut draw);
+        // A click (no drag) focuses the field with its text selected, so typing replaces it.
+        frame(&ctx, pointer(rect.get().center(), true), &mut draw);
+        frame(&ctx, pointer(rect.get().center(), false), &mut draw);
+        for c in typed.chars() {
+            frame(&ctx, vec![egui::Event::Text(c.to_string())], &mut draw);
+        }
+        frame(&ctx, key(egui::Key::Enter), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        assert_eq!(value.get(), expected, "{typed}");
+    }
+}
+
+#[test]
 fn a_track_number_adds_up_and_a_sign_adds_to_the_value_now() {
     let typed = super::relative_number;
     assert_eq!(typed("1200", 5.0), Some(1200.0));
@@ -2076,6 +2157,37 @@ fn a_track_number_adds_up_and_a_sign_adds_to_the_value_now() {
     assert_eq!(typed("0-5", 100.0), Some(-5.0));
     assert_eq!(typed("1e-3+1", 0.0), Some(1.001));
     assert_eq!(typed("abc", 1.0), None);
+    // A fraction or mixed number is one term: its space is not dropped ("11/2" would be 5.5).
+    assert_eq!(typed("1 1/2", 7.0), Some(1.5));
+    assert_eq!(typed("3/4", 7.0), Some(0.75));
+    assert_eq!(typed("+1 1/2", 1.0), Some(2.5));
+    assert_eq!(typed("- 1/2", 1.0), Some(0.5));
+    assert_eq!(typed("1 1/2 + 1/4", 0.0), Some(1.75));
+    assert_eq!(typed("2 -1 1/2", 0.0), Some(0.5));
+    assert_eq!(typed("1 000", 0.0), Some(1000.0));
+    assert_eq!(typed("1 1 1/2", 0.0), None);
+}
+
+#[test]
+fn a_mixed_number_typed_into_a_track_field_is_stored_as_its_value() {
+    for (typed, expected) in [("1 1/2", 1.5), ("3/4", 0.75), ("1 000", 1000.0)] {
+        let ctx = context();
+        let value = std::cell::Cell::new(7.0);
+        let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let mut draw = |ui: &mut Ui| {
+            let mut v = value.get();
+            rect.set(super::track_number(ui, &mut v, 0.1, 2).rect);
+            value.set(v);
+        };
+        frame(&ctx, vec![], &mut draw);
+        // A click (no drag) focuses the field with its text selected, so typing replaces it.
+        frame(&ctx, pointer(rect.get().center(), true), &mut draw);
+        frame(&ctx, pointer(rect.get().center(), false), &mut draw);
+        frame(&ctx, vec![egui::Event::Text(typed.into())], &mut draw);
+        frame(&ctx, key(egui::Key::Enter), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        assert_eq!(value.get(), expected, "{typed}");
+    }
 }
 
 #[test]
@@ -2126,6 +2238,23 @@ fn dropdown_marks_response_changed_only_when_selection_changes() {
         frame(&ctx, vec![], &mut draw);
         assert!(!changed.get(), "{variant}: subsequent idle frame clears changed");
     }
+}
+
+#[test]
+fn a_typed_fraction_or_mixed_number_is_its_value() {
+    use super::parse_number;
+    assert_eq!(parse_number("3/4"), Some(0.75));
+    assert_eq!(parse_number(" 3 / 4 "), None, "a fraction is written together");
+    assert_eq!(parse_number("1 1/2"), Some(1.5));
+    assert_eq!(parse_number("-1 1/2"), Some(-1.5));
+    assert_eq!(parse_number("\u{2212}3/8"), Some(-0.375));
+    assert_eq!(parse_number("0,5/2"), Some(0.25), "a decimal comma still works in a part");
+    for bad in ["3/0", "3/", "/4", "1/2/3", "1 1 1/2", "1/2 1", "1 -1/2", "a/b"] {
+        assert_eq!(parse_number(bad), None, "{bad}");
+    }
+    // Plain numbers are as before.
+    assert_eq!(parse_number("1 000"), Some(1000.0));
+    assert_eq!(parse_number("2,5"), Some(2.5));
 }
 
 /// Lengths shown in a design unit as SolidCraft shows them: `scale` units per millimetre,
@@ -2257,4 +2386,68 @@ fn an_arrow_key_step_back_to_the_shown_text_is_kept() {
     let add = |ui: &mut Ui, value: &mut f64| fraction_field(ui, value);
     let (stepped, changed) = edit_number(0.123456789, add, "dialog:fraction:Value", &["<up>", "<down>"]);
     assert!((stepped - 0.12).abs() < 1e-12 && changed, "{stepped}");
+}
+
+/// The number pad edits a value as typing would: a key replaces the selection, Delete takes the
+/// selection or the character before the caret, Clear empties it, and offsets are characters.
+#[test]
+fn number_pad_keys_edit_at_the_caret_like_typing() {
+    let key = |text: &str, sel, k| apply_pad_key(text, sel, k);
+    // The whole value selected, as the dimension box opens: a digit replaces it.
+    assert_eq!(key("25", (0, 2), PadKey::Insert("7")), Some(("7".into(), 1)));
+    assert_eq!(key("10", (2, 2), PadKey::Insert(" mm")), Some(("10 mm".into(), 5)));
+    assert_eq!(key("2*", (2, 0), PadKey::Insert("3")), Some(("3".into(), 1)), "either order");
+    assert_eq!(key("12", (1, 1), PadKey::Backspace), Some(("2".into(), 0)));
+    assert_eq!(key("12", (0, 0), PadKey::Backspace), Some(("12".into(), 0)), "nothing before the caret");
+    assert_eq!(key("123", (0, 2), PadKey::Backspace), Some(("3".into(), 0)));
+    assert_eq!(key("45°", (3, 3), PadKey::Backspace), Some(("45".into(), 2)), "characters, not bytes");
+    assert_eq!(key("5", (9, 9), PadKey::Insert("0")), Some(("50".into(), 2)), "a stale caret stays in the text");
+    assert_eq!(key("12 mm", (1, 1), PadKey::Clear), Some((String::new(), 0)));
+    for k in [PadKey::Enter, PadKey::Cancel, PadKey::Keyboard] {
+        assert_eq!(key("1", (1, 1), k), None);
+    }
+}
+
+/// The pad's keys are big enough for a fingertip at the dimension box's width, and a tap on one
+/// reports its key.
+#[test]
+fn number_pad_keys_are_finger_sized_and_report_their_key() {
+    let ctx = context();
+    let frame = |events: Vec<egui::Event>| {
+        let mut out = (None, egui::Rect::NOTHING);
+        let _ = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+            ui.set_max_width(212.0);
+            out = number_pad(ui);
+        });
+        out
+    };
+    let pad = frame(vec![]).1;
+    assert!(pad.width() >= 200.0 && pad.height() >= 7.0 * 44.0, "{pad:?}");
+    // "8" is the second key of the top row.
+    let eight = pad.min + egui::vec2(pad.width() * 3.0 / 8.0, 22.0);
+    let _ = frame(pointer(eight, true));
+    assert_eq!(frame(pointer(eight, false)).0, Some(PadKey::Insert("8")));
+}
+
+/// A value box holding the keyboard is a value field the number pad can type into; a plain text
+/// cell holding it is not.
+#[test]
+fn a_focused_value_field_is_known_and_a_text_cell_is_not() {
+    let ctx = context();
+    let (value_id, text_id) = (egui::Id::unique("pad_value_box"), egui::Id::unique("pad_text_cell"));
+    let focused = |id: egui::Id| {
+        ctx.memory_mut(|m| m.request_focus(id));
+        let (mut value, mut text) = ("10".to_owned(), "Bracket".to_owned());
+        let mut seen = None;
+        for _ in 0..2 {
+            let _ = raw_frame(&ctx, egui::RawInput::default(), |ui| {
+                canvas_value_field(ui, value_id, &mut value, false, "");
+                cell_editor(ui, text_id, &mut text, "", false);
+                seen = focused_value_field(ui.ctx());
+            });
+        }
+        seen
+    };
+    assert_eq!(focused(value_id), Some(value_id));
+    assert_eq!(focused(text_id), None);
 }

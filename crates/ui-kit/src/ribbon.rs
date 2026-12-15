@@ -110,6 +110,10 @@ pub const ICON_GROUP_HEIGHT: f32 = 62.0;
 pub const BUTTON_GAP: f32 = 3.0;
 pub const BUTTON_MIN_WIDTH: f32 = 54.0;
 pub const BUTTON_MAX_WIDTH: f32 = 76.0;
+/// How wide a button may grow for a one-word label wider than [`BUTTON_MAX_WIDTH`]
+/// ("Interference", "Perpendicular", German "Schnittansicht"), so the word shows whole instead of
+/// cut with an ellipsis (#9083). A label that can wrap still wraps at [`BUTTON_MAX_WIDTH`].
+pub const BUTTON_WORD_MAX_WIDTH: f32 = 100.0;
 pub const BUTTON_LABEL_PADDING: f32 = 10.0;
 /// Where a button's label starts below the button's top edge, under its icon.
 pub const BUTTON_LABEL_TOP: f32 = 32.0;
@@ -160,7 +164,7 @@ fn shrink(panels: &[PanelSize], room: f32) -> Option<Vec<Plan>> {
     }
     // 1. Narrow together in one-pixel steps, keeping each button's measured width until it
     // reaches its minimum. The gallery's minimum equals its full width.
-    for reduction in 1..=((BUTTON_MAX_WIDTH - BUTTON_MIN_WIDTH) as usize) {
+    for reduction in 1..=((BUTTON_WORD_MAX_WIDTH - BUTTON_MIN_WIDTH) as usize) {
         for (plan, panel) in plans.iter_mut().zip(panels) {
             for (width, button) in plan.widths.iter_mut().zip(&panel.buttons) {
                 *width = (button.width - reduction as f32).max(button.min_width);
@@ -200,6 +204,33 @@ pub fn gallery_columns(labels: bool, cells: usize) -> usize {
 
 /// Rows of the small-icon ribbon's galleries under labelled buttons, filled column by column.
 pub const SMALL_ICON_ROWS: usize = 3;
+
+/// How far (points) the pointer must move from where a ribbon button was pressed before the press
+/// drags the button. A press released on its button nearer than this runs it however long it was
+/// held: egui takes a press held a moment, or moved a few points, for a drag and reports no click,
+/// which lost slow or slightly moving clicks.
+pub const REORDER_START: f32 = 10.0;
+
+/// Whether the press on `resp` ran it: egui's click, or a press egui took for a drag that was
+/// released on it before it moved [`REORDER_START`]. Call it every frame the button is drawn: it
+/// keeps how far each press has moved.
+pub fn pressed(resp: &egui::Response) -> bool {
+    let key = resp.id.with("ribbon_press_travel");
+    if resp.dragged() {
+        let travel = resp.total_drag_delta().map_or(0.0, egui::Vec2::length);
+        let far = resp.ctx.data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0).max(travel);
+        resp.ctx.data_mut(|d| d.insert_temp(key, far));
+    }
+    if resp.clicked() {
+        return true;
+    }
+    if resp.drag_stopped() {
+        let far = resp.ctx.data_mut(|d| d.remove_temp::<f32>(key)).unwrap_or(f32::INFINITY);
+        let over = resp.ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| resp.interact_rect.contains(p));
+        return far < REORDER_START && over;
+    }
+    false
+}
 
 /// The width of a gallery of `cells` cells. The standard ribbon's has two rows of at least three
 /// with labels (one row of at least six without); `small_icons` galleries are three rows high
@@ -245,22 +276,45 @@ pub fn button_lines(painter: &egui::Painter, label: &str, width: f32) -> Vec<Str
     // so a shortened line loses characters on the left, where the ellipsis then goes.
     let rtl = solidcraft_ui_text::bidi::has_rtl(label);
     for line in &mut lines {
-        if label_width(painter, line) > width {
-            while !line.is_empty() {
-                if rtl {
-                    line.remove(0);
-                } else {
-                    line.pop();
-                }
-                let shortened = if rtl { format!("…{}", line.trim_start()) } else { format!("{}…", line.trim_end()) };
-                if label_width(painter, &shortened) <= width {
-                    break;
-                }
-            }
-            *line = if rtl { format!("…{}", line.trim_start()) } else { format!("{}…", line.trim_end()) };
-        }
+        *line = shortened(line, width, rtl, |text| label_width(painter, text));
     }
     lines
+}
+
+/// `line` as it fits in `width` by `measure`: whole, or cut at Unicode character boundaries with
+/// an ellipsis where the cut is (on the left of a right-to-left line, which comes in display
+/// order).
+fn shortened(line: &str, width: f32, rtl: bool, measure: impl Fn(&str) -> f32) -> String {
+    if measure(line) <= width {
+        return line.to_owned();
+    }
+    let mut line = line.to_owned();
+    let cut = |line: &str| if rtl { format!("…{}", line.trim_start()) } else { format!("{}…", line.trim_end()) };
+    while !line.is_empty() {
+        if rtl {
+            line.remove(0);
+        } else {
+            line.pop();
+        }
+        if measure(&cut(&line)) <= width {
+            break;
+        }
+    }
+    cut(&line)
+}
+
+/// The room a group's name keeps beside it for its drop-down arrow.
+const SECTION_ARROW_ROOM: f32 = 12.0;
+
+/// A group's name as it is drawn in a label row `room` wide: whole when it fits beside its arrow
+/// (the exit group has none), otherwise shortened with an ellipsis, so it never runs past the
+/// group's edges (#31460). Measured in the semibold face the name takes when hovered or open, so
+/// hovering never changes where it is cut.
+pub fn section_label(painter: &egui::Painter, label: &str, room: f32, arrow: bool) -> String {
+    let font = crate::type_face::semibold(solidcraft_theme::Tokens::get().font_caption);
+    let room = (room - if arrow { SECTION_ARROW_ROOM } else { 0.0 }).max(0.0);
+    let measure = |text: &str| painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x;
+    shortened(label, room, solidcraft_ui_text::bidi::has_rtl(label), measure)
 }
 
 pub fn label_width(painter: &egui::Painter, text: &str) -> f32 {
@@ -275,10 +329,18 @@ pub fn label_width(painter: &egui::Painter, text: &str) -> f32 {
     painter.layout_job(job).size().x
 }
 
+/// A button's width for `label`: its lines wrapped at [`BUTTON_MAX_WIDTH`], or up to
+/// [`BUTTON_WORD_MAX_WIDTH`] for a single word that has nowhere to wrap.
 pub fn button_width(painter: &egui::Painter, label: &str) -> f32 {
     let widest =
         label_lines(painter, label, BUTTON_MAX_WIDTH - BUTTON_LABEL_PADDING).iter().map(|line| label_width(painter, line)).fold(0.0_f32, f32::max);
-    (widest + BUTTON_LABEL_PADDING).clamp(BUTTON_MIN_WIDTH, BUTTON_MAX_WIDTH)
+    (widest + BUTTON_LABEL_PADDING).clamp(BUTTON_MIN_WIDTH, button_max_width(label))
+}
+
+/// The widest a button for `label` may be: [`BUTTON_WORD_MAX_WIDTH`] for one word (no space,
+/// slash or line break to wrap at), otherwise [`BUTTON_MAX_WIDTH`].
+pub fn button_max_width(label: &str) -> f32 {
+    if label.trim().chars().any(|c| c.is_whitespace() || c == '/') { BUTTON_MAX_WIDTH } else { BUTTON_WORD_MAX_WIDTH }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -652,6 +714,14 @@ fn handle(prefix: &str, key: &str) -> String {
     format!("{prefix}{key}")
 }
 
+/// The side of a button's icon: the room around it, so the icon reads at a glance (#22061). 28
+/// points above a label, where the icon, centred 16 points down, ends where a two-line label
+/// (raised to fit the button, [`label_top`]) starts, and 32 points in an icon-only button, which
+/// fits its 36 points of height. The exit button takes the same room as the others.
+pub fn button_icon_side(labels: bool) -> f32 {
+    if labels { 28.0 } else { 32.0 }
+}
+
 /// Draws the groups in `rect`, fitting them to its width. Overflow groups are shared menu
 /// definitions; `more_items` may provide entries in place of each group's default commands.
 pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut(usize) -> Option<Vec<crate::Item>>) -> Out {
@@ -801,7 +871,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                 paint_reveal(&painter, whole, &accent, r.strength, true);
                 solidcraft_ui_registry::publish_rect(h.reveal, whole);
             }
-            let side = if exit { 30.0 } else { 26.0 };
+            let side = button_icon_side(labels);
             let icon_rect =
                 Rect::from_center_size(pos2(br.center().x, whole.top() + if labels { 16.0 } else { button_height / 2.0 }), vec2(side, side));
             crate::tint::button(&painter, whole, t.radius_sm, t.toolbar, b.enabled);
@@ -809,7 +879,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
             if !b.app_paints {
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled() && b.enabled, b.name));
             }
-            if resp.clicked() && b.enabled {
+            if pressed(&resp) && b.enabled {
                 out.actions.push(Action::Run { id: b.run.to_string(), rect: whole, place: Place::Button });
             }
             let mut drawn_button = Drawn { group: gi, index: bi, cell: false, whole, rect: br, response: resp, split: None, deferred: None };
@@ -904,7 +974,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                 if resp.secondary_clicked() {
                     out.actions.push(Action::Menu { id: c.id.to_string(), at: resp.interact_pointer_pos().unwrap_or(cell.left_bottom()) });
                 }
-                if resp.clicked() && c.enabled {
+                if pressed(&resp) && c.enabled {
                     out.actions.push(Action::Run { id: c.id.to_string(), rect: cell, place: Place::Cell });
                 }
                 drag_onto(&painter, &resp, c.id, None, gi, &mut out.actions);
@@ -946,9 +1016,10 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
         }
         let open = group.open || hidden_running;
         let font = if open || hot { crate::type_face::semibold(t.font_caption) } else { FontId::proportional(t.font_caption) };
-        let label_width = painter.layout_no_wrap(group.label.to_string(), font, t.text_dim).size().x;
+        let label = section_label(&painter, group.label, lr.width(), !exit);
+        let label_width = painter.layout_no_wrap(label.clone(), font, t.text_dim).size().x;
         let ink = if open { accent.ink } else { t.text_dim };
-        text(ui, lr.center() - vec2(if exit { 0.0 } else { 6.0 }, 0.0), group.label, t.font_caption, ink, open || hot);
+        text(ui, lr.center() - vec2(if exit { 0.0 } else { 6.0 }, 0.0), &label, t.font_caption, ink, open || hot);
         if !exit {
             dropdown_arrow(&painter, pos2(lr.center().x + label_width / 2.0 + 1.0, lr.center().y + 0.5), ink);
         }
@@ -1265,11 +1336,14 @@ pub fn dragging(ctx: &egui::Context) -> bool {
     egui::DragAndDrop::has_payload_of_type::<DragPayload>(ctx)
 }
 
-/// A row button's or cell's part in dragging: it starts a drag, shows where a command dragged
-/// over a button (`marker`: its rect) goes, and takes one dropped on it.
+/// A row button's or cell's part in dragging: once its press has moved [`REORDER_START`] it starts
+/// a drag, shows where a command dragged over a button (`marker`: its rect) goes, and takes one
+/// dropped on it.
 fn drag_onto(painter: &egui::Painter, resp: &egui::Response, id: &str, marker: Option<Rect>, group: usize, actions: &mut Vec<Action>) {
-    if resp.drag_started() {
-        resp.dnd_set_drag_payload(DragPayload { id: id.to_string(), from_menu: false });
+    if resp.dragged() && !dragging(&resp.ctx) && resp.total_drag_delta().is_some_and(|d| d.length() >= REORDER_START) {
+        // Not `dnd_set_drag_payload`, which only takes it on the frame egui starts the drag: this
+        // one starts later, once the press has moved far enough.
+        egui::DragAndDrop::set_payload(&resp.ctx, DragPayload { id: id.to_string(), from_menu: false });
     }
     if let Some(at) = marker
         && let Some(dragged) = resp.dnd_hover_payload::<DragPayload>()

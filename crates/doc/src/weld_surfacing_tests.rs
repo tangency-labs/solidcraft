@@ -6,7 +6,7 @@
 use std::f64::consts::PI;
 
 use crate::weld_tolerance::Level;
-use solidcore_record::{Loop2, Vec2};
+use cad_values::{Loop2, Vec2};
 use solidcraft_kernel::{SmlibCheck, box_solid, cylinder, validity};
 
 use super::*;
@@ -46,7 +46,7 @@ fn slab(l: f64, w: f64, r: f64, round: bool) -> f64 {
 #[test]
 fn a_layer_on_a_flat_face_with_each_kind_of_edge() {
     let part = block();
-    let before = part.record().clone();
+    let before = part.try_record().unwrap().clone();
     let square = surfacing(&part, &[TOP], None, &style(3.0, 1, LayerEdges::Square), &WeldSettings::default(), Level::C).unwrap();
     check(&square.layers[0], "square");
     close(volume(&square.layers[0]), 40.0 * 25.0 * 3.0, 1e-9, "square");
@@ -58,7 +58,7 @@ fn a_layer_on_a_flat_face_with_each_kind_of_edge() {
         assert!(s.notices.is_empty(), "{:?}", s.notices);
         close(volume(&s.layers[0]), slab(40.0, 25.0, 3.0, round), 1e-9, "edged");
     }
-    assert_eq!(part.record(), &before, "part changed");
+    assert_eq!(part.try_record().unwrap(), &before, "part changed");
 }
 
 #[test]
@@ -253,4 +253,16 @@ fn a_region_within_the_tolerance_of_the_face_s_edges_lays_the_whole_face() {
     .unwrap();
     close(volume(&s.layers[0]), 38.0 * 23.0 * 3.0, 1e-9, "a region 1 inside is built as drawn");
     assert!(s.notices.is_empty(), "{:?}", s.notices);
+}
+
+/// A surfacing weld is built again from its picks at every open and saves nothing to tell how a
+/// pick was read, so one beside an edge of a long face keeps the face 0.64 took: the wall across
+/// the edge, not the plate's top the point lies on.
+#[test]
+fn a_pick_beside_an_edge_of_a_long_face_keeps_the_face_a_saved_weld_took() {
+    let plate = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 1.0)).unwrap();
+    let s = surfacing(&plate, &[[50.0, 1.0, 1.0]], None, &style(3.0, 1, LayerEdges::Square), &WeldSettings::default(), Level::C).unwrap();
+    close(volume(&s.layers[0]), 100.0 * 1.0 * 3.0, 1e-9, "on the wall");
+    let bb = s.layers[0].exact_bounds().unwrap();
+    assert!((bb.min.y + 3.0).abs() < 1e-9 && bb.max.y.abs() < 1e-9, "away from the wall: {bb:?}");
 }

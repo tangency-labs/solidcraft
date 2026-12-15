@@ -393,7 +393,60 @@ pub(crate) fn fixup_knot_vector_observed(knots: &mut [f64], tol2d: f64) -> bool 
     fixup_knot_vector_impl(knots, tol2d, true)
 }
 
+/// Whether [`fixup_knot_vector`] would leave `knots` bit for bit as they are (not
+/// upstream: a copy of a curve whose knots were already fixed up skips the work and
+/// its two allocations). Each consecutive pair is read as the fix-up reads it: a pair
+/// closer than `scaled_zero` is one knot, and the fix-up writes the first value over
+/// the second, a no-op only when the bits are equal; any other pair holds the last
+/// knots of two distinct runs (every run is constant when no write happens), which the
+/// fix-up spreads when they are closer than `tol2d`. When neither applies to any pair,
+/// the first pass writes no new value, the second moves no knot and the dump writes
+/// every run's own value back. A `NaN` difference takes the same branches as in the
+/// fix-up.
+fn knots_already_fixed(knots: &[f64], tol2d: f64, scaled_zero: f64) -> bool {
+    knots.windows(2).all(|w| {
+        let &[a, b] = w else {
+            return false;
+        };
+        let delta = b - a;
+        if delta < scaled_zero {
+            a.to_bits() == b.to_bits()
+        } else {
+            // (`delta < tol2d` is false, as for a NaN on either side)
+            !matches!(delta.partial_cmp(&tol2d), Some(core::cmp::Ordering::Less))
+        }
+    })
+}
+
+/// [`fixup_knot_vector`] on the knots of `c` (and, with `collect_source`, whether its
+/// writes preserved them, as [`fixup_knot_vector_observed`]). Not upstream: knots the
+/// fix-up would leave bit for bit as they are are read in place, so a copy that shares its
+/// knot storage with its source ([`copy_nurb_curve`]) keeps sharing it instead of copying
+/// the knots only to write nothing new.
+pub(crate) fn fixup_curve_knots(c: &mut Curve, tol2d: f64, collect_source: bool) -> bool {
+    let knots = c.knots();
+    let (Some(&u0), Some(&u1)) = (knots.first(), knots.last()) else {
+        return true;
+    };
+    if knots_already_fixed(knots, tol2d.abs(), scaled_zero2(&u0, &u1)) {
+        return true;
+    }
+    fixup_knot_vector_full(c.knots_mut(), tol2d, collect_source)
+}
+
 fn fixup_knot_vector_impl(knots: &mut [f64], tol2d: f64, collect_source: bool) -> bool {
+    let (Some(&u0), Some(&u1)) = (knots.first(), knots.last()) else {
+        return true;
+    };
+    if knots_already_fixed(knots, tol2d.abs(), scaled_zero2(&u0, &u1)) {
+        return true;
+    }
+    fixup_knot_vector_full(knots, tol2d, collect_source)
+}
+
+/// The fix-up itself, run on every knot vector ([`fixup_knot_vector_impl`] skips it
+/// where it would write nothing new).
+fn fixup_knot_vector_full(knots: &mut [f64], tol2d: f64, collect_source: bool) -> bool {
     let mut unchanged = true;
     let tol2d = tol2d.abs();
     let n_kts = knots.len();
@@ -1891,11 +1944,12 @@ pub fn basis_i_eval(knt: &KnotVector<'_>, i: usize, p: usize, u: f64, side: Side
         return Err(SolidError::nurbs(OP, NurbsFailure::Index));
     }
 
-    // Special cases for end values.
-    if u == get(uk, pi, OP)? {
+    // Special cases for end values, on clamped ends only (see
+    // [`crate::nurbs::knots::KnotVector::basis_eval_into`]).
+    if u == get(uk, pi, OP)? && get(uk, 0, OP)? == u {
         return Ok(if ii == 0 { 1.0 } else { 0.0 });
     }
-    if u == get(uk, m - pi, OP)? {
+    if u == get(uk, m - pi, OP)? && get(uk, m, OP)? == u {
         return Ok(if ii == n { 1.0 } else { 0.0 });
     }
 
@@ -2855,6 +2909,120 @@ mod tests {
         let (k, mlt) = get_knots(&c.knot_vector().unwrap(), Some(&ivl));
         assert_eq!(k, vec![0.3, 0.6]);
         assert_eq!(mlt, vec![1, 1]);
+    }
+
+    #[test]
+    fn fixup_skip_matches_the_full_pass() {
+        // knot vectors near every branch of the fix-up: equal knots (and -0.0 against
+        // 0.0), pairs under the scaled zero, pairs under and over the spread tolerance,
+        // NaN, reversed knots, one knot; then each vector the full pass made, which the
+        // skip must leave exactly as a second full pass leaves it
+        let tol = 1e-6;
+        let mut cases: Vec<Vec<f64>> = vec![
+            vec![],
+            vec![0.5],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![-0.0, 0.0, 0.5, 1.0, 1.0],
+            vec![0.0, 0.0, 0.5, 0.5 + 1e-13, 0.5 + 1e-9, 1.0, 1.0],
+            vec![0.0, 0.0, 0.5, 0.5 + 0.9e-6, 1.0, 1.0],
+            vec![0.0, 0.0, 0.5, 0.5 + 1.01e-6, 1.0, 1.0],
+            vec![0.0, 0.0, 1e-7, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0 - 1e-7, 1.0, 1.0],
+            vec![0.0, f64::NAN, 1.0],
+            vec![1.0, 0.5, 0.0],
+            vec![1e12, 1e12, 1e12 + 1e-4, 2e12],
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..2000 {
+            let mut k = vec![0.0; 4];
+            let n = 4 + (seed % 8) as usize;
+            let mut u = 0.0;
+            for _ in 0..n {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                // steps of 0, ~1e-17, ~1e-7, ~1e-6 and ~0.1
+                let step = [0.0, 1e-17, 1e-7, 1.005e-6, 0.1][(seed % 5) as usize];
+                u += step * (1.0 + (seed >> 40) as f64 / (1u64 << 24) as f64);
+                k.push(u);
+            }
+            k.extend([u; 3]);
+            cases.push(k);
+        }
+        let fixed: Vec<Vec<f64>> = cases
+            .iter()
+            .map(|k| {
+                let mut f = k.clone();
+                fixup_knot_vector_full(&mut f, tol, false);
+                f
+            })
+            .collect();
+        cases.extend(fixed);
+        let bits = |k: &[f64]| k.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let mut skipped = 0;
+        for k in &cases {
+            let (mut full, mut fast) = (k.clone(), k.clone());
+            let full_same = fixup_knot_vector_full(&mut full, tol, true);
+            let fast_same = fixup_knot_vector_impl(&mut fast, tol, true);
+            assert_eq!(bits(&full), bits(&fast), "{k:?}");
+            assert_eq!(full_same, fast_same, "{k:?}");
+            if let (Some(a), Some(b)) = (k.first(), k.last()) {
+                if knots_already_fixed(k, tol, scaled_zero2(a, b)) {
+                    skipped += 1;
+                    assert_eq!(bits(&full), bits(k), "skipped but changed: {k:?}");
+                }
+            }
+        }
+        assert!(skipped > 500, "{skipped}");
+    }
+
+    #[test]
+    fn a_curve_fixed_up_in_place_matches_the_slice_fix_up_and_keeps_shared_knots() {
+        // degree 2 curves over knot vectors with interior pairs under the scaled zero,
+        // under the spread tolerance and over it: the curve fix-up gives the slice
+        // fix-up's knots and answer bit for bit, and a copy whose knots it leaves alone
+        // keeps the source's knot storage (the slice fix-up copies it first)
+        let p = 2;
+        let interiors: [&[f64]; 5] = [
+            &[],
+            &[0.5],
+            &[0.25, 0.5, 0.75],
+            &[0.5, 0.5 + 1e-13],
+            &[0.3, 0.5, 0.5 + 1e-9, 0.7],
+        ];
+        let bits = |k: &[f64]| k.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let (mut kept_count, mut copied_count) = (0, 0);
+        for interior in interiors {
+            let mut u = vec![0.0; p + 1];
+            u.extend_from_slice(interior);
+            u.extend(vec![1.0; p + 1]);
+            let pw = (0..u.len() - p - 1)
+                .map(|i| CPoint::new(i as f64, (i % 2) as f64, 0.0, NOW))
+                .collect();
+            let src = Curve::new(pw, p, u).unwrap();
+            for tol in [EFF_ZERO, 1e-6] {
+                for collect_source in [false, true] {
+                    let mut old = copy_nurb_curve(&src);
+                    let old_same = fixup_knot_vector_impl(old.knots_mut(), tol, collect_source);
+                    let mut new = copy_nurb_curve(&src);
+                    let new_same = fixup_curve_knots(&mut new, tol, collect_source);
+                    assert_eq!(bits(old.knots()), bits(new.knots()), "{interior:?} {tol}");
+                    assert_eq!(old_same, new_same, "{interior:?} {tol}");
+                    assert_eq!(old.cpts(), new.cpts(), "{interior:?} {tol}");
+                    let kept = core::ptr::eq(src.knots().as_ptr(), new.knots().as_ptr());
+                    if kept {
+                        kept_count += 1;
+                    } else {
+                        assert_ne!(bits(src.knots()), bits(new.knots()), "{interior:?} {tol}");
+                        copied_count += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            kept_count >= 10 && copied_count >= 4,
+            "{kept_count} {copied_count}"
+        );
     }
 
     #[test]

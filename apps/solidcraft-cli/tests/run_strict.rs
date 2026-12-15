@@ -67,6 +67,81 @@ fn cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
 }
 
+/// A partial STEP import succeeds, but the CLI must not hide the solid it left out (#29636).
+#[test]
+fn run_and_eval_report_import_refusals_even_when_quiet() {
+    let dir = Scratch::new();
+    let script = dir.0.join("boxes.json");
+    let valid = dir.0.join("boxes.step");
+    let partial = dir.0.join("partial.step");
+    std::fs::write(
+        &script,
+        json!({"commands": [
+            {"command": "solid.box", "params": {"length": 2, "width": 3, "height": 4, "body_name": "Rejected"}},
+            {"command": "solid.box", "params": {"length": 2, "width": 3, "height": 4, "corner": [10, 0, 0], "body_name": "Kept"}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let exported = cli().arg("run").arg(&script).arg("--out").arg(&valid).arg("--quiet").output().unwrap();
+    assert!(exported.status.success(), "{}", String::from_utf8_lossy(&exported.stderr));
+
+    // Keep the exporter-created assembly and the second box intact. An empty shell is always
+    // invalid, independently of tolerances or which geometry the kernel supports this release.
+    let text = std::fs::read_to_string(&valid).unwrap();
+    let solid = text.lines().find(|line| line.contains("MANIFOLD_SOLID_BREP('Rejected',")).expect("the named solid");
+    let shell_id = solid.split("MANIFOLD_SOLID_BREP('Rejected',#").nth(1).unwrap().split(')').next().unwrap();
+    let shell_prefix = format!("#{shell_id}=CLOSED_SHELL(");
+    let shell = text.lines().find(|line| line.starts_with(&shell_prefix)).expect("the rejected solid's shell");
+    std::fs::write(&partial, text.replacen(shell, &format!("#{shell_id}=CLOSED_SHELL('',());"), 1)).unwrap();
+
+    // The real command already reports the refusal: this test is about the CLI retaining it,
+    // not teaching the importer to reject a particular shape or mocking its reply.
+    let mut session = solidcraft_engine::Session::default();
+    let opened = session.execute("doc.open", &json!({"path": partial})).unwrap();
+    let refusal = format!("solid 'Rejected': not imported: shell #{shell_id} has no faces");
+    assert!(opened["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str().is_some_and(|text| text.contains(&refusal))), "{opened}");
+    assert_eq!(opened["bodies"].as_array().unwrap().len(), 1, "{opened}");
+
+    for mode in ["run", "eval"] {
+        let control = cli().arg(mode).arg(&valid).output().unwrap();
+        let stderr = String::from_utf8_lossy(&control.stderr);
+        assert!(control.status.success(), "{mode}: {stderr}");
+        assert!(!stderr.contains("warning:"), "{mode}: clean import: {stderr}");
+        let report: Value = serde_json::from_slice(&control.stdout).unwrap();
+        assert_eq!(report["bodies"].as_array().unwrap().len(), 2, "{mode}: {report}");
+
+        for use_in in [false, true] {
+            for quiet in [false, true] {
+                let mut command = cli();
+                command.arg(mode);
+                if use_in {
+                    command.arg("--in");
+                }
+                command.arg(&partial);
+                if quiet {
+                    command.arg("--quiet");
+                }
+                let output = command.output().unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let case = format!("{mode}, --in={use_in}, --quiet={quiet}");
+                // This change reports partial imports; it does not change their exit status.
+                assert!(output.status.success(), "{case}: {stderr}");
+                assert_eq!(stderr.matches(&refusal).count(), 1, "{case}: {stderr}");
+                assert!(stderr.contains("partial.step: warning:"), "{case}: {stderr}");
+                if quiet {
+                    assert!(output.stdout.is_empty(), "{case}: {:?}", output.stdout);
+                } else {
+                    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                    let bodies = report["bodies"].as_array().unwrap();
+                    assert_eq!(bodies.len(), 1, "{case}: {report}");
+                    assert_eq!(bodies[0]["name"], "Kept", "{case}: {report}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_failing_feature_fails_the_run_and_writes_nothing() {
     let dir = Scratch::new();
@@ -89,7 +164,8 @@ fn allow_errors_writes_anyway_and_a_saved_design_keeps_failing() {
     let output = cli().arg("run").arg(dir.broken_script()).arg("--allow-errors").arg("--out").arg(&step).arg("--save").arg(&saved).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains(&format!("{}: warning: Model cache saved partially", saved.display())), "{stderr}");
+    // The failing fillet is saved with its error in the model cache: the cache is whole.
+    assert!(!stderr.contains("Model cache saved partially"), "{stderr}");
     let measured: Value = serde_json::from_slice(&output.stdout).unwrap();
     // SMLib integrates the volume (a relative accuracy of 1e-4 asked for; a box comes out within
     // a few units in the last place), so the box's 4000 mm³ is checked to 1e-9, not to the bit.
@@ -339,4 +415,70 @@ fn eval_names_a_failing_feature_and_what_the_measurement_left_out() {
     if left_out {
         assert!(stderr.contains("1 body(s) could not be measured") && stderr.contains("Part"), "{stderr}");
     }
+}
+
+/// Replays the grazing cylinder cut from #27977 through the actual CLI diagnostic producer.
+#[test]
+fn grazing_cut_names_the_original_selectable_face() {
+    let cases = [
+        (15.10, false, Some("F2:side:l2"), 0.0),
+        (15.10, true, Some("F2:side:l1"), 0.0),
+        (15.09, false, None, 846.3059867290938),
+        (15.11, false, None, 845.8286778246106),
+    ];
+    let hint_prefix = "Near-tangent cut at face `";
+    let mut missing_hints = Vec::new();
+    for mode in ["each_step", "each_feature"] {
+        for (diameter, reordered, face, volume) in cases {
+            let dir = Scratch::new();
+            // Rotate the DXF entity order without changing the section geometry.
+            let (a, b, c) = ((8.2373, -3.7476), (-2.3934, -7.5499), (2.3928, -7.5501));
+            let mut edges = [(a, b), (b, c), (c, a)];
+            if reordered {
+                edges.rotate_left(1);
+            }
+            let mut dxf = String::from("0\nSECTION\n2\nENTITIES\n");
+            for ((x0, y0), (x1, y1)) in edges {
+                use std::fmt::Write as _;
+                writeln!(dxf, "0\nLINE\n8\n0\n10\n{x0}\n20\n{y0}\n30\n0\n11\n{x1}\n21\n{y1}\n31\n0").unwrap();
+            }
+            dxf.push_str("0\nENDSEC\n0\nEOF\n");
+            std::fs::write(dir.0.join("section.dxf"), dxf).unwrap();
+            let script = json!({"commands": [
+                {"command": "sketch.create", "params": {"plane": "XY"}},
+                {"command": "sketch.insert_dxf", "params": {"path": "section.dxf"}},
+                {"command": "sketch.finish", "params": {}},
+                {"command": "solid.extrude", "params": {"sketch": 1, "profiles": [0], "distance": 100, "direction": "symmetric"}},
+                {"command": "solid.cylinder", "params": {"diameter": diameter, "height": 22.5, "base": [-16, 0, 25], "axis": [1, 0, 0], "operation": "cut"}},
+            ]});
+            std::fs::write(dir.0.join("case.json"), script.to_string()).unwrap();
+            let output = cli()
+                .current_dir(&dir.0)
+                .args(["run", "case.json", "--validation", mode, "--param-check", "strict", "--json-out", "out.json"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let label = format!("{mode}, diameter {diameter}, reordered={reordered}");
+            if let Some(face) = face {
+                assert_eq!(output.status.code(), Some(1), "{label}: {stderr}");
+                assert!(stderr.contains("Bad CurveCusp"), "{label}: {stderr}");
+                let hint = format!("{hint_prefix}{face}` of body `Body1`:");
+                if stderr.matches(hint_prefix).count() != 1 || !stderr.contains(&hint) {
+                    missing_hints.push(format!("{label}: expected exactly one hint naming {face} on Body1; got {stderr}"));
+                }
+            } else {
+                assert!(output.status.success(), "{label}: {stderr}");
+                assert!(!stderr.contains(hint_prefix), "{label}: {stderr}");
+                let report: Value = serde_json::from_slice(&std::fs::read(dir.0.join("out.json")).unwrap()).unwrap();
+                let bodies = report["bodies"].as_array().unwrap();
+                let [body] = bodies.as_slice() else {
+                    panic!("{label}: expected one body, got {report}");
+                };
+                assert_eq!(body["closed"], true, "{label}: {body}");
+                let actual = body["volume_mm3"].as_f64().unwrap();
+                assert!((actual - volume).abs() < 1e-6, "{label}: expected {volume} mm³, got {actual}");
+            }
+        }
+    }
+    assert!(missing_hints.is_empty(), "missing or incorrect grazing-cut face hints:\n{}", missing_hints.join("\n"));
 }

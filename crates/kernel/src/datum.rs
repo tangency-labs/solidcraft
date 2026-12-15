@@ -1,67 +1,36 @@
-//! Datum constructions for the construct commands: the planes, axes and points a model is laid
-//! out on, computed by solidcore-ops' datum module. This module moves SolidCraft's types to ops
-//! and back; it computes nothing itself. A refusal stays typed as [`KernelError::Datum`].
+//! The router's datum constructions ([`solidcraft_kernel_api::Datums`]), as
+//! `solidcraft_kernel::datum`: the planes, axes and points a model is laid out on, from planes,
+//! lines, points, analytic surfaces, edges and record curves. A construction's refusal reaches the
+//! application typed ([`crate::KernelError::Datum`]).
+// The stub build answers without reading the arguments.
+#![cfg_attr(not(feature = "solidcore"), allow(unused_variables))]
 
-use solidcore_ops::datum as od;
-use solidcore_record::brep::{Brep, Curve, Frame};
-use solidcore_record::{Plane, Vec3};
-use solidcraft_geom::prelude::*;
+#[cfg(feature = "solidcore")]
+use solidcraft_kernel_api::Datums;
+use solidcraft_kernel_api::OpKind;
+use solidcraft_kernel_api::face_surface::FaceSurface;
+use solidcraft_kernel_api::record::brep::Curve;
+use solidcraft_kernel_api::record::{Plane, Vec3};
 
-pub use solidcore_ops::datum::DatumRefusal;
+pub use solidcraft_kernel_api::datum::{DatumRefusal, DatumRefused, Line};
+#[cfg(feature = "solidcore")]
+pub use solidcraft_kernel_solidcore::point_path::record_curves;
 
-use crate::point_path::sketch_record_curve;
-use crate::{Body, FaceSurface, KernelError, PathSeg, Result};
+#[cfg(not(feature = "solidcore"))]
+use crate::stub::NO_KERNEL;
+use crate::{Body, KernelError, Result, Which, which};
+#[cfg(feature = "solidcore")]
+use solidcraft_kernel_solidcore::backend::Solidcore;
 
-type Pair = (Vec3, Vec3);
-
-fn arr(v: Vec3) -> [f64; 3] {
-    [v.x, v.y, v.z]
-}
-
-fn vec3(a: [f64; 3]) -> Vec3 {
-    Vec3::new(a[0], a[1], a[2])
-}
-
-fn line((origin, direction): Pair) -> od::Line {
-    od::Line { origin: arr(origin), direction: arr(direction) }
-}
-
-fn line_out(l: od::Line) -> Pair {
-    (vec3(l.origin), vec3(l.direction))
-}
-
-fn plane(p: &Plane) -> od::Plane {
-    od::Plane { origin: arr(p.origin), normal: arr(p.normal()), x: arr(p.x) }
-}
-
-/// The plane ops returns, with its y axis (`normal × x`) from ops.
-fn of_plane(what: &str, p: od::Plane) -> Result<Plane> {
-    let y = od::plane_y(&p).map_err(|e| err(what, e))?;
-    Ok(Plane { origin: vec3(p.origin), x: vec3(p.x), y: vec3(y) })
-}
-
-fn analytic(s: FaceSurface) -> od::Analytic {
-    match s {
-        FaceSurface::Plane { normal, point } => od::Analytic::Plane { point: arr(point), normal: arr(normal.vec()) },
-        FaceSurface::Cylinder { origin, axis, radius } => od::Analytic::Cylinder { origin: arr(origin), axis: arr(axis.vec()), radius },
-        FaceSurface::Cone { apex, axis, half_angle } => od::Analytic::Cone { apex: arr(apex), axis: arr(axis.vec()), half_angle },
-        FaceSurface::Sphere { center, radius } => od::Analytic::Sphere { centre: arr(center), radius },
-        FaceSurface::Torus { center, axis, major, minor } => od::Analytic::Torus { centre: arr(center), axis: arr(axis.vec()), major, minor },
-    }
-}
-
-/// Maps an ops error to the kernel's: a refusal stays typed.
-fn err(what: &str, e: solidcore_ops::Error) -> KernelError {
-    match e {
-        solidcore_ops::Error::Datum(r) => KernelError::Datum(r),
-        solidcore_ops::Error::Argument => KernelError::Invalid(format!("{what}: a number is not finite, or an index is past its list")),
-        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("{what}: {m}")),
-        other => KernelError::Failed(format!("{what}: {other}")),
-    }
+/// The stub build's answer: no kernel constructs a datum.
+#[cfg(not(feature = "solidcore"))]
+fn unbuilt(what: &str) -> KernelError {
+    KernelError::Failed(format!("{what}: {NO_KERNEL}"))
 }
 
 /// The record of an exact body: a mesh body has no exact edges.
-fn exact_record(b: &Body) -> Result<&Brep> {
+#[cfg(feature = "solidcore")]
+fn exact_record(b: &Body) -> Result<&solidcraft_kernel_api::record::brep::Brep> {
     if b.is_mesh() {
         return Err(KernelError::Invalid("a mesh body has no exact edges".into()));
     }
@@ -69,146 +38,444 @@ fn exact_record(b: &Body) -> Result<&Brep> {
 }
 
 /// The line of two planes, as (origin, unit direction).
-pub fn planes_meet(a: &Plane, b: &Plane) -> Result<Pair> {
-    od::planes_meet(&plane(a), &plane(b)).map(line_out).map_err(|e| err("planes_meet", e))
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn planes_meet(a: &Plane, b: &Plane) -> Result<Line> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.planes_meet(a, b)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("planes_meet")),
+    }
 }
 
 /// The point three planes share.
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
 pub fn three_planes(a: &Plane, b: &Plane, c: &Plane) -> Result<Vec3> {
-    od::three_planes(&plane(a), &plane(b), &plane(c)).map(vec3).map_err(|e| err("three_planes", e))
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.three_planes(a, b, c)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("three_planes")),
+    }
 }
 
 /// The point where a line meets a plane.
-pub fn line_meets_plane(l: Pair, p: &Plane) -> Result<Vec3> {
-    od::line_meets_plane(&line(l), &plane(p)).map(vec3).map_err(|e| err("line_meets_plane", e))
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn line_meets_plane(l: Line, p: &Plane) -> Result<Vec3> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.line_meets_plane(l, p)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("line_meets_plane")),
+    }
 }
 
-/// The midpoint of the closest points of two lines (the gap is ops' and is not kept here).
-pub fn lines_closest(a: Pair, b: Pair) -> Result<Vec3> {
-    od::lines_closest(&line(a), &line(b)).map(|(mid, _gap)| vec3(mid)).map_err(|e| err("lines_closest", e))
+/// The midpoint of the closest points of two lines.
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn lines_closest(a: Line, b: Line) -> Result<Vec3> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.lines_closest(a, b)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("lines_closest")),
+    }
 }
 
 /// The line through two points, along `b - a`.
-pub fn line_through_points(a: Vec3, b: Vec3) -> Result<Pair> {
-    od::line_through_points(arr(a), arr(b)).map(line_out).map_err(|e| err("line_through_points", e))
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn line_through_points(a: Vec3, b: Vec3) -> Result<Line> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.line_through_points(a, b)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("line_through_points")),
+    }
 }
 
 /// The centroid of two or more points.
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
 pub fn centroid(points: &[Vec3]) -> Result<Vec3> {
-    let pts: Vec<[f64; 3]> = points.iter().map(|p| arr(*p)).collect();
-    od::centroid(&pts).map(vec3).map_err(|e| err("centroid", e))
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.centroid(points)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("centroid")),
+    }
 }
 
 /// The plane both lines lie in (origin on `a`, x along `a`).
-pub fn plane_through_lines(a: Pair, b: Pair) -> Result<Plane> {
-    od::plane_through_lines(&line(a), &line(b)).map_err(|e| err("plane_through_lines", e)).and_then(|p| of_plane("plane_through_lines", p))
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn plane_through_lines(a: Line, b: Line) -> Result<Plane> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.plane_through_lines(a, b)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("plane_through_lines")),
+    }
 }
 
 /// The plane through three points: origin `a`, x along `b - a`.
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
 pub fn plane_through_points(a: Vec3, b: Vec3, c: Vec3) -> Result<Plane> {
-    od::plane_through_points(arr(a), arr(b), arr(c)).map_err(|e| err("plane_through_points", e)).and_then(|p| of_plane("plane_through_points", p))
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.plane_through_points(a, b, c)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("plane_through_points")),
+    }
 }
 
 /// The plane through a line and a point off it.
-pub fn plane_through_line_and_point(l: Pair, p: Vec3) -> Result<Plane> {
-    od::plane_through_line_and_point(&line(l), arr(p))
-        .map_err(|e| err("plane_through_line_and_point", e))
-        .and_then(|q| of_plane("plane_through_line_and_point", q))
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn plane_through_line_and_point(l: Line, p: Vec3) -> Result<Plane> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.plane_through_line_and_point(l, p)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("plane_through_line_and_point")),
+    }
 }
 
 /// The plane halfway between two planes.
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
 pub fn midplane(a: &Plane, b: &Plane) -> Result<Plane> {
-    od::midplane(&plane(a), &plane(b)).map_err(|e| err("midplane", e)).and_then(|p| of_plane("midplane", p))
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.midplane(a, b)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("midplane")),
+    }
 }
 
 /// The plane through a line, square to a plane.
-pub fn plane_perpendicular_through_line(p: &Plane, l: Pair) -> Result<Plane> {
-    od::plane_perpendicular_through_line(&plane(p), &line(l))
-        .map_err(|e| err("plane_perpendicular_through_line", e))
-        .and_then(|q| of_plane("plane_perpendicular_through_line", q))
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn plane_perpendicular_through_line(p: &Plane, l: Line) -> Result<Plane> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.plane_perpendicular_through_line(p, l)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("plane_perpendicular_through_line")),
+    }
 }
 
 /// The plane `base` moved along its normal to hold `p`, its frame kept.
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
 pub fn plane_through_point(base: &Plane, p: Vec3) -> Result<Plane> {
-    od::plane_through_point(&plane(base), arr(p)).map_err(|e| err("plane_through_point", e)).and_then(|q| of_plane("plane_through_point", q))
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.plane_through_point(base, p)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("plane_through_point")),
+    }
 }
 
 /// A plane turned `angle` radians about an axis (right-hand rule).
-pub fn plane_at_angle(p: &Plane, axis: Pair, angle: f64) -> Result<Plane> {
-    od::plane_at_angle(&plane(p), &line(axis), angle).map_err(|e| err("plane_at_angle", e)).and_then(|q| of_plane("plane_at_angle", q))
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn plane_at_angle(p: &Plane, axis: Line, angle: f64) -> Result<Plane> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.plane_at_angle(p, axis, angle)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("plane_at_angle")),
+    }
+}
+
+/// The plane that lies along a path at `origin` ([`Datums::plane_along_path`]). `direction_at(s)`
+/// is the path's direction `s` (0 to 1) of the way along it; it is read before the kernel's
+/// construction, so it may call the kernel itself.
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn plane_along_path(origin: Vec3, tangent: Vec3, walls: &[Vec3], direction_at: impl FnMut(f64) -> Option<Vec3>) -> Result<Plane> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.plane_along_path(origin, tangent, walls, direction_at)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("plane_along_path")),
+    }
 }
 
 /// The point of a face's analytic surface nearest `p`, and its unit normal there.
-pub fn surface_foot_and_normal(s: FaceSurface, p: Vec3) -> Result<Pair> {
-    od::surface_foot_and_normal(&analytic(s), arr(p)).map(|(foot, normal)| (vec3(foot), vec3(normal))).map_err(|e| err("surface_foot_and_normal", e))
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn surface_foot_and_normal(s: FaceSurface, p: Vec3) -> Result<Line> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.surface_foot_and_normal(s, p)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("surface_foot_and_normal")),
+    }
 }
 
 /// The point where an analytic surface turns towards `towards`, `angle` about its axis.
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
 pub fn facing_point(s: FaceSurface, at: Vec3, towards: Vec3, angle: f64) -> Result<Vec3> {
-    od::facing_point(&analytic(s), arr(at), arr(towards), angle).map(vec3).map_err(|e| err("facing_point", e))
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.facing_point(s, at, towards, angle)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("facing_point")),
+    }
 }
 
 /// The axis of a cylinder, cone or torus.
-pub fn surface_axis(s: FaceSurface) -> Result<Pair> {
-    od::surface_axis(&analytic(s)).map(line_out).map_err(|e| err("surface_axis", e))
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn surface_axis(s: FaceSurface) -> Result<Line> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.surface_axis(s)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("surface_axis")),
+    }
 }
 
 /// The centre of a sphere or torus.
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
 pub fn surface_centre(s: FaceSurface) -> Result<Vec3> {
-    od::surface_centre(&analytic(s)).map(vec3).map_err(|e| err("surface_centre", e))
-}
-
-/// The line an edge's curve is, as (origin, unit direction).
-pub fn edge_line(b: &Body, edge: usize) -> Result<Pair> {
-    od::edge_line(exact_record(b)?, edge).map(line_out).map_err(|e| err("edge_line", e))
-}
-
-/// The circle an edge's curve is, as (centre, unit axis, radius).
-pub fn edge_circle(b: &Body, edge: usize) -> Result<(Vec3, Vec3, f64)> {
-    od::edge_circle(exact_record(b)?, edge).map(|c| (vec3(c.centre), vec3(c.axis), c.radius)).map_err(|e| err("edge_circle", e))
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.surface_centre(s)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("surface_centre")),
+    }
 }
 
 /// The circle a record curve is, as (centre, unit axis, radius).
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
 pub fn curve_circle(c: &Curve) -> Result<(Vec3, Vec3, f64)> {
-    od::curve_circle(c).map(|c| (vec3(c.centre), vec3(c.axis), c.radius)).map_err(|e| err("curve_circle", e))
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.curve_circle(c)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("curve_circle")),
+    }
 }
 
 /// The point a fraction of the way along a chain of record curves, and its unit tangent there.
-pub fn point_along_curves(curves: &[(Curve, [f64; 2])], fraction: f64) -> Result<Pair> {
-    od::point_along_curves(curves, fraction).map(|a| (vec3(a.point), vec3(a.tangent))).map_err(|e| err("point_along_curves", e))
-}
-
-/// The point a fraction of the way along edge `edge` from its start, and its unit tangent.
-pub fn point_along_edge(b: &Body, edge: usize, fraction: f64) -> Result<Pair> {
-    od::point_along_edge(exact_record(b)?, edge, fraction).map(|a| (vec3(a.point), vec3(a.tangent))).map_err(|e| err("point_along_edge", e))
-}
-
-/// The record curves of path segments, each with its interval, in order.
-pub fn record_curves(segs: &[PathSeg]) -> Result<Vec<(Curve, [f64; 2])>> {
-    segs.iter().map(record_curve).collect()
-}
-
-fn record_curve(seg: &PathSeg) -> Result<(Curve, [f64; 2])> {
-    match seg {
-        PathSeg::Line { a, b } => Ok((Curve::Line { start: arr(*a), end: arr(*b) }, [0.0, 1.0])),
-        PathSeg::Bezier(z) => {
-            let n = z.ctrl().len().checked_sub(1).ok_or_else(|| KernelError::Invalid("a Bezier span has no control points".into()))?;
-            let knots = std::iter::repeat_n(0.0, n + 1).chain(std::iter::repeat_n(1.0, n + 1)).collect();
-            let homogeneous = z.ctrl().iter().map(|h| [h.x, h.y, h.z, h.w]).collect();
-            Ok((Curve::RationalSpline { knots, homogeneous }, [0.0, 1.0]))
-        }
-        PathSeg::Curve { plane, seg } => {
-            sketch_record_curve(plane, seg).ok_or_else(|| KernelError::Invalid("a sketch segment has numbers that are not finite".into()))
-        }
-        PathSeg::Arc { .. } => Err(KernelError::Invalid("an arc segment: give the arc to arc_curve, which takes its radius".into())),
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn point_along_curves(curves: &[(Curve, [f64; 2])], fraction: f64) -> Result<Line> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.point_along_curves(curves, fraction)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("point_along_curves")),
     }
 }
 
 /// The circle record curve of an arc about `center` with `normal` and `radius`, from `start`
 /// turning `sweep` radians counter-clockwise about `normal`, on `[0, sweep]`.
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
 pub fn arc_curve(center: Vec3, normal: Vec3, radius: f64, start: Vec3, sweep: f64) -> Result<(Curve, [f64; 2])> {
-    let raw = od::Plane { origin: arr(center), normal: arr(normal), x: arr(start - center) };
-    let y = od::plane_y(&raw).map_err(|e| err("arc_curve", e))?;
-    let f = od::plane_from_axes(arr(center), arr(start - center), y).map_err(|e| err("arc_curve", e))?;
-    Ok((Curve::Circle { frame: Frame { origin: arr(center), x_axis: f.x, y_axis: y }, radius }, [0.0, sweep]))
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.arc_curve(center, normal, radius, start, sweep)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("arc_curve")),
+    }
+}
+
+/// The line an edge's curve is, as (origin, unit direction).
+///
+/// # Errors
+/// A mesh body (it has no exact edges), or the construction's refusal ([`KernelError::Datum`]).
+pub fn edge_line(b: &Body, edge: usize) -> Result<Line> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => match b.held_edge_datum(edge) {
+            // The kernel holding the body reads the edge: its line, or the refusal by name.
+            Some(d) => d.line.ok_or(KernelError::Datum(DatumRefusal::NotStraight { edge: Some(edge) })),
+            None => Ok(Solidcore.edge_line(exact_record(b)?, edge)?),
+        },
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("edge_line")),
+    }
+}
+
+/// The circle an edge's curve is, as (centre, unit axis, radius).
+///
+/// # Errors
+/// A mesh body (it has no exact edges), or the construction's refusal ([`KernelError::Datum`]).
+pub fn edge_circle(b: &Body, edge: usize) -> Result<(Vec3, Vec3, f64)> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => match b.held_edge_datum(edge) {
+            Some(d) => d.circle.ok_or(KernelError::Datum(DatumRefusal::NotCircular { edge: Some(edge) })),
+            None => Ok(Solidcore.edge_circle(exact_record(b)?, edge)?),
+        },
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("edge_circle")),
+    }
+}
+
+/// The point a fraction of the way along edge `edge` from its start, and its unit tangent.
+///
+/// # Errors
+/// A mesh body (it has no exact edges), or the construction's refusal ([`KernelError::Datum`]).
+pub fn point_along_edge(b: &Body, edge: usize, fraction: f64) -> Result<Line> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.point_along_edge(exact_record(b)?, edge, fraction)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("point_along_edge")),
+    }
+}
+
+#[cfg(all(test, feature = "solidcore"))]
+mod tests {
+    use super::*;
+    use solidcraft_kernel_api::record::brep::Brep;
+    use solidcraft_kernel_api::{BackendError, BackendId, EdgeDatum, Exported, HeldBody};
+    use std::sync::Arc;
+
+    /// A kernel (no solidcore form behind it) that reads its edges as datums as solidcore does:
+    /// only "not straight" and "not a circle" say what an edge is not; any other refusal is an
+    /// error, so the record answers. It refuses edge `refuses` outright, as a kernel's refusal of
+    /// another kind (an edge with no length, say) reaches the router. Its ids are its own, not
+    /// the record's indices ([`id`]): an id it does not have is refused too.
+    #[derive(Debug)]
+    struct Edges {
+        record: Brep,
+        refuses: usize,
+    }
+
+    /// The `Edges` kernel's id of the record's face, edge or vertex `index`.
+    fn id(index: usize) -> u64 {
+        1000 + 7 * index as u64
+    }
+
+    /// The record's index of the `Edges` kernel's id `id`, if it is one.
+    fn index(id: u64) -> Option<usize> {
+        id.checked_sub(1000).filter(|d| d % 7 == 0).and_then(|d| usize::try_from(d / 7).ok())
+    }
+
+    impl HeldBody for Edges {
+        fn backend(&self) -> BackendId {
+            BackendId("edges")
+        }
+        fn export(&self) -> std::result::Result<Exported, BackendError> {
+            Ok(Exported { record: self.record.clone(), history: None })
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn topology(&self) -> Option<std::result::Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
+            use solidcraft_kernel_api::{HeldLoop, HeldShell};
+            let mut t = solidcraft_kernel_api::topology::of_record(&self.record);
+            let to = |i: &mut u64| *i = usize::try_from(*i).map_or(u64::MAX, id);
+            for shell in t.regions.iter_mut().flat_map(|r| &mut r.shells) {
+                match shell {
+                    HeldShell::Faces { faces, wires } => {
+                        faces.iter_mut().for_each(|(f, _)| to(f));
+                        wires.iter_mut().for_each(to);
+                    }
+                    HeldShell::Wire { edges } => edges.iter_mut().for_each(to),
+                    HeldShell::Vertex { vertex } => to(vertex),
+                }
+            }
+            for f in &mut t.faces {
+                to(&mut f.id);
+                for l in &mut f.loops {
+                    match l {
+                        HeldLoop::Edges(edges) => edges.iter_mut().for_each(|(e, _)| to(e)),
+                        HeldLoop::Vertex(v) => to(v),
+                    }
+                }
+            }
+            for e in &mut t.edges {
+                to(&mut e.id);
+                e.vertices.iter_mut().for_each(to);
+            }
+            Some(Ok(t))
+        }
+        fn edge_datum(&self, edge: u64) -> Option<std::result::Result<EdgeDatum, BackendError>> {
+            let Some(e) = index(edge) else {
+                return Some(Err(BackendError::Invalid(format!("no edge {edge}"))));
+            };
+            if e == self.refuses {
+                return Some(Err(BackendError::Invalid(DatumRefused::Refused(DatumRefusal::NoDirection).to_string())));
+            }
+            let refused = |e: DatumRefused| BackendError::Invalid(e.to_string());
+            let line = match Solidcore.edge_line(&self.record, e) {
+                Ok(line) => Some(line),
+                Err(DatumRefused::Refused(DatumRefusal::NotStraight { .. })) => None,
+                Err(e) => return Some(Err(refused(e))),
+            };
+            let circle = match Solidcore.edge_circle(&self.record, e) {
+                Ok(circle) => Some(circle),
+                Err(DatumRefused::Refused(DatumRefusal::NotCircular { .. })) => None,
+                Err(e) => return Some(Err(refused(e))),
+            };
+            Some(Ok(EdgeDatum { line, circle }))
+        }
+    }
+
+    /// A held body's edges read as datums through the router give the record path's results,
+    /// refusals included by kind ("not straight", "not a circle"); an edge its kernel refuses
+    /// otherwise is answered by the record, as the record path answers it. Only that edge makes
+    /// the record.
+    #[test]
+    fn a_held_bodys_edge_datums_are_the_record_paths_refusals_included() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let drilled = crate::boolean(&block, &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let record = drilled.record().clone();
+        let edges = record.edges.len();
+        let compare = |held: &Body, (mut lines, mut circles): (usize, usize)| {
+            for e in 0..edges {
+                let want_line = edge_line(&drilled, e);
+                let want_circle = edge_circle(&drilled, e);
+                lines += usize::from(want_line.is_ok());
+                circles += usize::from(want_circle.is_ok());
+                assert_eq!(format!("{:?}", edge_line(held, e)), format!("{want_line:?}"), "edge {e} line");
+                assert_eq!(format!("{:?}", edge_circle(held, e)), format!("{want_circle:?}"), "edge {e} circle");
+            }
+            (lines, circles)
+        };
+        let held = Body::held(Arc::new(Edges { record: record.clone(), refuses: edges }));
+        let (lines, circles) = compare(&held, (0, 0));
+        assert!(lines > 0 && circles > 0, "straight and round edges ({lines}, {circles})");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "the kernel answered every edge");
+        let refusing = Body::held(Arc::new(Edges { record, refuses: 0 }));
+        compare(&refusing, (0, 0));
+        assert!(refusing.held_record_reads().is_some_and(|(made, _)| made), "the refused edge read the record");
+    }
 }

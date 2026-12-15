@@ -371,6 +371,16 @@ impl SurfaceEval {
         })
     }
 
+    /// The first three derivatives of the parameter line `uv + t * direction` on an open spline
+    /// ([`EvalSurface::spline_line_derivatives`]): at the boundary, the continuation of the end
+    /// span. `None` on every other surface, at an interior knot and outside the knots.
+    pub fn spline_line_derivatives(&self, uv: [f64; 2], direction: [f64; 2]) -> Option<[Vec3; 3]> {
+        match self {
+            SurfaceEval::Eval(e, _) => e.spline_line_derivatives(uv, direction),
+            _ => None,
+        }
+    }
+
     /// The partial derivatives at (u, v) up to the fourth order ([`Partials`]), exactly: in closed
     /// form on the analytic surfaces (angles differentiate as `cos(t + kπ/2)`), on the display
     /// evaluator otherwise ([`EvalSurface::partials`]).
@@ -793,31 +803,70 @@ pub fn face_flux(
     loops: &[Vec<(&Curve2, bool)>],
     field: &dyn Fn(Vec3) -> Vec3,
 ) -> Option<f64> {
+    let loops: Vec<Vec<(&Curve2, bool, usize)>> = loops
+        .iter()
+        .map(|lp| {
+            lp.iter()
+                .map(|&(c, forward)| (c, forward, FLUX_PIECES))
+                .collect()
+        })
+        .collect();
+    face_flux_resolved(s, v0, &loops, field, &[])
+}
+
+/// [`face_flux`] resolved to the surface's and the pcurves' own pieces: `G`'s range in v is cut
+/// at each of `v_breaks` (the surface's v knots, sorted) and each part takes its own Gauss panels,
+/// and each use `(c, forward, pieces)` cuts its pcurve into `pieces` (at least one). With the breaks and enough pieces
+/// to put several in every knot span a pcurve crosses, no feature of a spline face lies between
+/// samples. Still a quadrature, with no bound.
+pub fn face_flux_resolved(
+    s: &SurfaceEval,
+    v0: f64,
+    loops: &[Vec<(&Curve2, bool, usize)>],
+    field: &dyn Fn(Vec3) -> Vec3,
+    v_breaks: &[f64],
+) -> Option<f64> {
     let g = |u: f64, v: f64| -> Option<f64> {
-        let (mut sum, h) = (0.0, (v - v0) / FLUX_PANELS as f64);
-        for panel in 0..FLUX_PANELS {
-            let a = v0 + h * panel as f64;
-            for (x, w) in GAUSS4 {
-                let t = a + 0.5 * h * (x + 1.0);
-                let (p, su, sv) = s.derivs(u, t)?;
-                sum += 0.5 * h * w * field(p).dot(su.cross(sv));
+        let (lo, hi, sign) = if v >= v0 { (v0, v, 1.0) } else { (v, v0, -1.0) };
+        let span = hi - lo;
+        let mut sum = 0.0;
+        let mut a = lo;
+        let inner = v_breaks.iter().copied().filter(|x| *x > lo && *x < hi);
+        for z in inner.chain(core::iter::once(hi)) {
+            // at least one panel in each part, and FLUX_PANELS over the whole range
+            let n = if span > 0.0 {
+                (FLUX_PANELS as f64 * (z - a) / span).ceil().max(1.0) as usize
+            } else {
+                1
+            };
+            let h = (z - a) / n as f64;
+            for panel in 0..n {
+                let start = a + h * panel as f64;
+                for (x, w) in GAUSS4 {
+                    let t = start + 0.5 * h * (x + 1.0);
+                    let (p, su, sv) = s.derivs(u, t)?;
+                    sum += 0.5 * h * w * field(p).dot(su.cross(sv));
+                }
             }
+            a = z;
         }
+        let sum = sign * sum;
         sum.is_finite().then_some(sum)
     };
     let mut total = 0.0;
-    for (c, forward) in loops.iter().flatten() {
+    for &(c, forward, pieces) in loops.iter().flatten() {
         let [t0, t1] = c.interval()?;
+        let count = pieces.max(1);
         let at = |k: f64| {
-            let f = k / FLUX_PIECES as f64;
+            let f = k / count as f64;
             // Exactly the ends at f = 0 and 1, whatever the interval's rounding.
-            c.eval(if *forward {
+            c.eval(if forward {
                 t0 * (1.0 - f) + t1 * f
             } else {
                 t1 * (1.0 - f) + t0 * f
             })
         };
-        for k in 0..FLUX_PIECES {
+        for k in 0..count {
             let (a, m, z) = (at(k as f64)?, at(k as f64 + 0.5)?, at(k as f64 + 1.0)?);
             total -= g(m[0], m[1])? * (z[0] - a[0]);
         }

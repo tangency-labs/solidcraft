@@ -192,7 +192,7 @@ fn edit_form_checks_pick_existence_in_selection_array_alternatives() {
 
 #[test]
 fn edit_form_accepts_approximate_pick_coordinates_without_substituting_indices() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     s.execute("solid.cylinder", &json!({"radius":10,"height":20,"body_name":"Stock"})).unwrap();
     let state = s.model.state();
@@ -237,6 +237,7 @@ fn deferred_forms_are_scoped_to_interactive_plugin_entries_and_rollback() {
         forms: vec![],
         form_source: Some(("sample".into(), parse_manifest(&serde_json::to_vec(&manifest()).unwrap(), "sample").unwrap().runtime.unwrap().entries)),
         messages: vec![],
+        usage: None,
     };
     assert!(matches!(host.open_form("make", &json!({})), Err(HostError::InteractiveRequired { .. })));
     host.session.plugin_forms_interactive = true;
@@ -277,6 +278,7 @@ fn named_tool_refusals_keep_plugin_file_and_budget_details() {
             let failure = PluginFailure {
                 requested_limits: None,
                 fixed_budget: false,
+                messages: Vec::new(),
                 plugin: "Sample".into(),
                 file: file.map(String::from),
                 exporting: false,
@@ -297,6 +299,7 @@ fn named_tool_refusals_keep_plugin_file_and_budget_details() {
             let failure = PluginFailure {
                 requested_limits: None,
                 fixed_budget: false,
+                messages: Vec::new(),
                 plugin: "Sample".into(),
                 file: file.map(String::from),
                 exporting: false,
@@ -402,7 +405,7 @@ fn manifest_is_inert_bounded_and_refuses_unknown_capabilities() {
         mutate(&mut m);
         assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_err(), "{m}");
     }
-    assert_eq!(MAX_MANIFEST_BYTES, 64 * 1024);
+    assert_eq!(MAX_MANIFEST_BYTES, 128 * 1024);
     assert!(parse_manifest(&vec![b' '; MAX_MANIFEST_BYTES + 1], "sample").is_err());
 }
 #[test]
@@ -623,12 +626,40 @@ fn design_host(session: Session) -> SolidCraftHost {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
     }
 }
 
 /// A 6 mm wall does not fit in a 10 mm cube, so this shell fails to compute.
 fn failing_shell(suppressed: bool) -> Value {
     json!({"feature": {"type": "shell", "name": "Thin", "faces": [[5, 5, 10]], "thickness": "6 mm", "suppressed": suppressed}})
+}
+
+/// A run whose only change is which component is active or which drawing is open keeps it.
+#[test]
+fn a_transaction_that_only_activates_or_opens_something_keeps_it() {
+    let design = || {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+        s.execute("component.create", &json!({"name": "Part"})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        s.execute("drawing.close", &json!({})).unwrap();
+        s
+    };
+    let drawing = design().doc.drawings[0].name.clone();
+    let cases = [("drawing.open", json!({"drawing": drawing})), ("component.activate", json!({"component": "Part"}))];
+    for (command, params) in cases {
+        let mut direct = design();
+        direct.execute(command, &params).unwrap();
+        let mut host = design_host(design());
+        host.begin_transaction().unwrap();
+        host.run_command(command, &params).unwrap();
+        host.commit_transaction().unwrap();
+        assert_eq!(host.session.active_component, direct.active_component, "{command}");
+        let open = |s: &Session| s.open_drawing.and_then(|id| s.doc.drawing(id)).map(|d| d.name.clone());
+        assert_eq!(open(&host.session), open(&direct), "{command}");
+    }
 }
 
 /// A feature that fails to compute comes back in the command's reply, as it does from a script,
@@ -715,6 +746,7 @@ fn panel_host() -> SolidCraftHost {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
     }
 }
 
@@ -879,6 +911,7 @@ fn an_importer_checks_its_own_design_apart_from_the_open_one() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     let mut made = Session::new(solidcraft_doc::Document::new("Bracket"));
@@ -914,6 +947,7 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     let catalog = host.command_catalog();
@@ -930,6 +964,7 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
         ("sketch.insert_dxf", Some("file")),
         ("canvas.insert", Some("file")),
         ("library.export", Some("file")),
+        ("library.places.add", Some("app")),
         ("doc.open", Some("doc")),
         ("doc.info", Some("doc")),
         ("settings.get", Some("app")),
@@ -968,6 +1003,7 @@ fn plugin_log_messages_accumulate_with_levels_and_appear_in_run_result() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.begin_transaction().unwrap();
@@ -1053,6 +1089,7 @@ fn read_only_folder_allows_step_insert_but_refuses_file_writes() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.begin_transaction().unwrap();
@@ -1066,6 +1103,70 @@ fn read_only_folder_allows_step_insert_but_refuses_file_writes() {
     assert!(host.run_command("file.export_stl", &json!({"path":output})).is_err(), "export also requires write authority");
     assert!(!output.exists());
     assert!(source_path.exists(), "the imported STEP is unchanged");
+    host.rollback_transaction().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A STEP insert reads from a folder granted for reading only, but its `split_to_files` writes
+/// `.sc` files: they go only to a folder granted for writing. Into the read-only folder (the
+/// STEP's own, by default, or named in `split_folder`) the run is refused, naming the folder that
+/// needs write access, and nothing is written there.
+#[test]
+fn read_only_grant_refuses_step_split_to_files() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-split-read-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (outbox, input) = (root.join("outbox"), root.join("input"));
+    std::fs::create_dir_all(&outbox).unwrap();
+    std::fs::create_dir_all(&input).unwrap();
+    let source_path = input.join("source.step");
+    let mut source = Session::default();
+    source.execute("solid.box", &json!({"length":10,"width":20,"height":5})).unwrap();
+    source.execute("file.export_step", &json!({"path":source_path})).unwrap();
+    let source_bytes = std::fs::read(&source_path).unwrap();
+    let mut host = SolidCraftHost {
+        session: Session::default(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::from(["file".into()]),
+        file_folders: vec![outbox.clone()],
+        file_read_folders: vec![outbox.clone(), input.clone()],
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        input_folders: Vec::new(),
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+    };
+    host.session.plugin_state.file_grants = vec![
+        FileGrant { name: "outbox".into(), folder: outbox.clone(), read: true, write: true },
+        FileGrant { name: "input".into(), folder: input.clone(), read: true, write: false },
+    ];
+    let input_shown = input.canonicalize().unwrap().display().to_string();
+    host.begin_transaction().unwrap();
+    for split in [
+        json!({"path":"grant:input/source.step","split_to_files":true}),
+        json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:input"}),
+        json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:input/parts"}),
+        json!({"path":"grant:input/source.step","split_to_files":true,"overwrite":true}),
+    ] {
+        let refused = host.run_command("file.insert_step", &split);
+        assert!(
+            matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains(&format!("needs write access to {input_shown}"))),
+            "{split}: {refused:?}"
+        );
+    }
+    let mut left: Vec<_> = std::fs::read_dir(&input).unwrap().map(|e| e.unwrap().file_name()).collect();
+    left.sort();
+    assert_eq!(left, vec![std::ffi::OsString::from("source.step")], "nothing was written in the read-only folder");
+    assert_eq!(std::fs::read(&source_path).unwrap(), source_bytes, "the STEP is unchanged");
+    // With a folder granted for writing the split works as before.
+    let split = host.run_command("file.insert_step", &json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:outbox"}));
+    assert!(split.is_ok(), "a write grant still splits: {split:?}");
+    assert!(outbox.join("source.sc").is_file(), "{:?}", std::fs::read_dir(&outbox).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>());
+    // A plain insert from the read-only folder still works.
+    assert!(host.run_command("file.insert_step", &json!({"path":"grant:input/source.step"})).is_ok());
     host.rollback_transaction().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1091,6 +1192,7 @@ fn file_commands_name_files_in_granted_folders_by_the_grants_name() {
         form_source: None,
         input_folders: Vec::new(),
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.session.plugin_state.file_grants = vec![
@@ -1155,6 +1257,7 @@ fn link_commands_read_designs_in_granted_folders_by_the_grants_name() {
         form_source: None,
         input_folders: Vec::new(),
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.session.plugin_state.file_grants = vec![FileGrant { name: "lib".into(), folder: lib.clone(), read: true, write: false }];
@@ -1190,6 +1293,78 @@ fn link_commands_read_designs_in_granted_folders_by_the_grants_name() {
 }
 
 #[test]
+fn native_file_commands_preserve_caller_scope_and_default_hidden_restrictions() {
+    use solidcraft_io::vfs::{self, PathScope};
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    // Claim a fresh fixture, including when a previous test process left a folder behind.
+    let root = (0_u64..)
+        .find_map(|n| {
+            let path = vfs::temp_dir().join(format!("solidcraft-plugin-native-file-scope-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => Some(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(e) => panic!("create fixture {}: {e}", path.display()),
+            }
+        })
+        .unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let mut results = Vec::new();
+    for mode in ["automatic", "unscoped", "explicit"] {
+        let granted = root.join(mode);
+        std::fs::create_dir_all(granted.join(".hidden")).unwrap();
+        let caller = match mode {
+            "automatic" => Some(PathScope::default().with_design_folder(&granted)),
+            "explicit" => Some(PathScope::new([granted.clone()])),
+            _ => None,
+        };
+        let hidden = granted.join(".hidden/export.sc");
+        if let Some(scope) = &caller {
+            assert!(scope.check(&granted.to_string_lossy()).is_ok(), "{mode}: root is admitted");
+            assert_eq!(scope.check(&hidden.to_string_lossy()).is_ok(), mode == "explicit", "{mode}: caller policy");
+        }
+        let mut session = Session::default();
+        session.plugin_state.file_grants.push(FileGrant { name: "project".into(), folder: granted.clone(), read: true, write: true });
+        let mut host = SolidCraftHost {
+            session,
+            input_folders: Vec::new(),
+            view: None,
+            evaluation: None,
+            forms: Vec::new(),
+            form_source: None,
+            messages: Vec::new(),
+            usage: None,
+            user_data: None,
+            file_read_folders: vec![granted.clone()],
+            transaction: None,
+            sketch_exits: Vec::new(),
+            groups: BTreeSet::from(["file".into()]),
+            file_folders: vec![granted.clone()],
+        };
+        host.begin_transaction().unwrap();
+        vfs::scoped(caller, || {
+            assert_eq!(host.granted_folders().len(), 1, "{mode}: filtering the root cannot protect its descendants");
+            let public = granted.join("public.sc");
+            host.run_command("file.save_as", &json!({"path":public.to_string_lossy(), "format":"json"})).unwrap();
+            assert!(public.is_file(), "{mode}: an empty design can be saved inside the grant");
+            let reply = host.run_command("file.save_as", &json!({"path":hidden.to_string_lossy(), "format":"json"}));
+            // Collect all three cases before asserting so the before-proof shows both refusals.
+            results.push((mode, reply.is_ok(), hidden.is_file(), reply.err().map(|e| e.to_string())));
+        });
+    }
+    let actual: Vec<_> = results.iter().map(|(mode, succeeded, written, _)| (*mode, *succeeded, *written)).collect();
+    assert_eq!(
+        actual,
+        vec![("automatic", false, false), ("unscoped", false, false), ("explicit", false, false)],
+        "native file commands must preserve caller restrictions and exclude hidden children even for explicit callers: {results:?}",
+    );
+}
+
+#[test]
 fn a_sensitive_command_is_refused_unless_granted_and_a_granted_file_command_sees_only_its_folders() {
     let root = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-plugin-groups-{}", std::process::id()));
     let granted = root.join("granted");
@@ -1207,6 +1382,7 @@ fn a_sensitive_command_is_refused_unless_granted_and_a_granted_file_command_sees
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.begin_transaction().unwrap();
@@ -1243,6 +1419,7 @@ fn nested_plugin_edits_save_their_current_token_without_retagging_at_acceptance(
         file_read_folders: Vec::new(),
         evaluation: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     let before = host.session.design_token();
@@ -1287,6 +1464,7 @@ fn a_command_in_another_spelling_is_never_granted() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     host.begin_transaction().unwrap();
@@ -1338,6 +1516,7 @@ fn guest_deadline_messages_preserve_the_exact_millisecond_budget() {
         let failure = PluginFailure {
             requested_limits: None,
             fixed_budget: false,
+            messages: Vec::new(),
             plugin: "Sample".into(),
             file: None,
             exporting: false,
@@ -1358,6 +1537,7 @@ fn limit_stop_advice_identifies_the_budget_that_must_change() {
             let failure = PluginFailure {
                 requested_limits: Some(json!({(limit): requested})),
                 fixed_budget: false,
+                messages: Vec::new(),
                 plugin: "Sample".into(),
                 file: None,
                 exporting: false,
@@ -1377,6 +1557,7 @@ fn a_failure_message_shows_braces_in_a_file_name_or_reason_as_they_are() {
     let failure = |file: &str, reason: &str| PluginFailure {
         requested_limits: None,
         fixed_budget: false,
+        messages: Vec::new(),
         plugin: "Sample".into(),
         file: Some(file.into()),
         exporting: false,
@@ -1385,6 +1566,76 @@ fn a_failure_message_shows_braces_in_a_file_name_or_reason_as_they_are() {
     assert_eq!(failure("part{reason}.smp", "no {file} solids").text(), "Sample does not support part{reason}.smp: no {file} solids");
     assert_eq!(failure("part.smp", "no solids").text(), "Sample does not support part.smp: no solids");
 }
+/// An original component whose `function` of `interface` logs one error line, then traps on
+/// `unreachable`: a command (`entry`), a dialog hook (`dialog-provider`), an exporter
+/// (`formats-provider`) or an `importer`.
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn log_then_trap(interface: &str, function: &str) -> Vec<u8> {
+    let (package, version) = API.split_once('@').unwrap();
+    // The shared types instance and its import, taken from the fixture as they are.
+    let fixture = include_str!("fixture.wat").replace("\r\n", "\n");
+    let types = &fixture[fixture.find("  (type $ty-").unwrap()..fixture.find("  (alias export").unwrap()];
+    let file_info = r#"  (import "__PACKAGE__/source@__VERSION__" (instance $source
+      (type $info (record (field "name" string) (field "size" u64)))
+      (export "file-info" (type (eq $info)))))
+  (alias export $source "file-info" (type $file-info))
+"#;
+    // What the function takes, the same as core values, what it gives back, and the types its
+    // interface names beside `json` and `plugin-error`.
+    let (source, params, core, ok, named) = match function {
+        "execute" => ("", r#"(param "entry" string) (param "params" $json)"#, "i32 i32 i32 i32", "$json", ""),
+        "update-fields" => ("", r#"(param "entry" string) (param "values" $json)"#, "i32 i32 i32 i32", "$json", ""),
+        "export-file" => ("", r#"(param "slot" string) (param "options" $json)"#, "i32 i32 i32 i32", "$bytes", ""),
+        "import-file" => (
+            file_info,
+            r#"(param "entry" string) (param "file" $file-info) (param "options" $json)"#,
+            "i32 i32 i32 i32 i64 i32 i32",
+            "$json",
+            r#"(export "file-info" (type $file-info))"#,
+        ),
+        _ => panic!("{function}"),
+    };
+    let wat = format!(
+        r#"(component
+{types}{source}  (alias export $__PACKAGE__/types@__VERSION__ "json" (type $json))
+  (alias export $__PACKAGE__/types@__VERSION__ "plugin-error" (type $plugin-error))
+  (type $ty-log (instance
+      (type $level (enum "debug" "info" "warn" "error"))
+      (export "level" (type $level-export (eq $level)))
+      (type $log-type (func (param "level" $level-export) (param "message" string)))
+      (export "log" (func (type $log-type)))))
+  (import "__PACKAGE__/log@__VERSION__" (instance $log (type $ty-log)))
+  (core module $memory-module (memory (export "memory") 1))
+  (core instance $memory-instance (instantiate $memory-module))
+  (alias core export $memory-instance "memory" (core memory $memory))
+  (alias export $log "log" (func $log-func))
+  (core func $log-core (canon lower (func $log-func) (memory $memory) string-encoding=utf8))
+  (core module $main
+    (import "env" "memory" (memory 1))
+    (import "log" "log" (func $log (param i32 i32 i32)))
+    (data (i32.const 64) "LOGGED: about to stop")
+    (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096)
+    (func (export "run") (param {core}) (result i32)
+      i32.const 3 i32.const 64 i32.const 21 call $log
+      unreachable))
+  (core instance $main (instantiate $main
+      (with "env" (instance (export "memory" (memory $memory))))
+      (with "log" (instance (export "log" (func $log-core))))))
+  (alias core export $main "cabi_realloc" (core func $realloc))
+  (alias core export $main "run" (core func $run-core))
+  (type $bytes (list u8))
+  (type $result (result {ok} (error $plugin-error)))
+  (type $run-type (func {params} (result $result)))
+  (func $run (type $run-type) (canon lift (core func $run-core) (memory $memory) (realloc $realloc) string-encoding=utf8))
+  (instance $provider (export "json" (type $json)) (export "plugin-error" (type $plugin-error)) {named} (export "{function}" (func $run)))
+  (export "__PACKAGE__/{interface}@__VERSION__" (instance $provider))
+)"#
+    )
+    .replace("__PACKAGE__", package)
+    .replace("__VERSION__", version);
+    wat::parse_str(wat).unwrap()
+}
+
 #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod native {
     use super::*;
@@ -1436,6 +1687,7 @@ mod native {
             let failure = PluginFailure {
                 requested_limits: package.requested_limits,
                 fixed_budget: false,
+                messages: Vec::new(),
                 plugin: "Sample".into(),
                 file: None,
                 exporting: false,
@@ -1486,6 +1738,41 @@ mod native {
         // Outside any plugin run the command answers too.
         assert_eq!(s.execute("plugin.preview", &json!({})).unwrap()["preview"], json!(false));
         assert!(s.execute("plugin.preview", &json!({"x": 1})).is_err(), "it takes no parameters");
+    }
+
+    /// A run the host stops (here: the plugin needs more memory than its limit) is kept as the
+    /// plugin's last failure (#30451). Its next run reads it with `plugin.last_failure`, which needs
+    /// no command group, and a successful run forgets it.
+    #[test]
+    fn a_failed_run_is_kept_for_the_plugin_until_a_run_of_it_succeeds() {
+        // 2048 pages are 128 MiB, more than the fixture's 1 MiB: the grow fails and the entry traps.
+        let f = Fixture::new("call $box i32.const 2048 memory.grow i32.const -1 i32.eq if unreachable end");
+        let mut s = Session::default();
+        let error = f.run(&mut s).unwrap_err().to_string();
+        let failure = s.plugin_state.run_failures.get("sample").cloned().expect("the failed run is kept");
+        assert_eq!(failure.entry, "make");
+        assert_eq!(failure.message, error);
+        assert!(failure.message.contains("needed more than the 1 MiB of memory allowed"), "{}", failure.message);
+        assert!(failure.at_ms > 0);
+        // Outside a plugin run, nobody's failure is answered.
+        assert_eq!(s.execute("plugin.last_failure", &json!({})).unwrap()["failure"], Value::Null);
+        assert!(s.execute("plugin.last_failure", &json!({"x": 1})).is_err(), "it takes no parameters");
+        // The next run asks for its last failure and returns the reply as its result.
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["plugin.last_failure"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        let source = component_template()
+            .replace("      call $box\n      call $box\n", "      call $box\n")
+            .replace("i32.const 9\n      i32.const 1024\n      i32.const 33", "i32.const 19\n      i32.const 1024\n      i32.const 2")
+            .replace("\"solid.box\"", "\"plugin.last_failure\"")
+            .replace(r#""{\22length\22:2,\22width\22:3,\22height\22:4}""#, r#""{}""#);
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let reply = f.run(&mut s).unwrap();
+        assert_eq!(reply["result"]["failure"]["message"], json!(error), "{reply}");
+        assert_eq!(reply["result"]["failure"]["entry"], json!("make"));
+        assert!(s.plugin_state.run_failures.get("sample").is_none(), "that run succeeded and forgot the failure");
+        assert!(s.plugin_state.run_failures.is_empty());
+        std::fs::remove_dir_all(&f.0).unwrap();
     }
 
     /// A plugin can try a feature, see it fail and delete it, and its run goes on and commits
@@ -2102,6 +2389,28 @@ mod native {
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
         assert_eq!(reopened.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"], 72.);
     }
+    /// A finished run says what it used of its budgets, so an author sees the headroom before a
+    /// heavier input fails (#26189). Until then only a run that trapped reported its fuel.
+    #[test]
+    fn a_finished_run_reports_what_it_used_of_each_budget() {
+        let mut s = Session::default();
+        let one = Fixture::new("call $box").run(&mut s).unwrap()["usage"].clone();
+        let two = Fixture::new("call $box call $box").run(&mut s).unwrap()["usage"].clone();
+        let figure = |usage: &Value, name: &str| usage[name].as_u64().unwrap_or_else(|| panic!("no {name} in {usage}"));
+        for usage in [&one, &two] {
+            assert_eq!((figure(usage, "fuel_limit"), figure(usage, "host_calls_limit")), (100_000, 256), "the manifest's budgets: {usage}");
+            assert!(figure(usage, "fuel_consumed") > 0 && figure(usage, "fuel_consumed") < 100_000, "{usage}");
+            // The fixture's memory is one 64 KiB page, of the 1 MiB the manifest asks for.
+            assert_eq!((figure(usage, "memory_peak_bytes"), figure(usage, "memory_limit_bytes")), (65_536, 1_048_576), "{usage}");
+            assert!(figure(usage, "running_ms") < 5000 && figure(usage, "deadline_ms") == 5000, "{usage}");
+        }
+        // A plugin whose memory starts at three pages reports three pages.
+        let fixture = Fixture::new("call $box");
+        std::fs::write(fixture.0.join("sample/plugin.wasm"), component_with_memory_pages("call $box", 3)).unwrap();
+        assert_eq!(fixture.run(&mut s).unwrap()["usage"]["memory_peak_bytes"], 3 * 65_536);
+        assert_eq!((figure(&one, "host_calls"), figure(&two, "host_calls")), (1, 2));
+        assert!(figure(&two, "fuel_consumed") > figure(&one, "fuel_consumed"), "a second command costs fuel: {one} then {two}");
+    }
     #[test]
     fn component_file_reads_and_writes_need_a_host_grant_even_when_declared() {
         for write in [false, true] {
@@ -2453,6 +2762,45 @@ mod native {
             assert_eq!(solidcraft_io::vfs::current_scope(), None);
         }
     }
+    /// A plugin that logs a line and then panics or traps keeps that line: it is all its author
+    /// gets (#26185). The full log stays in the failure and the message shows its last lines.
+    #[test]
+    fn a_trapping_plugin_keeps_the_lines_it_logged_before_it_stopped() {
+        let f = Fixture::new("call $box");
+        std::fs::write(f.0.join("sample/plugin.wasm"), log_then_trap("entry", "execute")).unwrap();
+        let mut s = Session::default();
+        let error = f.run(&mut s).unwrap_err();
+        let text = error.to_string();
+        assert!(text.starts_with("Sample"), "{text}");
+        assert!(text.contains("trap=UnreachableCodeReached"), "{text}");
+        assert!(text.ends_with("The last lines the plugin logged before it stopped:\nerror: LOGGED: about to stop"), "{text}");
+        let crate::EngineError::PluginFailed(failure) = error else { panic!("not a plugin failure: {text}") };
+        assert_eq!(
+            failure.messages,
+            vec![crate::schema::plugin::PluginMessage { level: craft_plugin::LogLevel::Error, message: "LOGGED: about to stop".into() }]
+        );
+
+        // A plugin that logged nothing keeps the message it had.
+        let quiet = Fixture::new("call $box unreachable").run(&mut Session::default()).unwrap_err().to_string();
+        assert!(!quiet.contains("logged"), "{quiet}");
+    }
+
+    /// Only the last three lines are shown, oldest first, and a long line is cut short.
+    #[test]
+    fn a_plugin_failure_shows_only_the_last_few_logged_lines() {
+        let line = |message: String| crate::schema::plugin::PluginMessage { level: craft_plugin::LogLevel::Info, message };
+        let mut lines: Vec<_> = (1..=5).map(|n| line(format!("step {n}"))).collect();
+        lines.push(line("é".repeat(250)));
+        let error = messages::with_log(HostError::Trap { reason: "wasm `unreachable`".into() }, lines);
+        let crate::EngineError::PluginFailed(failure) = messages::named_with_limits("Gears", None, false, None)(error) else { panic!() };
+        assert_eq!(failure.plugin, "Gears");
+        assert_eq!(failure.messages.len(), 6, "the failure keeps every line");
+        let text = failure.text();
+        let shown = text.split_once("before it stopped:\n").unwrap().1;
+        assert_eq!(shown, format!("info: step 4\ninfo: step 5\ninfo: {}…", "é".repeat(200)));
+        // A cancel stays a cancel, whatever was logged.
+        assert!(matches!(messages::with_log(HostError::Cancelled, vec![line("x".into())]), crate::EngineError::Plugin(HostError::Cancelled)));
+    }
     #[test]
     fn a_granted_component_reads_only_the_evaluated_mesh_and_preserves_history() {
         let f = Fixture::new("call $box");
@@ -2591,6 +2939,59 @@ mod native {
         code + format!("i32.const 2200 i32.const {} i32.const 2400 i32.const {} i32.const 2600 call $run\n", command.len(), args.len()).as_str()
     }
 
+    #[test]
+    fn dialog_hook_starts_from_data_saved_by_a_previous_plugin_run() {
+        // This tiny guest recognises the fixture's two-digit teeth setting in storage.get's
+        // JSON reply and copies it into a width default. No data means the fallback is 12.
+        let reply = r#"{"width":{"default":24},"size":{"choices":["large"]}}"#;
+        let digits = 8192 + reply.find("24").unwrap();
+        let mut code = String::from("(local $at i32) (local $end i32)\n");
+        code.push_str(&hook_runs("storage.get", "{}"));
+        code.push_str(&format!(
+            "i32.const {digits} i32.const 12849 i32.store16
+             i32.const 2600 i32.load if unreachable end
+             i32.const 2604 i32.load local.tee $at
+             i32.const 2608 i32.load i32.add local.set $end
+             block $done loop $scan
+               local.get $at i32.const 10 i32.add local.get $end i32.gt_u br_if $done
+               local.get $at i64.load i64.const {} i64.eq
+               if
+                 i32.const {digits} local.get $at i32.const 8 i32.add i32.load16_u i32.store16
+                 br $done
+               end
+               local.get $at i32.const 1 i32.add local.set $at
+               br $scan
+             end end",
+            u64::from_le_bytes(*b"\"teeth\":"),
+        ));
+        let f = dialog_fixture(&code);
+        let path = f.0.join("sample/plugin.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        m["capabilities"] = json!(["commands@0.1", "dialog@0.1", "storage@0.1"]);
+        m["runtime"]["data_format"] = json!(1);
+        m["runtime"]["commands"] = json!(["storage.get"]);
+        std::fs::write(&path, m.to_string()).unwrap();
+        let mut s = Session::default();
+        let package = read_package(&f.path()).unwrap();
+        let empty = BTreeSet::new();
+        assert_eq!(update_dialog(&s, &package, "make", &json!({}), &empty, false).unwrap().values["width"], 12);
+
+        // A separate edit entry of the same plugin saves its settings in an ordinary run.
+        let writer = Fixture::new("");
+        let mut wm = manifest();
+        wm["capabilities"] = json!(["commands@0.1", "storage@0.1"]);
+        wm["runtime"]["data_format"] = json!(1);
+        wm["runtime"]["commands"] = json!(["storage.set"]);
+        std::fs::write(writer.0.join("sample/plugin.json"), wm.to_string()).unwrap();
+        std::fs::write(writer.0.join("sample/plugin.wasm"), storage_component()).unwrap();
+        writer.run(&mut s).unwrap();
+        let before = (s.doc.to_json(), s.doc.plugin_data.clone(), s.undo.len());
+        assert_eq!(update_dialog(&s, &package, "make", &json!({}), &empty, false).unwrap().values["width"], 24);
+        let typed = BTreeSet::from(["width".into()]);
+        assert_eq!(update_dialog(&s, &package, "make", &json!({"width":18}), &typed, false).unwrap().values["width"], 18);
+        assert_eq!((s.doc.to_json(), s.doc.plugin_data.clone(), s.undo.len()), before);
+    }
+
     /// #22038: a dialog hook runs as a read entry. It can list the components and read its own
     /// data, and a write is still refused.
     #[test]
@@ -2657,6 +3058,19 @@ mod native {
         let reply = f.run(&mut s).unwrap();
         assert_eq!(reply["result"]["links"], json!([]), "read entry with file group must return links: {reply}");
         assert_eq!((s.doc.to_json(), s.undo.len()), (before, undo), "read entry must leave doc and undo unchanged");
+    }
+
+    /// A dialog hook that logs a line and then panics or traps keeps that line, as a command does
+    /// (#26185).
+    #[test]
+    fn a_trapping_dialog_hook_keeps_the_lines_it_logged_before_it_stopped() {
+        let f = dialog_fixture("");
+        std::fs::write(f.0.join("sample/plugin.wasm"), log_then_trap("dialog-provider", "update-fields")).unwrap();
+        let mut s = Session::default();
+        let failure = f.run(&mut s).unwrap_err().to_string();
+        assert!(failure.contains("trap=UnreachableCodeReached"), "{failure}");
+        assert!(failure.ends_with("The last lines the plugin logged before it stopped:\nerror: LOGGED: about to stop"), "{failure}");
+        assert!(s.undo.is_empty());
     }
 
     #[test]
@@ -3314,6 +3728,7 @@ mod native {
             file_read_folders: Vec::new(),
             evaluation: None,
             messages: Vec::new(),
+            usage: None,
             user_data: None,
         };
         assert_eq!(catalog_command("pointcloud.deviation").unwrap().effect, Effect::Read);
@@ -3488,6 +3903,7 @@ mod native {
                     forms: Vec::new(),
                     form_source: None,
                     messages: Vec::new(),
+                    usage: None,
                     user_data: None,
                 };
                 solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([f.0.clone()])), || {
@@ -3746,6 +4162,18 @@ mod native {
         m["runtime"]["limits"] = json!({"fuel":10_000_000_000_000_u64,"memory_mib":64,"deadline_ms":5000});
         let reply = check(&mut s, &zip(&m, &component));
         assert_eq!((reply["ok"].as_bool(), fields(&reply)), (Some(true), vec![("warning".to_string(), "runtime.limits.fuel".to_string())]));
+        // An entry with no host UI is reported as declared; naming a slot as well is refused.
+        let mut m = manifest();
+        m["runtime"]["entries"] = json!([{"name":"make","effect":"edit","host_ui":false}]);
+        let reply = check(&mut s, &zip(&m, &component));
+        assert_eq!((reply["ok"].as_bool(), reply["entries"][0]["host_ui"].as_bool()), (Some(true), Some(false)), "{reply}");
+        m["runtime"]["entries"][0]["slots"] = json!([{"kind":"menu","name":"File"}]);
+        let reply = check(&mut s, &zip(&m, &component));
+        assert_eq!(
+            (reply["ok"].as_bool(), fields(&reply).first()),
+            (Some(false), Some(&("error".to_string(), "runtime.entries.make.host_ui".to_string()))),
+            "{reply}"
+        );
         // A core module, and a command component declared as an importer, do not link.
         let core = wat::parse_str("(module)").unwrap();
         let reply = check(&mut s, &zip(&manifest(), &core));
@@ -3873,6 +4301,28 @@ mod native {
                 assert_eq!(zip["problems"], folder["problems"], "a folder and its zip use the same image checks");
                 actual.push(folder["problems"].clone());
             }
+            // A ribbon group's icon is loaded with the entries' images, so it gets their checks.
+            if kind == "command" {
+                std::fs::write(f.0.join("sample/relative.svg"), br#"<svg viewBox="0 0 64 64"><path d="M8 8H56V56Z"/></svg>"#).unwrap();
+                for (icon, reason) in
+                    [("valid.svg", None), ("relative.svg", Some("path command H is not supported")), ("missing.svg", Some("not found"))]
+                {
+                    m["runtime"]["entries"][0]["input_schema"] = json!({"type":"object"});
+                    m["runtime"]["ribbon_groups"] = json!([{"label":"Group","icon":icon,"entries":["make"]}]);
+                    std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+                    let grouped = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
+                    assert_eq!(grouped["ok"], true, "{grouped}");
+                    let problems = grouped["problems"].as_array().unwrap();
+                    assert_eq!(problems.len(), usize::from(reason.is_some()), "{grouped}");
+                    if let Some(reason) = reason {
+                        assert_eq!(problems[0]["severity"], "warning");
+                        assert_eq!(problems[0]["field"], "runtime.ribbon_groups.0.icon");
+                        assert!(problems[0]["problem"].as_str().unwrap().contains(reason), "{grouped}");
+                    }
+                }
+                m["runtime"].as_object_mut().unwrap().remove("ribbon_groups");
+                std::fs::remove_file(f.0.join("sample/relative.svg")).unwrap();
+            }
             let options: Vec<_> = (0..=images::MAX_IMAGES)
                 .map(|index| {
                     let name = format!("option-{index:02}.svg");
@@ -3893,6 +4343,124 @@ mod native {
                 assert_eq!(actual, command_problems, "importer annotations get exactly the command image checks");
             }
         }
+    }
+
+    #[test]
+    fn check_reports_panel_button_package_icon_problems_and_ignores_registry_icons() {
+        let valid = br#"<svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="8" fill="currentColor"/></svg>"#;
+        let valid_alt = br#"<svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="12" fill="currentColor"/></svg>"#;
+        let invalid = br#"<svg viewBox="0 0 64 64"><rect width="64" height="64"/></svg>"#;
+        let colour = br##"<svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="8" fill="#ff00ff"/></svg>"##;
+        let small = br#"<svg viewBox="0 0 32 32"></svg>"#;
+        let large = vec![b' '; images::MAX_BYTES + 1];
+        let f = Fixture::new("unreachable");
+        let mut s = Session::default();
+        let (package, version) = API.split_once('@').unwrap();
+        let command = wat::parse_str(
+            include_str!("../../../craft-plugin-wasm/src/ui_fixture.wat")
+                .replace("__PACKAGE__", package)
+                .replace("__VERSION__", version)
+                .replace("__COMMAND__", "solid.box")
+                .replace("__COMMAND_LEN__", "9")
+                .replace("__ARGS__", "{}")
+                .replace("__ARGS_LEN__", "2"),
+        )
+        .unwrap();
+        std::fs::write(f.0.join("sample/plugin.wasm"), &command).unwrap();
+        let files = [
+            ("icons/up.svg", valid.as_slice()),
+            ("icons/invalid.svg", invalid.as_slice()),
+            ("icons/colour.svg", colour.as_slice()),
+            ("icons/small.svg", small.as_slice()),
+            ("icons/large.svg", large.as_slice()),
+        ];
+        std::fs::create_dir_all(f.0.join("sample/icons")).unwrap();
+        for (name, bytes) in &files {
+            std::fs::write(f.0.join("sample").join(name), bytes).unwrap();
+        }
+        let panel_manifest = |toolbar_icon: serde_json::Value, button_icon: serde_json::Value| {
+            let mut m = manifest();
+            m["capabilities"] = json!(["commands@0.2", "ui@0.1"]);
+            m["runtime"]["entries"] = json!([{"name":"make","kind":"command","input_schema":{"type":"object"}}]);
+            m["runtime"]["ui"] = json!({
+                "ui_version": 1,
+                "panels": [{
+                    "id": "ops",
+                    "title": "Operations",
+                    "zones": ["right"],
+                    "layout": {
+                        "root": 0,
+                        "nodes": [
+                            {"widget": {"group": [1, 2]}},
+                            {"widget": {"toolbar": [
+                                {"label": "Up", "icon": toolbar_icon, "entry": "make"},
+                                {"label": "Stock", "icon": "box", "entry": "make"},
+                                {"label": "Plain", "icon": null, "entry": "make"}
+                            ]}},
+                            {"widget": {"button": {"label": "Run", "icon": button_icon, "entry": "make"}}}
+                        ]
+                    }
+                }]
+            });
+            m
+        };
+        for (toolbar_icon, button_icon, expected_field) in [
+            (json!("icons/up.svg"), json!("icons/up.svg"), None),
+            (json!("box"), json!(null), None),
+            (json!("icons/missing.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/invalid.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/colour.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/small.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/large.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("../up.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/up.svg"), json!("icons/missing.svg"), Some("runtime.ui.panels.ops.layout.nodes.2.widget.button.icon")),
+        ] {
+            let m = panel_manifest(toolbar_icon, button_icon);
+            let bytes = serde_json::to_vec(&m).unwrap();
+            std::fs::write(f.0.join("sample/plugin.json"), &bytes).unwrap();
+            let folder = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
+            assert_eq!(folder["ok"], true, "{folder}");
+            let problems = folder["problems"].as_array().unwrap();
+            assert_eq!(problems.len(), usize::from(expected_field.is_some()), "{folder}");
+            if let Some(field) = expected_field {
+                assert_eq!(problems[0]["severity"], "warning");
+                assert_eq!(problems[0]["field"], field);
+            }
+            let mut zipped = vec![("plugin.json", bytes.as_slice()), ("plugin.wasm", command.as_slice())];
+            zipped.extend(files.iter().copied());
+            let zip_path = f.0.join("panel-icons.zip");
+            std::fs::write(&zip_path, solidcraft_io::safe_zip::write(&zipped).unwrap()).unwrap();
+            let zip = s.execute("plugin.check", &json!({"path":zip_path})).unwrap();
+            assert_eq!(zip["problems"], folder["problems"], "a folder and its zip use the same panel icon checks");
+        }
+
+        // Changing a package SVG icon does not alter the plugin's approval hash.
+        let m = panel_manifest(json!("icons/up.svg"), json!("box"));
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let before = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        std::fs::write(f.0.join("sample/icons/up.svg"), valid_alt).unwrap();
+        let after = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        assert_eq!(before, after, "panel icons are excluded from the approval hash like entry icons");
+
+        // Panel icons share the 64-image cap with entry icons.
+        let options: Vec<_> = (0..images::MAX_IMAGES)
+            .map(|index| {
+                let name = format!("a-{index:02}.svg");
+                std::fs::write(f.0.join("sample").join(&name), valid).unwrap();
+                json!({"const":index.to_string(),"x-solidcraft-icon":name})
+            })
+            .collect();
+        std::fs::write(f.0.join("sample/z-panel.svg"), valid).unwrap();
+        let mut crowded_manifest = panel_manifest(json!("z-panel.svg"), json!(null));
+        crowded_manifest["runtime"]["entries"][0]["input_schema"] =
+            json!({"type":"object","properties":{"choice":{"type":"string","oneOf":options}}});
+        std::fs::write(f.0.join("sample/plugin.json"), crowded_manifest.to_string()).unwrap();
+        let crowded = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
+        assert_eq!(crowded["ok"], true);
+        let problems = crowded["problems"].as_array().unwrap();
+        assert_eq!(problems.len(), 1, "{crowded}");
+        assert_eq!(problems[0]["field"], "runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon");
+        assert!(problems[0]["problem"].as_str().unwrap().contains("more than 64 images"), "{crowded}");
     }
 
     #[test]
@@ -4275,6 +4843,43 @@ mod native {
         assert_eq!(s.execute("plugin.tools", &json!({})).unwrap()["tools"], json!([]));
     }
 
+    #[test]
+    fn a_named_refusal_distinguishes_an_approved_folder_outside_the_session_from_a_missing_grant() {
+        use solidcraft_io::vfs::{PathScope, scoped};
+
+        let f = Fixture::new("call $box");
+        std::fs::write(f.0.join("sample/plugin.wasm"), file_component(true)).unwrap();
+        let mut m = manifest();
+        m["runtime"]["permissions"] = json!({"files":[{"name":"project","read":true,"write":true}]});
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let parent = f.0.join("projects");
+        let folder = parent.join("private-output");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut installer = Session::default();
+        installer.plugin_state.stored = Some(Default::default());
+        f.install(&mut installer, json!({"folders":[{"name":"project","path":folder,"read":true,"write":true}]}));
+
+        // A later agent session has to read the approval from the store.
+        let mut s = Session::default();
+        s.plugin_state.plugins_dir = installer.plugin_state.plugins_dir.clone();
+        s.plugin_state.stored = Some(Default::default());
+        let call = |s: &mut Session, scope| {
+            scoped(Some(scope), || {
+                let approval = s.execute("plugin.tools", &json!({"name":"sample.make"})).unwrap()["tools"][0]["approval"].clone();
+                s.execute("sample.make", &json!({"approval":approval}))
+            })
+        };
+        let target = folder.join("secret.txt");
+        let denied = call(&mut s, PathScope::default()).unwrap_err().to_string();
+        assert!(!target.exists());
+        assert!(denied.contains("this session"), "{denied}");
+        assert!(!denied.contains("private-output") && !denied.contains(tools::APPROVE), "{denied}");
+        assert!(structured_tool_error(&denied).is_none(), "{denied}");
+
+        call(&mut s, PathScope::new([parent])).unwrap();
+        assert_eq!(std::fs::read(target).unwrap(), b"changed");
+    }
+
     /// Called by name, a refusal says which grant the plugin lacks and how to approve it, or
     /// which host import a read entry was refused; nothing waits for a dialog.
     #[test]
@@ -4373,6 +4978,7 @@ fn evaluated_mesh_transfer_refuses_an_oversized_input_without_truncation() {
                 triangles: (0..2731).flat_map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Budget mesh"),
@@ -4408,6 +5014,7 @@ fn strip_of_unshared_triangles(triangles: u32, period: u32) -> Session {
                 triangles: (0..3 * triangles).collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Strip mesh"),
@@ -4527,6 +5134,7 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     let catalog = host.command_catalog();
@@ -4550,7 +5158,9 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         "component.metadata",
         "contact.list",
         "explode.list",
+        "expr.evaluate",
         "joint.list",
+        "model.threads",
         "motion.list",
         "note.list",
         "parameters.list",
@@ -4597,6 +5207,7 @@ fn granted_roots_allow_hidden_ancestors_but_exclude_hidden_descendants() {
         forms: Vec::new(),
         form_source: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     solidcraft_io::vfs::scoped(None, || {
@@ -4635,6 +5246,7 @@ fn a_write_may_reach_a_missing_folder_exactly_when_its_nearest_existing_folder_i
         form_source: None,
         input_folders: Vec::new(),
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     };
     solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([root.clone()])), || {
@@ -4691,6 +5303,20 @@ mod importers {
         let path = root.join("files").join(name);
         std::fs::write(&path, bytes).unwrap();
         path.to_string_lossy().into_owned()
+    }
+
+    /// An importer that logs a line and then panics or traps keeps that line, as a command does
+    /// (#26185).
+    #[test]
+    fn a_trapping_importer_keeps_the_lines_it_logged_before_it_stopped() {
+        let (mut s, root) = installed("logged-trap", &[("smp", &["smp"], false)]);
+        std::fs::write(root.join("plugins/smp/importer.wasm"), log_then_trap("importer", "import-file")).unwrap();
+        let path = put(&root, "part.smp", b"part");
+        let failure = s.execute("doc.open", &json!({"path": path})).unwrap_err().to_string();
+        assert!(failure.starts_with("Sample Importer") && failure.contains("part.smp"), "{failure}");
+        assert!(failure.contains("trap=UnreachableCodeReached"), "{failure}");
+        assert!(failure.contains("The last lines the plugin logged before it stopped:\nerror: LOGGED: about to stop"), "{failure}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Owner: opening a file the user picked is never stopped by an arbitrary limit. The fixture's
@@ -4856,6 +5482,67 @@ mod importers {
         let refused = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
         assert!(refused.contains("Sample Importer"), "{refused}");
         assert!((total_volume(&mut s) - 1000.0).abs() < 1e-6);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A design's file bytes whose fillet `Round` fails once `broken` suppresses the cut it rounds;
+    /// `Block` and `Extra` (its height `extra`) survive.
+    fn filleted_design(extra: f64, broken: bool) -> Vec<u8> {
+        let mut made = Session::new(solidcraft_doc::Document::new("Bracket"));
+        for (command, params) in [
+            ("solid.box", json!({"length": 20, "width": 20, "height": 20, "name": "Block"})),
+            ("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 0, 15], "operation": "cut", "name": "Pocket"})),
+            ("solid.fillet", json!({"edges": [[2.5, 5, 15]], "radius": 1, "name": "Round"})),
+            ("solid.box", json!({"length": 10, "width": 10, "height": extra, "corner": [40, 0, 0], "operation": "new", "name": "Extra"})),
+        ] {
+            made.execute(command, &params).unwrap();
+        }
+        if broken {
+            made.execute("timeline.suppress", &json!({"feature": "Pocket", "suppressed": true})).unwrap();
+        }
+        assert_eq!(made.model.results.iter().any(|r| r.error.is_some()), broken);
+        solidcraft_io::write_design(&made.doc).unwrap()
+    }
+
+    /// `allow_failing_features` on an importer's link: the opted-in update takes the surviving
+    /// bodies, and neither its read nor the file's digest lets a later default update take them
+    /// unasked, nor keep them once the file is fixed (#31862).
+    #[test]
+    fn update_links_refuses_an_importers_failing_design_again_after_allowing_it() {
+        let (mut s, root) = installed("allow-failing", &[("smp", &["smp"], false)]);
+        let inserted = filleted_design(10.0, false);
+        let file = put(&root, "bracket.smp", &inserted);
+        let comp = s.execute("component.insert_design", &json!({"path": file})).unwrap()["component"].as_u64().unwrap();
+        let healthy = total_volume(&mut s);
+        assert!(healthy > 8800.0 && healthy < 9000.0, "{healthy}");
+        let changed = |s: &mut Session| s.execute("component.links", &json!({})).unwrap()["links"][0]["changed"].clone();
+        let warned = |reply: &Value| reply["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("`Round`")));
+        std::fs::write(&file, filleted_design(15.0, true)).unwrap();
+        let refused = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+        assert!(refused.contains("fix it before linking it"), "{refused}");
+        let allowed = s.execute("component.update_links", &json!({"component": comp, "allow_failing_features": true})).unwrap();
+        assert_eq!(allowed["updated"].as_array().map(Vec::len), Some(1), "{allowed}");
+        assert!(warned(&allowed), "{allowed}");
+        assert!((total_volume(&mut s) - 9500.0).abs() < 1e-6, "{}", total_volume(&mut s));
+        // The link keeps no digest of a file it read with a failing feature: whether the file
+        // changed since is not known.
+        assert_eq!(s.doc.links[&comp].file_sha256, None);
+        assert_eq!(changed(&mut s), Value::Null);
+        let again = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+        assert!(again.contains("fix it before linking it"), "a default update after an opted-in one: {again}");
+        let batch = s.execute("component.update_links", &json!({})).unwrap_err().to_string();
+        assert!(batch.contains("fix it before linking it"), "{batch}");
+        assert!((total_volume(&mut s) - 9500.0).abs() < 1e-6, "the refused update keeps the bodies");
+        let reread = s.execute("component.update_links", &json!({"component": comp, "allow_failing_features": true})).unwrap();
+        assert_eq!(reread["failed"], json!([]), "{reread}");
+        assert!(warned(&reread), "{reread}");
+        // Fixed (back to the very bytes it was inserted from), the design updates by default and
+        // the link takes the file's digest again.
+        std::fs::write(&file, &inserted).unwrap();
+        let fixed = s.execute("component.update_links", &json!({"component": comp})).unwrap();
+        assert_eq!(fixed["updated"].as_array().map(Vec::len), Some(1), "{fixed}");
+        assert!((total_volume(&mut s) - healthy).abs() < 1e-6, "{}", total_volume(&mut s));
+        assert_eq!(s.doc.links[&comp].file_sha256, Some(solidcraft_doc::DesignLink::file_digest(&inserted)));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -5937,6 +6624,12 @@ mod exporters {
             let e = s.execute("file.export", &p).unwrap_err().to_string();
             assert!(e.contains("own formats"), "{p}: {e}");
         }
+        // The flat-face mode is SolidCraft's mesh control too: refused, not dropped (#24520).
+        let e = s.execute("file.export", &json!({"path": at(&root, "c.smp"), "flat_faces": "compact"})).unwrap_err().to_string();
+        assert!(e.contains("`flat_faces` is for SolidCraft's own formats"), "{e}");
+        // So is the curved-face mode (#25950): refused, not dropped; absent or null is accepted.
+        let e = s.execute("file.export", &json!({"path": at(&root, "c.smp"), "curved_faces": "chord"})).unwrap_err().to_string();
+        assert!(e.contains("`curved_faces` is for SolidCraft's own formats"), "{e}");
         assert_eq!(files(&root), ["bracket.smp", "copy.json", "own.json"]);
         // A disabled plugin writes nothing.
         s.disabled_plugins.insert("smp".into());
@@ -6017,6 +6710,19 @@ mod exporters {
         assert!(s.execute("file.export", &json!({"path": at(&root, "after.smp")})).is_ok());
     }
 
+    /// An exporter that logs a line and then panics or traps keeps that line, as a command does
+    /// (#26185), and still writes nothing.
+    #[test]
+    fn a_trapping_exporter_keeps_the_lines_it_logged_before_it_stopped() {
+        let (mut s, root) = installed("logged-trap");
+        std::fs::write(root.join("plugins/smp/exporter.wasm"), log_then_trap("formats-provider", "export-file")).unwrap();
+        let failure = s.execute("file.export", &json!({"path": at(&root, "part.smp")})).unwrap_err().to_string();
+        assert!(failure.starts_with("Sample Exporter could not export part.smp:"), "{failure}");
+        assert!(failure.contains("trap=UnreachableCodeReached"), "{failure}");
+        assert!(failure.contains("The last lines the plugin logged before it stopped:\nerror: LOGGED: about to stop"), "{failure}");
+        assert!(files(&root).is_empty(), "{:?}", files(&root));
+    }
+
     #[test]
     fn an_exporter_reaches_no_other_path_and_may_only_read() {
         let (mut s, root) = installed("no-files");
@@ -6061,6 +6767,54 @@ mod install_zip {
         m["version"] = json!(version);
         zip(&[("gears-0.1.0/plugin.json", &serde_json::to_vec(&m).unwrap()[..]), ("gears-0.1.0/plugin.wasm", b"\0asm"), ("__MACOSX/._x", b"")])
     }
+    /// #29468: a file over the 80 MiB a package may be is first told whether it is a plugin
+    /// package at all, from the `.zip`'s list of entries, without reading it whole. A large `.zip`
+    /// with no plugin.json, as an app's download is, and a file that is not a `.zip` are "not a
+    /// SolidCraft plugin package"; only a package with a plugin.json is "too large". Install and
+    /// Check give the same answer.
+    #[test]
+    fn an_oversized_file_says_whether_it_is_a_plugin_package() {
+        use std::io::Write as _;
+        let root = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-plugin-oversized-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut s = Session::default();
+        s.plugin_state.plugins_dir = Some(root.join("plugins"));
+        let limit = crate::plugin::install::MAX_ZIP_BYTES;
+        // An app's .zip: one stored entry just past the limit, and no plugin.json.
+        let app = root.join("SolidCraft-app.zip");
+        {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&app).unwrap());
+            let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("SolidCraft/solidcraft.bin", stored).unwrap();
+            let chunk = vec![0u8; 1 << 20];
+            for _ in 0..=(limit >> 20) {
+                zip.write_all(&chunk).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        // Not a .zip at all: zeros past the limit (sparse where the file system allows).
+        let data = root.join("data.zip");
+        std::fs::File::create(&data).unwrap().set_len(limit as u64 + 1).unwrap();
+        for (path, says) in [(&app, "the .zip has no plugin.json"), (&data, "it is not a .zip file")] {
+            let path = path.to_string_lossy();
+            let expected = format!("{path} is not a SolidCraft plugin package: {says}");
+            let installed = s.execute("plugin.install", &json!({"path": path})).unwrap_err().to_string();
+            assert!(installed.contains(&expected), "{installed}");
+            assert!(!installed.contains("too large"), "{installed}");
+            let checked = s.execute("plugin.check", &json!({"path": path})).unwrap();
+            assert_eq!(checked["problems"][0]["problem"], expected, "{checked}");
+        }
+        assert!(!root.join("plugins").exists(), "nothing was installed");
+        // A package with a plugin.json is told its size against the limit.
+        let package = root.join("gears.zip");
+        std::fs::write(&package, zip(&[("gears/plugin.json", &manifest_bytes("gears", json!(["commands@0.1"]))[..])])).unwrap();
+        let path = package.to_string_lossy();
+        let message = crate::plugin::install::oversized(&path, limit as u64 + 1);
+        assert_eq!(message, format!("{path} is too large for a plugin package: 81 MiB, where a package may be at most 80 MiB"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn uninstall_keeps_user_data_unless_explicitly_removed() {
         let (mut s, root) = session("user-data-removal");
@@ -6168,6 +6922,7 @@ mod install_zip {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg_attr(feature = "mas", allow(dead_code))] // only the URL install tests use it, and the store build leaves them out
     fn release_metadata(archive: &[u8]) -> Value {
         use sha2::Digest;
         json!({
@@ -6178,6 +6933,7 @@ mod install_zip {
         })
     }
 
+    #[cfg_attr(feature = "mas", allow(dead_code))] // only the URL install tests use it, and the store build leaves them out
     fn stub_fetch(s: &mut Session, metadata: Value, archive: Vec<u8>) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
         stub_host(
             s,
@@ -6189,6 +6945,7 @@ mod install_zip {
     }
 
     /// Recorded answers: the release API at `api` says `metadata`, and the one asset is at `asset`.
+    #[cfg_attr(feature = "mas", allow(dead_code))] // only the URL install tests use it, and the store build leaves them out
     fn stub_host(
         s: &mut Session,
         api: &'static str,
@@ -6295,7 +7052,9 @@ mod install_zip {
         }
     }
 
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
     #[test]
+    #[cfg(not(feature = "mas"))]
     fn a_shorthand_with_a_ref_installs_that_githubs_tagged_release() {
         let (mut s, root) = session("url-shorthand");
         let archive = gears("0.1.0");
@@ -6311,7 +7070,9 @@ mod install_zip {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
     #[test]
+    #[cfg(not(feature = "mas"))]
     fn install_url_refuses_unsupported_hosts_with_a_typed_error() {
         let (mut s, root) = session("url-refusal");
         for url in [
@@ -6334,7 +7095,64 @@ mod install_zip {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Every build but the Mac App Store one installs from an address (issue #26091).
     #[test]
+    #[cfg(not(feature = "mas"))]
+    fn every_other_build_installs_plugins_from_urls() {
+        let (mut s, root) = session("url-other-builds");
+        let downloads = stub_fetch(&mut s, release_metadata(&gears("0.1.0")), gears("0.1.0"));
+        let dry = s.execute("plugin.install", &json!({"url":"maker/gears","dry_run":true})).unwrap();
+        assert_eq!(dry["source"], json!("github.com/maker/gears"), "{dry}");
+        assert_eq!(downloads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The Mac App Store build (`mas`, issue #26091) refuses installs from an address with a typed
+    /// error before anything is asked or downloaded, dry run or not, and still installs a `.zip`
+    /// the user picked (App Review guideline 2.5.2).
+    #[test]
+    #[cfg(feature = "mas")]
+    fn the_store_build_refuses_url_installs_and_keeps_zip_installs() {
+        use crate::plugin::github::Client;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (mut s, root) = session("url-store-build");
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let (get_count, download_count) = (asked.clone(), asked.clone());
+        s.plugin_state.http = Some(Client {
+            get: std::sync::Arc::new(move |_| {
+                get_count.fetch_add(1, Ordering::Relaxed);
+                Ok(Vec::new())
+            }),
+            download: std::sync::Arc::new(move |_, _, _| {
+                download_count.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }),
+        });
+        for params in [
+            json!({"url":"maker/gears","dry_run":true}),
+            json!({"url":"https://github.com/maker/gears","dry_run":true}),
+            json!({"url":"maker/gears@v0.1.0","approval":"a","archive":"b"}),
+        ] {
+            let error = s.execute("plugin.install", &params).unwrap_err();
+            assert!(
+                matches!(error.host_error(), Some(HostError::UnsupportedCapability { capability, reason })
+                if capability == "install_from_url" && reason.contains("from a file")),
+                "{params}: {error}"
+            );
+        }
+        assert_eq!(asked.load(Ordering::Relaxed), 0, "nothing asked or downloaded");
+        assert!(!root.join("plugins").exists());
+        let path = put(&root, "gears.zip", &gears("0.1.0"));
+        let dry = s.execute("plugin.install", &json!({"path": path, "dry_run": true})).unwrap();
+        let reply = s.execute("plugin.install", &json!({"path": path, "approval": dry["approval"], "archive": dry["archive"]})).unwrap();
+        assert_eq!(reply["id"], "gears");
+        assert!(root.join("plugins/gears/plugin.json").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
+    #[test]
+    #[cfg(not(feature = "mas"))]
     fn a_fetched_url_uses_zip_review_and_records_the_repository_before_approval() {
         let (mut s, root) = session("url-valid");
         let archive = gears("0.1.0");
@@ -6374,7 +7192,9 @@ mod install_zip {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
     #[test]
+    #[cfg(not(feature = "mas"))]
     fn a_url_archive_changed_after_review_is_refused_without_publishing_or_grants() {
         let (mut s, root) = session("url-changed");
         let original = gears("0.1.0");
@@ -6393,7 +7213,9 @@ mod install_zip {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // URL installs: every build but the Mac App Store one (`NETWORK_INSTALLS`).
     #[test]
+    #[cfg(not(feature = "mas"))]
     fn fetched_packages_reject_bad_digests_archives_versions_repositories_and_ambiguous_assets() {
         let archive = gears("0.1.0");
         let metadata = release_metadata(&archive);
@@ -6746,6 +7568,32 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
     }
 
     #[test]
+    fn a_scoped_caller_can_check_installed_grants_without_access_to_the_package() {
+        use solidcraft_io::vfs::{PathScope, scoped};
+
+        let (mut s, root) = session("scoped-grants");
+        let path = requested_package(&root);
+        let approve = json!({"folders":[{"name":"project","path":root.join("zips"),"read":true,"write":true}]});
+        s.execute("plugin.install", &json!({"path":path,"approve":approve})).unwrap();
+        let package = root.join("plugins/sample");
+        let status = |s: &mut Session| {
+            scoped(Some(PathScope::default()), || {
+                let listed = s.execute("plugin.grants", &json!({})).unwrap();
+                assert!(read_package(&package.to_string_lossy()).is_err(), "the caller still cannot read the package");
+                listed["grants"][0]["status"].clone()
+            })
+        };
+        assert_eq!(status(&mut s), "current");
+        std::fs::write(package.join("plugin.wasm"), b"changed bytes").unwrap();
+        assert_eq!(status(&mut s), "changed");
+        std::fs::remove_file(package.join("plugin.json")).unwrap();
+        assert_eq!(status(&mut s), "unreadable");
+        std::fs::remove_dir_all(&package).unwrap();
+        assert_eq!(status(&mut s), "not_installed");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn install_approvals_are_validated_before_writing_and_dry_run_never_stores_them() {
         let (mut s, root) = session("approval");
         let path = requested_package(&root);
@@ -7026,6 +7874,7 @@ fn user_storage_host(root: &Path, id: &str) -> SolidCraftHost {
         file_read_folders: Vec::new(),
         evaluation: None,
         messages: Vec::new(),
+        usage: None,
         user_data: None,
     }
 }
@@ -7096,8 +7945,16 @@ fn user_storage_stale_commits_conflict_without_losing_keys_and_can_be_retried() 
         let error = second.commit_transaction().unwrap_err();
         assert_eq!(error, HostError::UserStorageConflict { plugin: "gears".into() });
         assert_eq!(serde_json::to_value(&error).unwrap(), json!({"kind":"user_storage_conflict", "plugin":"gears"}));
-        let message =
-            PluginFailure { requested_limits: None, fixed_budget: false, plugin: "Gears".into(), file: None, exporting: false, error }.text();
+        let message = PluginFailure {
+            requested_limits: None,
+            fixed_budget: false,
+            plugin: "Gears".into(),
+            file: None,
+            exporting: false,
+            error,
+            messages: Vec::new(),
+        }
+        .text();
         assert!(message.starts_with("Gears:"), "{message}");
         assert!(message.contains("Retry the plugin run"), "{message}");
         assert!(std::sync::Arc::ptr_eq(&original, &second.session.doc));
@@ -7465,6 +8322,7 @@ fn annotated_folders_need_bound_ui_consent_or_a_current_read_approval() {
     let consent = folders::DialogFolders { plugin: "sample".into(), approval: "reviewed".into(), entry: "make".into(), folders: vec![grant.clone()] };
     let host = SolidCraftHost {
         messages: Vec::new(),
+        usage: None,
         user_data: None,
         session: Session::default(),
         input_folders: vec![grant.clone()],
@@ -7865,6 +8723,7 @@ fn a_design_a_plugin_links_keeps_the_plugins_folders_for_later_reads() {
     source.execute("file.save", &json!({"path":part})).unwrap();
     let mut host = SolidCraftHost {
         messages: Vec::new(),
+        usage: None,
         user_data: None,
         session: Session::default(),
         input_folders: Vec::new(),
@@ -7906,6 +8765,7 @@ fn the_links_of_a_design_a_plugin_opens_keep_the_plugins_folders() {
     source.execute("file.save", &json!({"path":assembly})).unwrap();
     let mut host = SolidCraftHost {
         messages: Vec::new(),
+        usage: None,
         user_data: None,
         session: Session::default(),
         input_folders: Vec::new(),

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>SolidCraft Part</title>
+  <path d="M17 4L40 4L52 16L52 55.5Q52 60 47.5 60L16.5 60Q12 60 12 55.5L12 8.5Q12 4 16.5 4Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M40 4L40 13Q40 16 43 16L52 16Z" fill="#328bd3" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M19.53 31.8L32 39L32 53.4L19.53 46.2Z" fill="#328bd3"/>
+  <path d="M44.47 31.8L32 39L32 53.4L44.47 46.2Z" fill="#236ead"/>
+  <path d="M32 24.6L44.47 31.8L32 39L19.53 31.8Z" fill="#b9ddf8"/>
+  <path d="M32 24.6L44.47 31.8L44.47 46.2L32 53.4L19.53 46.2L19.53 31.8Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M19.53 31.8L32 39L44.47 31.8" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 39L32 53.4" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

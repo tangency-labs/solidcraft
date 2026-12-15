@@ -14,9 +14,10 @@ use solidcraft_feature_cell_grid::data::CellGridSpec;
 /// kernel (#23997), so the time is the reason here; the cap stays under the old limit, so the
 /// refusal still names the count and the cap.
 pub const MAX_CUT_CELLS: usize = 1000;
-const _: () = assert!(MAX_CUT_CELLS < solidcore_record::brep::MAX_SHELLS, "one shell per cell, and under the count the refusal names");
+const _: () = assert!(MAX_CUT_CELLS < solidcraft_kernel::api::record::brep::MAX_SHELLS, "one shell per cell, and under the count the refusal names");
 
-/// Past this many cells the cut takes noticeable time, and the feature says so.
+/// Past this many cells the cut takes noticeable time, and the command that makes or edits the
+/// grid says so ([`FeatureResult::slow_cut_note`]).
 pub const SLOW_CUT_CELLS: usize = 100;
 
 /// The kernel's refusal of a cell grid, in its own words (as the kernel's error carried them
@@ -35,6 +36,7 @@ pub(crate) fn tools(
     f: &Feature,
     st: &ModelState,
     warning: &mut Option<String>,
+    cells: &mut usize,
 ) -> Result<Vec<Traced>> {
     let FeatureKind::CellGrid {
         sketch,
@@ -85,11 +87,7 @@ pub(crate) fn tools(
     if *mode == crate::CellGridMode::Raised && *through_all {
         return Err(DocError::Invalid("a raised cell grid stands `depth` high: give `depth`, not `through_all`".into()));
     }
-    let ss = constructor_profile_in_frame(
-        doc,
-        st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch} (it must come earlier in the timeline)")))?,
-        f,
-    )?;
+    let ss = constructor_profile_in_frame(doc, crate::eval::require_sketch(doc, st, sketch.0, "sketch")?, f)?;
     let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
     let defaults = solidcraft_feature_cell_grid::route::default_cell_grid();
     let sides = match sides {
@@ -161,7 +159,7 @@ pub(crate) fn tools(
             None => 0.0,
         },
     };
-    let loops: Vec<solidcore_record::Loop2> = regions.iter().flat_map(|r| r.loops().cloned()).collect();
+    let loops: Vec<cad_values::Loop2> = regions.iter().flat_map(|r| r.loops().cloned()).collect();
     let plan = match cell_sketch {
         None => solidcraft_feature_cell_grid::route::plan_cell_grid(&loops, &spec),
         Some(id) => {
@@ -175,9 +173,7 @@ pub(crate) fn tools(
                 None => Err(DocError::Invalid(format!("a sketched cell needs `{what}`"))),
             };
             let cell = solidcraft_feature_cell_grid::data::SketchCell {
-                profile: cell_profile(
-                    st.sketch(id.0).ok_or_else(|| DocError::Unknown(format!("cell sketch {id} (it must come earlier in the timeline)")))?,
-                )?,
+                profile: cell_profile(crate::eval::require_sketch(doc, st, id.0, "cell sketch")?)?,
                 origin,
                 pitch_x: need(pitch_x, "pitch_x")?,
                 pitch_y: need(pitch_y, "pitch_y")?,
@@ -204,9 +200,7 @@ pub(crate) fn tools(
             plan.cells.len()
         )));
     }
-    if plan.cells.len() > SLOW_CUT_CELLS {
-        append_warning(warning, format!("{} cells: cutting more than {SLOW_CUT_CELLS} takes a while", plan.cells.len()));
-    }
+    *cells = plan.cells.len();
     for note in &plan.warnings {
         append_warning(warning, note.clone());
     }
@@ -315,7 +309,7 @@ fn exact_reach(st: &ModelState, plane: &Plane, scope: &[String]) -> Result<f64> 
 /// coordinates. A sketch with no closed profile, several, or one with a hole is refused, naming
 /// the sketch. So is one bounded by an ellipse, a spline or a conic: the sketch draws those as
 /// polylines, and a cell is exact.
-pub fn cell_profile(ss: &SolvedSketch) -> Result<solidcore_record::Loop2> {
+pub fn cell_profile(ss: &SolvedSketch) -> Result<cad_values::Loop2> {
     let chosen = select_profiles(ss, &ProfileSel::All)
         .map_err(|e| DocError::Invalid(format!("the cell sketch `{}` holds no closed profile: {e}", ss.name)))?;
     refuse_free_form_cell(ss)?;
