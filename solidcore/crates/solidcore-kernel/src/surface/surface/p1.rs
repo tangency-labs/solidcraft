@@ -3853,31 +3853,28 @@ pub fn base_is_degenerate_curve(
     let scaled_zero =
         EFF_ZERO * (1.0 + d0[0][0][0].max_dimension().max(d0[2][0][0].max_dimension()));
     let scaled_zero_square = scaled_zero * scaled_zero;
-    let max_coord = d0
-        .iter()
-        .fold(0.0_f64, |acc, d| acc.max(d[0][0].max_dimension()));
-    let width_tol = tol.max(16.0 * f64::EPSILON * (1.0 + max_coord));
     let u_side = uv_domain.x_length();
     let v_side = uv_domain.y_length();
 
-    // Nearly parallel derivatives collapse a surface onto a curve only when the cross-span
-    // width `min(|S_u| * du, |S_v| * dv) * |u_hat x v_hat|` fits inside `width_tol` (#32979).
+    // Nearly parallel nonzero derivatives collapse a surface onto a curve only when the
+    // cross-span width `min(|S_u| * du, |S_v| * dv) * |u_hat x v_hat|` fits inside the
+    // caller's 3D tolerance (plus translation-invariant cross-product rounding) (#32979).
+    // Zero-length derivatives are left to the consistent-direction zero loop below so a
+    // surface where `S_u` vanishes at one probe and `S_v` at another is not called a curve.
     let flat = |d: &[[Vec3; 2]; 2]| {
         let su = d[1][0];
         let sv = d[0][1];
-        let parallel_or_zero = su.length_squared() <= EFF_ZERO_SQ
-            || sv.length_squared() <= EFF_ZERO_SQ
-            || su.is_parallel_to(sv, angle_tol_deg);
-        if !parallel_or_zero {
+        if !su.is_parallel_to(sv, angle_tol_deg) {
             return false;
         }
         let su_len = su.length();
         let sv_len = sv.length();
-        if !(su_len.is_finite() && sv_len.is_finite()) {
+        if !(su_len.is_finite()
+            && sv_len.is_finite()
+            && su_len > f64::MIN_POSITIVE
+            && sv_len > f64::MIN_POSITIVE)
+        {
             return false;
-        }
-        if su_len <= f64::MIN_POSITIVE || sv_len <= f64::MIN_POSITIVE {
-            return true;
         }
         let sin_theta = (su * (1.0 / su_len)).cross(sv * (1.0 / sv_len)).length();
         if !sin_theta.is_finite() {
@@ -3887,6 +3884,7 @@ pub fn base_is_degenerate_curve(
             return true;
         }
         let short_span = (su_len * u_side).min(sv_len * v_side);
+        let width_tol = tol.max(16.0 * f64::EPSILON * short_span);
         short_span * sin_theta <= width_tol
     };
 
@@ -5673,19 +5671,77 @@ mod tests {
             para_reports.reports()
         );
 
-        // Same parallelogram shifted far from the origin.
+        // Same parallelogram shifted far from the origin, including z0 = 1e12 where an
+        // absolute-coordinate rounding term would otherwise drown the 0.001 mm width.
         let shift = [100_000.0, -200_000.0, 50_000.0];
-        let shifted = make_bilinear(
-            [shift[0], shift[1], shift[2]],
-            [shift[0] + 1000.0, shift[1], shift[2]],
-            [shift[0] + 1000.0, shift[1] + 0.001, shift[2]],
-            [shift[0] + 2000.0, shift[1] + 0.001, shift[2]],
-        );
+        for s in [shift, [0.0, 0.0, 1.0e12]] {
+            let shifted = make_bilinear(
+                [s[0], s[1], s[2]],
+                [s[0] + 1000.0, s[1], s[2]],
+                [s[0] + 1000.0, s[1] + 0.001, s[2]],
+                [s[0] + 2000.0, s[1] + 0.001, s[2]],
+            );
+            assert!(
+                !shifted
+                    .is_degenerate_curve(k, EFF_ZERO_DEG, None, DEGENERATE_TOL_3D)
+                    .unwrap(),
+                "shifted {s:?} #32979 parallelogram must match origin verdict"
+            );
+        }
+
+        // 2D tensor Bezier surface whose S_u vanishes at u in {0, 1} (all corners) and
+        // whose S_v vanishes at v in {0.333, 0.5, 0.666} (all interior probes), while
+        // spanning a genuine 2D rectangle: must not be called a degenerate curve.
+        let f_bern = [0.0_f64, 0.0, 1.0, 1.0]; // f(u) = 3u^2 - 2u^3, f'(u) = 6u(1-u)
+        let mut g_prime = vec![1000.0_f64];
+        for r in [0.333_f64, 0.333, 0.5, 0.5, 0.666, 0.666] {
+            let mut next = vec![0.0; g_prime.len() + 1];
+            for (idx, &coeff) in g_prime.iter().enumerate() {
+                next[idx] -= coeff * r;
+                next[idx + 1] += coeff;
+            }
+            g_prime = next;
+        }
+        let mut g_mono = vec![0.0_f64; g_prime.len() + 1];
+        for (idx, &coeff) in g_prime.iter().enumerate() {
+            g_mono[idx + 1] = coeff / (idx + 1) as f64;
+        }
+        let deg_v = g_mono.len() - 1;
+        let comb = |n: usize, r: usize| -> f64 {
+            (0..r).fold(1.0_f64, |acc, t| acc * (n - t) as f64 / (t + 1) as f64)
+        };
+        let g_bern: Vec<f64> = (0..=deg_v)
+            .map(|j| {
+                (0..=j)
+                    .map(|idx| comb(j, idx) / comb(deg_v, idx) * g_mono[idx])
+                    .sum()
+            })
+            .collect();
+        let grid: Vec<Vec<CPoint>> = f_bern
+            .iter()
+            .map(|&x| {
+                g_bern
+                    .iter()
+                    .map(|&y| CPoint::new(x, y, 0.0, 1.0))
+                    .collect()
+            })
+            .collect();
+        let mixed_zero = Surface::from(BSplineSurface::from_nurb(
+            NlSurface::new(
+                grid,
+                3,
+                deg_v,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                [vec![0.0; deg_v + 1], vec![1.0; deg_v + 1]].concat(),
+            )
+            .unwrap(),
+            false,
+        ));
         assert!(
-            !shifted
+            !mixed_zero
                 .is_degenerate_curve(k, EFF_ZERO_DEG, None, DEGENERATE_TOL_3D)
                 .unwrap(),
-            "far-from-origin #32979 parallelogram must not be degenerate"
+            "2D surface with alternating zero derivatives across probes must not be degenerate"
         );
 
         // Reparametrized onto [0, 1000] x [0, 1000] (parameterization invariance).
@@ -5828,18 +5884,18 @@ mod tests {
                 .unwrap(),
             "sub-domain narrower than 3D tolerance must be degenerate"
         );
-        // 5. Collapsed triangle on one line (one corner has zero derivatives).
-        let collapsed_tri = make_bilinear(
+        // 5. Constant-in-v collapsed strip (S_v = 0 everywhere; caught by consistent-direction zero loop).
+        let collapsed_const_v = make_bilinear(
             [0.0, 0.0, 0.0],
             [10.0, 0.0, 0.0],
-            [10.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
             [10.0, 0.0, 0.0],
         );
         assert!(
-            collapsed_tri
+            collapsed_const_v
                 .is_degenerate_curve(k, EFF_ZERO_DEG, None, DEGENERATE_TOL_3D)
                 .unwrap(),
-            "collapsed triangle on one line must be degenerate"
+            "constant-in-v collapsed strip must be degenerate"
         );
         // 6. Quadratic surface collapsed onto the parabola y = x^2: S(u, v) = (u+v, (u+v)^2, 0).
         // In Bernstein basis on [0, 1]^2, u+v has coefficients i/2 + j/2, and
