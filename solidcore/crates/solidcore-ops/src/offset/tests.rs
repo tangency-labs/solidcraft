@@ -8448,7 +8448,7 @@ mod drafts {
             side(&b, &o, 1, c[1]),
             side(&b, &o, 1, c[1] + w),
         ];
-        draft(&b, &o, &sides, c, Z, Z, angle).map(|_| b)
+        draft(&b, &o, &sides, c, Z, Z, angle).map(|()| b)
     }
 
     /// The rows of [`four_sides_drafted_until_the_top_is_a_square_of_about_a_tolerance`] that are
