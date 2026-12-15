@@ -2024,7 +2024,8 @@ fn torus_gap2(torus: &Implicit, x: Dv) -> Option<Di> {
     else {
         return None;
     };
-    Some(torus_circle2(centre, axis, major, x) - Di::constant(minor * minor))
+    let r = Di::constant(minor);
+    Some(torus_circle2(centre, axis, major, x) - r * r)
 }
 
 /// `dist(x, C)²` of the points `x` from the circle `C` of radius `R` about `c` square to
@@ -2423,8 +2424,19 @@ fn torus_root_near(torus: &Implicit, x0: Vec3, u: Vec3) -> Option<f64> {
     tau.is_finite().then_some(tau)
 }
 
-/// The certified upper bound of the reach over a piece where a moved plane `(o, ν)` meets
-/// a kept torus in the edge's normal sections ([`local_extension_reach`]). The plane's trace
+/// The parameter [`plane_torus_piece`] looks for the meeting about: [`torus_root_near`] on
+/// the plane's trace in the piece's middle section. `None` where the plane has no trace
+/// there or the meeting is not predicted (the trace runs across the meridian, or its foot is
+/// above or below the tube): a plane along the torus's axis, which is met as a quadric is
+/// ([`quadric_pair_piece`]).
+fn plane_torus_root(mid: (Dv, Dv), plane: Tangent, torus: &Implicit) -> Option<f64> {
+    let line = plane_trace(mid.0, mid.1, plane.point, plane.raw)?;
+    let middle = |d: Dv| Vec3::new(d.x.v.mid(), d.y.v.mid(), d.z.v.mid());
+    torus_root_near(torus, middle(line.x0), middle(line.u))
+}
+
+/// The certified upper bound of the reach over a piece where a plane `(o, ν)` meets
+/// a torus in the edge's normal sections ([`local_extension_reach`]). The plane's trace
 /// there `x0 + τ u` (its foot and squared distance by their mean-value forms over the
 /// piece) is a quartic's line on the torus, so its meeting is not solved but certified:
 /// [`torus_root_near`] predicts it at `τm` in the middle section, and [`torus_gap2`]
@@ -2451,7 +2463,7 @@ fn plane_torus_piece(
         return PieceBound::Unknown;
     };
     let middle = |d: Dv| Vec3::new(d.x.v.mid(), d.y.v.mid(), d.z.v.mid());
-    let Some(tau) = torus_root_near(torus, middle(mline.x0), middle(mline.u)) else {
+    let Some(tau) = plane_torus_root(mid, plane, torus) else {
         return PieceBound::Unknown;
     };
     // the gap at `τ` over the piece, by its mean-value form about the middle section's
@@ -4140,7 +4152,10 @@ fn kept_straight_edge_corner(
 /// A plane beside a torus at an edge: in each normal section the plane's trace
 /// meets the torus between two points where the tube's gap has opposite signs
 /// ([`plane_torus_piece`]), and past the tube's top or bottom (a plane square to its axis)
-/// nowhere, refused naming the room ([`past_extent`]). A torus beside a quadric or another
+/// nowhere, refused naming the room ([`past_extent`]); where that meeting is not predicted
+/// in the meridian (a plane along the torus's axis: an elbow's end face), the plane is met
+/// as a quadric is, its height in a quadric's equation's place ([`quadric_pair_piece`]).
+/// A torus beside a quadric or another
 /// torus: the edge's normal section meets both at a point proved by Krawczyk's operator for
 /// every section of a piece, as two quadrics' ([`quadric_pair_piece`]); a tangent meeting (a
 /// round beside the wall it is tangent to) is not proved there. A moved ring torus's move is
@@ -4151,8 +4166,8 @@ fn kept_straight_edge_corner(
 /// quadrics without a certified meeting, a net beside a net, any
 /// three faces at the vertex but those above, even three that all stay, a net
 /// [`net::Net::of`] turns away, a torus beside a net or tangent to its neighbour, moved and
-/// not a ring, or one of three faces at a vertex that are not a plane, a quadric and it, a
-/// blend or sweep, a plane not proved on its label,
+/// not a ring, or one of three faces at a vertex that are not it with a plane and a quadric,
+/// two planes, or a plane and another torus, a blend or sweep, a plane not proved on its label,
 /// an edge curve with no NURBS form), a meeting with a net that is not proved, and a piece
 /// left undecided past the caps, has no certified bound here:
 /// [`OffsetFailure::ReachUncertified`].
@@ -4526,8 +4541,20 @@ pub fn local_extension_reach_across(
                             return Err(uncertified());
                         }
                     }
+                    // where the trace's meeting is not predicted (a plane along the tube's
+                    // axis, an elbow's end face, runs across its meridians), the plane is
+                    // met as a quadric is, by the three-equation certificate; a piece with
+                    // a prediction is bounded as before, and halved where that fails
+                    let flat = Implicit::Plane {
+                        origin: plane.point,
+                        normal: plane.raw,
+                    };
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        Ok(plane_torus_piece(over, mid, dt, plane, torus, tolerance))
+                        if plane_torus_root(mid, plane, torus).is_some() {
+                            Ok(plane_torus_piece(over, mid, dt, plane, torus, tolerance))
+                        } else {
+                            quadric_pair_piece(k, over, mid, dt, &flat, torus)
+                        }
                     };
                     let pair =
                         EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
@@ -5231,7 +5258,8 @@ struct Corner {
 /// cylinders on one axis direction or of a cone and a cylinder on one axis line, or the farther
 /// of the two of a sphere and a cylinder whose axis holds its centre
 /// ([`quadric::Radical::planes`]), otherwise by [`quadric::meet`];
-/// three quadrics nowhere where two are parallel; a plane, a torus and a quadric by
+/// three quadrics nowhere where two are parallel; a torus with a plane and a quadric, with
+/// two planes (nowhere for parallel planes) or with a plane and another torus by
 /// [`quadric::meet`], one torus in two faces and a third nowhere;
 /// anything else, or a meeting with a net not proved, is `refuse`d), and each moved
 /// surface's distance from the vertex (a moved net's: the farthest meeting found on it
@@ -5306,7 +5334,8 @@ fn corner(
                     _ => None,
                 })
                 .collect();
-            // a torus is bounded at a corner only with a plane and a quadric, below
+            // a torus is bounded at a corner with a plane and a quadric, with two planes, or
+            // with a plane and another torus, below
             let tori: Vec<Implicit> = three
                 .iter()
                 .filter_map(|x| match x {
@@ -5324,7 +5353,11 @@ fn corner(
             if one_torus && nets.is_empty() {
                 continue;
             }
-            if !tori.is_empty() && (planes.len() != 1 || quadrics.len() != 1) {
+            let torus_corner = matches!(
+                (planes.len(), quadrics.len(), nets.len(), tori.len()),
+                (1, 1, 0, 1) | (2, 0, 0, 1) | (1, 0, 0, 2)
+            );
+            if !tori.is_empty() && !torus_corner {
                 return Err(refuse());
             }
             // three surfaces that all stay meet at the vertex as it stands: they add nothing,
@@ -5346,6 +5379,40 @@ fn corner(
                     };
                     let section = quadric::Section::corner(p, plane.point, plane.raw);
                     match quadric::meet(k, t, q, section, section, Ivl::from(0.0))? {
+                        Some(meeting) => Some(meeting.distance.hi),
+                        None => return Err(refuse()),
+                    }
+                }
+                // two planes and a torus (a ring through a block's edge): where the torus
+                // meets the planes' line, proved the same way with the first plane in the
+                // quadric's place; planes that meet in no line near the vertex meet the
+                // torus in no one point, as they do a quadric ([`corner_with_quadric`])
+                (&[x, y], [], []) => {
+                    let [t] = tori.as_slice() else {
+                        return Err(refuse());
+                    };
+                    if planes_line(p, x, y, at.tangent_sine).is_none() {
+                        None
+                    } else {
+                        let flat = Implicit::Plane {
+                            origin: x.point,
+                            normal: x.raw,
+                        };
+                        let section = quadric::Section::corner(p, y.point, y.raw);
+                        match quadric::meet(k, t, &flat, section, section, Ivl::from(0.0))? {
+                            Some(meeting) => Some(meeting.distance.hi),
+                            None => return Err(refuse()),
+                        }
+                    }
+                }
+                // a plane and two tori (two rings crossing in a flat face): where the tori
+                // meet in the plane, proved the same way
+                (&[plane], [], []) => {
+                    let [t, u] = tori.as_slice() else {
+                        return Err(refuse());
+                    };
+                    let section = quadric::Section::corner(p, plane.point, plane.raw);
+                    match quadric::meet(k, t, u, section, section, Ivl::from(0.0))? {
                         Some(meeting) => Some(meeting.distance.hi),
                         None => return Err(refuse()),
                     }
@@ -7741,6 +7808,24 @@ mod tests {
         }
     }
 
+    /// The torus's equation encloses the rounding of its radii's products. At the centre it is
+    /// `(R² − r²)²`; with `R` the double above `r` = 0.3, `R² − r² = (R − r)(R + r)` and
+    /// `R − r` is exact, while `R * R - r * r` in plain arithmetic is off by a sixth of it.
+    #[test]
+    fn a_toruss_equation_encloses_the_rounding_of_its_radii() {
+        let (major, minor) = (0.1 + 0.2, 0.3);
+        let torus = Implicit::Torus {
+            centre: Vec3::ZERO,
+            axis: Vec3::Z,
+            major,
+            minor,
+        };
+        let (f, _) = quadric::value_and_gradient(&torus, [Ivl::from(0.0); 3]).unwrap();
+        let root = Ivl::from(major - minor) * (Ivl::from(major) + Ivl::from(minor));
+        let want = root * root;
+        assert!(f.lo <= want.lo && want.hi <= f.hi, "{f:?} against {want:?}");
+    }
+
     /// A ring's rim on the wall beside it is as far from the moved tube all along it, so
     /// halving its bound on to the tolerance ran every piece down to [`MAX_INTERVALS`], each
     /// a certificate on the torus's quartic. To within a part of the reach
@@ -7839,6 +7924,58 @@ mod tests {
             assert!(moved_face_clear_by(&k, &b, own, &new, &class, tol).unwrap());
             let flat = |g: &&FaceId| !caps.contains(g);
             assert_eq!(read.borrow().iter().filter(flat).count(), 1);
+        }
+    }
+
+    /// A ring R 30, r 8 about z through the origin joined to the block x ≤ 0, z ≤ 0, whose
+    /// top and side hold the ring's centre: three quarters of the tube stand out, and the top,
+    /// the side and the ring meet on the block's edge at (0, ±22, 0) and (0, ±38, 0). Its
+    /// ring faces, its top faces (inside and outside the ring) and its side.
+    fn ring_through_an_edge(k: &mut Kernel) -> (Brep, Vec<FaceId>, Vec<FaceId>, FaceId) {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::primitive::api_primitives::{create_box, create_torus};
+        let block = create_box(k, Point3::new(-50.0, -50.0, -20.0), 50.0, 100.0, 20.0).unwrap();
+        let torus = create_torus(k, Point3::ZERO, 30.0, 8.0).unwrap();
+        let b = boolean_union(k, block, torus).unwrap();
+        let (mut rings, mut tops, mut sides) = (Vec::new(), Vec::new(), Vec::new());
+        for f in bp1::faces(&b, None).unwrap() {
+            let s = b.face(f).unwrap().surface.as_ref().unwrap();
+            match exact_class(k, s, b.tolerance()).unwrap() {
+                Some(Exact::Torus(_)) => rings.push(f),
+                Some(Exact::Plane(t)) if t.point.z.abs() < 1e-9 && t.normal.z.abs() > 0.9 => {
+                    tops.push(f);
+                }
+                Some(Exact::Plane(t)) if t.point.x.abs() < 1e-9 && t.normal.x.abs() > 0.9 => {
+                    sides.push(f);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((tops.len(), sides.len()), (2, 1));
+        assert!(!rings.is_empty());
+        (b, rings, tops, sides[0])
+    }
+
+    /// [`ring_through_an_edge`]'s ring given the coaxial torus of tube radius `8 + d`: the
+    /// new tube meets the top `|d|` from each rim, the side `|d|` from each of its circles,
+    /// and both at once `|d|` along the block's edge from each corner. A corner of two
+    /// planes and a torus is proved as one of a plane, a torus and a quadric, the second
+    /// plane in the quadric's place (it read "no certified bound").
+    #[test]
+    fn a_ring_through_a_blocks_edge_moved_is_reached_at_its_corners_on_two_planes() {
+        use crate::primitive::api_primitives::create_torus_surface;
+        let mut k = Kernel::default();
+        let (b, rings, tops, side) = ring_through_an_edge(&mut k);
+        for d in [0.5_f64, -0.5, 2.0] {
+            let tube = create_torus_surface(&k, Point3::ZERO, 30.0, 8.0 + d).unwrap();
+            let tube = Surface::from(tube);
+            let moved: Vec<(FaceId, &Surface)> = rings.iter().map(|&f| (f, &tube)).collect();
+            let by = d.abs();
+            for &f in rings.iter().chain(&tops).chain([&side]) {
+                let found = reach_of(&k, &b, f, &moved);
+                assert!(within(found.reach, by), "d {d}, {f:?}: {found:?}");
+                assert!(within(found.shift, by), "d {d}, {f:?}: {found:?}");
+            }
         }
     }
 

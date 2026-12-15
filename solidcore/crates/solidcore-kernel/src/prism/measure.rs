@@ -362,9 +362,8 @@ fn loops_same(a: &CapLoop, b: &CapLoop, tolerance: f64, work: &mut usize) -> Opt
 /// A face's walk: each loop's edges, each with the way it runs about the face's outward normal.
 type Walk = Vec<Vec<(EdgeId, bool)>>;
 
-/// Whether face `f`'s outward side is its surface's natural normal's: its outer use (the one
-/// bounding the infinite region, [`face_p2::outer_faceuse`]) is its upward use (on the normal's
-/// side).
+/// Whether face `f`'s outward side is its surface's natural normal's: its outer use
+/// ([`face_p2::outer_faceuse`]) is its upward use (on the normal's side).
 pub fn outward_is_natural(b: &Brep, f: FaceId) -> Option<bool> {
     let up = face_p2::upward_faceuse(b, f).ok()??;
     let outer = face_p2::outer_faceuse(b, f).ok()??;

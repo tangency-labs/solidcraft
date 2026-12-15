@@ -1,0 +1,1 @@
+offset: a face standing in a closed cavity moves the way its distance says instead of the other way (#32517)
