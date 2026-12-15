@@ -931,14 +931,17 @@ fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, 
         // The far side of the wall: a hole's outside holds its material toward the axis, a
         // shaft's bore away from it.
         let query = q.get_or_insert_with(|| solidcraft_feature_sheet_metal::Query::of(body));
-        let Some((chart, material_inward)) = crate::sheet_surface_convert::cylinder_chart_with_side(body, query, f, tol) else { continue };
+        let Some((_, material_inward)) = crate::sheet_surface_convert::cylinder_chart_with_side(body, query, f, tol) else { continue };
         if material_inward != cyl.internal {
             continue;
         }
-        let (mut a, mut b) = (f64::INFINITY, f64::NEG_INFINITY);
-        for p in chart.outer.polyline(tol) {
-            (a, b) = (a.min(p.x), b.max(p.x));
+        // The same exact boundary query as the picked face: sampling the chart can miss
+        // an extremum between its vertices and change whether the wall overlaps the groove.
+        let Some(extent) = query.cylinder_axial_extent(f, body.tolerance()) else { continue };
+        if !extent.within_tolerance {
+            continue;
         }
+        let [a, b] = extent.range;
         let own = CylinderFace { axis_point: arr(origin), axis: arr(*axis), radius, material_toward_axis: material_inward };
         let Ok([x0, x1]) = axial_range_in(&host, &own, [a, b]) else { continue };
         if x1.min(along.1) - x0.max(along.0) <= gap_tol {

@@ -1297,13 +1297,21 @@ fn modelled_external_threads_m3_to_m20() {
         let mut s = Session::default();
         let len = 4.0 * p;
         run(&mut s, "solid.cylinder", json!({"radius": d / 2.0, "height": len + 2.0, "body_name": "Shaft"}));
-        let before = volume(&mut s, "Shaft");
+        let before = exact_volume(&s, "Shaft");
         let th = run(&mut s, "solid.thread", json!({"face": [d / 2.0, 0, 1], "length": len, "modeled": true}));
         assert!(th["thread"].is_null(), "a modelled thread is real geometry, not an annotation: {th}");
         let r_root = d / 2.0 - 5.0 * h(p) / 8.0;
-        let want = per_turn(r_root, d / 2.0, |r| p / 4.0 + 2.0 * (r - r_root) * slope) * len / p;
-        let got = before - volume(&mut s, "Shaft");
-        assert!((got - want).abs() < want * 0.03, "M{d}: removed {got}, ISO profile {want}");
+        // ISO 68-1: H = √3 P/2, major diameter d, minor diameter d - 5H/4.
+        // The groove has a P/4 root flat and 30° flanks, so w(r) = P/4 +
+        // 2(r-r_root)tan(30°). Integrate 2π r w(r) dr, then multiply by L/P
+        // turns, L=4P. This polynomial integral is independent of tessellation.
+        let major = d / 2.0;
+        let depth = major - r_root;
+        let integral = p / 4.0 * (r_root * depth + depth * depth / 2.0)
+            + 2.0 * slope * (r_root * depth * depth / 2.0 + depth.powi(3) / 3.0);
+        let want = 2.0 * PI * integral * len / p;
+        let got = before - exact_volume(&s, "Shaft");
+        assert!((got - want).abs() < want * 1e-4, "M{d}: removed {got}, ISO profile {want}");
     }
 }
 
@@ -4219,11 +4227,21 @@ fn a_hole_open_along_the_thread_is_not_filled_in() {
         ("counterbored", counterbored, part_way([6.0, 0.0, 5.0], [6.0, 0.0, 0.0])),
         ("cross-drilled", cross_drilled, part_way([6.0, 0.0, 15.0], [6.0, 0.0, 20.0])),
     ] {
-        let before = volume(&mut s, "Blk");
+        let before = exact_volume(&s, "Blk");
         let made = s.execute("solid.thread", &p).unwrap_or_else(|e| panic!("{what}: {e}"));
         let warning = made["feature"].as_u64().and_then(|f| s.model.result(f)).and_then(|r| r.warning.clone());
         assert!(warning.is_none(), "{what}: {warning:?}");
-        assert!(volume(&mut s, "Blk") > before + 1.0, "{what}: the hole was not filled in");
+        if what == "chamfered" {
+            // The 1 mm, 45° chamfer joins r=6 at z=19 to r=7 at z=20.
+            // At z=19.5 its exact radius is 6.5: r=6.25 is strictly in air.
+            // Narrowing the cylindrical wall must preserve this opening.
+            let state = s.model.state();
+            assert_eq!(
+                state.body("Blk").unwrap().body.classify_point(Vec3::new(6.25, 0.0, 19.5)).unwrap(),
+                solidcraft_kernel::PointClass::Outside
+            );
+        }
+        assert!(exact_volume(&s, "Blk") > before + 1.0, "{what}: the hole was not filled in");
         assert!((across_crests(&s, "Blk") - minor).abs() < 1e-6, "{what}: {}", across_crests(&s, "Blk"));
     }
 }
