@@ -11,7 +11,6 @@ enum Choice {
     Lasso,
     Shape(bool),
     Reset,
-    /// What a plain click on a face also does: show the dimensions that made it (#6642).
     DimensionsOnClick,
 }
 
