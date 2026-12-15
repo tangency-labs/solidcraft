@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
-use cad_geom::rigid::Rigid2;
+use cad_geom::rigid::{Rigid2, convex_overlap};
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_doc::bom::Tree;
@@ -26,6 +26,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, EPS};
 
 use super::CommandSpec;
+use super::drawing_dimension::CLASH_MM;
 use crate::drawing_dimension_paper::{path_over, shares_area};
 use crate::drawing_scene::{SheetScene, Status as ViewStatus, TableState, ViewState};
 use crate::drawing_view::Room;
@@ -224,7 +225,7 @@ fn texts_over_texts(sheet: u64, scene: &Scene, own: &BTreeMap<u64, u64>) -> Vec<
     for (dimension, boxes) in &texts {
         let over: Vec<_> = texts
             .iter()
-            .filter(|(other, others)| other != dimension && boxes.iter().any(|b| others.iter().any(|o| super::drawing_dimension::reach_into(b, o))))
+            .filter(|(other, others)| other != dimension && boxes.iter().any(|b| others.iter().any(|o| convex_overlap(b, o, CLASH_MM))))
             .map(|(other, _)| ids::encode(*other))
             .collect();
         if !over.is_empty() {
@@ -247,7 +248,7 @@ fn run_box(run: &TextRun, fonts: &[Font]) -> Option<[Vec2; 4]> {
     if ink.is_empty() {
         return None;
     }
-    Some([ink.min, Vec2::new(ink.max.x, ink.min.y), ink.max, Vec2::new(ink.min.x, ink.max.y)].map(|corner| to_sheet.point(corner)))
+    Some(to_sheet.box_corners(&ink))
 }
 
 /// Whether `item` of a dimension lies over `area`: a straight piece of its lines passes inside it, or

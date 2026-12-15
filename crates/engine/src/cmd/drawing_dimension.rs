@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use cad_geom::rigid::Rigid2;
+use cad_geom::rigid::{convex_overlap, segments_along};
 use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
@@ -577,7 +577,7 @@ fn clear_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Reso
 }
 
 /// How far into one another two parts of a layout must reach to clash, in paper mm: less is contact.
-const CLASH_MM: f64 = 1e-3;
+pub(super) const CLASH_MM: f64 = 1e-3;
 /// How near two parallel dimension lines are when they lie along each other, in paper mm.
 const ALONG_MM: f64 = 0.05;
 
@@ -598,51 +598,9 @@ fn clash(a: &Layout, b: &Layout) -> bool {
             .collect()
     };
     let (a_lines, b_lines) = (dimension_lines(a), dimension_lines(b));
-    let texts_meet = a.text_boxes.iter().any(|t| b.text_boxes.iter().any(|o| reach_into(t, o)));
-    texts_meet || a_lines.iter().any(|l| b_lines.iter().any(|o| along(*l, *o)))
+    let texts_meet = a.text_boxes.iter().any(|t| b.text_boxes.iter().any(|o| convex_overlap(t, o, CLASH_MM)));
+    texts_meet || a_lines.iter().any(|l| b_lines.iter().any(|o| segments_along(*l, *o, ALONG_MM, CLASH_MM)))
 }
-
-/// Whether convex outlines `a` and `b` (two texts' boxes) reach more than [`CLASH_MM`] into each
-/// other across every one of their sides' lines: seen from each side, laid along the x axis by a
-/// rigid motion ([`Rigid2::onto`]), the two outlines' spans across it overlap by more. Two points
-/// never do.
-pub(crate) fn reach_into(a: &[Vec2], b: &[Vec2]) -> bool {
-    // Each side's line as the x axis, its start at the origin.
-    let frames = |p: &[Vec2]| -> Vec<Rigid2> {
-        (0..p.len())
-            .filter_map(|i| {
-                let (from, to) = (*p.get(i)?, *p.get((i + 1) % p.len())?);
-                Rigid2::onto(from, to - from, Vec2::ZERO, Vec2::new(1.0, 0.0))
-            })
-            .collect()
-    };
-    let across = |p: &[Vec2], frame: &Rigid2| {
-        p.iter().map(|q| frame.point(*q).y).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), y| (lo.min(y), hi.max(y)))
-    };
-    let lines: Vec<Rigid2> = frames(a).into_iter().chain(frames(b)).collect();
-    !lines.is_empty()
-        && lines.iter().all(|frame| {
-            let ((a_lo, a_hi), (b_lo, b_hi)) = (across(a, frame), across(b, frame));
-            (a_hi - b_lo).min(b_hi - a_lo) > CLASH_MM
-        })
-}
-
-/// Whether segments `a` and `b` are parallel, within [`ALONG_MM`] of each other, and share more
-/// than [`CLASH_MM`] of their length: `b` seen with `a` laid along the x axis from the origin by a
-/// rigid motion ([`Rigid2::onto`]) has both ends within [`ALONG_MM`] of that axis and overlaps
-/// `a`'s span on it. A segment that is a point never is.
-fn along([a0, a1]: [Vec2; 2], [b0, b1]: [Vec2; 2]) -> bool {
-    let Some(frame) = Rigid2::onto(a0, a1 - a0, Vec2::ZERO, Vec2::new(1.0, 0.0)) else { return false };
-    let (end, p, q) = (frame.point(a1).x, frame.point(b0), frame.point(b1));
-    if (b1 - b0).len() <= SAME_MM || p.y.abs() > ALONG_MM || q.y.abs() > ALONG_MM {
-        return false;
-    }
-    let (from, to) = (p.x.min(q.x).max(0.0), p.x.max(q.x).min(end));
-    to - from > CLASH_MM
-}
-
-/// Shorter than this, in paper mm, a segment is a point.
-const SAME_MM: f64 = 1e-9;
 
 fn repair(s: &mut Session, p: &Value) -> Result<Value> {
     let request: RepairParams = crate::schema::read(REPAIR, p)?;
