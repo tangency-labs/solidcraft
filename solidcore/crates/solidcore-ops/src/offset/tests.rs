@@ -3789,18 +3789,18 @@ fn shelled_closed(b: &Body, wall: f64, whole: f64, cavity: f64, label: &str) {
 /// asked for a thousandth of the wall beyond it, so a 60 x 40 x 25 block refused a wall of 12.49
 /// (a cavity 35.02 x 15.02 x 0.02) and the block 100 times larger one of 1249 (a cavity 2
 /// thick). Closed forms: the block less (a - 2t)(b - 2t)(c - 2t). At the limit itself, walls
-/// 1e-3, 20 tolerances and 6 tolerances short of 12.5 leave cavities 2e-3, 4e-4 and 1.2e-4
+/// 1e-3, 20 tolerances and 4 tolerances short of 12.5 leave cavities 2e-3, 4e-4 and 8e-5
 /// thick, each built as a void shell of its own. The wall of half the height, 12.5, closes the
-/// cavity, and one 4 tolerances short of it leaves a cavity 8e-5 thick, thinner than the
-/// resolution (ten tolerances, 1e-4): both refused, naming the wall, the depth a point had to be
-/// shown at (the wall and 5 tolerances) and the deepest point found, and the block left as it
+/// cavity. A wall a quarter tolerance short of it leaves a cavity half a tolerance thick.
+/// Both are refused, naming the wall, the depth a point had to be shown at (the wall and half
+/// the body's tolerance) and the deepest point found, and the block left as it
 /// was.
 #[test]
 fn a_block_shelled_closed_keeps_a_cavity_down_to_the_kernels_tolerance() {
     all_fixes();
     let tol = make_box([0.0; 3], [1.0; 3]).unwrap().tolerance().unwrap();
     let cavity = |[a, b, c]: [f64; 3], t: f64| (a - 2.0 * t) * (b - 2.0 * t) * (c - 2.0 * t);
-    let at_the_limit = [12.49, 12.5 - 1e-3, 12.5 - 20.0 * tol, 12.5 - 6.0 * tol];
+    let at_the_limit = [12.49, 12.5 - 1e-3, 12.5 - 20.0 * tol, 12.5 - 4.0 * tol];
     for (size, walls) in [
         ([60.0, 40.0, 25.0], &[12.45, 12.48][..]),
         ([60.0, 40.0, 25.0], &at_the_limit[..]),
@@ -3819,7 +3819,7 @@ fn a_block_shelled_closed_keeps_a_cavity_down_to_the_kernels_tolerance() {
         6e10 - cavity([6000.0, 4000.0, 2500.0], 1249.0),
         59_989_479_992.0
     );
-    for t in [12.5, 12.5 - 4.0 * tol] {
+    for t in [12.5, 12.5 - 0.25 * tol] {
         let b = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
         let o = order(&b);
         match shell(&b, &o, &[], -t) {
@@ -3829,7 +3829,7 @@ fn a_block_shelled_closed_keeps_a_cavity_down_to_the_kernels_tolerance() {
                 deepest,
                 unproved: false,
             }) => {
-                assert_eq!((wall, needs), (t, t + 5.0 * tol));
+                assert_eq!((wall, needs), (t, t + 0.5 * tol));
                 // the middle plane, 12.5 in, found to within a micrometre, never past it
                 assert!(
                     deepest.is_some_and(|d| d <= 12.5 + 1e-12 && d > 12.5 - 1e-3),
@@ -3840,6 +3840,99 @@ fn a_block_shelled_closed_keeps_a_cavity_down_to_the_kernels_tolerance() {
         }
         assert!(rel(volume(&b), 60000.0) < 1e-12, "{t}");
         b.check_solid().unwrap();
+    }
+}
+
+#[test]
+fn a_closed_shell_keeps_a_cavity_two_zone_tolerances_thick() {
+    all_fixes();
+    let wall = 12.49999;
+    // The sealed inset has the same six faces as the box, with each dimension reduced by 2t.
+    let cavity = 35.00002 * 15.00002 * 0.00002;
+    for (angle, label) in [(0.0, "axis-aligned"), (0.37, "rotated")] {
+        let b = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
+        let turn = crate::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], angle).unwrap();
+        if angle != 0.0 {
+            b.transform(&turn).unwrap();
+        }
+        let position_bound = 0.25 * b.tolerance().unwrap();
+        shelled_closed(&b, wall, 60_000.0, cavity, label);
+        let (record, _) = b.to_record().unwrap();
+        assert_eq!(record.faces.len(), 12, "{label}");
+        assert_eq!(record.edges.len(), 24, "{label}");
+        assert_eq!(record.vertices.len(), 16, "{label}");
+        assert!(record
+            .faces
+            .iter()
+            .all(|face| matches!(face.surface, solidcore_record::brep::Surface::Plane { .. })));
+        // The inset corners must lie one wall thickness from each of their three outer planes.
+        // A quarter tolerance keeps the position tests of the two thin ends disjoint.
+        for x in [wall, 60.0 - wall] {
+            for y in [wall, 40.0 - wall] {
+                for z in [wall, 25.0 - wall] {
+                    let corner = crate::affine::apply_point(&turn, [x, y, z]);
+                    assert!(
+                        record.vertices.iter().any(|vertex| {
+                            vertex
+                                .point
+                                .into_iter()
+                                .zip(corner)
+                                .all(|(actual, want)| (actual - want).abs() <= position_bound)
+                        }),
+                        "{label}: no inset vertex at {corner:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_closed_shell_keeps_a_thin_cavity_across_scales_and_away_from_origin() {
+    all_fixes();
+    let half_gap = 0.00001;
+    for (corner, [a, b, c], label) in [
+        ([0.0; 3], [0.6, 0.4, 0.25], "small block"),
+        ([0.0; 3], [60_000.0, 40_000.0, 25_000.0], "large block"),
+        (
+            [100_000.0, -200_000.0, 50_000.0],
+            [60.0, 40.0, 25.0],
+            "far block",
+        ),
+    ] {
+        let body = make_box(corner, [a, b, c]).unwrap();
+        let position_bound = 0.25 * body.tolerance().unwrap();
+        let wall = c / 2.0 - half_gap;
+        let cavity = (a - 2.0 * wall) * (b - 2.0 * wall) * (2.0 * half_gap);
+        shelled_closed(&body, wall, a * b * c, cavity, label);
+        let (record, _) = body.to_record().unwrap();
+        assert_eq!(record.faces.len(), 12, "{label}");
+        assert_eq!(record.edges.len(), 24, "{label}");
+        assert_eq!(record.vertices.len(), 16, "{label}");
+        assert!(
+            record
+                .faces
+                .iter()
+                .all(|face| matches!(face.surface, solidcore_record::brep::Surface::Plane { .. })),
+            "{label}"
+        );
+        for x in [wall, a - wall] {
+            for y in [wall, b - wall] {
+                for z in [wall, c - wall] {
+                    let expected = [corner[0] + x, corner[1] + y, corner[2] + z];
+                    assert!(
+                        record.vertices.iter().any(|vertex| {
+                            vertex
+                                .point
+                                .into_iter()
+                                .zip(expected)
+                                .all(|(actual, want)| (actual - want).abs() <= position_bound)
+                        }),
+                        "{label}: no inset vertex at {expected:?}"
+                    );
+                }
+            }
+        }
     }
 }
 
