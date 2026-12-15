@@ -104,6 +104,7 @@ use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
 mod carry_on;
 mod exact_round;
+mod past_opening;
 mod rim_cone;
 mod room;
 mod wall_carried_down;
@@ -146,7 +147,15 @@ pub fn delete_fillet_chain(
     let (copy, input) = body.copy_with_order(order)?;
     let selected = each_once(&input.faces, faces)?;
     let mut brep = copy.into_inner();
+    // the faces beside the selected ones: a cap across a round's end that the removal leaves
+    // with no area goes with the round
+    let mut beside = HashSet::new();
     let made = crate::session::run_on("delete_fillet_chain", &[("brep", body)], |k| {
+        for &f in &selected {
+            for e in face4::edges(&brep, f, None, false, None)? {
+                beside.extend(edge::faces(&brep, e, None)?);
+            }
+        }
         let expect = Expect::under(k, &mut brep, Proof::default(), Contract::Closed)?;
         let editing = brep.editing_enabled();
         brep.set_editing_enabled(true);
@@ -165,7 +174,8 @@ pub fn delete_fillet_chain(
     let Some(made) = made else { return Ok(None) };
     let (record, output) = Body::new(made).to_record()?;
     // Both orders describe the very same copy, before and after the edit. Only the selected
-    // faces may have gone; every remaining face must be one that was there before.
+    // faces, and faces beside them, may have gone; every remaining face must be one that was
+    // there before.
     let mut originals = input.record_faces();
     for face in selected {
         originals.remove(&face);
@@ -176,7 +186,7 @@ pub fn delete_fillet_chain(
         .map(|f| originals.remove(f).map(|i| i as usize))
         .collect::<Option<Vec<_>>>()
         .ok_or(Error::Exception)?;
-    if !originals.is_empty() {
+    if originals.keys().any(|f| !beside.contains(f)) {
         return Err(Error::Exception);
     }
     // More than one record edge can represent one kernel edge where solids touch. Its
@@ -572,6 +582,7 @@ fn room_reason(r: NoRoomReason) -> Option<RoomReason> {
         NoRoomReason::CornersTakeWholeEdge => R::CornersTakeWholeEdge,
         NoRoomReason::OverflowKeepsNothing => R::OverflowKeepsNothing,
         NoRoomReason::EndPassesOverEndFace => R::EndPassesOverEndFace,
+        NoRoomReason::EndOverflowsSideEdge => R::EndOverflowsSideEdge,
         NoRoomReason::RoundIntoMaterial | NoRoomReason::RailRunsPastFaceIntoMaterial => {
             R::RunsIntoMaterial
         }
@@ -1297,6 +1308,8 @@ struct ConcaveTrim {
     /// A session of the blend built a Turn corner whose choice was Auto other than as the
     /// Mitre (T-5606).
     auto_turn_asked: std::cell::Cell<bool>,
+    /// A session of the blend came to a Turn corner ([`FilletSession::met_a_turn`]).
+    met_a_turn: std::cell::Cell<bool>,
     /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
     keep_edges: bool,
 }
@@ -1313,6 +1326,7 @@ impl ConcaveTrim {
             on,
             taken: std::cell::Cell::new(false),
             auto_turn_asked: std::cell::Cell::new(false),
+            met_a_turn: std::cell::Cell::new(false),
             keep_edges: true,
         }
     }
@@ -1679,6 +1693,9 @@ fn pass_on(
         }
         if s.auto_turn_asked() {
             p.trim.auto_turn_asked.set(true);
+        }
+        if s.met_a_turn() {
+            p.trim.met_a_turn.set(true);
         }
         ran
     };
@@ -3126,6 +3143,22 @@ pub fn with_estimated_sizes<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+thread_local! {
+    /// How many blends this thread has run keeping edges ([`edges_kept`]).
+    static EDGES_KEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many blends this thread has run with [`EdgeOverflow::KeepEdges`] taken (a count that
+/// only grows). [`BlendOptions::edge_overflow`] is read in one place, where a blend of one edge
+/// takes it and a blend of several edges rolls past; that place counts here each blend that
+/// takes [`EdgeOverflow::KeepEdges`]. A caller that asked for it and sees the count unchanged
+/// across its blends knows each of them ran as [`EdgeOverflow::RollPast`] would run it, step
+/// for step, so the same blends asked to roll past give the same answers.
+#[must_use]
+pub fn edges_kept() -> u64 {
+    EDGES_KEPT.with(std::cell::Cell::get)
+}
+
 /// Whether [`blend_impl_in`] builds one turn of [`crossing_in_turns`] or
 /// [`turned_over_in_turns`] (or [`chamfer_sides_impl`] one of [`sides_turned_over_in_turns`]),
 /// which is never itself built in turns.
@@ -3268,6 +3301,9 @@ fn blend_impl_in(
     // whether a session built an Auto turn other than as the Mitre: where none did, the blend
     // with Auto's turns mitred is the one already refused, and is not built again (T-5606)
     let auto_turn_asked = std::cell::Cell::new(false);
+    // whether a session came to a Turn corner, the one corner whose making reads the turns
+    // ([`FilletSession::met_a_turn`])
+    let met_a_turn = std::cell::Cell::new(false);
     let first = blend_session(
         body,
         order,
@@ -3280,16 +3316,23 @@ fn blend_impl_in(
         options,
         &mut crossing,
         &auto_turn_asked,
+        &met_a_turn,
     );
     // MitreFirst: the blend with every turn mitred ([`pass_on`] reads it as the mitre); where
     // that does not build, for any reason but a cancel (a size too large included: a swept turn
     // can leave a round more room than the mitre does), Auto's turns on the untouched `body`.
     // Refused only where both are: with the mitre's refusal, or of two size refusals the one
     // whose largest fit is larger. The run-out below follows as for any refusal.
+    // Where no session of the mitred blend came to a Turn corner, Auto's turns are the blend
+    // already refused: the sessions read the turns at a Turn corner only, and nothing else
+    // here tells Auto from the mitre, so Auto's sessions would run as the mitre's, stop where
+    // they stopped, with the same refusal, crossings and Auto turns asked (none). Its refusal
+    // stands as it is, not built again.
     let first = match first {
         Err(mitred)
             if kind == Blend::Round
                 && any_mitre_first(turn, edge_turns)
+                && met_a_turn.get()
                 && !matches!(mitred, Error::Cancelled | Error::OutOfFuel { .. }) =>
         {
             let (auto, auto_edges) = mitre_first_as(turn, edge_turns, Turn::Auto);
@@ -3309,6 +3352,7 @@ fn blend_impl_in(
                 },
                 &mut crossing,
                 &auto_turn_asked,
+                &met_a_turn,
             ) {
                 Ok(made) => Ok(made),
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
@@ -3386,6 +3430,7 @@ fn blend_impl_in(
                     corners,
                     mitred,
                     &mut crossing,
+                    &std::cell::Cell::new(false),
                     &std::cell::Cell::new(false),
                 ) {
                     ok @ Ok(_) => {
@@ -3473,7 +3518,7 @@ fn blend_impl_in(
             }
             // (#22798) rounds refused only for bands that cross past free ends of their edges,
             // and (#19967) chamfers for bands that meet near them, built in turns; where they
-            // do not build, the refusal stands
+            // do not build, the refusal goes on to the attempts below
             let in_turns = in_turn == InTurn::No
                 && matches!(kind, Blend::Round | Blend::Chamfer)
                 && corners == Corners::Filled
@@ -3489,6 +3534,41 @@ fn blend_impl_in(
                     Ok(Some(made)) => return Ok(made),
                     Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
                     Ok(None) | Err(_) => {}
+                }
+            }
+            // (#20515) a concave round whose end on an opening's wall overflows the edge where
+            // one of its faces meets that wall: the round on the part before the opening was
+            // cut, the opening then cut through it ([`past_opening::round_past_opening`]). Tried
+            // after the rounds in turns above, main's only answer to this refusal, so a round
+            // that built in turns there keeps that result
+            let past_opening = in_turn == InTurn::No
+                && kind == Blend::Round
+                && corners == Corners::Filled
+                && edge_turns.is_empty()
+                && matches!(
+                    refused,
+                    Error::TooLarge {
+                        why: Some(RoomReason::EndOverflowsSideEdge),
+                        ..
+                    }
+                );
+            if past_opening {
+                // the kernel error noted so far (the refusal's, or what the rounds in turns
+                // above left, as on main), put back where the attempt is given up: the refusal
+                // stands, with that note
+                let note = crate::session::note();
+                match past_opening::round_past_opening(body, order, edges, &each, options) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => crate::session::note_back(note),
                 }
             }
             let full_round = in_turn == InTurn::No
@@ -4705,6 +4785,7 @@ fn blend_session(
     options: BlendOptions,
     crossing: &mut Vec<[usize; 2]>,
     auto_turn_asked: &std::cell::Cell<bool>,
+    met_a_turn: &std::cell::Cell<bool>,
 ) -> Result<Blended> {
     let run = |crossing: &mut Vec<[usize; 2]>, trim: &ConcaveTrim| {
         let ran = with_body("blend", body, |k, b| {
@@ -4716,6 +4797,9 @@ fn blend_session(
         if trim.auto_turn_asked.get() {
             auto_turn_asked.set(true);
         }
+        if trim.met_a_turn.get() {
+            met_a_turn.set(true);
+        }
         ran?
     };
     // A round asked alone keeps the edges past a face it is bigger than (#30466); a round
@@ -4726,6 +4810,9 @@ fn blend_session(
     } else {
         EdgeOverflow::RollPast
     };
+    if overflow == EdgeOverflow::KeepEdges {
+        EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
+    }
     let trim = ConcaveTrim::on().overflowing(overflow);
     match run(crossing, &trim) {
         // A concave round trimmed by the walls past its face's convex rims (keep-surface

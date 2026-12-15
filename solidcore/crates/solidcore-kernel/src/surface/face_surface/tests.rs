@@ -635,6 +635,72 @@ fn a_torus_label_stands_on_a_short_arc_of_its_tube() {
     }
 }
 
+/// A sphere label stands on a short patch of its ball, as the corner of a box cut by a ball
+/// leaves it when the box is hollowed until the ball just reaches it (#31382): a patch of 1.1
+/// by 1.6 degrees of a sphere of radius 35.6, and shorter ones. The face is that sphere, with
+/// the label's own numbers, both ways. So short a patch does not fix the circles the kernel
+/// finds a sphere's frame from, so the label had no parametrisation to stand on and the face
+/// became its exact NURBS.
+#[test]
+fn a_sphere_label_stands_on_a_short_patch_of_its_ball() {
+    let k = k();
+    let (origin, r) = (Vec3::new(0.0, 0.0, 12.5), 35.6);
+    let label = Record::Sphere {
+        frame: Frame {
+            origin: [origin.x, origin.y, origin.z],
+            ..frame()
+        },
+        radius: r,
+    };
+    for (sweep_deg, rise_deg) in [(1.1_f64, 1.6_f64), (0.6, 0.9), (0.35, 0.35)] {
+        let at = format!("{sweep_deg} by {rise_deg} degrees");
+        let (across, up) = (
+            (0.5 * sweep_deg).to_radians(),
+            (0.5 * rise_deg).to_radians(),
+        );
+        let middle = (-17.4_f64).to_radians();
+        let homogeneous: Vec<Vec<[f64; 4]>> = (0..3)
+            .map(|i| {
+                let u = f64::from(i) * across;
+                let wu = if i == 1 { det::cos(across) } else { 1.0 };
+                let radial = (Vec3::X * det::cos(u) + Vec3::Y * det::sin(u)) * (1.0 / wu);
+                (0..3)
+                    .map(|j| {
+                        let v = middle + (f64::from(j) - 1.0) * up;
+                        let wv = if j == 1 { det::cos(up) } else { 1.0 };
+                        let p = origin
+                            + radial * (r * det::cos(v) / wv)
+                            + Vec3::Z * (r * det::sin(v) / wv);
+                        let w = wu * wv;
+                        [p.x * w, p.y * w, p.z * w, w]
+                    })
+                    .collect()
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let net = Record::RationalSpline {
+            u_knots: knots.clone(),
+            v_knots: knots,
+            homogeneous,
+        };
+        let f = face_surface(&k, &label, Some(&net), [[0.0, 1.0], [0.0, 1.0]], &[]).unwrap();
+        let SurfaceKind::Sphere(sphere) = f.surface.kind() else {
+            panic!("{at}: {:?}", f.surface.kind());
+        };
+        assert_eq!(
+            (sphere.radius(), sphere.base().position().origin()),
+            (r, origin),
+            "{at}"
+        );
+        let back = record_face(&k, &f.surface, &f.uv_domain).unwrap();
+        assert_eq!(
+            (&back.surface, back.nurbs.as_ref()),
+            (&label, Some(&net)),
+            "{at}"
+        );
+    }
+}
+
 /// The kernel's own check of a face surface, at every level: the failed reports as
 /// `(reporting type, test number, message)`.
 fn check_failures(k: &Kernel, s: &Surface) -> Vec<(i64, u64, String)> {
