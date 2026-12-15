@@ -1520,7 +1520,8 @@ pub(crate) fn name_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<Str
     enter
 }
 
-/// The windows besides Extrude whose Name row is shown while the feature is made (#18668).
+/// The windows besides Extrude whose Name row is shown while the feature is made (#18668),
+/// those of construction geometry among them (#32836).
 /// Hole is left out: its window is already as tall as it can be without pushing its refusals out of
 /// view.
 pub(super) fn names_when_new(d: &Dialog) -> bool {
@@ -1531,7 +1532,21 @@ pub(super) fn names_when_new(d: &Dialog) -> bool {
     if matches!(d.kind, Kind::Mirror) && d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
         return false;
     }
-    matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. } | Kind::Rib { .. })
+    matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. } | Kind::Rib { .. }) || names_construction(d)
+}
+
+/// The construction plane, axis and point windows (#32836): what they make is found again by
+/// its name in the browser and in other tools' pickers, so it can be given as it is made.
+fn names_construction(d: &Dialog) -> bool {
+    matches!(
+        d.kind,
+        Kind::OffsetPlane { .. }
+            | Kind::AnglePlane { .. }
+            | Kind::TangentPlane { .. }
+            | Kind::PathPlane { .. }
+            | Kind::Midplane
+            | Kind::Construct { .. }
+    )
 }
 
 /// The Body Name row of a feature that makes a body of its own (New Body, or a Cut that keeps
@@ -2008,8 +2023,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if let Some(inp) = d.inputs.iter_mut().find(|inp| inp.label == SPLIT_TOOL_FACES) {
                 inp.multi = true;
             }
-            // The whole surface body cuts with more surface bodies, picked several at once (#13303).
-            let bodies = face_tool && *sheet == 2;
+            // The whole surface body cuts with more surface bodies, picked several at once (#13303),
+            // as does a surface body picked whole as the tool.
+            let body_tool = d.inputs.get(1).and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Body { .. }));
+            let bodies = (face_tool && *sheet == 2) || body_tool;
             d.mode_drafts.pick(&mut d.inputs, &mut d.active, SPLIT_TOOL_BODIES, BODIES, bodies);
             if let Some(inp) = d.inputs.iter_mut().find(|inp| inp.label == SPLIT_TOOL_BODIES) {
                 inp.multi = true;
