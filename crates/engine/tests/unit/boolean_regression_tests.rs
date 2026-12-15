@@ -5615,3 +5615,61 @@ fn filling_a_hex_pocket_preserves_a_side_hole_ending_at_its_corner() {
     let got = solidcraft_kernel::measure(&bodies[0].body).unwrap().volume;
     assert!((got - want).abs() < 1e-6, "{got} vs {want}");
 }
+
+/// The split retains both parts of a radius 20 bar of length 20. The bore removes
+/// pi * 6² * 18, and the two half discs remove pi * 4² * 2 from its floor.
+/// Both holes lie inside the bar, hence the total is (8000 - 648 - 32) pi mm³.
+fn check_half_disc_cut_beside_split(gap: f64) {
+    let mut s = crate::session();
+    let y = 8.0 + gap;
+    let plane = |x: f64| json!({"origin": [x, 0, 0], "x_dir": [0, 0, -1], "y_dir": [0, 1, 0]});
+    for (command, params) in [
+        ("sketch.create", json!({"plane": plane(0.0)})),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 20})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 20, "start_offset": 10, "body_name": "Bar"})),
+        ("solid.split_body", json!({"body": "Bar", "plane": {"origin": [0, 8, 0], "normal": [0, 1, 0]}})),
+        ("sketch.create", json!({"plane": plane(30.0)})),
+        ("sketch.circle.center", json!({"center": [0, y], "radius": 6})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 18, "direction": "negative", "operation": "cut"})),
+        ("sketch.create", json!({"plane": plane(12.0)})),
+        ("sketch.circle.center", json!({"center": [0, y], "radius": 4})),
+        ("sketch.line", json!({"points": [[-6, y], [6, y]], "infer": false})),
+        ("sketch.finish", json!({})),
+        (
+            "solid.extrude",
+            json!({"distance": 2, "direction": "negative", "operation": "cut", "profiles": [{"point": [0, y + 2.0]}, {"point": [0, y - 2.0]}]}),
+        ),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    let mut total = 0.0;
+    for b in &s.model.state().bodies {
+        assert!(b.body.validity().is_empty(), "{:?}", b.body.validity());
+        let m = solidcraft_kernel::measure(&b.body).unwrap();
+        assert!(b.body.is_manifold_solid().unwrap());
+        total += m.volume;
+    }
+    assert!((total - 7320.0 * std::f64::consts::PI).abs() < 1e-3, "{total}");
+}
+
+#[test]
+fn half_disc_cut_beside_split_zero() {
+    check_half_disc_cut_beside_split(0.0);
+}
+
+#[test]
+fn half_disc_cut_beside_split_1e8() {
+    check_half_disc_cut_beside_split(1e-8);
+}
+
+#[test]
+fn half_disc_cut_beside_split_1e7() {
+    check_half_disc_cut_beside_split(1e-7);
+}
+
+#[test]
+fn half_disc_cut_beside_split_5e6() {
+    check_half_disc_cut_beside_split(5e-6);
+}

@@ -827,6 +827,15 @@ impl Extent1d {
     /// periodic value and its distances to the ends (`ContainsPeriodicValue`).
     #[must_use]
     pub fn contains_periodic_value(&self, v: f64, period: f64, tol: f64) -> PeriodicContainment {
+        // An interval holding a whole period has an interior representative for
+        // every angle. Map to that representative before the tolerant early return:
+        // otherwise an angle just outside a seam stays outside the raw sweep even
+        // though the opposite end of the same turn contains it exactly.
+        let v = if period > 0.0 && self.length() >= period && !self.contains_value(v, 0.0) {
+            Self::from_min_max(self.min, self.min + period).periodic_wrap(v)
+        } else {
+            v
+        };
         let zero = if tol > 0.0 { tol } else { EFF_ZERO_DEG };
         let mut contained = self.contains_value(v, zero);
         if contained || period == 0.0 {
