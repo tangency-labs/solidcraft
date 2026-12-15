@@ -139,3 +139,89 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         None => app.set_status(tr!("ui.mcmaster_gone", name = &part.name), true),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenario::Harness;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("solidcraft-mcmaster-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A host whose "window" saves one STEP the moment it opens, as the real one does when the
+    /// user downloads a part: (the harness, how many times the window was opened).
+    fn harness(parts: &std::path::Path) -> (Harness, Arc<Mutex<usize>>) {
+        let cylinder = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance/cylinder.step");
+        let saved = parts.join("91251A540_Black-Oxide Alloy Steel Socket Head Screw.STEP");
+        std::fs::copy(&cylinder, &saved).unwrap();
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let opens = Arc::new(Mutex::new(0));
+        let count = opens.clone();
+        h.app.services.mcmaster_parts = Some(parts.to_path_buf());
+        h.app.services.mcmaster = Some(Arc::new(move |events: Sender<Event>| {
+            *count.lock().unwrap() += 1;
+            let file = saved.file_name().unwrap().to_string_lossy().into_owned();
+            let info = solidcraft_mcmaster::partinfo::resolve(&file, &[], None);
+            events
+                .send(Event::Saved {
+                    path: saved.to_string_lossy().into_owned(),
+                    name: solidcraft_mcmaster::partinfo::component_name(&info, &file),
+                    part_number: info.part_number,
+                    description: info.description,
+                    page: Some("https://www.mcmaster.com/91251A540/".into()),
+                })
+                .unwrap();
+            Ok(())
+        }));
+        install(&mut h.app);
+        (h, opens)
+    }
+
+    fn components(h: &Harness) -> Vec<String> {
+        h.app.session.doc.components.iter().map(|c| c.name.clone()).collect()
+    }
+
+    /// The button opens the window, and the STEP downloaded there goes into the design as a part
+    /// named with its part number and description, and joins the recent list, from which it goes
+    /// in again without the window.
+    #[test]
+    fn a_downloaded_step_goes_in_named_and_comes_back_from_the_recent_list() {
+        let parts = scratch("insert");
+        let (mut h, opens) = harness(&parts);
+        h.app.start(COMMAND);
+        h.settle();
+        assert_eq!(*opens.lock().unwrap(), 1);
+        let name = "91251A540 Black-Oxide Alloy Steel Socket Head Screw";
+        assert_eq!(components(&h).iter().filter(|c| c.as_str() == name).count(), 1, "{:?}", components(&h));
+        let recent = Library::new(&parts).recent();
+        assert_eq!(recent.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), [name]);
+        // Insert again from the list: a second copy, no window opened.
+        h.app.mcmaster.recent_open = true;
+        h.frames(2);
+        h.step(&json!({"widget": name})).unwrap();
+        h.settle();
+        assert_eq!(components(&h).iter().filter(|c| c.as_str() == name).count(), 2, "{:?}", components(&h));
+        assert_eq!(*opens.lock().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&parts);
+    }
+
+    /// The browser build has no window: the site opens in a new tab, the status bar says how to
+    /// insert, and a script's call is refused.
+    #[test]
+    fn without_a_window_the_site_opens_in_a_tab() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.start(COMMAND);
+        assert!(h.app.mcmaster.open_site);
+        h.frames(2);
+        assert!(!h.app.mcmaster.open_site, "opened once");
+        let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(status.contains("mcmaster.com"), "{status}");
+        assert!(h.app.run(COMMAND, json!({})).is_err());
+    }
+}
