@@ -133,6 +133,7 @@ fn a_form_opens_form_mode_and_finish_makes_a_solid() {
     h.app.start("solid.extrude");
     h.frames(1);
     assert!(h.app.dialog.is_none() && h.app.session.forms_prototype.is_some());
+    assert_eq!(h.app.ui.tab, FORM_TAB, "a tool that waits leaves the ribbon where it was");
     assert!(h.app.status.as_ref().is_some_and(|(text, ..)| text.contains("Form first")), "{:?}", h.app.status);
 
     finish_form(&mut h);
