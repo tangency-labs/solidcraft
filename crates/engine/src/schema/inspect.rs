@@ -63,7 +63,8 @@ pub struct BodyListParams {
 /// Maximum points in one exact classification request.
 pub const MAX_CLASSIFY_POINTS: usize = 256;
 
-/// Classify world-space points against an exact body at its modelling tolerance.
+/// Classify world-space points against an exact body. A point counts as `on` a face when the
+/// gap is at most the sum of the body and face tolerances (0.00002 mm if each is 0.00001 mm).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ClassifyPointsParams {
@@ -111,7 +112,7 @@ pub enum ClassifiedPoint {
     Inside,
     /// Outside the body or in a hole or cavity.
     Outside,
-    /// On a trimmed boundary face within the body's modelling tolerance.
+    /// On a trimmed boundary face within the combined body and face tolerances.
     On {
         /// Persistent face name, as model.faces lists it.
         face: String,
