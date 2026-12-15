@@ -199,3 +199,16 @@ pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Res
         Which::Stub => Err(crate::KernelError::Failed(format!("split_piece_sides: {NO_KERNEL}"))),
     }
 }
+
+/// Half-length point and tangent, and parameter-midpoint reference tangent.
+///
+/// # Errors
+/// A body the kernel cannot measure exactly, or a failed curve evaluation.
+pub fn edge_half_length(b: &Body, edge: usize) -> Result<Option<(Vec3, Vec3, Vec3)>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => crate::guard("edge half length", || solidcraft_kernel_solidcore::edge_half_length(b, edge)),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(crate::KernelError::Failed(format!("edge half length: {NO_KERNEL}"))),
+    }
+}

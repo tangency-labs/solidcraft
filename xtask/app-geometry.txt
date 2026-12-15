@@ -267,7 +267,6 @@ crates/doc/src/joints_cam.rs:rot components=2
 crates/doc/src/joints_cam.rs:setup dot=1,normalized=1
 crates/doc/src/joints_cam.rs:touches_turning dot=2,normalized=1
 crates/doc/src/joints_edge.rs:edge_axis dot=1,normalized=1
-crates/doc/src/joints_edge.rs:edge_frame cross=3,dot=4,normalized=2
 crates/doc/src/joints_edge.rs:leaving normalized=1
 crates/doc/src/joints_face.rs:end_by_pick dot=3
 crates/doc/src/joints_face.rs:face_name_at dot=3,triangles=1

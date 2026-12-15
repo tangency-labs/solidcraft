@@ -143,3 +143,58 @@ mod tests {
         );
     }
 }
+
+/// Along-edge x axis for a planar edge frame. Compare the topology's inward
+/// direction with the tangent at its reference parameter, then keep that side
+/// at the half-length tangent. This works across concavities and openings.
+pub fn planar_edge_x(
+    along: cad_values::Vec3,
+    normal: cad_values::Vec3,
+    reference: cad_values::Vec3,
+    inward: cad_values::Vec3,
+) -> Option<cad_values::Vec3> {
+    use crate::vec_geom::Vec3Geom;
+    let y = normal.cross(along);
+    let y = if normal.cross(reference).dot(inward) < 0.0 {
+        -y
+    } else {
+        y
+    };
+    y.cross(normal).normalized()
+}
+
+/// Right-handed x axis at the intersection of two planar edge tangents.
+pub fn planar_corner_x(
+    normal: cad_values::Vec3,
+    a: cad_values::Vec3,
+    b: cad_values::Vec3,
+) -> Option<cad_values::Vec3> {
+    use crate::vec_geom::Vec3Geom;
+    let flat = |v: cad_values::Vec3| (v - normal * v.dot(normal)).normalized();
+    let (a, b) = (flat(a)?, flat(b)?);
+    Some(if normal.dot(a.cross(b)) >= 0.0 { a } else { b })
+}
+
+/// Unit direction oriented towards a reference direction.
+pub fn oriented_direction(
+    run: cad_values::Vec3,
+    want: cad_values::Vec3,
+) -> Option<cad_values::Vec3> {
+    use crate::vec_geom::Vec3Geom;
+    let run = run.normalized()?;
+    Some(if run.dot(want) < 0.0 { -run } else { run })
+}
+
+/// Closest shared endpoint of two sets of curve ends, within `tolerance`.
+pub fn meeting_ends(
+    e: &[cad_values::Vec3],
+    f: &[cad_values::Vec3],
+    tolerance: f64,
+) -> Option<cad_values::Vec3> {
+    use crate::vec_geom::Vec3Geom;
+    e.iter()
+        .flat_map(|a| f.iter().map(move |b| (*a, a.dist(*b))))
+        .filter(|(_, d)| *d <= tolerance)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(a, _)| a)
+}

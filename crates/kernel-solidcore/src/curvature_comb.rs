@@ -349,3 +349,16 @@ pub fn face_min_radius(body: &Body, face: usize) -> Result<Option<(f64, Vec3)>> 
         Ok((k > FLAT).then(|| (1.0 / k, at)))
     })
 }
+
+/// Point and tangent at half the exact arc length, and the tangent at the
+/// parameter midpoint (the reference used by `Body::edge_inward`).
+pub fn edge_half_length(body: &Body, edge: usize) -> Result<Option<(Vec3, Vec3, Vec3)>> {
+    body.require_brep("an edge's half length")?;
+    let Some(curve) = body.edge_curve(edge) else { return Ok(None) };
+    let Some(exact) = curve.exact() else { return Ok(None) };
+    let [a, b] = curve.interval();
+    let Some(reference) = curve.tangent(0.5 * (a + b)) else { return Ok(None) };
+    let (_, samples) = solidcore_ops::curve::samples_at_fractions(exact.parameters(), Some([a.min(b), a.max(b)]), &[0.5])
+        .map_err(|e| KernelError::Failed(format!("edge half length: {e}")))?;
+    Ok(samples.first().and_then(|s| s.tangent.map(|t| (Vec3::new(s.point[0], s.point[1], s.point[2]), Vec3::new(t[0], t[1], t[2]), reference))))
+}

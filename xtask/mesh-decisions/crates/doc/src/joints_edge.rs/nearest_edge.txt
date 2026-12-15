@@ -1,1 +1,0 @@
-picks the edge nearest a point by the display mesh
