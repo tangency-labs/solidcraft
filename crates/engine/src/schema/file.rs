@@ -1736,7 +1736,8 @@ pub struct OpenedPointCloud {
     /// Always 0.
     pub errors: usize,
     /// The cloud's id.
-    pub cloud: u64,
+    #[schemars(with = "u64")]
+    pub cloud: solidcraft_doc::ids::ObjectId,
     /// How many points were kept.
     pub points: usize,
     /// How many points the file has.
