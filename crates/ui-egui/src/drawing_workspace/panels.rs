@@ -461,6 +461,10 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         _ => None,
     });
     let mut recut = None;
+    // Its automatic centre marks (and side-on axis lines): on or off at the click, as Flip direction
+    // runs its command, one undo step of their own (#32740).
+    let marks_on = app.session.drawing("drawing.inspect").ok().and_then(|drawing| drawing.view(view)).is_some_and(|view| view.centre_marks.is_some());
+    let mut marks = None;
     let mut orient_apply = false;
     let mut current_direction = base_direction;
     let read = (scale, style, tangent, exploded, base_direction, name.clone());
@@ -540,6 +544,10 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             let mut shown = edit.tangent == TangentEdges::Show;
             ui_kit::checkbox(ui, tr!("ui.drawing_panel.tangent"), &mut shown);
             edit.tangent = if shown { TangentEdges::Show } else { TangentEdges::Hide };
+            let mut on = marks_on;
+            if ui_kit::checkbox(ui, tr!("ui.drawing_panel.auto_centre_marks"), &mut on).changed() {
+                marks = Some(on);
+            }
         }
         // Only a design with exploded views (or a view that saves one) has a choice to make. A flat
         // pattern view draws one body, not the assembly.
@@ -623,6 +631,13 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             current_direction = Some(next);
             edit.read.4 = Some(next);
         }
+    }
+    if let Some(enabled) = marks {
+        if let Err(error) = app.run("drawing.auto_center_mark.set", json!({"view": ids::encode(view), "enabled": enabled})) {
+            app.set_status(error, true);
+        }
+        app.drawing_workspace.view_edit = Some(edit);
+        return false;
     }
     if let Some((feature, copy)) = callout {
         let params = json!({"view": ids::encode(view), "feature": feature, "copy": copy, "at": [0, 0]});

@@ -1,7 +1,8 @@
 //! The Drawing workspace's Center Line tool (#19942): pick the holes of one view, and OK adds, in
 //! one undo step, a centre line through the centres of two (`drawing.center_line.add`) or a pitch
 //! circle through the centres of three or more (`drawing.center_marks.from_holes`). One hole is the
-//! Center Mark tool's (#25430). A hole is a circle or an arc in the model seen face on, picked and
+//! Center Mark tool's (#25430). A click on a hole's or a shaft's outline seen side on picks its axis
+//! instead: OK adds a centre line between its two rims' centres (#32740). A hole is a circle or an arc in the model seen face on, picked and
 //! shaded with the drawing tools' shared pick ([`edge_pick`]); a click on a picked hole drops it.
 //! Esc drops the picks, then leaves the tool, through the workspace's own Esc. The tool stays in
 //! hand after OK, for the next holes.
@@ -43,6 +44,9 @@ struct Picks {
     revision: u64,
     view: u64,
     holes: Vec<Picked>,
+    /// A hole's or a shaft's outline seen side on, in place of holes: OK adds a centre line along
+    /// its axis, between the centres of its face's two rims (#32740).
+    axis: Option<Picked>,
 }
 
 pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: u64, point: Vec2, band: f64, clicked: bool) {
@@ -54,6 +58,14 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     if clicked {
         match edge_pick::pick(app, sheet, point, band, true) {
             Ok(Some((view, hole))) if is_hole(app, &hole) => toggle(app, &mut draft, (sheet, revision, view), hole),
+            Ok(Some((view, line))) if line.is_outline() => {
+                let line = edge_pick::with_outline(app, view, line);
+                if line.ends.is_some() && !line.is_part_of_cylinder() {
+                    take_axis(&mut draft, (sheet, revision, view), line);
+                } else {
+                    app.set_status(tr("ui.drawing_centre_line_tool.part_round").to_owned(), true);
+                }
+            }
             Ok(Some(_)) => app.set_status(tr("ui.drawing_centre_line_tool.not_round").to_owned(), true),
             Ok(None) => {}
             Err(error) => app.set_status(error, true),
@@ -63,13 +75,13 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     // not picked yet.
     let view = draft.picks.as_ref().map(|picks| picks.view);
     if let Some((on, hole)) = edge_pick::hovered(app, at, sheet, point, band, true)
-        && is_hole(app, &hole)
+        && (is_hole(app, &hole) || hole.is_outline())
         && view.is_none_or(|view| view == on)
-        && !draft.picks.as_ref().is_some_and(|picks| picks.holes.iter().any(|picked| picked.same(&hole)))
+        && !draft.picks.as_ref().is_some_and(|picks| picks.holes.iter().chain(&picks.axis).any(|picked| picked.same(&hole)))
     {
         edge_pick::paint_pick(painter, at, hole.shape, &hole.stroke);
     }
-    for hole in draft.picks.iter().flat_map(|picks| &picks.holes) {
+    for hole in draft.picks.iter().flat_map(|picks| picks.holes.iter().chain(&picks.axis)) {
         edge_pick::paint_pick(painter, at, hole.shape, &hole.stroke);
     }
     app.drawing_workspace.centre_line = Some(draft);
@@ -84,7 +96,11 @@ fn is_hole(app: &SolveApp, pick: &Picked) -> bool {
 
 /// A click on a hole picks it, or drops it if it is picked. Every hole is on the first one's view.
 fn toggle(app: &mut SolveApp, draft: &mut Draft, (sheet, revision, view): (u64, u64, u64), hole: Picked) {
-    let picks = draft.picks.get_or_insert_with(|| Picks { sheet, revision, view, holes: Vec::new() });
+    // Holes and an axis make different lines: a hole picked starts again from the axis.
+    if draft.picks.as_ref().is_some_and(|picks| picks.axis.is_some()) {
+        draft.picks = None;
+    }
+    let picks = draft.picks.get_or_insert_with(|| Picks { sheet, revision, view, holes: Vec::new(), axis: None });
     if picks.view != view {
         app.set_status(tr("ui.drawing_centre_line_tool.one_view"), true);
         return;
@@ -98,6 +114,14 @@ fn toggle(app: &mut SolveApp, draft: &mut Draft, (sheet, revision, view): (u64, 
     if picks.holes.is_empty() {
         draft.picks = None;
     }
+    draft.refused = None;
+}
+
+/// A click on a round's outline seen side on takes its axis in place of any picks, or drops it if
+/// it is the axis picked.
+fn take_axis(draft: &mut Draft, (sheet, revision, view): (u64, u64, u64), line: Picked) {
+    let again = draft.picks.as_ref().and_then(|picks| picks.axis.as_ref()).is_some_and(|axis| axis.same(&line));
+    draft.picks = (!again).then(|| Picks { sheet, revision, view, holes: Vec::new(), axis: Some(line) });
     draft.refused = None;
 }
 
@@ -126,16 +150,21 @@ pub(crate) fn apply(app: &mut SolveApp) {
     let command = {
         let Some(Draft { overshoot, picks: Some(picks), .. }) = &app.drawing_workspace.centre_line else { return };
         let view = ids::encode(picks.view);
-        overshoot_mm(&app.session.doc, overshoot).map(|overshoot_mm| match picks.holes.as_slice() {
-            [] | [_] => None,
-            holes => {
+        overshoot_mm(&app.session.doc, overshoot).map(|overshoot_mm| match (&picks.axis, picks.holes.as_slice()) {
+            // Along the axis, from one rim's centre to the other's: the line follows the rims.
+            (Some(axis), _) => axis.ends.map(|[a, b]| {
+                let line = json!({"view": view, "a": axis.centre_of(a), "b": axis.centre_of(b), "overshoot_mm": overshoot_mm});
+                ("drawing.center_line.add", line)
+            }),
+            (None, [] | [_]) => None,
+            (None, holes) => {
                 let holes: Vec<_> = holes.iter().map(Picked::edge).collect();
-                Some(json!({"view": view, "holes": holes, "overshoot_mm": overshoot_mm}))
+                Some(("drawing.center_marks.from_holes", json!({"view": view, "holes": holes, "overshoot_mm": overshoot_mm})))
             }
         })
     };
     let made = match command {
-        Ok(Some(params)) => app.run("drawing.center_marks.from_holes", params),
+        Ok(Some((command, params))) => app.run(command, params),
         Ok(None) => return,
         Err(why) => Err(why),
     };
@@ -154,7 +183,12 @@ pub(crate) fn apply_by_enter(app: &mut SolveApp) -> bool {
         return false;
     }
     drop_stale(app);
-    let ready = app.drawing_workspace.centre_line.as_ref().and_then(|draft| draft.picks.as_ref()).is_some_and(|picks| picks.holes.len() >= 2);
+    let ready = app
+        .drawing_workspace
+        .centre_line
+        .as_ref()
+        .and_then(|draft| draft.picks.as_ref())
+        .is_some_and(|picks| picks.holes.len() >= 2 || picks.axis.is_some());
     if ready {
         apply(app);
     }
@@ -173,6 +207,9 @@ fn result_line(draft: &Draft) -> String {
     if let Some(why) = &draft.refused {
         return why.clone();
     }
+    if draft.picks.as_ref().is_some_and(|picks| picks.axis.is_some()) {
+        return tr("ui.drawing_centre_line_tool.axis").to_owned();
+    }
     match draft.picks.as_ref().map_or(0, |picks| picks.holes.len()) {
         0 => tr("ui.drawing_centre_line_tool.none").to_owned(),
         1 => tr("ui.drawing_centre_line_tool.one").to_owned(),
@@ -187,7 +224,7 @@ fn result_line(draft: &Draft) -> String {
 pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
     drop_stale(app);
     let mut draft = app.drawing_workspace.centre_line.take().unwrap_or_default();
-    let holes = draft.picks.as_ref().map_or(0, |picks| picks.holes.len());
+    let holes = draft.picks.as_ref().map_or(0, |picks| picks.holes.len() + usize::from(picks.axis.is_some()));
     let result = result_line(&draft);
     let mut clear = false;
     let rows = crate::drawing_center_line_tool_panel::Rows {
@@ -223,7 +260,11 @@ pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
 /// How many holes are picked, for tests.
 #[cfg(test)]
 pub(crate) fn picked(app: &SolveApp) -> usize {
-    app.drawing_workspace.centre_line.as_ref().and_then(|draft| draft.picks.as_ref()).map_or(0, |picks| picks.holes.len())
+    app.drawing_workspace
+        .centre_line
+        .as_ref()
+        .and_then(|draft| draft.picks.as_ref())
+        .map_or(0, |picks| picks.holes.len() + usize::from(picks.axis.is_some()))
 }
 
 /// The panel's result line, for tests.
