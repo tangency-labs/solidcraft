@@ -589,6 +589,12 @@ fn assemble(
             .map_err(invalid)?;
         let t = source.interval;
         let unit = [0.0, 1.0];
+        // a slide's wall whose corner runs along the slide is built on its curve carried on
+        // past that end, so the surface's corner is not a flat one; the face keeps the edge
+        let along = match motion {
+            Motion::Slide { by } => kernel::slide_wall_curve(*by, &along, t).unwrap_or(along),
+            _ => along,
+        };
         let wall = kernel::wall(motion, &along, t, record.tolerance).map_err(refused)?;
         // a flat wall is the plane it lies in, its trims the kernel's
         let (surface, domain, plane) = match kernel::flat_wall(&wall, [t, unit]) {

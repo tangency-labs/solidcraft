@@ -1191,3 +1191,56 @@ fn a_tunnel_inside_the_stock_is_cut_by_the_whole_swept_volume() {
         961.137_488_154_5,
     );
 }
+
+/// A ball-end mill (radius 3, its shank up to 30 above its tip, its top flat) slid almost
+/// level, as a three-axis raster moves it over a shallow trough (cnc/ball-end-surface-raster,
+/// pass 1, x 80 to 75): its top rim's wall runs almost along the slide at its ends. It must
+/// still be a valid solid (no flat corner), and its volume is a convex solid's slid,
+/// `V + |d| A`, `A` its shadow along the slide's direction `u`: half of the integral of `|n·u|`
+/// over its boundary, `πr²/2` for the half ball (the same as the other half, by symmetry),
+/// `2hr|u_xy|` for the shank and `πr²|u_z|/2` for the top.
+#[test]
+fn a_ball_end_mill_slid_almost_level() {
+    let (r, h) = (3.0, 27.0);
+    let profile = [
+        Curve::Arc {
+            center: [0.0, 0.0, r],
+            axis: [0.0, -1.0, 0.0],
+            reference: [0.0, 0.0, -1.0],
+            radius: r,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+        Curve::Line {
+            start: [r, 0.0, r],
+            end: [r, 0.0, r + h],
+        },
+        Curve::Line {
+            start: [r, 0.0, r + h],
+            end: [0.0, 0.0, r + h],
+        },
+        Curve::Line {
+            start: [0.0, 0.0, r + h],
+            end: [0.0; 3],
+        },
+    ];
+    let mill = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap();
+    // the pass's surface z = −5 + 4 sin(πx/50) sin(π·2/40) from x = 80 to 75:
+    // 4 sin(π/20) (sin 1.5π − sin 1.6π)
+    let by = [-5.0, 0.0, -0.030_625_790_762_291_77];
+    let swept = slid(&mill, by);
+    let report = swept.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let d = det::sqrt(by[0] * by[0] + by[1] * by[1] + by[2] * by[2]);
+    let (u_xy, u_z) = (
+        det::sqrt(by[0] * by[0] + by[1] * by[1]) / d,
+        by[2].abs() / d,
+    );
+    let shadow = PI * r * r / 2.0 + 2.0 * h * r * u_xy + PI * r * r * u_z / 2.0;
+    let expected = 2.0 * PI * r * r * r / 3.0 + PI * r * r * h + d * shadow;
+    let v = swept.volume(1e-10).unwrap();
+    assert!(
+        (v - expected).abs() <= 1e-6 * expected,
+        "ball-end mill slid almost level: volume {v} (closed form {expected})"
+    );
+}

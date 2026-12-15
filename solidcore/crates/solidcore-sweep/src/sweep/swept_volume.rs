@@ -1587,6 +1587,89 @@ pub fn shadow_stations(n: usize, reversed: bool, range: [f64; 2]) -> (Vec<f64>, 
     )
 }
 
+/// How far a wall's corner may lean before its curve is carried on past it: the sine of 3°,
+/// well clear of the check's own 0.5° for a corner whose two directions are parallel.
+const WALL_CORNER_LEAN: f64 = 0.052_335_956_242_943_83;
+
+/// The lean of the unit directions of `a` and `b`: the sine of the angle between them (0 for
+/// either of no length).
+fn lean(a: V, b: V) -> f64 {
+    let (la, lb) = (norm(a), norm(b));
+    if la > 0.0 && lb > 0.0 {
+        norm(cross(a, b)) / (la * lb)
+    } else {
+        0.0
+    }
+}
+
+/// The curve of a slide's wall (the curve slid by `by`), carried on past an end of `interval`
+/// where the curve runs (nearly) along the slide: there the wall's corner has its two
+/// directions (nearly) parallel, which the check refuses as a flat corner (a mill's rim slid
+/// almost along its own plane). The curve is continued by its own end span
+/// ([`Continuity::Cmax`](crate::nurbs::crv_adv::p1::Continuity), the same conic or polynomial,
+/// its parameters on `interval` unchanged), so the wall is the same surface over the edge and
+/// only reaches past it; the face is trimmed as before. `None` where no end needs it, or the
+/// curve is not a spline that ends at that end of `interval`, or carrying it on does not
+/// clear the corner.
+#[must_use]
+pub fn slide_wall_curve(by: V, curve: &Curve, interval: [f64; 2]) -> Option<Curve> {
+    use crate::nurbs::crv_adv::p1::{Continuity, CurveEnd};
+    use crate::nurbs::math::CPoint;
+    let (knots, net) = match curve {
+        Curve::Spline { knots, points } => (
+            knots.clone(),
+            points
+                .iter()
+                .map(|p| [p[0], p[1], p[2], 1.0])
+                .collect::<Vec<_>>(),
+        ),
+        Curve::RationalSpline { knots, homogeneous } => (knots.clone(), homogeneous.clone()),
+        _ => return None,
+    };
+    let euclid = |h: &[f64; 4]| [h[0] / h[3], h[1] / h[3], h[2] / h[3]];
+    let ends = |net: &[[f64; 4]]| -> Option<(V, V)> {
+        let n = net.len();
+        let (a, b) = (net.first()?, net.get(1)?);
+        let (y, z) = (net.get(n.checked_sub(2)?)?, net.last()?);
+        Some((sub(euclid(b), euclid(a)), sub(euclid(z), euclid(y))))
+    };
+    let degree = knots.len().checked_sub(net.len() + 1)?;
+    let (lo, hi) = (*knots.get(degree)?, *knots.get(net.len())?);
+    let (t0, t1) = ends(&net)?;
+    let start = interval[0] <= lo && lean(t0, by) < WALL_CORNER_LEAN;
+    let end = interval[1] >= hi && lean(t1, by) < WALL_CORNER_LEAN;
+    if !start && !end {
+        return None;
+    }
+    let pw: Vec<CPoint> = net
+        .iter()
+        .map(|h| CPoint {
+            x: h[0],
+            y: h[1],
+            z: h[2],
+            w: h[3],
+        })
+        .collect();
+    let mut c = crate::nurbs::crv_basic::Curve::new(pw, degree, knots).ok()?;
+    let length = hi - lo;
+    for (wanted, side, at) in [
+        (start, CurveEnd::Start, lo - 0.25 * length),
+        (end, CurveEnd::End, hi + 0.25 * length),
+    ] {
+        if wanted {
+            c = c.extend_by_param_dist(at, side, Continuity::Cmax).ok()?;
+        }
+    }
+    let net: Vec<[f64; 4]> = c.cpts().iter().map(|p| [p.x, p.y, p.z, p.w]).collect();
+    let (s0, s1) = ends(&net)?;
+    let clear =
+        (!start || lean(s0, by) >= WALL_CORNER_LEAN) && (!end || lean(s1, by) >= WALL_CORNER_LEAN);
+    clear.then(|| Curve::RationalSpline {
+        knots: c.knots().to_vec(),
+        homogeneous: net,
+    })
+}
+
 /// The slide that carries the point `from` onto `to`: a ball carried along a path drawn from
 /// elsewhere ([`Motion`]'s points all move alike under a slide) has its canal built on the path
 /// and then moved by this onto the ball's centre.
