@@ -5072,6 +5072,32 @@ mod tests {
     }
 
     #[test]
+    fn nan_curve_ends_skip_the_edge_lookup() {
+        let k = Kernel::default();
+        let (geometry, _) = setup(&k, &[0.0, 1.0]);
+        let missing_edge = H(1, ClassObjectKind::Edge);
+        let edge_curve = &geometry.0[0];
+        let curve = Curve::from(Line::from_points(
+            Point3::new(-f64::MAX, 0.0, 0.0),
+            Point3::new(f64::MAX, 0.0, 0.0),
+            3,
+        ));
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        let a = curve.evaluate_point(&k, interval.min()).unwrap();
+        let b = curve.evaluate_point(&k, interval.max()).unwrap();
+        assert!(a.distance(b).is_nan());
+        assert!(!curve_piece_runs_along_edge(
+            &k,
+            &geometry,
+            (missing_edge, edge_curve),
+            &curve,
+            &interval,
+            1e-5,
+        )
+        .unwrap());
+    }
+
+    #[test]
     fn find_interval_inside_and_boundary() {
         let k = Kernel::default();
         let (geo, cc) = setup(&k, &[0.0, 1.0, 2.0]);
