@@ -12125,6 +12125,35 @@ fn extrude_reply_lists_the_bodies_it_created() {
     assert_eq!(r["created_bodies"], json!(["Ribs", "Ribs (2)", "Ribs (3)"]), "{r}");
 }
 
+/// #33207: an extrude asked for a body name another body has gave its first body the counter's
+/// `BodyN` and numbered only the rest. Every new body is numbered after the asked name, past the
+/// numbers in use; so is a single new body. A fresh evaluation gives the same names.
+#[test]
+fn extrude_numbers_every_new_body_after_a_name_in_use() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 50, 0], "operation": "new_body", "body_name": "Black"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 70, 0], "operation": "new_body", "body_name": "Black (2)"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+    for x in [0, 10, 20] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 5, 30]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "solid.extrude", json!({"sketch": "R", "distance": "10", "operation": "new_body", "body_name": "Black"}));
+    assert_eq!(r["created_bodies"], json!(["Black (3)", "Black (4)", "Black (5)"]), "{r}");
+    let one =
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 90, 0], "operation": "new_body", "body_name": "Black"}));
+    assert_eq!(one["created_bodies"], json!(["Body1"]), "{one}");
+    let expected = ["Black", "Black (2)", "Black (3)", "Black (4)", "Black (5)", "Body1"];
+    let names = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&s), expected);
+    s.model = solidcraft_doc::Model::new();
+    s.refresh();
+    assert_eq!(names(&s), expected);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(names(&s), ["Black", "Black (2)"]);
+}
+
 /// A design saved before format 14 with fewer stored body names than bodies (#373) opens and
 /// evaluates: the first body takes its stored name, and every body has a name of its own. (The
 /// names the others had when it was saved are not promised.)

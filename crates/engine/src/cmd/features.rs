@@ -1608,7 +1608,48 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             s.model.refingerprint_shared(&s.doc, keep);
         }
     }
+    if !keep_removed && number_taken_body_names(s, id, &names) {
+        s.refresh();
+    }
     feature_reply(s, id, &before, false)
+}
+
+/// One name asked for the several new bodies of feature `id`, which another body has: the first
+/// was given the counter's `BodyN` and only the rest were numbered after the name (#33207). All
+/// are numbered in a row after it, past the numbers in use (`Black (3)`, `Black (4)`…), as
+/// `body.rename` numbers a name in use. A feature's single body keeps its `BodyN`: the name asked
+/// stays recorded for it (`Feature::requested_body_names`). The names are stored on the feature;
+/// true when any changed, and the model is to be built again.
+fn number_taken_body_names(s: &mut Session, id: u64, asked: &[String]) -> bool {
+    let state = s.model.state();
+    let [base] = asked else { return false };
+    let base = base.trim();
+    let made: Vec<String> = state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
+    let refused = made.first().is_some_and(|first| first != base && solidcraft_doc::is_counted_body_name(first));
+    if base.is_empty() || made.len() < 2 || !refused || state.pattern_body_layout(id).is_some() {
+        return false;
+    }
+    let mut taken: std::collections::HashSet<String> = state.bodies.iter().filter(|b| b.feature != id).map(|b| b.name.clone()).collect();
+    taken.extend(state.reserved_body_names.iter().cloned());
+    for f in &s.doc.features {
+        if let FeatureKind::Remove { bodies } = &f.kind {
+            taken.extend(bodies.iter().map(|b| b.0.clone()));
+        }
+    }
+    let mut names = Vec::with_capacity(made.len());
+    for name in &made {
+        // Every taken name rules out one number at most.
+        let next = (2..taken.len() + 3).map(|i| format!("{base} ({i})")).find(|n| !taken.contains(n)).unwrap_or_else(|| name.clone());
+        taken.insert(next.clone());
+        names.push(next);
+    }
+    if names == made {
+        return false;
+    }
+    if let Some(f) = s.doc_mut().feature_mut(id) {
+        f.body_names = names;
+    }
+    true
 }
 
 /// The reply of a command that made or changed (`existing`) the feature `id`, evaluated now: the feature's
