@@ -1,0 +1,1 @@
+offset: a flat face in any position beside a ring (a pipe elbow's end face, whose plane holds the ring's axis) gets a proved extension reach and builds where it was refused (ReachUncertified), an end that lies on the ring's own seam included (#16449 DM-2.3a)

@@ -1,0 +1,1 @@
+offset: face moves and offsets reblend chamfers through FilletSession, whose chamfer on a curved face now keeps the size asked where its point stands past one face

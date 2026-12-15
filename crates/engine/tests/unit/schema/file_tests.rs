@@ -636,6 +636,28 @@ fn a_misspelt_or_wrong_typed_export_key_is_reported() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The window can answer from a tab without loading the file. The counts then describe the
+/// in-memory design. A fresh load has its own fields, such as `print_faces_left_out`.
+#[test]
+fn doc_open_describes_a_reused_tab() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    let described = s.execute("engine.describe", &json!({"command": "doc.open"})).unwrap();
+    let output = &described["output"];
+    let mut reused = json!({
+        "path": "plate.sc", "name": "Plate", "features": 2, "errors": 0,
+        "already_open": true, "reloaded": false, "dirty": true
+    });
+    assert!(conforms(output, output, &reused), "{reused}");
+    reused["dirty"] = json!(false);
+    reused["read_only"] = json!(true);
+    assert!(conforms(output, output, &reused), "{reused}");
+    for key in ["already_open", "reloaded", "dirty"] {
+        let mut bad = reused.clone();
+        bad[key] = json!("true");
+        assert!(!conforms(output, output, &bad), "{bad}");
+    }
+}
+
 /// The keys the desktop window adds to a `doc.open` reply when the design opened behind the shown
 /// one (`background`, `note`) are in the command's published output schema, and the engine's own
 /// reply leaves both out.
