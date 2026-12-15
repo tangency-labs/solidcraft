@@ -2,7 +2,21 @@
 //! words: a lip's band ([`LipRefusal`]), a repair with nothing to do ([`RepairRefusal`], with the
 //! check's failure it names, [`CheckFailure`]) and a heal that gave no answer ([`HealFailure`]).
 //! They are the interface's, so a build without a kernel has the same types and words; the
-//! adapter makes them from its kernel's own answers.
+//! adapter makes them from its kernel's own answers. A dome's refusal ([`DomeRefusal`]) and the
+//! shape asked for ([`DomeShape`]) are `cad-refusals`', re-exported here.
+
+pub use cad_refusals::{DomeRefusal, DomeShape};
+
+/// Why an emboss on a freeform face has no slab of only the part of the face under its profiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoCroppedSlab {
+    /// A piece of the face under the profiles reaches a pole, where the face cannot be offset.
+    Pole,
+    /// The pick is as near two sides of the body under a profile.
+    TwoSides,
+    /// No piece of the face was found under the profiles, or no slab came of those found.
+    NoPiece,
+}
 
 /// Why a band cannot be raised where it would leave no sound face beside it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

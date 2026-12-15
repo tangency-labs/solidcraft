@@ -231,24 +231,77 @@ fn is_cli_name(program: &std::ffi::OsStr) -> bool {
     std::path::Path::new(program).file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("solidcraft-cli"))
 }
 
-/// Runs the command this process's arguments name, as `solidcraft-cli` does.
+/// A kernel handed to the router: [`compiled_kernels`]'s element type.
+pub type Kernel = std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>;
+
+/// The kernels a binary wrapping this crate added before it started ([`register_kernel`]).
+static REGISTERED: std::sync::Mutex<Vec<Kernel>> = std::sync::Mutex::new(Vec::new());
+
+/// Set once the router has taken [`compiled_kernels`] ([`install_kernel`], [`run`]): a kernel
+/// registered after that would never be asked, so [`register_kernel`] refuses it.
+static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Adds `kernel` to the kernels this binary is built with ([`compiled_kernels`]), for
+/// `SOLIDCRAFT_KERNEL`, `--kernel` and `--kernel-route` to choose by its name. This is the hook for
+/// a kernel whose adapter lives outside this tree (built against `solidcraft-kernel-api` alone,
+/// like `crates/kernel-probe`): its own binary registers the kernel, then runs this crate.
+///
+/// ```ignore
+/// fn main() -> std::process::ExitCode {
+///     if let Err(e) = solidcraft_cli::register_kernel(std::sync::Arc::new(my_adapter::Kernel::new())) {
+///         eprintln!("{e}");
+///         return std::process::ExitCode::FAILURE;
+///     }
+///     solidcraft_cli::run()
+/// }
+/// ```
+///
+/// Nothing in this tree calls it, so the builds we ship have no kernel but solidcore. Refused, by
+/// name: a kernel registered after the router started (it would never be asked), a name the router
+/// handles itself (`solidcore`, `loopback`, `occt`), an empty name, and a name this binary already
+/// has.
+pub fn register_kernel(kernel: Kernel) -> Result<(), String> {
+    let name = kernel.backend().0;
+    if INSTALLED.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(format!("kernel {name} registered after the kernel router started; register it before `run`"));
+    }
+    if name.trim().is_empty() || name.trim() != name {
+        return Err(format!("kernel name `{name}` is empty or has spaces around it"));
+    }
+    if solidcraft_engine::kernel::held_kernel::reserved(name) {
+        return Err(format!("kernel name {name} is one the router handles itself; give the kernel a name of its own"));
+    }
+    if compiled_kernels().iter().any(|k| k.backend().0 == name) {
+        return Err(format!("this binary already has a kernel named {name}"));
+    }
+    REGISTERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(kernel);
+    Ok(())
+}
+
 /// The kernels besides solidcore this binary is built with, for `SOLIDCRAFT_KERNEL` to choose
 /// from: the composition root's list (`docs/design/kernel-layer.md` §3, "Only the composition root
 /// names a kernel"), for the window and the CLI alike. None in the builds we ship; the probe
-/// kernel with the `kernel-probe` feature, for testing the seam.
-pub fn compiled_kernels() -> Vec<std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>> {
-    type Kernel = std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>;
+/// kernel with the `kernel-probe` feature, for testing the seam; and any kernel a binary wrapping
+/// this crate registered ([`register_kernel`]).
+pub fn compiled_kernels() -> Vec<Kernel> {
     #[cfg(feature = "kernel-probe")]
     let probe: Option<Kernel> = Some(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
     #[cfg(not(feature = "kernel-probe"))]
     let probe: Option<Kernel> = None;
-    probe.into_iter().collect()
+    let registered = REGISTERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    probe.into_iter().chain(registered).collect()
+}
+
+/// [`compiled_kernels`], for the router to take: after this no kernel can be registered.
+fn kernels_to_install() -> Vec<Kernel> {
+    INSTALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+    compiled_kernels()
 }
 
 /// Registers the kernel `SOLIDCRAFT_KERNEL` names, of [`compiled_kernels`]: the one place a
 /// binary picks its kernel. Called once at start by the window and the CLI.
 pub fn install_kernel() -> Option<&'static str> {
-    solidcraft_engine::kernel::held_kernel::install(compiled_kernels())
+    solidcraft_engine::kernel::held_kernel::install(kernels_to_install())
 }
 
 /// The CLI's leading `--kernel NAME`, `--kernel-route SPEC` and `--kernel-fallback
@@ -328,6 +381,7 @@ pub fn text_arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Res
         .collect()
 }
 
+/// Runs the command this process's arguments name, as `solidcraft-cli` does.
 pub fn run() -> ExitCode {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
@@ -360,7 +414,7 @@ pub fn run() -> ExitCode {
         solidcraft_engine::kernel::rigor::follow_designs();
     }
     let kernel = solidcraft_engine::kernel::held_kernel::install_with(
-        compiled_kernels(),
+        kernels_to_install(),
         kernel_flags.kernel.as_deref(),
         kernel_flags.route.as_deref(),
         kernel_flags.fallback.as_deref(),
@@ -808,7 +862,8 @@ fn read_session(
     s.param_check = check;
     s.set_validation(validation);
     if solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_mesh_path(path) || solidcraft_engine::io::is_point_cloud_path(path) {
-        s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
+        let opened = s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
+        print_file_warnings(path, &opened);
         return Ok(s);
     }
     let bytes = solidcraft_engine::io::limits::read(path, solidcraft_engine::io::limits::Kind::Design).map_err(|e| format!("{path}: {e}"))?;
@@ -1514,14 +1569,19 @@ fn validation_flag(cmd: &str, args: &[String]) -> Result<solidcraft_engine::kern
 /// Refuses an option `cmd` doesn't take, and one missing its value: a typo, or another
 /// command's option, would otherwise be ignored without a word. `positionals` says whether the
 /// command takes a word of its own (a file, a seed): `fuzz` takes none, and would start a run.
+/// A valued option given twice is refused too, unless [`may_repeat`]: only the first is read.
 fn known_args(cmd: &str, args: &[String], valued: &[&str], switches: &[&str], positionals: bool) -> Result<(), String> {
     let mut i = 0;
     while let Some(a) = args.get(i) {
         if valued.contains(&a.as_str()) {
             match args.get(i + 1) {
-                Some(v) if !v.starts_with("--") => i += 2,
+                Some(v) if !v.starts_with("--") => {}
                 _ => return Err(format!("{cmd}: {a} needs a value")),
             }
+            if !may_repeat(cmd, a) && args.iter().take(i).any(|earlier| earlier == a) {
+                return Err(format!("{cmd}: {a} may be given only once"));
+            }
+            i += 2;
         } else if switches.contains(&a.as_str()) {
             i += 1;
         } else if a.starts_with("--") || !positionals {
@@ -1531,6 +1591,13 @@ fn known_args(cmd: &str, args: &[String], valued: &[&str], switches: &[&str], po
         }
     }
     Ok(())
+}
+
+/// Whether every value of `option` counts, or `cmd` checks a second one itself, in its own words.
+fn may_repeat(cmd: &str, option: &str) -> bool {
+    matches!(option, "--param" | "--body" | "--tool" | "--suppress" | "--allow-path" | "--params-file")
+        || (cmd, option) == ("commands", "--id")
+        || (cmd == "run" && matches!(option, "--out" | "--quality" | "--chord"))
 }
 
 /// How `component.update_links` words a feature that fails after the update: `<feature>: <error>`.
@@ -1937,12 +2004,6 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
         &["--no-grid", "--no-axes", "--transparent"],
         true,
     )?;
-    // A snapshot writes one picture. Only --body, --tool and --param take several values.
-    for option in ["--in", "--out", "--width", "--height", "--view", "--camera", "--section", "--quality", "--labels"] {
-        if args.iter().filter(|a| a.as_str() == option).count() > 1 {
-            return Err(format!("snapshot: {option} may be given only once; use a separate call for each picture"));
-        }
-    }
     let path = one_positional("snapshot", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
     if path.is_none() && flag(args, "--in").is_none() {
         return Err(usage());
@@ -2069,11 +2130,6 @@ fn ico(images: &[(usize, Vec<u8>)]) -> Result<Vec<u8>, String> {
 /// Parse `exec [--in FILE] [--save FILE] <command> [json-params]` (flags may appear before or after the command).
 fn parse_exec_args(args: &[String]) -> Result<(Option<&str>, Option<&str>, &str, Option<&str>), String> {
     known_args("exec", args, &["--in", "--save"], &[], true)?;
-    for option in ["--in", "--save"] {
-        if args.iter().filter(|a| a.as_str() == option).count() > 1 {
-            return Err(format!("exec: {option} may be given only once"));
-        }
-    }
     let mut input = None;
     let mut save = None;
     let mut positionals = Vec::new();
@@ -3029,5 +3085,46 @@ mod dispatch_tests {
         // Unsupported script forms fall back conservatively to keeping step evaluations.
         assert!(script_may_undo(&json!({"other": []})));
         assert!(script_may_undo(&json!("not-a-script")));
+    }
+
+    /// A kernel with a name and nothing else: every operation goes to solidcore.
+    #[derive(Debug)]
+    struct Named(&'static str);
+
+    impl solidcraft_engine::kernel::api::HeldKernel for Named {
+        fn backend(&self) -> solidcraft_engine::kernel::api::BackendId {
+            solidcraft_engine::kernel::api::BackendId(self.0)
+        }
+    }
+
+    /// A kernel registered from outside the tree ([`super::register_kernel`]) joins the kernels
+    /// the router can choose from, once. A name the router handles itself, an empty name, a
+    /// second kernel of one name, and any kernel registered once the router has started are
+    /// refused, naming why; none of them joins.
+    #[test]
+    fn registered_kernels_join_the_compiled_ones_until_the_router_starts() {
+        use std::sync::Arc;
+
+        use super::{compiled_kernels, kernels_to_install, register_kernel};
+        let names = || compiled_kernels().iter().map(|k| k.backend().0).collect::<Vec<_>>();
+        let before = names();
+        assert!(register_kernel(Arc::new(Named("registered-test"))).is_ok());
+        assert_eq!(names().iter().filter(|n| **n == "registered-test").count(), 1);
+        let again = register_kernel(Arc::new(Named("registered-test"))).unwrap_err();
+        assert!(again.contains("already has a kernel named registered-test"), "{again}");
+        for reserved in ["solidcore", "loopback", "occt"] {
+            let e = register_kernel(Arc::new(Named(reserved))).unwrap_err();
+            assert!(e.contains("router handles itself"), "{reserved}: {e}");
+        }
+        for bad in ["", " padded "] {
+            let e = register_kernel(Arc::new(Named(bad))).unwrap_err();
+            assert!(e.contains("empty or has spaces"), "{bad:?}: {e}");
+        }
+        assert_eq!(names().len(), before.len() + 1);
+        // The router takes the list: a kernel after that would never be asked.
+        assert!(kernels_to_install().iter().any(|k| k.backend().0 == "registered-test"));
+        let late = register_kernel(Arc::new(Named("late"))).unwrap_err();
+        assert!(late.contains("after the kernel router started"), "{late}");
+        assert!(!names().contains(&"late"));
     }
 }
