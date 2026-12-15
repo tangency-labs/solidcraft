@@ -2696,6 +2696,34 @@ pub(crate) mod follow_override {
         FALLBACKS.with(|c| c.take())
     }
 
+    /// One walk that follows the lines: whether the one-jump result held, whether it arrived, the
+    /// numerical allowance of the edit before and after it, and the work it spent of its own.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Walked {
+        pub(crate) held: bool,
+        pub(crate) arrived: bool,
+        pub(crate) edit_before: Option<usize>,
+        pub(crate) edit_after: Option<usize>,
+        pub(crate) spent: usize,
+    }
+
+    thread_local! {
+        static WALKS: Cell<Vec<Walked>> = const { Cell::new(Vec::new()) };
+    }
+
+    pub(super) fn note_walk(w: Walked) {
+        WALKS.with(|c| {
+            let mut all = c.take();
+            all.push(w);
+            c.set(all);
+        });
+    }
+
+    /// The walks since the last call.
+    pub(crate) fn take_walks() -> Vec<Walked> {
+        WALKS.with(|c| c.take())
+    }
+
     thread_local! {
         static PROOF: Cell<Option<usize>> = const { Cell::new(None) };
         static PROOFS: Cell<Vec<usize>> = const { Cell::new(Vec::new()) };
@@ -6089,6 +6117,10 @@ fn solve_inner(
     let _timer = profiling::timer(Phase::Solve);
     #[cfg(feature = "solver-profiling")]
     profiling::count(|c| c.solve_calls = c.solve_calls.saturating_add(1));
+    // What the walks that follow the lines may spend, over all the components of this solve: as
+    // much as the edit has left now, and taken from nothing of it, so what the walks spend, they
+    // spend whether or not they arrive, and no component after them is short of work for it.
+    let mut walk_allowance = *budget;
     // Cancelled: the work this solve was for is no longer wanted. Nothing is solved, and the
     // geometry stays as it was. (An edit's continuation and its retries each solve again, and
     // each would otherwise still construct its start.)
@@ -6416,17 +6448,32 @@ fn solve_inner(
                         && a.dist(b) > 1e-6
                         && !covered.get(i).copied().unwrap_or(false)
                 });
-                // The walk that follows the lines spends its own allowance: where it does not
-                // arrive, what it spent is given back, and the way before it has today's budget.
-                let before_walk = *budget;
+                // The walk that follows the lines spends an allowance of its own, whether it
+                // arrives or not: the edit's allowance is as it was, for the way before it and for
+                // the components after it.
+                let edit_before = budget.numeric_left();
+                if let (Some(cap), Some(own)) = (edit_before, walk_allowance.numeric_left())
+                    && own > cap
+                {
+                    walk_allowance = walk_allowance.with_numeric(cap);
+                }
+                #[cfg(test)]
+                let before_walk = walk_allowance;
                 let (its, mut done) =
-                    if moved_free { (0, false) } else { continue_values(sk, &lay, &sub, vars, &col, &mut from, edit, budget, true) };
+                    if moved_free { (0, false) } else { continue_values(sk, &lay, &sub, vars, &col, &mut from, edit, &mut walk_allowance, true) };
                 iterations += its;
                 walked = Some(done);
+                #[cfg(test)]
+                follow_override::note_walk(follow_override::Walked {
+                    held,
+                    arrived: done,
+                    edit_before,
+                    edit_after: budget.numeric_left(),
+                    spent: before_walk.numeric_left().unwrap_or(0).saturating_sub(walk_allowance.numeric_left().unwrap_or(0)),
+                });
                 if !done && !held {
-                    budget.give_back_numeric(&before_walk);
                     #[cfg(test)]
-                    follow_override::note_fallback(before_walk.numeric_left(), budget.numeric_left());
+                    follow_override::note_fallback(edit_before, budget.numeric_left());
                     from = start;
                     let (its, d) = continue_values(sk, &lay, &sub, vars, &col, &mut from, edit, budget, false);
                     iterations += its;

@@ -1099,6 +1099,71 @@ fn a_walk_that_does_not_arrive_leaves_the_way_before_it_its_whole_budget() {
     }
 }
 
+/// Rule 7 for the components after it: the walk that follows the lines spends an allowance of its
+/// own whether it arrives or not, whether the one-jump result held or not, and leaves the edit's
+/// allowance as it found it, so the next component starts with all of it. Edits to several
+/// heights, with the walk allowed its whole length and then a few iterations, make walks that
+/// arrive and walks that do not; each is asked for the work it spent and what it left.
+#[test]
+fn a_walk_never_takes_from_the_edits_allowance_whether_or_not_it_arrives() {
+    let mut walks = Vec::new();
+    for limit in [None, Some(5)] {
+        for h in [22.0, 26.0, 30.0, 34.0, 38.0] {
+            let (mut sk, _, k) = tangent_through_zero(10.0);
+            assert!(solve(&mut sk).ok());
+            let old = sk.driving_values();
+            sk.constraints[k].kind.set_value(h);
+            follow_override::take_walks();
+            follow_override::set(limit);
+            edit_work_override::set(Some(4_000_000_000));
+            switch::without_differential(|| solve_after_value_edit(&mut sk, &old));
+            edit_work_override::set(None);
+            follow_override::set(None);
+            walks.extend(follow_override::take_walks().into_iter().map(|w| (limit, h, w)));
+        }
+    }
+    assert!(walks.iter().any(|(_, _, w)| w.arrived && w.spent > 0), "a walk that arrived and did work: {walks:?}");
+    assert!(walks.iter().any(|(_, _, w)| !w.arrived && w.spent > 0), "a walk that did not arrive and did work: {walks:?}");
+    for (limit, h, w) in &walks {
+        assert!(
+            w.edit_before.is_some() && w.edit_before == w.edit_after,
+            "limit {limit:?}, height {h}: the walk took from the edit's allowance: {w:?}"
+        );
+    }
+}
+
+/// Rule 7 at the edge of what the edit may spend: an edit that the way before the walk solves with
+/// the least allowance it solves with (the walk given no iterations) is solved with the same
+/// allowance when the walk is asked for first, whether the walk arrives or not, and the walk did
+/// work of its own.
+#[test]
+fn an_edit_the_old_way_solves_with_its_least_allowance_is_solved_with_the_walk_too() {
+    let edit = |work: u64, limit: Option<usize>| {
+        let (mut sk, _, k) = tangent_through_zero(10.0);
+        assert!(solve(&mut sk).ok());
+        let old = sk.driving_values();
+        sk.constraints[k].kind.set_value(30.0);
+        follow_override::take_walks();
+        follow_override::set(limit);
+        edit_work_override::set(Some(work as usize));
+        let report = switch::without_differential(|| solve_after_value_edit(&mut sk, &old));
+        edit_work_override::set(None);
+        follow_override::set(None);
+        (report.ok(), follow_override::take_walks())
+    };
+    let mut work = 1_000u64;
+    while work < 4_000_000_000 && !edit(work, Some(0)).0 {
+        work *= 2;
+    }
+    assert!(work < 4_000_000_000 && edit(work, Some(0)).0, "the old way solves it with some allowance");
+    for limit in [None, Some(5)] {
+        let (ok, walks) = edit(work, limit);
+        assert!(ok, "the old way solves it with {work}; with the walk first (limit {limit:?}) it is refused");
+        assert!(walks.iter().any(|w| w.spent > 0), "the walk did work of its own: {walks:?}");
+        assert!(walks.iter().all(|w| w.edit_before == w.edit_after), "{walks:?}");
+    }
+}
+
 /// Rule 6: the proof (the reach tests and the halving through zero) has an allowance of its own for
 /// the whole walk, and each of its solves is cut to what is left of it.
 #[test]
