@@ -22991,7 +22991,7 @@ fn loft_loop_3d(ss: &SolvedSketch, sec: &crate::LoftSection) -> Result<(Plane, R
     for id in found.outer_curves.iter().chain(found.hole_curves.iter().flatten()) {
         let Some(w) = ss.sketch.wire_index(id).and_then(|wi| ss.sketch.wires.get(wi)) else { continue };
         let points_only = w.arc.is_none() && w.control.is_none() && w.fit.len() < 3 && w.exact.is_empty();
-        if points_only && !points_on_one_line(&w.pts) {
+        if points_only && !cad_geom::space_section::points_on_one_line(&w.pts) {
             return Err(DocError::Invalid(format!(
                 "not supported yet: a loft section through `{id}` of {}, a curve known only as points (its exact curve is not kept)",
                 ss.name
@@ -23016,18 +23016,6 @@ fn loft_loop_3d(ss: &SolvedSketch, sec: &crate::LoftSection) -> Result<(Plane, R
         }
     }
     Ok((plane, region, joins, names))
-}
-
-/// Whether `pts` lie on the line through the first and the last of them, within 1e-9 of their
-/// span (two points always do; points all in one place, or not finite, do not).
-fn points_on_one_line(pts: &[Vec3]) -> bool {
-    let (Some(&a), Some(&b)) = (pts.first(), pts.last()) else { return false };
-    let len = a.dist(b);
-    if !(len > 0.0 && len.is_finite()) {
-        return false;
-    }
-    let along = (b - a) * (1.0 / len);
-    pts.iter().all(|p| p.dist(a + along * (*p - a).dot(along)) <= 1e-9 * len)
 }
 
 fn path_segments(ps: &SolvedSketch, ids: &[String], start: Vec3) -> Result<Vec<kernel::PathSeg>> {
@@ -37922,26 +37910,6 @@ mod path_station_tests {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod loft_loop_3d_tests {
-    use super::*;
-
-    /// A linked curve known only as points stands in a loft's 3D loop section only where its
-    /// points lie on one line, so the chords between them are the curve (#32026): a straight run
-    /// of points and a two-point line do; a bent run, points all in one place, and a point that
-    /// is not a number do not.
-    #[test]
-    fn a_curve_known_only_as_points_is_a_line_only_where_they_lie_on_one() {
-        let p = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
-        assert!(points_on_one_line(&[p(0.0, 0.0, 0.0), p(1.0, 1.0, 1.0), p(2.0, 2.0, 2.0), p(5.0, 5.0, 5.0)]));
-        assert!(points_on_one_line(&[p(0.0, 0.0, 0.0), p(3.0, 4.0, 0.0)]));
-        assert!(!points_on_one_line(&[p(0.0, 0.0, 0.0), p(1.0, 0.1, 0.0), p(2.0, 0.0, 0.0)]));
-        assert!(!points_on_one_line(&[p(1.0, 1.0, 1.0), p(1.0, 1.0, 1.0)]));
-        assert!(!points_on_one_line(&[p(0.0, 0.0, 0.0), p(f64::NAN, 0.0, 0.0), p(2.0, 0.0, 0.0)]));
-        assert!(!points_on_one_line(&[]));
     }
 }
 

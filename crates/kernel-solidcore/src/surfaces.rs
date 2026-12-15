@@ -2511,13 +2511,32 @@ const LOOP_JOINT: f64 = 2e-5;
 /// loop the path piece (drawn curve) each of its segments comes from.
 ///
 /// # Errors
-/// [`KernelError::Invalid`] for a loop that is not closed, encloses no area, does not evaluate,
-/// has a curve shorter than 1e-6 mm, or lies off the outline's plane by more than 1e-5 mm;
+/// [`KernelError::Invalid`] for a loop that is not closed, has a gap between two curves wider
+/// than 2e-5 mm, encloses no area (a hole too), does not evaluate, has a curve shorter than
+/// 1e-6 mm (once its joints are closed too), or lies off the outline's plane by more than
+/// 1e-5 mm;
 /// [`KernelError::Failed`] ("not supported yet") for a rational curve of degree 3 or more;
 /// [`KernelError::TooLarge`] past 4096 pieces.
 pub fn flat_space_region(outer: &crate::PointPath, holes: &[crate::PointPath]) -> Result<(Plane, Region2, Vec<bool>, Vec<Vec<usize>>)> {
-    use cad_geom::space_section::{FrameRefusal, close_joints, farthest_off, section_frame, section_in_frame};
+    use cad_geom::space_section::{FrameRefusal, close_joints, farthest_off, section_frame, section_in_frame, short_segment};
     let loops = std::iter::once(outer).chain(holes).map(crate::point_path::path_segs_by_piece).collect::<Result<Vec<_>>>()?;
+    // The points reader starts each piece it reads as points (a polyline) where the piece before
+    // it ends, however far apart they are: such a joint is taken only within LOOP_JOINT, as the
+    // joints between curves read exactly are (`close_joints` below).
+    for (l, path) in loops.iter().zip(std::iter::once(outer).chain(holes)) {
+        for (k, piece) in path.pieces.iter().enumerate().skip(1) {
+            if crate::point_path::piece_spans(piece)?.is_some() {
+                continue;
+            }
+            let before = l.iter().rev().find(|(_, c)| *c < k).map(|(s, _)| s.end());
+            let first = crate::point_path::piece_points(piece).first().copied();
+            if let (Some(end), Some(first)) = (before, first)
+                && !(end.dist(first) <= LOOP_JOINT)
+            {
+                return Err(invalid("a 3D sketch loop of a loft section has a gap: its curves must run end to end"));
+            }
+        }
+    }
     let spans_of = |l: &[(crate::PathSeg, usize)]| -> Vec<crate::PathSeg> { l.iter().map(|(s, _)| *s).collect() };
     for l in &loops {
         if l.len() > MAX_SPACE_SECTION_PIECES {
@@ -2535,6 +2554,11 @@ pub fn flat_space_region(outer: &crate::PointPath, holes: &[crate::PointPath]) -
     let mut pieces = Vec::with_capacity(loops.len());
     for (k, (l, path)) in loops.iter().zip(std::iter::once(outer).chain(holes)).enumerate() {
         let spans = spans_of(l);
+        // A hole encloses an area of its own, as the outline does (two lines there and back do
+        // not).
+        if k > 0 && section_frame(&spans).is_none() {
+            return Err(invalid("a hole of a 3D sketch loop of a loft section encloses no area"));
+        }
         let off = farthest_off(&spans, &plane).ok_or_else(|| invalid("a 3D sketch loop of a loft section does not evaluate"))?;
         if off > FLAT_LOOP {
             return Err(invalid(format!(
@@ -2553,6 +2577,11 @@ pub fn flat_space_region(outer: &crate::PointPath, holes: &[crate::PointPath]) -
         let mut segs = f.segs;
         if !close_joints(&mut segs, LOOP_JOINT) {
             return Err(invalid("a 3D sketch loop of a loft section has a gap: its curves must run end to end"));
+        }
+        // A joint closed by moving a short curve's end can leave it no length.
+        if let Some(i) = short_segment(&segs) {
+            let curve = f.of.get(i).and_then(|g| l.get(*g)).map_or(i, |(_, c)| *c);
+            return Err(invalid(format!("curve {} of a 3D sketch loop of a loft section is shorter than 1e-6 mm", curve + 1)));
         }
         let mut of: Vec<usize> =
             f.of.iter()

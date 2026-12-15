@@ -231,6 +231,24 @@ fn hull_off(ctrl: &[HPoint], origin: Vec3, normal: Vec3, halvings: u32) -> Optio
     )?))
 }
 
+/// Whether `points` (a curve known only as its points) lie on the line through the first and
+/// the last of them, each within 1e-9 of their span: then the chords between them are the
+/// curve. Two points always do; points all in one place, or not finite, do not.
+#[must_use]
+pub fn points_on_one_line(points: &[Vec3]) -> bool {
+    let (Some(&a), Some(&b)) = (points.first(), points.last()) else {
+        return false;
+    };
+    let len = a.dist(b);
+    if !(len > 0.0 && len.is_finite()) {
+        return false;
+    }
+    let along = (b - a) * (1.0 / len);
+    points
+        .iter()
+        .all(|p| p.dist(a + along * (*p - a).dot(along)) <= 1e-9 * len)
+}
+
 /// Closes each joint of the closed loop `segs` (the last segment's end to the first's start
 /// too) where the two ends are apart by no more than `within`: the segment after it moved to
 /// start where the one before ends, by its first control point (an arc, which has none, the one
@@ -274,6 +292,17 @@ pub fn close_joints(segs: &mut [Seg2], within: f64) -> bool {
         }
     }
     true
+}
+
+/// The first of `segs` no longer than a joint (1e-6 mm), or of a length that is not finite: one
+/// [`close_joints`] drew together to nothing, say (a short line after a gap as long as itself).
+/// `None` when each has a length.
+#[must_use]
+pub fn short_segment(segs: &[Seg2]) -> Option<usize> {
+    segs.iter().position(|s| {
+        let length = s.length();
+        !(length.is_finite() && length > JOIN)
+    })
 }
 
 /// The widest gap left open between two arcs by [`close_joints`]: the gap a section's curves

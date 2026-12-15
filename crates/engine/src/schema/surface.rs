@@ -1059,8 +1059,12 @@ fn solid_loft_section(section: &Value, index: usize) -> Result<(), String> {
             if tip.is_some() {
                 return Err(whole("`tip` goes with a section's `point`"));
             }
-            // Beside a 3D loop, `profiles` null says nothing (the handler refuses any profile).
-            if let Some(profiles) = section.get("profiles").filter(|v| !(v.is_null() && loop_3d.is_some())) {
+            // Beside a 3D loop, `profiles` null says nothing, and beside a loop picked, an empty
+            // list says nothing either (the handler refuses any profile there). Alone, an empty
+            // list picks nothing and is refused.
+            let picked = loop_3d.and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+            let says_nothing = |v: &Value| (v.is_null() && loop_3d.is_some()) || (picked && v.as_array().is_some_and(Vec::is_empty));
+            if let Some(profiles) = section.get("profiles").filter(|v| !says_nothing(v)) {
                 ProfilesParam::deserialize(profiles.clone()).map_err(|e| e.to_string())?;
                 if let Some(i) = profiles.as_array().and_then(|picks| picks.iter().position(|pick| !loft_profile_ids_valid(pick))) {
                     return Err(whole(format!("`sections[{index}].profiles[{i}]` must list curve ids as text")));

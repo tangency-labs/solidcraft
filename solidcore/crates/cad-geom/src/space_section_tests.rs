@@ -10,8 +10,9 @@ use crate::path::{PathSpan, rotate_about};
 use crate::profile::Seg2Geom as _;
 use crate::sketch::plane_normal;
 use crate::space_section::{
-    FrameRefusal, close_joints, farthest_off, frame_section, frame_spans, section_frame,
-    section_in_frame, span_beziers, span_in_frame, span_part, span_parts, vector_area,
+    FrameRefusal, close_joints, farthest_off, frame_section, frame_spans, points_on_one_line,
+    section_frame, section_in_frame, short_segment, span_beziers, span_in_frame, span_part,
+    span_parts, vector_area,
 };
 use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
 
@@ -903,4 +904,66 @@ fn an_arc_turning_back_is_the_arc_about_its_axis_turned_over() {
             .dist(Vec3::new(0.0, -5.0, 0.0))
             < 1e-12
     );
+}
+
+/// A curve known only as points stands for its chords where its points lie on one line (#32026):
+/// a straight run of points and a two-point line do; a bent run, points all in one place, a
+/// point that is not a number, and no points do not.
+#[test]
+fn points_lie_on_one_line_only_where_their_chords_are_it() {
+    let p = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+    assert!(points_on_one_line(&[
+        p(0.0, 0.0, 0.0),
+        p(1.0, 1.0, 1.0),
+        p(2.0, 2.0, 2.0),
+        p(5.0, 5.0, 5.0)
+    ]));
+    assert!(points_on_one_line(&[p(0.0, 0.0, 0.0), p(3.0, 4.0, 0.0)]));
+    assert!(!points_on_one_line(&[
+        p(0.0, 0.0, 0.0),
+        p(1.0, 0.1, 0.0),
+        p(2.0, 0.0, 0.0)
+    ]));
+    assert!(!points_on_one_line(&[p(1.0, 1.0, 1.0), p(1.0, 1.0, 1.0)]));
+    assert!(!points_on_one_line(&[
+        p(0.0, 0.0, 0.0),
+        p(f64::NAN, 0.0, 0.0),
+        p(2.0, 0.0, 0.0)
+    ]));
+    assert!(!points_on_one_line(&[]));
+}
+
+/// Closing a joint by moving a short line's start onto its end leaves it no length, and that is
+/// found (CodeRabbit on #33026): a line 1e-5 long that starts 1e-5 past where the line before it
+/// ends is drawn back to nothing; one 1e-3 long keeps its length.
+#[test]
+fn a_short_line_a_joint_draws_to_nothing_is_found() {
+    let ring = |left: f64| {
+        let end = Vec2::new(10.0 - left, 0.0);
+        vec![
+            Seg2::Line {
+                a: Vec2::new(0.0, 0.0),
+                b: end,
+            },
+            Seg2::Line {
+                a: end + Vec2::new(1e-5, 0.0),
+                b: Vec2::new(10.0, 0.0),
+            },
+            Seg2::Line {
+                a: Vec2::new(10.0, 0.0),
+                b: Vec2::new(10.0, 10.0),
+            },
+            Seg2::Line {
+                a: Vec2::new(10.0, 10.0),
+                b: Vec2::new(0.0, 0.0),
+            },
+        ]
+    };
+    let mut gone = ring(0.0);
+    assert_eq!(short_segment(&gone), None);
+    assert!(close_joints(&mut gone, 2e-5));
+    assert_eq!(short_segment(&gone), Some(1));
+    let mut kept = ring(1e-3);
+    assert!(close_joints(&mut kept, 2e-5));
+    assert_eq!(short_segment(&kept), None);
 }

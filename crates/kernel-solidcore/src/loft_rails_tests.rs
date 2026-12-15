@@ -1553,3 +1553,58 @@ fn flat_space_region_is_a_loft_section_in_its_own_plane() {
     let apart = flat_space_region(&nudged(1e-4), &[]).unwrap_err();
     assert!(matches!(&apart, KernelError::Invalid(m) if m.contains("gap")), "{apart:?}");
 }
+
+/// What closing a flat 3D sketch loop's joints could hide is refused (CodeRabbit on #33026): a
+/// gap before a curve read as points, closed by the points reader on its own, is a gap as one
+/// between curves read exactly is (1e-4 refused, 1e-5 taken); a short line whose start a joint
+/// moves onto its end has no length left (one left 1e-3 long is taken); a hole of two lines
+/// there and back encloses no area. A hole drawn as a circle turning by −2π is the circle.
+#[test]
+fn flat_space_region_refuses_what_closing_its_joints_would_hide() {
+    use crate::{PathPiece, PathSeg, PointPath, flat_space_region};
+
+    let corners = [Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 0.0), Vec3::new(-10.0, 10.0, 0.0)];
+    let polylines = |by: f64| PointPath {
+        pieces: (0..4)
+            .map(|k| {
+                let (a, b) = (corners[k], corners[(k + 1) % 4]);
+                PathPiece::Polyline(vec![a + Vec3::new(if k == 1 { by } else { 0.0 }, 0.0, 0.0), b])
+            })
+            .collect(),
+    };
+    let apart = flat_space_region(&polylines(1e-4), &[]).unwrap_err();
+    assert!(matches!(&apart, KernelError::Invalid(m) if m.contains("gap")), "{apart:?}");
+    let (_, met, _, _) = flat_space_region(&polylines(1e-5), &[]).unwrap();
+    assert!(close(met.outer.signed_area(), 400.0, 1e-6), "{}", met.outer.signed_area());
+
+    let lines = |pts: &[Vec3]| PointPath { pieces: pts.windows(2).map(|w| PathPiece::Spans(vec![PathSeg::Line { a: w[0], b: w[1] }])).collect() };
+    // The first side ends `left` short of the corner; a short line from `gap` past that end runs on to it.
+    let short = |left: f64, gap: f64| {
+        let end = corners[1] - Vec3::new(left, 0.0, 0.0);
+        let mut path = lines(&[corners[0], end]);
+        path.pieces.push(PathPiece::Spans(vec![PathSeg::Line { a: end + Vec3::new(gap, 0.0, 0.0), b: corners[1] }]));
+        path.pieces.extend(lines(&[corners[1], corners[2], corners[3], corners[0]]).pieces);
+        path
+    };
+    let none = flat_space_region(&short(0.0, 1e-5), &[]).unwrap_err();
+    assert!(matches!(&none, KernelError::Invalid(m) if m.contains("curve 2 ") && m.contains("shorter than 1e-6 mm")), "{none:?}");
+    let (_, kept, _, _) = flat_space_region(&short(1e-3, 1e-5), &[]).unwrap();
+    assert!(close(kept.outer.signed_area(), 400.0, 1e-6), "{}", kept.outer.signed_area());
+
+    let square = lines(&[corners[0], corners[1], corners[2], corners[3], corners[0]]);
+    let flat = lines(&[Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0)]);
+    let hole = flat_space_region(&square, &[flat]).unwrap_err();
+    assert!(matches!(&hole, KernelError::Invalid(m) if m.contains("hole") && m.contains("encloses no area")), "{hole:?}");
+
+    let back = PointPath {
+        pieces: vec![PathPiece::Spans(vec![PathSeg::Arc {
+            a: Vec3::new(5.0, 0.0, 0.0),
+            center: Vec3::ZERO,
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            angle: -2.0 * PI,
+        }])],
+    };
+    let (_, region, _, _) = flat_space_region(&square, &[back]).unwrap();
+    let [circle] = &region.holes[..] else { panic!("one hole, not {}", region.holes.len()) };
+    assert!(close(circle.signed_area(), -25.0 * PI, 1e-9), "{}", circle.signed_area());
+}
