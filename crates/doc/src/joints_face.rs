@@ -17,9 +17,6 @@ use super::{FacePick, Snap, XRef, component_bodies};
 use crate::history_names::Match;
 use crate::{DocError, Document, IDENTITY, Mat, ModelBody, ModelState, Result, apply_point, apply_vector, mat_inverse};
 
-/// Rim points sampled to find the face across a cylinder's rim.
-const RIM_SAMPLES: usize = 16;
-
 /// A face found by its persistent name: its body, its index there, the point of it nearest the
 /// pick (the component's coordinates) and the body's offset (a body moved in from another
 /// component keeps its geometry where it was made; the offset places it).
@@ -129,7 +126,19 @@ impl NamedFace<'_> {
 
     /// The face as a cylinder, in the body's own coordinates (`None`: not a cylinder).
     fn own_cylinder(&self) -> Option<CylinderFace> {
-        solidcraft_kernel::cylinder_face(&self.body.body, &self.body.mesh(), self.face)
+        let body = &self.body.body;
+        let solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius } = solidcraft_kernel::face_surface(body, self.face)? else {
+            return None;
+        };
+        let extent = solidcraft_kernel::Query::of(body).cylinder_axial_extent(self.face, 1e-9)?;
+        if !extent.within_tolerance {
+            return None;
+        }
+        let point = body.point_inside_face(self.face).ok()?;
+        let normal = body.face_normal_at(self.face, point).ok()??;
+        let internal = cad_geom::cylinder::inward_normal(point.into(), origin.into(), (*axis).into(), normal.into());
+        let [start, end] = extent.range;
+        Some(CylinderFace { axis_point: origin, axis, radius, start, end, internal })
     }
 
     /// The face as a cylindrical or conical round face, in the body's own coordinates.
@@ -268,45 +277,35 @@ fn cone_round_in(body: &solidcraft_kernel::Body, face: usize) -> Option<RoundFac
 
 /// The face across the rim at the `at` end (along the axis) of round face `c`, face `face` of `b`
 /// (the body's own coordinates): of the body's other faces, the one nearest the rim's points.
-fn rim_neighbour(b: &ModelBody, face: usize, c: &CylinderFace, at: f64) -> Option<usize> {
-    let mesh = b.mesh();
+pub(super) fn rim_neighbour(b: &ModelBody, face: usize, c: &CylinderFace, at: f64) -> Option<usize> {
     let span = (c.end - c.start).abs();
     let slack = if span > 1e-9 { span * 1e-3 + 1e-9 } else { c.radius * 1e-3 + 1e-9 };
-    let mut rim: Vec<Vec3> = Vec::new();
-    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
-        if *f as usize != face {
-            continue;
-        }
-        for k in t {
-            if let Some(q) = mesh.positions.get(*k as usize)
-                && ((*q - c.axis_point).dot(c.axis) - at).abs() <= slack
-                && !rim.iter().any(|r| r.dist(*q) <= slack)
-            {
-                rim.push(*q);
+    let mut rim = Vec::new();
+    // Sample the exact boundary curves, independently of the display tessellation.
+    // Seams contribute only their endpoints at a rim, rather than an axial strip of facets.
+    for edge in solidcraft_kernel::face_edge_indices(&b.body, face) {
+        let edge = b.body.edge_exact(edge)?;
+        let curve = solidcraft_kernel::record_eval().curve(edge.parameters()).ok()?;
+        for t in cad_geom::cylinder::boundary_parameters(edge.interval) {
+            let point = curve.point(t)?;
+            if cad_geom::cylinder::at_rim(point.into(), c.axis_point.into(), (*c.axis).into(), at, slack) {
+                rim.push(point);
             }
         }
     }
-    // Evenly through the rim's points, at most RIM_SAMPLES of them.
-    let step = rim.len().div_ceil(RIM_SAMPLES).max(1);
-    let rim: Vec<Vec3> = rim.into_iter().step_by(step).collect();
     if rim.is_empty() {
         return None;
     }
-    let mut near: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
-    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
-        let f = *f as usize;
-        if f == face {
-            continue;
-        }
-        let Some([p, q, r]) = mesh.tri(t) else { continue };
-        let slot = near.entry(f).or_insert_with(|| vec![f64::INFINITY; rim.len()]);
-        for (d, x) in slot.iter_mut().zip(&rim) {
-            *d = d.min(crate::naming::closest(*x, p, q, r).dist(*x));
-        }
-    }
-    // The face that meets the whole rim (the other half of a cylinder split in two meets only
-    // the rim's points at its seams).
-    near.into_iter().map(|(f, d)| (d.iter().sum::<f64>(), f)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, f)| f)
+    // Sum distances to exact trimmed faces: an adjacent split wall meets only the seams,
+    // whereas the end face meets the whole rim.
+    (0..b.body.face_count())
+        .filter(|&other| other != face)
+        .filter_map(|other| {
+            let score = rim.iter().try_fold(0.0, |sum, &point| Some(sum + b.body.closest_to_point(&[other], &[], point.into()).ok()??.distance))?;
+            Some((score, other))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+        .map(|(_, other)| other)
 }
 
 /// The ends of a cylinder: (place along the axis, which way out of the face).
