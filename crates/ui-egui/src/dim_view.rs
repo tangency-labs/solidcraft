@@ -1767,7 +1767,9 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
         // moves, in the drag's one undo step.
         let still = if by == drag.moved { drag.still.saturating_add(1) } else { 0 };
         let mut drag = drag;
-        if still == PAUSE && by != drag.applied && move_sheet_items(app, &mut drag, by, false) {
+        // A provisional design (its tab still rebuilding) queues commands to run after the
+        // rebuild, where Esc can't take them back: only the release moves it, once.
+        if still == PAUSE && by != drag.applied && !app.session.provisional && move_sheet_items(app, &mut drag, by, false) {
             drag.applied = by;
         }
         DRAG.with(|g| {

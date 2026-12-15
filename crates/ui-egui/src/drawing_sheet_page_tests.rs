@@ -3517,6 +3517,42 @@ fn a_command_run_during_a_rested_drag_keeps_its_own_undo_step() {
     assert_eq!(h.app.session.doc.to_json(), deleted, "one undo takes back the later move, and the note stays deleted");
 }
 
+/// On a provisional design (its tab still rebuilding), a resting drag moves nothing: commands
+/// asked of it wait for the rebuild, where Esc couldn't take them back. Esc leaves nothing
+/// waiting, and a release leaves one move for the whole way.
+#[test]
+fn a_drag_on_a_provisional_design_moves_only_on_release() {
+    let (mut h, _) = plate_sheet();
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let table = h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    let from = screen_of(&mut h, table);
+    let (original, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    let by = egui::vec2(40.0, 25.0);
+    h.app.session.provisional = true;
+    drag_in_frames(&mut h, from, by, 20);
+    h.frames(3);
+    assert!(h.app.rebuild_queue.is_empty(), "a rest queues nothing");
+    let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![esc]);
+    release(&mut h, from + by);
+    assert!(h.app.rebuild_queue.is_empty(), "Esc left nothing waiting for the rebuild");
+    h.app.session.provisional = false;
+    crate::file_load::run_after_rebuild(&mut h.app);
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (original.clone(), undo), "nothing moved");
+
+    // Rested, then let go: one move waits, for the whole way, and runs as one step.
+    h.app.session.provisional = true;
+    drag_in_frames(&mut h, from, by, 20);
+    h.frames(3);
+    release(&mut h, from + by);
+    assert_eq!(h.app.rebuild_queue.len(), 1, "one move waits for the rebuild");
+    h.app.session.provisional = false;
+    crate::file_load::run_after_rebuild(&mut h.app);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "it ran as one step");
+    assert_ne!(h.app.session.doc.to_json(), original, "the table moved");
+}
+
 /// A drag that rests, moves on and is let go is still one undo step, and ends where one move by the
 /// whole way puts the table: the rest moved part of the way, the release the rest. One undo puts the
 /// table back exactly where it was.
