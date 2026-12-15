@@ -11862,7 +11862,7 @@ fn copies_of_a_closed_surface_loft_stay_surface_bodies() {
 #[test]
 fn rectangular_pattern_total_length_follows_intervening_scale() {
     let mut s = Session::default();
-    run(&mut s, "parameters.add", json!({"name": "factor", "expression": "1"}));
+    run(&mut s, "parameters.add", json!({"name": "factor", "expression": "1", "unit": ""}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Seed"}));
     run(&mut s, "solid.scale", json!({"bodies": ["Seed"], "factor": "factor", "origin": [0, 0, 0]}));
     run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Seed"], "dir1": [1,0,0], "distance1": "count_total", "count1": 3, "extent1": 59.74}));

@@ -517,7 +517,14 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             if distance.uses_extent() {
                 let label = if distance == PatternDistance::CountTotal { "ui.pattern_total_length" } else { extent_label };
-                enter |= render(host, [Field::positive(if index == 0 { "extent1" } else { "extent2" }, label, extent, "")]);
+                let field = Field::positive(if index == 0 { "extent1" } else { "extent2" }, label, extent, "");
+                // Both total-length rows share a label; publish separate automation targets.
+                let field = if distance == PatternDistance::CountTotal {
+                    field.target(if index == 0 { "dialog:extent1" } else { "dialog:extent2" })
+                } else {
+                    field
+                };
+                enter |= render(host, [field]);
             }
             if distance.uses_list() {
                 enter |=

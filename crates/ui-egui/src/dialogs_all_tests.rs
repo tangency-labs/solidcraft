@@ -3749,7 +3749,7 @@ fn rectangular_pattern_total_length_sends_and_reopens() {
     assert!(p.get("spacing1").is_none());
     h.app.dialog = Some(d);
     h.settle();
-    assert!(scenario::rect_of("dialog:row:extent1").is_some());
+    assert!(scenario::rect_of("dialog:extent1").is_some());
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
     h.app.run(id, p.clone()).unwrap();
     let name = h.app.session.doc.features.last().unwrap().name.clone();
@@ -6542,7 +6542,7 @@ fn rectangular_pattern_total_length_fields_have_distinct_ids() {
     d.extra.insert("distance2".into(), json!("count_total"));
     h.app.dialog = Some(d);
     h.settle();
-    let first = scenario::rect_of("dialog:row:extent1").unwrap();
-    let second = scenario::rect_of("dialog:row:extent2").unwrap();
+    let first = scenario::rect_of("dialog:extent1").unwrap();
+    let second = scenario::rect_of("dialog:extent2").unwrap();
     assert_ne!(first, second);
 }
