@@ -614,9 +614,14 @@ fn choose_fillet_type(extra: &mut serde_json::Map<String, Value>, index: usize, 
     let drafts = extra.entry("_fillet_size_drafts").or_insert_with(|| json!({}));
     if let Some(drafts) = drafts.as_object_mut() {
         drafts.insert((*previous).into(), json!(radius));
-        if matches!((prior, index), (FILLET_CONSTANT, FILLET_CURVATURE) | (FILLET_CURVATURE, FILLET_CONSTANT)) {
-            drafts.insert((*key).into(), json!(radius));
-        } else {
+        let round = |k: usize| matches!(k, FILLET_CONSTANT | FILLET_CURVATURE);
+        // The radius left is the draft of both rounds, so the other one comes back at it too.
+        if round(prior) {
+            for (_, shared) in [FILLET_CONSTANT, FILLET_CURVATURE].iter().filter_map(|k| FILLET_TYPES.get(*k)) {
+                drafts.insert((*shared).into(), json!(radius));
+            }
+        }
+        if !(round(prior) && round(index)) {
             *radius = drafts.get(*key).and_then(Value::as_str).unwrap_or(initial).to_owned();
         }
     }
@@ -3808,6 +3813,13 @@ mod tests {
         assert_eq!(size, "2 mm");
         choose_fillet_type(&mut extra, FILLET_CURVATURE, &mut size, "2 mm");
         assert_eq!(size, "7 mm");
+        // A radius typed at Curvature is the one Constant radius comes back at after Chord length.
+        size = "9 mm".into();
+        choose_fillet_type(&mut extra, 1, &mut size, "2 mm");
+        choose_fillet_type(&mut extra, FILLET_CONSTANT, &mut size, "2 mm");
+        assert_eq!(size, "9 mm");
+        choose_fillet_type(&mut extra, FILLET_CURVATURE, &mut size, "2 mm");
+        assert_eq!(size, "9 mm");
     }
 
     /// The three edges of the sample's corner at (10, 0, 5): top front, top right and upright.
