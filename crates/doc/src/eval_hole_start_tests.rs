@@ -574,3 +574,30 @@ fn one_run_on_column_finds_the_nearest_overhang_across_bodies() {
     assert!((top - 0.4).abs() < 1e-6, "top {top}");
     assert!(near.is_empty());
 }
+
+#[test]
+fn face_decisions_use_the_cylinder_instead_of_its_display_facets() {
+    let body = kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+    let mut state = ModelState::default();
+    let p = Vec3::new(10.0, 0.0, 10.0);
+    for chord in [1.0, 0.01] {
+        let b = ModelBody::new("Cylinder".into(), body.clone(), 0);
+        b.mesh.set(Arc::new(body.mesh(&kernel::MeshTolerance::chord(chord)).unwrap())).unwrap();
+        state.bodies = vec![b];
+        // The point is at radius 10; the cylinder radius is 5, so the wall is exactly 5 away.
+        // Both caps are 10 away. At the seam, the inscribed facets have normals tilted
+        // away from X by half their angular span. Changing the chord changes those
+        // normals, whereas the exact closest point (5, 0, 10) always has normal X.
+        let near = faces_near(&state, p, 5.0, &[]);
+        assert_eq!(near.len(), 1);
+        assert_eq!(near[0].0, 5.0);
+        assert_eq!(near[0].3, Vec3::X);
+        let b = &state.bodies[0];
+        // A point on the wall is exactly zero from it, within the pick tolerance.
+        assert_eq!(nearest_object_face(b, Vec3::new(5.0, 0.0, 10.0), None), Some((0.0, near[0].2 as usize)));
+        // Starting on the top cap, the ray passes that cap and reaches the bottom
+        // exactly 20 below it, even when solid ray firing refuses the boundary start.
+        let hit = ray_face(b, Vec3::new(0.0, 0.0, 20.0), -Vec3::Z).unwrap();
+        assert_eq!(hit.0, 20.0);
+    }
+}
