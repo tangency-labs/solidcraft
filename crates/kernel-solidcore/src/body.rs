@@ -4655,6 +4655,11 @@ impl Body {
     /// on each call, and the integral costs far more than reading it back. A failure is not
     /// kept, so the next call measures again.
     ///
+    /// A body another kernel holds is measured by that kernel
+    /// ([`solidcraft_kernel_api::HeldBody::face_area`]), so no record of it is made. Only where
+    /// that kernel gives no area does solidcore measure the body's record (a read counted by
+    /// [`crate::record_reads`]), and the log says so, naming the kernel.
+    ///
     /// # Errors
     ///
     /// [`KernelError::Failed`] for the kernel's failure (a face it cannot integrate).
@@ -4662,16 +4667,10 @@ impl Body {
         if let Some(area) = self.kept_face_area(face_index) {
             return Ok(Some(area));
         }
-        let Some(form) = self.ops_body() else { return Ok(None) };
-        let (body, order) = &*form;
-        if face_index >= self.record.faces.len() {
-            return Ok(None);
-        }
-        let area = guard("face area", || match body.face_area(order, face_index, FACE_AREA_ACCURACY) {
-            Ok(a) => Ok(Some(a)),
-            Err(solidcore_ops::Error::Argument) => Ok(None),
-            Err(e) => Err(KernelError::Failed(format!("face area: {e}"))),
-        })?;
+        let area = match self.held_area_of(face_index) {
+            Some(given) => given,
+            None => self.own_face_area(face_index)?,
+        };
         if let Some(a) = area
             && let Ok(mut kept) = self.face_areas.lock()
         {
@@ -4683,6 +4682,39 @@ impl Body {
             }
         }
         Ok(area)
+    }
+
+    /// Face `face_index`'s area as the kernel holding the body gives it: `Some(Some(area))`, or
+    /// `Some(None)` past the body's faces. `None` when no other kernel holds the body, and when
+    /// its kernel gives no area for the face (logged, naming the kernel): solidcore measures the
+    /// record then ([`Body::own_face_area`]).
+    fn held_area_of(&self, face_index: usize) -> Option<Option<f64>> {
+        let backend = self.held_body()?.backend();
+        if face_index >= self.face_count() {
+            return Some(None);
+        }
+        match self.held_face_area(face_index, FACE_AREA_ACCURACY) {
+            Some(Some(area)) => Some(Some(area)),
+            _ => {
+                log::info!("the kernel {backend} gives no area for face {face_index}; solidcore measures the body's record");
+                None
+            }
+        }
+    }
+
+    /// solidcore's area of face `face_index` on its own form of the body (the record's, for a
+    /// body another kernel holds): `None` for a mesh body or an index out of range.
+    fn own_face_area(&self, face_index: usize) -> Result<Option<f64>> {
+        let Some(form) = self.ops_body() else { return Ok(None) };
+        let (body, order) = &*form;
+        if face_index >= self.record.faces.len() {
+            return Ok(None);
+        }
+        guard("face area", || match body.face_area(order, face_index, FACE_AREA_ACCURACY) {
+            Ok(a) => Ok(Some(a)),
+            Err(solidcore_ops::Error::Argument) => Ok(None),
+            Err(e) => Err(KernelError::Failed(format!("face area: {e}"))),
+        })
     }
 
     /// The exact area of face `face_index` that [`Body::face_area`] measured and kept, if it did.
