@@ -374,7 +374,6 @@ fn save_warning(locale: Locale, text: &str) -> Option<String> {
         && let Some(english_reason) = rest.strip_suffix(MIDDLE)
     {
         let reason = match english_reason {
-            "there are no evaluated bodies to cache" => tr!(locale, "diagnostic.save_cache_reason.no_evaluated_bodies").to_string(),
             "a sketch is being edited" => tr!(locale, "diagnostic.save_cache_reason.sketch_being_edited").to_string(),
             "a component was moved and its position not captured yet" => tr!(locale, "diagnostic.save_cache_reason.component_moved").to_string(),
             "the model has not been evaluated yet" => tr!(locale, "diagnostic.save_cache_reason.not_evaluated").to_string(),
@@ -1217,7 +1216,7 @@ mod tests {
     fn save_cache_warnings_read_in_the_interface_language() {
         install();
         let messages = [
-            "Model cache not saved: there are no evaluated bodies to cache; opening this design will rebuild its model.",
+            "Model cache not saved: a sketch is being edited; opening this design will rebuild its model.",
             "Model cache not saved: feature Fillet {1} has an error; opening this design will rebuild its model.",
             "Model cache saved partially: feature Fillet {1} has an error and was left out of the cache; opening this design will re-evaluate only that feature.",
             "Model cache saved partially: 3 features with errors (including Fillet {1}) were left out of the cache; opening this design will re-evaluate only those features.",
@@ -1233,7 +1232,7 @@ mod tests {
             }
         }
         let zh = Locale::for_language("zh").diagnostic(messages[0]);
-        assert!(zh.contains("没有可缓存的已求值实体") && zh.contains("重新构建模型"), "{zh}");
+        assert!(zh.contains("正在编辑草图") && zh.contains("重新构建模型"), "{zh}");
         // Right-to-left catalogs hand out display order, where the first clause in reading
         // order sits on the right. The size/limit reason must be read before the "raise the
         // limit" guidance, so in the string egui draws the guidance anchor (`max-file-size`)
@@ -1302,7 +1301,6 @@ mod tests {
         const FILE_RS: &str = include_str!("../../engine/src/cmd/file.rs");
         const MODEL_CACHE_RS: &str = include_str!("../../doc/src/model_cache.rs");
         let reasons = [
-            ("there are no evaluated bodies to cache", FILE_RS),
             ("a sketch is being edited", FILE_RS),
             ("a component was moved and its position not captured yet", FILE_RS),
             ("the cache could not fit or be encoded within the design file budget", FILE_RS),
