@@ -3,7 +3,6 @@
 //! (`surface_cvs::edit_faces`), the record they make taken back as a body whose faces and edges
 //! are the input's, each in its place.
 
-use cad_geom::vec_geom::Vec3Geom;
 use solidcore_ops::continuity::ContinuityTolerances as OpsTolerances;
 use solidcore_ops::surface_cvs::{
     CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceNet as OpsNet, FaceRebuild, GapTrend as OpsTrend,
@@ -205,16 +204,21 @@ fn move_body(body: &Body, mv: &NetMove) -> Result<(Body, NetMoved), NetMoveRefus
     let after = crate::guard("moved control net", || Ok(face_surface_net(&record, mv.face, MAX_NET_POINTS)))
         .map_err(failed)?
         .map_err(|r| NetMoveRefused::Refused(refused(r).to_string()))?;
+    let (moved_points, largest_move) = movement(&read.net.points, &after.net.points)?;
+    let report = NetMoved { face: mv.face, moved_points, largest_move, changed_faces };
+    Ok((result.with_history(history, &[body]).map_err(failed)?, report))
+}
+
+fn movement(before: &[[f64; 3]], after: &[[f64; 3]]) -> Result<(usize, f64), NetMoveRefused> {
     let (mut moved_points, mut largest_move) = (0usize, 0.0f64);
-    for (a, b) in read.net.points.iter().zip(&after.net.points) {
-        let d = solidcore_record::Vec3::from(*a).dist((*b).into());
+    for (a, b) in before.iter().zip(after) {
+        let d = solidcore_ops::measure::point_distance(*a, *b).map_err(|e| NetMoveRefused::Refused(e.to_string()))?.value;
         if d > 0.0 {
             moved_points += 1;
             largest_move = largest_move.max(d);
         }
     }
-    let report = NetMoved { face: mv.face, moved_points, largest_move, changed_faces };
-    Ok((result.with_history(history, &[body]).map_err(failed)?, report))
+    Ok((moved_points, largest_move))
 }
 
 /// solidcore's refusal of a net edit as the interface's.
@@ -371,6 +375,12 @@ mod tests {
     use solidcraft_kernel_api::{ControlNets, NetRefused};
 
     use crate::backend::Solidcore;
+
+    #[test]
+    fn movement_refuses_non_finite_points() {
+        assert!(super::movement(&[[0.0; 3]], &[[f64::NAN; 3]]).is_err());
+        assert!(super::movement(&[[f64::INFINITY; 3]], &[[0.0; 3]]).is_err());
+    }
 
     /// A box's faces are planes: each is refused by its kind, and a face past the six by its
     /// index; a mesh body has no exact face to read.

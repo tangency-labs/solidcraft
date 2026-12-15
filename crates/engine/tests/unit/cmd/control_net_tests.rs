@@ -390,6 +390,27 @@ fn moved_control_points_are_a_feature_that_reruns_on_rebuild() {
     assert_eq!(net_points(&mut s), before);
 }
 
+/// A command at root picks the displayed sheet, then replays in its definition's frame.
+#[test]
+fn all_face_selectors_move_a_placed_sheet_in_its_own_frame() {
+    let mut s = crate::session();
+    let c = run(&mut s, "component.create", json!({"name": "Panel"}));
+    sheet(&mut s);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": c["occurrence"], "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": c["occurrence"], "translate": [100, 0, 0]}));
+    let net = run(&mut s, "model.control_net", json!({"body": "Sheet", "face": {"index": 0}}));
+    let line = second_line(&mut s);
+    assert!(net["face_name"].is_string(), "{net}");
+    for face in [json!([100, 0, 10]), json!({"name": net["face_name"]}), json!({"index": 0})] {
+        run(&mut s, "surface.move_control_points", json!({"body": "Sheet", "face": face, "points": line, "offset": [0, 5, 0]}));
+        assert!(holds(&net_points(&mut s), [110.0, 15.0, 0.0]));
+        let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(holds(&net_points(&mut reopened), [110.0, 15.0, 0.0]));
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
 /// A falloff of one step moves the picked point by the whole offset and its neighbours by part
 /// of it, and the points past the radius not at all.
 #[test]

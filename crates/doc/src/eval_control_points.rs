@@ -179,6 +179,15 @@ mod tests {
         assert!(net_changed(saved, [4, 2], [3, 1], &moved).is_some_and(|w| w.contains("knots")));
     }
 
+    #[test]
+    fn translating_the_knot_origin_does_not_hide_a_changed_interior_knot() {
+        for start in [0.0, 1e9] {
+            let end = start + 1.0;
+            let knots = |mid| NetKnots { u: vec![start, start, start, mid, end, end, end], v: vec![0.0, 0.0, 1.0, 1.0] };
+            assert!(!knots(start + 0.5).same(&knots(start + 0.5005)));
+        }
+    }
+
     /// A region is every point of its rectangle, ends included, row by row.
     #[test]
     fn a_region_is_each_of_its_points() {

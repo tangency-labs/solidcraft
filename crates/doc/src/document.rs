@@ -4517,11 +4517,13 @@ pub struct NetKnots {
 
 impl NetKnots {
     /// Whether `other` is these knots: as many, each within a relative `1e-12` of the vector's
-    /// span (a design's numbers read back through text).
+    /// span, with a minimum scale of one (a design's numbers read back through text).
     pub fn same(&self, other: &NetKnots) -> bool {
         let close = |a: &[f64], b: &[f64]| {
-            let span = a.iter().chain(b).fold(0.0f64, |m, k| m.max(k.abs())).max(1.0);
-            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-12 * span)
+            // Knot vectors are nondecreasing. A translated parameter origin must not widen the tolerance.
+            let span = |v: &[f64]| v.first().zip(v.last()).map_or(0.0, |(lo, hi)| hi - lo);
+            let scale = span(a).max(span(b)).max(1.0);
+            scale.is_finite() && a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-12 * scale)
         };
         close(&self.u, &other.u) && close(&self.v, &other.v)
     }

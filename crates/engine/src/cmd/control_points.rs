@@ -13,7 +13,7 @@ use solidcraft_doc::{BodyName, ControlPointFalloff, ControlPointPicks, FacePick,
 
 use super::CommandSpec;
 use super::control_net::{face_name, in_component, locate};
-use super::features::{add_feature, check_expr};
+use super::features::{add_feature_local, check_expr};
 use crate::kernel::nets::MAX_NET_POINTS;
 use crate::params::bad;
 use crate::schema::control_net::NetFace;
@@ -115,6 +115,10 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
             solidcraft_doc::naming::named_face_point(&world, Some(shown.name.as_str()), &name).map_err(|why| bad(cmd, why))?
         }
     };
+    // All three selectors resolve on the displayed occurrence. Store the pick once in
+    // the definition's frame, even if a different component is active.
+    let at = crate::frames::in_body_frame(s, &shown.name, at)
+        .ok_or_else(|| bad(cmd, format!("cannot map the face into the frame of `{}`", shown.name)))?;
     let read = crate::kernel::nets::face_net(&own.body, index, MAX_NET_POINTS).map_err(|r| bad(cmd, format!("{r} ({})", r.code())))?;
     if let Err(why) = &read.editable {
         return Err(bad(cmd, format!("the face's control net cannot be edited: {why} ({})", why.code())));
@@ -139,7 +143,7 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The feature's own evaluation is the one edit: its report is read back from the evaluated
     // state, and a refusal is the feature's error.
-    let mut out = add_feature(s, p, kind)?;
+    let mut out = add_feature_local(s, p, kind)?;
     let id = out.get("feature").and_then(Value::as_u64);
     let report = id
         .and_then(|id| s.model.result(id).and_then(|res| res.state.control_points_report(id)).cloned())

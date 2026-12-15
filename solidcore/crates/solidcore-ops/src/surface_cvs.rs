@@ -35,7 +35,7 @@ use solidcore_record::brep::{
 
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore::topology::brep::sheet::editable_sheet;
 use solidcore::topology::face::p1::calculate_uv_domain_from_uv_trim_curves;
@@ -1115,6 +1115,9 @@ fn follow_and_splice(
     let mut edits = Vec::new();
     // the edited face first; moved again where a seam ties more of its points to the moved ones
     let mine = moves.remove(&face).unwrap_or_default();
+    // Falloff can cover the whole net. Index the expanded picks once, preserving
+    // the original seed order for seam propagation above.
+    let picked: BTreeSet<_> = picked.iter().copied().collect();
     let more: Vec<((usize, usize), [f64; 3])> = mine
         .iter()
         .filter(|(p, _)| !picked.contains(p))
@@ -2296,6 +2299,23 @@ mod tests {
         assert_eq!(
             net_weights(0, 3, &Picks::Rows(vec![0]), None),
             Err(Error::Argument)
+        );
+    }
+
+    #[test]
+    fn a_large_falloff_on_one_face_moves_the_whole_net_once() {
+        let s = bicubic();
+        let picks = Picks::Cvs(vec![(1, 1)]);
+        let falloff = Some(Falloff {
+            radius: 4096,
+            shape: Shape::Smooth,
+        });
+        let delta = [0.0, 0.0, 2.0];
+        let face = move_face_net(&s, 0, &picks, delta, falloff).unwrap();
+        let sheet = move_net(&s, &picks, delta, falloff).unwrap();
+        assert_eq!(
+            face_net(&face, 0).unwrap().points,
+            control_net(&sheet).unwrap().points
         );
     }
 
