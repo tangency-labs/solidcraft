@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 use std::f64::consts::PI;
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use egui::{Align2, Color32, CursorIcon, FontId, Painter, Pos2, Stroke, vec2};
 use serde_json::json;
@@ -234,7 +235,7 @@ fn handles(app: &SolveApp, proj: &Proj) -> Option<(u64, Vec<Handle>)> {
         return Some((id, out));
     }
     let r = f64::from(ARC_PX / per_mm(centre, ex)?.max(per_mm(centre, ey)?));
-    let arc_at = |a: f64| centre + (ex * a.cos() + ey * a.sin()) * r;
+    let arc_at = |a: f64| centre + (ex * a.det_cos() + ey * a.det_sin()) * r;
     let steps = ((angle.abs() / (PI / 32.0)).ceil() as usize).clamp(1, 64);
     let mut line = Vec::with_capacity(steps + 2);
     line.push(proj.to_screen(centre)?);
