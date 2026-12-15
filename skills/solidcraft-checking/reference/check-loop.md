@@ -1,6 +1,6 @@
 # Build, check, fix: the checks and the commands that run them
 
-The loop is in `solidcraft-checking` (SKILL.md, "The check loop"). This file maps each kind of check to the command that answers it with a number, then works two designs through the loop. Every command here runs through `execute` or as a `batch` step; `describe_command {"id":...}` (or `find_commands` in the core listing) gives its full parameters.
+The loop is in `solidcraft-checking` (SKILL.md, "The check loop"). This file maps each kind of check to the command that answers it with a number, then works two designs through the loop. Every command here runs through `call_command` or as a `batch` step; `describe_command {"id":...}` (or `find_commands` in the core listing) gives its full parameters.
 
 ## Write the checks first
 
@@ -13,8 +13,8 @@ Before the first build call, write a table: what must be true, the command that 
 ## Which command answers which check
 
 **Size and shape**
-- `batch` with `report: true`, or `execute` with `delta: true`: which bodies each step added, removed or changed and which features newly fail. Compare with what you said the step would do; a cut that changed no body has missed.
-- `expect {bodies, bbox}` on `batch` or `execute`: the server checks the body count and bounding box after the call and answers `expectation.ok` with a `mismatch` list.
+- `batch` with `report: true`, or `call_command` with `delta: true`: which bodies each step added, removed or changed and which features newly fail. Compare with what you said the step would do; a cut that changed no body has missed.
+- `expect {bodies, bbox}` on `batch` (a one-step `batch` for a single command; `call_command` does not take it): the server checks the body count and bounding box after the call and answers `expectation.ok` with a `mismatch` list.
 - `measure {}` per body: bbox, face count, `closed`. `inspect.measure {"within":{...}}` measures only what lies in a box.
 - `body_topology {"body":...,"faces":"cylinders"}`: each round hole or boss with `radius`, `origin` and `axis`. `inspect.holes {"body":...}` lists every hole with `center`, `axis`, `diameter`, `depth`, `through` and its thread.
 - `inspect.parameter_sweep {"parameter":..., "from":..., "to":..., "steps":...}`: rebuilds a copy at each value and answers `ok`, `failed`, `sketches_flipped` and `joints_lost` per value. `inspect.parameter_variants` compares named sets of values.

@@ -2253,6 +2253,31 @@ mod tests {
         assert_eq!(reopened.param_values().0["load"], crate::expr::Value::mass(50.0));
     }
 
+    /// A move's typed offset and a component's quantity follow a renamed parameter too: `g`
+    /// alone would otherwise open as one gram.
+    #[test]
+    fn older_offsets_and_quantities_follow_a_parameter_named_after_a_unit() {
+        let mut doc = Document::new("old");
+        doc.set_param("qqg", "4", Some(""), None).unwrap();
+        doc.add_component(Some("Part"), 0).unwrap();
+        let mut file: Value = serde_json::from_str(&doc.to_json().replace("qqg", "g")).unwrap();
+        file["format"] = Value::from("solidcraft/69");
+        file.as_object_mut().unwrap().remove("format_pending");
+        file["occurrences"][0]["expressed_moves"] = serde_json::json!([{"translate": ["g", null, null], "at": [4.0, 0.0, 0.0]}]);
+        file["components"][0]["metadata"] = serde_json::json!({"bom_quantity": "g"});
+        // The first part is grounded as it is made, and a grounded part stays put.
+        file["occurrences"][0]["grounded"] = Value::from(false);
+
+        let mut opened = read(&file.to_string()).unwrap();
+        assert_eq!(opened.occurrences[0].expressed_moves[0].translate[0].as_deref(), Some("g_param"));
+        assert_eq!(opened.components[0].metadata.bom_quantity(), Some("g_param"));
+        // Nothing moves as it opens, and the move still follows the parameter.
+        assert!(opened.expressed_move_shifts().is_empty());
+        opened.set_param("g_param", "6", None, None).unwrap();
+        let shifts = opened.expressed_move_shifts();
+        assert_eq!(shifts.first().map(|s| s.shift.x), Some(2.0));
+    }
+
     /// A reader that saved an affected design with the units migration already stamped must
     /// still recover its parameter. The existing `_param` name must not be overwritten.
     #[test]
