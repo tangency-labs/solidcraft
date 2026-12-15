@@ -5450,7 +5450,7 @@ fn s2c_corner_step_from_a_straight_segment_to_an_apex_is_a_plane() {
     let curve = Curve::from(Line::from_points(p0, p1, 3));
     let segment = CornerStepRail::Segment {
         interval: curve.natural_interval(),
-        curve,
+        curve: Box::new(curve),
     };
     for (one, two) in [
         (segment.clone(), CornerStepRail::Apex(apex)),

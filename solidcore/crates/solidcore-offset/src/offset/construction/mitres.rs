@@ -1779,51 +1779,45 @@ pub fn build_raw_offset_surface(
                 .transpose()
         };
         let (cross_start, cross_end) = (crossing(true)?, crossing(false)?);
-        let (r_start, start_pieces) = match cross_start {
-            Some((x, px)) => {
-                let a_part = get_or_make_ruling(va_s, x, pa_s, px);
-                let b_part = get_or_make_ruling(x, vb_s, px, pb_s);
-                candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, x, va_s, a_part));
-                candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, vb_s, x, b_part));
-                (
-                    corners::RulingPieces::Crossed {
-                        vertex: x,
-                        a_part,
-                        b_part,
-                    },
-                    vec![a_part, b_part],
-                )
+        let (r_start, start_pieces) = if let Some((x, px)) = cross_start {
+            let a_part = get_or_make_ruling(va_s, x, pa_s, px);
+            let b_part = get_or_make_ruling(x, vb_s, px, pb_s);
+            candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, x, va_s, a_part));
+            candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, vb_s, x, b_part));
+            (
+                corners::RulingPieces::Crossed {
+                    vertex: x,
+                    a_part,
+                    b_part,
+                },
+                vec![a_part, b_part],
+            )
+        } else {
+            let r = get_or_make_ruling(va_s, vb_s, pa_s, pb_s);
+            if va_s != va_e || vb_s != vb_e {
+                candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, vb_s, va_s, r));
             }
-            None => {
-                let r = get_or_make_ruling(va_s, vb_s, pa_s, pb_s);
-                if va_s != va_e || vb_s != vb_e {
-                    candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, vb_s, va_s, r));
-                }
-                (corners::RulingPieces::Whole(r), vec![r])
-            }
+            (corners::RulingPieces::Whole(r), vec![r])
         };
-        let (r_end, end_pieces) = match cross_end {
-            Some((x, px)) => {
-                let b_part = get_or_make_ruling(vb_e, x, pb_e, px);
-                let a_part = get_or_make_ruling(x, va_e, px, pa_e);
-                candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, x, vb_e, b_part));
-                candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, va_e, x, a_part));
-                (
-                    corners::RulingPieces::Crossed {
-                        vertex: x,
-                        a_part,
-                        b_part,
-                    },
-                    vec![b_part, a_part],
-                )
+        let (r_end, end_pieces) = if let Some((x, px)) = cross_end {
+            let b_part = get_or_make_ruling(vb_e, x, pb_e, px);
+            let a_part = get_or_make_ruling(x, va_e, px, pa_e);
+            candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, x, vb_e, b_part));
+            candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, va_e, x, a_part));
+            (
+                corners::RulingPieces::Crossed {
+                    vertex: x,
+                    a_part,
+                    b_part,
+                },
+                vec![b_part, a_part],
+            )
+        } else {
+            let r = get_or_make_ruling(vb_e, va_e, pb_e, pa_e);
+            if va_s != va_e || vb_s != vb_e {
+                candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, va_e, vb_e, r));
             }
-            None => {
-                let r = get_or_make_ruling(vb_e, va_e, pb_e, pa_e);
-                if va_s != va_e || vb_s != vb_e {
-                    candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, va_e, vb_e, r));
-                }
-                (corners::RulingPieces::Whole(r), vec![r])
-            }
+            (corners::RulingPieces::Whole(r), vec![r])
         };
         wall_end_rulings.insert(
             (wall_idx, true),

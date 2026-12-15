@@ -2251,7 +2251,7 @@ pub enum CornerStepRail {
     /// The free mitre segment, parameterized from the first wall's corner to the second's.
     Segment {
         /// The segment's curve.
-        curve: Curve,
+        curve: Box<Curve>,
         /// The segment's interval on `curve`.
         interval: Extent1d,
     },
