@@ -22,7 +22,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{knots, numbers, require, weights, Budget, Curve, Invalid, Result};
+use super::{Budget, Curve, Invalid, Result, knots, numbers, require, weights};
 
 /// The most stations of one wall: `solidcore::sweep::screw::MAX_STATIONS` spans, and one more.
 pub const MAX_STATIONS: usize = 12_001;

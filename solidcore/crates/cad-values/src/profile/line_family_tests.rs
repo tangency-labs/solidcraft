@@ -76,29 +76,35 @@ fn empty_dashes_are_continuous_but_nonempty_zero_periods_are_invalid() {
         assert!(family.validate().is_err());
     }
     // A signed sum of zero is not a zero period: 2 mm ink, then 2 mm gap.
-    assert!(LineFamily {
-        dashes: vec![2.0, -2.0],
-        ..continuous()
-    }
-    .validate()
-    .is_ok());
-    assert!(LineFamily {
-        dashes: vec![0.0, -2.0],
-        ..continuous()
-    }
-    .validate()
-    .is_ok());
+    assert!(
+        LineFamily {
+            dashes: vec![2.0, -2.0],
+            ..continuous()
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        LineFamily {
+            dashes: vec![0.0, -2.0],
+            ..continuous()
+        }
+        .validate()
+        .is_ok()
+    );
 }
 
 #[test]
 fn zero_perpendicular_spacing_is_invalid_but_subnormal_spacing_has_no_model_cutoff() {
     for delta_y in [0.0, -0.0] {
-        assert!(LineFamily {
-            delta_y,
-            ..continuous()
-        }
-        .validate()
-        .is_err());
+        assert!(
+            LineFamily {
+                delta_y,
+                ..continuous()
+            }
+            .validate()
+            .is_err()
+        );
     }
     let smallest = f64::from_bits(1);
     for delta_y in [smallest, -smallest] {
@@ -159,12 +165,14 @@ fn angle_bounds_are_inclusive_and_do_not_wrap_an_out_of_range_angle() {
 #[test]
 fn each_numeric_field_refuses_nan_and_both_infinities() {
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        assert!(LineFamily {
-            angle: value,
-            ..continuous()
-        }
-        .validate()
-        .is_err());
+        assert!(
+            LineFamily {
+                angle: value,
+                ..continuous()
+            }
+            .validate()
+            .is_err()
+        );
         for (field, set) in length_fields() {
             let mut family = continuous();
             set(&mut family, value);

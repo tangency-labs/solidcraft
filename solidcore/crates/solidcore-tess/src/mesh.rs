@@ -4,8 +4,8 @@
 
 pub use cad_mesh::{Mesh, MeshBufferLimits};
 
-use solidcore_record::brep::{Brep, Surface};
 use solidcore_record::Vec3;
+use solidcore_record::brep::{Brep, Surface};
 use std::collections::HashMap;
 
 /// Whether the straight chord between `pa` and `pb` on `face_idx` lies on the exact B-rep surface

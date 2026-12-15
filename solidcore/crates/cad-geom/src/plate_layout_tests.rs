@@ -285,9 +285,11 @@ fn strip_distance_lines_and_point() {
     let nan = Strip { dir: NAN, ..s };
     // A NaN direction reads as on the strip (`max` drops the NaN): the caller checks directions.
     assert_eq!(strip_distance(v(0.0, 20.0), &nan), 0.0);
-    assert!(strip_lines(&nan)
-        .iter()
-        .all(|(p, n)| !p.x.is_finite() && !n.x.is_finite()));
+    assert!(
+        strip_lines(&nan)
+            .iter()
+            .all(|(p, n)| !p.x.is_finite() && !n.x.is_finite())
+    );
     assert!(!strip_point(&nan, 1.0, 1.0).x.is_finite());
 }
 
@@ -297,13 +299,17 @@ fn clip_half_plane_of_a_square() {
     let half = clip_half_plane(&sq, v(5.0, 0.0), v(1.0, 0.0));
     assert!(half.is_closed(1e-9), "{half:?}");
     assert!((half.signed_area() - 50.0).abs() < 1e-12, "{half:?}");
-    assert!(clip_half_plane(&sq, v(-1.0, 0.0), v(1.0, 0.0))
-        .segs
-        .is_empty());
+    assert!(
+        clip_half_plane(&sq, v(-1.0, 0.0), v(1.0, 0.0))
+            .segs
+            .is_empty()
+    );
     // Degenerate: an empty loop, a zero normal.
-    assert!(clip_half_plane(&Loop2::default(), v(5.0, 0.0), v(1.0, 0.0))
-        .segs
-        .is_empty());
+    assert!(
+        clip_half_plane(&Loop2::default(), v(5.0, 0.0), v(1.0, 0.0))
+            .segs
+            .is_empty()
+    );
     // A zero normal has no side: the whole boundary is kept.
     assert_eq!(clip_half_plane(&sq, v(5.0, 0.0), v(0.0, 0.0)), sq);
 }
