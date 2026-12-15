@@ -698,14 +698,47 @@ fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Opt
     }
     let whole = numbered_edge_whole_faces(name)?;
     let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)?;
-    // The edge is verified by the recovered name and contains the saved pick.
-    // Only a face whose piece number was removed must be whole. An unchanged qualified
-    // cap can share its stem with another cap: its neighbour context still names it exactly
-    // (#11196). Counting that cap by stem discards the very context that distinguishes it.
-    let saved = split_top_level_bars(name);
-    let whole_numbered = saved.iter().zip(&whole).all(|(saved, face)| saved == face || faces_with_stem(b, face).len() == 1);
+    // A single obsolete piece must never silently become a whole rim.
+    let whole_numbered = whole.iter().all(|face| faces_with_stem(b, face).len() == 1);
     let on_curve = solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().is_some_and(|d| d <= pick_reach(b));
     (whole_numbered && on_curve).then_some(hit)
+}
+
+/// Both halves of an old cylindrical rim, selected together, may recover the whole
+/// rim. A lone half cannot: its saved operation need not have covered the whole edge.
+/// The neighbour-qualified cap remains exact even when other caps share its stem.
+pub(crate) fn recover_complete_round_rim(b: &ModelBody, name: &str, near: Vec3, names: &[&str]) -> Option<EdgeHit> {
+    let whole = numbered_edge_whole_faces(name)?;
+    let saved = split_top_level_bars(name);
+    if saved.len() != 2 || whole.len() != 2 {
+        return None;
+    }
+    let changed: Vec<usize> = saved.iter().zip(&whole).enumerate().filter_map(|(i, (a, b))| (a != b).then_some(i)).collect();
+    let &[side] = changed.as_slice() else { return None };
+    let cap = *saved.get(1 - side)?;
+    let stem = *whole.get(side)?;
+    let piece = *saved.get(side)?;
+    if piece != format!("{stem}#1") && piece != format!("{stem}#2") {
+        return None;
+    }
+    // This historical construction split cylinders into exactly two halves. Do
+    // not infer the extent of a conical or otherwise split face from two numbers.
+    let &[face] = faces_with_stem(b, whole.get(side)?).as_slice() else { return None };
+    if !matches!(b.body.face_exact(face)?.surface, solidcraft_kernel::api::record::brep::Surface::Cylinder { .. }) {
+        return None;
+    }
+    for number in [1, 2] {
+        let piece = format!("{}#{number}", whole.get(side)?);
+        if !names.iter().any(|n| {
+            let parts = split_top_level_bars(n);
+            parts.len() == 2 && parts.contains(&piece.as_str()) && parts.contains(&cap)
+        }) {
+            return None;
+        }
+    }
+    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|h| h.verified && h.on_point)?;
+    solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().filter(|d| *d <= pick_reach(b))?;
+    Some(hit)
 }
 
 /// Pre-format-14 round walls were split into numbered halves, including in the
@@ -1021,10 +1054,7 @@ fn recover_numbered_projected_vertex(b: &ModelBody, name: &str, near: Vec3) -> O
         return None;
     }
     let hit = locate_vertex(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)?;
-    // Only a face whose piece number was removed must be whole. An unchanged qualified
-    // cap can share its stem with another cap: its neighbour context still names it exactly
-    // (#11196). Counting that cap by stem discards the very context that distinguishes it.
-    let whole_numbered = wanted.iter().zip(&whole).all(|(saved, face)| saved.as_str() == *face || faces_with_stem(b, face).len() == 1);
+    let whole_numbered = whole.iter().all(|face| faces_with_stem(b, face).len() == 1);
     // `on_point` above checks the exact vertex position against the saved pick.
     whole_numbered.then_some(hit)
 }
