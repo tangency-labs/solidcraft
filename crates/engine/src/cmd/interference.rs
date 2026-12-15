@@ -16,7 +16,7 @@ use std::sync::{Arc, OnceLock};
 use serde_json::Value;
 use solidcraft_geom::Aabb3;
 use solidcraft_kernel::profile::KernelTimes;
-use solidcraft_kernel::{Body, KernelError, KernelFormMask};
+use solidcraft_kernel::{Body, KernelFormMask};
 
 use crate::params::{bad, num, string_list};
 use crate::schema::clearance::{Overlap, OverlapBounds, Unchecked};
@@ -74,6 +74,13 @@ struct Done {
     outcome: Outcome,
     ms: f64,
     kernel: KernelTimes,
+}
+
+enum Contact {
+    Apart,
+    Meets,
+    Undecided,
+    TimedOut,
 }
 
 /// Most pairs [`PairCache`] keeps; it starts over when full.
@@ -285,35 +292,41 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         super::compare::within_time(budget.saturating_sub(started.elapsed()), || {
             solidcraft_kernel::map_on_threads(&unknown, usize::MAX, |&(i, j)| {
                 if started.elapsed() >= budget {
-                    return Err(KernelError::Failed("interference contact time budget ran out".into()));
+                    return Contact::TimedOut;
                 }
                 let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else {
-                    return Ok(true);
+                    return Contact::Undecided;
                 };
                 if solidcraft_kernel::apart(&a.body, &b.body).unwrap_or(false) {
-                    return Ok(false);
+                    return Contact::Apart;
                 }
-                a.body.meets(&b.body)
+                match a.body.meets(&b.body) {
+                    Ok(false) => Contact::Apart,
+                    Ok(true) => Contact::Meets,
+                    Err(_) if started.elapsed() >= budget => Contact::TimedOut,
+                    Err(_) => Contact::Undecided,
+                }
             })
         })
         .0
     };
-    let mut need_exact = contacts.into_iter().map(|r| r.unwrap_or_else(|| Err(KernelError::Internal("interference contact worker failed".into()))));
+    let mut contacts = contacts.into_iter().map(|result| result.unwrap_or(Contact::Undecided));
     let mut jobs = Vec::new();
     let mut cleared = 0usize;
     // Pairs with an open body (a surface body, an open shell): the intersection of solids
     // measures a volume, which such a body does not enclose, so an empty result proves nothing.
     let mut open_pairs: Vec<(String, String)> = Vec::new();
+    let mut surface_timeouts = Vec::new();
     // The pairs intersected by an earlier call, with their names, what the two share and the
     // time their check took.
     let mut reused: Vec<(usize, (String, String), Option<Shared>, Took)> = Vec::new();
     // The answers this call completes, by pair, kept for the next call.
     let mut fresh: Vec<(usize, Answer)> = Vec::new();
     for (k, (&(i, j), cached)) in pairs.iter().zip(&known).enumerate() {
-        // `need_exact` answers the pairs not known, in pair order.
-        let exact = if cached.is_some() { None } else { need_exact.next() };
+        // `contacts` answers the pairs not known, in pair order.
+        let contact = if cached.is_some() { None } else { contacts.next() };
         let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else { continue };
-        let exact = match (cached, exact) {
+        let contact = match (cached, contact) {
             (Some(Answer::Apart), _) => {
                 cleared += 1;
                 continue;
@@ -326,34 +339,29 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
                 reused.push((k, (a.name.clone(), b.name.clone()), *shared, *took));
                 continue;
             }
-            (None, Some(exact)) => exact,
+            (None, Some(contact)) => contact,
             (None, None) => continue,
         };
-        if a.is_surface() || b.is_surface() {
-            // A pair is clear only if the contact test proves its boundaries apart and
-            // rules out containment.
-            match exact {
-                Ok(false) => {
-                    cleared += 1;
-                    fresh.push((k, Answer::Apart));
-                }
-                Ok(true) => {
-                    fresh.push((k, Answer::Open));
-                    open_pairs.push((a.name.clone(), b.name.clone()));
-                }
-                Err(_) => open_pairs.push((a.name.clone(), b.name.clone())),
-            }
-            continue;
-        }
-        let meets = exact.ok();
-        if !meets.unwrap_or(true) {
+        if matches!(contact, Contact::Apart) {
             cleared += 1;
             fresh.push((k, Answer::Apart));
             continue;
         }
+        if a.is_surface() || b.is_surface() {
+            let names = (a.name.clone(), b.name.clone());
+            if matches!(contact, Contact::TimedOut) {
+                surface_timeouts.push((k, names, Answered::Now(None)));
+            } else {
+                if matches!(contact, Contact::Meets) {
+                    fresh.push((k, Answer::Open));
+                }
+                open_pairs.push(names);
+            }
+            continue;
+        }
         // A pair whose contact test failed is intersected, but its answer is not kept: the
         // test is tried again next time.
-        if meets.is_none()
+        if !matches!(contact, Contact::Meets)
             && let Some(key) = keys.get_mut(k)
         {
             *key = None;
@@ -391,6 +399,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         .zip(done)
         .map(|(k, (names, d))| (k, names, Answered::Now(d)))
         .chain(reused.into_iter().map(|(k, names, shared, took)| (k, names, Answered::Before(shared, took))))
+        .chain(surface_timeouts)
         .collect();
     answered.sort_unstable_by_key(|x| x.0);
 
