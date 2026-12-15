@@ -246,7 +246,9 @@ pub fn gap_to_plane(
 /// The point of a shape given as points (its corners, or samples along it) farthest from a plane
 /// that runs on for ever (through `point`, facing the unit `normal`), on either side. Returns the
 /// distance, the point on the plane and the point on the shape. `None` for no points or one that
-/// isn't finite.
+/// isn't finite, or a distance past the largest double. A point whose coordinates differ from
+/// the plane's point by more than the largest double still gives its distance where that is a
+/// double ([`height_above`]).
 pub fn farthest_from_plane(
     point: Vec3,
     normal: Vec3,
@@ -254,7 +256,7 @@ pub fn farthest_from_plane(
 ) -> Option<(f64, Vec3, Vec3)> {
     let mut farthest: Option<(f64, Vec3)> = None;
     for v in points {
-        let h = (v - point).dot(normal);
+        let h = height_above(point, normal, v);
         if !h.is_finite() {
             return None;
         }
@@ -263,6 +265,19 @@ pub fn farthest_from_plane(
         }
     }
     farthest.map(|(h, v)| (h.abs(), v - normal * h, v))
+}
+
+/// The height of `v` above the plane through `point` facing the unit `normal`, `(v - point) .
+/// normal`, worked on halves: `v / 2 - point / 2` is finite for any two finite points (where
+/// `v - point` can pass the largest double), and halving and doubling are exact, so the height
+/// is the plain one's bit for bit wherever that is finite and nothing in it is subnormal. Not
+/// finite only for a height past the largest double, or a point that is not finite.
+fn height_above(point: Vec3, normal: Vec3, v: Vec3) -> f64 {
+    let half = |a: f64, b: f64| a * 0.5 - b * 0.5;
+    let h = half(v.x, point.x) * normal.x
+        + half(v.y, point.y) * normal.y
+        + half(v.z, point.z) * normal.z;
+    h * 2.0
 }
 
 /// [`farthest_from_plane`] of a surface inside the box `min`..`max` that reaches from level `low`
@@ -524,6 +539,20 @@ mod gap_to_plane_tests {
         assert!(
             farthest_from_plane(Vec3::ZERO, Vec3::Z, [Vec3::new(0.0, 0.0, f64::NAN)]).is_none()
         );
+        // coordinates the largest double apart along x, 1 apart along the normal y: 1 off
+        let wide = farthest_from_plane(
+            Vec3::new(-f64::MAX, 0.0, 0.0),
+            Vec3::Y,
+            [Vec3::new(f64::MAX, 1.0, 0.0)],
+        );
+        assert_eq!(wide.map(|(d, _, _)| d), Some(1.0));
+        // a height past the largest double
+        assert!(farthest_from_plane(
+            Vec3::new(-f64::MAX, 0.0, 0.0),
+            Vec3::X,
+            [Vec3::new(f64::MAX, 0.0, 0.0)]
+        )
+        .is_none());
         // A ball of radius 5 about (0, 0, -20), and one farther off than the search's step.
         for (centre, want) in [
             (Vec3::new(0.0, 0.0, -20.0), 25.0),
