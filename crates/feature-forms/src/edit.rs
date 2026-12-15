@@ -239,7 +239,7 @@ impl Cage {
     }
     /// Delete edges, merging the faces on both sides. A point left with two edges goes, and its two edges
     /// become one with the larger crease of the two. Each of `points` must be left with no edge or two, and
-    /// goes. Only four-sided results are accepted; the other points keep their places.
+    /// goes. Every face this changes must end with four sides; the other points keep their places.
     pub fn delete_edges(&self, edges: &[[usize; 2]], points: &[usize]) -> Result<Self> {
         if edges.is_empty() && points.is_empty() {
             return Err(bad("select edges or points to delete"));
@@ -1569,12 +1569,20 @@ mod tests {
     }
 
     #[test]
-    fn delete_edges_refuses_what_would_not_leave_a_quad_cage() {
+    fn delete_edges_refuses_what_would_not_leave_quads() {
         let plane = Parameters { kind: "face".into(), segments: [3, 3, 1], ..Default::default() }.build().unwrap();
         let rim: BTreeSet<_> = plane.boundary_loops().unwrap().concat().into_iter().collect();
         let inner = *plane.edges().unwrap().iter().find(|e| e.iter().all(|v| !rim.contains(v))).unwrap();
         let outer = *plane.edges().unwrap().iter().find(|e| e.iter().all(|v| rim.contains(v))).unwrap();
         assert_eq!(refusal(plane.delete_edges(&[], &[])), "select edges or points to delete");
+        // A triangle that the deletion does not touch stays as it is.
+        let mut beside = Parameters { kind: "box".into(), segments: [2, 1, 1], ..Default::default() }.build().unwrap();
+        let middle = edges_where(&beside, |p| p.x == 0.0);
+        let n = beside.points.len();
+        beside.points.extend([Vec3::X * 500.0, Vec3::X * 510.0, Vec3::X * 500.0 + Vec3::Y * 10.0]);
+        beside.faces.push(vec![n, n + 1, n + 2]);
+        let left = beside.delete_edges(&middle, &[]).unwrap();
+        assert_eq!((left.faces.len(), left.faces.iter().filter(|f| f.len() == 3).count()), (7, 1));
         for (edges, points) in [
             (vec![[usize::MAX, 0]], vec![]),
             (vec![[inner[0], inner[0]]], vec![]),

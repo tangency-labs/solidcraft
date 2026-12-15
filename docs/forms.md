@@ -78,8 +78,8 @@ and segments, or **CAD diagnostics** to run a CAD check.
    between selected points go too, and a point left with two edges is removed. Delete neighbouring
    loops by points one at a time, because the edges between the loops would go too. Deleting a
    whole loop that Insert Edge added gives back the faces from before the insert; every other point
-   stays where it is. Only four-sided results are accepted, and a closed ring keeps at least three
-   loops; otherwise the tool says why and changes nothing.
+   stays where it is. Every face that the deletion changes must end with four sides, and a closed
+   ring keeps at least three loops; otherwise the tool says why and changes nothing.
    With symmetry on, the mirrored edges and points go too. The surface changes where points are
    removed; Dissolve edge only hides a seam and keeps every point.
    With Insert Edge active, **Whole edge loop** previews a midpoint cut on the

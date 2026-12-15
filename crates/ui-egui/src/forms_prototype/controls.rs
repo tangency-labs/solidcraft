@@ -450,9 +450,9 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.forms_prototype.selected.iter().copied().collect()
         };
         let distance = match tool {
-            "uncrease" => Some(0.0),
+            "extrude_faces" | "extrude_edges" => number(app, &app.forms_prototype.controls.distance, Kind::Length),
             "crease" => number(app, &app.forms_prototype.controls.sharpness, Kind::Unitless),
-            _ => number(app, &app.forms_prototype.controls.distance, Kind::Length),
+            _ => Some(0.0),
         };
         if let Some(distance) = distance {
             if matches!(tool, "extrude_faces" | "extrude_edges") {
@@ -745,6 +745,8 @@ mod tests {
         let (edges, points) = (Some("forms.prototype.select_edges_for_tool"), Some("forms.prototype.select_points_for_tool"));
         let reasons = |app: &SolveApp| ["delete_edges", "delete_points"].map(|tool| tool_panel::topology_unavailable(app, tool));
         assert_eq!(reasons(&app), [edges, points]);
+        // Neither button reads the Distance field.
+        app.forms_prototype.controls.distance.clear();
         // One picked edge sends that edge only, not its two ends as points: the cage then names the six-sided
         // face, where the two ends would have been refused for keeping three edges.
         let ctx = egui::Context::default();
