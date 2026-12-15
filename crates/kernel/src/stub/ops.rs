@@ -1357,6 +1357,15 @@ pub fn extend_surface(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Resu
     refused("extend surface")
 }
 
+/// The faces at `at` extended past their edges as `opts` says, with a note where the result is
+/// not quite what was asked.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extend_surface_noted(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Result<(Body, Option<String>)> {
+    refused("extend surface")
+}
+
 /// Face `face` with its holes `holes` (and its outer trim, when `outer`) removed.
 ///
 /// # Errors

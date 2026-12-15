@@ -153,18 +153,6 @@ fn factorial(n: usize) -> f64 {
     (1..=n).map(|k| k as f64).product()
 }
 
-/// The unsigned normal curvature (1/mm) at the point of `d` along the direction square to `along`
-/// in the tangent plane: how fast the surface bends away from a straight run leaving a curve
-/// whose tangent there is `along` ([`normal_section`]). `None` where the normal is zero, `along`
-/// is normal to the surface, or the section is refused.
-#[must_use]
-pub fn curvature_square_to(d: &Partials, along: Vec3) -> Option<f64> {
-    let n = d[1][0].cross(d[0][1]).normalized()?;
-    let t = (along - n * along.dot(n)).normalized()?;
-    let square = n.cross(t).normalized()?;
-    normal_section(d, n, square).map(|jet| jet.curvature.abs())
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

@@ -4908,7 +4908,11 @@ mod tests {
             let e = s.execute("surface.extend", &one).unwrap_err().to_string();
             assert!(e.contains("crease"), "{mode}: {e}");
             assert_eq!(s.doc.features.len(), before, "{mode}");
-            run(&mut s, "surface.extend", json!({"body": "Floor", "edges": [[0, 10, 5], [10, -2.4, 6.5]], "distance": 5, "mode": mode}));
+            let reply = run(&mut s, "surface.extend", json!({"body": "Floor", "edges": [[0, 10, 5], [10, -2.4, 6.5]], "distance": 5, "mode": mode}));
+            // Tangent's flat strips off the two tops would not meet: it follows the surfaces,
+            // bending with them, and the feature says so.
+            let said = reply["warning"].as_str().is_some_and(|w| w.contains("Tangent could not run off flat"));
+            assert_eq!(said, mode == "tangent", "{mode}: {reply}");
             assert_eq!(s.world_state().unwrap().body("Floor").unwrap().body.face_count(), 3, "{mode}");
             let got = areas(&s);
             assert!(has(&got, 100.0 + 20.0 * rise), "{mode}: no face of {} in {got:?}", 100.0 + 20.0 * rise);
@@ -5223,6 +5227,30 @@ mod tests {
         assert_eq!(error(&s), None, "extended by this build");
         assert!(s.doc.find_feature("Half Saved Model").is_some(), "{said}");
         assert!((area(&s, "Half") - 150.0 * pi).abs() < 150.0 * pi * 1e-6, "kept as saved: {}", area(&s, "Half"));
+    }
+
+    /// `surface-extend-tangent-0.58.0.sc`: the quarter cylinder of
+    /// `extend_a_cylinder_strip_every_way` (radius 10, 20 high), its straight side at (0, 10)
+    /// extended 5 with Tangent, saved by SolidCraft 0.58.0, whose Tangent was the mirrored
+    /// run-off: it curls back round the axis, reaching only x = -4.4511. It opens showing what it
+    /// saved, and the rebuild beside the window, which runs off flat along -x (the plane y = 10 out
+    /// to x = -5, the same 5 × 20 more), says that the strip came out differently; Undo shows the
+    /// flat run-off.
+    #[test]
+    fn a_tangent_extension_saved_by_0_58_rebuilds_flat_once() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-extend-tangent-0.58.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let curled = |s: &Session| bbox(s, "Strip").min.x;
+        assert!((curled(&s) + 4.451_094_222_830_79).abs() < 1e-6, "shown as saved: {:?}", bbox(&s, "Strip"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Strip came out differently"), "{said}");
+        assert!((curled(&s) + 4.451_094_222_830_79).abs() < 1e-6, "kept as saved: {:?}", bbox(&s, "Strip"));
+        run(&mut s, "edit.undo", json!({}));
+        let bb = bbox(&s, "Strip");
+        assert!((bb.min.x + 5.0).abs() < 1e-6 && (bb.max.y - 10.0).abs() < 1e-6, "rebuilt flat: {bb:?}");
+        let want = 10.0 * std::f64::consts::PI / 2.0 * 20.0 + 5.0 * 20.0;
+        assert!((area(&s, "Strip") - want).abs() < want * 1e-6, "{} vs {want}", area(&s, "Strip"));
     }
 
     /// #30989 on a spline wall (a B-spline surface, no analytic kind): a fit-point spline

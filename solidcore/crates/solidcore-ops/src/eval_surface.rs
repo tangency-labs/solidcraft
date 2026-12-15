@@ -212,18 +212,13 @@ impl ExactSurface {
         self.0.project_with(starts, vec3(p), near, accept)
     }
 
-    /// The normal curvature (1/mm, unsigned) of the surface at the point nearest `p` (within
-    /// `accept`), along the direction square to `along` in its tangent plane: how fast the
-    /// surface bends away from a straight run leaving a curve through `p` whose tangent is
-    /// `along` ([`solidcore::eval::normal_section::curvature_square_to`] on its exact derivatives). `None` where `p` is not on the
-    /// surface, the surface is degenerate there, or `along` is normal to it.
-    pub fn curvature_square_to(&self, p: Vec3, along: Vec3, accept: f64) -> Option<f64> {
-        let [u, v] = self.project(p, None, accept)?;
-        let d = self.partials(u, v)?;
-        solidcore::eval::normal_section::curvature_square_to(
-            &solidcore_convert::table(&d),
-            vec3(along),
-        )
+    /// Whether the line through the point nearest `p` (within `accept`) square to `along` in the
+    /// tangent plane is a straight line of the surface by its form: any line of a plane, a ruling
+    /// of a cylinder, a cone or a spline straight one way where `along` is square to it within
+    /// `tilt` ([`SurfaceEval::straight_square_to`]). False where `p` is not on the surface.
+    pub fn straight_square_to(&self, p: Vec3, along: Vec3, accept: f64, tilt: f64) -> bool {
+        self.project(p, None, accept)
+            .is_some_and(|[u, v]| self.0.straight_square_to(u, v, vec3(along), tilt))
     }
 
     /// Whether moving along each direction at `uv` leaves the point where it is (a pole).

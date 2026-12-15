@@ -122,6 +122,20 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<
     extend_meeting(body, at, opts).map(|(out, _)| out)
 }
 
+/// What [`extend_surface_noted`] says when a tangent extension could not run off flat and follows
+/// the surface instead, bending with it.
+pub const TANGENT_FOLLOWS_THE_SURFACE: &str =
+    "Tangent could not run off flat from these edges (flat strips off them would not meet), so the extension follows the surface and bends with it";
+
+/// [`extend_surface`], and a note where the result is not quite what was asked:
+/// [`TANGENT_FOLLOWS_THE_SURFACE`] where a tangent extension of an edge trimmed within a curved
+/// surface grew along the surface because no flat run-off could be built there.
+pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<(Body, Option<String>)> {
+    let mut note = None;
+    let (out, _) = extend_meeting_noting(body, at, opts, &mut note)?;
+    Ok((out, note))
+}
+
 /// [`extend_surface`] up to a whole body (`opts.limit` [`ExtendLimit::UpToBody`]), with the target
 /// body's faces grown to meet it: where the target is smaller than the extension, so that the
 /// extension stops on the surfaces of the faces it meets first, extended, those faces grow too,
@@ -144,6 +158,12 @@ pub fn extend_surface_growing_target(body: &Body, at: &[Vec3], opts: &ExtendOpti
 /// [`extend_surface`], and the faces of the target body whose surfaces, extended, cut the
 /// extension (up to a whole body smaller than the extension, [`past_the_body`]; none otherwise).
 fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<(Body, Vec<usize>)> {
+    extend_meeting_noting(body, at, opts, &mut None)
+}
+
+/// [`extend_meeting`], setting `note` where the result is not quite what was asked
+/// ([`extend_surface_noted`]).
+fn extend_meeting_noting(body: &Body, at: &[Vec3], opts: &ExtendOptions, note: &mut Option<String>) -> Result<(Body, Vec<usize>)> {
     body.require_brep("extend")?;
     if at.is_empty() {
         return Err(KernelError::Invalid("pick the edges to extend".into()));
@@ -232,7 +252,7 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<(Bod
     // run-off is built from the edges themselves, the law strip at 0° (tangent to the surface,
     // square to the edge), sewn on. Where no such strip can be built (strips off a corner whose
     // far edges don't meet), the trim is grown along the surface, as it was before tangent ran
-    // off flat, so a design that built then still builds.
+    // off flat, so a design that built then still builds; the note says it bends.
     match out {
         Err(KernelError::Invalid(m)) if opts.mode == ExtendMode::Tangent && m.contains(solidcore_ops::extend::FLAT_RUN_OFF_OF_A_TRIMMED_EDGE) => {
             let edges: BTreeSet<usize> = picked.iter().map(|(e, _)| *e).collect();
@@ -256,7 +276,11 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<(Bod
                 ExtendLimit::UpTo(tool) => law_up_to(body, at, &record, &edges, 0.0, tool).map(alone),
                 _ => Err(KernelError::Invalid(m.clone())),
             };
-            strip.or_else(|_| grown())
+            strip.or_else(|_| {
+                let out = grown()?;
+                *note = Some(TANGENT_FOLLOWS_THE_SURFACE.into());
+                Ok(out)
+            })
         }
         out => out,
     }
@@ -265,14 +289,18 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<(Bod
 /// Stations along each picked edge where [`straight_across`] reads the surface's bending.
 const STRAIGHT_SAMPLES: usize = 16;
 
-/// Whether each picked edge's face is straight square to the edge, as far as `reach`: at every
-/// one of [`STRAIGHT_SAMPLES`] + 1 stations along the edge, the normal curvature `κ` of the face's
-/// surface along the direction square to the edge in its tangent plane (its exact derivatives,
-/// [`solidcore_ops::eval_surface::ExactSurface::curvature_square_to`]) bends a straight run of `reach` by
-/// `κ reach² / 2`, at most `tol`. Sampled, as the law strip's far edge is ([`far_tolerance`]); a
-/// station that cannot be read is taken as bending.
+/// Whether each picked edge's face is straight square to the edge however far the run goes, by
+/// the form of its surface, not by how much it bends at the edge (a surface flat at the edge may
+/// curve past it): at every one of [`STRAIGHT_SAMPLES`] + 1 stations along the edge, the line
+/// square to the edge in the tangent plane is a straight line of the surface
+/// ([`solidcore_ops::eval_surface::ExactSurface::straight_square_to`]: a plane; a cylinder, a
+/// cone or a spline straight one way, its edge square to those rulings), tilted from it by no
+/// more than would move the end of a run of `reach` by `tol`. Such a surface continued naturally
+/// along those lines is the flat run-off itself. A station that cannot be read is taken as
+/// bending.
 fn straight_across(r: &brep::Brep, picked: &[(usize, usize)], reach: f64, tol: f64) -> Result<bool> {
     use solidcore_ops::eval_surface::ExactSurface;
+    let tilt = tol / reach.max(tol).max(1e-12);
     for &(e, f) in picked {
         let edge = record_edge(r, e)?;
         let face = r.faces.get(f).ok_or_else(|| failed("topology", format!("no face {f}")))?;
@@ -280,11 +308,9 @@ fn straight_across(r: &brep::Brep, picked: &[(usize, usize)], reach: f64, tol: f
         let Ok(surface) = ExactSurface::new(face.parameters()) else { return Ok(false) };
         for i in 0..=STRAIGHT_SAMPLES {
             let fraction = i as f64 / STRAIGHT_SAMPLES as f64;
-            let bend = curve
-                .at(edge.interval, fraction)
-                .and_then(|(p, along)| surface.curvature_square_to(p, along, tol.max(1e-9) * 1e3))
-                .map(|k| k * reach * reach / 2.0);
-            if !bend.is_some_and(|b| b <= tol) {
+            let straight =
+                curve.at(edge.interval, fraction).is_some_and(|(p, along)| surface.straight_square_to(p, along, tol.max(1e-9) * 1e3, tilt));
+            if !straight {
                 return Ok(false);
             }
         }
@@ -519,7 +545,8 @@ fn corner_distances(
 ) -> Result<BTreeMap<usize, f64>> {
     let how = match mode {
         ExtendMode::Natural => Continuation::Natural,
-        ExtendMode::Tangent => Continuation::Tangent,
+        // As each face is built ([`one_face`]): the corner is solved for the flat run-off.
+        ExtendMode::Tangent => Continuation::Ruled,
         ExtendMode::Curvature => Continuation::Curvature,
         ExtendMode::Law => return Err(failed("extend", "a law extension is built from its edges, not by SMLib's continuation")),
     };
@@ -2743,7 +2770,9 @@ mod tests {
     /// the walls share one edge, the corner line from the origin to (0, 0, 8 + 5√1.09), on A's
     /// plane and on B's surface; every edge of B lies on B's spline surface (the cubic extruded
     /// from z = −10 to 40, which every continuity continues as itself along its straight rulings).
-    /// Natural, Tangent and Curvature alike. Untrimmed, the same corner still grows face by face
+    /// Natural, Tangent and Curvature alike: Tangent's flat strips off the two tops would not
+    /// meet, so it grows them along their surfaces and notes that it bends
+    /// ([`TANGENT_FOLLOWS_THE_SURFACE`]). Untrimmed, the same corner still grows face by face
     /// as before (grown alone, the faces meet), with as many edges.
     #[test]
     fn a_trimmed_corner_of_three_faces_grows_together() {
@@ -2770,7 +2799,12 @@ mod tests {
         assert_eq!(cut.face_count(), 3);
         let rise = 5.0 * 1.09f64.sqrt();
         for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
-            let out = extend_surface(&cut, &tops, &with(mode, ExtendLimit::Distance(5.0), true)).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            let (out, note) =
+                extend_surface_noted(&cut, &tops, &with(mode, ExtendLimit::Distance(5.0), true)).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            // Tangent's flat strips off B's slanted top and A's would not meet: it follows the
+            // surfaces, and says so.
+            let bent = (mode == ExtendMode::Tangent).then(|| TANGENT_FOLLOWS_THE_SURFACE.to_string());
+            assert_eq!(note, bent, "{mode:?}");
             assert_eq!(out.face_count(), 3, "{mode:?}");
             let (mut floor_f, mut a_f, mut b_f) = (None, None, None);
             for f in 0..3 {
@@ -2856,6 +2890,66 @@ mod tests {
             assert!(r.vertices.iter().any(|x| x.point.iter().zip(at).all(|(p, q)| (p - q).abs() < 1e-6)), "{mode:?}: no corner at {at:?}");
             assert_eq!(r.edges.iter().filter(|e| e.uses.len() == 2).count(), 1, "{mode:?}: the walls share one edge");
         }
+    }
+
+    /// Tangent at a corner of faces curved across their grown edges (#31971): two quarter
+    /// cylinder strips (radius 10 about Z, from (10, 0) to (0, 10)), one 0…10 high and one
+    /// 10…20, sewn along the arc at z = 10, their straight sides at (0, 10) grown 5 together.
+    /// Each runs off flat along -x (the plane y = 10 out to x = -5), its surface curved across
+    /// that side; the corner is solved for the run-off as it is built, so both carry the arc they
+    /// share on straight to (-5, 10, 10) and end on that one point, sharing one edge. Each strip
+    /// 50π + 5 · 10. (A trimmed plane next to such a face, a quarter disc capping the strip, is
+    /// refused at its corner in every mode: the faces carry their side on along different curves.)
+    #[test]
+    fn tangent_faces_curved_across_their_edges_meet_at_their_corner() {
+        let arc = || vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 }];
+        let low = crate::extrude_sheet(&Plane::XY, &[arc()], 0.0, 10.0).unwrap();
+        let high = crate::extrude_sheet(&Plane::XY, &[arc()], 10.0, 20.0).unwrap();
+        let stacked = crate::stitch(&[&low, &high], 0.0).unwrap();
+        assert_eq!(stacked.face_count(), 2);
+        let picks = [Vec3::new(0.0, 10.0, 5.0), Vec3::new(0.0, 10.0, 15.0)];
+        let (out, note) = extend_surface_noted(&stacked, &picks, &with(ExtendMode::Tangent, ExtendLimit::Distance(5.0), true)).unwrap();
+        assert_eq!(note, None);
+        assert_eq!(out.face_count(), 2);
+        let bb = measure(&out).unwrap().bbox;
+        assert!((bb.min.x + 5.0).abs() < 1e-6 && (bb.max.y - 10.0).abs() < 1e-6, "{bb:?}");
+        let want = 100.0 * PI + 100.0;
+        assert!(rel(area(&out), want) < 1e-6, "{} vs {want}", area(&out));
+        let r = out.record();
+        let at = [-5.0, 10.0, 10.0];
+        assert!(r.vertices.iter().any(|x| x.point.iter().zip(at).all(|(p, q)| (p - q).abs() < 1e-6)), "no corner at {at:?}");
+        assert_eq!(r.edges.iter().filter(|e| e.uses.len() == 2).count(), 1, "the strips share one edge");
+    }
+
+    /// Tangent off an edge where the surface is flat but bends past it (#31971): the S-shaped
+    /// cubic z = 5 (2s³ + 1.5s), s = x/20, from (-10, -5) to (10, 5), its curvature 0 at x = 0,
+    /// extruded 0…10 along y, then cut at x = 0 (kept x > 0) and by the plane y + 0.2x = 10, so the
+    /// edge on x = 0 (y 0…10) is trimmed within the surface. The surface does not bend across that
+    /// edge there, but the line square to it (along x) is not straight past it: the surface
+    /// continued naturally would curl down as s³ does. Tangent runs off flat: the strip off the
+    /// edge, 5 along the surface's tangent there, (-1, 0, -0.375)/√1.140625, a flat 5 × 10, sewn on.
+    #[test]
+    fn tangent_runs_off_flat_where_the_surface_bends_only_past_the_edge() {
+        let v = Vec2::new;
+        let s_curve = vec![Seg2::Cubic { p0: v(-10.0, 5.0), p1: v(-10.0 / 3.0, 0.0), p2: v(10.0 / 3.0, 0.0), p3: v(10.0, -5.0) }];
+        let sheet = crate::extrude_sheet(&Plane::XZ, &[s_curve], 0.0, 10.0).unwrap();
+        let on = |x: f64, y: f64| {
+            let s = x / 20.0;
+            Vec3::new(x, y, 5.0 * (2.0 * s * s * s + 1.5 * s))
+        };
+        let half = SplitTool::Plane(Plane::from_normal(Vec3::ZERO, Vec3::X).unwrap());
+        let cut = crate::trim(&sheet, &half, on(5.0, 5.0)).unwrap();
+        let slant = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.2, 1.0, 0.0)).unwrap());
+        let cut = crate::trim(&cut, &slant, on(5.0, 2.0)).unwrap();
+        assert_eq!(cut.face_count(), 1);
+        let (out, note) =
+            extend_surface_noted(&cut, &[Vec3::new(0.0, 5.0, 0.0)], &with(ExtendMode::Tangent, ExtendLimit::Distance(5.0), true)).unwrap();
+        assert_eq!(note, None, "the flat strip was built");
+        assert_eq!(out.face_count(), 2, "the strip sewn on");
+        let run = 1.140625f64.sqrt();
+        let bb = measure(&out).unwrap().bbox;
+        assert!((bb.min.x + 5.0 / run).abs() < 1e-6 && (bb.min.z + 0.375 * 5.0 / run).abs() < 1e-6, "flat: {bb:?}");
+        assert!(rel(area(&out), area(&cut) + 50.0) < 1e-4, "{} vs {} + 50", area(&out), area(&cut)); // (measured on meshes)
     }
 
     /// The floor of #30988, 0…20 × 0…20 in z = 0.
