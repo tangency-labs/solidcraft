@@ -1,10 +1,11 @@
 //! Copy Design with Links: the window that picks and renames what `file.copy_with_links` copies.
 //!
 //! Opened from the File menu, it lists the saved design, every file it links all the way down and
-//! the designs beside them whose drawings draw one (`file.copy_with_links.list`), each ticked and
-//! keeping its own file name. Untick a file to leave it where it is (a library part): the copies
-//! keep linking it there. Rename a file in its row, or find and replace over every ticked name at
-//! once; choose the folder, then Copy runs `file.copy_with_links` with what is ticked. A script, the
+//! the designs beside them whose drawings draw one (`file.copy_with_links.list`), each keeping its
+//! own file name. A file in the design's folder or below it starts ticked; one outside it (a library
+//! part) starts unticked, and an unticked file stays where it is: the copies keep linking it there.
+//! Rename a file in its row, find and replace over every ticked name at once, or put a prefix or
+//! suffix on each; choose the folder, then Copy runs `file.copy_with_links` with what is ticked. A script, the
 //! control channel or MCP calls the command with its own picks and never meets this window.
 //!
 //! Listing reads every design it finds and copying writes every file picked, so both run beside the
@@ -44,6 +45,10 @@ pub struct CopyLinks {
     pub skipped: Vec<String>,
     pub find: String,
     pub replace: String,
+    /// Put in front of every ticked name.
+    pub prefix: String,
+    /// Put after every ticked name, before its extension.
+    pub suffix: String,
     /// The folder the copies go in.
     pub folder: String,
     pub error: Option<String>,
@@ -67,10 +72,26 @@ fn folder_of(path: &str) -> String {
     Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// Whether `path` is in `folder` or a folder below it.
+fn inside(path: &str, folder: &str) -> bool {
+    Path::new(path).parent().is_some_and(|p| p.starts_with(folder))
+}
+
+/// `name` with `prefix` in front and `suffix` before its extension (after the whole name when it
+/// has none, or starts with its only dot).
+fn affixed(name: &str, prefix: &str, suffix: &str) -> String {
+    let (stem, extension) = match name.rfind('.') {
+        Some(dot) if dot > 0 => name.split_at(dot),
+        _ => (name, ""),
+    };
+    format!("{prefix}{stem}{suffix}{extension}")
+}
+
 impl CopyLinks {
     /// The window's rows from `file.copy_with_links.list`'s reply.
     pub fn from_list(listed: &Value) -> Option<Self> {
         let design = listed.get("design")?.as_str()?.to_string();
+        let home = folder_of(&design);
         let rows = listed
             .get("items")?
             .as_array()?
@@ -81,7 +102,8 @@ impl CopyLinks {
                 Some(Row {
                     name: file_name(&path),
                     kind: item.get("kind").and_then(Value::as_str).unwrap_or("design").to_string(),
-                    copy: problem.is_none(),
+                    // Outside the design's folder is a library's: left linked where it is.
+                    copy: problem.is_none() && (path == design || inside(&path, &home)),
                     problem,
                     path,
                 })
@@ -109,6 +131,26 @@ impl CopyLinks {
             }
         }
         changed
+    }
+
+    /// The prefix and suffix put on the names of the ticked files, then cleared so a second click
+    /// adds nothing; how many changed.
+    pub fn add_prefix_suffix(&mut self) -> usize {
+        if self.prefix.is_empty() && self.suffix.is_empty() {
+            return 0;
+        }
+        let (prefix, suffix) = (std::mem::take(&mut self.prefix), std::mem::take(&mut self.suffix));
+        let mut changed = 0;
+        for row in self.rows.iter_mut().filter(|r| r.copy) {
+            row.name = affixed(&row.name, &prefix, &suffix);
+            changed += 1;
+        }
+        changed
+    }
+
+    /// How many files are left where they are, the copies linking them there.
+    pub fn staying(&self) -> usize {
+        self.rows.iter().filter(|r| !r.copy).count()
     }
 
     /// `file.copy_with_links`'s parameters for what is ticked.
@@ -281,8 +323,18 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             if ui_kit::button(ui, solidcraft_ui_text::tr("copy_links.replace_all"), ui_kit::Button::Normal).clicked() {
                 window.replace_all();
             }
+            ui_kit::text_row(ui, solidcraft_ui_text::tr("copy_links.prefix"), &mut window.prefix, "");
+            ui_kit::text_row(ui, solidcraft_ui_text::tr("copy_links.suffix"), &mut window.suffix, "");
+            if ui_kit::button(ui, solidcraft_ui_text::tr("copy_links.add_to_names"), ui_kit::Button::Normal).clicked() {
+                window.add_prefix_suffix();
+            }
             ui.add_space(t.space_6);
             rows(ui, &mut window);
+            let staying = window.staying();
+            if staying > 0 {
+                let note = solidcraft_ui_text::format("copy_links.staying", &[("count", &staying.to_string())]);
+                ui_kit::text(ui, &note, ui_kit::Text::Note("copy_links.staying"));
+            }
             if !window.skipped.is_empty() {
                 let files: Vec<String> = window.skipped.iter().map(|p| file_name(p)).collect();
                 let warning = solidcraft_ui_text::format("copy_links.skipped", &[("files", &files.join(", "))]);
@@ -395,13 +447,14 @@ mod tests {
     }
 
     #[test]
-    fn every_file_starts_ticked_under_its_own_name_but_one_that_cant_be_read() {
+    fn files_in_the_designs_folder_start_ticked_and_a_library_part_or_unreadable_one_unticked() {
         let w = CopyLinks::from_list(&listed()).unwrap();
         assert_eq!(w.design, "/w/skid.sc");
         assert_eq!(
             w.rows.iter().map(|r| (r.name.as_str(), r.copy)).collect::<Vec<_>>(),
-            [("skid.sc", true), ("plate.sc", true), ("bolt.sc", true), ("plate drawing.sc", true), ("gone.sc", false)]
+            [("skid.sc", true), ("plate.sc", true), ("bolt.sc", false), ("plate drawing.sc", true), ("gone.sc", false)]
         );
+        assert_eq!(w.staying(), 2, "the library's bolt and the unreadable file stay where they are");
         assert_eq!(w.rows[4].problem.as_deref(), Some("missing"));
         assert!(CopyLinks::from_list(&json!({})).is_none());
     }
@@ -409,7 +462,6 @@ mod tests {
     #[test]
     fn find_and_replace_renames_only_the_ticked_files_and_the_call_carries_them() {
         let mut w = CopyLinks::from_list(&listed()).unwrap();
-        w.rows[2].copy = false; // the library's bolt stays where it is
         w.find = "plate".into();
         w.replace = "base".into();
         assert_eq!(w.replace_all(), 2);
@@ -427,6 +479,35 @@ mod tests {
         );
         w.find.clear();
         assert_eq!(w.replace_all(), 0, "nothing to find changes nothing");
+    }
+
+    /// A prefix goes in front of every ticked name and a suffix before its extension; the boxes
+    /// empty so a second click adds nothing, and a file left where it is keeps its name.
+    #[test]
+    fn a_prefix_and_suffix_go_on_every_ticked_name_before_its_extension() {
+        let mut w = CopyLinks::from_list(&listed()).unwrap();
+        w.prefix = "1772-".into();
+        w.suffix = "_1".into();
+        assert_eq!(w.add_prefix_suffix(), 3);
+        assert_eq!(
+            w.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["1772-skid_1.sc", "1772-plate_1.sc", "bolt.sc", "1772-plate drawing_1.sc", "gone.sc"]
+        );
+        assert!(w.prefix.is_empty() && w.suffix.is_empty());
+        assert_eq!(w.add_prefix_suffix(), 0, "empty boxes add nothing");
+        assert_eq!(affixed("README", "", "-2"), "README-2", "a name with no extension takes it at the end");
+        assert_eq!(affixed(".hidden", "a", "b"), "a.hiddenb");
+        assert_eq!(affixed("part.v2.sc", "", "_1"), "part.v2_1.sc", "only the last dot starts the extension");
+    }
+
+    /// A design in a subfolder of the design's folder is the job's, ticked; one in a folder beside
+    /// it, or whose name only starts the same, is not.
+    #[test]
+    fn a_subfolder_is_inside_the_designs_folder_and_a_neighbour_is_not() {
+        assert!(inside("/w/parts/plate.sc", "/w"));
+        assert!(inside("/w/plate.sc", "/w"));
+        assert!(!inside("/w-lib/bolt.sc", "/w"));
+        assert!(!inside("/lib/bolt.sc", "/w"));
     }
 
     /// A copied design opens with its original's views, so the Sheet tab of the drawing it holds
@@ -494,7 +575,7 @@ mod tests {
         skid
     }
 
-    /// The whole flow through the window: open it, untick the library's bolt, find and replace
+    /// The whole flow through the window: open it, the library's bolt starting unticked, find and replace
     /// over the names, and Copy writes the ticked files under their new names, the bolt left out.
     #[test]
     fn the_window_copies_the_ticked_files_under_the_names_found_and_replaced() {
@@ -518,8 +599,8 @@ mod tests {
         let w = h.app.copy_links.as_mut().expect("the File menu's row opens the window");
         assert!(!w.listing, "the list came back from beside the window");
         assert_eq!(w.rows.len(), 3, "{:?}", w.rows);
-        let bolt = w.rows.iter_mut().find(|r| r.name == "Bolt.sc").unwrap();
-        bolt.copy = false;
+        let bolt = w.rows.iter().find(|r| r.name == "Bolt.sc").unwrap();
+        assert!(!bolt.copy, "the library's bolt, outside the design's folder, starts unticked");
         w.find = "Skid-100".into();
         w.replace = "Skid-200".into();
         w.folder = out.to_string_lossy().into_owned();
