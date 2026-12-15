@@ -342,10 +342,10 @@ fn cutters(tool: &SplitTool, reach: &Aabb3, against: Against) -> Result<Vec<Vec<
 }
 
 /// [`cutters`], with how far a face tool's sides were continued (`None` for any other tool).
-fn cutters_reaching(tool: &SplitTool, reach: &Aabb3, against: Against) -> Result<(Vec<Vec<Patch>>, Option<[Option<f64>; 4]>)> {
+fn cutters_reaching(tool: &SplitTool, reach: &Aabb3, against: Against) -> Result<(Vec<Vec<Patch>>, Option<Continuation>)> {
     if let SplitTool::Face { body, face } = tool {
         let form = face_form(body, *face, against)?;
-        return Ok((vec![form.pieces], Some(form.reach)));
+        return Ok((vec![form.pieces], Some(Continuation { sides: form.reach, why: form.why })));
     }
     let groups = match tool {
         SplitTool::Plane(p) => {
@@ -391,16 +391,28 @@ struct FaceForm {
     pieces: Vec<Patch>,
     whole: Patch,
     reach: [Option<f64>; 4],
+    /// Why a side that needed continuing couldn't be: the face is then taken as it reaches.
+    why: Option<String>,
+}
+
+/// How a face tool was continued ([`cutters_reaching`]): how far past each side of its box,
+/// and why it couldn't be where a side needed it.
+#[derive(Clone)]
+struct Continuation {
+    sides: [Option<f64>; 4],
+    why: Option<String>,
 }
 
 /// Face `face` of `sheet` as a tool cutting what `against` names: its surface over its own box
 /// ([`face_patch`]: unbounded where the surface is), continued straight past each side of a
 /// bounded box where a cut by it ends inside the target, until that side has left the target's
 /// box (solidcore-ops' recipe on the kernel's one Ruled extension; nothing is computed here). A
-/// side that needs continuing and can't be is refused, saying why.
+/// side that needs continuing and can't be leaves the face as it reaches, with the reason kept
+/// for the refusal of a cut that then stops short ([`stops_short`]): no case that went through
+/// before continuing was asked is refused now.
 fn face_form(sheet: &Body, face: usize, against: Against) -> Result<FaceForm> {
     let own = face_patch(sheet, face)?;
-    let as_it_is = |own: Patch| FaceForm { pieces: vec![own.clone()], whole: own, reach: [None; 4] };
+    let as_it_is = |own: Patch| FaceForm { pieces: vec![own.clone()], whole: own, reach: [None; 4], why: None };
     let Against::Faces { body, faces, solid } = against else { return Ok(as_it_is(own)) };
     if own.domain.iter().flatten().any(|x| !x.is_finite()) {
         return Ok(as_it_is(own));
@@ -412,12 +424,12 @@ fn face_form(sheet: &Body, face: usize, against: Against) -> Result<FaceForm> {
     let patch = |t: solidcore_ops::split::Tool| Patch { surface: t.surface, domain: t.domain, flip: own.flip };
     match reached {
         solidcore_ops::split::Reached::AsItIs => Ok(as_it_is(own)),
-        solidcore_ops::split::Reached::Refused(why) => {
-            Err(invalid(format!("the tool face ends inside the surface, and its surface can't be continued past that edge: {}", not_continued(why))))
-        }
+        // As it reaches, as before continuing was asked: an operation that went through with it
+        // still does, and one that stops short says why it wasn't continued ([`stops_short`]).
+        solidcore_ops::split::Reached::Refused(why) => Ok(FaceForm { why: Some(not_continued(why)), ..as_it_is(own) }),
         solidcore_ops::split::Reached::Continued(f) => {
             let whole = patch(f.whole);
-            Ok(FaceForm { pieces: f.pieces.into_iter().map(patch).collect(), whole, reach: f.reach })
+            Ok(FaceForm { pieces: f.pieces.into_iter().map(patch).collect(), whole, reach: f.reach, why: None })
         }
     }
 }
@@ -987,7 +999,7 @@ fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool, continued: bool
         let refs: Vec<&solidcraft_smlib::ssi::Surface> = tools.iter().collect();
         let Some((r, made)) = sb
             .split_faces(&at, &refs)
-            .map_err(|e| if matches!(e, solidcraft_smlib::Error::ToolStopsShort) { stops_short(tool, continued) } else { failed(NAME, e) })?
+            .map_err(|e| if matches!(e, solidcraft_smlib::Error::ToolStopsShort) { stops_short(tool, continued.clone()) } else { failed(NAME, e) })?
         else {
             return Ok(None);
         };
@@ -1008,16 +1020,20 @@ fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool, continued: bool
 /// surface continued past the sides of its box where its cut ends inside ([`face_form`];
 /// `continued`: how far each side was), so a face tool still stopping short says how far it was
 /// continued; one continued nowhere ends where its surface does (a cone at its apex).
-fn stops_short(tool: &SplitTool, continued: Option<[Option<f64>; 4]>) -> KernelError {
-    let far = continued.into_iter().flatten().flatten().fold(None, |m: Option<f64>, d| Some(m.map_or(d, |m| m.max(d))));
-    invalid(match (tool, far) {
-        (SplitTool::Face { .. }, Some(d)) => {
+fn stops_short(tool: &SplitTool, continued: Option<Continuation>) -> KernelError {
+    let why = continued.as_ref().and_then(|c| c.why.clone());
+    let far = continued.iter().flat_map(|c| c.sides).flatten().fold(None, |m: Option<f64>, d| Some(m.map_or(d, |m| m.max(d))));
+    invalid(match (tool, why, far) {
+        (SplitTool::Face { .. }, Some(why), _) => {
+            format!("the tool face ends inside the surface, and its surface can't be continued past that edge: {why}")
+        }
+        (SplitTool::Face { .. }, None, Some(d)) => {
             format!("the tool face doesn't reach across the surface: continued {d:.3} mm past its edge along its surface, it still ends inside it")
         }
-        (SplitTool::Face { .. }, None) => "the tool face's surface ends inside the surface".into(),
-        (SplitTool::Curves { .. }, _) => "the sketch curves don't reach across the surface, even extended".into(),
-        (SplitTool::Curves3d { .. }, _) => "the 3D curves don't reach across the surface, even extended".into(),
-        (SplitTool::Plane(_), _) => "the plane doesn't reach across the surface".into(),
+        (SplitTool::Face { .. }, None, None) => "the tool face's surface ends inside the surface".into(),
+        (SplitTool::Curves { .. }, ..) => "the sketch curves don't reach across the surface, even extended".into(),
+        (SplitTool::Curves3d { .. }, ..) => "the 3D curves don't reach across the surface, even extended".into(),
+        (SplitTool::Plane(_), ..) => "the plane doesn't reach across the surface".into(),
     })
 }
 
@@ -1140,7 +1156,7 @@ pub fn split_body_not_continued(body: &Body, sheet: &Body, face: usize) -> Resul
 /// [`split_body`]'s last stage: `body` sliced by face `face` of `sheet` as one surface, continued
 /// straight past each side of its box whose iso-curve meets the body's inside ([`face_form`]
 /// against the solid). `None` where no side is continued (the surface as it reaches already
-/// did what it can). A side that needs continuing and can't be is refused, saying why.
+/// did what it can, or a side that needed it couldn't be: [`split_body_not_continued`] says why).
 fn split_continued(body: &Body, sheet: &Body, face: usize) -> Result<Option<Vec<Body>>> {
     let form = face_form(sheet, face, Against::Faces { body, faces: &[], solid: true })?;
     if form.reach.iter().all(Option::is_none) {

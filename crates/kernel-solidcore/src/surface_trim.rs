@@ -627,13 +627,13 @@ pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exten
 fn mutual_trim_faces(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
     let on_a = SplitTool::Face { body: b, face: 0 };
     let on_b = SplitTool::Face { body: a, face: 0 };
-    let ra = relation(a, &on_a, "first")?;
+    let ra = relation(a, &on_a)?;
     if ra == Relation::Short {
         let ga = grown(a, &on_a, extend, "first")?;
         let tb = cut_by(b, &SplitTool::Face { body: &ga, face: 0 }, keep_b, extend, "second")?;
         return Ok((ga, tb));
     }
-    let rb = relation(b, &on_b, "second")?;
+    let rb = relation(b, &on_b)?;
     if rb == Relation::Short {
         let gb = grown(b, &on_b, extend, "second")?;
         let ta = cut_by(a, &SplitTool::Face { body: &gb, face: 0 }, keep_a, extend, "first")?;
@@ -906,7 +906,7 @@ enum Relation {
 /// `x` trimmed by `tool` where the tool crosses it; whole where it ends on the tool; extended to
 /// the tool first (when `extend`) where it stops short of it.
 fn cut_by(x: &Body, tool: &SplitTool, keep: TrimKeep, extend: bool, name: &str) -> Result<Body> {
-    acted(x, tool, relation(x, tool, name)?, keep, extend, name)
+    acted(x, tool, relation(x, tool)?, keep, extend, name)
 }
 
 /// What [`cut_by`] does once `x` meets `tool` as `r` says ([`relation`]).
@@ -931,17 +931,10 @@ fn grown(x: &Body, tool: &SplitTool, extend: bool, name: &str) -> Result<Body> {
 
 /// How `x` meets `tool`, the surface of a face continued where it ends inside `x`: crossed where
 /// its mesh's vertices lie on both sides of the tool or the exact split cuts it; ending on it
-/// where it comes within [`touch_of`]; else short of it.
-///
-/// A tool face that ends inside `x` and can't be continued past that edge is refused, naming the
-/// surfaces (`name`: the one `x` is).
-fn relation(x: &Body, tool: &SplitTool, name: &str) -> Result<Relation> {
-    if let Some(why) = crate::splitface::not_continued_into(tool, x, false)? {
-        let other = if name == "first" { "second" } else { "first" };
-        return Err(KernelError::Invalid(format!(
-            "the {other} surface ends inside the {name} one, and can't be continued past its edge there: {why}"
-        )));
-    }
+/// where it comes within [`touch_of`]; else short of it. A tool face that ends inside `x` and
+/// can't be continued past that edge is taken as it reaches, as before continuing was asked; a
+/// cut by it that then stops short is refused saying why it wasn't continued.
+fn relation(x: &Body, tool: &SplitTool) -> Result<Relation> {
     let side = ToolSide::of(tool, x)?;
     let size = x.size();
     let touch = touch_of(x);
@@ -2296,10 +2289,11 @@ mod tests {
         assert!((shared - 120.0).abs() < 1e-5, "{shared}");
     }
 
-    /// Mutual Trim names the surfaces when the one that ends inside can't be continued: the
-    /// cone of matrix 9b against the wall.
+    /// Mutual Trim says why when the surface that ends inside can't be continued: the cone of
+    /// matrix 9b against the wall, refused as stopping short (as before continuing was asked),
+    /// with the reason it wasn't continued.
     #[test]
-    fn mutual_trim_names_the_surface_that_cant_be_continued() {
+    fn mutual_trim_says_why_the_surface_that_ends_inside_cant_be_continued() {
         let bottom = [(-10.0, 0.0), (-10.0 / 3.0, 2.0), (10.0 / 3.0, 2.0), (10.0, 0.0)];
         let points: Vec<Vec3> =
             bottom.iter().map(|(x, y)| Vec3::new(*x, *y, 0.0)).chain(bottom.iter().map(|(x, y)| Vec3::new(0.5 * x, 0.5 * y, 10.0))).collect();
@@ -2309,7 +2303,7 @@ mod tests {
         let e = mutual_trim(&wall, &cone, TrimKeep::Side(Vec3::new(0.0, 5.0, 30.0)), TrimKeep::Side(Vec3::new(5.0, 1.0, 5.0)), false)
             .unwrap_err()
             .to_string();
-        assert!(e.contains("the second surface ends inside the first one, and can't be continued past its edge there: continued straight on"), "{e}");
+        assert!(e.contains("can't be continued past that edge: continued straight on"), "{e}");
     }
 
     /// Matrix 17: a tool whose cut ends inside at a point where its surface closes is refused
