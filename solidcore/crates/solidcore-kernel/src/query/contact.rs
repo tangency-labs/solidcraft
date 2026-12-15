@@ -395,7 +395,13 @@ fn piece_on_face(k: &Kernel, b: &mut Brep, fp: &FacePieces, p: &Piece) -> Result
 /// `uv` decisively inside it; when it classifies it on the face's boundary (within its
 /// tolerance, either side), the nearest point of the face's edges to the surface's point,
 /// which is on the body whichever side `uv` was; `None` outside or not decided.
-fn on_face(k: &Kernel, b: &mut Brep, fp: &FacePieces, uv: Point2, allow_edges: bool) -> Result<Option<Point3>> {
+fn on_face(
+    k: &Kernel,
+    b: &mut Brep,
+    fp: &FacePieces,
+    uv: Point2,
+    allow_edges: bool,
+) -> Result<Option<Point3>> {
     match face_classify_uv(k, b, fp.face, uv) {
         Ok(PointClassType::Face) => Ok(Some(fp.surface.evaluate_point(k, uv)?)),
         Ok(PointClassType::Edge | PointClassType::Vertex) if allow_edges => {
@@ -827,7 +833,10 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
             if body.face(face)?.surface.as_ref().is_some_and(|s| {
                 matches!(s.kind(), SurfaceKind::BSpline(_)) && s.procedural_definition().is_some()
             }) {
-                return Err(SolidError::invalid_input(OP, "the surface definition needs an exact depth enclosure"));
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "the surface definition needs an exact depth enclosure",
+                ));
             }
         }
     }
@@ -835,11 +844,19 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
     // the chosen origin. Subtraction is then exact on that range (Sterbenz).
     let ((al, ah), (bl, bh)) = (body_box(k, a)?, body_box(k, b)?);
     let shift = |lo: f64, hi: f64| {
-        if lo > 0.0 && lo >= 0.5 * hi { lo }
-        else if hi < 0.0 && hi <= 0.5 * lo { hi }
-        else { 0.0 }
+        if lo > 0.0 && lo >= 0.5 * hi {
+            lo
+        } else if hi < 0.0 && hi <= 0.5 * lo {
+            hi
+        } else {
+            0.0
+        }
     };
-    let centre = Point3::new(shift(al.x.min(bl.x), ah.x.max(bh.x)), shift(al.y.min(bl.y), ah.y.max(bh.y)), shift(al.z.min(bl.z), ah.z.max(bh.z)));
+    let centre = Point3::new(
+        shift(al.x.min(bl.x), ah.x.max(bh.x)),
+        shift(al.y.min(bl.y), ah.y.max(bh.y)),
+        shift(al.z.min(bl.z), ah.z.max(bh.z)),
+    );
     let origin = Point3::new(0.0, 0.0, 0.0);
     let mut placement = Axis2Placement::IDENTITY;
     placement.translate(origin - centre);
@@ -1279,12 +1296,18 @@ fn planar_face_normals(k: Option<&Kernel>, a: &Brep, b: &Brep) -> Result<Vec<Vec
 }
 
 /// Certified range `[lo, hi]` of `(x - origin) · n` over all pieces of `prepared`.
-fn prepared_extent_along(k: Option<&Kernel>, prepared: &Prepared, n: Vec3) -> Result<Option<(f64, f64)>> {
+fn prepared_extent_along(
+    k: Option<&Kernel>,
+    prepared: &Prepared,
+    n: Vec3,
+) -> Result<Option<(f64, f64)>> {
     let u = [n.x, n.y, n.z];
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for fp in &prepared.faces {
         for piece in &fp.pieces {
-            if let Some(k) = k { k.check_cancelled("query::contact::penetration")?; }
+            if let Some(k) = k {
+                k.check_cancelled("query::contact::penetration")?;
+            }
             let (p0, p1) = piece.extent_along(u)?;
             lo = lo.min(p0 - fp.slack);
             hi = hi.max(p1 + fp.slack);
@@ -1336,7 +1359,10 @@ fn depth_extent_along(
             let vertex = body.vertex(vertex)?;
             let v = vertex.point - prep.origin;
             let d = v.dot(n);
-            let pad = face_tol + vertex.tolerance.abs() + 2.0 * edge.tolerance.abs() + gamma(12) * v.length();
+            let pad = face_tol
+                + vertex.tolerance.abs()
+                + 2.0 * edge.tolerance.abs()
+                + gamma(12) * v.length();
             if !d.is_finite() || !pad.is_finite() {
                 return prepared_extent_along(Some(k), prep, n);
             }

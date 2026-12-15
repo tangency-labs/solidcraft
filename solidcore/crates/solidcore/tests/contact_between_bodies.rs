@@ -207,6 +207,7 @@ fn cube_penetration_stays_in_its_bracket_after_turning() {
         (0.0, [10.0, 20.0, 30.0]),
         (std::f64::consts::FRAC_PI_4, [10.0, 20.0, 30.0]),
         (0.0, [1e12, 0.0, 0.0]),
+        (0.0, [0.0, 1e12, 0.0]),
     ] {
         let mut k = k();
         for (y, exact) in [(12.0, 0.0), (10.0, 0.0), (8.0, 2.0), (0.0, 0.0)] {
@@ -247,4 +248,14 @@ fn boundary_depth_honours_the_kernel_work_poll() {
     k.set_cancel_token(CancelToken::after_polls(32));
     let error = penetration(&mut k, &a, &b, 0.001).unwrap_err();
     assert!(error.is_cancelled(), "{error}");
+}
+
+#[test]
+fn a_contained_cube_reaches_four_mm_inside_the_outer_boundary() {
+    let mut k = k();
+    let outer = cube(&mut k, [0.0; 3], 10.0);
+    let inner = cube(&mut k, [4.0; 3], 2.0);
+    let (lower, upper) = penetration(&mut k, &outer, &inner, 0.001).unwrap();
+    assert!(lower <= 4.0 && 4.0 <= upper, "[{lower}, {upper}]");
+    assert!(upper <= lower + 0.000125, "[{lower}, {upper}]");
 }
