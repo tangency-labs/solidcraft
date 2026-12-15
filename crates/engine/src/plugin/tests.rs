@@ -688,6 +688,33 @@ fn host_world_picks_on_linked_and_unlinked_bodies() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Assemble permits geometry made by a running plug-in, just as on the nested host path.
+#[test]
+fn host_geometry_stays_nested_in_assemble_mode() {
+    let mut session = Session::default();
+    session.execute("assemble.begin", &json!({})).unwrap();
+    let params = json!({"length":10,"width":6,"height":4});
+    // A direct geometry command is blocked, so success below exercises the nested gate.
+    assert!(session.execute("solid.box", &params).is_err());
+    let mut host = design_host(session);
+    let (_guest, outer) = crate::frames::Nested::enter("plugin.run");
+    assert!(outer);
+    host.begin_transaction().unwrap();
+    let history = host.transaction.as_ref().unwrap().undo.len();
+    host.run_command("solid.box", &params).unwrap();
+    let scratch = host.transaction.as_ref().unwrap();
+    assert!(scratch.assembling());
+    assert_eq!(scratch.undo.len(), history, "a host call must not save its own outermost undo step");
+    assert!(crate::frames::inner_undoable(), "the enclosing command must see the geometry edit");
+    assert_eq!(crate::frames::depth(), 1);
+    host.commit_transaction().unwrap();
+    assert!(host.session.assembling());
+    let measured = host.session.execute("inspect.measure", &json!({})).unwrap();
+    // Rectangular prism: 10 * 6 * 4 = 240 cubic millimetres.
+    assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - 240.0).abs() < 1e-6);
+    assert_eq!(host.session.model.state().bodies.len(), 1);
+}
+
 /// A 6 mm wall does not fit in a 10 mm cube, so this shell fails to compute.
 fn failing_shell(suppressed: bool) -> Value {
     json!({"feature": {"type": "shell", "name": "Thin", "faces": [[5, 5, 10]], "thickness": "6 mm", "suppressed": suppressed}})
