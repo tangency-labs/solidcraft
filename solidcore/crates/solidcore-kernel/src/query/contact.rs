@@ -962,11 +962,8 @@ fn signed_depth_at(
 ) -> Result<(f64, f64)> {
     let class = query.point_3d_classify(k, target, point, class_tol, true)?;
     let interior = match (class.point_class(), class.object()) {
-        (PointClassType::Region, Some(EntityRef::Region(r))) => region_material(target, r)?,
-        (PointClassType::Face | PointClassType::Edge | PointClassType::Vertex, _) => {
-            let distance = class.deviation().abs() + class_tol;
-            return Ok((-distance, distance));
-        }
+        (PointClassType::Region, Some(EntityRef::Region(r))) => Some(region_material(target, r)?),
+        (PointClassType::Face | PointClassType::Edge | PointClassType::Vertex, _) => None,
         _ => return Ok((f64::NEG_INFINITY, f64::INFINITY)),
     };
     let mut upper = f64::INFINITY;
@@ -976,6 +973,11 @@ fn signed_depth_at(
             upper = upper.min(distance_up(point, near));
         }
     }
+    let Some(interior) = interior else {
+        // A boundary classification leaves the sign open. The exact face
+        // point bounds either sign without using the stored topology gap.
+        return Ok((-upper, upper));
+    };
     let near_depth = (upper - width).max(0.0);
     let target_depth = if interior {
         if upper > tol {
