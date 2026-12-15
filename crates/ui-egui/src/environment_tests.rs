@@ -122,6 +122,8 @@ fn a_form_opens_form_mode_and_finish_makes_a_solid() {
         panel.left() >= view.right() - 1.0 && panel.top() > view.top(),
         "the Form panel is beside the view, below the ribbon: {panel:?} {view:?}"
     );
+    let history = h.app.shell.history.unwrap();
+    assert!(panel.bottom() <= history.top() + 1.0, "the Form panel ends above the timeline: {panel:?} {history:?}");
     assert!(crate::toolbar::contextual_tab(&h.app, FORM_TAB));
     for id in ["form.prototype.insert_edge", "form.prototype.weld", "form.prototype.commit", "form.prototype.close"] {
         assert!(crate::scenario::handle_at(&format!("button:{id}")).is_some(), "{id} is in the header");

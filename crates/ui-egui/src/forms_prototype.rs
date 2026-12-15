@@ -165,6 +165,9 @@ pub struct State {
     pending: Option<finish::Pending>,
     /// Finish pressed in the header: started on the next frame, which has the window context.
     finish_requested: bool,
+    /// The timeline strip as last measured (before this frame's shell is drawn): the Form panel
+    /// ends above it.
+    history: Option<egui::Rect>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     finish_worker_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     interchange: Option<interchange::Pending>,
@@ -219,6 +222,7 @@ impl Default for State {
             controls: Default::default(),
             pending: None,
             finish_requested: false,
+            history: None,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             finish_worker_gate: Default::default(),
             interchange: None,
@@ -470,6 +474,7 @@ pub(crate) fn source_curves_busy(app: &SolveApp) -> bool {
     curves::busy(app)
 }
 pub(crate) fn background_tick(app: &mut SolveApp, ctx: &egui::Context) {
+    app.forms_prototype.history = app.shell.history;
     selection::drain_region(app);
     repair_entry_tick(app);
     interchange::tick(app, ctx);
@@ -786,7 +791,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// bottom, at the right.
 fn panel_column(app: &SolveApp, domain: egui::Rect) -> egui::Rect {
     let mut column = crate::shell::panel_bounds(app, domain);
-    if let Some(history) = app.shell.history.filter(|h| h.top() > column.center().y) {
+    if let Some(history) = app.shell.history.or(app.forms_prototype.history).filter(|h| h.top() > column.center().y) {
         column.max.y = history.top().clamp(column.top(), column.bottom());
     }
     column
