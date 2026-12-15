@@ -203,13 +203,17 @@ fn a_peg_through_a_hole_it_clears_does_not_meet_the_plate() {
 #[test]
 fn cube_penetration_stays_in_its_bracket_after_turning() {
     const TOL: f64 = 0.001;
-    for angle in [0.0, std::f64::consts::FRAC_PI_4] {
+    for (angle, shift) in [
+        (0.0, [10.0, 20.0, 30.0]),
+        (std::f64::consts::FRAC_PI_4, [10.0, 20.0, 30.0]),
+        (0.0, [1e12, 0.0, 0.0]),
+    ] {
         let mut k = k();
-        for (x, exact) in [(12.0, 0.0), (10.0, 0.0), (8.0, 2.0)] {
+        for (y, exact) in [(12.0, 0.0), (10.0, 0.0), (8.0, 2.0), (0.0, 0.0)] {
             let mut a = cube(&mut k, [0.0; 3], 10.0);
-            let mut b = cube(&mut k, [x, 0.0, 0.0], 10.0);
+            let mut b = cube(&mut k, [0.0, y, 0.0], 10.0);
             for body in [&mut a, &mut b] {
-                turned_about_x(&mut k, body, angle, [10.0, 20.0, 30.0]);
+                turned_about_x(&mut k, body, angle, shift);
                 assert_eq!(body.face_list().len(), 6);
                 assert_eq!(body.edge_list().len(), 12);
                 assert_eq!(body.vertex_list().len(), 8);
@@ -218,14 +222,14 @@ fn cube_penetration_stays_in_its_bracket_after_turning() {
             let (lower, upper) = penetration(&mut k, &a, &b, TOL).unwrap();
             assert!(
                 lower <= exact && exact <= upper,
-                "{angle} rad, {x} mm: [{lower}, {upper}]"
+                "{angle} rad, {y} mm at {shift:?}: [{lower}, {upper}]"
             );
             if exact == 0.0 {
-                assert!(upper <= TOL, "{angle} rad, {x} mm: [{lower}, {upper}]");
+                assert!(upper <= TOL, "{angle} rad, {y} mm at {shift:?}: [{lower}, {upper}]");
             } else {
                 assert!(
                     upper <= lower + TOL / 8.0,
-                    "{angle} rad, {x} mm: [{lower}, {upper}]"
+                    "{angle} rad, {y} mm at {shift:?}: [{lower}, {upper}]"
                 );
             }
         }
