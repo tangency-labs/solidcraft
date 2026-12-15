@@ -3729,7 +3729,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         }
                     });
                 }
-                // Select All's key (Ctrl+A by default) works on the drawing's sheet.
+                // Select All's key (Ctrl+A by default) works on the drawing's sheet, and Print's
+                // (Ctrl+P) prints the drawing once per press, after the sheet tools (#32638).
                 // Save and Save As keep their own arms below: a drawing's sheet tools take no S chord (#29427); the Home screen handles its own Ctrl+S (home.rs).
                 // Ctrl+W on a sheet closes its view, as on the model (#31816): it goes on below,
                 // unless its chord is bound to a tool the sheet has.
@@ -3743,10 +3744,13 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         && sheet_tool(app, drawing_history, &crate::keymap::key_name(k, mods)).is_none()) =>
                 {
                     let key = crate::keymap::key_name(k, mods);
-                    if drawing_history && crate::keymap::command_for(app, &key) == Some("select.all") {
+                    let command = if drawing_history { crate::keymap::command_for(app, &key) } else { None };
+                    if command == Some("select.all") {
                         crate::keymap::press(app, &key, repeat);
                     } else if let Some(tool) = sheet_tool(app, drawing_history, &key) {
                         app.start(tool);
+                    } else if command == Some("drawing.print") && !repeat {
+                        crate::keymap::press(app, &key, repeat);
                     }
                 }
                 // Ctrl+W closes the view shown, and the design with it when that is its only view;
@@ -8567,6 +8571,64 @@ mod ribbon_label_tests {
         });
         output.textures_delta.clear();
         assert!(two_lines > 0, "some labels take two lines");
+    }
+
+    /// #9083: a one-word label too wide for `BUTTON_MAX_WIDTH` ("Interferen…" on the Inspect
+    /// ribbon, "Schnittan…" on the German Drawing ribbon) shows whole on a button up to
+    /// `BUTTON_WORD_MAX_WIDTH` wide. A label with a space still wraps at `BUTTON_MAX_WIDTH`, so
+    /// the ribbon grows only for the buttons that were cut.
+    #[test]
+    fn a_long_one_word_label_shows_whole_on_a_wider_button() {
+        let ctx = crate::fonts::test_context();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter().clone();
+            let whole = |label: &str| {
+                let width = ribbon::button_width(&painter, label);
+                assert!(width <= ribbon::BUTTON_WORD_MAX_WIDTH, "{label}: {width}");
+                assert_eq!(
+                    ribbon::button_lines(&painter, label, width - ribbon::BUTTON_LABEL_PADDING),
+                    vec![label],
+                    "{label} shows whole at {width}"
+                );
+            };
+            for id in ["inspect.interference", "sketch.constraint.perpendicular"] {
+                let label = crate::workspace::ribbon_button_label(solidcraft_engine_app::find_command(id).unwrap());
+                assert!(
+                    ribbon::label_width(&painter, label) + ribbon::BUTTON_LABEL_PADDING > ribbon::BUTTON_MAX_WIDTH,
+                    "{id}: {label} needs more than the wrap width"
+                );
+                whole(label);
+            }
+            for label in ["Schnittansicht", "Basisansicht"] {
+                whole(label);
+            }
+            // Every promoted label in every language: wider than BUTTON_MAX_WIDTH only when it is
+            // one word on one line, and then shown whole when it fits BUTTON_WORD_MAX_WIDTH.
+            let specs = solidcraft_engine_app::command_specs();
+            let mut grown = 0;
+            for section in crate::workspace::SECTIONS {
+                let (commands, count) = crate::workspace::layout(section.tab, section.panel, &specs).unwrap();
+                for command in commands.iter().take(count) {
+                    for catalog in crate::i18n::LOCALES {
+                        let label = solidcraft_ui_text::Locale::for_language(catalog.id).label(crate::workspace::ribbon_button_label(command));
+                        let width = ribbon::button_width(&painter, label);
+                        if width <= ribbon::BUTTON_MAX_WIDTH {
+                            continue;
+                        }
+                        grown += 1;
+                        let at = format!("{} in {}: {label:?} at {width}", command.id, catalog.id);
+                        assert!(!label.trim().chars().any(|c| c.is_whitespace() || c == '/'), "{at} has a space to wrap at");
+                        let lines = ribbon::button_lines(&painter, label, width - ribbon::BUTTON_LABEL_PADDING);
+                        assert_eq!(lines.len(), 1, "{at}");
+                        if ribbon::label_width(&painter, label) + ribbon::BUTTON_LABEL_PADDING <= ribbon::BUTTON_WORD_MAX_WIDTH {
+                            assert_eq!(lines, vec![label], "{at}");
+                        }
+                    }
+                }
+            }
+            assert!(grown > 0, "some one-word labels need the wider button");
+        });
+        output.textures_delta.clear();
     }
 
     #[test]
