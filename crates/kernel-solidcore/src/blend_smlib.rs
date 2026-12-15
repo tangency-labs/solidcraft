@@ -1359,6 +1359,7 @@ mod tests {
     /// that kernel's bodies have, not from a mesh, which they do not.
     #[test]
     fn a_setback_corner_is_the_nearest_vertex_of_the_brep_at_its_own_position() {
+        use solidcraft_geom::prelude::*;
         use solidcraft_kernel_api::{BackendError, BackendId, Exported, HeldBody, HeldMesh};
         #[derive(Debug)]
         struct Unmeshed(solidcore_record::brep::Brep);
@@ -1406,8 +1407,8 @@ mod tests {
             let want: Vec<[f64; 3]> = corners
                 .iter()
                 .map(|c| {
-                    let v = vertices.iter().copied().min_by(|a, b| a.distance(place(*c)).total_cmp(&b.distance(place(*c)))).unwrap();
-                    assert!(v.distance(place(*c)) < 1e-9, "{what}: the vertex at {c:?} is at {v:?}");
+                    let v = vertices.iter().copied().min_by(|a, b| a.dist(place(*c)).total_cmp(&b.dist(place(*c)))).unwrap();
+                    assert!(v.dist(place(*c)) < 1e-9, "{what}: the vertex at {c:?} is at {v:?}");
                     [v.x, v.y, v.z]
                 })
                 .collect();
