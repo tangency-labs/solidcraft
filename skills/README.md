@@ -14,6 +14,7 @@ The skills for working on SolidCraft's code (contributing, PRs, tests, layers, U
 | Skill | Loads when the agent |
 |---|---|
 | [`solidcraft-modeling`](solidcraft-modeling/SKILL.md) | builds a new part (enclosure, bracket, plate, flange, …) |
+| [`solidcraft-conjure`](solidcraft-conjure/SKILL.md) | drives SolidCraft in Conjure mode (`--conjure`): visual + numeric closed loop with auto-screenshots, `capture_views`, `cross_section`, `compare_picture`, checkpoints and `finalize_part` |
 | [`solidcraft-sheetmetal`](solidcraft-sheetmetal/SKILL.md) | builds or changes a sheet metal part: base, edge and contour flanges, segments, hem, fold, unfold, flat pattern, DXF and bend table, and turns a request in words into flange parameters |
 | [`solidcraft-editing`](solidcraft-editing/SKILL.md) | changes, fixes or extends an existing design |
 | [`solidcraft-checking`](solidcraft-checking/SKILL.md) | builds, changes or ports a design, next to the two above: the build, check, fix loop (checks written first, the analysis command for each, a worked engine and robot arm in `reference/check-loop.md`), parameter ranges, every allowed value, exact STEP comparison, regression tests, designs kept in git |

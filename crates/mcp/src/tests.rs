@@ -2704,14 +2704,15 @@ fn hostile_arguments_never_panic() {
     for def in &defs {
         let name = def["name"].as_str().unwrap();
         // Hostile strings are relative paths: don't let the sweep write files into the crate.
-        let writes = matches!(name, "save" | "screenshot" | "export");
+        let writes = matches!(name, "save" | "screenshot" | "export" | "finalize_part");
         let keys: Vec<String> = def["inputSchema"]["properties"].as_object().unwrap().keys().filter(|k| !(writes && *k == "path")).cloned().collect();
         for k in &keys {
             for v in hostile_values() {
                 let mut args = json!({});
                 // Fill the other required arguments with something plausible.
                 for r in def["inputSchema"]["required"].as_array().into_iter().flatten() {
-                    args[r.as_str().unwrap()] = json!("Body1");
+                    let rk = r.as_str().unwrap();
+                    args[rk] = if writes && rk == "path" { json!("") } else { json!("Body1") };
                 }
                 args[k.as_str()] = v;
                 if name == "screenshot" && (k == "width" || k == "height") {
@@ -2721,6 +2722,9 @@ fn hostile_arguments_never_panic() {
                 assert!(r.get("result").is_some() || r["error"]["code"].is_i64(), "{name} {args}: {r}");
                 n += 1;
             }
+        }
+        if name == "conjure_mode" {
+            let _ = raw_tool(&mut s, "conjure_mode", json!({"enable": false}));
         }
     }
     assert!(n > 100);
@@ -4256,6 +4260,8 @@ fn skills_name_only_real_tools_and_commands() {
     let docs = [
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/SKILL.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/reference.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-conjure/SKILL.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-conjure/reference.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-editing/SKILL.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/SKILL.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/porting.md")),
@@ -9371,4 +9377,282 @@ fn document_scoped_batch_preserves_explicit_app_refusal() {
     assert!(text.contains("read-only document cannot be modified"), "{r}");
     assert!(!text.contains("did not answer") && !text.contains("may have run"), "{r}");
     let _log = seen.lock().unwrap();
+}
+
+fn conjure_server(text_only: bool) -> Server {
+    solidcraft_engine_app::install();
+    Server::new(Box::new(Headless::default())).with_options(crate::Options {
+        core_tools: true,
+        conjure: true,
+        conjure_text_only: text_only,
+        ..Default::default()
+    })
+}
+
+fn has_image_block(resp: &Value) -> bool {
+    resp["result"]["content"]
+        .as_array()
+        .is_some_and(|c| c.iter().any(|b| b["type"] == "image" && b["mimeType"] == "image/png" && b["data"].as_str().is_some_and(|d| d.len() > 64)))
+}
+
+#[test]
+fn conjure_listing_instructions_prompts_and_skill() {
+    let mut s = conjure_server(false);
+    let listed = call(&mut s, 1, "tools/list", json!({}));
+    let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(names, crate::CONJURE_TOOLS, "conjure listing must match CONJURE_TOOLS in tool_definitions order");
+
+    let init = call(&mut s, 2, "initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}));
+    let text = init["result"]["instructions"].as_str().unwrap().to_owned();
+    let ident = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.');
+    let named: Vec<&str> =
+        text.split('`').skip(1).step_by(2).map(|span| span.split_once(" {").map_or(span, |(head, _)| head)).filter(|w| ident(w)).collect();
+    for must in ["capture_views", "cross_section", "compare_picture", "checkpoint", "restore_checkpoint", "finalize_part", "solid.offset_face"] {
+        assert!(named.contains(&must), "missing `{must}` in conjure instructions: {named:?}");
+    }
+    for name in named {
+        // Ignore JSON field keywords documented in backticks inside prose.
+        if ["closed", "valid", "problems", "warnings", "delta", "failure_type", "suggestion", "current_measurements"].contains(&name) {
+            continue;
+        }
+        let known = if name.contains('.') { solidcraft_engine_app::find_command(name).is_some() } else { crate::CONJURE_TOOLS.contains(&name) };
+        assert!(known, "conjure instructions name `{name}`, which is neither a CONJURE_TOOLS tool nor a real command");
+    }
+
+    let prompts = call(&mut s, 3, "prompts/list", json!({}))["result"]["prompts"].as_array().unwrap().clone();
+    let prompt_names: Vec<&str> = prompts.iter().filter_map(|p| p["name"].as_str()).collect();
+    assert!(prompt_names.contains(&"conjure-part") && prompt_names.contains(&"conjure-edit"), "{prompt_names:?}");
+    let cp = call(&mut s, 4, "prompts/get", json!({"name": "conjure-part", "arguments": {"part": "flange", "output_path": "out.step"}}));
+    assert!(cp["result"]["messages"][0]["content"]["text"].as_str().unwrap().contains("finalize_part"));
+
+    let skill_ref = raw_tool(&mut s, "skill_reference", json!({"skill": "solidcraft-conjure"}));
+    assert_ne!(skill_ref["result"]["isError"], true, "{skill_ref}");
+    assert!(skill_ref["result"]["content"][0]["text"].as_str().unwrap().contains("capture_views"), "{skill_ref}");
+    let skill_md = raw_tool(&mut s, "skill_reference", json!({"skill": "solidcraft-conjure", "file": "SKILL.md"}));
+    assert_ne!(skill_md["result"]["isError"], true, "{skill_md}");
+    assert!(skill_md["result"]["content"][0]["text"].as_str().unwrap().contains("finalize_part"), "{skill_md}");
+}
+
+#[test]
+fn conjure_auto_delta_screenshot_and_text_only() {
+    let has_gpu = renders();
+    let mut s = conjure_server(false);
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+
+    let made = raw_tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 40, "width": 20, "height": 10}}));
+    assert_ne!(made["result"]["isError"], true, "{made}");
+    if has_gpu {
+        assert!(has_image_block(&made), "conjure mutation must auto-attach PNG screenshot");
+    }
+    let body: Value = serde_json::from_str(made["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["delta"]["valid"], true, "{body}");
+    assert_eq!(body["delta"]["total"]["bodies"], 1, "{body}");
+
+    // Explicit `screenshot: false` suppresses the image while keeping `delta`.
+    let no_shot =
+        raw_tool(&mut s, "call_command", json!({"id": "solid.hole", "params": {"position": [20, 10, 10], "diameter": 6}, "screenshot": false}));
+    assert_ne!(no_shot["result"]["isError"], true, "{no_shot}");
+    assert!(!has_image_block(&no_shot), "screenshot: false must suppress auto PNG");
+    let body2: Value = serde_json::from_str(no_shot["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(body2["delta"]["total"]["volume_change_mm3"].as_f64().unwrap() < -200.0, "{body2}");
+
+    // `undo` and `redo` in Conjure mode include `delta` and screenshot.
+    let undone = raw_tool(&mut s, "undo", json!({}));
+    if has_gpu {
+        assert!(has_image_block(&undone), "undo must attach screenshot in conjure mode");
+    }
+    let undone_body: Value = serde_json::from_str(undone["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(undone_body["delta"]["total"]["volume_change_mm3"].as_f64().unwrap() > 200.0, "{undone_body}");
+
+    let redone = raw_tool(&mut s, "redo", json!({}));
+    if has_gpu {
+        assert!(has_image_block(&redone), "redo must attach screenshot in conjure mode");
+    }
+
+    // `--conjure-text-only` disables auto screenshots while keeping deltas.
+    let mut txt = conjure_server(true);
+    let _ = call(&mut txt, 1, "tools/list", json!({}));
+    let r = raw_tool(&mut txt, "call_command", json!({"id": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}));
+    assert!(!has_image_block(&r), "conjure-text-only must skip auto screenshot");
+    let tb: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(tb["delta"]["valid"], true, "{tb}");
+}
+
+#[test]
+fn conjure_auto_rollback_and_silent_noop_warning() {
+    let has_gpu = renders();
+    let mut s = conjure_server(false);
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+
+    let _ = tool(&mut s, "call_command", json!({"id": "parameters.add", "params": {"name": "hdepth", "expression": "8 mm"}}));
+    let _ = tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 40, "width": 30, "height": 10}}));
+    let _ = tool(&mut s, "call_command", json!({"id": "solid.hole", "params": {"position": [20, 15, 10], "diameter": 6, "depth": "hdepth"}}));
+    let good_vol = tool(&mut s, "measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+
+    // Setting `hdepth` to 0 breaks Hole1; Conjure mode must automatically roll back and advise.
+    let broken = raw_tool(&mut s, "call_command", json!({"id": "parameters.change", "params": {"name": "hdepth", "expression": "0 mm"}}));
+    assert_eq!(broken["result"]["isError"], true, "{broken}");
+    if has_gpu {
+        assert!(has_image_block(&broken), "rolled-back error must still show unchanged model screenshot");
+    }
+    let err_body: Value = serde_json::from_str(broken["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(err_body["rolled_back"], true, "{err_body}");
+    assert!(err_body["suggestion"].as_str().is_some_and(|s| !s.is_empty()), "{err_body}");
+    let after_vol = tool(&mut s, "measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((after_vol - good_vol).abs() < 1e-3, "rollback must restore exact prior solid: {after_vol} vs {good_vol}");
+
+    // A cut completely outside the body succeeds in the kernel with zero delta change -> conjure_warning.
+    let miss = raw_tool(
+        &mut s,
+        "call_command",
+        json!({"id": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [200, 200, 0], "operation": "cut"}}),
+    );
+    let miss_body: Value = serde_json::from_str(miss["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(miss_body["conjure_warning"].as_str().is_some_and(|w| w.contains("No body geometry changed")), "{miss_body}");
+}
+
+#[test]
+fn conjure_capture_views_cross_section_and_checkpoints() {
+    let has_gpu = renders();
+    let mut s = conjure_server(false);
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+
+    let _ = tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 30, "width": 20, "height": 10}}));
+    let cp = tool(&mut s, "checkpoint", json!({"name": "base"}));
+    assert_eq!(cp["name"], "base", "{cp}");
+
+    if has_gpu {
+        // `capture_views` returns 4 labelled PNG images by default.
+        let views = raw_tool(&mut s, "capture_views", json!({}));
+        assert_ne!(views["result"]["isError"], true, "{views}");
+        let blocks = views["result"]["content"].as_array().unwrap();
+        let img_count = blocks.iter().filter(|b| b["type"] == "image" && b["mimeType"] == "image/png").count();
+        assert_eq!(img_count, 4, "expected 4 standard view images");
+
+        // `cross_section` slices cleanly, reports intersected body, and leaves section state clean afterwards.
+        let sec = raw_tool(&mut s, "cross_section", json!({"plane": "XY", "at": 5}));
+        assert_ne!(sec["result"]["isError"], true, "{sec}");
+        assert!(has_image_block(&sec), "cross_section must return an image block");
+        let sec_body: Value = serde_json::from_str(sec["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(sec_body["intersected_bodies"].as_array().map(Vec::len), Some(1), "{sec_body}");
+
+        // A section outside the body reports it in `missed_bodies` and warns.
+        let miss_sec = raw_tool(&mut s, "cross_section", json!({"plane": "XY", "at": 99}));
+        let miss_body: Value = serde_json::from_str(miss_sec["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(miss_body["intersected_bodies"].as_array().is_some_and(Vec::is_empty), "{miss_body}");
+        assert!(miss_body["warning"].as_str().is_some(), "{miss_body}");
+    }
+
+    // Mutate after checkpoint, then restore by name (`keep: true` by default).
+    let _ = tool(&mut s, "call_command", json!({"id": "solid.hole", "params": {"position": [15, 10, 10], "diameter": 8}}));
+    let vol_with_hole = tool(&mut s, "measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(vol_with_hole < 5600.0);
+
+    let restored = raw_tool(&mut s, "restore_checkpoint", json!({"name": "base"}));
+    assert_ne!(restored["result"]["isError"], true, "{restored}");
+    if has_gpu {
+        assert!(has_image_block(&restored));
+    }
+    let vol_restored = tool(&mut s, "measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((vol_restored - 6000.0).abs() < 1e-2, "restore_checkpoint must restore 30x20x10 box: {vol_restored}");
+}
+
+#[test]
+fn conjure_finalize_part_validates_poses_and_roundtrips_step() {
+    let has_gpu = renders();
+    let dir = std::env::temp_dir().join(format!("solidcraft-conjure-fin-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let step_path = dir.join("part.step");
+    let step_str = step_path.to_string_lossy().to_string();
+
+    let mut s = conjure_server(false).with_path_scope(Some(crate::agent_scope([dir.clone()])));
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+
+    // Empty design is rejected without writing a bad file.
+    let empty = raw_tool(&mut s, "finalize_part", json!({"path": step_str}));
+    assert_eq!(empty["result"]["isError"], true, "{empty}");
+
+    // Two disjoint bodies fail the single-solid gate unless `allow_multiple: true`.
+    let _ = tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 10, "width": 40, "height": 25, "corner": [10, 10, 0]}}));
+    let _ = tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0]}}));
+    let multi = raw_tool(&mut s, "finalize_part", json!({"path": step_str}));
+    assert_eq!(multi["result"]["isError"], true, "{multi}");
+    assert!(multi["result"]["content"][0]["text"].as_str().unwrap().contains("expected exactly 1 solid body"), "{multi}");
+
+    // Undo the stray second box -> single 10x40x25 box at [10..20, 10..50, 0..25].
+    let _ = tool(&mut s, "undo", json!({}));
+    let fin = raw_tool(&mut s, "finalize_part", json!({"path": step_str, "canonical_pose": true}));
+    assert_ne!(fin["result"]["isError"], true, "{fin}");
+    if has_gpu {
+        assert!(has_image_block(&fin), "finalize_part must attach final verification render");
+    }
+    let fin_body: Value = serde_json::from_str(fin["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(fin_body["ok"], true, "{fin_body}");
+    assert_eq!(fin_body["reread"]["body_count"], 1, "{fin_body}");
+    assert_eq!(fin_body["reread"]["all_closed"], true, "{fin_body}");
+    assert!((fin_body["reread"]["volume_mm3"].as_f64().unwrap() - 10000.0).abs() < 1.0, "{fin_body}");
+    let ext = fin_body["reread"]["bbox_extents_mm"].as_array().unwrap();
+    assert!((ext[0].as_f64().unwrap() - 40.0).abs() < 0.1, "{ext:?}");
+    assert!((ext[1].as_f64().unwrap() - 25.0).abs() < 0.1, "{ext:?}");
+    assert!((ext[2].as_f64().unwrap() - 10.0).abs() < 0.1, "{ext:?}");
+
+    // Live design must remain at its pre-canonical-pose coordinates [10..20, 10..50, 0..25].
+    let live = tool(&mut s, "measure", json!({}));
+    assert!((live["bodies"][0]["bbox"]["min"][0].as_f64().unwrap() - 10.0).abs() < 0.05, "{live}");
+    assert!((live["bodies"][0]["bbox"]["max"][1].as_f64().unwrap() - 50.0).abs() < 0.05, "{live}");
+
+    // Opening the exported STEP in Conjure mode attaches measurements + auto screenshot.
+    let opened = raw_tool(&mut s, "open", json!({"path": step_str}));
+    assert_ne!(opened["result"]["isError"], true, "{opened}");
+    if has_gpu {
+        assert!(has_image_block(&opened), "open in conjure mode must attach screenshot");
+    }
+    let open_body: Value = serde_json::from_str(opened["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(open_body["measurements"]["body_count"], 1, "{open_body}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn conjure_mode_tool_swaps_mcp_in_memory_and_emits_list_changed() {
+    let has_gpu = renders();
+    let mut s = core_server();
+    let _ = call(&mut s, 1, "initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}));
+
+    let before = call(&mut s, 2, "tools/list", json!({}));
+    let before_names: Vec<&str> = before["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(before_names, crate::CORE_TOOLS);
+    let _ = s.take_notifications();
+
+    // Ask the standard MCP server to switch into Conjure mode at runtime.
+    let switched = raw_tool(&mut s, "conjure_mode", json!({}));
+    assert_ne!(switched["result"]["isError"], true, "{switched}");
+    let body: Value = serde_json::from_str(switched["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["conjure_mode"], true, "{body}");
+    assert_eq!(body["previous_mcp_removed_from_memory"], true, "{body}");
+
+    let notes = s.take_notifications();
+    assert!(notes.iter().any(|n| n["method"] == "notifications/tools/list_changed"), "must emit tools/list_changed: {notes:?}");
+    assert!(notes.iter().any(|n| n["method"] == "notifications/prompts/list_changed"), "must emit prompts/list_changed: {notes:?}");
+
+    let after = call(&mut s, 3, "tools/list", json!({}));
+    let after_names: Vec<&str> = after["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(after_names, crate::CONJURE_TOOLS, "tools/list must now serve CONJURE_TOOLS");
+
+    // Mutating calls now run with Conjure's automatic delta and screenshot.
+    let made = raw_tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 20, "width": 15, "height": 10}}));
+    assert_ne!(made["result"]["isError"], true, "{made}");
+    if has_gpu {
+        assert!(has_image_block(&made), "switched conjure session must auto-attach screenshots");
+    }
+    let made_body: Value = serde_json::from_str(made["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(made_body["delta"]["valid"], true, "{made_body}");
+
+    // Switching back with `enable: false` restores CORE_TOOLS.
+    let off = raw_tool(&mut s, "conjure_mode", json!({"enable": false}));
+    assert_ne!(off["result"]["isError"], true, "{off}");
+    let restored = call(&mut s, 4, "tools/list", json!({}));
+    let restored_names: Vec<&str> = restored["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(restored_names, crate::CORE_TOOLS);
 }

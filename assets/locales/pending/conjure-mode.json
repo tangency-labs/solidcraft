@@ -1,0 +1,8 @@
+{
+  "en": {
+    "ui.agent_tool.capture_views": "Capture multiple standard views",
+    "ui.agent_tool.conjure_mode": "Switch to Conjure mode",
+    "ui.agent_tool.cross_section": "Inspect a cross-section view",
+    "ui.agent_tool.finalize_part": "Validate and export a finished part"
+  }
+}
