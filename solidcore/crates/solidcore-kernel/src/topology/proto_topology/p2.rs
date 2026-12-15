@@ -177,7 +177,7 @@ use crate::kernel::Kernel;
 use crate::math::{max2, max3, max4, min2, Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use crate::nurbs::math::gamma;
+use crate::nurbs::math::{gamma, NOW, NOZ};
 use crate::surface::surface::exact_pieces::{common_trim_interval, trim_unsnapped};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::topology::brep::p5::{make_edge_in_face_in, EdgeInFace};
@@ -209,10 +209,21 @@ const OP_RESOLVE_PE: &str =
 const OP_RESOLVE_PV: &str =
     "topology::proto_topology::p2::ProtoTopologyManager::resolve_proto_vertex";
 
-/// A unit direction enclosed from the definition of a line seam.
+/// A unit direction enclosed from the definition of a straight seam. A polynomial
+/// degree-one span with two control points is the same segment as an analytic line.
 fn straight_seam_axis(curve: &Curve) -> Option<box3::Box3> {
     let direction = match curve.kind() {
         CurveKind::Line(line) => box3::boxed(line.line_vector().to_array()),
+        CurveKind::BSpline(spline) => {
+            let nurb = spline.nurb_ref().ok()?;
+            let [a, b] = nurb.cpts() else {
+                return None;
+            };
+            if nurb.degree() != 1 || a.w != NOW || b.w != NOW || a.z == NOZ || b.z == NOZ {
+                return None;
+            }
+            box3::subtract(box3::boxed([b.x, b.y, b.z]), box3::boxed([a.x, a.y, a.z]))
+        }
         _ => return None,
     };
     let scale = direction
@@ -4617,6 +4628,24 @@ mod tests {
             assert!(2.0 * offset > tolerance);
             let offset = seam_projection_offset(axis, centre, centre, 5e-8);
             assert!(2.0 * offset <= tolerance);
+        }
+    }
+
+    #[test]
+    fn a_straight_spline_seam_has_the_same_projection_as_its_line() {
+        let k = Kernel::default();
+        let line = Curve::from(Line::from_points(Vec3::ZERO, Vec3::new(1.0, 1.0, 0.0), 3));
+        let spline = Curve::from(
+            crate::curve::from_parameters::b_spline_part(&k, &line)
+                .unwrap()
+                .unwrap()
+                .into_owned(),
+        );
+        // A displacement perpendicular to (1, 1, 0) has zero projection.
+        for seam in [&line, &spline] {
+            let axis = straight_seam_axis(seam).unwrap();
+            let offset = seam_projection_offset(axis, Vec3::ZERO, Vec3::new(1.0, -1.0, 0.0), 0.0);
+            assert!(offset < 1e-14);
         }
     }
 
