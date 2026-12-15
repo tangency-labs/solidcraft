@@ -2400,6 +2400,11 @@ mod tests {
             ("surface.boundary", json!({"type":"surface_network", "u":[]})),
             ("surface.match", json!({"type":"surface_match", "body":"A", "target":"B", "edges":[]})),
             ("surface.fair", json!({"type":"surface_fair", "body":"A", "tolerance":"0.001"})),
+            (
+                "surface.move_control_points",
+                json!({"type":"surface_move_control_points", "body":"A", "face":[0,0,0], "net":{"u":4,"v":2}, "degree":{"u":3,"v":1},
+                    "knots":{"u":[0,0,0,0,1,1,1,1], "v":[0,0,1,1]}, "points":{"kind":"rows", "rows":[1]}, "offset":["0","0","5"]}),
+            ),
             ("solid.rib", json!({"type":"rib", "sketch":0, "curves":[], "thickness":"2"})),
             ("solid.web", json!({"type":"rib", "sketch":0, "curves":[], "thickness":"2", "web":true})),
             ("solid.finger_joint", json!({"type":"finger_joint", "bodies":["A","B"], "count":3, "clearance":"0"})),

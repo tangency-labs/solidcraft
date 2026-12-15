@@ -7,7 +7,7 @@ use solidcore_ops::surface_cvs::{
 };
 use solidcore_ops::surface_cvs::{Falloff as OpsFalloff, Picks as OpsPicks, Shape as OpsShape, move_face_net};
 use solidcraft_kernel_api::nets::{
-    CreaseRun, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, NearPair, NetCheck, NetDirection, NetFalloffShape, NetMove, NetMoveRefused, NetPicks,
+    CreaseRun, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, NearPair, NetCheck, NetDirection, NetFalloffShape, NetMove, NetMoveRefused, NetMoved, NetPicks,
     RemovedKnot, RunGap,
 };
 use solidcraft_kernel_api::{ControlNets, FaceNet, NetRefused};
@@ -138,11 +138,11 @@ fn picks(p: &NetPicks) -> OpsPicks {
     }
 }
 
-/// `body` with the control points `mv` picks moved (`surface_cvs::move_face_net` on its record),
+/// `body` with the control points `mv` picks moved (`surface_cvs::move_face_net` on its record) and what moved,
 /// taken back as a body whose faces and edges are the input's, each in its place: its history the
 /// identity, each face whose record the move changed (the moved face, a neighbour whose edge or
 /// pcurves followed it) modified.
-fn move_body(body: &Body, mv: &NetMove) -> Result<Body, NetMoveRefused> {
+fn move_body(body: &Body, mv: &NetMove) -> Result<(Body, NetMoved), NetMoveRefused> {
     if body.is_mesh() {
         return Err(NetMoveRefused::Net(NetRefused::NoRecord));
     }
@@ -177,18 +177,31 @@ fn move_body(body: &Body, mv: &NetMove) -> Result<Body, NetMoveRefused> {
         return Err(NetMoveRefused::Refused("the moved body's faces or edges are not the input's".into()));
     }
     let mut history = <crate::history::History as crate::history::BodyHistory>::identity(body);
+    let mut changed_faces = Vec::new();
     for (i, (before, after)) in body.record().faces.iter().zip(&record.faces).enumerate() {
         if before != after
             && let Some(f) = history.faces.get_mut(i)
         {
             f.change = crate::history::Change::Modified;
+            changed_faces.push(i);
         }
     }
-    result.with_history(history, &[body]).map_err(failed)
+    // what moved: the face's net before and after, point by point
+    let after = face_surface_net(&record, mv.face, usize::MAX).map_err(|r| NetMoveRefused::Refused(refused(r).to_string()))?;
+    let (mut moved_points, mut largest_move) = (0usize, 0.0f64);
+    for (a, b) in read.net.points.iter().zip(&after.net.points) {
+        let d = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+        if d > 0.0 {
+            moved_points += 1;
+            largest_move = largest_move.max(d);
+        }
+    }
+    let report = NetMoved { face: mv.face, moved_points, largest_move, changed_faces };
+    Ok((result.with_history(history, &[body]).map_err(failed)?, report))
 }
 
 impl ControlNets for Solidcore {
-    fn move_net_points(&self, body: &Body, mv: &NetMove) -> Result<Body, NetMoveRefused> {
+    fn move_net(&self, body: &Body, mv: &NetMove) -> Result<(Body, NetMoved), NetMoveRefused> {
         move_body(body, mv)
     }
 

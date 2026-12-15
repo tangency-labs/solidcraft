@@ -301,7 +301,7 @@ pub struct NetCheck {
     pub knots: KnotCheck,
 }
 
-/// Which control points of a net a move takes ([`ControlNets::move_net_points`]).
+/// Which control points of a net a move takes ([`ControlNets::move_net`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NetPicks {
     /// These points, each `[u index, v index]`.
@@ -330,7 +330,7 @@ pub struct NetFalloff {
     pub shape: NetFalloffShape,
 }
 
-/// A move of a face's control points ([`ControlNets::move_net_points`]).
+/// A move of a face's control points ([`ControlNets::move_net`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NetMove {
     /// The face, by its index in the body's record.
@@ -341,7 +341,7 @@ pub struct NetMove {
     pub falloff: Option<NetFalloff>,
 }
 
-/// Why a move of control points was refused ([`ControlNets::move_net_points`]).
+/// Why a move of control points was refused ([`ControlNets::move_net`]).
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum NetMoveRefused {
     /// The face's net cannot be edited: not a B-spline face, trimmed, periodic, ...
@@ -353,6 +353,23 @@ pub enum NetMoveRefused {
     /// The kernel refused the move (a seam that cannot follow it, a neighbour it cannot rebuild).
     #[error("the control points could not be moved: {0}")]
     Refused(String),
+    /// This kernel does not move control points.
+    #[error("this kernel does not move control points")]
+    Unsupported,
+}
+
+/// What a move of control points did ([`ControlNets::move_net`]), for a client's reply.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NetMoved {
+    /// The moved face, by its index in the body's record (the same before and after).
+    pub face: usize,
+    /// How many of the face's control points moved (a tied group counted once per point).
+    pub moved_points: usize,
+    /// The farthest any control point moved, in the body's units.
+    pub largest_move: f64,
+    /// Every face whose record the move changed, ascending: the moved face, and a neighbour whose
+    /// edge or pcurves followed a moved boundary row.
+    pub changed_faces: Vec<usize>,
 }
 
 impl NetMoveRefused {
@@ -362,6 +379,7 @@ impl NetMoveRefused {
             NetMoveRefused::Net(why) => why.code(),
             NetMoveRefused::Argument => "argument",
             NetMoveRefused::Refused(_) => "refused",
+            NetMoveRefused::Unsupported => "unsupported",
         }
     }
 }
@@ -385,14 +403,18 @@ pub trait ControlNets: Backend {
     fn check_net(&self, body: &Self::Form, face: usize, max_points: usize, tolerance: f64) -> Result<NetCheck, NetRefused>;
 
     /// `body` with the control points `mv` picks on its face moved by its offset (and the points
-    /// around them by their falloff weight), the points tied to a moved one moving with it. The
-    /// body keeps its faces and edges, each in its place; the edges and neighbours a moved
-    /// boundary row touches follow it.
+    /// around them by their falloff weight), the points tied to a moved one moving with it, and
+    /// what the move did. The body keeps its faces and edges, each in its place; the edges and
+    /// neighbours a moved boundary row touches follow it. A kernel that does not move control
+    /// points refuses ([`NetMoveRefused::Unsupported`]).
     ///
     /// # Errors
     /// [`NetMoveRefused`]: a face whose net cannot be edited, picks past the net, an offset not
-    /// finite, a neighbour that cannot follow the move.
-    fn move_net_points(&self, body: &Self::Form, mv: &NetMove) -> Result<Self::Form, NetMoveRefused>;
+    /// finite, a neighbour that cannot follow the move, a kernel that does not move points.
+    fn move_net(&self, body: &Self::Form, mv: &NetMove) -> Result<(Self::Form, NetMoved), NetMoveRefused> {
+        let _ = (body, mv);
+        Err(NetMoveRefused::Unsupported)
+    }
 }
 
 #[cfg(test)]
@@ -441,5 +463,45 @@ mod tests {
         assert_eq!(codes.len(), all.len());
         assert!(NetRefused::NotSpline { kind: "plane" }.to_string().contains("control net"));
         assert!(all.iter().all(|r| !r.to_string().contains("pole")), "the glossary's words");
+    }
+
+    /// A kernel with no move of its own refuses one with its own code, and every move refusal
+    /// has a code of its own.
+    #[test]
+    fn a_kernel_without_a_move_refuses_it() {
+        struct Reader;
+        impl crate::Backend for Reader {
+            type Form = ();
+            type Error = crate::BackendError;
+            const ID: crate::BackendId = crate::BackendId("reader");
+            fn version(&self) -> &'static str {
+                "0"
+            }
+            fn supports(&self, _: crate::OpKind) -> crate::Support {
+                crate::Support::No
+            }
+            fn import(&self, _: &crate::record::brep::Brep) -> Result<(), crate::BackendError> {
+                Ok(())
+            }
+            fn export(&self, _: &()) -> Result<crate::Exported, crate::BackendError> {
+                Err(crate::BackendError::Invalid("no record".into()))
+            }
+        }
+        impl ControlNets for Reader {
+            fn face_net(&self, _: &(), _: usize, _: usize) -> Result<FaceNet, NetRefused> {
+                Err(NetRefused::NoRecord)
+            }
+            fn check_net(&self, _: &(), _: usize, _: usize, _: f64) -> Result<NetCheck, NetRefused> {
+                Err(NetRefused::NoRecord)
+            }
+        }
+        let mv = NetMove { face: 0, picks: NetPicks::Rows(vec![1]), offset: [0.0, 0.0, 1.0], falloff: None };
+        assert_eq!(Reader.move_net(&(), &mv).err(), Some(NetMoveRefused::Unsupported));
+        let all = [NetMoveRefused::Argument, NetMoveRefused::Refused("why".into()), NetMoveRefused::Unsupported];
+        let mut codes: Vec<&str> = all.iter().map(NetMoveRefused::code).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), all.len());
+        assert_eq!(NetMoveRefused::Net(NetRefused::Trimmed).code(), "trimmed");
     }
 }

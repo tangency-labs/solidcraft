@@ -4002,13 +4002,16 @@ pub enum FeatureKind {
     /// columns, or a rectangular region of the net) move by `offset` in the body's frame, and with
     /// a `falloff` the points around them by a weight that falls with their index distance. The
     /// points tied to a moved one (a closed surface's seam, a pole) move with it, and the edges and
-    /// neighbouring faces a moved boundary row touches follow it, so the body stays closed. `net`
-    /// is the net's size when the feature was made: when an earlier step changes the face's
-    /// control net to another size, the feature refuses rather than move other points.
+    /// neighbouring faces a moved boundary row touches follow it, so the body stays closed. `net`,
+    /// `degree` and `knots` are the face's net when the feature was made: when an earlier step
+    /// gives the face another net (another size, degree or knots), the feature refuses rather than
+    /// move other points.
     SurfaceMoveControlPoints {
         body: BodyName,
         face: FacePick,
         net: NetCounts,
+        degree: NetCounts,
+        knots: NetKnots,
         points: ControlPointPicks,
         #[walk(length = ["X offset", "Y offset", "Z offset"])]
         offset: [Expr; 3],
@@ -4416,6 +4419,25 @@ impl FilletTurn {
 pub struct NetCounts {
     pub u: u32,
     pub v: u32,
+}
+
+/// A surface's knot vectors along u and v, as Move Control Points saw them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NetKnots {
+    pub u: Vec<f64>,
+    pub v: Vec<f64>,
+}
+
+impl NetKnots {
+    /// Whether `other` is these knots: as many, each within a relative `1e-12` of the vector's
+    /// span (a design's numbers read back through text).
+    pub fn same(&self, other: &NetKnots) -> bool {
+        let close = |a: &[f64], b: &[f64]| {
+            let span = a.iter().chain(b).fold(0.0f64, |m, k| m.max(k.abs())).max(1.0);
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-12 * span)
+        };
+        close(&self.u, &other.u) && close(&self.v, &other.v)
+    }
 }
 
 /// Which control points of a face's net Move Control Points takes, by index: `u` is the point's
@@ -6272,7 +6294,7 @@ define_default_feature_kinds!(
     Boundary => ("Boundary", "feature_name.Boundary", None),
     Match => ("Match", "feature_name.Match", Some("cmd.surface_match")),
     Fair => ("Fair", "feature_name.Fair", Some("cmd.surface_fair")),
-    MoveControlPoints => ("Move Control Points", "feature_name.MoveControlPoints", Some("cmd.surface_move_control_points")),
+    MoveControlPoints => ("MoveControlPoints", "feature_name.MoveControlPoints", Some("cmd.surface_move_control_points")),
     Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),
     Stitch => ("Stitch", "feature_name.Stitch", Some("cmd.surface_stitch")),
     Thicken => ("Thicken", "feature_name.Thicken", Some("cmd.surface_thicken")),

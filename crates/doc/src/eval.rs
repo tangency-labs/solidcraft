@@ -1751,6 +1751,12 @@ impl ModelState {
         self.member_ends.get(&feature).map_or(&[], Vec::as_slice)
     }
 
+    /// What Move Control Points `feature` did in this evaluation: the face, how many points moved
+    /// and how far, and the faces the move changed.
+    pub fn control_points_report(&self, feature: u64) -> Option<&kernel::nets::NetMoved> {
+        self.control_point_moves.get(&feature)
+    }
+
     /// What dogbone `feature` relieved and skipped in this evaluation.
     pub fn dogbone_report(&self, feature: u64) -> Option<&crate::dogbone::DogboneReport> {
         self.dogbones.get(&feature)
@@ -1945,6 +1951,9 @@ pub struct ModelState {
     grown_pick: BTreeMap<u64, GrownFaces>,
     /// What each dogbone feature relieved and skipped (by feature id), for its result.
     pub(crate) dogbones: BTreeMap<u64, crate::dogbone::DogboneReport>,
+    /// What each Move Control Points did (by feature id): the face, how many points moved and how
+    /// far, and the faces the move changed, for its result.
+    pub(crate) control_point_moves: BTreeMap<u64, kernel::nets::NetMoved>,
     /// What each Tab and Slot did (by feature id), for its result.
     tab_slots: BTreeMap<u64, tab_slot::TabSlotReport>,
     /// What each Endplate Connector with a Mating Surface found (by feature id), for its result.
@@ -2155,6 +2164,7 @@ impl ModelState {
             cut_splits,
             slow_cuts,
             dogbones,
+            control_point_moves,
             tab_slots,
             mating,
             grown,
@@ -2193,6 +2203,7 @@ impl ModelState {
             cut_splits: cut_splits.clone(),
             slow_cuts: slow_cuts.clone(),
             dogbones: dogbones.clone(),
+            control_point_moves: control_point_moves.clone(),
             tab_slots: tab_slots.clone(),
             mating: mating.clone(),
             grown: grown.clone(),

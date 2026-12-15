@@ -115,12 +115,12 @@ pub(crate) fn body_name(v: Option<&Value>) -> Option<Option<&str>> {
     }
 }
 
-fn body<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+pub(crate) fn body<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     let v = Value::deserialize(d)?;
     body_name(Some(&v)).map(|n| n.map(str::to_owned)).ok_or_else(|| D::Error::custom(whole(BODY)))
 }
 
-fn body_schema(_: &mut SchemaGenerator) -> Schema {
+pub(crate) fn body_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": ["string", "null"], "minLength": 1})
 }
 

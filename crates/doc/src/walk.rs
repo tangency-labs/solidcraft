@@ -161,6 +161,7 @@ impl Walk for crate::document::ThinSide {}
 impl Walk for crate::document::PickedPlacement {}
 impl Walk for crate::document::ExtendMode {}
 impl Walk for crate::document::NetCounts {}
+impl Walk for crate::document::NetKnots {}
 impl Walk for crate::document::ControlPointPicks {}
 impl Walk for crate::document::ControlPointFalloff {}
 impl Walk for crate::document::SplitSheet {}

@@ -1,19 +1,25 @@
 //! Move Control Points (`surface.move_control_points`): a timeline feature that moves picked
 //! control points of one B-spline face, saved in the design and run again when it rebuilds
 //! (#26034, step 3). The picks are indices into the net `model.control_net` reads.
+//!
+//! The face is found as `model.control_net` finds it (a point where it is shown, its name or its
+//! index), and its net is read on the body as its own component models it, the frame the feature
+//! runs in. The feature's own evaluation is the one edit: a refusal is the feature's error, and
+//! the reply's counts are read back from the evaluated state.
 
 use serde_json::Value;
 use solidcraft_doc::expr::Kind;
-use solidcraft_doc::{BodyName, ControlPointFalloff, ControlPointPicks, Expr, FacePick, FeatureKind, NetCounts};
+use solidcraft_doc::{BodyName, ControlPointFalloff, ControlPointPicks, FacePick, FalloffShape, FeatureKind, NetCounts, NetKnots};
 
 use super::CommandSpec;
+use super::control_net::{face_name, in_component, locate};
 use super::features::{add_feature, check_expr};
 use crate::kernel::nets::MAX_NET_POINTS;
-use crate::params::{bad, expr_problem, str_, vec3};
-use crate::schema::control_points::MoveControlPointsParams;
-use crate::schema::features::FeatureResult;
+use crate::params::bad;
+use crate::schema::control_net::NetFace;
+use crate::schema::control_points::{ControlPointPicksParam, FalloffParam, FalloffShapeParam, MoveControlPointsParams, MoveControlPointsResult};
 use crate::schema::{TypedContract, output_schema_for};
-use crate::{Result, Session};
+use crate::{EngineError, Result, Session};
 
 const MOVE_CONTRACT: TypedContract<MoveControlPointsParams> = TypedContract::new();
 
@@ -31,86 +37,126 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .begins_edit()
 .icon("spline_cv")
 .contract(&MOVE_CONTRACT)
-.output(output_schema_for::<FeatureResult>)
+.output(output_schema_for::<MoveControlPointsResult>)
 .params(
-    "body: name; face: [x,y,z] a point on the face (in the body's own frame; it must lie on an untrimmed B-spline \
-     surface with clamped knots: model.control_net says whether it is editable); points: {kind: points, points: [[u,v]…]} | \
-     {kind: rows, rows: [u…]} | {kind: columns, columns: [v…]} | {kind: region, u: [first, last], v: [first, last]} \
-     (indices into the net model.control_net reads, from 0); offset: [x, y, z] exprs (how far the picked points move, \
-     in the body's frame); falloff?: {radius: 0..4096 index steps, shape?: smooth (default) | linear} (the points \
-     around the picks move by a weight that falls with their index distance); name?. A timeline feature, saved in the \
-     design and run again on rebuild: points tied to a moved one (a seam, a pole) move with it, and edges and \
-     neighbours a moved boundary row touches follow it. If an earlier step later gives the face a net of another size, \
-     the feature refuses rather than move other points",
+    "face: [x,y,z] a point on the face | {\"name\": face name from model.faces} | {\"index\": k} (needs `body`), \
+     as model.control_net takes it; body?: name; points: {kind: points, points: [[u,v]…]} | {kind: rows, rows: [u…]} | \
+     {kind: columns, columns: [v…]} | {kind: region, u: [first, last], v: [first, last]} (indices into the net \
+     model.control_net reads, from 0); offset: [x, y, z] length exprs (how far the picked points move, in the body's \
+     own component frame); falloff?: {radius: 0..4096 index steps, shape?: smooth (default) | linear} (the points \
+     around the picks move by a weight that falls with their index distance: smooth is 1 - (3s² - 2s³), s = \
+     steps / (radius + 1), so 0.5 one step from a pick at radius 1); name?. A timeline feature, saved in the design \
+     and run again on rebuild: points tied to a moved one (a seam, a pole) move with it, and edges and neighbours a \
+     moved boundary row touches follow it. The face must be an untrimmed, clamped B-spline face. If an earlier step \
+     later changes the face's net (size, degree or knots), or the named face is gone, the feature refuses rather \
+     than move other points. → the feature's result, plus body, face, face_name, moved_points, largest_move_mm and \
+     changed_faces (only these faces are marked modified; every face keeps its name)",
 )];
 
-/// `p`'s `offset`: three length expressions.
-fn offset(s: &Session, p: &Value, cmd: &str) -> Result<[Expr; 3]> {
-    let message = "`offset` must be [x, y, z], each a number or an expression";
-    let items = p.get("offset").and_then(Value::as_array).filter(|a| a.len() == 3).ok_or_else(|| bad(cmd, message))?;
-    let mut out: [Expr; 3] = [Expr::new("0"), Expr::new("0"), Expr::new("0")];
-    for (k, (slot, v)) in out.iter_mut().zip(items).enumerate() {
-        let one = serde_json::json!({ "e": v });
-        let e = crate::params::expr(&one, "e").ok_or_else(|| bad(cmd, format!("`offset[{k}]` {}", expr_problem(Some(v)))))?;
-        check_expr(s, e.as_str(), Kind::Length, cmd, "offset")?;
-        *slot = e;
+/// The design's picks for the contract's.
+fn picks(p: &ControlPointPicksParam) -> ControlPointPicks {
+    match p.clone() {
+        ControlPointPicksParam::Points { points } => ControlPointPicks::Points { points },
+        ControlPointPicksParam::Rows { rows } => ControlPointPicks::Rows { rows },
+        ControlPointPicksParam::Columns { columns } => ControlPointPicks::Columns { columns },
+        ControlPointPicksParam::Region { u, v } => ControlPointPicks::Region { u, v },
     }
-    Ok(out)
 }
 
-/// `p`'s `points`, as the design saves them.
-fn picks(p: &Value, cmd: &str) -> Result<ControlPointPicks> {
-    let v = p.get("points").ok_or_else(|| bad(cmd, "`points` is required"))?;
-    let picks: ControlPointPicks = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("`points`: {e}")))?;
-    let count = match &picks {
+/// How many picks `p` lists: a region is one.
+fn pick_count(p: &ControlPointPicks) -> usize {
+    match p {
         ControlPointPicks::Points { points } => points.len(),
         ControlPointPicks::Rows { rows } => rows.len(),
         ControlPointPicks::Columns { columns } => columns.len(),
         ControlPointPicks::Region { .. } => 1,
-    };
-    if count == 0 || count > MAX_PICKS {
-        return Err(bad(cmd, format!("`points` must pick 1 to {MAX_PICKS} points, rows or columns")));
     }
-    Ok(picks)
 }
 
-/// `p`'s `falloff`, when given.
-fn falloff(p: &Value, cmd: &str) -> Result<Option<ControlPointFalloff>> {
-    let Some(v) = p.get("falloff").filter(|v| !v.is_null()) else { return Ok(None) };
-    let f: ControlPointFalloff = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("`falloff`: {e}")))?;
-    if f.radius > MAX_FALLOFF_RADIUS {
-        return Err(bad(cmd, format!("`falloff.radius` must be 0 to {MAX_FALLOFF_RADIUS}")));
-    }
-    Ok(Some(ControlPointFalloff { radius: f.radius, shape: f.shape }))
+/// The design's falloff for the contract's.
+fn falloff(f: FalloffParam) -> ControlPointFalloff {
+    let shape = match f.shape {
+        Some(FalloffShapeParam::Linear) => FalloffShape::Linear,
+        Some(FalloffShapeParam::Smooth) | None => FalloffShape::Smooth,
+    };
+    ControlPointFalloff { radius: f.radius, shape }
 }
 
 /// `surface.move_control_points`: the feature, its picks checked against the face's net as it is
-/// now, whose size it saves.
+/// now, whose size, degree and knots it saves.
 fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.move_control_points";
-    let body = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?.to_string();
-    let at = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be a point [x, y, z] on the face"))?;
-    let points = picks(p, cmd)?;
-    let offset = offset(s, p, cmd)?;
-    let falloff = falloff(p, cmd)?;
-    let net = {
-        let state = s.model.state();
-        let Some(mb) = state.body(&body) else {
-            return Err(bad(cmd, super::no_body(&body, state.bodies.iter().map(|b| b.name.as_str()))));
-        };
-        let face = solidcraft_doc::appearance::face_index_at(mb, at).ok_or_else(|| bad(cmd, format!("no face of `{body}` at {at}")))?;
-        let read = crate::kernel::nets::face_net(&mb.body, face, MAX_NET_POINTS).map_err(|r| bad(cmd, r.to_string()))?;
-        if let Err(why) = &read.editable {
-            return Err(bad(cmd, format!("the face's control net cannot be edited: {why}")));
+    // Every parameter is read by the contract's own types, and refused with its message, before
+    // the model is.
+    let params: MoveControlPointsParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let points = picks(&params.points);
+    let count = pick_count(&points);
+    if count == 0 || count > MAX_PICKS {
+        return Err(bad(cmd, format!("`points` must pick 1 to {MAX_PICKS} points, rows or columns")));
+    }
+    let falloff = params.falloff.map(falloff);
+    if falloff.is_some_and(|f| f.radius > MAX_FALLOFF_RADIUS) {
+        return Err(bad(cmd, format!("`falloff.radius` must be 0 to {MAX_FALLOFF_RADIUS}")));
+    }
+    let [x, y, z] = params.offset.clone().map(|e| e.0);
+    for (k, e) in [&x, &y, &z].into_iter().enumerate() {
+        check_expr(s, e.as_str(), Kind::Length, cmd, &format!("offset[{k}]"))?;
+    }
+    // The face as model.control_net finds it, among the bodies where they are shown; its net as
+    // the body's own component models it, where the feature runs.
+    let world = s.world_state()?;
+    let model = s.model.state();
+    let (shown, index) = locate(cmd, &world, params.body.as_deref(), &params.face)?;
+    let own = in_component(cmd, &model, shown)?;
+    let at = match &params.face {
+        NetFace::Point(at) => *at,
+        NetFace::Name(name) => solidcraft_doc::naming::named_face_point(&world, Some(shown.name.as_str()), name).map_err(|why| bad(cmd, why))?,
+        NetFace::Index(k) => {
+            let name = face_name(shown, *k).filter(|n| !n.is_empty()).ok_or_else(|| bad(cmd, format!("face {k} has no name to find it by; pick it by a point")))?;
+            solidcraft_doc::naming::named_face_point(&world, Some(shown.name.as_str()), &name).map_err(|why| bad(cmd, why))?
         }
-        let to_u32 = |n: usize| u32::try_from(n).map_err(|_| bad(cmd, "the face's net is too large"));
-        NetCounts { u: to_u32(read.count[0])?, v: to_u32(read.count[1])? }
     };
+    let read = crate::kernel::nets::face_net(&own.body, index, MAX_NET_POINTS).map_err(|r| bad(cmd, format!("{r} ({})", r.code())))?;
+    if let Err(why) = &read.editable {
+        return Err(bad(cmd, format!("the face's control net cannot be edited: {why} ({})", why.code())));
+    }
+    let to_u32 = |n: usize| u32::try_from(n).map_err(|_| bad(cmd, "the face's net is too large"));
+    let net = NetCounts { u: to_u32(read.count[0])?, v: to_u32(read.count[1])? };
+    let degree = NetCounts { u: to_u32(read.degree[0])?, v: to_u32(read.degree[1])? };
+    let [ku, kv] = read.knots;
     if let Some(why) = solidcraft_doc::control_point_picks_problem(&points, net) {
         return Err(bad(cmd, why));
     }
-    let kind = FeatureKind::SurfaceMoveControlPoints { body: BodyName::from(body), face: FacePick(at), net, points, offset, falloff };
-    add_feature(s, p, kind)
+    let body = own.name.clone();
+    let kind = FeatureKind::SurfaceMoveControlPoints {
+        body: BodyName::from(body.clone()),
+        face: FacePick(at),
+        net,
+        degree,
+        knots: NetKnots { u: ku, v: kv },
+        points,
+        offset: [x, y, z],
+        falloff,
+    };
+    // The feature's own evaluation is the one edit: its report is read back from the evaluated
+    // state, and a refusal is the feature's error.
+    let mut out = add_feature(s, p, kind)?;
+    let id = out.get("feature").and_then(Value::as_u64);
+    let report = id
+        .and_then(|id| s.model.result(id).and_then(|res| res.state.control_points_report(id)).cloned())
+        .ok_or_else(|| bad(cmd, "the move made no report"))?;
+    let after = s.model.state();
+    let moved = after.body(&body).ok_or_else(|| bad(cmd, format!("no body `{body}` after the move")))?;
+    let json = |v: serde_json::Result<Value>| v.map_err(|e| EngineError::Other(e.to_string()));
+    if let Some(o) = out.as_object_mut() {
+        o.insert("body".into(), Value::String(body.clone()));
+        o.insert("face".into(), json(serde_json::to_value(report.face))?);
+        o.insert("face_name".into(), json(serde_json::to_value(face_name(moved, report.face).filter(|n| !n.is_empty())))?);
+        o.insert("moved_points".into(), json(serde_json::to_value(report.moved_points))?);
+        o.insert("largest_move_mm".into(), json(serde_json::to_value(report.largest_move))?);
+        o.insert("changed_faces".into(), json(serde_json::to_value(&report.changed_faces))?);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

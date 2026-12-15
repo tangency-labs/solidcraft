@@ -385,6 +385,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         (
             "surface_move_control_points",
             json!({"type": "surface_move_control_points", "body": "B", "face": o, "net": {"u": 4, "v": 2},
+                "degree": {"u": 3, "v": 1}, "knots": {"u": [0, 0, 0, 0, 1, 1, 1, 1], "v": [0, 0, 1, 1]},
                 "points": {"kind": "rows", "rows": [1]}, "offset": ["smcp.x", "smcp.y", "smcp.z"]}),
         ),
         (
