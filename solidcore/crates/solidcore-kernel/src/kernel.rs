@@ -901,11 +901,12 @@ impl WorkCounters {
         self.cylinder_rings.get()
     }
 
-    /// Offset mates an offset handed to the work ahead on the kept workers
+    /// Offset mates an offset lists for the work ahead on the kept workers
     /// (`work_out_mates_ahead`, #27064): each one an intersection its mate may take, so one its
-    /// mate never makes is work for nothing. Counted as handed over, whether or not the pass
-    /// then runs: it declines when no worker is spare, so a count of passes run would follow
-    /// the machine's load, not the offset. Not the fork's.
+    /// mate never makes is work for nothing. Counted as listed, before the machine decides
+    /// whether any worker takes them (none where the kernel works alone, or no worker is
+    /// spare), so the count is the offset's and the same on any machine, as every work counter
+    /// is. Not the fork's.
     #[must_use]
     pub fn mates_worked_ahead(&self) -> u64 {
         self.mates_worked_ahead.get()

@@ -1808,10 +1808,7 @@ pub(super) fn work_out_mates_ahead(
 ) -> Result<()> {
     executive.mate_ssis_ahead.clear();
     // (a thread's supports are extended and marched otherwise: left to their mates)
-    if !executive.extend_convex_edges()
-        || executive.has_thread_reach()
-        || solidcore_kernel::works_alone(kernel)
-    {
+    if !executive.extend_convex_edges() || executive.has_thread_reach() {
         return Ok(());
     }
     let tangency = executive.geometry_creator().tangency_tol_radians();
@@ -1868,7 +1865,12 @@ pub(super) fn work_out_mates_ahead(
         if mates.len() < 2 {
             return Ok(());
         }
+        // counted as listed, before the machine decides whether a worker takes them, so the
+        // count is the offset's on any machine (the work counters do not follow the load)
         kernel.work_counters.add_mates_worked_ahead(mates.len());
+        if solidcore_kernel::works_alone(kernel) {
+            return Ok(());
+        }
         let Some(made) = solidcore_kernel::work_out_beside(kernel, mates.len(), |wk, i| {
             let mate = mates.get(i)?;
             // the extensions as the mate holds them: copies of the executive's, each with
