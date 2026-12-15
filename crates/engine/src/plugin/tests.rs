@@ -6873,10 +6873,10 @@ mod exporters {
                     // Layer-table declarations remain even when no bend entities are drawn.
                     let bend_lines = |dxf: &str| {
                         let lines: Vec<_> = dxf.lines().map(str::trim).collect();
-                        let pairs: Vec<_> = lines.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+                        let (pairs, _) = lines.as_chunks::<2>();
                         let mut line = false;
                         let mut count = 0;
-                        for (code, value) in pairs {
+                        for &[code, value] in pairs {
                             if code == "0" {
                                 line = value == "LINE";
                             } else if line && code == "8" && matches!(value, "BEND_UP" | "BEND_DOWN") {
