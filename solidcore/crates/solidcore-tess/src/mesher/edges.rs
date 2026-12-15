@@ -182,20 +182,25 @@ pub(crate) fn bisect_at(
         let done = sg.depth >= MAX_DEPTH || out.len() + stack.len() >= MAX_EDGE_NODES;
         let sag = [q1, pm, q3].iter().map(|q| q.dist_to_segment(pa, pb)).fold(0.0, f64::max);
         let h = h(pa, pb);
+        // The two half chords of an arc turning θ differ by θ/2.
+        let bend = 2.0 * turn(pm - pa, pb - pm);
+        // The curve's own direction at the middle against the chord, and the sag such a turn
+        // would have on an arc across the chord.
+        let across = direction(m).map_or(0.0, |d| turn(d, pb - pa));
+        let across_sag = 0.5 * pa.dist(pb) * det::tan(0.5 * across.min(QUARTER_TURN));
+        // How far a turn breaks the facet angle: its share of the angle where it does, else 0.
+        let facet = |angle: f64, sag: f64| {
+            rules.turn.filter(|t| t.exceeds(angle, sag)).map_or(0.0, |t| if t.angle > 0.0 { angle / t.angle } else { 2.0 })
+        };
         let fine = || {
             let short = !(pa.dist(pb) > h * (1.0 + 1e-9));
-            // The two half chords of an arc turning θ differ by θ/2.
-            let bend = 2.0 * turn(pm - pa, pb - pm);
             let straight = rules.turn.is_none_or(|t| !t.exceeds(bend, sag));
             // Whatever the tolerance, no segment spans more than a quarter turn of its curve: a
             // small circle split into two half arcs would otherwise be two chords on one line,
             // a hole of no area (the 1 mm hole of a 990 mm plate at its 2 mm chord).
             let quarter = bend <= QUARTER_TURN;
-            // The curve's own direction at the middle against the chord; the sag such a turn
-            // would have on an arc across the chord decides, as for the bend, whether the
-            // facet angle applies.
-            let across = direction(m).map_or(0.0, |d| turn(d, pb - pa));
-            let across_sag = 0.5 * pa.dist(pb) * det::tan(0.5 * across.min(QUARTER_TURN));
+            // The chord follows the curve's direction; the sag decides, as for the bend, whether
+            // the facet angle applies.
             let follows = across <= 0.5 * QUARTER_TURN && rules.turn.is_none_or(|t| !t.exceeds(across, across_sag));
             short && straight && quarter && follows && sag <= tol
         };
@@ -208,8 +213,13 @@ pub(crate) fn bisect_at(
             if !ok {
                 // A bound stopped a chord that still wants splitting: named, with by how much.
                 let cap = if sg.depth >= MAX_DEPTH { crate::EdgeCap::Depth } else { crate::EdgeCap::Nodes };
-                let bend = 2.0 * turn(pm - pa, pb - pm);
-                let over = (sag / tol).max(if h > 0.0 { pa.dist(pb) / h } else { 0.0 }).max(bend / QUARTER_TURN);
+                // every rule `fine` applies, each above 1 where it is broken
+                let over = (sag / tol)
+                    .max(if h > 0.0 { pa.dist(pb) / h } else { 0.0 })
+                    .max(bend / QUARTER_TURN)
+                    .max(across / (0.5 * QUARTER_TURN))
+                    .max(facet(bend, sag))
+                    .max(facet(across, across_sag));
                 capped = Some(match capped {
                     Some((c, _, x)) => (if c == cap { c } else { crate::EdgeCap::Nodes }, 0.0, x.max(over)),
                     None => (cap, 0.0, over),
