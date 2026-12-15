@@ -1406,8 +1406,8 @@ mod tests {
             let want: Vec<[f64; 3]> = corners
                 .iter()
                 .map(|c| {
-                    let v = vertices.iter().copied().min_by(|a, b| a.dist(place(*c)).total_cmp(&b.dist(place(*c)))).unwrap();
-                    assert!(v.dist(place(*c)) < 1e-9, "{what}: the vertex at {c:?} is at {v:?}");
+                    let v = vertices.iter().copied().min_by(|a, b| a.distance(place(*c)).total_cmp(&b.distance(place(*c)))).unwrap();
+                    assert!(v.distance(place(*c)) < 1e-9, "{what}: the vertex at {c:?} is at {v:?}");
                     [v.x, v.y, v.z]
                 })
                 .collect();
