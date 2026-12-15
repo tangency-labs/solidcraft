@@ -178,7 +178,8 @@ struct Welded {
 /// copies of a vertex either side of a cell boundary still meet.
 fn weld(positions: &[Vec3], eps: f64, progress: &Stage) -> Result<Welded, Refused> {
     let mut first: HashMap<[i64; 3], (Vec3, u32)> = HashMap::with_capacity(positions.len());
-    let mut cells = Vec::new();
+    // Each welded point's rounding cell.
+    let mut found = Vec::new();
     let mut keys = Vec::with_capacity(positions.len());
     for (i, p) in positions.iter().enumerate() {
         if i.is_multiple_of(1 << 16) {
@@ -197,15 +198,15 @@ fn weld(positions: &[Vec3], eps: f64, progress: &Stage) -> Result<Welded, Refuse
         let point = match near.and_then(|cell| first.get(&cell)) {
             Some((_, point)) => *point,
             None => {
-                let point = u32::try_from(cells.len()).map_err(|_| Refused::Invalid("too many export positions"))?;
+                let point = u32::try_from(found.len()).map_err(|_| Refused::Invalid("too many export positions"))?;
                 first.insert(own, (*p, point));
-                cells.push(own);
+                found.push(own);
                 point
             }
         };
         keys.push(point);
     }
-    Ok(Welded { cells, points: keys })
+    Ok(Welded { cells: found, points: keys })
 }
 
 /// A placed triangle in the view.
