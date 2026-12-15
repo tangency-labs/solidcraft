@@ -219,6 +219,10 @@ mod tests {
         }
     }
 
+    #[allow(
+        clippy::ref_option,
+        reason = "the classifier's signature: `Fn(&E)` with `E` the refusal, here `Option<f64>`"
+    )]
     fn too_long(e: &Option<f64>) -> Refused {
         Refused::TooLong { largest: *e }
     }
