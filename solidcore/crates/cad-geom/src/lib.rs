@@ -18,6 +18,7 @@ pub mod arc_fit;
 pub mod bezier;
 pub mod blend_groups;
 pub mod box2;
+pub mod buffer;
 pub mod cage_symmetry;
 pub mod chain;
 pub mod chord_step;

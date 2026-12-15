@@ -62,6 +62,44 @@ pub const MAX_TOLERANCE: f64 = 1.0;
 /// The tolerance the planar extrusion closes and splits its loops with (mm).
 pub const EXTRUDE_TOLERANCE: f64 = 1e-7;
 
+/// Circular buffer of a line-and-arc path, with round ends and joins. The exact elementary
+/// pieces come from the shared planar maths and are joined by the planar boolean.
+pub fn buffer_planar_path(segments: &[Seg2], radius: f64) -> Result<Vec<Region2>> {
+    if segments.len() > kp::MAX_SEGMENTS || !radius.is_finite() || radius <= 0.0 {
+        return Err(Error::Argument);
+    }
+    let mut pieces = Vec::new();
+    for segment in segments {
+        pieces.extend(cad_geom::buffer::segment(segment, radius).map_err(|_| Error::Argument)?);
+    }
+    let Some((first, rest)) = pieces.split_first() else { return Ok(Vec::new()) };
+    planar_regions_boolean(std::slice::from_ref(first), rest, BooleanOp::Union, EXTRUDE_TOLERANCE)
+}
+
+/// Round offset of planar regions bounded by lines and circular arcs. Positive distances add
+/// the boundary's circular buffer; negative distances remove it, including around holes.
+/// A region that vanishes under an inward offset returns no material.
+pub fn offset_planar_regions(regions: &[Region2], distance: f64) -> Result<Vec<Region2>> {
+    if !distance.is_finite() {
+        return Err(Error::Argument);
+    }
+    if distance == 0.0 {
+        return Ok(regions.to_vec());
+    }
+    let Some((first, rest)) = regions.split_first() else { return Ok(Vec::new()) };
+    let regions = planar_regions_boolean(std::slice::from_ref(first), rest, BooleanOp::Union, EXTRUDE_TOLERANCE)?;
+    let mut segments = Vec::new();
+    for segment in regions.iter().flat_map(|region| region.loops()).flat_map(|loop_| &loop_.segs) {
+        if segments.len() >= kp::MAX_SEGMENTS {
+            return Err(Error::Argument);
+        }
+        segments.push(*segment);
+    }
+    let boundary = buffer_planar_path(&segments, distance.abs())?;
+    let operation = if distance > 0.0 { BooleanOp::Union } else { BooleanOp::Subtract };
+    planar_regions_boolean(&regions, &boundary, operation, EXTRUDE_TOLERANCE)
+}
+
 /// A call's own refusal, else its value, as a kernel call answers inside [`run`].
 struct Out<T>(std::result::Result<T, Error>);
 

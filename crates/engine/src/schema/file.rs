@@ -1348,7 +1348,7 @@ fn linked_bodies_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// The names of the KiCad board options `doc.open` takes (for a `.kicad_pcb` or `.kicad_pro`
 /// file), in the order [`kicad_open_properties`] lists them.
-pub const KICAD_OPEN_OPTIONS: &[&str] = &["thickness", "components", "copper", "silkscreen", "holes", "color", "representation"];
+pub const KICAD_OPEN_OPTIONS: &[&str] = &["thickness", "components", "copper", "silkscreen", "holes", "color", "representation", "solder_mask"];
 
 /// The KiCad board options of `doc.open` as JSON Schema properties. `OpenParams` publishes these
 /// and the MCP `open` tool lists the same ones, so the two cannot name or describe them apart.
@@ -1359,6 +1359,11 @@ pub fn kicad_open_properties() -> Map<String, Value> {
         "copper": {
             "anyOf": [{"type": "string", "enum": ["none", "overlay", "mesh"]}, {"type": "boolean"}],
             "description": "KiCad board only: overlay (default: flat copper just above the board), none (leave the traces out) or mesh (modelled with thickness; true also means mesh, false none). Pads are included whenever copper is enabled",
+        },
+        "solder_mask": {
+            "type": "string",
+            "enum": ["none", "mesh"],
+            "description": "KiCad board only: none (default) or mesh (front and back solder mask with pad, via and graphic openings)",
         },
         "silkscreen": {"type": "boolean", "description": "KiCad board only: the silkscreen shapes and text (default true)"},
         "holes": {
@@ -1392,6 +1397,9 @@ fn kicad_components_schema(_: &mut SchemaGenerator) -> Schema {
 }
 fn kicad_copper_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("copper")
+}
+fn kicad_solder_mask_schema(_: &mut SchemaGenerator) -> Schema {
+    kicad_option_schema("solder_mask")
 }
 fn kicad_silkscreen_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("silkscreen")
@@ -1533,6 +1541,10 @@ pub struct OpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_copper_schema")]
     pub copper: Option<Value>,
+    /// For a KiCad board only: `none` (default) or `mesh`, front and back solder mask with openings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "kicad_solder_mask_schema")]
+    pub solder_mask: Option<String>,
     /// For a KiCad board only (ignored for other files): the silkscreen. Default: true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_silkscreen_schema")]

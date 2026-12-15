@@ -19,6 +19,28 @@ const MAX_PLANAR_SEGMENTS: usize = 8192;
 /// arcs only (sheet metal's flat patterns, mm). The booleans here keep free-form curves exact.
 pub const PLANAR_FIT_TOL: f64 = 1e-3;
 
+/// Exact round offset of planar line-and-arc regions; positive grows material, negative shrinks
+/// it. Holes offset with the material. An inward offset may remove a region completely.
+pub fn offset_planar_regions(regions: &[Region2], distance: f64) -> Result<Vec<Region2>> {
+    crate::guard("planar round offset", || {
+        solidcore_ops::prism::offset_planar_regions(regions, distance).map_err(|error| match error {
+            solidcore_ops::Error::Argument => KernelError::Invalid("planar round offset needs a finite distance and a bounded line-and-arc profile".into()),
+            error => planar_error(error),
+        })
+    })
+}
+
+/// The closed region within `radius` of a planar path of lines and circular arcs, including
+/// round ends and joins, from solidcore's exact circular buffer and planar boolean.
+pub fn buffer_planar_path(segments: &[Seg2], radius: f64) -> Result<Vec<Region2>> {
+    crate::guard("planar path buffer", || {
+        solidcore_ops::prism::buffer_planar_path(segments, radius).map_err(|error| match error {
+            solidcore_ops::Error::Argument => KernelError::Invalid("planar path buffer needs a positive finite radius and a bounded line-and-arc path".into()),
+            error => planar_error(error),
+        })
+    })
+}
+
 /// Boolean of planar regions bounded by straight lines, circular arcs and free-form segments,
 /// exact: every boundary of the result is a piece of a boundary of `a` or `b`, cut where it
 /// crosses the other. Disjoint results and retained islands are returned as separate regions, in

@@ -1005,6 +1005,16 @@ pub fn planar_regions_boolean_with_history(_a: &[Region2], _b: &[Region2], _op: 
     refused("planar regions boolean with history")
 }
 
+/// Round offset of planar regions. Always refused in the stub build.
+pub fn offset_planar_regions(_regions: &[Region2], _distance: f64) -> Result<Vec<Region2>> {
+    refused("planar round offset")
+}
+
+/// Circular buffer of a planar path. Always refused in the stub build.
+pub fn buffer_planar_path(_segments: &[Seg2], _radius: f64) -> Result<Vec<Region2>> {
+    refused("planar path buffer")
+}
+
 /// A split tool of 3D curves (`wires`, each its segments end to end) for the faces `faces` of
 /// `body`: each swept along `along`, or with none along the mean normal of the faces at the curve
 /// (at each of its sample points the normal at the nearest point of the nearest face,
