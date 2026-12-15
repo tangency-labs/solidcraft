@@ -2490,11 +2490,13 @@ fn a_face_point_clear_of_edges_keeps_the_margin_from_the_exact_edges() {
         "{q:?}"
     );
 
-    // Past the corner (40, 30): clear of both edges there, on the face.
+    // Past the corner (40, 30): clear of both edges there, on the face, at the corner of the
+    // clear region (39, 29) to within the search's eighth of `reach` along each of its two
+    // stretches (each way in is found to within an eighth, the last stretch narrowed to one).
     let q = clear(top, [45.0, 35.0, 0.5]);
     assert!(q[0] <= 40.0 - reach && q[1] <= 30.0 - reach, "{q:?}");
     assert!(
-        q[0] >= reach && q[1] >= reach && (q[2] - 0.5).abs() < 1e-9,
+        (q[0] - 39.0).hypot(q[1] - 29.0) <= reach / 4.0 && (q[2] - 0.5).abs() < 1e-9,
         "{q:?}"
     );
 
@@ -2525,4 +2527,45 @@ fn a_face_point_clear_of_edges_keeps_the_margin_from_the_exact_edges() {
         Err(Error::Argument)
     );
     assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+}
+
+/// `Body::face_point_clear_of_edges` on the wall of a cylinder (radius 5, height 10, its seam
+/// at +x): the seam runs between two sides of the wall itself, so a pick on it is clear and
+/// stays, and a pick near the top rim on the seam comes back `reach` below the rim, still on the
+/// seam line. Picks every 1/64 turn round the wall's middle stay where they are.
+#[test]
+fn a_face_point_clear_of_edges_keeps_no_margin_from_a_seam() {
+    all_fixes();
+    let c = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    assert_eq!(c.counts().unwrap(), [3, 3, 2]);
+    let order = c.own_order();
+    let wall = (0..3)
+        .find(|&f| {
+            c.point_on_face(&order, f, [0.0, 5.0, 5.0], 1e-9)
+                .unwrap()
+                .is_some()
+        })
+        .unwrap();
+    let reach = 1.0;
+    let clear = |near: [f64; 3]| {
+        c.face_point_clear_of_edges(&order, wall, near, reach)
+            .unwrap()
+            .unwrap()
+    };
+    for k in 0..64 {
+        let (s, co) = (f64::from(k) * std::f64::consts::TAU / 64.0).sin_cos();
+        let near = [5.0 * co, 5.0 * s, 5.0];
+        let q = clear(near);
+        assert!(
+            q.iter().zip(near).all(|(a, b)| (a - b).abs() < 1e-9),
+            "{k}: {q:?}"
+        );
+    }
+    let q = clear([5.0, 0.0, 9.5]);
+    assert!(
+        (10.0 - reach - reach / 8.0..=10.0 - reach).contains(&q[2]),
+        "{q:?}"
+    );
+    assert!((q[0] - 5.0).abs() < 1e-6 && q[1].abs() < 1e-6, "{q:?}");
+    assert_eq!(c.counts().unwrap(), [3, 3, 2]);
 }

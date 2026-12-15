@@ -1252,22 +1252,27 @@ pub fn closest_to_members(
 /// clear of the edges by the margin and no more than this share past it along that stretch.
 const CLEAR_POINT_SHARE: f64 = 0.125;
 
-/// The point of face `face` of B-rep `brep` (known as `id`) nearest `near` that keeps clear of
-/// the face's edges, so a pick there finds the face alone (not upstream). Clear means at least a
-/// margin from every edge of the face except its seams (which run between two sides of the face
-/// itself): `reach`, or on a face narrower than that, half the clearance of the roomiest of the
-/// face's interior samples ([`face::interior_line_samples`], the middle of each interior interval
-/// of the face's constant-V and constant-U lines), so a narrow face still has room. All on the
-/// exact surface, trims and edges ([`closest_to_members`]), never a tessellation.
+/// A point of face `face` of B-rep `brep` (known as `id`) near `near` that keeps clear of the
+/// face's edges, so a pick there finds the face alone (not upstream): the nearest such point past
+/// a straight or smoothly curved edge or a corner where two edges meet square, a clear point
+/// toward the face's inside past other corners. Clear means at least a margin from every edge of
+/// the face except its seams (which run between two sides of the face itself): `reach`, capped at
+/// half the clearance of the roomiest of the face's interior samples
+/// ([`face::interior_line_samples`], the middle of each interior interval of the face's
+/// constant-V and constant-U lines), so a face narrower than twice `reach` still has room. All on
+/// the exact surface, trims and edges ([`closest_to_members`]), never a tessellation. A sample
+/// whose clearance has no answer is left out.
 ///
 /// The face's point nearest `near` when that is clear; else, from it toward the nearest clear
 /// sample, each step dropped back onto the face, the stretch is halved until it is no longer than
 /// [`CLEAR_POINT_SHARE`] of the margin, which gives a clear point `c`. The way from `c`'s nearest
 /// edge point to `c` runs into the face square to that edge; the same search from the face's
 /// point nearest `near` toward twice that way in from it gives the point the margin in from the
-/// edge straight across from the pick (a straight or smoothly curved edge), and when that far
-/// point is not clear (a corner between edges) `c` is the answer. `None` when no point of the
-/// face is clear of its edges.
+/// edge straight across from the pick (a straight or smoothly curved edge). When that far point
+/// is not clear (a corner between edges), the clear point on the way from it to `c` gives the
+/// second edge's way in, and the search runs toward both ways in from the pick; when that point
+/// is not clear either, `c` is the answer. `None` when no point of the face is clear of its
+/// edges.
 ///
 /// # Errors
 ///
@@ -1311,8 +1316,14 @@ pub fn face_point_clear_of_edges(
     }
     let mut samples = Vec::new();
     let mut room = at_start;
+    // A sample whose clearance has no answer is left out, so one awkward point of the face does
+    // not cost the whole answer; a stop or an unported path still ends the query.
     for s in face::interior_line_samples(k, brep, face_id, 0.5)? {
-        let (c, _) = clearance(k, brep, s)?;
+        let c = match clearance(k, brep, s) {
+            Ok((c, _)) => c,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => continue,
+        };
         room = room.max(c);
         samples.push((s, c));
     }
@@ -1353,9 +1364,19 @@ pub fn face_point_clear_of_edges(
     // point twice that far in from `start` is clear past a straight or smoothly curved edge, and
     // the stretch to it crosses the margin straight across from the pick.
     let (_, foot) = clearance(k, brep, clear)?;
-    let across = on_face(k, brep, start + (clear - foot) * 2.0)?;
+    let inward = (clear - foot) * 2.0;
+    let across = on_face(k, brep, start + inward)?;
     if clearance(k, brep, across)?.0 >= margin {
         return narrow(k, brep, start, across).map(Some);
+    }
+    // A corner: the point straight across lies too near a second edge. The clear point on the
+    // way from it to `clear` gives that edge's way in the same way; both ways in from `start`
+    // reach past the corner, and the stretch to there crosses the margin nearest the pick.
+    let beside = narrow(k, brep, across, clear)?;
+    let (_, foot) = clearance(k, brep, beside)?;
+    let corner = on_face(k, brep, start + inward + (beside - foot) * 2.0)?;
+    if clearance(k, brep, corner)?.0 >= margin {
+        return narrow(k, brep, start, corner).map(Some);
     }
     Ok(Some(clear))
 }
