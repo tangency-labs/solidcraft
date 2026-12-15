@@ -1,8 +1,9 @@
 //! Handing the port and the token over (docs/docking-protocol.md, "Transport › Web"): the only
 //! messages that go through `window.postMessage`. The guest page, once it listens, asks its parent
-//! with a [`Ready`]; the host answers the first `Ready` from the guest's window at the guest's
-//! origin with `{ craftDock: 2, token }` and one port of a fresh `MessageChannel`, posted to that
-//! exact origin. Everything after goes over the port ([`crate::transport::web`]).
+//! with a [`Ready`]; the host answers a `Ready` from the guest's window at the guest's origin (as
+//! many as it docks that `iframe`) with `{ craftDock: 2, token }` and one port of a fresh
+//! `MessageChannel`, posted to that exact origin. Everything after goes over the port
+//! ([`crate::transport::web`]).
 
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::JsValue;
@@ -69,15 +70,15 @@ pub struct HostBootstrap {
 }
 
 impl HostBootstrap {
-    /// Answer the first [`Ready`] from `guest_window` at `guest` with a fresh token and channel,
-    /// the far port posted to `guest` only, and give this side's transport halves and the token to
-    /// `docked`. A later ask (the guest's page loaded again, or another page navigated into the
-    /// frame) gets nothing: the port and token went once, and the session sees the old page go.
-    pub fn listen(guest_window: Window, guest: Origin, docked: impl FnOnce(Halves, Token) + 'static) -> Result<HostBootstrap> {
+    /// Answer the first `asks` [`Ready`]s from `guest_window` at `guest`, each with a fresh token
+    /// and channel, the far port posted to `guest` only, giving this side's transport halves and
+    /// the token to `docked`. A page asks once each time it loads, so an ask after the first is
+    /// the page loaded again; one past `asks` gets nothing.
+    pub fn listen(guest_window: Window, guest: Origin, asks: usize, mut docked: impl FnMut(Halves, Token) + 'static) -> Result<HostBootstrap> {
         let window = web_sys::window().ok_or_else(|| Error("no window".to_owned()))?;
-        let mut docked = Some(docked);
+        let mut left = asks;
         let listener = Listener::add(&window, move |event: MessageEvent| {
-            if docked.is_none() {
+            if left == 0 {
                 return;
             }
             let from_frame = event.source().is_some_and(|source| js_sys::Object::is(&source, &guest_window));
@@ -86,9 +87,8 @@ impl HostBootstrap {
             }
             match offer(&guest_window, &guest) {
                 Ok((halves, token)) => {
-                    if let Some(docked) = docked.take() {
-                        docked(halves, token);
-                    }
+                    left -= 1;
+                    docked(halves, token);
                 }
                 Err(e) => log::warn!("dock: could not hand the port to {guest}: {e}"),
             }

@@ -11,7 +11,7 @@ use wasm_bindgen::JsCast as _;
 use wasm_bindgen::closure::Closure;
 use web_time::Instant;
 
-use crate::envelope::Envelope;
+use crate::envelope::{Envelope, Expired};
 use crate::session::web::{RENEW_ANSWER_WITHIN, Token};
 use crate::session::{Hello, Inbound, Message, Peer, Welcome};
 use crate::transport::web::{Receiver, Sender};
@@ -29,6 +29,8 @@ pub enum Event<R, N, K> {
     Welcome(Welcome),
     /// What the peer hands on.
     Inbound(Inbound<R, N, K, Infallible>),
+    /// A request this side sent went unanswered past its timeout.
+    Expired(Expired<K>),
 }
 
 /// What the page's side does with what its session hands on, given the peer to answer through.
@@ -65,7 +67,7 @@ pub struct PageSession<R, N, K> {
     running: Rc<RefCell<Running<R, N, K>>>,
 }
 
-impl<R: Message + 'static, N: Message + 'static, K: 'static> PageSession<R, N, K> {
+impl<R: Message + 'static, N: Message + 'static, K: Clone + 'static> PageSession<R, N, K> {
     /// The host's side: run `peer` (waiting for the guest's hello) over `rx`. Everything the peer
     /// hands on goes to `on`, with the peer to answer through.
     pub fn host(peer: Peer<Sender, K>, rx: Receiver, on: impl FnMut(&mut Peer<Sender, K>, Event<R, N, K>) + 'static) -> Result<Self> {
@@ -130,7 +132,7 @@ impl<R, N, K> Drop for PageSession<R, N, K> {
 }
 
 /// A message from the port: the answer to the guest's hello, or one for the running peer.
-fn arrived<R: Message + 'static, N: Message + 'static, K: 'static>(
+fn arrived<R: Message + 'static, N: Message + 'static, K: Clone + 'static>(
     running: &Rc<RefCell<Running<R, N, K>>>,
     received: Received<Envelope, Infallible>,
 ) {
@@ -162,13 +164,17 @@ fn arrived<R: Message + 'static, N: Message + 'static, K: 'static>(
 }
 
 /// The peer's beat, or the guest's hello's deadline; then the next one set.
-fn beat<R: Message + 'static, N: Message + 'static, K: 'static>(running: &Rc<RefCell<Running<R, N, K>>>) {
+fn beat<R: Message + 'static, N: Message + 'static, K: Clone + 'static>(running: &Rc<RefCell<Running<R, N, K>>>) {
     {
         let Ok(mut guard) = running.try_borrow_mut() else { return };
         let Running { stage, on, failed, .. } = &mut *guard;
         match stage {
             Stage::Running(peer) => {
-                if let Some(inbound) = peer.beat(Instant::now()) {
+                let now = Instant::now();
+                for expired in peer.expire(now) {
+                    on(peer, Event::Expired(expired));
+                }
+                if let Some(inbound) = peer.beat(now) {
                     on(peer, Event::Inbound(inbound));
                 }
             }
@@ -186,7 +192,7 @@ fn beat<R: Message + 'static, N: Message + 'static, K: 'static>(running: &Rc<Ref
 
 /// Set the timer for the peer's next beat, or the guest's hello's deadline, replacing the one set
 /// before; none once the session is over.
-fn arm<R: Message + 'static, N: Message + 'static, K: 'static>(running: &Rc<RefCell<Running<R, N, K>>>) {
+fn arm<R: Message + 'static, N: Message + 'static, K: Clone + 'static>(running: &Rc<RefCell<Running<R, N, K>>>) {
     let Some(window) = web_sys::window() else { return };
     let Ok(mut guard) = running.try_borrow_mut() else { return };
     if let Some((id, _)) = guard.timer.take() {

@@ -318,6 +318,12 @@ impl<K> Outgoing<K> {
         !std::mem::replace(&mut open.cancelled, true)
     }
 
+    /// The earliest moment [`Outgoing::expired`] has something to settle: a request's deadline or
+    /// a cancelled request's grace.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.open.values().filter(|open| !open.settled).flat_map(|open| [open.deadline, open.grace]).flatten().map(|(at, _)| at).min()
+    }
+
     /// The requests whose deadline has passed at `now`, each with its `Timeout` failure, and those
     /// cancelled whose grace has passed, each as cancelled. Each stays open, cancelled and settled:
     /// the other side still answers it once, and that answer goes to nobody.

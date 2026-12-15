@@ -59,15 +59,34 @@ pub struct State {
 /// own page in an `iframe` of this page, offered the docking's port when it asks
 /// (docs/docking-protocol.md, "Transport › Web", "Web: the iframe").
 pub trait WebDock {
-    /// Load the other app's page, hidden, ready to hand it the port. Nothing when it is loaded.
+    /// Load the other app's page, hidden, ready to hand it the port. Nothing while it is loaded.
     fn open(&self) -> Result<(), String>;
-    /// Whether its page is loaded.
-    fn is_open(&self) -> bool;
+    /// Where the other app's page is.
+    fn state(&self) -> WebDockState;
+    /// Act on what the other app's session said since the last call (it ended, it closed). Called
+    /// every frame, shown or not; the session wakes the window when it says something.
+    fn update(&self);
     /// Place it over a rectangle of this page, in CSS pixels (`[x, y, width, height]`); `scale` is
     /// the device pixels in a CSS pixel and `dark` the host's theme, for the session's welcome.
     fn place(&self, rect: [f32; 4], scale: f32, dark: bool);
+    /// This page's own overlays over the page (menus, dialogs, tooltips), in CSS pixels: the page
+    /// is clipped around them so they show; under a modal dialog it takes no pointer.
+    fn cover(&self, overlays: &[[f32; 4]], modal: bool);
     /// Show or hide it; hidden, its page runs on.
     fn show(&self, shown: bool);
+    /// Ask the other app to end (it keeps its work), then remove its page.
+    fn close(&self);
+}
+
+/// Where the other app's page is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebDockState {
+    /// No page, or it is being closed.
+    Closed,
+    /// Loaded, docked or about to be.
+    Open,
+    /// It left (its session ended and docking it again failed), and why.
+    Left(String),
 }
 
 /// Whether the FieldCraft workspace is the one shown.
@@ -183,7 +202,12 @@ pub(crate) fn frame(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     desktop::frame(app, ctx);
     #[cfg(target_arch = "wasm32")]
-    let _ = (app, ctx);
+    {
+        let _ = ctx;
+        if let Some(dock) = &app.services.web_dock {
+            dock.update();
+        }
+    }
 }
 
 /// The workspace's ribbon, beside the switcher: FieldCraft's own, which SolidCraft places there.
@@ -1105,16 +1129,24 @@ mod desktop {
 mod web {
     use serde_json::{Value, json};
 
+    use super::WebDockState;
     use crate::SolveApp;
 
     #[derive(Default)]
     pub(super) struct State {
         /// Whether the workspace is the one shown (the page runs on, hidden, when it is not).
         shown: bool,
+        /// The overlays and the modal flag last given to the page, so it is clipped only on a
+        /// change.
+        covered: (Vec<[f32; 4]>, bool),
+    }
+
+    fn state(app: &SolveApp) -> WebDockState {
+        app.services.web_dock.as_ref().map_or(WebDockState::Closed, |dock| dock.state())
     }
 
     pub(super) fn active(app: &SolveApp) -> bool {
-        app.dock_workspace.web.shown && app.services.web_dock.as_ref().is_some_and(|dock| dock.is_open())
+        app.dock_workspace.web.shown && state(app) != WebDockState::Closed
     }
 
     pub(super) fn enter(app: &mut SolveApp) -> Result<(), String> {
@@ -1140,21 +1172,28 @@ mod web {
                 app.dock_workspace.web.shown = true;
                 Ok(v)
             }
-            // Ending the page without `session.close` would lose the app's unsaved work.
-            other => Err(format!("{other}: the browser has no docking session to end or run commands in")),
+            "app.dock.close" => {
+                dock.close();
+                app.dock_workspace.web.shown = false;
+                Ok(v)
+            }
+            other => Err(format!("{other}: not in the browser")),
         }
     }
 
     /// The page goes over the part of the viewport SolidCraft's cards, panels and bars leave
-    /// uncovered: they are drawn in SolidCraft's canvas, under the `iframe`, so nothing of
-    /// SolidCraft's can lie over it. Menus and dialogs are left out, so opening one does not resize
-    /// the page; where one meets the page, the page covers it.
+    /// uncovered: they are drawn in SolidCraft's canvas, under the `iframe`. SolidCraft's menus,
+    /// dialogs and tooltips over the page are cut out of it, so they show.
     pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
         app.viewport.rect = Some(rect);
         let free = crate::viewport_layout::free_rect(rect, &crate::shell::persistent_rects(app));
         let t = solidcraft_theme::Tokens::get();
         solidcraft_viewport_egui::paint_background(ui.painter(), rect, t.viewport_top, t.viewport_middle, t.viewport_bottom);
+        if let WebDockState::Left(reason) = state(app) {
+            left(app, ui, rect, &reason);
+            return;
+        }
         let Some(dock) = &app.services.web_dock else { return };
         if !free.is_positive() {
             // The cards cover the whole viewport: nothing of the page would show.
@@ -1165,7 +1204,50 @@ mod web {
         // as the native scale.
         let css = ui.ctx().zoom_factor();
         let device = ui.ctx().pixels_per_point() / css;
-        dock.place([free.left() * css, free.top() * css, free.width() * css, free.height() * css], device, ui.visuals().dark_mode);
+        let page = |r: egui::Rect| [r.left() * css, r.top() * css, r.width() * css, r.height() * css];
+        dock.place(page(free), device, ui.visuals().dark_mode);
+        let (overlays, modal) = overlays(ui.ctx(), free);
+        let covered = (overlays.iter().copied().map(page).collect::<Vec<_>>(), modal);
+        if covered != app.dock_workspace.web.covered {
+            dock.cover(&covered.0, covered.1);
+            app.dock_workspace.web.covered = covered;
+        }
         dock.show(true);
+    }
+
+    /// SolidCraft's areas drawn above the view that meet `over` (popups, menus, tooltips, windows,
+    /// the pop-out ribbon), from the last frame, in a stable order; and whether a modal is open.
+    fn overlays(ctx: &egui::Context, over: egui::Rect) -> (Vec<egui::Rect>, bool) {
+        ctx.memory(|memory| {
+            let mut rects: Vec<egui::Rect> = memory
+                .areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|layer| layer.order > egui::Order::Background)
+                .filter_map(|layer| memory.area_rect(layer.id))
+                .filter(|r| r.is_positive() && r.intersects(over))
+                .collect();
+            rects.sort_by(|a, b| {
+                (a.min.x, a.min.y, a.max.x, a.max.y).partial_cmp(&(b.min.x, b.min.y, b.max.x, b.max.y)).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            rects.dedup();
+            (rects, memory.top_modal_layer().is_some())
+        })
+    }
+
+    /// The other app left: say why and offer to open it again.
+    fn left(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, reason: &str) {
+        let label = super::LABEL;
+        let mut again = false;
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("dock-workspace-left").max_rect(rect));
+        child.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() / 3.0);
+            ui.label(tr!("ui.dock_stopped", app = label, reason = reason));
+            ui.add_space(8.0);
+            again = crate::ui_kit::button(ui, tr!("ui.dock_restart", app = label), crate::ui_kit::Button::Primary).clicked();
+        });
+        if again && let Err(error) = app.run("app.dock.open", json!({})) {
+            app.set_status(error, true);
+        }
     }
 }

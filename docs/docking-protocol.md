@@ -12,6 +12,7 @@ The document's own changes, newest first; each commit is on SolidCraft's `dock` 
 
 | Date | Commit | Change |
 |---|---|---|
+| 2026-12-15 | | Web: the host clips the `iframe` around its own overlays and takes its pointer under a modal; a reloaded guest page is docked again once, then shown as left; `session.close` on the web; the token is the gate where `frame-ancestors` cannot be sent; the clipboard always allowed |
 | 2026-12-14 | | Web, as measured: the guest asks for its bootstrap (`Ready`), the host answers once; the `iframe`'s clipboard is allowed at its creation; `frame-ancestors` needs a header GitHub Pages cannot send; an `iframe` over a canvas-drawn host takes only the part its controls leave free |
 | 2026-12-14 | | `commands` version 2 built: catalogues both ways (`commands.list`, `commands.changed`), runs both ways, long commands with `core.progress` and `core.cancel`; `commands.unknown`, `commands.disabled`, `commands.failed` |
 | 2026-12-14 | | `clipboard` built (paste into the guest, its copies to the host); `session.presentation` and `session.ended`; `layer3d` version 1 has no depth texture, version 2 adds it; `look.refused`, `look.replaced` |
@@ -158,12 +159,12 @@ The host page shows the guest page in an `iframe` and gives it one port of a `Me
    browser drops the ones that are not its parent's). A wasm page listens long after its `iframe`
    fires `load` (FieldCraft: `load` at 0.3 s, the app running at 12.6 s), so a bootstrap posted at
    `load` would be lost.
-3. The host answers the first ask whose `event.source` is the `iframe`'s window and whose
+3. The host answers an ask whose `event.source` is the `iframe`'s window and whose
    `event.origin` is the guest's with one bootstrap and a fresh random token of 32 bytes:
    `iframe.contentWindow.postMessage({ craftDock: 2, token }, guestOrigin, [port2])`, the exact
-   guest origin as the target, never `"*"`, so no other page receives the token or the port. A
-   later ask (the page loaded again) gets nothing; the session sees the old page go
-   ([Liveness](#liveness)).
+   guest origin as the target, never `"*"`, so no other page receives the token or the port. It
+   answers the first ask and one more, the page loaded again ([Web token](#web-token)); any ask
+   after that gets nothing.
 4. The guest accepts a bootstrap only when `event.source === window.parent` and `event.origin` is
    one of the host origins it is configured to accept, with exactly one port beside it, and takes
    the port. It ignores every other message posted to its window.
@@ -177,12 +178,14 @@ The host page shows the guest page in an `iframe` and gives it one port of a `Me
 - The guest page is served with `Content-Security-Policy: frame-ancestors <host origins>`, so no
   other site can frame it. It must be a header: browsers ignore `frame-ancestors` in a `<meta>`
   tag, and GitHub Pages, where both apps' web builds are served today, sends no headers of a
-  site's choosing, so a guest served there can be framed by any site (the bootstrap still goes
-  only to an accepted host).
+  site's choosing, so a guest served there can be framed by any site. There the token check is
+  the gate: the bootstrap goes only to an accepted host, and a host takes only the hello that
+  carries its token.
 - The host's `iframe` carries `sandbox="allow-scripts allow-same-origin allow-downloads"` and
   `allow="clipboard-read; clipboard-write"`. The browser reads an `iframe`'s permissions policy
   when its page loads, before any session, so the host gives the clipboard to every guest it docks
   (it chose the guest's origin), and the guest's page uses it itself ([Clipboard](#clipboard)).
+  The clipboard is always allowed: the `iframe` cannot wait for the features to be agreed.
 
 ## Envelope
 
@@ -295,8 +298,9 @@ parts the host places, the look, the design), in that feature's own messages.
 ### Web token
 
 On the web the session has a secret: the token the host made for this `iframe`. It is what lets a
-guest page prove it is the one the host framed when it says hello again (after a reload, or from
-an undocked window), and the only thing a page that was given a port by mistake would lack.
+guest page prove it is the one the host framed when it says hello (and, undocked, when it says
+hello again from another window), and the only thing a page that was given a port by mistake
+would lack.
 
 ```
 host  request  session.renew  { token: String }      → {}
@@ -304,7 +308,12 @@ host  request  session.renew  { token: String }      → {}
 
 - The host sends a fresh token every 5 minutes. The guest answers once it holds it, and the old
   token stops being accepted at that answer. A guest that misses the renewal keeps its session,
-  since the port stays theirs; it only cannot resume with the old token.
+  since the port stays theirs.
+- A guest page that loads again (a reload, a crash of its page) loses its port and its token:
+  its session ends. The host docks it again once, by itself: the fresh page asks, and gets a
+  fresh bootstrap and token (when the old session ends first, the host loads the page again
+  itself). If that docking fails or its session ends too, the host removes the `iframe` and shows
+  that the guest left, offering to open it again.
 - A token is 32 random bytes from `crypto.getRandomValues`, written as 64 lowercase hex digits. The
   host accepts the token in force and, while a renewal waits for its answer, the fresh one; a
   renewal unanswered for as long as liveness waits for a quiet peer (20 seconds) fails, and the
@@ -336,7 +345,9 @@ either note     session.error    { message: String }
 
 - `session.close` asks the guest to end. It keeps unsaved changes for recovery, the way its own
   forced quit does, answers, and exits (on the web its page stops drawing; the host removes the
-  `iframe`). A desktop guest that has not exited 5 seconds after `session.close` is killed.
+  `iframe` at the answer, the guest's `session.goodbye` or the session's end). A guest that has
+  not ended 5 seconds after `session.close` is ended: a desktop guest is killed, a web guest's
+  `iframe` removed.
 - `session.goodbye` is a guest closing by itself: `reason` is `Closed` (the user closed it from
   inside) or `Crashed` (it is about to stop on an error it caught). The host shows that it stopped
   and offers to start it again.
@@ -651,9 +662,12 @@ composites it and gives it its input.
 - The host's controls that float over the panel are elements of the host's page above the
   `iframe` (`z-index`), and `clear` tells the guest to keep its overlays out from under them. A
   host that draws its whole interface in one canvas (SolidCraft, egui) has no element to put
-  above the `iframe`: it places the `iframe` only over the part of the panel its persistent
-  controls (cards, panels, bars) leave free, and its menus, dialogs and tooltips that reach into
-  that part are under the guest's page.
+  above the `iframe`. It places the `iframe` only over the part of the panel its persistent
+  controls (cards, panels, bars) leave free, and clips it around its own overlays there (its
+  menus, dialogs, tooltips, the pop-out ribbon): the `iframe`'s `clip-path` is its rectangle with
+  a hole for each overlay (`evenodd`), so the host's canvas shows through. It changes the clip
+  only when the overlays change. While the host shows a modal dialog, the `iframe` takes no
+  pointer (`pointer-events: none`).
 - A hidden `iframe` may get no animation frames, so each side answers `session.ping` from the
   port's own message event, never from its drawing.
 - A guest canvas is transparent where the guest draws nothing, so a host may lay the `iframe` over
