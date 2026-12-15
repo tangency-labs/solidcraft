@@ -999,6 +999,13 @@ fn chamfer_controls(
     over: f64,
     smooth: bool,
 ) -> Result<(Vec<Vec3>, Vec<f64>)> {
+    if profile.iter().any(|&(s, a, b)| {
+        !s.is_finite() || !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0
+    }) {
+        return Err(unsupported(
+            "the chamfer's setback control polygon must stay positive and finite",
+        ));
+    }
     let (controls, knots) = if smooth && profile.len() > 2 {
         smooth_chamfer_controls(profile, over)
     } else {
@@ -1118,7 +1125,13 @@ fn smooth_chamfer_controls(profile: &[(f64, f64, f64)], over: f64) -> (Vec<Vec3>
                 let lowering_span = if raw > 0.0 { left } else { right };
                 if lowering_span > 0.0 {
                     let limit = (1.5 * value) / lowering_span;
-                    raw.clamp(-limit, limit)
+                    if raw < -limit {
+                        -limit
+                    } else if raw > limit {
+                        limit
+                    } else {
+                        raw
+                    }
                 } else {
                     raw
                 }
