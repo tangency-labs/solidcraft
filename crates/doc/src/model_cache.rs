@@ -507,6 +507,9 @@ struct Writer {
     /// map includes earlier features too; writing those points per state grows quadratically.
     named_faces: Vec<Json>,
     named_face_index: HashMap<(u64, Vec<[u64; 3]>), usize>,
+    /// Whether a feature Mirror or Pattern reads an in-place Move's record: only then do the
+    /// states keep `moved`, which grows with the Moves times the states after them (#32379).
+    keep_moved: bool,
 }
 
 impl Writer {
@@ -841,6 +844,12 @@ impl Writer {
         if !st.modelled_threads.is_empty() {
             r["modelled_threads"] = serde_json::to_value(&st.modelled_threads).ok()?;
         }
+        // The in-place Moves so far, which carry later copies of earlier features (#32379). Kept
+        // only when a copier reads them: a copier added later changes the Move's fingerprint, so
+        // the Move is evaluated again and makes its record then.
+        if self.keep_moved && !st.moved.is_empty() {
+            r["moved"] = serde_json::to_value(&st.moved).ok()?;
+        }
         self.states.push(r);
         self.state_index.insert(id, self.states.len() - 1);
         Some(self.states.len() - 1)
@@ -957,7 +966,7 @@ impl Model {
             return None;
         }
         kernel::guard("save the model", || {
-            let mut w = Writer::default();
+            let mut w = Writer { keep_moved: has_move_read_by_copier(doc), ..Writer::default() };
             let mut features = Vec::with_capacity(self.results.len());
             let mut pending = Vec::new();
             for (k, (feature, r)) in doc.features.iter().zip(&self.results).enumerate() {
@@ -1050,6 +1059,9 @@ impl Model {
             }
             if has_modelled_tap(doc) {
                 records["tapped_thread_records"] = json!(1);
+            }
+            if has_move_read_by_copier(doc) {
+                records["move_records"] = json!(1);
             }
             if !doc.has_driven_params()
                 && !doc.has_capture_position_timeline()
@@ -1493,6 +1505,13 @@ impl SavedModel {
                 },
                 fitted: decode(field("fitted")?).map_err(invalid)?,
                 tapered: decode(field("tapered")?).map_err(invalid)?,
+                // Older saved models have none. A design whose feature copies read them is not
+                // adopted without the `move_records` mark; any other reads none, and a copier
+                // added later changes its Moves' fingerprints, so they are evaluated again.
+                moved: match s.get("moved") {
+                    Some(v) => decode(v).map_err(invalid)?,
+                    None => BTreeMap::new(),
+                },
                 // Older saved models have none: their patterns left no body out.
                 pattern_left_out: match s.get("pattern_left_out") {
                     Some(v) => decode(v).map_err(invalid)?,
@@ -1886,6 +1905,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("tapped_thread_records") {
             records["tapped_thread_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("move_records") {
+            records["move_records"] = version.clone();
+        }
         if let (Some(fp), Some(out)) = (self.records.get("doc_fingerprint"), records.as_object_mut()) {
             out.insert("doc_fingerprint".into(), fp.clone());
         }
@@ -1982,6 +2004,15 @@ impl Model {
         // A model saved before a modelled tapped hole kept its thread record lists none.
         if has_modelled_tap(doc) && saved.records.get("tapped_thread_records").and_then(Json::as_u64) != Some(1) {
             return Err(bad("saved model: tapped thread records need reevaluation"));
+        }
+        // A model saved without the Moves' records (#32379), by an older build or another one,
+        // has nothing to place later copies of earlier features by: it is evaluated again. Only
+        // a design with a Mirror or Pattern of features after an in-place Move reads them; every
+        // other design is adopted as before. A model of another build is still shown as saved:
+        // the rebuild beside it evaluates the Moves again and says which bodies came out
+        // differently.
+        if fingerprints_match && has_move_read_by_copier(doc) && saved.records.get("move_records").and_then(Json::as_u64) != Some(1) {
+            return Err(bad("saved model: Move records need reevaluation"));
         }
         let mut states = saved.states()?;
         // A saved/thinned stock marker proves only record presence, not eligibility. Inspect
@@ -2657,6 +2688,12 @@ fn cache_adopted_result(
     }
     cache.states.put(key.whole, whole, r.state.retained_bytes(), r.ms);
     key.reached
+}
+
+/// Whether `doc` has an in-place Move whose record a later Mirror or Pattern of features reads
+/// (#32379): only such a design needs the Moves' records in its saved model.
+fn has_move_read_by_copier(doc: &Document) -> bool {
+    doc.features.iter().enumerate().any(|(at, f)| matches!(f.kind, FeatureKind::Move { copy: false, .. }) && crate::eval::copier_after(doc, at))
 }
 
 /// Whether `doc` has a tapped hole whose thread is cut into its wall.
