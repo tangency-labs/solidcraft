@@ -5485,7 +5485,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(
                 cmd,
                 format!(
-                    "{part} is a component of the linked subassembly {top}: update {top} instead. Update Links reads {top}'s saved design, so a change to {part} comes in once that design has taken it (its own Update Links) and been saved"
+                    "{part} is a component of the linked subassembly {top}: update {top} instead. Update Links reads {top}'s saved design, so a change to {part} comes in once that design has it (through its own Update Links if {part} is linked there) and is saved"
                 ),
             ));
         }
