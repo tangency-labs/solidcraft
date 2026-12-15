@@ -585,6 +585,29 @@ fn a_hole_diameter_is_shown_as_a_linear_dimension_and_back() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
+/// A dimension's text direction: a new one follows its drawing (none of its own); an edit sets it
+/// level or aligned and clears it with `null`, one undo step each; a direction it doesn't know is
+/// refused and changes nothing.
+#[test]
+fn an_edit_sets_a_dimensions_own_text_direction_and_clears_it() {
+    let (mut s, view) = front_view();
+    let added = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}));
+    assert_eq!(added["record"].get("text_direction"), None, "{added}");
+    let id = added["dimension"].clone();
+    let steps = s.undo.len();
+    let own = |s: &mut Session| run(s, INSPECT, json!({"dimension": id}))["record"].get("text_direction").cloned();
+    assert_eq!(edit(&mut s, &id, json!({"text_direction": "unidirectional"}))["changed"], json!(["text_direction"]));
+    assert_eq!(own(&mut s), Some(json!("unidirectional")));
+    assert_eq!(edit(&mut s, &id, json!({"text_direction": "aligned"}))["changed"], json!(["text_direction"]));
+    assert_eq!(own(&mut s), Some(json!("aligned")));
+    assert_eq!(edit(&mut s, &id, json!({"text_direction": null}))["changed"], json!(["text_direction"]));
+    assert_eq!(own(&mut s), None);
+    assert_eq!(s.undo.len(), steps + 3, "one undo step each");
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    assert!(s.execute(EDIT, &json!({"dimension": id, "set": {"text_direction": "sideways"}})).is_err());
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
 /// A radial dimension on the circle where a countersink meets its bore reads the bore's diameter
 /// from above (#22308), as the bore's rim on the bottom face does: the kernel holds that edge as a
 /// spline, one closed edge since its bore starts on the cone's seam (#14424), and picked by its

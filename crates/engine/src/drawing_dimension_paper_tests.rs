@@ -27,6 +27,7 @@ fn dimension(kind: DimensionKind, offset_mm: f64, text: TextPlace) -> Dimension 
         decimals: 2,
         override_text: None,
         text_height: None,
+        text_direction: None,
         length_format: None,
         tolerance: None,
         last_good: None,
@@ -768,6 +769,33 @@ fn text_runs_along_its_line_and_reads_from_the_bottom_or_the_right() {
     // Upright, its start is its lower end, so it reads from the right.
     let group = drawn(length(LinearDirection::Aligned), 10.0, &[[0.0, 80.0], [0.0, 0.0]], "80.00", "1:1");
     assert!(close(runs(&group)[0].angle, std::f64::consts::FRAC_PI_2) && runs(&group)[0].origin.y < 40.0, "{:?}", runs(&group));
+}
+
+/// A dimension's own text direction wins over its drawing's: on a line at 30°, its text runs along
+/// the line when aligned and lies level when unidirectional, whichever way its drawing sets; with
+/// none of its own it follows the drawing. Dragged, its text lands where it is dragged as its own
+/// direction lays it out.
+#[test]
+fn a_dimensions_own_text_direction_wins_over_its_drawings() {
+    let (c, s) = (30f64.to_radians().det_cos(), 30f64.to_radians().det_sin());
+    let (r, frame) = (read(&[[0.0, 0.0], [80.0 * c, 80.0 * s]], "80.00"), view_at("1:1"));
+    let slant = 30f64.to_radians();
+    let own = |direction| Dimension { text_direction: direction, ..dimension(length(LinearDirection::Aligned), 10.0, TextPlace::Centred) };
+    let angle = |d: &Dimension, drawing| runs(&laid_as(d, &r, &frame, 0.0, drawing).unwrap().group)[0].angle;
+    for drawing in [TextDirection::Aligned, TextDirection::Unidirectional] {
+        assert!(close(angle(&own(Some(TextDirection::Aligned)), drawing), slant), "aligned under {drawing:?}");
+        assert!(close(angle(&own(Some(TextDirection::Unidirectional)), drawing), 0.0), "level under {drawing:?}");
+    }
+    assert!(close(angle(&own(None), TextDirection::Aligned), slant) && close(angle(&own(None), TextDirection::Unidirectional), 0.0));
+
+    let fonts = PaperFonts::new("", "en", true);
+    let level = own(Some(TextDirection::Unidirectional));
+    for p in [Vec2::new(25.0, 40.0), Vec2::new(60.0, -5.0)] {
+        let (offset_mm, text) =
+            dragged(&level, &r, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Text(p), TEXT_MM).unwrap();
+        let moved = laid_as(&Dimension { offset_mm, text, ..level.clone() }, &r, &frame, 0.0, TextDirection::Aligned).unwrap().layout;
+        assert!(box_centre(&moved).dist(p) < 1e-9, "{p:?}: {moved:?}");
+    }
 }
 
 /// A text of two lines stands above the line with its last line's baseline a gap clear of it.

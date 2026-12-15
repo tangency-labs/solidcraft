@@ -89,6 +89,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             last_good: None,
             from_model: None,
             text_height: None,
+            text_direction: None,
             length_format: None,
         })]);
     }
@@ -399,6 +400,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         last_good: None,
         from_model: None,
         text_height: None,
+        text_direction: None,
         length_format: None,
     })]);
     d.validate().unwrap();
@@ -438,6 +440,7 @@ fn a_linear_diameter_saves_its_way_and_keeps_its_rules() {
         last_good: None,
         from_model: None,
         text_height: None,
+        text_direction: None,
         length_format: None,
     })]);
     d.validate().unwrap();
@@ -453,6 +456,39 @@ fn a_linear_diameter_saves_its_way_and_keeps_its_rules() {
     assert_eq!(aligned, at(no_segment));
     let zero = refused(&d, |v| dim(v, &radial_id)["kind"]["radial"]["linear"] = json!({"along": [0.0, 0.0]}));
     assert_eq!(zero, at("the direction to measure along is zero or not finite"));
+}
+
+/// A dimension's own text direction is saved and read back; one saved without it follows its
+/// drawing (none of its own), and a direction it doesn't know is refused.
+#[test]
+fn a_dimensions_own_text_direction_is_saved_and_an_old_one_follows_its_drawing() {
+    let (mut d, _) = measured();
+    let (view, id) = (d.views[0].id, d.allocate_id(&mut IdSource::seeded(SEED + 1)).unwrap());
+    d.add_dimensions([Arc::new(Dimension {
+        id,
+        view,
+        kind: DimensionKind::Radial { edge: edge("F3:hole|F1:front"), diameter: true, linear: None },
+        offset_mm: 5.0,
+        text: TextPlace::Centred,
+        decimals: 1,
+        override_text: None,
+        tolerance: None,
+        last_good: None,
+        from_model: None,
+        text_height: None,
+        text_direction: Some(TextDirection::Unidirectional),
+        length_format: None,
+    })]);
+    d.validate().unwrap();
+    let key = ids::encode(id);
+    let mut v = file(&d);
+    assert_eq!(dim(&mut v, &key)["text_direction"], json!("unidirectional"));
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d);
+    dim(&mut v, &key).as_object_mut().unwrap().remove("text_direction");
+    let old = Drawing::from_json(&v.to_string()).unwrap();
+    assert_eq!(old.dimension(id).and_then(|r| r.text_direction), None, "follows its drawing");
+    assert_eq!(dim(&mut file(&old), &key).get("text_direction"), None, "none of its own, not written");
+    assert!(refused(&d, |v| dim(v, &key)["text_direction"] = json!("sideways")).starts_with("damaged drawing"));
 }
 
 /// A chain saves its points in order and its direction, and keeps its rules on reading: 3 to
@@ -480,6 +516,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         last_good: None,
         from_model: None,
         text_height: None,
+        text_direction: None,
         length_format: None,
     })]);
     d.validate().unwrap();
@@ -537,6 +574,7 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         last_good: None,
         from_model: None,
         text_height: None,
+        text_direction: None,
         length_format: None,
     };
     d.add_dimensions([Arc::new(dimension)]);
@@ -599,6 +637,7 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         last_good: None,
         from_model: None,
         text_height: None,
+        text_direction: None,
         length_format: None,
     };
     d.add_dimensions([Arc::new(dimension)]);
@@ -652,6 +691,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             last_good: None,
             from_model: None,
             text_height: None,
+            text_direction: None,
             length_format: None,
         })]);
         d.validate().unwrap();
@@ -796,6 +836,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         last_good: None,
         from_model: None,
         text_height: None,
+        text_direction: None,
         length_format: None,
     })]);
     d.validate().unwrap();
@@ -1443,6 +1484,7 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         last_good: None,
         from_model: None,
         text_height: None,
+        text_direction: None,
         length_format: None,
     })]);
     d.validate().unwrap();

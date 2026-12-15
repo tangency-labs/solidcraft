@@ -20,7 +20,6 @@ use solidcraft_doc::drawing::line_maths::{LineCoords, covers, side_of, spread_al
 use solidcraft_doc::drawing::measure::LinearDirection;
 use solidcraft_geom::drawing_break::BreakMap;
 use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_geom::gdt::Standard;
 use solidcraft_geom::paper::annotate::{ArrowShape, Terminator};
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::text::{Font, TextRun};
@@ -32,30 +31,13 @@ use solidcraft_sketch::{DimFrame, DimSizes, DimText, Outcome, PaperFonts, TextSt
 /// A dimension's sizes on paper, defaulting to text above an unbroken line (ISO 129-1).
 const SIZES: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, overshoot: 2.0, offset: 10.0, above: true };
 
-/// How a linear dimension's text sits on paper: aligned with and above an unbroken dimension line
-/// (ISO 129-1), or horizontal inside a broken dimension line (unidirectional, ASME Y14.5-2018 §1.7.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TextDirection {
-    /// Aligned with, and above, an unbroken dimension line (ISO 129-1).
-    Aligned,
-    /// Horizontal, reading from the bottom of the sheet, inside a broken dimension line
-    /// (ASME Y14.5-2018 §1.7.1).
-    Unidirectional,
-}
+/// How a dimension's text sits on paper, its own or the drawing's (`Dimension::text_direction`).
+pub use solidcraft_doc::drawing::dimension::TextDirection;
 
-impl TextDirection {
-    /// The dimension text direction for `drawing`: unidirectional under ASME Y14.5-2018 §1.7.1,
-    /// aligned above an unbroken line under ISO 129-1.
-    pub fn of(drawing: &Drawing) -> TextDirection {
-        match drawing.gdt_standard_in_use() {
-            Standard::AsmeY14_5_2018 => TextDirection::Unidirectional,
-            Standard::Iso1101_2017Iso5459_2024 => TextDirection::Aligned,
-        }
-    }
-
-    fn sizes(self) -> DimSizes {
-        DimSizes { above: matches!(self, TextDirection::Aligned), ..SIZES }
-    }
+/// A dimension's sizes for `direction`: text above its line when aligned, inside a broken line
+/// when unidirectional.
+fn sizes(direction: TextDirection) -> DimSizes {
+    DimSizes { above: matches!(direction, TextDirection::Aligned), ..SIZES }
 }
 /// The text height `dimension`'s text is set at on paper: its own override when it sets one, else
 /// the drawing's ([`solidcraft_doc::drawing::Dimension::text_height`]).
@@ -296,7 +278,8 @@ pub fn paper_group(
     let on = anchor_points(resolved, frame, turn, breaks)?;
     let reach = reach_segments(resolved, frame, turn, breaks);
     let set = |text: Option<&str>| Text::set(text, text_height_mm, lettering, &TextStyle::default());
-    let sizes = text_direction.sizes();
+    // Its own direction, where it sets one, else the drawing's.
+    let sizes = sizes(dimension.text_direction.unwrap_or(text_direction));
     // Unidirectional text stays horizontal on the sheet even on a rotated view, so non-ordinate
     // pieces are rotated onto paper axes before laying out the line break around the horizontal box.
     let in_paper = !sizes.above && !matches!(dimension.kind, DimensionKind::Ordinate { .. });
@@ -604,7 +587,8 @@ pub(crate) fn dragged(
     drag: Drag,
     text_height_mm: f64,
 ) -> Result<(f64, TextPlace), NotDragged> {
-    let sizes = text_direction.sizes();
+    // Its own direction, where it sets one, else the drawing's.
+    let sizes = sizes(dimension.text_direction.unwrap_or(text_direction));
     let turn = Turn::of(rotation);
     let on = anchor_points(resolved, frame, turn, breaks).ok_or(NotDragged::NoPlace)?;
     let drag = match drag {
