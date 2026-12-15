@@ -515,7 +515,8 @@ fn a_pending_network_question_does_nothing_after_its_design_is_replaced() {
     let mut h = crate::scenario::Harness::new();
     let asked_for = h.app.session.uid;
     h.app.network_prompt = Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![1])), design: asked_for });
-    crate::documents::close(&mut h.app, h.app.docs.active, true);
+    let active = h.app.docs.active;
+    crate::documents::close(&mut h.app, active, true);
     h.settle();
     assert_ne!(h.app.session.uid, asked_for, "closing the last design leaves a new one");
     answer(&mut h.app, Answer::Once);
