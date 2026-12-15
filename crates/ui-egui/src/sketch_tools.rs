@@ -2666,10 +2666,11 @@ pub fn finish(app: &mut SolveApp, tool: &mut Tool) -> bool {
     let Some(m) = mode(tool.cmd) else { return false };
     match m {
         Mode::Points(0) if tool.pts.len() >= 2 => {
-            run_points(app, tool);
-            tool.pts.clear();
-            tool.spline_tips.clear();
-            tool.spline_drag = false;
+            if run_points(app, tool) {
+                tool.pts.clear();
+                tool.spline_tips.clear();
+                tool.spline_drag = false;
+            }
             true
         }
         Mode::Entities(0) if !tool.picks.is_empty() => {
@@ -2735,6 +2736,26 @@ mod pending_spline_finish_tests {
         assert!(active_tool.pts.is_empty());
         let sketch = app.session.doc.sketch(sketch_id).expect("the active sketch");
         assert!(sketch.curves.iter().any(|curve| matches!(&curve.kind, solidcraft_engine::sketch::CurveKind::Spline { degree: 5, .. })));
+    }
+
+    #[test]
+    fn right_click_keeps_a_refused_over_limit_fit_point_5_spline() {
+        let mut session = solidcraft_engine::Session::default();
+        session.execute("sketch.create", &serde_json::json!({"plane": "XY"})).unwrap();
+        let sketch_id = session.active_sketch.expect("the active sketch");
+        let mut app = crate::SolveApp::new(session, crate::Services::default());
+        let mut tool = tool_for("sketch.spline.fit_point_5").expect("the quintic fit-point spline tool");
+        tool.pts = (0..=solidcraft_engine::sketch::MAX_SPLINE_POINTS).map(|index| (cad_values::Vec2::new(index as f64, 0.0), None)).collect();
+        let tips = vec![Some(cad_values::Vec2::new(17.0, 23.0))];
+        tool.spline_tips = tips.clone();
+        tool.spline_drag = true;
+
+        assert!(finish(&mut app, &mut tool), "the pending spline tool remains active after refusal");
+        assert_eq!(tool.pts.len(), solidcraft_engine::sketch::MAX_SPLINE_POINTS + 1);
+        assert_eq!(tool.spline_tips, tips);
+        assert!(tool.spline_drag);
+        let sketch = app.session.doc.sketch(sketch_id).expect("the active sketch");
+        assert!(sketch.curves.is_empty(), "the refused spline was not installed");
     }
 
     #[test]
