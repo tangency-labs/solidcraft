@@ -312,7 +312,7 @@ use crate::surface::surface::p3::SingularitiesMemo;
 use crate::surface::surface::p6::ContinuityMemo;
 use crate::surface::surface::p8::BoundaryMemo;
 use crate::surface::surface::p8::FaceSolveCache;
-use crate::surface::surface_cache::p1::{PolarMemo, SolveModes, SurfaceCache};
+use crate::surface::surface_cache::p1::{BaseTreeMemo, PolarMemo, SolveModes, SurfaceCache};
 use crate::surface::torus::Torus;
 use crate::surface::trim_srf_cache::TrimSrfCache;
 use crate::topology::database_io::DatabaseReader;
@@ -1996,6 +1996,12 @@ impl Surface {
         self.continuity_memo.polar()
     }
 
+    /// The memo of the decomposition the surface's trimmed caches start from (see
+    /// `BaseTreeMemo`): kept in the continuity memo, as [`Surface::polar_memo`].
+    pub(crate) const fn base_tree_memo(&self) -> &BaseTreeMemo {
+        self.continuity_memo.base_tree()
+    }
+
     /// The concrete kind: once a `const` query made a cone's, sphere's, torus's or
     /// surface of revolution's missing NURB ([`Surface::kind_with_nurb`]), the made kind
     /// kept on this surface (`MadeKindSlot`), as upstream keeps the made NURB on the
@@ -2765,6 +2771,25 @@ impl Surface {
                 }
             }
         }
+    }
+
+    /// Not upstream: the point, `S_u` and `S_v` [`Surface::evaluate`] gives at `uv` with
+    /// derivatives to `(1, 1)`, without its arrays, for a plane; `None` for every other kind
+    /// (the caller evaluates). A plane's derivatives read neither the sides nor the
+    /// zero-tangent flag.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::evaluate`] on a plane.
+    pub fn plane_first_partials(&self, k: &Kernel, uv: Point2) -> Result<Option<[Vec3; 3]>> {
+        if !matches!(self.kind(), SurfaceKind::Plane(_)) {
+            return Ok(None);
+        }
+        self.check_evaluation_copy_depth(0)?;
+        Ok(match self.kind_with_nurb(k)? {
+            SurfaceKind::Plane(s) => Some(s.first_partials(uv)),
+            _ => None,
+        })
     }
 
     /// The point at `uv` (`EvaluatePoint`).
@@ -4758,7 +4783,9 @@ impl Surface {
         // (not upstream) A screw-swept wall cut by a cylinder on its axis: the net's iso curves at
         // the profile's crossings of the radius, exactly (`procedural_sweep::cylinder_section`).
         {
-            use crate::surface::procedural_sweep::cylinder_section::intersect as screw_section;
+            use crate::surface::procedural_sweep::cylinder_section::{
+                intersect as screw_section, SectionOptions,
+            };
             let swept = match (
                 screw_wall(self),
                 other.kind(),
@@ -4772,7 +4799,10 @@ impl Surface {
                     (c, other),
                     other_uv_domain,
                     tolerance,
-                    true,
+                    SectionOptions {
+                        wall_first: true,
+                        cubic_rail_bound: None,
+                    },
                 )
                 .map(|r| r.map(|r| (r, false))),
                 (_, _, Some(wall), SurfaceKind::Cone(c)) => screw_section(
@@ -4782,7 +4812,10 @@ impl Surface {
                     (c, self),
                     uv_domain,
                     tolerance,
-                    false,
+                    SectionOptions {
+                        wall_first: false,
+                        cubic_rail_bound: None,
+                    },
                 )
                 .map(|r| r.map(|r| (r, true))),
                 _ => Ok(None),
@@ -5451,6 +5484,17 @@ pub trait SurfaceEvaluate {
         flags: EvaluateFlags,
     ) -> Result<Vec<Vec<Vec3>>>;
 
+    /// Not upstream: the point, `S_u` and `S_v` of [`SurfaceEvaluate::evaluate`] to `(1, 1)`
+    /// when the surface gives them without its arrays ([`Surface::plane_first_partials`]);
+    /// `None` makes the caller evaluate.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluation.
+    fn first_partials(&self, _k: &Kernel, _uv: Point2) -> Result<Option<[Vec3; 3]>> {
+        Ok(None)
+    }
+
     /// `EvaluatePoint`.
     ///
     /// # Errors
@@ -5589,6 +5633,10 @@ impl SurfaceEvaluate for Surface {
         flags: EvaluateFlags,
     ) -> Result<Vec<Vec<Vec3>>> {
         Self::evaluate(self, k, uv, highest_u_deriv, highest_v_deriv, flags)
+    }
+
+    fn first_partials(&self, k: &Kernel, uv: Point2) -> Result<Option<[Vec3; 3]>> {
+        self.plane_first_partials(k, uv)
     }
 
     fn evaluate_point(&self, k: &Kernel, uv: Point2) -> Result<Point3> {

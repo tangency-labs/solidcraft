@@ -88,6 +88,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             plugin::PluginFailure {
                 requested_limits: package.requested_limits.clone(),
                 fixed_budget: false,
+                messages: Vec::new(),
                 plugin: package.manifest.name.clone(),
                 file: None,
                 exporting: false,
@@ -478,11 +479,14 @@ fn grants(s: &mut Session, _p: &Value) -> Result<Value> {
         .map(|(id, grants)| {
             let folder = installed.as_ref().map(|dir| dir.join(id));
             let status = match folder {
-                Some(folder) if folder.exists() => match plugin::read_package(&folder.to_string_lossy()) {
-                    Ok(package) if grants.package_hash.as_deref() == Some(package.approval.as_str()) => GrantStatus::Current,
-                    Ok(_) => GrantStatus::Changed,
-                    Err(_) => GrantStatus::Unreadable,
-                },
+                Some(folder) if folder.exists() => {
+                    let folder = folder.to_string_lossy();
+                    match plugin::with_installed(s, &folder, || plugin::read_package(&folder)) {
+                        Ok(package) if grants.package_hash.as_deref() == Some(package.approval.as_str()) => GrantStatus::Current,
+                        Ok(_) => GrantStatus::Changed,
+                        Err(_) => GrantStatus::Unreadable,
+                    }
+                }
                 _ => GrantStatus::NotInstalled,
             };
             StoredGrant {
