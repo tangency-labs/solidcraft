@@ -103,9 +103,38 @@ fn a_spline_face_keeps_its_offset_as_its_definition() {
     }
 }
 
+/// The pcurves of `body`'s face 0, each with its use's direction, in loop order.
+fn pcurves(body: &Body) -> Vec<(bool, solidcore_record::brep::Curve2)> {
+    use solidcore_record::brep::Loop;
+    body.record().faces[0]
+        .loops
+        .iter()
+        .flat_map(|l| match l {
+            Loop::Edges { edges } => edges.iter().map(|u| (u.forward, u.pcurve.clone())).collect(),
+            Loop::Vertex { .. } => Vec::new(),
+        })
+        .collect()
+}
+
+/// The certified offset keeps the dome's parameters, so each use's pcurve on the dome is its
+/// pcurve on the offset, exactly: the two uses that run against their edges (`forward: false`)
+/// as the two that run with them. Those two were dropped onto the net again before #32919's
+/// fix, a 97-point fit up to 1.6e-7 off its iso line, which an offset of the offset then
+/// refused with a corner 15 mm off its loop.
+#[test]
+fn a_certified_spline_offset_keeps_the_base_pcurves_exactly() {
+    let base = dome();
+    let off = with_rigor(Rigor::Certified, || offset_surface(&base, &[0], 2.0, 0.01)).unwrap();
+    let (on_base, on_off) = (pcurves(&base), pcurves(&off));
+    assert_eq!(on_base.iter().filter(|(forward, _)| !forward).count(), 2, "two reversed uses");
+    assert_eq!(on_off, on_base);
+}
+
 /// An offset of an offset states no definition of the first offset's net (whose own bound the
 /// second's would not state): its face is fitted to the offset, as on main, and says so; it builds
-/// under both rigors. Building it on the dome by the total distance is #33167.
+/// under both rigors, with main's area (1105.9016, main 4ed2dc8a70 under both rigors; Certified
+/// was refused here before #32919's trims fix). Building it on the dome by the total distance is
+/// #33167.
 #[test]
 fn an_offset_of_an_offset_states_no_definition_of_a_net() {
     let base = dome();
@@ -117,6 +146,8 @@ fn an_offset_of_an_offset_states_no_definition_of_a_net() {
         assert_eq!(info.offset, None, "{rigor:?}: no definition of a net: {info:?}");
         assert_eq!(twice.fitted_faces().len(), 1, "{rigor:?}: named fitted");
         assert_eq!(info.proved, Some(false), "{rigor:?}");
+        let area = measure(&twice).unwrap().area;
+        assert!((area - 1105.9016).abs() <= 1e-6 * 1105.9016, "{rigor:?}: main's area, {area}");
     }
 }
 
@@ -214,17 +245,23 @@ fn planes_and_degenerate_distances_are_unchanged() {
     assert_eq!(offset_surface(&b, &[top], 0.0, 0.01).unwrap().face_count(), 1);
 }
 
-/// A solid's spline face grown by 0.5 keeps its offset as its definition too: the solid offset
+/// A solid's spline face moved by -0.25 keeps its offset as its definition too: the solid offset
 /// finishes with the certified sheets the sheet offset does. The dome thickened by 2 is the solid;
-/// its dome face, moved out of it by 0.5, has the dome's 4 × 4 net as its base.
+/// its dome face, moved into it by 0.25, has the dome's 4 × 4 net as its base. Its far face, itself
+/// the dome's offset by 2, states no definition against the dome (as on main; #33167). The volume
+/// is main's (1405.0653, main 4ed2dc8a70). (A grow by 0.25, 0.5 or 1 is refused by the writer's fit
+/// on main too.)
 #[test]
 fn a_solid_offset_keeps_its_spline_faces_definitions() {
     let slab = crate::thicken(&dome(), 2.0, false).unwrap();
     assert!(!slab.is_surface(), "a solid slab");
-    let grown = crate::offset_solid(&slab, 0.5, false).unwrap();
-    let kept = (0..grown.face_count())
-        .filter_map(|f| face_debug(&grown, f).and_then(|info| info.offset))
-        .any(|of| of.distance.abs() == 0.5 && of.base.points == [4, 4]);
-    assert!(kept, "the dome's face is kept as its offset");
-    assert!(grown.fitted_faces().is_empty(), "{:?}", grown.fitted_faces());
+    let moved = crate::offset_solid(&slab, -0.25, false).unwrap();
+    let on_dome: Vec<f64> = (0..moved.face_count())
+        .filter_map(|f| face_debug(&moved, f).and_then(|info| info.offset))
+        .filter(|of| of.base.points == [4, 4])
+        .map(|of| of.distance.abs())
+        .collect();
+    assert_eq!(on_dome, [0.25], "the dome's face alone is kept as the dome's offset");
+    let volume = measure(&moved).unwrap().volume;
+    assert!((volume - 1405.0653).abs() <= 1e-6 * 1405.0653, "main's volume, {volume}");
 }

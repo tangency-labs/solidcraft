@@ -1582,7 +1582,11 @@ impl OffsetExecutive {
                 // blend keeps its trims when its definition is adopted. Dropping the edges' curves
                 // onto the net again (upstream) turned exact trims (an iso line of two points) into
                 // dense fits with spans of 1e-7 whose turns the body check refuses as cusps
-                // (solidcore#3551, T-5010 and T-5017's thinner walls).
+                // (solidcore#3551, T-5010 and T-5017's thinner walls). That holds for any trim, not
+                // only an iso line: the net and the offset share their parameters, so a trim's
+                // `(u, v)` names the same place on both, within the net's bound. Every use's trim
+                // is carried, a use that runs against its edge as one that runs with it: the
+                // former's trim is held by its mate ([`held_uv_trims`]; solidcraft#32919).
                 let kept = held_uv_trims(brep, f)?;
                 // swap the approx surface for the exact offset surface
                 crate::topology::brep::p2::replace_surface(
@@ -5453,12 +5457,20 @@ fn is_exact_iso_trim(b: &crate::nurbs::b_spline_curve::BSplineCurve) -> bool {
         && (cpts.iter().all(|p| same(p.x, first.x)) || cpts.iter().all(|p| same(p.y, first.y)))
 }
 
-/// The UV trims the uses of face `f`'s loops hold, each with its use.
+/// The UV trims of the uses of face `f`'s loops, each with the use whose slot holds it. A mated
+/// pair keeps its trim on its [`OrientType::Same`] member (`SetUVTrimCurve`), so a use that runs
+/// against its edge has its trim on its mate, on the face's other face use ([`eu::uv_trim_curve`]
+/// reads either). Reading only the use's own slot (as before solidcraft#32919) left those uses
+/// with nothing to carry, and the swap dropped the edges' curves onto the net again for them: a
+/// dense fit off the iso line by 1.5e-7 on a certified net, after which an offset of the offset
+/// put a corner 15 mm off its loop.
 fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
-    let mut held = Vec::new();
-    for eu in crate::topology::face::p4::upward_edgeuses(brep, f, false, None)? {
-        if let Some(c) = brep.edgeuse(eu)?.uv_trim_curve.as_ref() {
-            held.push((eu, c.clone()));
+    let mut held: Vec<(EdgeuseId, Curve)> = Vec::new();
+    for u in crate::topology::face::p4::upward_edgeuses(brep, f, false, None)? {
+        if let (Some(c), Some(slot)) = eu::uv_trim_curve(brep, u)? {
+            if held.iter().all(|&(s, _)| s != slot) {
+                held.push((slot, c.clone()));
+            }
         }
     }
     Ok(held)
@@ -6687,6 +6699,44 @@ mod tests {
         .unwrap();
         assert!(!has_interior_c0_knot(&kernel, &Surface::from(patch)).unwrap());
         assert!(!has_interior_c0_knot(&kernel, &plane(0.0)).unwrap());
+    }
+
+    /// #32919: the trims the swap carries are every use's, a use that runs against its edge as
+    /// one that runs with it. A mated pair holds its trim on its `Same` member, which for the
+    /// former is its mate, on the face's other face use: the use's own slot shows nothing.
+    #[test]
+    fn held_uv_trims_has_every_uses_trim_a_reversed_ones_on_its_mate() {
+        let mut kernel = Kernel::default();
+        let mut brep = crate::primitive::api_primitives::create_box(
+            &mut kernel,
+            crate::math::Point3::new(0.0, 0.0, 0.0),
+            1.0,
+            2.0,
+            3.0,
+        )
+        .unwrap();
+        let mut on_mates = 0;
+        for f in bp1::faces(&brep, None).unwrap() {
+            crate::topology::face::p3::create_uv_trim_curves(&kernel, &mut brep, f, true, None)
+                .unwrap();
+            let uses = crate::topology::face::p4::upward_edgeuses(&brep, f, false, None).unwrap();
+            let held = held_uv_trims(&brep, f).unwrap();
+            assert_eq!(held.len(), uses.len(), "{f:?}: one trim per use");
+            for u in uses {
+                let (trim, slot) = eu::uv_trim_curve(&brep, u).unwrap();
+                let slot = slot.unwrap();
+                assert!(trim.is_some(), "{f:?}: {u:?} has a trim");
+                assert!(
+                    held.iter().any(|(s, _)| *s == slot),
+                    "{f:?}: {u:?}'s trim is held"
+                );
+                if slot != u {
+                    on_mates += 1;
+                }
+            }
+        }
+        // each edge's two faces run it opposite ways, so some uses run against their edges
+        assert!(on_mates > 0, "no use's trim is on its mate");
     }
 
     #[test]
