@@ -3178,6 +3178,54 @@ fn an_exploded_view_lifts_a_flexible_occurrences_part_from_its_pose() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two flexible hinges share their parts: the export has a row for the arm and the base of each,
+/// and the second arm, posed or not, only once.
+#[test]
+fn a_motion_export_lists_each_flexible_copy_once() {
+    let dir = scratch("export-copies");
+    let (mut s, top, _, second) = two_hinges(&dir);
+    let (_, joint) = joint_of(&s, top, second);
+    run(&mut s, "motion.study", json!({"name": "Turn", "steps": 2, "keys": [{"joint": joint, "points": [[0, 0], [2, 30]]}]}));
+    let e = run(&mut s, "motion.export", json!({"study": "Turn", "samples": 3}));
+    let last = &e["samples"][2]["positions"];
+    let names: Vec<&str> = last.as_array().unwrap().iter().filter_map(|p| p["occurrence"].as_str()).collect();
+    let mut unique = names.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), names.len(), "{names:?}");
+    // `arm:1` and `base:1` are the first hinge's; the second's are named under it. The posed
+    // copies of the arms were listed already, and are not listed again.
+    for row in ["base:1", "hinge:2/base:1", "arm:1", "hinge:1/arm:1", "hinge:2/arm:1"] {
+        assert_eq!(names.iter().filter(|n| **n == row).count(), 1, "{row}: {names:?}");
+    }
+    assert_eq!(names.len(), 7, "{names:?}");
+}
+
+/// Two placements of a sub-assembly that stand in the same place hold one flexible hinge: each
+/// has its own row for the arm, told apart by which placement it is and not by where it stands.
+#[test]
+fn a_motion_export_lists_coincident_flexible_copies() {
+    let dir = scratch("export-coincident");
+    let hinge = save_hinge(&dir);
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Unit", "activate": true}));
+    let inserted = run(&mut s, "component.insert_design", json!({"path": hinge, "flexible": true}));
+    let (top, first) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
+    run(&mut s, "occurrence.ground", json!({"occurrence": first, "grounded": true}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let unit = s.doc.find_component("Unit").unwrap();
+    let placed = s.doc.occurrence_of(unit).unwrap().id;
+    run(&mut s, "occurrence.copy", json!({"occurrence": placed, "translate": [0, 0, 0]}));
+    let (_, joint) = joint_of(&s, top, first);
+    run(&mut s, "motion.study", json!({"name": "Turn", "steps": 2, "keys": [{"joint": joint, "points": [[0, 0], [2, 30]]}]}));
+    let e = run(&mut s, "motion.export", json!({"study": "Turn", "samples": 3}));
+    let rows = e["samples"][2]["positions"].as_array().unwrap();
+    let names: Vec<&str> = rows.iter().filter_map(|p| p["occurrence"].as_str()).collect();
+    for row in ["Unit:1", "Unit:2", "Unit:2/hinge:1/arm:1", "Unit:2/hinge:1/base:1"] {
+        assert_eq!(names.iter().filter(|n| **n == row).count(), 1, "{row}: {names:?}");
+    }
+}
+
 /// #32461: an envelope of a component a link keeps is refused before it is made, with the words
 /// the check after every command gives. Made first, it was evaluated with the design, which was
 /// then put back and evaluated again: seconds of a frozen window on a large assembly.
