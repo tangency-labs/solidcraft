@@ -807,14 +807,25 @@ fn a_ball_along_a_spline_groove() {
     );
 }
 
-/// Along a curve, only a ball is swept yet; a path tighter than the ball folds its tube and is
-/// refused, never built folded.
+/// Along a curve, only a ball or an upright solid of revolution is swept yet: a box is refused
+/// by name, a mill along a ramp is refused by name, and a path tighter than the ball folds its
+/// tube and is refused, never built folded.
 #[test]
 fn what_a_curve_cannot_carry_yet_is_refused_by_name() {
-    let drum = make_cylinder([0.0; 3], 1.0, 2.0).unwrap();
-    let r = swept_volume_along_curve(&drum, &[spline_groove_path()]);
+    let block = make_box([0.0; 3], [2.0, 1.0, 1.0]).unwrap();
+    let r = swept_volume_along_curve(&block, &[spline_groove_path()]);
     assert!(
         matches!(r, Err(Error::Unsupported(why)) if why.contains("only a ball")),
+        "{r:?}"
+    );
+    let drum = make_cylinder([0.0; 3], 1.0, 2.0).unwrap();
+    let ramp = Curve::Line {
+        start: [0.0; 3],
+        end: [10.0, 0.0, -1.0],
+    };
+    let r = swept_volume_along_curve(&drum, &[ramp]);
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.contains("ramp")),
         "{r:?}"
     );
     let ball = make_sphere([1.5, 0.0, 0.0], 2.0).unwrap();
@@ -925,5 +936,129 @@ fn a_ball_nose_groove_round_a_corner() {
         &cut(plate, swept),
         plate_volume - 0.5 * (PI * r * r * l + 4.0 * PI * r * r * r / 3.0),
         plate_area - (2.0 * r * l + PI * r * r) + (PI * r * l + 2.0 * PI * r * r),
+    );
+}
+
+/// The corner tool path of [`a_ball_nose_groove_round_a_corner`]: a straight 10, a quarter arc of
+/// radius 8 and a straight 10 in the plane z = 0, tangent at both joints; its length.
+fn corner_path() -> ([Curve; 3], f64) {
+    (
+        [
+            Curve::Line {
+                start: [0.0; 3],
+                end: [10.0, 0.0, 0.0],
+            },
+            Curve::Arc {
+                center: [10.0, 8.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [0.0, -1.0, 0.0],
+                radius: 8.0,
+                start: 0.0,
+                end: FRAC_PI_2,
+            },
+            Curve::Line {
+                start: [18.0, 8.0, 0.0],
+                end: [18.0, 18.0, 0.0],
+            },
+        ],
+        20.0 + 8.0 * FRAC_PI_2,
+    )
+}
+
+/// A flat end mill of radius `r` cut `depth` into the 45 × 45 × 5 plate's top along a path of
+/// length `length` in its top face: the slot is the path's 2D canal, `2rL + πr²`, carried
+/// `depth` down. The plate loses that times `depth`; its area gains the slot's walls, `depth`
+/// times the canal's outline `2L + 2πr` (the floor replaces the opening).
+fn slot_matches(name: &str, swept: Body, r: f64, depth: f64, length: f64) {
+    let plate = make_box([-15.0, -15.0, -5.0], [45.0, 45.0, 5.0]).unwrap();
+    matches(
+        name,
+        &cut(plate, swept),
+        45.0 * 45.0 * 5.0 - depth * (2.0 * r * length + PI * r * r),
+        2.0 * 45.0 * 45.0 + 4.0 * 45.0 * 5.0 + depth * (2.0 * length + 2.0 * PI * r),
+    );
+}
+
+/// A flat end mill (radius 2) slotting 1.5 deep round the corner tool path, carried along it as
+/// a curve: its section through its axis swept upright, the mill's halves at the ends.
+#[test]
+fn a_flat_end_mill_slotting_round_a_corner() {
+    let (path, length) = corner_path();
+    let mill = make_cylinder([0.0, 0.0, -1.5], 2.0, 6.5).unwrap();
+    let swept = swept_volume_along_curve(&mill, &path).unwrap();
+    slot_matches("flat end mill round a corner", swept, 2.0, 1.5, length);
+}
+
+/// The same mill slotting along the bench's cubic Bézier (moved into the plate): the slot's
+/// closed form with the curve's own length, the kernel's arc length of the path.
+#[test]
+fn a_flat_end_mill_slotting_along_a_spline() {
+    let path = Curve::Nurbs {
+        degree: 3,
+        points: vec![
+            [-10.0, -10.0, 0.0, 1.0],
+            [0.0, -10.0, 0.0, 1.0],
+            [10.0, 10.0, 0.0, 1.0],
+            [20.0, 10.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let held = path.to_record().unwrap();
+    let length = solidcore_ops::curve::arc_length(&held.curve, Some(held.interval)).unwrap();
+    let mill = make_cylinder([-10.0, -10.0, -1.5], 2.0, 6.5).unwrap();
+    let swept = swept_volume_along_curve(&mill, &[path]).unwrap();
+    slot_matches("flat end mill along a spline", swept, 2.0, 1.5, length);
+}
+
+/// A bull-nose mill (radius 2, corner radius 0.5, its tip 1.5 below the plate's top) round the
+/// corner tool path. Every slice square to its axis is a disc of radius ρ(z), whose 2D canal has
+/// area `2ρL + πρ²`, so the plate loses `2L·A + V`: `A` the area of the half section of the mill
+/// below the top, `V` the mill's own volume there (Pappus for the corner the round takes off).
+#[test]
+fn a_bull_nose_mill_round_a_corner() {
+    let (big, round, tip) = (2.0, 0.5, 1.5);
+    let profile = [
+        Curve::Line {
+            start: [0.0, 0.0, -tip],
+            end: [big - round, 0.0, -tip],
+        },
+        Curve::Arc {
+            center: [big - round, 0.0, round - tip],
+            axis: [0.0, -1.0, 0.0],
+            reference: [0.0, 0.0, -1.0],
+            radius: round,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+        Curve::Line {
+            start: [big, 0.0, round - tip],
+            end: [big, 0.0, 5.0],
+        },
+        Curve::Line {
+            start: [big, 0.0, 5.0],
+            end: [0.0, 0.0, 5.0],
+        },
+        Curve::Line {
+            start: [0.0, 0.0, 5.0],
+            end: [0.0, 0.0, -tip],
+        },
+    ];
+    let mill = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap();
+    let (path, length) = corner_path();
+    let swept = swept_volume_along_curve(&mill, &path).unwrap();
+    let plate = make_box([-15.0, -15.0, -5.0], [45.0, 45.0, 5.0]).unwrap();
+    let groove = cut(plate, swept);
+    // the corner the round takes off: a round² square less a quarter disc
+    let corner = round * round * (1.0 - PI / 4.0);
+    let square_x = big - round / 2.0;
+    let disc_x = big - round + 4.0 * round / (3.0 * PI);
+    let corner_x = (round * round * square_x - PI * round * round / 4.0 * disc_x) / corner;
+    let half_section = big * tip - corner;
+    let below = PI * big * big * tip - TAU * corner_x * corner;
+    let v = groove.volume(1e-10).unwrap();
+    let expected = 45.0 * 45.0 * 5.0 - (2.0 * length * half_section + below);
+    assert!(
+        (v - expected).abs() <= 1e-6 * expected,
+        "bull-nose groove: volume {v} (closed form {expected})"
     );
 }

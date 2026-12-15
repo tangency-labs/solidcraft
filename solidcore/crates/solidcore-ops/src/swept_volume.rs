@@ -868,43 +868,86 @@ fn ball_of(record: &Record) -> Option<([f64; 3], f64)> {
     found
 }
 
-/// The swept volume of `body`, a ball, carried along `path` without turning: the canal (pipe)
-/// solid of every point within the ball's radius of the path its centre runs along. `path` is
-/// the motion of the body's points, a chain of curves end to end: the ball's centre runs along
-/// `path` moved so that it starts at the centre. `body` is unchanged.
-///
-/// The solid is put together from exact pieces, as kernel calls: the kernel's pipe of the
-/// ball's radius along the path (the profile circle in the path's rotation-minimising frame,
-/// [`crate::sweep::curve_sweep`], capped), and on each cap the half of the ball beyond it (a
-/// sphere, [`crate::sweep::revolve`]), the end's carried there by the sweep's own end
-/// placement; the three united on their shared discs ([`crate::boolean::union_all`]).
-///
-/// # Errors
-/// - [`Error::Unsupported`] with the reason: a body that is not a ball (any other solid along a
-///   curve needs its envelope, not built yet); a path that bends tighter than the ball (its
-///   canal folds through itself: the kernel's pipe refuses it);
-/// - [`Error::Argument`] for an empty path or a path whose start gives no tangent;
-/// - those of [`Body::to_record`], [`crate::sweep::Curve::to_record`],
-///   [`crate::sweep::curve_sweep`], [`crate::sweep::revolve`], the bodies' transforms and
-///   [`crate::boolean::union_all`].
-pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body> {
-    use crate::sweep::{curve_sweep, revolve, Curve, SweepFrame};
-    let (record, _) = body.to_record()?;
-    let Some((centre, radius)) = ball_of(&record) else {
-        return Err(Error::Unsupported(
-            "swept volume along a curve: only a ball is carried along a curve yet; another solid needs its envelope, not built yet",
-        ));
-    };
+/// Where `path` starts and its unit direction there: the kernel's evaluation of its first
+/// curve's record.
+fn path_start(path: &[crate::sweep::Curve]) -> Result<([f64; 3], [f64; 3])> {
     let first = path.first().ok_or(Error::Argument)?;
-    // where the path starts and its direction there, the kernel's evaluation of its record
     let held = first.to_record()?;
     let on = held.nurbs.as_ref().unwrap_or(&held.curve);
     let (start, along) = crate::eval_curve::ExactCurve::new(on)?
         .at(held.interval, 0.0)
         .ok_or(Error::Argument)?;
-    let start = [start.x, start.y, start.z];
     let tangent =
         crate::affine::directed_unit([along.x, along.y, along.z]).ok_or(Error::Argument)?;
+    Ok(([start.x, start.y, start.z], tangent))
+}
+
+/// `affine` as the 4 by 4 matrix a body's transform takes.
+fn matrix(affine: &crate::sweep::Affine) -> [[f64; 4]; 4] {
+    let [x, y, z] = affine.m;
+    let t = affine.t;
+    [
+        [x[0], x[1], x[2], 0.0],
+        [y[0], y[1], y[2], 0.0],
+        [z[0], z[1], z[2], 0.0],
+        [t[0], t[1], t[2], 1.0],
+    ]
+}
+
+/// The swept volume of `body` carried along `path` without turning: everything it passes
+/// through. `path` is the motion of the body's points, a chain of curves end to end (lines,
+/// arcs, NURBS); the body is carried so that a point of it at the path's start runs along the
+/// path. `body` is unchanged. Two kinds of tool, each exact:
+///
+/// - **A ball**, along any path: its canal (pipe), the kernel's pipe of the ball's radius in the
+///   path's rotation-minimising frame, capped, with the half ball beyond each cap.
+/// - **A solid of revolution** (a flat, ball-end or bull-nose mill, a drill) along a path in one
+///   plane square to its axis, as a 2.5-axis tool path moves an upright cutter: every slice of it
+///   square to the axis is a disc, so what it sweeps is its section through the axis swept
+///   upright along the path ([`crate::sweep::curve_sweep`], [`crate::sweep::SweepFrame::Upright`]),
+///   with the half of the tool behind the section where the path starts and the half ahead of it
+///   where the path ends. The halves are the tool cut by its section ([`crate::split::split_body`]),
+///   so they meet the sweep's caps face to face.
+///
+/// The pieces are united on their shared faces ([`crate::boolean::union_all`]).
+///
+/// # Errors
+/// - [`Error::Unsupported`] with the reason: a body that is neither (another solid along a curve
+///   needs its envelope, not built yet); a solid of revolution along a path that leaves the
+///   plane square to its axis (a ramp) or a section with a free-form edge; a path that bends
+///   tighter than the tool (its tube folds through itself: the kernel's sweep refuses it);
+/// - [`Error::Argument`] for an empty path or a path whose start gives no tangent;
+/// - those of [`Body::to_record`], [`crate::sweep::Curve::to_record`],
+///   [`crate::sweep::curve_sweep`], [`crate::sweep::revolve`], [`crate::split::split_body`], the
+///   bodies' transforms and [`crate::boolean::union_all`].
+pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body> {
+    let (record, _) = body.to_record()?;
+    let (start, tangent) = path_start(path)?;
+    if let Some((centre, radius)) = ball_of(&record) {
+        return ball_along(centre, radius, start, tangent, path);
+    }
+    let surfaces = record
+        .faces
+        .iter()
+        .map(|f| solidcore_convert::surface(&f.surface).map_err(invalid))
+        .collect::<Result<Vec<_>>>()?;
+    let Some((point, axis)) = kernel::revolution_axis(&surfaces) else {
+        return Err(Error::Unsupported(
+            "swept volume along a curve: only a ball or a solid of revolution is carried along a curve yet; another solid needs its envelope, not built yet",
+        ));
+    };
+    upright_along(body, &surfaces, point, axis, start, tangent, path)
+}
+
+/// [`swept_volume_along_curve`] of the ball about `centre` of `radius`.
+fn ball_along(
+    centre: [f64; 3],
+    radius: f64,
+    start: [f64; 3],
+    tangent: [f64; 3],
+    path: &[crate::sweep::Curve],
+) -> Result<Body> {
+    use crate::sweep::{curve_sweep, revolve, Curve, SweepFrame};
     let [x, y] = crate::affine::frame_axes(tangent, [0.0, 0.0, 1.0])
         .or_else(|_| crate::affine::frame_axes(tangent, [1.0, 0.0, 0.0]))?;
     // the profile: the ball's great circle square to the path where it starts
@@ -972,16 +1015,144 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
     let ahead = half(true)?;
     // carried to the path's end by the sweep's own placement of the profile there
     let [_, _, end] = placed;
-    ahead.transform(&[
-        [end.m[0][0], end.m[0][1], end.m[0][2], 0.0],
-        [end.m[1][0], end.m[1][1], end.m[1][2], 0.0],
-        [end.m[2][0], end.m[2][1], end.m[2][2], 0.0],
-        [end.t[0], end.t[1], end.t[2], 1.0],
-    ])?;
+    ahead.transform(&matrix(&end))?;
     let swept = crate::boolean::union_all(vec![pipe, behind, ahead])?;
     // the path as given moves the body's points: the centre starts where the ball is
     swept.transform(&crate::affine::translation(kernel::slide_onto(
         start, centre,
+    ))?)?;
+    Ok(swept)
+}
+
+/// The edges of the section face `face` of `record` as sweep curves: lines between their
+/// vertices, circles as arcs through their middles ([`kernel::section_arc`]).
+fn section_profile(record: &Record, face: &Face) -> Result<Vec<crate::sweep::Curve>> {
+    use crate::sweep::Curve;
+    let point = |v: u32| {
+        record
+            .vertices
+            .get(v as usize)
+            .map(|v| v.point)
+            .ok_or(Error::Exception)
+    };
+    face_edges(face)
+        .map(|oe| {
+            let edge = record.edges.get(oe.edge as usize).ok_or(Error::Exception)?;
+            let [first, last] = edge.vertices;
+            let ends = [point(first)?, point(last)?];
+            match &edge.curve {
+                solidcore_record::brep::Curve::Line { .. } => Ok(Curve::Line {
+                    start: ends[0],
+                    end: ends[1],
+                }),
+                solidcore_record::brep::Curve::Circle { frame, radius } => {
+                    let on = edge.nurbs.as_ref().unwrap_or(&edge.curve);
+                    let (middle, _) = crate::eval_curve::ExactCurve::new(on)?
+                        .at(edge.interval, 0.5)
+                        .ok_or(Error::Argument)?;
+                    let (axis, start, end) = kernel::section_arc(
+                        frame.origin,
+                        frame.x_axis,
+                        frame.y_axis,
+                        ends,
+                        [middle.x, middle.y, middle.z],
+                    )
+                    .ok_or(Error::Argument)?;
+                    Ok(Curve::Arc {
+                        center: frame.origin,
+                        axis,
+                        reference: frame.x_axis,
+                        radius: *radius,
+                        start,
+                        end,
+                    })
+                }
+                _ => Err(Error::Unsupported(
+                    "swept volume along a curve: a tool whose section has an edge that is not a line or circle is not swept yet",
+                )),
+            }
+        })
+        .collect()
+}
+
+/// [`swept_volume_along_curve`] of a solid of revolution about the line through `point` along
+/// the unit `axis`, carried upright along a path square to it.
+#[allow(clippy::too_many_arguments)]
+fn upright_along(
+    body: &Body,
+    surfaces: &[solidcore::eval::geometry::Surface],
+    point: [f64; 3],
+    axis: [f64; 3],
+    start: [f64; 3],
+    tangent: [f64; 3],
+    path: &[crate::sweep::Curve],
+) -> Result<Body> {
+    use crate::sweep::{curve_sweep, Curve, SweepFrame};
+    let mut points = Vec::new();
+    let mut arc_axes = Vec::new();
+    for c in path {
+        match c {
+            Curve::Line { start, end } => points.extend([*start, *end]),
+            Curve::Arc { center, axis, .. } => {
+                points.push(*center);
+                arc_axes.push(*axis);
+            }
+            Curve::Nurbs { points: p, .. } => points.extend(p.iter().map(|q| [q[0], q[1], q[2]])),
+        }
+    }
+    if !kernel::square_to_axis(axis, &points, &arc_axes) {
+        return Err(Error::Unsupported(
+            "swept volume along a curve: a solid of revolution along a path that leaves the plane square to its axis (a ramp) is not swept yet",
+        ));
+    }
+    // the tool moved across, so its axis runs through the path's start
+    let foot = kernel::axis_foot(point, axis, start);
+    let tool = body.copy()?;
+    tool.transform(&crate::affine::translation(kernel::slide_onto(
+        foot, start,
+    ))?)?;
+    // cut through its axis square to the path: the half behind, the half ahead
+    let (moved, _) = tool.to_record()?;
+    let corners: Vec<[f64; 3]> = moved.vertices.iter().map(|v| v.point).collect();
+    let reach = Reach {
+        points: &corners,
+        bulge: kernel::bulge(surfaces),
+    };
+    let (plane, domain) = kernel::axial_section(start, tangent, reach).ok_or(Error::Argument)?;
+    let section = Tool {
+        surface: solidcore_convert::record_surface(plane).map_err(invalid)?,
+        domain,
+    };
+    let (behind, ahead) = crate::split::split_body(&tool, &section)?.ok_or(Error::Unsupported(
+        "swept volume along a curve: the tool's section through its axis leaves a side empty",
+    ))?;
+    // each section face of the half ahead swept upright along the path
+    let (half, _) = ahead.to_record()?;
+    let mut pieces = Vec::new();
+    let mut end = None;
+    for face in &half.faces {
+        let s = solidcore_convert::surface(&face.surface).map_err(invalid)?;
+        if !kernel::along_axis(&s, axis) {
+            continue;
+        }
+        let profile = section_profile(&half, face)?;
+        let (swept, placed) = curve_sweep(
+            &profile,
+            path,
+            SweepFrame::Upright(axis),
+            true,
+            crate::body::Contract::Closed,
+        )?;
+        end = Some(placed[2]);
+        pieces.push(swept);
+    }
+    let end = end.ok_or(Error::Exception)?;
+    ahead.transform(&matrix(&end))?;
+    pieces.push(behind);
+    pieces.push(ahead);
+    let swept = crate::boolean::union_all(pieces)?;
+    swept.transform(&crate::affine::translation(kernel::slide_onto(
+        start, foot,
     ))?)?;
     Ok(swept)
 }

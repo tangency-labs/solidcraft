@@ -1169,6 +1169,118 @@ fn screw_prism_embeds(s: &Surface, c: V, a: V, angle: f64, rise: f64, edges: &[C
     }
 }
 
+/// The line a solid of revolution with faces on `surfaces` turns about, as a point on it and its
+/// unit direction: the axis of its first cylinder, cone or torus, every face then checked to turn
+/// about that one line ([`slides_round_as_turned`]). `None` for a solid that is not one, or whose
+/// faces are only planes and spheres (no axis of its own: a ball is carried as a ball).
+#[must_use]
+pub fn revolution_axis(surfaces: &[Surface]) -> Option<(V, V)> {
+    let axis = surfaces.iter().find_map(|s| match s {
+        Surface::Cylinder { frame, .. }
+        | Surface::Cone { frame, .. }
+        | Surface::Torus { frame, .. } => Some(z_of(frame)),
+        _ => None,
+    })?;
+    let a = unit(axis)?;
+    slides_round_as_turned(surfaces, a).map(|p| (p, a))
+}
+
+/// Whether a path lies in one plane square to `axis`: every one of `points` (its lines' ends, its
+/// arcs' centres, its splines' control points, which hold a spline with positive weights in their
+/// plane) at one height along it, and every arc about a line along it.
+#[must_use]
+pub fn square_to_axis(axis: V, points: &[V], arc_axes: &[V]) -> bool {
+    let Some(a) = unit(axis) else {
+        return false;
+    };
+    let Some(first) = points.first() else {
+        return false;
+    };
+    let h = dot(*first, a);
+    points
+        .iter()
+        .all(|p| (dot(*p, a) - h).abs() <= 1e-9 * (1.0 + norm(*p)))
+        && arc_axes
+            .iter()
+            .all(|n| unit(*n).is_some_and(|n| norm(cross(n, a)) <= 1e-9))
+}
+
+/// The point of the line through `point` along the unit `axis` nearest `p`.
+#[must_use]
+pub fn axis_foot(point: V, axis: V, p: V) -> V {
+    add(point, mul(axis, dot(sub(p, point), axis)))
+}
+
+/// The plane through `at` square to `tangent`, over a box past every point of `reach`: through a
+/// solid of revolution's axis at `at`, square to the path it is carried along there, it cuts the
+/// solid into the half behind and the half ahead, each closed by the solid's section. `None` for
+/// a tangent of no length.
+#[must_use]
+pub fn axial_section(at: V, tangent: V, reach: Reach<'_>) -> Option<(Surface, [[f64; 2]; 2])> {
+    unit(tangent).map(|n| plane_tool(at, n, reach))
+}
+
+/// Whether `surface` is a plane along `axis` (its normal square to it): on a solid of revolution
+/// about `axis` cut through its axis, the section; its other planes are square to the axis.
+#[must_use]
+pub fn along_axis(surface: &Surface, axis: V) -> bool {
+    let normal = match surface {
+        Surface::Plane { u_axis, v_axis, .. } => cross(*u_axis, *v_axis),
+        Surface::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => cross(sub(*u_point, *origin), sub(*v_point, *origin)),
+        _ => return false,
+    };
+    match (unit(normal), unit(axis)) {
+        (Some(n), Some(a)) => dot(n, a).abs() <= 1e-9,
+        _ => false,
+    }
+}
+
+/// The arc of the circle about `origin` in the plane of the unit, square `x` and `y` that runs
+/// from `ends[0]` through `middle` to `ends[1]`, as the sweep's arc takes it: the axis it turns
+/// right-handed about (`x × y`, or its reverse when the arc runs the other way), and its start
+/// and end angles from `x` about that axis, the end past the start by less than a whole turn.
+/// Ends that are one point give the whole circle. `None` for numbers not finite.
+#[must_use]
+pub fn section_arc(origin: V, x: V, y: V, ends: [V; 2], middle: V) -> Option<(V, f64, f64)> {
+    let tau = core::f64::consts::TAU;
+    let n = cross(x, y);
+    let angle = |p: V, yy: V| {
+        let d = sub(p, origin);
+        det::atan2(dot(d, yy), dot(d, x))
+    };
+    // `a` moved by whole turns into [from, from + 2π)
+    let past = |a: f64, from: f64| {
+        let mut a = a;
+        while a < from {
+            a += tau;
+        }
+        while a >= from + tau {
+            a -= tau;
+        }
+        a
+    };
+    let run = |yy: V| {
+        let s = angle(ends[0], yy);
+        (s, past(angle(middle, yy), s), past(angle(ends[1], yy), s))
+    };
+    let (s, m, e) = run(y);
+    if ends[0] == ends[1] {
+        // a closed edge: the whole circle
+        return s.is_finite().then_some((n, s, s + tau));
+    }
+    let (axis, s, e) = if m <= e {
+        (n, s, e)
+    } else {
+        let (s, _, e) = run(mul(y, -1.0));
+        (mul(n, -1.0), s, e)
+    };
+    [s, e].iter().all(|a| a.is_finite()).then_some((axis, s, e))
+}
+
 /// The slide that carries the point `from` onto `to`: a ball carried along a path drawn from
 /// elsewhere ([`Motion`]'s points all move alike under a slide) has its canal built on the path
 /// and then moved by this onto the ball's centre.

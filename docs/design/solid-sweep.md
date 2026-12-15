@@ -156,10 +156,15 @@ newer). By what they need:
   line–arc–line tool path) its closed form. **1 bench case now**; ball-turned-while-slid follows once stage 2 builds its
   trochoid path from the motion; the two tight helices and the ball across its centre line are
   refused honestly until stage 3.
-- **Stage 1b, real mills along tool paths**: a ball-end mill (a cylinder on a half ball) and a
-  bull nose along a planar tool path, the mill upright: its ball and torus give canals, its
-  cylinder the path's offset carried up. This is the CAM case users hit first. The
-  path-comes-back-near-itself check lands here, before any looping path is offered.
+- **Stage 1b, real mills along tool paths** (in this PR): any upright solid of revolution (flat,
+  ball-end, bull-nose mill, drill) along a path in one plane square to its axis, lines, arcs or
+  splines: every slice of the mill square to its axis is a disc, so it sweeps its section
+  through the axis carried upright along the path, with the mill's half behind the section at
+  the start and its half ahead at the end (the mill cut by that section, so they meet the sweep's
+  caps face to face). Lines and arcs alone were already exact (`swept_volume_along`, the G01/G02
+  case); this adds spline paths. Ramps (a path leaving the plane) and leaning mills are refused
+  by name and move to stage 2. The check that a path does not come back within the tool's
+  reach of itself (`canal_clear`, solid-sweep-2) gates both canals.
 - **Stage 2, the certified envelope** for general motions and faces with no exact characteristic:
   group C, D, E, F and the tumbles without folds. The largest stage (~35 cases).
 - **Stage 3, self-intersection**: the tight helices, the ball across its centre line, the looping
