@@ -879,7 +879,7 @@ fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
         // app can record for it) within the pick's reach of both its ends (T-4536).
         let in_one_chain = || st.bodies.get(row.body).is_some_and(|b| one_tangent_chain(b, hit.q, &wholes.concat()));
         if chains > 1 && !(chained && in_one_chain()) {
-            return Err(bad(cmd, format!("[{}, {}, {}] {}", shown.x, shown.y, shown.z, tied_edges(chains, nearest))));
+            return Err(bad(cmd, format!("[{}, {}, {}] {}", shown.x, shown.y, shown.z, tied_edges(chains, nearest, nearest <= 1e-3))));
         }
         found.push((row.body, row.name.clone(), hit.q, shown, hit.d));
         out.push(hit.q);
@@ -1382,31 +1382,40 @@ fn issue_32929_pick_on_edge_near_sub_micrometre_parallel_edge() {
     let s = setup();
     let top_mid = [0.0, 10.0, 10.0];
     let slot_mid = [0.0, 10.0, 9.99975];
+    let above_slot_corner = [0.0, 5.0, 10.0];
+    let float_noisy = [0.0, 10.0, 9.99975 + 2.8e-9];
     let halfway = [0.0, 10.0, 9.999875];
 
-    // Both edge midpoints resolve unambiguously for fillet, chamfer and dogbone, with or without
-    // tangent propagation.
-    for (cmd, size) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
-        for pt in [top_mid, slot_mid] {
+    // Points lying on either edge (including directly above the slot corner or with nanometre
+    // midpoint noise as in T-6860) resolve unambiguously for fillet, chamfer and dogbone, with or
+    // without tangent propagation.
+    for (cmd, size) in [("solid.fillet", "radius"), ("solid.chamfer", "distance"), ("solid.dogbone", "radius")] {
+        for pt in [top_mid, slot_mid, above_slot_corner, float_noisy] {
             for tangent_chain in [true, false] {
-                let picks = super::edge_points(
-                    &s,
-                    &json!({"body": "Body1", "edges": [pt], size: 1, "tangent_chain": tangent_chain}),
-                    cmd,
-                )
-                .unwrap_or_else(|e| panic!("{cmd} {pt:?} chain={tangent_chain}: {e}"));
+                let picks = super::edge_points(&s, &json!({"body": "Body1", "edges": [pt], size: 1, "tangent_chain": tangent_chain}), cmd)
+                    .unwrap_or_else(|e| panic!("{cmd} {pt:?} chain={tangent_chain}: {e}"));
                 assert_eq!(picks.points.len(), 1, "{cmd} {pt:?}");
                 assert!(picks.points[0].dist(Vec3::new(pt[0], pt[1], pt[2])) < 1e-12, "{cmd} {pt:?}: {:?}", picks.points[0]);
             }
         }
-        // A point halfway between the two parallel edges is genuinely tied, and does not falsely
-        // claim the two edges meet.
+        // A point halfway between the two parallel edges is genuinely tied, and says how far they
+        // are (0.125 µm) rather than falsely claiming the two edges meet.
         let Err(e) = super::edge_points(&s, &json!({"body": "Body1", "edges": [halfway], size: 1}), cmd) else {
             panic!("{cmd} halfway point must be refused as ambiguous");
         };
         let msg = e.to_string();
         assert!(!msg.contains("edges meet"), "{cmd} halfway must not say edges meet: {msg}");
-        assert!(msg.contains("equally near 2 edges"), "{cmd} halfway should say equally near: {msg}");
+        assert!(msg.contains("equally near 2 edges, 0.125 µm from each"), "{cmd} halfway message: {msg}");
+
+        // Real corners (box corner, slot corner, and a pick 0.2 µm off a box corner) still refuse
+        // as "where 3 edges meet".
+        for corner in [[0.0, 0.0, 10.0], [0.0, 5.0, 9.99975], [0.0, 0.0002, 10.0]] {
+            let Err(e) = super::edge_points(&s, &json!({"body": "Body1", "edges": [corner], size: 1}), cmd) else {
+                panic!("{cmd} corner {corner:?} must be refused");
+            };
+            let msg = e.to_string();
+            assert!(msg.contains("is where 3 edges meet"), "{cmd} corner {corner:?}: {msg}");
+        }
     }
 
     // End-to-end: the exact command from #32929 reaches the kernel (no "edges meet" refusal).
