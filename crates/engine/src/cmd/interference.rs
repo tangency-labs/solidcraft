@@ -164,8 +164,7 @@ impl Shared {
     }
 }
 
-/// An intersected pair's answer in one call: checked now (`None`: not within the time budget), or
-/// taken from [`PairCache`].
+/// A pair's intersection answer, or `None` when the time budget left the pair unchecked.
 enum Answered {
     Now(Option<Done>),
     Before(Option<Shared>, Took),
@@ -320,7 +319,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     // Pairs with an open body (a surface body, an open shell): the intersection of solids
     // measures a volume, which such a body does not enclose, so an empty result proves nothing.
     let mut open_pairs: Vec<(String, String)> = Vec::new();
-    let mut surface_timeouts = Vec::new();
+    let mut contact_timeouts = Vec::new();
     // The pairs intersected by an earlier call, with their names, what the two share and the
     // time their check took.
     let mut reused: Vec<(usize, (String, String), Option<Shared>, Took)> = Vec::new();
@@ -351,16 +350,15 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
             fresh.push((k, Answer::Apart));
             continue;
         }
+        if matches!(contact, Contact::TimedOut) {
+            contact_timeouts.push((k, (a.name.clone(), b.name.clone()), Answered::Now(None)));
+            continue;
+        }
         if a.is_surface() || b.is_surface() {
-            let names = (a.name.clone(), b.name.clone());
-            if matches!(contact, Contact::TimedOut) {
-                surface_timeouts.push((k, names, Answered::Now(None)));
-            } else {
-                if matches!(contact, Contact::Meets) {
-                    fresh.push((k, Answer::Open));
-                }
-                open_pairs.push(names);
+            if matches!(contact, Contact::Meets) {
+                fresh.push((k, Answer::Open));
             }
+            open_pairs.push((a.name.clone(), b.name.clone()));
             continue;
         }
         // A pair whose contact test failed is intersected, but its answer is not kept: the
@@ -397,13 +395,13 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let waited = web_time::Instant::now();
     let (done, threads) = run_jobs(jobs, masses, left);
     let waited_ms = waited.elapsed().as_secs_f64() * 1000.0;
-    // The answers checked now and those taken from the cache, in pair order.
+    // The intersection answers and the pairs left by the time budget, in pair order.
     let mut answered: Vec<(usize, (String, String), Answered)> = ran
         .into_iter()
         .zip(done)
         .map(|(k, (names, d))| (k, names, Answered::Now(d)))
         .chain(reused.into_iter().map(|(k, names, shared, took)| (k, names, Answered::Before(shared, took))))
-        .chain(surface_timeouts)
+        .chain(contact_timeouts)
         .collect();
     answered.sort_unstable_by_key(|x| x.0);
 
