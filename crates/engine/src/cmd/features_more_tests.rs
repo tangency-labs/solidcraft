@@ -422,8 +422,7 @@ fn a_fixed_face_revolve_from_the_top_level_cuts_the_picked_faces_body() {
 /// splits the angle; `null` and no `direction` turn one way.
 #[test]
 fn a_revolve_refuses_a_direction_other_than_symmetric() {
-    let mut s = Session::default();
-    s.param_check = crate::schema::ParamCheck::Off;
+    let mut s = Session { param_check: crate::schema::ParamCheck::Off, ..Default::default() };
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 10]}));
     run(&mut s, "sketch.finish", json!({}));
