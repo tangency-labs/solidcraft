@@ -12,13 +12,21 @@
 //! through them unless the view says they hide it. So their lines come from a second `hlr` call
 //! with them in the scene.
 //!
+//! A view that hides tangent edges still closes an outline across one (#26614): a silhouette that
+//! ends with no other silhouette to meet, on a tangent edge, goes on along the seen part of that
+//! edge until it meets another silhouette's end or comes back round ([`carried`]), as a filleted
+//! hole's rim or a filleted boss's base in a pictorial view. What it goes on along is drawn as
+//! that silhouette, so the closed outline is one line role and one weight. Where those edges are
+//! seen comes from a second `hlr` call with those bodies' tangent edges kept ([`Calls::carry`]);
+//! every other tangent edge stays out.
+//!
 //! A sheet's views lend each other the bodies they prepare for `hlr` ([`PreparedBodies`], #13218):
 //! preparing doesn't depend on the view, so each body is prepared once for the sheet, and both of a
 //! view's `hlr` calls use it.
 
 use cad_geom::det::DetMath;
 use std::cell::OnceCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use cad_values::{Seg2, Vec2, Vec3};
@@ -117,6 +125,11 @@ pub struct PreparedBodies {
     /// What `hlr` drew of scenes of these bodies, the latest last ([`FoundOf`]): a view that asks
     /// for a scene again, at another scale or in another style, draws from it.
     found: Vec<(FoundOf, Arc<hlr::Drawing>)>,
+    /// Per body, by its index among the state's bodies, its index in `defs` prepared with no tangent
+    /// edge left out, for a view hiding them to see where a silhouette goes on along one
+    /// ([`with_tangent_edges`], #26614), or why it can't be drawn exact. Kept apart from `bodies`,
+    /// whose edge flags are a view's that draws tangent edges.
+    tangent_kept: BTreeMap<usize, std::result::Result<usize, Fallback>>,
 }
 
 /// What a sheet keeps between drawings, by kind, in the order it lets go of them when it keeps too
@@ -147,6 +160,7 @@ impl KeptKind {
 struct FoundOf {
     bodies: Vec<(usize, usize, Vec<u64>)>,
     hides: bool,
+    kept: Vec<usize>,
     axes: [u64; 6],
     opts: String,
 }
@@ -211,6 +225,7 @@ impl PreparedBodies {
         self.meshes = None;
         if self.retained_body_bytes() > most {
             self.defs = Vec::new();
+            self.tangent_kept.retain(|_, def| def.is_err());
             // Edge flags can serve projections that outlive their expensive trim data.
             let mut left = most;
             self.bodies.retain(|_, body| match body {
@@ -324,6 +339,8 @@ impl PreparedBodies {
             })
             .collect();
         self.defs = defs;
+        // Prepared again when a view asks: their indices in `defs` moved.
+        self.tangent_kept.clear();
         self.found = std::mem::take(&mut self.found)
             .into_iter()
             .filter_map(|(mut of, drawing)| {
@@ -365,11 +382,13 @@ pub(super) fn lines(
     let cancel = || stage.check().is_err();
     let mut own = PreparedBodies::default();
     let prepared = if prepared.serves(&shown.state) { prepared } else { &mut own };
+    // `replay`: draw only from what `hlr` drew before, unless every group still holds its body.
     let draw = |groups: &[std::result::Result<Group, Fallback>],
-                defs: Option<&[hlr::Prepared]>,
-                found: &mut Vec<(FoundOf, Arc<hlr::Drawing>)>,
+                prepared: &mut PreparedBodies,
+                replay: bool,
                 made|
      -> std::result::Result<Exact, DrawError> {
+        let whole = !replay || groups.iter().all(|g| !matches!(g, Ok(Group { def: None, .. })));
         let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
         let reference: Vec<bool> = (0..placed.len()).map(|i| shown.bodies.get(i).is_some_and(|b| b.reference)).collect();
         let mut drawn: Vec<std::result::Result<Vec<ViewLine>, Fallback>> = placed
@@ -412,13 +431,11 @@ pub(super) fn lines(
         let indices: Vec<usize> = shown.bodies.iter().map(|b| b.index).collect();
         // Groups are numbered in the order of their first bodies.
         let firsts: Vec<usize> = placed.iter().zip(&indices).filter(|(item, _)| item.first).map(|(_, index)| *index).collect();
-        let mut calls = Calls {
-            defs,
+        let calls = Calls {
             groups,
             placed,
             indices: &indices,
             firsts: &firsts,
-            found,
             reference: &reference,
             frame,
             request,
@@ -430,7 +447,8 @@ pub(super) fn lines(
         };
         // The model's lines, tested against the model, and against the reference parts when they hide it.
         let model: Vec<usize> = (0..placed.len()).filter(|i| !reference[*i] || request.reference_hides_model).collect();
-        calls.draw(&model, false, &cancel, &mut exact)?;
+        let mut carries = Vec::new();
+        calls.draw(whole.then_some(prepared.defs.as_slice()), &mut prepared.found, &model, false, &cancel, &mut exact, &mut carries)?;
         // The reference parts' own lines, tested against everything: every reference part, first, so one
         // on a model line keeps all of it, then each model body that may hide one drawn exact.
         let drawn_exact: Vec<usize> = (0..placed.len()).filter(|i| reference[*i] && exact.drawn.get(*i).is_some_and(Result::is_ok)).collect();
@@ -438,7 +456,25 @@ pub(super) fn lines(
             let hides_one = |i: usize| drawn_exact.iter().any(|r| may_hide(boxes().get(i).copied().flatten(), boxes().get(*r).copied().flatten()));
             let (parts, others): (Vec<usize>, Vec<usize>) = (0..placed.len()).partition(|i| reference[*i]);
             let scene: Vec<usize> = parts.into_iter().chain(others.into_iter().filter(|i| hides_one(*i))).collect();
-            calls.draw(&scene, true, &cancel, &mut exact)?;
+            calls.draw(whole.then_some(prepared.defs.as_slice()), &mut prepared.found, &scene, true, &cancel, &mut exact, &mut carries)?;
+        }
+        // Where a silhouette ends with no other silhouette to meet, it goes on along the seen part
+        // of a tangent edge the view leaves out (#26614): `hlr` draws the scene again with those
+        // bodies' tangent edges kept, only to see where those edges are seen.
+        if !carries.is_empty() {
+            // Per group with open ends, how many edges its body has.
+            let wanted: BTreeMap<usize, usize> = carries
+                .iter()
+                .flat_map(|carry| carry.open.keys())
+                .filter_map(|i| Some((placed.get(*i)?.group, calls.group(*i)?.drawn.len())))
+                .collect();
+            let at = web_time::Instant::now();
+            let (kept, made) = with_tangent_edges(placed, shown, opts, &wanted, &cancel, prepared).ok_or(DrawError::Cancelled)?;
+            exact.prepared += made;
+            exact.prepare_ms += at.elapsed().as_secs_f64() * 1000.;
+            for carry in &carries {
+                calls.carry(whole.then_some(prepared.defs.as_slice()), &mut prepared.found, &kept, carry, &cancel, &mut exact)?;
+            }
         }
         Ok(exact)
     };
@@ -453,8 +489,7 @@ pub(super) fn lines(
         .map(|(i, _)| prepared.bodies.get(&(shown.bodies.get(i)?.index, hides)).cloned())
         .collect::<Option<Vec<_>>>()
     {
-        let defs = groups.iter().all(|g| !matches!(g, Ok(Group { def: None, .. }))).then_some(prepared.defs.as_slice());
-        match draw(&groups, defs, &mut prepared.found, 0) {
+        match draw(&groups, prepared, true, 0) {
             Ok(exact) => {
                 stage.advance(placed.len()).ok()?;
                 return Some(exact);
@@ -478,7 +513,7 @@ pub(super) fn lines(
         prepared,
     )?;
     let made = prepared.defs.len() - made;
-    let exact = draw(&groups, Some(&prepared.defs), &mut prepared.found, made).ok()?;
+    let exact = draw(&groups, prepared, false, made).ok()?;
     stage.advance(placed.len()).ok()?;
     Some(exact)
 }
@@ -488,9 +523,9 @@ enum DrawError {
     CacheMiss,
 }
 
-/// What a view's `hlr` calls share.
+/// What a view's `hlr` calls share. The prepared bodies and what `hlr` drew before are lent to
+/// each call, so that a view can prepare more between its calls ([`with_tangent_edges`]).
 struct Calls<'a> {
-    defs: Option<&'a [hlr::Prepared]>,
     groups: &'a [std::result::Result<Group, Fallback>],
     placed: &'a [Placed<'a>],
     /// Per shown body, its index among the state's bodies.
@@ -498,8 +533,6 @@ struct Calls<'a> {
     /// Per placement group, the index among the state's bodies of its first body, whose geometry
     /// the group shares.
     firsts: &'a [usize],
-    /// What `hlr` drew before of scenes of these bodies, and what this view has it draw.
-    found: &'a mut Vec<(FoundOf, Arc<hlr::Drawing>)>,
     /// Per shown body, whether it is a reference part.
     reference: &'a [bool],
     frame: &'a ViewFrame,
@@ -521,15 +554,21 @@ impl Calls<'_> {
         self.placed.get(i).and_then(|item| self.groups.get(item.group)).and_then(|g| g.as_ref().ok())
     }
 
-    /// One `hidden_lines` call, its scene each of `members` that `hlr` can draw, in that order: the
-    /// lines of the members still drawn exact that are reference parts, or not, as `of_reference`
-    /// says. A replay with a missing projection asks the caller to prepare bodies and retry.
+    /// One `hidden_lines` call, its scene each of `members` that `hlr` can draw, in that order, of
+    /// the bodies `defs` holds: the lines of the members still drawn exact that are reference parts,
+    /// or not, as `of_reference` says. When the view hides tangent edges, a scene where a silhouette
+    /// ends with no other to meet is added to `carries`, for [`Calls::carry`]. A replay with a
+    /// missing projection asks the caller to prepare bodies and retry.
+    #[allow(clippy::too_many_arguments)]
     fn draw(
-        &mut self,
+        &self,
+        defs: Option<&[hlr::Prepared]>,
+        found: &mut Vec<(FoundOf, Arc<hlr::Drawing>)>,
         members: &[usize],
         of_reference: bool,
         cancel: &(dyn Fn() -> bool + Sync),
         exact: &mut Exact,
+        carries: &mut Vec<Carry>,
     ) -> std::result::Result<(), DrawError> {
         let keep: Vec<bool> =
             (0..self.placed.len()).map(|i| self.reference.get(i) == Some(&of_reference) && exact.drawn.get(i).is_some_and(Result::is_ok)).collect();
@@ -537,53 +576,9 @@ impl Calls<'_> {
         if !shown_at.iter().any(|i| keep.get(*i) == Some(&true)) {
             return Ok(());
         }
-        // The scene is the same at any scale and whatever the view shows of its lines, so `hlr`
-        // draws it once for a model state: the view drawn again takes what it drew (#25781).
-        let member = |i: &usize| {
-            let item = self.placed.get(*i)?;
-            let place = item.transform.iter().flatten().map(|v| v.to_bits()).collect();
-            Some((*self.indices.get(*i)?, *self.firsts.get(item.group)?, place))
-        };
-        let Some(bodies) = shown_at.iter().map(member).collect::<Option<Vec<_>>>() else {
+        let Some(found) = self.hlr_drawing(defs, found, &shown_at, &BTreeMap::new(), cancel, exact)? else {
             refuse(exact, |i| keep.get(i) == Some(&true));
             return Ok(());
-        };
-        let of = FoundOf {
-            bodies,
-            hides: !self.request.tangent_edges,
-            axes: [self.view.x, self.view.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits)).concat().try_into().unwrap_or_default(),
-            opts: format!("{:?}", self.opts),
-        };
-        let kept = self.found.iter().find(|(kept, _)| *kept == of).map(|(_, drawing)| drawing.clone());
-        let found = match kept {
-            Some(found) => found,
-            None => {
-                let defs = self.defs.ok_or(DrawError::CacheMiss)?;
-                let placement = |&i: &usize| {
-                    let item = self.placed.get(i)?;
-                    let body = self.group(i)?.def?;
-                    let column = |c: usize| item.transform.get(c).map_or(Vec3::ZERO, |c| Vec3::new(c[0], c[1], c[2]));
-                    Some(hlr::Placement { body, rotation: [column(0), column(1), column(2)], translation: column(3) })
-                };
-                let Some(scene) = shown_at.iter().map(placement).collect::<Option<Vec<_>>>() else {
-                    refuse(exact, |i| keep.get(i) == Some(&true));
-                    return Ok(());
-                };
-                let found = match hlr::hidden_lines(defs, &scene, &self.view, self.opts, cancel) {
-                    Ok(found) => Arc::new(found),
-                    Err(HlrError::Cancelled) => return Err(DrawError::Cancelled),
-                    Err(_) => {
-                        refuse(exact, |i| keep.get(i) == Some(&true));
-                        return Ok(());
-                    }
-                };
-                let [traced, crossed, classified, covered] = found.stats.phase_ms;
-                exact.projection_ms += traced + crossed;
-                exact.occlusion_ms += classified + covered;
-                exact.scenes += 1;
-                PreparedBodies::keep_found(self.found, of, found.clone());
-                found
-            }
         };
         // A drawable edge without an HLR line goes to the mesh. This includes seams and curved
         // edges trimmed along a jog.
@@ -618,22 +613,458 @@ impl Calls<'_> {
                 };
                 // An edge seen end on is a point on the lines that meet at its ends, so `hlr` gives it
                 // as covered; a piece with no length left is dropped with the paper scene's strokes.
-                let geometry: Vec<Seg2> = piece.geometry.iter().map(|seg| seg.similar(&self.shift)).collect();
-                let runs = match clip {
-                    Some(area) => clipped(&geometry, &area, self.model_chord),
-                    None => vec![(geometry, false)],
-                };
-                for (run, chorded) in runs {
-                    let (path, accuracy) = on_paper(&run, piece.accuracy, self.frame, self.request.chord_mm, chorded);
-                    pieces.push(Piece { visibility, path, accuracy });
-                }
+                self.pieces(&piece.geometry, piece.accuracy, visibility, clip, &mut pieces);
             }
             if !pieces.is_empty() {
                 lines.push(ViewLine { shown: i, reference: of_reference, source, pieces });
             }
         }
+        if !self.request.tangent_edges {
+            let open = self.open(&found, &shown_at, &keep);
+            if !open.is_empty() {
+                carries.push(Carry { of_reference, shown_at, open });
+            }
+        }
         Ok(())
     }
+
+    /// What `hlr` draws of the scene of `shown_at` (shown bodies it can draw, in that order): each
+    /// placed with its group's body in `defs`, or with the body `kept` names for its group (prepared
+    /// with its tangent edges kept). The scene is the same at any scale and whatever the view shows
+    /// of its lines, so `hlr` draws it once for a model state: the view drawn again takes what it
+    /// drew from `found` (#25781). `Ok(None)` when `hlr` refuses it; a replay that must draw it
+    /// asks the caller to prepare bodies and retry.
+    fn hlr_drawing(
+        &self,
+        defs: Option<&[hlr::Prepared]>,
+        found: &mut Vec<(FoundOf, Arc<hlr::Drawing>)>,
+        shown_at: &[usize],
+        kept: &BTreeMap<usize, usize>,
+        cancel: &(dyn Fn() -> bool + Sync),
+        exact: &mut Exact,
+    ) -> std::result::Result<Option<Arc<hlr::Drawing>>, DrawError> {
+        let mut scene = Vec::with_capacity(shown_at.len());
+        let mut bodies = Vec::with_capacity(shown_at.len());
+        let mut tangents = Vec::new();
+        for (at, &i) in shown_at.iter().enumerate() {
+            let (Some(item), Some(g)) = (self.placed.get(i), self.group(i)) else { return Ok(None) };
+            let (Some(index), Some(first)) = (self.indices.get(i), self.firsts.get(item.group)) else { return Ok(None) };
+            let body = match kept.get(&item.group) {
+                Some(def) => {
+                    tangents.push(at);
+                    Some(*def)
+                }
+                None => g.def,
+            };
+            let column = |c: usize| item.transform.get(c).map_or(Vec3::ZERO, |c| Vec3::new(c[0], c[1], c[2]));
+            scene.push(body.map(|body| hlr::Placement { body, rotation: [column(0), column(1), column(2)], translation: column(3) }));
+            bodies.push((*index, *first, item.transform.iter().flatten().map(|v| v.to_bits()).collect()));
+        }
+        let of = FoundOf {
+            bodies,
+            hides: !self.request.tangent_edges,
+            kept: tangents,
+            axes: [self.view.x, self.view.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits)).concat().try_into().unwrap_or_default(),
+            opts: format!("{:?}", self.opts),
+        };
+        if let Some(drawn) = found.iter().find(|(before, _)| *before == of).map(|(_, drawing)| drawing.clone()) {
+            return Ok(Some(drawn));
+        }
+        let defs = defs.ok_or(DrawError::CacheMiss)?;
+        let Some(scene) = scene.into_iter().collect::<Option<Vec<_>>>() else { return Ok(None) };
+        let drawn = match hlr::hidden_lines(defs, &scene, &self.view, self.opts, cancel) {
+            Ok(drawn) => Arc::new(drawn),
+            Err(HlrError::Cancelled) => return Err(DrawError::Cancelled),
+            Err(_) => return Ok(None),
+        };
+        let [traced, crossed, classified, covered] = drawn.stats.phase_ms;
+        exact.projection_ms += traced + crossed;
+        exact.occlusion_ms += classified + covered;
+        exact.scenes += 1;
+        PreparedBodies::keep_found(found, of, drawn.clone());
+        Ok(Some(drawn))
+    }
+
+    /// `geometry` (on `hlr`'s screen) added to `pieces` as the view draws it at `visibility`: on the
+    /// view's plane, cut to what its boundary holds when `clip` says, and on paper ([`on_paper`]).
+    fn pieces(&self, geometry: &[Seg2], accuracy: CurveAccuracy, visibility: Visibility, clip: Option<Aabb2>, pieces: &mut Vec<Piece>) {
+        let geometry: Vec<Seg2> = geometry.iter().map(|seg| seg.similar(&self.shift)).collect();
+        let runs = match clip {
+            Some(area) => clipped(&geometry, &area, self.model_chord),
+            None => vec![(geometry, false)],
+        };
+        for (run, chorded) in runs {
+            let (path, accuracy) = on_paper(&run, accuracy, self.frame, self.request.chord_mm, chorded);
+            pieces.push(Piece { visibility, path, accuracy });
+        }
+    }
+
+    /// Per shown body of the scene `shown_at` that `keep` keeps and that has tangent edges the view
+    /// leaves out, the ends of its silhouettes in `found` that no other meets ([`open_ends`]).
+    fn open(&self, found: &hlr::Drawing, shown_at: &[usize], keep: &[bool]) -> BTreeMap<usize, Vec<End>> {
+        let mut lines: Vec<Vec<&hlr::Line>> = vec![Vec::new(); shown_at.len()];
+        for line in found.lines.iter().filter(|line| matches!(line.source, Source::Silhouette { .. })) {
+            if let Some(of) = lines.get_mut(line.placement) {
+                of.push(line);
+            }
+        }
+        let mut open = BTreeMap::new();
+        for (&i, of) in shown_at.iter().zip(&lines) {
+            let Some(g) = self.group(i).filter(|_| keep.get(i) == Some(&true) && !of.is_empty()) else { continue };
+            if !g.tangent.iter().zip(g.drawn.iter()).any(|(t, d)| *t && !*d) {
+                continue;
+            }
+            let ends = open_ends(of, self.model_chord);
+            if !ends.is_empty() {
+                open.insert(i, ends);
+            }
+        }
+        open
+    }
+
+    /// The tangent edges the view leaves out that `carry`'s open silhouette ends go on along
+    /// ([`carried`]), added to the lines of their bodies, seen. `hlr` draws `carry`'s scene again
+    /// with the bodies `kept` names for their groups (prepared with their tangent edges kept) in
+    /// place of those bodies' groups, the rest as before: only those edges are read from it, where
+    /// they are seen. `None` when cancelled.
+    fn carry(
+        &self,
+        defs: Option<&[hlr::Prepared]>,
+        found: &mut Vec<(FoundOf, Arc<hlr::Drawing>)>,
+        kept: &BTreeMap<usize, usize>,
+        carry: &Carry,
+        cancel: &(dyn Fn() -> bool + Sync),
+        exact: &mut Exact,
+    ) -> std::result::Result<(), DrawError> {
+        // Only the bodies with open ends are drawn with their tangent edges, each with all of its edges.
+        let kept: BTreeMap<usize, usize> =
+            carry.open.keys().filter_map(|i| self.placed.get(*i)).filter_map(|item| Some((item.group, *kept.get(&item.group)?))).collect();
+        if kept.is_empty() {
+            return Ok(());
+        }
+        let Some(found) = self.hlr_drawing(defs, found, &carry.shown_at, &kept, cancel, exact)? else { return Ok(()) };
+        let mut lines: Vec<Vec<&hlr::Line>> = vec![Vec::new(); carry.shown_at.len()];
+        for line in &found.lines {
+            if let (Source::Edge { .. }, Some(of)) = (line.source, lines.get_mut(line.placement)) {
+                of.push(line);
+            }
+        }
+        let clip = self.clip.filter(|_| carry.of_reference);
+        for (&i, of) in carry.shown_at.iter().zip(&lines) {
+            let (Some(ends), Some(item), Some(g)) = (carry.open.get(&i), self.placed.get(i), self.group(i)) else { continue };
+            if !kept.contains_key(&item.group) {
+                continue;
+            }
+            let left_out = |edge: usize| g.tangent.get(edge) == Some(&true) && g.drawn.get(edge) != Some(&true);
+            let rims: Vec<Rim> = of
+                .iter()
+                .filter_map(|line| match line.source {
+                    Source::Edge { edge, .. } if left_out(edge) => Some(Rim::of(line)),
+                    _ => None,
+                })
+                .collect();
+            // What goes on from a silhouette is drawn as that silhouette, the face's outline, seen:
+            // the same line role, so the same weight, layer and name on the sheet, in the
+            // snapshot, the picks and every export, and the closed rim reads as one outline.
+            let mut by_face: BTreeMap<usize, Vec<Piece>> = BTreeMap::new();
+            for run in carried(&rims, ends, self.model_chord) {
+                let Some(face) = ends.get(run.end).map(|end| end.face) else { continue };
+                exact.uncertain += run.stretches.iter().filter(|stretch| stretch.uncertain).count();
+                let accuracy = run.stretches.iter().map(|stretch| stretch.accuracy).fold(CurveAccuracy::Analytic, worse);
+                let geometry: Vec<Seg2> = run.stretches.iter().map(|stretch| stretch.seg).collect();
+                self.pieces(&geometry, accuracy, Visibility::Visible, clip, by_face.entry(face).or_default());
+            }
+            let Some(Ok(drawn)) = exact.drawn.get_mut(i) else { continue };
+            for (face, pieces) in by_face {
+                drawn.push(ViewLine { shown: i, reference: carry.of_reference, source: Source::Silhouette { face }, pieces });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A scene of a view hiding tangent edges where silhouettes end with no other to meet: whether
+/// its lines are the reference parts', its shown bodies in its order, and per shown body (by its
+/// index in the shown set) its silhouettes' open ends.
+struct Carry {
+    of_reference: bool,
+    shown_at: Vec<usize>,
+    open: BTreeMap<usize, Vec<End>>,
+}
+
+/// A silhouette's end that no other silhouette end of its body meets: where it is on `hlr`'s
+/// screen, the way the silhouette leaves it (a unit vector), how far its piece may lie off the
+/// true curve, and the face whose silhouette it is (what goes on from it is drawn as that
+/// silhouette).
+#[derive(Clone, Copy, Debug)]
+struct End {
+    at: Vec2,
+    out: Vec2,
+    off: f64,
+    face: usize,
+}
+
+/// What one open end goes on along: the end's index, and the run's stretches (of one rim), end to
+/// end the way it is gone along.
+#[derive(Clone, Debug)]
+struct Run {
+    end: usize,
+    stretches: Vec<Stretch>,
+}
+
+/// One segment of a tangent edge's line as `hlr` drew it with the edge kept: whether the view
+/// would draw it seen (visible or uncertain, and not covered), whether it is uncertain, and its
+/// piece's accuracy.
+#[derive(Clone, Copy, Debug)]
+struct Stretch {
+    seg: Seg2,
+    seen: bool,
+    uncertain: bool,
+    accuracy: CurveAccuracy,
+}
+
+/// A tangent edge the view leaves out: its line's stretches, end to end along it.
+#[derive(Clone, Debug)]
+struct Rim {
+    stretches: Vec<Stretch>,
+}
+
+impl Rim {
+    /// The edge's `line`.
+    fn of(line: &hlr::Line) -> Rim {
+        let stretches = line
+            .pieces
+            .iter()
+            .flat_map(|piece| {
+                let seen = !piece.covered && piece.visibility != Visibility::Hidden;
+                let uncertain = seen && piece.visibility == Visibility::Uncertain;
+                piece.geometry.iter().map(move |seg| Stretch { seg: *seg, seen, uncertain, accuracy: piece.accuracy })
+            })
+            .collect();
+        Rim { stretches }
+    }
+}
+
+/// How far a curve drawn at `accuracy` may lie off the true one: none for an analytic curve.
+fn deviation(accuracy: CurveAccuracy) -> f64 {
+    match accuracy {
+        CurveAccuracy::Analytic => 0.0,
+        CurveAccuracy::Bounded { max_deviation_mm } => max_deviation_mm,
+        CurveAccuracy::Sampled { max_sample_deviation_mm } => max_sample_deviation_mm,
+    }
+}
+
+/// The accuracy of a run of curves at `a` and `b`: the larger deviation, sampled when either is.
+fn worse(a: CurveAccuracy, b: CurveAccuracy) -> CurveAccuracy {
+    let off = deviation(a).max(deviation(b));
+    match (a, b) {
+        (CurveAccuracy::Analytic, CurveAccuracy::Analytic) => CurveAccuracy::Analytic,
+        (CurveAccuracy::Sampled { .. }, _) | (_, CurveAccuracy::Sampled { .. }) => CurveAccuracy::Sampled { max_sample_deviation_mm: off },
+        _ => CurveAccuracy::Bounded { max_deviation_mm: off },
+    }
+}
+
+/// The ends of the silhouettes among `lines` (one body's) that no other end of them meets: two
+/// meet within `chord` (the view's, in model millimetres) and their pieces' deviations. An end
+/// counts when its piece would be drawn seen (it isn't hidden) and is longer than `chord`, so a
+/// silhouette's hidden end, or a sliver left where its visibility turns, closes nothing. A closed
+/// silhouette's two ends meet each other.
+fn open_ends(lines: &[&hlr::Line], chord: f64) -> Vec<End> {
+    let counts = |piece: &hlr::Piece| piece.visibility != Visibility::Hidden && piece.geometry.iter().map(Seg2::length).sum::<f64>() > chord;
+    let mut ends = Vec::new();
+    for line in lines {
+        let Source::Silhouette { face } = line.source else { continue };
+        if let Some(first) = line.pieces.first().filter(|&piece| counts(piece))
+            && let (Some(seg), Some(going)) = (first.geometry.first(), first.geometry.iter().find(|seg| seg.length() > 0.0))
+        {
+            ends.push(End { at: seg.start(), out: going.start_tangent() * -1.0, off: deviation(first.accuracy), face });
+        }
+        if let Some(last) = line.pieces.last().filter(|&piece| counts(piece))
+            && let (Some(seg), Some(going)) = (last.geometry.last(), last.geometry.iter().rev().find(|seg| seg.length() > 0.0))
+        {
+            ends.push(End { at: seg.end(), out: going.end_tangent(), off: deviation(last.accuracy), face });
+        }
+    }
+    let meets = |a: &End, b: &End| a.at.dist(b.at) <= chord + a.off + b.off;
+    ends.iter().enumerate().filter(|(k, end)| !ends.iter().enumerate().any(|(j, other)| j != *k && meets(end, other))).map(|(_, end)| *end).collect()
+}
+
+/// Where along a rim a point is: its stretch, and the parameter on that stretch's segment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pos {
+    k: usize,
+    s: f64,
+}
+
+/// Whether `a` comes before `b` along a rim, by more than rounding.
+fn before(a: Pos, b: Pos) -> bool {
+    a.k < b.k || (a.k == b.k && a.s < b.s - 1e-12)
+}
+
+/// Where an open end lies on a rim: the end's index, the rim's, and where along it.
+#[derive(Clone, Copy, Debug)]
+struct Touch {
+    end: usize,
+    rim: usize,
+    at: Pos,
+}
+
+/// The cosine below which two directions are not one way: a silhouette and the tangent edge it
+/// ends on are tangent on the screen (both lie in the tangent plane there, which holds the line of
+/// sight), so they go on one way or turn back, within a sampled curve's chords.
+const ONE_WAY: f64 = 0.5;
+
+/// The stretches of `rims` (one body's tangent edges the view leaves out) that its open silhouette
+/// `ends` go on along (#26614), each run end to end the way it is gone along, with the end it goes
+/// on from.
+/// An end goes on from the nearest rim it lies on (within `chord` and both curves' deviations),
+/// the way its silhouette leaves it, along the rim's seen stretches and on along any rim that goes
+/// on from where one ends (the same rim, when it closes), until it meets another end or comes back
+/// round to its own: the loop is closed. It stops where the rim is no longer seen; a stretch not
+/// seen right at its start (where the silhouette hides it, within the same reach) is passed over.
+/// The run between two ends is drawn once, from whichever end goes along it first. A rim no end
+/// lies on is not drawn, nor is one an end lies on but leaves the other way, as where the
+/// silhouette lies along the rim itself.
+fn carried(rims: &[Rim], ends: &[End], chord: f64) -> Vec<Run> {
+    let boxes: Vec<Vec<Aabb2>> = rims.iter().map(|rim| rim.stretches.iter().map(|stretch| stretch.seg.bounds()).collect()).collect();
+    let mut touches: Vec<Touch> = Vec::new();
+    for (e, end) in ends.iter().enumerate() {
+        let mut nearest: Option<(f64, Touch)> = None;
+        for (r, rim) in rims.iter().enumerate() {
+            for (k, stretch) in rim.stretches.iter().enumerate() {
+                let reach = chord + end.off + deviation(stretch.accuracy);
+                let near_box = boxes.get(r).and_then(|b| b.get(k)).is_some_and(|b| {
+                    end.at.x >= b.min.x - reach && end.at.x <= b.max.x + reach && end.at.y >= b.min.y - reach && end.at.y <= b.max.y + reach
+                });
+                if !near_box {
+                    continue;
+                }
+                let s = stretch.seg.closest_param(end.at);
+                let off = stretch.seg.point_at(s).dist(end.at);
+                if off <= reach && nearest.is_none_or(|(least, _)| off < least) {
+                    nearest = Some((off, Touch { end: e, rim: r, at: Pos { k, s } }));
+                }
+            }
+        }
+        touches.extend(nearest.map(|(_, touch)| touch));
+    }
+    let mut out = Vec::new();
+    let mut gone: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for touch in &touches {
+        let Some((met, runs)) = walk(rims, &touches, touch, ends, chord) else { continue };
+        if let Some(other) = met
+            && !gone.insert((touch.end.min(other), touch.end.max(other)))
+        {
+            continue;
+        }
+        out.extend(runs.into_iter().map(|(_, stretches)| Run { end: touch.end, stretches }));
+    }
+    out
+}
+
+/// The runs one open end goes on along from `from` ([`carried`]), and the end it meets, if any.
+/// `None` when it leaves the rim neither way.
+fn walk(rims: &[Rim], touches: &[Touch], from: &Touch, ends: &[End], chord: f64) -> Option<(Option<usize>, Vec<(usize, Vec<Stretch>)>)> {
+    let end = ends.get(from.end)?;
+    let along = rims.get(from.rim)?.stretches.get(from.at.k)?.seg.derivative(from.at.s).normalized()?;
+    let turn = along.dot(end.out);
+    let mut forward = if turn > ONE_WAY {
+        true
+    } else if turn < -ONE_WAY {
+        false
+    } else {
+        return None;
+    };
+    let (mut r, mut at) = (from.rim, from.at);
+    let mut runs: Vec<(usize, Vec<Stretch>)> = Vec::new();
+    let mut started = false;
+    // Each step goes along one rim: at most every rim once, and the first again to close the loop.
+    for _ in 0..=rims.len() {
+        let rim = rims.get(r)?;
+        let ahead = |t: &&Touch| t.rim == r && if forward { before(at, t.at) } else { before(t.at, at) };
+        let nearest = |a: &&Touch, b: &&Touch| {
+            let order = a.at.k.cmp(&b.at.k).then(a.at.s.total_cmp(&b.at.s));
+            if forward { order } else { order.reverse() }
+        };
+        let stop = touches.iter().filter(ahead).min_by(nearest).copied();
+        let mut run = Vec::new();
+        let mut k = at.k;
+        while let Some(stretch) = rim.stretches.get(k) {
+            let stops_here = stop.filter(|t| t.at.k == k);
+            let (lo, hi) = if forward {
+                (if k == at.k { at.s } else { 0.0 }, stops_here.map_or(1.0, |t| t.at.s))
+            } else {
+                (stops_here.map_or(0.0, |t| t.at.s), if k == at.k { at.s } else { 1.0 })
+            };
+            let (lo, hi) = (lo.clamp(0.0, 1.0), hi.clamp(0.0, 1.0));
+            if hi - lo > 1e-12 {
+                let part = if lo <= 0.0 && hi >= 1.0 { stretch.seg } else { stretch.seg.part(lo, hi) };
+                let part = if forward { part } else { part.reversed() };
+                if stretch.seen {
+                    run.push(Stretch { seg: part, ..*stretch });
+                    started = true;
+                } else if stops_here.is_some() && part.length() <= chord + end.off + deviation(stretch.accuracy) {
+                    // A sliver of a hidden stretch just before the end it meets: where the rim's
+                    // visibility turns at that end, as a sliver at the start is, not a hidden
+                    // stretch in the way. The walk meets that end.
+                } else if started || part.end().dist(end.at) > chord + end.off + deviation(stretch.accuracy) {
+                    if !run.is_empty() {
+                        runs.push((r, run));
+                    }
+                    return Some((None, runs));
+                }
+            }
+            if let Some(met) = stops_here {
+                if !run.is_empty() {
+                    runs.push((r, run));
+                }
+                return Some((Some(met.end), runs));
+            }
+            if forward {
+                if k + 1 >= rim.stretches.len() {
+                    break;
+                }
+                k += 1;
+            } else {
+                if k == 0 {
+                    break;
+                }
+                k -= 1;
+            }
+        }
+        if !run.is_empty() {
+            runs.push((r, run));
+        }
+        // At the rim's end: on along the rim that starts or ends there going most nearly the same
+        // way (the same rim first, when it closes), not one that only crosses there, as a seam does.
+        let (point, way) = if forward {
+            let last = rim.stretches.last()?;
+            (last.seg.end(), last.seg.end_tangent())
+        } else {
+            let first = rim.stretches.first()?;
+            (first.seg.start(), first.seg.start_tangent() * -1.0)
+        };
+        let goes_on = |q: usize| -> Option<(f64, usize, bool, Pos)> {
+            let other = rims.get(q)?;
+            let (first, last) = (other.stretches.first()?, other.stretches.last()?);
+            let near = |p: Vec2, stretch: &Stretch| p.dist(point) <= chord + end.off + deviation(stretch.accuracy);
+            let (on, back) = (first.seg.start_tangent().dot(way), (last.seg.end_tangent() * -1.0).dot(way));
+            if near(first.seg.start(), first) && on > ONE_WAY && !(near(last.seg.end(), last) && back > on) {
+                Some((on, q, true, Pos { k: 0, s: 0.0 }))
+            } else if near(last.seg.end(), last) && back > ONE_WAY {
+                Some((back, q, false, Pos { k: other.stretches.len() - 1, s: 1.0 }))
+            } else {
+                None
+            }
+        };
+        let next = std::iter::once(r)
+            .chain(0..rims.len())
+            .filter_map(goes_on)
+            .fold(None, |best: Option<(f64, usize, bool, Pos)>, this| if best.is_some_and(|best| best.0 >= this.0) { best } else { Some(this) });
+        let Some((_, q, way_forward, pos)) = next else { return Some((None, runs)) };
+        (r, forward, at) = (q, way_forward, pos);
+    }
+    Some((None, runs))
 }
 
 /// The parts of `path` (on the view's plane) inside `area`, each run end to end, and whether it was
@@ -916,6 +1347,74 @@ fn prepare_body(
             Made::Def(Box::new(def))
         }
     })
+}
+
+/// Per placement group in `wanted` (with how many edges its body has), the index in `prepared`'s
+/// defs of its first body prepared with `opts` and no tangent edge left out (the section's edges
+/// still are, as [`prepare`] leaves them out): as an earlier view prepared it (one that draws tangent
+/// edges, say), or prepared now, side by side, and kept there for the next. A group whose body can't
+/// be drawn exact is left out. With how many bodies were prepared now; `None` when cancelled.
+fn with_tangent_edges(
+    placed: &[Placed],
+    shown: &ShownSet,
+    opts: &hlr::Options,
+    wanted: &BTreeMap<usize, usize>,
+    cancel: &(dyn Fn() -> bool + Sync),
+    prepared: &mut PreparedBodies,
+) -> Option<(BTreeMap<usize, usize>, usize)> {
+    // Each wanted group's first body, with its index among the state's bodies.
+    let firsts: Vec<(usize, usize, &Placed)> = placed
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.first && wanted.contains_key(&item.group))
+        .filter_map(|(i, item)| Some((item.group, shown.bodies.get(i)?.index, item)))
+        .collect();
+    // A body a view drawing tangent edges prepared has them all.
+    let known = |prepared: &PreparedBodies, index: usize| match prepared.bodies.get(&(index, false)) {
+        Some(Ok(Group { def: Some(def), .. })) => Some(Ok(*def)),
+        Some(Err(why)) => Some(Err(*why)),
+        _ => prepared.tangent_kept.get(&index).copied(),
+    };
+    let todo: Vec<(Option<&Brep>, Option<&SectionEdges>)> = firsts
+        .iter()
+        .filter(|(_, index, _)| known(prepared, *index).is_none())
+        .map(|(_, index, item)| ((!item.body.body.is_mesh()).then(|| item.body.body.record()), shown.section_edges.get(index)))
+        .collect();
+    let mut made = solidcraft_kernel::map_on_threads(&todo, mesh_lines::WORKERS, |(record, omit)| {
+        if cancel() {
+            return None;
+        }
+        prepare_body(*record, opts, cancel, *omit, &[])
+    })
+    .into_iter();
+    let (mut kept, mut count) = (BTreeMap::new(), 0);
+    for (group, index, _) in &firsts {
+        let def = match known(prepared, *index) {
+            Some(known) => known,
+            None => {
+                // A worker that panicked lost its body: it is read as one `hlr` can't draw.
+                let def = match made.next().flatten() {
+                    Some(Some(Made::Def(def))) => {
+                        prepared.defs.push(*def);
+                        count += 1;
+                        Ok(prepared.defs.len() - 1)
+                    }
+                    Some(Some(Made::Fallback(why))) => Err(why),
+                    Some(None) => return None,
+                    None => Err(Fallback::Unread),
+                };
+                prepared.tangent_kept.insert(*index, def);
+                def
+            }
+        };
+        let edges = wanted.get(group).copied();
+        if let Ok(def) = def
+            && prepared.defs.get(def).is_some_and(|d| Some(d.report.edges) == edges)
+        {
+            kept.insert(*group, def);
+        }
+    }
+    Some((kept, count))
 }
 
 /// A body's box on the view: x and y across it, and its depth along the line of sight. `None` when
