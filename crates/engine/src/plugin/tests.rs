@@ -722,6 +722,92 @@ fn a_feature_that_failed_before_the_run_refuses_it_only_when_the_run_changes_it(
     assert!(matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains("`Walls`")), "{refused:?}");
 }
 
+/// Sketches, origin items, Isolate and locks changed inside a transaction land as they do from a
+/// script, on top of what the live session hid or showed meanwhile.
+#[test]
+fn a_transaction_keeps_the_sketches_origin_items_isolate_and_locks_it_changed() {
+    let design = || {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+        let sketch = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("component.create", &json!({"name": "Part"})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        (s, sketch)
+    };
+    let sketch = design().1;
+    let show = |visible: bool, items: Value| json!({"items": items, "visible": visible});
+    let isolate = json!({"items": ["Body1"], "visible": true, "isolate": true});
+    let cases = [
+        (vec![], show(false, json!([sketch]))),
+        (vec![show(false, json!([sketch]))], show(true, json!([sketch]))),
+        (vec![], show(false, json!(["XY"]))),
+        (vec![show(false, json!(["XY"]))], show(true, json!(["XY"]))),
+        (vec![], json!({"folder": "all", "visible": false})),
+        (vec![], isolate.clone()),
+        (vec![isolate], json!({"visible": true, "unisolate": true})),
+    ];
+    for (setup, params) in cases {
+        let mut direct = design().0;
+        let mut host = design_host(design().0);
+        for earlier in &setup {
+            direct.execute("browser.visibility", earlier).unwrap();
+            host.session.execute("browser.visibility", earlier).unwrap();
+        }
+        direct.execute("browser.visibility", &params).unwrap();
+        host.begin_transaction().unwrap();
+        host.run_command("browser.visibility", &params).unwrap();
+        host.commit_transaction().unwrap();
+        assert_eq!(host.session.visibility, direct.visibility, "{params}");
+    }
+
+    let mut host = design_host(design().0);
+    host.begin_transaction().unwrap();
+    host.run_command("browser.visibility", &show(false, json!([sketch]))).unwrap();
+    host.session.execute("browser.visibility", &show(false, json!(["XZ"]))).unwrap();
+    host.commit_transaction().unwrap();
+    assert_eq!(host.session.visibility.hidden_sketches, [sketch]);
+    assert_eq!(host.session.visibility.hidden_origin, ["XZ"]);
+
+    let mut host = design_host(design().0);
+    host.session.visibility.locked_bodies = vec!["Body1".into()];
+    host.begin_transaction().unwrap();
+    host.run_command("body.rename", &json!({"body": "Body1", "name": "Base"})).unwrap();
+    host.commit_transaction().unwrap();
+    assert_eq!(host.session.visibility.locked_bodies, ["Base"]);
+}
+
+/// What a computation hid or showed beside this session's own changes: a sketch the computation
+/// showed is not also hidden, and Isolate that this session ended stays ended after a rename.
+#[test]
+fn accepting_a_computation_keeps_sketch_flags_apart_and_a_live_unisolate() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+    let mut computed = s.scratch();
+    computed.visibility.shown_sketches.push(7);
+    s.visibility.hidden_sketches.push(7);
+    s.accept_computed(computed).unwrap();
+    assert!(s.visibility.hidden_sketches.is_empty(), "{:?}", s.visibility);
+    assert_eq!(s.visibility.shown_sketches, [7]);
+
+    let isolate = json!({"items": ["Body1"], "visible": true, "isolate": true});
+    for unisolated in [false, true] {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+        s.execute("browser.visibility", &isolate).unwrap();
+        let mut computed = s.scratch();
+        computed.execute("body.rename", &json!({"body": "Body1", "name": "Base"})).unwrap();
+        if unisolated {
+            s.execute("browser.visibility", &json!({"visible": true, "unisolate": true})).unwrap();
+        }
+        s.accept_computed(computed).unwrap();
+        match &s.visibility.before_isolate {
+            None => assert!(unisolated),
+            Some(before) => assert!(before.shown_bodies.contains("Base"), "{before:?}"),
+        }
+    }
+}
+
 fn panel_host() -> SolidCraftHost {
     let package = Package {
         requested_limits: None,
@@ -1103,6 +1189,70 @@ fn read_only_folder_allows_step_insert_but_refuses_file_writes() {
     assert!(host.run_command("file.export_stl", &json!({"path":output})).is_err(), "export also requires write authority");
     assert!(!output.exists());
     assert!(source_path.exists(), "the imported STEP is unchanged");
+    host.rollback_transaction().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A STEP insert reads from a folder granted for reading only, but its `split_to_files` writes
+/// `.sc` files: they go only to a folder granted for writing. Into the read-only folder (the
+/// STEP's own, by default, or named in `split_folder`) the run is refused, naming the folder that
+/// needs write access, and nothing is written there.
+#[test]
+fn read_only_grant_refuses_step_split_to_files() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-split-read-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (outbox, input) = (root.join("outbox"), root.join("input"));
+    std::fs::create_dir_all(&outbox).unwrap();
+    std::fs::create_dir_all(&input).unwrap();
+    let source_path = input.join("source.step");
+    let mut source = Session::default();
+    source.execute("solid.box", &json!({"length":10,"width":20,"height":5})).unwrap();
+    source.execute("file.export_step", &json!({"path":source_path})).unwrap();
+    let source_bytes = std::fs::read(&source_path).unwrap();
+    let mut host = SolidCraftHost {
+        session: Session::default(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::from(["file".into()]),
+        file_folders: vec![outbox.clone()],
+        file_read_folders: vec![outbox.clone(), input.clone()],
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        input_folders: Vec::new(),
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+    };
+    host.session.plugin_state.file_grants = vec![
+        FileGrant { name: "outbox".into(), folder: outbox.clone(), read: true, write: true },
+        FileGrant { name: "input".into(), folder: input.clone(), read: true, write: false },
+    ];
+    let input_shown = input.canonicalize().unwrap().display().to_string();
+    host.begin_transaction().unwrap();
+    for split in [
+        json!({"path":"grant:input/source.step","split_to_files":true}),
+        json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:input"}),
+        json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:input/parts"}),
+        json!({"path":"grant:input/source.step","split_to_files":true,"overwrite":true}),
+    ] {
+        let refused = host.run_command("file.insert_step", &split);
+        assert!(
+            matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains(&format!("needs write access to {input_shown}"))),
+            "{split}: {refused:?}"
+        );
+    }
+    let mut left: Vec<_> = std::fs::read_dir(&input).unwrap().map(|e| e.unwrap().file_name()).collect();
+    left.sort();
+    assert_eq!(left, vec![std::ffi::OsString::from("source.step")], "nothing was written in the read-only folder");
+    assert_eq!(std::fs::read(&source_path).unwrap(), source_bytes, "the STEP is unchanged");
+    // With a folder granted for writing the split works as before.
+    let split = host.run_command("file.insert_step", &json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:outbox"}));
+    assert!(split.is_ok(), "a write grant still splits: {split:?}");
+    assert!(outbox.join("source.sc").is_file(), "{:?}", std::fs::read_dir(&outbox).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>());
+    // A plain insert from the read-only folder still works.
+    assert!(host.run_command("file.insert_step", &json!({"path":"grant:input/source.step"})).is_ok());
     host.rollback_transaction().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

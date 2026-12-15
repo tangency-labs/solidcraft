@@ -453,6 +453,8 @@ pub fn link_read_scope(file: &str) -> Option<solidcraft_io::vfs::PathScope> {
 
 /// Only reviewed input readers can access a folder granted for read without write.
 /// A new command defaults to needing both permissions until its file effects are audited.
+/// Even a reader that can also write (a STEP insert's `split_to_files`) never writes there:
+/// its scope holds those folders read-only ([`solidcraft_io::vfs::PathScope::with_read_only`]).
 fn input_only_command(id: &str) -> bool {
     matches!(
         id,
@@ -1308,10 +1310,14 @@ impl PluginHost for SolidCraftHost {
                     .map(|g| (g.name.as_str(), g.folder.as_path()))
                     .collect();
                 let resolved = resolve_grant_paths(params, &named).map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
-                let folders = folders.iter().cloned();
+                // An input reader reaches folders granted for reading only, but never writes in
+                // them, whatever its parameters ask (a STEP insert's `split_to_files`): every file
+                // write, new folder and removal there is refused by the scope itself.
+                let read_only: Vec<PathBuf> = folders.iter().filter(|f| !self.file_folders.contains(f)).cloned().collect();
+                let own = solidcraft_io::vfs::PathScope::new(folders.iter().cloned()).without_hidden().with_read_only(read_only);
                 let scope = match solidcraft_io::vfs::current_scope() {
-                    Some(caller) => solidcraft_io::vfs::PathScope::new(folders).without_hidden().intersect(&caller),
-                    None => solidcraft_io::vfs::PathScope::new(folders).without_hidden(),
+                    Some(caller) => own.intersect(&caller),
+                    None => own,
                 };
                 (scope, Some(resolved))
             }
