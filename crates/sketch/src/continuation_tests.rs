@@ -977,6 +977,45 @@ fn a_point_on_a_known_line_and_a_known_circle_is_followed_only_with_its_side_rec
     assert!(!followed_points(&sk)[p], "tangent: no side to keep, so not followed");
 }
 
+/// Rule 3 and the recording clearance: a side that is a hair from nothing at the size of the sketch
+/// is no side to keep, so the point is not followed; the same crossing at a clear offset is. And
+/// the same condition given twice is one condition: a point on one line, twice, is still not placed.
+#[test]
+fn a_side_under_the_clearance_and_a_condition_given_twice_do_not_cover_a_point() {
+    let crossing = |x: f64, radius: f64| {
+        let h = (radius * radius - x * x).sqrt();
+        let mut sk = Sketch::new();
+        let o = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let (a, b) = (sk.add_point(Vec2::new(-radius, h), None).unwrap(), sk.add_point(Vec2::new(radius, h), None).unwrap());
+        for p in [o, a, b] {
+            sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+        }
+        let line = sk.add_line_pts(a, b, None).unwrap();
+        let c = sk.add_circle(Vec2::new(0.0, 0.0), radius, Some(o), None).unwrap();
+        sk.add_constraint(ConstraintKind::Radius { c, value: radius }, None).unwrap();
+        let p = sk.add_point(Vec2::new(x, h), None).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c: line }, None).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c }, None).unwrap();
+        (sk, p)
+    };
+    let (sk, p) = crossing(300.0, 1000.0);
+    assert!(followed_points(&sk)[p], "a clear side along the line is recorded");
+    let (sk, p) = crossing(0.01, 1000.0);
+    assert!(!followed_points(&sk)[p], "0.01 at a size of 1000 is no side to keep");
+    // Twice on the same line is one condition, and the circle's is still only one more: with the
+    // line given twice and nothing else, the point is not placed by two.
+    let mut sk = Sketch::new();
+    let (a, b) = (sk.add_point(Vec2::new(-10.0, 4.0), None).unwrap(), sk.add_point(Vec2::new(10.0, 4.0), None).unwrap());
+    for p in [a, b] {
+        sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+    }
+    let line = sk.add_line_pts(a, b, None).unwrap();
+    let p = sk.add_point(Vec2::new(3.0, 4.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p, c: line }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p, c: line }, None).unwrap();
+    assert!(!followed_points(&sk)[p], "one line twice does not place a point");
+}
+
 /// Rule 7, nothing accepted today becomes refused: the walk that follows the lines spends its
 /// own allowance, and where it does not arrive the way before it starts with the allowance it
 /// would have had without the walk. The walk is given a few iterations (enough to spend work,
