@@ -152,6 +152,9 @@ pub use solidcraft_kernel_api as api;
 /// A sweep path's segment, kernel-api's `PathSpan` under the name the applications use, in every
 /// build: the type the solidcore adapter re-exports as `PathSeg` too.
 pub use solidcraft_kernel_api::PathSpan as PathSeg;
+/// A sweep's options (orientation, twist, end scale, guide rails), kernel-api's, under the name the
+/// application has always used, in every build.
+pub use solidcraft_kernel_api::SweepOptions as SweepControl;
 /// A body's seam extremes and edge polylines, as values, in every build.
 pub use solidcraft_kernel_api::body_values::{EdgeLines, SeamExtreme, SeamExtremes};
 pub use solidcraft_kernel_api::brep_values::{record_curve_heap_bytes, sketch_record_curve};
@@ -172,7 +175,10 @@ pub use solidcraft_kernel_api::heal_preference::{
 pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
 /// The values of operations kernel-api's families do not hold yet, in every build.
 pub use solidcraft_kernel_api::op_values::{
-    ExtendMode, FaceOffset, Growth, IsoLine, LoftArrowsGiven, MeetingEdge, OffsetFrom, RepairOptions, Ruled, RuledCorners, RuledMode, UntrimHoles,
+    Boundary, BridgedWalls, ChannelFill, Contact, ContactKind, Contour, CornerFill, CornerOption, CornerRefusal, CornerReport, ExtendMode,
+    FaceOffset, FairOptions, FairReport, FillFailure, FillNote, FillOptions, FillRefusal, FillSide, Frame, Growth, IsoLine, LoftArrowsGiven,
+    LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, MAX_FAIR_ITERATIONS, MeetingEdge, OffsetFrom, OpenStretch, PatchReport, PatchSpec,
+    RadiusSpline, RepairOptions, Ruled, RuledCorners, RuledMode, RunArc, SectionNearest, SpaceLoftSection, Taper, UntrimHoles,
 };
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
@@ -190,6 +196,8 @@ pub use solidcraft_kernel_api::{
 };
 /// An import kept as records, its bodies and the cache of its digest, as values, in every build.
 pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
+/// A sweep path through 3D sketch curves and its pieces, kernel-api's, in every build.
+pub use solidcraft_kernel_api::{PointPath, PointPiece as PathPiece};
 /// What an import made of the file's parts, over this build's check of them.
 pub type ImportReport = solidcraft_kernel_api::import::ImportReport<ImportChecks>;
 /// What a STEP import read, over this build's body and check of the parts.

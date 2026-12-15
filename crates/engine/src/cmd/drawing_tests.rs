@@ -4765,14 +4765,16 @@ fn sheet_batch_blend_tangent_arc_centerlines_and_infinite_are_local() {
     assert!(tangent["curves"].as_array().is_some_and(|v| !v.is_empty()), "{tangent}");
     let before_centerline = s.doc.clone();
     let history = (s.undo.len(), s.redo.len(), s.evaluations);
-    refused(&mut s, "sketch.centerline", json!({"curves":[a],"value":true}));
+    refused(&mut s, "sketch.centerline", json!({"curves":[a,tangent["curves"][0]],"value":true}));
     assert!(Arc::ptr_eq(&s.doc, &before_centerline));
     assert_eq!((s.undo.len(), s.redo.len(), s.evaluations), history);
+    let centerline = run(&mut s, "sketch.centerline", json!({"curves":[a],"value":true}));
+    assert_eq!(centerline["changed"], 1);
     let infinite = run(&mut s, "sketch.infinite", json!({"curves":[a],"value":true}));
     assert_eq!(infinite["changed"], 1);
     let stored = s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch.clone();
     let ci = stored.curve_index(&a).unwrap();
-    assert!(stored.curves[ci].infinite && stored.curves[ci].construction);
+    assert!(stored.curves[ci].infinite && stored.curves[ci].construction && !stored.curves[ci].centerline);
     assert_eq!((&s.doc.features, &s.doc.params), (&source.features, &source.params));
     assert!(Arc::ptr_eq(&s.model.state(), &model));
     assert_eq!(s.evaluations, evaluations);

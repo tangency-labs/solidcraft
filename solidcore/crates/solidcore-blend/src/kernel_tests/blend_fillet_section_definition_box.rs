@@ -468,6 +468,26 @@ fn a_rounds_rows_hold_its_definition_over_a_box() {
     rows_hold_the_definition(&k, &def);
 }
 
+/// #13644: the jets of a G² round's section enclose its definition, as the arc's rows do in
+/// [`a_rounds_rows_hold_its_definition_over_a_box`]: `wr698`'s root rounded r 2 with a section
+/// of contact order 2 and thumbweight 0.5 ([`section_enclosable`], not
+/// [`definition_enclosable`]), over the same boxes, against its own station solve.
+#[test]
+fn a_g2_rounds_jets_hold_its_definition_over_a_box() {
+    let (k, def) = wr698_root_with(2, 0.5);
+    assert!(section_enclosable(&def) && !definition_enclosable(&def));
+    rows_hold_the_definition(&k, &def);
+}
+
+/// [`a_g2_rounds_jets_hold_its_definition_over_a_box`] at contact order 3 (the most
+/// `fillet_edges` builds) and thumbweight 0.7: four jets of each foot.
+#[test]
+fn a_g3_rounds_jets_hold_its_definition_over_a_box() {
+    let (k, def) = wr698_root_with(3, 0.7);
+    assert!(section_enclosable(&def) && !definition_enclosable(&def));
+    rows_hold_the_definition(&k, &def);
+}
+
 /// [`a_rounds_rows_hold_its_definition_over_a_box`] on the round reparameterized onto
 /// `[0, 3] x [0, 0.7]`, as an offset of a round leaves it: its map from the net's `(u, v)` to
 /// the definition's `(s, t)` then takes the net's knots to no float exactly, so a box at a
@@ -514,7 +534,7 @@ fn rows_hold_the_definition(k: &Kernel, def: &Surface) {
     let SurfaceKind::ProceduralBlend(blend) = def.kind() else {
         panic!("the round is not a procedural blend");
     };
-    let d = gn_def_face_of(k, def).unwrap();
+    let d = gn_section_face_of(k, def).unwrap();
     let (a, b, swapped) = (d.a, d.b, d.swapped);
     // the enclosure reads the round by its rows
     assert!(
@@ -649,9 +669,15 @@ fn rows_hold_the_definition(k: &Kernel, def: &Surface) {
 
 /// `wr698`'s `circle_root`: a pipe of radius 10 lying along a 60 x 40 x 10 plate 4
 /// degrees off x, its root rounded r 2; the round, a definition on the pipe and the plate.
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 fn wr698_circle_root() -> (Kernel, Surface) {
-    let (k, b) = wr698_rounded();
+    wr698_root_with(1, 1.0)
+}
+
+/// [`wr698_circle_root`] with a section of contact order `continuity` and thumbweight
+/// `thumbweight` ([`wr698_rounded_with`]).
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn wr698_root_with(continuity: u32, thumbweight: f64) -> (Kernel, Surface) {
+    let (k, b) = wr698_rounded_with(continuity, thumbweight);
     let def = b
         .faces()
         .ids()
@@ -669,8 +695,15 @@ fn is_wr698_round(s: &Surface) -> bool {
 }
 
 /// `wr698`'s body, its pipe's root rounded r 2 ([`wr698_circle_root`]).
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 pub(super) fn wr698_rounded() -> (Kernel, crate::Brep) {
+    wr698_rounded_with(1, 1.0)
+}
+
+/// `wr698`'s body, its pipe's root rounded r 2 with a section of contact order `continuity`
+/// and thumbweight `thumbweight` (`fillet_edges`'s): the ball's circle for order 1, a blend
+/// curve's section (`xsect_type` 2) above.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+pub(super) fn wr698_rounded_with(continuity: u32, thumbweight: f64) -> (Kernel, crate::Brep) {
     use crate::blend::fillet_executive::api::fillet_edges;
     use crate::boolean::api_brep::boolean_union;
     use crate::geom::axis2_placement::Axis2Placement;
@@ -701,6 +734,7 @@ pub(super) fn wr698_rounded() -> (Kernel, crate::Brep) {
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .expect("the root edge")
         .0;
-    fillet_edges(&mut k, &mut b, &[root], 2.0, 1, 1, 1.0).unwrap();
+    let xsect = if continuity >= 2 { 2 } else { 1 };
+    fillet_edges(&mut k, &mut b, &[root], 2.0, xsect, continuity, thumbweight).unwrap();
     (k, b)
 }

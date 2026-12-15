@@ -975,7 +975,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let start = ss.plane.to_world(pts.iter().fold(Vec2::default(), |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
             let body = match path_points(&curves_in(ps, path), start)? {
                 Some(path) => {
-                    let pts = path.points();
+                    let pts = kernel::point_path_points(&path);
                     let rails = crate::eval::rail_polylines(doc, st, rails, f.component, pts.first().copied().unwrap_or(start))?;
                     let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
                     if *spline_as_samples {
@@ -1088,7 +1088,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .first()
                     .and_then(|s| match s {
                         kernel::SpaceLoftSection::Planar { plane, segs } => segs.first().map(|seg| plane.to_world(seg.start())),
-                        kernel::SpaceLoftSection::Space(path) => path.points().first().copied(),
+                        kernel::SpaceLoftSection::Space(path) => kernel::point_path_points(path).first().copied(),
                     })
                     .unwrap_or_default();
                 let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
@@ -1185,6 +1185,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             suppress_holes_below,
             stitch,
             remove_original,
+            tolerance,
         } => {
             use crate::midsurface as mid;
             let max = val(vals, max_thickness, Kind::Length)?;
@@ -1209,8 +1210,26 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if doc.model_body_component(&mb) != f.component {
                 return Err(DocError::Invalid("Midsurface: activate the solid's component before building its midsurface".into()));
             }
+            // No tolerance stored: each freeform wall's own default. A stored one must stay a
+            // length above 0 (a parameter edit can make it 0, which is not the default).
+            let mid_tolerance = match tolerance {
+                Some(e) => {
+                    let t = val(vals, e, Kind::Length)?;
+                    if !(t.is_finite() && t > 0.0) {
+                        return Err(DocError::Invalid(format!("Midsurface: the tolerance must be a length above 0, not {t}")));
+                    }
+                    t
+                }
+                None => 0.0,
+            };
             let defaults = mid::Options::default();
-            let opts = mid::Options { min_thickness: min, max_thickness: max, min_aspect: min_aspect.unwrap_or(defaults.min_aspect), ..defaults };
+            let opts = mid::Options {
+                min_thickness: min,
+                max_thickness: max,
+                min_aspect: min_aspect.unwrap_or(defaults.min_aspect),
+                mid_tolerance,
+                ..defaults
+            };
             let analysis = mid::analyze(&mb.body, &opts)?;
             let chosen = mid::pairs_at(&mb.body, &analysis, &points)?;
             let sheets = mid::sheets_with(&mb.body, &chosen, &mid::Build { carry_holes: *carry_holes, suppress_holes_below: below })?;
@@ -2241,9 +2260,9 @@ fn loft_blend(
                 return Err(loft_section_chain_error());
             }
             let mapped = path_in_frame(doc, raw, f.component)?;
-            path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
-                .ok_or_else(loft_section_chain_error)?
-                .points()
+            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
+                .ok_or_else(loft_section_chain_error)?;
+            kernel::point_path_points(&path)
         } else {
             let (ss, chain) = planar_loft_section(doc, raw, f, sec)?;
             chain.iter().flat_map(|s| s.polyline(1e-2)).map(|p| ss.plane.to_world(p)).collect()

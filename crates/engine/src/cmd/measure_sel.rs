@@ -746,6 +746,46 @@ fn body_gap_to_plane(body: &solidcraft_kernel::Body, point: Vec3, normal: Vec3) 
     ((height - d).abs() <= 1e-6).then_some((d, on_plane, on_body))
 }
 
+/// How far another item reaches from a datum plane, which runs on for ever: the height of its
+/// farthest point on either side. Returns the distance, the point on the plane and the point on
+/// the item. A body is searched on its exact surfaces; anything else is read off the display mesh.
+fn farthest_from_datum_plane(st: &solidcraft_doc::ModelState, plane: &Item, other: &Item) -> Option<(f64, Vec3, Vec3)> {
+    let Shape::Plane { point, normal } = plane.shape else { return None };
+    let normal = normal.vec();
+    if let Some(Exact::Body { body }) = &other.exact
+        && let Some(b) = st.body(body).filter(|b| !b.body.is_mesh())
+        && let Some(found) = body_farthest_from_plane(&b.body, point, normal)
+    {
+        return Some(found);
+    }
+    match &other.geo {
+        Geo::Points(p) => cad_geom::plane_geom::farthest_from_plane(point, normal, p.iter().copied()),
+        Geo::Tris(t) => cad_geom::plane_geom::farthest_from_plane(point, normal, t.iter().flatten().copied()),
+    }
+}
+
+/// [`farthest_from_datum_plane`] of a B-rep body, on its exact surfaces: the farthest of its
+/// separate pieces. `None` where the kernel can't say, or finds no point of a piece that far off.
+fn body_farthest_from_plane(body: &solidcraft_kernel::Body, point: Vec3, normal: Vec3) -> Option<(f64, Vec3, Vec3)> {
+    let mut farthest: Option<(f64, [f64; 2], solidcraft_kernel::Body)> = None;
+    for lump in body.lumps().ok()? {
+        let [low, high] = solidcraft_kernel::levels_along_direction(&lump, point, normal).ok()?;
+        let d = low.abs().max(high.abs());
+        if farthest.as_ref().is_none_or(|(best, ..)| d > *best) {
+            farthest = Some((d, [low, high], lump));
+        }
+    }
+    let (d, [low, high], lump) = farthest?;
+    let faces: Vec<usize> = (0..lump.face_count()).collect();
+    let closest = |p: Vec3| {
+        let found = solidcraft_kernel::point_closest(p, &lump, solidcraft_kernel::Members::Faces(&faces));
+        found.ok().flatten().map(|c| c.to)
+    };
+    let bounds = lump.exact_bounds().ok()?;
+    let found = cad_geom::plane_geom::farthest_from_plane_in_box(point, normal, (bounds.min, bounds.max), (low, high), closest)?;
+    ((found.0 - d).abs() <= 1e-6).then_some(found)
+}
+
 /// How short of a full turn a round item without an arc's ends may be and still be measured
 /// against an ellipse as its whole circle: rounding only. [`Shape::full`]'s 1e-3 rad would let an
 /// arc whose missing piece is where the circle comes nearest read the whole circle's distance.
@@ -1133,6 +1173,18 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             }
             _ => {}
         }
+        // Against a datum plane the farthest point is the one highest off the plane, not the one
+        // farthest from where the plane is drawn.
+        let is_plane = |i: usize| matches!(sels.get(i), Some(Sel::Plane { .. }));
+        let off_plane = match (unbounded(0), unbounded(1)) {
+            (false, true) if is_plane(1) => farthest_from_datum_plane(&world, b, a).map(|(d, p, q)| (d, q, p)),
+            (true, false) if is_plane(0) => farthest_from_datum_plane(&world, a, b),
+            _ => None,
+        };
+        let (far, max) = match off_plane {
+            Some((d, p, q)) => (Some((p, q)), Some(d)),
+            None => (far, max),
+        };
         if let (Some((p, q)), Some(d)) = (far, max) {
             out.max = Some(d);
             out.max_from = Some(p.into());

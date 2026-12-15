@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::ids::ObjectId;
 use crate::{DEFAULT_MATERIAL, DocError, Document, Result};
 
 #[path = "config_rules.rs"]
@@ -40,7 +41,7 @@ pub enum Column {
     /// A certified semantic face lineage in a shared definition.
     FaceAppearance(ConfigFaceTarget),
     /// Every feature and joint in a timeline folder and its nested folders (by folder id).
-    SuppressFolder(u64),
+    SuppressFolder(ObjectId),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -79,7 +80,7 @@ pub struct HeldFeatureConfiguration {
     columns: Vec<(usize, u64, BTreeMap<u64, String>)>,
     rules: Vec<ConfigRule>,
     /// (folder id, feature id) for each feature a timeline folder holds.
-    folders: Vec<(u64, u64)>,
+    folders: Vec<(ObjectId, u64)>,
     /// The table's columns and rule ids as they were, for the order of what comes back.
     column_order: Vec<Column>,
     rule_order: Vec<String>,
@@ -227,14 +228,14 @@ impl Document {
     }
 
     /// Lookup a timeline folder by its persistent id.
-    pub fn timeline_group(&self, id: u64) -> Option<&crate::TimelineGroup> {
+    pub fn timeline_group(&self, id: ObjectId) -> Option<&crate::TimelineGroup> {
         self.timeline_groups.iter().find(|group| group.id == id)
     }
 
     /// All folder ids in the subtrees rooted at `roots`, walking nested folders iteratively.
-    pub fn timeline_group_subtree(&self, roots: &[u64]) -> BTreeSet<u64> {
+    pub fn timeline_group_subtree(&self, roots: &[ObjectId]) -> BTreeSet<ObjectId> {
         let mut existing = BTreeSet::new();
-        let mut children = BTreeMap::<u64, Vec<u64>>::new();
+        let mut children = BTreeMap::<ObjectId, Vec<ObjectId>>::new();
         for group in &self.timeline_groups {
             existing.insert(group.id);
             if let Some(parent) = group.parent {
@@ -255,7 +256,7 @@ impl Document {
     }
 
     /// Features (in timeline order) and joints (in assembly order) held by folder `id` and its nested folders.
-    pub fn timeline_group_contents(&self, id: u64) -> (Vec<u64>, Vec<u64>) {
+    pub fn timeline_group_contents(&self, id: ObjectId) -> (Vec<u64>, Vec<u64>) {
         let subtree = self.timeline_group_subtree(&[id]);
         if subtree.is_empty() {
             return (Vec::new(), Vec::new());
@@ -274,11 +275,11 @@ impl Document {
     }
 
     /// Remove configuration table columns targeting any deleted/ungrouped timeline folder in `ids`.
-    pub fn remove_configuration_folders(&mut self, ids: &[u64]) {
+    pub fn remove_configuration_folders(&mut self, ids: &[ObjectId]) {
         if ids.is_empty() {
             return;
         }
-        let gone: BTreeSet<u64> = ids.iter().copied().collect();
+        let gone: BTreeSet<ObjectId> = ids.iter().copied().collect();
         let keep: Vec<bool> = self.configs.columns.iter().map(|c| !matches!(c, Column::SuppressFolder(id) if gone.contains(id))).collect();
         if keep.contains(&false) {
             let mut k = keep.iter();
@@ -291,7 +292,7 @@ impl Document {
         }
     }
 
-    fn folder_suppressed(&self, id: u64) -> Option<bool> {
+    fn folder_suppressed(&self, id: ObjectId) -> Option<bool> {
         self.timeline_group(id)?;
         let (features, joints) = self.timeline_group_contents(id);
         let has_contents = !features.is_empty() || !joints.is_empty();
@@ -301,7 +302,7 @@ impl Document {
         Some(all_suppressed)
     }
 
-    fn folder_matches(&self, expected: &Document, id: u64) -> bool {
+    fn folder_matches(&self, expected: &Document, id: ObjectId) -> bool {
         if self.timeline_group(id).is_none() || expected.timeline_group(id).is_none() {
             return false;
         }
@@ -1112,9 +1113,9 @@ mod tests {
         d.assembly.joints.push(test_joint(j_outer, "OuterJoint", false));
         d.assembly.joints.push(test_joint(j_inner, "InnerJoint", false));
 
-        let g_parent = d.allocate_id().unwrap();
-        let g_child = d.allocate_id().unwrap();
-        let g_empty = d.allocate_id().unwrap();
+        let g_parent = d.new_object_id().unwrap();
+        let g_child = d.new_object_id().unwrap();
+        let g_empty = d.new_object_id().unwrap();
         d.timeline_groups = vec![
             crate::TimelineGroup { id: g_parent, name: "Group".into(), parent: None, features: vec![f_outer], joints: vec![j_outer] },
             crate::TimelineGroup { id: g_child, name: "Nested".into(), parent: Some(g_parent), features: vec![f_inner], joints: vec![j_inner] },
@@ -1149,7 +1150,7 @@ mod tests {
         assert!(!d.configuration_matches(), "mixed folder drift is detected as modified");
 
         // Duplicate folder names fall back to numeric id keys.
-        let g_dup = d.allocate_id().unwrap();
+        let g_dup = d.new_object_id().unwrap();
         d.timeline_groups.push(crate::TimelineGroup { id: g_dup, name: "Group".into(), parent: None, features: vec![], joints: vec![] });
         assert_eq!(d.config_key(&Column::SuppressFolder(g_parent)), format!("suppress_folder:{g_parent}"));
         assert_eq!(d.config_key(&Column::SuppressFolder(g_dup)), format!("suppress_folder:{g_dup}"));
@@ -1164,9 +1165,9 @@ mod tests {
     fn suppress_folder_numeric_names_missing_subtrees_and_feature_before_folder_order() {
         let mut d = Document::new("FolderEdgeCases");
         let f_inner = test_box(&mut d, "Inner");
-        let g_dup1 = d.allocate_id().unwrap();
-        let g_dup2 = d.allocate_id().unwrap();
-        let g_num = d.allocate_id().unwrap();
+        let g_dup1 = d.new_object_id().unwrap();
+        let g_dup2 = d.new_object_id().unwrap();
+        let g_num = d.new_object_id().unwrap();
         d.timeline_groups = vec![
             crate::TimelineGroup { id: g_dup1, name: "Dup".into(), parent: None, features: vec![f_inner], joints: vec![] },
             crate::TimelineGroup { id: g_dup2, name: "Dup".into(), parent: None, features: vec![], joints: vec![] },
@@ -1175,7 +1176,7 @@ mod tests {
         assert_eq!(d.config_key(&Column::SuppressFolder(g_dup1)), format!("suppress_folder:{g_dup1}"));
         assert_eq!(d.config_key(&Column::SuppressFolder(g_dup2)), format!("suppress_folder:{g_dup2}"));
         assert_eq!(d.config_key(&Column::SuppressFolder(g_num)), format!("suppress_folder:{g_num}"));
-        assert!(d.timeline_group_subtree(&[999_999]).is_empty());
+        assert!(d.timeline_group_subtree(&[ObjectId::numbered(999_999)]).is_empty());
 
         // [Suppress(F), SuppressFolder(G)] with [false, true]: folder wins cleanly and configuration_matches stays true.
         d.configs.columns = vec![Column::Suppress(f_inner), Column::SuppressFolder(g_dup1)];
