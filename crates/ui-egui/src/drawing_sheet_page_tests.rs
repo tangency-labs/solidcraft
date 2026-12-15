@@ -2533,6 +2533,21 @@ fn centre_line_tool_keeps_a_set_at_the_overshoot_typed_after_its_holes() {
     );
 }
 
+/// An Esc whose removal the engine refuses keeps the set, so it is still tracked and the next Esc
+/// can try again; nothing is left on the sheet with no set to take it off.
+#[test]
+fn centre_line_tool_escape_keeps_a_set_whose_removal_is_refused() {
+    use crate::drawing_workspace::centre_line::{picked, refuse_removal};
+    let (mut h, _) = bolt_circle_plate();
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    refuse_removal(&mut h.app);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert_eq!((picked(&h.app), centre_records(&h)), (2, (2, 1, 0)), "the set and its records stay together");
+    assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "the refusal is said: {:?}", h.app.status);
+    assert!(crate::drawing_workspace::placing_centre_line(&h.app), "the tool stays on");
+}
+
 /// Esc drops the tool's picks first and keeps the tool, as in a sketch; the next Esc leaves it.
 #[test]
 fn centre_line_tool_escape_drops_picks_then_the_tool() {

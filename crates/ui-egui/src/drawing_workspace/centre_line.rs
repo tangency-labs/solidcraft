@@ -370,14 +370,20 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// Drops the set being made, keeping the tool: the first Esc, or the Holes selector's ×. Its
-/// records come off the sheet in one undo step. Whether there was a set.
+/// records come off the sheet in one undo step. A removal the engine refuses (a save under way)
+/// keeps the set, so the next Esc tries again. Whether there was a set.
 pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
     drop_stale(app);
     let Some(draft) = app.drawing_workspace.centre_line.as_mut() else { return false };
     draft.refused = None;
-    let Some(picks) = draft.picks.take() else { return false };
-    if let Err(why) = app.run_as_one(&picks.removes) {
-        app.set_status(why, true);
+    let Some(removes) = draft.picks.as_ref().map(|picks| picks.removes.clone()) else { return false };
+    match app.run_as_one(&removes) {
+        Ok(()) => {
+            if let Some(draft) = app.drawing_workspace.centre_line.as_mut() {
+                draft.picks = None;
+            }
+        }
+        Err(why) => app.set_status(why, true),
     }
     true
 }
@@ -392,6 +398,17 @@ pub(crate) fn picked(app: &SolveApp) -> usize {
 #[cfg(test)]
 pub(crate) fn result(app: &SolveApp) -> Option<String> {
     app.drawing_workspace.centre_line.as_ref().map(result_line)
+}
+
+/// Makes the set's removal fail, as a refused command does, for tests: its first step names a mark
+/// that isn't there.
+#[cfg(test)]
+pub(crate) fn refuse_removal(app: &mut SolveApp) {
+    if let Some(picks) = app.drawing_workspace.centre_line.as_mut().and_then(|draft| draft.picks.as_mut())
+        && let Some(first) = picks.removes.first_mut()
+    {
+        *first = ("drawing.center_mark.remove", json!({"mark": ids::encode(u64::MAX >> 12)}));
+    }
 }
 
 /// Types `text` into the Overshoot field, for tests.
