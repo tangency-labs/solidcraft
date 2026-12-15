@@ -501,10 +501,18 @@ impl SurfaceSheet {
         let SheetPart::Cap { panel, surface } = &self.parts.get(face)?.as_ref()?.part else { return None };
         body.planar_face(face)?;
         let topology = body.topology();
-        let vertices = |index| {
-            topology.face_edge_loops(index).into_iter().flatten().flatten().filter_map(move |(e, _)| topology.edge_vertices(e as usize)).flatten()
+        // Converted hole walls can be named Rim too, and a turn in a hole can be
+        // convex on the material side. Only the first loop of each cap is outer.
+        let outer_vertices = |index| {
+            topology
+                .face_edge_loops(index)
+                .and_then(|loops| loops.into_iter().next())
+                .into_iter()
+                .flatten()
+                .filter_map(move |(e, _)| topology.edge_vertices(e as usize))
+                .flatten()
         };
-        let here: std::collections::HashSet<_> = vertices(face).collect();
+        let here: std::collections::HashSet<_> = outer_vertices(face).collect();
         let there: std::collections::HashSet<_> = self
             .parts
             .iter()
@@ -513,7 +521,7 @@ impl SurfaceSheet {
                 let SheetPart::Cap { panel: other, surface: side } = &part.as_ref()?.part else { return None };
                 (other == panel && side != surface).then_some(i)
             })
-            .flat_map(vertices)
+            .flat_map(outer_vertices)
             .collect();
         let rim = |f: u32| {
             let part = self.parts.get(f as usize).and_then(Option::as_ref);
