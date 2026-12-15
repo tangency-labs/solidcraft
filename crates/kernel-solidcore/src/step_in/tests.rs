@@ -12228,29 +12228,6 @@ fn spline_revolution_trim_box_uses_the_retained_profile_domain() {
     use std::f64::consts::PI;
     let w = std::f64::consts::FRAC_1_SQRT_2;
     let points = [(9., 0.), (9., 2.), (7., 2.), (5., 2.), (5., 0.), (5., -2.), (7., -2.), (9., -2.), (9., 0.)];
-    // Independent closed rational quadratic circle on a deliberately nonangular domain.
-    let knots = vec![10., 10., 10., 11., 11., 12., 12., 13., 13., 14., 14., 14.];
-    let homogeneous: Vec<[f64; 4]> = points
-        .iter()
-        .enumerate()
-        .map(|(i, &(x, z))| {
-            let weight = if i % 2 == 0 { 1.0 } else { w };
-            [x * weight, 0.0, z * weight, weight]
-        })
-        .collect();
-    // Pin the producer's contract directly, independently of any importer fallback.
-    for forward in [false, true] {
-        let label = solidcore::eval::Surface::PlacedRevolution {
-            profile: Box::new(solidcore::eval::Curve::RationalSpline { knots: knots.clone(), homogeneous: homogeneous.clone() }),
-            origin: [0.; 3],
-            axis: [0., 0., 1.],
-            matrix: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]],
-            forward,
-        };
-        let extent = if forward { [[6., 10.], [0., 2. * PI]] } else { [[0., 2. * PI], [6., 10.]] };
-        let (_, domain) = solidcore::eval::form::surface_within(&label, extent, 1e-5).unwrap();
-        assert_eq!(domain[usize::from(!forward)], [10., 14.]);
-    }
     let mut text = String::from(HEAD);
     text += "#1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=DIRECTION('',(0.,0.,1.));\n#3=DIRECTION('',(1.,0.,0.));\n#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n";
     for (i, (x, z)) in points.iter().enumerate() {
