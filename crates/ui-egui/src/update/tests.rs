@@ -1908,12 +1908,16 @@ fn update_max_version_bar_paints_approval_notice() {
 
 #[test]
 fn update_max_version_check_keeps_status_alongside_approval() {
-    for (status, expected) in [
-        (Status::Checking, tr!("update.checking").to_string()),
-        (Status::UpToDate, tr!("update.up_to_date").to_string()),
-        (Status::Failed("rate limited".into()), tr!("update.failed", error = "rate limited")),
-    ] {
+    for status in [Status::Checking, Status::UpToDate, Status::Failed("rate limited".into())] {
         let mut h = crate::scenario::Harness::new();
+        // The harness installs the message catalog. Resolve expectations afterwards,
+        // just as the status renderer does, rather than retaining pre-install keys.
+        let expected = match &status {
+            Status::Checking => tr!("update.checking").to_string(),
+            Status::UpToDate => tr!("update.up_to_date").to_string(),
+            Status::Failed(error) => tr!("update.failed", error = error),
+            Status::Idle => unreachable!("only active check results are tested"),
+        };
         h.app.preferences.check_updates = false;
         h.app.policy = crate::policy::Policy::from_json(r#"{"UpdateMaxVersion":"2.0.0"}"#);
         h.app.services.http_get = Some(Arc::new(|_| Err(FetchError::Failed("unused".into()))));
