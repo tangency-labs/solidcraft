@@ -4635,8 +4635,7 @@ fn move_can_break_an_existing_link_cycle_when_the_source_path_disappears() {
 
 #[test]
 fn update_links_split_face_follows_each_stored_pick() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.lane/split-face-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = folder("split-face-picks");
     let source = dir.join("part.sc");
     let mut part = Session::default();
     run(&mut part, "sketch.create", json!({"plane":"XY"}));
@@ -4659,6 +4658,19 @@ fn update_links_split_face_follows_each_stored_pick() {
         json!({"name":"Seat","type":"rigid",
         "a":{"occurrence":"linked","face":[5,25,10]},"b":{"occurrence":"block","face":[105,5,0]}}),
     );
+    run(&mut assembly, "joint.origin", json!({"name":"RightSeat","occurrence":"linked","face":[30,15,10]}));
+    let attached = assembly.doc.features.iter().find(|f| f.name == "Attached").unwrap();
+    let solidcraft_doc::FeatureKind::Sketch { plane, .. } = &attached.kind else { panic!("not a sketch") };
+    let mut whole_face = solidcraft_doc::face_anchor::plane_face_anchor(plane).unwrap().target.clone();
+    // The slot removes this stored point, but the lineage still covers both remaining pieces.
+    whole_face.point = crate::Vec3::new(20., 15., 10.);
+    assembly.doc_mut().print_faces.insert(whole_face.body.clone(), whole_face.clone());
+    assembly.doc_mut().configs.columns.push(solidcraft_doc::config::Column::FaceAppearance(whole_face.clone()));
+    assembly.doc_mut().appearances.faces.push(solidcraft_doc::appearance::FaceLook {
+        body: whole_face.body.clone(), point: whole_face.point,
+        look: solidcraft_doc::appearance::Look::custom([190, 20, 30], 1.0),
+        name: Some(whole_face.name.clone()), strict_name: true, certificate: whole_face.certificate.clone(),
+    });
     let names = assembly.doc.to_json();
     run(&mut assembly, "component.update_links", json!({}));
     assert_eq!(assembly.doc.to_json(), names, "a no-op update must keep face names");
@@ -4684,6 +4696,22 @@ fn update_links_split_face_follows_each_stored_pick() {
     let indices = assembly.doc.configuration_face_indices(body, &anchor.target).unwrap();
     assert_eq!(indices.len(), 1);
     assert!(body.body.point_lies_on_face(indices[0], crate::Vec3::new(30., 15., 10.), 1e-6).unwrap().is_some());
+    let named = assembly.doc.assembly.origins.iter().find(|o| o.name == "RightSeat").unwrap();
+    let frame = solidcraft_doc::joints::resolve_origin(&assembly.doc, &state, &named.origin).unwrap();
+    assert!(solidcraft_doc::apply_point(&frame, crate::Vec3::ZERO).x > 22., "the named origin follows the right piece beyond the slot");
+    let print = assembly.doc.print_faces.get(&whole_face.body).unwrap();
+    let solidcraft_doc::config::Column::FaceAppearance(configured) = assembly.doc.configs.columns.last().unwrap() else { panic!("not a face column") };
+    let appearance = assembly.doc.appearances.faces.iter().find(|f| f.look.color == [190, 20, 30]).unwrap();
+    let painted = solidcraft_doc::config::ConfigFaceTarget {
+        name: appearance.name.clone().unwrap(), certificate: appearance.certificate.clone(), ..whole_face.clone()
+    };
+    for target in [print, configured, &painted] {
+        let pieces = assembly.doc.configuration_face_indices(body, target).unwrap();
+        assert_eq!(pieces.len(), 2, "the 18..22 slot leaves two pieces of the original top face");
+        for x in [5., 30.] {
+            assert!(pieces.iter().any(|&i| body.body.point_lies_on_face(i, crate::Vec3::new(x, 15., 10.), 1e-6).unwrap().is_some()));
+        }
+    }
 }
 
 #[test]

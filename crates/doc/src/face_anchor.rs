@@ -239,25 +239,24 @@ impl Document {
         };
         // A joint face that Update Links split follows the piece at its own pick, per source.
         for &(feature, before, after) in links {
-            for joint in &mut self.assembly.joints {
-                for origin in [&mut joint.a, &mut joint.b] {
-                    let Some(component) = self.occurrences.iter().find(|o| o.id == origin.part()).map(|o| o.component) else { continue };
-                    for (name, pick) in joint_face_picks(&mut origin.snap) {
-                        for old in before.bodies.iter().filter(|b| b.component == component && b.feature == feature) {
-                            let Some(new) = after.bodies.iter().find(|b| b.definition_name() == old.definition_name()) else { continue };
-                            if crate::naming::faces_with_stem(new, name).len() == 1 {
-                                continue;
-                            }
-                            let local = self
-                                .body_offsets
-                                .get(old.definition_name())
-                                .and_then(crate::mat_inverse)
-                                .map_or(pick, |m| crate::apply_point(&m, pick));
-                            if let Some(index) = linked_face_at(old, new, name, local)
-                                && let Some(replacement) = crate::naming::face_names(new).get(index)
-                            {
-                                *name = replacement.clone();
-                            }
+            for origin in self.assembly.joints.iter_mut().flat_map(|joint| [&mut joint.a, &mut joint.b])
+                .chain(self.assembly.origins.iter_mut().map(|named| &mut named.origin)) {
+                let Some(component) = self.occurrences.iter().find(|o| o.id == origin.part()).map(|o| o.component) else { continue };
+                for (name, pick) in joint_face_picks(&mut origin.snap) {
+                    for old in before.bodies.iter().filter(|b| b.component == component && b.feature == feature) {
+                        let Some(new) = after.bodies.iter().find(|b| b.definition_name() == old.definition_name()) else { continue };
+                        if crate::naming::faces_with_stem(new, name).len() == 1 {
+                            continue;
+                        }
+                        let local = self
+                            .body_offsets
+                            .get(old.definition_name())
+                            .and_then(crate::mat_inverse)
+                            .map_or(pick, |m| crate::apply_point(&m, pick));
+                        if let Some(index) = linked_face_at(old, new, name, local)
+                            && let Some(replacement) = crate::naming::face_names(new).get(index)
+                        {
+                            *name = replacement.clone();
                         }
                     }
                 }
@@ -421,7 +420,9 @@ impl Document {
                     .into_iter()
                     .filter(|&index| !tie_numbered || crate::naming::face_has_name(new, index, &name))
                     .collect();
-                let indices = if linked && indices.len() != 1 {
+                // Only attachments with their own pick select a single split piece.
+                // Styles and print faces keep main's shared-certificate acceptance.
+                let indices = if linked && point.is_some() && indices.len() != 1 {
                     if let Some(index) = linked_face_at(old, new, &target.name, point.unwrap_or(target.point)) {
                         // Imported targets retain the lineage stem; their renewed certificate
                         // identifies the selected piece exactly. Joints keep the full piece name.
