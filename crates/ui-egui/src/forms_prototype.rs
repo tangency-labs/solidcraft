@@ -3560,6 +3560,34 @@ mod tests {
         assert!(h.widget("Selected: 1 surface").is_some());
     }
     #[test]
+    fn freeze_buttons_freeze_the_selection_and_soft_selection_holds_frozen_points() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        h.app.run("form.prototype.create", json!({"primitive":"face","segments":[2,2,1],"levels":1})).unwrap();
+        let face = h.app.session.forms_prototype.as_ref().unwrap().logical.faces[0].clone();
+        h.app.forms_prototype.elements = BTreeSet::from([Element::Vertex(face[0]), Element::Vertex(face[1])]);
+        selection::sync(&mut h.app);
+        h.frames(3);
+        crate::test_support::click(&mut h, "forms_freeze");
+        let frozen = h.app.session.forms_prototype.as_ref().unwrap().frozen.clone();
+        assert_eq!(frozen, BTreeSet::from([face[0], face[1]]));
+        assert_eq!(panel::selection_summary(&h.app), "Selected: 2 points, 2 frozen");
+        // Soft selection around a free point neither drives nor drags the frozen ones.
+        h.app.forms_prototype.elements = BTreeSet::from([Element::Vertex(face[2])]);
+        selection::sync(&mut h.app);
+        h.app.forms_prototype.soft.enabled = true;
+        h.app.forms_prototype.soft.radius = "100 mm".into();
+        let targets = soft_selection::targets(&h.app, false).unwrap();
+        assert!(targets.indices.len() > 1, "the soft region reaches beyond the selected point");
+        assert!(targets.indices.iter().all(|id| !frozen.contains(id)));
+        assert!(frozen.iter().all(|id| targets.influence.get(id).is_none_or(|w| *w == 0.0)));
+        h.app.forms_prototype.soft.enabled = false;
+        h.frames(2);
+        crate::test_support::click(&mut h, "forms_unfreeze_all");
+        assert!(h.app.session.forms_prototype.as_ref().unwrap().frozen.is_empty());
+    }
+    #[test]
     fn shift_ranges_ctrl_toggling_and_live_greedy_preferences_use_logical_points() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("form.prototype.create", json!({"primitive":"face","segments":[3,3,1]})).unwrap();

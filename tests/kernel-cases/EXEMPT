@@ -299,6 +299,7 @@ form.prototype.commit             Forms finishing: matched_open_tools_cap_for_jo
 form.prototype.create             Forms primitives and editing in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.extrude_drag       Forms extrusion: surface_extrusion_targets_evaluated_caps_absolutely_and_preserves_one_history_action in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.finish_options    Forms finishing and validation in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.freeze            Forms freezing: frozen_points_hold_through_drags_and_a_drag_of_frozen_points_only_is_refused in crates/engine/src/cmd/forms_prototype/freeze_tests.rs
 form.prototype.insert_edge       Forms topology: local_refinement_insertion_detail_and_drag_extrusion_are_atomic in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.insert_loop       Forms topology: insert_loop_contract_accepts_legacy_edges_and_requires_one_unambiguous_seed in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.insert_points     Forms topology: exact_insert_points_ignore_preview_quality_and_keep_reverse_parameter_undo_and_reopen in crates/engine/src/cmd/forms_prototype.rs

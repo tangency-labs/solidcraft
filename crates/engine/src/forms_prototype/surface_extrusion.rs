@@ -18,6 +18,7 @@ impl Form {
         checkpoint: bool,
     ) -> Result<()> {
         let mut next = self.surface_extrusion_candidate(state, faces, edges, displacement, checkpoint, true)?;
+        next.frozen = self.kept_frozen(&next.cage, next.hierarchy.as_ref(), next.symmetry.as_ref(), None)?;
         let mut gesture = next.extrusion.take().ok_or_else(|| error("missing surface extrusion gesture"))?;
         // Preserve staged objects, authoring frame, tool state and the live
         // draft identity. The fresh candidate owns only the edited source.
