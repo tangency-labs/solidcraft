@@ -2867,9 +2867,7 @@ impl FilletSolver {
     /// [`SolidError::InvalidInput`] for a Jacobian size that overflows when the edge-use
     /// parameter is added, where upstream dereferences `NULL` (no UV trim
     /// curve, no side edge), for a UV trim curve that is not a B-spline, a rail index
-    /// above 1, or no second surface index from `LoadInitialValues`. Not upstream (#32021):
-    /// [`SolverFailure::RailMissesSideEdge`] where the solve with the trim curve moved onto the
-    /// edge finds no crossing.
+    /// above 1, or no second surface index from `LoadInitialValues`.
     pub fn rail_edgeuse_intersect(
         ops: &mut dyn FilletSolverOps,
         k: &Kernel,
@@ -3034,9 +3032,11 @@ impl FilletSolver {
             let moved =
                 trim_moved_onto_edge(k, b, side_id, &uv_trim, &base, sol_at(&sol.x, 0)?, at)?;
             if let Some(moved) = moved {
-                sol = solve(&mut *ops, &moved, &sol.x)?;
-                if !sol.found {
-                    return Err(fail(SolverFailure::RailMissesSideEdge));
+                // A miss keeps the first crossing: refusing here would end the caller's other
+                // guesses and its doubled-extension retry.
+                let again = solve(&mut *ops, &moved, &sol.x)?;
+                if again.found {
+                    sol = again;
                 }
             }
         }
