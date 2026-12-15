@@ -1775,11 +1775,25 @@ impl FilletCorner {
 
         // Not upstream: the End past a tangent seam into an end face that meets the wall
         // beyond the seam at the vertex (`square_end_past_seam`) ends on the plane through the
-        // vertex and the rail ends
-        let square_end = if seam.is_none() {
-            square_end_past_seam(
+        // vertex and the rail ends. Only a chamfer (a linear section) between planes E and W:
+        // a round, or a chamfer between curved faces, keeps the End it had.
+        let linear = solver.base().fillet_surface_generator().map(
+            crate::blend::fillet_solver::p1::FilletSurfaceGenerator::fillet_surface_generator_type,
+        ) == Some(crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType::Linear);
+        let planar = |f: FaceId| -> Result<bool> {
+            Ok(target
+                .face(f)?
+                .surface
+                .as_ref()
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))))
+        };
+        let square_end = if seam.is_none() && linear {
+            match square_end_past_seam(
                 target, filleted, vertex, mixed, total, end_face, seam_side, sides,
-            )?
+            )? {
+                Some(se) if planar(se.end_face)? && planar(se.wall)? => Some(se),
+                _ => None,
+            }
         } else {
             None
         };
@@ -2296,51 +2310,35 @@ impl FilletCorner {
             // Not upstream: a chamfer into a plane E past the seam in a plane W runs on into E
             // (`RunsIntoEndFace`): the cap's corner leaves the vertex for E's edge on W, its
             // edges from there run in W and E
+            // (`square_end` is only ever a linear chamfer's between planes: see above)
             if let Some(se) = square_end {
-                let linear = solver
-                    .base()
-                    .fillet_surface_generator()
-                    .map(crate::blend::fillet_solver::p1::FilletSurfaceGenerator::fillet_surface_generator_type)
-                    == Some(crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType::Linear);
-                let planar = |f: FaceId| -> Result<bool> {
-                    Ok(target
-                        .face(f)?
-                        .surface
-                        .as_ref()
-                        .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))))
-                };
                 let blended = edge_of(target, filleted)?;
                 let into = tangent_leaving_vertex(k, target, blended, vertex)?;
-                if linear && planar(se.end_face)? && planar(se.wall)? {
-                    if let Ok(outward) = (-into).unitize() {
-                        // edge1 runs v2 -> v0 (rail 0's side), edge2 v1 -> v2 (rail 1's)
-                        let (on_end_face, on_wall, wall_end) = if square_rail == 0 {
-                            (edge1, edge2, v1)
-                        } else {
-                            (edge2, edge1, v0)
-                        };
-                        for (e, face) in [(on_end_face, se.end_face), (on_wall, se.wall)] {
-                            let fe = pseudo.fillet_edge_mut(e)?;
-                            fe.set_fillet_edge_type(FilletEdgeType::Precomputed);
-                            fe.set_original_edge(None);
-                            fe.set_original_face(Some(face));
-                        }
-                        let record = pseudo.fillet_vertex_mut(v2)?;
-                        record.set_point_class(
-                            PointClassType::Edge,
-                            Some(EntityRef::Edge(se.middle)),
-                        );
-                        record.set_fillet_vertex_type(FilletVertexType::Precomputed);
-                        self.runs_into_end_face = Some(RunsIntoEndFace {
-                            end_face: se.end_face,
-                            middle: se.middle,
-                            outward,
-                            wall_end,
-                            on_edge: v2,
-                            on_wall,
-                            on_end_face,
-                        });
+                if let Ok(outward) = (-into).unitize() {
+                    // edge1 runs v2 -> v0 (rail 0's side), edge2 v1 -> v2 (rail 1's)
+                    let (on_end_face, on_wall, wall_end) = if square_rail == 0 {
+                        (edge1, edge2, v1)
+                    } else {
+                        (edge2, edge1, v0)
+                    };
+                    for (e, face) in [(on_end_face, se.end_face), (on_wall, se.wall)] {
+                        let fe = pseudo.fillet_edge_mut(e)?;
+                        fe.set_fillet_edge_type(FilletEdgeType::Precomputed);
+                        fe.set_original_edge(None);
+                        fe.set_original_face(Some(face));
                     }
+                    let record = pseudo.fillet_vertex_mut(v2)?;
+                    record.set_point_class(PointClassType::Edge, Some(EntityRef::Edge(se.middle)));
+                    record.set_fillet_vertex_type(FilletVertexType::Precomputed);
+                    self.runs_into_end_face = Some(RunsIntoEndFace {
+                        end_face: se.end_face,
+                        middle: se.middle,
+                        outward,
+                        wall_end,
+                        on_edge: v2,
+                        on_wall,
+                        on_end_face,
+                    });
                 }
             }
 
