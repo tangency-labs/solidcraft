@@ -1704,6 +1704,7 @@ fn s2a_verify_closed_certifies_via_curve_on_surfaces_and_detects_defects() {
         edges,
         vertices,
         dropped_spines: Vec::new(),
+        vertex_graph_corners: Vec::new(),
     };
     let report = base.verify_closed(&k).unwrap();
     assert!(
@@ -5465,6 +5466,8 @@ fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
             .unwrap_or_else(|e| panic!("({d1}, {d2}): {e:?}"));
         let report = raw.verify_closed(&k).unwrap();
         assert!(report.is_closed(), "({d1}, {d2}): {:?}", report.defects);
+        // The convention solved both lamina corners; none fell back to the vertex graph.
+        assert_eq!(raw.vertex_graph_corners, Vec::new(), "({d1}, {d2})");
         assert_eq!(
             raw.sheets.len(),
             11,
