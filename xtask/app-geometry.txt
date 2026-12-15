@@ -1782,7 +1782,6 @@ crates/kernel-solidcore/src/sweep_path.rs:rail_frame components=2,cross=2,dot=3
 crates/kernel-solidcore/src/sweep_path.rs:railed_stations dot=1,normalized=2
 crates/kernel-solidcore/src/topo.rs:CylinderFace::off dot=1
 crates/kernel-solidcore/src/topo.rs:cylinder_between_rims dot=2
-crates/kernel-solidcore/src/topo.rs:cylinder_end_at dot=1
 crates/kernel-solidcore/src/topo.rs:cylinder_extent dot=2,triangles=1
 crates/kernel-solidcore/src/topo.rs:cylinder_face_at closest_on_triangle=1,triangles=1
 crates/kernel-solidcore/src/topo.rs:cylinder_of components=2
