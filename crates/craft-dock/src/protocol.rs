@@ -54,14 +54,9 @@ pub const LOOK: (&str, u32) = ("look", 1);
 /// (`clipboard.copied`), and a paste into the guest brings the host's (`clipboard.paste`).
 pub const CLIPBOARD: (&str, u32) = ("clipboard", 1);
 
-/// Feature `undock`: the host moves the guest into a top-level window of its own (`undock.out`)
-/// and back into its surfaces (`undock.in`); the user's asks from inside the guest arrive as
-/// `undock.wanted`, and closing that window as `undock.closed`. The guest process, its device and
-/// its state stay the same.
-pub const UNDOCK: (&str, u32) = ("undock", 1);
-
 /// Every feature this crate speaks, at the version it speaks: what a host lists.
-pub const ALL: &[(&str, u32)] = &[CORE, FRAMES, TOOL_SETS, CLIPBOARD, DOCUMENT, SURFACES, POPUPS, LAYER3D, COMMANDS, DESIGN, VIEW, LOOK, UNDOCK];
+pub const ALL: &[(&str, u32)] =
+    &[CORE, FRAMES, TOOL_SETS, CLIPBOARD, DOCUMENT, SURFACES, POPUPS, LAYER3D, COMMANDS, DESIGN, VIEW, LOOK, crate::undock::UNDOCK];
 
 /// What a desktop host requires of a guest: it shows it through shared textures only.
 pub const DESKTOP_PRESENTATION: &[(&str, u32)] = &[FRAMES];
@@ -452,21 +447,6 @@ pub struct ViewSet {
     pub view: ViewState,
 }
 
-/// `undock.wanted`: the user asks, from inside the guest, for it to be `docked` in the host, or to
-/// have a window of its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UndockWanted {
-    pub docked: bool,
-}
-
-/// `undock.out`: where the guest's window goes, `[x, y, width, height]` in screen points (where the
-/// host showed its panel); the window system's choice when absent.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct UndockOut {
-    #[serde(default, with = "wire::rect", skip_serializing_if = "Option::is_none")]
-    pub rect: Option<[f32; 4]>,
-}
-
 /// `tool_sets.set` and `tool_sets.changed`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolSets {
@@ -575,8 +555,6 @@ messages! {
         "view.changed" (VIEW) => ViewChanged(ViewSet),
         "document.modified" (DOCUMENT) => Modified(Modified),
         "clipboard.copied" (CLIPBOARD) => Copied(Clipboard),
-        "undock.wanted" (UNDOCK) => UndockWanted(UndockWanted),
-        "undock.closed" (UNDOCK) => UndockClosed(Empty),
     }
 }
 
@@ -587,8 +565,6 @@ messages! {
         "design.open" (DESIGN) => DesignOpen(DesignOpen) -> Empty,
         "design.change" (DESIGN) => DesignChange(DesignChange) -> Empty,
         "look.set" (LOOK) => LookSet(LookSet) -> Empty,
-        "undock.out" (UNDOCK) => UndockOut(UndockOut) -> Empty,
-        "undock.in" (UNDOCK) => UndockIn(Empty) -> Empty,
     }
 }
 
@@ -597,6 +573,7 @@ compose! {
     pub enum AnyHostRequest {
         Base(HostRequest),
         Commands(crate::commands::Request),
+        Undock(crate::undock::HostRequest),
     }
 }
 
@@ -620,11 +597,12 @@ compose! {
     pub enum AnyGuestNote {
         Base(GuestNote),
         Commands(crate::commands::Note),
+        Undock(crate::undock::GuestNote),
     }
 }
 
 /// How the wire writes what the crate keeps in plain arrays.
-mod wire {
+pub(crate) mod wire {
     /// A column-major 4 × 4 matrix as its 16 numbers, column by column.
     pub mod matrix {
         use serde::{Deserialize, Deserializer, Serialize, Serializer};

@@ -17,13 +17,14 @@ use crate::envelope::{Class, Envelope, Failure, Progress};
 use crate::protocol::{
     ALL, AdapterId, AnyGuestNote, AnyGuestRequest, COMMANDS, Camera, Clipboard, DESIGN, DESKTOP_PRESENTATION, DOCUMENT, DesignChange, DesignOpen,
     Display, FrameNext, FrameReady, GuestNote, HelloFields, HostNote, HostRequest, LAYER3D, LOOK, Look, LookSet, POPUPS, Part, PartPlaced,
-    PartRemoved, Resize, Role, SURFACES, SaveOutcome, Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, UndockOut,
-    UndockWanted, VIEW, ViewSet, ViewState, WelcomeFields, fields_of, read_fields,
+    PartRemoved, Resize, Role, SURFACES, SaveOutcome, Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, VIEW, ViewSet,
+    ViewState, WelcomeFields, fields_of, read_fields,
 };
 use crate::session::{self, AppInfo, Empty, Features, Hello, Inbound, Peer, Welcome};
 use crate::surface::{self, ImportSource, SharedTexture};
 use crate::transport::desktop::{self, Fd, Sender};
 use crate::transport::{MessageReceiver, Received};
+use crate::undock;
 use crate::{Error, Result};
 
 /// What the host tells a guest in its answer to `session.hello`, and after.
@@ -399,6 +400,10 @@ impl Host {
                 }
             }
             Inbound::Note(AnyGuestNote::Base(note), fds) => self.take_note(events, note, fds),
+            Inbound::Note(AnyGuestNote::Undock(undock::GuestNote::Wanted(undock::Wanted { docked })), _) => {
+                events.push(HostEvent::UndockWanted { docked });
+            }
+            Inbound::Note(AnyGuestNote::Undock(undock::GuestNote::Closed(Empty {})), _) => events.push(HostEvent::UndockClosed),
             Inbound::Note(AnyGuestNote::Commands(commands::Note::Changed(changed)), _) => {
                 events.push(HostEvent::CommandsChanged { revision: changed.revision });
             }
@@ -511,8 +516,6 @@ impl Host {
             }
             GuestNote::Modified(modified) => events.push(HostEvent::Modified(modified.modified)),
             GuestNote::Copied(Clipboard { text }) => events.push(HostEvent::Copied(text)),
-            GuestNote::UndockWanted(UndockWanted { docked }) => events.push(HostEvent::UndockWanted { docked }),
-            GuestNote::UndockClosed(Empty {}) => events.push(HostEvent::UndockClosed),
         }
     }
 
@@ -1002,9 +1005,9 @@ impl Host {
     /// From now until [`Host::dock`] the host shows none of the guest's surfaces and sends nothing
     /// for them: the caller stops showing the panel and its parts. Returns the request's id, which
     /// its [`HostEvent::Undocked`] answer carries. Refused when the session did not agree
-    /// [`crate::protocol::UNDOCK`].
+    /// [`undock::UNDOCK`].
     pub fn undock(&mut self, rect: Option<[f32; 4]>) -> Result<u64> {
-        let req = self.peer.request(Asked::UndockOut, &HostRequest::UndockOut(UndockOut { rect }), Some(MOVE_TIMEOUT))?;
+        let req = self.peer.request(Asked::UndockOut, &undock::HostRequest::Out(undock::Out { rect }), Some(MOVE_TIMEOUT))?;
         self.undocked = true;
         self.last_move = Some(req);
         Ok(req)
@@ -1013,7 +1016,7 @@ impl Host {
     /// Take the guest back into the host's surfaces (feature `undock`), which the caller shows
     /// again. Returns the request's id, which its [`HostEvent::Docked`] answer carries.
     pub fn dock(&mut self) -> Result<u64> {
-        let req = self.peer.request(Asked::UndockIn, &HostRequest::UndockIn(Empty {}), Some(MOVE_TIMEOUT))?;
+        let req = self.peer.request(Asked::UndockIn, &undock::HostRequest::In(Empty {}), Some(MOVE_TIMEOUT))?;
         self.last_move = Some(req);
         self.dock_state();
         Ok(req)

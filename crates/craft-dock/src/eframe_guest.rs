@@ -81,7 +81,7 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
         features.push(crate::protocol::LOOK);
     }
     if options.undock {
-        features.push(crate::protocol::UNDOCK);
+        features.push(crate::undock::UNDOCK);
     }
     if options.parts.iter().any(|part| part.role == crate::protocol::Role::Layer3d) {
         features.push(crate::protocol::LAYER3D);

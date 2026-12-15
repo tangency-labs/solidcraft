@@ -31,7 +31,7 @@ onto version 2's methods and notes.
 | `locate` | finding another Craft app's program: an environment variable, beside this one, the installed app, `PATH` |
 | `ui` | egui on both sides: `OffscreenUi` draws a guest with no window (or, undocked, into its own), `GuestPanel` shows one in a host |
 | `window` | the guest's own top-level window while the host has undocked it: one winit event loop, made on the first undock, the guest's device and renderer |
-| `undock` | feature `undock` for the app: whether it shows in its own window, and the user's ask to move |
+| `undock` | feature `undock`: its messages (`undock.out`, `undock.in`, `undock.wanted`, `undock.closed`), and for the app whether it shows in its own window and the user's ask to move |
 | `app` | a ready-made shell: one `ui` function runs standalone, hosts its partner, or is hosted |
 | `stats` | frame rates in the log: `RUST_LOG=craft_dock::fps=info` |
 

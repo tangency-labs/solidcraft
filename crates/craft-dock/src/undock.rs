@@ -1,9 +1,51 @@
-//! Feature `undock` for the app: whether it shows in a window of its own while it has a host, and
-//! the user's ask to move it (docs/docking-protocol.md, Undocking).
+//! Feature `undock` (docs/docking-protocol.md, Undocking): the host moves the guest into a
+//! top-level window of its own (`undock.out`) and back into its surfaces (`undock.in`); the user's
+//! asks from inside the guest arrive as `undock.wanted`, and closing that window as
+//! `undock.closed`. The guest process, its device and its state stay the same.
 //!
-//! Undocked, the app shows what it shows when it runs alone (its title, menu and status bar) and,
-//! while it has a host, a way back into it ("Dock in SolidCraft"). The host decides: the app only
+//! The wire: [`HostRequest`] and [`GuestNote`]. The host's side is [`crate::host::Host`]'s; the
+//! guest's runner ([`crate::eframe_guest`]) moves the app. The app, through its egui context: while
+//! undocked ([`undocked`], [`host`]) it shows what it shows when it runs alone (its title, menu and
+//! status bar) and a way back into the host ("Dock in SolidCraft"). The host decides: the app only
 //! asks, with [`ask`].
+
+use serde::{Deserialize, Serialize};
+
+use crate::session::{Empty, messages};
+
+/// Feature `undock`.
+pub const UNDOCK: (&str, u32) = ("undock", 1);
+
+/// `undock.wanted`: the user asks, from inside the guest, for it to be `docked` in the host, or to
+/// have a window of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wanted {
+    pub docked: bool,
+}
+
+/// `undock.out`: where the guest's window goes, `[x, y, width, height]` in screen points (where the
+/// host showed its panel); the window system's choice when absent.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Out {
+    #[serde(default, with = "crate::protocol::wire::rect", skip_serializing_if = "Option::is_none")]
+    pub rect: Option<[f32; 4]>,
+}
+
+messages! {
+    /// The host's requests of feature `undock`, each answered once the move is done.
+    pub enum HostRequest {
+        "undock.out" (UNDOCK) => Out(Out) -> Empty,
+        "undock.in" (UNDOCK) => In(Empty) -> Empty,
+    }
+}
+
+messages! {
+    /// The guest's notes of feature `undock`.
+    pub enum GuestNote {
+        "undock.wanted" (UNDOCK) => Wanted(Wanted),
+        "undock.closed" (UNDOCK) => Closed(Empty),
+    }
+}
 
 /// The host's name while the app is in its own window.
 #[derive(Clone, Default)]
