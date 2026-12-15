@@ -177,7 +177,6 @@ crates/doc/src/eval_frame.rs:section_plane components=1
 crates/doc/src/eval_frame.rs:section_view normalized=1
 crates/doc/src/eval_frame.rs:turned_at components=2
 crates/doc/src/eval_more.rs:FaceSlice::outline dot=2,triangles=2
-crates/doc/src/eval_more.rs:chain_loops cross=1
 crates/doc/src/eval_more.rs:cone cross=1,normalized=1
 crates/doc/src/eval_more.rs:drill_box normalized=1
 crates/doc/src/eval_more.rs:extend_rib_ends normalized=1
