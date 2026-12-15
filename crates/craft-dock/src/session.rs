@@ -973,6 +973,9 @@ mod tests {
     enum Nothing {}
 
     impl Message for Nothing {
+        fn knows(_: &str) -> bool {
+            false
+        }
         fn decode(_: &str, _: Value) -> std::result::Result<Self, Decode> {
             Err(Decode::Unknown)
         }
