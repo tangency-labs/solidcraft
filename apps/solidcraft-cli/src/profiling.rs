@@ -41,6 +41,11 @@ pub struct Profiling {
 
 /// Start recording when `args` (after the command) ask for it, or `SOLIDCRAFT_PROFILE` does.
 pub fn start(args: &[String]) -> Result<Option<Profiling>, String> {
+    // Refused here: the recording starts before the command reads its options, and would write
+    // the first file of a run that is refused.
+    if args.iter().filter(|a| *a == "--profile-out").count() > 1 {
+        return Err("--profile-out may be given only once".into());
+    }
     let trace = match args.iter().position(|a| a == "--profile-out") {
         Some(i) => match args.get(i + 1) {
             Some(f) if !f.starts_with("--") => Some(f.clone()),

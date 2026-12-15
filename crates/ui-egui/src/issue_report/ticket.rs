@@ -399,15 +399,22 @@ pub(crate) fn record_step(app: &mut SolveApp, id: &str, r: &Result<Value, String
     if r.as_ref().is_ok_and(|v| v.get("continuous").and_then(Value::as_bool) == Some(true)) {
         return;
     }
-    match r {
-        Ok(_) => log::info!("command {id}"),
-        Err(e) => log::warn!("command {id} failed: {e}"),
-    }
+    log_command(id, r, "");
     let home = super::home_text();
     let steps = &mut app.issue_report.steps;
     steps.push_back(step(id, None, r.as_ref().err().map(String::as_str), home.as_deref()));
     while steps.len() > MAX_STEPS {
         steps.pop_front();
+    }
+}
+
+/// A command's line of the log ([`record_step`]); `place` says where it ran when not on the
+/// shown design, as for a background tab's commands. A gesture's frames have none.
+pub(crate) fn log_command(id: &str, r: &Result<Value, String>, place: &str) {
+    match r {
+        Ok(v) if v.get("continuous").and_then(Value::as_bool) == Some(true) => {}
+        Ok(_) => log::info!("command {id}{place}"),
+        Err(e) => log::warn!("command {id}{place} failed: {e}"),
     }
 }
 
@@ -983,9 +990,10 @@ fn link_with_copy(ui: &mut Ui, url: &str) {
     }
 }
 
-/// Sending: progress and Cancel. Done: Thanks with the link. Failed: the reason, Retry and Copy
-/// details. Never nothing.
-fn after_send(app: &mut SolveApp, ui: &mut Ui, id: u64, phase: Phase) {
+/// Sending: progress and Cancel. Done: Thanks with the link. Failed: the reason, Retry, Back to
+/// the form and Copy details. Never nothing. Returns whether Back to the form was clicked.
+fn after_send(app: &mut SolveApp, ui: &mut Ui, id: u64, phase: Phase) -> bool {
+    let mut back = false;
     match phase {
         Phase::Form => {}
         Phase::Sending { done, total } => {
@@ -1034,6 +1042,10 @@ fn after_send(app: &mut SolveApp, ui: &mut Ui, id: u64, phase: Phase) {
                 if r.clicked() {
                     tickets::retry(app, id);
                 }
+                // Back to what was typed, to change it or copy it out (#26540).
+                let r = ui_kit::button(ui, tr!("report.back_to_form"), ui_kit::Button::Normal);
+                crate::scenario::publish_target("report:back_to_form", r.rect);
+                back = r.clicked();
                 let r = ui_kit::button(ui, tr!("report.copy_details"), ui_kit::Button::Normal);
                 crate::scenario::publish_target("report:copy_details", r.rect);
                 if r.clicked() {
@@ -1047,6 +1059,7 @@ fn after_send(app: &mut SolveApp, ui: &mut Ui, id: u64, phase: Phase) {
             });
         }
     }
+    back
 }
 
 /// Retake brings the whole report up to date, not only its picture; what was typed and ticked
@@ -1078,6 +1091,7 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
     // A ticked kernel case not yet built (building, or waiting for its own design's tab) holds
     // Send, so the report never goes without it.
     let held = ticket.kernel_case_holds_send(app.docs.current_tab());
+    let mut back = false;
     let (closed, action) = ui_kit::Window::new(Id::unique("sc_issue_report"), "bug_report", tr!("report.title"))
         .cards(cards)
         .placed(egui::Align2::CENTER_TOP, egui::pos2(screen.center().x, screen.top() + t.space_16))
@@ -1086,7 +1100,7 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
         .actions(ok, tr!("report.close"), None)
         .show(ctx, on_form && app.tickets.sending.is_none() && !held, |ui| {
             if !on_form {
-                after_send(app, ui, ticket.id, current);
+                back = after_send(app, ui, ticket.id, current);
                 return;
             }
             let chrome = ui_kit::header_height() + t.form_footer_height + 6.0 * t.space_8;
@@ -1158,6 +1172,9 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
         ready_to_send(&mut ticket.form);
         let report = outgoing(draft, &ticket);
         tickets::send_for(app, report, ticket.id);
+    }
+    if back {
+        tickets::back_to_form(app, ticket.id);
     }
     if attach {
         // Through the app's Open dialog (the browser's file chooser on the web); the picture joins

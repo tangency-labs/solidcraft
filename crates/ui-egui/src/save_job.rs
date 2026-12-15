@@ -2043,7 +2043,12 @@ mod tests {
     fn left_by_save(h: &crate::scenario::Harness, reply: &Value, path: &std::path::Path) -> Left {
         let path = path.to_string_lossy();
         let named = |text: &str| text.replace(path.as_ref(), "<file>");
-        let reply = serde_json::from_str(&named(&reply.to_string())).unwrap();
+        let mut reply = reply.clone();
+        // Compare the path before JSON escaping doubles the backslashes on Windows.
+        if reply["ok"] == true {
+            assert_eq!(reply["result"]["path"], path.as_ref());
+            reply["result"]["path"] = json!("<file>");
+        }
         let status = h.app.status.as_ref().map(|(text, _, error)| (named(text), *error));
         (reply, status, h.app.session.log.last().map(|line| named(line)), h.app.session.is_dirty())
     }

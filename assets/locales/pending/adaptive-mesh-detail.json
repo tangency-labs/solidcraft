@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.graphics_page.adaptive_mesh_detail": "Adaptive mesh detail",
+    "prefs.graphics_page.adaptive_mesh_detail_help": "Use simpler meshes while moving the camera. Restore the selected detail when the view stops moving."
+  },
+  "ar": {
+    "prefs.graphics_page.adaptive_mesh_detail": "تفاصيل الشبكة التكيفية",
+    "prefs.graphics_page.adaptive_mesh_detail_help": "استخدم شبكات أبسط أثناء تحريك الكاميرا واستعد مستوى التفاصيل المحدد عند توقف الحركة."
+  },
+  "de": {
+    "prefs.graphics_page.adaptive_mesh_detail": "Adaptive Netzdetails",
+    "prefs.graphics_page.adaptive_mesh_detail_help": "Beim Bewegen der Kamera einfachere Netze verwenden. Bei Stillstand die gewählte Detailstufe wiederherstellen."
+  },
+  "he": {
+    "prefs.graphics_page.adaptive_mesh_detail": "רמת פירוט רשת מסתגלת",
+    "prefs.graphics_page.adaptive_mesh_detail_help": "שימוש ברשתות פשוטות יותר בזמן תנועת המצלמה וחזרה לרמת הפירוט שנבחרה כשהתנועה נעצרת."
+  },
+  "ja": {
+    "prefs.graphics_page.adaptive_mesh_detail": "メッシュの詳細度を自動調整",
+    "prefs.graphics_page.adaptive_mesh_detail_help": "カメラの移動中は簡略化したメッシュを使用し、停止すると選択した詳細度に戻します。"
+  },
+  "ko": {
+    "prefs.graphics_page.adaptive_mesh_detail": "적응형 메시 세부 수준",
+    "prefs.graphics_page.adaptive_mesh_detail_help": "카메라를 움직일 때 단순한 메시를 사용하고 멈추면 선택한 세부 수준으로 복원합니다."
+  },
+  "vi": {
+    "prefs.graphics_page.adaptive_mesh_detail": "Độ chi tiết lưới thích ứng",
+    "prefs.graphics_page.adaptive_mesh_detail_help": "Dùng lưới đơn giản hơn khi di chuyển camera. Khôi phục độ chi tiết đã chọn khi dừng di chuyển."
+  },
+  "zh": {
+    "prefs.graphics_page.adaptive_mesh_detail": "自适应网格细节",
+    "prefs.graphics_page.adaptive_mesh_detail_help": "移动相机时使用更简单的网格。停止移动后恢复所选的细节级别。"
+  }
+}
