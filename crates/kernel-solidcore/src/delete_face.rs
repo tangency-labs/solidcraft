@@ -662,34 +662,18 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     })
 }
 
-
 /// Run `run` (a [`delete_faces`] or [`delete_faces_grown`]) knowing, for the body it deletes
-/// faces of (of `before.len()` faces), per face the body as it was before the feature that made
-/// that face, where the timeline knows one (`None` otherwise). A round that ends in the corner
-/// patch of a round made after it, which no extension of the neighbours closes, is then taken
-/// off with that later round undone exactly by the body before it, and the later round put back.
-pub fn knowing_earlier_bodies<R>(before: Vec<Option<Body>>, run: impl FnOnce() -> R) -> R {
+/// faces of (of `before.len()` faces), per face the timeline position of the feature that made
+/// that face and the body as it was before that feature, where the timeline knows them (`None`
+/// otherwise). A round that ends in the corner patch of a round made after it, which no
+/// extension of the neighbours closes, is then taken off with that later round undone exactly by
+/// the body before it, and the later round put back; only a feature made after the selection's
+/// own is ever undone.
+pub fn knowing_earlier_bodies<R>(before: Vec<Option<(usize, Body)>>, run: impl FnOnce() -> R) -> R {
     later_round::with_earlier(before, run)
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 pub use solidcraft_kernel_api::op_values::Growth;
-
 
 /// A Delete Face that may delete more than the pick: the healed body (history over `[body]`) and
 /// the faces of the input deleted beyond the pick, with why. `added` is empty when the pick
@@ -5059,7 +5043,6 @@ mod tests {
         }
     }
 
-
     /// A step's round (0.37) run along a pocket floor's edge, up a bottom round (R8) and into
     /// the foot of an upright round (R2), ending there in a three-sided corner patch that
     /// thins out: no extension of the neighbours takes it off, and fillet removal cannot (its
@@ -5085,8 +5068,9 @@ mod tests {
 
         // The faces the step's round made: none of the body before it.
         let made = input.history().unwrap();
-        let before: Vec<Option<crate::Body>> = (0..input.face_count())
-            .map(|f| (!matches!(made.faces[f].origins.first(), Some(crate::history::FaceOrigin::Face { .. }))).then(|| r2.clone()))
+        // (timeline positions: the step's round 7, made on the body after the upright round)
+        let before: Vec<Option<(usize, crate::Body)>> = (0..input.face_count())
+            .map(|f| (!matches!(made.faces[f].origins.first(), Some(crate::history::FaceOrigin::Face { .. }))).then(|| (7, r2.clone())))
             .collect();
         let healed = crate::knowing_earlier_bodies(before, || delete_faces(&input, &[upright])).unwrap();
         assert!(crate::validation::failing_check(&healed).unwrap().passed());
@@ -5120,23 +5104,28 @@ mod tests {
         let input = fillet(&windowed, &step, 0.37).unwrap();
         let upright = input.nearest_face(Vec3::new(-35.914, -15.914, 10.0)).unwrap().1;
 
-        // Per face of the input, the body before the feature that made it: the step's round's
-        // faces the windowed body, the window's faces the body before it.
+        // Per face of the input, the timeline position of the feature that made it and the body
+        // before it: the upright round's (5) the body after the R8 round, the window's (6) the
+        // body before it, the step's round's (7) the windowed body.
         let rounded = input.history().unwrap();
         let cut_by = windowed.history().unwrap();
-        let before: Vec<Option<crate::Body>> = (0..input.face_count())
+        let before: Vec<Option<(usize, crate::Body)>> = (0..input.face_count())
             .map(|f| match rounded.faces[f].origins.first() {
+                _ if f == upright => Some((5, r8.clone())),
                 Some(crate::history::FaceOrigin::Face { operand: 0, face }) => match cut_by.faces[*face].origins.first() {
-                    Some(crate::history::FaceOrigin::Face { operand: 1, .. }) => Some(r2.clone()),
+                    Some(crate::history::FaceOrigin::Face { operand: 1, .. }) => Some((6, r2.clone())),
                     _ => None,
                 },
-                _ => Some(windowed.clone()),
+                _ => Some((7, windowed.clone())),
             })
             .collect();
         // Not knowing the body before the window, the round does not come off.
-        let round_only: Vec<Option<crate::Body>> =
-            before.iter().map(|b| b.as_ref().filter(|b| b.face_count() == windowed.face_count()).cloned()).collect();
+        let round_only: Vec<Option<(usize, crate::Body)>> = before.iter().map(|b| b.clone().filter(|(at, _)| *at != 6)).collect();
         assert!(crate::knowing_earlier_bodies(round_only, || delete_faces(&input, &[upright])).is_err());
+        // Taken for a feature made before the upright round (the pocket), the window is never
+        // undone: the selection's own feature comes after it.
+        let as_older: Vec<Option<(usize, crate::Body)>> = before.iter().map(|b| b.clone().map(|(at, b)| (if at == 6 { 2 } else { at }, b))).collect();
+        assert!(crate::knowing_earlier_bodies(as_older, || delete_faces(&input, &[upright])).is_err());
         let healed = crate::knowing_earlier_bodies(before, || delete_faces(&input, &[upright])).unwrap();
         assert!(crate::validation::failing_check(&healed).unwrap().passed());
 
@@ -5188,6 +5177,5 @@ mod tests {
             assert_eq!(upper_y.len(), 1, "{what}: {upper_y:?}");
             assert_eq!(crate::with_same_surface(&after, &upper_y), upper_y, "{what}: the +Y side's upper piece alone");
         }
-
     }
 }

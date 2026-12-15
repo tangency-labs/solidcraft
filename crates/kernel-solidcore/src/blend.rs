@@ -1754,11 +1754,12 @@ fn normal_reach(rec: &Faces) -> f64 {
     rec.rec.tolerance.max(1e-7) * 10.0
 }
 
-/// For each edge of `body`, whether it is a crease a round can go on: its faces do not meet
-/// tangentially all along it ([`smooth_joins`]). Decided exactly, as that is.
-pub(crate) fn creases(body: &Body) -> Result<Vec<bool>> {
+/// For each edge of `body`, how its faces meet, decided exactly ([`edges_within`] at
+/// [`TANGENT`]): `Some(true)` tangentially all along it (smooth), `Some(false)` not (a crease a
+/// round can go on), `None` where the exact test leaves it undecided. A cancel stops the work.
+pub(crate) fn joins(body: &Body) -> Result<Vec<Option<bool>>> {
     let all: Vec<usize> = (0..body.record().edges.len()).collect();
-    Ok(smooth_joins(body, &all)?.into_iter().map(|smooth| !smooth).collect())
+    edges_within(body, &all, TANGENT)
 }
 
 /// Whether each of `edges` (record edges of `body`) has its two uses meeting tangentially (within
