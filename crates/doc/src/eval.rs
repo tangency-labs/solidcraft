@@ -32177,6 +32177,44 @@ pub(crate) fn with_retained_notes(doc: &Document, warning: Option<String>, f: &F
     warning
 }
 
+/// `warning` with missing-glyph warnings for any active text links in a sketch feature `f`
+/// read from `st` when adopting a saved model cache without re-evaluation.
+pub(crate) fn with_missing_glyph_notes(doc: &Document, mut warning: Option<String>, f: &Feature, st: &ModelState) -> Option<String> {
+    use solidcraft_sketch::LinkSource;
+    let FeatureKind::Sketch { .. } = &f.kind else { return warning };
+    let Some(ss) = st.sketch(f.id) else { return warning };
+    if !ss.sketch.links.iter().any(|l| !l.lost && matches!(l.source, LinkSource::Text { .. })) {
+        return warning;
+    }
+    for l in &ss.sketch.links {
+        if l.lost {
+            continue;
+        }
+        let LinkSource::Text { font, style, exprs, .. } = &l.source else { continue };
+        let Ok(out) = ss.sketch.saved_text_source_geometry_with_missing(&l.source) else { continue };
+        if out.note.is_some() && style.path.is_none() && exprs.is_empty() && !ss.sketch.link_curves(&l.id).is_empty() {
+            continue;
+        }
+        if !out.missing.is_empty() {
+            let active_font = if out.used_builtin { None } else { font.as_deref() };
+            if let Some(w) = solidcraft_sketch::missing_glyph_warning(active_font, &out.missing) {
+                let msg = format!("{}: {w}", l.source.describe_with(&|fid| doc.feature_label(fid)));
+                let already_present = warning.as_deref().is_some_and(|cur| {
+                    cur.match_indices(&msg).any(|(start, _)| {
+                        let end = start + msg.len();
+                        (start == 0 || cur.get(..start).is_some_and(|pre| pre.ends_with("; ")))
+                            && (end == cur.len() || cur.get(end..).is_some_and(|post| post.starts_with("; ")))
+                    })
+                });
+                if !already_present {
+                    append_warning(&mut warning, msg);
+                }
+            }
+        }
+    }
+    warning
+}
+
 /// The bodies a Join takes part in: its stored `targets`, where the body a face extrude was
 /// made on is the body its face is on now. A join that split the face off with the material
 /// around it into a body of its own (`Body1 (2)`) moves the face's attachment there
