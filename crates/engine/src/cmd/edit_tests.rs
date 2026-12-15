@@ -3270,7 +3270,7 @@ fn a_sketch_point_selected_during_in_place_edit_stays_that_sketchs_point_after_f
     let it = run(&mut s, "selection.get", json!({}))["items"][0].clone();
     assert_eq!((&it["id"], &it["sketch"]), (&json!(named), &json!(first)), "{it}");
     assert!(close3(&it["position"], [30.0, 40.0, 0.0]), "the first sketch's corner5, not the second's: {it}");
-    assert_eq!(s.selection, [Sel::SketchPoint { id: named }]);
+    assert_eq!(s.selection, [Sel::SketchPoint { id: named.clone() }]);
 
     let measured = s.measure_items(&s.selection);
     assert!(close3(&measured["items"][0]["position"], [30.0, 40.0, 0.0]), "measured selection must be the first sketch's corner5: {measured}");
