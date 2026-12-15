@@ -541,6 +541,97 @@ fn needs_capture_ignores_explode_show_and_prompts_for_driven_joints_with_revert_
     crate::dialogs::cancel(&mut h.app);
 }
 
+/// Joining, grounding and unjoining parts goes ahead without the Capture Position question while
+/// a driven joint is not captured; modelling and saving still ask (#26617).
+#[test]
+fn joint_tools_start_without_the_capture_question_and_modelling_still_asks() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name": "Base", "grounded": true})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "BaseBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("component.create", json!({"name": "Arm", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 10], "body_name": "ArmBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app
+        .run(
+            "joint.as_built",
+            json!({"type": "revolute", "name": "Hinge", "a": "Base:1", "b": "Arm:1", "at": {"occurrence": "Base:1", "point": [0, 0, 10], "z": [0, 0, 1]}}),
+        )
+        .unwrap();
+    h.app.run("joint.drive", json!({"joint": "Hinge", "value": 45})).unwrap();
+    assert!(h.app.session.has_uncaptured_positions());
+
+    for id in ["joint.create", "joint.as_built", "joint.edit", "joint.limits", "joint.rigid_group", "joint.delete", "occurrence.ground"] {
+        assert!(!crate::browser::needs_capture(&h.app, id), "{id} must not ask for Capture Position");
+    }
+    for id in ["joint.create", "joint.as_built", "joint.rigid_group"] {
+        h.app.start(id);
+        h.frames(3);
+        assert!(h.app.tree.capture_prompt.is_none(), "{id} opened the Capture Position question");
+        assert!(h.app.dialog.is_some(), "{id} should open its dialog at once");
+        crate::dialogs::cancel(&mut h.app);
+    }
+    let hinge = h.app.session.doc.assembly.joints[0].values[0].to_degrees();
+    assert!((hinge - 45.0).abs() < 1e-6, "the driven pose stays as it was, got {hinge}");
+
+    // #31977: a command that cannot edit the design does not ask; where the moved part sits makes
+    // no difference to it. The buttons of the Inspect tab's Check panel:
+    for id in [
+        "inspect.measure",
+        "inspect.center_of_mass",
+        "component.properties",
+        "inspect.interference",
+        "inspect.draft",
+        "inspect.accessibility",
+        "contact.check",
+        "inspect.zebra",
+        "inspect.curvature_map",
+        "inspect.curvature_comb",
+        "inspect.isocurve",
+        "document.inspect",
+    ] {
+        assert!(!crate::browser::needs_capture(&h.app, id), "{id} only reads the design and must not ask for Capture Position");
+    }
+    // Section and Note add an undo step (a saved plane, a note in the design) and still ask.
+    for id in ["inspect.section", "note.add"] {
+        assert!(crate::browser::needs_capture(&h.app, id), "{id} edits the design and asks");
+    }
+    // Other commands that add no undo step ask as before: they write the shown model out, or end
+    // a mode that moved parts.
+    for id in [
+        "file.save",
+        "file.save_as",
+        "file.export",
+        "doc.open",
+        "assemble.finish",
+        "assemble.cancel",
+        "component.edit_in_place",
+        "component.finish_edit",
+        "drawing.save_file",
+        "sheet.export_dxf",
+        "frame.export_cope_dxf",
+        "motion.export",
+        "render.start",
+        "library.export",
+    ] {
+        assert!(solidcraft_engine_app::find_command(id).is_some(), "{id} is a command");
+        assert!(crate::browser::needs_capture(&h.app, id), "{id} asks");
+    }
+    h.app.start("inspect.measure");
+    h.frames(3);
+    assert!(h.app.tree.capture_prompt.is_none(), "Measure opened the Capture Position question");
+    crate::dialogs::cancel(&mut h.app);
+
+    // Modelling and saving still ask.
+    assert!(crate::browser::needs_capture(&h.app, "sketch.create"));
+    assert!(crate::browser::needs_capture(&h.app, crate::browser::SAVE));
+    h.app.start("sketch.create");
+    card_is_drawn(&mut h);
+    assert_eq!(h.app.tree.capture_prompt.as_deref(), Some("sketch.create"));
+    press(&mut h, "Cancel");
+}
+
 /// Click `row` in the Browser, press Delete, then Enter: the confirmation's Delete answers
 /// Enter, not the Browser, which would open (activate) the row it last had the keyboard on
 /// (#26051). Returns the harness once Enter is in, for the caller's checks.

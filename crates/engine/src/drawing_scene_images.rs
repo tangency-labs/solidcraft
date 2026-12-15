@@ -103,7 +103,7 @@ fn wanted(d: &Drawing, sheet: u64, dpi: Option<f64>) -> Vec<Wanted> {
         if views.contains(&place.source) {
             continue;
         }
-        let picture = Picture { source: place.source, rect: place.rect, opacity: 1.0 };
+        let picture = Picture { source: place.source, rect: place.rect, opacity: 1.0, clip: None };
         let none = |why: String| (no_pixels(&picture), why);
         let named = |why: String| none(format!("image {}: {why}", ids::encode(place.named)));
         let grid = match &refused {

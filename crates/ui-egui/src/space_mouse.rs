@@ -828,9 +828,8 @@ pub fn navigate_frame(app: &mut SolveApp, ctx: &egui::Context, mapping: DriverMa
     // Then the user's choice of which motion drives which axis (invert and speed then go with the
     // axis, not the motion). After the settle: that works on the device's own calibrated axes.
     let axes = reassigned(axes, app.preferences.space_mouse_axis_source);
-    // Back at rest: the next push picks what the view turns around afresh.
     if !axes.moving() {
-        app.viewport.device_pivot = None;
+        crate::navigation::device_at_rest(app);
     }
     // Only the window with focus: with two windows open, the cap moves the one being used, not both.
     if !app.preferences.space_mouse_enabled || app.home.open || app.file_picker_busy() || !axes.moving() || !ctx.input(|i| i.focused) {
@@ -1066,6 +1065,7 @@ const FULL_TRAVEL: f64 = 350.0;
 mod tests {
     use super::*;
     use crate::Services;
+    use cad_geom::det::DetMath;
     use solidcraft_engine::Session;
     use solidcraft_engine::geom::prelude::*;
     use solidcraft_viewport::Camera;
@@ -1765,8 +1765,10 @@ mod tests {
         assert_eq!(app.viewport.device_pivot, None, "a pan alone turns around nothing");
         frame(&mut app, &ctx, DriverMapping::default(), Axes { translation: [300, 0, 0], rotation: [300, 0, 0] }, 0.016);
         assert!(app.viewport.device_pivot.is_some(), "a turn holds a point");
+        assert!(app.viewport.device_turning, "the cap is turning");
         frame(&mut app, &ctx, DriverMapping::default(), Axes::default(), 0.016);
         assert_eq!(app.viewport.device_pivot, None, "at rest it is let go");
+        assert!(!app.viewport.device_turning, "at rest the turn is over");
     }
 
     /// Target camera moves the camera the way the cap goes, so every axis moves the view the other
@@ -1841,10 +1843,10 @@ mod tests {
                     for i in 0..128 {
                         let before = app.cam;
                         assert!(frame(&mut app, &ctx, mapping, axes, step / (2.0 * f64::from(speed))));
-                        assert!((before.back().dot(app.cam.back()) - step.cos()).abs() < 1e-10);
+                        assert!((before.back().dot(app.cam.back()) - step.det_cos()).abs() < 1e-10);
                         if i == 0 {
                             let direction = if reversed { -1.0 } else { 1.0 };
-                            assert!((app.cam.back().dot(initial.basis().1) - direction * step.sin()).abs() < 1e-10);
+                            assert!((app.cam.back().dot(initial.basis().1) - direction * step.det_sin()).abs() < 1e-10);
                         }
                     }
                     assert!(app.cam.back().dist(initial.back()) < 1e-9 && app.cam.basis().0.dist(initial.basis().0) < 1e-9);
@@ -2575,7 +2577,7 @@ mod tests {
         let mut orbited = before;
         orbited.orbit(40.0, 10.0);
         let mut zoomed = before;
-        zoomed.zoom_at((-2.0 * DEVICE_APP_ZOOM_STEP).exp(), None);
+        zoomed.zoom_at((-2.0 * DEVICE_APP_ZOOM_STEP).det_exp(), None);
         let mut rolled = before;
         rolled.roll_by(100.0 * DEVICE_APP_ROLL_PER_POINT);
         let cases = [

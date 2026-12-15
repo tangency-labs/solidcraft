@@ -10,16 +10,17 @@ workspace = true
 
 [dependencies]
 solidcraft-math = { workspace = true }
-solidcraft-kernel-services = { workspace = true }
 solidcraft-kernel-api = { workspace = true }
 cad-values = { workspace = true }
 cad-mesh = { workspace = true }
 cad-geom = { workspace = true }
 solidcore-nurbs = { workspace = true }
 serde = { workspace = true }
-solidcore-record = { workspace = true }
 thiserror = { workspace = true }
 unicode-general-category = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+# fill_iso_tests: solidcore's exact surface evaluator behind kernel-api's trait, as the fills'
+# reference. Tests only: geom itself names no kernel services.
+solidcraft-kernel-services = { workspace = true }
