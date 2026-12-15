@@ -1,0 +1,1 @@
+split: a body split by a sheet keeps a ball's edge on its side of the seam where a round wall runs through the ball's pole (#31802)

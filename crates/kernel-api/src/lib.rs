@@ -29,6 +29,9 @@ pub use cad_mesh::DisplayPlan;
 /// A body's display plan as plain data: what a kernel's display plan hands the application, which
 /// it reads through [`DisplayPlan`] and gives back to the kernel to evaluate or move.
 pub use cad_mesh::TessPlan;
+/// Display paths on a body's faces and the mesh with them (`cad-mesh`), named here so a build
+/// without solidcore has them.
+pub use cad_mesh::{DisplayGuide, DisplayGuidePoint, GuidedMesh};
 /// The display mesh and the tolerance a mesher is asked for (`cad-mesh`), named here so a build
 /// with no kernel crate has them.
 pub use cad_mesh::{Mesh, MeshTolerance};
@@ -39,6 +42,9 @@ pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 /// a kernel's adapter names records, curves, surfaces and histories through it, and needs no
 /// dependency of its own on the record's crate.
 pub use solidcore_record as record;
+/// A weld bead operation's plain values (`solidcore-weld-values`), named here so a build without
+/// solidcore has them.
+pub use solidcore_weld_values as bead_values;
 
 pub mod affine;
 pub mod asked;
@@ -63,10 +69,12 @@ pub mod fit;
 pub mod foot_blend;
 pub mod forms;
 pub mod hatch;
+pub mod heal_preference;
 pub mod held;
 pub mod history;
 pub mod hlr;
 pub mod import;
+pub mod import_records;
 pub mod kernel_case;
 pub mod lines;
 pub mod look;
@@ -74,6 +82,8 @@ pub mod measure;
 pub mod mesh_fit;
 pub mod modelling;
 pub mod nets;
+/// The values of the operations kernel-api's families do not hold yet, in every build.
+pub mod op_values;
 pub mod picks;
 pub mod pipe;
 pub mod planar;
@@ -109,21 +119,22 @@ pub use exchange::{Exchange, RecordMarks, StepCrossing, StepRefused, ids_from_ma
 pub use foot_blend::FootBlends;
 pub use held::{Certainty, Rigor};
 pub use held::{
-    ChainAngles, EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop,
-    HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, Imported, RadiusLaw, StoredBody,
-    Validity,
+    ChainAngles, EdgeDatum, EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel,
+    HeldLoop, HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldQueries, HeldRayPick, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology,
+    Imported, RadiusLaw, RunOnColumn, StoredBody, Validity,
 };
 pub use import::{
-    FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportHeals, ImportIssue, ImportReport, ImportedBody, IssueKind,
-    LeftOut, StepImport, StepMetadata, StepNode,
+    FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportCheckWait, ImportHeals, ImportIssue, ImportReport,
+    ImportedBody, IssueKind, LeftOut, StepImport, StepMetadata, StepNode,
 };
+pub use import_records::{ImportRecords, NativeRecordBody, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
 pub use kernel_case::KernelCase;
 pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
 pub use mesh_fit::{MeshFit, MeshFitError};
 pub use modelling::{
     Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletOverflow, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides,
-    SpaceSeg, SplitTool, SweptCurve, Taper, TrimKeep,
+    SpaceSeg, SplitTool, SweptCurve, Taper, TrimKeep, UntrimHoles,
 };
 pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
 pub use picks::{CylinderFace, EdgeCircle, FacePicks};
@@ -132,7 +143,10 @@ pub use points::{ClassifiedPoint, Distance, PointNormalFace, PointSetSummary, Po
 pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet, WallQuery, WallRun, WallScan, WallVerdict};
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
-pub use query::{FaceHit, FaceSurfaceSample, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace};
+pub use query::{
+    FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace, WallLimits,
+    WallRelation, WallSide,
+};
 pub use refusals::{CallError, CheckFailure, DomeRefusal, DomeShape, FailedTest, HealFailure, LipRefusal, RepairRefusal};
 pub use regions::{PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};

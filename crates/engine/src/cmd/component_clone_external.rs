@@ -439,7 +439,7 @@ fn feature_touched_bodies(
         touched.extend(info.affected_bodies.iter().cloned());
         return touched;
     }
-    if let Some(created) = origin.model.created_body_names(f.id) {
+    if let Some(created) = origin.model.all_created_body_names(f.id) {
         touched.extend(created);
     }
     if let Some(edited) = origin.model.edited_body(f.id) {
