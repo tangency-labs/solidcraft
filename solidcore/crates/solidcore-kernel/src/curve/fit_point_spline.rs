@@ -3,7 +3,7 @@
 //! A handle tip stores the derivative of order `k` divided by `3^k`. The final point reverses
 //! the handle direction for odd derivative orders so those handles point outward from the curve.
 
-use crate::error::geom::GeomFailure;
+use crate::error::{geom::GeomFailure, topology::TopologyFailure};
 use crate::math::Vec2;
 use crate::{Result, SolidError};
 
@@ -27,6 +27,12 @@ fn bad<T>(reason: &'static str) -> Result<T> {
 
 fn singular<T>(measure: f64) -> Result<T> {
     Err(SolidError::geom(OP, GeomFailure::Singular { measure }))
+}
+
+fn reserve_exact<T>(values: &mut Vec<T>, additional: usize) -> Result<()> {
+    values
+        .try_reserve_exact(additional)
+        .map_err(|_| SolidError::topology(OP, TopologyFailure::AllocationFailed))
 }
 
 fn finite(point: Vec2) -> bool {
@@ -190,7 +196,8 @@ pub fn bezier_endpoint_derivatives(
     if at_end {
         differences.reverse();
     }
-    let mut derivatives = Vec::with_capacity(order_count);
+    let mut derivatives = Vec::new();
+    reserve_exact(&mut derivatives, order_count)?;
     for order in 1..=order_count {
         let next_len = differences.len().saturating_sub(1);
         for index in 0..next_len {
@@ -237,7 +244,8 @@ pub fn bezier_derivatives_at(
         return bad("Bezier span cannot provide the requested derivatives");
     }
     let mut differences = controls.to_vec();
-    let mut derivatives = Vec::with_capacity(order_count);
+    let mut derivatives = Vec::new();
+    reserve_exact(&mut derivatives, order_count)?;
     for order in 1..=order_count {
         let next_len = differences.len().saturating_sub(1);
         for index in 0..next_len {
@@ -342,7 +350,12 @@ pub fn set_bezier_endpoint_derivatives(
             .collect();
         set_bezier_start_derivatives(&mut reversed, &reversed_derivatives)?;
         reversed.reverse();
-        controls.copy_from_slice(&reversed);
+        if controls.len() != reversed.len() {
+            return bad("reversed Bezier controls changed length");
+        }
+        for (target, source) in controls.iter_mut().zip(reversed) {
+            *target = source;
+        }
         Ok(())
     } else {
         set_bezier_start_derivatives(controls, derivatives)
@@ -475,7 +488,12 @@ pub fn bezier_is_forward_on_chord(controls: &[Vec2]) -> bool {
         ) else {
             return false;
         };
-        row_controls.copy_from_slice(controls);
+        if row_controls.len() != controls.len() {
+            return false;
+        }
+        for (target, source) in row_controls.iter_mut().zip(controls) {
+            *target = *source;
+        }
         let (Some(left_start), Some(right_end)) = (left.first_mut(), right.get_mut(count - 1))
         else {
             return false;
@@ -905,7 +923,8 @@ pub fn default_fit_point_spline_handle_tips(
         return bad("natural tangent data does not match fit points");
     }
 
-    let mut rows = Vec::with_capacity(points.len());
+    let mut rows = Vec::new();
+    reserve_exact(&mut rows, points.len())?;
     for (index, point) in points.iter().copied().enumerate() {
         let at_final = index + 1 == points.len();
         let span_index = if at_final {
@@ -927,7 +946,9 @@ pub fn default_fit_point_spline_handle_tips(
         if !bounded(tangent_tip) {
             return bad("natural tangent handle is outside the supported range");
         }
-        let mut row = vec![point; m];
+        let mut row = Vec::new();
+        reserve_exact(&mut row, m)?;
+        row.resize(m, point);
         let Some(first) = row.first_mut() else {
             return bad("fit-point spline has no tangent handle slot");
         };
