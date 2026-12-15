@@ -2409,7 +2409,7 @@ pub(super) fn sheet_eval(
                     }));
                 }
             }
-            if parted && asked.is_empty() && sk.flat_pieces()? > pieces {
+            if parted && sk.flat_pieces()? > pieces {
                 return Err(DocError::Invalid(
                     "the junction cuts part the blank: a tear reaches an edge that another junction's cut already reaches; reduce a depth".into(),
                 ));

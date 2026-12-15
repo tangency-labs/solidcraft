@@ -4110,3 +4110,42 @@ fn editing_an_unfold_keeps_its_fixed_point() {
     app.run("timeline.redefine", json!({"feature": id, "command": "sheet.unfold", "params": {"fixed": null}})).unwrap();
     assert_ne!(app.session.doc.feature(id).unwrap().kind, before);
 }
+
+#[test]
+fn inch_segment_relief_dimensions_reach_the_command_in_inches() {
+    let mut app = plate(crate::ui_kit::LayoutMode::Floating);
+    app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+    app.run("document.units", json!({"units": "in"})).unwrap();
+    app.session.selection = vec![edge_sel(&app.session, Vec3::new(50.0, 0.0, 2.5)).unwrap()];
+    app.start("sheet.flange");
+    let mut d = app.dialog.clone().unwrap();
+    let point = edge_point_list(&d.inputs)[0];
+    if let Kind::Sheet(Sm::Flange { segments, .. }) = &mut d.kind {
+        let slot = segments_slot(segments, point);
+        let rows = &mut segments[slot].1;
+        add_segment(rows);
+        add_segment(rows);
+        rows[0].relief = Some((3, "0.1".into(), "0.2".into()));
+    } else {
+        panic!("expected flange dialog");
+    }
+    let commands = apply_commands(&app, &d).unwrap();
+    let relief = &commands[0].1["edges"][0]["segments"][0]["relief"];
+    assert_eq!(relief["width"], "0.1 in");
+    assert_eq!(relief["depth"], "0.2 in");
+    // An inch is exactly 25.4 mm: these entries request 2.54 and 5.08 mm.
+    assert!((app.session.doc.eval(relief["width"].as_str().unwrap(), ValueKind::Length).unwrap() - 2.54).abs() < 1e-12);
+    assert!((app.session.doc.eval(relief["depth"].as_str().unwrap(), ValueKind::Length).unwrap() - 5.08).abs() < 1e-12);
+}
+
+#[test]
+fn segment_relief_choices_offer_only_cuts_and_none() {
+    assert_eq!(SEGMENT_RELIEF_LABELS, ["None", "Straight", "Rectangular", "Obround", "Tear"]);
+    for shape in 2..SEGMENT_RELIEFS.len() {
+        let row = SegmentRow { relief: Some((shape, "2 mm".into(), "1 mm".into())), ..Default::default() };
+        let fields = StretchFields::new(0, &row, false);
+        assert_eq!(fields.relief.0 + 1, shape);
+    }
+    let row = SegmentRow { relief: Some((1, String::new(), String::new())), ..Default::default() };
+    assert_eq!(StretchFields::new(0, &row, false).relief.0, 0);
+}

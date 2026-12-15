@@ -2693,6 +2693,33 @@ fn a_tear_meeting_an_unrelieved_junction_from_the_other_side_refuses() {
     assert_eq!(s.doc.to_json(), before, "the refused feature changed the design");
 }
 
+#[test]
+fn a_notch_cannot_hide_a_tear_parting_the_blank() {
+    let mut s = plate_in(sheet_of_2mm(), &[]);
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type":"edge","edges":[{"point":[50.0, 0.0, 2.0],"segments":[
+            {"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","relief":{"shape":"tear","width":"2 mm","depth":"54 mm"}},
+            {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm"}]}],
+            "height":"20 mm","angle":"90 deg"}),
+    );
+    let before = s.doc.to_json();
+    let error = s
+        .execute(
+            "sheet.flange",
+            &json!({"type":"edge","edges":[{"point":[50.0, 60.0, 2.0],"segments":[
+                {"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","flip":false,"relief":{"shape":"notch"}},
+                {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm","flip":true}]}],
+                "height":"20 mm","angle":"90 deg"}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("part the blank"), "{error}");
+    assert_eq!(s.doc.to_json(), before, "the refused feature changed the design");
+}
+
+
 /// A mirrored copy of a relieved sheet carries the relief: the copy's flat is the source's mirrored
 /// in the plane, so the notch is the same size and its tear (here) the same slit, turned over.
 #[test]

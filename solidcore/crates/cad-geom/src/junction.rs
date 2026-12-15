@@ -1,7 +1,8 @@
 //! Where two bends of a sheet's split edge meet, laid out flat: the line their zones end on, how
 //! far flanges and material reach along it, and the strip that tries a cut with no width.
 
-use cad_values::Vec2;
+use cad_values::{Loop2, Region2, Seg2, Vec2};
+use crate::profile::Loop2Geom as _;
 
 use crate::vec_geom::{EPS, Vec2Geom as _};
 
@@ -59,6 +60,30 @@ pub fn slit_strip(a: Vec2, b: Vec2, width: f64) -> Option<[Vec2; 4]> {
     let side = unit.perp() * (width / 2.0);
     let tip = b + unit * width;
     Some([a + side, tip + side, tip - side, a - side])
+}
+
+/// The notch of a junction relief, in the flat: `width` across the junction line, centred on it,
+/// from `depth` before its origin (the deeper bend line) out to the nearer far edge. An obround
+/// closes its inner end in a half round of half the width.
+pub fn notch(origin: Vec2, axis: Vec2, reach: f64, width: f64, depth: f64, obround: bool) -> Region2 {
+    let m = Vec2::new(-axis.y, axis.x);
+    let p = |across: f64, along: f64| origin + m * across + axis * along;
+    let (u, v0, v1) = (width / 2.0, -depth, reach);
+    let outer = if obround {
+        // The sides and the outer end, closed on the inner end by a half round about its middle.
+        let mid = v0 + u;
+        Loop2 {
+            segs: vec![
+                Seg2::Line { a: p(-u, v1), b: p(u, v1) },
+                Seg2::Line { a: p(u, v1), b: p(u, mid) },
+                Seg2::Arc { center: p(0.0, mid), radius: u, start: m.angle(), sweep: std::f64::consts::PI },
+                Seg2::Line { a: p(-u, mid), b: p(-u, v1) },
+            ],
+        }
+    } else {
+        Loop2::polygon(&[p(-u, v0), p(u, v0), p(u, v1), p(-u, v1)])
+    };
+    Region2 { outer: outer.ccw(), holes: Vec::new() }
 }
 
 #[cfg(test)]

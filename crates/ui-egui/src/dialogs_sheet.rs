@@ -332,7 +332,7 @@ impl Default for DxfExportOptions {
 /// The junction reliefs a segment offers (`sheet.flange`'s `segments[].relief.shape`) and their
 /// labels. Index 0 is no relief, which the dialog writes as no `relief` key at all.
 const SEGMENT_RELIEFS: [&str; 6] = ["", "notch", "straight", "rectangular", "obround", "tear"];
-const SEGMENT_RELIEF_LABELS: [&str; 6] = ["None", "Notch", "Straight", "Rectangular", "Obround", "Tear"];
+const SEGMENT_RELIEF_LABELS: [&str; 5] = ["None", "Straight", "Rectangular", "Obround", "Tear"];
 
 /// One stretch of a picked edge in the Flange dialog: `from`…`to` as fractions of the stretch the
 /// sheet still has of the edge, and the stretch's own angle, height and side (text, as typed).
@@ -1170,7 +1170,7 @@ impl StretchFields {
             from: row.from.clone(),
             to: row.to.clone(),
             way: usize::from(row.flip.is_some_and(|side| side != flip)),
-            relief: row.relief.clone().unwrap_or_default(),
+            relief: row.relief.clone().map(|(shape, width, depth)| (shape.saturating_sub(1), width, depth)).unwrap_or_default(),
             remove: false,
         }
     }
@@ -1179,6 +1179,7 @@ impl StretchFields {
         let [heading, range, angle, height, way, relief, relief_width, relief_depth] = &self.ids;
         let [delete, from_name, to_name, angle_name, height_name] = &self.handles;
         let has_relief = self.relief.0 != 0;
+        let has_width = has_relief && self.relief.0 != 4;
         let mut fields = vec![
             Field::control(
                 range,
@@ -1195,11 +1196,13 @@ impl StretchFields {
             Field::choice(way, "sheet.flange.turn_direction", &mut self.way, &BEND_WAY_LABELS),
             Field::choice(relief, "Relief", &mut self.relief.0, &SEGMENT_RELIEF_LABELS),
         ];
-        if has_relief {
+        if has_width {
             fields.push(
                 Field::expr(relief_width, "Relief Width", &mut self.relief.1, solidcraft_ui_text::tr_label("from the rule"))
                     .with_quantity(Quantity::Length),
             );
+        }
+        if has_relief {
             fields.push(
                 Field::expr(relief_depth, "Relief Depth", &mut self.relief.2, solidcraft_ui_text::tr_label("from the rule"))
                     .with_quantity(Quantity::Length),
@@ -1262,7 +1265,10 @@ impl EdgeRow<'_> {
             } else if row.flip == Some(!flip) {
                 row.flip = None;
             }
-            row.relief = (fields.relief.0 != 0).then(|| fields.relief.clone());
+            row.relief = (fields.relief.0 != 0).then(|| {
+                let (shape, width, depth) = fields.relief.clone();
+                (shape + 1, width, depth)
+            });
             if fields.remove {
                 remove = Some(i);
             }

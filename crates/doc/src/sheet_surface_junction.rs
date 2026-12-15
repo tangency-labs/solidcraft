@@ -17,7 +17,7 @@
 //!
 //! A relief that cannot be cut refuses, naming the segment the caller wrote; nothing is clamped.
 
-use cad_geom::junction::{flange_reach, junction_axis, junction_line, room_behind, slit_strip};
+use cad_geom::junction::{flange_reach, junction_axis, junction_line, notch, room_behind, slit_strip};
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_feature_sheet_metal::{Anchor, Cut, Development, Joint, JointKind, Sheet};
 use solidcraft_geom::prelude::*;
@@ -158,7 +158,7 @@ impl SurfaceSheet {
                     which + 1
                 )));
             }
-            let flat = notch(&at, width, depth, relief.shape);
+            let flat = notch(at.origin, at.n, at.reach, width, depth, relief.shape == JunctionShape::Obround);
             let place = dev.placements.get(at.parent).copied().flatten().ok_or_else(|| refuse("the parent panel has no place in the flat".into()))?;
             self.sheet.cuts.push(Cut { panel: at.parent, region: place.inverse().region(&flat) });
         } else if relief.shape == JunctionShape::Tear {
@@ -192,28 +192,4 @@ impl SurfaceSheet {
         }
         Ok(crate::sheet_surface::boolean_past_holes(&probe.regions, &strips, solidcraft_kernel::BoolOp::Cut, &[], &[], &mut work)?.geometry.len())
     }
-}
-
-/// The notch of a junction relief, in the flat: `width` across the junction line, centred on it,
-/// from `depth` before its origin (the deeper bend line) out to the nearer far edge. An obround
-/// closes its inner end in a half round of half the width.
-fn notch(at: &Junction, width: f64, depth: f64, shape: JunctionShape) -> Region2 {
-    let m = Vec2::new(-at.n.y, at.n.x);
-    let p = |across: f64, along: f64| at.origin + m * across + at.n * along;
-    let (u, v0, v1) = (width / 2.0, -depth, at.reach);
-    let outer = if shape == JunctionShape::Obround {
-        // The sides and the outer end, closed on the inner end by a half round about its middle.
-        let mid = v0 + u;
-        Loop2 {
-            segs: vec![
-                Seg2::Line { a: p(-u, v1), b: p(u, v1) },
-                Seg2::Line { a: p(u, v1), b: p(u, mid) },
-                Seg2::Arc { center: p(0.0, mid), radius: u, start: m.angle(), sweep: std::f64::consts::PI },
-                Seg2::Line { a: p(-u, mid), b: p(-u, v1) },
-            ],
-        }
-    } else {
-        Loop2::polygon(&[p(-u, v0), p(u, v0), p(u, v1), p(-u, v1)])
-    };
-    Region2 { outer: outer.ccw(), holes: Vec::new() }
 }
