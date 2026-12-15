@@ -16562,7 +16562,7 @@ fn a_tapped_wall_reads_only_the_faces_on_its_axis() {
     assert!(before >= 10 * after, "{before} faces read before, {after} now");
 }
 
-/// The walls found are the ones found before, bit for bit and in the same order, for holes of
+/// The walls found are the ones found before, within projection round-off and in the same order, for holes of
 /// several sizes asked with their own radius and sizes a tolerance off, entries on the axes and
 /// a tolerance off them, tilted and reversed directions, short reaches, random lines, and
 /// numbers that are not finite.
@@ -16619,7 +16619,24 @@ fn a_tapped_wall_is_found_as_before() {
     for (entry, inward, radius, reach) in asks {
         let walls = super::parallel_tapped_wall(&st, entry, inward, radius, reach);
         let (old, _) = tapped_wall_before(&st, entry, inward, radius, reach);
-        assert_eq!(wall_bits(&walls), wall_bits(&old), "at {entry:?} along {inward:?}, radius {radius}, reach {reach}");
+        assert_eq!(walls.len(), old.len(), "at {entry:?} along {inward:?}, radius {radius}, reach {reach}");
+        for ((lo, hi, p), (old_lo, old_hi, old_p)) in walls.iter().zip(&old) {
+            // The fixture's rims are planar, so tessellation introduces no axial
+            // approximation. It does round their coordinates and the subsequent
+            // subtract/dot/reconstruct operations. Bound 32 rounded operations by
+            // gamma(32) < 64*EPSILON, allowing another factor two for both paths.
+            // Use the fixture's 120 mm span as well as the entry's magnitude to
+            // cover cancellation (notably the exact 10 - 7 = 3 mm counterbore).
+            let bound = 128.0 * f64::EPSILON * (120.0 + entry.length());
+            for (a, b) in [(*lo, *old_lo), (*hi, *old_hi), (p.x, old_p.x), (p.y, old_p.y), (p.z, old_p.z)] {
+                if a.is_finite() && b.is_finite() {
+                    assert!((a - b).abs() <= bound, "{a} versus {b}, bound {bound}, at {entry:?}");
+                } else {
+                    // Hostile inputs retain exactly the same non-finite result.
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+        }
         found += walls.len();
     }
     assert!(found > 100, "the asks find walls ({found})");
@@ -16629,6 +16646,8 @@ fn a_tapped_wall_is_found_as_before() {
 /// Thus its radius-2 cylindrical wall starts 3 mm below z=10 and ends 10 mm below.
 /// Removing that face's reference triangles simulates a tessellation omitting the narrow
 /// wall: the old mesh query loses it, while its B-rep extent must remain exactly [3, 10].
+/// Match the cylinder radius with the production query's tolerance: the Boolean
+/// surface frame can round the nominal radius, so bit equality can leave its triangles.
 #[test]
 fn tapped_wall_extent_ignores_reference_triangles() {
     let (model, holes) = holed_plate_sized(|_| 2.0);
@@ -16645,7 +16664,7 @@ fn tapped_wall_extent_ignores_reference_triangles() {
             .iter()
             .map(|&face| {
                 !matches!(kernel::face_surface(&body.body, face as usize),
-                Some(kernel::FaceSurface::Cylinder { radius: r, .. }) if r == radius)
+                Some(kernel::FaceSurface::Cylinder { radius: r, .. }) if (r - radius).abs() <= radius * 1e-6)
             })
             .collect();
         mesh.triangles = mesh.triangles.into_iter().zip(&keep).filter_map(|(t, keep)| keep.then_some(t)).collect();
