@@ -69,8 +69,8 @@ fn wall(k: &Kernel, b: &Brep) -> Vec<FaceId> {
         .collect()
 }
 
-/// The boss's wall given the r11 cylinder: the wall's faces, and the operation's result.
-fn move_wall() -> (Vec<FaceId>, solidcore::Result<()>) {
+/// The boss's wall given the r11 cylinder: the body, wall faces and operation's result.
+fn move_wall() -> (Brep, Vec<FaceId>, solidcore::Result<()>) {
     let mut k = Kernel::default();
     let mut b = part(&mut k);
     let faces = wall(&k, &b);
@@ -91,28 +91,30 @@ fn move_wall() -> (Vec<FaceId>, solidcore::Result<()>) {
         surfaces,
         &mut notifications.context(),
     );
-    (faces, result)
+    (b, faces, result)
 }
 
-/// Upstream returns the body with the edge as loose as the gap. The wall meets itself
-/// across a seam, and its UV loops, copied onto the surface it takes, are in the r10
-/// cylinder's parameters, which the r11 cylinder's domain does not carry:
-/// the seam's two UV lines do not lift to one curve on it, so the seam would have no
-/// edge. The local operation refuses that up front, naming the wall's face, before
-/// anything is changed or reached.
+/// The replacement r11 cylinder now keeps the wall's own parameters, so its seam
+/// closes. The unchanged r2 round is still tangent to r10, not r11: lifting the
+/// tangent edge onto one surface and dropping it onto the other crosses a gap.
+/// Refuse that loose tangent edge rather than the repaired seam.
 #[test]
-fn wr_530_moved_boss_wall_beside_its_round_is_refused_as_its_seam_opened() {
+fn wr_530_moved_boss_wall_beside_its_round_is_refused_as_loose() {
     use solidcore::error::offset::OffsetFailure;
     use solidcore::error::Reason;
-    let (faces, result) = move_wall();
+    let (b, faces, result) = move_wall();
     let e = result.unwrap_err();
-    assert!(
-        matches!(
-            e.failure().map(|f| &f.reason),
-            Some(Reason::Offset(OffsetFailure::SeamOpened { face })) if faces.contains(face)
-        ),
-        "{e}"
-    );
+    let Some(Reason::Offset(OffsetFailure::LooseTangentEdge {
+        edge: Some(edge),
+        max_drop_to_surf,
+        meet_tol,
+    })) = e.failure().map(|f| &f.reason)
+    else {
+        panic!("{e}");
+    };
+    assert!(max_drop_to_surf > meet_tol, "{e}");
+    let adjacent = solidcore::topology::edge::faces(&b, *edge, None).unwrap();
+    assert!(adjacent.iter().any(|f| faces.contains(f)), "{e}");
     assert_eq!(e.sm_status(), Some(SM_ERR));
 }
 
