@@ -1713,16 +1713,25 @@ fn midpoint_extend_releases_the_moved_line_or_arc_end() {
         };
         let target = line(&mut sk, v(10.0, -2.0, 0.0), v(10.0, 2.0, 0.0));
         sk.add_wire_constraint(WireConstraintKind::Midpoint { p: sk.wire_point(&format!("{w}.end")).unwrap(), line: target }).unwrap();
+        if arc {
+            // The upper semicircle continues clockwise from (10,0) to (5,-5).
+            // Its midpoint target at x=10 only meets the circle at the current end.
+            line(&mut sk, v(4.0, -5.0, 0.0), v(6.0, -5.0, 0.0));
+        }
         let frame = crate::WireFrame::identity(cad_values::Plane::XY);
         sk.extend_drawn_wire(&w, &frame, crate::WirePick::World(v(10.0, 0.0, 0.0))).unwrap();
         assert!(sk.wire_constraints.is_empty());
         assert!(!close(at(&sk, &format!("{w}.end")), v(10.0, 0.0, 0.0)));
+        if arc {
+            assert!(close(at(&sk, &format!("{w}.end")), v(5.0, -5.0, 0.0)));
+        }
     }
 }
 
 #[test]
 fn midpoint_planar_endpoint_alias_resolves_to_the_shared_point() {
     let mut sk = Sketch::new();
+    sk.frame = crate::model::SketchFrame(Some(cad_values::Plane::XY));
     sk.add_line(cad_values::Vec2::new(0.0, 0.0), cad_values::Vec2::new(5.0, 0.0), None, None, Some("l1")).unwrap();
     let shared = sk.resolve_point("l1.end").unwrap();
     sk.add_line(cad_values::Vec2::new(5.0, 0.0), cad_values::Vec2::new(5.0, 4.0), Some(shared), None, Some("l2")).unwrap();
