@@ -123,6 +123,40 @@ fn chamfer_never_removes_a_joined_bar() {
     }
 }
 
+/// #32370: a round wider than a thin disc's side rolls past it onto the bottom face, taking off
+/// the side face whole with its bottom edge. That edge lies outside the box of the round's own
+/// edges once the disc is tilted off the world axes, yet the round cuts the side face: it is
+/// the round's to take, not a part standing on it, and the round builds tilted as it does level.
+#[test]
+fn round_past_a_thin_tilted_disc_side_builds() {
+    let (r, h, rf) = (23.0, 1.5, 2.0);
+    // The round's centre lies rf in from the side and rf below the top, so rf - h = 0.5 below
+    // the bottom face (u is the height above the centre: u = z + 0.5). Past the side's
+    // inner radius a = r - rf the body keeps rho <= a + s(u), s = sqrt(rf² - u²), u in [0.5, 2]:
+    // V = pi a² h + pi (2 a S1 + S2), S1 = int s du = [u s / 2 + rf² / 2 asin(u / rf)],
+    // S2 = int s² du = [rf² u - u³ / 3].
+    let a = r - rf;
+    let (u0, u1) = (rf - h, rf);
+    let s1 = |u: f64| 0.5 * u * (rf * rf - u * u).sqrt() + 0.5 * rf * rf * (u / rf).det_asin();
+    let s2 = |u: f64| rf * rf * u - u * u * u / 3.0;
+    let want = PI * a * a * h + PI * (2.0 * a * (s1(u1) - s1(u0)) + (s2(u1) - s2(u0)));
+    let seam = crate::build::SEAM_ANGLE;
+    // tilted about the line square to where the side's circles start (so a sample of the
+    // bottom circle lands on its lowest point), and at the 44° of the design in the issue
+    for (axis, angle) in [(Vec3::new(-seam.det_sin(), seam.det_cos(), 0.0), 0.5), (Vec3::Y, 44.0_f64.to_radians()), (Vec3::ZERO, 0.0)] {
+        let disc = cylinder(Vec3::ZERO, Vec3::Z, r, h).unwrap();
+        let disc = transform(&disc, Vec3::new(80.0, 0.0, -40.0), Vec3::ZERO, axis, angle).unwrap();
+        // the top rim's point (r, 0, h), turned as `transform` turns it (Rodrigues)
+        let (k, p) = (axis.normalized().unwrap_or(Vec3::Z), Vec3::new(r, 0.0, h));
+        let turned = p * angle.det_cos() + k.cross(p) * angle.det_sin() + k * (k.dot(p) * (1.0 - angle.det_cos()));
+        let rim = [Vec3::new(80.0, 0.0, -40.0) + turned];
+        let f = fillet(&disc, &rim, rf).unwrap_or_else(|e| panic!("{axis:?} {angle}: {e}"));
+        let m = measure(&f).unwrap();
+        assert!(rel(m.volume, want) < 1e-6, "{axis:?} {angle}: {} vs {want}", m.volume);
+        assert!(f.validity().is_empty(), "{axis:?} {angle}: {:?}", f.validity());
+    }
+}
+
 #[test]
 fn box_fillet_cut_volume() {
     let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
@@ -2888,6 +2922,35 @@ fn fillet_three_edges_at_a_corner() {
     );
 }
 
+/// #31742: a 60 x 40 x 25 mm box with its upright edges rounded off by a ball about its centre,
+/// shelled open at its top. At each wall here but the first the insets of two sides meet at the
+/// corner before the ball's does, and each of those walls was refused. The body is convex, so the
+/// cavity is the box and the ball each moved in by the wall; the volumes are the body less that,
+/// by Simpson's rule over 200 000 slices.
+#[test]
+fn shell_open_at_the_top_of_a_box_rounded_off_by_a_ball() {
+    let cases = [
+        (35.75, 0.7, 4968.970037),
+        (35.75, 0.8, 5657.289824),
+        (35.75, 0.9, 6340.259719),
+        (35.75, 0.95, 6679.733653),
+        (35.9, 0.5, 3584.086422),
+        (35.95, 0.5, 3586.587381),
+        (35.95, 1.0, 7036.602915),
+        (36.0, 0.3, 2169.851474),
+        (36.0, 0.5, 3588.964138),
+        (36.0, 1.0, 7040.771951),
+        (36.0, 2.0, 13536.816912),
+    ];
+    for (r, wall, want) in cases {
+        let b = box_solid(Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 25.0)).unwrap();
+        let b = boolean(&b, &sphere(Vec3::new(0.0, 0.0, 12.5), r).unwrap(), BoolOp::Intersect).unwrap().unwrap();
+        let s = shell(&b, &[Vec3::new(0.0, 0.0, 25.0)], wall).unwrap_or_else(|e| panic!("ball {r}, wall {wall}: {e}"));
+        let v = measure(&s).unwrap().volume;
+        assert!(rel(v, want) < 1e-9, "ball {r}, wall {wall}: {v} vs {want}");
+    }
+}
+
 #[test]
 fn shell_with_spherical_and_conical_faces() {
     // A cylinder capped by a hemisphere (a dome), revolved, opened at the bottom.
@@ -5527,6 +5590,95 @@ fn the_running_on_table_compares_each_pair_of_faces_once() {
         assert!(asked > compared, "walls_x {walls_x}: {asked} asks, {compared} comparisons");
         for e in 0..b.record().edges.len() {
             assert_eq!(table.whole_edge(e), whole_edge(&b, e), "walls_x {walls_x}: edge {e}");
+        }
+    }
+}
+
+/// A 4 x 3 x 2 box whose +x wall bulges out as the cubic (4,0) (5,0) (5,3) (4,3), cut into
+/// `n` pieces at the bottom and the top and ruled between them (as `sew`'s own tests build it).
+fn bulged_box_of(n: usize) -> Body {
+    let p = Vec3::new;
+    let bulge = |z: f64| {
+        let b = [(4.0, 0.0), (5.0, 0.0), (5.0, 3.0), (4.0, 3.0)].map(|(x, y)| p(x, y, z));
+        let blossom = |t: [f64; 3]| {
+            let mut w = b.to_vec();
+            for t in t {
+                w = w.windows(2).map(|q| q[0] * (1.0 - t) + q[1] * t).collect();
+            }
+            w[0]
+        };
+        let mut ctrl = vec![b[0]];
+        for i in 0..n {
+            let (s, e) = (i as f64 / n as f64, (i + 1) as f64 / n as f64);
+            ctrl.extend([blossom([s, s, e]), blossom([s, e, e]), blossom([e, e, e])]);
+        }
+        EdgeSpec::Chain { degree: 3, ctrl: ctrl.into() }
+    };
+    let (bottom, top) = (bulge(0.0), bulge(2.0));
+    let (a, b, c, d) = (p(0., 0., 0.), p(4., 0., 0.), p(4., 3., 0.), p(0., 3., 0.));
+    let (e, f, g, h) = (p(0., 0., 2.), p(4., 0., 2.), p(4., 3., 2.), p(0., 3., 2.));
+    let line = |a: Vec3, b: Vec3| EdgeSpec::Line { a, b };
+    let flat = |edges: Vec<EdgeSpec>| FaceSpec { loops: vec![edges], surface: SurfSpec::Plane, probe: None };
+    let quad = |a, b, c, d| flat(vec![line(a, b), line(b, c), line(c, d), line(d, a)]);
+    sew(&[
+        flat(vec![line(a, d), line(d, c), bottom.reversed(), line(b, a)]),
+        flat(vec![line(e, f), top.clone(), line(g, h), line(h, e)]),
+        quad(a, b, f, e),
+        quad(c, d, h, g),
+        quad(d, a, e, h),
+        FaceSpec {
+            loops: vec![vec![bottom.clone(), line(c, g), top.reversed(), line(f, b)]],
+            surface: SurfSpec::Ruled { a: bottom, b: top },
+            probe: Some((p(4.75, 1.5, 1.0), Vec3::X)),
+        },
+    ])
+    .unwrap()
+}
+
+/// The time NURBS-evaluation-heavy operations take: fillets (a box edge, a cylinder's rim, the
+/// top edge of a spline wall), booleans (a cylinder through a filleted box and through a spline
+/// wall) and the sew of a spline wall of 64 pieces, each run a few times (the best time kept).
+/// Each result's record is written to `EVAL_BENCH_DUMP` (a directory) when that is set, to
+/// compare builds byte for byte; `EVAL_BENCH_ONLY=<case>` runs one case (for `perf stat`).
+#[test]
+#[ignore = "timing harness; run with --profile profiling -- --ignored --nocapture"]
+fn bench_nurbs_heavy_ops() {
+    let dump = std::env::var_os("EVAL_BENCH_DUMP").map(std::path::PathBuf::from);
+    let reps: usize = std::env::var("EVAL_BENCH_REPS").ok().and_then(|r| r.parse().ok()).unwrap_or(5);
+    let only = std::env::var("EVAL_BENCH_ONLY").ok();
+    let filleted_box = || fillet(&box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap(), &[Vec3::new(0.0, 0.0, 10.0)], 3.0).unwrap();
+    let cases: Vec<(&str, Box<dyn Fn() -> Body>)> = vec![
+        ("fillet_box_edge", Box::new(filleted_box)),
+        ("fillet_cylinder_rim", Box::new(|| fillet(&cylinder(Vec3::ZERO, Vec3::Z, 10.0, 8.0).unwrap(), &[Vec3::new(10.0, 0.0, 8.0)], 2.0).unwrap())),
+        ("fillet_spline_wall", Box::new(|| fillet(&bulged_box_of(16), &[Vec3::new(4.75, 1.5, 2.0)], 0.3).unwrap())),
+        (
+            "boolean_cylinder_through_filleted_box",
+            Box::new(move || {
+                boolean(&filleted_box(), &cylinder(Vec3::new(20.0, 15.0, -5.0), Vec3::Z, 5.0, 30.0).unwrap(), BoolOp::Cut).unwrap().unwrap()
+            }),
+        ),
+        (
+            "boolean_cylinder_through_spline_wall",
+            Box::new(|| boolean(&bulged_box_of(16), &cylinder(Vec3::new(4.6, 1.5, -1.0), Vec3::Z, 0.5, 4.0).unwrap(), BoolOp::Cut).unwrap().unwrap()),
+        ),
+        ("sew_spline_wall_64", Box::new(|| bulged_box_of(64))),
+    ];
+    for (name, run) in cases {
+        if only.as_deref().is_some_and(|o| o != name) {
+            continue;
+        }
+        let body = run();
+        assert!(body.validity().is_empty(), "{name}: {:?}", body.validity());
+        let mut best = f64::INFINITY;
+        for _ in 0..reps {
+            let t = std::time::Instant::now();
+            drop(run());
+            best = best.min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("EVALBENCH {name} faces={} best_ms={best:.3}", body.face_count());
+        if let Some(dir) = &dump {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.json")), serde_json::to_string(&brep_record(&body).unwrap()).unwrap()).unwrap();
         }
     }
 }
