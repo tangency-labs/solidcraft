@@ -126,8 +126,12 @@ enum CurveIn {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum OtherIn {
     Same,
-    Plane { plane: PlaneIn },
-    BSpline { surface: SurfaceIn },
+    Plane {
+        plane: PlaneIn,
+    },
+    BSpline {
+        surface: SurfaceIn,
+    },
     /// A real `SmCone` / `SmCylinder` (`CreateCanonical`), over its natural domain when
     /// `natural`.
     Cone {
@@ -246,7 +250,11 @@ fn db_bytes(d: &DbIn) -> Result<Vec<u8>, HarnessError> {
         ));
     }
     let s = &d.surface;
-    let n = s.net.len().checked_sub(1).ok_or_else(|| harness("empty net"))? as i64;
+    let n = s
+        .net
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| harness("empty net"))? as i64;
     let m = s
         .net
         .first()
@@ -290,7 +298,11 @@ fn db_bytes(d: &DbIn) -> Result<Vec<u8>, HarnessError> {
         for (k, x) in d.header.iter().enumerate() {
             let _ = write!(t, "{x:.17e}");
             // O, X, Y one per line; the domain corners on one line; the scales on one
-            t.push(if matches!(k, 2 | 5 | 8 | 12 | 14) { '\n' } else { ' ' });
+            t.push(if matches!(k, 2 | 5 | 8 | 12 | 14) {
+                '\n'
+            } else {
+                ' '
+            });
         }
         let _ = write!(t, "{n} {m}\n{} {}\n{rat}\n", s.p, s.q);
         if d.version > 32 {
@@ -315,7 +327,9 @@ fn db_bytes(d: &DbIn) -> Result<Vec<u8>, HarnessError> {
     }
     let len = b.len().saturating_sub(d.cut);
     if d.cut > 0 && len < min_len {
-        return Err(harness("cut into the B-spline header (uninitialised upstream)"));
+        return Err(harness(
+            "cut into the B-spline header (uninitialised upstream)",
+        ));
     }
     b.truncate(len);
     Ok(b)
@@ -547,11 +561,10 @@ fn rust_surface(s: &SurfaceIn) -> Result<BSplineSurface, Fail> {
             r.iter()
                 .enumerate()
                 .map(|(j, c)| {
-                    let w = s
-                        .w
-                        .as_ref()
-                        .and_then(|w| w.get(i).and_then(|r| r.get(j)).copied())
-                        .unwrap_or(NOW);
+                    let w =
+                        s.w.as_ref()
+                            .and_then(|w| w.get(i).and_then(|r| r.get(j)).copied())
+                            .unwrap_or(NOW);
                     CPoint::new(c[0], c[1], c[2], w)
                 })
                 .collect()
@@ -583,8 +596,14 @@ fn rust_curve(k: &Kernel, c: &CurveIn) -> Result<Curve, Fail> {
                     CPoint::new(q[0], q[1], q[2], wi)
                 })
                 .collect();
-            let n = pw.len().checked_sub(1).ok_or_else(|| harness("empty B-spline"))?;
-            let m = knots.len().checked_sub(1).ok_or_else(|| harness("no knots"))?;
+            let n = pw
+                .len()
+                .checked_sub(1)
+                .ok_or_else(|| harness("empty B-spline"))?;
+            let m = knots
+                .len()
+                .checked_sub(1)
+                .ok_or_else(|| harness("no knots"))?;
             BSplineCurve::from_data(u64::from(*dim), n, m, *p, &pw, knots).map(Curve::from)
         }
         CurveIn::Ellipse { c, x, y, dom, r } => Ellipse::new(
@@ -691,7 +710,9 @@ fn rust_op(k: &Kernel, i: &Inputs, o: &mut Vec<f64>) -> Result<(), Fail> {
                 };
                 let other_ref = other.as_ref().unwrap_or(&sa);
                 let db = if natural_db {
-                    other_ref.natural_uv_domain_with_nurb(k).map_err(|e| HarnessError::new(e.to_string()))?
+                    other_ref
+                        .natural_uv_domain_with_nurb(k)
+                        .map_err(|e| HarnessError::new(e.to_string()))?
                 } else {
                     ext(*db)
                 };
@@ -726,12 +747,7 @@ fn rust_op(k: &Kernel, i: &Inputs, o: &mut Vec<f64>) -> Result<(), Fail> {
                 }
             }
         }
-        Inputs::TrimCurve {
-            a,
-            dom,
-            curve,
-            tol,
-        } => {
+        Inputs::TrimCurve { a, dom, curve, tol } => {
             let a = rust_plane(a)?;
             let c = rust_curve(k, curve)?;
             if let Some(cs) = st(o, a.trim_curve_to_plane_domain(k, &ext(*dom), &c, *tol))? {
@@ -886,7 +902,11 @@ fn world_scale(rng: &mut Rng) -> f64 {
 fn domain(rng: &mut Rng) -> [f64; 4] {
     let u0 = coord(rng);
     let v0 = coord(rng);
-    let du = if rng.chance(0.05) { 1e-9 } else { rng.uniform(0.5, 8.0) };
+    let du = if rng.chance(0.05) {
+        1e-9
+    } else {
+        rng.uniform(0.5, 8.0)
+    };
     let dv = rng.uniform(0.5, 8.0);
     [u0, v0, u0 + du, v0 + dv]
 }
@@ -942,10 +962,16 @@ fn plane_data(p: &PlaneIn) -> PlaneData {
             scale,
             domain,
         } => (*o, norm(*x), norm(*y), *scale, *domain),
-        MakeIn::Canonical { o, x, y } => (*o, norm(*x), norm(*y), [1.0, 1.0], [-5.0, -5.0, 5.0, 5.0]),
+        MakeIn::Canonical { o, x, y } => {
+            (*o, norm(*x), norm(*y), [1.0, 1.0], [-5.0, -5.0, 5.0, 5.0])
+        }
         MakeIn::Normal { o, n } => {
             let n = norm(*n);
-            let t = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let t = if n[0].abs() < 0.9 {
+                [1.0, 0.0, 0.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
             let x = norm(cross(n, t));
             (*o, x, cross(n, x), [1.0, 1.0], [-5.0, -5.0, 5.0, 5.0])
         }
@@ -997,8 +1023,16 @@ fn gen_bspline_surface(rng: &mut Rng, s: f64) -> SurfaceIn {
     let o = mul(pt(rng), s);
     let su = rng.uniform(1.0, 6.0) * s;
     let sv = rng.uniform(1.0, 6.0) * s;
-    let skew = if rng.chance(0.2) { rng.uniform(-0.5, 0.5) } else { 0.0 };
-    let bend = if rng.chance(0.25) { rng.uniform(0.01, 1.0) * s } else { 0.0 };
+    let skew = if rng.chance(0.2) {
+        rng.uniform(-0.5, 0.5)
+    } else {
+        0.0
+    };
+    let bend = if rng.chance(0.25) {
+        rng.uniform(0.01, 1.0) * s
+    } else {
+        0.0
+    };
     let z = cross(x, y);
     let net: Vec<Vec<[f64; 3]>> = (0..n1)
         .map(|i| {
@@ -1007,7 +1041,10 @@ fn gen_bspline_surface(rng: &mut Rng, s: f64) -> SurfaceIn {
                     let a = i as f64 / (n1 - 1) as f64;
                     let c = j as f64 / (m1 - 1) as f64;
                     let h = if i > 0 && i + 1 < n1 { bend } else { 0.0 };
-                    add(add(add(o, mul(x, a * su + c * skew * su)), mul(y, c * sv)), mul(z, h))
+                    add(
+                        add(add(o, mul(x, a * su + c * skew * su)), mul(y, c * sv)),
+                        mul(z, h),
+                    )
                 })
                 .collect()
         })
@@ -1021,9 +1058,17 @@ fn gen_bspline_surface(rng: &mut Rng, s: f64) -> SurfaceIn {
         k.extend(vec![hi; p + 1]);
         k
     };
-    let (u0, v0) = if rng.chance(0.5) { (0.0, 0.0) } else { (coord(rng), coord(rng)) };
+    let (u0, v0) = if rng.chance(0.5) {
+        (0.0, 0.0)
+    } else {
+        (coord(rng), coord(rng))
+    };
     let w = if rng.chance(0.15) {
-        Some((0..n1).map(|_| (0..m1).map(|_| rng.uniform(0.5, 2.0)).collect()).collect())
+        Some(
+            (0..n1)
+                .map(|_| (0..m1).map(|_| rng.uniform(0.5, 2.0)).collect())
+                .collect(),
+        )
     } else {
         None
     };
@@ -1041,7 +1086,11 @@ fn gen_bspline_surface(rng: &mut Rng, s: f64) -> SurfaceIn {
 fn gen_curve(rng: &mut Rng, p: &PlaneIn, s: f64) -> CurveIn {
     let (_, x, y, sc, d) = plane_data(p);
     let z = cross(x, y);
-    let off = if rng.chance(0.2) { rng.uniform(-1.0, 1.0) * s } else { 0.0 };
+    let off = if rng.chance(0.2) {
+        rng.uniform(-1.0, 1.0) * s
+    } else {
+        0.0
+    };
     let q = |rng: &mut Rng| {
         let u = rng.uniform(d[0] - 0.5 * (d[2] - d[0]), d[2] + 0.5 * (d[2] - d[0]));
         let v = rng.uniform(d[1] - 0.5 * (d[3] - d[1]), d[3] + 0.5 * (d[3] - d[1]));
@@ -1082,8 +1131,16 @@ fn gen_curve(rng: &mut Rng, p: &PlaneIn, s: f64) -> CurveIn {
             let ex = add(mul(x, ca), mul(y, sa));
             let ey = add(mul(x, -sa), mul(y, ca));
             let ey = if rng.chance(0.3) { mul(ey, -1.0) } else { ey };
-            let d0 = if rng.chance(0.5) { 0.0 } else { rng.uniform(-180.0, 180.0) };
-            let len = if rng.chance(0.5) { 360.0 } else { rng.uniform(10.0, 359.0) };
+            let d0 = if rng.chance(0.5) {
+                0.0
+            } else {
+                rng.uniform(-180.0, 180.0)
+            };
+            let len = if rng.chance(0.5) {
+                360.0
+            } else {
+                rng.uniform(10.0, 359.0)
+            };
             let r0 = rng.uniform(0.3, 5.0) * s;
             if k == 3 {
                 CurveIn::Circle {
@@ -1151,7 +1208,11 @@ fn gen_case(rng: &mut Rng) -> Inputs {
                 0 | 1 => {
                     let (o, x, y, sc, d) = plane_data(&a);
                     let z = cross(x, y);
-                    let shift = if rng.chance(0.5) { 0.0 } else { rng.uniform(-1.0, 1.0) * s };
+                    let shift = if rng.chance(0.5) {
+                        0.0
+                    } else {
+                        rng.uniform(-1.0, 1.0) * s
+                    };
                     let shift = if rng.chance(0.3) { 1e-9 * s } else { shift };
                     let du = rng.uniform(-3.0, 3.0);
                     PlaneIn {
@@ -1168,11 +1229,7 @@ fn gen_case(rng: &mut Rng) -> Inputs {
                 // a plane through a point of A's domain (crossing A)
                 2..=4 => {
                     let (.., d) = plane_data(&a);
-                    let mid = at(
-                        &a,
-                        rng.uniform(d[0], d[2]),
-                        rng.uniform(d[1], d[3]),
-                    );
+                    let mid = at(&a, rng.uniform(d[0], d[2]), rng.uniform(d[1], d[3]));
                     let (x, y) = frame(rng);
                     let h = rng.uniform(0.5, 6.0) * s;
                     let w = rng.uniform(0.5, 6.0) * s;
@@ -1201,7 +1258,11 @@ fn gen_case(rng: &mut Rng) -> Inputs {
                 da,
                 b: b2,
                 db,
-                tol: if rng.chance(0.3) { Some(tol(rng, s)) } else { None },
+                tol: if rng.chance(0.3) {
+                    Some(tol(rng, s))
+                } else {
+                    None
+                },
             }
         }
         10..=13 => {
@@ -1212,7 +1273,11 @@ fn gen_case(rng: &mut Rng) -> Inputs {
                 a,
                 dom,
                 curve,
-                tol: if rng.chance(0.5) { 1e-6 * s } else { tol(rng, s).max(1e-9 * s) },
+                tol: if rng.chance(0.5) {
+                    1e-6 * s
+                } else {
+                    tol(rng, s).max(1e-9 * s)
+                },
             }
         }
         14 | 15 => {
@@ -1253,9 +1318,21 @@ fn gen_case(rng: &mut Rng) -> Inputs {
                 0 => 0.0,
                 _ => rng.uniform(0.2, 6.0) * s,
             };
-            let ry = if rng.chance(0.5) { rx } else { rng.uniform(0.2, 6.0) * s };
-            let d0 = if rng.chance(0.5) { 0.0 } else { rng.uniform(-180.0, 180.0) };
-            let len = if rng.chance(0.5) { 360.0 } else { rng.uniform(10.0, 359.0) };
+            let ry = if rng.chance(0.5) {
+                rx
+            } else {
+                rng.uniform(0.2, 6.0) * s
+            };
+            let d0 = if rng.chance(0.5) {
+                0.0
+            } else {
+                rng.uniform(-180.0, 180.0)
+            };
+            let len = if rng.chance(0.5) {
+                360.0
+            } else {
+                rng.uniform(10.0, 359.0)
+            };
             Inputs::Ellipse {
                 a,
                 dom,
@@ -1327,7 +1404,6 @@ impl UnitDiff for Runner {
         rust(&case.parse()?)
     }
 }
-
 
 /// `TrimCurve` truths (WR-455, #17404, moved point contacts to curve-interval ends): every
 /// case of the unit is trimmed by the library and judged against what trimming to the
@@ -1447,8 +1523,7 @@ mod wr455 {
         let n = eu.cross(ev) * (1.0 / eu.cross(ev).length());
         let off = n.dot(o - eo).abs() + rx.abs() * n.dot(x).abs() + ry.abs() * n.dot(y).abs();
         let terms = (o - eo).length() + rx.abs() * x.length() + ry.abs() * y.length();
-        let reach = terms * (1.0 + g11.sqrt() + g22.sqrt())
-            * (1.0 + g11 * g22 / det)
+        let reach = terms * (1.0 + g11.sqrt() + g22.sqrt()) * (1.0 + g11 * g22 / det)
             + dom.iter().fold(0.0_f64, |m, d| m.max(d.abs())) * (g11.sqrt() + g22.sqrt());
         let rounding = gamma(64) * reach;
         let g = du * g11.sqrt() + dv * g22.sqrt() + off + rounding;
@@ -1489,8 +1564,10 @@ mod wr455 {
         let pos = plane.position();
         let s = plane.uv_scale();
         let ivl = c.natural_interval();
-        let ends = [ivl.min(), ivl.max()]
-            .map(|t| c.evaluate_point(k, t).map_or(f64::INFINITY, Vec3::max_dimension));
+        let ends = [ivl.min(), ivl.max()].map(|t| {
+            c.evaluate_point(k, t)
+                .map_or(f64::INFINITY, Vec3::max_dimension)
+        });
         let reach = pos.origin().max_dimension()
             + dom[0].abs().max(dom[2].abs()) * s.x.abs() * pos.x_axis().max_dimension()
             + dom[1].abs().max(dom[3].abs()) * s.y.abs() * pos.y_axis().max_dimension()
@@ -1560,13 +1637,7 @@ mod wr455 {
         for case in Runner.cases(&ctx).unwrap() {
             let name = case.name.as_str();
             let inputs: Inputs = case.parse().unwrap_or_else(|e| panic!("{name}: {e:?}"));
-            let Inputs::TrimCurve {
-                a,
-                dom,
-                curve,
-                tol,
-            } = inputs
-            else {
+            let Inputs::TrimCurve { a, dom, curve, tol } = inputs else {
                 continue;
             };
             let k = Kernel::default();
@@ -1582,8 +1653,14 @@ mod wr455 {
                     continue;
                 }
             };
-            let again = plane.trim_curve_to_plane_domain(&k, &ext(dom), &c, tol).unwrap();
-            assert_eq!(format!("{pieces:?}"), format!("{again:?}"), "{name}: not deterministic");
+            let again = plane
+                .trim_curve_to_plane_domain(&k, &ext(dom), &c, tol)
+                .unwrap();
+            assert_eq!(
+                format!("{pieces:?}"),
+                format!("{again:?}"),
+                "{name}: not deterministic"
+            );
 
             // the trimmed region: the domain's corners clamped into the plane's own
             // (`Plane::evaluate_point` clamps them, so the boundary lines run there)
@@ -1605,16 +1682,27 @@ mod wr455 {
             let ivl = c.natural_interval();
             let (lo, hi) = (ivl.min(), ivl.max());
             #[allow(clippy::cast_precision_loss)]
-            let ts: Vec<f64> =
-                (0..=N).map(|i| if i == N { hi } else { lo + (hi - lo) * (i as f64 / N as f64) }).collect();
+            let ts: Vec<f64> = (0..=N)
+                .map(|i| {
+                    if i == N {
+                        hi
+                    } else {
+                        lo + (hi - lo) * (i as f64 / N as f64)
+                    }
+                })
+                .collect();
             let samples: Vec<(f64, f64, f64)> = ts
                 .iter()
                 .map(|&t| {
-                    let (depth, off) = depth_and_offset(&plane, region, c.evaluate_point(&k, t).unwrap());
+                    let (depth, off) =
+                        depth_and_offset(&plane, region, c.evaluate_point(&k, t).unwrap());
                     (t, depth, off)
                 })
                 .collect();
-            if samples.iter().any(|&(_, _, off)| off.is_nan() || off > tol / 4.0) {
+            if samples
+                .iter()
+                .any(|&(_, _, off)| off.is_nan() || off > tol / 4.0)
+            {
                 continue;
             }
             judged += 1;
@@ -1625,7 +1713,10 @@ mod wr455 {
                 corner_touch = true;
                 let corner = Vec3::new(5.0, 3.0, 0.0);
                 assert!(
-                    pieces.iter().filter_map(degenerate_point).any(|q| q.distance(corner) <= tol + 1e-12),
+                    pieces
+                        .iter()
+                        .filter_map(degenerate_point)
+                        .any(|q| q.distance(corner) <= tol + 1e-12),
                     "{name}: no point piece at the corner (pieces {pieces:?})"
                 );
             }
@@ -1665,8 +1756,14 @@ mod wr455 {
             // each stretch is the input curve over its interval: at its ends and middle
             for (i, (p, w)) in stretches.iter().zip(&ivls).enumerate() {
                 for t in [w[0], (w[0] + w[1]) / 2.0, w[1]] {
-                    let d = p.evaluate_point(&k, t).unwrap().distance(c.evaluate_point(&k, t).unwrap());
-                    assert!(d <= tol + sl, "{name} piece {i}: {d:e} off the input curve at t = {t}");
+                    let d = p
+                        .evaluate_point(&k, t)
+                        .unwrap()
+                        .distance(c.evaluate_point(&k, t).unwrap());
+                    assert!(
+                        d <= tol + sl,
+                        "{name} piece {i}: {d:e} off the input curve at t = {t}"
+                    );
                 }
             }
             // two stretches over one parameter (any pair, not only neighbours): only along
@@ -1679,7 +1776,8 @@ mod wr455 {
                     }
                     for m in 0..=32 {
                         let t = a + (b - a) * f64::from(m) / 32.0;
-                        let (depth, _) = depth_and_offset(&plane, region, c.evaluate_point(&k, t).unwrap());
+                        let (depth, _) =
+                            depth_and_offset(&plane, region, c.evaluate_point(&k, t).unwrap());
                         assert!(
                             depth <= tol + sl,
                             "{name} pieces {i}, {j}: {:?} and {:?} overlap at t = {t}, {depth:e} \
@@ -1692,7 +1790,11 @@ mod wr455 {
                 }
             }
             for (i, pair) in ivls.windows(2).enumerate() {
-                assert!(pair[0][0] <= pair[1][0], "{name} pieces {i}, {}: out of order", i + 1);
+                assert!(
+                    pair[0][0] <= pair[1][0],
+                    "{name} pieces {i}, {}: out of order",
+                    i + 1
+                );
                 if pair[0][1] > pair[1][0] + teps {
                     continue;
                 }
@@ -1766,13 +1868,25 @@ mod wr455 {
                 }
             }
         }
-        assert!(corner_touch, "adv_tc_segment_diag_corner_touch was not judged");
-        assert_eq!(refused, REFUSED, "the cases that refuse are exactly the expected ones");
-        assert_eq!(unsound, UNSOUND, "the pieces off the region are exactly the known ones");
+        assert!(
+            corner_touch,
+            "adv_tc_segment_diag_corner_touch was not judged"
+        );
+        assert_eq!(
+            refused, REFUSED,
+            "the cases that refuse are exactly the expected ones"
+        );
+        assert_eq!(
+            unsound, UNSOUND,
+            "the pieces off the region are exactly the known ones"
+        );
         eprintln!(
             "judged {judged} curves: {deep} deep samples, {ends} piece ends, {whole} whole \
              pieces, {twice} boundary stretches reported twice; {past} of them past the plane's domain"
         );
-        assert!(judged >= 100 && deep > 0 && ends > 0 && whole > 0, "{judged} {deep} {ends} {whole}");
+        assert!(
+            judged >= 100 && deep > 0 && ends > 0 && whole > 0,
+            "{judged} {deep} {ends} {whole}"
+        );
     }
 }

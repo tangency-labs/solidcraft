@@ -2,8 +2,8 @@
 //! `[p.x p.y p.z 1] · m`. Rows 0..3 are the images of the X, Y and Z axes; row 3 is the
 //! translation.
 
-use crate::Refused;
 use crate::vector;
+use crate::Refused;
 use cad_values::Vec2;
 
 /// An affine map, `m[row][col]`, in the row-vector convention above.

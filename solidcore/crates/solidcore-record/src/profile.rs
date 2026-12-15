@@ -2,7 +2,7 @@
 //! regions (an outer loop minus holes). Sketches produce them; the kernel evaluates them and
 //! turns them into faces. The profile types are [`cad_values`]' (kernel-neutral), re-exported
 //! here; the record adds what operations say of a region's boundaries.
-pub use cad_values::profile::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Region2, Seg2};
+pub use cad_values::profile::{Loop2, Region2, Seg2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE};
 
 /// Families of parallel dashed lines: plain data in `cad-values`, under the record's path.
 pub use cad_values::profile::line_family;

@@ -9,18 +9,23 @@
 //! The file is #29195's `knot_line_slab.step`: a 10 x 15 slab from `z = -2` up to a
 //! bicubic top `z = 3 u (1 - u)`, `u = x / 10`, split into two faces along `x = 5` by an
 //! edge whose v knot sits `8.8e-7` past the surface's `C0` knot line at `y = 5`.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
-use solidcore::Kernel;
 use solidcore::mass::integrator::properties::brep_mass_properties_default;
 use solidcore::math::Point3;
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
 use solidcore::nurbs::math::{CPoint, NOW};
-use solidcore::surface::surface::Surface as RichSurface;
 use solidcore::surface::surface::p4::NoObject;
-use solidcore::topology::brep::validation::{CheckLevel, check_brep};
+use solidcore::surface::surface::Surface as RichSurface;
+use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+use solidcore::Kernel;
 use solidcore_convert::brep::to_kernel;
 use solidcore_ops::pcurve::{TrimFace, Trims};
 use solidcore_record::brep::{Curve as RecordCurve, Curve2, Surface as RecordSurface};
@@ -47,11 +52,22 @@ impl Trims for DroppedTrims {
                         let e = &face.edges[u.edge as usize];
                         let k = Kernel::default();
                         let surface = match face.nurbs.unwrap_or(face.surface) {
-                            RecordSurface::Spline { u_knots, v_knots, points } => {
+                            RecordSurface::Spline {
+                                u_knots,
+                                v_knots,
+                                points,
+                            } => {
                                 let u_degree = u_knots.len() - points.len() - 1;
                                 let v_degree = v_knots.len() - points[0].len() - 1;
-                                let net: Vec<Vec<CPoint>> =
-                                    points.iter().map(|column| column.iter().map(|p| CPoint::new(p[0], p[1], p[2], NOW)).collect()).collect();
+                                let net: Vec<Vec<CPoint>> = points
+                                    .iter()
+                                    .map(|column| {
+                                        column
+                                            .iter()
+                                            .map(|p| CPoint::new(p[0], p[1], p[2], NOW))
+                                            .collect()
+                                    })
+                                    .collect();
                                 RichSurface::from(
                                     BSplineSurface::from_data(
                                         points.len() - 1,
@@ -70,18 +86,33 @@ impl Trims for DroppedTrims {
                             other => return Err(format!("no drop on {other:?}")),
                         };
                         let (knots, points) = match e.nurbs.unwrap_or(e.curve) {
-                            RecordCurve::Spline { knots, points } => (knots.clone(), points.clone()),
-                            RecordCurve::Line { start, end } => (vec![0.0, 0.0, 1.0, 1.0], vec![*start, *end]),
+                            RecordCurve::Spline { knots, points } => {
+                                (knots.clone(), points.clone())
+                            }
+                            RecordCurve::Line { start, end } => {
+                                (vec![0.0, 0.0, 1.0, 1.0], vec![*start, *end])
+                            }
                             other => return Err(format!("no drop of {other:?}")),
                         };
                         let degree = knots.len() - points.len() - 1;
-                        let nurb = NurbCurve::new(points.iter().map(|p| CPoint::new(p[0], p[1], p[2], NOW)).collect(), degree, knots.clone())
-                            .map_err(|e| format!("edge curve: {e}"))?;
-                        let curve = solidcore::curve::curve::Curve::from(BSplineCurve::from_nurb(nurb, 3, false));
+                        let nurb = NurbCurve::new(
+                            points
+                                .iter()
+                                .map(|p| CPoint::new(p[0], p[1], p[2], NOW))
+                                .collect(),
+                            degree,
+                            knots.clone(),
+                        )
+                        .map_err(|e| format!("edge curve: {e}"))?;
+                        let curve = solidcore::curve::curve::Curve::from(BSplineCurve::from_nurb(
+                            nurb, 3, false,
+                        ));
                         let dropped = surface
                             .drop_and_trim_curve::<NoObject>(
                                 &k,
-                                &surface.natural_uv_domain_with_nurb(&k).map_err(|e| format!("domain: {e}"))?,
+                                &surface
+                                    .natural_uv_domain_with_nurb(&k)
+                                    .map_err(|e| format!("domain: {e}"))?,
                                 &curve,
                                 &curve.natural_interval(),
                                 face.tolerance.max(e.tolerance),
@@ -90,16 +121,27 @@ impl Trims for DroppedTrims {
                                 None,
                             )
                             .map_err(|e| format!("drop of edge {}: {e}", u.edge))?;
-                        let uv = dropped.uv_curves.first().ok_or_else(|| format!("edge {}: no UV curve", u.edge))?;
+                        let uv = dropped
+                            .uv_curves
+                            .first()
+                            .ok_or_else(|| format!("edge {}: no UV curve", u.edge))?;
                         let solidcore::curve::curve::CurveKind::BSpline(bsp) = uv.kind() else {
                             return Err(format!("edge {}: UV curve is not a B-spline", u.edge));
                         };
                         let canonical = bsp.canonical().map_err(|e| e.to_string())?;
                         let mut knots = Vec::new();
-                        for (&kn, &m) in canonical.knots.iter().zip(canonical.knot_multiplicities.iter()) {
+                        for (&kn, &m) in canonical
+                            .knots
+                            .iter()
+                            .zip(canonical.knot_multiplicities.iter())
+                        {
                             knots.extend(std::iter::repeat_n(kn, m));
                         }
-                        let points = canonical.control_points.iter().map(|p| [p.x, p.y]).collect();
+                        let points = canonical
+                            .control_points
+                            .iter()
+                            .map(|p| [p.x, p.y])
+                            .collect();
                         Ok(Curve2::Spline { knots, points })
                     })
                     .collect()

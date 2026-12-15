@@ -1,6 +1,6 @@
 //! Display paths embedded in certified rectangular native surface charts.
 use super::*;
-use solidcore::eval::{CurveEval, plan::uv as eval_uv};
+use solidcore::eval::{plan::uv as eval_uv, CurveEval};
 use solidcore::math::det;
 
 pub use cad_mesh::{DisplayGuide, DisplayGuidePoint, GuidedMesh};
@@ -276,10 +276,11 @@ pub fn mesh_with_guides(
                 .uv
                 .get(id)
                 .ok_or_else(|| fail("invalid native parameter index"))?;
-            let world =
-                fp.fixed.get(id).copied().unwrap_or_else(|| {
-                    surface.eval(native_uv[0], native_uv[1]).0
-                });
+            let world = fp
+                .fixed
+                .get(id)
+                .copied()
+                .unwrap_or_else(|| surface.eval(native_uv[0], native_uv[1]).0);
             if same
                 .insert(key, (native_uv, world))
                 .is_some_and(|(previous_uv, previous_world)| {
@@ -322,24 +323,25 @@ pub fn mesh_with_guides(
         fp.triangles = constrained.triangles;
         qualify(surface, fp, tolerance, turn)?;
         for (&id, path) in indices.iter().zip(constrained.paths) {
-            let curve =
-                path.into_iter()
-                    .map(|node| {
-                        let node = node as usize;
-                        let uv = fp
-                            .uv
-                            .get(node)
-                            .ok_or_else(|| fail("guide node outside its face"))?;
-                        let world =
-                            fp.fixed.get(node).copied().unwrap_or_else(|| {
-                                surface.eval(uv[0], uv[1]).0
-                            });
-                        if ![world.x, world.y, world.z].iter().all(|v| v.is_finite()) {
-                            return Err(fail("nonfinite guide node"));
-                        }
-                        Ok(world)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+            let curve = path
+                .into_iter()
+                .map(|node| {
+                    let node = node as usize;
+                    let uv = fp
+                        .uv
+                        .get(node)
+                        .ok_or_else(|| fail("guide node outside its face"))?;
+                    let world = fp
+                        .fixed
+                        .get(node)
+                        .copied()
+                        .unwrap_or_else(|| surface.eval(uv[0], uv[1]).0);
+                    if ![world.x, world.y, world.z].iter().all(|v| v.is_finite()) {
+                        return Err(fail("nonfinite guide node"));
+                    }
+                    Ok(world)
+                })
+                .collect::<Result<Vec<_>>>()?;
             *output
                 .get_mut(id)
                 .ok_or_else(|| fail("missing output guide"))? = curve;
@@ -410,7 +412,8 @@ fn qualify(
                 .zip(weights)
                 .fold(Vec3::ZERO, |sum, (&point, weight)| sum + point * weight);
             let (point, du, dv) = surface
-                .derivs(uv[0], uv[1]).map(crate::vec::k3)
+                .derivs(uv[0], uv[1])
+                .map(crate::vec::k3)
                 .ok_or_else(|| fail("constrained cell derivatives failed"))?;
             let departure = du.cross(dv).normalized().map_or_else(
                 || point.dist(chord),
