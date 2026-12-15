@@ -3955,8 +3955,14 @@ impl Sketch {
         }
         let noneditable = self.noneditable_derivative_points();
         for constraint in &self.constraints {
-            let (points, _) = constraint.kind.indices();
-            if points.iter().any(|point| noneditable.contains(point)) {
+            let (points, curves) = constraint.kind.indices();
+            let refers_to_noneditable = points.iter().any(|point| noneditable.contains(point))
+                || curves.iter().any(|index| {
+                    self.curves.get(*index).is_some_and(|curve| {
+                        curve.spline_handle_of.is_some() && curve.kind.point_ids().into_iter().any(|point| noneditable.contains(&point))
+                    })
+                });
+            if refers_to_noneditable {
                 return Err(SketchError::Invalid("non-editable spline derivative points cannot be constrained".into()));
             }
         }

@@ -1593,6 +1593,40 @@ mod tests {
     }
 
     #[test]
+    fn solver_owned_tangent_guides_cannot_be_constrained_as_independent_lines() {
+        let mut sketch = Sketch::new();
+        let fit = [v(0.0, 0.0), v(1.0, 1.0), v(2.0, 0.0)].into_iter().map(|p| sketch.add_point(p, None).unwrap()).collect();
+        let spline = sketch
+            .add_curve(CurveKind::Spline { pts: fit, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, Some("c2"))
+            .unwrap();
+        sketch.curves[spline].fit_parameters = Some(vec![0.0, 1.0, 2.0]);
+        sketch.curves[spline].differentiability = Some(2);
+        sketch.add_spline_handles(spline).unwrap();
+        let guides: Vec<usize> = sketch
+            .curves
+            .iter()
+            .enumerate()
+            .filter_map(|(index, curve)| (curve.spline_handle_of.as_deref() == Some("c2")).then_some(index))
+            .collect();
+        assert_eq!(guides.len(), 3);
+        let owned = sketch.noneditable_derivative_points();
+        let owned_guide = guides
+            .iter()
+            .copied()
+            .find(|guide| sketch.curves[*guide].kind.point_ids().into_iter().any(|point| owned.contains(&point)))
+            .expect("the C2 middle guide ends at a solver-owned derivative");
+        let editable_guide = guides.iter().copied().find(|guide| *guide != owned_guide).expect("an editable tangent guide");
+
+        sketch.add_constraint(ConstraintKind::Horizontal { l: editable_guide }, None).unwrap();
+        let on_spline = sketch.add_point(v(1.0, 0.5), None).unwrap();
+        sketch.add_constraint(ConstraintKind::PointAlong { p: on_spline, c: spline, at: 0.5 }, None).unwrap();
+        assert!(sketch.validate_spline_handles().is_ok(), "editable guide and spline constraints remain valid");
+
+        sketch.add_constraint(ConstraintKind::Horizontal { l: owned_guide }, None).unwrap();
+        assert!(sketch.validate_spline_handles().is_err(), "a solver-owned tangent guide cannot be constrained independently");
+    }
+
+    #[test]
     fn join_preserves_the_selected_joint_id_and_connected_geometry() {
         let mut sketch = Sketch::new();
         let first_start = sketch.add_point(v(0.0, 0.0), None).unwrap();
