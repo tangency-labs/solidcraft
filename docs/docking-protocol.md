@@ -385,6 +385,16 @@ guest  note     undock.closed  {}
 - **In.** `undock.in` takes the guest back: it closes its own window and draws into the host's
   surfaces again, which the host places as before ([Surfaces](#surfaces)). The guest answers once
   its first frame for them is ready.
+- **The guest's window is the one it has alone.** Undocked, the guest opens the window it opens
+  on its own, built from the same description (its title bar or the system's, its app id, icon and
+  sizes), and shows its own title bar, menu and window controls in it. Only its place and size come
+  from the host's `rect`.
+- **The host's workspace while the guest is out.** The host stops showing the guest's workspace:
+  it shows the one it showed before it, with none of the guest's surfaces or controls. Choosing
+  the guest's workspace docks the guest back. While the guest is out, the host's workspace menu
+  holds the guest's Dock and Close. SolidCraft: Workspace › Simulation docks FieldCraft back, and
+  Workspace › Dock FieldCraft and Close FieldCraft sit under it; docked, the Simulation ribbon ends
+  with "Open FieldCraft in its own window".
 - **Closing the undocked window** sends `undock.closed`: the guest goes back into the host, not
   away, because its life is the host's. The host sends `undock.in`.
 - **Desktop.** The guest process is the same before and after: it opens a window of its own and
