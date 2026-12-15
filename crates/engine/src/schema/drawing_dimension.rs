@@ -415,6 +415,12 @@ pub enum KindParam {
         /// A face on the cone.
         face: FaceParam,
     },
+    /// The radius of a torus's tube, the round of a round part's edge, on a view square to its
+    /// axis: R on the arc of its outline in the view that is on the torus.
+    Torus {
+        /// A face on the torus.
+        face: FaceParam,
+    },
     /// The distance between a silhouette of one cylinder and a silhouette of another, as the view
     /// shows them; two of one cylinder make its `cylinder` dimension.
     Silhouettes {
