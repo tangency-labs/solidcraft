@@ -1294,7 +1294,8 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                         && (crate::render_workspace::active(app)
                             || (crate::dim_view::hit(p).is_none()
                                 && crate::sketch_tools::glyph_at(p).is_none()
-                                && crate::sketch_group_canvas::glyph_at(p).is_none()))
+                                && crate::sketch_group_canvas::glyph_at(p).is_none()
+                                && !crate::sketch_tools::over_group_badge_or_expanded(p)))
                 })
         };
         // An open window (Extrude, Fillet, ...) keeps OpenSCAD's left-drag orbit on empty space:

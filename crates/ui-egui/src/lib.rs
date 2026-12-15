@@ -52,6 +52,7 @@ mod colour_tokens_tests;
 mod colour_vision_tests;
 pub mod command_help;
 pub mod command_sketch;
+pub mod constraint_glyphs;
 pub mod context_menu;
 mod context_menu_browser;
 mod context_menu_history;

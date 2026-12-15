@@ -8794,18 +8794,22 @@ fn picks_joint_glyphs(app: &SolveApp) -> bool {
         && !crate::joint_drag::active(app)
 }
 
-/// A sketch annotation under either a left-click or a context-menu click. Dimension text
-/// wins over geometry; dimension lines yield to points and curves, and glyphs to midpoints.
+/// A sketch annotation under either a left-click or a context-menu click. Constraints and
+/// constraint boxes win over dimensions and geometry behind them; otherwise dimension text wins
+/// over geometry and dimension lines yield to points and curves.
 pub(crate) fn sketch_constraint_at(app: &SolveApp, pos: Pos2, hit: Option<&Hit>) -> Option<Sel> {
     crate::sketch_view::active_sketch(app)?;
     let off = |kind: &str| app.ui.pick_off.iter().any(|x| x == kind);
+    // What a closed group holds is not picked: it changes only with Edit Group Contents.
+    let held = |id: &String| app.session.active_sketch.and_then(|s| app.session.doc.sketch(s).ok()).is_some_and(|sk| sk.is_held(id));
+    let glyph = crate::sketch_tools::glyph_at(pos).filter(|_| !off("constraints"));
+    if glyph.is_some() || crate::sketch_tools::over_constraint_ui(app, pos) {
+        return glyph.filter(|id| !held(id)).map(|id| Sel::SketchConstraint { id });
+    }
     let on_geometry = matches!(hit, Some(Hit::SketchPoint { .. } | Hit::SketchMidpoint { .. } | Hit::SketchCurve { .. }));
     let dimension =
         crate::dim_view::hit_text(pos).or_else(|| if on_geometry { None } else { crate::dim_view::hit(pos) }).filter(|_| !off("dimensions"));
-    let glyph = crate::sketch_tools::glyph_at(pos).filter(|_| !off("constraints") && !matches!(hit, Some(Hit::SketchMidpoint { .. })));
-    // What a closed group holds is not picked: it changes only with Edit Group Contents.
-    let held = |id: &String| app.session.active_sketch.and_then(|s| app.session.doc.sketch(s).ok()).is_some_and(|sk| sk.is_held(id));
-    dimension.filter(|id| !held(id)).or(glyph.filter(|id| !held(id))).map(|id| Sel::SketchConstraint { id })
+    dimension.filter(|id| !held(id)).map(|id| Sel::SketchConstraint { id })
 }
 
 /// A double-click on a curve or point of a closed group of the sketch being edited opens the group
@@ -11950,6 +11954,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // This input knows its face before hover testing and needs no hover to show its handles.
         crate::snap_wake::update(app, &[], false, None);
     }
+    let constraint_pointer = app.tool.is_none()
+        && !app.dialog.as_ref().is_some_and(|d| d.wants_picks())
+        && hover.is_some_and(|p| inside && crate::sketch_tools::over_constraint_ui(app, p));
     // Where the pick under the pointer runs: nowhere while something else owns the pointer. An
     // empty `hits` means empty space only where it ran (`picked`).
     let picked = hover.filter(|_| {
@@ -11961,6 +11968,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::dialogs_motion::playing(app)
             && !joint_motions::playing_preview(app)
             && !joint_handle_pointer
+            && !constraint_pointer
             && !navigating
             && !dragging_layer
             // A part dragged in from the parts library lands in the design, not on a face.
@@ -11977,7 +11985,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         .unwrap_or_default();
     // The Fillet and Chamfer window resolves its own corners: the nearest sketch point to a
     // corner drawn from the origin is the fixed origin, which ends no two curves.
-    let corner = hover.filter(|_| inside && !navigating).and_then(|p| crate::sketch_modify_ui::corner_hit(app, &proj, p));
+    let corner = hover.filter(|_| inside && !navigating && !constraint_pointer).and_then(|p| crate::sketch_modify_ui::corner_hit(app, &proj, p));
     let corner_hovered = corner.is_some();
     let (cand, profile_behind) = if brush_pointer {
         let point = hover.filter(|p| inside && !navigating && !joint_handle_pointer && ui.input(|i| i.focused) && !crate::shell::covered(app, *p));
@@ -12011,7 +12019,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let cand = if hover_glyph.is_some() { None } else { cand };
     // The view moved under a still pointer: the highlight under it stays on the face it
     // was on instead of going off (#2130). It is picked again when the gesture ends.
-    if brush_pointer || picking_pivot || !(hover_frozen && inside) {
+    if brush_pointer || picking_pivot || constraint_pointer || !(hover_frozen && inside) {
         app.viewport.hover = cand.as_ref().map(|c| c.0.clone());
         app.viewport.hover_profile_behind = profile_behind && matches!(app.viewport.hover, Some(Hit::Profile { .. } | Hit::Face { .. }));
     }
@@ -12029,7 +12037,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // held Space owns drags, not a still press, so only a navigation that has started cancels
     // it. A preset's modifier binding (Maya Alt, Alias Shift+Alt) or Ctrl+left orbit is a
     // gesture to navigate from the press on, so it still cancels the hold at once.
-    let navigating_from_press = brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer;
+    let navigating_from_press = brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer || constraint_pointer;
     let (held, hold_box) =
         crate::select_other::track_hold(app, ui.ctx(), &proj, inside && !skip_picking, primary_pressed, primary_down, hover, navigating_from_press);
     if crate::select_other::is_open(app) {
@@ -12727,6 +12735,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 && let Some(id) = crate::dialogs_assembly::joint_glyph_at(&glyphs, p)
             {
                 pick_joint_glyph(app, id, add, allow_toggle);
+            } else if crate::sketch_tools::click_group_badge(app, Some((ui.ctx().viewport_id(), resp.id)), p) {
+                // Clicking a collapsed constraint group badge expands it immediately.
             } else {
                 let annotation = sketch_constraint_at(app, p, cand.as_ref().map(|c| &c.0));
                 let group_glyph = sketch_group_glyph_at(app, p, cand.as_ref().map(|c| &c.0));
@@ -12734,9 +12744,18 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     // A text's resize or rotation handle, or a plane's: it stays selected.
                 } else if !crate::sketch3d::click(app, &proj, p) {
                     match annotation {
-                        Some(sel) => select(app, Some(sel), add || pen_select, allow_toggle || pen_select),
+                        Some(sel) => {
+                            if let Sel::SketchConstraint { id } = &sel {
+                                crate::sketch_tools::note_clicked_constraint(id, p);
+                            } else {
+                                crate::sketch_tools::clear_clicked_constraint();
+                            }
+                            select(app, Some(sel), add || pen_select, allow_toggle || pen_select);
+                        }
+                        None if crate::sketch_tools::over_constraint_ui(app, p) => {}
                         // A group's glyph selects its members, as its Browser row does.
                         None if let Some(group) = group_glyph => {
+                            crate::sketch_tools::clear_clicked_constraint();
                             // One member stands for the group: picking it takes the whole group, with
                             // Shift adding it and Ctrl toggling it as for any pick.
                             let member = crate::sketch_group_tree::a_member(app, &group);
@@ -12744,8 +12763,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                         // Clicking again on the same spot selects the next thing under it (not
                         // the second click of a double-click, which has its own actions).
-                        None if !pen_select && !add && !resp.double_clicked() && crate::select_other::cycle_click(app, &proj, p) => {}
+                        None if !pen_select && !add && !resp.double_clicked() && crate::select_other::cycle_click(app, &proj, p) => {
+                            crate::sketch_tools::clear_clicked_constraint();
+                        }
                         None => {
+                            crate::sketch_tools::clear_clicked_constraint();
                             // Clicking empty space clears the selection, and the woken centre
                             // sleeps with it (#16346): the cross in the ring must not outlive
                             // the circle or arc it belongs to. A click on the centre itself
@@ -12808,9 +12830,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.tool.is_none()
             && app.dialog.is_none()
             && (crate::sketch_modify_ui::double_click_pattern(app, p)
-                || crate::dim_view::double_click(app, p)
-                || crate::sketch_group_canvas::double_click(app, p)
-                || crate::dim_view::model_double_click(app, p));
+                || (!crate::sketch_tools::over_constraint_ui(app, p)
+                    && (crate::dim_view::double_click(app, p)
+                        || crate::sketch_group_canvas::double_click(app, p)
+                        || crate::dim_view::model_double_click(app, p))));
         // Double-click a text (an outline or inside a letter; the first click selected it): edit it.
         if resp.double_clicked()
             && hover_glyph.is_none()
@@ -12961,7 +12984,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     crate::tools::finish(app);
                 }
             } else if app.dialog.is_none() {
-                if crate::sketch_tools::detach_simulated_at(app, p) {
+                if crate::sketch_tools::detach_simulated_at(app, Some((ui.ctx().viewport_id(), resp.id)), p) {
                     // Right-clicking a simulated break-off glyph detaches the curve endpoint immediately.
                 } else if picks_joint_glyphs(app)
                     && let plan = crate::dialogs_assembly::joint_glyph_plan(app, &proj)
@@ -13001,7 +13024,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             .drag_started_by(egui::PointerButton::Primary)
             .then(|| ui.input(|i| i.pointer.press_origin()))
             .flatten()
-            .filter(|a| !crate::sketch_text_handles::drag_start(app, &proj, *a) && !crate::sketch3d::drag_start(app, &proj, *a))
+            .filter(|a| {
+                !crate::sketch_text_handles::drag_start(app, &proj, *a)
+                    && !crate::sketch3d::drag_start(app, &proj, *a)
+                    && !crate::sketch_tools::over_constraint_ui(app, *a)
+            })
             .map(|a| (a, pick(app, &proj, a).into_iter().next()));
         // A drag from a tangent handle a selected spline only shows stores its handles first,
         // in the drag's undo step (#6502).
@@ -13019,6 +13046,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         });
         if let Some((a, hit)) = &grabbed
             && !crate::sketch_text_handles::dragging(app)
+            && !crate::sketch_tools::over_constraint_ui(app, *a)
             && let Some(q) = on_plane(app, *a)
         {
             let on_geometry = matches!(hit, Some(Hit::SketchPoint { .. } | Hit::SketchMidpoint { .. } | Hit::SketchCurve { .. }));

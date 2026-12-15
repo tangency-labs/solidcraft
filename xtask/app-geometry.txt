@@ -2417,16 +2417,13 @@ crates/ui-egui/src/sketch_text_handles.rs:screen components=1,normalized=1
 crates/ui-egui/src/sketch_tools.rs:add_constraints_at_point components=2
 crates/ui-egui/src/sketch_tools.rs:clear_snap_badge_rect components=5
 crates/ui-egui/src/sketch_tools.rs:corner_point distance=1
-crates/ui-egui/src/sketch_tools.rs:glyph_anchors normalized=1
 crates/ui-egui/src/sketch_tools.rs:glyph_label_rect components=6
-crates/ui-egui/src/sketch_tools.rs:glyphs distance=5,normalized=1
 crates/ui-egui/src/sketch_tools.rs:line_up components=2
 crates/ui-egui/src/sketch_tools.rs:nearest_on_polyline dot=1
 crates/ui-egui/src/sketch_tools.rs:on_click dot=1
 crates/ui-egui/src/sketch_tools.rs:periodic_start_snap distance=1
 crates/ui-egui/src/sketch_tools.rs:refine_snap components=2,distance=1,dot=2
 crates/ui-egui/src/sketch_tools.rs:run_points cross=1,normalized=1
-crates/ui-egui/src/sketch_tools.rs:sketch_px_per_mm distance=1
 crates/ui-egui/src/sketch_tools.rs:trim_drag_to distance=1
 crates/ui-egui/src/sketch_transform_ui.rs:apply components=4
 crates/ui-egui/src/sketch_transform_ui.rs:picked_box components=4

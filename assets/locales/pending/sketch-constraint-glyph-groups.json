@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.sketch_constraint_relation_group": "{name} group {index}"
+  },
+  "ar": {
+    "ui.sketch_constraint_relation_group": "{name}، المجموعة {index}"
+  },
+  "de": {
+    "ui.sketch_constraint_relation_group": "{name}-Gruppe {index}"
+  },
+  "fr": {
+    "ui.sketch_constraint_relation_group": "{name}, groupe {index}"
+  },
+  "he": {
+    "ui.sketch_constraint_relation_group": "{name}, קבוצה {index}"
+  },
+  "ja": {
+    "ui.sketch_constraint_relation_group": "{name} グループ {index}"
+  },
+  "vi": {
+    "ui.sketch_constraint_relation_group": "{name} nhóm {index}"
+  },
+  "zh": {
+    "ui.sketch_constraint_relation_group": "{name} 组 {index}"
+  }
+}

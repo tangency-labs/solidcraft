@@ -199,6 +199,8 @@ pub trait Curves: Backend {
     /// vanishing tangent ([`CurveOrder::Jet`]), a traced intersection's derivative
     /// ([`CurveOrder::Velocity`]). Refused where the kernel cannot evaluate the record.
     fn curve_at(&self, curve: &Curve, t: f64, order: CurveOrder) -> Result<Option<CurveAt>, CurveRefused>;
+    /// Total arc length and samples of `curve` over `interval` at normalized arc-length `fractions`.
+    fn samples_at_fractions(&self, curve: &Curve, interval: Option<[f64; 2]>, fractions: &[f64]) -> Result<(f64, Vec<CurveSample>), CurveRefused>;
     /// What a fit spline of cubic `pieces` certifies against the points `near` its fit points.
     fn fit_spline_bounds(&self, pieces: &[[[f64; 3]; 4]], near: &[(usize, [f64; 3])]) -> Result<FitSplineBounds, CurveRefused>;
     /// How far apart the spline curves `a` and `b` are at the same parameter, at most, over their

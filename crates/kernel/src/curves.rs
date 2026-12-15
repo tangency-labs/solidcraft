@@ -269,6 +269,16 @@ pub fn point_at_arc_length(curve: &Curve, interval: Option<[f64; 2]>, from_end: 
     }
 }
 
+/// Total arc length and samples of `curve` over `interval` at normalized arc-length `fractions`.
+pub fn samples_at_fractions(curve: &Curve, interval: Option<[f64; 2]>, fractions: &[f64]) -> Result<(f64, Vec<CurveSample>), CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.samples_at_fractions(curve, interval, fractions),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
 /// `curve`'s arc length over `interval` (or its natural range when `None`) and the point halfway
 /// along it, as [`arc_length`] and [`point_at_arc_length`] give them; `None` where either refuses,
 /// the length is not finite and positive, or the point is not finite.
