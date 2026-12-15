@@ -203,6 +203,18 @@ shadow** Q (T̃ projected along θ), with T̃'s angles there spanning [a, b], th
   V thread) exactly where Q meets its pitch translates, so the overlap is a **2D union** of Q
   with its translates, not a union of 3D prisms.
 
+**Spike (2026-12-15), the fine thread:** with Q in closed form (the bar covers
+|ζ| ≤ 0.45 + acos(4.5/ρ)/2π), the thread is the core with one screw sweep of the tooth (its two
+flanks fitted to 4e-14). It is right: volume 1.2e-9 and area 1.4e-7 from the closed form. It is
+not fast. The 22-turn sweep is 1.6 to 2.6 s, and every 3D boolean of those long screw walls with a
+coaxial cylinder or with each other is 10 to 330 s (core with teeth, annulus less teeth); only
+the last cut, the rod less the groove, is under a second. One of them, with the walls joined in
+one face each, returned a solid 24% off in area with no error. So the section method removes
+the 3D union of the tool's own prisms, but a thread still needs the result put together
+without intersecting its screw walls: either the thread's B-rep built directly (its faces and
+helical edges known in closed form, sewn once), or the boolean meeting screw walls in closed
+form (below).
+
 So a thread becomes: Q (from one short sweep's section by a half-plane, or from the tool's
 characteristic curves directly), a 2D union with its pitch translates, **one** screw sweep of
 a planar region (`sweep_helix` makes that exactly, with its certified walls) and two short end
