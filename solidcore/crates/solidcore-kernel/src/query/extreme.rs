@@ -623,6 +623,8 @@ fn refine_turned(
                 let reach = across.length();
                 // Its heights range over twice `radius * reach`, however small the turn.
                 if radius * reach * 2.0 <= tol {
+                    let zone = b.face(face)?.tolerance.max(EFF_ZERO_SQRT);
+                    let (low, high) = ring_heights(k, b, face, c, a, radius, zone)?;
                     offers.push(Offer {
                         touch: Touch::Ring {
                             face,
@@ -630,8 +632,8 @@ fn refine_turned(
                             axis: a,
                             radius,
                         },
-                        level: c.z + radius * reach,
-                        low: c.z - radius * reach,
+                        level: c.z + high,
+                        low: c.z + low,
                     });
                 } else {
                     let point = c + across * (radius / reach);
@@ -1010,8 +1012,73 @@ fn ring_meets_face(
             return Ok(true);
         }
     }
+    for (start, end) in ring_stretches(k, b, f, centre, (x, y), radius, zone)? {
+        if face_parameters_at_point(k, b, f, at((start + end) * 0.5), zone)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The lowest and the highest of the ring about `centre` of `radius`, square to the unit `axis`,
+/// along z from its centre: over its stretches in face `f` where the face holds only a part of
+/// it, else all round.
+fn ring_heights(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    centre: Point3,
+    axis: Vec3,
+    radius: f64,
+    zone: f64,
+) -> Result<(f64, f64)> {
+    use std::f64::consts::{PI, TAU};
+    let (x, y) = square_pair(axis)?;
+    let reach = radius * (x.z * x.z + y.z * y.z).sqrt();
+    let height = |angle: f64| (x.z * det::cos(angle) + y.z * det::sin(angle)) * radius;
+    let top = det::atan2(y.z, x.z);
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (start, end) in ring_stretches(k, b, f, centre, (x, y), radius, zone)? {
+        let middle = (start + end) * 0.5;
+        let at = centre + (x * det::cos(middle) + y * det::sin(middle)) * radius;
+        if face_parameters_at_point(k, b, f, at, zone)?.is_none() {
+            continue;
+        }
+        // Whether the stretch passes `angle`, however many turns from it.
+        let passes = |angle: f64| start + (angle - start).rem_euclid(TAU) <= end;
+        let ends = (height(start), height(end));
+        high = high.max(if passes(top) {
+            reach
+        } else {
+            ends.0.max(ends.1)
+        });
+        low = low.min(if passes(top + PI) {
+            -reach
+        } else {
+            ends.0.min(ends.1)
+        });
+    }
+    Ok(if low <= high {
+        (low, high)
+    } else {
+        (-reach, reach)
+    })
+}
+
+/// The stretches of the ring about `centre` of `radius`, in the plane of the square units `x`
+/// and `y`, between the places it meets face `f`'s edges, each from one angle from `x` toward
+/// `y` to the next. Each is in the face all along or not at all; none where it meets no edge.
+fn ring_stretches(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    centre: Point3,
+    (x, y): (Vec3, Vec3),
+    radius: f64,
+    zone: f64,
+) -> Result<Vec<(f64, f64)>> {
     if radius <= zone {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let placement = Axis2Placement::new(centre, x, y);
     let ring = Curve::from(Ellipse::create_canonical_circle(
@@ -1031,19 +1098,14 @@ fn ring_meets_face(
     }
     angles.sort_by(f64::total_cmp);
     let Some(&first) = angles.first() else {
-        return Ok(false);
+        return Ok(Vec::new());
     };
     let ends = angles
         .iter()
         .skip(1)
         .copied()
         .chain([first + std::f64::consts::TAU]);
-    for (start, end) in angles.iter().zip(ends) {
-        if face_parameters_at_point(k, b, f, at((start + end) * 0.5), zone)?.is_some() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(angles.iter().copied().zip(ends).collect())
 }
 
 #[cfg(test)]

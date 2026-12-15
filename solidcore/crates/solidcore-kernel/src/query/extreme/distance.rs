@@ -150,7 +150,8 @@ impl Measured {
     /// through the point, or the line itself, [`one_place`] within `tol`, for a circle of
     /// `radius` about it. A circle leaning by the sine `s` from square to the line measured
     /// from has distances from `radius` down to `radius * sqrt(1 - s^2)`, no less than
-    /// `radius * (1 - s^2)`.
+    /// `radius * (1 - s^2)`, and a centre `e` off the line moves each by up to `e` either way:
+    /// together they range over no more than `2 e + radius s^2`, and the rounding.
     fn about(&self, at: Point3, axis: Vec3, radius: f64, tol: f64) -> bool {
         match self.axis {
             None => {
@@ -159,7 +160,9 @@ impl Measured {
             }
             Some(a) => {
                 let lean = a.cross(axis).length();
-                lean <= PARALLEL && radius * lean * lean <= tol && one_place(self.distance(at), tol)
+                let rounding = 8.0 * f64::EPSILON * radius;
+                lean <= PARALLEL
+                    && one_place(self.distance(at), tol - radius * lean * lean - rounding)
             }
         }
     }
@@ -953,15 +956,20 @@ pub fn nearest(
         found.push((Touch::Vertex { vertex: v, point }, c.distance(point)));
     }
     // A straight edge that ties whole is given the greatest of its distances, so it is kept only
-    // where all of it is nearest: the least is measured beside it.
+    // where all of it is nearest: the least, and where it is, are measured beside it.
     let mut lowest = f64::INFINITY;
+    let mut feet: Vec<(EdgeId, Point3, f64)> = Vec::new();
     for &e in &edges {
         let edge = b.edge(e)?;
         if let Some(curve) = edge.curve.as_ref() {
             if matches!(curve.kind(), CurveKind::Line(_)) {
                 let start = curve.evaluate_point(&*k, edge.interval.min())?;
                 let end = curve.evaluate_point(&*k, edge.interval.max())?;
-                lowest = lowest.min(c.over_segment(start, end).0);
+                let (least, _, t) = c.over_segment(start, end);
+                lowest = lowest.min(least);
+                if t > 0.0 && t < 1.0 {
+                    feet.push((e, start + (end - start) * t, least));
+                }
             }
         }
     }
@@ -1011,6 +1019,7 @@ pub fn nearest(
                 }
             }
             let best = least(through.iter().map(|(_, d)| *d)).min(lowest);
+            let through = with_feet(through, &feet, best + tol);
             return Ok(settled(through, best, tol, |d| d <= best + tol));
         }
     }
@@ -1045,7 +1054,25 @@ pub fn nearest(
     if !best.is_finite() {
         return Err(SolidError::query(OP, QueryFailure::ExtremeUnsettled));
     }
+    let found = with_feet(found, &feet, best + tol);
     Ok(settled(found, best, tol, |d| d <= best + tol))
+}
+
+/// `found` with the foot of each straight edge offered whole that does not tie whole, as it is
+/// farther than `most` somewhere: its nearest point, one of `feet`, ties for it where it is
+/// within `most`.
+fn with_feet(
+    mut found: Vec<(Touch, f64)>,
+    feet: &[(EdgeId, Point3, f64)],
+    most: f64,
+) -> Vec<(Touch, f64)> {
+    for &(edge, point, least) in feet {
+        let dropped = |(t, d): &(Touch, f64)| *t == Touch::Edge { edge } && *d > most;
+        if least <= most && found.iter().any(dropped) {
+            found.push((Touch::EdgePoint { edge, point }, least));
+        }
+    }
+    found
 }
 
 /// The touches of `found` whose distance `keep` holds, each point once ([`Found::point`]),
@@ -1480,8 +1507,8 @@ fn edge_closest(
             continue;
         }
         best = best.min(d);
-        let before = course.rises(t, over.min(), best + tol, distance)?;
-        let after = course.rises(t, over.max(), best + tol, distance)?;
+        let before = course.rises(k, t, over.min(), best + tol, distance)?;
+        let after = course.rises(k, t, over.max(), best + tol, distance)?;
         if found.is_empty() && before.is_none() && after.is_none() {
             let ends = [over.min(), (over.min() + over.max()) * 0.5, over.max()];
             for at in ends {
@@ -1491,8 +1518,14 @@ fn edge_closest(
             }
         }
         found.push((Touch::EdgePoint { edge: e, point }, d));
-        left.extend(before.map(|s| Extent1d::from_min_max(over.min(), s)));
-        left.extend(after.map(|s| Extent1d::from_min_max(s, over.max())));
+        // (a rise only at the very end leaves nothing past it)
+        let past = [
+            before.map(|s| (over.min(), s)),
+            after.map(|s| (s, over.max())),
+        ];
+        for (lo, hi) in past.into_iter().flatten().filter(|(lo, hi)| lo < hi) {
+            left.push(Extent1d::from_min_max(lo, hi));
+        }
     }
     Ok(found)
 }
@@ -1505,9 +1538,9 @@ struct Piece {
 }
 
 impl Piece {
-    /// The piece below and above its middle (de Casteljau).
-    fn halves(&self) -> (Self, Self) {
-        let middle = (self.over.min() + self.over.max()) * 0.5;
+    /// The piece below and above the parameter `at` in it (de Casteljau).
+    fn cut(&self, at: f64) -> (Self, Self) {
+        let share = (at - self.over.min()) / (self.over.max() - self.over.min());
         let mut row = self.controls.clone();
         let (mut low, mut high) = (Vec::new(), Vec::new());
         while let (Some(first), Some(last)) = (row.first(), row.last()) {
@@ -1516,7 +1549,7 @@ impl Piece {
             row = row
                 .iter()
                 .zip(row.iter().skip(1))
-                .map(|((p, w), (q, v))| ((*p + *q) * 0.5, (w + v) * 0.5))
+                .map(|((p, w), (q, v))| (*p + (*q - *p) * share, w + (v - w) * share))
                 .collect();
         }
         high.reverse();
@@ -1525,8 +1558,8 @@ impl Piece {
             controls,
         };
         (
-            part(self.over.min(), middle, low),
-            part(middle, self.over.max(), high),
+            part(self.over.min(), at, low),
+            part(at, self.over.max(), high),
         )
     }
 
@@ -1593,23 +1626,31 @@ impl Course {
             })
             .collect();
         let (degree, knots) = (nurb.degree(), nurb.knots());
-        // (a weight that is not positive has no such bound)
-        let Ok(spans) = crate::curve::spline_projection::bezier_spans(degree, knots, &controls)
-        else {
-            return Ok(Self::Sampled);
-        };
         let slack = 64.0 * f64::EPSILON * size * (degree + 1) as f64;
-        let mut breaks: Vec<f64> = knots
-            .get(degree..=controls.len())
-            .unwrap_or_default()
-            .to_vec();
-        breaks.dedup();
         let mut pieces = Vec::new();
-        for (span, ends) in spans.iter().zip(breaks.windows(2)) {
-            let [lo, hi] = *ends else { continue };
-            if hi <= interval.min() || lo >= interval.max() {
+        // Each span of the interval by itself, from the controls and knots that shape it.
+        for i in degree..controls.len() {
+            let (Some(&lo), Some(&hi)) = (knots.get(i), knots.get(i + 1)) else {
+                return Ok(Self::Sampled);
+            };
+            if lo >= hi || hi <= interval.min() || lo >= interval.max() {
                 continue;
             }
+            k.check_cancelled(OP)?;
+            let (Some(near), Some(about)) = (
+                knots.get(i - degree..=i + degree + 1),
+                controls.get(i - degree..=i),
+            ) else {
+                return Ok(Self::Sampled);
+            };
+            // (a weight that is not positive has no such bound)
+            let Ok(spans) = crate::curve::spline_projection::bezier_spans(degree, near, about)
+            else {
+                return Ok(Self::Sampled);
+            };
+            let [span] = spans.as_slice() else {
+                return Ok(Self::Sampled);
+            };
             let controls: Vec<(Vec3, f64)> = span
                 .iter()
                 .map(|[x, y, z, w]| (Vec3::new(*x, *y, *z), *w))
@@ -1642,12 +1683,13 @@ impl Course {
         })
     }
 
-    /// The first parameter from `from` toward `to` where `distance` is above `most`, to a
-    /// millionth of the way; `None` where none is before `to`, proved for a course of pieces.
-    /// A course only sampled that finds none over a stretch, or one whose pieces settle
-    /// nothing within [`MOST_PIECES`], is left unsettled.
+    /// The first parameter from `from` as far as `to` where `distance` is above `most`, to a
+    /// millionth of the way; `None` where none is, proved for a course of pieces. A course only
+    /// sampled that finds none over a stretch, or one with a piece that can be neither proved
+    /// within `most` nor seen above it, is left unsettled.
     fn rises(
         &self,
+        k: &Kernel,
         from: f64,
         to: f64,
         most: f64,
@@ -1663,54 +1705,58 @@ impl Course {
             return sampled.map_or_else(|| Err(unsettled()), |s| Ok(Some(s)));
         };
         let ahead = to > from;
-        // How far along the way a parameter is, and back.
-        let along = |t: f64| if ahead { t - from } else { from - t };
-        // The pieces still to settle, the nearest to `from` last.
+        let (start, end) = (from.min(to), from.max(to));
+        // The pieces still to settle, cut to the way, the nearest to `from` last.
         let mut left: Vec<Piece> = Vec::new();
-        let mut take = |p: &Piece| {
-            left.push(Piece {
-                over: p.over,
-                controls: p.controls.clone(),
-            });
-        };
+        for piece in pieces {
+            if piece.over.max() <= start || piece.over.min() >= end {
+                continue;
+            }
+            let mut piece = Piece {
+                over: piece.over,
+                controls: piece.controls.clone(),
+            };
+            if piece.over.min() < start {
+                piece = piece.cut(start).1;
+            }
+            if piece.over.max() > end {
+                piece = piece.cut(end).0;
+            }
+            left.push(piece);
+        }
         if ahead {
-            pieces.iter().rev().for_each(&mut take);
-        } else {
-            pieces.iter().for_each(&mut take);
+            left.reverse();
         }
         let mut tried = 0usize;
         while let Some(piece) = left.pop() {
-            let (lo, hi) = (piece.over.min(), piece.over.max());
-            let (near, far) = if ahead { (lo, hi) } else { (hi, lo) };
-            if along(far) <= 0.0 || along(near) >= way || piece.within(most, *slack) {
+            if piece.within(most, *slack) {
                 continue;
             }
+            k.check_cancelled(OP)?;
             tried += 1;
-            if tried > MOST_PIECES {
-                return Err(unsettled());
-            }
-            if hi - lo > way * NARROW {
-                let (low, high) = piece.halves();
-                let (first, then) = if ahead { (low, high) } else { (high, low) };
-                left.push(then);
-                left.push(first);
-                continue;
-            }
-            for t in [near, (near + far) * 0.5, far] {
-                if along(t) > 0.0 && along(t) < way && distance(t)? > most {
-                    return Ok(Some(t));
+            let (lo, hi) = (piece.over.min(), piece.over.max());
+            let middle = (lo + hi) * 0.5;
+            if hi - lo <= way * NARROW {
+                let (near, far) = if ahead { (lo, hi) } else { (hi, lo) };
+                for t in [near, middle, far] {
+                    if distance(t)? > most {
+                        return Ok(Some(t));
+                    }
                 }
             }
-            // It may only touch the bound: within a thousandth of it, it has not risen.
-            if !piece.within(most * 1.001, *slack) {
+            if tried > MOST_PIECES || middle <= lo || middle >= hi {
                 return Err(unsettled());
             }
+            let (low, high) = piece.cut(middle);
+            let (first, then) = if ahead { (low, high) } else { (high, low) };
+            left.push(then);
+            left.push(first);
         }
         Ok(None)
     }
 }
 
-/// The narrowest piece a rise is looked for in, as a share of the way.
+/// How closely the start of a rise is found, as a share of the way.
 const NARROW: f64 = 1e-6;
 
 /// The most pieces one rise is looked for in.
@@ -2287,6 +2333,23 @@ mod tests {
             near(points(&e.touches)[0], p(2.0 * cos, 2.0 * sin, 5.0)),
             "{e:?}"
         );
+        // Along (-2e-7, 0, 1) the arc is highest at 20 degrees, 4e-7 * cos 20 = 0.376e-6 below
+        // the ring's centre, not the 0.4e-6 above it that the rest of the circle reaches: a
+        // point 0.8e-6 below the centre ties with it.
+        let up = Vec3::new(-2e-7, 0.0, 1.0);
+        let low = Touch::FacePoint {
+            face: side,
+            point: p(2.0 * cos, 2.0 * sin, 5.0 - 0.8e-6 + 4e-7 * cos),
+        };
+        let ring = s
+            .touches
+            .iter()
+            .find(|t| matches!(t, Touch::Ring { .. }))
+            .cloned()
+            .unwrap();
+        let both = super::super::refine(&mut k, &mut b, &[ring, low], up, TOL).unwrap();
+        assert!((both.level - (5.0 - 0.3759e-6)).abs() <= 1e-9, "{both:?}");
+        assert_eq!(both.touches.len(), 2, "{both:?}");
     }
 
     /// A flat triangle's long edge, 1000 high and half a thousandth out of upright. From
@@ -2412,6 +2475,39 @@ mod tests {
         assert_eq!(points(&s.touches).len(), 2, "{s:?}");
     }
 
+    /// Two sides of a flat pentagon beside the z axis, in the plane y = 0.9e-6 z / 105. The lower,
+    /// z from 0 to 5, crosses the axis within 0.03e-6 and stays within 0.76e-6 of it: all of it
+    /// ties. The upper, z from 100 to 110, leaves it by 1.7e-6 at its ends, so it does not tie
+    /// whole, but its foot near z = 105 is 0.9e-6 off and does. There x = 3e-7 (z - 105) and the
+    /// squared distance is least at 9e-14 (z - 105) + 7.35e-17 z = 0, z = 104.914.
+    #[test]
+    fn an_edge_that_does_not_tie_whole_still_ties_at_its_foot() {
+        let mut k = kernel();
+        let at = |x: f64, z: f64| p(x, 0.9e-6 * z / 105.0, z);
+        let corners = [
+            at(-0.75e-6, 0.0),
+            at(0.75e-6, 5.0),
+            at(-1.5e-6, 100.0),
+            at(1.5e-6, 110.0),
+            at(50.0, 50.0),
+        ];
+        let sides: Vec<Curve> = (0..5)
+            .map(|i| Curve::from(create_line_segment(corners[i], corners[(i + 1) % 5]).unwrap()))
+            .collect();
+        let mut b = create_planar_faces(&mut k, &sides).unwrap();
+        let scope = only(vec![
+            edge_at(&k, &b, at(0.0, 2.5)),
+            edge_at(&k, &b, at(0.0, 105.0)),
+        ]);
+        let z = axis(p(0.0, 0.0, 0.0), Z);
+        let s = nearest(&mut k, &mut b, &scope, z, TOL).unwrap();
+        assert!(s.level <= 0.03e-6, "{s:?}");
+        let up = extreme(&mut k, &mut b, &scope, Measure::Nearest(z), &[Z], TOL).unwrap();
+        assert!(up.is_one_point(), "{up:?}");
+        let top = points(&up.touches)[0];
+        assert!((top.z - 104.914).abs() <= 0.01, "{top:?}");
+    }
+
     /// The bottom edge of a 10 mm cube along x, and a line through its middle that leaves it by
     /// 5 * 1.5e-7 = 0.75e-6 at its ends: all of the edge ties, and the least distance is 0, where
     /// they meet, not the 0.75e-6 of the ends.
@@ -2480,8 +2576,12 @@ mod tests {
             let course = Course::of(&k, &curve, &all, &c).unwrap();
             assert!(matches!(course, Course::Pieces(..)));
             let distance = |t: f64| Ok(c.distance(curve.evaluate_point(&k, t)?));
-            let up = course.rises(0.0, all.max(), 1.0 + TOL, distance).unwrap();
-            let down = course.rises(all.max(), 0.0, 1.0 + TOL, distance).unwrap();
+            let up = course
+                .rises(&k, 0.0, all.max(), 1.0 + TOL, distance)
+                .unwrap();
+            let down = course
+                .rises(&k, all.max(), 0.0, 1.0 + TOL, distance)
+                .unwrap();
             assert_eq!((up.is_some(), down.is_some()), (rise, rise));
             if let (Some(up), Some(down)) = (up, down) {
                 // Just past each end of the bump: it starts as a square.
@@ -2500,14 +2600,97 @@ mod tests {
         assert!(c.about(p(0.0, 0.0, 0.0), Z, 12.0, TOL));
     }
 
+    /// A circle of radius 1.2e6 whose centre is 4.9e-7 off a line leaning 9e-7: the offset alone
+    /// ranges over 0.98e-6 and the lean alone over 1.2e6 * 8.1e-13 / 2 = 0.49e-6, each within
+    /// 1e-6, but nothing keeps the two from adding up. Without the offset the lean is within it,
+    /// and for a radius of 12 the offset is.
+    #[test]
+    fn an_offset_and_a_lean_count_together() {
+        let lean = Vec3::new(9e-7, 0.0, 1.0);
+        let off = Measured::new(axis(p(4.9e-7, 0.0, 0.0), lean)).unwrap();
+        assert!(!off.about(p(0.0, 0.0, 0.0), Z, 1.2e6, TOL));
+        assert!(off.about(p(0.0, 0.0, 0.0), Z, 12.0, TOL));
+        let through = Measured::new(axis(p(0.0, 0.0, 0.0), lean)).unwrap();
+        assert!(through.about(p(0.0, 0.0, 0.0), Z, 1.2e6, TOL));
+    }
+
+    /// A distance that rises as a parabola to 1 + 1e-4 at 1/3 of the way and is above 1 only over
+    /// 2e-7 of it, less than a millionth: it is above the bound 1 + 1e-6, so never called level,
+    /// though a margin of a thousandth would take it in.
+    #[test]
+    fn a_rise_between_the_last_samples_is_never_called_level() {
+        let k = kernel();
+        // y(t) = 1 + h - h ((t - m) / w)^2, over [lo, hi] the quadratic Bezier with the controls
+        // y(lo), y(lo) + y'(lo) (hi - lo) / 2 and y(hi).
+        let (m, w, h) = (1.0 / 3.0, 1e-7, 1e-4);
+        let a = h / (w * w);
+        let at = |t: f64| 1.0 + h - a * (t - m) * (t - m);
+        // (its ends and its middle, m + 1.5e-7, are all below 1)
+        let (lo, hi) = (m - 2e-7, m + 5e-7);
+        let slope = -2.0 * a * (lo - m);
+        let controls = [at(lo), at(lo) + slope * (hi - lo) * 0.5, at(hi)];
+        let piece = |over, ys: [f64; 3]| Piece {
+            over,
+            controls: ys.iter().map(|y| (Vec3::new(0.0, *y, 0.0), 1.0)).collect(),
+        };
+        let course = Course::Pieces(
+            vec![
+                piece(Extent1d::from_min_max(0.0, lo), [at(lo); 3]),
+                piece(Extent1d::from_min_max(lo, hi), controls),
+                piece(Extent1d::from_min_max(hi, 1.0), [at(hi); 3]),
+            ],
+            1e-15,
+        );
+        let distance = |t: f64| Ok(if t > lo && t < hi { at(t) } else { at(lo) });
+        for (from, to) in [(0.0, 1.0), (1.0, 0.0)] {
+            let up = course.rises(&k, from, to, 1.0 + TOL, distance).unwrap();
+            assert!(up.is_some_and(|t| (t - m).abs() <= w), "{up:?}");
+        }
+    }
+
+    /// Reading an edge's pieces stops where the kernel is told to.
+    #[test]
+    fn reading_an_edges_pieces_can_be_cancelled() {
+        let mut k = kernel();
+        let c = Measured::new(axis(p(0.0, 0.0, 0.0), X)).unwrap();
+        let curve = bumped(1.0);
+        let all = curve.natural_interval();
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.cancel = Some(token);
+        let stopped = Course::of(&k, &curve, &all, &c).err().unwrap();
+        assert!(stopped.is_cancelled(), "{stopped:?}");
+    }
+
+    /// A stretch whose only rise is at its very end is not level, and one cut off before it is.
+    #[test]
+    fn a_rise_at_the_end_of_a_stretch_counts() {
+        let k = kernel();
+        let course = Course::Pieces(
+            vec![Piece {
+                over: Extent1d::from_min_max(0.0, 1.0),
+                controls: vec![(X, 1.0), (X * 2.0, 1.0)],
+            }],
+            1e-15,
+        );
+        let distance = |t: f64| Ok(1.0 + t);
+        let end = course.rises(&k, 0.0, 0.5, 1.5 - 1e-9, distance).unwrap();
+        assert!(end.is_some_and(|t| (t - 0.5).abs() <= 1e-9), "{end:?}");
+        assert_eq!(
+            course.rises(&k, 0.0, 0.5, 1.5 + 1e-9, distance).unwrap(),
+            None
+        );
+    }
+
     /// A course with nothing but samples proves nothing: no rise found is no answer.
     #[test]
     fn a_stretch_only_sampled_is_left_unsettled() {
+        let k = kernel();
         let e = Course::Sampled
-            .rises(0.0, 1.0, 2.0, |_| Ok(1.0))
+            .rises(&k, 0.0, 1.0, 2.0, |_| Ok(1.0))
             .unwrap_err();
         assert!(format!("{e:?}").contains("ExtremeUnsettled"), "{e:?}");
-        let at = Course::Sampled.rises(0.0, 1.0, 2.0, |t| Ok(if t > 0.6 { 3.0 } else { 1.0 }));
+        let at = Course::Sampled.rises(&k, 0.0, 1.0, 2.0, |t| Ok(if t > 0.6 { 3.0 } else { 1.0 }));
         assert!((at.unwrap().unwrap() - 0.6).abs() <= 2e-6);
     }
 
