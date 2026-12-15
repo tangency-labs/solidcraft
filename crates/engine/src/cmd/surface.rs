@@ -4205,7 +4205,9 @@ mod tests {
         close(area(&s, "Mixed"), 640.0, "mixed");
         assert_eq!(faces(&mut s, "Mixed"), (1, 1));
 
-        // The second section drawn the other way, and one with a piece 1e-6 long: still 20 · 30, flat.
+        // The second section drawn the other way: still 20 · 30, flat. One with a piece 1e-6 long
+        // rising at x = 10, its next piece falling back to z = 0 at x = 20: flat in y = 100, 20 · 30
+        // less the triangle 10 · 1e-6 / 2 under that fall.
         let fwd = space(&mut s, "Fwd", &[("sketch.line3d", json!({"points": [[0, 100, 0], [20, 100, 0]]}))]);
         let back = space(&mut s, "Back", &[("sketch.line3d", json!({"points": [[20, 100, 30], [0, 100, 30]]}))]);
         loft(&mut s, ("Fwd", &fwd), ("Back", &back), json!({}), "Turned");
@@ -4213,7 +4215,7 @@ mod tests {
         assert_eq!(faces(&mut s, "Turned"), (1, 1));
         let step = space(&mut s, "Step", &[("sketch.line3d", json!({"points": [[0, 100, 0], [10, 100, 0], [10, 100, 1e-6], [20, 100, 0]]}))]);
         loft(&mut s, ("Step", &step), ("Back", &back), json!({}), "Stepped");
-        close(area(&s, "Stepped"), 600.0, "a piece 1e-6 long");
+        close(area(&s, "Stepped"), 600.0 - 5e-6, "a piece 1e-6 long");
         assert_eq!(faces(&mut s, "Stepped"), (1, 1));
 
         // A dense zigzag of 200 pieces, pitch 0.5 and height 1: 200 strips of √1.25 · 30 (0.64.0's
