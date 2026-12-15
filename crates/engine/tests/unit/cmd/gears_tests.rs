@@ -205,6 +205,60 @@ fn turning_a_shifted_gear_into_a_ring_drops_the_shift_and_a_fraction_of_flank_po
     assert_eq!(s.doc.gears, before);
 }
 
+/// #33178: a hole drilled after inserting a gear belongs to the user. Rebuilding the
+/// outline must leave both the hole's face pick and the feature that pick names in place.
+#[test]
+fn edit_gear_keeps_a_drilled_hole_and_its_references() {
+    let mut s = crate::session();
+    let gear = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 30, "face_width": 20}));
+    let comp = gear["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": comp}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": "10 mm", "name": "Axle"}));
+    let ids = |s: &Session| s.doc.features.iter().map(|f| f.id).collect::<Vec<_>>();
+    let before = ids(&s);
+    let hole = s.doc.features.last().unwrap().clone();
+    assert!(hole.face_names.iter().any(|name| !name.is_empty()));
+    let drilled = volume(&mut s);
+    let edited = run(&mut s, "gear.edit", json!({"component": comp, "teeth": 32}));
+    assert_eq!(edited["pitch_diameter"], 64.0);
+    assert_eq!(ids(&s), before);
+    assert_eq!(s.doc.feature(hole.id), Some(&hole));
+    assert_eq!(s.active_component, comp);
+    let resized = volume(&mut s);
+    assert!(resized > drilled);
+
+    // Check the cut on reopening as well: a through hole takes π × 5² × 20 mm³.
+    let mut back = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json().to_string()).unwrap());
+    assert_eq!(ids(&back), before);
+    assert!((volume(&mut back) - resized).abs() < 1e-6 * resized);
+    run(&mut back, "timeline.suppress", json!({"feature": hole.id, "suppressed": true}));
+    let removed = volume(&mut back) - resized;
+    assert!((removed - PI * 25.0 * 20.0).abs() < 0.01, "{removed}");
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.gears[&comp].teeth, 30);
+    assert_eq!(s.doc.feature(hole.id), Some(&hole));
+    assert!((volume(&mut s) - drilled).abs() < 1e-6 * drilled);
+}
+
+#[test]
+fn edit_gear_names_a_hole_it_cannot_keep_and_changes_nothing() {
+    let mut s = crate::session();
+    let gear = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 30, "face_width": 20}));
+    let comp = gear["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": comp}));
+    run(&mut s, "solid.hole", json!({"position": [20, 0, 20], "diameter": 4, "name": "Oil port"}));
+    let (doc, undo, revision) = (s.doc.clone(), s.undo.len(), s.revision);
+    // Twelve teeth put even the tips at radius 14 mm, short of the hole's nearest point at 18.
+    // Turning the extrusion into a sweep also cannot keep the same picks.
+    for p in [json!({"component": comp, "teeth": 12}), json!({"component": comp, "helix_angle": 15})] {
+        let why = s.execute("gear.edit", &p).unwrap_err().to_string();
+        assert!(why.contains("Oil port"), "{why}");
+        assert_eq!(s.doc, doc);
+        assert_eq!((s.undo.len(), s.revision), (undo, revision));
+    }
+}
+
 #[test]
 fn edit_gear_refuses_when_the_component_holds_features_that_are_not_the_gears() {
     let mut s = crate::session();
