@@ -352,13 +352,19 @@ pub(crate) fn all_new(body: Body, operands: &[&Body]) -> Result<Body> {
 }
 
 /// The faces `picked` of `body` (its record `r`; each with whether to turn it over) as their own
-/// body, each the body's face (Kept), every edge the body's.
+/// body, each the body's face (Kept), every edge the body's. A face `body` holds unchecked or
+/// fitted ([`Body::unchecked_faces`], [`Body::fitted_faces`]) is so in the copy too: a copy
+/// proves nothing and fits nothing (#32919).
 pub(crate) fn taken(body: &Body, r: &Brep, picked: &[(usize, bool)]) -> Result<Body> {
     let c = Parts::of(r, picked)?.canonical()?;
-    let faces = c.faces.iter().map(|p| picked.get(*p).map_or(0, |(f, _)| *f)).map(|f| record::from_face(0, f, Change::Kept)).collect();
+    let sources: Vec<usize> = c.faces.iter().map(|p| picked.get(*p).map_or(0, |(f, _)| *f)).collect();
+    let faces = sources.iter().map(|&f| record::from_face(0, f, Change::Kept)).collect();
     let h = record_history(&c.brep, 1, faces, |e, _, _| c.edges.get(e).map(|&edge| EdgeOrigin::Edge { operand: 0, edge }).into_iter().collect());
     let (result, same) = record_body(&c.brep)?;
-    with_history(result, same, h, &record::counts(&[body]))
+    let (unchecked, fitted) = (body.unchecked_faces(), body.fitted_faces());
+    let marked = sources.iter().enumerate().filter(|(_, f)| unchecked.contains(f)).map(|(i, _)| i).collect();
+    let fit = sources.iter().enumerate().filter_map(|(i, f)| fitted.iter().find(|(g, _)| g == f).map(|&(_, tol)| (i, tol))).collect();
+    Ok(with_history(result, same, h, &record::counts(&[body]))?.with_unchecked_faces(marked).with_fitted_faces(fit))
 }
 
 // ---- NURBS faces --------------------------------------------------------------------------

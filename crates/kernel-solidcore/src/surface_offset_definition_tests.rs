@@ -79,6 +79,24 @@ fn a_spline_face_keeps_its_offset_as_its_definition() {
     }
 }
 
+/// An offset of an offset is the first base's offset by the total distance, never the offset of
+/// the first offset's net (whose own bound the second's would not state): the dome moved 2, then
+/// 3 more, keeps the dome's 4 × 4 net as its base and 5 as its distance, and every point of it
+/// lies 5 from the dome within its bound. Under "Certify geometry" off the same holds, sampled.
+#[test]
+fn an_offset_of_an_offset_is_its_first_base_offset_by_the_total() {
+    let base = dome();
+    for rigor in [Rigor::Certified, Rigor::Fast] {
+        let once = with_rigor(rigor, || offset_surface(&base, &[0], 2.0, 0.01)).unwrap();
+        let twice = with_rigor(rigor, || offset_surface(&once, &[0], 3.0, 0.01)).unwrap();
+        let info = face_debug(&twice, 0).unwrap();
+        let of = info.offset.unwrap_or_else(|| panic!("{rigor:?}: kept as an offset: {info:?}"));
+        assert_eq!((of.distance, of.base.points), (5.0, [4, 4]), "{rigor:?}: the dome by 2 + 3");
+        assert_eq!(info.proved, Some(rigor == Rigor::Certified), "{rigor:?}");
+        lies_off(&base, &twice, 5.0, info.bound.unwrap());
+    }
+}
+
 /// With "Certify geometry" off the net is sampled: its bound stated, not proved, and the face
 /// unchecked; a record read back with that mark takes the bound as stated.
 #[test]
@@ -94,6 +112,18 @@ fn a_fast_spline_offset_is_sampled_and_unchecked() {
     let back = Body::from_record(off.record().clone()).unwrap().with_unchecked_faces(off.unchecked_faces());
     assert!(back.smlib().is_ok(), "taken as stated: {:?}", back.smlib_refusal());
     assert_eq!(face_debug(&back, 0).unwrap().proved, Some(false));
+    // a copy (an offset by zero) proves nothing: its face is unchecked as the one it copies
+    let copy = offset_surface(&off, &[0], 0.0, 0.01).unwrap();
+    assert_eq!((copy.unchecked_faces(), face_debug(&copy, 0).unwrap().proved), (vec![0], Some(false)), "a copy");
+    // a body made from the record alone has no mark, and is proved only by its import: a bound
+    // the net does not keep is not reported proved for want of a mark
+    let mut record = off.record().clone();
+    let solidcore_record::brep::Surface::Blend { definition } = &mut record.faces[0].surface else { panic!("an offset face's record is a blend") };
+    let solidcore_record::brep::blend::BlendDefinition::Offset(stated) = definition.as_mut() else { panic!("its definition is an offset") };
+    stated.bound = 1e-300;
+    let understated = Body::from_record(record).unwrap();
+    assert!(understated.unchecked_faces().is_empty());
+    assert_eq!(face_debug(&understated, 0).unwrap().proved, Some(false), "a bound no proof keeps");
     // offset again from the unchecked face: it goes in as stated, never refused for want of a proof
     let twice = with_rigor(Rigor::Fast, || offset_surface(&off, &[0], 1.0, 0.01)).unwrap();
     assert_eq!(twice.face_count(), 1);
@@ -124,6 +154,7 @@ fn a_creased_spline_face_builds_as_before_reported_as_fitted() {
     // a placed copy keeps the mark, and a body made from the record alone has none to claim
     let moved = crate::transform_matrix(&off, [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [5., 0., 0., 1.]]).unwrap();
     assert_eq!(moved.fitted_faces(), fitted);
+    assert_eq!(offset_surface(&off, &[0], 0.0, 0.01).unwrap().fitted_faces(), fitted, "a copy fits nothing");
     let bare = Body::from_record(off.record().clone()).unwrap();
     assert!(bare.fitted_faces().is_empty() && face_debug(&bare, 0).unwrap().bound.is_none());
     assert_eq!(bare.with_fitted_faces(fitted.clone()).fitted_faces(), fitted, "a saved model's list is taken back");
@@ -159,7 +190,8 @@ fn planes_and_degenerate_distances_are_unchanged() {
 
 /// A solid's spline face grown by 0.5 keeps its offset as its definition too: the solid offset
 /// finishes with the certified sheets the sheet offset does. The dome thickened by 2 is the solid;
-/// its dome face, moved out of it by 0.5, has the dome's 4 × 4 net as its base.
+/// its dome face, moved out of it by 0.5, has the dome's 4 × 4 net as its base, and so has its
+/// far face (itself the dome's offset by 2), moved 0.5 further from the dome: 2.5 in all.
 #[test]
 fn a_solid_offset_keeps_its_spline_faces_definitions() {
     let slab = crate::thicken(&dome(), 2.0, false).unwrap();
@@ -169,5 +201,9 @@ fn a_solid_offset_keeps_its_spline_faces_definitions() {
         .filter_map(|f| face_debug(&grown, f).and_then(|info| info.offset))
         .any(|of| of.distance.abs() == 0.5 && of.base.points == [4, 4]);
     assert!(kept, "the dome's face is kept as its offset");
+    let far = (0..grown.face_count())
+        .filter_map(|f| face_debug(&grown, f).and_then(|info| info.offset))
+        .any(|of| of.distance.abs() == 2.5 && of.base.points == [4, 4]);
+    assert!(far, "the far face is the dome's offset by 2 + 0.5, not its own net's");
     assert!(grown.fitted_faces().is_empty(), "{:?}", grown.fitted_faces());
 }

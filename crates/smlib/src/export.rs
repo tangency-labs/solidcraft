@@ -115,7 +115,7 @@ impl Brep {
     /// The faces, in the record order `order` gives (empty: SMLib's own order is the record's),
     /// that the record holds as a net fitted to a surface with no B-spline form, not that surface
     /// (an implicit offset with no certified sheet: a crease inside its base), each with the
-    /// tolerance its net is fitted to, checked at samples, not proved. Sorted by face.
+    /// bound off it (its fit's tolerance and its knot removal's), checked at samples, not proved. Sorted by face.
     pub fn fitted_faces(&self, order: &Order) -> crate::Result<Vec<(usize, f64)>> {
         let own = crate::core::fitted_faces(self.core())?;
         let mut out: Vec<(usize, f64)> =

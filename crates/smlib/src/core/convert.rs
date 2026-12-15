@@ -290,8 +290,8 @@ pub(crate) fn to_arrays(body: &Body) -> Result<Arrays> {
 /// The faces of `body` (indices in its own face order) whose surface has no B-spline form, which
 /// [`to_arrays`] writes as a net fitted to it ([`approximate_face_surface`]): an implicit offset
 /// the kernel has no certified sheet of, kept for the writer (a crease inside its base). Each
-/// with the tolerance its net is fitted to, the face's in the record
-/// ([`solidcore_record::brep::approximation_tolerance`]).
+/// with how far its net may be from it at the fit's samples ([`fitted_bound`]), from the face's
+/// tolerance in the record ([`solidcore_record::brep::approximation_tolerance`]).
 pub(crate) fn fitted_faces(body: &Body) -> Result<Vec<(usize, f64)>> {
     with_body("FittedFaces", body, |k, b| Ok(fitted_faces_of(k, b)))?
 }
@@ -312,7 +312,16 @@ fn fitted_faces_of(k: &Kernel, b: &Brep) -> Result<Vec<(usize, f64)>> {
         return Ok(Vec::new());
     }
     let xsect = record_tolerance(b, max_zone_tol(b)?);
-    fitted.into_iter().map(|(i, f)| Ok((i, approximation_tolerance(face_tolerance(b, f)?, xsect)))).collect()
+    fitted.into_iter().map(|(i, f)| Ok((i, fitted_bound(k, approximation_tolerance(face_tolerance(b, f)?, xsect))))).collect()
+}
+
+/// How far a net [`approximate_face_surface`] fits for a face whose record states `tol` may be
+/// from the face's surface, checked at samples, not proved: the fit's own tolerance, which the
+/// fitter holds its samples to, and as much again, which its knot removal may add after the
+/// samples were tested (`Surface::approximate_surface` removes the knots whose removal keeps the
+/// net within that tolerance of the tested one). Not upstream (#32919).
+fn fitted_bound(k: &Kernel, tol: f64) -> f64 {
+    2.0 * approx_tol3d(k, tol)
 }
 
 /// The tolerance the arrays state for `b` (`TOLERANCE`), from its largest zone `zone`: twice its
@@ -808,16 +817,29 @@ fn max_zone_tol(b: &Brep) -> Result<f64> {
 /// A certified net with a full-multiplicity interior knot ([`has_interior_c0_knot`], which says
 /// why) is not written either: it is fitted instead.
 fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64) -> Result<Surface> {
-    match solidcore_ops::offset::certified_offset_net(k, surface, tol) {
-        Ok(Some((net, bound))) if bound <= tol && !has_interior_c0_knot(k, &net)? => return Ok(net),
-        Err(e) if e.is_unported_or_cancelled() => return Err(sc("certified_offset_net")(e)),
-        Ok(_) | Err(_) => {}
+    // an offset of a base only C0 at a knot has a certified net that keeps the knot, which is not
+    // written: the fit is chosen from the base, before any certificate is tried (#32919)
+    if !offset_of_c0_base(k, surface)? {
+        match solidcore_ops::offset::certified_offset_net(k, surface, tol) {
+            Ok(Some((net, bound))) if bound <= tol && !has_interior_c0_knot(k, &net)? => return Ok(net),
+            Err(e) if e.is_unported_or_cancelled() => return Err(sc("certified_offset_net")(e)),
+            Ok(_) | Err(_) => {}
+        }
     }
     surface
         .approximate_surface(k, approx_tol3d(k, tol), 5, true)
         .map_err(sc("SmSurface::ApproximateSurface"))?
         .surface
         .ok_or_else(|| bad("a face surface SMLib could not convert to a B-spline"))
+}
+
+/// Whether `surface` is an implicit offset whose base (its extended base where it has one) has an
+/// interior `C0` knot ([`has_interior_c0_knot`]): its certified net would keep that knot.
+fn offset_of_c0_base(k: &Kernel, surface: &Surface) -> Result<bool> {
+    match surface.kind() {
+        SurfaceKind::OffsetSurface(o) => has_interior_c0_knot(k, o.extended_base_surface().unwrap_or_else(|| o.base_surface())),
+        _ => Ok(false),
+    }
 }
 
 /// Whether `net` has an interior `C0` knot, where a certified offset net is not written

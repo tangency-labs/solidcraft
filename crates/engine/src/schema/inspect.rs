@@ -321,7 +321,8 @@ pub struct FaceKernelInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<KernelOffsetOf>,
     /// How far its net may be from the surface it stands for (mm): an offset face's bound off
-    /// its definition, or a fitted face's fit tolerance (an offset with no certified sheet: a
+    /// its definition, or how far a fitted face's net may be from it (its fit's tolerance and its
+    /// knot removal's; an offset with no certified sheet: a
     /// crease inside its base, or a knot where it is only C0). Absent where the net is the face's own surface.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound: Option<f64>,

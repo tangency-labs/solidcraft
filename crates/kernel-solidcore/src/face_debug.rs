@@ -1,6 +1,7 @@
 //! How solidcore holds each face of a body, for the Surface Types view ([`face_kinds`],
 //! [`face_debug`]). Read from the body's record as it is stored: its surface labels, NURBS forms,
-//! loops and tolerances. Nothing is measured on the face's shape.
+//! loops and tolerances. Nothing is measured on the face's shape; whether a definition's bound is
+//! proved may take the record's import into the kernel, which proves it (#32919).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,7 +44,11 @@ pub fn face_debug(b: &Body, face: usize) -> Option<FaceDebug> {
         out.bound = Some(tol);
         out.proved = Some(false);
     } else if out.bound.is_some() {
-        out.proved = Some(!b.unchecked_faces().contains(&face));
+        // proved only once the record's import into the kernel has proved it: a face marked
+        // unchecked is not, and an unmarked one is proved by that import (done here if it hasn't
+        // been, as for a body made from a record alone, whose import proves every definition or
+        // refuses the record), never taken as proved for want of a mark
+        out.proved = Some(!b.unchecked_faces().contains(&face) && b.reads_back().is_ok());
     }
     Some(out)
 }

@@ -1497,11 +1497,23 @@ impl OffsetExecutive {
         for f in bp1::faces(brep, None)? {
             kernel.check_cancelled(OP)?;
             // skip non SmOffsetSurfaces
-            let Some(SurfaceKind::OffsetSurface(offset)) =
+            let Some(SurfaceKind::OffsetSurface(implicit)) =
                 brep.face(f)?.surface.as_ref().map(Surface::kind)
             else {
                 continue;
             };
+            // the offset of a sheet that keeps its own offset definition is the offset of that
+            // definition's base by the total distance, never of the sheet's net
+            // ([`first_base_offset`]; docs/offset-and-shell.md §8, invariant 1)
+            let composed = match first_base_offset(kernel, implicit)? {
+                FirstBase::Own => None,
+                FirstBase::Composed(composed) => Some(composed),
+                // a definition the face can't be put on: left for the writer to fit, with no
+                // definition stated of a net
+                FirstBase::Intermediate if uncertifiable == Uncertifiable::KeepImplicit => continue,
+                FirstBase::Intermediate => None,
+            };
+            let offset = composed.as_ref().unwrap_or(implicit);
             // a base only C0 at a knot gives a net that keeps that knot (its parametrisation is the
             // base's): left for the writer to fit as it always has, without certifying a net only
             // to put it aside ([`has_interior_c0_knot`]; a crease inside the face is such a knot)
@@ -4162,11 +4174,60 @@ fn defect(why: &'static str, status: i32) -> SolidError {
         .into_error()
 }
 
+/// What an implicit offset is the offset of ([`first_base_offset`]).
+#[derive(Debug)]
+enum FirstBase {
+    /// Its own base: a surface with no offset definition.
+    Own,
+    /// The offset of the first base its base's definition keeps, by the total distance.
+    Composed(OffsetSurface),
+    /// A base that keeps a definition the face can't be put on: one through a parameter map
+    /// (the sheet reversed, reparametrised or swapped since it was certified), an extended base,
+    /// a base of the definition that isn't a bare B-spline, or a total distance of zero.
+    Intermediate,
+}
+
+/// What the implicit offset `offset` is the offset of. Its base a sheet that keeps an offset
+/// definition `S + d1 n` at the sheet's own parameters, the offset by `d2` is `S + (d1 + d2) n`:
+/// a regular offset's normal is its base's at the same parameters, so the offsets add. Built from
+/// `S` it is certified against `S`, not against the sheet's net, whose own bound would otherwise
+/// go unstated in the new sheet's (as the mitre's sheets do, `resolve_general_base`). Not upstream
+/// (solidcraft#32919).
+///
+/// # Errors
+///
+/// Those of [`OffsetSurface::new`].
+fn first_base_offset(kernel: &Kernel, offset: &OffsetSurface) -> Result<FirstBase> {
+    let Some(definition) = offset.base_surface().offset_definition() else {
+        return Ok(FirstBase::Own);
+    };
+    let base = definition.base();
+    let total = definition.distance() + offset.offset_distance();
+    if offset.extended_base_surface().is_some()
+        || !definition.has_identity_map()
+        || !matches!(base.kind(), SurfaceKind::BSpline(_))
+        || base.procedural_definition().is_some()
+        || total == 0.0
+        || !total.is_finite()
+    {
+        return Ok(FirstBase::Intermediate);
+    }
+    let composed = OffsetSurface::new(
+        kernel,
+        total,
+        base.clone(),
+        true,
+        crate::surface::offset_surface::SS_UNKNOWN,
+    )?;
+    Ok(FirstBase::Composed(composed))
+}
+
 /// What [`OffsetExecutive::replace_implicit_offsets_where`] does with a face whose offset has
 /// no certified sheet it can keep: a base only `C0` at a knot (a crease inside it, or a smooth
 /// face whose knot is only `C0` in its parameter, such as a revolved spline's at its quarter
 /// knots; [`has_interior_c0_knot`]), a net certified with such a knot, a base with no B-spline
-/// form, a net the budget does not certify. Not upstream (solidcraft#32919).
+/// form, a net the budget does not certify, an offset of a sheet whose definition it can't be put on
+/// ([`first_base_offset`]). Not upstream (solidcraft#32919).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Uncertifiable {
     /// The replacement fails with the certificate's error: the shell's and the thicken's.

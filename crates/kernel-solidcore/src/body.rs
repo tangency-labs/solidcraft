@@ -91,7 +91,7 @@ pub(crate) struct Placing {
     /// faces as built and never refuses them for want of a proof.
     pub(crate) fast: Vec<usize>,
     /// The faces (indices in the record's face order, sorted) the record holds as a net fitted
-    /// to a surface it could not keep, each with the tolerance the net is fitted to, checked at
+    /// to a surface it could not keep, each with how far the net may be from it (its fit's tolerance and its knot removal's), checked at
     /// samples, not proved ([`Body::fitted_faces`]): an offset face whose offset has no certified
     /// sheet it can keep (a crease inside its base, or a knot where it is only C0; #32919). Kept here for the reason `fast` is.
     pub(crate) fitted: Vec<(usize, f64)>,
