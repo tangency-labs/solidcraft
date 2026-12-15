@@ -755,26 +755,10 @@ pub fn extremum_tie(s: &Session, cmd: &str, p: &Value) -> Option<ExtremumTie> {
             T::Face { face } => {
                 tie.lines.extend(solidcraft_kernel::face_edge_indices(body, *face).into_iter().filter_map(|e| edges.get(e).cloned()));
             }
-            T::Ring { centre, axis, radius, .. } => tie.lines.push(ring(*centre, *axis, *radius)),
+            T::Ring { centre, axis, radius, .. } => tie.lines.push(cad_geom::circle_points::circle_outline(*centre, *axis, *radius, 64)),
         }
     }
     Some(tie)
-}
-
-/// A circle about `centre` square to `axis`, as a closed polyline.
-fn ring(centre: Vec3, axis: Vec3, radius: f64) -> Vec<Vec3> {
-    use cad_geom::det::DetMath;
-    use solidcraft_geom::Vec3Geom as _;
-    let Some(a) = axis.normalized() else { return Vec::new() };
-    let across = if a.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-    let Some(u) = a.cross(across).normalized() else { return Vec::new() };
-    let v = a.cross(u);
-    (0..=64)
-        .map(|i| {
-            let t = std::f64::consts::TAU * f64::from(i) / 64.0;
-            centre + (u * t.det_cos() + v * t.det_sin()) * radius
-        })
-        .collect()
 }
 
 /// A point made of picks as its command and saved references, each under the parameter of the

@@ -2142,13 +2142,11 @@ fn direction(ctx: &Ctx, g: &GeoRef, sense: Option<Vec3>) -> Result<Vec3> {
         },
         _ => line(ctx, g)?.1,
     };
-    let d = d.normalized().filter(|d| d.is_finite()).ok_or_else(|| bad("the direction has no length"))?;
-    let Some(s) = sense.and_then(|s| s.normalized()).filter(|s| s.is_finite()) else { return Ok(d) };
-    let d = if d.dot(s) < 0.0 { -d } else { d };
-    if d.dot(s) < SENSE_TURN {
-        return Err(bad("the direction has turned since it was picked: pick it again"));
-    }
-    Ok(d)
+    use cad_geom::vec_geom::{NoDirection, picked_direction};
+    picked_direction(d, sense, SENSE_TURN).map_err(|e| match e {
+        NoDirection::NoLength => bad("the direction has no length"),
+        NoDirection::Turned => bad("the direction has turned since it was picked: pick it again"),
+    })
 }
 
 /// How a tie's refusal starts ([`tie_words`]): more directions are needed, nothing failed.
