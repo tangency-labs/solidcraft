@@ -1,0 +1,1 @@
+boolean: classify transverse faces at their intersection before steps can cross a thin overlap

@@ -15058,3 +15058,33 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
         failures.join("\n")
     );
 }
+
+/// #29892: rotating the lens of two radius-r discs about an axis R from its
+/// centroid gives V = 2 pi R [2 r² acos(d / 2r) - d sqrt(4r² - d²) / 2].
+/// The union is twice the torus volume minus that lens. The overlap stays
+/// 0.00002 mm when the radii grow: it must not disappear at a small crossing angle.
+#[test]
+fn stacked_tori_keep_a_twenty_nanometre_overlap() {
+    all_fixes();
+    for scale in [1.0, 100.0] {
+        let major = 0.3 * scale;
+        let minor = 0.08 * scale;
+        let separation = 2.0 * minor - 0.00002;
+        let common = TAU * major * lens_area(minor, separation);
+        let one = 2.0 * PI * PI * major * minor * minor;
+        for (op, expected) in [
+            (BooleanOp::Union, 2.0 * one - common),
+            (BooleanOp::Intersect, common),
+        ] {
+            let a = solidcore_ops::make_torus([0.0; 3], major, minor).unwrap();
+            let b = solidcore_ops::make_torus([0.0, 0.0, separation], major, minor).unwrap();
+            let result = boolean(a, b, op).unwrap().expect("the lens has positive volume");
+            assert!(result.is_manifold_solid().unwrap(), "scale {scale}, {op:?}");
+            let actual = result.volume(1e-12).unwrap();
+            assert!(
+                (actual - expected).abs() < expected * 1e-4,
+                "scale {scale}, {op:?}: {actual} != {expected}"
+            );
+        }
+    }
+}
