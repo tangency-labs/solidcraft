@@ -2004,6 +2004,7 @@ impl Surface {
             approx_tol_3d,
             skip_continuity_checks,
             false,
+            &[],
         )
     }
 
@@ -2033,6 +2034,42 @@ impl Surface {
             approx_tol_3d,
             skip_continuity_checks,
             true,
+            &[],
+        )
+    }
+
+    /// Not upstream (#33282): [`Self::lift_curve_matching_parameterization`] with the
+    /// approximation also broken at `breaks`, parameters of `uv_curve` where its trace may
+    /// turn sharper than its own knots and the surface's say: where an extended UV curve
+    /// leaves its own piece, and runs off the surface onto its extension. A cubic span
+    /// across such a point is only accepted when halving it reaches the shortest span the
+    /// fit tests, a fixed share of the whole curve, and there it may lie far off: an edge's
+    /// curve extended ten of its lengths each way and lifted to a third of its tolerance
+    /// was 1.2e-4 mm off at its own ends, where the trace crossed the surface's side.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::lift_curve`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn lift_curve_matching_parameterization_breaking_at(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        uv_curve: &Curve,
+        interval: &Extent1d,
+        approx_tol_3d: f64,
+        skip_continuity_checks: bool,
+        breaks: &[f64],
+    ) -> Result<LiftedCurve> {
+        self.lift_curve_inner(
+            k,
+            uv_domain,
+            uv_curve,
+            interval,
+            approx_tol_3d,
+            skip_continuity_checks,
+            true,
+            breaks,
         )
     }
 
@@ -2046,6 +2083,7 @@ impl Surface {
         approx_tol_3d: f64,
         skip_continuity_checks: bool,
         match_parameterization: bool,
+        extra_breaks: &[f64],
     ) -> Result<LiftedCurve> {
         let mut max_approx_dev = 0.0;
 
@@ -2157,6 +2195,20 @@ impl Surface {
                         )
                     })?);
                 }
+            }
+        }
+
+        // (not upstream, #33282) the caller's breaks, in order, one of any two within
+        // `EFF_ZERO_SQRT`
+        for &b in extra_breaks {
+            let at = break_params.partition_point(|&x| x < b);
+            let near = |i: usize| {
+                break_params
+                    .get(i)
+                    .is_some_and(|&x| (x - b).abs() <= EFF_ZERO_SQRT)
+            };
+            if !(near(at) || at.checked_sub(1).is_some_and(near)) {
+                break_params.insert(at, b);
             }
         }
 
