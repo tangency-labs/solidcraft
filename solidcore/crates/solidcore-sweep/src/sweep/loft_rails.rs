@@ -121,7 +121,8 @@ use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::certificate;
 use crate::nurbs::crv_basic::Curve as NurbCurve;
-use crate::nurbs::knots::Side;
+use crate::nurbs::crv_fit::p1::{interp_given_params, interp_knot_vector};
+use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{CPoint, NOW};
 use crate::query::distance_bound::BezierPatches;
 use crate::sweep::api_surfaces::{create_skin_primitive, SkinPrimitive};
@@ -488,6 +489,78 @@ fn size_of(sections: &[Vec<(Plain, NurbCurve)>]) -> Result<f64> {
         }
     }
     Ok(lo.distance(hi))
+}
+
+// The centreline loft retains its global interpolation in the transported frame.
+// Guide-rail lofts use the span-local interpolate_rail_station below.
+/// The plain loft across more than two sections at the parameters `along`: per (curve, control
+/// point), the curve through its counterparts in every section (the kernel's interpolation of
+/// degree `min(3, sections - 1)`). None for two sections: [`blend`] goes straight between them.
+fn across_curves(
+    sections: &[Vec<(Plain, NurbCurve)>],
+    along: &[f64],
+) -> Result<Vec<Vec<NurbCurve>>> {
+    let count = sections.len();
+    let mut across = Vec::new();
+    if count <= 2 {
+        return Ok(across);
+    }
+    let lead = sections.first().ok_or_else(|| invalid("sections"))?;
+    let degree = (count - 1).min(3);
+    let knots = interp_knot_vector(along, degree)?;
+    let kv = KnotVector::from_slice(&knots)?;
+    for (kk, (plain, _)) in lead.iter().enumerate() {
+        let mut per = Vec::new();
+        for j in 0..plain.points.len() {
+            let mut pts = Vec::new();
+            for s in sections {
+                let q = s
+                    .get(kk)
+                    .and_then(|(c, _)| c.points.get(j))
+                    .ok_or_else(|| invalid("a section's control point"))?;
+                pts.push(*q);
+            }
+            per.push(interp_given_params(&pts, along, &kv, degree)?);
+        }
+        across.push(per);
+    }
+    Ok(across)
+}
+
+/// The plain loft's curves at the parameter `v`: each control point `v` of the way between
+/// two sections, or on its curve across more ([`across_curves`]).
+fn blend(
+    sections: &[Vec<(Plain, NurbCurve)>],
+    across: &[Vec<NurbCurve>],
+    v: f64,
+) -> Result<Vec<(Plain, NurbCurve)>> {
+    let lead = sections.first().ok_or_else(|| invalid("sections"))?;
+    let mut out = Vec::new();
+    if sections.len() == 2 {
+        let last = sections.last().ok_or_else(|| invalid("sections"))?;
+        for ((a, _), (b, _)) in lead.iter().zip(last) {
+            let pts = a
+                .points
+                .iter()
+                .zip(&b.points)
+                .map(|(p, q)| *p + (*q - *p) * v)
+                .collect();
+            let plain = a.with(pts);
+            let nurb = plain.nurb()?;
+            out.push((plain, nurb));
+        }
+        return Ok(out);
+    }
+    for ((a, _), per) in lead.iter().zip(across) {
+        let mut pts = Vec::new();
+        for c in per {
+            pts.push(c.eval(v, Side::Left)?);
+        }
+        let plain = a.with(pts);
+        let nurb = plain.nurb()?;
+        out.push((plain, nurb));
+    }
+    Ok(out)
 }
 
 /// A station between adjacent, paired sections. Interpolation is local to the span:
