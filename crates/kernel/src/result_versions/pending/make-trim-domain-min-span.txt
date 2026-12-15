@@ -1,1 +1,0 @@
-make: use parameter-equality floor instead of knot-snapping tolerance for minimum U trim span in BSplineSurface::trim_with_domain (#32126)

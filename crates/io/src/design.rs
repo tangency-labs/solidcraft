@@ -75,10 +75,10 @@ const MAX_PREVIEW_BYTES: usize = 8 << 20;
 const MAX_PREVIEW_TRIANGLES: usize = 100_000;
 /// The most bodies the import records parts of one design may hold together. A part is counted
 /// once however many imports name it, since they share what it holds ([`RecordsParts`]). An import
-/// holds at most [`solidcraft_kernel::IMPORT_MAX_BODIES`] (10,000), so this is a hundred imports
+/// holds at most [`solidcraft_kernel::IMPORT_MAX_BODIES`] (100,000), so this is ten imports
 /// of the most bodies one can have, far more than any design keeps. A body takes about 512 bytes
 /// in memory, so the bodies of a design's records parts stay near 512 MB, and the bodies of one
-/// part more (5 MB) while it is refused. Records written inline in `document.json` are not counted
+/// part more (51 MB) while it is refused. Records written inline in `document.json` are not counted
 /// here, as they are read with it. Without this bound, some 6,000 different parts of 10,000 tiny
 /// bodies each fit in what a design may expand to, each about a kilobyte compressed, so a design
 /// file of a few megabytes would fill some 30 GB. Only the bodies are bounded so. The other lists
@@ -5528,7 +5528,7 @@ mod tests {
         other.name = "Same triangles, separate appearance".into();
         other.color = None;
         doc.add_feature(FeatureKind::MeshImport { file: "example.obj".into(), meshes: vec![mesh(), other] }, None).unwrap();
-        let id = doc.allocate_id().unwrap();
+        let id = doc.new_object_id().unwrap();
         doc.canvases.push(solidcraft_doc::canvas::Canvas {
             id,
             name: "Reference".into(),

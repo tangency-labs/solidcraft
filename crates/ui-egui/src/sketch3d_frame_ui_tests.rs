@@ -1244,7 +1244,8 @@ fn a_tool_that_refuses_a_3d_line_does_not_keep_it_preselected() {
     // (`drop_gone_picks`) is what decides, not the seed: tools that refuse a 3D line drop it,
     // Parallel and Perpendicular keep it, and Coincident, which holds a 3D point on one (#30208).
     for (cmd, kept) in [
-        ("sketch.constraint.tangent", false),
+        ("sketch.constraint.concentric", false),
+        ("sketch.constraint.tangent", true),
         ("sketch.constraint.coincident", true),
         ("sketch.constraint.parallel", true),
         ("sketch.constraint.perpendicular", true),
@@ -1274,4 +1275,54 @@ fn a_3d_line_and_an_axis_selected_for_tangent_start_the_tool() {
     assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.constraint.tangent"), "the Tangent tool runs: {:?}", h.app.status);
     let state = crate::open_meshing::session_world(&h.app.session);
     assert!(state.sketch(sketch).unwrap().sketch.wire_constraints.is_empty());
+}
+
+#[test]
+fn tangent_takes_a_3d_line_and_a_2d_circle() {
+    let (mut h, sketch) = box_and_3d_sketch("Tan3d2d");
+    let circle = h.app.run("sketch.circle.center", json!({"center":[0, 0], "radius": 10})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    let line = h.app.run("sketch.line3d", json!({"points":[[-5, 14, 4], [10, 14, 4]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.frames(2);
+    h.app.start("sketch.constraint.tangent");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [2.5, 14.0, 4.0]}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec![line.clone()]), "{:?}", h.app.status);
+    h.step(&json!({"click": {"world": [0.0, 10.0, 0.0]}})).unwrap();
+    h.frames(2);
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    assert!(
+        sk.wire_constraints.iter().any(|c| matches!(
+            &c.kind,
+            solidcraft_engine::sketch::WireConstraintKind::TangentCurve { curve, target, .. } if curve == &line && target == &circle
+        )),
+        "expected TangentCurve({line}, {circle}): {:?}",
+        sk.wire_constraints
+    );
+}
+
+#[test]
+fn perpendicular_takes_a_preselected_3d_line_and_a_planar_face() {
+    let (mut h, sketch) = box_and_3d_sketch("Perp3dFace");
+    let line = h.app.run("sketch.line3d", json!({"points":[[5, 5, 12], [12, 8, 20]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.frames(2);
+    h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: line.clone(), sketch: None }];
+    h.app.start("sketch.constraint.perpendicular");
+    h.frames(2);
+    // Click on the top face of the box (corner [10,0,5], length 10, width 10, height 5).
+    h.step(&json!({"click": {"world": [15.0, 5.0, 10.0]}})).unwrap();
+    h.frames(2);
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    assert!(
+        sk.wire_constraints
+            .iter()
+            .any(|c| matches!(&c.kind, solidcraft_engine::sketch::WireConstraintKind::PerpendicularToPlane { line: l, .. } if l == &line)),
+        "expected PerpendicularToPlane: {:?} / {:?}",
+        sk.wire_constraints,
+        h.app.status
+    );
+    let d = wire_direction(&h, sketch, &line);
+    assert!(d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && d.z.abs() > 0.999, "line perpendicular to top face: {d:?}");
 }
