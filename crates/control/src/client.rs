@@ -53,6 +53,15 @@ pub struct WaitProgress {
     pub message: String,
 }
 
+/// The message of an update that carries the app's own progress (`control.pending`'s `progress`):
+/// `what`, how far it is in its own unit, and what it says.
+fn app_progress(what: &str, progress: &Value) -> String {
+    let done = progress.get("done").and_then(Value::as_f64).unwrap_or_default();
+    let of = progress.get("total").and_then(Value::as_f64).map(|total| format!(" of {total}")).unwrap_or_default();
+    let says = progress.get("message").and_then(Value::as_str).map(|m| format!(": {m}")).unwrap_or_default();
+    format!("{what} is running in the app ({done}{of}){says}")
+}
+
 /// How an error starts when a request is still running in the app after the wait: the request
 /// was not cancelled and its reply waits on the connection; [`Connection::pending`] gets it.
 pub use crate::STILL_RUNNING;
@@ -156,6 +165,8 @@ pub fn outcome(v: &Value) -> Result<Value, String> {
 /// `control.pending`, so the connection is kept for it.
 struct Outstanding {
     what: String,
+    /// The control method it was sent as.
+    method: String,
     /// What it does when it finishes; `None`: not known (a request this client did not send).
     effect: Option<Effect>,
     since: Instant,
@@ -170,7 +181,7 @@ impl Outstanding {
 /// What became of a request still running when its call returned, once a later call waited it
 /// out: kept for [`Connection::pending`].
 enum Settled {
-    Finished { what: String, reply: Value },
+    Finished { what: String, method: String, reply: Value },
     Lost { what: String },
 }
 
@@ -598,7 +609,8 @@ impl Connection {
         }
         let v = self.ask("control.cancel", params)?;
         let r = outcome(&v).map_err(CallError::Refused);
-        if r.is_ok() && !others {
+        // Asked to stop, another program still answers the request: it stays outstanding.
+        if r.as_ref().is_ok_and(|r| r["outcome"] != "asked") && !others {
             self.outstanding = None;
         }
         r
@@ -611,19 +623,24 @@ impl Connection {
         let mut told = start;
         let mut sink_told = start;
         let mut step = initial_step;
+        // The app's own progress last passed on.
+        let mut reported: Option<Value> = None;
+        // A request another program does was asked to stop: its reply says whether it did.
+        let mut asked = false;
         loop {
             let Some(o) = &self.outstanding else { return Ok(Waited::Nothing) };
             let what = o.what.clone();
-            if self.is_cancelled() {
-                return match self.cancel(json!({})) {
-                    Ok(reply) if reply["done"] == true => Ok(Waited::Done(reply.get("reply").cloned().unwrap_or(Value::Null))),
-                    Ok(reply) if reply["cancelled"].is_null() => Ok(Waited::Nothing),
-                    Ok(_) => Ok(Waited::Cancelled),
+            if self.is_cancelled() && !asked {
+                match self.cancel(json!({})) {
+                    Ok(reply) if reply["outcome"] == "asked" => asked = true,
+                    Ok(reply) if reply["done"] == true => return Ok(Waited::Done(reply.get("reply").cloned().unwrap_or(Value::Null))),
+                    Ok(reply) if reply["cancelled"].is_null() => return Ok(Waited::Nothing),
+                    Ok(_) => return Ok(Waited::Cancelled),
                     // A request already running on the window thread may refuse cancellation.
                     // Its result is still pending; stop waiting without claiming it was stopped.
-                    Err(CallError::Refused(_)) => Ok(Waited::Running),
-                    Err(error) => Err(error),
-                };
+                    Err(CallError::Refused(_)) => return Ok(Waited::Running),
+                    Err(error) => return Err(error),
+                }
             }
             let r = self.ask_pending()?;
             if r.get("pending").is_none_or(Value::is_null) {
@@ -647,17 +664,25 @@ impl Connection {
                 (self.progress)(&format!("{what} is still running in the app ({secs} s); waiting for it"));
                 told = Instant::now();
             }
-            if self.progress_sink.is_some() && (step == 0 || sink_told.elapsed() >= self.progress_interval) {
+            // The app's own progress is in its own unit: it goes in the message of an update, whose
+            // count only grows.
+            let app = r.get("progress").filter(|p| reported.as_ref() != Some(*p)).cloned();
+            if self.progress_sink.is_some() && (step == 0 || app.is_some() || sink_told.elapsed() >= self.progress_interval) {
                 step += 1;
                 let secs = self.outstanding.as_ref().map_or(0, Outstanding::secs);
-                self.emit_progress(step, None, format!("{what} is still running in the app ({secs} s); waiting for it"));
+                let message = match &app {
+                    Some(progress) => app_progress(&what, progress),
+                    None => format!("{what} is still running in the app ({secs} s); waiting for it"),
+                };
+                self.emit_progress(step, None, message);
                 sink_told = Instant::now();
+                reported = app.or(reported);
             }
             let mut sleep_left = self.waits.poll.min(limit.saturating_sub(waited));
             if self.cancel_flag.is_some() {
                 let slice = Duration::from_millis(50);
                 while !sleep_left.is_zero() {
-                    if self.is_cancelled() {
+                    if self.is_cancelled() && !asked {
                         break;
                     }
                     let chunk = sleep_left.min(slice);
@@ -697,9 +722,9 @@ impl Connection {
     /// Before a new request: wait for one still running from an earlier call, keeping its end for
     /// `pending`. Still running after the wait: the new request is not sent.
     fn settle_earlier(&mut self) -> Result<(), CallError> {
-        let Some(what) = self.outstanding.as_ref().map(|o| o.what.clone()) else { return Ok(()) };
+        let Some((what, method)) = self.outstanding.as_ref().map(|o| (o.what.clone(), o.method.clone())) else { return Ok(()) };
         match self.wait_outstanding(self.waits.settle, 0) {
-            Ok(Waited::Done(reply)) => self.settled = Some(Settled::Finished { what, reply }),
+            Ok(Waited::Done(reply)) => self.settled = Some(Settled::Finished { what, method, reply }),
             Ok(Waited::Nothing) => {}
             Ok(Waited::Running) => return Err(self.still_running(true)),
             Ok(Waited::Cancelled) => return Err(CallError::Refused(format!("cancelled: wait for {what} was cancelled by client"))),
@@ -711,18 +736,18 @@ impl Connection {
     }
 
     /// `control.pending` for the client: the end of the request still running from an earlier
-    /// call, waiting for it up to the settle wait: `{pending: what | null, done?, reply?, lost?,
-    /// running_s?}`. Never sent on a fresh connection, which has nothing pending.
+    /// call, waiting for it up to the settle wait: `{pending: what | null, method?, done?, reply?,
+    /// lost?, running_s?}`, `method` the control method it was sent as. Never sent on a fresh connection, which has nothing pending.
     pub fn pending(&mut self) -> Value {
         if let Some(s) = self.settled.take() {
             return match s {
-                Settled::Finished { what, reply } => json!({"pending": what, "done": true, "reply": reply}),
+                Settled::Finished { what, method, reply } => json!({"pending": what, "method": method, "done": true, "reply": reply}),
                 Settled::Lost { what } => json!({"pending": what, "lost": true}),
             };
         }
-        let Some(what) = self.outstanding.as_ref().map(|o| o.what.clone()) else { return json!({"pending": null}) };
+        let Some((what, method)) = self.outstanding.as_ref().map(|o| (o.what.clone(), o.method.clone())) else { return json!({"pending": null}) };
         match self.wait_outstanding(self.waits.settle, 0) {
-            Ok(Waited::Done(reply)) => json!({"pending": what, "done": true, "reply": reply}),
+            Ok(Waited::Done(reply)) => json!({"pending": what, "method": method, "done": true, "reply": reply}),
             Ok(Waited::Nothing) => json!({"pending": null}),
             Ok(Waited::Running) => json!({"pending": what, "done": false, "running_s": self.outstanding.as_ref().map_or(0, Outstanding::secs)}),
             Ok(Waited::Cancelled) => json!({"pending": what, "done": false, "cancelled": true}),
@@ -812,7 +837,7 @@ impl Connection {
                     "{STILL_RUNNING} {what} is still running in the app; the earlier request remains pending"
                 )));
             }
-            self.outstanding = Some(Outstanding { what: what.clone(), effect: Some(effect), since: sent });
+            self.outstanding = Some(Outstanding { what: what.clone(), method: method.clone(), effect: Some(effect), since: sent });
             let msg = format!(
                 "{what} is still running in the app after {} s; waiting up to {} s more for it",
                 sent.elapsed().as_secs(),
@@ -840,7 +865,7 @@ impl Connection {
         if v.get("busy").and_then(Value::as_bool) == Some(true)
             && let Some(params) = again
         {
-            self.outstanding = Some(Outstanding { what: "an earlier request".into(), effect: None, since: Instant::now() });
+            self.outstanding = Some(Outstanding { what: "an earlier request".into(), method: String::new(), effect: None, since: Instant::now() });
             self.settle_earlier()?;
             return self.exchange_inner(Request { method, params, what, effect, once, read_only }, false, read_timeout, connection);
         }
