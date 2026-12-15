@@ -2399,9 +2399,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(picks_past_marker(cmd, &f.name, "picked profiles"));
         }
         // A pick this edit gives is made now: the mark of an older design's pick stays only on the
-        // picks the feature already held.
-        let held: Vec<&solidcraft_doc::ProfileSel> = old_profiles.iter().map(|(_, sel)| *sel).collect();
-        for (_, sel) in nf.kind.profile_sels_mut() {
+        // picks the feature already held, in the sketch the pick is in (the same curve names in
+        // another sketch are another pick).
+        for (sketch, sel) in nf.kind.profile_sels_mut() {
+            let held: Vec<&solidcraft_doc::ProfileSel> =
+                old_profiles.iter().filter(|(old_sk, _)| *old_sk == sketch).map(|(_, old_sel)| *old_sel).collect();
             super::features::made_now_unless_held(sel, &held);
         }
         super::features::stable_profiles(s, &mut nf.kind, false)?;

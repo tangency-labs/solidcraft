@@ -905,37 +905,38 @@ fn strip_cut_by_a_rising_line() -> Session {
     strip_with_a_bump(None)
 }
 
+/// The sketch of [`strip_with_a_bump`], drawn as the sketch `name` (the same curve names in each).
+fn draw_the_strip(s: &mut Session, name: &str, miss: Option<f64>) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+    run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 15}));
+    run(s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
+    for (id, points) in [("l1", [[-6, 8], [-14, 16]]), ("l2", [[-3, 3], [-16, 16]])] {
+        run(s, "sketch.line", json!({"points": points}));
+        run(s, "sketch.constraint.fix", json!({"entity": id, "fixed": true}));
+    }
+    run(s, "sketch.line", json!({"points": [[8, 6], [-6, 6]]}));
+    run(s, "sketch.line", json!({"points": [[-14.866069, -2], [14.866069, -2]]}));
+    run(s, "sketch.constraint.fix", json!({"entity": "l4", "fixed": true}));
+    run(s, "sketch.dimension", json!({"entities": ["origin", "l3.start"], "type": "distance_y", "value": "H"}));
+    run(s, "sketch.constraint.coincident", json!({"a": "l3.end", "b": "l2"}));
+    run(s, "sketch.constraint.horizontal_vertical", json!({"line": "l3", "mode": "horizontal"}));
+    run(s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [8, 6], "end": [-6, 8], "clockwise": false}));
+    for (a, b) in [("a1.start", "l3.start"), ("a1.end", "l1.start"), ("a1.center", "origin")] {
+        run(s, "sketch.constraint.coincident", json!({"a": a, "b": b}));
+    }
+    if let Some(m) = miss {
+        run(s, "sketch.arc.center_point", json!({"center": [6, -2.0 + m], "start": [7.5, -2.0 + m], "end": [4.5, -2.0 + m], "clockwise": false}));
+        run(s, "sketch.constraint.fix", json!({"entity": "a2", "fixed": true}));
+    }
+    run(s, "sketch.finish", json!({}));
+}
+
 /// [`strip_cut_by_a_rising_line`], and with `miss` a fixed arc `a2` on the chord `l4`, its ends
 /// `miss` mm off the line (the pick does not touch it).
 fn strip_with_a_bump(miss: Option<f64>) -> Session {
     let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "H", "expression": "6 mm"}));
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
-    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 15}));
-    run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
-    for (id, points) in [("l1", [[-6, 8], [-14, 16]]), ("l2", [[-3, 3], [-16, 16]])] {
-        run(&mut s, "sketch.line", json!({"points": points}));
-        run(&mut s, "sketch.constraint.fix", json!({"entity": id, "fixed": true}));
-    }
-    run(&mut s, "sketch.line", json!({"points": [[8, 6], [-6, 6]]}));
-    run(&mut s, "sketch.line", json!({"points": [[-14.866069, -2], [14.866069, -2]]}));
-    run(&mut s, "sketch.constraint.fix", json!({"entity": "l4", "fixed": true}));
-    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l3.start"], "type": "distance_y", "value": "H"}));
-    run(&mut s, "sketch.constraint.coincident", json!({"a": "l3.end", "b": "l2"}));
-    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l3", "mode": "horizontal"}));
-    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [8, 6], "end": [-6, 8], "clockwise": false}));
-    for (a, b) in [("a1.start", "l3.start"), ("a1.end", "l1.start"), ("a1.center", "origin")] {
-        run(&mut s, "sketch.constraint.coincident", json!({"a": a, "b": b}));
-    }
-    if let Some(m) = miss {
-        run(
-            &mut s,
-            "sketch.arc.center_point",
-            json!({"center": [6, -2.0 + m], "start": [7.5, -2.0 + m], "end": [4.5, -2.0 + m], "clockwise": false}),
-        );
-        run(&mut s, "sketch.constraint.fix", json!({"entity": "a2", "fixed": true}));
-    }
-    run(&mut s, "sketch.finish", json!({}));
+    draw_the_strip(&mut s, "S1", miss);
     run(&mut s, "solid.extrude", json!({"distance": "10 mm", "profiles": [{"curves": ["c1", "l2", "l3", "a1", "l1"]}], "name": "E1"}));
     assert!((volume(&s) - 507.2).abs() < 1.0, "{}", volume(&s));
     s
@@ -1120,6 +1121,41 @@ fn a_typed_profile_edit_cannot_request_the_older_two_parts_choice() {
             let error = result(s, name).0.unwrap_or_default();
             assert!(error.contains("two parts") && error.contains("pick again"), "{name}: {error:?}");
         }
+    }
+}
+
+/// The older pick's mark belongs to the pick in its own sketch: the same curve names in another
+/// sketch are another pick, made now. An edit that moves the extrude to that sketch clears the
+/// mark (and the older choice with it), as it does after the design is saved and opened again.
+#[test]
+fn a_pick_moved_to_another_sketch_cannot_keep_the_older_two_parts_choice() {
+    let marked =
+        |s: &Session, name: &str| serde_json::to_value(&s.doc.find_feature(name).unwrap().kind).unwrap().to_string().contains("before_two_parts");
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "6 mm"}));
+    draw_the_strip(&mut s, "S1", None);
+    draw_the_strip(&mut s, "S2", None);
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "S1", "distance": "10 mm", "profiles": [{"curves": ["c1", "l2", "l3", "a1", "l1"]}], "name": "E1"}),
+    );
+    strip_picked_by_sides(&mut s);
+    from_an_older_file(&mut s);
+    assert!(marked(&s, "E1"));
+    // An unrelated edit of the feature with the real older pick, in its own sketch.
+    run(&mut s, "timeline.edit", json!({"feature": "E1", "set": {"extent.distance": "10.5 mm"}}));
+    assert!(marked(&s, "E1"), "the older pick keeps its mark in its own sketch");
+    run(&mut s, "timeline.edit", json!({"feature": "E1", "set": {"extent.distance": "10 mm"}}));
+    let other = s.doc.find_feature("S2").unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": "E1", "set": {"sketch": other}}));
+    assert!(!marked(&s, "E1"), "the same pick in another sketch is made now");
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut reopened] {
+        assert!(!marked(s, "E1"));
+        run(s, "parameters.change", json!({"name": "H", "expression": "9 mm"}));
+        let error = result(s, "E1").0.unwrap_or_default();
+        assert!(error.contains("two parts") && error.contains("pick again"), "{error:?}");
     }
 }
 
