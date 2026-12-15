@@ -1195,7 +1195,9 @@ fn assert_consumed_riser(s: &mut Session, body_name: &str, radius: f64, seam: [f
             [o[0].as_f64().unwrap(), o[1].as_f64().unwrap()]
         })
         .collect();
-    let distance = ((centers[0][0] - centers[1][0]).powi(2) + (centers[0][1] - centers[1][1]).powi(2)).sqrt();
+    let dx = centers[0][0] - centers[1][0];
+    let dy = centers[0][1] - centers[1][1];
+    let distance = (dx * dx + dy * dy).det_sqrt();
     assert!((distance - 2.0 * radius).abs() <= 1e-12, "axis distance {distance}");
     for f in faces.iter().filter(|f| f["surface_type"] == "plane") {
         let n = f["plane_normal"].as_array().unwrap();
@@ -1318,7 +1320,8 @@ fn riser_rounds_on_planar_treads_consume_the_riser() {
         run(&mut s, "solid.extrude", json!({"distance":"10 mm", "body_name":"Step"}));
         run(&mut s, "solid.fillet", json!({"edges":[[12,3,5],[12,4.5,5]],"radius":radius,"tangent_chain":false}));
         let h = 1.5;
-        let w = (radius * radius - (radius - h / 2.0).powi(2)).sqrt();
+        let offset = radius - h / 2.0;
+        let w = (radius * radius - offset * offset).det_sqrt();
         let delta = radius - w;
         let expected = (78.0 + h * delta) * 10.0;
         assert_consumed_riser(&mut s, "Step", radius, [12.0 + delta, 3.75, 5.0], 12.0, expected, 9);
