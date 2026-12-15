@@ -16,7 +16,7 @@ use solidcore::surface::mid_joint::{
     joint_lines_counts, move_edge_onto_line as kernel_move_edge,
     onto_cylinder as kernel_onto_cylinder, plane_meets_cylinder as kernel_plane_meets_cylinder,
     planes_angle as kernel_planes_angle, planes_meeting as kernel_planes_meeting,
-    side_on_line as kernel_side_on_line, sides_along as kernel_sides_along, Along as KernelAlong,
+    sides_along as kernel_sides_along, sides_on_line as kernel_sides_on_line, Along as KernelAlong,
     Coverage, EdgeMove as KernelEdgeMove, Ellipse3, JointCircle as KernelJointCircle, Line3,
     Meeting as KernelMeeting, PlaneCylinder as KernelPlaneCylinder, SheetOnPlane as KernelSheet,
 };
@@ -174,22 +174,21 @@ pub fn move_edge_onto_line(polygon: &[[f64; 3]], edge: usize, line: &Line) -> Re
     })
 }
 
-/// Whether side `edge` of `polygon` (from its corner `edge` to the next) already lies on `line`,
-/// both its ends within the kernel's zone tolerance
-/// ([`solidcore::surface::mid_joint::side_on_line`]).
+/// The sides of `polygon` (each by its first corner's index, in order) that already lie on
+/// `line`, within the kernel's zone tolerance
+/// ([`solidcore::surface::mid_joint::sides_on_line`]).
 ///
 /// # Errors
 /// The kernel's refusal ([`crate::Error::Status`]) of fewer than three or too many corners, a
-/// corner or line that is not finite, an edge past the corners, or a line's direction of zero
-/// length.
-pub fn side_on_line(polygon: &[[f64; 3]], edge: usize, line: &Line) -> Result<bool> {
+/// corner or line that is not finite, or a line's direction of zero length.
+pub fn sides_on_line(polygon: &[[f64; 3]], line: &Line) -> Result<Vec<usize>> {
     let corners: Vec<Vec3> = polygon.iter().copied().map(vec).collect();
     let line = Line3 {
         point: vec(line.point),
         direction: vec(line.direction),
     };
-    run("mid_joint::side_on_line", |k| {
-        kernel_side_on_line(k, &corners, edge, &line)
+    run("mid_joint::sides_on_line", |k| {
+        kernel_sides_on_line(k, &corners, &line)
     })
 }
 
@@ -992,8 +991,8 @@ mod tests {
 
     #[test]
     fn a_side_on_its_line_or_one_that_would_fold_is_said_through_ops() {
-        // The 4 x 2 sheet's left side (corner 3 to 0, x = 0): on the line x = 0 it stays; moved
-        // to x = 5 it would turn the top side (corner 2 to 3) round past x = 4.
+        // The 4 x 2 sheet's left side (corner 3 to 0, x = 0): on the line x = 0 already, not on
+        // x = 5; moved to x = 5 it would turn the top side (corner 2 to 3) round past x = 4.
         let sheet = [
             [0.0, 0.0, 0.0],
             [4.0, 0.0, 0.0],
@@ -1004,9 +1003,9 @@ mod tests {
             point: [x, 0.0, 0.0],
             direction: [0.0, 1.0, 0.0],
         };
-        assert!(side_on_line(&sheet, 3, &at(0.0)).unwrap());
-        assert!(!side_on_line(&sheet, 3, &at(5.0)).unwrap());
-        assert!(side_on_line(&sheet, 4, &at(0.0)).is_err());
+        assert_eq!(sides_on_line(&sheet, &at(0.0)).unwrap(), vec![3]);
+        assert!(sides_on_line(&sheet, &at(5.0)).unwrap().is_empty());
+        assert!(sides_on_line(&sheet[..2], &at(0.0)).is_err());
         assert_eq!(
             move_edge_onto_line(&sheet, 3, &at(5.0)).unwrap(),
             EdgeMove::Folds { side: 2 }

@@ -3,7 +3,7 @@
 //! [`drafted_thickness_gradient`], [`drafted_contact_offset`], [`inset`], [`facing_cylinders`],
 //! [`material_toward_axis`], [`round_directions`], [`wall_steps`], [`axial_range_in`]), the joints
 //! between the sheets made from them ([`planes_meeting`], [`planes_angle`], [`joint_lines`],
-//! [`sides_along`], [`side_on_line`], [`move_edge_onto_line`], [`plane_meets_cylinder`], [`ellipse_in_frame`], [`along_axis_to_plane`],
+//! [`sides_along`], [`sides_on_line`], [`move_edge_onto_line`], [`plane_meets_cylinder`], [`ellipse_in_frame`], [`along_axis_to_plane`],
 //! [`onto_cylinder`], [`join_on_circles`]) and the
 //! sheets' own checks and frames ([`wall_holds`], [`eroded`], [`corners_area`], [`onto_plane`],
 //! [`in_frame`], [`from_frame`]).
@@ -610,18 +610,17 @@ pub fn move_edge_onto_line(polygon: &[[f64; 3]], edge: usize, line: &Line) -> Re
     }
 }
 
-/// Whether side `edge` of `polygon` already lies on `line`, both its ends within the kernel's zone
-/// tolerance.
+/// The sides of `polygon` (each by its first corner's index, in order) that already lie on
+/// `line`, within the kernel's zone tolerance.
 ///
 /// # Errors
-/// [`MidRefused`]: a polygon or line the kernel refuses, or an edge past the corners; always in
-/// the stub build.
-pub fn side_on_line(polygon: &[[f64; 3]], edge: usize, line: &Line) -> Result<bool> {
+/// [`MidRefused`]: a polygon or line the kernel refuses; always in the stub build.
+pub fn sides_on_line(polygon: &[[f64; 3]], line: &Line) -> Result<Vec<usize>> {
     match which(OpKind::Query) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => mj::side_on_line(polygon, edge, &mj::Line { point: line.point, direction: line.direction }).map_err(refused),
+        Which::Solidcore => mj::sides_on_line(polygon, &mj::Line { point: line.point, direction: line.direction }).map_err(refused),
         #[cfg(not(feature = "solidcore"))]
-        Which::Stub => no_kernel("side_on_line"),
+        Which::Stub => no_kernel("sides_on_line"),
     }
 }
 
@@ -885,8 +884,8 @@ mod tests {
         let got = sides_along(&sheet, &Along::Segment([[-1.0, 0.0, 0.0], [5.0, 0.0, 0.0]]), 1e-9);
         assert_eq!(got, Ok(vec![0]));
         let at = |x: f64| Line { point: [x, 0.0, 0.0], direction: Y };
-        assert_eq!(side_on_line(&sheet, 3, &at(0.0)), Ok(true));
-        assert_eq!(side_on_line(&sheet, 3, &at(5.0)), Ok(false));
+        assert_eq!(sides_on_line(&sheet, &at(0.0)), Ok(vec![3]));
+        assert_eq!(sides_on_line(&sheet, &at(5.0)), Ok(vec![]));
         assert_eq!(move_edge_onto_line(&sheet, 3, &at(5.0)), Ok(EdgeMove::Folds { side: 2 }));
         // Trimmed to x = 1: the left side's corners slide along the top and bottom to it.
         let Ok(EdgeMove::Moved(trimmed)) = move_edge_onto_line(&sheet, 3, &at(1.0)) else { panic!("not moved") };
@@ -919,7 +918,7 @@ mod tests {
         assert!(said(planes_meeting(&p, &p).map(drop)));
         assert!(said(move_edge_onto_line(&[X, Y, Z], 0, &Line { point: X, direction: Z }).map(drop)));
         assert!(said(sides_along(&[X, Y, Z], &Along::Segment([X, Y]), 1e-6).map(drop)));
-        assert!(said(side_on_line(&[X, Y, Z], 0, &Line { point: X, direction: Z }).map(drop)));
+        assert!(said(sides_on_line(&[X, Y, Z], &Line { point: X, direction: Z }).map(drop)));
         assert!(said(plane_meets_cylinder(&p, X, Z, 1.0).map(drop)));
         assert!(said(ellipse_in_frame(&f, &Ellipse { centre: X, major: X, minor: Y }).map(drop)));
         assert!(said(along_axis_to_plane(&p, X, Z).map(drop)));
