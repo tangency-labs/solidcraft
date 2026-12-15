@@ -39,6 +39,7 @@ use std::collections::{BTreeMap, BinaryHeap};
 
 use crate::curve::curve::CurveKind;
 use crate::error::query::QueryFailure;
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::certified::{gamma, Verdict};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
@@ -57,6 +58,8 @@ use crate::surface::implicit::AnalyticSupport;
 use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p2::is_manifold_solid;
+use crate::topology::brep::p3::brep_copy;
+use crate::topology::brep::p5::transform;
 use crate::topology::face::p2::faceuses;
 use crate::topology::{edge, edgeuse::p1 as eu1, loopuse, Brep, FaceId, ShellId};
 use crate::{EntityRef, Result, SolidError};
@@ -813,7 +816,7 @@ fn penetration_decided(lower: f64, upper: f64, tol: f64) -> bool {
 /// # Errors
 ///
 /// Invalid tolerance, an operand that is not a closed manifold solid, cancellation or failure to prepare the faces.
-pub fn penetration(k: &Kernel, a: &mut Brep, b: &mut Brep, tol: f64) -> Result<(f64, f64)> {
+pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64, f64)> {
     const OP: &str = "query::contact::penetration";
     if !(tol.is_finite() && tol > 0.0) {
         return Err(SolidError::invalid_input(
@@ -828,11 +831,20 @@ pub fn penetration(k: &Kernel, a: &mut Brep, b: &mut Brep, tol: f64) -> Result<(
             "penetration requires closed manifold solids",
         ));
     }
+    // Evaluate the faces on private copies about the common box centre, so
+    // rounding in the distance proof follows the size of the parts.
+    let centre = common_origin(k, a, b)?;
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let mut placement = Axis2Placement::IDENTITY;
+    placement.translate(origin - centre);
+    let mut a = brep_copy(k, a)?;
+    let mut b = brep_copy(k, b)?;
+    transform(k, &mut a, &placement, None, true)?;
+    transform(k, &mut b, &placement, None, true)?;
     let _exact = NetScope::exact(k);
-    let origin = common_origin(k, a, b)?;
-    let pa = Prepared::new(k, a, origin)?;
-    let pb = Prepared::new(k, b, origin)?;
-    let normals = planar_face_normals(a, b)?;
+    let pa = Prepared::new(k, &a, origin)?;
+    let pb = Prepared::new(k, &b, origin)?;
+    let normals = planar_face_normals(&a, &b)?;
     // Both bodies enclose each penetrating point. Along a common normal,
     // the thinner overlap of their supporting slabs limits either directed depth.
     for &normal in &normals {
@@ -848,8 +860,8 @@ pub fn penetration(k: &Kernel, a: &mut Brep, b: &mut Brep, tol: f64) -> Result<(
             return Ok((0.0, overlap));
         }
     }
-    let a_depth = directed_penetration(k, a, &pa, b, &pb, &normals, tol, 0.0)?;
-    let b_depth = directed_penetration(k, b, &pb, a, &pa, &normals, tol, a_depth.0)?;
+    let a_depth = directed_penetration(k, &mut a, &pa, &mut b, &pb, &normals, tol, 0.0)?;
+    let b_depth = directed_penetration(k, &mut b, &pb, &mut a, &pa, &normals, tol, a_depth.0)?;
     Ok((b_depth.0, a_depth.1.max(b_depth.1)))
 }
 

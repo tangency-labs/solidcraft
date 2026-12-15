@@ -215,7 +215,7 @@ fn cube_penetration_stays_in_its_bracket_after_turning() {
                 assert_eq!(body.vertex_list().len(), 8);
                 assert_eq!(body.shells().len(), 1);
             }
-            let (lower, upper) = penetration(&k, &mut a, &mut b, TOL).unwrap();
+            let (lower, upper) = penetration(&mut k, &a, &b, TOL).unwrap();
             assert!(
                 lower <= exact && exact <= upper,
                 "{angle} rad, {x} mm: [{lower}, {upper}]"
