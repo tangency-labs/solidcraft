@@ -2028,6 +2028,42 @@ fn path_pattern_editor(params: serde_json::Value) -> crate::scenario::Harness {
     h
 }
 
+/// #32876: the window has a Distance Type choice. Extent sends the length as `distance`, the
+/// way from the first copy to the last; Spacing sends it as `spacing` again.
+#[test]
+fn path_pattern_window_switches_between_spacing_and_extent() {
+    let mut h = path_pattern_editor(json!({"bodies":["Pin"],"spacing":"pitch"}));
+    let id = h.app.session.doc.find_feature("Copies").unwrap().id;
+    h.app.edit_feature(id);
+    h.frames(4);
+    let sent = |h: &crate::scenario::Harness| crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"].clone();
+    assert_eq!(sent(&h)["spacing"], "pitch");
+    assert!(sent(&h).get("distance").is_none());
+    h.step(&json!({"widget":"Extent"})).unwrap();
+    h.frames(3);
+    assert_eq!(sent(&h)["distance"], "pitch", "{}", sent(&h));
+    assert!(sent(&h).get("spacing").is_none(), "{}", sent(&h));
+    h.step(&json!({"widget":"Spacing"})).unwrap();
+    h.frames(3);
+    assert_eq!(sent(&h)["spacing"], "pitch");
+    assert!(sent(&h).get("distance").is_none());
+    // Extent, then OK: three copies over 10 mm, the last 10 mm from the first.
+    h.step(&json!({"widget":"Extent"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let saved = h.app.session.doc.find_feature("Copies").unwrap();
+    assert!(
+        matches!(
+            &saved.kind,
+            solidcraft_engine::doc::FeatureKind::Pattern { pattern: solidcraft_engine::doc::PatternKind::Path { extent: true, .. }, .. }
+        ),
+        "{:?}",
+        saved.kind
+    );
+}
+
 #[test]
 fn path_pattern_editor_restores_sources_path_expressions_and_options() {
     for as_features in [false, true] {

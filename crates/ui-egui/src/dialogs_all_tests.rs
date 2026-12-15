@@ -1121,6 +1121,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
     Some(match label {
         "Type" if matches!(command, "sheet.flange" | "sheet.hem" | "solid.revolve" | "solid.emboss" | "solid.scale") => return None,
         "Direction" | "pattern.start_point" => return None, // segmented buttons, labelled by each choice
+        "ui.pattern_distance_type" if command == "solid.pattern.path" => return None, // Spacing | Extent
         "Target" if command == "mesh.reduce" => return None, // segmented target modes
         "ui.fair_strength" | "ui.fair_iterations" => return None,
         "Size" if matches!(command, "solid.cylinder" | "solid.sphere") => return None, // Diameter | Radius
@@ -2047,7 +2048,11 @@ fn align_components_mode_switches_and_aligns_only_selected_instance() {
     assert!((b2.min.x - 10.0).abs() < 1e-5 && (b2.max.x - 70.0).abs() < 1e-5, "{b2:?}");
 }
 form_case!(remove, "solid.remove", []);
-form_case!(path_pattern, "solid.pattern.path", ["Type", "Object Type", "Quantity", "Spacing", "pattern.start_point", "Orientation"]);
+form_case!(
+    path_pattern,
+    "solid.pattern.path",
+    ["Type", "Object Type", "Quantity", "ui.pattern_distance_type", "Spacing", "pattern.start_point", "Orientation"]
+);
 form_case!(pipe, "solid.pipe", ["Diameter", "Type", "Wall", "Operation"]);
 
 #[test]
