@@ -3877,6 +3877,71 @@ fn self_referencing_construction_planes_are_errors() {
     assert!(m.results.iter().any(|r| r.error.is_some()), "a cyclic perpendicular plane must report an error: {:?}", m.results);
 }
 
+/// #18489: an at-angle plane that turns about its base's own y axis saves `"about": "y"` and
+/// opens with it; one saved without it reads none and writes none.
+#[test]
+fn an_at_angle_plane_about_its_base_axis_round_trips() {
+    let layer = |about| PlaneRef::AtAngle {
+        base: Box::new(PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "20 mm".into() }),
+        axis_origin: crate::point_expr(Vec3::new(0.0, 0.0, 20.0)),
+        axis_dir: Vec3::Y,
+        angle: "-10 deg".into(),
+        line: None,
+        direction_only: true,
+        pivot: None,
+        through_axis: false,
+        about,
+    };
+    let saved = serde_json::to_value(layer(Some(InPlaneAxis::Y))).unwrap();
+    assert_eq!(saved["about"], "y");
+    assert_eq!(serde_json::from_value::<PlaneRef>(saved).unwrap(), layer(Some(InPlaneAxis::Y)));
+    let old = serde_json::to_value(layer(None)).unwrap();
+    assert!(old.get("about").is_none(), "{old}");
+    assert_eq!(serde_json::from_value::<PlaneRef>(old).unwrap(), layer(None));
+    let mut doc = Document::new("about");
+    doc.add_feature(FeatureKind::ConstructionPlane { plane: layer(Some(InPlaneAxis::X)) }, Some("P")).unwrap();
+    let json = doc.to_json();
+    assert_eq!(Document::from_json(&json).unwrap().to_json(), json);
+}
+
+/// #18489: `tilted` turns a plane about its own x axis and then about its y axis as it is after
+/// that, through the pivot; the resolver's two `about` layers give the same plane.
+#[test]
+fn tilted_turns_about_its_own_x_then_its_own_y() {
+    use cad_geom::det::DetMath;
+    use solidcraft_geom::PlaneGeom;
+    let base = Plane::new(Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+    let pivot = Vec3::new(1.0, 7.0, 4.0);
+    let t = crate::tilted(&base, 30_f64.to_radians(), -50_f64.to_radians(), pivot).unwrap();
+    assert!(t.normal().dot(pivot - t.origin).abs() < 1e-12, "the pivot stays on the plane: {t:?}");
+    let (c, s) = (30_f64.to_radians().det_cos(), 30_f64.to_radians().det_sin());
+    // About x (+Y) by 30: the normal +X turns to (c, 0, -s); y (+Z) to (s, 0, c).
+    let y = Vec3::new(s, 0.0, c);
+    assert!(t.y.dist(y) < 1e-12, "{t:?}");
+    let (c5, s5) = ((-50_f64).to_radians().det_cos(), (-50_f64).to_radians().det_sin());
+    let n = Vec3::new(c, 0.0, -s) * c5 + y.cross(Vec3::new(c, 0.0, -s)) * s5;
+    assert!(t.normal().dist(n) < 1e-12, "{t:?}");
+    let layer = |base: PlaneRef, about, angle: &str| PlaneRef::AtAngle {
+        base: Box::new(base),
+        axis_origin: crate::point_expr(Vec3::ZERO),
+        axis_dir: Vec3::Z,
+        angle: angle.into(),
+        line: None,
+        direction_only: true,
+        pivot: Some(Box::new(construct::GeoRef::Point { p: pivot })),
+        through_axis: false,
+        about: Some(about),
+    };
+    let both = layer(layer(PlaneRef::Custom { plane: base }, InPlaneAxis::X, "30 deg"), InPlaneAxis::Y, "-50 deg");
+    let doc = Document::new("tilted");
+    let st = ModelState::default();
+    let resolved = doc.resolve_plane_in(&Default::default(), &both, 0, 0, Some(&st)).unwrap();
+    assert!(
+        resolved.normal().dist(t.normal()) < 1e-12 && resolved.x.dist(t.x) < 1e-12 && resolved.origin.dist(t.origin) < 1e-9,
+        "{resolved:?} vs {t:?}"
+    );
+}
+
 /// #18260: a midplane between two planes that are parallel to a world plane takes that world
 /// plane's frame: half way between them, with its origin on the world axis and not at the point
 /// the planes were picked, so a sketch keeps its world place when it is redefined onto it.
@@ -4043,6 +4108,7 @@ fn a_plane_square_to_a_sketch_plane_round_trips() {
         direction_only: false,
         pivot: None,
         through_axis: false,
+        about: None,
     };
     let built = PlaneRef::from_one_line(
         construct::GeoRef::SketchPlane { sketch: 7 },
@@ -4062,6 +4128,7 @@ fn a_plane_square_to_a_sketch_plane_round_trips() {
         direction_only,
         pivot: None,
         through_axis: false,
+        about: None,
     };
     assert_eq!(turned(PlaneRef::Origin { name: "XY".into() }, false).one_line(), None, "turned from a picked plane");
     assert_eq!(turned((**base).clone(), true).one_line(), None, "the line's direction only");

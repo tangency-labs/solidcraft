@@ -489,6 +489,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "base: XY|XZ|YZ|construction plane name or id, a planar face {face: [x,y,z], body?, index?, path?} (the plane's origin at the face's middle), or a sketch {sketch: id or name} (its plane, the origin at the middle of its geometry); ",
             "offset: expr, or through: a point ref (vertex, sketch point, construction point) the plane goes through, parallel to base; ",
             "centred?: bool (a face base: false keeps the origin where the world origin falls on the face, as older Offset Planes have it); ",
+            "tilt_x?: angle expr, turns the plane about its own x axis through its origin or the through point; tilt_y?: angle expr, then about its own y axis; ",
             "name?",
         )),
     CommandSpec::new("construct.plane.at_angle", "Plane at Angle", crate::checked!("construct.plane.at_angle", plane_angle)).begins_edit()
@@ -6592,6 +6593,15 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
             d
         }
     };
+    let tilt = |key: &str| -> Result<Option<solidcraft_doc::Expr>> {
+        if p.get(key).is_none_or(Value::is_null) {
+            return Ok(None);
+        }
+        let a = req_expr(cmd, p, key)?;
+        check_expr(s, &a, Kind::Angle, cmd, key)?;
+        Ok(Some(a))
+    };
+    let (tilt_x, tilt_y) = (tilt("tilt_x")?, tilt("tilt_y")?);
     let offset = move |base: PlaneRef| match through {
         Some(point) => PlaneRef::ThroughPoint { base: Box::new(base), point: Box::new(point) },
         None => PlaneRef::Offset { base: Box::new(base), distance },
@@ -6603,7 +6613,7 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let sketch = sketch_id(s, Some(sketch), cmd, "base.sketch")?;
         let base = PlaneRef::Sketch { sketch: solidcraft_doc::SketchId(sketch) };
-        return add_feature(s, p, FeatureKind::ConstructionPlane { plane: offset(base) });
+        return add_tilted(s, p, offset(base), tilt_x, tilt_y, cmd);
     }
     // A planar body face: attached exactly, as a sketch on that face is, so the plane follows it,
     // with its origin at the face's middle. `centred: false` keeps it where the world origin
@@ -6625,10 +6635,68 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
                 **point = local;
             }
         }
+        let plane = tilted_layers(s, plane, tilt_x, tilt_y, cmd)?;
         return add_feature_in(s, p, FeatureKind::ConstructionPlane { plane }, false);
     }
     let base = plane_param(s, p.get("base"), cmd)?;
-    add_feature(s, p, FeatureKind::ConstructionPlane { plane: offset(base) })
+    add_tilted(s, p, offset(base), tilt_x, tilt_y, cmd)
+}
+
+/// A world-frame `plane` as an Offset Plane feature in the active component, with its tilts.
+fn add_tilted(
+    s: &mut Session,
+    p: &Value,
+    plane: solidcraft_doc::PlaneRef,
+    tilt_x: Option<solidcraft_doc::Expr>,
+    tilt_y: Option<solidcraft_doc::Expr>,
+    cmd: &str,
+) -> Result<Value> {
+    if tilt_x.is_none() && tilt_y.is_none() {
+        return add_feature(s, p, FeatureKind::ConstructionPlane { plane });
+    }
+    let mut kind = FeatureKind::ConstructionPlane { plane };
+    super::component::to_active_frame(s, &mut kind);
+    let FeatureKind::ConstructionPlane { plane } = kind else { return Err(bad(cmd, "the plane changed kind")) };
+    let plane = tilted_layers(s, plane, tilt_x, tilt_y, cmd)?;
+    add_feature_in(s, p, FeatureKind::ConstructionPlane { plane }, false)
+}
+
+/// `plane` (in the active component's frame) with Offset Plane's tilts (#18489) as one at-angle
+/// layer each: about the plane's own x axis, then its own y axis, through its origin or the point
+/// it goes through. Each layer saves the axis as it is now as well, for builds that can't read
+/// `about`. No tilt, no layer: the plane saves what it saved before.
+fn tilted_layers(
+    s: &Session,
+    plane: solidcraft_doc::PlaneRef,
+    tilt_x: Option<solidcraft_doc::Expr>,
+    tilt_y: Option<solidcraft_doc::Expr>,
+    cmd: &str,
+) -> Result<solidcraft_doc::PlaneRef> {
+    use solidcraft_doc::{InPlaneAxis, PlaneRef};
+    if tilt_x.is_none() && tilt_y.is_none() {
+        return Ok(plane);
+    }
+    let (vals, _) = s.doc.param_values();
+    let now = s.doc.resolve_plane_in(&vals, &plane, 0, s.active_component, Some(&s.model.state())).map_err(|e| bad(cmd, e.to_string()))?;
+    let pivot = match &plane {
+        PlaneRef::ThroughPoint { point, .. } => Some(point.clone()),
+        _ => None,
+    };
+    // Tilt Y turns about the plane's y as Tilt X left it.
+    let tx = tilt_x.as_ref().map(|e| solidcraft_doc::Document::eval_in(&vals, e, Kind::Angle)).transpose().map_err(|e| bad(cmd, e.to_string()))?;
+    let y_after_x = solidcraft_doc::tilted(&now, tx.unwrap_or(0.0), 0.0, now.origin).ok_or_else(|| bad(cmd, "the tilted plane is degenerate"))?.y;
+    let layers = [tilt_x.map(|a| (InPlaneAxis::X, now.x, a)), tilt_y.map(|a| (InPlaneAxis::Y, y_after_x, a))];
+    Ok(layers.into_iter().flatten().fold(plane, |base, (about, axis_dir, angle)| PlaneRef::AtAngle {
+        base: Box::new(base),
+        axis_origin: solidcraft_doc::point_expr(now.origin),
+        axis_dir,
+        angle,
+        line: None,
+        direction_only: true,
+        pivot: pivot.clone(),
+        through_axis: false,
+        about: Some(about),
+    }))
 }
 
 fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
@@ -6681,6 +6749,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
         direction_only,
         pivot: pivot.clone(),
         through_axis,
+        about: None,
     };
     // No reference plane, with a body edge as the axis: a flat face that meets the edge, so the
     // plane goes through the edge and the angle is measured from that face (#20233).

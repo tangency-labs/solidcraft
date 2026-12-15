@@ -129,6 +129,11 @@ pub enum PlaneRef {
         /// turning the base about the line where it is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         through_axis: bool,
+        /// Turn about the base's own x or y axis, as the base is on each evaluation (Offset
+        /// Plane's tilts, #18489), with `direction_only`. `axis_dir` keeps that axis as it was
+        /// made, for builds that can't read this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        about: Option<InPlaneAxis>,
     },
     /// A construction plane feature (by id).
     Construction {
@@ -216,6 +221,37 @@ pub enum PlaneRef {
     /// origin at the middle of the sketch's geometry: the centre of the box round its curves in
     /// its own axes, or the sketch's own origin when it has none. Offset Plane from a sketch.
     Sketch { sketch: crate::SketchId },
+}
+
+/// One of a plane's own in-plane axes: its x or its y.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InPlaneAxis {
+    X,
+    Y,
+}
+
+impl InPlaneAxis {
+    /// The axis's direction on `p`.
+    pub fn of(self, p: &Plane) -> Vec3 {
+        match self {
+            InPlaneAxis::X => p.x,
+            InPlaneAxis::Y => p.y,
+        }
+    }
+}
+
+/// `base` turned by `angle` (radians, right hand) about the line through `origin` along the unit
+/// `d`, as an at-angle plane turns it.
+pub fn turned(base: &Plane, origin: Vec3, d: Vec3, angle: f64) -> Option<Plane> {
+    solidcraft_kernel::datum::plane_at_angle(base, (origin, d), angle).ok()
+}
+
+/// `base` tilted as Offset Plane tilts it (#18489): by `tilt_x` about its own x axis, then by
+/// `tilt_y` about its y axis as it is after that, both through `pivot`, a point on `base`.
+pub fn tilted(base: &Plane, tilt_x: f64, tilt_y: f64, pivot: Vec3) -> Option<Plane> {
+    let once = turned(base, pivot, base.x, tilt_x)?;
+    turned(&once, pivot, once.y, tilt_y)
 }
 
 /// Complete source curves of an outer boundary and each of its holes. Unlike a
@@ -9429,15 +9465,15 @@ impl Document {
                 let b = self.resolve_plane_in(vals, base, depth + 1, component, st)?;
                 Ok(b.offset(length(distance)?))
             }
-            PlaneRef::AtAngle { base, axis_origin, axis_dir, angle, line, direction_only, pivot, through_axis } => {
+            PlaneRef::AtAngle { base, axis_origin, axis_dir, angle, line, direction_only, pivot, through_axis, about } => {
                 let b = self.resolve_plane_in(vals, base, depth + 1, component, st)?;
                 let a = Self::eval_in(vals, angle, Kind::Angle)?;
                 let (axis_origin, axis_dir) = match line {
-                    Some(g) => {
+                    Some(g) if about.is_none() => {
                         let st = st.ok_or_else(|| DocError::Invalid("this plane is built from the model: evaluate first".into()))?;
                         crate::construct::model_axis_in(Some(self), st, g, component)?
                     }
-                    None => {
+                    _ => {
                         let [x, y, z] = axis_origin;
                         let o = Vec3::new(length(x)?, length(y)?, length(z)?);
                         // Up to and including 1e9 mm, the largest number a design file holds: an
@@ -9445,7 +9481,8 @@ impl Document {
                         if ![o.x, o.y, o.z].iter().all(|c| c.is_finite() && c.abs() <= 1e9) {
                             return Err(DocError::Invalid("the plane's axis origin is out of range".into()));
                         }
-                        (o, *axis_dir)
+                        // A tilt turns about the base's own axis as the base is now (#18489).
+                        (o, about.map_or(*axis_dir, |about| about.of(&b)))
                     }
                 };
                 let (axis_origin, d) = if *direction_only {

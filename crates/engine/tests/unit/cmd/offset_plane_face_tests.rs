@@ -100,6 +100,38 @@ fn offset_plane_from_a_planar_face_follows_the_face() {
     assert!((plane(&reopened, "Side").origin.x - 53.0).abs() < 1e-9);
 }
 
+/// #18489: an offset plane on a planar face tilts about the face plane's own axes (the axes the
+/// untilted offset plane has), through its origin, and follows the face when the box changes.
+#[test]
+fn offset_plane_from_a_planar_face_tilts_about_the_face_plane_axes() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "name": "Base"}));
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [5, 5, 20]}, "offset": 5, "name": "Flat"}));
+    run(
+        &mut s,
+        "construct.plane.offset",
+        json!({"base": {"face": [5, 5, 20]}, "offset": 5, "tilt_x": "30 deg", "tilt_y": "-15 deg", "name": "Tilted"}),
+    );
+    let turn = |v: Vec3, d: Vec3, deg: f64| {
+        let (c, s) = (deg.to_radians().det_cos(), deg.to_radians().det_sin());
+        v * c + d.cross(v) * s + d * (d.dot(v) * (1.0 - c))
+    };
+    let check = |s: &Session, z: f64| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let (flat, tilted) = (plane(s, "Flat"), plane(s, "Tilted"));
+        assert!((flat.origin.z - z).abs() < 1e-9, "{flat:?}");
+        // About the flat plane's x by 30, then about the turned y by -15, through its origin.
+        let y = turn(flat.y, flat.x, 30.0);
+        let n = turn(turn(flat.normal(), flat.x, 30.0), y, -15.0);
+        assert!(tilted.normal().dist(n) < 1e-9 && tilted.origin.dist(flat.origin) < 1e-9, "{flat:?} {tilted:?}");
+    };
+    check(&s, 25.0);
+    run(&mut s, "timeline.edit", json!({"feature": "Base", "set": {"height": "30"}}));
+    check(&s, 35.0);
+    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    check(&reopened, 35.0);
+}
+
 #[test]
 fn offset_plane_rejects_bad_face_picks_without_panicking() {
     let mut s = crate::session();
@@ -361,6 +393,43 @@ fn plane_at_angle_rejects_bad_face_picks_without_panicking() {
 
 fn near(a: Vec3, b: Vec3) -> bool {
     (a - b).len() < 1e-6
+}
+
+/// #18489: Offset Plane from a sketch tilts as from a plane: about its own x by Tilt X, then
+/// about its own y as Tilt X left it, both through its origin, which is the middle of the sketch's
+/// geometry (here (120, 110), well off the world origin). R_x(30) R_y(20) taken on Z and X gives
+/// the closed form. The tilts follow the sketch: a wider sketch moves the origin, not the normal.
+#[test]
+fn offset_plane_from_a_sketch_tilts_about_its_own_axes_through_the_sketchs_middle() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 100], "p1": [140, 120]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.plane.offset", json!({"base": {"sketch": sketch}, "offset": 5, "tilt_x": "30 deg", "tilt_y": "20 deg", "name": "Tilted"}));
+    let (c20, s20, c30, s30) =
+        (20_f64.to_radians().det_cos(), 20_f64.to_radians().det_sin(), 30_f64.to_radians().det_cos(), 30_f64.to_radians().det_sin());
+    let (normal, x) = (Vec3::new(s20, -c20 * s30, c20 * c30), Vec3::new(c20, s20 * s30, -s20 * c30));
+    let tilted = plane(&s, "Tilted");
+    assert!(near(tilted.normal(), normal) && near(tilted.x, x), "{tilted:?}");
+    assert!(near(tilted.origin, Vec3::new(120.0, 110.0, 5.0)), "turns through the sketch's middle: {tilted:?}");
+    // Two layers, about x then about y, on the offset of the sketch.
+    let FeatureKind::ConstructionPlane { plane: PlaneRef::AtAngle { base, about: Some(solidcraft_doc::InPlaneAxis::Y), .. } } =
+        &s.doc.find_feature("Tilted").unwrap().kind
+    else {
+        panic!("tilted offset plane")
+    };
+    let PlaneRef::AtAngle { base, about: Some(solidcraft_doc::InPlaneAxis::X), .. } = base.as_ref() else { panic!("{base:?}") };
+    assert!(matches!(base.as_ref(), PlaneRef::Offset { base, .. } if matches!(base.as_ref(), PlaneRef::Sketch { .. })), "{base:?}");
+
+    // A line out to x = 200 moves the sketch's middle to x = 150: the plane goes with it, tilted the same.
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.line", json!({"points": [[140, 110], [200, 110]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let moved = plane(&s, "Tilted");
+    assert!(near(moved.origin, Vec3::new(150.0, 110.0, 5.0)) && near(moved.normal(), normal) && near(moved.x, x), "{moved:?}");
+    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    let again = plane(&reopened, "Tilted");
+    assert!(near(again.origin, moved.origin) && near(again.normal(), normal), "{again:?}");
 }
 
 /// Offset Plane from a sketch: parallel to the sketch's plane, with the sketch's axes and its

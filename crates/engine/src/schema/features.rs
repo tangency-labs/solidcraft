@@ -1168,6 +1168,14 @@ pub struct OffsetPlaneParams {
     /// toroidal face. `null` counts as not given.
     #[serde(default)]
     pub through: Option<GeoRefParam>,
+    /// Turn the plane about its own x axis by this angle, through its origin (or the `through`
+    /// point). `null` counts as not given.
+    #[serde(default)]
+    pub tilt_x: Option<AngleExpr>,
+    /// Then turn it about its own y axis, as it is after `tilt_x`, by this angle. `null` counts as
+    /// not given.
+    #[serde(default)]
+    pub tilt_y: Option<AngleExpr>,
     /// With a planar face as `base`: true (the default) puts the plane's origin at the face's
     /// middle, which it follows as the face changes; false keeps it where the world origin falls
     /// on the face, as Offset Planes made before had it, so an edit leaves such a plane where it
