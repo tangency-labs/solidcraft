@@ -251,7 +251,7 @@ pub fn run(
         Err(_) => (release.clone(), true),
     };
     if !super::approved(&release, net.cap.as_ref()) {
-        return Err(solidcraft_ui_text::tr!("update.exceeds_approval").to_string());
+        return Err(tr!("update.exceeds_approval").to_string());
     }
     *progress.selected.lock().unwrap_or_else(|e| e.into_inner()) = Some((release.clone(), fallback));
     if progress.cancel.load(Ordering::Relaxed) {
