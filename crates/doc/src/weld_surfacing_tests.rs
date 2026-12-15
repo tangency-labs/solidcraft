@@ -254,3 +254,15 @@ fn a_region_within_the_tolerance_of_the_face_s_edges_lays_the_whole_face() {
     close(volume(&s.layers[0]), 38.0 * 23.0 * 3.0, 1e-9, "a region 1 inside is built as drawn");
     assert!(s.notices.is_empty(), "{:?}", s.notices);
 }
+
+/// A surfacing weld is built again from its picks at every open and saves nothing to tell how a
+/// pick was read, so one beside an edge of a long face keeps the face 0.64 took: the wall across
+/// the edge, not the plate's top the point lies on.
+#[test]
+fn a_pick_beside_an_edge_of_a_long_face_keeps_the_face_a_saved_weld_took() {
+    let plate = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 1.0)).unwrap();
+    let s = surfacing(&plate, &[[50.0, 1.0, 1.0]], None, &style(3.0, 1, LayerEdges::Square), &WeldSettings::default(), Level::C).unwrap();
+    close(volume(&s.layers[0]), 100.0 * 1.0 * 3.0, 1e-9, "on the wall");
+    let bb = s.layers[0].exact_bounds().unwrap();
+    assert!((bb.min.y + 3.0).abs() < 1e-9 && bb.max.y.abs() < 1e-9, "away from the wall: {bb:?}");
+}
