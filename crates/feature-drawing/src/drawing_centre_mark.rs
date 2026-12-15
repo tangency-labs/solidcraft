@@ -100,11 +100,32 @@ impl<'a> GapCutter<'a> {
     /// Cut one stroke using only the obstacles that can reach it. Charge each candidate
     /// obstacle tested at a leaf against the sheet's budget.
     pub fn cut(&mut self, a: Vec2, b: Vec2) -> Result<Vec<(Seg2, f64)>, Invalid> {
+        let near = self.nearby(paper_bounds([a, b]))?;
+        gaps(a, b, near.as_ref().unwrap_or(self.obstacles), self.margin)
+    }
+
+    /// Cut one arc (`sweep` radians from `start` on the circle of `radius` about `centre`) as
+    /// [`Self::cut`] cuts a straight stroke, returning arc pieces and their distances along it.
+    pub fn cut_arc(&mut self, centre: Vec2, radius: f64, start: f64, sweep: f64) -> Result<Vec<(Seg2, f64)>, Invalid> {
+        if !centre.is_finite() || !radius.is_finite() || radius <= 0.0 {
+            return Err(INVALID_GAP);
+        }
+        let reach = Vec2::new(radius, radius);
+        let near = self.nearby(paper_bounds([centre - reach, centre + reach]))?;
+        let near = near.as_ref().unwrap_or(self.obstacles);
+        let lines = near.lines.iter().map(|(p, q)| ([p.x, p.y], [q.x, q.y])).collect::<Vec<_>>();
+        let boxes = near.boxes.iter().map(|c| c.map(|p| [p.x, p.y])).collect::<Vec<_>>();
+        crate::ops::paper_gaps::cut_arc([centre.x, centre.y], radius, start, sweep, &lines, &boxes, self.margin)
+            .map(|pieces| pieces.into_iter().map(|p| (Seg2::Arc { center: centre, radius, start: p.start, sweep: p.sweep }, p.distance)).collect())
+            .map_err(|_| INVALID_GAP)
+    }
+
+    /// The obstacles whose bounds meet `stroke`, or `None` when the sheet has none to index.
+    fn nearby(&mut self, stroke: Aabb3) -> Result<Option<GapObstacles>, Invalid> {
         let (tree, bounds) = self.index.as_ref().map_err(Clone::clone)?;
         if bounds.is_empty() {
-            return gaps(a, b, self.obstacles, self.margin);
+            return Ok(None);
         }
-        let stroke = paper_bounds([a, b]);
         let remaining = Cell::new(Some(self.remaining));
         let spend = || {
             let left = remaining.get().and_then(|left| left.checked_sub(1));
@@ -134,7 +155,7 @@ impl<'a> GapCutter<'a> {
                 obstacles.boxes.push(corners);
             }
         }
-        gaps(a, b, &obstacles, self.margin)
+        Ok(Some(obstacles))
     }
 }
 

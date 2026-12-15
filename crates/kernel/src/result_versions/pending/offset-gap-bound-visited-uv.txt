@@ -1,0 +1,1 @@
+offset: a curve's gap to a cone face is bounded over the UV box it visits, so a trim raise can be lowered further and a gap's chord on a cone face can be kept straight (#25720)

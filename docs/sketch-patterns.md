@@ -40,6 +40,17 @@ them to its **Entities** input. Each tool previews the result before **OK**;
   Without Center, a positive angle proceeds counterclockwise from the original;
   Flip reverses it.
 
+A rectangular pattern keeps a spacing dimension for each direction set by
+**Quantity and Spacing** with more than one instance along it; `sketch.pattern.rectangular`
+returns their ids as `dimensions`. Each holds the spacing, and its parameter carries the
+spacing's expression. Make one driven (`sketch.toggle_driven`) and other constraints set that
+spacing: a line between two instances made equal to another line, an instance's centre on a
+point, or another pattern's spacing. The dimension then shows the spacing they set. Each
+direction turns driven on its own. The pattern's window shows a driven spacing as its number, to
+6 decimal places of a millimetre, and sends it back with the other values. A spacing within
+0.000001 mm of the driven one is taken as it; a different spacing is refused until its dimension
+drives again. Patterns made before this keep their own spacing until they are edited.
+
 Circular **Quantity** accepts a unitless parameter or expression, such as `HoleAmount`
 or `HoleAmount + 1`. The expression stays in the editor after applying and reopening;
 changing its parameters updates the copies. It must evaluate to a whole number from

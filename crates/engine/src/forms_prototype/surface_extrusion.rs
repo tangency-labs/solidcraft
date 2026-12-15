@@ -1,6 +1,6 @@
 //! Absolute evaluated-surface extrusion targets, qualified before one atomic edit.
 use super::*;
-use solidcraft_geom::subdivision::{hierarchy::Hierarchy, matching::evaluated_vertices};
+use solidcraft_feature_forms::{hierarchy::Hierarchy, matching::evaluated_vertices};
 use std::collections::BTreeMap;
 
 const TARGET_RESIDUAL: f64 = 1e-7;

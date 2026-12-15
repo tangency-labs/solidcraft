@@ -36,11 +36,15 @@
 //!   is cut at the leader's knots it crosses, and its feet's box at the faces' knot lines,
 //!   each part enclosed on its own pieces (exact there) and the hull taken: the
 //!   definition piecewise, whatever the net. A part whose feet cross a knot line takes
-//!   the direct enclosure, not the centred form. The net's piece only seeds the feet.
+//!   the direct enclosure, not the centred form. The net's piece only seeds the feet,
+//!   except where a part's feet's box crosses a face's knot line below `C^2` at order 2 or
+//!   more and is not proved there (T-4812, a support's tangent extension seam): that part
+//!   takes the face's piece at the net's piece's middle station, continued, the fork's
+//!   reading, on the station invariant (`on_the_held_pieces`).
 
 use super::certificate::{
-    crosses_a_knot, gn_enclose_over_using, is_foot_past_domain_end, knot_cuts, no_part_of_the_box,
-    partials_hull, EndContinuation, NurbsCurve, SpanAt,
+    crosses_a_knot, gn_enclose_on_held_pieces, gn_enclose_over_using, is_foot_past_domain_end,
+    knot_cuts, no_part_of_the_box, partials_hull, Enclosure, EndContinuation, NurbsCurve, SpanAt,
 };
 use super::definition::{t2_pow, tv_dot, T2Of, TvOf};
 use super::interval::{cmax, cmin, Ivl};
@@ -473,7 +477,8 @@ fn leader_parts(d: &GnDefFace<'_>, s: Ivl) -> Result<Vec<(Ivl, usize)>> {
 /// removed, refitted or edited is enclosed on its definition all the same (#2570); `(ku,
 /// kv)` names the net's piece whose middle station seeds the feet. Refused where the feet's
 /// box crosses a face's knot line below [`super::certificate::FEET_BOX_CONTINUITY`] for
-/// `lk >= 2` (for `lk <= 1` such a box is taken cell by cell,
+/// `lk >= 2` and the face's piece the net's piece holds does not prove it either
+/// (`on_the_held_pieces`; for `lk <= 1` such a box is taken cell by cell,
 /// [`super::certificate::gn_enclose_over`], and refused by name, `Unsupported`, only where a
 /// cell is not decided, two feet are apart or the box runs past the knots), or a box lies
 /// past a face's or the leader's knots.
@@ -589,13 +594,17 @@ fn partials_on(
         Err(e) if is_foot_past_domain_end(&e) => return Err(e),
         // the feet across a knot line below C^2, refused by name (cell by cell, #14284)
         Err(e @ SolidError::Unsupported { .. }) => return Err(e),
-        // the enclosure not proved over the feet's box (a narrower box may prove it)
-        Ok(None) => {
-            return Err(SolidError::blend(
-                OP,
-                BlendFailure::SectionNotProved(SectionProof::Enclosure),
-            ))
-        }
+        // the enclosure not proved over the feet's box (a narrower box may prove it); across a
+        // face's knot line below C^2, on the face's piece the net's piece holds (T-4812)
+        Ok(None) => match on_the_held_pieces(k, d, net, kk, &piece, &at, lk)? {
+            Some(e) => e,
+            None => {
+                return Err(SolidError::blend(
+                    OP,
+                    BlendFailure::SectionNotProved(SectionProof::Enclosure),
+                ))
+            }
+        },
         // any other failure of the enclosure, kept as the cause
         Err(e) => {
             return Err(
@@ -700,6 +709,65 @@ fn partials_on(
         }
     }
     Ok((out, crossed))
+}
+
+/// The feet of the definition's part `at` where [`partials_on`]'s enclosure is not proved
+/// and its first feet's box crosses a face's knot line below
+/// [`super::certificate::FEET_BOX_CONTINUITY`] (T-4812): each such face on the one
+/// polynomial piece that holds the feet at the net's piece `kk`'s middle station, continued
+/// over the box ([`super::certificate::gn_enclose_on_held_pieces`]). `None` for any other
+/// part: no such line, or the part's middle outside the net's piece.
+///
+/// Why every foot over the part lies in that piece. The net is built with a station
+/// wherever a foot crosses a knot line of a face it rolls on, and its knots are those
+/// stations (the station invariant [`super::certificate::span_at`] relies on for a net
+/// face), so between two of its knots the feet stay on one polynomial piece of each face:
+/// the one they are in at the piece's middle station, which lies strictly between two
+/// stations and so on no line. The part is that piece of the net, up to the box padding:
+/// its middle is inside the piece's range (to the stations' placement tolerance), so it
+/// reaches past a station by at most half its width, as the caller's feet's box does. Past
+/// a station the face's piece continued is what the net's piece continued is (the
+/// certificate's own reading of a net face past a knot of its box), and up to it the
+/// piece's polynomial is the face, so every foot is a root of the continued system;
+/// Krawczyk's operator proves that system's root unique in the box, so it encloses the
+/// feet, and their s-series is the one-sided one the net's piece takes. A root off the
+/// piece's closed span is not on the face and is refused. Without a knot line below
+/// `C^2` in the box, or at order 1 or less (the cell path), nothing changes.
+#[allow(clippy::too_many_arguments)]
+fn on_the_held_pieces(
+    k: &Kernel,
+    d: &GnDefFace<'_>,
+    net: &Nurbs,
+    kk: usize,
+    piece: &DefPiece,
+    at: &SpanAt,
+    lk: usize,
+) -> Result<Option<Enclosure>> {
+    let knots = if d.swapped { &net.v } else { &net.u };
+    let (Some(&k0), Some(&k1)) = (knots.get(kk), knots.get(kk + 1)) else {
+        return Ok(None);
+    };
+    let (e0, e1) = (d.a[0] + d.b[0] * k0, d.a[0] + d.b[0] * k1);
+    let (lo, hi) = (cmin(e0, e1), cmax(e0, e1));
+    let pad = 1.0e-12 * (1.0 + cmax(lo.abs(), hi.abs()));
+    let m = at.s.mid();
+    if !(m >= lo - pad && m <= hi + pad) {
+        return Ok(None);
+    }
+    let [x0, _, _] = piece.ax;
+    let [u0, v0, u1, v1] = x0;
+    let [n0, n1] = &d.sup_n;
+    gn_enclose_on_held_pieces(
+        k,
+        [n0, n1],
+        &d.leader,
+        at,
+        d.r,
+        d.side,
+        lk,
+        d.ends,
+        [[u0, v0], [u1, v1]],
+    )
 }
 
 /// `sm_DefinitionPartialsOverBox`: [`definition_partials_naive`] in the centred form where

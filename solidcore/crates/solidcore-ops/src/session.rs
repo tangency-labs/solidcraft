@@ -50,11 +50,12 @@ use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{CancelToken, Kernel, KernelOptions, UpstreamFixes};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
+use solidcore::topology::BrepEdit;
 use solidcore::EntityRef;
 use solidcore::{Brep, SolidError};
 
 use crate::body::Body;
-use crate::error::status;
+use crate::error::{is_no_answer, status};
 use crate::{Error, ErrorClass, FailureCode, Result};
 
 /// The kernels waiting between calls, the one given back last at the end.
@@ -176,6 +177,20 @@ pub fn set_thread_fixes<'a>(
     let fixes = named(on)?;
     THREAD_FIXES.with(|f| f.set(Some(fixes)));
     Ok(())
+}
+
+/// Runs `f` with this thread's calls on exactly the fixes `fixes` ([`set_thread_fixes`] for a
+/// scope), putting back the thread's own setting after it, also when `f` panics: for a thread
+/// that work inside a call starts, whose calls run with that call's fixes.
+pub(crate) fn with_thread_fixes<R>(fixes: UpstreamFixes, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<UpstreamFixes>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            THREAD_FIXES.with(|f| f.set(self.0));
+        }
+    }
+    let _restore = Restore(THREAD_FIXES.with(|f| f.replace(Some(fixes))));
+    f()
 }
 
 /// Runs `f` with this thread's calls on "Certify geometry" `on` (solidcore's
@@ -638,7 +653,7 @@ pub fn take_failure_detail() -> Option<String> {
 /// session runs gives one, a refusal its answer carries included; a cancellation is no failure
 /// and gives none. An argument an operation refuses before it starts a call is no call's
 /// failure and leaves none: an application that wants a code for it makes one
-/// ([`FailureCode::of_ops`]). Taken, as
+/// ([`Error::failure_code`]). Taken, as
 /// [`take_failure_detail`] is: the next call returns `None` until a call on this thread fails
 /// again, so an application takes it before a call (to drop an older one) and after the call
 /// fails.
@@ -879,7 +894,7 @@ fn run_with<T: Answer>(
         Ok(Ok(v)) => (Ok(v), true),
         Ok(Err(e)) => {
             DETAIL.with(|d| d.replace(Some(e.to_string())));
-            kernel_code = Some(FailureCode::of_kernel(call, &e));
+            kernel_code = Some(e.failure_code(call));
             (Err(status(e)), true)
         }
         Err(p) => (
@@ -908,7 +923,7 @@ fn run_with<T: Answer>(
                 operation,
                 class,
             },
-            _ => FailureCode::of_ops(call, &e),
+            _ => e.failure_code(call),
         });
         CODE.with(|c| c.set(Some(code)));
         (e.to_string(), code)
@@ -966,28 +981,22 @@ fn written(
 }
 
 /// A call the kernel answers with a status, any status but success standing for no answer: an
-/// error that is exactly a kernel status ([`SolidError::sm_status`]) is `None`. Every other
+/// operation failure that gave no answer on its input ([`is_no_answer`]) is `None`. Every other
 /// error (unported code, invalid input to an adapter, a missing record...) fails the call
-/// instead of hiding as a skipped entity. So does a status error whose cause chain
-/// ([`SolidError::cause`]) holds a solidcore-side failure ([`SolidError::is_port_failure`]) or a
+/// instead of hiding as a skipped entity. So does a failure whose cause chain
+/// ([`SolidError::cause`]) holds a solidcore-side failure ([`SolidError::is_port_failure`]), a
 /// cancellation, or a blend certificate that spent its work budget
 /// ([`SolidError::is_not_certified`]): a stage that failed because a call was unported, because
 /// the caller cancelled or because the work was given up, is no answer of the operation on its
 /// input.
 ///
 /// # Errors
-/// The kernel's error when it stands for no status, or when its cause chain holds a port
+/// The kernel's error when it is not an operation failure, or when its cause chain holds a port
 /// failure, a cancellation or a certificate past its budget.
 pub(crate) fn answer<T>(r: solidcore::Result<T>) -> solidcore::Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e)
-            if e.is_status_answer()
-                && !std::iter::successors(Some(&e), |e| e.cause())
-                    .any(SolidError::is_not_certified) =>
-        {
-            Ok(None)
-        }
+        Err(e) if is_no_answer(&e) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -1066,6 +1075,8 @@ pub(crate) fn with_body_proof<T: Answer>(
         let (brep, proof) = b.take_proof();
         let mut made = crate::body::Proof::default();
         let log_before = k.blend_face_log.clone();
+        // (#27064) a ring offset counts itself; an edit not kept made no ring
+        let rings_before = k.work_counters.cylinder_rings();
         let mut committed = false;
         let r = catch_unwind(AssertUnwindSafe(|| {
             brep.with_rollback(
@@ -1078,6 +1089,7 @@ pub(crate) fn with_body_proof<T: Answer>(
         }));
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
+            k.work_counters.set_cylinder_rings(rings_before);
         } else {
             b.keep_proof(made);
         }
@@ -1088,16 +1100,23 @@ pub(crate) fn with_body_proof<T: Answer>(
 
 /// [`with_body`] for a ray fire (#24499): `f` gets, beside the B-rep, the slot of the search
 /// structure the body keeps for ray fires ([`crate::body::RayCache`]), which this call leaves
-/// in place where [`with_body`]'s mutable access drops it. Everything else is [`with_body`]'s:
-/// the snapshot taken first and put back on a refusal, a failure, a cancellation or a panic,
-/// the proof and the template dropped, a failure reported as any call's is.
+/// in place where [`with_body`]'s mutable access drops it. The B-rep is lent copy on write
+/// ([`Brep::with_rollback_on_write`]): the snapshot is taken at the solve's first lazy edit,
+/// not before every ray, and put back on a refusal, a failure, a cancellation or a panic, so
+/// the body is then exactly the one that came in, as [`with_body`] leaves it; a ray that
+/// edits nothing copies nothing. Everything else is [`with_body`]'s: the proof and the
+/// template dropped, a failure reported as any call's is.
 ///
 /// # Errors
 /// As [`with_body`].
 pub(crate) fn with_body_rays<T: Answer>(
     call: &'static str,
     body: &Body,
-    f: impl FnOnce(&mut Kernel, &mut Brep, &mut Option<crate::body::RayCache>) -> solidcore::Result<T>,
+    f: impl FnOnce(
+        &mut Kernel,
+        BrepEdit<'_>,
+        &mut Option<crate::body::RayCache>,
+    ) -> solidcore::Result<T>,
 ) -> Result<T> {
     if body.is_poisoned() {
         return Err(unfinished(call));
@@ -1108,7 +1127,7 @@ pub(crate) fn with_body_rays<T: Answer>(
         let log_before = k.blend_face_log.clone();
         let mut committed = false;
         let r = catch_unwind(AssertUnwindSafe(|| {
-            brep.with_rollback(
+            brep.with_rollback_on_write(
                 |br| f(k, br, rays),
                 |result| {
                     committed = kept(result);

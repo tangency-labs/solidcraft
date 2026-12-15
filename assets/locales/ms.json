@@ -1330,6 +1330,7 @@
   "config.column_filter_empty": "Tiada lajur yang sepadan",
   "config.rule_parameter_columns": "Hanya parameter yang mempunyai lajur dalam jadual disenaraikan. Tambah satu dengan Tambah Lajur (+) untuk menggunakannya di sini.",
   "config.rule_suppression_columns": "Hanya ciri yang mempunyai lajur Nyahaktifkan dalam jadual disenaraikan. Tambah satu dengan Tambah Lajur (+) untuk mengawalnya di sini.",
+  "config.update": "Kemas kini",
   "contact.components_count": "{count} komponen",
   "contact.enabled_label": "diaktifkan",
   "coupling.gear_1": "Gear 1",

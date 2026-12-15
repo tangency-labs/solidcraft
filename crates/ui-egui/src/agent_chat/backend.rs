@@ -222,6 +222,13 @@ pub trait ChatBackend {
     }
     /// End it and everything it started. `wait`: block until done (quitting).
     fn shutdown(&mut self, wait: bool);
+    /// Begin ending the backend and return a join handle to wait on concurrently with other tabs
+    /// when quitting (#25422). The default runs [`Self::shutdown`] synchronously.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn shutdown_async(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.shutdown(true);
+        None
+    }
 }
 
 /// One HTTP request of the API backend (the desktop host sends it; nothing else in the chat

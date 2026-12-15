@@ -243,7 +243,7 @@ pub(crate) fn scaled_contraction<T: KNumber, const N: usize>(c: &[[T; N]; N], d:
 /// narrow the box, while `C` contracts by far less than 1 in the norm that weighs each
 /// unknown by its own scale. Both are norms, so either proves the theorem; a caller bounds
 /// `x = b + C x` in the norm `q` was taken in ([`radii_in`]).
-pub(crate) fn contraction_in<T: KNumber, const N: usize>(
+pub fn contraction_in<T: KNumber, const N: usize>(
     y: &[[f64; N]; N],
     jac: &[[T; N]; N],
     jm: &[[f64; N]; N],
@@ -267,12 +267,13 @@ pub(crate) fn contraction_in<T: KNumber, const N: usize>(
 /// `gap <= 1 - q`, `q` the norm of `C` in the norm [`contraction_in`] gave (`scales`): in
 /// the maximum norm (`None`) every radius is `max_i |b_i| / gap`, the certificate's and the
 /// tube's bound as before; in the scaled one `r_j = d_j max_i (|b_i| / d_i) / gap`. Every
-/// operation is rounded up.
-pub(crate) fn radii_in<const N: usize>(
-    b_mag: &[f64; N],
-    gap: f64,
-    scales: Option<&[f64; N]>,
-) -> [f64; N] {
+/// operation is rounded up. Infinite radii (no bound) where `gap` is not positive or a
+/// magnitude or scale is NaN.
+pub fn radii_in<const N: usize>(b_mag: &[f64; N], gap: f64, scales: Option<&[f64; N]>) -> [f64; N] {
+    let nan = |x: &[f64; N]| x.iter().any(|v| v.is_nan());
+    if gap.is_nan() || gap <= 0.0 || nan(b_mag) || scales.is_some_and(nan) {
+        return [f64::INFINITY; N];
+    }
     match scales {
         None => {
             let mut rho = 0.0_f64;
@@ -539,5 +540,22 @@ mod tests {
         }
         // the scale-blind radius of the turn's unknown is a thousand times the scaled one
         assert!(r[0] < 1.0e-3 * plain_r[0] * 1.01, "{r:?} {plain_r:?}");
+    }
+
+    /// [`radii_in`] bounds nothing from a gap that is not positive or a NaN input: a
+    /// negative gap would give negative radii, and the maximum drops a NaN magnitude.
+    #[test]
+    fn radii_from_a_gap_not_positive_or_a_nan_are_infinite() {
+        let inf = [f64::INFINITY; 2];
+        assert_eq!(radii_in(&[1.0, 1.0], -1.0, None), inf);
+        assert_eq!(radii_in(&[1.0, 1.0], 0.0, None), inf);
+        assert_eq!(radii_in(&[1.0, 1.0], f64::NAN, None), inf);
+        assert_eq!(radii_in(&[1.0, f64::NAN], 1.0, None), inf);
+        assert_eq!(radii_in(&[1.0, 1.0], 0.5, Some(&[1.0, f64::NAN])), inf);
+        let r = radii_in(&[1.0, 1.0], 0.5, Some(&[1.0, 1.0]));
+        assert!(
+            r.iter().all(|&x| (2.0..2.0 + 1.0e-12).contains(&x)),
+            "{r:?}"
+        );
     }
 }

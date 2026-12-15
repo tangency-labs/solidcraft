@@ -17,6 +17,7 @@ mod scene;
 pub(crate) use coincide::sketch_off_lines;
 pub(crate) use meshes::Ask;
 pub(crate) use meshes::EdgeClip;
+pub(crate) use meshes::KeptMeshes;
 pub(crate) use meshes::Placed;
 pub(crate) use meshes::Scene;
 pub(crate) use meshes::WORKERS;
@@ -24,6 +25,7 @@ pub(crate) use meshes::drawn_edges;
 pub(crate) use meshes::placed;
 pub(crate) use meshes::prepare;
 pub(crate) use meshes::prepare_placed;
+pub(crate) use meshes::prepare_placed_kept;
 pub(crate) use progress::Stage;
 pub(crate) use projection::Origin;
 pub(crate) use projection::Owner;
@@ -34,7 +36,9 @@ pub(crate) use projection::clip;
 pub(crate) use scene::Index;
 pub(crate) use scene::drawing;
 pub(crate) use scene::drawing_from;
+#[cfg(test)]
 pub(crate) use scene::index;
+pub(crate) use scene::index_kept;
 
 /// Why a view's lines weren't made, as what happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

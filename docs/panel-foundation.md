@@ -222,6 +222,9 @@ move. A lone floating panel keeps its grab offset. A rejected target never
 floats, Escape cancels, and outside the app window the Window target applies. A
 fixture host without `set_float_on_empty_drop(true)` keeps no landing on empty
 space, and the drag cancels. Floating is also an explicit menu/command action.
+It lifts the panel a step up and in from where its card shows, so a panel
+docked on the right does not land on a left-docked Browser; a panel with no
+shown card floats at the free area's top-left corner.
 
 Once a Move crosses that threshold, the current moved instance's full presentation
 title follows the cursor on the existing preview paint layer, including over

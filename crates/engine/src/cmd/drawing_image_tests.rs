@@ -292,11 +292,11 @@ fn a_logo_goes_with_its_block() {
 fn a_logo_travels_in_a_template_file() {
     let bytes = png(16, 16);
     let (dir, file) = on_disk("logo-template", &bytes);
-    let template = dir.join("mine.scdwg").to_string_lossy().into_owned();
+    let template = dir.join("mine.scdwgt").to_string_lossy().into_owned();
     let (mut s, _) = titled();
     s.execute(LOGO, &json!({"cell": "legal_owner", "file": file})).unwrap();
-    // A template is one .scdwg file, its logo a part of it. Asked for as .json, as templates were,
-    // it goes beside that name as .scdwg, and the reply names the file written and the one asked for.
+    // A template is one .scdwgt file, its logo a part of it. Asked for as .json, as templates were,
+    // it goes beside that name as .scdwgt, and the reply names the file written and the one asked for.
     let json = dir.join("mine.json").to_string_lossy().into_owned();
     let saved = s.execute("drawing.template.save", &json!({"path": json})).unwrap();
     assert_eq!((saved["path"].as_str(), saved["renamed_from"].as_str()), (Some(template.as_str()), Some(json.as_str())), "{saved}");
@@ -337,6 +337,19 @@ fn a_logo_travels_in_a_template_file() {
     s.execute("drawing.create", &json!({"template": old})).unwrap();
     assert_eq!(shows(&s), bytes, "the older .json template");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A photo stored turned, with an EXIF orientation, replies the size it shows at, as every viewer
+/// shows it (#19106): quarter turns, mirrored or not, swap its sides; a half turn and none don't.
+#[test]
+fn a_turned_photo_replies_its_shown_size() {
+    let (mut s, sheet) = drawing();
+    for (turn, as_png, pixels) in [(6, false, [16, 32]), (5, false, [16, 32]), (8, true, [16, 32]), (3, false, [32, 16]), (1, true, [32, 16])] {
+        let (dir, file) = on_disk(&format!("turned-{turn}-{as_png}"), &crate::drawing_pictures::tests::photo(turn, as_png));
+        let reply = s.execute(ADD, &json!({"sheet": sheet, "file": file, "rect_mm": RECT})).unwrap();
+        assert_eq!(reply["pixels"], json!(pixels), "orientation {turn}: {reply}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 /// #19105: a placement, not the underlying shared image file, is a selectable object.

@@ -3,11 +3,11 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::joints::cam::MAX_PROFILE_EDGES;
 use solidcraft_doc::joints::{Constraint, Coupling, JointExprs, JointKind, Snap};
 use solidcraft_geom::Vec3Geom;
@@ -800,6 +800,12 @@ pub struct CreateJointParams {
     /// Leave out `dof` and `fixed` in the reply. Default: false.
     #[serde(default)]
     pub quiet: Option<bool>,
+    /// When the joint moves a part, capture the new position at once: a Capture Position marker
+    /// at the timeline's insertion point records the move, and the timeline before it keeps the
+    /// parts where they stood, so features made earlier are not moved off them (#26617).
+    /// Default: false; the Joint tool sends true unless its Capture position option is cleared.
+    #[serde(default)]
+    pub capture: Option<bool>,
 }
 
 fn create_required(schema: &mut Schema) {
@@ -841,6 +847,7 @@ impl<'de> Deserialize<'de> for CreateJointParams {
             angle,
             name: text(&m, "name")?,
             quiet: flag(&m, "quiet")?,
+            capture: flag(&m, "capture")?,
         })
     }
 }
@@ -1309,6 +1316,10 @@ pub struct JointAddedResult {
     pub joint: u64,
     /// Its name.
     pub name: String,
+    /// The Capture Position marker that recorded the move the joint made, which the joint holds
+    /// from. Left out when the joint moved nothing or `capture` was false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<u64>,
     /// A value that starts inside its limits, not where it was given: the part moved there as it
     /// was joined; or a joint between two grounded parts that don't meet where it puts them, which
     /// moves neither (#12867). Left out when there is none.
@@ -1566,7 +1577,8 @@ pub struct ListedOrigin {
     pub occurrence: u64,
 }
 
-/// Joints joined to nothing grounded, which the solver places none of.
+/// Joints joined to nothing grounded, which the solver holds afloat: it keeps one of their parts
+/// where the design has it and places the rest, so driving them moves nothing.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FloatingChain {
     /// The chain's occurrences, by name.
@@ -3031,8 +3043,9 @@ pub struct RigidGroupResult {
 /// Move an occurrence's point to a place in the world by changing the values of the joints on its
 /// chain, from where they are to the nearest pose within their limits, through motion links and
 /// keeping closed loops closed as joint.drive does. With contact sets on, the joints stop where
-/// two parts of a set would pass into each other (`stopped_by_contact`). With `z` the
-/// occurrence's axis is turned to point that way too. Reaches as far as it can: the reply says how
+/// two parts of a set would pass into each other (`stopped_by_contact`), and those that leave both
+/// parts where they are go on toward the point. With `z` the occurrence's axis is turned to point
+/// that way too, and a contact stops every joint. Reaches as far as it can: the reply says how
 /// close it got and what stopped it.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = reach_required)]
@@ -3182,7 +3195,7 @@ pub struct ReachResult {
     /// The closed loop that stopped it (its chain alone gets closer); `null` when none.
     pub stopped_by_loop: Option<ReachLoopStop>,
     /// With contact sets on: the pair of a set that stopped it where they touch, as `joint.drive`
-    /// says; `null` when none.
+    /// says (joints that leave both where they are went on from there); `null` when none.
     pub stopped_by_contact: Option<ContactStop>,
     /// Why nothing can move. Left out when the reach worked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3554,10 +3567,6 @@ pub struct CamResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "joints_tests.rs"]
-mod tests;
 
 /// Set or clear what a simulator reads for one value of a joint. URDF export writes these; the
 /// joint solver does not use them. Give none of the four to clear the value's dynamics.

@@ -171,6 +171,15 @@ const OP_PARTIAL: &str = "intersect::curve_class::p7::test_for_partial_coinciden
 const OP_FILLET: &str = "intersect::curve_class::p7::set_do_filleting_geometry";
 const OP_GEOM: &str = "intersect::curve_class::p7";
 
+/// How many roundings of a solve onto a seam a vertex may lie off the seam and still be
+/// on it, for [`CurveClassification::has_near_misses`]: the surface intersector solves a
+/// seam crossing to `SM_EFF_ZERO * (1 + size)` (`root_beside_seam`), and a vertex placed
+/// so lies off the seam by that rounding times the crossing's conditioning. Two crossing
+/// cylinders of radius 2000 to 5000 at a sine of 0.8 put their vertices 1.12 roundings
+/// off; 16 leaves a margin of 14 over that, and keeps a real offset of a part's size
+/// (a cut 2e-5 beside a seam 2e5 from the origin) a near miss.
+const SOLVED_SEAM_ROUNDINGS: f64 = 16.0;
+
 /// `SM_UNDEF_ULONG`: the loop index of a touch found without a target list.
 pub const UNDEF_LOOP_INDEX: u64 = 123_456_789;
 
@@ -734,7 +743,9 @@ impl<O: ClassObject> CurveClassification<O> {
     /// `in_surface_gaps` and a surface 1 (see [`PointClassification::gap_3d`]). A vertex
     /// end that far off is measured again across the curve within surface 1, when the
     /// classification has a surface 1 and a UV curve 1 on it ([`Self::gap_across_curve`]),
-    /// and is a near miss only when that gap reaches the threshold too: an offset along
+    /// and is a near miss only when that gap reaches the threshold too, at least the
+    /// rounding of a solve onto the seam at the vertex's size (`SOLVED_SEAM_ROUNDINGS`,
+    /// within the vertex's zone tolerance): an offset along
     /// the curve or off the surface leaves no sliver beside the curve (deviation, see the
     /// file header). A coincident edge's gap is counted as upstream.
     ///
@@ -773,7 +784,23 @@ impl<O: ClassObject> CurveClassification<O> {
                 Some(s) => self.gap_across_curve(k, geometry, pc, t, end, s)?,
                 None => None,
             };
-            if across.is_some_and(|gap| gap < near_miss_dist_3d) {
+            // a vertex the surface intersector solved onto the seam is off it by its
+            // solve's rounding, `SM_EFF_ZERO` times `1 + size`, times the crossing's
+            // conditioning; a large part's vertex is no nearer a miss for that. Past the
+            // fixed floor the floor is `SOLVED_SEAM_ROUNDINGS` of those roundings at the
+            // vertex's size (`max(1, size)`: nothing changes below unit size), never past
+            // the vertex's zone tolerance
+            let mut floor = near_miss_dist_3d;
+            if let Some((_, size)) = across {
+                let solved = SOLVED_SEAM_ROUNDINGS * EFF_ZERO * max2(1.0, size);
+                if solved > floor {
+                    floor = max2(
+                        floor,
+                        min2(solved, object_zone_tol_3d(k, geometry, pc.object())?),
+                    );
+                }
+            }
+            if across.is_some_and(|(gap, _)| gap < floor) {
                 return Ok(false);
             }
             // A shared classification boundary is the same vertex from
@@ -818,14 +845,11 @@ impl<O: ClassObject> CurveClassification<O> {
                 }
             }
             let threshold = if on_curve && !self.edge_runs_beside(k, geometry, pc)? {
-                max2(
-                    near_miss_dist_3d,
-                    object_zone_tol_3d(k, geometry, pc.object())?,
-                )
+                max2(floor, object_zone_tol_3d(k, geometry, pc.object())?)
             } else {
-                near_miss_dist_3d
+                floor
             };
-            Ok(across.is_none_or(|gap| gap >= threshold))
+            Ok(across.is_none_or(|(gap, _)| gap >= threshold))
         };
 
         for ivl in self.intervals() {
@@ -1108,7 +1132,8 @@ impl<O: ClassObject> CurveClassification<O> {
     /// `end`, its start without) across the curve within `surface`: the component of the
     /// vertex's offset from `C(t)` along `n × C'(t)`, `n` the surface normal at the UV
     /// curve 1's point, which shares the curve's parameter (the seam's `CrvOnSurf` and
-    /// its UV curve). The tangent is the interval's own, from its side of `t`. `None`
+    /// its UV curve), with the vertex's size (its largest coordinate). The tangent is the
+    /// interval's own, from its side of `t`. `None`
     /// where that direction is not available: no curve or UV curve 1, a vanishing
     /// tangent or normal, or an evaluation that fails.
     ///
@@ -1125,7 +1150,7 @@ impl<O: ClassObject> CurveClassification<O> {
         t: f64,
         end: bool,
         surface: &Surface,
-    ) -> Result<Option<f64>> {
+    ) -> Result<Option<(f64, f64)>> {
         let (Some(curve), Some(uv_curve)) = (
             self.curve().and_then(|c| geometry.curve(c)),
             self.uv_curve1().and_then(|c| geometry.curve(c)),
@@ -1151,7 +1176,10 @@ impl<O: ClassObject> CurveClassification<O> {
         let Some(vertex) = ignored(pc.find_obj_point_3d(k, geometry))? else {
             return Ok(None);
         };
-        Ok(Some((vertex - point).dot(across).abs()))
+        Ok(Some((
+            (vertex - point).dot(across).abs(),
+            vertex.max_dimension(),
+        )))
     }
 
     /// Whether interval `index` of `self` or of its partner `other` (`self` again to
@@ -1174,6 +1202,25 @@ impl<O: ClassObject> CurveClassification<O> {
         other: &Self,
         index: usize,
         report_prob: bool,
+    ) -> Result<(CoincidentMaybe, IntervalPosition)> {
+        self.are_coincident_maybe_with(k, geometry, other, index, report_prob, None)
+    }
+
+    /// [`CurveClassification::are_coincident_maybe`], taking the seam runs already proved
+    /// by earlier calls over the same geometry from `proofs` and adding those it proves
+    /// (not upstream, #27212; see [`SeamProofs`]). `None` proves every run whole.
+    ///
+    /// # Errors
+    ///
+    /// As [`CurveClassification::are_coincident_maybe`].
+    pub(crate) fn are_coincident_maybe_with(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        other: &Self,
+        index: usize,
+        report_prob: bool,
+        mut proofs: Option<&mut SeamProofs<O>>,
     ) -> Result<(CoincidentMaybe, IntervalPosition)> {
         let _ = report_prob;
 
@@ -1279,18 +1326,22 @@ impl<O: ClassObject> CurveClassification<O> {
                 // heuristics below remove a short run beside its edge because the face on the
                 // edge's other side meets the curve too; across a seam that face is this one,
                 // so the removal lost the run: a tool wall through a cut ball's rim within the
-                // tolerance of the rim's seam vertex was left open there.
+                // tolerance of the rim's seam vertex was left open there. (#27212: the part
+                // of the run an earlier call proved is taken from `proofs`.)
                 if !on_surface
                     && tgt_end.point_class() == PointClassType::Vertex
                     && mate_mid.point_class() == PointClassType::Face
                     && seam_edge(geometry, edge_obj)?
-                    && tgt_curve_3d.proved_near(
+                    && SeamProofs::proved_near(
+                        proofs.as_deref_mut(),
                         k,
-                        &tgt_ivl.interval,
-                        edge_curve,
-                        &edge_ivl,
-                        xsect_tol_3d,
-                        &[],
+                        SeamRun {
+                            curve: tgt_class.curve(),
+                            edge: edge_obj,
+                            tolerance: xsect_tol_3d,
+                        },
+                        (tgt_curve_3d, &tgt_ivl.interval),
+                        (edge_curve, &edge_ivl),
                     )?
                 {
                     continue;
@@ -3922,8 +3973,12 @@ fn ruling_frame(
     domain: Extent1d,
 ) -> Result<Option<([Ivl; 3], [Ivl; 3])>> {
     const MARGIN: f64 = 1e-12;
-    let swap_uv = matches!(surface.kind(), SurfaceKind::Cone(cone) if cone.rev.swap_uv());
-    if !(matches!(seam.kind(), CurveKind::Line(_)) || constant_angle_uv_line(uv_seam, swap_uv)) {
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return Ok(None);
+    };
+    let swap_uv = cone.rev.swap_uv();
+    let const_angle = constant_angle_uv_line(uv_seam, swap_uv);
+    if !(matches!(seam.kind(), CurveKind::Line(_)) || const_angle) {
         return Ok(None);
     }
     let stations = [domain.min(), domain.mid(), domain.max()];
@@ -3971,12 +4026,113 @@ fn ruling_frame(
     {
         return Ok(None);
     }
+    // Derive the meridian plane directly from the cone's analytic placement when the
+    // seam is a constant-angle ruling. Every point on the ruling at STEP angle `u`
+    // satisfies `(P - O) · (Z × R(u)) = 0` identically with `R(u) = cos(u) X + sin(u) Y`,
+    // avoiding the `MARGIN * (1 + |p0|)` bloat that swamps `near_miss_dist_3d` (1e-9)
+    // on large or off-origin cylinders and cones.
+    if const_angle {
+        if let Some(frame) = analytic_cone_meridian_frame(k, cone, uv_seam, domain, p0, p2)? {
+            return Ok(Some(frame));
+        }
+    }
     let across = (n0 / normal_length).cross(direction);
     let widen = |v: f64| Ivl::new(v - MARGIN * (1.0 + v.abs()), v + MARGIN * (1.0 + v.abs()));
     Ok(Some((
         [p0.x, p0.y, p0.z].map(widen),
         [across.x, across.y, across.z].map(widen),
     )))
+}
+
+/// Exact interval enclosure of the meridian plane `(P - O) · (Z × R(u)) = 0` for a
+/// constant-angle ruling on `cone` over `domain`, where `O, X, Y, Z` come from the cone's
+/// stored analytic placement and `R(u) = cos(u) X + sin(u) Y`.
+fn analytic_cone_meridian_frame(
+    k: &Kernel,
+    cone: &crate::surface::cone::Cone,
+    uv_seam: &Curve,
+    domain: Extent1d,
+    p0: Point3,
+    p2: Point3,
+) -> Result<Option<([Ivl; 3], [Ivl; 3])>> {
+    const MARGIN: f64 = 1e-12;
+    let pos = cone.rev.position();
+    let (r_o, r_x, r_y, s_z) = (pos.origin(), pos.x_axis(), pos.y_axis(), pos.z_axis());
+    let finite_vec = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if !(finite_vec(r_o) && finite_vec(r_x) && finite_vec(r_y) && finite_vec(s_z)) {
+        return Ok(None);
+    }
+    let mut step_angles = [0.0_f64; 3];
+    for (slot, t) in step_angles
+        .iter_mut()
+        .zip([domain.min(), domain.mid(), domain.max()])
+    {
+        let Some(uv) = ignored(uv_seam.evaluate_point(k, t))? else {
+            return Ok(None);
+        };
+        let Some(step_uv) =
+            ignored(cone.convert_uv_from_nurbs_to_step(k, Point2::new(uv.x, uv.y)))?
+        else {
+            return Ok(None);
+        };
+        if !step_uv.x.is_finite() {
+            return Ok(None);
+        }
+        *slot = step_uv.x;
+    }
+    let u_deg = step_angles[0];
+    if step_angles[1] != u_deg || step_angles[2] != u_deg {
+        return Ok(None);
+    }
+    // Exact quadrant multiples avoid trig rounding completely (natural seams sit at 0° / 360°).
+    let rem = u_deg.rem_euclid(360.0);
+    let radial = if rem == 0.0 || rem == 360.0 {
+        interval_point(r_x)
+    } else if rem == 90.0 {
+        interval_point(r_y)
+    } else if rem == 180.0 {
+        interval_point(-r_x)
+    } else if rem == 270.0 {
+        interval_point(-r_y)
+    } else {
+        let rad = rem * (std::f64::consts::PI / 180.0);
+        let eps = 16.0 * f64::EPSILON;
+        let c = crate::math::det::cos(rad);
+        let s = crate::math::det::sin(rad);
+        if !(c.is_finite() && s.is_finite()) {
+            return Ok(None);
+        }
+        let ci = Ivl::new(c - eps, c + eps);
+        let si = Ivl::new(s - eps, s + eps);
+        let [rx_x, rx_y, rx_z] = interval_point(r_x);
+        let [ry_x, ry_y, ry_z] = interval_point(r_y);
+        [
+            ci * rx_x + si * ry_x,
+            ci * rx_y + si * ry_y,
+            ci * rx_z + si * ry_z,
+        ]
+    };
+    let origin = interval_point(r_o);
+    let across = interval_cross(interval_point(s_z), radial);
+    let across_len = interval_dot(across, across).sqrt();
+    if !(across_len.lo > 0.0 && across_len.hi.is_finite()) {
+        return Ok(None);
+    }
+    let mut seam_off = 0.0_f64;
+    for p in [p0, p2] {
+        let [px, py, pz] = interval_point(p);
+        let [ox, oy, oz] = origin;
+        let off = [px - ox, py - oy, pz - oz];
+        let dist = interval_dot(off, across) / across_len;
+        if dist.mig() > MARGIN * (1.0 + (p - r_o).length()) {
+            return Ok(None);
+        }
+        seam_off = seam_off.max(dist.lo.abs().max(dist.hi.abs()));
+    }
+    // The strip is the analytic plane and the seam (a line, so its ends bound it) lies up
+    // to seam_off from it: widen the origin so the proof covers the seam, not only the plane.
+    let origin = origin.map(|c| Ivl::new(c.lo - seam_off, c.hi + seam_off));
+    Ok(Some((origin, across)))
 }
 
 /// Convex-hull strip bound. For `Q(t) = sum alpha_i(t) Q_i`, `alpha_i >= 0`,
@@ -4068,6 +4224,157 @@ fn seam_edge<O: ClassObject>(geometry: &impl ClassGeometry<O>, edge: O) -> Resul
         }
     }
     Ok(false)
+}
+
+/// Not upstream (#27212): what one curve and one seam edge are compared under in
+/// [`SeamProofs`]: the classification's curve (its handle), the seam edge, and the
+/// intersection tolerance the run is proved within. The edge's curve and interval are
+/// those of the edge handle over the geometry `CleanupAndValidate` reads, which it does not
+/// change.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SeamRun<O> {
+    /// The handle of the classification's curve (`None` only for a classification with no
+    /// curve, which `AreCoincidentMaybe` refuses before it asks).
+    pub(crate) curve: Option<O>,
+    /// The seam edge.
+    pub(crate) edge: O,
+    /// The radius the run is proved within.
+    pub(crate) tolerance: f64,
+}
+
+/// Not upstream (#27212): the stretches of curves proved to run along seam edges
+/// ([`Curve::proved_near`]) during one `CleanupAndValidate`, which asks the same question
+/// of a growing interval, and the stretches whose proof failed.
+///
+/// `CleanupAndValidate` removes one interval that passes `AreCoincidentMaybe` per pass and
+/// starts again from the first interval. Where an intersection curve runs a hair beside a
+/// seam (a torus cut by a plane 1e-5 beside its axis, beside two of its meridians), each
+/// removal joins the next interval to the first, and the seam test of
+/// `AreCoincidentMaybe` (#3339) proved the first interval, now longer, from its start
+/// again. The proof bisects the curve into pieces until each lies within the tolerance,
+/// and a curve 1e-5 from a seam at a tolerance of 2e-5 needs many: the passes cost the
+/// square of the number of intervals, and a run longer than the proof's piece limit
+/// (`MAX_PIECES`) failed after the limit on every pass, so the cut's time grew with the
+/// torus's size.
+///
+/// Every point of a stretch proved within the tolerance of the edge's curve stays so, so
+/// a run is proved by its parts that no stretch recorded for the same curve, edge and
+/// tolerance covers: only those gaps are proved, each recorded as soon as it is, merged
+/// with the stretches it meets (the stretches of a run are kept apart). A run no stretch
+/// meets is proved whole, as before. A gap whose proof failed is recorded too, and a later
+/// run whose gaps hold it is not proved, without proving again (not proving is always an
+/// allowed answer: it proves nothing). A run that is not a finite interval of positive
+/// length is proved whole and nothing is recorded.
+///
+/// A run proved in parts is proved where the whole might have run past the piece limit:
+/// such a run is now taken as coincident with the seam in `CleanupAndValidate`, as a
+/// shorter one always was. The other callers of `AreCoincidentMaybe` keep no record and
+/// prove each run whole, so for a run that long they can still find it not proved.
+#[derive(Debug)]
+pub(crate) struct SeamProofs<O> {
+    /// The stretches proved, each with what it was proved under.
+    stretches: Vec<(SeamRun<O>, Extent1d)>,
+    /// The stretches whose proof failed, each with what it was asked under.
+    failed: Vec<(SeamRun<O>, Extent1d)>,
+}
+
+impl<O> Default for SeamProofs<O> {
+    fn default() -> Self {
+        Self {
+            stretches: Vec::new(),
+            failed: Vec::new(),
+        }
+    }
+}
+
+impl<O: ClassObject> SeamProofs<O> {
+    /// Whether every point of `curve` over `interval` lies within `run.tolerance` of
+    /// `edge` over its interval ([`Curve::proved_near`], no end balls), proving only the
+    /// parts `proofs` does not already hold for `run` and recording what it proves and
+    /// what it fails to. With no `proofs`, or a run that is not a finite interval of
+    /// positive length, the whole run is proved.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Curve::proved_near`] (the kernel's cancellation).
+    pub(crate) fn proved_near(
+        proofs: Option<&mut Self>,
+        k: &Kernel,
+        run: SeamRun<O>,
+        (curve, interval): (&Curve, &Extent1d),
+        (edge, edge_interval): (&Curve, &Extent1d),
+    ) -> Result<bool> {
+        let whole =
+            |of: &Extent1d| curve.proved_near(k, of, edge, edge_interval, run.tolerance, &[]);
+        let Some(proofs) = proofs else {
+            return whole(interval);
+        };
+        let (a, b) = (interval.min(), interval.max());
+        // written so that a NaN end is proved whole, as an inside-out or empty run is
+        if !(a.is_finite() && b.is_finite() && a < b) {
+            return whole(interval);
+        }
+        for gap in proofs.gaps(run, a, b) {
+            let failed_inside = proofs.failed.iter().any(|(seen, held)| {
+                *seen == run && gap.min() <= held.min() && held.max() <= gap.max()
+            });
+            if failed_inside {
+                return Ok(false);
+            }
+            if !whole(&gap)? {
+                proofs.failed.push((run, gap));
+                return Ok(false);
+            }
+            proofs.record(run, gap.min(), gap.max());
+        }
+        proofs.record(run, a, b);
+        Ok(true)
+    }
+
+    /// The parts of `[a, b]` (finite, `a < b`) that no stretch recorded for `run` covers,
+    /// in order.
+    fn gaps(&self, run: SeamRun<O>, a: f64, b: f64) -> Vec<Extent1d> {
+        // the run's stretches, in order (kept apart: none meets another)
+        let mut held: Vec<(f64, f64)> = self
+            .stretches
+            .iter()
+            .filter(|(seen, _)| *seen == run)
+            .map(|(_, held)| (held.min(), held.max()))
+            .collect();
+        held.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut gaps = Vec::new();
+        let mut from = a;
+        for (c, d) in held {
+            if d < from {
+                continue;
+            }
+            if c > b {
+                break;
+            }
+            if c > from {
+                gaps.push(Extent1d::from_min_max(from, c));
+            }
+            from = max2(from, d);
+        }
+        if from < b {
+            gaps.push(Extent1d::from_min_max(from, b));
+        }
+        gaps
+    }
+
+    /// Records `[lo, hi]` (finite, proved) for `run`, merged with the stretches it meets.
+    fn record(&mut self, run: SeamRun<O>, lo: f64, hi: f64) {
+        let (mut from, mut to) = (lo, hi);
+        self.stretches.retain(|(seen, held)| {
+            let meets = *seen == run && held.max() >= lo && held.min() <= hi;
+            if meets {
+                from = min2(from, held.min());
+                to = max2(to, held.max());
+            }
+            !meets
+        });
+        self.stretches.push((run, Extent1d::from_min_max(from, to)));
+    }
 }
 
 #[cfg(test)]
@@ -4978,5 +5285,293 @@ mod tests {
         assert!(ruling_frame(&k, &Curve::from(seam), &uv, &surface, domain)
             .unwrap()
             .is_some());
+    }
+
+    /// solidcraft#28439: on a large, off-origin, obliquely oriented cylinder (`r = 5000`,
+    /// `height = 30000`), `ruling_frame` derives the exact analytic meridian plane so
+    /// `native_curve_in_strip` proves the seam line lies within `1e-9` and still disproves
+    /// a line displaced across the seam by `5e-9`.
+    #[test]
+    fn large_off_origin_rotated_cylinder_seam_proves_coincident_and_rejects_near_miss() {
+        use crate::nurbs::b_spline_surface::p1::SurfParamType;
+        use crate::surface::cone::Cone;
+
+        let k = Kernel::default();
+        let origin = Point3::new(50_000.0, -40_000.0, 30_000.0);
+        // Orthonormal frame rotated obliquely about (1, 1, 1).
+        let x_axis = Vec3::new(1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0);
+        let y_axis = Vec3::new(2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0);
+        let z_axis = x_axis.cross(y_axis);
+        let radius = 5_000.0;
+        let height = 30_000.0;
+
+        let mut cyl = Cone::new_cylinder_bounded(
+            origin, x_axis, y_axis, radius, 0.0, 360.0, height, false, false, false,
+        );
+        cyl.make_nurb(&k).unwrap();
+        let cone_copy = cyl.clone();
+        let surface = Surface::from(cyl);
+        let seam = surface
+            .create_seam_curve(&k, SurfParamType::U, true)
+            .unwrap()
+            .unwrap();
+        let uv = seam.uv_curve().clone();
+        let domain = seam.natural_interval();
+        let (frame_origin, across) = ruling_frame(&k, &Curve::from(seam), &uv, &surface, domain)
+            .unwrap()
+            .expect("exact analytic meridian frame");
+
+        let threshold = EFF_ZERO * 1000.0; // 1e-9
+        let seam_start = origin + x_axis * radius;
+        let seam_end = seam_start + z_axis * height;
+        let exact_line = line(
+            [seam_start.x, seam_start.y, seam_start.z],
+            [seam_end.x, seam_end.y, seam_end.z],
+        );
+        assert_eq!(
+            native_curve_in_strip(
+                &exact_line,
+                exact_line.natural_interval(),
+                frame_origin,
+                across,
+                threshold,
+            ),
+            Some(true),
+            "exact seam line on r=5000 off-origin cylinder must prove inside 1e-9 strip"
+        );
+
+        let offset_start = seam_start + y_axis * 5e-9;
+        let offset_end = seam_end + y_axis * 5e-9;
+        let beside_line = line(
+            [offset_start.x, offset_start.y, offset_start.z],
+            [offset_end.x, offset_end.y, offset_end.z],
+        );
+        assert_eq!(
+            native_curve_in_strip(
+                &beside_line,
+                beside_line.natural_interval(),
+                frame_origin,
+                across,
+                threshold,
+            ),
+            Some(false),
+            "line 5e-9 across the seam must still disprove coincidence"
+        );
+
+        // Seam whose far end sits ~2.5e-8 off the analytic meridian plane (still inside
+        // MARGIN * (1 + |p2 - O|) ≈ 3.04e-8 at this scale): analytic_cone_meridian_frame
+        // must carry that seam offset into the returned origin so a line on the analytic
+        // plane no longer proves coincident within 1e-9.
+        let (shifted_origin, shifted_across) = analytic_cone_meridian_frame(
+            &k,
+            &cone_copy,
+            &uv,
+            domain,
+            seam_start,
+            seam_end + y_axis * 2.5e-8,
+        )
+        .unwrap()
+        .expect("shifted seam still within MARGIN * (1 + |p - O|) of analytic meridian");
+        assert_ne!(
+            native_curve_in_strip(
+                &exact_line,
+                exact_line.natural_interval(),
+                shifted_origin,
+                shifted_across,
+                threshold,
+            ),
+            Some(true),
+            "seam shifted 2.5e-8 off the meridian plane must not prove analytic-plane line coincident"
+        );
+    }
+
+    /// A full circle of radius `r` about `centre` in the plane through `centre` spanned by
+    /// x and z, its seam (angle 0) at `centre + r x`: a torus's meridian.
+    fn meridian(k: &Kernel, centre: Point3, r: f64, rz: f64) -> Curve {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        let domain = Extent1d::from_min_max(0.0, 360.0);
+        let ellipse = Ellipse::new(
+            k,
+            centre,
+            Vec3::X,
+            Vec3::Z,
+            domain,
+            r,
+            rz,
+            &EllipseOptions::default(),
+        );
+        Curve::from(ellipse.unwrap())
+    }
+
+    /// #27212: a torus of radii 300 and 80 cut by a plane 1e-5 beside its axis meets the plane
+    /// in two curves 1e-5 beside two of its meridians, the seams of its faces. The meridian
+    /// of radius 80 at y = 0 and the circle beside it at y = -1e-5, at the cut's tolerance
+    /// 2e-5: the proof of the whole circle at once needs more pieces than its limit and
+    /// proves nothing, as `CleanupAndValidate` met it on every pass once its first interval
+    /// had grown that long. Grown by 15 degrees a pass through [`SeamProofs`], as the
+    /// interval grows there, each pass proves only its new 15 degrees, and the whole circle
+    /// is proved: a piece within the tolerance stays within it.
+    #[test]
+    fn a_seam_run_grown_pass_by_pass_is_proved_by_its_new_part() {
+        let k = Kernel::default();
+        let seam = meridian(&k, Point3::new(300.0, 0.0, 0.0), 80.0, 80.0);
+        let beside = meridian(&k, Point3::new(300.0, -1e-5, 0.0), 80.0, 80.0);
+        let all = seam.natural_interval();
+        // the parameter `degrees` round from the seam
+        let at = |degrees: f64| all.min() + all.length() * degrees / 360.0;
+        let tol = 2e-5;
+        // the limit of the whole proof
+        assert!(!beside.proved_near(&k, &all, &seam, &all, tol, &[]).unwrap());
+        let run = SeamRun {
+            curve: Some(H(1, K::Curve)),
+            edge: H(0, K::Edge),
+            tolerance: tol,
+        };
+        let mut proofs = SeamProofs::default();
+        for step in 1..=24_u32 {
+            let to = 15.0 * f64::from(step);
+            let interval = Extent1d::from_min_max(all.min(), at(to));
+            let proved = SeamProofs::proved_near(
+                Some(&mut proofs),
+                &k,
+                run,
+                (&beside, &interval),
+                (&seam, &all),
+            )
+            .unwrap();
+            assert!(proved, "[0, {to}]");
+        }
+        assert_eq!(proofs.stretches, vec![(run, all)]);
+        // a run inside what is proved needs no proof; under another tolerance it is its own
+        let inside = Extent1d::from_min_max(at(100.0), at(200.0));
+        assert!(SeamProofs::proved_near(
+            Some(&mut proofs),
+            &k,
+            run,
+            (&beside, &inside),
+            (&seam, &all)
+        )
+        .unwrap());
+        let tighter = SeamRun {
+            tolerance: 5e-6,
+            ..run
+        };
+        assert!(!SeamProofs::proved_near(
+            Some(&mut proofs),
+            &k,
+            tighter,
+            (&beside, &inside),
+            (&seam, &all)
+        )
+        .unwrap());
+        assert_eq!(proofs.stretches, vec![(run, all)]);
+    }
+
+    /// #27212: a run proved over a prefix is not proved past where its curve leaves the
+    /// tolerance. An ellipse of radii 80 and 80.001 (along z) 1e-5 beside the meridian of
+    /// [`a_seam_run_grown_pass_by_pass_is_proved_by_its_new_part`] lies 1e-5 from it at its
+    /// seam and about 1e-3 at 90 degrees: [0, 1] is proved, [0, 90] is not, and the stretch
+    /// proved stays [0, 1], so [0, 0.5] is still proved and [0, 90] still is not (its gap is
+    /// the one that failed). A run of no length at 90 degrees, or one inside out, is proved
+    /// whole, which fails, and nothing is recorded.
+    #[test]
+    fn a_seam_run_past_its_curves_tolerance_is_not_proved_by_its_prefix() {
+        let k = Kernel::default();
+        let seam = meridian(&k, Point3::new(300.0, 0.0, 0.0), 80.0, 80.0);
+        let leaving = meridian(&k, Point3::new(300.0, -1e-5, 0.0), 80.0, 80.001);
+        let all = seam.natural_interval();
+        // the parameter `degrees` round from the seam
+        let at = |degrees: f64| all.min() + all.length() * degrees / 360.0;
+        let run = SeamRun {
+            curve: Some(H(1, K::Curve)),
+            edge: H(0, K::Edge),
+            tolerance: 2e-5,
+        };
+        let mut proofs = SeamProofs::default();
+        let proved = |to: f64, proofs: &mut SeamProofs<H>| {
+            let interval = Extent1d::from_min_max(all.min(), at(to));
+            SeamProofs::proved_near(Some(proofs), &k, run, (&leaving, &interval), (&seam, &all))
+                .unwrap()
+        };
+        assert!(proved(1.0, &mut proofs));
+        assert!(!proved(90.0, &mut proofs));
+        assert_eq!(
+            proofs.stretches,
+            vec![(run, Extent1d::from_min_max(all.min(), at(1.0)))]
+        );
+        assert!(proved(0.5, &mut proofs));
+        assert!(!proved(90.0, &mut proofs));
+        // a run of no length, or inside out, is proved whole (here: not) and not recorded
+        for interval in [
+            Extent1d::from_min_max(at(90.0), at(90.0)),
+            Extent1d::from_raw(at(20.0), at(10.0)),
+            Extent1d::from_raw(f64::NAN, at(10.0)),
+        ] {
+            let proved = SeamProofs::proved_near(
+                Some(&mut proofs),
+                &k,
+                run,
+                (&leaving, &interval),
+                (&seam, &all),
+            )
+            .unwrap();
+            assert!(!proved, "{interval:?}");
+        }
+        assert_eq!(
+            proofs.stretches,
+            vec![(run, Extent1d::from_min_max(all.min(), at(1.0)))]
+        );
+    }
+
+    /// #27212: a run over two stretches already proved and the gap between them is proved by
+    /// the gap: the circle 1e-5 beside the meridian of
+    /// [`a_seam_run_grown_pass_by_pass_is_proved_by_its_new_part`] proved over [0, 10] and
+    /// [20, 30] degrees, then over [5, 25], leaves one stretch, [0, 30]; a stretch of
+    /// another run (another edge) is kept apart.
+    #[test]
+    fn a_seam_run_across_two_proved_stretches_joins_them() {
+        let k = Kernel::default();
+        let seam = meridian(&k, Point3::new(300.0, 0.0, 0.0), 80.0, 80.0);
+        let beside = meridian(&k, Point3::new(300.0, -1e-5, 0.0), 80.0, 80.0);
+        let all = seam.natural_interval();
+        let at = |degrees: f64| all.min() + all.length() * degrees / 360.0;
+        let run = SeamRun {
+            curve: Some(H(1, K::Curve)),
+            edge: H(0, K::Edge),
+            tolerance: 2e-5,
+        };
+        let elsewhere = SeamRun {
+            edge: H(2, K::Edge),
+            ..run
+        };
+        let mut proofs = SeamProofs::default();
+        let mut prove = |seam_run: SeamRun<H>, from: f64, to: f64| {
+            let interval = Extent1d::from_min_max(at(from), at(to));
+            SeamProofs::proved_near(
+                Some(&mut proofs),
+                &k,
+                seam_run,
+                (&beside, &interval),
+                (&seam, &all),
+            )
+            .unwrap()
+        };
+        assert!(prove(run, 0.0, 10.0));
+        assert!(prove(elsewhere, 0.0, 10.0));
+        assert!(prove(run, 20.0, 30.0));
+        assert!(prove(run, 5.0, 25.0));
+        let mut held: Vec<_> = proofs
+            .stretches
+            .iter()
+            .map(|&(r, e)| (r.edge.0, e))
+            .collect();
+        held.sort_by_key(|&(edge, _)| edge);
+        assert_eq!(
+            held,
+            vec![
+                (0, Extent1d::from_min_max(at(0.0), at(30.0))),
+                (2, Extent1d::from_min_max(at(0.0), at(10.0)))
+            ]
+        );
     }
 }

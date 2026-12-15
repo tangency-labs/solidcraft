@@ -1428,13 +1428,25 @@ impl Cone {
             bot.frame.x_axis()
         };
 
-        // get STEP YAxis from XAxis and StepZAxis
+        // get STEP YAxis from XAxis and StepZAxis. Keep `step_z_axis` as the frame's
+        // canonical Z axis when keeping the end arc's X axis would tilt the generator
+        // off the form by a noticeable fraction of the model tolerance over the height
+        // (for instance rational-weight rounding on a small-radius arc far from the
+        // origin, #29848); otherwise keep the arc's own X axis bit for bit.
         let step_z_axis = if inside_out {
             -nurb_z_axis
         } else {
             nurb_z_axis
         };
-        let y_axis = step_z_axis.cross(x_axis);
+        let (x_axis, y_axis) =
+            if height * x_axis.dot(step_z_axis).abs() > 0.01 * k.tolerances.approx_tol_3d {
+                let Ok(y) = step_z_axis.cross(x_axis).unitize() else {
+                    return Ok(None);
+                };
+                (y.cross(step_z_axis), y)
+            } else {
+                (x_axis, step_z_axis.cross(x_axis))
+            };
 
         // when top and bot radius values are nearly equal - make them exactly equal
         if (bot.radius - top.radius).abs() < EFF_ZERO * (1.0 + bot.radius) {
@@ -1669,14 +1681,13 @@ impl Cone {
         } else {
             (top_corner, centre_line.unitize_or_z())
         };
-        let circles_x = top.frame.x_axis();
-        let circles_start = centre + bot.radius * circles_x;
+        let circles_start = centre + bot.radius * top.frame.x_axis();
         let circles_far = circles_start + centre_line.length() * circle_z;
         let rounding = f64::EPSILON * 16.0 * (1.0 + corner.max_dimension() + far.max_dimension());
         let (origin, x_axis, z_axis, height) = if (circles_start - corner).length() <= rounding
             && (circles_far - far).length() <= rounding
         {
-            (centre, circles_x, circle_z, centre_line.length())
+            (centre, top.frame.x_axis(), circle_z, centre_line.length())
         } else {
             let origin = centre + (corner - centre).dot(z_axis) * z_axis;
             let Ok(x_axis) = (corner - origin).unitize() else {
@@ -1684,8 +1695,22 @@ impl Cone {
             };
             (origin, x_axis, z_axis, height)
         };
-
-        let y_axis = z_axis.cross(x_axis);
+        // `new_cylinder_bounded` builds its canonical frame from (X, Y) and rebuilds Z as
+        // `X × Y`. Because `y_axis = z_axis × x_axis` is orthogonal to `x_axis`, any component
+        // of `x_axis` along `z_axis` (such as rational-weight rounding on a small-radius arc
+        // far from the origin, #29848) tilts the canonical Z axis by `|x_axis · z_axis|` rad
+        // and swings the far end of the generator by `height * |x_axis · z_axis|`. Orthogonalize
+        // `x_axis` against `z_axis` only when that drift exceeds a small fraction of the model
+        // tolerance so well-placed cylinders keep their exact bits.
+        let (x_axis, y_axis) =
+            if height * x_axis.dot(z_axis).abs() > 0.01 * k.tolerances.approx_tol_3d {
+                let Ok(y) = z_axis.cross(x_axis).unitize() else {
+                    return Ok(None);
+                };
+                (y.cross(z_axis), y)
+            } else {
+                (x_axis, z_axis.cross(x_axis))
+            };
         // Try to eliminate some numerical inaccurracies (the top radius is not used
         // further)
         let equal_radii = (bot.radius - top.radius).abs() < pt_tol;
@@ -4347,5 +4372,107 @@ mod tests {
                 "{origin:?} r={radius} end={end_ang}: {failed:?}"
             );
         }
+    }
+
+    /// A tall small-radius cylinder or cone far from the origin (#29848): rational-weight
+    /// rounding on the arc's middle control point (`~1-2 ULP` of the world coordinate) is
+    /// divided by the small radius when forming `top.frame.x_axis()`, leaving a small
+    /// component along the axis. Keeping the canonical Z axis aligned with the ruling (and
+    /// the cone axis) prevents `new_cylinder_bounded` / `new_bounded` from tilting the
+    /// generator off the NURBS form over the tall height (`SmSurfOfRevolution::Test #10`).
+    #[test]
+    fn tall_thin_cylinder_and_cone_far_from_origin_keep_axis_and_pass_assert_valid() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+        use crate::surface::surface::Surface;
+
+        let k = kernel();
+        // Axis-aligned (from offsetting a r=3000.01 fillet inward by 3000.0 at 60 m scale)
+        // and oblique-axis tall thin cylinders.
+        let oblique_z = Vec3::new(0.6, 0.8, 0.0);
+        let oblique_x = Vec3::new(-0.8, 0.6, 0.0);
+        let oblique_y = oblique_z.cross(oblique_x);
+        let cases = [
+            (
+                "axis-aligned offset",
+                Point3::new(56999.99, 36999.99, 3000.0),
+                Vec3::X,
+                Vec3::Y,
+                Vec3::Z,
+            ),
+            (
+                "oblique offset",
+                Point3::new(56999.99, 36999.99, 3000.0),
+                oblique_x,
+                oblique_y,
+                oblique_z,
+            ),
+        ];
+        for (label, origin, x, y, expected_z) in cases {
+            let mut outer = Cone::new_cylinder_bounded(
+                origin, x, y, 3000.01, 0.0, 90.0, 22000.0, false, false, false,
+            );
+            outer.make_nurb(&k).unwrap();
+            let inner = outer
+                .create_offset_surface(&k, -3000.0, 0.0)
+                .unwrap()
+                .expect("offset cylinder");
+            let nurbs = inner.rev().base().clone();
+            let found = Cone::is_nurb_surface_cylinder(&k, &nurbs, 1.0)
+                .unwrap()
+                .expect("recognised cylinder");
+            let found_z = found.rev().position().z_axis();
+            assert!(
+                (found_z - expected_z).length() < 1e-12,
+                "{label}: axis tilted: {found_z:?} vs {expected_z:?}"
+            );
+            let surface = Surface::from(found);
+            let mut reports = AssertArray::new();
+            let valid = surface
+                .assert_valid(&k, Some(&mut reports), 3, ObjectKey(1))
+                .unwrap();
+            let failed: Vec<_> = reports.reports().iter().filter(|r| !r.ok).collect();
+            assert!(
+                valid && failed.is_empty(),
+                "{label}: assert_valid failed: {failed:?}"
+            );
+        }
+
+        // Tall narrow cone far from the origin recognised by `is_nurb_surface_cone`.
+        let mut outer_cone = Cone::new_bounded(
+            Point3::new(56999.99, 36999.99, 3000.0),
+            Vec3::X,
+            Vec3::Y,
+            3000.01,
+            3000.02,
+            0.0,
+            90.0,
+            22000.0,
+            false,
+            false,
+            false,
+        );
+        outer_cone.make_nurb(&k).unwrap();
+        let inner_cone = outer_cone
+            .create_offset_surface(&k, -3000.0, 0.0)
+            .unwrap()
+            .expect("offset cone");
+        let found_cone = Cone::is_nurb_surface_cone(&k, inner_cone.rev().base(), 1.0)
+            .unwrap()
+            .expect("recognised cone");
+        let found_cone_z = found_cone.rev().position().z_axis();
+        assert!(
+            (found_cone_z - Vec3::Z).length() < 1e-10,
+            "cone axis tilted: {found_cone_z:?}"
+        );
+        let cone_surface = Surface::from(found_cone);
+        let mut reports = AssertArray::new();
+        let valid = cone_surface
+            .assert_valid(&k, Some(&mut reports), 3, ObjectKey(1))
+            .unwrap();
+        let failed: Vec<_> = reports.reports().iter().filter(|r| !r.ok).collect();
+        assert!(
+            valid && failed.is_empty(),
+            "cone assert_valid failed: {failed:?}"
+        );
     }
 }

@@ -26,7 +26,7 @@
 
 use crate::vec::Vec3Geom as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 use crate::kernel::{CurveEval, SurfaceEval};
 use solidcore_ops::pcurve::{self, EdgeUse, TrimEdge, TrimFace, TrimUse, Trims};
@@ -42,12 +42,14 @@ use crate::topology::swept::Extent;
 use solidcore::math::det;
 
 mod extend;
+mod exterior_voids;
 mod frames;
 mod reseam;
 pub(crate) mod seams;
 mod slivers;
 mod touching;
 mod tracked;
+mod walls;
 mod wound;
 
 /// Most control points in one direction of a schema spline.
@@ -94,9 +96,13 @@ pub(crate) const VERTEX_GROWTH_RATIO: f64 = 2.0 * solidcore::geom::tol::LARGE_SM
 /// the face by that gap, which the edge's tolerance holds for the edge's own check (a raised
 /// edge's, [`Assembly::cover_edge`], [`Assembly::raise_edges`]) whatever the file states, but the
 /// check holds a vertex's gap to a quarter of its record tolerance, an edge's to a half
-/// ([`CHECKED_GAP_FACTOR`]). A vertex is raised only where its zone (half the cover) stays short
-/// of every vertex it shares an edge with, so its ball reaches none of them, and the cover is
-/// under [`MAX_TOLERANCE`] and [`VERTEX_GROWTH_RATIO`] times the body's tolerance; otherwise it
+/// ([`CHECKED_GAP_FACTOR`]). A vertex on the face lies off the edge's end by that gap instead, so
+/// its gap from the curve is covered too where the same bound reaches it, by the least record
+/// tolerance the check takes for it: twice `geom::tol::vertex_tol_covering_gap`, whose pad covers
+/// the check measuring the gap again. That vertex grows no more than it must, so its ball stays
+/// clear of the edges near it. A vertex is raised only where its zone (half the cover) stays
+/// short of every vertex it shares an edge with, so its ball reaches none of them, and the cover
+/// is under [`MAX_TOLERANCE`] and [`VERTEX_GROWTH_RATIO`] times the body's tolerance; otherwise it
 /// keeps its tolerance and the check names the gap, as before. Run on the finished, validated
 /// record, so the reader's own decisions (vertices joined, poles, seams) keep the reach they were
 /// made with; a curve, pcurve or surface that does not evaluate is the record check's to name.
@@ -128,10 +134,18 @@ fn cover_use_ends(brep: &mut Brep, stated: f64) {
                 for (t, v) in edge.interval.into_iter().zip(edge.vertices) {
                     let (Some(x), Some(end)) = (brep.vertices.get(v as usize), curve.point(t)) else { continue };
                     let p = v3(x.point);
-                    let mut cover = vertex_cover(end.dist(p), stated);
+                    let gap = end.dist(p);
+                    let mut cover = vertex_cover(gap, stated);
                     if let Some(s) = solidcore_ops::pcurve::eval(&u.pcurve, t).and_then(|q| surface.point(q)) {
                         let edge_gap = CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * s.dist(end);
                         cover = cover.max(vertex_cover(s.dist(p), stated.max(edge_gap)));
+                        // The least record tolerance the check takes for the gap from the curve's
+                        // end: the kernel's zone is half of it.
+                        let at = solidcore::geom::vector3d::Vec3::new(x.point[0], x.point[1], x.point[2]);
+                        let least = 2.0 * solidcore::geom::tol::vertex_tol_covering_gap(gap, at);
+                        if least <= edge_gap {
+                            cover = cover.max(least);
+                        }
                     }
                     if let Some(n) = need.get_mut(v as usize) {
                         *n = n.max(cover);
@@ -245,6 +259,48 @@ pub(crate) struct EdgeB {
     pub(crate) origin: Option<u64>,
 }
 
+impl EdgeB {
+    /// A full circle whose seam is just off the face's quarter grid can have a clipped
+    /// fifth span that the spline check sees as a pole. Put the seam on the grid before
+    /// making the pcurves. The circle, its winding and its sole vertex stay the same.
+    fn circle_seam_on_grid(&self, vertices: &[Vertex]) -> Option<[f64; 2]> {
+        let BCurve::Circle { radius, .. } = &self.curve else { return None };
+        let Some((BCurve::RationalSpline { knots, .. }, _)) = &self.form else { return None };
+        // Five quadratic spans have two knots per interior join and three at each end.
+        let [first, last] = self.vertices;
+        if first != last || knots.len() != 14 {
+            return None;
+        }
+
+        let [lo, hi] = self.interval;
+        let rounding = 4.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(TAU);
+        if (hi - lo - TAU).abs() > rounding {
+            return None;
+        }
+        let start = (lo / FRAC_PI_2).round() * FRAC_PI_2;
+        let end = start + TAU;
+        // Arc length bounds the end displacement and the clipped span's control distances.
+        // Round both the angular difference and the product outward before testing the budgets.
+        let angular_shift = (start - lo).abs().max((end - hi).abs()).next_up();
+        let displacement = (radius * angular_shift).next_up();
+        let pole_tolerance = solidcore::geom::tol::ZONE_TOL_3D / 10.0;
+        let fit_budget = self.pcurve_tolerance.min(self.tolerance) / CHECKED_GAP_FACTOR;
+        if !(displacement < pole_tolerance && displacement <= fit_budget) {
+            return None;
+        }
+
+        let vertex = vertices.get(first as usize)?;
+        let curve = CurveEval::new(&self.curve).ok()?;
+        let point = Vec3::from(vertex.point);
+        let vertex_budget = vertex.tolerance / CHECKED_GAP_FACTOR;
+        if !(curve.point(start)?.dist(point).max(curve.point(end)?.dist(point)) <= vertex_budget) {
+            return None;
+        }
+
+        Some([start, end])
+    }
+}
+
 /// A face's bound: a closed chain of edge uses (each an edge and whether the loop runs along
 /// it, from its start vertex to its end), or one vertex (a pole, or an apex).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -337,6 +393,9 @@ pub struct Assembly<'t> {
     pub(crate) sense_mismatches: usize,
     /// Line edges whose vertices lie off their line, read as the segment between the vertices.
     pub(crate) lines_between_vertices: usize,
+    /// Straight B-spline edges (control points on one line) whose vertices lie off their curve,
+    /// read as the segment between the vertices, as a line edge is.
+    pub(crate) straight_splines_between_vertices: usize,
     /// Edges the file gives no curve, their curve traced where their two faces' surfaces meet.
     pub(crate) curves_rebuilt: usize,
     /// Inner loops written running the way the outer loop runs, run the other way.
@@ -384,6 +443,7 @@ impl<'t> Assembly<'t> {
             faces: Vec::new(),
             sense_mismatches: 0,
             lines_between_vertices: 0,
+            straight_splines_between_vertices: 0,
             curves_rebuilt: 0,
             inner_loops_turned: 0,
             loops_joined: 0,
@@ -737,7 +797,8 @@ impl<'t> Assembly<'t> {
         let starts = crate::kernel::Starts::default();
         let period = on.domain().period;
         // The form's box in the label's angles, along the directions that are angles (a cylinder's
-        // or cone's height is the form's own parameter, and its form does not end short of it).
+        // or cone's height is the form's own parameter, and its form does not end short of it,
+        // but on a cone's apex where the domain ends within the tolerance of it).
         let angular = match surface {
             BSurface::Cylinder { .. } | BSurface::Cone { .. } => [true, false],
             BSurface::Sphere { .. } | BSurface::Torus { .. } => [true, true],
@@ -1021,6 +1082,14 @@ impl<'t> Assembly<'t> {
         if paired > 0 {
             notes.push(format!("{paired} loops of no area written on two coincident edges rewritten to run out and back on one"));
         }
+        // A shallow step's floor bounded straight by the edges of the face above it (its walls
+        // left out) gets those walls back, before anything is measured on its edges.
+        let (walls, highest) = self.rebuild_missing_walls(&mut shells)?;
+        if walls > 0 {
+            notes.push(format!(
+                "{walls} walls of steps up to {highest:.3} mm deep built again (the file bounds each step's floor by the edges of the face above it)"
+            ));
+        }
         // A face bounded by a slit alone is the whole of its closed surface, closed by its seams
         // (a sphere's frame put on the slit), before anything is measured on the frame or split
         // at its poles.
@@ -1078,6 +1147,12 @@ impl<'t> Assembly<'t> {
         if self.lines_between_vertices > 0 {
             notes.push(format!("{} line edges whose vertices lie off their LINE read as the segment between them", self.lines_between_vertices));
         }
+        if self.straight_splines_between_vertices > 0 {
+            notes.push(format!(
+                "{} straight B-spline edges whose vertices lie off their curve read as the segment between them",
+                self.straight_splines_between_vertices
+            ));
+        }
         if self.edges_turned > 0 {
             notes.push(format!("{} edges whose vertices lie at the other ends of their intervals turned round", self.edges_turned));
         }
@@ -1112,6 +1187,12 @@ impl<'t> Assembly<'t> {
             let (label, interval, form) = crate::kernel::form::edge_on(&edge.curve, edge.interval, fr, tr, self.tol)
                 .ok_or_else(|| unsupported("an arc of more than one turn"))?;
             (edge.curve, edge.interval, edge.form) = (label, interval, form);
+            if let Some(interval) = edge.circle_seam_on_grid(&self.vertices)
+                && let Some(form) = crate::kernel::form::curve(&edge.curve, interval)
+            {
+                edge.interval = interval;
+                edge.form = Some(form);
+            }
         }
         // A face between two edges that run alongside each other within the tolerance is left
         // out, where the read's own pcurves take it so, decided before it is made.
@@ -1483,7 +1564,16 @@ impl<'t> Assembly<'t> {
             signs_certified = true;
             for shell in 0..brep.shells.len() {
                 let cavity = shell > 0;
-                let Ok(positive) = crate::kernel::shell_volume_positive(&brep, shell) else {
+                // A solid without voids already has consistent sides. Checking whether it
+                // faces outward is optional: an estimate that agrees with the file keeps its
+                // sides, and only a certified negative sign, within a capped enclosure even for
+                // small nets, turns it (#24948).
+                let sign = if kind == Kind::Solid {
+                    crate::kernel::solid_faces_out(&brep, shell)
+                } else {
+                    crate::kernel::shell_volume_positive(&brep, shell)
+                };
+                let Ok(positive) = sign else {
                     signs_certified = false;
                     if cavity {
                         continue;
@@ -3359,8 +3449,8 @@ fn loop_area_sampled(l: &[(u32, bool)], pcs: &[Curve2], periodic: [bool; 2], ste
 /// on a sphere's meridian or a torus's tube; along a cylinder's or cone's height, the height that
 /// moves the surface by `tolerance` along its line (the whole of it on a cylinder, its cosine of
 /// the half angle on a cone). `form::surface_within` ends a face's form on a quarter line its
-/// domain ends within these angles of, and at the heights its domain ends at; zero along another
-/// direction.
+/// domain ends within these angles of, and at the heights its domain ends at (on a cone's apex
+/// where a height lies within this reach of it); zero along another direction.
 fn form_reach(label: &BSurface, v: [f64; 2], tolerance: f64) -> [f64; 2] {
     let reach = |radius: f64| if tolerance > 0.0 && radius > 0.0 && radius.is_finite() { tolerance / radius } else { 0.0 };
     let along = |cosine: f64| if tolerance > 0.0 && cosine.is_finite() { tolerance * cosine } else { 0.0 };
@@ -3382,7 +3472,7 @@ fn form_reach(label: &BSurface, v: [f64; 2], tolerance: f64) -> [f64; 2] {
 /// `tolerance` past it: a pcurve control point past the form's end by no more than the form
 /// parameter of that angle (less than the angle: a quarter's parameter changes by at most 1/√2
 /// per radian, [`form_reach`]) is moved onto the end. Along a cylinder's or cone's height the form
-/// ends where the domain does, and a pcurve fitted a few µm past it (an edge's end that lies
+/// ends where the domain does (or on a cone's apex, where the domain ends that near it), and a pcurve fitted a few µm past it (an edge's end that lies
 /// within its tolerance of the vertex, not on it, or a rim whose middle rises a little over the
 /// face) is moved onto it where that height moves the surface by no more than `tolerance`. There a
 /// point is moved together with the points beside a joint it is part of ([`joint_groups`]), all by

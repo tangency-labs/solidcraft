@@ -1330,6 +1330,7 @@
   "config.column_filter_empty": "Nincs egyező oszlop",
   "config.rule_parameter_columns": "Csak azok a paraméterek szerepelnek, amelyeknek van oszlopa a táblázatban. Az Oszlop hozzáadása (+) paranccsal vehet fel egyet, hogy itt használhassa.",
   "config.rule_suppression_columns": "Csak azok az elemek szerepelnek, amelyeknek van Elnyomás oszlopa a táblázatban. Az Oszlop hozzáadása (+) paranccsal vehet fel egyet, hogy innen vezérelje.",
+  "config.update": "Frissítés",
   "contact.components_count": "{count} komponens",
   "contact.enabled_label": "engedélyezve",
   "coupling.gear_1": "1. fogaskerék",

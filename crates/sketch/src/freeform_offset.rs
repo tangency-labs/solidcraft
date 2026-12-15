@@ -5,9 +5,10 @@
 //! node limit, interior splits align the curves geometrically instead of requiring
 //! identical parameter speeds; stored nodes and interpolation remain unchanged.
 use crate::{CurveKind, Sketch, SketchError, fit_beziers_mode};
+use cad_geom::det::DetMath;
+use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 mod trim;
 pub use trim::FreeformOffsetOutput;
@@ -124,10 +125,10 @@ impl V {
         Ok(Self { x: self.x.div(b)?, y: self.y.div(b)? })
     }
     fn upper(self) -> f64 {
-        self.x.abs_max().hypot(self.y.abs_max())
+        self.x.abs_max().det_hypot(self.y.abs_max())
     }
     fn lower(self) -> f64 {
-        self.x.abs_min().hypot(self.y.abs_min())
+        self.x.abs_min().det_hypot(self.y.abs_min())
     }
     fn cross(self, b: Self) -> I {
         self.x.mul(b.y).sub(self.y.mul(b.x))
@@ -156,7 +157,7 @@ impl H {
         let (points, weights) = match *seg {
             Seg2::Line { a, b } => (vec![a, b], vec![1.0; 2]),
             Seg2::Cubic { p0, p1, p2, p3 } => (vec![p0, p1, p2, p3], vec![1.0; 4]),
-            Seg2::Bezier { n, p } if (1..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8).contains(&n) => {
+            Seg2::Bezier { n, p } if (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(&n) => {
                 (p[..=usize::from(n)].to_vec(), vec![1.0; usize::from(n) + 1])
             }
             Seg2::Conic { a, apex, b, w } if w.is_finite() && w > 0.0 => (vec![a, apex, b], vec![1.0, w, 1.0]),
@@ -215,11 +216,11 @@ impl H {
         if speed <= 1e-12 {
             return Err(bad("offset source has an unresolved stationary tangent"));
         }
-        let curvature = v.cross(a).div(I { lo: speed.powi(3), hi: v.upper().powi(3) })?;
+        let curvature = v.cross(a).div(I { lo: speed.det_powi(3), hi: v.upper().det_powi(3) })?;
         if curvature.scale(distance).hi >= 1.0 - 1e-8 {
             return Err(bad("offset crosses a curvature cusp"));
         }
-        let bound = a.upper() + distance.abs() * (2.0 * j.upper() / speed + 5.0 * (a.upper() / speed).powi(2));
+        let bound = a.upper() + distance.abs() * (2.0 * j.upper() / speed + 5.0 * (a.upper() / speed).det_powi(2));
         if !bound.is_finite() {
             return Err(bad("offset derivative bound overflow"));
         }
@@ -267,6 +268,64 @@ fn certify(h: &H, cubic: &[Vec2; 4], distance: f64, proof: Certificate, depth: u
     };
     certify(&left, &controls(a)?, distance, proof, depth + 1, budget)?;
     certify(&right, &controls(b)?, distance, proof, depth + 1, budget)
+}
+
+/// Certify a cubic Hermite piece of an offset (#4590 on the tracker): `cubic` runs on the
+/// parameter of `h` (its end points and parameter derivatives are the exact offset's, to the
+/// error measured at the ends), so the two are compared point for point. With `e = cubic - o`
+/// on `[0, 1]`, `|e(u)| <= max(|e(0)|, |e(1)|) + max |e''| / 8` (the error of linear
+/// interpolation). `e''` is enclosed on `2^k` equal parts of the span: the cubic's second
+/// derivative is linear, and the offset's, `o'' = p'' (1 - d k) - p' d k'` with
+/// `k = p' x p'' / |p'|^3` and `k' = p' x p''' / |p'|^3 - 3 (p' x p'') (p' . p'') / |p'|^5`, is
+/// enclosed in interval arithmetic from each part's own derivative hulls. Unlike [`certify`],
+/// which bounds each curve's sag from the chord on its own, this bound shrinks with the fit's
+/// error, so a span is as long as the fit is close.
+fn certify_hermite(h: &H, cubic: &[Vec2; 4], distance: f64, tolerance: f64, budget: &mut usize) -> Result<()> {
+    let endpoint_error = cubic[0].dist(h.normal_end(false, distance)?).max(cubic[3].dist(h.normal_end(true, distance)?));
+    if endpoint_error + 1e-10 > tolerance {
+        return Err(bad("offset spline exceeds its endpoint error certificate"));
+    }
+    let second = |u: f64| ((cubic[0] - cubic[1] * 2.0 + cubic[2]) * (1.0 - u) + (cubic[1] - cubic[2] * 2.0 + cubic[3]) * u) * 6.0;
+    let d = I::value(distance);
+    let one = I::value(1.0);
+    for parts in [1usize, 2, 4, 8, 16, 32, 64] {
+        let mut worst = 0.0_f64;
+        for k in 0..parts {
+            if *budget == 0 {
+                return Err(bad("offset certificate work limit exceeded"));
+            }
+            *budget -= 1;
+            let (u0, u1) = (k as f64 / parts as f64, (k + 1) as f64 / parts as f64);
+            let [_, v, a, j] = h.range(u0, u1).derivatives()?;
+            let length = I::value(u1 - u0);
+            let squared = length.mul(length);
+            let speed2 = v.x.mul(v.x).add(v.y.mul(v.y));
+            if !(speed2.lo > 1e-24) {
+                return Err(bad("offset source has an unresolved stationary tangent"));
+            }
+            let (slo, shi) = (speed2.lo.sqrt(), speed2.hi.sqrt());
+            let cube = I { lo: slo.det_powi(3), hi: shi.det_powi(3) };
+            let fifth = I { lo: slo.det_powi(5), hi: shi.det_powi(5) };
+            let curvature = v.cross(a).div(cube)?;
+            if curvature.mul(d).hi >= 1.0 - 1e-8 {
+                return Err(bad("offset crosses a curvature cusp"));
+            }
+            let dot = v.x.mul(a.x).add(v.y.mul(a.y));
+            let turning = v.cross(j).div(cube)?.sub(v.cross(a).mul(dot).scale(3.0).div(fifth)?);
+            let local = a.mul(one.sub(d.mul(curvature))).sub(v.mul(d.mul(turning)));
+            // Per unit of the span's parameter.
+            let offset_second = local.div(squared)?;
+            let cubic_second = V::hull(&[second(u0), second(u1)]);
+            worst = worst.max(cubic_second.sub(offset_second).upper());
+        }
+        if !worst.is_finite() {
+            return Err(bad("offset derivative bound overflow"));
+        }
+        if endpoint_error + worst / 8.0 * (1.0 + 1e-10) + 1e-10 <= tolerance {
+            return Ok(());
+        }
+    }
+    Err(bad("offset spline exceeds its whole-span error certificate"))
 }
 
 fn normal_point(seg: &Seg2, t: f64, d: f64) -> Result<Vec2> {
@@ -402,6 +461,26 @@ fn geometry(sk: &Sketch, source: usize, forward: bool, d: f64, divisions: usize,
 }
 
 impl Sketch {
+    /// Whether curve `id` is made by a free-form offset: a linked one, or a chain offset (a
+    /// trimmed offset, or the compact offset of one open spline or conic). Its points are the
+    /// offset's, which a rebuild from the source puts back, so it is not edited on its own.
+    pub fn is_freeform_offset_output(&self, id: &str) -> bool {
+        self.freeform_offsets.iter().any(|o| o.output == id) || self.freeform_chain_offsets.iter().any(|o| o.outputs.iter().any(|out| out == id))
+    }
+
+    /// Whether curve `id` is the source of a linked free-form offset, which keeps one node role
+    /// per source piece and so refuses a source edit that adds or removes pieces. A chain
+    /// offset's source is not one of these: its offset is fitted again from whatever the
+    /// source has become.
+    pub fn is_linked_freeform_offset_source(&self, id: &str) -> bool {
+        self.freeform_offsets.iter().any(|o| o.source == id)
+    }
+
+    /// Whether the sketch holds a free-form offset of either kind, which a solve rebuilds.
+    pub fn has_freeform_offsets(&self) -> bool {
+        !self.freeform_offsets.is_empty() || !self.freeform_chain_offsets.is_empty()
+    }
+
     /// Validate persisted association roles without solving or certifying geometry.
     pub fn validate_freeform_offsets(&self) -> Result<()> {
         if self.freeform_offsets.is_empty() {
@@ -732,6 +811,7 @@ impl Sketch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn certified_offset_irregular_closed_spline_at_node_limit() {
@@ -785,7 +865,7 @@ mod tests {
         let mut pts: Vec<usize> = (0..300)
             .map(|i| {
                 let a = i as f64 / 300.0 * std::f64::consts::TAU;
-                sk.add_point(Vec2::new(50.0 * a.cos(), 30.0 * a.sin()), None).unwrap()
+                sk.add_point(Vec2::new(50.0 * a.det_cos(), 30.0 * a.det_sin()), None).unwrap()
             })
             .collect();
         pts.push(pts[0]);
@@ -910,7 +990,7 @@ mod tests {
         // Simpson integration evaluates the analytic ellipse speed, not offset samples.
         let n = 4096usize;
         let h = std::f64::consts::TAU / n as f64;
-        let speed = |t: f64| (100.0 * t.sin().powi(2) + 25.0 * t.cos().powi(2)).sqrt();
+        let speed = |t: f64| (100.0 * t.det_sin().det_powi(2) + 25.0 * t.det_cos().det_powi(2)).sqrt();
         let perimeter = (0..=n)
             .map(|i| {
                 speed(i as f64 * h)
@@ -1091,7 +1171,7 @@ mod tests {
         let perimeter = (0..=n)
             .map(|i| {
                 let t = i as f64 * h;
-                (100.0 * t.sin().powi(2) + 25.0 * t.cos().powi(2)).sqrt()
+                (100.0 * t.det_sin().det_powi(2) + 25.0 * t.det_cos().det_powi(2)).sqrt()
                     * if i == 0 || i == n {
                         1.0
                     } else if i % 2 == 0 {

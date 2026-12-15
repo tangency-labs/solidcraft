@@ -227,6 +227,7 @@ use crate::error::blend::{BlendFailure, FilletSetUp};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::line_line_closest_point;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{ObjectKind, SolutionArray, SolutionObject};
@@ -1917,9 +1918,35 @@ impl FilletBrep {
         orig_face: FaceId,
         new_face: FaceId,
     ) -> Result<()> {
+        self.update_split_face_apart_from(k, v, target, orig_face, new_face, None)
+    }
+
+    /// [`Self::update_split_face`] with a proved box holding the split-off face: a
+    /// vertex farther than the classification's zone tolerance from it cannot move to
+    /// that face, so it is left as upstream would leave it without classifying. A
+    /// saving only; not upstream (#2811).
+    pub(crate) fn update_split_face_apart_from(
+        &mut self,
+        k: &Kernel,
+        v: VertexId,
+        target: &mut Brep,
+        orig_face: FaceId,
+        new_face: FaceId,
+        new_face_box: Option<&Extent3d>,
+    ) -> Result<()> {
         let pos = self.vertex_point(v)?;
         let fv = self.fillet_vertex_mut(v)?;
         let pc = &mut fv.point_class;
+        if let Some(new_box) = new_face_box {
+            let would_classify = pc.face_object() == Some(EntityRef::Face(orig_face))
+                || pc.face() == Some(EntityRef::Face(orig_face));
+            if would_classify {
+                let zone = zone_tol3d(k, face2::tolerance(target, orig_face)?);
+                if Extent3d::from_point(pos).min_distance(new_box) > zone {
+                    return Ok(());
+                }
+            }
+        }
         let mut which_face: i32 = -1; // Unset. values: 0: neither Face; 1: 1st Face; 2: 2nd Face; 3: both.
 
         if pc.face_object() == Some(EntityRef::Face(orig_face)) {
@@ -3160,6 +3187,7 @@ pub fn classify_face_point(
     orig_face: FaceId,
     new_face: FaceId,
 ) -> Result<i32> {
+    k.work_counters.add_fillet_split_face_classification();
     let face_domain1 = face2::uv_domain(brep, orig_face)?;
     let face_domain1 = uv_domain_from_uv_trim_curves(k, brep, orig_face, face_domain1)?;
 

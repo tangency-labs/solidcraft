@@ -343,7 +343,14 @@ pub fn contains_uv_point(
     uv: Point2,
     tol_3d: f64,
 ) -> Result<UvContainment> {
-    contains_uv_point_with_topology(k, &mut QueryTopology::Mutable(b), l, surface, uv, tol_3d)
+    contains_uv_point_with_topology(
+        k,
+        &mut QueryTopology::Mutable(b.into()),
+        l,
+        surface,
+        uv,
+        tol_3d,
+    )
 }
 
 /// Shared containment walk, with lazy trim creation limited to mutable topology.
@@ -1044,7 +1051,7 @@ fn edge_use_hull(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Option<(Point2, Point2)
         .ok()?
         .drop_curve_fail
         .as_deref()
-        .is_some_and(|f| f.fail_status != crate::error::SM_SUCCESS);
+        .is_some_and(|f| f.outcome != crate::surface::surface::p2::DropOutcome::Dropped);
     if failed {
         return None;
     }

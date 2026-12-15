@@ -57,6 +57,13 @@
 //! - **UB-290** (unconditional, the fork's tangency-labs/smlib@8d0fbff): [`is_topological`]
 //!   refuses an edge with one face on both sides whose primary edge use and its radial
 //!   are in two loop uses, which `SmBrep::DeleteEdge` would merge into itself.
+//! - **A plane on either side** (not upstream, tangency-labs/solidcore#3540).
+//!   `SmEdge::IsTopological` covers "within a much tighter tolerance" where a face is a plane,
+//!   "for cases where there are small polygons", but tests only the face of the edge's first
+//!   edge use, so one edge got two answers by the order of its uses. [`is_topological`] takes
+//!   the plane's tolerance where either face is a plane: a flat strip 0.001 long, tangent to
+//!   a cylinder of radius 5 and 1e-7 off it at its far end, was covered by the cylinder from
+//!   one side only, and merged into it there.
 //! - **A clear point first** (not upstream). [`find_radial_sector_between`] looks first for a
 //!   point of the edge where every candidate classifies from the faces' binormals at the
 //!   edge (`query::edge::radial_sector_classify_at_edge`), in upstream's order of points,
@@ -672,13 +679,18 @@ pub fn create_trimmed_nurbs_curve(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Opt
     let Some(c) = b.edge(e)?.curve.as_ref() else {
         return Ok(None);
     };
-    // make temporary copy of Curve
+    create_trimmed_nurbs_curve_in_interval(k, c, b.edge(e)?.interval)
+}
+
+/// Trims a B-spline form of `c` to `ivl` without modifying any edge in a B-rep.
+pub(crate) fn create_trimmed_nurbs_curve_in_interval(
+    k: &Kernel,
+    c: &Curve,
+    mut ivl: Extent1d,
+) -> Result<Option<Curve>> {
     let Some(mut copy) = bspline_slice(c) else {
         return Ok(None);
     };
-
-    // Trim the CurveCopy to the EdgeInterval
-    let mut ivl = b.edge(e)?.interval; // may snap sIvl by tol to existing knots
     let status = copy.trim(k, &mut ivl, TrimMode::Notify);
     trimmed_nurbs_result(status, copy)
 }
@@ -2103,7 +2115,8 @@ fn may_cover(cover_spline_by_analytic: bool, analytic: [bool; 2], extendable: [b
 /// faces: the faces are tangent and coincident along the edge at three samples, the
 /// edge does not run along a seam of a closed surface, and either both sides are one
 /// surface or (analytic or planar surfaces) one covers the other within
-/// `approx_tol_3d_gain` times the smaller face approximation tolerance. As upstream,
+/// `approx_tol_3d_gain` times the smaller face approximation tolerance, a ten-thousandth of
+/// that where either face is a plane. As upstream,
 /// the covering face's surface may be expanded in place by the coverage test.
 ///
 /// # Errors
@@ -2158,7 +2171,7 @@ impl CoverTolerance {
         }
     }
 
-    /// The cover tolerance where the first face's surface is a plane.
+    /// The cover tolerance where either face's surface is a plane.
     fn plane(self, half_min: f64) -> f64 {
         match self {
             Self::Gain(g) => g * half_min / 10000.0,
@@ -2392,8 +2405,10 @@ fn is_topological_with(
             return Ok(out);
         }
 
-        // If we have planes use a much tighter coincidence check tolerance
-        if surf1.is_kind_of(PLANE_TYPE)? {
+        // If we have planes use a much tighter coincidence check tolerance. Not upstream
+        // (tangency-labs/solidcore#3540): a plane on either side, not only the first edge
+        // use's face, so the edge's answer does not depend on the order of its uses.
+        if surf1.is_kind_of(PLANE_TYPE)? || surf2.is_kind_of(PLANE_TYPE)? {
             approx_tol = gain.plane(half_min);
         }
 

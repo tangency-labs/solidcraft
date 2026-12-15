@@ -1,0 +1,126 @@
+//! What the router tells a report, a design and the model cache about the kernels this process
+//! runs (`docs/design/kernel-layer.md` §5): the backend that makes its bodies
+//! ([`active_backend`]), whose caches it trusts ([`persistent_cache_backend`]), and the route
+//! with the kernel the composition root registered ([`kernel_route`], [`route_spelling`]).
+
+/// The selected geometry backend for this process, including the opt-in measurement backend and
+/// the loopback (`SOLIDCRAFT_KERNEL=loopback`): its bodies are stored in its own form, so the
+/// caches it writes are its own, never solidcore's.
+pub fn active_backend() -> &'static str {
+    #[cfg(feature = "backend-occt")]
+    {
+        crate::foreign::kernel().name()
+    }
+    #[cfg(not(feature = "backend-occt"))]
+    {
+        #[cfg(feature = "backend-loopback")]
+        if solidcraft_kernel_solidcore::loopback::on() {
+            return solidcraft_kernel_solidcore::loopback::NAME;
+        }
+        "solidcore"
+    }
+}
+
+/// Which kernels make this process's bodies, as a bug report, a crash report and the
+/// diagnostics record it (`docs/design/kernel-layer.md` §5, "Bug and crash reports record the
+/// kernel too"), the default route included: so triage knows which kernel made a body.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct KernelRoute {
+    /// The route in words: "all solidcore" on the route every build we ship runs, else which
+    /// kernel makes the bodies ("loopback", or "probe first, solidcore the rest").
+    pub route: String,
+    /// Each kernel on the route by name, with its version (the app's, for solidcore and the
+    /// kernels the router builds in; the commit the report gives names their source).
+    pub versions: std::collections::BTreeMap<String, String>,
+}
+
+impl KernelRoute {
+    /// One line of a report's text: `Kernel: all solidcore (solidcore 0.57.0)`.
+    pub fn line(&self) -> String {
+        let versions: Vec<String> = self.versions.iter().map(|(name, version)| format!("{name} {version}")).collect();
+        format!("Kernel: {} ({})", self.route, versions.join(", "))
+    }
+}
+
+/// This process's [`KernelRoute`]: the backend it runs ([`active_backend`]) and the kernel the
+/// composition root registered, if any.
+pub fn kernel_route() -> KernelRoute {
+    let built_in = env!("CARGO_PKG_VERSION").to_owned();
+    let mut versions = std::collections::BTreeMap::from([("solidcore".to_owned(), built_in.clone())]);
+    let backend = active_backend();
+    if backend != "solidcore" {
+        versions.insert(backend.to_owned(), built_in);
+    }
+    let routed = solidcraft_kernel_api::asked::route();
+    let registered = solidcraft_kernel_api::asked::registered().map(|k| (k.backend(), k.version()));
+    let route = match registered {
+        Some((name, version)) => {
+            versions.insert(name.0.to_owned(), version.unwrap_or_else(|| "unknown".to_owned()));
+            // The route in words (which operations go where), its rest on this backend.
+            let words = if routed.is_all_solidcore() { format!("{} first, solidcore the rest", name.0) } else { routed.words() };
+            match words.strip_suffix("solidcore the rest") {
+                Some(head) => format!("{head}{backend} the rest"),
+                None => words,
+            }
+        }
+        None if backend == "solidcore" => "all solidcore".to_owned(),
+        // The loopback holds every body; Open CASCADE takes only the operations it supports.
+        None if backend == "loopback" => backend.to_owned(),
+        None => format!("{backend} first, solidcore the rest"),
+    };
+    KernelRoute { route, versions }
+}
+
+/// The route this process runs, as a design records it (`docs/design/kernel-layer.md` §5): each
+/// operation not on solidcore by name, `*` for the kernel asked first for the rest
+/// ([`solidcraft_kernel_api::route::Route::spelling`]). Empty on the all-solidcore route, so a
+/// design built on it records nothing; a backend the router runs itself (the loopback, Open
+/// CASCADE) is `*` then.
+pub fn route_spelling() -> std::collections::BTreeMap<String, String> {
+    let spelling = solidcraft_kernel_api::asked::route().spelling();
+    match active_backend() {
+        backend if spelling.is_empty() && backend != "solidcore" => std::collections::BTreeMap::from([("*".to_owned(), backend.to_owned())]),
+        _ => spelling,
+    }
+}
+
+/// A route a design records ([`route_spelling`]) in words, for what a report says: `all
+/// solidcore` for an empty one.
+pub fn route_spelling_words(spelling: &std::collections::BTreeMap<String, String>) -> String {
+    solidcraft_kernel_api::route::Route::from_spelling(spelling).0.words()
+}
+
+/// The backend whose persistent geometry caches can be trusted. An experimental
+/// process that explicitly changes kernels cannot safely label older geometry.
+pub fn persistent_cache_backend() -> Option<&'static str> {
+    #[cfg(feature = "backend-occt")]
+    {
+        crate::foreign::cache_kernel().map(|k| k.name())
+    }
+    #[cfg(not(feature = "backend-occt"))]
+    {
+        Some(active_backend())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A report names the route: "all solidcore" when nothing else makes bodies, with
+    /// solidcore's version, and a registered kernel by name and version (or "unknown").
+    #[test]
+    fn a_report_names_the_kernels_route() {
+        let route = kernel_route();
+        assert_eq!(route.versions.get("solidcore").map(String::as_str), Some(env!("CARGO_PKG_VERSION")));
+        if active_backend() == "solidcore" && solidcraft_kernel_api::asked::registered().is_none() {
+            assert_eq!(route.route, "all solidcore");
+            assert_eq!(route.line(), format!("Kernel: all solidcore (solidcore {})", env!("CARGO_PKG_VERSION")));
+        }
+        assert_eq!(
+            serde_json::to_value(&route).unwrap(),
+            serde_json::json!({"route": route.route, "versions": route.versions}),
+            "a report's JSON names the route and the versions"
+        );
+    }
+}

@@ -5,8 +5,9 @@
 //! and its sweep, every line its direction, every point its side of its lines.
 //! Deterministic (fixed LCG seeds), no timing.
 
+use cad_geom::det::DetMath;
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 
 use crate::construct::{Placement, seed};
 use crate::decompose::Budget;
@@ -619,7 +620,7 @@ fn decomposition_grows_clusters_through_lines_and_tangency() {
             let k_at = {
                 // On the offset line, 25 from Q.
                 let rel = foot - truth[3];
-                let t = -rel.dot(d) + (625.0 - rel.cross(d).powi(2)).sqrt();
+                let t = -rel.dot(d) + (625.0 - rel.cross(d).det_powi(2)).sqrt();
                 foot + d * t
             };
             let circle = sk.add_circle(k_at + v(0.5, 0.3), 6.0, None, None).unwrap();
@@ -665,7 +666,17 @@ fn a_dimensioned_radius_is_seeded() {
 fn hostile_lines_and_rounds_neither_panic_nor_change_the_report() {
     let base = || tangent_chain(&mut Lcg(21), 0.5, 2.0).unwrap();
     let raw = |sk: &mut Sketch, kind: ConstraintKind| {
-        sk.constraints.push(Constraint { id: format!("h{}", sk.constraints.len()), kind, param: None, driven: false, driven_param: None, text: None })
+        sk.constraints.push(Constraint {
+            id: format!("h{}", sk.constraints.len()),
+            kind,
+            param: None,
+            driven: false,
+            driven_param: None,
+            text: None,
+            tolerance: None,
+            role: Default::default(),
+            count: None,
+        })
     };
     let cases: Vec<Box<dyn Fn(&mut Sketch)>> = vec![
         Box::new(|sk| raw(sk, ConstraintKind::Midpoint { p: 1, l: 999 })),
@@ -768,7 +779,7 @@ fn the_touch_point_comes_from_the_point_on_curve_index() {
     let circle = sk.add_circle(v(40.0, 12.0) + d.perp() * 8.5, 8.0, None, None).unwrap();
     let CurveKind::Circle { c, .. } = sk.curves[circle].kind else { panic!() };
     push(&mut sk, ConstraintKind::Fix { p: a });
-    push(&mut sk, ConstraintKind::LineAngle { l, value: 12f64.atan2(40.0) });
+    push(&mut sk, ConstraintKind::LineAngle { l, value: 12f64.det_atan2(40.0) });
     push(&mut sk, ConstraintKind::Length { l, value: v(40.0, 12.0).len() });
     push(&mut sk, ConstraintKind::Radius { c: circle, value: 8.0 });
     push(&mut sk, ConstraintKind::Tangent { a: l, b: circle });

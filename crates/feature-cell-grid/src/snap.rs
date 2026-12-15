@@ -1,5 +1,6 @@
 //! Snapping a field to the lattice: each straight edge moves onto the nearest lattice line of
 //! its direction on the solid side, so fields shrink and keep-outs grow, never the other way.
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use cad_values::Vec2;
@@ -8,7 +9,7 @@ use solidcraft_math::prelude::*;
 use super::region::{ring_next, ring_prev};
 
 use super::lattice::Lattice;
-use super::region::{EPS, Loop, Prim, Region, circle_segment_points, line_intersection};
+use super::region::{Bounds, EPS, Loop, Prim, Region, circle_segment_points, line_intersection};
 
 /// A snapped edge: lattice direction index, direction vector, left normal and offset.
 #[derive(Clone, Copy)]
@@ -20,7 +21,7 @@ struct Line {
 }
 
 fn direction(a: Vec2, b: Vec2) -> f64 {
-    (b.y - a.y).atan2(b.x - a.x)
+    (b.y - a.y).det_atan2(b.x - a.x)
 }
 
 /// Whether the shared vertex of two consecutive segments can go: the second runs on the same way
@@ -167,7 +168,7 @@ fn on_arc(arc: &Prim, x: Vec2) -> bool {
     match *arc {
         Prim::Arc { c, r, .. } => {
             let v = x - c;
-            v.length() > EPS && arc.contains_angle(v.y.atan2(v.x), EPS / r.max(EPS))
+            v.length() > EPS && arc.contains_angle(v.y.det_atan2(v.x), EPS / r.max(EPS))
         }
         Prim::Line { .. } => false,
     }
@@ -178,29 +179,106 @@ fn on_arc(arc: &Prim, x: Vec2) -> bool {
 /// must not meet at all, a touch at an end included: a loop that touches itself at a point is not
 /// a valid region boundary either.
 pub(super) fn simple(prims: &[Prim]) -> bool {
+    match near_pairs(prims) {
+        Some(pairs) => pairs.into_iter().all(|(a, b)| pair_simple(prims, a, b)),
+        None => (0..prims.len()).all(|a| (a + 1..prims.len()).all(|b| pair_simple(prims, a, b))),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Pairs examined by [`simple`] on this thread, to count in tests.
+    static PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "snap_simple_tests.rs"]
+mod simple_tests;
+
+/// Whether pieces `a < b` are fine together (see [`simple`]).
+fn pair_simple(prims: &[Prim], a: usize, b: usize) -> bool {
     let n = prims.len();
-    for a in 0..n {
-        for b in a + 1..n {
-            let (Some(p), Some(q)) = (prims.get(a), prims.get(b)) else {
-                return false;
-            };
-            if overlap(p, q) {
-                return false;
-            }
-            let adjacent = b == a + 1 || (a == 0 && b == n - 1);
-            // The joints the pair really shares: a hit there is the loop passing from one piece
-            // to the next.
-            let joints: Vec<Vec2> = if adjacent {
-                [(p.end(), q.start()), (q.end(), p.start())].into_iter().filter(|(x, y)| x.distance(*y) <= EPS).map(|(x, _)| x).collect()
-            } else {
-                Vec::new()
-            };
-            if piece_hits(p, q).into_iter().any(|x| !joints.iter().any(|j| j.distance(x) <= EPS)) {
-                return false;
+    let (Some(p), Some(q)) = (prims.get(a), prims.get(b)) else {
+        return false;
+    };
+    #[cfg(test)]
+    PAIRS.with(|t| t.set(t.get() + 1));
+    if overlap(p, q) {
+        return false;
+    }
+    let adjacent = b == a + 1 || (a == 0 && b == n - 1);
+    // A hit at a joint the pair really shares is the loop passing on.
+    let joints: Vec<Vec2> = if adjacent {
+        [(p.end(), q.start()), (q.end(), p.start())].into_iter().filter(|(x, y)| x.distance(*y) <= EPS).map(|(x, _)| x).collect()
+    } else {
+        Vec::new()
+    };
+    !piece_hits(p, q).into_iter().any(|x| !joints.iter().any(|j| j.distance(x) <= EPS))
+}
+
+/// The pairs `a < b` that [`simple`] has to test: those whose boxes meet once grown.
+///
+/// Every box grows by `3 * EPS + 1e-9 * span`: the tolerances of [`overlap`] and [`piece_hits`]
+/// and their rounding. A line's box grows by `1e-3` of its length more. Two lines are crossed
+/// when `|r x s| > 1e-12 |r| |s|`, so the rounding of `r x s` and of the two numerators (each
+/// within `2.2e-16` of `|r| |s|`, `|w| |s|` or `|w| |r|`, with `w = c - a`) can move `t` and `u`
+/// by `2.2e-4` of `1 + |w| / |r|` and `1 + |w| / |s|`. A hit then puts `|w|` within
+/// `1.0007 (|r| + |s|)`, and the two pieces within `6.7e-4 (|r| + |s|)` of each other: two lines
+/// nearly on one line, a small gap apart, can give such a hit made of rounding.
+///
+/// An arc's box also holds the arc drawn from its angles, whatever its stored ends. Arc and arc
+/// pairs are all kept (nearly concentric circles "meet" far from both arcs).
+///
+/// `None` (test every pair) for values not finite or above 1e100, for an arc whose angles are
+/// above 64 or whose radius is above `1e4` times the loop's size (an angle or a hit rounded by
+/// more than the tolerance), and for a line so short that its direction is not good enough (a
+/// zero length one "meets" every piece).
+fn near_pairs(prims: &[Prim]) -> Option<Vec<(usize, usize)>> {
+    let boxes: Vec<Bounds> = prims
+        .iter()
+        .map(|p| match *p {
+            Prim::Line { .. } => p.bounds(),
+            Prim::Arc { c, r, a0, sweep, .. } => p.bounds().union(Prim::arc(c, r, a0, sweep).bounds()),
+        })
+        .collect();
+    let small = |v: f64| v.abs() < 1e100;
+    if !boxes.iter().all(|b| [b.x0, b.y0, b.x1, b.y1].into_iter().all(small)) {
+        return None;
+    }
+    let span = boxes.iter().fold(0.0f64, |m, b| m.max(b.x0.abs()).max(b.y0.abs()).max(b.x1.abs()).max(b.y1.abs()));
+    let tame = |p: &Prim| match *p {
+        Prim::Line { .. } => p.length() > 0.0 && p.length().det_powi(2) >= 1e-6 * span,
+        Prim::Arc { c, r, a0, sweep, .. } => {
+            [c.x, c.y, r].into_iter().all(small) && a0.abs() <= 64.0 && sweep.abs() <= 64.0 && r <= 1e4 * span.max(1.0)
+        }
+    };
+    if !prims.iter().all(tame) {
+        return None;
+    }
+    let mut items: Vec<(Bounds, bool, usize)> = boxes
+        .iter()
+        .zip(prims)
+        .enumerate()
+        .map(|(i, (b, p))| {
+            let line = matches!(p, Prim::Line { .. });
+            let grow = 3.0 * EPS + 1e-9 * span + if line { 1e-3 * p.length() } else { 0.0 };
+            (b.grown(grow), !line, i)
+        })
+        .collect();
+    items.sort_by(|x, y| x.0.x0.total_cmp(&y.0.x0));
+    let mut pairs = Vec::new();
+    for (k, (bx, arc, i)) in items.iter().enumerate() {
+        for (by, other, j) in items.iter().skip(k + 1).take_while(|it| it.0.x0 <= bx.x1) {
+            if !(*arc && *other) && bx.overlaps(by, 0.0) {
+                pairs.push(((*i).min(*j), (*i).max(*j)));
             }
         }
     }
-    true
+    let arcs: Vec<usize> = items.iter().filter(|it| it.1).map(|it| it.2).collect();
+    for (k, &a) in arcs.iter().enumerate() {
+        pairs.extend(arcs.iter().skip(k + 1).map(|&b| (a.min(b), a.max(b))));
+    }
+    Some(pairs)
 }
 
 /// One piece of a loop being snapped: an edge moved onto a lattice line, or a piece kept as
@@ -327,7 +405,7 @@ fn refit(prim: &Prim, a: Vec2, b: Vec2) -> Option<Prim> {
             if a.distance(p0) <= EPS && b.distance(p1) <= EPS {
                 return Some(*prim);
             }
-            let (s, e) = (((a - c).y).atan2((a - c).x), ((b - c).y).atan2((b - c).x));
+            let (s, e) = (((a - c).y).det_atan2((a - c).x), ((b - c).y).det_atan2((b - c).x));
             let turn = if sweep >= 0.0 { (e - s).rem_euclid(TAU) } else { -(s - e).rem_euclid(TAU) };
             (turn.abs() > EPS && turn.abs() < TAU - EPS).then_some(Prim::Arc { c, r, a0: s, sweep: turn, p0: a, p1: b })
         }

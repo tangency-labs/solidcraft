@@ -11,6 +11,7 @@ use super::mesh::Mesh;
 use super::paint::Painted;
 use super::surface::Surface;
 use super::watch::{Error, Stage, Watch};
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 /// The solid: its bodies' faces, their edges and those edges' end vertices, every curve and surface with its
@@ -190,7 +191,7 @@ pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Br
                 0.5 * norm(cross(sub(b, a), sub(c, a)))
             })
             .sum();
-        if !(volume(&verts, &tv, m) / 6.0 > 1e-9 * area.powf(1.5)) {
+        if !(volume(&verts, &tv, m) / 6.0 > 1e-9 * area.det_powf(1.5)) {
             return Err(String::from("a body encloses no volume (its facets lie flat on each other)").into());
         }
     }
@@ -630,7 +631,7 @@ fn twins(verts: &[V3], tv: &[[u32; 3]]) -> Result<Vec<usize>, String> {
                 let w = sub(c, pa);
                 let w = normalize(sub(w, scale(e, dot(w, e))));
                 let n = normal_of(tv[h / 3].map(|i| verts[i as usize]));
-                (h, dot(w, y).atan2(dot(w, x)), cross(e, w), n)
+                (h, dot(w, y).det_atan2(dot(w, x)), cross(e, w), n)
             })
             .collect();
         for &(h, ang, turn, n) in &fan {
@@ -822,7 +823,7 @@ fn placed(s: &Surface, pts: &[V3]) -> FaceSurface {
         Surface::Cylinder { axis, point, radius } => FaceSurface::Cylinder { frame: Frame::new(point, axis, perp(axis)), radius },
         Surface::Cone { axis, apex, half_angle } => {
             let h = pts.iter().map(|&p| dot(sub(p, apex), axis)).sum::<f64>() / pts.len().max(1) as f64;
-            FaceSurface::Cone { frame: Frame::new(add(apex, scale(axis, h)), axis, perp(axis)), radius: h * half_angle.tan(), half_angle }
+            FaceSurface::Cone { frame: Frame::new(add(apex, scale(axis, h)), axis, perp(axis)), radius: h * half_angle.det_tan(), half_angle }
         }
         Surface::Sphere { center, radius } => FaceSurface::Sphere { frame: Frame::new(center, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]), radius },
         Surface::Torus { axis, center, major, minor } => FaceSurface::Torus { frame: Frame::new(center, axis, perp(axis)), major, minor },
@@ -1096,7 +1097,7 @@ impl Curve {
                 Cylinder { axis, point, radius } if parallel(axis, ax) && on_axis(point) => Some(Section::Line([0.0, radius], [1.0, 0.0])),
                 Cone { axis, apex, half_angle } if parallel(axis, ax) && on_axis(apex) => {
                     let s = dot(axis, ax).signum();
-                    Some(Section::Line([height(apex), 0.0], [s * half_angle.cos(), half_angle.sin()]))
+                    Some(Section::Line([height(apex), 0.0], [s * half_angle.det_cos(), half_angle.det_sin()]))
                 }
                 Sphere { center, radius } if on_axis(center) => Some(Section::Circle([height(center), 0.0], radius)),
                 Torus { axis, center, major, minor } if parallel(axis, ax) && on_axis(center) => {
@@ -1145,7 +1146,7 @@ impl Curve {
 /// Where two sections meet nearest `near`; where they touch, or cross within `tol` of touching (fits of tangent
 /// surfaces), the touching point.
 fn meet(a: Section, b: Section, near: [f64; 2], tol: f64) -> Option<[f64; 2]> {
-    let dist = |p: [f64; 2]| (p[0] - near[0]).hypot(p[1] - near[1]);
+    let dist = |p: [f64; 2]| (p[0] - near[0]).det_hypot(p[1] - near[1]);
     let nearer = |p: [f64; 2], q: [f64; 2]| if dist(p) <= dist(q) { p } else { q };
     match (a, b) {
         (Section::Line(p, d), Section::Line(q, e)) => {
@@ -1159,7 +1160,7 @@ fn meet(a: Section, b: Section, near: [f64; 2], tol: f64) -> Option<[f64; 2]> {
         (Section::Line(p, d), Section::Circle(c, r)) | (Section::Circle(c, r), Section::Line(p, d)) => {
             let t = (c[0] - p[0]) * d[0] + (c[1] - p[1]) * d[1];
             let foot = [p[0] + t * d[0], p[1] + t * d[1]];
-            let h = (c[0] - foot[0]).hypot(c[1] - foot[1]);
+            let h = (c[0] - foot[0]).det_hypot(c[1] - foot[1]);
             if h > r + tol {
                 return None;
             }
@@ -1168,7 +1169,7 @@ fn meet(a: Section, b: Section, near: [f64; 2], tol: f64) -> Option<[f64; 2]> {
         }
         (Section::Circle(c1, r1), Section::Circle(c2, r2)) => {
             let (dx, dy) = (c2[0] - c1[0], c2[1] - c1[1]);
-            let d = dx.hypot(dy);
+            let d = dx.det_hypot(dy);
             if d < 1e-12 {
                 return None;
             }

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 
 use solidcore::Vec3;
 
+use super::edges::QUARTER_TURN;
 use super::size::{SizeAt, Turn};
 use spade::handles::FixedVertexHandle;
 use spade::{
@@ -1336,8 +1337,25 @@ fn refine_sag(
                 (sag.eval)(uv[0], uv[1]).map_or(0.0, |(s, _)| s.dist(chord))
             };
             let off = |q: Point2<f64>, chord: Vec3| gap(q, chord) > sag.tol;
-            let middle = gap(c, (a + b + d) * (1.0 / 3.0));
+            let (middle, folds) = {
+                let uv = from(c);
+                match (sag.eval)(uv[0], uv[1]) {
+                    Some((s, nc)) => (
+                        s.dist((a + b + d) * (1.0 / 3.0)),
+                        nc.is_some_and(|nc| [na, nb, nd].into_iter().flatten().any(|n| det::acos(n.dot(nc).clamp(-1.0, 1.0)) > QUARTER_TURN)),
+                    ),
+                    None => (0.0, false),
+                }
+            };
+            // Whatever the tolerance, the surface under a triangle turns at most a quarter turn
+            // from any of its corners, as no edge segment spans more of its curve
+            // ([`super::edges::QUARTER_TURN`]): a strip of a thin cylinder narrower than the side
+            // has no seeds, and its triangles join the seam's two copies, one point in 3D, while
+            // the surface under them is the far side of the cylinder, a diameter off. With a
+            // tolerance under the diameter that sag split them; at or past it (a 16 mm chord on a
+            // 16 mm rod, #26953) nothing did, and the face's triangles had no area.
             if middle > sag.tol
+                || folds
                 || sag
                     .turn
                     .is_some_and(|t| t.exceeds(spread([na, nb, nd]), middle))

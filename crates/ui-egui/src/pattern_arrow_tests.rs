@@ -104,8 +104,8 @@ fn a_pattern_of_features_puts_its_arrow_on_the_patterned_feature() {
     assert!(matches!(d.inputs.first().and_then(|i| i.items.first()), Some(solidcraft_engine::Sel::Feature { .. })), "{:?}", d.inputs);
     // The arrow starts at the middle of the boss and points along X, the pattern's direction.
     let (base, dir) = crate::canvas::anchor(&h.app, d).expect("the pattern has an anchor");
-    assert!(base.dist(solidcraft_kernel::api::record::Vec3::new(12.0, 10.0, 8.0)) < 1e-6, "{base:?}");
-    assert!(dir.is_some_and(|v| v.dist(solidcraft_kernel::api::record::Vec3::new(1.0, 0.0, 0.0)) < 1e-9), "{dir:?}");
+    assert!(base.dist(cad_values::Vec3::new(12.0, 10.0, 8.0)) < 1e-6, "{base:?}");
+    assert!(dir.is_some_and(|v| v.dist(cad_values::Vec3::new(1.0, 0.0, 0.0)) < 1e-9), "{dir:?}");
     let Some(tip) = handle_at("arrow") else { panic!("no arrow on a pattern of features") };
     let from = h.call("ui.worldToScreen", json!({"points": [[12, 10, 8], [32, 10, 8]]}))["result"].clone();
     let at = |i: usize| egui::pos2(from[i][0].as_f64().unwrap() as f32, from[i][1].as_f64().unwrap() as f32);
@@ -208,7 +208,7 @@ fn a_centred_extent_arrow_shows_its_own_side_and_turns_with_flip() {
     }
     h.settle();
     let (base, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).expect("an anchor");
-    assert!(dir.is_some_and(|v| v.dist(solidcraft_kernel::api::record::Vec3::new(-1.0, 0.0, 0.0)) < 1e-9), "Flip turns the arrow round: {dir:?}");
+    assert!(dir.is_some_and(|v| v.dist(cad_values::Vec3::new(-1.0, 0.0, 0.0)) < 1e-9), "Flip turns the arrow round: {dir:?}");
     let Some(tip) = handle_at("arrow") else { panic!("no extent arrow") };
     let end = h.call("ui.worldToScreen", json!({"points": [[base.x - 20.0, base.y, base.z]]}))["result"][0].clone();
     let end = egui::pos2(end[0].as_f64().unwrap() as f32, end[1].as_f64().unwrap() as f32);

@@ -178,11 +178,31 @@ fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl 
     Ok((data, italic && !face_italic))
 }
 
+/// Why a saved text's requested face could not be loaded and what would replace it.
+#[derive(Debug)]
+pub struct SavedFontNote {
+    reason: String,
+    substitution: String,
+}
+
+impl SavedFontNote {
+    /// The original lookup failure, independent of what happens to the outlines.
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+
+impl std::fmt::Display for SavedFontNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.reason, self.substitution)
+    }
+}
+
 /// The face a saved text is set in (#19230). A saved design is not a choice of font: when this
 /// computer lacks the text's font, or its bold face, the text is not lost but set in what is here
 /// (the regular face of its font, else the built-in font in the text's slant) and the note says
 /// so. The text keeps the font it names, so it is set in it again where that font is installed.
-pub fn font_data_saved(name: Option<&str>, bold: bool, italic: bool) -> Result<((FontData, bool), Option<String>)> {
+pub fn font_data_saved(name: Option<&str>, bold: bool, italic: bool) -> Result<((FontData, bool), Option<SavedFontNote>)> {
     let first = match font_data_styled(name, bold, italic) {
         Ok(found) => return Ok((found, None)),
         Err(e) => e,
@@ -191,10 +211,12 @@ pub fn font_data_saved(name: Option<&str>, bold: bool, italic: bool) -> Result<(
     let builtin = trimmed.is_empty() || normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY);
     let which = if builtin { "the built-in font".to_string() } else { format!("the font `{trimmed}`") };
     if bold && let Ok(regular) = font_data_styled(name, false, italic) {
-        return Ok((regular, Some(format!("{which} has no bold face here: the text is set in its regular face"))));
+        let note = SavedFontNote { reason: format!("{which} has no bold face here"), substitution: "the text is set in its regular face".into() };
+        return Ok((regular, Some(note)));
     }
     let fallback = font_data_styled(None, false, italic)?;
-    Ok((fallback, Some(format!("{first}; the text is set in the built-in font until {which} is installed"))))
+    let note = SavedFontNote { reason: first.to_string(), substitution: format!("the text is set in the built-in font until {which} is installed") };
+    Ok((fallback, Some(note)))
 }
 
 /// Bold on a variable face's weight axis: 700 (the weight fonts name Bold), within the axis, when
@@ -401,16 +423,30 @@ impl FaceNames {
     }
 }
 
-/// The faces' names of a font file, read once per process (a lookup that finds nothing reads
-/// every installed font once, not on every try).
+/// What a font file read once is kept against: its length and when it last changed. A file
+/// written since (a copy that was still being written when it was read, a font replaced by
+/// another) no longer matches and is read again, as the HDR file cache keys its files.
+type FileStamp = (u64, Option<std::time::SystemTime>);
+
+/// The [`FileStamp`] of the file at `path`; `None` when the disk cannot say (nothing is kept then).
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+/// The faces' names of a font file, read once per process while the file stays the same (a
+/// lookup that finds nothing reads every installed font once, not on every try).
 fn face_names(path: &Path) -> Arc<Vec<FaceNames>> {
     if check_font_file(path).is_err() {
         return Arc::new(Vec::new());
     }
-    static NAMES: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<FaceNames>>>>> = OnceLock::new();
+    static NAMES: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, Arc<Vec<FaceNames>>)>>> = OnceLock::new();
     let cache = NAMES.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(c) = cache.lock()
-        && let Some(n) = c.get(path)
+    let stamp = file_stamp(path);
+    if let Some(stamp) = stamp
+        && let Ok(c) = cache.lock()
+        && let Some((kept, n)) = c.get(path)
+        && *kept == stamp
     {
         return n.clone();
     }
@@ -438,10 +474,11 @@ fn face_names(path: &Path) -> Arc<Vec<FaceNames>> {
         }
     }
     let faces = Arc::new(faces);
-    if let Ok(mut c) = cache.lock()
-        && c.len() < MAX_FONT_FILES
+    if let Some(stamp) = stamp
+        && let Ok(mut c) = cache.lock()
+        && (c.len() < MAX_FONT_FILES || c.contains_key(path))
     {
-        c.insert(path.to_path_buf(), faces.clone());
+        c.insert(path.to_path_buf(), (stamp, faces.clone()));
     }
     faces
 }
@@ -775,22 +812,28 @@ fn read_file(path: &Path) -> std::result::Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| e.to_string())
 }
 
-/// A font file's bytes, from the cache when it was read before.
+/// A font file's bytes, from the cache when it was read before and has not changed since.
 fn read_font(path: &Path) -> std::result::Result<Arc<Vec<u8>>, String> {
     check_font_file(path)?;
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<u8>>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, Arc<Vec<u8>>)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(c) = cache.lock()
-        && let Some(b) = c.get(path)
+    let stamp = file_stamp(path);
+    if let Some(stamp) = stamp
+        && let Ok(c) = cache.lock()
+        && let Some((kept, b)) = c.get(path)
+        && *kept == stamp
     {
         return Ok(b.clone());
     }
     let bytes = Arc::new(read_file(path)?);
-    if let Ok(mut c) = cache.lock() {
-        if c.len() >= MAX_CACHED_FONTS || c.values().map(|b| b.len()).sum::<usize>() + bytes.len() > MAX_CACHED_BYTES {
+    if let Some(stamp) = stamp
+        && let Ok(mut c) = cache.lock()
+    {
+        c.remove(path);
+        if c.len() >= MAX_CACHED_FONTS || c.values().map(|(_, b)| b.len()).sum::<usize>() + bytes.len() > MAX_CACHED_BYTES {
             c.clear();
         }
-        c.insert(path.to_path_buf(), bytes.clone());
+        c.insert(path.to_path_buf(), (stamp, bytes.clone()));
     }
     Ok(bytes)
 }

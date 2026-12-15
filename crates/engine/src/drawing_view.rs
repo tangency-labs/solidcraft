@@ -14,9 +14,9 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-use solidcore_record::{Plane, Vec2};
+use cad_values::{Plane, Vec2};
 use solidcraft_doc::config::RowKey;
 use solidcraft_doc::drawing::cutting_line::SectionKind;
 use solidcraft_doc::drawing::view::{Cut, ResolvedView, SetBy, View, ViewKind};
@@ -38,20 +38,25 @@ use crate::{Result, Session};
 mod exact;
 #[path = "drawing_view_hatch.rs"]
 mod hatch;
+pub(crate) use hatch::polygonal;
 #[path = "drawing_view_lines.rs"]
 mod lines;
 #[path = "drawing_view_threads.rs"]
 mod threads;
 
+pub(crate) use exact::KeptKind;
 pub use exact::{Fallback, PreparedBodies};
 pub use hatch::{BodyHatch, CutFaces, FLATTEN_MM, Hatching, hatches};
-pub use lines::{CHORD_MM, CHORD_RANGE, LineRequest, Lines, MIN_MODEL_CHORD_MM, Made, Piece, Stats, ViewLine, lines, paper_group, paper_lines};
+pub(crate) use lines::chain_line;
+pub use lines::{
+    CHORD_MM, CHORD_RANGE, LineRequest, Lines, MIN_MODEL_CHORD_MM, Made, Piece, Stats, ViewLine, lines, paper_group, paper_lines, phantom_items,
+};
 pub use threads::ThreadLine;
 
 #[path = "drawing_view_flat.rs"]
 mod flat;
 
-pub use flat::{Flat, bend_dashes_mm, flat, flat_from, flat_group};
+pub use flat::{Flat, bend_dashes_mm, bend_note_items, flat, flat_from, flat_group};
 
 /// The paper millimetres each way of a view's boundary when there's nothing to measure, round its
 /// centre, so it can still be picked, moved and deleted.
@@ -351,6 +356,19 @@ enum Why<'p> {
 pub struct DrawnView {
     pub view: ResolvedView,
     pub design: Option<Arc<DesignHidden>>,
+    /// A flat pattern view's bend notes, with the drawing's lettering ([`FlatNotes`]); none for any
+    /// other view, or a flat whose bends have no notes.
+    pub bend_notes: Option<Arc<FlatNotes>>,
+}
+
+/// What a flat pattern view writes along its bend lines (RFC 0025 §4.6): the text of each bend
+/// that has a shown bend note in the model, by the bend's number ([`solidcraft_doc::Document::flat_bend_notes`]),
+/// and the drawing's font and language, so a change to any of them draws the view again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlatNotes {
+    pub notes: Vec<(usize, String)>,
+    pub font: String,
+    pub language: String,
 }
 
 impl std::ops::Deref for DrawnView {
@@ -365,19 +383,54 @@ impl DrawnView {
     /// that shows only what the design shows takes what `s`'s browser hides.
     pub fn new(s: &Session, view: ResolvedView) -> DrawnView {
         let design = (view.shows.value == Shows::Design).then(|| s.design_hidden());
-        DrawnView { view, design }
+        DrawnView { view, design, bend_notes: None }
+    }
+
+    /// [`DrawnView::new`] for a view of `d`: a flat pattern view takes the bend notes its body has in
+    /// `s`'s design ([`FlatNotes`]).
+    pub fn of(s: &Session, d: &Drawing, view: ResolvedView) -> DrawnView {
+        let bend_notes = view.flat.as_ref().and_then(|of| {
+            let notes = flat_bend_notes(s, &of.body);
+            (!notes.is_empty()).then(|| Arc::new(FlatNotes { notes, font: d.font.clone(), language: d.language.clone() }))
+        });
+        DrawnView { bend_notes, ..DrawnView::new(s, view) }
     }
 
     /// `view` with its own choices alone, whatever the design hides: what a view is refused for
     /// leaving nothing to draw by (hiding everything in the browser gives its placeholder instead).
     pub fn own(view: ResolvedView) -> DrawnView {
-        DrawnView { view, design: None }
+        DrawnView { view, design: None, bend_notes: None }
     }
+}
+
+/// [`solidcraft_doc::Document::flat_bend_notes`] of `body` in `s`'s design, kept on each thread for
+/// the last few (design, model state) pairs: a sheet asks for it for each flat view every time it is
+/// read, and finding a note's bend folds the sheet. A body without notes asks nothing.
+fn flat_bend_notes(s: &Session, body: &str) -> Vec<(usize, String)> {
+    type Kept = (std::sync::Weak<solidcraft_doc::Document>, std::sync::Weak<solidcraft_doc::ModelState>, String, Vec<(usize, String)>);
+    thread_local! {
+        static KEPT: std::cell::RefCell<Vec<Kept>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if !s.doc.bend_notes.iter().any(|note| note.face.body == body) {
+        return Vec::new();
+    }
+    let state = s.model.state();
+    // A weak handle keeps its allocation, so an address seen again is the same design and state.
+    let same = |(doc, model, of, _): &Kept| doc.as_ptr() == Arc::as_ptr(&s.doc) && model.as_ptr() == Arc::as_ptr(&state) && of == body;
+    if let Some(notes) = KEPT.with_borrow(|kept| kept.iter().find(|one| same(one)).map(|one| one.3.clone())) {
+        return notes;
+    }
+    let notes = s.doc.flat_bend_notes(&s.model, body);
+    KEPT.with_borrow_mut(|kept| {
+        kept.insert(0, (Arc::downgrade(&s.doc), Arc::downgrade(&state), body.to_string(), notes.clone()));
+        kept.truncate(4);
+    });
+    notes
 }
 
 /// View `id` of `d` as it draws from `s` ([`DrawnView::new`]).
 pub fn drawn_view(s: &Session, d: &Drawing, id: u64) -> solidcraft_doc::Result<DrawnView> {
-    d.resolve_view(id).map(|view| DrawnView::new(s, view))
+    d.resolve_view(id).map(|view| DrawnView::of(s, d, view))
 }
 
 /// Why a saved view doesn't draw a body ([`left_out`]).
@@ -420,21 +473,34 @@ pub struct Choice {
     study_evaluates: bool,
 }
 
+/// Position `pose` as a key holds it: its joints' values as their bits, by joint, or its study step.
+fn pose_key(pose: &Pose) -> (Vec<(u64, Vec<u64>)>, Option<StudyStep>) {
+    let mut joints: Vec<(u64, Vec<u64>)> = match pose {
+        Pose::Designed | Pose::Study(_) => Vec::new(),
+        Pose::Joints(joints) => joints.iter().map(|j| (j.joint, j.values.iter().map(|v| (v + 0.0).to_bits()).collect())).collect(),
+    };
+    joints.sort();
+    let study = if let Pose::Study(at) = pose { Some(*at) } else { None };
+    (joints, study)
+}
+
 impl Choice {
     /// What saved view `view` draws, as it saves it. The key of the session it draws from is
     /// [`ViewSessions::choice`].
     pub fn of(view: &ResolvedView) -> Choice {
-        let mut pose: Vec<(u64, Vec<u64>)> = match &view.pose.value {
-            Pose::Designed | Pose::Study(_) => Vec::new(),
-            Pose::Joints(joints) => joints.iter().map(|j| (j.joint, j.values.iter().map(|v| (v + 0.0).to_bits()).collect())).collect(),
-        };
-        pose.sort();
-        let study = if let Pose::Study(at) = view.pose.value { Some(at) } else { None };
+        let (pose, study) = pose_key(&view.pose.value);
         let configuration = match view.configuration.value {
             ViewConfiguration::Active => None,
             ViewConfiguration::Row(row) => Some(row),
         };
         Choice { configuration, exploded: view.exploded.value, pose, study, study_evaluates: false }
+    }
+
+    /// The same choice in position `pose` instead of its own: the key of the session an overlay of a
+    /// view drawing it draws from ([`overlays`]).
+    pub fn with_pose(&self, pose: &Pose) -> Choice {
+        let (pose, study) = pose_key(pose);
+        Choice { pose, study, ..self.clone() }
     }
 
     /// Whether it draws the design as it places its parts, as the default choice does.
@@ -516,6 +582,15 @@ impl<'a> ViewSessions<'a> {
         let placed = self.placed;
         let copy = self.copies.entry(choice.clone()).or_insert_with(|| copy_for(placed, choice));
         copy.as_ref().map(|copy| (&copy.session, copy.failing.as_slice())).map_err(|why| *why)
+    }
+
+    /// [`ViewSessions::drawing`] for a session already made: none when its copy wasn't made yet. With
+    /// nothing to make, several sessions can be held at once.
+    pub fn made(&self, choice: &Choice) -> Option<std::result::Result<(&Session, &[String]), Unmeasured>> {
+        if choice.is_placed() {
+            return Some(Ok((self.placed, &[])));
+        }
+        self.copies.get(choice).map(|copy| copy.as_ref().map(|copy| (&copy.session, copy.failing.as_slice())).map_err(|why| *why))
     }
 
     /// How many copies it made.
@@ -631,19 +706,34 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
     Ok(ViewCopy { session: copy, failing })
 }
 
-/// The joints saved view `view`'s position names that `s`'s design no longer has, in its order. The
-/// view draws with the rest ([`copy_for`]).
-pub fn gone_joints(s: &Session, view: &ResolvedView) -> Vec<u64> {
-    let Pose::Joints(joints) = &view.pose.value else { return Vec::new() };
+/// The joints position `pose` names that `s`'s design no longer has, in its order. A view draws with
+/// the rest ([`copy_for`]).
+pub fn gone_joints(s: &Session, pose: &Pose) -> Vec<u64> {
+    let Pose::Joints(joints) = pose else { return Vec::new() };
     joints.iter().map(|j| j.joint).filter(|id| !s.doc.assembly.joints.iter().any(|joint| joint.id == *id)).collect()
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+/// What the sheet says of position `pose`, called `what`, drawn from `s`: that it names joints or a
+/// motion study `s`'s design no longer has. With none of its joints left, or its study gone, it
+/// draws the design's placement.
+fn position_reason(s: &Session, pose: &Pose, what: &str) -> Option<String> {
+    match pose {
+        Pose::Study(at) => at.drawn(&s.doc.assembly.studies).is_none().then(|| format!("{what} names a motion study the design no longer has")),
+        _ => Some(gone_joints(s, pose).len())
+            .filter(|gone| *gone > 0)
+            .map(|gone| format!("{what} names {gone} joint{} the design no longer has", plural(gone))),
+    }
 }
 
 /// What the sheet says beside saved view `view`, drawn from `s` (#13048), as a drawn note says why:
 /// that its configuration row rebuilds with `failing` features that the design builds ([`ViewCopy`]),
-/// and that its position names joints or a motion study `s`'s design no longer has. With none of its
-/// joints left, or its study gone, it draws the design's placement.
+/// and that its position, or one of its overlays, names joints or a motion study `s`'s design no
+/// longer has ([`position_reason`]).
 pub fn state_reason(s: &Session, view: &ResolvedView, failing: &[String]) -> Option<String> {
-    let plural = |n: usize| if n == 1 { "" } else { "s" };
     let configuration = match view.configuration.value {
         ViewConfiguration::Row(id) if !failing.is_empty() => {
             let row = s.doc.configs.row(RowKey::Id(id)).map_or("", |row| row.name.as_str());
@@ -651,16 +741,54 @@ pub fn state_reason(s: &Session, view: &ResolvedView, failing: &[String]) -> Opt
         }
         _ => None,
     };
-    let position = match view.pose.value {
-        Pose::Study(at) => at.drawn(&s.doc.assembly.studies).is_none().then(|| "its position names a motion study the design no longer has".into()),
-        _ => Some(gone_joints(s, view).len())
-            .filter(|gone| *gone > 0)
-            .map(|gone| format!("its position names {gone} joint{} the design no longer has", plural(gone))),
-    };
-    match (configuration, position) {
-        (Some(configuration), Some(position)) => Some(format!("{configuration}; {position}")),
-        (configuration, position) => configuration.or(position),
+    let position = position_reason(s, &view.pose.value, "its position");
+    let overlays = view.overlays.value.iter().enumerate().filter_map(|(at, pose)| position_reason(s, pose, &format!("its overlay {}", at + 1)));
+    let said: Vec<String> = configuration.into_iter().chain(position).chain(overlays).collect();
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
+/// Each of saved view `view`'s overlays (#13048), in its order, from `sessions`: the parts its position
+/// moves from where `own`, what the view itself shows ([`measured`]), places them ([`moved`]), or why
+/// it can't be drawn. Each is the view's own choice in another position ([`Choice::with_pose`]), so
+/// views drawing the same position share its copy, and an overlay of the view's own position moves
+/// nothing. Each copy keeps what `view` keeps of its own ([`ShownSet::of_view`]), the design's eyes
+/// included, so a body the view leaves out draws in no overlay either.
+pub fn overlays(sessions: &mut ViewSessions, view: &DrawnView, own: &ShownSet) -> Vec<(Choice, std::result::Result<ShownSet, Unmeasured>)> {
+    let base = sessions.choice(view);
+    let mut out = Vec::with_capacity(view.overlays.value.len());
+    for pose in view.overlays.value.iter() {
+        let choice = base.with_pose(pose);
+        let set = sessions.drawing(&choice).and_then(|(from, _)| shown(from)).map(|all| moved(own, all.of_view(view).into_owned()));
+        out.push((choice, set));
     }
+    out
+}
+
+/// The bodies of `other`, what a view shows of another position of its assembly, that it places
+/// elsewhere than `own` does, or that `own` doesn't show: what an overlay draws. A body is matched by
+/// the occurrences that place it and its body's name, and stays put when each entry of its placement
+/// is within [`EPS`] of `own`'s: exact placements, not meshes, decide it.
+pub fn moved(own: &ShownSet, mut other: ShownSet) -> ShownSet {
+    let placed: BTreeMap<(&[u64], &str), &ModelBody> =
+        own.bodies.iter().filter_map(|b| Some(((b.path.as_slice(), b.body.as_str()), own.body(b)?))).collect();
+    let same = |a: &ModelBody, b: &ModelBody| {
+        a.source_transform.iter().flatten().zip(b.source_transform.iter().flatten()).all(|(x, y)| (x - y).abs() <= EPS)
+    };
+    let keep: Vec<bool> = other
+        .bodies
+        .iter()
+        .map(|b| other.body(b).is_some_and(|body| placed.get(&(b.path.as_slice(), b.body.as_str())).is_none_or(|was| !same(was, body))))
+        .collect();
+    let mut keep = keep.into_iter();
+    other.bodies.retain(|_| keep.next().unwrap_or(false));
+    other
+}
+
+/// What a view shows with its overlays: `around` grown to hold the parts each of `overlays` draws, on
+/// `basis`. The view stays centred on its own parts ([`frame`]), as it does with its reference parts.
+pub fn reach<'a>(around: Aabb2, overlays: impl IntoIterator<Item = &'a ShownSet>, basis: &Plane) -> Aabb2 {
+    let bodies = overlays.into_iter().flat_map(|set| set.bodies.iter().filter_map(|b| set.body(b)));
+    bodies.fold(around, |all, body| all.union(&body.mesh_bounds_in(basis)))
 }
 
 /// What saved view `view` draws from `sessions`: every body its session places ([`shown`]), or why
@@ -770,10 +898,18 @@ pub fn not_cut_yet(view: &ResolvedView) -> Option<&'static str> {
 /// Why saved view `view` can't be drawn yet, if it can't, as it draws its parts apart (#13048): its
 /// shaded parts' pictures are rendered from the design as it builds and places its parts. Its lines
 /// alone draw. Exploded comes first, as an exploded view of a position is still exploded, then posed,
-/// as a position of a row is still a position.
+/// as a position of a row is still a position. Overlays are drawn over a whole, assembled view's
+/// lines only: not over a section's, nor an exploded view's.
 pub fn not_drawable_apart(view: &ResolvedView) -> Option<&'static str> {
-    if !(view.visual_style.value.is_shaded() || view.reference_style.value.is_shaded()) {
+    let overlaid = !view.overlays.value.is_empty();
+    if overlaid && view.cut.is_some() {
+        Some("not supported yet: a section view with overlays")
+    } else if overlaid && view.exploded.value != Exploded::Assembled {
+        Some("not supported yet: an exploded view with overlays")
+    } else if !(view.visual_style.value.is_shaded() || view.reference_style.value.is_shaded()) {
         None
+    } else if overlaid {
+        Some("not supported yet: a shaded view with overlays")
     } else if view.exploded.value != Exploded::Assembled {
         Some("not supported yet: a shaded view of an exploded view")
     } else if view.pose.value != Pose::Designed {
@@ -796,6 +932,8 @@ pub fn not_drawable_flat(view: &ResolvedView) -> Option<&'static str> {
         Some("a flat pattern view is never exploded: it draws one body's flat")
     } else if view.pose.value != Pose::Designed {
         Some("a flat pattern view has no position: it draws one body's flat")
+    } else if !view.overlays.value.is_empty() {
+        Some("a flat pattern view has no overlays: it draws one body's flat")
     } else if view.configuration.value != ViewConfiguration::Active {
         Some("not supported yet: a flat pattern view of a configuration of its own")
     } else if view.shows.value == Shows::Design {
@@ -819,19 +957,75 @@ pub fn measured<'a>(
     shown: &'a std::result::Result<ShownSet, Unmeasured>,
     view: &DrawnView,
 ) -> std::result::Result<(Cow<'a, ShownSet>, Extents), Unmeasured> {
+    measured_with_section(shown, view, None)
+}
+
+/// A section already cut from one world state and one selection of visible bodies, with what each
+/// body's cut came to ([`EarlierCut`]): a later world state that holds a body unchanged takes its
+/// cut from here, so the cut body is the same and what was prepared of it is kept.
+pub(crate) struct MeasuredSection {
+    source: Weak<ModelState>,
+    visible: Vec<Shown>,
+    cut: ShownSet,
+    cuts: Vec<EarlierCut>,
+}
+
+/// What one body's cut came to: the body by its display cell (held weakly, so a cell that went is
+/// never matched) and its name, and the outcome. The same display cell is the same geometry at the
+/// same place with the same edges, so its cut by the same line is this one.
+#[derive(Clone)]
+struct EarlierCut {
+    cell: Weak<dyn std::any::Any + Send + Sync>,
+    name: String,
+    outcome: SectionCut,
+}
+
+impl EarlierCut {
+    /// Whether this is `body`'s cut: the same display cell, still held, and the same name.
+    fn of(&self, body: &ModelBody) -> bool {
+        self.name == body.name && self.cell.upgrade().is_some_and(|cell| Arc::ptr_eq(&cell, &body.display_identity()))
+    }
+}
+
+/// Like [`measured`], reusing a cut when its source and filtered bodies still match.
+/// The caller keeps the entry only while the cut specification is unchanged.
+pub(crate) fn measured_with_section<'a>(
+    shown: &'a std::result::Result<ShownSet, Unmeasured>,
+    view: &DrawnView,
+    section: Option<&'a mut Option<MeasuredSection>>,
+) -> std::result::Result<(Cow<'a, ShownSet>, Extents), Unmeasured> {
     let set = shown.as_ref().map_err(|why| *why)?.of_view(view);
     if set.bodies.is_empty() {
         return Err(Unmeasured::NothingChosen);
     }
     let set = match &view.cut {
-        Some(cut) if matches!(cut.line.kind(), SectionKind::Full | SectionKind::Offset) => Cow::Owned(sectioned(&set, cut)?),
+        Some(cut) if matches!(cut.line.kind(), SectionKind::Full | SectionKind::Offset) => match section {
+            Some(kept) => retained_section(&set, cut, kept)?,
+            None => Cow::Owned(sectioned(&set, cut)?),
+        },
         _ => set,
     };
     let extents = measure(&set, &view.drawn())?;
     Ok((set, extents))
 }
 
+fn retained_section<'a>(set: &ShownSet, cut: &Cut, kept: &'a mut Option<MeasuredSection>) -> std::result::Result<Cow<'a, ShownSet>, Unmeasured> {
+    let source = Arc::downgrade(&set.state);
+    if !kept.as_ref().is_some_and(|entry| Weak::ptr_eq(&entry.source, &source) && entry.visible == set.bodies) {
+        // A body the change left as it was takes its earlier cut.
+        let earlier = kept.take().map(|entry| entry.cuts).unwrap_or_default();
+        let (cut, cuts) = sectioned_reusing(set, cut, &earlier)?;
+        // Uncut parts can report an interrupted or failed cut, so measure them again next time.
+        if cut.uncut.is_some() {
+            return Ok(Cow::Owned(cut));
+        }
+        *kept = Some(MeasuredSection { source, visible: set.bodies.clone(), cut, cuts });
+    }
+    kept.as_ref().map(|entry| Cow::Borrowed(&entry.cut)).ok_or(Unmeasured::NothingChosen)
+}
+
 /// Outcome of cutting one model body along a section plane.
+#[derive(Clone)]
 enum SectionCut {
     /// Kept (whole or cut) on the kept side, with how its cut faces are told.
     Kept(Box<ModelBody>, Option<CutFaces>, SectionEdges),
@@ -868,6 +1062,12 @@ fn warm_mesh_in_place(bodies: &[&ModelBody]) {
 /// faces to cut, so they show whole, and so does a body whose cut fails: [`ShownSet::uncut`] says
 /// which. Each body keeps its place among the state's bodies, so picking a line still finds its part.
 fn sectioned(set: &ShownSet, cut: &Cut) -> std::result::Result<ShownSet, Unmeasured> {
+    sectioned_reusing(set, cut, &[]).map(|(set, _)| set)
+}
+
+/// [`sectioned`], taking the cut of a body `earlier` holds unchanged ([`EarlierCut::of`]) instead of
+/// cutting it again; with what each body's cut came to now, for the next.
+fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::result::Result<(ShownSet, Vec<EarlierCut>), Unmeasured> {
     let offset = cut.line.kind() == SectionKind::Offset;
     let planes = cut.line.planes(&cut.parent).map_err(|e| e.to_string());
     let mut state = ModelState::clone(&set.state);
@@ -917,17 +1117,31 @@ fn sectioned(set: &ShownSet, cut: &Cut) -> std::result::Result<ShownSet, Unmeasu
             Err(e) => SectionCut::Failed(e.to_string()),
         }
     };
-    let mut results = match &planes {
-        Ok(planes) if to_cut.len() > 1 => {
-            solidcraft_kernel::map_with_local_pools(&to_cut, crate::mesh_lines::WORKERS, |&body| Ok(cut_one(body, planes)))
+    // Each body's earlier cut where it is unchanged; only the others are cut.
+    let reused: Vec<Option<SectionCut>> = to_cut.iter().map(|body| earlier.iter().find(|e| e.of(body)).map(|e| e.outcome.clone())).collect();
+    let fresh: Vec<&ModelBody> = to_cut.iter().zip(&reused).filter(|(_, r)| r.is_none()).map(|(body, _)| *body).collect();
+    let mut cut_now = match &planes {
+        Ok(planes) if fresh.len() > 1 => {
+            solidcraft_kernel::map_with_local_pools(&fresh, crate::mesh_lines::WORKERS, |&body| Ok(cut_one(body, planes)))
                 .into_iter()
                 .map(|r| r.unwrap_or_else(|e| SectionCut::Failed(e.to_string())))
                 .collect::<Vec<_>>()
                 .into_iter()
         }
-        Ok(planes) => to_cut.iter().map(|&body| cut_one(body, planes)).collect::<Vec<_>>().into_iter(),
+        Ok(planes) => fresh.iter().map(|&body| cut_one(body, planes)).collect::<Vec<_>>().into_iter(),
         Err(_) => Vec::new().into_iter(),
     };
+    let outcomes: Vec<SectionCut> = reused
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| cut_now.next().unwrap_or_else(|| SectionCut::Failed("missing section result".into()))))
+        .collect();
+    let cuts: Vec<EarlierCut> = to_cut
+        .iter()
+        .zip(&outcomes)
+        .filter(|(_, outcome)| !matches!(outcome, SectionCut::Failed(_)))
+        .map(|(body, outcome)| EarlierCut { cell: Arc::downgrade(&body.display_identity()), name: body.name.clone(), outcome: outcome.clone() })
+        .collect();
+    let mut results = outcomes.into_iter();
     let mut section_edges = BTreeMap::new();
     let mut closed: Option<String> = None;
     for shown in &set.bodies {
@@ -979,7 +1193,7 @@ fn sectioned(set: &ShownSet, cut: &Cut) -> std::result::Result<ShownSet, Unmeasu
         (Some(meshes), Some(failed)) => Some(format!("{meshes}; {failed}")),
         (meshes, failed) => meshes.or(failed),
     };
-    Ok(ShownSet { state: Arc::new(state), bodies, uncut, closed, cut: cut_bodies, section_edges })
+    Ok((ShownSet { state: Arc::new(state), bodies, uncut, closed, cut: cut_bodies, section_edges }, cuts))
 }
 
 /// The extents of the bodies `shown` holds, seen on `basis`, or that they have nothing to measure:
@@ -1046,16 +1260,9 @@ pub fn detail_window(boundary: &Boundary, frame: &ViewFrame) -> Shape {
     }
 }
 
-/// Why detail view `view` can't be drawn yet, if it can't: its region is cut from its lines, and a
-/// shaded part's picture isn't cut yet.
-pub fn not_detailed_yet(view: &ResolvedView) -> Option<&'static str> {
-    let shaded = view.visual_style.value.is_shaded() || view.reference_style.value.is_shaded();
-    (view.detail.is_some() && shaded).then_some("not supported yet: a shaded detail view")
-}
-
 /// Saved view `id` of `drawing`, one of `s`'s design's drawings, on its sheet: the extents of what it
 /// shows on its plane ([`measured`]; a view's source is the design the drawing is in), grown by
-/// [`shows`], at its scale, with the model's middle on its centre ([`Drawing::view_centre`]); with nothing to
+/// [`shows`] and its overlays' [`reach`], at its scale, with the model's middle on its centre ([`Drawing::view_centre`]); with nothing to
 /// measure, a placeholder [`PLACEHOLDER_MM`] each way round its centre. It reads the model as it
 /// is evaluated: no model is evaluated, but a view of another configuration evaluates a copy of the
 /// design ([`copy_for`]); the design is unchanged.
@@ -1065,6 +1272,7 @@ pub fn on_sheet(s: &Session, drawing: &Drawing, id: u64, cmd: &str) -> Result<On
 
 /// Where a saved view puts what it draws on its sheet ([`view_on_sheet`]).
 pub(crate) struct ViewOnSheet {
+    pub breaks: Option<solidcraft_geom::drawing_break::BreakMap>,
     /// The frame its records are laid out through, centred on the view.
     pub frame: ViewFrame,
     /// The view's centre, in paper mm from the sheet's lower-left corner.
@@ -1104,7 +1312,8 @@ pub(crate) fn view_on_sheet(s: &Session, d: &Drawing, id: u64, points_at_model: 
     else {
         return Err(NOT_DRAWN);
     };
-    Ok(ViewOnSheet { frame: through, centre, size, line_group: view.line_group.value, rotation: view.rotation })
+    let breaks = d.view(id).ok_or(NOT_DRAWN)?.break_map(view.scale.value).map_err(|_| NOT_DRAWN)?;
+    Ok(ViewOnSheet { frame: through, centre, size, line_group: view.line_group.value, rotation: view.rotation, breaks })
 }
 
 /// [`on_sheet`], drawn from `sessions`: one read of several views makes each copy once.
@@ -1115,8 +1324,18 @@ pub fn on_sheet_from(sessions: &mut ViewSessions, drawing: &Drawing, id: u64, cm
     }
     let centre = drawing.view_centre(id).map_err(|e| bad(cmd, e.to_string()))?;
     let shown = shown_by(sessions, &view);
-    let measured = measured(&shown, &view).map(|(set, e)| (e, shows(&set, &view.drawn(), &e, view.reference_shown_percent)));
+    let measured = measured(&shown, &view).map(|(set, e)| (e, drawn_box(sessions, &view, &set, &e)));
     placed(&view, measured, centre, cmd)
+}
+
+/// The box view `view` draws on its plane: what [`shows`] grows `extents` of `set`, the parts it
+/// measured ([`measured`]), to, grown by its overlays' [`reach`], each made from `sessions`. What a
+/// view is placed by, and fitted to when it is made without a scale.
+pub fn drawn_box(sessions: &mut ViewSessions, view: &DrawnView, set: &ShownSet, extents: &Extents) -> Aabb2 {
+    let turned = view.drawn();
+    let around = shows(set, &turned, extents, view.reference_shown_percent);
+    let overlays = overlays(sessions, view, set);
+    reach(around, overlays.iter().filter_map(|(_, set)| set.as_ref().ok()), &turned)
 }
 
 /// Flat pattern view `id` of `drawing` on its sheet, from its `flat` as already read: [`on_sheet`] for
@@ -1136,6 +1355,23 @@ pub fn flat_measured(flat: &Result<Flat>) -> std::result::Result<(Extents, Aabb2
 /// A view drawing as `view` does on its sheet, from what [`measure`] and [`shows`] said of it, with the
 /// model's middle on `centre`; with nothing to measure, the placeholder.
 pub fn placed(view: &ResolvedView, measured: std::result::Result<(Extents, Aabb2), Unmeasured>, centre: Vec2, cmd: &str) -> Result<OnSheet> {
+    let (mut placed, frame) = unbroken_placement(view, measured, centre, cmd)?;
+    if placed.unmeasured.is_none()
+        && let Some(breaks) = &view.breaks
+    {
+        let map = breaks.map(view.scale.value).map_err(|e| bad(cmd, e.to_string()))?;
+        placed.boundary = solidcraft_feature_drawing::view_break::boundary(&frame, &map, placed.boundary).map_err(|e| bad(cmd, e.to_string()))?;
+    }
+    Ok(placed)
+}
+
+/// The original view on the sheet, before a saved break is applied to its contents.
+pub(crate) fn unbroken_placement(
+    view: &ResolvedView,
+    measured: std::result::Result<(Extents, Aabb2), Unmeasured>,
+    centre: Vec2,
+    cmd: &str,
+) -> Result<(OnSheet, ViewFrame)> {
     let scale = view.scale.value;
     let (extents, shows, unmeasured) = match measured {
         Ok((extents, shows)) => (extents, shows, None),
@@ -1147,8 +1383,9 @@ pub fn placed(view: &ResolvedView, measured: std::result::Result<(Extents, Aabb2
     };
     // A detail view's boundary is its region's: it shows nothing past it.
     let shows = view.detail.map_or(shows, |region| region.shape().bounds());
-    let boundary = view_frame(view, &extents.model, centre, cmd)?.boundary(&shows).map_err(|e| bad(cmd, e.to_string()))?;
-    Ok(OnSheet { boundary, extents, unmeasured })
+    let frame = view_frame(view, &extents.model, centre, cmd)?;
+    let boundary = frame.boundary(&shows).map_err(|e| bad(cmd, e.to_string()))?;
+    Ok((OnSheet { boundary, extents, unmeasured }, frame))
 }
 
 /// Each of `views` of `drawing` (one of `s`'s design's) whose boundary leaves its sheet's drawing

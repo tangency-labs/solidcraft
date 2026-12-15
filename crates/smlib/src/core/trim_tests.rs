@@ -6,6 +6,7 @@
 //! its surface's whole parameter box: a 10 mm square, or a quarter of a cylinder of radius 10 and
 //! height 10.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use super::trim::{extend_sheet, untrim_face};
@@ -375,7 +376,7 @@ fn face_points_lie_inside_every_face_of_a_box_and_holed_plate() {
         assert!(pt.iter().all(|x| x.is_finite()), "{pt:?}");
         assert_eq!(super::classify_point(&p, pt).unwrap(), crate::measure::PointClass::OnBoundary, "{pt:?}");
         let [x, y, z] = pt;
-        let r = (x - 10.0).hypot(y - 10.0);
+        let r = (x - 10.0).det_hypot(y - 10.0);
         let in_x = x > 1e-6 && x < 20.0 - 1e-6;
         let in_y = y > 1e-6 && y < 20.0 - 1e-6;
         let in_z = z > 1e-6 && z < 5.0 - 1e-6;
@@ -399,16 +400,4 @@ fn face_points_lie_inside_every_face_of_a_box_and_holed_plate() {
         assert!(plate_faces.insert(tag), "duplicate plate face {tag}: {pt:?}");
     }
     assert_eq!(plate_faces.len(), 7);
-}
-
-/// The points of chosen faces are those [`super::trim::face_points`] gives them, in the order
-/// asked; a face outside the body is an argument error.
-#[test]
-fn face_points_of_chosen_faces_match_every_face_s() {
-    let p = plate();
-    let all = super::trim::face_points(&p).unwrap();
-    let (six, zero) = (all[6], all[0]);
-    assert_eq!(super::trim::face_points_of(&p, &[6, 0]).unwrap(), vec![six, zero]);
-    assert!(super::trim::face_points_of(&p, &[]).unwrap().is_empty());
-    assert!(matches!(super::trim::face_points_of(&p, &[7]), Err(crate::Error::Argument)));
 }

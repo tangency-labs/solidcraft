@@ -37,6 +37,7 @@ can run it. People without administrator rights can install it just for themselv
 | AI agent permissions | `AiPermissions` | `REG_SZ` | `ask` (every change asks first), `edits` (modelling runs, files and destructive actions ask) or `all` (nothing asks). An agent's own permissions and the **Always allowed** answers don't apply while it is set. SolidCraft 0.46 or later. |
 | Changes per message | `AgentTurnLimit` | `REG_DWORD` | `1` to `200`: the most changes an agent in the chat makes for one message. `0`: no limit. SolidCraft 0.46 or later. |
 | Let AI agents connect | `AgentControl` | `REG_DWORD` | `1`: the control channel (MCP, this computer only) is on. `0`: SolidCraft opens no port for agents, not even one named with `--control` or `SOLIDCRAFT_CONTROL_PORT`. SolidCraft 0.46 or later. |
+| Allow crash reports | `AllowCrashReports` | `REG_DWORD` | `0`: SolidCraft writes no [crash report](https://github.com/tangency-labs/solidcraft/blob/main/docs/crash-reports.md), so it keeps no copy of a design for one. Reports written before stay until deleted. `1` or not set: it writes them. SolidCraft 0.54 or later. |
 | Allow Open with EasyPrint | `AllowEasyPrint` | `REG_DWORD` | `0`: SolidCraft offers no EasyPrint and sends no model to Printables, whoever asks. `1` or not set: people can use it after agreeing once. SolidCraft 0.46 or later. |
 | Allow problem reports | `AllowProblemReports` | `REG_DWORD` | `0`: no problem report opens or is sent, to SolidCraft's ticket server or GitHub. Help, About SolidCraft, **Copy diagnostic information** still copies the details. `1` or not set: people can send reports. SolidCraft 0.46 or later. |
 | Add SolidCraft to AI apps | `ConnectAiApps` | `REG_DWORD` | `1`: SolidCraft adds its MCP server to the AI apps on the computer at start. `0`: it adds none and takes out the entries it added. SolidCraft 0.46 or later. |
@@ -52,6 +53,7 @@ can run it. People without administrator rights can install it just for themselv
 | Slicer | `Slicer` | `REG_SZ` | `prusa`, `bambu`, `orca`, `cura`, `superslicer`, `creality`, `elegoo`, `anycubic`, `ideamaker`, `lychee`, `qidi`, `chitubox`, `creatware`, `slic3r` or `easyprint` (EasyPrint, in the browser): the slicer File, Send to Slicer uses, which people cannot change; when it is not installed, Send to Slicer says no slicer was found. Open in EasyPrint uses it too. SolidCraft 0.51 or later. |
 | Theme | `Theme` | `REG_SZ` | `dark`, `light` or the id of a built-in theme, such as `nord`, `high-contrast` or `solarized-light` (the file names in [`crates/look/themes`](https://github.com/tangency-labs/solidcraft/tree/main/crates/look/themes)): the interface theme, which people cannot change, import over or follow from a file; it does not switch between day and night. SolidCraft 0.51 or later. |
 | Theme file | `ThemeFile` | `REG_SZ` | The full path of a SolidCraft theme file (`.json`) everyone follows, up to 4096 characters on one line. See [A theme for everyone](#a-theme-for-everyone). SolidCraft 0.51 or later. |
+| Log folder | `LogFolder` | `REG_EXPAND_SZ` (or `REG_SZ`) | The full path of a folder on the computer SolidCraft writes its log (`solidcraft.log`, and the run before's `solidcraft.previous.log`) in, in place of the `logs` folder of its data folder; up to 4096 characters on one line. Each `%NAME%` is filled in from the environment of the person running SolidCraft, for example `%LOCALAPPDATA%\ACME\SolidCraft logs` or `C:\ProgramData\ACME\SolidCraft logs\%USERNAME%`; a variable that is not set leaves the policy unset. Use a local folder everyone can write to; two people running SolidCraft at once with the same folder share the one log, so use `%USERNAME%` to give each their own. If the folder can't be written, the log stays in the data folder and says why. SolidCraft 0.54 or later. |
 | Settings profile | `SettingsProfile` | `REG_SZ` | The full path of a settings profile file (`solidcraft-profile/1`, written by `settings.profile.export`), up to 4096 characters on one line, that gives each new person your preferred settings. See [A settings profile for new people](#a-settings-profile-for-new-people). SolidCraft 0.54 or later. |
 
 On Windows the values live in the key `Software\Policies\SolidCraft`:
@@ -138,6 +140,9 @@ organization, and the policy that turns each off:
 | Problem reports, with what the person ticks | SolidCraft's ticket server, or GitHub | `AllowProblemReports` = `0` |
 | A model sent to Open with EasyPrint | Printables | `AllowEasyPrint` = `0` |
 
+Crash reports never leave the computer on their own, but a report often holds the design it
+crashed on. `AllowCrashReports` = `0` stops SolidCraft writing them.
+
 Linked designs and fonts on network locations are read from your own file servers
 (Preferences, General, Network locations).
 
@@ -158,7 +163,7 @@ unavailable too. A Donate or Discord button the policy shows has no way to hide 
 
 An agent or a script sees the same through the control channel: the reply of `ui.prefs` has a
 `policy` object that lists the locked settings, their values in force (`settings`), the
-features turned off (`off`: `easyprint`, `problem_reports`) and the organization's name. The settings themselves report each person's own stored choice, and a
+features turned off (`off`: `crash_reports`, `easyprint`, `problem_reports`) and the organization's name. The settings themselves report each person's own stored choice, and a
 request that changes a locked setting is refused ([control protocol](https://github.com/tangency-labs/solidcraft/blob/main/docs/control-protocol.md)).
 
 ## Your own update feed

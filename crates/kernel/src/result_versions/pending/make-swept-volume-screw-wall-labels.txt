@@ -1,0 +1,1 @@
+make: swept-volume screw walls keep their certified screw definition, and one-shell screw prisms skip the heal (tangency-labs/solidcore#3392)

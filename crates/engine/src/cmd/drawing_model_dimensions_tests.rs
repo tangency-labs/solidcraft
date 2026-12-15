@@ -389,6 +389,33 @@ fn a_components_sketches_and_features_are_skipped() {
     assert!(skipped(&reply).iter().all(|(_, r)| r == "in_component"), "{reply}");
 }
 
+/// A sketch's name belongs to the component that holds it (#11258): the component Bolt holds a
+/// sketch `Plate`, made first, and the design itself the plate's. The filter `Plate` takes the
+/// design's own sketch, whose two dimensions come in, not Bolt's, which would only be skipped.
+#[test]
+fn a_sketch_name_a_component_shares_takes_the_designs_own_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Bolt"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["mark"]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["mark"], "value": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    let sides = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}))["sides"].clone();
+    run(&mut s, "sketch.dimension", json!({"entities": [sides["bottom"]], "value": 100}));
+    run(&mut s, "sketch.dimension", json!({"entities": [sides["right"]], "value": 60}));
+    run(&mut s, "sketch.finish", json!({}));
+    let own = s.doc.features.iter().rfind(|f| f.name == "Plate").unwrap().id;
+    run(&mut s, "solid.extrude", json!({"sketch": own.to_string(), "distance": 10, "body_name": "Plate"}));
+    let top = view(&mut s, json!("top"), [150.0, 150.0]);
+    for filter in [json!({"sketch": "Plate"}), json!({"feature": "Plate"})] {
+        let reply = brought(&mut s, &top, filter.clone());
+        let from: Vec<&Value> = reply["added"].as_array().unwrap().iter().chain(reply["skipped"].as_array().unwrap()).map(|x| &x["from"]).collect();
+        assert!(from.len() == 2 && from.iter().all(|f| f["sketch"] == json!(own)), "{filter}: {reply}");
+    }
+}
+
 /// A view that doesn't draw the body a model dimension measures skips it as not drawn, with why
 /// `drawing.dimension.add` would give. The front view draws only the component Bolt, not the plate.
 #[test]
@@ -478,4 +505,37 @@ fn a_boxs_fillets_and_holes_sizes_come_in() {
     let second = brought(&mut s, &front, json!({}));
     let read = added(&mut s, &second);
     assert!(read.len() == 1 && read[0].0 == "Height" && near(read[0].1, 10.0), "{second}");
+}
+
+/// The shaft of #29388: a cylinder 40 across and 100 tall with a hole 20 across in its top.
+fn shaft() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 40, "height": 100, "operation": "new_body", "name": "Shaft"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 100], "diameter": 20, "name": "Bore"}));
+    s
+}
+
+/// #29388: a turned part of primitives brings in its own dimensions. On the shaft's front view its
+/// radius comes in as the diameter between its silhouettes (40), its height between its caps (100)
+/// and the hole's diameter between its wall's silhouettes (20); on its top view the radius and the
+/// hole's diameter come in as radial dimensions of their circles (20 and 20), and the height can't
+/// be measured there.
+#[test]
+fn a_cylinders_and_its_holes_sizes_come_in() {
+    let mut s = shaft();
+    let front = view(&mut s, json!("front"), [120.0, 150.0]);
+    let reply = brought(&mut s, &front, json!({}));
+    let read = added(&mut s, &reply);
+    let names: Vec<&str> = read.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["Radius", "Height", "Diameter"], "{reply}");
+    assert!(read.iter().zip([40.0, 100.0, 20.0]).all(|((_, r), e)| near(*r, e)), "{read:?} {reply}");
+
+    let mut s = shaft();
+    let top = view(&mut s, json!("top"), [120.0, 150.0]);
+    let reply = brought(&mut s, &top, json!({}));
+    let read = added(&mut s, &reply);
+    let names: Vec<&str> = read.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["Radius", "Diameter"], "{reply}");
+    assert!(read.iter().zip([20.0, 20.0]).all(|((_, r), e)| near(*r, e)), "{read:?} {reply}");
+    assert_eq!(skipped_for(&reply, "unmeasurable"), ["Height"], "{reply}");
 }

@@ -273,7 +273,3 @@ pub struct SweepResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "joint_sweep_tests.rs"]
-mod tests;

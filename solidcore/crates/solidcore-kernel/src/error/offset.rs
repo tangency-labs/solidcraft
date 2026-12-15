@@ -50,7 +50,7 @@
 //! | [`OffsetFailure::OffsetBaseKindUnsupported`], [`OffsetFailure::GapCornerBlendNotMade`] | `SM_ERR` (`offset_executive::p1`) |
 //! | [`OffsetFailure::EdgeOffsetsUnpaired`], [`OffsetFailure::GapEndWithoutEdge`], [`OffsetFailure::FaceuseNotGiven`], [`OffsetFailure::SelfIntersectionWithoutUvCurve`], [`OffsetFailure::FaceuseHasNoFace`] | `SM_ERR_NULL_POINTER` (`offset_executive::p1`) |
 //! | [`OffsetFailure::BrepNotGiven`] | `SM_ERR_NULL_POINTER`, or the site's through `with_status` (`offset_executive::p2`) |
-//! | [`OffsetFailure::ShellLeavesNoCavity`], [`OffsetFailure::ShellWallUnresolved`], [`OffsetFailure::ShellFaceNotOfBody`], [`OffsetFailure::ShellFeatureOverhangsRound`] | `SM_ERR_INVALID_INPUT` (`offset_executive::p2`) |
+//! | [`OffsetFailure::ShellLeavesNoCavity`], [`OffsetFailure::ShellWallUnresolved`], [`OffsetFailure::ShellFaceNotOfBody`], [`OffsetFailure::ShellFeatureOverhangsRound`], [`OffsetFailure::ShellVoidsTouch`] | `SM_ERR_INVALID_INPUT` (`offset_executive::p2`) |
 //! | [`OffsetFailure::ExtendedFaceCollapses`], [`OffsetFailure::TrimPastExtension`] | `SM_ERR` (`offset_executive::p2`) |
 //! | [`OffsetFailure::FaceHasNoFaceuse`], [`OffsetFailure::FaceuseHasNoShell`], [`OffsetFailure::ShellHasNoRegion`], [`OffsetFailure::FaceuseHasNoMate`], [`OffsetFailure::EdgeuseHasNoEdge`], [`OffsetFailure::EdgeuseHasNoMate`], [`OffsetFailure::EdgeuseHasNoRadial`], [`OffsetFailure::EdgeuseHasNoFaceuse`] | `SM_ERR_NULL_POINTER` (`offset_executive::p1`, `offset_executive::p2`) |
 //!
@@ -521,7 +521,8 @@ pub enum OffsetFailure {
     /// Not upstream (solidcraft#22792): the offset of `face` loses its periodic chart seam
     /// (`seam`, an edge of the operation's input), and the seam meets the face's boundary at
     /// `ends` boundary ends on `rims` rims. The boundary is rebuilt only where the seam meets
-    /// one closed rim at two ends (`offset_executive::periodic_boundary`); any other incidence
+    /// one closed rim (an edge or a closed chain of edges) at two ends
+    /// (`offset_executive::periodic_boundary`); any other incidence
     /// is not built.
     PeriodicSeamIncidence {
         /// The face whose offset loses its seam, of the operation's input.
@@ -562,6 +563,20 @@ pub enum OffsetFailure {
         /// The face, of the operation's input.
         face: FaceId,
     },
+    /// Periodic thread sections first cease to bound two ordered lands. The
+    /// offset refuses this topology change; it does not assert that the entire
+    /// threaded void has disappeared. All requested displacements are scaled
+    /// together from the input body when locating this event.
+    SectionOrderLost {
+        /// The two retained screw faces whose neighboring sections meet.
+        faces: [FaceId; 2],
+        /// Magnitude of the largest requested face displacement.
+        distance: f64,
+        /// Certified magnitude enclosure of the first boundary-extinction event.
+        /// Its lower endpoint is a lower bound on the supremum of the regular
+        /// ordered thread-band offsets; the limiting zero-width land is refused.
+        limit: [f64; 2],
+    },
     /// A curve where the offset surface meets itself came without its UV curve on one side
     /// (the intersection leaves the entry null), which the merge of the self-intersections
     /// cuts the offset face along. `face` is the input's face whose offset surface it is.
@@ -597,6 +612,16 @@ pub enum OffsetFailure {
     /// (#25732). Another construction, carrying the wall on under the feature, could build it.
     ShellFeatureOverhangsRound {
         /// Where the feature's underside, the open face and the tangent face meet.
+        at: [f64; 3],
+    },
+    /// A closed inset shell of a body with a dome (a sphere's cap standing on a plane) at a
+    /// wall of exactly half the dome's radius: the dome's inset ball, kept as its own void
+    /// above that wall (solidcraft#22788), touches the main cavity at one point, so the two
+    /// voids would meet there and the body would be no manifold solid. Not built.
+    ShellVoidsTouch {
+        /// The dome's face.
+        face: FaceId,
+        /// Where the two voids would touch.
         at: [f64; 3],
     },
     /// Across a shell's tangent gap, the curve between an offset edge's settled vertices is
@@ -895,6 +920,9 @@ impl OffsetFailure {
             | Self::Collapses { face, .. }
             | Self::WallsMeetAcross { face, .. }
             | Self::SeamOpened { face }
+            | Self::SectionOrderLost {
+                faces: [face, _], ..
+            }
             | Self::FacesApart { face }
             | Self::PastSide { face, .. }
             | Self::SideMissesFace { face, .. }
@@ -977,6 +1005,7 @@ impl OffsetFailure {
             | Self::BrepNotGiven
             | Self::ShellLeavesNoCavity { .. }
             | Self::ShellFeatureOverhangsRound { .. }
+            | Self::ShellVoidsTouch { .. }
             | Self::ShellWallUnresolved { .. }
             | Self::ShellFaceNotOfBody { .. }
             | Self::TrimPastExtension => None,
@@ -1016,6 +1045,7 @@ impl OffsetFailure {
                 | Self::BrepNotGiven
                 | Self::ShellLeavesNoCavity { .. }
                 | Self::ShellFeatureOverhangsRound { .. }
+                | Self::ShellVoidsTouch { .. }
                 | Self::ShellWallUnresolved { .. }
                 | Self::ShellFaceNotOfBody { .. }
                 | Self::ExtendedFaceCollapses { .. }
@@ -1135,9 +1165,11 @@ impl OffsetFailure {
             | Self::RailIntervalsDiffer { .. }
             | Self::ReachUncertified { .. }
             | Self::SeamOpened { .. }
+            | Self::SectionOrderLost { .. }
             | Self::SelfIntersectionWithoutUvCurve { .. }
             | Self::ShellFaceNotOfBody { .. }
             | Self::ShellFeatureOverhangsRound { .. }
+            | Self::ShellVoidsTouch { .. }
             | Self::ShellHasNoRegion { .. }
             | Self::ShellLeavesNoCavity { .. }
             | Self::ShellTangentCurveUncertified
@@ -1236,9 +1268,11 @@ impl OffsetFailure {
             | Self::RailIntervalsDiffer { .. }
             | Self::ReachUncertified { .. }
             | Self::SeamOpened { .. }
+            | Self::SectionOrderLost { .. }
             | Self::SelfIntersectionWithoutUvCurve { .. }
             | Self::ShellFaceNotOfBody { .. }
             | Self::ShellFeatureOverhangsRound { .. }
+            | Self::ShellVoidsTouch { .. }
             | Self::ShellHasNoRegion { .. }
             | Self::ShellLeavesNoCavity { .. }
             | Self::ShellTangentCurveUncertified
@@ -1356,11 +1390,12 @@ impl OffsetFailure {
             | Self::InvalidValue(_)
             | Self::ShellFaceNotOfBody { .. }
             | Self::ShellFeatureOverhangsRound { .. }
+            | Self::ShellVoidsTouch { .. }
             | Self::ShellLeavesNoCavity { .. }
             | Self::ShellWallUnresolved { .. } => SM_ERR_INVALID_INPUT,
             Self::Inconsistent(_) => SM_ERR_ASSERT_FAILURE,
             Self::LoopsCross { .. } => SM_ERR_BAD_INTERSECTIONS,
-            Self::WallsTouch { .. } => SM_ERR_OFFSET_WALLS_TOUCH,
+            Self::SectionOrderLost { .. } | Self::WallsTouch { .. } => SM_ERR_OFFSET_WALLS_TOUCH,
         }
     }
 
@@ -1405,6 +1440,7 @@ impl OffsetFailure {
             | Self::VertexArcInPlane
             | Self::VertexArcMissesPlane { .. }
             | Self::ShellFeatureOverhangsRound { .. }
+            | Self::ShellVoidsTouch { .. }
             | Self::VertexCurveNotArc => ErrorKind::Unsupported,
             Self::Collapses { .. }
             | Self::ExtendedFaceCollapses { .. }
@@ -1457,7 +1493,7 @@ impl OffsetFailure {
             | Self::TubeNotCertified { .. } => ErrorKind::OffsetFolds,
             Self::LoopsCross { .. } => ErrorKind::OffsetLoopsCross,
             Self::Missing(_) => ErrorKind::Missing,
-            Self::WallsTouch { .. } => ErrorKind::OffsetWallsTouch,
+            Self::SectionOrderLost { .. } | Self::WallsTouch { .. } => ErrorKind::OffsetWallsTouch,
         }
     }
 
@@ -1693,6 +1729,18 @@ impl core::fmt::Display for OffsetFailure {
                  its seam one period apart): the seam would have no edge",
                 face.index()
             ),
+            Self::SectionOrderLost {
+                faces: [a, b],
+                distance,
+                limit: [lo, hi],
+            } => write!(
+                f,
+                "thread faces {} and {} lose their section ordering at offset magnitude {distance}: \
+                 the largest offset preserving their ordered lands is bounded by [{lo}, {hi}] \
+                 (the limiting zero-width land is refused)",
+                a.index(),
+                b.index()
+            ),
             Self::FacesApart { face } => write!(
                 f,
                 "the new surfaces of face {} and of a neighbour meet nowhere near their \
@@ -1796,7 +1844,7 @@ impl core::fmt::Display for OffsetFailure {
                     f,
                     "the offset of face {} loses its seam (edge {}), which meets the face's \
                      boundary at {ends} {} on {rims} {}: the boundary is rebuilt only where the \
-                     seam meets one closed rim at two ends",
+                     seam meets one closed rim, an edge or a closed chain of edges, at two ends",
                     face.index(),
                     seam.index(),
                     plural(ends, "end", "ends"),
@@ -2006,6 +2054,14 @@ impl core::fmt::Display for OffsetFailure {
                 f,
                 "an inward shell by {distance} leaves no offset of the solid: the wall is as \
                  thick as the solid or thicker, so there is no cavity"
+            ),
+            Self::ShellVoidsTouch {
+                face,
+                at: [x, y, z],
+            } => write!(
+                f,
+                "the wall is exactly half the radius of the dome of face {}: its inset ball, kept                  as a void of its own above that wall, would touch the main cavity at one point                  ({x}, {y}, {z}), where the two voids meet and the body is no manifold solid, so                  it is not built",
+                face.index()
             ),
             Self::ShellFeatureOverhangsRound { at: [x, y, z] } => write!(
                 f,
@@ -2861,6 +2917,16 @@ mod tests {
                 true,
             ),
             (
+                O::ShellVoidsTouch {
+                    face: FaceId::from_index(1),
+                    at: [1.0, 2.0, 3.0],
+                },
+                ErrorKind::Unsupported,
+                false,
+                false,
+                true,
+            ),
+            (
                 O::ShellWallUnresolved {
                     wall: 0.1,
                     smallest: 0.25,
@@ -3088,6 +3154,7 @@ mod tests {
                 O::RailIntervalsDiffer { .. } => "RailIntervalsDiffer",
                 O::ReachUncertified { .. } => "ReachUncertified",
                 O::SeamOpened { .. } => "SeamOpened",
+                O::SectionOrderLost { .. } => "SectionOrderLost",
                 O::SelfIntersectionWithoutUvCurve { .. } => "SelfIntersectionWithoutUvCurve",
                 O::ShellFaceNotOfBody { .. } => "ShellFaceNotOfBody",
                 O::ShellFeatureOverhangsRound { .. } => "ShellFeatureOverhangsRound",
@@ -3096,6 +3163,7 @@ mod tests {
                 O::ShellTangentCurveUncertified => "ShellTangentCurveUncertified",
                 O::ShellTangentUvUnmatched => "ShellTangentUvUnmatched",
                 O::ShellTangentVertexMoveTooFar { .. } => "ShellTangentVertexMoveTooFar",
+                O::ShellVoidsTouch { .. } => "ShellVoidsTouch",
                 O::ShellWallUnresolved { .. } => "ShellWallUnresolved",
                 O::SideMissesFace { .. } => "SideMissesFace",
                 O::SplitAtEdgeEnd { .. } => "SplitAtEdgeEnd",
@@ -3283,6 +3351,14 @@ mod tests {
             ),
             (
                 OffsetFailure::ShellFeatureOverhangsRound {
+                    at: [1.0, 2.0, 3.0],
+                },
+                SM_ERR_INVALID_INPUT,
+                None,
+            ),
+            (
+                OffsetFailure::ShellVoidsTouch {
+                    face,
                     at: [1.0, 2.0, 3.0],
                 },
                 SM_ERR_INVALID_INPUT,
