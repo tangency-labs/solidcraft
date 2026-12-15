@@ -7761,6 +7761,155 @@ fn a_pocket_floor_with_rounded_corners_is_rounded_as_before() {
     assert!(rel(v, want) < 1e-11, "{v} {want}");
 }
 
+/// At the corner radius, the four floor arcs offset to points. The resulting ball pieces
+/// join the four straight cylindrical bands and leave a rectangular floor.
+#[test]
+fn a_chamfered_tray_floor_rounds_at_its_inside_corner_radius() {
+    use solidcore::surface::procedural_blend::exact::ExactClass;
+    use solidcore::topology::face::p2 as face;
+    use solidcore_ops::continuity::ContinuityTolerances;
+
+    all_fixes();
+    let radius = 5.0_f64;
+    let corner = radius * std::f64::consts::FRAC_1_SQRT_2;
+    let inside = [
+        [0.0, 45.0],
+        [20.0 + corner, 40.0 + corner],
+        [-20.0 - corner, 40.0 + corner],
+        [25.0, 0.0],
+        [-25.0, 0.0],
+        [20.0 + corner, -40.0 - corner],
+        [-20.0 - corner, -40.0 - corner],
+        [0.0, -45.0],
+    ];
+    for turned in [false, true] {
+        let body = make_box([-30.0, -50.0, 0.0], [60.0, 100.0, 15.0]).unwrap();
+        let upright = [[-30.0, -50.0], [30.0, -50.0], [30.0, 50.0], [-30.0, 50.0]]
+            .map(|[x, y]| edge_at(&body, [x, y, 7.5]));
+        blend(&body, Blend::Round, &upright, &[10.0], &[], Corners::Filled).unwrap();
+        let (_, order) = body.to_record().unwrap();
+        let top = {
+            let k = Kernel::default();
+            let brep = body.kernel();
+            order
+                .faces
+                .iter()
+                .position(|&id| {
+                    let bounds = face_bounding_box(&k, &brep, id, true).unwrap();
+                    (bounds.min.z - 15.0).abs() < 1e-9
+                })
+                .unwrap()
+        };
+        solidcore_ops::offset::shell(&body, &order, &[top], -radius).unwrap();
+        let rim = inside.map(|[x, y]| edge_at(&body, [x, y, 15.0]));
+        blend(&body, Blend::Chamfer, &rim, &[4.0], &[], Corners::Filled).unwrap();
+
+        let mut picks = inside.map(|[x, y]| [x, y, radius]);
+        if turned {
+            // Compose two 3-4-5 rotations, tipping the floor off every coordinate plane.
+            let motion = solidcore::Transform {
+                m: [
+                    [0.6, 0.8, 0.0, 0.0],
+                    [-0.48, 0.36, 0.8, 0.0],
+                    [0.64, -0.48, 0.6, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+            };
+            body.transform(&motion.m).unwrap();
+            picks = picks.map(|p| motion.transform_point(Vec3::from_array(p)).to_array());
+        }
+        let floor = picks.map(|p| edge_at(&body, p));
+        assert_eq!(
+            floor
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            8
+        );
+        let before = volume(&body);
+        let rounded = blend(&body, Blend::Round, &floor, &[radius], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("turned={turned}: {e:?}"));
+        assert_eq!(rounded.dropped, vec![false; 8]);
+        body.check_solid().unwrap();
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "turned={turned}: {check:?}");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        let (record, order) = body.to_record().unwrap();
+        assert_eq!(record.shells.len(), 1);
+        // The chamfered tray has 27 faces, 64 edges and 40 vertices. The old
+        // floor loop is replaced by eight wall rails, four floor rails and eight
+        // seams between bands. The wall rails and the floor leave 12 vertices
+        // where the old loop had eight.
+        assert_eq!(body.counts().unwrap(), [35, 76, 44]);
+
+        // The four straight bands add a square minus a quarter disc per unit
+        // length (two 40 mm runs and two 80 mm runs). In each corner a slice
+        // at height h above the floor adds a quarter disc of area pi*(r-h)^2/4.
+        let added = 240.0 * (1.0 - PI / 4.0) * radius.powi(2) + PI * radius.powi(3) / 3.0;
+        let actual = volume(&body) - before;
+        assert!((actual - added).abs() < 1e-4, "{actual} vs {added}");
+
+        let seams = {
+            let brep = body.kernel();
+            let mut cylinders = 0;
+            let mut balls = 0;
+            let rounds = brep
+                .face_list()
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    let surface = face::surface(&brep, id).unwrap().unwrap();
+                    let Some(BlendRef::Exact { round, .. }) = surface.procedural_blend() else {
+                        return false;
+                    };
+                    if round.radius().to_bits() != radius.to_bits() {
+                        return false;
+                    }
+                    match round.class {
+                        ExactClass::Line => cylinders += 1,
+                        ExactClass::Point => balls += 1,
+                        _ => return false,
+                    }
+                    true
+                })
+                .collect::<Vec<_>>();
+            assert_eq!([cylinders, balls], [4, 4]);
+            order
+                .edges
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &id)| {
+                    let faces = edge::faces(&brep, id, None).unwrap();
+                    faces.iter().any(|f| rounds.contains(f)).then_some(i)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(seams.len(), 20);
+        let continuity = body
+            .continuity_report(
+                &order,
+                &seams,
+                5,
+                ContinuityTolerances {
+                    gap_mm: 1e-6,
+                    angle_rad: 1e-5,
+                    curvature_per_mm: 0.0,
+                    curvature_change_per_mm2: 0.0,
+                    curvature_change_rate_per_mm3: 0.0,
+                },
+            )
+            .unwrap();
+        assert!(continuity.unmeasured.is_empty(), "{continuity:?}");
+        assert_eq!(continuity.seams.len(), 20);
+        for seam in continuity.seams {
+            assert!(
+                seam.order_at_stations.is_some_and(|order| order >= 1),
+                "{seam:?}"
+            );
+        }
+    }
+}
+
 /// The rounded pocket's floor loop rounded at 7, past the walls' height 6, is refused as
 /// before: too large, its rail leaving the wall it rolls on over the pocket's rim (a concave
 /// round adding material, never built as the Roll-over's trimmed cliff overflow), with a
