@@ -5482,6 +5482,33 @@ fn free_offset_ends_slide_on_a_line_and_arc_but_the_join_stays_tangent() {
 }
 
 #[test]
+fn free_offset_ends_determine_when_a_corner_collapses() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10]]}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, -5], [-20, 30]]}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, 20], [15, 20]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1", "l2", "l3", "l4"], "fixed": true}));
+    let offset = run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2"], "distance": 2, "free_ends": true}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l5.start", "b": "l3"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l6.end", "b": "l4"}));
+
+    // The source-aligned ends would meet the corner at 10 mm. The actual ends still span both legs.
+    let edit = |distance: f64| json!({"name": offset["param"], "expression": distance});
+    assert_eq!(run(&mut s, "parameters.change", edit(10.))["errors"], json!([]));
+    let sk = sketch(&s);
+    let at = |name| sk.point(sk.resolve_point(name).unwrap()).unwrap();
+    assert!(close(at("l5.start").dist(Vec2::new(-20., 10.)), 0.));
+    assert!(close(at("l5.end").dist(Vec2::new(0., 10.)), 0.));
+    assert_eq!(at("l5.end"), at("l6.start"));
+    assert!(close(at("l6.end").dist(Vec2::new(0., 20.)), 0.));
+
+    // At 20 mm the second leg really does collapse. Reject the edit atomically.
+    let before = s.doc.to_json();
+    assert!(s.execute("parameters.change", &edit(20.)).is_err());
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
 fn free_offset_ends_only_affect_open_chains() {
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));

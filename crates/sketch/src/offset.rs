@@ -849,14 +849,6 @@ impl Sketch {
                 }
             }
             for (i, id) in offset.outputs.iter().take(count).enumerate() {
-                let a = joints.get(i).ok_or_else(bad)?.1;
-                let b = joints.get(after(i)).ok_or_else(bad)?.0;
-                let shape = &pieces.get(i).ok_or_else(bad)?.0;
-                if let Shape::Line { a: p, b: q } = shape
-                    && (b - a).dot(*q - *p) <= 1e-9
-                {
-                    return Err(SketchError::Invalid("the offset curves would cross".into()));
-                }
                 let ci = find(id).ok_or_else(bad)?;
                 let kind = self.curves.get(ci).ok_or_else(bad)?.kind.clone();
                 let (pa, pb) = match kind {
@@ -870,10 +862,24 @@ impl Sketch {
                     }
                     _ => return Err(bad()),
                 };
-                for (pi, pos, terminal) in [(pa, a, i == 0), (pb, b, i + 1 == count)] {
+                // Test the actual extent. A constrained end can still be beyond the
+                // corner when the end aligned with the source would have reached it.
+                let shape = &pieces.get(i).ok_or_else(bad)?.0;
+                let a =
+                    if offset.has_free_ends() && i == 0 { shape.project(self.point(pa).ok_or_else(bad)?) } else { joints.get(i).ok_or_else(bad)?.1 };
+                let b = if offset.has_free_ends() && i + 1 == count {
+                    shape.project(self.point(pb).ok_or_else(bad)?)
+                } else {
+                    joints.get(after(i)).ok_or_else(bad)?.0
+                };
+                if let Shape::Line { a: p, b: q } = shape
+                    && (b - a).dot(*q - *p) <= 1e-9
+                {
+                    return Err(SketchError::Invalid("the offset curves would cross".into()));
+                }
+                for (pi, pos) in [(pa, a), (pb, b)] {
                     if let Some(p) = self.points.get_mut(pi) {
-                        // Keep the solved extent when refreshing, including after a distance edit.
-                        p.pos = if terminal && offset.has_free_ends() { shape.project(p.pos) } else { pos };
+                        p.pos = pos;
                         p.fixed = pinned;
                     }
                 }
