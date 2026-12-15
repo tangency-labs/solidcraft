@@ -33,6 +33,7 @@ pub mod emboss_patch;
 pub mod endpoint_incidence;
 pub mod exact;
 pub mod extrude;
+pub mod facing;
 pub mod forms;
 pub mod frame;
 pub mod hash;
