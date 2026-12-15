@@ -76,10 +76,12 @@ pub struct Colors {
     /// Whether bodies the preview creates are drawn see-through, in `new_body` and its alpha
     /// (Ghost Frame Members: this Frame Member's own new members, #15705).
     pub glass_new: bool,
-    /// The view style is wireframe: what a Move moves is drawn by its edges alone (`move_preview`),
-    /// with no faces (where it has edges) and no ghost, so what is behind it stays in sight to align
-    /// with.
-    pub wireframe: bool,
+    /// The view's display style (`app.ui.visual_style`: 0 shaded with edges, 1 shaded, 2
+    /// wireframe, 3 shaded with hidden edges). In wireframe, what a Move moves is drawn by its
+    /// edges alone (`move_preview`), with no faces (where it has edges) and no ghost, so what is
+    /// behind it stays in sight to align with. A part a joint poses is drawn in the style
+    /// whatever it is ([`build_motion`]), as the view draws it before and after (#32861).
+    pub style: u8,
 }
 
 impl Colors {
@@ -105,8 +107,13 @@ impl Colors {
             cut_tint: true,
             replaced_ghost: true,
             glass_new: false,
-            wireframe: false,
+            style: 0,
         }
+    }
+
+    /// The view style is wireframe: bodies are drawn by their edges alone.
+    pub fn wireframe(&self) -> bool {
+        self.style == 2
     }
 
     fn for_tool(t: &Tokens, tab: &str, active: bool) -> Colors {
@@ -1116,7 +1123,7 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
     }
     colors.tint_new = app.preferences.preview_tint_new_faces;
     colors.cut_tint = app.preferences.cut_preview_tint;
-    colors.wireframe = app.ui.visual_style == 2;
+    colors.style = app.ui.visual_style;
     // Ghost Frame Members: this feature's new members see-through in the new-body tint, apart
     // from the grey other frame members are drawn in (#15705).
     if crate::viewport::frame_ghosting(app) {
@@ -2224,6 +2231,34 @@ fn new_body_looks(p: &solidcraft_engine::Preview) -> HashMap<String, [u8; 4]> {
         .collect()
 }
 
+/// What of a body [`build_scene`] draws: its faces, its edges, and its edges behind the model.
+struct PosedStyle {
+    faces: bool,
+    edges: bool,
+    hidden_edges: bool,
+}
+
+impl PosedStyle {
+    /// A part a joint poses (`motion`) in the view's display style (`c.style`), as
+    /// `viewport::body_scene` draws bodies; any other preview's body with its faces and edges.
+    /// In wireframe a mesh with no edge to draw (a sphere) keeps its faces, so it never vanishes.
+    fn of(motion: bool, c: Colors, mesh: &Mesh) -> PosedStyle {
+        if !motion {
+            return PosedStyle { faces: true, edges: true, hidden_edges: false };
+        }
+        match c.style {
+            1 => PosedStyle { faces: true, edges: false, hidden_edges: false },
+            2 => PosedStyle {
+                faces: !mesh.edges.iter().enumerate().any(|(ei, e)| e.len() > 1 && mesh.edge_visible(ei)),
+                edges: true,
+                hidden_edges: false,
+            },
+            3 => PosedStyle { faces: true, edges: true, hidden_edges: true },
+            _ => PosedStyle { faces: true, edges: true, hidden_edges: false },
+        }
+    }
+}
+
 /// `looks`: a body's colour by name, in place of the New Body colour for a body the commands
 /// make, or of the body colour for one they change.
 fn build_scene(
@@ -2242,6 +2277,10 @@ fn build_scene(
     let cut_face = sc.color([c.removed[0], c.removed[1], c.removed[2], 255]);
     let selected = sc.color(c.selected);
     let edge = sc.color(c.edge);
+    // A posed part's edges in wireframe, and behind the model in shaded with hidden edges: the
+    // colours the view draws bodies' edges in for those styles (`viewport::body_scene`).
+    let wire_edge = sc.color(crate::viewport::c4(Tokens::get().text));
+    let hidden_edge = sc.color(crate::viewport::c4(Tokens::get().text.gamma_multiply(0.35)));
     let tint_new = c.tint_new && combine.is_none();
     // Graphics' Show removed material in red leaves a combine alone: its tools' ghosts are all
     // it shows of what it does, so they always show.
@@ -2349,7 +2388,10 @@ fn build_scene(
         };
         // See-through (Ghost Frame Members) only where the body is drawn in the New Body colour.
         let glass = picked.is_none() && old.is_none() && c.glass_new;
-        for (t, f) in am.triangles.iter().zip(&am.tri_face) {
+        // A part a joint poses is drawn in the view's display style, as the view draws it before
+        // and after (#32861); a feature's preview keeps its faces and edges.
+        let style = PosedStyle::of(motion, c, &am);
+        for (t, f) in am.triangles.iter().zip(&am.tri_face).filter(|_| style.faces) {
             let new = new_face.get(*f as usize).copied().unwrap_or(false);
             let col = if new && cut {
                 cut_face
@@ -2369,12 +2411,16 @@ fn build_scene(
                 }
             }
         }
+        let line = if style.faces { edge } else { wire_edge };
         for (ei, e) in am.edges.iter().enumerate() {
-            if !am.shaded_edge_visible(ei) {
+            if !style.edges || !(if style.faces { am.shaded_edge_visible(ei) } else { am.edge_visible(ei) }) {
                 continue;
             }
             for w in e.windows(2) {
-                sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, false);
+                sc.line(w[0].to_f32(), w[1].to_f32(), line, 1.3, false);
+                if style.hidden_edges {
+                    sc.hidden_line(w[0].to_f32(), w[1].to_f32(), hidden_edge, 1.0);
+                }
             }
         }
         if old.is_some() {
@@ -2903,7 +2949,7 @@ mod tests {
             cut_tint: true,
             replaced_ghost: true,
             glass_new: false,
-            wireframe: false,
+            style: 0,
         }
     }
 
@@ -4060,6 +4106,42 @@ mod tests {
         assert!(count(&motion.scene, &motion.scene.tris, crate::gpu::TRI_SIZE, c.body) > 0);
         assert!(count(&motion.scene, &motion.scene.ghost, 28, c.removed) > 0);
         assert_eq!(motion.replaced, ["Body1"]);
+    }
+
+    /// #32861: the Joint tool drew the part it poses with faces and edges whatever the view's
+    /// display style, though the view draws that part in the style before and after. Now it
+    /// follows the style: Shaded has no edges, Wireframe no faces and its edges in the wireframe
+    /// colour, and Shaded with Hidden Edges also the edges behind the model. A feature's preview
+    /// keeps its faces and edges.
+    #[test]
+    fn a_part_a_joint_poses_is_drawn_in_the_views_display_style() {
+        let mut a = solidcraft_engine_app::session();
+        let mut b = solidcraft_engine_app::session();
+        a.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        b.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]})).unwrap();
+        let (before, after) = (a.model.state(), b.model.state());
+        let c = colors();
+        let wire = crate::viewport::c4(Tokens::get().text);
+        let behind = crate::viewport::c4(Tokens::get().text.gamma_multiply(0.35));
+        let drawn = |b: &Built| {
+            (
+                // A feature's preview tints the faces it moves as new surface.
+                [c.body, c.added].iter().any(|col| count(&b.scene, &b.scene.tris, crate::gpu::TRI_SIZE, *col) > 0),
+                count(&b.scene, &b.scene.lines, crate::gpu::LINE_SIZE, c.edge) > 0,
+                count(&b.scene, &b.scene.lines, crate::gpu::LINE_SIZE, wire) > 0,
+                count(&b.scene, &b.scene.hidden, crate::gpu::LINE_SIZE, behind) > 0,
+            )
+        };
+        // (faces, edges, wireframe edges, hidden edges) for each style.
+        for (style, expected) in
+            [(0, (true, true, false, false)), (1, (true, false, false, false)), (2, (false, false, true, false)), (3, (true, true, false, true))]
+        {
+            let posed = build_motion(&before, &after, Colors { style, ..c });
+            assert_eq!(drawn(&posed), expected, "style {style}");
+        }
+        for style in 0..4 {
+            assert_eq!(drawn(&build(&before, &after, Colors { style, ..c })), (true, true, false, false), "a feature's preview in style {style}");
+        }
     }
 
     fn plate() -> Session {

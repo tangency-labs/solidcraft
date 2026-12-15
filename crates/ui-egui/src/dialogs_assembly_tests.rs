@@ -1750,7 +1750,7 @@ fn joint_and_drive_preview_on_the_placed_model() {
         cut_tint: true,
         replaced_ghost: true,
         glass_new: false,
-        wireframe: false,
+        style: 0,
     };
     let cmds = preview_commands(&app, &d).unwrap();
     let b = world_preview(&app.session, &cmds, colors).unwrap().unwrap();
@@ -3986,7 +3986,7 @@ fn drive_says_where_a_loop_stopped_it() {
         cut_tint: true,
         replaced_ghost: true,
         glass_new: false,
-        wireframe: false,
+        style: 0,
     };
     let rocker = app.session.doc.assembly.joints.iter().position(|j| j.name == "Rocker").unwrap();
     let mut d = drive_joint(&app, app.session.doc.assembly.joints[rocker].id).unwrap();
@@ -4054,7 +4054,7 @@ fn drive_says_when_its_joint_is_joined_to_nothing_grounded() {
         cut_tint: true,
         replaced_ghost: true,
         glass_new: false,
-        wireframe: false,
+        style: 0,
     };
     let b = world_preview(&app.session, &apply_commands(&app, &d).unwrap(), colors).unwrap().unwrap();
     let why = b.stopped.as_ref().and_then(drive_stop).unwrap();
