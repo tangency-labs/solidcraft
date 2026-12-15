@@ -7125,7 +7125,12 @@ fn s6_sheet_three_faces_on_one_edge_are_refused_naming_it() {
             )
         })
         .collect();
+    // the sweep keeps each arm's strip apart: stitching (spine edges allowed) joins the three
+    // along the edge at the origin
     let mut y = s6_swept(&mut k, &arms, Vec3::new(0.0, 0.0, 1.0), 10.0);
+    y.set_editing_enabled(true);
+    solidcore::topology::brep::p4::stitch_faces(&mut k, &mut y, 1e-6, None, true).unwrap();
+    y.refresh_cached_topology();
     let spine = y
         .edge_list()
         .iter()
