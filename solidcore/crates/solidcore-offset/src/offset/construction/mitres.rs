@@ -279,6 +279,17 @@ pub struct MitreEdge {
     pub tolerance: f64,
 }
 
+impl MitreEdge {
+    /// The edge's `(from, to)` vertices as `direction` takes it.
+    #[must_use]
+    pub const fn ends(&self, direction: EdgeDirection) -> (MitreVertexId, MitreVertexId) {
+        match direction {
+            EdgeDirection::Forward => (self.start, self.end),
+            EdgeDirection::Reversed => (self.end, self.start),
+        }
+    }
+}
+
 /// Provenance of a [`MitreVertex`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VertexProvenance {
@@ -1333,7 +1344,7 @@ pub fn build_raw_offset_surface(
             }
         }
 
-        let split = match lamina_corners.get(ckey) {
+        let meet = match lamina_corners.get(ckey) {
             Some(corner) => corners::split_lamina_corner(
                 k,
                 corner,
@@ -1345,8 +1356,8 @@ pub fn build_raw_offset_surface(
             )?,
             None => None,
         };
-        let sol = match &split {
-            Some(split) => split.solution(),
+        let sol = match &meet {
+            Some(meet) => meet.solution(),
             None => solve_vertex_mitre(k, orig_pt, &inc_sheets, &adj, &inc_curves, tol, options)?,
         };
 
@@ -1396,7 +1407,7 @@ pub fn build_raw_offset_surface(
             }
         }
 
-        if let Some(split) = &split {
+        if let Some(split) = meet.as_ref().and_then(corners::CornerMeet::split) {
             let (Some(&far_v), Some(&near_v)) = (
                 allocated.get(corners::FAR_VERTEX),
                 allocated.get(corners::NEAR_VERTEX),
@@ -1414,13 +1425,8 @@ pub fn build_raw_offset_surface(
                 end: far_v,
                 tolerance: split.segment_tol,
             });
-            let lo_hi = if near_v < far_v {
-                (near_v, far_v)
-            } else {
-                (far_v, near_v)
-            };
             split_segments.insert(
-                lo_hi,
+                corners::ordered(near_v, far_v),
                 corners::SplitSegment {
                     edge: eid,
                     far: split.far,

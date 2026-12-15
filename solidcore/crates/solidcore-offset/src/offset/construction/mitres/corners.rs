@@ -3,10 +3,12 @@
 //!
 //! At such a corner the faces `f` and `g` share the mitre `f ∩ g`, and each has the rail of
 //! its free edge (the exact offset of that edge, extended). The rail of `f` meets the mitre at
-//! `P_f = rail_f ∩ g`, the rail of `g` at `P_g = rail_g ∩ f`. Where the free edges are square
-//! to the sharp edge the two points are one, and the corner is solved as before
-//! ([`super::vertices::solve_vertex_mitre`]). Where they slant, the points differ, and no one
-//! point lies on both rails. The convention here (α):
+//! `P_f = rail_f ∩ g`, the rail of `g` at `P_g = rail_g ∩ f`. Where the two points are one
+//! (free edges square to the sharp edge, or slanting alike), the corner's vertex is that
+//! point ([`CornerMeet::Joined`]), which the input vertex's projection onto the mitre (the
+//! vertex graph's case for a lamina corner) is only where they are square. Where they slant
+//! differently, the points differ, and no one point lies on both rails. The convention here
+//! (α):
 //!
 //! - the shared mitre ends at the nearer point `P_near` (the first one reached from the mitre's
 //!   interior): that is where both faces still reach;
@@ -35,7 +37,7 @@ use solidcore_kernel::surface::surface::p2::SurfaceKind;
 
 use super::edges::{
     build_corner_step_surface, closest_param_on_curve, orient_trimmed_curve,
-    trim_curve_between_points, CornerStepRail,
+    select_curve_for_endpoints, trim_curve_between_points, CornerStepRail,
 };
 use super::sheets::PreparedSheet;
 use super::vertices::{intersect_curve_with_sheet, LocalCornerVertex, VertexSolution};
@@ -117,6 +119,54 @@ impl CornerSplit {
     }
 }
 
+/// Where a lamina corner's two rails meet the shared mitre (convention α): at one point, the
+/// corner's one vertex on both faces, or at two, a [`CornerSplit`].
+#[derive(Debug, Clone)]
+pub(super) enum CornerMeet {
+    /// Both rails cross the mitre at one point (within the sheets' tolerances): the corner's
+    /// vertex is there, not where the input vertex projects onto the mitre (which is the
+    /// crossing only where the free edges are square to the sharp edge).
+    Joined {
+        /// The faces' sheets.
+        sheets: [SheetId; 2],
+        /// The point, the middle of the two crossings.
+        point: Point3,
+        /// Covers both crossings and the rails.
+        tolerance: f64,
+    },
+    /// The rails cross the mitre at two points.
+    Split(CornerSplit),
+}
+
+impl CornerMeet {
+    /// The corner's vertices: [`CornerSplit::solution`], or the one vertex on both faces.
+    pub fn solution(&self) -> VertexSolution {
+        match self {
+            Self::Joined {
+                sheets: [f, g],
+                point,
+                tolerance,
+            } => VertexSolution {
+                vertices: vec![LocalCornerVertex {
+                    point: *point,
+                    sheets: BTreeSet::from([*f, *g]),
+                    tolerance: *tolerance,
+                }],
+                graph_edges: Vec::new(),
+            },
+            Self::Split(split) => split.solution(),
+        }
+    }
+
+    /// The split, where the rails cross the mitre at two points.
+    pub const fn split(&self) -> Option<&CornerSplit> {
+        match self {
+            Self::Joined { .. } => None,
+            Self::Split(split) => Some(split),
+        }
+    }
+}
+
 /// Index of the far vertex in [`CornerSplit::solution`].
 pub(super) const FAR_VERTEX: usize = 0;
 /// Index of the near vertex in [`CornerSplit::solution`].
@@ -165,7 +215,12 @@ pub(super) fn find_lamina_corners(
             continue;
         };
         let joins = (se.sheet_a == f && se.sheet_b == g) || (se.sheet_a == g && se.sheet_b == f);
-        if !joins || !matches!(se.kind, MitreKind::Sharp | MitreKind::AcrossSpine) {
+        // A closed mitre (both ends at this corner) has no interior side to order the rails'
+        // crossings by: the vertex graph solves it as before.
+        if !joins
+            || !matches!(se.kind, MitreKind::Sharp | MitreKind::AcrossSpine)
+            || se.v_start_key == se.v_end_key
+        {
             continue;
         }
         let Some(&[r0, r1]) = rail_ends.get(key).map(Vec::as_slice) else {
@@ -198,15 +253,16 @@ fn rail_of(sw: &PendingStepWall, a_side: bool) -> (&Curve, Extent1d, f64) {
 /// Where each face's rail meets the shared mitre at a lamina corner, and, when the two points
 /// differ, the corner's split (module docs).
 ///
-/// Returns `None` where the corner is not split: the points agree within the sheets'
-/// tolerances, or a rail does not reach the other sheet within its extension, or the points
-/// do not order along the mitre (both must lie on the same side of its midpoint). The corner
-/// is then solved as before.
+/// Returns [`CornerMeet::Joined`] where the two crossings agree within the sheets'
+/// tolerances, and `None` where a rail does not reach the other sheet within its extension,
+/// no one mitre branch holds both crossings, or a solve fails: the corner is then solved by
+/// the vertex graph as before. The crossings are ordered along the branch from the input
+/// vertex's projection towards the mitre's interior (its offset midpoint's side); the one
+/// further in is the near point.
 ///
 /// # Errors
 ///
-/// Propagates kernel cancellation and curve/surface intersection or evaluation errors.
-#[allow(clippy::too_many_arguments)] // the corner's pending data, its sheets and its point
+/// Propagates kernel cancellation only: any other failure of the solves falls back (`None`).
 pub(super) fn split_lamina_corner(
     k: &Kernel,
     corner: &LaminaCorner,
@@ -215,7 +271,23 @@ pub(super) fn split_lamina_corner(
     shared_edges: &[PendingSharedEdge],
     orig_pt: Point3,
     tol: f64,
-) -> Result<Option<CornerSplit>> {
+) -> Result<Option<CornerMeet>> {
+    match meet_lamina_corner(k, corner, sheets, step_walls, shared_edges, orig_pt, tol) {
+        Err(e) if !e.is_cancelled() => Ok(None),
+        other => other,
+    }
+}
+
+/// [`split_lamina_corner`], every failure propagated.
+fn meet_lamina_corner(
+    k: &Kernel,
+    corner: &LaminaCorner,
+    sheets: &[PreparedSheet],
+    step_walls: &[PendingStepWall],
+    shared_edges: &[PendingSharedEdge],
+    orig_pt: Point3,
+    tol: f64,
+) -> Result<Option<CornerMeet>> {
     k.check_cancelled(OP)?;
     let [rf, rg] = corner.rails;
     let (Some(sheet_f), Some(sheet_g), Some(wall_f), Some(wall_g), Some(se)) = (
@@ -228,15 +300,15 @@ pub(super) fn split_lamina_corner(
         return Ok(None);
     };
 
-    // The mitre branch through this corner: the candidate nearest the original vertex.
-    let mut mitre: Option<(&Curve, Extent1d, Point3, f64)> = None;
+    // A seed for the rails' crossings: the original vertex's nearest point on the mitre.
+    let mut seed: Option<(Point3, f64)> = None;
     for (c, ivl) in &se.candidates {
         let (_, p, d) = closest_param_on_curve(k, c, *ivl, orig_pt, tol)?;
-        if mitre.is_none_or(|(_, _, _, bd)| d < bd) {
-            mitre = Some((c, *ivl, p, d));
+        if seed.is_none_or(|(_, bd)| d < bd) {
+            seed = Some((p, d));
         }
     }
-    let Some((mitre_c, mitre_ivl, guess, _)) = mitre else {
+    let Some((guess, _)) = seed else {
         return Ok(None);
     };
 
@@ -249,25 +321,53 @@ pub(super) fn split_lamina_corner(
         return Ok(None);
     };
 
+    // Crossings closer than this join at one vertex whose tolerance covers both, rather than
+    // split off a sliver of a corner step a few tolerances wide.
     let sheet_tol = sheet_f.tolerance.max(sheet_g.tolerance);
-    let merge_tol = sheet_tol + tol * 20.0;
-    if p_f.distance(p_g) <= merge_tol {
-        return Ok(None);
+    let merge_tol = sheet_tol + tol * 100.0;
+    let tolerance = (sheet_tol + tol * 10.0)
+        .max(rail_f_tol)
+        .max(rail_g_tol)
+        .max(tol);
+    let gap = p_f.distance(p_g);
+    if gap <= merge_tol {
+        let mid = Point3::new(
+            (p_f.x + p_g.x) / 2.0,
+            (p_f.y + p_g.y) / 2.0,
+            (p_f.z + p_g.z) / 2.0,
+        );
+        return Ok(Some(CornerMeet::Joined {
+            sheets: [rf.sheet, rg.sheet],
+            point: mid,
+            tolerance: tolerance.max(gap / 2.0 + tol),
+        }));
     }
 
-    // Both points lie on the mitre branch; order them from its interior.
+    // The branch holding both crossings (nearest the offset midpoint among several).
     let on_mitre = se.edge_tol.max(sheet_tol) + tol * 20.0;
-    let (t_f, _, d_f) = closest_param_on_curve(k, mitre_c, mitre_ivl, p_f, tol)?;
-    let (t_g, _, d_g) = closest_param_on_curve(k, mitre_c, mitre_ivl, p_g, tol)?;
+    let Some((mitre_c, mitre_ivl)) = select_curve_for_endpoints(
+        k,
+        &se.candidates,
+        p_f,
+        p_g,
+        se.expected_mid,
+        on_mitre / 10.0,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mitre_ivl = *mitre_ivl;
+    // Order the crossings from the input vertex's projection towards the interior.
+    let (t_f, _, _) = closest_param_on_curve(k, mitre_c, mitre_ivl, p_f, tol)?;
+    let (t_g, _, _) = closest_param_on_curve(k, mitre_c, mitre_ivl, p_g, tol)?;
+    let (t_0, _, _) = closest_param_on_curve(k, mitre_c, mitre_ivl, guess, tol)?;
     let (t_mid, _, _) = closest_param_on_curve(k, mitre_c, mitre_ivl, se.expected_mid, tol)?;
-    if d_f > on_mitre || d_g > on_mitre {
+    let inward = t_mid - t_0;
+    if inward.abs() <= f64::EPSILON {
         return Ok(None);
     }
-    let (s_f, s_g) = (t_f - t_mid, t_g - t_mid);
-    if s_f * s_g <= 0.0 {
-        return Ok(None);
-    }
-    let (near, far, near_point, far_point) = if s_f.abs() < s_g.abs() {
+    let (in_f, in_g) = ((t_f - t_0) * inward, (t_g - t_0) * inward);
+    let (near, far, near_point, far_point) = if in_f > in_g {
         (rf.sheet, rg.sheet, p_f, p_g)
     } else {
         (rg.sheet, rf.sheet, p_g, p_f)
@@ -282,11 +382,7 @@ pub(super) fn split_lamina_corner(
         None,
         se.edge_tol.max(tol),
     )?;
-    let tolerance = (sheet_tol + tol * 10.0)
-        .max(rail_f_tol)
-        .max(rail_g_tol)
-        .max(tol);
-    Ok(Some(CornerSplit {
+    Ok(Some(CornerMeet::Split(CornerSplit {
         near,
         far,
         near_point,
@@ -295,7 +391,7 @@ pub(super) fn split_lamina_corner(
         segment,
         segment_ivl,
         segment_tol: se.edge_tol.max(tol),
-    }))
+    })))
 }
 
 /// A free mitre segment allocated for a split corner.
@@ -322,18 +418,12 @@ fn defect(why: &'static str) -> solidcore_kernel::error::SolidError {
     failed(OffsetFailure::Defect { why })
 }
 
-fn ordered(u: MitreVertexId, v: MitreVertexId) -> (MitreVertexId, MitreVertexId) {
+/// The pair `(u, v)` smaller first: a free segment's key.
+pub(super) fn ordered(u: MitreVertexId, v: MitreVertexId) -> (MitreVertexId, MitreVertexId) {
     if u < v {
         (u, v)
     } else {
         (v, u)
-    }
-}
-
-fn traversal(edge: &MitreEdge, direction: EdgeDirection) -> (MitreVertexId, MitreVertexId) {
-    match direction {
-        EdgeDirection::Forward => (edge.start, edge.end),
-        EdgeDirection::Reversed => (edge.end, edge.start),
     }
 }
 
@@ -412,7 +502,6 @@ fn step_side(
 /// [`OffsetFailure::Defect`] when a wall end's ruling or a free segment is missing, or the
 /// walls' rulings do not chain into one loop; propagates surface construction, evaluation or
 /// cancellation errors.
-#[allow(clippy::too_many_arguments)] // the S2 assembly state the steps join
 pub(super) fn build_corner_steps(
     k: &Kernel,
     corners: &BTreeMap<CornerKey, LaminaCorner>,
@@ -463,14 +552,14 @@ pub(super) fn build_corner_steps(
             edge: r2.used.edge,
             direction: r2.used.direction.flip(),
         };
-        let (start, at) = traversal(edge1, back1.direction);
+        let (start, at) = edge1.ends(back1.direction);
         let at_is_a = at == r1.a_vertex;
         let across = if at_is_a { r2.a_vertex } else { r2.b_vertex };
         let mut loop_edges = vec![back1];
         if at != across {
             loop_edges.push(take_segment(segments, edges, splices, at, across)?);
         }
-        let (from2, to2) = traversal(edge2, back2.direction);
+        let (from2, to2) = edge2.ends(back2.direction);
         if from2 != across {
             return Err(defect(
                 "a lamina corner's wall rulings do not chain into one step loop",
@@ -534,15 +623,20 @@ pub(super) fn build_corner_steps(
     Ok(out)
 }
 
+/// The Newell normal of the polygon `points`, summed about its centroid so a polygon far
+/// from the origin loses no digits to cancellation.
 fn newell_normal(points: &[Point3]) -> Vec3 {
+    let c = centroid(points);
     let mut n = Vec3::new(0.0, 0.0, 0.0);
     for (i, p) in points.iter().enumerate() {
         let Some(q) = points.get(i + 1).or_else(|| points.first()) else {
             continue;
         };
-        n.x += (p.y - q.y) * (p.z + q.z);
-        n.y += (p.z - q.z) * (p.x + q.x);
-        n.z += (p.x - q.x) * (p.y + q.y);
+        let (px, py, pz) = (p.x - c.x, p.y - c.y, p.z - c.z);
+        let (qx, qy, qz) = (q.x - c.x, q.y - c.y, q.z - c.z);
+        n.x += (py - qy) * (pz + qz);
+        n.y += (pz - qz) * (px + qx);
+        n.z += (px - qx) * (py + qy);
     }
     n
 }
