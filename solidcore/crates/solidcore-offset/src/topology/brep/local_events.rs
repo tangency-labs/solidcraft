@@ -366,7 +366,7 @@ pub enum Unclassified {
         /// The edge.
         edge: EdgeId,
     },
-    /// A turn and a move together.
+    /// A turn and a move together, or a turn of more than a full turn.
     Motion,
     /// A moved vertex whose exact coefficients leave the range of doubles.
     OutOfRange {
@@ -423,22 +423,34 @@ fn sign_changes(w: &Wave, basis: Basis) -> Vec<(Ivl, Decision)> {
     }
 }
 
-/// The half width of the bracket that certifies a root of a turn's wave, in its fraction.
+/// The half width, in the turned angle, of the first bracket that certifies a root of a turn's
+/// wave. A bracket that does not certify is widened by [`BRACKET_GROWTH`], at most
+/// [`BRACKET_TRIES`] times in all.
 const BRACKET: f64 = 1e-13;
+const BRACKET_GROWTH: f64 = 100.0;
+const BRACKET_TRIES: i32 = 4;
+
+/// The largest turn the classifier follows: one full turn. A larger one is reported as
+/// [`Unclassified::Motion`] (its roots would be many, and its candidates' integer turns
+/// would leave the doubles' exact integers).
+const FULL_TURN: f64 = std::f64::consts::TAU;
 
 /// The fractions `t` in `(0, 1]` at which `c0 + c1 cos(t angle) + c2 sin(t angle)` changes sign,
-/// in order. A candidate root comes from the closed form `R cos(phi - psi) = -c0`; it is
-/// [`Decision::Certified`] when the certified enclosures at `t -/+ BRACKET` have opposite
-/// signs, and [`Decision::Ambiguous`] otherwise (a touching root, or one at the end of the
-/// move that the enclosure cannot tell from zero).
+/// in order, for a turn of at most [`FULL_TURN`] (none for a larger one). A candidate root comes
+/// from the closed form `R cos(phi - psi) = -c0`; it is [`Decision::Certified`] when the
+/// certified enclosures at the ends of a bracket around it have opposite signs, the bracket
+/// [`BRACKET`] wide in the angle and widened while it does not certify, and
+/// [`Decision::Ambiguous`] otherwise when an end's enclosure holds zero (a touching root, or one
+/// the enclosures cannot tell from zero). An ambiguous bracket is the narrowest one tried.
 fn trig_roots(c: [Ivl; 3], angle: f64) -> Vec<(Ivl, Decision)> {
+    let [e0, e1, e2] = c;
     let at = |t: f64| -> Ivl {
         let (s, co) = sin_cos_certified(Ivl::from(t).mul_f64(angle));
-        c[0] + c[1] * co + c[2] * s
+        e0 + e1 * co + e2 * s
     };
     let [c0, c1, c2] = c.map(Ivl::mid);
     let r = det::hypot(c1, c2);
-    if r.is_nan() || r <= 0.0 || !angle.is_finite() || angle == 0.0 {
+    if r.is_nan() || r <= 0.0 || !angle.is_finite() || angle == 0.0 || angle.abs() > FULL_TURN {
         return Vec::new();
     }
     let ratio = -c0 / r;
@@ -448,31 +460,51 @@ fn trig_roots(c: [Ivl; 3], angle: f64) -> Vec<(Ivl, Decision)> {
     let psi = det::atan2(c2, c1);
     let half = det::acos(ratio.clamp(-1.0, 1.0));
     let tau = std::f64::consts::TAU;
+    let step = BRACKET / angle.abs();
+    let (lo_phi, hi_phi) = if angle > 0.0 {
+        (0.0, angle)
+    } else {
+        (angle, 0.0)
+    };
     let mut candidates: Vec<f64> = Vec::new();
-    let turns = (angle.abs() / tau).ceil() + 1.0;
-    let mut k = -turns;
-    while k <= turns {
-        for base in [psi + half, psi - half] {
+    for base in [psi + half, psi - half] {
+        // the integer turns k with base + k tau in [lo_phi, hi_phi], one either side spare;
+        // |angle| <= tau and |base| <= 2 pi keep this to a handful
+        let mut k = ((lo_phi - base) / tau).floor() - 1.0;
+        let last = ((hi_phi - base) / tau).ceil() + 1.0;
+        while k <= last {
             let t = (base + k * tau) / angle;
             if t > 0.0
-                && t <= 1.0 + BRACKET
-                && !candidates.iter().any(|&u| (u - t).abs() <= 2.0 * BRACKET)
+                && t <= 1.0 + step
+                && !candidates.iter().any(|&u| (u - t).abs() <= 2.0 * step)
             {
                 candidates.push(t);
             }
+            k += 1.0;
         }
-        k += 1.0;
     }
     candidates.sort_by(f64::total_cmp);
     let mut out = Vec::new();
     for t in candidates {
-        let (lo, hi) = ((t - BRACKET).max(0.0), (t + BRACKET).min(1.0));
-        let (a, b) = (at(lo), at(hi));
-        let opposite = (a.hi < 0.0 && b.lo > 0.0) || (a.lo > 0.0 && b.hi < 0.0);
-        if opposite {
-            out.push((Ivl::new(lo, hi), Decision::Certified));
-        } else if a.lo <= 0.0 && 0.0 <= a.hi || b.lo <= 0.0 && 0.0 <= b.hi {
-            out.push((Ivl::new(lo, hi), Decision::Ambiguous));
+        let mut ambiguous = None;
+        let mut certified = None;
+        let mut width = step;
+        for _ in 0..BRACKET_TRIES {
+            let (lo, hi) = ((t - width).max(0.0), (t + width).min(1.0));
+            let (a, b) = (at(lo), at(hi));
+            if (a.hi < 0.0 && b.lo > 0.0) || (a.lo > 0.0 && b.hi < 0.0) {
+                certified = Some(Ivl::new(lo, hi));
+                break;
+            }
+            if ambiguous.is_none() && (a.lo <= 0.0 && 0.0 <= a.hi || b.lo <= 0.0 && 0.0 <= b.hi) {
+                ambiguous = Some(Ivl::new(lo, hi));
+            }
+            width *= BRACKET_GROWTH;
+        }
+        if let Some(at) = certified {
+            out.push((at, Decision::Certified));
+        } else if let Some(at) = ambiguous {
+            out.push((at, Decision::Ambiguous));
         }
     }
     out
@@ -497,6 +529,12 @@ pub fn classify_planar(
         report.unclassified.push(Unclassified::Motion);
         return Ok(report);
     };
+    if let Basis::Turn { angle } = path.basis {
+        if angle.abs() > FULL_TURN {
+            report.unclassified.push(Unclassified::Motion);
+            return Ok(report);
+        }
+    }
     let moved: BTreeSet<FaceId> = faces.iter().copied().collect();
     let mut planes: BTreeMap<FaceId, Option<PlaneWave>> = BTreeMap::new();
     let mut plane_wave = |f: FaceId, report: &mut EventReport| -> Result<Option<PlaneWave>> {
@@ -618,14 +656,17 @@ pub fn classify_planar(
             continue;
         };
         // the signed length along the edge's direction, times the two denominators
-        let length = cross(&p1.normal, &p2.normal)
-            .and_then(|dir| Some(dot(&x1, &dir)?.mul(&d2)?.sub(&dot(&x2, &dir)?.mul(&d1)?)));
-        let Some(length) = length else {
+        let dir = cross(&p1.normal, &p2.normal);
+        let length = dir
+            .as_ref()
+            .and_then(|dir| Some(dot(&x1, dir)?.mul(&d2)?.sub(&dot(&x2, dir)?.mul(&d1)?)));
+        let (Some(dir), Some(length)) = (dir, length) else {
             report
                 .unclassified
                 .push(Unclassified::NotClosedForm { edge: e });
             continue;
         };
+        let found = report.events.len();
         for (at, decided) in sign_changes(&length, path.basis) {
             // a zero where an end leaves for infinity is not a length's zero: that vertex is
             // reported as degenerate
@@ -641,6 +682,20 @@ pub fn classify_planar(
                 decided,
             });
         }
+        // a length that ends within tolerance of zero is decided as zero (§3.4): the exact
+        // signs above are those of the rounded planes and points
+        if report.events.len() == found {
+            let tol = vertex::tolerance(b, v1)?
+                .max(vertex::tolerance(b, v2)?)
+                .max(k.tolerances.zone_tol_3d);
+            if ends_within(&length, &dir, [&d1, &d2], path.basis, tol) {
+                report.events.push(LocalEvent {
+                    kind: EventKind::EdgeVanishes { edge: e },
+                    at: Ivl::from(1.0),
+                    decided: Decision::Ambiguous,
+                });
+            }
+        }
     }
     report.events.sort_by(|a, b| {
         a.at.lo
@@ -648,6 +703,20 @@ pub fn classify_planar(
             .then_with(|| event_key(&a.kind).cmp(&event_key(&b.kind)))
     });
     Ok(report)
+}
+
+/// Whether the edge's true length at the end of the move, `length / (D1 D2 |dir|)`, may be
+/// within `tol` of zero; never where a denominator's enclosure holds zero.
+fn ends_within(length: &Wave, dir: &WVec, ds: [&Wave; 2], basis: Basis, tol: f64) -> bool {
+    let end = Ivl::from(1.0);
+    let [dx, dy, dz] = dir.clone().map(|w| w.at(basis, end));
+    let across = (dx * dx + dy * dy + dz * dz).sqrt();
+    let scale = ds[0].at(basis, end) * ds[1].at(basis, end) * across;
+    if scale.lo.is_nan() || scale.hi.is_nan() || (scale.lo <= 0.0 && 0.0 <= scale.hi) {
+        return false;
+    }
+    let true_length = length.at(basis, end) / scale;
+    true_length.lo <= tol && -tol <= true_length.hi
 }
 
 /// A total order of event kinds, for a deterministic report.
@@ -882,6 +951,13 @@ mod tests {
             far_vertical_edges(&b),
             "{report:?}"
         );
+        // the turned top's own four edges have a line that turns: no closed form in L2a
+        let not_closed = report
+            .unclassified
+            .iter()
+            .filter(|u| matches!(u, Unclassified::NotClosedForm { .. }))
+            .count();
+        assert_eq!(not_closed, 4, "{report:?}");
         for (_, at, decided) in got {
             assert!(
                 at.lo <= want && want <= at.hi && at.hi - at.lo <= 1e-12,
@@ -948,5 +1024,59 @@ mod tests {
             );
             assert_eq!(*decided, Decision::Certified);
         }
+    }
+
+    #[test]
+    fn a_turn_of_many_turns_answers_at_once() {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut k = Kernel::default();
+            let b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 15.0).unwrap();
+            let top = face_plane_at(&b, Point3::new(5.0, 5.0, 15.0)).0;
+            let m = FaceMotion::new(
+                Vec3::ZERO,
+                Point3::new(0.0, 0.0, 15.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                1e17,
+            )
+            .unwrap();
+            let _ = send.send(classify_planar(&k, &b, &[top], &m).unwrap());
+        });
+        let report = receive
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a turn of 1e17 rad is answered within 10 s");
+        assert!(report.events.is_empty(), "{report:?}");
+        assert_eq!(report.unclassified, vec![Unclassified::Motion]);
+    }
+
+    #[test]
+    fn an_edge_that_ends_within_tolerance_of_zero_is_an_event() {
+        // 1.1 - 0.1 rounds: the top lands within rounding of the bottom, short of it
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Point3::new(0.0, 0.0, 0.1), 1.0, 1.0, 1.1 - 0.1).unwrap();
+        let top = face_plane_at(&b, Point3::new(0.5, 0.5, 1.1)).0;
+        let m =
+            FaceMotion::new(Vec3::new(0.0, 0.0, -(1.1 - 0.1)), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let report = classify_planar(&k, &b, &[top], &m).unwrap();
+        assert_eq!(report.events.len(), 4, "{report:?}");
+        for e in &report.events {
+            assert!(e.at.hi >= 1.0 - 1e-9, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn trig_roots_certifies_a_root_of_a_small_turn() {
+        // 0.3 cos(phi) + 1.1 sin(phi) - its value at 5e-4, over a turn of 1e-3: a root half way
+        let angle = 1e-3;
+        let (sh, ch) = det::sin_cos(0.5 * angle);
+        let c0 = -(0.3 * ch + 1.1 * sh);
+        let roots = trig_roots([Ivl::from(c0), Ivl::from(0.3), Ivl::from(1.1)], angle);
+        assert_eq!(roots.len(), 1, "{roots:?}");
+        let (at, decided) = roots[0];
+        assert!(
+            at.lo <= 0.5 && 0.5 <= at.hi && at.hi - at.lo <= 1e-9,
+            "{at:?}"
+        );
+        assert_eq!(decided, Decision::Certified);
     }
 }

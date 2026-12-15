@@ -1066,7 +1066,7 @@ pub enum Unclassified {
         /// The record edge.
         edge: usize,
     },
-    /// A turn and a move together.
+    /// A turn and a move together, or a turn of more than a full turn.
     Motion,
     /// A moved vertex whose exact arithmetic leaves the range of doubles.
     OutOfRange {
