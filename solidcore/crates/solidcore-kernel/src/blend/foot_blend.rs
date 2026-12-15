@@ -610,9 +610,9 @@ impl FootBlend {
             let up = crate::topology::face::p2::outer_faceuse(body, *face)?
                 .ok_or_else(|| SolidError::invalid_input(OP, "a face with no face use"))?;
             // the face's outer use is the one on a void: the infinite region or a cavity
-            // (`outer_faceuse` gives the mate where the upward use is not on the infinite
-            // region, without asking whether the mate is on a void); material on both sides
-            // leaves the face no outer side
+            // (`outer_faceuse` gives the mate where the upward use is on neither, without
+            // asking whether the mate is on a void); material on both sides leaves the face
+            // no outer side
             let fu = if on_a_void(body, up)? {
                 up
             } else {
