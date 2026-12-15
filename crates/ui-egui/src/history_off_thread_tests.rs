@@ -3396,3 +3396,23 @@ fn listener_panel_adoption_budgets_the_panels_still_open_at_completion() {
     let candidate = crate::plugin_events::panel_candidate(&h.app, &result, &remaining).unwrap();
     assert_eq!(candidate.plugin_state.panels, before);
 }
+
+/// An agent's `timeline.compute_all` builds the design again from nothing beside the window, and
+/// the run on the window thread takes what that rebuild made: it builds nothing again (the whole
+/// rebuild ran on the window, frozen for seconds, minutes on a large assembly).
+#[test]
+fn compute_all_is_built_beside_the_window_and_not_again_on_it() {
+    let mut direct = block_boss_hole();
+    let want = direct.app.run("timeline.compute_all", json!({})).unwrap();
+    let (mut h, tx) = agent_harness();
+    h.frames(2);
+    let rebuild = ask(&tx, "engine.execute", json!({"command": "timeline.compute_all", "params": {}}));
+    let r = reply_to(&mut h, &rebuild);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.session.model.recomputed, 0, "nothing built again on the window thread");
+    for key in ["features", "errors"] {
+        assert_eq!(r["result"][key], want[key], "{key}: {r}");
+    }
+    assert_eq!(want["features"], 3, "{want}");
+    assert!((volume(&mut h) - volume(&mut direct)).abs() < 1e-6, "the same design");
+}
