@@ -45,6 +45,13 @@
 //!   0.01 at 130 mm) that is past `SmSurfOfRevolution` Test #7's tolerance, which compares
 //!   the two intervals. Measured angles in another turn than the sweep interval, or off it
 //!   by more than rounding, are kept as upstream keeps them.
+//! - **The sweep's angles are the profile's (not upstream).** The polar converter's circle of
+//!   this class measures its angles from the generator's point on it
+//!   (`SurfOfRevolution::measured_from_the_profile`), as the evaluation turns the generator by `u`.
+//!   Upstream measures them from the placement's X axis, which need not face that point (a
+//!   profile that crosses the axis or whose plane misses it), so its conversions between
+//!   the NURB's parameters and the STEP ones were off by the angle between the two. A cone,
+//!   sphere or torus evaluates from its placement and keeps its own circle.
 //! - **A whole turn within rounding (#2928, not upstream).** `MakeNurbWithSweepParams` sweeps
 //!   a window past 360° by no more than `SM_EFF_ZERO` of a turn as the whole turn, where
 //!   upstream asks `CreateCircleSegment` for the span as is and is refused past 360°.
@@ -821,16 +828,73 @@ impl SurfOfRevolution {
             && same_point_angles(circle, measured.max(), sweep.max(), scale)
     }
 
-    /// This class's `CreateIsoParametricCurve` without trim domain, as a [`SweepIsoFn`].
+    /// This class's `CreateIsoParametricCurve` without trim domain, as a [`SweepIsoFn`],
+    /// its angles measured from the profile ([`Self::measured_from_the_profile`]).
     pub(crate) fn own_sweep_iso(
         &self,
         k: &Kernel,
         surf_param: SurfParamType,
         iso_parameter: f64,
     ) -> Result<Curve> {
-        Ok(self
+        let iso = self
             .create_iso_parametric_curve(k, surf_param, iso_parameter, None)?
-            .curve)
+            .curve;
+        match iso.kind() {
+            CurveKind::Ellipse(circle) => Ok(self
+                .measured_from_the_profile(k, circle, iso_parameter)?
+                .map_or(iso, Curve::from)),
+            _ => Ok(iso),
+        }
+    }
+
+    /// Not upstream: the sweep circle `circle` at the generator's NURB parameter `t` with its
+    /// angles measured from the generator's own point there, where that point is not in the
+    /// direction of the placement's X axis; `None` where it is, to the angle and the
+    /// distance [`same_point_angles`] takes for one point.
+    ///
+    /// The surface turns its generator by `u` ([`Self::evaluate_step`]; ISO 10303-42
+    /// `surface_of_revolution`), so `u = 0` is the generator wherever it lies about the
+    /// axis. `CreateIsoParametricCurve` measures from the X axis, which need not face the
+    /// circle the polar converter is set up on: [`Self::create_canonical`] takes X from the
+    /// profile's point at parameter 0 and the circle is at the profile's start, which is
+    /// across the axis for a profile that crosses it and in any direction for one whose
+    /// plane misses the axis.
+    fn measured_from_the_profile(
+        &self,
+        k: &Kernel,
+        circle: &Ellipse,
+        t: f64,
+    ) -> Result<Option<Ellipse>> {
+        let (x, y) = (self.position.x_axis(), self.position.y_axis());
+        let out = self.gen()?.evaluate_point(k, t)? - self.position.origin();
+        let turned = det::atan2(out.dot(y), out.dot(x));
+        let scale = circle.position().origin().max_dimension() + circle.radius().abs();
+        if turned.abs() <= EFF_ZERO_DEG * PI / 180.0
+            || circle.radius().abs() * turned.abs() <= EFF_ZERO * (1.0 + scale)
+        {
+            return Ok(None);
+        }
+
+        // the same arc, in the turn of the sweep interval
+        let (sweep, measured) = (self.anal_uv_domain.u_interval(), circle.step_interval());
+        let mut from = measured.min() - rad_to_deg(turned);
+        from -= 360.0 * ((from - sweep.min()) / 360.0).round();
+
+        let (c, s) = (det::cos(turned), det::sin(turned));
+        Ellipse::new_circle(
+            k,
+            circle.position().origin(),
+            x * c + y * s,
+            y * c - x * s,
+            Extent1d::from_min_max(from, from + measured.length()),
+            circle.radius(),
+            &EllipseOptions {
+                dim: 3,
+                nurb: Some(circle.base()),
+                inside_out: false,
+            },
+        )
+        .map(Some)
     }
 
     /// Rebuilds the polar converter from the sweep iso curve at the NURB domain's
@@ -2930,6 +2994,151 @@ mod tests {
         assert_eq!(s.position().x_axis(), Vec3::new(-1.0, 0.0, 0.0));
         assert_inverts(&k, &s, Vec3::new(-2.0, 0.0, 1.0), Point2::new(0.0, 1.0));
         assert_inverts(&k, &s, Vec3::new(0.0, -2.0, 1.0), Point2::new(90.0, 1.0));
+    }
+
+    /// The generator line `(1, 0, 0) + s (1, 0, 1)` on `[from, to]`.
+    fn slanted_line(from: f64, to: f64) -> Curve {
+        Curve::from(Line::bounded(
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            &Extent1d::from_min_max(from, to),
+            &BoundedLineOptions {
+                scale: 2.0_f64.sqrt(),
+                ..BoundedLineOptions::default()
+            },
+        ))
+    }
+
+    /// The cubic Bezier generator of `points` on the knots `[from, to]`.
+    fn cubic(points: &[[f64; 3]], from: f64, to: f64) -> Curve {
+        let net = points
+            .iter()
+            .map(|&[x, y, z]| CPoint::new(x, y, z, NOW))
+            .collect();
+        let knots = vec![from, from, from, from, to, to, to, to];
+        let curve = NurbCurve::new(net, 3, knots).unwrap();
+        Curve::from(BSplineCurve::from_nurb(curve, 3, false))
+    }
+
+    /// Asserts that the NURB of `s` at the converted parameters is the surface's own point
+    /// `S(u, v) = Rz(u) λ(v)`, that the parameters convert back, and that the surface passes
+    /// its check.
+    fn assert_converts(name: &str, s: SurfOfRevolution) {
+        let k = k();
+        let domain = s.step_uv_domain();
+        for (fu, fv) in [(0.1, 0.2), (0.3, 0.9), (0.4567, 0.7654), (0.8, 0.1)] {
+            let uv = domain.evaluate(fu, fv);
+            let nurbs_uv = s.convert_uv_from_step_to_nurbs(&k, uv).unwrap();
+            let on_nurb = s.base().evaluate_point(nurbs_uv).unwrap();
+            let point = s.evaluate_step_point(&k, uv).unwrap();
+            assert!(
+                on_nurb.distance(point) <= 1e-13,
+                "{name} at {uv:?}: {on_nurb:?} and {point:?}"
+            );
+            let back = s.convert_uv_from_nurbs_to_step(&k, nurbs_uv).unwrap();
+            assert!(
+                (back.x - uv.x).abs() <= 1e-11 && (back.y - uv.y).abs() <= 1e-13,
+                "{name} at {uv:?}: back at {back:?}"
+            );
+        }
+        let surface = crate::surface::surface::Surface::from(s);
+        let mut reports = crate::geom::assert_array::AssertArray::new();
+        let key = crate::geom::assert_array::ObjectKey(1);
+        let valid = surface.assert_valid(&k, Some(&mut reports), 2, key);
+        assert!(valid.unwrap(), "{name}: {:?}", reports.reports());
+    }
+
+    /// The angle of a surface of revolution is measured from its profile (`S(u, v) =
+    /// Rz(u) λ(v)`, ISO 10303-42), whichever way its placement's X axis faces, so the NURB
+    /// at the converted parameters is the surface's own point. The profile's start, where
+    /// the polar converter's circle is taken, is out of the X axis's direction for
+    ///
+    /// - a line that crosses the axis, its placement facing the side of parameter 0;
+    /// - a spline whose plane misses the axis, and one in space, with parameter 0 inside
+    ///   their knots (the same splines on `[0, 1]` start at parameter 0);
+    /// - a placement given with its X axis across the axis from the profile, or square to it.
+    ///
+    /// The converter measured from the X axis: up to the diameter of the profile's circle off.
+    #[test]
+    fn conversions_measure_the_angle_from_the_profile() {
+        let k = k();
+        let canonical =
+            |c| SurfOfRevolution::create_canonical(&k, c, Vec3::ZERO, Vec3::Z, false).unwrap();
+        let crossing = canonical(slanted_line(-3.0, 1.0));
+        assert_eq!(crossing.position().x_axis(), Vec3::X);
+        assert_converts("a line across the axis", crossing);
+        let swapped = SurfOfRevolution::create_canonical(
+            &k,
+            slanted_line(-3.0, 1.0),
+            Vec3::ZERO,
+            Vec3::Z,
+            true,
+        )
+        .unwrap();
+        assert_converts("a line across the axis, u and v swapped", swapped);
+
+        let beside = [
+            [2.0, 0.0, 0.0],
+            [2.0, 1.0, 1.0],
+            [2.0, 2.0, 2.0],
+            [2.0, 3.0, 3.0],
+        ];
+        let in_space = [
+            [2.0, 0.0, 0.0],
+            [2.0, 2.0, 1.0],
+            [0.0, 3.0, 2.0],
+            [-2.0, 2.0, 3.0],
+        ];
+        for from in [0.0, -1.0] {
+            let name = format!("a plane beside the axis, knots from {from}");
+            assert_converts(&name, canonical(cubic(&beside, from, 1.0)));
+            let name = format!("a space curve, knots from {from}");
+            assert_converts(&name, canonical(cubic(&in_space, from, 1.0)));
+        }
+
+        for x in [Vec3::X, -Vec3::X, Vec3::Y] {
+            for (start, end) in [(0.0, 360.0), (30.0, 250.0), (-90.0, 45.0)] {
+                let domain = Extent2d::from_bounds(start, 0.0, end, 1.0);
+                let line = slanted_line(0.0, 1.0);
+                let y = Vec3::Z.cross(x);
+                let mut s =
+                    SurfOfRevolution::new(&k, line, Vec3::ZERO, x, y, domain, false).unwrap();
+                s.make_nurb(&k).unwrap();
+                assert_eq!(s.step_uv_domain(), domain);
+                assert_converts(&format!("X axis {x:?}, [{start}, {end}]"), s);
+            }
+        }
+    }
+
+    /// A trim that leaves the far side of a profile across the axis moves the NURB's start to
+    /// the other side: the sweep interval stays the whole turn it was, `[0, 360]`, and the
+    /// angles stay measured from the profile. (It became `[180, 540]`, the angles of the old
+    /// start.)
+    #[test]
+    fn a_trim_past_the_axis_keeps_the_sweep() {
+        let k = k();
+        let mut s = SurfOfRevolution::create_canonical(
+            &k,
+            slanted_line(-3.0, 1.0),
+            Vec3::ZERO,
+            Vec3::Z,
+            false,
+        )
+        .unwrap();
+        let whole = s.base().natural_uv_domain();
+        // the profile from parameter 0: the side the placement faces
+        let cut = whole.evaluate(0.0, 0.75);
+        s.trim_with_domain(
+            &k,
+            &Extent2d::from_bounds(whole.min().x, cut.y, whole.max().x, whole.max().y),
+        )
+        .unwrap();
+        let sweep = s.step_uv_domain().u_interval();
+        assert!(
+            sweep.min().abs() <= 1e-11 && (sweep.max() - 360.0).abs() <= 1e-11,
+            "{sweep:?}"
+        );
+        assert_converts("the near side", s);
     }
 
     /// A line parallel to the axis, `(2, 0, 0) + s (0, 0, 1)` (a cylinder of radius 2),
