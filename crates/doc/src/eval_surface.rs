@@ -503,7 +503,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     // is found again in the feature's component, so it follows its edits, and
                     // taken from there into the sheet's frame.
                     let into_sheet = if plane.found_in_component() { from_feature(&mb)? } else { into_sheet };
-                    let plane = doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?;
+                    // A construction plane of another component is resolved where its own
+                    // component places it, then read in the feature's (the saved name kept).
+                    let named = crate::eval::construction_planes_in_frame(doc, st, f.component, plane)?;
+                    let plane = doc.resolve_plane_in(vals, &named, 0, f.component, Some(st))?;
                     let plane = match into_sheet {
                         Some(m) => crate::map_plane(&m, &plane)
                             .ok_or_else(|| DocError::Invalid("the plane cannot be taken into the sheet's frame".into()))?,

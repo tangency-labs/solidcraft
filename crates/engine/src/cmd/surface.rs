@@ -6701,8 +6701,7 @@ mod tests {
         let mut v: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
         fn drop_flag(v: &mut Value) -> bool {
             match v {
-                Value::Object(o) if o.remove("picks_on_bodies").is_some() => true,
-                Value::Object(o) => o.values_mut().any(drop_flag),
+                Value::Object(o) => o.remove("picks_on_bodies").is_some() || o.values_mut().any(drop_flag),
                 Value::Array(a) => a.iter_mut().any(drop_flag),
                 _ => false,
             }
@@ -6722,7 +6721,8 @@ mod tests {
     /// A construction plane an extension runs up to stays the plane it names, in a part placed
     /// apart from the sheet too (#32918): the extension finds it again, where it is shown from
     /// the sheet, and follows its edits. The root's 10 x 10 sheet up to `Stop`, the part's YZ
-    /// offset `stop` = 15, the part placed 5 up along z: 15 x 10 = 150; `stop` = 20: 200.
+    /// offset `stop` = 15, the part placed 5 along x and 5 up along z: the plane shown at
+    /// x = 20, 20 x 10 = 200; `stop` = 20: x = 25, 250.
     #[test]
     fn an_extension_up_to_a_construction_plane_in_a_placed_part_follows_it() {
         let mut s = Session::default();
@@ -6731,16 +6731,16 @@ mod tests {
         run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
         run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": "stop", "name": "Stop"}));
         run(&mut s, "component.activate", json!({"component": "root"}));
-        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [0, 0, 5]}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [5, 0, 5]}));
         run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": "Stop"}));
-        assert!((area(&s, "Sheet") - 150.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
+        assert!((area(&s, "Sheet") - 200.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
         let kept = s.doc.features.iter().find_map(|f| match &f.kind {
             solidcraft_doc::FeatureKind::SurfaceExtend { up_to: Some(solidcraft_doc::ExtendTo::Plane(p)), .. } => Some(p.found_in_component()),
             _ => None,
         });
         assert_eq!(kept, Some(true), "the plane is kept by its name");
         run(&mut s, "parameters.change", json!({"name": "stop", "expression": "20 mm"}));
-        assert!((area(&s, "Sheet") - 200.0).abs() < 1e-6, "the plane moved: {}", area(&s, "Sheet"));
+        assert!((area(&s, "Sheet") - 250.0).abs() < 1e-6, "the plane moved: {}", area(&s, "Sheet"));
     }
 
     /// An extension up to a body or face between further placements of parts is refused: it
