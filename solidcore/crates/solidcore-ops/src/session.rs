@@ -1342,12 +1342,15 @@ pub(crate) fn measure_body_taken<T: Answer>(
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
-    run_on(call, &[("brep", &body)], |k| {
+    let r = run_on(call, &[("brep", &body)], |k| {
         let mut b = body.lock();
         let r = catch_unwind(AssertUnwindSafe(|| f(k, &mut b)));
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
-    })
+    });
+    // the body goes with the call: nothing reads what the measure left on it
+    drop(body);
+    r
 }
 
 /// [`measure_body`] on a copy that maps the body's entities to their copies
