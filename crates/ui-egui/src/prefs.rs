@@ -2499,6 +2499,11 @@ pub fn desktop_prefers_dark(appearance: Option<u32>, gnome: Option<&str>, gtk_th
 /// The display quality this window's views are drawn at this frame: what its last [`apply`] set
 /// (the process-wide level before the first).
 pub(crate) fn drawn_quality(app: &SolveApp) -> solidcraft_engine::doc::display_quality::DisplayQuality {
+    // Reuse the ready reference buffers during the progressive preview. A
+    // separate quality plan would tessellate each part again on the UI thread.
+    if crate::file_load::browser_preview(app) {
+        return solidcraft_engine::doc::display_quality::DisplayQuality::Normal;
+    }
     app.prefs_window.drawn_quality.unwrap_or_else(solidcraft_engine::doc::display_quality::current)
 }
 
@@ -11770,6 +11775,20 @@ mod tests {
         assert_eq!(serde_json::to_value(&app.preferences).unwrap()["sketch_halo"], false);
     }
 
+    #[test]
+    fn adaptive_mesh_detail_round_trips_independently_of_supersampling() {
+        use serde_json::json;
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        assert!(app.preferences.adaptive_mesh_detail);
+        assert!(super::lenient(&json!({"supersampling_adaptive": false})).adaptive_mesh_detail);
+        let saved = super::set(&mut app, &json!({"adaptive_mesh_detail": false})).unwrap();
+        assert_eq!(saved["adaptive_mesh_detail"], false);
+        assert!(!super::lenient(&saved).adaptive_mesh_detail);
+        assert!(app.preferences.supersampling_adaptive);
+        super::defaults(&mut app, super::PAGE_GRAPHICS);
+        assert!(app.preferences.adaptive_mesh_detail);
+    }
+
     /// Supersampling (#1288): off by default, adaptive, set by factor and checked.
     #[test]
     fn supersampling_is_off_by_default_and_checked() {
@@ -16148,6 +16167,8 @@ mod graphics_preset_tests {
             let active_samples = h.app.viewport.gpu.as_ref().map(|gpu| gpu.samples);
             h.call("ui.prefs", json!({"theme":theme,"language":"en","frame_rate_details":true}));
             h.call("ui.prefs", json!({"open":"Graphics"}));
+            click_graphics(&mut h, "Adaptive mesh detail", "prefs:adaptive_mesh_detail");
+            assert!(!h.app.preferences.adaptive_mesh_detail);
             click_graphics(&mut h, "Anti-aliasing", "prefs:msaa:8");
             assert_eq!(h.app.preferences.msaa, 4, "an unavailable card cannot coerce MSAA");
             assert!(h.widget("Restart needed").is_some());
@@ -16176,6 +16197,7 @@ mod graphics_preset_tests {
             assert!(!h.app.preferences.frame_rate_details, "enabling Frame rate enables its details checkbox");
             h.call("ui.prefs", json!({"button":"cancel"}));
             assert_eq!(h.app.preferences.msaa, 4);
+            assert!(h.app.preferences.adaptive_mesh_detail, "Cancel restores adaptive mesh detail");
             assert!(h.app.preferences.frame_rate_details);
             let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert_eq!(saved["msaa"], 4, "Cancel restores startup persistence too");
