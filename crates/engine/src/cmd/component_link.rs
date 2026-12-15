@@ -2986,6 +2986,9 @@ fn evaluate_parsed_design(
             next.set_parameters_within_limits(values.pairs()).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
             *part.doc_mut() = next;
             part.refresh();
+            // A driven dimension reads what the sketch measures as stored: store it as these
+            // values solve it, for the quantities and part numbers taken from this copy.
+            part.model.adopt_solved_sketches_shared(&mut part.doc);
             if !allow_failing
                 && let Some(failed) = part.model.results.iter().find(|r| r.error.is_some())
                 && let Some(e) = failed.error.clone()
@@ -4388,10 +4391,15 @@ fn inherit_metadata(s: &mut Session, component: u64, source: &solidcraft_doc::Me
     let mut after_props = before_props.clone();
     let mut warnings = Vec::new();
     let keys: std::collections::BTreeSet<&String> = source.0.keys().chain(taken.0.keys()).filter(|k| k.as_str() != "step.properties").collect();
+    // A link used to take the expression a part number is built from, and this design's parameters
+    // then rebuilt the number. Nobody set that one (setting a number drops the expression), so it
+    // follows the linked design.
+    let expression = solidcraft_doc::metadata::PART_NUMBER_EXPRESSION;
+    let built = taken.get(expression).is_some() && before.get(expression) == taken.get(expression);
     for key in keys {
         let (theirs, was) = (source.0.get(key), taken.0.get(key));
         let here = after.0.get(key);
-        if here == was {
+        if here == was || (built && key == solidcraft_doc::metadata::PART_NUMBER) {
             match theirs {
                 Some(value) => after.0.insert(key.clone(), value.clone()),
                 None => after.0.remove(key),
