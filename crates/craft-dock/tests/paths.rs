@@ -1757,7 +1757,7 @@ const APP_START: Duration = Duration::from_secs(180);
 /// The real FieldCraft, named by `CRAFT_DOCK_FIELDCRAFT`, docks: it says hello as `fieldcraft` with
 /// its tool sets and features, lists its catalogue (commands and jobs), draws its panel and its
 /// ribbon placed on its own, answers a command it does not have with a failure, refuses a save
-/// outside its caller's roots, and leaves on `session.close`. Skipped without the variable.
+/// outside its caller's roots, serves its MCP tools to a call, and leaves on `session.close`. Skipped without the variable.
 #[test]
 fn fieldcraft_docks() {
     if craft_dock::is_docked() {
@@ -1836,6 +1836,28 @@ fn fieldcraft_docks() {
     assert_eq!((refused.class, refused.code.as_str()), (Class::Refused, "commands.failed"), "{refused:?}");
     assert!(!target.exists(), "nothing was written outside the roots");
     let _ = std::fs::remove_dir_all(&base);
+    // Its MCP tools, for the host's agents: listed, and one called.
+    assert!(host.speaks(craft_dock::mcp::MCP), "the session agreed mcp");
+    let listed = host.mcp_tools().expect("mcp.tools");
+    let tools = until("FieldCraft's tools", || {
+        poll(&mut host, &mut seen);
+        seen.iter().find_map(|event| match event {
+            HostEvent::McpTools { req, result } if *req == listed => Some(result.clone()),
+            _ => None,
+        })
+    })
+    .expect("its tools");
+    assert!(tools.iter().any(|tool| tool["name"] == "execute"), "FieldCraft serves execute: {tools:?}");
+    let call = host.mcp_call("execute", serde_json::json!({"command": "model.info"}), None, APP_START).expect("mcp.call");
+    let called = until("FieldCraft's tool call", || {
+        poll(&mut host, &mut seen);
+        seen.iter().find_map(|event| match event {
+            HostEvent::McpCalled { req, result } if *req == call => Some(result.clone()),
+            _ => None,
+        })
+    })
+    .expect("execute model.info answers");
+    assert_ne!(called["isError"], true, "{called}");
     eprintln!("FieldCraft {} docked; its answer to an unknown command: {failure}; to a save outside its roots: {refused}", app.version);
     close(&mut host);
 }
