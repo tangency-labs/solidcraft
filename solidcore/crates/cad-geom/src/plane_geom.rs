@@ -28,6 +28,14 @@ pub trait PlaneGeom {
     fn to_local(&self, p: Vec3) -> Vec2;
     /// Signed distance of `p` above the plane (along the normal).
     fn height(&self, p: Vec3) -> f64;
+    /// Same-facing normals with dot deficit below `normal_tolerance`, and the other
+    /// origin within `distance_tolerance` of this plane. Axes must be orthonormal.
+    fn matches_oriented_plane(
+        &self,
+        other: &Plane,
+        normal_tolerance: f64,
+        distance_tolerance: f64,
+    ) -> bool;
     /// The plane moved along its normal by `d`.
     fn offset(&self, d: f64) -> Plane;
     /// Intersection of the ray `o + t·dir` with the plane (t may be negative).
@@ -77,6 +85,15 @@ impl PlaneGeom for Plane {
     }
     fn height(&self, p: Vec3) -> f64 {
         (p - self.origin).dot(self.normal())
+    }
+    fn matches_oriented_plane(
+        &self,
+        other: &Plane,
+        normal_tolerance: f64,
+        distance_tolerance: f64,
+    ) -> bool {
+        other.normal().dot(self.normal()) > 1.0 - normal_tolerance
+            && self.height(other.origin).abs() <= distance_tolerance
     }
     fn offset(&self, d: f64) -> Plane {
         Plane {
@@ -419,6 +436,18 @@ mod flush_tests {
             points: Vec::new(),
             circles: vec![(centre, centre + Vec3::new(0.0, r, 0.0))],
         }
+    }
+
+    #[test]
+    fn oriented_plane_match_preserves_direction_and_distance_limits() {
+        let plane = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+        let shifted = Plane::new(Vec3::new(3.0, 4.0, 0.0), Vec3::Y, -Vec3::X).unwrap();
+        assert!(plane.matches_oriented_plane(&shifted, 1e-9, 0.125));
+        assert!(plane.matches_oriented_plane(&plane.offset(0.125), 1e-9, 0.125));
+        assert!(!plane.matches_oriented_plane(&plane.offset(0.25), 1e-9, 0.125));
+        assert!(!plane.matches_oriented_plane(&plane.flipped(false), 1e-9, 0.125));
+        let tilted = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        assert!(!plane.matches_oriented_plane(&tilted, 1e-9, 0.125));
     }
 
     /// A bottom face 1.5 above a top face it overlaps (moved on by 3 sideways): the gap is 1.5
