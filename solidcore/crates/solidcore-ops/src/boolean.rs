@@ -522,6 +522,9 @@ impl Witnesses {
     }
 }
 
+/// The most vertices of one operand [`boundary_witnesses`] reads.
+const MOST_WITNESSES: usize = 16;
+
 /// The vertices of each operand, with their zone tolerances, that a solid result's boundary
 /// must pass through: those clear of the other operand (past their tolerance) on the side where
 /// the operand's boundary stays the result's. Near such a vertex the result is the operand
@@ -531,6 +534,7 @@ impl Witnesses {
 /// left out. So are vertices outside the other operand's loose box (grown by their tolerance):
 /// the boolean leaves the operand there as it was, and reading them would cost every boolean
 /// a point location per vertex of both operands (a plate of many holes cut one more time).
+/// Of the rest, at most [`MOST_WITNESSES`] per operand are read, spread over its vertex list.
 /// Not proved: an operand of more than one region whose internal face's vertex the merge
 /// removes would be refused by that vertex; the solid booleans that take witnesses expect a
 /// solid result of single-region operands.
@@ -566,6 +570,10 @@ fn boundary_witnesses(
         if candidates.is_empty() {
             continue;
         }
+        // at most MOST_WITNESSES of them, spread evenly over the vertex list: the check is a net
+        // for a region dropped whole, which takes many vertices with it, not a proof
+        let step = candidates.len().div_ceil(MOST_WITNESSES).max(1);
+        let candidates: Vec<([f64; 3], f64)> = candidates.into_iter().step_by(step).collect();
         let located = locate_points_with_tolerances(k, against, &candidates);
         points.extend(
             candidates
