@@ -1069,8 +1069,9 @@ fn off_the_line(layout: &Layout, p: Vec2) -> f64 {
 fn a_dragged_dimension_lays_out_where_it_was_dragged() {
     let (frame, fonts) = (view_at("1:1"), PaperFonts::new("", "en", true));
     let after = |d: &Dimension, r: &Resolved, drag: Drag| {
-        let Placed { offset: offset_mm, text, .. } = dragged(d, r, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), drag, TEXT_MM)
-            .unwrap_or_else(|why| panic!("{drag:?}: {why:?}"));
+        let Placed { offset: offset_mm, text, .. } =
+            dragged(d, r, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), drag, TEXT_MM)
+                .unwrap_or_else(|why| panic!("{drag:?}: {why:?}"));
         laid(&Dimension { offset_mm, text, ..d.clone() }, r, &frame).unwrap().layout
     };
     let at = Vec2::new;
@@ -1107,7 +1108,8 @@ fn a_dragged_dimension_lays_out_where_it_was_dragged() {
                 let layout = laid(&Dimension { between_mm: between, text, ..d.clone() }, &shaft, &frame).unwrap().layout;
                 assert!(off_the_line(&layout, Vec2::new(20.0, 0.0)) < 1e-9 && lines_as(&layout, LineRole::Extension).is_empty(), "{layout:?}");
                 // Past an end it is the usual line again, with no `between_mm`.
-                let past = dragged(&d, &shaft, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Line(at(55.0, 0.0)), TEXT_MM);
+                let past =
+                    dragged(&d, &shaft, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Line(at(55.0, 0.0)), TEXT_MM);
                 assert_eq!(past.unwrap().between, None);
                 // A line that has left the ends (the model changed) falls back to its offset.
                 let outside = Dimension { between_mm: Some(500.0), ..d.clone() };
@@ -1395,11 +1397,8 @@ fn a_sets_line_is_dragged_past_its_outermost_point() {
     let ordinate = DimensionKind::Ordinate { origin: corner(), targets: Vec::new(), direction: LinearDirection::Horizontal };
     let drag = |kind: &DimensionKind, shape: ViewShape<'_>, p: Vec2| {
         let d = dimension(kind.clone(), 10.0, TextPlace::Centred);
-        dragged(&d, &holes, &frame, 0.0, None, TextDirection::Aligned, &fonts, shape, Drag::Line(p), TEXT_MM).map(|Placed { offset: offset_mm, text, .. }| Dimension {
-            offset_mm,
-            text,
-            ..d
-        })
+        dragged(&d, &holes, &frame, 0.0, None, TextDirection::Aligned, &fonts, shape, Drag::Line(p), TEXT_MM)
+            .map(|Placed { offset: offset_mm, text, .. }| Dimension { offset_mm, text, ..d })
     };
     let after = |kind: &DimensionKind, p: Vec2| {
         laid(&drag(kind, ViewShape::default(), p).unwrap_or_else(|why| panic!("{p:?}: {why:?}")), &holes, &frame).unwrap().group
