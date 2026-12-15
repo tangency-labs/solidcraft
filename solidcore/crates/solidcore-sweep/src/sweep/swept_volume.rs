@@ -1169,6 +1169,25 @@ fn screw_prism_embeds(s: &Surface, c: V, a: V, angle: f64, rise: f64, edges: &[C
     }
 }
 
+/// `surface`, with a cone of no half angle (an offset makes a box's rounded edges so) read as
+/// the cylinder it is, the same points on the same parameters; every other surface as it is.
+/// A cone's characteristic and apex divide by the tangent of its half angle, so a cylinder held
+/// as a cone would be refused, wrongly, as a motion that moves nothing.
+#[must_use]
+pub fn as_cylinder(surface: Surface) -> Surface {
+    match surface {
+        Surface::Cone {
+            frame,
+            radius_at_origin,
+            half_angle,
+        } if half_angle.abs() <= SMALL && radius_at_origin > 0.0 => Surface::Cylinder {
+            frame,
+            radius: radius_at_origin,
+        },
+        s => s,
+    }
+}
+
 /// The line a solid of revolution with faces on `surfaces` turns about, as a point on it and its
 /// unit direction: the axis of its first cylinder, cone or torus, every face then checked to turn
 /// about that one line ([`slides_round_as_turned`]). `None` for a solid that is not one, or whose

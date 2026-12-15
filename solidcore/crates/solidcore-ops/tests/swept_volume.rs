@@ -1062,3 +1062,48 @@ fn a_bull_nose_mill_round_a_corner() {
         "bull-nose groove: volume {v} (closed form {expected})"
     );
 }
+
+/// swept/rounded-block-slid-aslant: everything within 1 of the box (1,1,1)-(9,5,3) (the box
+/// grown by 1, rounded: the offset holds its rounded edges as cones of no half angle) slid by
+/// (8, 5, 3). Steiner's formula over the zonotope Z of the 8 × 4 × 2 box slid by d, its four
+/// generators in general position: V(Z) = Σ|det| over the generator triples = 304, S(Z) =
+/// Σ 2|gᵢ × gⱼ| over the pairs, and each generator's zone of edges turning once round, so the
+/// edges' Σ ℓ(π − θ)/2 = π Σ|gᵢ|. Then V = V(Z) + S(Z) + π Σ|gᵢ| + 4π/3 and
+/// A = S(Z) + 2π Σ|gᵢ| + 4π.
+#[test]
+fn a_rounded_block_slid_aslant() {
+    let g: [[f64; 3]; 4] = [
+        [8.0, 0.0, 0.0],
+        [0.0, 4.0, 0.0],
+        [0.0, 0.0, 2.0],
+        [8.0, 5.0, 3.0],
+    ];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let len = |a: [f64; 3]| det::sqrt(dot(a, a));
+    let (mut zv, mut zs) = (0.0, 0.0);
+    for i in 0..4 {
+        for j in i + 1..4 {
+            zs += 2.0 * len(cross(g[i], g[j]));
+            for k in j + 1..4 {
+                zv += dot(cross(g[i], g[j]), g[k]).abs();
+            }
+        }
+    }
+    let belt: f64 = g.iter().map(|&x| len(x)).sum();
+    let block = make_box([1.0, 1.0, 1.0], [8.0, 4.0, 2.0]).unwrap();
+    solidcore_ops::offset::offset_solid(&block, 1.0, true).unwrap();
+    let swept = slid(&block, [8.0, 5.0, 3.0]);
+    matches(
+        "rounded block slid aslant",
+        &swept,
+        zv + zs + PI * belt + 4.0 * PI / 3.0,
+        zs + 2.0 * PI * belt + 4.0 * PI,
+    );
+}

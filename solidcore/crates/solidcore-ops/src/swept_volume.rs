@@ -77,7 +77,7 @@ pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
             continue;
         }
         let face = sorted.record.faces.get(fi).ok_or(Error::Exception)?;
-        let surface = solidcore_convert::surface(&face.surface).map_err(invalid)?;
+        let surface = surface_of(&face.surface)?;
         let edges = face_curves(&sorted.record, face)?;
         if !kernel::prism_embeds(&surface, &motion, &edges) {
             return Err(Error::Unsupported(
@@ -107,7 +107,7 @@ fn envelope_embeds(cut: &Body, s: &Sorted, motion: &Motion) -> Result<bool> {
                 .record
                 .faces
                 .iter()
-                .map(|f| solidcore_convert::surface(&f.surface).map_err(invalid))
+                .map(|f| surface_of(&f.surface))
                 .collect::<Result<Vec<_>>>()?;
             let points: Vec<[f64; 3]> = s.record.vertices.iter().map(|v| v.point).collect();
             Ok(kernel::turn_meets_once(&surfaces, &points, motion))
@@ -125,7 +125,7 @@ fn convex(cut: &Body, s: &Sorted) -> Result<bool> {
         return Ok(false);
     }
     for (face, &(p, n)) in record.faces.iter().zip(&s.inside) {
-        let surface = solidcore_convert::surface(&face.surface).map_err(invalid)?;
+        let surface = surface_of(&face.surface)?;
         if !kernel::bulges_out(&surface, p, n) {
             return Ok(false);
         }
@@ -147,8 +147,8 @@ fn convex(cut: &Body, s: &Sorted) -> Result<bool> {
             continue;
         }
         let label = solidcore_convert::curve(&edge.curve).map_err(invalid)?;
-        let sa = solidcore_convert::surface(&fa.surface).map_err(invalid)?;
-        let sb = solidcore_convert::surface(&fb.surface).map_err(invalid)?;
+        let sa = surface_of(&fa.surface)?;
+        let sb = surface_of(&fb.surface)?;
         if !kernel::edge_turn_constant(&label, [&sa, &sb]) {
             return Ok(false);
         }
@@ -191,7 +191,7 @@ fn tools(record: &Record, motion: &Motion) -> Result<Vec<(Tool, usize)>> {
     let surfaces = record
         .faces
         .iter()
-        .map(|f| solidcore_convert::surface(&f.surface).map_err(invalid))
+        .map(|f| surface_of(&f.surface))
         .collect::<Result<Vec<_>>>()?;
     let reach = Reach {
         points: &points,
@@ -254,6 +254,14 @@ fn face_curves(record: &Record, face: &Face) -> Result<Vec<solidcore::eval::geom
         .collect()
 }
 
+/// The kernel's surface of a record surface, a cone of no half angle read as the cylinder it is
+/// ([`kernel::as_cylinder`]).
+fn surface_of(s: &Surface) -> Result<solidcore::eval::geometry::Surface> {
+    solidcore_convert::surface(s)
+        .map(kernel::as_cylinder)
+        .map_err(invalid)
+}
+
 /// A straight pcurve from `a` to `b` over `[t0, t1]`.
 fn segment(t: [f64; 2], a: [f64; 2], b: [f64; 2]) -> Curve2 {
     Curve2::Spline {
@@ -306,7 +314,7 @@ fn sort(cut: &Body, motion: &Motion) -> Result<Sorted> {
             // the interior point may lie on the characteristic (a pole on it): unless the whole
             // surface moves along itself, look inside the face for a point off it
             let face = record.faces.get(i).ok_or(Error::Exception)?;
-            let surface = solidcore_convert::surface(&face.surface).map_err(invalid)?;
+            let surface = surface_of(&face.surface)?;
             if kernel::characteristic(
                 &surface,
                 motion,
@@ -348,8 +356,7 @@ fn side_inside(
     motion: &Motion,
 ) -> Result<Side> {
     let id = *order.faces.get(i).ok_or(Error::Exception)?;
-    let surface = solidcore_convert::surface(face.nurbs.as_ref().unwrap_or(&face.surface))
-        .map_err(invalid)?;
+    let surface = surface_of(face.nurbs.as_ref().unwrap_or(&face.surface))?;
     let grid = kernel::grid(face.domain);
     let found = crate::session::with_body("swept_volume::side", cut, |k, b| {
         for &uv in &grid {
@@ -830,7 +837,7 @@ pub fn swept_volume_along(body: &Body, path: &[PathPiece]) -> Result<Body> {
                 let surfaces = record
                     .faces
                     .iter()
-                    .map(|f| solidcore_convert::surface(&f.surface).map_err(invalid))
+                    .map(|f| surface_of(&f.surface))
                     .collect::<Result<Vec<_>>>()?;
                 reference = kernel::slides_round_as_turned(&surfaces, axis).ok_or(
                     Error::Unsupported(
@@ -929,7 +936,7 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
     let surfaces = record
         .faces
         .iter()
-        .map(|f| solidcore_convert::surface(&f.surface).map_err(invalid))
+        .map(|f| surface_of(&f.surface))
         .collect::<Result<Vec<_>>>()?;
     let Some((point, axis)) = kernel::revolution_axis(&surfaces) else {
         return Err(Error::Unsupported(
@@ -1131,7 +1138,7 @@ fn upright_along(
     let mut pieces = Vec::new();
     let mut end = None;
     for face in &half.faces {
-        let s = solidcore_convert::surface(&face.surface).map_err(invalid)?;
+        let s = surface_of(&face.surface)?;
         if !kernel::along_axis(&s, axis) {
             continue;
         }
