@@ -565,3 +565,47 @@ mod tests {
         assert_eq!(nearest_on_polylines(&[], Vec2::new(4.0, 7.0)), None);
     }
 }
+
+/// How far the points of a cylinder's chart (x along the axis in mm, y the angle round it in
+/// radians) lie from the straight line through the first and the last of them, in mm on the
+/// cylinder of radius `radius`: the chart unrolled, its angles made lengths. A helix on the
+/// cylinder is straight there. `None` for fewer than two points, or ends at one place.
+#[must_use]
+pub fn off_unrolled_chord(points: &[Vec2], radius: f64) -> Option<f64> {
+    let (a, b) = (points.first()?, points.last()?);
+    let (dx, dy) = (b.x - a.x, (b.y - a.y) * radius);
+    let len = det::hypot(dx, dy);
+    if points.len() < 2 || !(len.is_finite() && len > 0.0) {
+        return None;
+    }
+    Some(
+        points
+            .iter()
+            .map(|p| ((p.x - a.x) * dy - (p.y - a.y) * radius * dx).abs() / len)
+            .fold(0.0, f64::max),
+    )
+}
+
+#[cfg(test)]
+mod off_unrolled_chord_tests {
+    use super::*;
+
+    /// A helix is straight on the unrolled cylinder; a point 1e-4 rad off it on a cylinder of
+    /// radius 150 lies about 0.015 mm off the line (less by the line's slant).
+    #[test]
+    fn a_helix_is_straight_and_a_point_off_it_is_measured_in_mm() {
+        let helix: Vec<Vec2> = (0..=16)
+            .map(|i| Vec2::new(10.0 + 9.0 * f64::from(i), 0.038 * f64::from(i)))
+            .collect();
+        assert!(off_unrolled_chord(&helix, 150.0).unwrap() < 1e-9);
+        let mut bent = helix.clone();
+        bent[8].y += 1e-4;
+        let off = off_unrolled_chord(&bent, 150.0).unwrap();
+        assert!(
+            (off - 0.015 * 144.0 / det::hypot(144.0, 0.608 * 150.0)).abs() < 1e-6,
+            "{off}"
+        );
+        assert!(off_unrolled_chord(&helix[..1], 150.0).is_none());
+        assert!(off_unrolled_chord(&[helix[0], helix[0]], 150.0).is_none());
+    }
+}
