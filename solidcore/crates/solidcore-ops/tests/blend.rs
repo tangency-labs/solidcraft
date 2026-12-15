@@ -26038,25 +26038,25 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
     use solidcore_ops::BooleanOp;
     all_fixes();
 
-    let make_cyl = |axis: [f64; 3], reference: [f64; 3]| {
+    let make_cyl = |axis: [f64; 3], reference: [f64; 3], seam: f64| {
         let circle = SweepCurve::Arc {
             center: [0.0, 0.0, 0.0],
             axis,
             reference,
             radius: 18.0,
-            start: 0.0,
-            end: std::f64::consts::TAU,
+            start: seam,
+            end: seam + std::f64::consts::TAU,
         };
         sweep_extrude(&[circle], axis, 20.0, 0.0, DraftCorner::default(), true).unwrap()
     };
 
-    let make_wedge = || {
+    let make_wedge = |seam: f64| {
         let bx = make_box([2.0, 10.0, 2.0], [8.0, 10.0, 8.0]).unwrap();
-        let cz = make_cyl([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let cz = make_cyl([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], seam);
         let b = solidcore_ops::boolean::boolean(bx, cz, BooleanOp::Intersect)
             .unwrap()
             .unwrap();
-        let cx = make_cyl([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let cx = make_cyl([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], seam);
         solidcore_ops::boolean::boolean(b, cx, BooleanOp::Subtract)
             .unwrap()
             .unwrap()
@@ -26082,12 +26082,13 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
         ("linear 0.2 -> 0.05 (4:1)", 1, &linear_knots, &[0.2, 0.05]),
         ("linear 0.3 -> 0.05 (6:1)", 1, &linear_knots, &[0.3, 0.05]),
         ("linear 1.0 -> 0.1 (10:1)", 1, &linear_knots, &[1.0, 0.1]),
+        ("linear 1.0 -> 0.05 (20:1)", 1, &linear_knots, &[1.0, 0.05]),
         ("smooth 1.0 -> 0.3 -> 0.1", 3, &smooth_knots, &smooth_radii),
     ];
 
     let mut failures = Vec::new();
     for &(label, deg, knots, radii) in single_cases {
-        let b = make_wedge();
+        let b = make_wedge(0.6131);
         let base_vol = b.volume(1e-7).unwrap();
         let e = edge_at(&b, knife_pt);
         match fillet_variable_from(&b, e, start, deg, knots, radii) {
@@ -26106,9 +26107,35 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
         }
     }
 
-    // Earlier 0.5 mm round on the top rim, then variable 0.2 -> 0.05 along both edges of the chain.
-    {
-        let b = make_wedge();
+    // Earlier 0.5 mm round on the top rim, then variable chain running onto the earlier blend
+    // (both the two-edge continuation [e0, e1] and the full three-edge tangent chain [e0, e1, e2]).
+    for &(label, seam, three_edges, radii) in &[
+        (
+            "chain 0.1 -> 0.1 [e0,e1] (seam=0)",
+            0.0,
+            false,
+            &[0.1, 0.1][..],
+        ),
+        (
+            "chain 0.1 -> 0.1 [e0,e1,e2] (seam=0)",
+            0.0,
+            true,
+            &[0.1, 0.1][..],
+        ),
+        (
+            "chain 0.1 -> 0.1 [e0,e1,e2] (seam=0.6131)",
+            0.6131,
+            true,
+            &[0.1, 0.1][..],
+        ),
+        (
+            "chain 0.2 -> 0.2 [e0,e1] (seam=0)",
+            0.0,
+            false,
+            &[0.2, 0.2][..],
+        ),
+    ] {
+        let b = make_wedge(seam);
         let top_e = edge_at(&b, top_pt);
         blend(&b, Blend::Round, &[top_e], &[0.5], &[], Corners::Filled).unwrap();
         let base_vol = b.volume(1e-7).unwrap();
@@ -26116,21 +26143,27 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
         let e1 = solidcore_ops::pick::edges(&b, &[[9.1290, 15.5132, 9.8457]], 0.5)
             .unwrap()
             .unwrap()[0];
-        match fillet_variable_chain_from(&b, &[e0, e1], start, 1, &linear_knots, &[0.2, 0.05]) {
+        let chain = if three_edges {
+            let e2 = solidcore_ops::pick::edges(&b, &[[5.3268, 17.1938, 10.0]], 0.5)
+                .unwrap()
+                .unwrap()[0];
+            vec![e0, e1, e2]
+        } else {
+            vec![e0, e1]
+        };
+        match fillet_variable_chain_from(&b, &chain, start, 1, &linear_knots, radii) {
             Ok(()) => {
                 let rep = b.check(CheckLevel::All).unwrap();
                 if rep.is_valid() {
                     let vol = b.volume(1e-7).unwrap();
                     if !(vol.is_finite() && vol < base_vol) {
-                        failures.push(format!(
-                            "chain 0.2 -> 0.05: expected volume < {base_vol}, got {vol}"
-                        ));
+                        failures.push(format!("{label}: expected volume < {base_vol}, got {vol}"));
                     }
                 } else {
-                    failures.push(format!("chain 0.2 -> 0.05: invalid: {}", rep.text));
+                    failures.push(format!("{label}: invalid: {}", rep.text));
                 }
             }
-            Err(e) => failures.push(format!("chain 0.2 -> 0.05: {e:?}")),
+            Err(e) => failures.push(format!("{label}: {e:?}")),
         }
     }
 

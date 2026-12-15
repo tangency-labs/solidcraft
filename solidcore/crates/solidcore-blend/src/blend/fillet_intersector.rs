@@ -527,6 +527,37 @@ pub trait FilletSolverOps {
         point: &mut TsectPnt,
     ) -> Result<bool>;
 
+    /// Variant of [`Self::point_on_plane_solve`] that optionally seeds a variable-radius
+    /// solve's curve parameter from the caller's known branch.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::point_on_plane_solve`].
+    #[allow(clippy::too_many_arguments)]
+    fn point_on_plane_solve_seeded(
+        &mut self,
+        k: &Kernel,
+        plane_origin: Point3,
+        plane_normal: Vec3,
+        uv_domain1: &Extent2d,
+        uv_domain2: &Extent2d,
+        uv1: Point2,
+        uv2: Point2,
+        _seed_u0: Option<f64>,
+        point: &mut TsectPnt,
+    ) -> Result<bool> {
+        self.point_on_plane_solve(
+            k,
+            plane_origin,
+            plane_normal,
+            uv_domain1,
+            uv_domain2,
+            uv1,
+            uv2,
+            point,
+        )
+    }
+
     /// `SetSurfacesToZeroOffset()`: saves the offsets of the solver's offset surfaces
     /// and sets them to zero (`void` upstream).
     ///
@@ -551,6 +582,15 @@ pub trait FilletSolverOps {
     ///
     /// The solver's failure.
     fn offset_radii_can_change(&self) -> Result<bool>;
+
+    /// The solver's offset radius at `point`, when its offsets vary along the trace.
+    ///
+    /// # Errors
+    ///
+    /// The solver's failure.
+    fn offset_radius_at(&mut self, _point: &TsectPnt) -> Result<Option<f64>> {
+        Ok(None)
+    }
 
     /// `GetRadiusCornerParameters(rParams)` (virtual, the fork's 6eecf04): the parameters
     /// on the filleted edge where the radius has a corner, ascending. None by default.
@@ -1838,6 +1878,32 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             return Ok(out);
         }
 
+        // On an extension of a variable-radius trace, stop once the extrapolated radius
+        // pinches to zero (below tolerance after having been above it, or non-positive):
+        // stepping past `r = 0` either stalls near the pinch or flips the rails across
+        // each other.
+        let tsect_radius = if si.on_extension() && solver.offset_radii_can_change()? {
+            solver.offset_radius_at(tsect)?
+        } else {
+            None
+        };
+        if let Some(r) = tsect_radius {
+            if !r.is_finite() || r <= 0.0 {
+                out.terminal_contact = true;
+                return Ok(out);
+            }
+            if r < si.this_approx_tol_3d {
+                if let Some(&before) = si.curve_points().iter().rev().nth(1) {
+                    if let Some(prev_r) = solver.offset_radius_at(si.point(before)?)? {
+                        if prev_r >= si.this_approx_tol_3d {
+                            out.terminal_contact = true;
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+        }
+
         // `dStepSize` is passed to StepSolve by reference: a clipped step comes back
         // rescaled and every later use below sees the new value.
         let mut step_size = step_size;
@@ -1882,6 +1948,22 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         // quit when NR iteration can't find a next step value
         if !step.found_answer {
             return Ok(out);
+        }
+
+        // On an extension of a variable-radius trace, never step across `r = 0`:
+        // treat a non-positive or pinched next radius like a boundary hit so the
+        // step-shrinking loop approaches the pinch cleanly and stops before crossing it.
+        if si.on_extension() && solver.offset_radii_can_change()? {
+            if let Some(next_r) = solver.offset_radius_at(next_tsp)? {
+                let pinched = !next_r.is_finite()
+                    || next_r <= 0.0
+                    || (next_r < si.this_approx_tol_3d
+                        && tsect_radius.is_some_and(|r| r >= si.this_approx_tol_3d));
+                if pinched {
+                    out.boundary_hit = true;
+                    return Ok(out);
+                }
+            }
         }
 
         // compute rNextTSP point values -
@@ -2946,6 +3028,9 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         let curve_trace_direction = self.base.base.curve_trace_direction;
         let mut mid_pnt = TsectPnt::new();
         find_guess_mid_tsect_pnt(pj, pj1, frac, &mut mid_pnt);
+        let seed_u0 = solver
+            .offset_radii_can_change()?
+            .then_some((1.0 - frac) * pj.user_doubles[0] + frac * pj1.user_doubles[0]);
 
         let plane_orig = mid_pnt.crv_pos();
         let uv1 = mid_pnt.uv_pos(SrfIndex::First);
@@ -2954,7 +3039,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
 
         // find filletPoint on given plane satisfying geometry
         //   requirements implemented in derived SmFilletSolver class
-        let found_solution = solver.point_on_plane_solve(
+        let found_solution = solver.point_on_plane_solve_seeded(
             k,
             plane_orig,
             plane_normal,
@@ -2962,6 +3047,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             &uv_domains[1],
             uv1,
             uv2,
+            seed_u0,
             &mut mid_pnt,
         )?;
         if !found_solution {

@@ -2384,10 +2384,21 @@ impl VariableRadiusFs {
             guess_t.push(s2d.y);
         }
 
-        let edge_extension =
-            5.0 * self.curve_based.solver.surface_extension_factor * (ivl.max() - ivl.min());
-        *interval_at(intervals, plus(surface2_index, 2, OP)?, OP)? =
-            Extent1d::from_min_max(ivl.min() - edge_extension, ivl.max() + edge_extension);
+        // Compute the curve-parameter search margin from the original curve's span so
+        // repeated extensions of `self.curve_based.extended` do not compound the bound
+        // exponentially across calls.
+        let orig_ivl = self
+            .curve_based
+            .original
+            .as_ref()
+            .map_or(ivl, Curve::natural_interval);
+        let edge_extension = 5.0
+            * self.curve_based.solver.surface_extension_factor
+            * (orig_ivl.max() - orig_ivl.min());
+        *interval_at(intervals, plus(surface2_index, 2, OP)?, OP)? = Extent1d::from_min_max(
+            (orig_ivl.min() - edge_extension).min(ivl.min()),
+            (orig_ivl.max() + edge_extension).max(ivl.max()),
+        );
         periodicities.push(false);
         guess_t.push(fillet_edge_t);
 
@@ -3531,17 +3542,34 @@ impl CircularCrossSectionFsg {
                             .unwrap_or(false)
                 };
                 if lb.span.is_none() {
-                    // a whole round, the fork's (0d43b4c): its law above the tolerance over
-                    // all the solver's stations
-                    let (Some(&a), Some(&b)) = (by_t.first(), by_t.last()) else {
-                        return Ok(None);
-                    };
-                    let (t0, t1) = (t_of(a), t_of(b));
-                    let whole = t1 > t0 && stays(t0, t1);
-                    if !whole {
-                        return Ok(None);
+                    // A variable-radius law whose control points all share one positive
+                    // radius defines a constant-radius rolling ball independent of the
+                    // edge curve: parameterize it along the ball centre line rather than
+                    // normal planes of the edge curve, avoiding evolute singularities on
+                    // tightly curved continuation edges.
+                    let c = law.canonical()?;
+                    let constant_r = c.control_points.first().map(|p| p.x).filter(|&r0| {
+                        r0.is_finite()
+                            && r0 > approx_tol_3d
+                            && c.control_points.iter().all(|p| p.x == r0)
+                            && (c.weights.is_empty()
+                                || c.weights.iter().all(|&w| w.is_finite() && w > 0.0))
+                    });
+                    if let Some(r0) = constant_r {
+                        radius = r0;
+                    } else {
+                        // a whole round, the fork's (0d43b4c): its law above the tolerance over
+                        // all the solver's stations
+                        let (Some(&a), Some(&b)) = (by_t.first(), by_t.last()) else {
+                            return Ok(None);
+                        };
+                        let (t0, t1) = (t_of(a), t_of(b));
+                        let whole = t1 > t0 && stays(t0, t1);
+                        if !whole {
+                            return Ok(None);
+                        }
+                        law_curves = Some((leader, law, points.to_vec(), None));
                     }
-                    law_curves = Some((leader, law, points.to_vec(), None));
                 } else {
                     let positive = |a: &TsectPnt, b: &TsectPnt| stays(t_of(a), t_of(b));
                     let on_edge = |p: &&TsectPnt| own.contains_value(t_of(p), 0.0);

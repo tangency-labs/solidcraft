@@ -2684,6 +2684,56 @@ pub trait FilletSolverOps: AsFilletSolverOps {
             point,
         )
     }
+
+    /// Variant of [`Self::point_on_plane_solve`] that seeds a variable-radius solve's law
+    /// parameter with `seed_u0` when the caller already knows the active branch.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::point_on_plane_solve`].
+    #[allow(clippy::too_many_arguments)]
+    fn point_on_plane_solve_seeded(
+        &mut self,
+        k: &Kernel,
+        brep: Option<&mut Brep>,
+        plane_origin: Point3,
+        plane_normal: Vec3,
+        uv_domain1: &Extent2d,
+        uv_domain2: &Extent2d,
+        uv1: Point2,
+        uv2: Point2,
+        seed_u0: Option<f64>,
+        point: &mut TsectPnt,
+    ) -> Result<bool> {
+        if let Some(u0) = seed_u0 {
+            if self.solver_type()? == FilletSolverType::VariableRadius {
+                return FilletSolver::point_on_plane_solve_seeded(
+                    self.as_solver_ops(),
+                    k,
+                    brep,
+                    plane_origin,
+                    plane_normal,
+                    uv_domain1,
+                    uv_domain2,
+                    uv1,
+                    uv2,
+                    Some(u0),
+                    point,
+                );
+            }
+        }
+        self.point_on_plane_solve(
+            k,
+            brep,
+            plane_origin,
+            plane_normal,
+            uv_domain1,
+            uv_domain2,
+            uv1,
+            uv2,
+            point,
+        )
+    }
 }
 
 impl FilletSolverOps for FilletSolver {

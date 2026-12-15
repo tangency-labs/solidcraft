@@ -2735,6 +2735,7 @@ impl FilletSolver {
     /// and the solves; [`SolidError::InvalidInput`] without a first offset surface or
     /// for more than [`MAX_USER_DOUBLES`] further values (upstream writes past
     /// `m_adUserDoubles`).
+    #[allow(clippy::too_many_arguments)]
     pub fn point_on_plane_solve(
         ops: &mut dyn FilletSolverOps,
         k: &Kernel,
@@ -2745,6 +2746,42 @@ impl FilletSolver {
         uv_domain2: &Extent2d,
         uv1: Point2,
         uv2: Point2,
+        tsect: &mut TsectPnt,
+    ) -> Result<bool> {
+        Self::point_on_plane_solve_seeded(
+            ops,
+            k,
+            brep,
+            plane_orig,
+            plane_normal,
+            uv_domain1,
+            uv_domain2,
+            uv1,
+            uv2,
+            None,
+            tsect,
+        )
+    }
+
+    /// [`Self::point_on_plane_solve`], optionally seeding a variable-radius solve's
+    /// curve-parameter unknown with `seed_u0` so Newton stays on the caller's branch
+    /// instead of jumping to another normal foot of a tightly curved or extended edge.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::point_on_plane_solve`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn point_on_plane_solve_seeded(
+        ops: &mut dyn FilletSolverOps,
+        k: &Kernel,
+        brep: Option<&mut Brep>,
+        plane_orig: Point3,
+        plane_normal: Vec3,
+        uv_domain1: &Extent2d,
+        uv_domain2: &Extent2d,
+        uv1: Point2,
+        uv2: Point2,
+        seed_u0: Option<f64>,
         tsect: &mut TsectPnt,
     ) -> Result<bool> {
         // Now Set up Solver
@@ -2808,6 +2845,25 @@ impl FilletSolver {
         put_surface(ops.solver_mut(), 0, surface1)?;
         // lSurf2Index is an in/out argument: a solver may move it
         let surf2_index = loaded?.map_or(surf2_index, |l| l.surface2_index);
+
+        // When the caller already knows the active variable-radius law branch (e.g.
+        // interpolating between two converged trace stations), seed the curve parameter
+        // directly so Newton does not jump to a different normal foot of the edge curve.
+        if let Some(u0) = seed_u0.filter(|u| u.is_finite()) {
+            if ops.solver_type()?
+                == crate::blend::fillet_solver::p1::FilletSolverType::VariableRadius
+            {
+                if let Some(slot) = guess_t.get_mut(4) {
+                    *slot = u0;
+                    if let Some(cur_ivl) = intervals.get(4) {
+                        let pad = 1.0_f64;
+                        let lo = cur_ivl.min().min(u0 - pad);
+                        let hi = cur_ivl.max().max(u0 + pad);
+                        set_interval(&mut intervals, 4, Extent1d::from_min_max(lo, hi));
+                    }
+                }
+            }
+        }
 
         // get plane equation for given PlanePt and PlaneNormal
         let plane_d = -plane_orig.dot(plane_normal);
