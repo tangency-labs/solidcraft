@@ -95,8 +95,9 @@ pub fn moved_corner(
 }
 
 /// Where the circles about `c0` (radius `r0`) and `c1` (radius `r1`) cross, nearest `near`;
-/// circles that miss each other by up to `slack` touch (at the point between them). `None` for
-/// concentric circles, circles farther apart, or a non-finite answer.
+/// circles whose centres are up to `slack` farther apart than an outer touch, or closer than an
+/// inner one, touch (at the point between them). `None` for concentric circles, circles farther
+/// apart, or a non-finite answer.
 ///
 /// Worked out from the smaller circle's centre, with `l^2 - r^2` of the larger one taken as
 /// `(l - r)(l + r)`: the plain `(l^2 + r0^2 - r1^2) / 2l` loses the small circle to cancellation
@@ -113,11 +114,14 @@ pub fn circles_cross(c0: Vec2, r0: f64, c1: Vec2, r1: f64, slack: f64, near: Vec
     if l.is_nan() || l <= 1e-12 {
         return None;
     }
-    let u = (cl - cs) * (1.0 / l);
-    let x = ((l - rl) * (l + rl) + rs * rs) / (2.0 * l);
-    if x.is_nan() || x.abs() > rs.abs() + slack {
+    // the allowance is on the centres' distance, as the circles' own test: apart by more than
+    // the radii's sum, or less than their difference, they miss
+    let (big, small) = (rl.abs(), rs.abs());
+    if l > big + small + slack || l < big - small - slack {
         return None;
     }
+    let u = (cl - cs) * (1.0 / l);
+    let x = ((l - rl) * (l + rl) + rs * rs) / (2.0 * l);
     let h2 = rs * rs - x * x;
     let half = if h2 > 0.0 { h2.sqrt() } else { 0.0 };
     let (m, n) = (cs + u * x, Vec2::new(-u.y, u.x) * half);
@@ -184,6 +188,29 @@ mod tests {
         assert_eq!(
             circles_cross(c1, r1, c0, r0, 0.0, Vec2::new(0.0, 0.0)),
             Some(p)
+        );
+    }
+
+    /// Circles of radius 1 and 2 touch when their centres lie 1 or 3 apart, and the allowance is
+    /// on that distance, as kernel-solidcore's all-arc sections took it (#32786 review): 0.75e-9
+    /// inside an inner touch is a touch with a slack of 1e-9, and 1.25e-9 past an outer one is a
+    /// miss. A slack on the crossing's offset from the small centre turned both the other way.
+    #[test]
+    fn circles_touch_within_the_slack_on_their_centres_distance() {
+        let o = Vec2::new(0.0, 0.0);
+        let inner = circles_cross(o, 2.0, Vec2::new(1.0 - 0.75e-9, 0.0), 1.0, 1e-9, o);
+        assert!(
+            inner.is_some_and(|p| (p.dist(o) - 2.0).abs() < 1e-8),
+            "{inner:?}"
+        );
+        assert_eq!(
+            circles_cross(o, 2.0, Vec2::new(3.0 + 1.25e-9, 0.0), 1.0, 1e-9, o),
+            None
+        );
+        assert!(circles_cross(o, 2.0, Vec2::new(3.0 + 0.75e-9, 0.0), 1.0, 1e-9, o).is_some());
+        assert_eq!(
+            circles_cross(o, 2.0, Vec2::new(1.0 - 1.25e-9, 0.0), 1.0, 1e-9, o),
+            None
         );
     }
 
