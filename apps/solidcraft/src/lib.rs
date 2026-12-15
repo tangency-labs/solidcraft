@@ -60,6 +60,8 @@ mod watchdog;
 #[cfg(any(target_os = "windows", test))]
 mod window_fit;
 mod winit_pointers;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod x11_pointers;
 
 use solidcraft_engine::{Session, io};
 use solidcraft_ui_egui::{OpenFilter, Services, SolveApp};
@@ -355,6 +357,9 @@ impl eframe::App for App {
             None => &*frame,
         };
         self.come_forward.tick(ctx, window);
+        // X11: the pen and mouse devices for the raw input stream, once the window is there.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        self.pointers.attach_x11(window);
         #[cfg(target_os = "macos")]
         for f in if self.solve.file_picker_busy() { Vec::new() } else { open_documents::take() } {
             self.solve.open_chosen_file(&f);
@@ -470,7 +475,7 @@ impl eframe::App for App {
         if let Some(seen) = self.nav_bridge.buttons().or_else(|| self.openaxis.buttons()).or(read) {
             solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, seen, raw);
         }
-        self.solve.raw_input_hook_with_pointers(ctx, raw, self.pointers.take());
+        self.solve.raw_input_hook_with_pointers(ctx, raw, self.pointers.take(ctx.pixels_per_point()));
     }
     /// A frame's UI: the starting page while the setup runs (in the saved language and fonts),
     /// then the app's, whose changed settings are written soon after (#8275).
@@ -1346,6 +1351,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
             Box::pin(async move { folder.answer(kind, future.await) })
         })),
         graphics_adapters: Vec::new(),
+        graphics_adapter_at_start: None,
         graphics_backend: None,
         graphics_backend_override: std::env::var(startup::WGPU_BACKEND_ENV).is_ok_and(|v| !v.trim().is_empty()),
         graphics_restart: graphics_restart_program(
@@ -1907,7 +1913,8 @@ pub fn run() -> eframe::Result {
     // before anything else: no window, no crash handler, nothing written.
     if std::env::args_os().nth(1).is_some_and(|a| a == gpu_probe::ARG) {
         let rest: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
-        gpu_probe::child(&rest, |backend| wgpu_options(false, backend));
+        let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
+        gpu_probe::child(&rest, adapter.as_deref(), |backend| wgpu_options(false, backend));
     }
     // One engine binary serves the window and the CLI: each package's `solidcraft-cli` starts this
     // program with `--cli` (packaging/*/package.*). The CLI never enters the watchdog: it has no
@@ -2307,7 +2314,11 @@ pub fn run() -> eframe::Result {
     if let Some(api) = opengl {
         log::info!("graphics: Direct3D 12 has no GPU here, only WARP; starting {api} on {}", probe.adapter.as_deref().unwrap_or_default());
     }
-    let wgpu_options = wgpu_options(cpu_renderer, opengl.or(backend_launch.backend.as_deref()));
+    let mut wgpu_options = wgpu_options(cpu_renderer, opengl.or(backend_launch.backend.as_deref()));
+    if probe.gl_auto_finish && !cpu_renderer {
+        log::info!("graphics: OpenGL fences timed out during start-up test; using AutoFinish fence behaviour");
+        gpu_probe::apply_gl_auto_finish(&mut wgpu_options);
+    }
     // A start after a crash: the design files to reopen (those that stopped a start while being
     // reopened left out, #5064), and what to say: what happened and whether anything was lost,
     // from the crashed runs' records and the last one's journal, read before it becomes a report below.
@@ -2835,6 +2846,11 @@ fn gpu_setup(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState, saved_samp
             (info.name.clone(), format!("{} ({:?}, {:?})", info.name, info.device_type, info.backend))
         })
         .collect();
+    // The card saved when the window's adapter was chosen: read at the first setup and kept for
+    // a new device after a lost one.
+    if app.services.graphics_adapter_at_start.is_none() {
+        app.services.graphics_adapter_at_start = Some(app.preferences.graphics_adapter.clone());
+    }
     let info = rs.adapter.get_info();
     app.services.graphics_backend = match info.backend {
         eframe::wgpu::Backend::Vulkan => Some("vulkan"),
@@ -2843,7 +2859,7 @@ fn gpu_setup(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState, saved_samp
         eframe::wgpu::Backend::Metal => Some("metal"),
         _ => None,
     };
-    if !app.preferences.graphics_adapter.is_empty() && !info.name.eq_ignore_ascii_case(app.preferences.graphics_adapter.as_str()) {
+    if !app.preferences.graphics_adapter.is_empty() && !solidcraft_ui_egui::prefs::same_graphics_card(&app.preferences.graphics_adapter, &info.name) {
         solidcraft_engine::note!(
             "SolidCraft graphics: preferred adapter {:?} was not used; using {:?} instead",
             app.preferences.graphics_adapter,
@@ -2983,6 +2999,8 @@ fn wgpu_options(cpu: bool, preference: Option<&str>) -> eframe::egui_wgpu::WgpuC
         // compiler so the main window and software recovery share the headless/probe policy:
         // Windows must never load an unrelated DXC from PATH.
         setup.instance_descriptor.backend_options.dx12.shader_compiler = solidcraft_viewport_gpu::dx12_compiler();
+        // wgpu-types 30's `GlBackendOptions::from_env_or_default` omits `WGPU_GL_FENCE_BEHAVIOR`.
+        setup.instance_descriptor.backend_options.gl.fence_behavior = setup.instance_descriptor.backend_options.gl.fence_behavior.with_env();
         let env_set = std::env::var(startup::WGPU_BACKEND_ENV).is_ok_and(|v| !v.trim().is_empty());
         if let Some(backends) = startup::window_backends(cfg!(target_os = "windows"), env_set, cpu, preference) {
             solidcraft_engine::note!("SolidCraft graphics: starting {backends:?}");

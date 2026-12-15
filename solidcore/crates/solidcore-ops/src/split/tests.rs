@@ -786,3 +786,307 @@ fn a_face_list_out_of_id_order_splits_the_faces_asked() {
         assert_eq!(made, usize::from(crosses), "record face {i}: {bx:?}");
     }
 }
+
+/// The canopy the tests below split: `[x, y, z]` at `s` in `[-1, 1]` across it and `t` in
+/// `[0, 1]` along it, mm.
+fn canopy_point(s: f64, t: f64) -> [f64; 3] {
+    let t5 = t * t * t * t * t;
+    [
+        550.0 * s * (1.0 - 0.05 * t),
+        1780.0 * t,
+        1200.0 - 70.0 * s * s - 20.0 * t - 390.0 * t5,
+    ]
+}
+
+/// The clamped uniform cubic knots of `n` control points over `[0, 1]`.
+fn cubic_knots(n: usize) -> Vec<f64> {
+    let spans = n - 3;
+    let mut k = vec![0.0; 4];
+    k.extend((1..spans).map(|i| i as f64 / spans as f64));
+    k.extend([1.0; 4]);
+    k
+}
+
+/// A one-face sheet on a cubic B-spline surface of `nu` by `nv` control points, each the
+/// canopy's point at its Greville parameters.
+fn canopy(nu: usize, nv: usize) -> (Body, Order) {
+    let greville = |knots: &[f64], i: usize| (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+    let (ku, kv) = (cubic_knots(nu), cubic_knots(nv));
+    let points: Vec<Vec<[f64; 3]>> = (0..nu)
+        .map(|i| {
+            (0..nv)
+                .map(|j| canopy_point(2.0 * greville(&ku, i) - 1.0, greville(&kv, j)))
+                .collect()
+        })
+        .collect();
+    let spline = RecordSurface::Spline {
+        u_knots: ku,
+        v_knots: kv,
+        points,
+    };
+    let sheet = crate::session::run("sheet", |k| {
+        let (s, _) = from_parameters(
+            k,
+            &solidcore_convert::surface(&spline).unwrap(),
+            [[0.0, 1.0], [0.0, 1.0]],
+        )?;
+        Ok(sheet_on(k, s, 1e-6)?.0)
+    })
+    .map(Body::new)
+    .unwrap();
+    let o = kernel_order(&sheet);
+    (sheet, o)
+}
+
+/// A closed curve of `n` cubic pieces in the plane y = 1900 (a rounded rectangle 760 by 180
+/// about (0, 950)), each piece swept along y from -200 to 2200: `n` strips, each sharing its
+/// two end rulings with its neighbours.
+fn window(n: usize) -> Vec<Tool> {
+    let at = |i: usize| {
+        let a = std::f64::consts::TAU * (i % n) as f64 / n as f64;
+        let (c, s) = (det::cos(a), det::sin(a));
+        [
+            380.0 * c.abs().sqrt().copysign(c),
+            950.0 + 90.0 * s.abs().sqrt().copysign(s),
+        ]
+    };
+    (0..n)
+        .map(|i| {
+            let (before, p0, p1, after) = (at(i + n - 1), at(i), at(i + 1), at(i + 2));
+            let ctrl = [
+                p0,
+                [
+                    p0[0] + (p1[0] - before[0]) / 6.0,
+                    p0[1] + (p1[1] - before[1]) / 6.0,
+                ],
+                [
+                    p1[0] - (after[0] - p0[0]) / 6.0,
+                    p1[1] - (after[1] - p0[1]) / 6.0,
+                ],
+                p1,
+            ];
+            let row = |y: f64| {
+                ctrl.iter()
+                    .map(|[x, z]| [*x, y, *z, 1.0])
+                    .collect::<Vec<_>>()
+            };
+            Tool {
+                surface: RecordSurface::RationalSpline {
+                    u_knots: vec![0.0, 0.0, 1.0, 1.0],
+                    v_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                    homogeneous: vec![row(-200.0), row(2200.0)],
+                },
+                domain: [[0.0, 1.0], [0.0, 1.0]],
+            }
+        })
+        .collect()
+}
+
+/// A sheet split by a closed curve of six cubic pieces, each swept into a strip (#26359).
+/// Each strip is cut against the whole face, and the search for the cut's start points
+/// solves the strip's two end rulings against the face's surface cache. Each solve took two
+/// copies of that cache, each a pass over the face's whole decomposition: four for a strip.
+/// The solves of one strip now read one copy. The loop cuts the sheet in two, and the two
+/// faces keep its area.
+#[test]
+fn a_strip_of_a_closed_curve_copies_the_faces_cache_once_for_its_start_points() {
+    let (b, o) = canopy(20, 30);
+    let whole = area(&b);
+    let tools = window(6);
+    let (r, copies) = crate::session::counted(
+        solidcore::kernel::WorkCounters::boundary_solve_cache_copies,
+        || split_faces(&b, &o, &[0], &tools),
+    );
+    let (cut, made) = r.unwrap().expect("the strips cut the sheet");
+    valid("canopy", &cut);
+    assert_eq!(made, [1]);
+    assert!(rel(area(&cut), whole) < 1e-9);
+    assert_eq!(copies, 6, "one copy of the face's cache for each strip");
+}
+
+/// The sheet of the test above, split by the same six strips (#26359). Each strip leaves an
+/// edge in the face, so the face's trimmed cache is made again for the next one, and each
+/// of the six built the surface's decomposition from its whole net before implanting the
+/// boundary. The surface keeps the decomposition its second build makes, and the later
+/// caches start from it.
+#[test]
+fn a_face_cut_by_strips_in_turn_builds_the_surfaces_decomposition_twice() {
+    let (b, o) = canopy(20, 30);
+    let whole = area(&b);
+    let tools = window(6);
+    let (r, builds) = crate::session::counted(
+        solidcore::kernel::WorkCounters::derived_cache_tree_builds,
+        || split_faces(&b, &o, &[0], &tools),
+    );
+    let (cut, made) = r.unwrap().expect("the strips cut the sheet");
+    valid("canopy", &cut);
+    assert_eq!(made, [1]);
+    assert!(rel(area(&cut), whole) < 1e-9);
+    assert_eq!(builds, 2, "the first build is noted, the second kept");
+}
+
+/// The faceted body of `a_faceted_body_cut_on_its_flat_top_splits`: a 20 x 20 x 5 slab with a
+/// 4 x 4 tower to z = 45 on it, as a triangle mesh. The slab's top is flat at z = 5 but for the
+/// tower's corner `b0` = (8, 8), which lies `drop` below it, as a vertex of a scanned or
+/// exported mesh lies off the flat it belongs to. The tower's two walls through `b0` are folded
+/// outward by 0.01 at their top middle, so each has a thin triangle with `b0` as its apex and
+/// its 2 mm base 40 mm up: the plane z = 5 cuts that triangle `drop / 20` long.
+fn slab_and_tower(drop: f64) -> (Vec<solidcore_record::Vec3>, Vec<[u32; 3]>) {
+    let f = 0.01;
+    let points: [[f64; 3]; 18] = [
+        // 0-3: the slab's bottom; 4-7: its top corners
+        [0.0, 0.0, 0.0],
+        [20.0, 0.0, 0.0],
+        [20.0, 20.0, 0.0],
+        [0.0, 20.0, 0.0],
+        [0.0, 0.0, 5.0],
+        [20.0, 0.0, 5.0],
+        [20.0, 20.0, 5.0],
+        [0.0, 20.0, 5.0],
+        // 8-11: the tower's foot, b0 to b3; 12-15: its top, t0 to t3
+        [8.0, 8.0, 5.0 - drop],
+        [12.0, 8.0, 5.0],
+        [12.0, 12.0, 5.0],
+        [8.0, 12.0, 5.0],
+        [8.0, 8.0, 45.0],
+        [12.0, 8.0, 45.0],
+        [12.0, 12.0, 45.0],
+        [8.0, 12.0, 45.0],
+        // 16, 17: the folds' top middles on the walls y = 8 and x = 8
+        [10.0, 8.0 - f, 45.0],
+        [8.0 - f, 10.0, 45.0],
+    ];
+    let (p0, p1, p2, p3, q0, q1, q2, q3) = (0, 1, 2, 3, 4, 5, 6, 7);
+    let (b0, b1, b2, b3, t0, t1, t2, t3, m01, m30) = (8, 9, 10, 11, 12, 13, 14, 15, 16, 17);
+    let triangles = vec![
+        // the slab's bottom and sides
+        [p0, p2, p1],
+        [p0, p3, p2],
+        [p0, p1, q1],
+        [p0, q1, q0],
+        [p1, p2, q2],
+        [p1, q2, q1],
+        [p2, p3, q3],
+        [p2, q3, q2],
+        [p3, p0, q0],
+        [p3, q0, q3],
+        // the slab's top round the tower's foot
+        [q0, q1, b1],
+        [q0, b1, b0],
+        [q1, q2, b2],
+        [q1, b2, b1],
+        [q2, q3, b3],
+        [q2, b3, b2],
+        [q3, q0, b0],
+        [q3, b0, b3],
+        // the tower's walls: y = 8 folded (the thin triangle b0, m01, t0), x = 12, y = 12,
+        // x = 8 folded (the thin triangle b0, t0, m30)
+        [b0, b1, m01],
+        [b1, t1, m01],
+        [b0, m01, t0],
+        [b1, b2, t2],
+        [b1, t2, t1],
+        [b2, b3, t3],
+        [b2, t3, t2],
+        [b3, b0, m30],
+        [b0, t0, m30],
+        [b3, m30, t3],
+        // the tower's top
+        [t2, t3, m30],
+        [t2, m30, t0],
+        [t2, t0, m01],
+        [t2, m01, t1],
+    ];
+    let points = points
+        .iter()
+        .map(|&[x, y, z]| solidcore_record::Vec3::new(x, y, z))
+        .collect();
+    (points, triangles)
+}
+
+/// The volume of the closed triangle mesh `(points, triangles)` above (`above`) or below the
+/// plane z = `at`: the flux of the field (0, 0, z - at) through its boundary, which is zero on
+/// the cut at z = `at`, so only each triangle's piece on that side counts, and whose divergence
+/// is 1 on either side. Exact for planar pieces: the integral of z - at over a triangle is its
+/// area times its centroid's height.
+fn mesh_volume_beside(
+    points: &[solidcore_record::Vec3],
+    triangles: &[[u32; 3]],
+    at: f64,
+    above: bool,
+) -> f64 {
+    let side = |z: f64| if above { z - at } else { at - z };
+    let flux = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| {
+        let nz = 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
+        nz * ((a[2] + b[2] + c[2]) / 3.0 - at)
+    };
+    let mut v = 0.0;
+    for t in triangles {
+        let corner = |i: u32| {
+            let p = points[i as usize];
+            [p.x, p.y, p.z]
+        };
+        let tri = [corner(t[0]), corner(t[1]), corner(t[2])];
+        // the triangle clipped to the side: walk its edges, keeping corners on the side and
+        // the crossings of the plane
+        let mut piece: Vec<[f64; 3]> = Vec::new();
+        for i in 0..3 {
+            let (a, b) = (tri[i], tri[(i + 1) % 3]);
+            let (sa, sb) = (side(a[2]), side(b[2]));
+            if sa >= 0.0 {
+                piece.push(a);
+            }
+            if (sa > 0.0 && sb < 0.0) || (sa < 0.0 && sb > 0.0) {
+                let s = sa / (sa - sb);
+                piece.push([0, 1, 2].map(|k| a[k] + s * (b[k] - a[k])));
+            }
+        }
+        for i in 1..piece.len().saturating_sub(1) {
+            v += flux(piece[0], piece[i], piece[i + 1]);
+        }
+    }
+    v
+}
+
+/// A faceted body (a mesh converted facet for facet) split on the plane of its flat top, z = 5,
+/// where one vertex of that flat lies 1.4e-5 below it (tangency-labs/solidcore#3700). The plane
+/// cuts the tower just above its foot, and the two thin wall triangles at that corner each in a
+/// segment 7e-7 long: longer than a vertex's tolerance (5e-7), shorter than two. Both parts are
+/// closed solids whose volumes are the mesh's own on either side of the plane.
+#[test]
+fn a_faceted_body_cut_on_its_flat_top_splits() {
+    rig_fixes();
+    let drop = 1.4e-5;
+    let (points, triangles) = slab_and_tower(drop);
+    let made = crate::mesh_fit::reconstruct_mesh(&points, &triangles, 0.05).unwrap();
+    assert_eq!(made.kind, crate::mesh_fit::ReconstructionKind::Faceted);
+    let (body, _) = Body::from_record(&made.body, true).unwrap();
+    let whole = mesh_volume_beside(&points, &triangles, -1.0, true);
+    assert!(rel(volume(&body), whole) < 1e-12);
+    let tool = plane([0.0, 0.0, 5.0], X, Y, [-50.0, 70.0], [-50.0, 70.0]);
+    let (below, above) = split_body(&body, &tool)
+        .unwrap()
+        .expect("the plane cuts the tower off the slab");
+    valid("below", &below);
+    valid("above", &above);
+    let (v_below, v_above) = (
+        mesh_volume_beside(&points, &triangles, 5.0, false),
+        mesh_volume_beside(&points, &triangles, 5.0, true),
+    );
+    assert!(rel(v_below + v_above, whole) < 1e-12);
+    let (got_below, got_above) = (volume(&below), volume(&above));
+    assert!(rel(got_below, v_below) < 1e-9, "{got_below} {v_below}");
+    assert!(rel(got_above, v_above) < 1e-9, "{got_above} {v_above}");
+    // The cut runs b1, b2, b3 (on the plane), Q on b0-m30, C on b0-t0, P on b0-m01, back to
+    // b1. Below: the slab's bottom and four sides, the flat top (the five triangles at z = 5
+    // as one face), the three triangles tilted to b0, the four wall triangles' slivers at b0
+    // and the cap b1 b2 b3 Q C P: 14 faces; the 12 corners, b0 to b3, P, C and Q: 15
+    // vertices; the slab's 12 edges, q0-b1, b1-b0, b0-q0, q3-b0, b0-b3, q3-b3, b1-b2, b2-b3,
+    // the slivers' b0-P, P-b1, P-C, b0-C, C-Q, b0-Q and Q-b3: 27 edges. Above: the folded
+    // walls' three faces each, the two flat walls, the top (four triangles as one face) and
+    // the cap: 10 faces; t0 to t3, m01, m30, b1 to b3, P, C, Q: 12 vertices; the top's 6
+    // edges, the 8 running down (t0-C, m01-P, m01-b1, t1-b1, t2-b2, t3-b3, m30-b3, m30-Q) and
+    // the cap's 6: 20 edges.
+    assert_eq!(below.counts().unwrap(), [14, 27, 15]);
+    assert_eq!(above.counts().unwrap(), [10, 20, 12]);
+}
