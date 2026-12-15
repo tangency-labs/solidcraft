@@ -412,7 +412,7 @@ pub fn edit_faces(
     // comes), then every inner edge's two faces on one knot vector
     for (f, side, row) in &held {
         let p = picked.get_mut(f).ok_or(Error::Argument)?;
-        *planned_mut(p, direction(*side)) = row.knots.clone();
+        planned_mut(p, direction(*side)).clone_from(&row.knots);
     }
     let mut shared: Vec<Shared> = Vec::new();
     for (&e, sharing) in &inner {
@@ -787,14 +787,6 @@ fn rises(pcurve: &Curve2, side: Boundary) -> Option<bool> {
         Some(false)
     } else {
         None
-    }
-}
-
-/// The degree and knots of `s` along the side `side` of its box.
-fn along(s: &NurbSurface, side: Boundary) -> (usize, &[f64]) {
-    match side {
-        Boundary::Left | Boundary::Right => (s.q(), s.v_knots()),
-        Boundary::Bottom | Boundary::Top => (s.p(), s.u_knots()),
     }
 }
 
