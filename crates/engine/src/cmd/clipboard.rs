@@ -1030,7 +1030,8 @@ mod tests {
                 json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new_body", "name": name, "body_name": body}),
             );
         }
-        let group = run(&mut s, "timeline.group", json!({"name": "Pair", "features": ["First", "Second"]}))["group"].as_u64().unwrap();
+        let made = run(&mut s, "timeline.group", json!({"name": "Pair", "features": ["First", "Second"]}));
+        let group = solidcraft_doc::ids::ObjectId::from_json(&made["group"]).unwrap();
         run(&mut s, "timeline.copy", json!({"features": ["Source"]}));
         run(&mut s, "timeline.roll_to", json!({"position": 1}));
 
