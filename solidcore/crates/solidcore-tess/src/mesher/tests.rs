@@ -1518,3 +1518,43 @@ fn inverted_pinch_cycles_detects_inside_out_lobe_and_ignores_valid_pinches() {
     let pt = interior_point(&recess).expect("non-convex recess must produce an interior witness");
     assert_ne!(winding_number(&recess, pt), 0, "witness {pt:?} fell outside polygon");
 }
+
+/// The chord index finds every chord near a point, also one too long to file in each cell it
+/// crosses: a 10 km chord among 50,000 short ones (so its cells are about 200 m and it would need
+/// 100,000 of them, past the 4,096 filed) answers a point 0.5 off its middle with 0.5, as the
+/// distance to every chord measured directly does. Filed at 4,096 places only, 12 cells apart,
+/// it lay outside the two cells searched around the point, and the gap came back as the reach.
+#[test]
+fn the_chord_index_finds_a_chord_too_long_to_file_everywhere() {
+    let long = edges::Nodes { points: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0e7, 0.0, 0.0)], ..Default::default() };
+    let short = edges::Nodes { points: (0..=50_000).map(|i| Vec3::new(f64::from(i) * 1.0e-3, 1.0e6, 0.0)).collect(), ..Default::default() };
+    let nodes = [long, short];
+    let reach = 1.0;
+    let index = ChordIndex::new(&[0, 1], &nodes, reach);
+    let direct = |p: Vec3| {
+        let mut gap = reach;
+        for n in &nodes {
+            for w in n.points.windows(2) {
+                if let [a, b] = w {
+                    let d = *b - *a;
+                    let along = (p - *a).dot(d) / d.dot(d);
+                    let at = if along <= 0.0 {
+                        *a
+                    } else if along >= 1.0 {
+                        *b
+                    } else {
+                        *a + d * along
+                    };
+                    gap = gap.min((at - p).length());
+                }
+            }
+        }
+        gap
+    };
+    for x in [1220.0, 5.0e6, 9.9999e6] {
+        let p = Vec3::new(x, 0.5, 0.0);
+        let found = index.nearest(&[p], reach, |_| true);
+        assert!((found - direct(p)).abs() < 1e-9, "at x = {x}: index {found}, direct {}", direct(p));
+        assert!((found - 0.5).abs() < 1e-9, "at x = {x}: {found}");
+    }
+}

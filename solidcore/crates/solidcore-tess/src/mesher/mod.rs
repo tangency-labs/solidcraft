@@ -2832,6 +2832,9 @@ struct ChordIndex {
     cell: f64,
     chords: Vec<(Vec3, Vec3, usize)>,
     grid: HashMap<(i64, i64, i64), Vec<usize>>,
+    /// Chords too long to file in every cell they cross (over [`MAX_CHORD_CELLS`] half cells):
+    /// every query measures them, so no point near one is missed. A face has few of them.
+    long: Vec<usize>,
 }
 
 impl ChordIndex {
@@ -2850,15 +2853,15 @@ impl ChordIndex {
         let mean = if chords.is_empty() { 0.0 } else { total / chords.len() as f64 };
         let cell = reach.max(mean);
         let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+        let mut long = Vec::new();
         for (i, &(a, b, _)) in chords.iter().enumerate() {
             let wanted = ((b - a).length() / (0.5 * cell)).ceil();
-            let steps = if wanted > MAX_CHORD_CELLS {
-                MAX_CHORD_CELLS
-            } else if wanted >= 1.0 {
-                wanted
-            } else {
-                1.0
-            };
+            // Not a number (a node not finite) is measured by every query too, as a long chord.
+            if !(wanted <= MAX_CHORD_CELLS) {
+                long.push(i);
+                continue;
+            }
+            let steps = if wanted >= 1.0 { wanted } else { 1.0 };
             let mut last = None;
             let mut s = 0.0;
             while s <= steps {
@@ -2873,7 +2876,7 @@ impl ChordIndex {
                 s += 1.0;
             }
         }
-        ChordIndex { cell, chords, grid }
+        ChordIndex { cell, chords, grid, long }
     }
 
     fn key(cell: f64, p: Vec3) -> (i64, i64, i64) {
@@ -2895,6 +2898,9 @@ impl ChordIndex {
         };
         let mut gap = reach;
         for &p in points {
+            for &(a, b, _) in self.long.iter().filter_map(|&c| self.chords.get(c)).filter(|ch| keep(ch.2)) {
+                gap = gap.min(to_chord(p, a, b));
+            }
             let (i, j, k) = Self::key(self.cell, p);
             for di in -2..=2 {
                 for dj in -2..=2 {
