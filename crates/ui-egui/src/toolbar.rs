@@ -3719,7 +3719,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 Key::N if !mods.alt => crate::documents::new_design(app),
                 Key::Comma if !mods.alt => crate::prefs::open_at(app, 0),
                 Key::O if !mods.alt => app.pick_open_file(),
-                // Select All's key (Ctrl+A by default) works on the drawing's sheet.
+                // Select All's key (Ctrl+A by default) works on the drawing's sheet, and Print's
+                // (Ctrl+P) prints the drawing once per press, after the sheet tools (#32638).
                 // Save and Save As keep their own arms below: a drawing's sheet tools take no S chord (#29427); the Home screen handles its own Ctrl+S (home.rs).
                 // Ctrl+W on a sheet closes its view, as on the model (#31816): it goes on below,
                 // unless its chord is bound to a tool the sheet has.
@@ -3733,10 +3734,13 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         && sheet_tool(app, drawing_history, &crate::keymap::key_name(k, mods)).is_none()) =>
                 {
                     let key = crate::keymap::key_name(k, mods);
-                    if drawing_history && crate::keymap::command_for(app, &key) == Some("select.all") {
+                    let command = if drawing_history { crate::keymap::command_for(app, &key) } else { None };
+                    if command == Some("select.all") {
                         crate::keymap::press(app, &key, repeat);
                     } else if let Some(tool) = sheet_tool(app, drawing_history, &key) {
                         app.start(tool);
+                    } else if command == Some("drawing.print") && !repeat {
+                        crate::keymap::press(app, &key, repeat);
                     }
                 }
                 // Ctrl+W closes the view shown, and the design with it when that is its only view;
@@ -3902,6 +3906,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     crate::edit_clipboard::drop_cut(app);
                     app.tree.picked_joints.clear();
                     app.viewport.edit_dimensions = None;
+                    app.viewport.edit_feature = None;
                     let _ = app.run("select.clear", json!({}));
                 }
                 // A single Esc with nothing left to cancel keeps the sketch open (#1804); a quick
@@ -4385,18 +4390,18 @@ mod header_report_tests {
 
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn svg_open_options_preference_keeps_direct_open_available() {
+    fn svg_open_respects_ask_import_options_preference() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        assert!(h.app.preferences.svg_open_options);
+        assert!(h.app.preferences.ask_import_options);
         h.call("ui.prefs", json!({"open": "General"}));
-        crate::prefs::reveal_preference(&mut h, "prefs:svg_open_options");
-        h.step(&json!({"click": {"handle": "prefs:svg_open_options"}})).unwrap();
+        crate::prefs::reveal_preference(&mut h, "prefs:ask_import_options");
+        h.step(&json!({"click": {"handle": "prefs:ask_import_options"}})).unwrap();
         let reply = h.call("ui.prefs", json!({"button": "ok"}));
-        assert_eq!(reply["result"]["svg_open_options"], false, "{reply}");
+        assert_eq!(reply["result"]["ask_import_options"], false, "{reply}");
         let mut restored = SolveApp::new(Default::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
-        assert!(!restored.preferences.svg_open_options);
+        assert!(!restored.preferences.ask_import_options);
 
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#;
         for (name, shortcut) in [("menu", false), ("shortcut", true)] {

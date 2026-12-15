@@ -9,8 +9,8 @@ macro_rules! general_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
             /// Opening, inserting or dropping a file whose format has import options (STEP, IGES,
-            /// FreeCAD, Rhino, glTF) asks them first (`import_options`); off imports at once with the defaults,
-            /// as before.
+            /// FreeCAD, Rhino, glTF) asks them first (`import_options`). Desktop File › Open also
+            /// asks for SVG placement options. Off imports with defaults.
             ask_import_options: bool = true, PAGE_GENERAL => check_id("settings.ask_import_options");
             /// Import with cadmpeg: a STEP, IGES, FreeCAD or Rhino file is read from cadmpeg's model
             /// straight into B-rep records: a STEP or IGES file decoded by cadmpeg's STEP or IGES decoder
@@ -93,8 +93,6 @@ macro_rules! general_preferences {
             show_home_on_startup: bool = true, PAGE_GENERAL;
             /// Slicers that can load a file into the window that is already open do so (default on).
             slicer_single_instance: bool = true, 0;
-            /// File › Open shows SVG placement options first. Off opens directly with the file's coordinates.
-            svg_open_options: bool = true, PAGE_GENERAL => check_id_help("settings.svg_open_options", "settings.svg_open_options_tip");
         }
     };
 }
