@@ -46,6 +46,8 @@ const RACK_PINION_CONTRACT: TypedContract<RackPinionParams> = TypedContract::new
 const SCREW_CONTRACT: TypedContract<ScrewParams> = TypedContract::new();
 const CAM_CONTRACT: TypedContract<CamParams> = TypedContract::new();
 
+#[path = "joints_drive_kept.rs"]
+mod drive_kept;
 #[path = "joints_filter.rs"]
 mod filter;
 #[path = "joints_inspect.rs"]
@@ -121,7 +123,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&REACH_CONTRACT)
         .output(output_schema_for::<ReachResult>)
         .params(
-        "occurrence: id|name; path?: [occurrence ids from the top of the assembly down to occurrence] (which copy of it, when it is inside a sub-assembly placed more than once: each occurrence of a linked subassembly has its own copy of what is inside it); point: [x,y,z] (where its point goes, world); at?: [x,y,z] (its point, in the world where it is now; default: the centre of          its bodies' box); z?: [x,y,z] (the way its axis then points); axis?: [x,y,z] (that axis, in the world now; default: its own z); joints?: [ids          or names] (only these move toward the point; the other joints of a closed loop they are in follow); quiet?: bool; continuous?: bool (a frame          of a drag: the answer says continuous, and the app's command line doesn't echo it). Moves the values of the joints          on its chain from where they are to the nearest pose, within their limits, through motion links, keeping closed loops closed as joint.drive does;          with contact sets on, they stop where two parts of a set would pass into each other, and the joints of the chain that leave both of those parts where they are go on toward the point (not with z); from?: [{joint, values}] (the values those joints start from instead of the design's, as joint.list gives them: the pose a drag's last frame showed; with contact sets on, refused unless every value is already the design's) → reached; error_mm (and error_deg with z): how close it got; point: where its point is; values: [{joint, name,          values}] of the joints that moved, as joint.list gives them; moved; stopped_by_limit: [{joint, value, limit: min|max}]: the limits it rests on          short of the point; stopped_by_loop: {joint}: the closed loop that stopped it (its chain alone gets closer); stopped_by_contact: the pair of a contact set that stopped it, as joint.drive says; reason: why nothing can move",
+        "occurrence: id|name; path?: [occurrence ids from the top of the assembly down to occurrence] (which copy of it, when it is inside a sub-assembly placed more than once: each occurrence of a linked subassembly has its own copy of what is inside it); point: [x,y,z] (where its point goes, world); at?: [x,y,z] (its point, in the world where it is now; default: the centre of          its bodies' box); z?: [x,y,z] (the way its axis then points); axis?: [x,y,z] (that axis, in the world now; default: its own z); joints?: [ids          or names] (only these move toward the point; the other joints of a closed loop they are in follow); scope?: chain|subassembly|joint (default chain: every joint on its chain; subassembly: only those with both ends inside the subassembly that places it; joint: only its own, the nearest one up its chain that moves; with joints, only those given of these); quiet?: bool; continuous?: bool (a frame          of a drag: the answer says continuous, and the app's command line doesn't echo it). Moves the values of the joints          on its chain from where they are to the nearest pose, within their limits, through motion links, keeping closed loops closed as joint.drive does;          with contact sets on, they stop where two parts of a set would pass into each other, and the joints of the chain that leave both of those parts where they are go on toward the point (not with z); from?: [{joint, values}] (the values those joints start from instead of the design's, as joint.list gives them: the pose a drag's last frame showed; with contact sets on, refused unless every value is already the design's) → reached; error_mm (and error_deg with z): how close it got; point: where its point is; values: [{joint, name,          values}] of the joints that moved, as joint.list gives them; moved; stopped_by_limit: [{joint, value, limit: min|max}]: the limits it rests on          short of the point; stopped_by_loop: {joint}: the closed loop that stopped it (its chain alone gets closer); stopped_by_contact: the pair of a contact set that stopped it, as joint.drive says; reason: why nothing can move",
     ),
     CommandSpec::new("joint.motion_link", "Motion Link", crate::checked!("joint.motion_link", motion_link)).begins_edit()
         .at("SOLID", "ASSEMBLE")
@@ -273,6 +275,8 @@ pub(crate) fn hold_after_body_move(s: &mut Session, components: &BTreeSet<u64>) 
         s.doc.occurrences.iter().filter(|o| components.contains(&o.component)).map(|o| o.id).collect();
     let moved = |occ: u64| moved_occurrences.contains(&occ);
     let worlds = std::cell::LazyCell::new(|| {
+        #[cfg(test)]
+        solve_counts::worlds_computed();
         // The first occurrence of an id is the one `occurrence_world` finds.
         let mut at = std::collections::HashMap::new();
         for (o, world) in s.doc.occurrences.iter().zip(joints::occurrence_worlds(&s.doc)) {
@@ -1660,6 +1664,8 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
             // The two flat ends of a round part: centred on its axis, not at the picks' midpoint,
             // which lies off the axis wherever the ends were clicked (#29653).
             let inner = inner.or_else(|| joints::between_round_axis(&s.doc, &st, component, &a, &b).map(Box::new));
+            // The two flat ends of any other extruded profile: at their centre (#32214).
+            let inner = inner.or_else(|| joints::between_prism_ends(&s.doc, &st, component, &a, &b).map(Box::new));
             Snap::BetweenFaces { a, b, snap: inner }
         }
         "edge" => {
@@ -2744,7 +2750,13 @@ fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, RigidGroupResult { joints: made, param_warnings: Vec::new() })
 }
 
+/// `joint.drive`: on the window's run of an agent's request, the drive a copy of the session
+/// computed ahead from the same start, if it did ([`drive_kept`], #32462); else solved here.
 fn drive(s: &mut Session, p: &Value) -> Result<Value> {
+    drive_kept::drive(s, p, solve_drive)
+}
+
+fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.drive";
     let id = joint_id(s, p.get("joint"), cmd)?;
     let joint = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or_else(|| bad(cmd, "joint"))?;
@@ -2943,7 +2955,7 @@ fn links_at_limits(s: &Session) -> Vec<String> {
 
 /// What a motion link is, as the replies say it after "motion link": " (gears)", " (screw)"...,
 /// or nothing for a plain link.
-fn coupling_words(l: &MotionLink) -> &'static str {
+pub(super) fn coupling_words(l: &MotionLink) -> &'static str {
     match &l.coupling {
         Some(joints::Coupling::Gear { .. }) => " (gears)",
         Some(joints::Coupling::RackPinion { .. }) => " (rack and pinion)",
@@ -3003,6 +3015,16 @@ fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &
     out
 }
 
+/// `joint.reach`'s `scope` by name: which joints of the chain may move.
+pub fn reach_scope(name: Option<&str>) -> Option<joints::ReachScope> {
+    match name? {
+        "chain" => Some(joints::ReachScope::Chain),
+        "subassembly" => Some(joints::ReachScope::Subassembly),
+        "joint" => Some(joints::ReachScope::Joint),
+        _ => None,
+    }
+}
+
 /// Joints `joint.reach` takes at most in `joints`.
 pub const MAX_REACH_JOINTS: usize = 1000;
 
@@ -3047,6 +3069,10 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Array(a)) if a.len() <= MAX_REACH_JOINTS => Some(a.iter().map(|v| joint_id(s, Some(v), cmd)).collect::<Result<BTreeSet<u64>>>()?),
         Some(_) => return Err(bad(cmd, format!("`joints` must be a list of joints (ids or names), at most {MAX_REACH_JOINTS}"))),
     };
+    let scope = match p.get("scope").filter(|v| !v.is_null()) {
+        None => joints::ReachScope::Chain,
+        Some(v) => reach_scope(v.as_str()).ok_or_else(|| bad(cmd, "`scope` must be chain, subassembly or joint"))?,
+    };
     let from = match p.get("from") {
         None => Vec::new(),
         Some(Value::Array(a)) if a.len() <= MAX_REACH_JOINTS => a.iter().map(|v| start_values(s, v, cmd)).collect::<Result<Vec<_>>>()?,
@@ -3080,7 +3106,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let st = s.model.state();
-    let asked = joints::Reach { occurrence: occ, point: at, to, axis, joints: only, path: path.clone() };
+    let asked = joints::Reach { occurrence: occ, point: at, to, axis, joints: only, path: path.clone(), scope };
     let r = joints::reach(&s.doc, &st, &asked);
     let mut stopped_by_contact = None;
     let reached = match &r {
@@ -3222,6 +3248,7 @@ fn reach_on_past_a_contact(s: &mut Session, asked: &joints::Reach, stop: &Contac
             axis: None,
             joints: Some(joints),
             path: asked.path.clone(),
+            scope: asked.scope,
         };
         let found = if frame {
             joints::reach_frame(&s.doc, &s.model.state(), &r, &mut joints::FrameCarry::default())
@@ -3745,21 +3772,25 @@ fn cam_profile(s: &Session, p: &Value, cmd: &str) -> Result<CamProfile> {
     let comp = s.doc.occurrences.iter().find(|o| o.id == occurrence).map(|o| o.component).unwrap_or(0);
     let st = s.model.state();
     let bodies: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|b| s.doc.model_body_component(b) == comp).collect();
+    // Each body's edges drawn within a chord of their exact curves (a mesh body's: its polylines),
+    // read once for every pick; a body the kernel cannot draw passes no edge near.
+    let edges: Vec<Vec<Vec<Vec3>>> = bodies.iter().map(|b| b.body.edge_polylines((b.body.size() * 2e-3).max(1e-3)).unwrap_or_default()).collect();
     // Each pick's edge name on the body whose edges pass nearest it.
     let names = picks
         .iter()
         .map(|q| {
-            let near = |b: &&solidcraft_doc::ModelBody| {
-                b.mesh()
-                    .edges
-                    .iter()
+            let near = |i: usize| {
+                edges
+                    .get(i)
+                    .into_iter()
+                    .flatten()
                     .flat_map(|e| e.windows(2))
                     .filter_map(|w| Some(q.dist_to_segment(*w.first()?, *w.get(1)?)))
                     .fold(f64::MAX, f64::min)
             };
-            bodies
-                .iter()
-                .min_by(|x, y| near(x).total_cmp(&near(y)))
+            (0..bodies.len())
+                .min_by(|x, y| near(*x).total_cmp(&near(*y)))
+                .and_then(|i| bodies.get(i))
                 .and_then(|b| solidcraft_doc::naming::edge_names_at(b, &[*q]).into_iter().next())
                 .unwrap_or_default()
         })
@@ -3860,7 +3891,7 @@ fn ratio_scale(s: &Session, a: u64, ia: usize, b: u64, ib: usize) -> f64 {
 fn limits(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.limits";
     let id = joint_id(s, p.get("joint"), cmd)?;
-    if let Some(why) = super::component_link::linked_joint_refusal(s, id) {
+    if let Some(why) = super::component_link::linked_joint_refusal(s, id, super::component_link::LinkedJointAsk::Change) {
         return Err(bad(cmd, why));
     }
     let i = num(p, "index").unwrap_or(0.0).max(0.0) as usize;
@@ -4202,7 +4233,7 @@ fn kind_change_keeps_links(s: &Session, id: u64, k: JointKind, cmd: &str) -> Res
 pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Value> {
     let cmd = "joint.edit";
     let id = joint_id(s, p.get("joint"), cmd)?;
-    if let Some(why) = super::component_link::linked_joint_refusal(s, id) {
+    if let Some(why) = super::component_link::linked_joint_refusal(s, id, super::component_link::LinkedJointAsk::Change) {
         return Err(bad(cmd, why));
     }
     let keep_in_place = match p.get("keep_in_place") {
@@ -4588,7 +4619,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, DeleteJointResult { deleted: JointDeleted::Link { deleted_link: i }, param_warnings: Vec::new() });
     }
     let id = joint_id(s, p.get("joint"), cmd)?;
-    if let Some(why) = super::component_link::linked_joint_refusal(s, id) {
+    if let Some(why) = super::component_link::linked_joint_refusal(s, id, super::component_link::LinkedJointAsk::Delete) {
         return Err(bad(cmd, why));
     }
     delete_joints(s.doc_mut(), &[id]);
@@ -4863,6 +4894,17 @@ pub(super) mod solve_counts {
     thread_local! {
         static COUNTS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
         static COPIES: Cell<usize> = const { Cell::new(0) };
+        static WORLDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// A pass over the whole design worked out where every placement is.
+    pub fn worlds_computed() {
+        WORLDS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The passes since the last call.
+    pub fn take_worlds() -> usize {
+        WORLDS.with(|c| c.replace(0))
     }
 
     /// `apply_solution` copied the design to write a solution to it.

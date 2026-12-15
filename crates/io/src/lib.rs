@@ -19,6 +19,7 @@ mod design;
 pub mod design_lock;
 mod design_metadata;
 mod dxf;
+mod dxf3d;
 mod dxf_out;
 mod e57;
 mod excellon;
@@ -32,7 +33,6 @@ pub use design::CacheStanding;
 pub use design::DesignCompression;
 pub use design::DesignContainerReader;
 pub use design::DesignFile;
-pub use design::DesignPreview;
 pub use design::DesignStampFacts;
 pub use design::FileKind;
 pub use design::ImportCache;
@@ -101,6 +101,7 @@ pub use design::write_drawing_container;
 pub use design::write_recovery_container;
 pub use design::write_recovery_container_reusing;
 pub use design::written_design_provenance_chain;
+pub use design::{DesignPreview, PreviewInstance};
 pub use glb::DEFAULT_COLOR as GLB_DEFAULT_COLOR;
 pub use glb::GlbOptions;
 pub use glb::MAX_GLB_BYTES;
@@ -218,6 +219,7 @@ pub use dxf_out::write_dxf_drawing_units;
 pub use dxf_out::write_dxf_file;
 pub use dxf_out::write_dxf_file_as;
 pub use dxf_out::write_dxf_file_with_text_bounds;
+pub use dxf3d::{Entity3, Geom3, flatten_closed_loops, layers_3d, place_entities, read_dxf_3d, read_dxf_3d_counting, spans_z, xy_bounds_3d};
 pub use excellon::DrillArc;
 pub use excellon::DrillHit;
 pub use excellon::DrillSlot;
@@ -1301,12 +1303,13 @@ fn mesh_notes(stats: &solidcraft_kernel::PlanStats, spec: &solidcraft_kernel::Me
             u.limits.iter().map(|l| format!("{l:?}")).collect::<Vec<_>>().join(", ")
         };
         // A bound can stop the shaping (too many points, a side kept whole) after every
-        // triangle already keeps the angle: that face is not short of it.
+        // triangle already keeps the angle: that face is not short of it, and the line says so
+        // first, as information (#31760).
         notes.push(if u.smallest_angle < spec.min_angle {
             format!("face {}: smallest angle {:.2}°, short of the {}° asked (stopped by: {limits})", u.face, u.smallest_angle, spec.min_angle)
         } else {
             format!(
-                "face {}: its shaping stopped at a bound ({limits}) with the {}° asked reached (smallest angle {:.2}°)",
+                "face {}: reaches the {}° asked (smallest angle {:.2}°); its shaping stopped at a bound ({limits}), for information only",
                 u.face, spec.min_angle, u.smallest_angle
             )
         });
@@ -3944,7 +3947,8 @@ mod tests {
     }
 
     /// A face left short of the angle is said to be short of it; one whose shaping a bound stopped
-    /// after it reached the angle is said to have reached it. A mesh with nothing to report has no notes.
+    /// after it reached the angle is said to reach it, for information. A mesh with nothing to
+    /// report has no notes.
     #[test]
     fn notes_say_short_only_for_a_face_under_the_angle() {
         let spec = solidcraft_kernel::MeshSpec::chord(0.01);
@@ -3959,7 +3963,8 @@ mod tests {
         assert_eq!(notes.len(), 2);
         assert!(notes[0].starts_with("face 3: smallest angle 18.50°, short of the 25° asked"), "{}", notes[0]);
         assert!(!notes[1].contains("short"), "{}", notes[1]);
-        assert!(notes[1].contains("face 7") && notes[1].contains("reached") && notes[1].contains("27.25°"), "{}", notes[1]);
+        // #31760: it says first that the face reaches the angle, and that the line is information.
+        assert_eq!(notes[1], "face 7: reaches the 25° asked (smallest angle 27.25°); its shaping stopped at a bound (Rounds), for information only");
     }
 
     /// A closed mesh has no unsealed note; one missing a triangle (a hole) or with a fin on a side
