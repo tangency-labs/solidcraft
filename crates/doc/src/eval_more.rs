@@ -287,7 +287,7 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
 /// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
 /// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
 pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, at: Option<&crate::Mat>) -> Result<Vec<Traced>> {
-    let FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend, whole_curves, symmetric } = &f.kind else {
+    let FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend, whole_curves, symmetric, thickness_side } = &f.kind else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
     let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
@@ -322,9 +322,9 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     let mut tools = Vec::new();
     for g in &groups {
         tools.push(if *normal {
-            rib_tool_normal(st, &ss, g, t, depth, *flip, *whole_curves, *symmetric)?
+            rib_tool_normal(st, &ss, g, t, depth, *flip, *whole_curves, *symmetric, *thickness_side)?
         } else {
-            rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric)?
+            rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric, *thickness_side)?
         });
     }
     Ok(tools)
@@ -495,14 +495,17 @@ fn rib_tool(
     extend: bool,
     whole_curves: bool,
     symmetric: bool,
+    thickness_side: crate::RibThicknessSide,
 ) -> Result<Traced> {
+    let (t_lo, t_hi) = thickness_side.bounds(t);
+    let t_mid = 0.5 * (t_lo + t_hi);
     let mut pts = chain_points(ss, ids)?;
     // The curves as drawn, from where `pts` starts, before its ends are run on.
     let drawn = pts.first().copied().zip(pts.last().copied());
     let meshes: Vec<_> = st.bodies.iter().map(|b| b.mesh()).collect();
     let reach = meshes.iter().map(|m| m.bounds()).fold(0.0f64, |acc, bb| acc.max((bb.max - bb.min).len()));
     if extend {
-        extend_rib_ends(st, ss, &mut pts, t, reach);
+        extend_rib_ends(st, ss, &mut pts, t, t_lo, t_hi, reach);
     }
     let (Some(a), Some(b)) = (pts.first().copied(), pts.last().copied()) else { return Err(DocError::Invalid("empty rib curve".into())) };
     let chord = (b - a).normalized().ok_or_else(|| DocError::Invalid("a closed or zero-length rib curve".into()))?;
@@ -547,7 +550,7 @@ fn rib_tool(
     let probe = |side: Vec2| {
         let (mut reached, mut nearest) = (0usize, f64::INFINITY);
         for q in along.iter().step_by((along.len() / 24).max(1)) {
-            if let Some((h, _)) = entry(*q, side, reach * 2.0 + 1.0, 0.0) {
+            if let Some((h, _)) = entry(*q, side, reach * 2.0 + 1.0, t_mid) {
                 reached += 1;
                 nearest = nearest.min(h);
             }
@@ -577,8 +580,8 @@ fn rib_tool(
     // beyond where the nearest leaves it again; where no flat end can do both (a thin curved wall),
     // it is found on the sketch plane as before.
     let across = |q: Vec2, n: Vec2| -> Result<f64> {
-        let centre = entry(q, n, limit, 0.0);
-        let hits: Vec<(f64, f64)> = [-0.5, -0.25, 0.25, 0.5].iter().filter_map(|k| entry(q, n, limit, k * t)).chain(centre).collect();
+        let centre = entry(q, n, limit, t_mid);
+        let hits: Vec<(f64, f64)> = [0.0, 0.25, 0.75, 1.0].iter().filter_map(|k| entry(q, n, limit, t_lo + k * t)).chain(centre).collect();
         let Some(nearest) = centre.or_else(|| hits.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0))) else {
             return depth.ok_or_else(|| DocError::Invalid("the rib curves do not face a body (give a depth)".into()));
         };
@@ -656,7 +659,7 @@ fn rib_tool(
         // hair down the end's edge. The rays meet the body's mesh, whose chords stand a little off a
         // curved wall: reach past that.
         let beside = tip + n * nudge.max(tol);
-        let touches = inside(beside, 0.0) || entry(beside - dir * nudge, dir, nudge + 0.25 * overlap, 0.0).is_some();
+        let touches = inside(beside, t_mid) || entry(beside - dir * nudge, dir, nudge + 0.25 * overlap, t_mid).is_some();
         if !touches || h <= tol {
             return Vec::new();
         }
@@ -667,8 +670,8 @@ fn rib_tool(
             // As in `across`: a wall curving across the thickness stands further off at the rib's
             // faces than at its middle (#18261), so reach the furthest of them, and go on into it.
             // No body within the edge's own length twice adds no point.
-            let centre = entry(p, dir, 2.0 * h, 0.0);
-            let hits: Vec<(f64, f64)> = [-0.5, -0.25, 0.25, 0.5].iter().filter_map(|k| entry(p, dir, 2.0 * h, k * t)).chain(centre).collect();
+            let centre = entry(p, dir, 2.0 * h, t_mid);
+            let hits: Vec<(f64, f64)> = [0.0, 0.25, 0.75, 1.0].iter().filter_map(|k| entry(p, dir, 2.0 * h, t_lo + k * t)).chain(centre).collect();
             let Some(nearest) = centre.or_else(|| hits.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0))) else { continue };
             let far = hits.iter().map(|(d, _)| *d).fold(f64::NEG_INFINITY, f64::max);
             let leaves = hits.iter().map(|(_, o)| *o).fold(f64::INFINITY, f64::min);
@@ -706,7 +709,7 @@ fn rib_tool(
             lp = lp.reversed();
         }
         let region = Region2 { outer: lp, holes: Vec::new() };
-        let tools = kernel::extrude(&ss.plane, std::slice::from_ref(&region), -t / 2.0, t / 2.0)?;
+        let tools = kernel::extrude(&ss.plane, std::slice::from_ref(&region), t_lo, t_hi)?;
         let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
         return Ok(crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)).tool(body, None));
     }
@@ -724,7 +727,7 @@ fn rib_tool(
             };
             owner(s).is_some_and(|a| owner(t) == Some(a))
         };
-        let tools = kernel::extrude_whole_sides(&ss.plane, std::slice::from_ref(&region), -t / 2.0, t / 2.0, &one_curve)?;
+        let tools = kernel::extrude_whole_sides(&ss.plane, std::slice::from_ref(&region), t_lo, t_hi, &one_curve)?;
         let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
         return Ok(crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)).tool(body, None));
     }
@@ -737,7 +740,7 @@ fn rib_tool(
         lp = lp.reversed();
     }
     let region = Region2 { outer: lp, holes: Vec::new() };
-    let tools = kernel::extrude(&ss.plane, std::slice::from_ref(&region), -t / 2.0, t / 2.0)?;
+    let tools = kernel::extrude(&ss.plane, std::slice::from_ref(&region), t_lo, t_hi)?;
     let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
     // Its two walls are the extrude's caps, `start` and `end`; its top, along the curve, the
     // curve's `side:<curve>` (#20622).
@@ -854,8 +857,9 @@ fn exact_rib_outline(
 /// the material too, so a curved face is reached across the whole thickness (#13019). Decided on
 /// the bodies' exact faces. An end already on or in the material, or facing none within `reach`,
 /// stays where it is.
-fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f64, reach: f64) {
+fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f64, t_lo: f64, t_hi: f64, reach: f64) {
     let normal = ss.plane.normal();
+    let t_mid = 0.5 * (t_lo + t_hi);
     // A point the kernel cannot place counts as outside: the end then stays or runs on no further.
     let solid = |q: Vec2, off: f64| {
         let w = ss.plane.to_world(q) + normal * off;
@@ -867,15 +871,15 @@ fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f
         let (end, inner) = if at_start { (0, 1) } else { (n.saturating_sub(1), n.saturating_sub(2)) };
         let (Some(p), Some(q)) = (pts.get(end).copied(), pts.get(inner).copied()) else { continue };
         let Some(dir) = (p - q).normalized() else { continue };
-        if solid(p, 0.0) {
+        if solid(p, t_mid) {
             continue;
         }
-        let Some(k) = (1..=200).map(f64::from).find(|k| solid(p + dir * (k * step), 0.0)) else { continue };
+        let Some(k) = (1..=200).map(f64::from).find(|k| solid(p + dir * (k * step), t_mid)) else { continue };
         // Refine between the last outside and the first inside step.
         let (mut lo, mut hi) = ((k - 1.0) * step, k * step);
         for _ in 0..30 {
             let m = 0.5 * (lo + hi);
-            if solid(p + dir * m, 0.0) { hi = m } else { lo = m }
+            if solid(p + dir * m, t_mid) { hi = m } else { lo = m }
         }
         // On until both faces of the wall are in the material (a face curving away across the
         // thickness), at most the thickness further.
@@ -883,7 +887,7 @@ fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f
         for i in 0..=20 {
             let d = hi + t * f64::from(i) / 20.0;
             let c = p + dir * d;
-            if solid(c, t * 0.5) && solid(c, -t * 0.5) {
+            if solid(c, t_hi) && solid(c, t_lo) {
                 h = d + t * 0.05;
                 break;
             }
@@ -903,6 +907,7 @@ fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f
 /// `whole_curves` the band is the curves' exact pieces moved `t / 2` to each side, as a thin
 /// Extrude's wall is ([`exact_rib_band`]); otherwise, as ribs saved before keep, samples of the
 /// curves moved along their mitres.
+#[allow(clippy::too_many_arguments)]
 fn rib_tool_normal(
     st: &ModelState,
     ss: &SolvedSketch,
@@ -912,14 +917,22 @@ fn rib_tool_normal(
     flip: bool,
     whole_curves: bool,
     symmetric: bool,
+    thickness_side: crate::RibThicknessSide,
 ) -> Result<Traced> {
+    let (left_d, right_d) = thickness_side.normal_distances(t);
+    let center_shift = 0.5 * (left_d - right_d);
     let pts = chain_points(ss, ids)?;
     let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
     if !(len > 1e-9) {
         return Err(DocError::Invalid("a zero-length rib curve".into()));
     }
     let samples = ((len / (t * 0.5).max(len / 400.0)).ceil() as usize).clamp(2, 400);
-    let along: Vec<Vec3> = (0..=samples).map(|k| ss.plane.to_world(point_on_polyline(&pts, len * k as f64 / samples as f64))).collect();
+    let along: Vec<Vec3> = (0..=samples)
+        .map(|k| {
+            let (p, left_n) = point_and_left_on_polyline(&pts, len * k as f64 / samples as f64);
+            ss.plane.to_world(p + left_n * center_shift)
+        })
+        .collect();
     let normal = ss.plane.normal();
     let meshes: Vec<_> = st.bodies.iter().map(|b| b.mesh()).collect();
     let reach = meshes.iter().map(|m| m.bounds()).fold(0.0f64, |acc, bb| acc.max((bb.max - bb.min).len()));
@@ -995,11 +1008,10 @@ fn rib_tool_normal(
         };
         if sign > 0.0 { (0.0, h, probes) } else { (-h, 0.0, probes) }
     };
-    let half = t / 2.0;
-    // Its walls lie half the thickness beside its curves: named as a thin extrude's are, by the
-    // curve and the side (#20622). Its ends are the extrude's caps.
-    let mut thin = crate::lineage::ThinWallRoles { curves: ids.to_vec(), distances: [half, half], owners: Vec::new() };
-    if whole_curves && let Some((region, owners)) = exact_rib_band(ss, ids, half) {
+    // Its walls lie `left_d` to the left and `right_d` to the right of its curves: named as a
+    // thin extrude's are, by the curve and the side (#20622). Its ends are the extrude's caps.
+    let mut thin = crate::lineage::ThinWallRoles { curves: ids.to_vec(), distances: [left_d, right_d], owners: Vec::new() };
+    if whole_curves && let Some((region, owners)) = exact_rib_band(ss, ids, left_d, right_d) {
         // The offset pieces of one free-form curve on one side are one wall; lines and arcs
         // join as Extrude's do.
         let owner = |x: &Seg2| owners.iter().find(|(seg, _)| seg == x || seg.reversed() == *x).and_then(|(_, k)| *k);
@@ -1011,8 +1023,8 @@ fn rib_tool_normal(
         let traced = roles.tool(body, None);
         return Ok(if depth.is_none() { trim_rib_to_next_face(st, traced, &probes) } else { traced });
     }
-    // The curves widened to `t`: each point offset by half the thickness along the miter of its
-    // neighbours, both sides joined into one band.
+    // The curves widened to `t`: each point offset by `left_d` and `right_d` along the miter of
+    // its neighbours, both sides joined into one band.
     let mut left = Vec::with_capacity(pts.len());
     let mut right = Vec::with_capacity(pts.len());
     for (i, p) in pts.iter().enumerate() {
@@ -1026,8 +1038,8 @@ fn rib_tool_normal(
             (Some(a), None) | (None, Some(a)) => (a.perp(), 1.0),
             (None, None) => continue,
         };
-        left.push(*p + n * (half * scale));
-        right.push(*p - n * (half * scale));
+        left.push(*p + n * (left_d * scale));
+        right.push(*p - n * (right_d * scale));
     }
     left.extend(right.into_iter().rev());
     let mut lp = Loop2::polygon(&left);
@@ -1099,7 +1111,7 @@ fn trim_rib_to_next_face(st: &ModelState, band: Traced, probes: &[Vec3]) -> Trac
 /// wall. None when the curves do
 /// not make one band (a wall thicker than a curve bends, curves that do not meet end to end):
 /// the sampled band is kept then.
-fn exact_rib_band(ss: &SolvedSketch, ids: &[String], half: f64) -> Option<(Region2, Vec<(Seg2, Option<(usize, bool)>)>)> {
+fn exact_rib_band(ss: &SolvedSketch, ids: &[String], left: f64, right: f64) -> Option<(Region2, Vec<(Seg2, Option<(usize, bool)>)>)> {
     let curves = ids
         .iter()
         .map(|id| {
@@ -1107,12 +1119,12 @@ fn exact_rib_band(ss: &SolvedSketch, ids: &[String], half: f64) -> Option<(Regio
             Some(ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci)))
         })
         .collect::<Option<Vec<_>>>()?;
-    let mut regions = solidcraft_sketch::thin_wall_regions(&curves, half, half).ok()?;
+    let mut regions = solidcraft_sketch::thin_wall_regions(&curves, left, right).ok()?;
     if regions.len() != 1 {
         return None;
     }
     let region = regions.pop()?;
-    let owners = solidcraft_sketch::offset_owners(&curves, &region, half, half);
+    let owners = solidcraft_sketch::offset_owners(&curves, &region, left, right);
     Some((region, owners))
 }
 
@@ -1137,15 +1149,25 @@ fn ray_entry(mut cuts: Vec<f64>, tol: f64, inside: impl Fn(f64) -> bool) -> Opti
 
 /// The point `d` along a polyline.
 fn point_on_polyline(pts: &[Vec2], d: f64) -> Vec2 {
+    point_and_left_on_polyline(pts, d).0
+}
+
+/// The point `d` along a polyline and the unit left-hand normal (`dir.perp()`) of its segment.
+fn point_and_left_on_polyline(pts: &[Vec2], d: f64) -> (Vec2, Vec2) {
     let mut left = d.max(0.0);
+    let mut last_n = Vec2::new(0.0, 0.0);
     for w in pts.windows(2) {
         let l = w[0].dist(w[1]);
-        if left <= l && l > 0.0 {
-            return w[0].lerp(w[1], left / l);
+        if l > 0.0 {
+            let n = (w[1] - w[0]).normalized().map_or(last_n, Vec2::perp);
+            last_n = n;
+            if left <= l {
+                return (w[0].lerp(w[1], left / l), n);
+            }
+            left -= l;
         }
-        left -= l;
     }
-    pts.last().copied().unwrap_or_default()
+    (pts.last().copied().unwrap_or_default(), last_n)
 }
 
 /// The points of a feature's picked edges: by name first; a name that is gone keeps its point,

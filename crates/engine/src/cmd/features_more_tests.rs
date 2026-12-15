@@ -9556,3 +9556,104 @@ fn a_rib_reads_its_chain_however_its_curves_were_drawn_and_listed() {
         assert!((v - 1760.).abs() < 1e-3, "{curves:?}: {v}");
     }
 }
+
+/// #31936: `thickness_side` places a Rib or Web's thickness centred (default), on side 1, or on
+/// side 2 for both `direction: normal` and `direction: in_plane`, persists on save/reopen, and
+/// leaves default (`center`) ribs unchanged.
+#[test]
+fn rib_and_web_thickness_side_places_wall_on_one_side_of_curve_or_plane() {
+    use solidcraft_kernel::PointClass;
+
+    // Helper: 100x100x10 plate (100,000 mm^3) + XY sketch at z=20 with line (10,35)->(90,35).
+    let run_normal = |cmd: &str, side: Option<&str>, whole_curves: bool| -> (Session, f64) {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "RibLine"}));
+        let c = run(&mut s, "sketch.line", json!({"points": [[10, 35], [90, 35]]}))["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = json!({
+            "sketch": "RibLine",
+            "curves": [c],
+            "thickness": 5,
+            "direction": "normal",
+            "depth": 10,
+            "whole_curves": whole_curves,
+            "name": "Rib1",
+        });
+        if let Some(side) = side {
+            params["thickness_side"] = json!(side);
+        }
+        run(&mut s, cmd, params);
+        let vol = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+        (s, vol)
+    };
+
+    let classify = |s: &Session, p: Vec3| s.model.state().body("Plate").unwrap().body.classify_point(p).unwrap();
+
+    for whole_curves in [true, false] {
+        // Default (center): wall spans y in [32.5, 37.5] at z = 15.
+        let (s_ctr, v_ctr) = run_normal("solid.rib", None, whole_curves);
+        assert!((v_ctr - 104_000.0).abs() < 1e-2, "whole={whole_curves} vol={v_ctr}");
+        assert_eq!(classify(&s_ctr, Vec3::new(50.0, 35.0, 15.0)), PointClass::Inside);
+        assert_eq!(classify(&s_ctr, Vec3::new(50.0, 38.5, 15.0)), PointClass::Outside);
+        assert_eq!(classify(&s_ctr, Vec3::new(50.0, 31.5, 15.0)), PointClass::Outside);
+        let saved_ctr = serde_json::to_value(s_ctr.doc.find_feature("Rib1").unwrap()).unwrap();
+        assert!(saved_ctr.get("thickness_side").is_none(), "default center omitted: {saved_ctr}");
+
+        // Side 1 (`side1` / `one_side`): wall spans y in [35, 40] (line is y=35 face).
+        let (s_s1, v_s1) = run_normal("solid.rib", Some("side1"), whole_curves);
+        assert!((v_s1 - 104_000.0).abs() < 1e-2, "whole={whole_curves} vol={v_s1}");
+        assert_eq!(classify(&s_s1, Vec3::new(50.0, 37.5, 15.0)), PointClass::Inside);
+        assert_eq!(classify(&s_s1, Vec3::new(50.0, 32.5, 15.0)), PointClass::Outside);
+        let saved_s1 = serde_json::to_value(s_s1.doc.find_feature("Rib1").unwrap()).unwrap();
+        assert_eq!(saved_s1["thickness_side"], json!("side1"));
+
+        // Side 2 (`side2` / `other_side`): wall spans y in [30, 35] (line is y=35 face).
+        let (s_s2, v_s2) = run_normal("solid.rib", Some("other_side"), whole_curves);
+        assert!((v_s2 - 104_000.0).abs() < 1e-2, "whole={whole_curves} vol={v_s2}");
+        assert_eq!(classify(&s_s2, Vec3::new(50.0, 32.5, 15.0)), PointClass::Inside);
+        assert_eq!(classify(&s_s2, Vec3::new(50.0, 37.5, 15.0)), PointClass::Outside);
+    }
+
+    // `solid.web` honours `thickness_side` identically.
+    let (s_web, v_web) = run_normal("solid.web", Some("one_side"), true);
+    assert!((v_web - 104_000.0).abs() < 1e-2, "web vol={v_web}");
+    assert_eq!(classify(&s_web, Vec3::new(50.0, 37.5, 15.0)), PointClass::Inside);
+    assert_eq!(classify(&s_web, Vec3::new(50.0, 32.5, 15.0)), PointClass::Outside);
+
+    // `direction: in_plane` on XZ plane offset to y = 35: thickness goes along plane normal (±Y).
+    let run_in_plane = |side: Option<&str>| -> (Session, Vec3) {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 35, "name": "RibPlane"}));
+        let normal = s.model.state().sketches.last().unwrap().plane.normal();
+        let origin = s.model.state().sketches.last().unwrap().plane.origin;
+        let c = run(&mut s, "sketch.line", json!({"points": [[10, -20], [90, -20]]}))["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = json!({"sketch": "RibPlane", "curves": [c], "thickness": 5, "direction": "in_plane", "depth": 10});
+        if let Some(side) = side {
+            params["thickness_side"] = json!(side);
+        }
+        run(&mut s, "solid.rib", params);
+        (s, origin + normal)
+    };
+    let (s_ip_s1, _) = run_in_plane(Some("side1"));
+    let (s_ip_s2, _) = run_in_plane(Some("side2"));
+    let plane = s_ip_s1.model.state().sketches.last().unwrap().plane;
+    let p_plus = plane.to_world(cad_values::Vec2::new(50.0, -15.0)) + plane.normal() * 2.5;
+    let p_minus = plane.to_world(cad_values::Vec2::new(50.0, -15.0)) - plane.normal() * 2.5;
+    assert_eq!(classify(&s_ip_s1, p_plus), PointClass::Inside);
+    assert_eq!(classify(&s_ip_s1, p_minus), PointClass::Outside);
+    assert_eq!(classify(&s_ip_s2, p_minus), PointClass::Inside);
+    assert_eq!(classify(&s_ip_s2, p_plus), PointClass::Outside);
+
+    // Invalid `thickness_side` is refused cleanly.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Bad"}));
+    let c = run(&mut s, "sketch.line", json!({"points": [[10, 35], [90, 35]]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let bad_params = json!({"sketch": "Bad", "curves": [c], "thickness": 5, "thickness_side": "sideways"});
+    let err = s.execute("solid.rib", &bad_params).unwrap_err().to_string();
+    assert!(err.contains("unknown thickness side `sideways`"), "{err}");
+}

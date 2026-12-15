@@ -960,6 +960,14 @@ keyword_param!(
     "Which way the wall grows from the curves: in_plane (the default; plane is an alias), across the sketch plane, or normal, along the sketch plane's normal. Matching ignores case."
 );
 keyword_param!(
+    /// `solid.rib`'s and `solid.web`'s `thickness_side`.
+    RibThicknessSideParam,
+    "thickness side",
+    &["center", "centre", "centered", "centred", "side1", "side_1", "one_side", "side2", "side_2", "other_side"],
+    "center, side1 or side2",
+    "Which side of the sketch curve (with direction: normal) or sketch plane (with direction: in_plane) the wall places its thickness on: center (the default; centre, centered, centred), side1 (side_1, one_side: whole thickness on side 1), or side2 (side_2, other_side: whole thickness on side 2). Matching ignores case."
+);
+keyword_param!(
     /// `solid.coil`'s `section`.
     CoilSectionParam,
     "section",

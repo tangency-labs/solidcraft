@@ -9504,6 +9504,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
             extend: false,
             whole_curves: true,
             symmetric: false,
+            thickness_side: crate::RibThicknessSide::Center,
         },
         Some("Rib"),
     )
@@ -9559,6 +9560,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 extend: false,
                 whole_curves: false,
                 symmetric: false,
+                thickness_side: crate::RibThicknessSide::Center,
             },
             Some("RibLegacy"),
         )
@@ -9591,6 +9593,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 extend: false,
                 whole_curves: true,
                 symmetric: false,
+                thickness_side: crate::RibThicknessSide::Center,
             },
             Some("Web"),
         )
@@ -9620,6 +9623,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 extend: false,
                 whole_curves: true,
                 symmetric: false,
+                thickness_side: crate::RibThicknessSide::Center,
             },
             Some("ShallowRib"),
         )

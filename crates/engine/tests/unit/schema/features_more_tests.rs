@@ -102,6 +102,7 @@ fn schemas_and_the_key_check_agree() {
             "sketch",
             "symmetric",
             "thickness",
+            "thickness_side",
             "touching",
             "whole_curves",
         ],
@@ -354,6 +355,7 @@ fn strict_keeps_todays_errors() {
             ("solid.rib", with(&rib(), "thickness", json!("nope"))),
             ("solid.rib", with(&rib(), "depth", json!("2 deg"))),
             ("solid.rib", with(&rib(), "direction", json!("sideways"))),
+            ("solid.rib", with(&rib(), "thickness_side", json!("sideways"))),
             ("solid.web", with(&rib(), "direction", json!("SIDEWAYS"))),
         ],
     );
