@@ -970,12 +970,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             ctx.request_repaint();
         }
         if change_plane_confirmed(&ctx, owner, plane_clicked) {
-            app.redefine_after_finish = Some(owner);
-            app.finish_sketch();
-            // A refused finish (for example an incomplete spline) leaves the editor open.
-            if !app.deferred.as_ref().is_some_and(|job| job.command.0 == "sketch.finish") {
-                app.redefine_after_finish = None;
-            }
+            app.leave_sketch("sketch.finish", Some(owner));
             return;
         }
     }

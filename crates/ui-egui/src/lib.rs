@@ -992,9 +992,10 @@ pub struct SolveApp {
     pub(crate) sketch_notices: sketch_notice::State,
     pub(crate) prepared_edit_starts: std::collections::BTreeMap<u64, String>,
     pub(crate) sketch_finish_processing: bool,
-    /// Session and sketch whose plane field is hovered, or awaiting a successful Finish.
+    /// Session and sketch whose plane field is hovered.
     pub(crate) hovered_sketch_plane: Option<(u64, u64)>,
-    redefine_after_finish: Option<(u64, u64)>,
+    /// Operation serial, session and sketch for a pending Finish from the plane field.
+    redefine_after_finish: Option<(u64, u64, u64)>,
     pub(crate) sketch_refreshes: std::collections::BTreeMap<u64, sketch_view::ModelRefresh>,
     pub(crate) stopped_sketch_refreshes: std::collections::BTreeSet<u64>,
     pub(crate) sketch_edit_sequences: std::collections::BTreeMap<u64, u64>,
@@ -4788,16 +4789,16 @@ impl SolveApp {
     /// The camera goes where the "When a sketch ends" preference says (#7038); by default it
     /// stays where it is, however the sketch is left.
     pub fn finish_sketch(&mut self) {
-        self.leave_sketch("sketch.finish");
+        self.leave_sketch("sketch.finish", None);
     }
 
     /// Cancel Sketch (#3838): leave the sketch without its changes. When the command refuses (the
     /// undo history no longer leads back to where the sketch was opened), the sketch stays open.
     pub fn cancel_sketch(&mut self) {
-        self.leave_sketch("sketch.cancel");
+        self.leave_sketch("sketch.cancel", None);
     }
 
-    fn leave_sketch(&mut self, command: &str) {
+    fn leave_sketch(&mut self, command: &str, redefine: Option<(u64, u64)>) {
         // Finish Sketch adds a spline that is still being placed, as a right-click does (#7958);
         // a spline the command refuses keeps the sketch open with its points. Cancel Sketch
         // leaves without what was not finished.
@@ -4805,12 +4806,32 @@ impl SolveApp {
             return;
         }
         self.prepare_sketch_exit();
-        if self.session.sketch_restore_marker().is_some() {
+        let serial = operations::serial();
+        let result = if self.session.sketch_restore_marker().is_some() {
             // Finishing now restores the marker in the engine: evaluate the complete
             // command ahead so rebuilding later features stays off the window thread.
-            let _ = self.run_heavy(command, json!({}));
+            self.run_heavy_as(command, json!({}), serial)
         } else {
-            let _ = self.run(command, json!({}));
+            self.run(command, json!({}))
+        };
+        if let Some((uid, sketch)) = redefine {
+            self.redefine_after_finish = Some((serial, uid, sketch));
+            if !self.heavy_waiting(serial) {
+                self.finish_plane_change(serial, &result);
+            }
+        }
+    }
+
+    /// A Finish may run now, wait behind a dimension edit, or compute again.
+    /// Only the operation confirmed in the palette can open the plane picker.
+    fn finish_plane_change(&mut self, serial: u64, result: &Result<Value, String>) {
+        if let Some((_, uid, sketch)) = self.redefine_after_finish.take_if(|(pending, _, _)| *pending == serial)
+            && uid == self.session.uid
+            && let Ok(out) = result
+            && out.get("sketch").and_then(Value::as_u64) == Some(sketch)
+            && self.session.doc.feature(sketch).is_some()
+        {
+            browser::redefine_sketch(self, sketch);
         }
     }
 
@@ -4836,14 +4857,6 @@ impl SolveApp {
             });
         }
         self.sketch_closed_in(open, None);
-        if let Some((uid, sketch)) = self.redefine_after_finish.take()
-            && finished
-            && uid == self.session.uid
-            && open == Some(sketch)
-            && self.session.doc.feature(sketch).is_some()
-        {
-            browser::redefine_sketch(self, sketch);
-        }
     }
 
     fn sketch_closed_in(&mut self, open: Option<u64>, owner: Option<u64>) {
