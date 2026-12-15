@@ -1914,6 +1914,7 @@ fn build_link_one_id_at_a_time(sk: &mut Sketch, id: &str, lay: &Layout) -> Resul
         });
         let curve_index = sk.curves.len().saturating_sub(1);
         if matches!(sk.curves.get(curve_index).map(|curve| &curve.kind), Some(CurveKind::Spline { control: false, .. })) {
+            // Match production: push_link_curve creates fit-spline derivative rows before later lone points.
             sk.add_spline_derivative_rows_in_place(curve_index, None)?;
             if let Some(CurveKind::Spline { handles, .. }) = sk.curves.get(curve_index).map(|curve| &curve.kind) {
                 for handle in handles.iter().flatten() {
