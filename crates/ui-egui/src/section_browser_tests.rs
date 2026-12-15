@@ -1330,3 +1330,24 @@ fn the_x_ring_sets_x_angle() {
     h.frames(2);
     assert_eq!(section_angles(&h).0, "30 deg");
 }
+
+#[test]
+fn floating_section_eye_restores_only_the_visible_planes_and_close_dismisses_it() {
+    let mut h = box_in_view();
+    corner(&mut h);
+    click(&mut h, "eye:Section 1");
+    let cut = only_cut(&h);
+    let eye = "viewport_status:Section:inspect.section:icon";
+    click(&mut h, eye);
+    assert!(h.app.session.section.is_empty());
+    assert_eq!(h.app.session.section_folder, Some(vec![2]));
+    click(&mut h, eye);
+    assert_eq!(only_cut(&h), cut);
+    assert_eq!(ids(&h.app.session.section_hidden), [1]);
+    click(&mut h, eye);
+    click(&mut h, "viewport_status:Section:inspect.section:close");
+    assert!(crate::scenario::handle_at(eye).is_none());
+    assert_eq!(h.app.session.section_folder, Some(vec![2]));
+    click(&mut h, "eye:Analysis");
+    assert_eq!(only_cut(&h), cut);
+}
