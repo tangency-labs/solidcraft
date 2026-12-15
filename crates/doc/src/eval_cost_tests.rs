@@ -6488,6 +6488,28 @@ fn multi_target_join_and_separate_touching_preserve_exact_results() {
     assert!((volume(&model, "B") - expected_bc).abs() < 1e-6, "{} vs {expected_bc}", volume(&model, "B"));
 }
 
+#[test]
+fn multi_target_join_keeps_a_target_when_contact_is_undecided() {
+    let size = Vec3::new(2.0, 3.0, 6.0);
+    let target = kernel::box_solid(Vec3::ZERO, size).unwrap();
+    let distant = kernel::box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0) + size).unwrap();
+    // The box diagonal is 7 mm. The gap equals the 0.0014 mm contact reach to rounding.
+    let corner = Vec3::new(2.0014, 0.0, 0.0);
+    let tool = kernel::box_solid(corner, corner + size).unwrap();
+    let contact = target.meets(&tool).unwrap_err();
+    assert!(contact.to_string().contains("is undecided"), "{contact}");
+
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Distant".into(), distant, 1));
+    state.bodies.push(ModelBody::new("Target".into(), target, 2));
+    let joined = super::join(&mut state, vec![crate::lineage::Traced::unnamed(tool)], &[0, 1]).unwrap();
+    assert_eq!(joined.names, ["Target"]);
+    let body = &state.body("Target").unwrap().body;
+    assert_eq!((body.lumps().unwrap().len(), body.face_count(), body.edge_count()), (2, 12, 24));
+    assert!((kernel::measure(body).unwrap().volume - 72.0).abs() < 1e-9);
+    assert_eq!(state.body("Distant").unwrap().body.face_count(), 6);
+}
+
 /// A tool that touches only a newly joined bridge must meet the remade target. This checks
 /// that the join discards the old target's bounds when the bridge joins two live targets.
 #[test]
