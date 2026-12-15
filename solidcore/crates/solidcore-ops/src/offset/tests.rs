@@ -17140,6 +17140,125 @@ mod tube_pinch {
         assert_pinched(&x, want, rho, d, 1, &[]);
     }
 
+    /// The closed profile at height `z`: straight lines between `pts`, and an arc of radius
+    /// `r` about `(cx, cy)` from angle `a0` to `a1` (radians, counter-clockwise) wherever the
+    /// entry is an arc.
+    enum Piece {
+        To(f64, f64),
+        Arc(f64, f64, f64, f64, f64),
+    }
+
+    #[allow(clippy::disallowed_methods)] // the test profile's arc ends, not ops geometry
+    fn prism(z: f64, height: f64, start: (f64, f64), pieces: &[Piece]) -> Body {
+        use crate::sweep::Curve as C;
+        let mut at = start;
+        let mut curves = Vec::new();
+        for p in pieces {
+            match *p {
+                Piece::To(x, y) => {
+                    curves.push(C::Line {
+                        start: [at.0, at.1, z],
+                        end: [x, y, z],
+                    });
+                    at = (x, y);
+                }
+                Piece::Arc(cx, cy, r, a0, a1) => {
+                    curves.push(C::Arc {
+                        center: [cx, cy, z],
+                        axis: [0.0, 0.0, 1.0],
+                        reference: [1.0, 0.0, 0.0],
+                        radius: r,
+                        start: a0,
+                        end: a1,
+                    });
+                    at = (cx + r * det::cos(a1), cy + r * det::sin(a1));
+                }
+            }
+        }
+        crate::sweep::extrude(
+            &curves,
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            crate::sweep::DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    }
+
+    /// The rectangle `[x0, x1] x [y0, y1]` with its corners rounded to `r`, as a prism.
+    fn rounded_rect(x0: f64, x1: f64, y0: f64, y1: f64, r: f64, z: f64, h: f64) -> Body {
+        let q = PI / 2.0;
+        prism(
+            z,
+            h,
+            (x0 + r, y0),
+            &[
+                Piece::To(x1 - r, y0),
+                Piece::Arc(x1 - r, y0 + r, r, -q, 0.0),
+                Piece::To(x1, y1 - r),
+                Piece::Arc(x1 - r, y1 - r, r, 0.0, q),
+                Piece::To(x0 + r, y1),
+                Piece::Arc(x0 + r, y1 - r, r, q, 2.0 * q),
+                Piece::To(x0, y0 + r),
+                Piece::Arc(x0 + r, y0 + r, r, 2.0 * q, 3.0 * q),
+            ],
+        )
+    }
+
+    /// Checks `b` against `(v, a)`: a valid manifold solid with `faces` tori of radii `(rho, d)`.
+    fn assert_cornered(b: &Body, (v, a): (f64, f64), rho: f64, d: f64, faces: usize) {
+        assert_pinched(b, (v, a), rho, d, faces, &[]);
+    }
+
+    /// Round corners of a pocket, a window and an inside corner grown past their radius: over
+    /// each rim the opening's corner, square above the apex `sqrt(d^2 - rho^2)`, is rounded
+    /// below it by the torus over the corner's arc (the note's closed forms).
+    #[test]
+    fn round_corners_grown_past_their_radius_keep_their_torus_below_the_apex() {
+        all_fixes();
+        // a block 40 x 30 x 10, a pocket 20 x 14 with corners of radius 2, 6 deep, grown by 3
+        let block = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+        let x = crate::boolean::boolean(
+            block,
+            rounded_rect(10.0, 30.0, 8.0, 22.0, 2.0, 4.0, 7.0),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        offset_solid(&x, 3.0, true).unwrap_or_else(|e| panic!("pocket: {e}"));
+        assert_cornered(&x, (25008.108658735356, 5633.355635493959), 2.0, 3.0, 4);
+        // the window: a plate 40 x 30 x 4 with the same opening through it
+        let plate = make_box([0.0; 3], [40.0, 30.0, 4.0]).unwrap();
+        let x = crate::boolean::boolean(
+            plate,
+            rounded_rect(10.0, 30.0, 8.0, 22.0, 2.0, -1.0, 6.0),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        offset_solid(&x, 3.0, true).unwrap_or_else(|e| panic!("window: {e}"));
+        assert_cornered(&x, (14575.527268062979, 4580.5521262063522), 2.0, 3.0, 8);
+        // an L plate 8 thick, its inside corner rounded to 4, grown by 5
+        let q = PI / 2.0;
+        let x = prism(
+            0.0,
+            8.0,
+            (0.0, 0.0),
+            &[
+                Piece::To(0.0, 15.0),
+                Piece::To(5.0, 15.0),
+                Piece::To(5.0, 9.0),
+                Piece::Arc(9.0, 9.0, 4.0, 2.0 * q, 3.0 * q),
+                Piece::To(20.0, 5.0),
+                Piece::To(20.0, 0.0),
+                Piece::To(0.0, 0.0),
+            ],
+        );
+        offset_solid(&x, 5.0, true).unwrap_or_else(|e| panic!("L: {e}"));
+        assert_cornered(&x, (9324.099510940506, 2485.947167501042), 4.0, 5.0, 2);
+    }
+
     /// A plate with an elliptic hole (semi-axes 5 and 3) grown by 4: its rim is not a circle,
     /// outside this event, and its offset stays refused.
     #[test]
