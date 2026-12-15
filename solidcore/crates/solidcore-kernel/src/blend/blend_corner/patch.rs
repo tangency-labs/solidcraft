@@ -34,6 +34,7 @@ struct FootEquations {
     rv: f64,
     su: Vec3,
     sv: Vec3,
+    residual_3d: f64,
     coord_scale: f64,
 }
 
@@ -66,6 +67,7 @@ impl FootEquations {
             rv: sv.dot(r),
             su,
             sv,
+            residual_3d: r.length(),
             coord_scale: point.max_dimension().max(s_pt.max_dimension()),
         })
     }
@@ -167,11 +169,16 @@ pub fn foot_on_surface(
         }
         // On a small surface far from the origin, 3D evaluation rounding (~eps * coord_scale)
         // maps to a parameter step (~eps * coord_scale / min(|Su|, |Sv|)) larger than 4 * EFF_ZERO.
-        // Once the linearized 3D tangential step is within that rounding floor and stops
-        // shrinking quadratically, return the current iterate instead of oscillating for 40 steps.
+        // Require the 3D residual itself (`|point - S(uv)|`) to lie within that rounding floor:
+        // by the triangle inequality, any true nearest point `p*` satisfies
+        // `|S(uv) - p*| <= |S(uv) - point| + |point - p*| <= 2 * residual_3d <= 2 * floor_3d`,
+        // bounding the distance to the foot directly and preventing early exit on off-surface
+        // queries (such as near a cylinder's axis) where Gauss-Newton steps are small far from
+        // the foot.
         let step_3d = (equations.su * du + equations.sv * dv).length();
         let floor_3d = 64.0 * f64::EPSILON * equations.coord_scale;
         if next == free
+            && equations.residual_3d <= floor_3d
             && step_3d <= floor_3d
             && prev_step_3d.is_some_and(|prev| step_3d >= 0.5 * prev)
         {
@@ -418,6 +425,52 @@ mod tests {
                 (got - exact).length() < 1e-9,
                 "at ({u}, {v}): got {foot:?}, 3D err {}",
                 (got - exact).length()
+            );
+        }
+    }
+
+    /// A query near a translated cylinder's axis (`d = 1e-9` from the axis, far off the
+    /// surface at `|r| = r = 0.051`) has Gauss-Newton steps smaller than the 3D rounding
+    /// floor even far from the true foot. `foot_on_surface` must never return the stalled
+    /// off-foot iterate: it must either reach the nearest point or return `None`.
+    #[test]
+    fn a_query_near_a_cylinders_axis_far_from_the_origin_does_not_stop_early() {
+        let k = Kernel::default();
+        let o = Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let r = 0.051;
+        let len = 0.5;
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let arc = [(r, 0.0, 1.0), (r, r, w), (0.0, r, 1.0)];
+        let rows: Vec<Vec<CPoint>> = [0.0, len]
+            .into_iter()
+            .map(|dx| {
+                arc.iter()
+                    .map(|&(dy, dz, wt)| {
+                        CPoint::new((o.x + dx) * wt, (o.y + dy) * wt, (o.z + dz) * wt, wt)
+                    })
+                    .collect()
+            })
+            .collect();
+        let net = NlSurface::new(
+            rows,
+            1,
+            2,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        // Query 1e-9 from the axis toward theta = 0 (v = 0); true nearest point is at (0.5, 0.0).
+        let query = Point3::new(o.x + 0.5 * len, o.y + 1e-9, o.z);
+        let true_foot = surface.evaluate_point(&k, Point2::new(0.5, 0.0)).unwrap();
+        // Start roughly 0.6 rad from the true foot along the circular arc.
+        let guess = Point2::new(0.5, 0.4);
+        if let Some(foot) = foot_on_surface(&k, &surface, query, guess).unwrap() {
+            let got = surface.evaluate_point(&k, foot).unwrap();
+            assert!(
+                (got - true_foot).length() < 1e-6,
+                "returned stalled iterate {foot:?}, {} mm from true foot",
+                (got - true_foot).length()
             );
         }
     }
