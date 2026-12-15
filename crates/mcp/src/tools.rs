@@ -87,8 +87,18 @@ fn default_word(step_mode: bool) -> &'static str {
 /// and call pair, which reach every command, and the session tools an agent uses on most calls,
 /// `screenshot` among them: an agent asked for a picture of the design must see this server's own
 /// tool, or it reaches for another server's. The others still answer when called by name, and `--all-tools` lists them.
-pub const CORE_TOOLS: &[&str] =
-    &["find_commands", "call_command", "batch", "inspect_design", "measure", "body_topology", "screenshot", "pending", "skill_reference"];
+pub const CORE_TOOLS: &[&str] = &[
+    "find_commands",
+    "call_command",
+    "batch",
+    "run_script",
+    "inspect_design",
+    "measure",
+    "body_topology",
+    "screenshot",
+    "pending",
+    "skill_reference",
+];
 
 /// External-client tools for driving the desktop app's built-in per-tab Assistant.
 /// Unlike CAD commands, these are not in the engine command registry (so `find_commands`
@@ -267,6 +277,23 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "expect": expect_schema(),
                 }),
                 &[],
+            ),
+            Effect::Files,
+        ),
+        tool(
+            "run_script",
+            "Run a TypeScript script",
+            crate::code_mode::RUN_SCRIPT_DESCRIPTION,
+            object(
+                json!({
+                    "source": string("The TypeScript program"),
+                    "dry_run": {"type": "boolean", "description": "Measure every step, then put the design back; no files written (default false)"},
+                    "rollback": {"type": "boolean", "description": "Go back to the start when the script fails (default true)"},
+                    "deltas": {"type": "boolean", "description": "A delta per step (default true)"},
+                    "allow_invalid": {"type": "boolean", "description": "Carry on past a step that leaves the design invalid (default false)"},
+                    "report": {"type": "boolean", "description": "Add batch's `report` of what changed (default false)"},
+                }),
+                &["source"],
             ),
             Effect::Files,
         ),
@@ -835,6 +862,7 @@ pub(crate) fn is_document_targeted_tool(name: &str) -> bool {
         "call_command"
             | "execute"
             | "batch"
+            | "run_script"
             | "inspect_design"
             | "measure"
             | "body_topology"
@@ -1226,7 +1254,7 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
                 opts,
             );
         }
-        let target = if name == "batch" { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
+        let target = if matches!(name, "batch" | "run_script") { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
         let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone() };
         return with_lost_projection_hint(call_tool_inner(&mut scoped, name, args, a, opts, ctx));
     }
@@ -1262,6 +1290,7 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
         "screenshot" => return screenshot(b, a),
         "compare_picture" => return compare_picture(b, a, opts),
         "batch" => return batch(b, a, opts, ctx),
+        "run_script" => return crate::code_mode::run_script(b, a, opts, ctx),
         "check_parameters" => return check_parameters(b, a, opts),
         "execute" => return execute(b, a, opts, ctx),
         "find_commands" => crate::find::find_commands(&solidcraft_engine::command_specs(), a),
@@ -1345,7 +1374,7 @@ fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx:
 /// (`expect`): the numbers an agent computes before building, compared by the server instead
 /// of by hand after a separate `measure` call. Volume and body count hold whatever kernel
 /// builds the design.
-struct Expect {
+pub(crate) struct Expect {
     volume_mm3: Option<f64>,
     tol: f64,
     bodies: Option<u64>,
@@ -1355,7 +1384,7 @@ struct Expect {
 impl Expect {
     /// The tool's `expect` argument: `None` when it was not given. A malformed one is refused
     /// before the call runs, so a typo never builds a design that then goes unchecked.
-    fn parse(a: &Map<String, Value>) -> Result<Option<Expect>, String> {
+    pub(crate) fn parse(a: &Map<String, Value>) -> Result<Option<Expect>, String> {
         let Some(v) = a.get("expect").filter(|v| !v.is_null()) else { return Ok(None) };
         let Some(o) = v.as_object() else { return Err("expect: must be an object {volume_mm3?, tol?, bodies?, bbox?}".into()) };
         if let Some(k) = o.keys().find(|k| !["volume_mm3", "tol", "bodies", "bbox"].contains(&k.as_str())) {
@@ -1509,7 +1538,7 @@ fn xyz_text(c: [f64; 3]) -> String {
     format!("[{}, {}, {}]", num(c[0]), num(c[1]), num(c[2]))
 }
 
-fn evaluate_expect(b: &mut dyn Backend, expect: &Expect) -> Value {
+pub(crate) fn evaluate_expect(b: &mut dyn Backend, expect: &Expect) -> Value {
     match expect.check(b) {
         Ok(e) => e,
         Err(e) => json!({"ok": false, "expected": expect.expected(), "mismatch": [format!("the design could not be measured: {e}")]}),
@@ -1546,7 +1575,7 @@ fn with_expectation(b: &mut dyn Backend, reply: Value, expect: Option<Expect>, o
     attach_expectation(reply, expectation, false, opts)
 }
 
-fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
+pub(crate) fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
     b.call("engine.execute", json!({"command": command, "params": params})).map_err(|error| command_error(command, error))
 }
 
@@ -2259,6 +2288,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         "body_topology" => Err("`body_topology` is a tool, not a command: in a batch use model.edges {body} and model.faces {body}".into()),
         "screenshot" => Err("`screenshot` is a tool, not a command: call it after the batch".into()),
         "batch" => Err("batches don't nest: put the steps in this batch".into()),
+        "run_script" => Err("`run_script` is a tool, not a command: call it on its own".into()),
         "check_parameters" => Err("`check_parameters` is a tool, not a command: call it on its own (it puts the design back itself)".into()),
         "pending" => Err("`pending` is a tool, not a command: call it on its own".into()),
         "running" => Err("`running` is a tool, not a command: call it on its own".into()),
@@ -2340,6 +2370,7 @@ const TOOL_STEPS: &[&str] = &[
     "preferences",
     "quit_app",
     "redo",
+    "run_script",
     "running",
     "save",
     "screenshot",
@@ -2598,7 +2629,7 @@ fn undo_depth(b: &mut dyn Backend) -> Option<u64> {
 }
 
 /// How a failed batch goes back to where it started.
-enum Undo {
+pub(crate) enum Undo {
     /// An engine checkpoint: the design, active sketch and undo history exactly as they were.
     Checkpoint(u64),
     /// An app without checkpoints: undo as many steps as the batch added (wrong once the undo
@@ -2608,7 +2639,7 @@ enum Undo {
 }
 
 impl Undo {
-    fn begin(b: &mut dyn Backend) -> Undo {
+    pub(crate) fn begin(b: &mut dyn Backend) -> Undo {
         match exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) {
             Some(id) => Undo::Checkpoint(id),
             None => undo_depth(b).map_or(Undo::None, Undo::Depth),
@@ -2618,7 +2649,7 @@ impl Undo {
     /// Go back: whether the design really is back where the batch started, and the number of
     /// steps undone. A failed rollback says so rather than reporting the flag the caller asked
     /// for (#3242).
-    fn rollback(self, b: &mut dyn Backend, steps: usize) -> (bool, u64) {
+    pub(crate) fn rollback(self, b: &mut dyn Backend, steps: usize) -> (bool, u64) {
         match self {
             Undo::Checkpoint(id) => match exec(b, "edit.restore_checkpoint", json!({"checkpoint": id})) {
                 Ok(_) => (true, steps as u64),
@@ -2641,7 +2672,7 @@ impl Undo {
     }
 
     /// The batch went through: forget the checkpoint.
-    fn finish(self, b: &mut dyn Backend) {
+    pub(crate) fn finish(self, b: &mut dyn Backend) {
         if let Undo::Checkpoint(id) = self {
             let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
         }
@@ -3406,7 +3437,7 @@ fn batch_run(
 
 /// Before a step that gets a delta: make sure the design as it is now has been read (the step
 /// before usually read it already). Returns the milliseconds that took.
-fn step_before(b: &mut dyn Backend, last: &mut Option<crate::step_delta::Snapshot>) -> f64 {
+pub(crate) fn step_before(b: &mut dyn Backend, last: &mut Option<crate::step_delta::Snapshot>) -> f64 {
     let clock = timing::Clock::start();
     if last.is_none() {
         *last = Some(crate::step_delta::Snapshot::take(b));
@@ -3416,7 +3447,13 @@ fn step_before(b: &mut dyn Backend, last: &mut Option<crate::step_delta::Snapsho
 
 /// After a step that went through: its delta against `last`, which becomes the design as it is
 /// now; and the milliseconds the delta took, `ms_before` included.
-fn step_after(b: &mut dyn Backend, last: &mut Option<crate::step_delta::Snapshot>, command: &str, reply: &Value, ms_before: f64) -> (Value, f64) {
+pub(crate) fn step_after(
+    b: &mut dyn Backend,
+    last: &mut Option<crate::step_delta::Snapshot>,
+    command: &str,
+    reply: &Value,
+    ms_before: f64,
+) -> (Value, f64) {
     let clock = timing::Clock::start();
     let after = crate::step_delta::Snapshot::take(b);
     let d = last.as_ref().map_or(Value::Null, |before| crate::step_delta::between(command, before, &after, reply));

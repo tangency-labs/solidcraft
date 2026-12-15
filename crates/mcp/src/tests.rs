@@ -8370,7 +8370,9 @@ fn core_listing_is_short_and_reaches_every_tool() {
     assert_eq!(names, crate::CORE_TOOLS, "in the order the full list has them");
     let all = tool_definitions();
     let size = |t: &[Value]| serde_json::to_string(t).unwrap().len();
-    assert!(size(tools) * 3 < size(&all), "core {} bytes, all {}", size(tools), size(&all));
+    // Under 40 % of the full listing. It was a third until `run_script` (RFC #32260), the code-mode
+    // entry point an MCP-only agent must see in the default listing, added about 2 KB to both.
+    assert!(size(tools) * 5 < size(&all) * 2, "core {} bytes, all {}", size(tools), size(&all));
     for name in crate::CORE_TOOLS {
         assert!(all.iter().any(|t| t["name"] == *name), "`{name}` is in the full listing too");
     }
@@ -10067,4 +10069,121 @@ fn serve_stdio_exits_and_disconnects_when_stdout_closes_with_stdin_open() {
     assert!(sub_dropped.load(Ordering::SeqCst), "control.subscribe guard must be dropped");
     assert!(disconnected.load(Ordering::SeqCst), "backend control connection must be disconnected");
     drop(stdin_w);
+}
+
+/// `run_script` (TypeScript code mode, RFC #32260): one script builds the plate with its own loop,
+/// each step that changes geometry is listed with its script line and delta, a step's expectation
+/// is checked after it, and the design keeps what the script built.
+#[test]
+fn run_script_builds_with_checked_steps_and_keeps_the_design() {
+    let mut s = Server::new(Box::new(Headless::default()));
+    let listed: Vec<String> = tool_definitions().iter().filter_map(|t| t["name"].as_str().map(str::to_owned)).collect();
+    assert!(listed.contains(&"run_script".to_string()));
+    let source = "const t: number = 8;\n\
+        solid.box({ length: 100, width: 60, height: t, corner: [0, 0, 0] }, { expect: { bodies: 1, volume_mm3: 100 * 60 * t } });\n\
+        for (const [x, y] of [[10, 10], [90, 10], [10, 50], [90, 50]]) {\n\
+        \x20 solid.hole({ position: [x, y, t], diameter: 6 });\n\
+        }\n\
+        expect({ bodies: 1, volume_mm3: 100 * 60 * t - 4 * Math.PI * 9 * t });\n\
+        console.log('holes', inspect.holes({}).holes.length);\n\
+        inspect.holes({}).holes.map((h: any) => h.center[0]).sort((a: number, b: number) => a - b)";
+    let r = tool(&mut s, "run_script", json!({"source": source}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["value"], json!([10, 10, 90, 90]), "{r}");
+    assert_eq!(r["output"], "holes 4", "{r}");
+    let steps = r["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 5, "{r}");
+    assert_eq!(steps[0]["line"], 2, "{r}");
+    assert_eq!(steps[0]["command"], "solid.box", "{r}");
+    assert_eq!(steps[0]["expectation"]["ok"], true, "{r}");
+    assert_eq!(steps[0]["delta"]["added"], json!(["Body1"]), "{r}");
+    assert!(steps[1..].iter().all(|s| s["line"] == 4 && s["command"] == "solid.hole" && s["delta"]["valid"] == true), "{r}");
+    assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(5), Some(2)), "{r}");
+    assert!(r.get("rolled_back").is_none(), "{r}");
+    let m = tool(&mut s, "measure", json!({}));
+    assert!(rel(m["total"]["volume_mm3"].as_f64().unwrap(), 100.0 * 60.0 * 8.0 - 4.0 * PI * 9.0 * 8.0) < 1e-9, "{m}");
+}
+
+fn failed_script(s: &mut Server, args: Value) -> Value {
+    let r = raw_tool(s, "run_script", args);
+    assert_eq!(r["result"]["isError"], json!(true), "{r}");
+    serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+/// The run stops at the first wrong step, and no `catch` gets past it: an expectation that does not
+/// hold names the step, its line and the measured against the expected numbers, and the design goes
+/// back to where it was before the script.
+#[test]
+fn run_script_stops_at_the_first_wrong_step_and_rolls_back() {
+    let mut s = Server::new(Box::new(Headless::default()));
+    let r = failed_script(
+        &mut s,
+        json!({"source": "try {\n  solid.box({ length: 10, width: 10, height: 10 }, { expect: { volume_mm3: 2000 } });\n} catch (e) {}\nsolid.box({ length: 5, width: 5, height: 5, corner: [50, 0, 0] });"}),
+    );
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"]["type"], "refused", "{r}");
+    assert_eq!(r["error"]["kind"], "expectation", "{r}");
+    assert_eq!(r["error"]["line"], 2, "{r}");
+    assert!(r["error"]["source_line"].as_str().is_some_and(|l| l.contains("expect: { volume_mm3: 2000 }")), "{r}");
+    assert_eq!(r["failed_step"]["step"], 1, "{r}");
+    assert_eq!(r["failed_step"]["command"], "solid.box", "{r}");
+    assert!(r["failed_step"]["expectation"]["mismatch"][0].as_str().is_some_and(|m| m.contains("measured 1000")), "{r}");
+    assert_eq!(r["rolled_back"], true, "{r}");
+    assert_eq!(r["steps"].as_array().map(Vec::len), Some(1), "only the step that ran: {r}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0);
+
+    // An uncaught command error: the command, the line, its own message; nothing stays.
+    let r = failed_script(
+        &mut s,
+        json!({"source": "solid.box({ length: 10, width: 10, height: 10 });\n\nsolid.hole({ position: [5, 5, 10], diameter: '2 kg' });"}),
+    );
+    assert_eq!(r["error"]["type"], "command", "{r}");
+    assert_eq!(r["error"]["command"], "solid.hole", "{r}");
+    assert_eq!(r["error"]["line"], 3, "{r}");
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("mass")), "{r}");
+    assert_eq!(r["rolled_back"], true, "{r}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0);
+
+    // A step that leaves a feature failing stops the run there, unless allowed.
+    let breaking = "parameters.change({ name: 'depth', expression: '10 mm' });\n\
+        solid.box({ length: 40, width: 30, height: 10, corner: [0, 0, 0] });\n\
+        solid.hole({ position: [10, 10, 10], diameter: 5, depth: 'depth' });\n\
+        parameters.change({ name: 'depth', expression: '0 mm' });\n\
+        'not reached'";
+    let r = failed_script(&mut s, json!({"source": breaking}));
+    assert_eq!(r["error"]["kind"], "invalid_step", "{r}");
+    assert_eq!(r["failed_step"]["line"], 4, "{r}");
+    assert_eq!(r["failed_step"]["why"], "invalid", "{r}");
+    let r = tool(&mut s, "run_script", json!({"source": breaking, "allow_invalid": true, "rollback": false}));
+    assert_eq!(r["value"], "not reached", "{r}");
+    assert_eq!(r["steps"][3]["delta"]["valid"], false, "{r}");
+}
+
+/// `dry_run` measures every step and then puts the design back, and never writes a file: a command
+/// that reaches files is refused before it runs.
+#[test]
+fn run_script_dry_run_returns_the_deltas_and_changes_nothing() {
+    let mut s = Server::new(Box::new(Headless::default()));
+    let r = tool(
+        &mut s,
+        "run_script",
+        json!({"dry_run": true, "source": "solid.box({ length: 10, width: 20, height: 30 });\ninspect.measure({}).total.volume_mm3"}),
+    );
+    assert_eq!(r["value"], 6000, "{r}");
+    assert_eq!(r["dry_run"], true, "{r}");
+    assert_eq!(r["rolled_back"], true, "{r}");
+    assert!(rel(r["steps"][0]["delta"]["total"]["volume_mm3"].as_f64().unwrap(), 6000.0) < 1e-9, "{r}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0);
+    let dir = std::env::temp_dir().join(format!("run-script-dry-{}", std::process::id()));
+    let path = dir.join("never.scprt");
+    let source = format!("solid.box({{ length: 1, width: 1, height: 1 }});\nfile.save({{ path: {} }});", json!(path.to_string_lossy()));
+    let r = failed_script(&mut s, json!({"dry_run": true, "source": source}));
+    assert_eq!(r["error"]["command"], "file.save", "{r}");
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("dry run")), "{r}");
+    assert!(!path.exists());
+    // Bad arguments are refused before anything runs.
+    for args in [json!({"source": "1", "dry_run": "maybe"}), json!({"code": "1"})] {
+        let r = raw_tool(&mut s, "run_script", args);
+        assert!(r.get("error").is_some() || r["result"]["isError"] == json!(true), "{r}");
+    }
 }

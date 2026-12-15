@@ -7404,6 +7404,7 @@ name = "solidcraft-mcp"
 version = "0.66.0"
 dependencies = [
  "cad-geom",
+ "craft-script",
  "image",
  "serde_json",
  "solidcraft-control",
