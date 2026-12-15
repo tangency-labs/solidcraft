@@ -8,6 +8,7 @@
 use super::*;
 use crate::doc::forms::{editable_control, frozen_closure};
 use solidcraft_feature_forms::{hierarchy::Hierarchy, symmetry::Symmetry};
+use solidcraft_kernel::form_maths::stations_agree;
 use std::borrow::Cow;
 
 /// How far, in mm, an edit may move a frozen control.
@@ -75,7 +76,7 @@ impl Form {
             let next = renumbered.map_or(Some(id), |map| map.get(&id).copied()).filter(|&n| n < cage.points.len() && editable_control(hierarchy, n));
             match next {
                 None => removed.push(id),
-                Some(n) if before.points.get(id).zip(after.points.get(n)).is_none_or(|(a, b)| a.dist(*b) > MOVED) => moved.push(id),
+                Some(n) if before.points.get(id).zip(after.points.get(n)).is_none_or(|(a, b)| !stations_agree(*a, *b, MOVED)) => moved.push(id),
                 Some(_) => {}
             }
         }
@@ -93,7 +94,7 @@ impl Form {
             for ((cage, hierarchy, map), set) in parts.iter().zip(&mut kept) {
                 let Some(n) = map.get(&id).copied().filter(|&n| n < cage.points.len() && editable_control(*hierarchy, n)) else { continue };
                 landed = true;
-                if self.cage.points.get(id).zip(cage.points.get(n)).is_none_or(|(a, b)| a.dist(*b) > MOVED) {
+                if self.cage.points.get(id).zip(cage.points.get(n)).is_none_or(|(a, b)| !stations_agree(*a, *b, MOVED)) {
                     moved.push(id);
                 }
                 set.insert(n);

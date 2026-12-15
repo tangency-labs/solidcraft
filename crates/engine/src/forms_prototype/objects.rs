@@ -50,7 +50,7 @@ impl Form {
             return Err(error("finish staged Forms before adopting a pipe source"));
         }
         // A pipe on another path replaces the Form; regenerating one keeps its frozen points or is refused.
-        let check = self.pipe.as_ref().zip(definition.pipe.as_ref()).is_some_and(|(a, b)| a.source == b.source);
+        let check = self.pipe.as_ref().zip(definition.pipe.as_ref()).is_some_and(|(a, b)| a.source.same(&b.source));
         // Freeze stops a pipe from following its path, also one regenerated in place.
         if check
             && !self.frozen.is_empty()
@@ -65,7 +65,7 @@ impl Form {
             return Err(error("finish the staged Forms before creating a Form Surface"));
         }
         // Reattaching the support moves the points with it. A Surface on another face replaces the Form.
-        let same = self.profile.as_ref().zip(definition.profile.as_ref()).is_some_and(|(a, b)| a.source == b.source);
+        let same = self.profile.as_ref().zip(definition.profile.as_ref()).is_some_and(|(a, b)| a.source.same_face(&b.source));
         let check = same && self.repair.is_none();
         self.adopt_definition(definition, true, check)
     }

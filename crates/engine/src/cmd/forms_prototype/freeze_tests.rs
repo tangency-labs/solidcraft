@@ -26,6 +26,8 @@ fn grid() -> (Session, usize, [usize; 2]) {
     assert_eq!(row.len(), 2);
     (s, middle, [row[0], row[1]])
 }
+/// Puts a saved pick 0.5 mm beside its face or edge, as when the support has moved since.
+const SHIFTED: crate::doc::Mat = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.5, 0.0, 0.0, 1.0]];
 fn lifted(s: &Session, ids: &[usize], dz: f64) -> serde_json::Value {
     let points = &form(s).cage.points;
     json!(ids.iter().map(|&i| [points[i].x, points[i].y, points[i].z + dz]).collect::<Vec<_>>())
@@ -357,6 +359,16 @@ fn the_fixed_rim_of_a_form_surface_is_left_out() {
     );
     s.execute("form.prototype.freeze", &json!({"all":true})).unwrap();
     assert_eq!(frozen(&s), inside);
+    // Another guide count on the same face keeps the points or is refused, also where the face's pick is out of date.
+    for moved in [false, true] {
+        if moved {
+            s.forms_prototype.as_mut().unwrap().profile.as_mut().unwrap().source.transform_picks(&SHIFTED);
+        }
+        let source = form(&s).definition();
+        let error = message(s.execute("form.surface", &json!({"body":"Support","face":top,"segments":[3,3],"partition":false})));
+        assert!(error.contains("frozen points "), "{error}");
+        assert_eq!(form(&s).definition(), source);
+    }
 }
 
 #[test]
@@ -376,12 +388,34 @@ fn a_pipe_keeps_frozen_points_only_while_it_keeps_its_path() {
     let error = message(s.execute("form.pipe", &json!({"diameter":3,"regenerate":true})));
     assert!(error.starts_with("this edit would move frozen points "), "{error}");
     assert_eq!(form(&s).definition(), source);
+    // So it is where the pick of its edge is out of date.
+    s.forms_prototype.as_mut().unwrap().pipe.as_mut().unwrap().source.transform_picks(&SHIFTED);
+    let source = form(&s).definition();
+    let error = message(s.execute("form.pipe", &json!({"body":"Support","edges":[0],"diameter":3,"regenerate":true})));
+    assert!(error.starts_with("this edit would move frozen points "), "{error}");
+    assert_eq!(form(&s).definition(), source);
     // A pipe on another path is a new source and starts with no frozen points.
     s.execute("form.pipe", &json!({"body":"Support","edges":[1],"diameter":2,"regenerate":true})).unwrap();
     assert!(form(&s).frozen.is_empty());
     assert!(form(&s).pipe.as_ref().unwrap().follow_path);
     s.execute("form.prototype.undo", &json!({})).unwrap();
     assert_eq!(form(&s).definition(), source);
+}
+
+#[test]
+fn surface_extrusion_carries_the_frozen_points_it_renumbers() {
+    let (mut s, middle, _) = grid();
+    // Extruding the whole sheet drops its middle point, so the last point moves down one number and stays put.
+    let last = 8;
+    assert!(middle < last);
+    s.execute("form.prototype.freeze", &json!({"vertices":[last]})).unwrap();
+    let before = form(&s).cage.points[last];
+    for (height, checkpoint) in [(2.0, true), (3.0, false)] {
+        let drag = json!({"surface":true,"faces":[0,1,2,3],"displacement":[0,0,height],"checkpoint":checkpoint});
+        s.execute("form.prototype.extrude_drag", &drag).unwrap();
+        assert_eq!(frozen(&s), [last - 1]);
+        assert!(form(&s).cage.points[last - 1].dist(before) < 1e-9);
+    }
 }
 
 #[test]
