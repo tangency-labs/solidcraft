@@ -27,9 +27,10 @@
 //! `lower > tol`, the boundaries do not touch, and the bodies meet only if one encloses the
 //! other: a point of each boundary is classified in the other body, `Yes` when one is
 //! inside its material, `No` when both are outside. A classification on the other's boundary
-//! or not decided is no answer. Contact refinement continues until the bracket decides
-//! `tol`, checking cancellation throughout. The bounded distance-reporting query can return
-//! [`Verdict::Undecided`] when it reaches [`MAX_PAIRS`].
+//! or not decided is no answer, and neither is a bracket that still straddles `tol` when
+//! the pairs reach [`MAX_CONTACT_PAIRS`]: [`Verdict::Undecided`], with the bracket, which
+//! names the size that would decide. A distance within rounding of `tol` never decides, so
+//! the limit is what ends the search there.
 //!
 //! Deviations: none (no upstream counterpart). No recursion: the pairs wait on a heap.
 
@@ -64,6 +65,10 @@ const OP: &str = "query::contact::meets";
 
 /// The most piece pairs made for a distance-reporting answer.
 pub const MAX_PAIRS: usize = 1 << 16;
+
+/// The most piece pairs made for one contact answer: more than a distance gets, as faces
+/// close beside each other need finer pieces before the clearance is decided.
+pub const MAX_CONTACT_PAIRS: usize = 1 << 18;
 
 /// The times a witness is moved to the other surface's closest point and back.
 const PROJECTIONS: usize = 6;
@@ -451,8 +456,7 @@ fn closest_on(
 }
 
 /// The bracket between `a` and `b` (as [`Prepared`]), refined until `stop` says done or the
-/// optional distance-query budget is exhausted: `stop(lower, upper)`. Contact decisions
-/// keep refining, with cancellation checked on every iteration.
+/// pairs reach `limit`: `stop(lower, upper)`. Cancellation is checked on every iteration.
 fn bracket(
     k: &Kernel,
     a: &mut Brep,
@@ -460,7 +464,7 @@ fn bracket(
     b: &mut Brep,
     pb: &Prepared,
     seed: f64,
-    budget: Option<usize>,
+    limit: usize,
     stop: &dyn Fn(f64, f64) -> bool,
 ) -> Result<(f64, f64, Option<[Point3; 2]>, bool)> {
     let mut heap = BinaryHeap::new();
@@ -470,7 +474,7 @@ fn bracket(
         for (ib, fb) in pb.faces.iter().enumerate() {
             for x in &fa.pieces {
                 for y in &fb.pieces {
-                    if budget.is_some_and(|limit| made >= limit) {
+                    if made >= limit {
                         return Ok((0.0, f64::INFINITY, None, false));
                     }
                     if made.trailing_zeros() >= 8 {
@@ -537,7 +541,7 @@ fn bracket(
         if stop(lower, upper) {
             return Ok((lower, upper, witness, true));
         }
-        if budget.is_some_and(|limit| made >= limit) {
+        if made >= limit {
             return Ok((lower, upper, witness, false));
         }
         let (ia, x) = &pair.a;
@@ -735,11 +739,7 @@ pub fn meets_prepared(
     }
     let pb = Prepared::new(k, b, pa.origin)?;
     let stop = |lower: f64, upper: f64| upper <= tol || lower > tol;
-    // A distance-reporting work limit is not a contact certificate. In particular,
-    // nearly adjacent faces can exhaust it while their hulls still overlap. Continue
-    // subdividing those hulls until the requested clearance is decided; `bracket`
-    // checks cancellation while doing so, and neither changes `tol` nor uses a mesh.
-    let (lower, upper, witness, done) = bracket(k, a, pa, b, &pb, tol, None, &stop)?;
+    let (lower, upper, witness, done) = bracket(k, a, pa, b, &pb, tol, MAX_CONTACT_PAIRS, &stop)?;
     let verdict = if upper <= tol {
         Verdict::Yes
     } else if !done {
@@ -793,7 +793,7 @@ pub fn boundary_distance(k: &Kernel, a: &mut Brep, b: &mut Brep, width: f64) -> 
     let pb = Prepared::new(k, b, origin)?;
     let stop = |lower: f64, upper: f64| upper - lower <= width * upper.max(1.0);
     let (lower, upper, witness, done) =
-        bracket(k, a, &pa, b, &pb, f64::INFINITY, Some(MAX_PAIRS), &stop)?;
+        bracket(k, a, &pa, b, &pb, f64::INFINITY, MAX_PAIRS, &stop)?;
     Ok(Contact {
         verdict: if done {
             Verdict::Yes
