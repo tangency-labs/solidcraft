@@ -11,7 +11,7 @@ use cad_geom::det::DetMath;
 use solidcraft_kernel_api::points::{ClassifiedPoint, UnitNormal};
 use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonical};
-use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, PlanarFaceOn, PlaneDirection, SquareFaceLevel};
+use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, OffsetWall, PlanarFaceOn, PlaneDirection, SquareFaceLevel, WallLimits};
 
 pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{
@@ -803,6 +803,38 @@ impl Body {
         self.same_shape(other)
     }
 
+    /// The walls among record faces `faces`, read by the kernel.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no surface.
+    pub fn offset_walls(&self, _faces: &[usize], _any_of: &[usize], _limits: &WallLimits) -> Result<Vec<OffsetWall>> {
+        refused("walls between faces")
+    }
+
+    /// How far a sheet made as a face's offset lies from that offset.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no surface.
+    pub fn offset_sheet_bound(&self, _face: usize, _sheet: &Body, _sheet_face: usize, _depth: f64, _budget: f64) -> Result<Option<f64>> {
+        refused("a sheet's distance from its offset")
+    }
+
+    /// The whole surface halfway through an analytic wall.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no surface.
+    pub fn offset_mid_surface(&self, _face: usize, _span: &[usize], _inside: [f64; 3], _thickness: f64) -> Result<Option<(Body, [f64; 3])>> {
+        refused("the surface halfway through a wall")
+    }
+
+    /// Whether points lie in the wall between two record faces.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no surface.
+    pub fn offset_wall_holds(&self, _faces: [usize; 2], _thickness: f64, _points: &[[f64; 3]], _slack: f64) -> Result<bool> {
+        refused("points in a wall")
+    }
+
     /// Whether an open edge of the body is a circle lying whole within `tol` of a plane.
     ///
     /// # Errors
@@ -1082,6 +1114,228 @@ impl Body {
     pub fn face_plane_band(&self, _face: usize, _zone: f64) -> Result<Option<f64>> {
         refused("a face's band about its plane")
     }
+
+    /// The body's edges as polylines, for finding the edge nearest a point: none in the stub
+    /// build, which reads no edge's curve.
+    #[must_use]
+    pub fn edge_lines(&self) -> crate::EdgeLines {
+        unanswered("edge_lines", crate::EdgeLines::default())
+    }
+
+    /// Every seam between two faces, each with its largest normal angle and curvature jump over
+    /// `stations` stations.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no face.
+    pub fn seam_extremes(&self, _stations: usize) -> Result<crate::SeamExtremes> {
+        refused("seam extremes")
+    }
+
+    /// The same body: the stub keeps no shell certificates.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_shell_certificate(self, _producer: u64) -> Result<Self> {
+        Ok(self)
+    }
+
+    /// The number of open boundary edges.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no topology of its own.
+    pub fn open_edge_count(&self) -> Result<usize> {
+        refused("open boundary edges")
+    }
+
+    /// Whether the body reads back in the kernel's own form.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it has no kernel form.
+    pub fn native_form_check(&self) -> Result<()> {
+        refused("reading the body back in the kernel's own form")
+    }
+
+    /// Why the kernel's own form refused the body when it was last sent there: never, in the
+    /// stub build, which sends no body anywhere.
+    #[must_use]
+    pub fn native_refusal_why(&self) -> Option<&str> {
+        None
+    }
+
+    /// Every contact between this body and `other` within `reach`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no topology of its own.
+    pub fn contacts_with(&self, _other: &Body, _reach: f64, _tol: f64) -> Result<Vec<solidcraft_kernel_api::op_values::Contact>> {
+        refused("contacts")
+    }
+
+    /// The stretches of a run (its two ends `run`, the gap at them, the direction `air` into the
+    /// open space over it) this body leaves open.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no topology of its own.
+    pub fn open_stretches(
+        &self,
+        _run: [[f64; 3]; 2],
+        _gap: [f64; 2],
+        _air: [f64; 3],
+        _tol: f64,
+    ) -> Result<Vec<solidcraft_kernel_api::op_values::OpenStretch>> {
+        refused("open stretches")
+    }
+
+    /// The nearest points of face `face` of this body and face `other_face` of `other` held to
+    /// the plane through `origin` square to `along`, and their distance.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no faces of its own.
+    pub fn nearest_in_section(
+        &self,
+        _face: usize,
+        _other: &Body,
+        _other_face: usize,
+        _origin: [f64; 3],
+        _along: [f64; 3],
+        _tol: f64,
+    ) -> Result<solidcraft_kernel_api::op_values::SectionNearest> {
+        refused("nearest points in a section")
+    }
+
+    /// The display this body shows placed by a matrix, when it is a placed copy of another body:
+    /// none in the stub build, which places no display.
+    #[must_use]
+    pub fn display_share(&self) -> Option<(DisplayShare, [[f64; 4]; 4])> {
+        None
+    }
+
+    /// Edge `edge` projected onto `plane`, reading a big net only within `nets`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no edge's curve.
+    pub fn projected_edge_within(
+        &self,
+        _plane: &Plane,
+        _edge: usize,
+        _limit: usize,
+        _max_coord: f64,
+        _nets: &mut usize,
+    ) -> std::result::Result<Option<Vec<solidcraft_kernel_api::record::projection::Projection>>, solidcraft_kernel_api::projection::ProjectionRefused>
+    {
+        Err(solidcraft_kernel_api::projection::ProjectionRefused(format!("projecting an edge: {NO_KERNEL}")))
+    }
+
+    /// A weak identity for this body: it matches the same body as [`Body::same`] without
+    /// keeping it alive.
+    #[must_use]
+    pub fn weak_identity(&self) -> WeakBodyIdentity {
+        WeakBodyIdentity(Arc::downgrade(&self.held))
+    }
+
+    /// The mesh of `plan`, a plan [`Body::mesh_plan_shared`] made of this body.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it makes no plan.
+    pub fn mesh_of(&self, _plan: &solidcraft_kernel_api::TessPlan) -> Result<Mesh> {
+        refused("a mesh of a plan")
+    }
+
+    /// The body's tessellation plan at `t`, shared.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it plans no face.
+    pub fn mesh_plan_shared(&self, _t: &MeshTolerance) -> Result<Arc<solidcraft_kernel_api::TessPlan>> {
+        refused("a tessellation plan")
+    }
+
+    /// [`Body::mesh_plan_shared`] and its mesh.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it plans no face.
+    pub fn mesh_plan_and_mesh(&self, _t: &MeshTolerance) -> Result<(Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
+        refused("a tessellation plan")
+    }
+
+    /// The display plan a GPU viewport evaluates at `t`: none in the stub build, whose faces are
+    /// numbered canonically rather than as the holding kernel's plan numbers them, so the viewport
+    /// draws the body's mesh, as the solidcore build does for such a body.
+    #[must_use]
+    pub fn display_plan(&self, _t: &MeshTolerance) -> Option<Arc<dyn solidcraft_kernel_api::DisplayPlan>> {
+        None
+    }
+
+    /// The fan diagonals of a mesh body: none, as the stub build has no mesh bodies.
+    #[must_use]
+    pub fn fan_diagonals(&self) -> Option<&[[u32; 2]]> {
+        None
+    }
+
+    /// Each edge's two ends, in record order.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no edge's curve.
+    pub fn edge_ends(&self, _tol: f64) -> Result<Vec<[Vec3; 2]>> {
+        refused("edge ends")
+    }
+
+    /// How far `q` lies from `p` measured across a surface whose nearest point to `p` is `foot`:
+    /// unanswered (NaN) in the stub build.
+    #[must_use]
+    pub fn distance_across_surface(_p: Vec3, _foot: Vec3, _q: Vec3) -> f64 {
+        unanswered("distance_across_surface", f64::NAN)
+    }
+
+    /// A flat mesh body from packed coordinates, with its shared-vertex source.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it makes no body.
+    pub fn from_packed_flat_mesh_indexed(_positions: Arc<[f64]>, _triangles: Arc<[u32]>) -> Result<(Body, Vec<f64>, Vec<u32>)> {
+        refused("a mesh body")
+    }
+
+    /// A mesh body from the packed coordinates, corner normals and fan diagonals a design stores.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it makes no body.
+    pub fn from_packed_mesh_with_fan_diagonals(
+        _positions: &[[f64; 3]],
+        _triangles: &[[u32; 3]],
+        _normals: &[[f64; 9]],
+        _fan_diagonals: &[u32],
+    ) -> Result<Body> {
+        refused("a mesh body")
+    }
+}
+
+/// A weak identity for a [`Body`] ([`Body::weak_identity`]): matches the same body as
+/// [`Body::same`] without keeping the body its kernel holds alive, while preventing pointer reuse
+/// as long as this key lives.
+#[derive(Clone, Debug)]
+pub struct WeakBodyIdentity(std::sync::Weak<dyn HeldBody>);
+
+impl WeakBodyIdentity {
+    /// Whether the body its kernel holds is still alive anywhere.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// Whether `body` is the same body as the one this identity came from ([`Body::same`]).
+    #[must_use]
+    pub fn matches(&self, body: &Body) -> bool {
+        self.0.upgrade().is_some_and(|held| Arc::ptr_eq(&held, &body.held))
+    }
+}
+
+/// A placed body's shared display: none exists in the stub build, which places no display.
+#[derive(Clone, Debug)]
+pub struct DisplayShare(super::Never);
+
+/// `plan` moved by the rotation and translation `m`. The stub build makes no plan
+/// ([`Body::mesh_plan_shared`] refuses), so none reaches this; it gives `plan` back unmoved.
+#[must_use]
+pub fn transformed_plan(plan: &solidcraft_kernel_api::TessPlan, _m: &[[f64; 4]; 4]) -> solidcraft_kernel_api::TessPlan {
+    unanswered("transformed_plan", plan.clone())
 }
 
 impl Body {

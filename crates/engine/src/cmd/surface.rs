@@ -117,13 +117,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_midsurface")
         .contract(&MIDSURFACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("body; max_thickness?: expr (default: the analysis's suggestion); min_thickness?: expr (default 0); min_aspect?: number (default 5: walls whose span is less than this many times their thickness need a decision; lower flags fewer, higher more); pairs?: [[[x,y,z], [x,y,z]]] (a point on each face of each pair to build, as surface.midsurface_analyze lists them; default: the pairs it is sure of); exclude?: [[x,y,z]] (points on faces whose pairs are left out); include_review_pairs?: bool (default false); carry_holes?: bool (default true: holes through both faces stay holes); suppress_holes_below?: expr (default 0: holes no wider are filled); keep_original?: bool (default true); stitch?: bool (default true: one surface body sewn where sheets meet, edges where three meet left open, a solid where the sheets close, as surface.stitch's; false: a body per sheet, and per piece of a sheet a joint cut in pieces across a carried hole); name?, body_name?. The surface halfway between each pair of faces that face each other across material (flat walls, drafted walls up to 10 degrees on the plane bisecting their faces, and round walls), joined where walls meet. The feature stores the pairs chosen (a round pair not built yet among them); the reply's warning lists what is not covered"),
+        .params("body; max_thickness?: expr (default: the analysis's suggestion); min_thickness?: expr (default 0); min_aspect?: number (default 5: walls whose span is less than this many times their thickness need a decision; lower flags fewer, higher more); pairs?: [[[x,y,z], [x,y,z]]] (a point on each face of each pair to build, as surface.midsurface_analyze lists them; default: the pairs it is sure of); exclude?: [[x,y,z]] (points on faces whose pairs are left out); include_review_pairs?: bool (default false); carry_holes?: bool (default true: holes through both faces stay holes); suppress_holes_below?: expr (default 0: holes no wider are filled); keep_original?: bool (default true); stitch?: bool (default true: one surface body sewn where sheets meet, edges where three meet left open, a solid where the sheets close, as surface.stitch's; false: a body per sheet, and per piece of a sheet a joint cut in pieces across a carried hole); tolerance?: expr (how far a freeform wall's sheet may lie from its true mid-surface; default 1% of the wall's thickness, at most 0.05 mm); name?, body_name?. The surface halfway between each pair of faces that face each other across material (flat walls, drafted walls up to 10 degrees on the plane bisecting their faces, round walls, and freeform walls: two faces of any kind, one the other's offset, proved within the tolerance), joined where flat and round walls meet. The feature stores the pairs chosen (a round pair not built yet among them); the reply's warning lists what is not covered"),
     CommandSpec::new("surface.midsurface_analyze", "Midsurface Analysis", crate::checked!("surface.midsurface_analyze", midsurface_analyze))
         .noundo().read_only()
         .icon("surface_midsurface")
         .contract(&MIDSURFACE_ANALYZE_CONTRACT)
         .output(output_schema_for::<MidsurfaceAnalysis>)
-        .params("body; max_thickness?: expr (default: the suggestion from a first look); min_thickness?: expr (default 0); min_aspect?: number (default 5). Read-only: the proposed pairs (faces, points, thickness, thinnest, thickest, draft in degrees, area, coverage, aspect, confidence high|review, notes), the faces in no pair with their reasons (a rim of a wall is accounted for), the wall thicknesses found with a suggested max_thickness each, and what building the confident pairs leaves out"),
+        .params("body; max_thickness?: expr (default: the suggestion from a first look); min_thickness?: expr (default 0); min_aspect?: number (default 5); tolerance?: expr (freeform walls: as surface.midsurface). Read-only: the proposed pairs (faces, points, thickness, thinnest, thickest, draft in degrees, area, coverage, aspect, confidence high|review, wall flat|drafted|round|freeform, for a freeform wall exact, deviation, tolerance and its thickness field, notes), the faces in no pair with their reasons (a rim of a wall is accounted for), the wall thicknesses found with a suggested max_thickness each, and what building the confident pairs leaves out"),
     CommandSpec::new("surface.ruled", "Ruled Surface", crate::checked!("surface.ruled", ruled)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_ruled")
@@ -410,13 +410,42 @@ fn body_faces(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<cad_valu
     Ok((body, faces))
 }
 
+/// [`body_faces`] with every point on a face of the body, within the reach of a pick. The kernel
+/// takes the nearest face however far the point is, so a slip would change some other face. The
+/// points are where the body is shown; they come back where the feature reads them on the body as
+/// modelled, so that a body in a moved part is read at the face picked.
+fn picked_body_faces(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<cad_values::Vec3>)> {
+    let (body, mut faces) = body_faces(s, p, cmd)?;
+    let state = s.model.state();
+    let Some(mb) = state.body(&body).filter(|b| !b.body.is_mesh()) else { return Ok((body, faces)) };
+    // A caller that has mapped its picks has them in the body's frame already, and `add_feature`
+    // leaves them there. Else it takes them from the world into the active component's frame.
+    let (to_body, after) = if crate::frames::mapped() {
+        (solidcraft_doc::IDENTITY, solidcraft_doc::IDENTITY)
+    } else {
+        let shown = s.body_frames().iter().find(|(name, ..)| *name == body).map_or(solidcraft_doc::IDENTITY, |f| f.2);
+        let to_body = solidcraft_doc::mat_inverse(&shown).ok_or_else(|| bad(cmd, format!("`{body}`'s placement cannot be undone")))?;
+        let active = if s.active_component == 0 { solidcraft_doc::IDENTITY } else { s.active_component_frame() };
+        (to_body, active)
+    };
+    let reach = solidcraft_doc::appearance::pick_tolerance(mb);
+    for at in &mut faces {
+        let on_body = solidcraft_doc::apply_point(&to_body, *at);
+        if mb.body.face_at(on_body, reach).is_none() {
+            return Err(bad(cmd, format!("no face of `{body}` at {at}")));
+        }
+        *at = solidcraft_doc::apply_point(&after, on_body);
+    }
+    Ok((body, faces))
+}
+
 fn unstitch(s: &mut Session, p: &Value) -> Result<Value> {
-    let (body, faces) = body_faces(s, p, "surface.unstitch")?;
+    let (body, faces) = picked_body_faces(s, p, "surface.unstitch")?;
     add_feature(s, p, FeatureKind::Unstitch { body: BodyName(body), faces: faces.into_iter().map(Position).collect() })
 }
 
 fn reverse_normal(s: &mut Session, p: &Value) -> Result<Value> {
-    let (body, faces) = body_faces(s, p, "surface.reverse_normal")?;
+    let (body, faces) = picked_body_faces(s, p, "surface.reverse_normal")?;
     add_feature(s, p, FeatureKind::ReverseNormal { body: BodyName(body), faces: faces.into_iter().map(Position).collect() })
 }
 
@@ -694,6 +723,9 @@ struct MidsurfaceInput {
     min: f64,
     min_expr: Option<Expr>,
     min_aspect: f64,
+    /// The freeform walls' mid-surface tolerance asked for (0: each wall's default), and as stored.
+    tolerance: f64,
+    tolerance_expr: Option<Expr>,
 }
 
 fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput> {
@@ -715,6 +747,12 @@ fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput
     };
     let min_given = length("min_thickness")?;
     let max_given = length("max_thickness")?;
+    let tolerance_given = length("tolerance")?;
+    if let Some((_, t)) = &tolerance_given
+        && !(t.is_finite() && *t > 0.0)
+    {
+        return Err(bad(cmd, "`tolerance` must be more than 0: how far a freeform wall's sheet may lie from its true mid-surface"));
+    }
     let min = min_given.as_ref().map_or(0.0, |(_, v)| *v);
     let min_aspect = match p.get("min_aspect") {
         None | Some(Value::Null) => 5.0,
@@ -732,7 +770,17 @@ fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput
     if !(min.is_finite() && max.is_finite() && min >= 0.0 && max > min) {
         return Err(bad(cmd, "the thickness limits must run from 0 or more up to a larger `max_thickness`"));
     }
-    Ok(MidsurfaceInput { body, name, max, max_expr: max_given.map(|(e, _)| e), min, min_expr: min_given.map(|(e, _)| e), min_aspect })
+    Ok(MidsurfaceInput {
+        body,
+        name,
+        max,
+        max_expr: max_given.map(|(e, _)| e),
+        min,
+        min_expr: min_given.map(|(e, _)| e),
+        min_aspect,
+        tolerance: tolerance_given.as_ref().map_or(0.0, |(_, v)| *v),
+        tolerance_expr: tolerance_given.map(|(e, _)| e),
+    })
 }
 
 /// A list of points under `key`, or an error naming the form.
@@ -781,7 +829,13 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         check_expr(s, e, Kind::Length, cmd, "suppress_holes_below")?;
     }
     let input = midsurface_input(s, p, cmd)?;
-    let opts = mid::Options { min_thickness: input.min, max_thickness: input.max, min_aspect: input.min_aspect, tolerance: 0.0 };
+    let opts = mid::Options {
+        min_thickness: input.min,
+        max_thickness: input.max,
+        min_aspect: input.min_aspect,
+        tolerance: 0.0,
+        mid_tolerance: input.tolerance,
+    };
     let analysis = mid::analyze(&input.body, &opts).map_err(|e| bad(cmd, e.to_string()))?;
     // The pairs asked for, or the confident ones (and those for review, when asked).
     let mut chosen = match &asked {
@@ -823,6 +877,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         suppress_holes_below: suppress,
         stitch,
         remove_original: !keep_original,
+        tolerance: input.tolerance_expr,
     };
     add_feature(s, p, kind)
 }
@@ -831,7 +886,13 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
     use solidcraft_doc::midsurface as mid;
     let cmd = "surface.midsurface_analyze";
     let input = midsurface_input(s, p, cmd)?;
-    let opts = mid::Options { min_thickness: input.min, max_thickness: input.max, min_aspect: input.min_aspect, tolerance: 0.0 };
+    let opts = mid::Options {
+        min_thickness: input.min,
+        max_thickness: input.max,
+        min_aspect: input.min_aspect,
+        tolerance: 0.0,
+        mid_tolerance: input.tolerance,
+    };
     let a = mid::analyze(&input.body, &opts).map_err(|e| bad(cmd, e.to_string()))?;
     let c = mid::completeness(&a, &mid::confident(&a));
     let reply = MidsurfaceAnalysis {
@@ -855,6 +916,20 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
                 aspect: x.aspect,
                 confidence: if x.confidence == mid::Confidence::High { "high" } else { "review" }.into(),
                 round: x.is_round(),
+                wall: if x.free().is_some() {
+                    "freeform"
+                } else if x.is_round() {
+                    "round"
+                } else if x.draft > 0.0 {
+                    "drafted"
+                } else {
+                    "flat"
+                }
+                .into(),
+                exact: x.free().map(|f| f.exact),
+                deviation: x.free().and_then(|f| f.deviation),
+                tolerance: x.free().map(|f| f.tolerance),
+                thickness_field: x.free().map(|f| f.field.clone()).unwrap_or_default(),
                 filled_over: x.filled_over,
                 notes: x.notes.clone(),
             })
@@ -7654,5 +7729,70 @@ mod tests {
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
         let a = area(&s, "Mid");
         assert!((a - 101.6 * 101.6).abs() < 1e-3, "the mid-surface of a 4 in square plate, not {a} mm²");
+    }
+
+    /// A point on no face of the body is refused, naming it: the nearest face, however far, is not
+    /// unstitched or turned over in its place.
+    #[test]
+    fn unstitch_and_reverse_normal_refuse_a_point_on_no_face() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+        sheet(&mut s, "YZ", "B", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true}));
+        let before = s.doc.features.len();
+        for command in ["surface.unstitch", "surface.reverse_normal"] {
+            for faces in [json!([[50, 50, 50]]), json!([[5, 5, 0], [5, 5, 3]])] {
+                let said = s.execute(command, &json!({"body": "A", "faces": faces})).map(|v| v.to_string()).unwrap_or_else(|e| e.to_string());
+                assert!(said.contains("no face of `A` at"), "{command} {faces}: {said}");
+            }
+        }
+        assert_eq!(s.doc.features.len(), before);
+        // A point on a face, and one just off it as a pick on the display is, both take it.
+        run(&mut s, "surface.reverse_normal", json!({"body": "A", "faces": [[5, 5, 0.01]]}));
+        run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[5, 5, 0]]}));
+    }
+
+    /// Picks are where the body is shown, with its part moved or placed twice and whichever
+    /// component is active: a point off every face is refused, a point on one takes that face.
+    #[test]
+    fn unstitch_and_reverse_normal_read_a_pick_in_a_moved_part() {
+        for (active, twice) in [("root", false), ("SheetPart", false), ("root", true), ("SheetPart", true)] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "SheetPart", "grounded": false}));
+            sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+            sheet(&mut s, "YZ", "B", [0.0, 0.0], [10.0, 10.0]);
+            run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "SheetPart:1", "space": "world", "translate": [0, 0, 50]}));
+            if twice {
+                run(&mut s, "occurrence.copy", json!({"component": "SheetPart", "translate": [200, 0, 0]}));
+            }
+            run(&mut s, "component.activate", json!({"component": active}));
+            let before = s.doc.features.len();
+            for command in ["surface.unstitch", "surface.reverse_normal"] {
+                // far off, 3 mm off, and on the face where it is modelled, not where it is shown
+                for at in [[50.0, 50.0, 50.0], [5.0, 5.0, 53.0], [5.0, 5.0, 0.0]] {
+                    let said = s.execute(command, &json!({"body": "A", "faces": [at]})).map(|v| v.to_string()).unwrap_or_else(|e| e.to_string());
+                    assert!(said.contains("no face of `A` at"), "{active} {twice} {command} {at:?}: {said}");
+                }
+            }
+            assert_eq!(s.doc.features.len(), before);
+            run(&mut s, "surface.reverse_normal", json!({"body": "A", "faces": [[5, 5, 50]]}));
+            run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[5, 5, 50]]}));
+            // The face taken out is the one on XY, not the upright one.
+            let state = s.model.state();
+            let taken = state.bodies.iter().find(|b| b.name != "A").unwrap().body.outline_bounds();
+            assert!((taken.max.z - taken.min.z).abs() < 1e-6 && (taken.max.x - 10.0).abs() < 1e-6, "{active} {twice}: {taken:?}");
+        }
+    }
+
+    #[test]
+    fn an_unstitch_is_redefined_to_another_face() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+        sheet(&mut s, "YZ", "B", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true}));
+        let made = run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[5, 5, 0]]}))["feature"].clone();
+        run(&mut s, "timeline.redefine", json!({"feature": made, "command": "surface.unstitch", "params": {"body": "A", "faces": [[0, 5, 5]]}}));
     }
 }
