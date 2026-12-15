@@ -602,14 +602,30 @@ impl ModelBody {
         }
     }
 
-    /// Face measurements for joint origins, at their original chord tolerance. Pose changes
-    /// and scratch copies share them; a geometry edit makes a new body and cache.
+    /// Face measurements for joint origins, at their original chord tolerance, except that a
+    /// planar face's area and centroid are the kernel's exact ones (`Body::face_centroid`, from
+    /// the face's surface and trim): a joint at a face's centre lands where the face's own edges
+    /// put it, not where the mesh's chords do. Pose changes and scratch copies share them; a
+    /// geometry edit makes a new body and cache.
     pub fn joint_faces(&self) -> Result<Arc<[kernel::FaceInfo]>> {
         let measure = || {
             #[cfg(test)]
             cost_tests::count(|c| c.joint_faces += 1);
             let tol = (self.body.size() * 2e-3).max(1e-3);
-            self.body.faces(tol).map(Arc::from)
+            self.body.faces(tol).map(|faces| {
+                faces
+                    .into_iter()
+                    .map(|mut f| {
+                        if f.plane_normal.is_some()
+                            && let Ok(Some((area, centroid))) = self.body.face_centroid(f.index)
+                            && centroid.is_finite()
+                        {
+                            (f.area, f.centroid) = (area, centroid);
+                        }
+                        f
+                    })
+                    .collect()
+            })
         };
         let (body, faces) = self.joint_faces.get_or_init(|| (self.body.clone(), measure()));
         if body.same(&self.body) { faces.clone().map_err(Into::into) } else { measure().map_err(Into::into) }
