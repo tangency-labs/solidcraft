@@ -476,11 +476,21 @@ mod tests {
     impl Sandbox {
         fn new() -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
-            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-            let root = std::env::temp_dir().join(format!("solidcraft-private-files-{stamp}-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
-            std::fs::create_dir_all(root.join("Documents")).unwrap();
-            std::fs::create_dir_all(root.join("Library/Application Support/SolidCraft/Documents")).unwrap();
-            Self(root)
+            // Nextest runs tests in separate processes, whose counters all start at zero.
+            // Claim a fresh directory before Drop can take ownership of its contents.
+            let pid = std::process::id();
+            let sandbox = loop {
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                let root = std::env::temp_dir().join(format!("solidcraft-private-files-{pid}-{id}"));
+                match std::fs::create_dir(&root) {
+                    Ok(()) => break Self(root),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("cannot create test directory {}: {error}", root.display()),
+                }
+            };
+            std::fs::create_dir(sandbox.0.join("Documents")).unwrap();
+            std::fs::create_dir_all(sandbox.0.join("Library/Application Support/SolidCraft/Documents")).unwrap();
+            sandbox
         }
 
         fn files(&self) -> Files {
