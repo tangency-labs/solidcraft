@@ -236,6 +236,34 @@ async fn file_handle(dir: &FileSystemDirectoryHandle, name: &str, create: bool) 
     JsFuture::from(dir.get_file_handle_with_options(name, &opts)).await.map_err(err)?.dyn_into().map_err(|_| "not a file".to_string())
 }
 
+// Direct-mapped slots cap disk use at 512 MiB per channel. The directory is
+// separate from user files, so startup never loads cache data into the VFS.
+pub(crate) const MESH_SLOTS: usize = 128;
+pub(crate) const MESH_FILE_LIMIT: usize = 4 * 1024 * 1024;
+async fn mesh_file(slot: usize, create: bool) -> Result<FileSystemFileHandle, String> {
+    if !(1..=MESH_SLOTS).contains(&slot) {
+        return Err("invalid mesh slot".into());
+    }
+    let opts = FileSystemGetDirectoryOptions::new();
+    opts.set_create(create);
+    let dir: FileSystemDirectoryHandle =
+        JsFuture::from(root().await?.get_directory_handle_with_options("display-cache", &opts)).await.map_err(err)?.dyn_into().map_err(err)?;
+    file_handle(&dir, &slot.to_string(), create).await
+}
+pub(crate) async fn load_mesh(slot: usize) -> Result<Vec<u8>, String> {
+    let file: web_sys::File = JsFuture::from(mesh_file(slot, false).await?.get_file()).await.map_err(err)?.dyn_into().map_err(err)?;
+    if file.size() > MESH_FILE_LIMIT as f64 {
+        return Err("mesh cache entry too large".into());
+    }
+    blob_bytes(&file).await
+}
+pub(crate) async fn store_mesh(slot: usize, data: &[u8]) -> Result<(), String> {
+    if data.len() > MESH_FILE_LIMIT {
+        return Err("mesh cache entry too large".into());
+    }
+    write_handle(&mesh_file(slot, true).await?, data).await
+}
+
 async fn write_file(name: &str, bytes: &[u8]) -> Result<(), String> {
     if local_only() {
         return local()?
@@ -589,6 +617,9 @@ pub fn rename(files: &Rc<Files>, from: &str, to: &str) -> Result<Receiver<SaveOu
     let to = to.trim();
     let reserved: Vec<&str> = [RECOVERY, RECOVERY_META].into_iter().chain(LEGACY_RECOVERY).collect();
     if let Some(why) = disk::stored_name_refusal(to, &reserved) {
+        return Err(why);
+    }
+    if let Some(why) = disk::rename_kind_refusal(from, to) {
         return Err(why);
     }
     if let Some(why) = disk::rename_waits(&files.renaming.borrow(), from, to) {

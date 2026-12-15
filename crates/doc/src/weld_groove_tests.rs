@@ -66,7 +66,7 @@ fn zone() -> f64 {
 
 /// The record faces of `plate` whose outward normal is `n` (a unit vector).
 fn facing(b: &Body, n: [f64; 3]) -> Vec<usize> {
-    (0..b.record().faces.len())
+    (0..b.try_record().unwrap().faces.len())
         .filter(|&f| b.face_plane_normal(f).unwrap().is_some_and(|m| m.value.iter().zip(n).all(|(a, b)| (a - b).abs() < 1e-9)))
         .collect()
 }
@@ -104,7 +104,7 @@ fn pick<'a>(plate: &'a Body, faces: &'a [usize]) -> GroovePick<'a> {
 #[test]
 fn a_y_groove_gives_each_parts_chain_from_the_toe() {
     let (parts, faces) = y_groove();
-    let before: Vec<_> = parts.iter().map(|b| b.record().clone()).collect();
+    let before: Vec<_> = parts.iter().map(|b| b.try_record().unwrap().clone()).collect();
     for ((plate, f), part) in parts.iter().zip(&faces).zip([JointPart::Left, JointPart::Right]) {
         let got = chain(&pick(plate, f), part).unwrap();
         // the bevel first (it meets the outer face), then the root face
@@ -117,7 +117,7 @@ fn a_y_groove_gives_each_parts_chain_from_the_toe() {
         }
     }
     // the parts are only read
-    let after: Vec<_> = parts.iter().map(|b| b.record().clone()).collect();
+    let after: Vec<_> = parts.iter().map(|b| b.try_record().unwrap().clone()).collect();
     assert_eq!(after, before);
 }
 
@@ -221,9 +221,9 @@ fn a_y_groove_runs_along_z_its_frame_towards_the_toe() {
     let top = 0.5 + 7.0 * 30.0_f64.to_radians().det_tan();
     assert!(within(frame.origin, [-top, 0.0, 60.0], points()), "{:?}", frame.origin);
     // the same frame again, and the parts only read
-    let before: Vec<_> = parts.iter().map(|b| b.record().clone()).collect();
+    let before: Vec<_> = parts.iter().map(|b| b.try_record().unwrap().clone()).collect();
     assert_eq!(joint(&parts, [&faces[0], &faces[1]]).unwrap(), frame);
-    let after: Vec<_> = parts.iter().map(|b| b.record().clone()).collect();
+    let after: Vec<_> = parts.iter().map(|b| b.try_record().unwrap().clone()).collect();
     assert_eq!(after, before);
 }
 
@@ -404,7 +404,7 @@ fn round_groove_of(left_wall: Seg2, right_wall: Seg2) -> ([Body; 2], [Vec<usize>
         Loop2 { segs: vec![line((1.0, -8.0), (40.0, -8.0)), line((40.0, -8.0), (40.0, 0.0)), line((40.0, 0.0), (9.0, 0.0)), right_wall] },
         120.0,
     );
-    let wall = |b: &Body| -> Vec<usize> { (0..b.record().faces.len()).filter(|&f| b.face_plane_normal(f).unwrap().is_none()).collect() };
+    let wall = |b: &Body| -> Vec<usize> { (0..b.try_record().unwrap().faces.len()).filter(|&f| b.face_plane_normal(f).unwrap().is_none()).collect() };
     let (lf, rf) = (wall(&left), wall(&right));
     assert_eq!((lf.len(), rf.len()), (1, 1), "{lf:?} {rf:?}");
     ([left, right], [lf, rf])
@@ -526,7 +526,7 @@ fn weld(parts: &[Body; 2], faces: &[Vec<usize>; 2], options: &FillOptions) -> Re
 #[test]
 fn a_y_groove_is_filled_flat_along_the_whole_joint() {
     let (parts, faces) = y_groove();
-    let before: Vec<_> = parts.iter().map(|b| b.record().clone()).collect();
+    let before: Vec<_> = parts.iter().map(|b| b.try_record().unwrap().clone()).collect();
     let got = weld(&parts, &faces, &flat()).unwrap();
     // the groove's section: the V from the surface down to the root face, 1 wide, then the gap
     // between the root faces, 1 deep: (1 + (1 + 14 tan 30°)) / 2 · 7 + 1
@@ -538,7 +538,7 @@ fn a_y_groove_is_filled_flat_along_the_whole_joint() {
     assert!(lo[2].abs() < 1e-6 && (hi[2] - 120.0).abs() < 1e-6, "{lo:?} {hi:?}");
     assert!(lo[1] > -8.0 - 1e-6 && hi[1] < 1e-6, "{lo:?} {hi:?}");
     // the parts are only read
-    let after: Vec<_> = parts.iter().map(|b| b.record().clone()).collect();
+    let after: Vec<_> = parts.iter().map(|b| b.try_record().unwrap().clone()).collect();
     assert_eq!(after, before);
 }
 
@@ -1076,7 +1076,7 @@ fn offset_notes(notes: &[WeldNote]) -> Vec<&WeldNote> {
 fn plates_not_level_are_filled_toe_to_toe_with_a_notice_past_iso_5817_level_b() {
     for (drop, notice) in [(0.6, false), (2.0, true), (-2.0, true)] {
         let (parts, faces) = y_groove_dropped(drop);
-        let before: Vec<_> = parts.iter().map(|b| b.record().clone()).collect();
+        let before: Vec<_> = parts.iter().map(|b| b.try_record().unwrap().clone()).collect();
         let got = weld(&parts, &faces, &flat()).unwrap();
         let (lo, hi) = bounds(&got.body);
         assert!((hi[1] - (-drop).max(0.0)).abs() < 1e-6 && (lo[1] - (-8.0 + (-drop).min(0.0))).abs() < 1e-6, "{drop}: {lo:?} {hi:?}");
@@ -1086,7 +1086,7 @@ fn plates_not_level_are_filled_toe_to_toe_with_a_notice_past_iso_5817_level_b() 
         if let Some(note) = offset.first() {
             assert!(note.text.contains("offset by 2.00 mm") && note.text.contains("0.80 mm for plates 8.00 mm thick") && !note.warning, "{note:?}");
         }
-        let after: Vec<_> = parts.iter().map(|b| b.record().clone()).collect();
+        let after: Vec<_> = parts.iter().map(|b| b.try_record().unwrap().clone()).collect();
         assert_eq!(after, before);
     }
     let (parts, faces) = y_groove_dropped(2.0);
@@ -1170,7 +1170,7 @@ fn drafted_right(a: f64) -> (Body, Vec<usize>) {
     let block = plate(&[(0.0, 1.0), (0.0, -9.0), (50.0, -9.0), (50.0, 1.0)]);
     let right = boolean(&prism, &block, BoolOp::Intersect).unwrap().unwrap();
     let close = |n: [f64; 3]| {
-        (0..right.record().faces.len())
+        (0..right.try_record().unwrap().faces.len())
             .filter(|&f| right.face_plane_normal(f).unwrap().is_some_and(|m| m.value.iter().zip(n).all(|(a, b)| (a - b).abs() < 0.05)))
             .collect::<Vec<_>>()
     };
@@ -1326,7 +1326,7 @@ fn a_backing_face_facing_away_or_curved_is_refused() {
         ],
     };
     let round = swept_loop(&Plane::XY, outline, 120.0);
-    let crown = (0..round.record().faces.len()).find(|&f| round.face_plane_normal(f).unwrap().is_none()).unwrap();
+    let crown = (0..round.try_record().unwrap().faces.len()).find(|&f| round.face_plane_normal(f).unwrap().is_none()).unwrap();
     for (bar, face) in [(&inside, down), (&round, crown)] {
         let got = on_backing(&parts, &faces, Backing { part: bar, face }, &flat()).unwrap_err();
         assert_eq!(got, GrooveRefusal::BackingNotUnderRoot { face });
