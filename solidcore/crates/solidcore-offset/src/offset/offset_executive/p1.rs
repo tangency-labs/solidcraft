@@ -4264,9 +4264,12 @@ fn first_base_offset(kernel: &Kernel, offset: &OffsetSurface) -> Result<FirstBas
 /// offsets differ by `N`'s error and by `d` times its normal's error, which `net`'s own bound
 /// does not hold. So the distance is proved directly, between `net` and `N + d n` at the
 /// parameters they share (both are `S`'s), by the certificate a sheet's record is read with
-/// ([`crate::surface::offset_definition::sheet_bound`]). `net` is first refined at `N`'s
-/// breakpoints (the same surface), so each of its patches lies in one of `N`'s, as that
-/// certificate asks. It is proved under either rigor, as a record's bound is: one certificate,
+/// ([`crate::surface::offset_definition::sheet_bound`]). `net` is first put on `N`'s patches
+/// ([`on_patches_of`]): cut to `N`'s domain, which a kept sheet shrunk to its face holds
+/// within `S`'s while `net` spans all of `S`'s, and refined at `N`'s breakpoints (the same
+/// surface), so each of its patches lies in one of `N`'s, as that certificate asks. The face's
+/// edges lie in that domain, so the distance there is the reach they need. It is proved under
+/// either rigor, as a record's bound is: one certificate,
 /// kept by the kernel's certificates, that only an offset of a kept offset needs. Not upstream
 /// (solidcraft#32919).
 ///
@@ -4289,7 +4292,7 @@ fn composed_sheet_reach(kernel: &Kernel, implicit: &OffsetSurface, net: &Surface
         )?
         .clone())
     };
-    let refined = refined_at_breakpoints(&nurb_of(net)?, &nurb_of(sheet)?)?;
+    let refined = on_patches_of(&nurb_of(net)?, &nurb_of(sheet)?)?;
     crate::surface::offset_definition::sheet_bound(
         kernel,
         sheet,
@@ -4298,25 +4301,46 @@ fn composed_sheet_reach(kernel: &Kernel, implicit: &OffsetSurface, net: &Surface
     )
 }
 
-/// `net` with the interior knots of `base` it lacks inserted ([`crate::offset::draft::missing_knots`],
-/// as a drafted wall's two offsets are put on one knot vector), in each direction: the same
-/// surface, each of its patches within one of `base`'s (the two on one parameter domain).
+/// `net` on `base`'s patches, the two on one parameter domain: cut to `base`'s domain where
+/// that lies inside `net`'s ([`crate::nurbs::srf_tool::p1::extract_patch`], knot insertion,
+/// the same parameters), then with the interior knots of `base` it lacks inserted
+/// ([`crate::offset::draft::missing_knots`], as a drafted wall's two offsets are put on one
+/// knot vector), in each direction: the same surface there, each of its patches within one of
+/// `base`'s.
 ///
 /// # Errors
 ///
-/// Those of the knot insertion.
-fn refined_at_breakpoints(
+/// Those of the extraction and the knot insertion.
+fn on_patches_of(
     net: &crate::nurbs::srf_basic::Surface,
     base: &crate::nurbs::srf_basic::Surface,
 ) -> Result<crate::nurbs::srf_basic::Surface> {
+    use crate::nurbs::geom::Rectangle;
     use crate::nurbs::srf_basic::Direction;
-    use crate::nurbs::srf_tool::p1::insert_knots;
+    use crate::nurbs::srf_tool::p1::{extract_patch, insert_knots};
     use crate::offset::draft::missing_knots;
-    let u = missing_knots(net.u_knots(), base.u_knots());
+    let ends = |knots: &[f64]| (knots.first().copied(), knots.last().copied());
+    let cut = match (
+        ends(net.u_knots()),
+        ends(net.v_knots()),
+        ends(base.u_knots()),
+        ends(base.v_knots()),
+    ) {
+        (
+            (Some(nu0), Some(nu1)),
+            (Some(nv0), Some(nv1)),
+            (Some(ul), Some(ur)),
+            (Some(vb), Some(vt)),
+        ) if [ul, vb] != [nu0, nv0] || [ur, vt] != [nu1, nv1] => {
+            extract_patch(net, Rectangle { ul, ur, vb, vt })?
+        }
+        _ => net.clone(),
+    };
+    let u = missing_knots(cut.u_knots(), base.u_knots());
     let refined = if u.is_empty() {
-        net.clone()
+        cut
     } else {
-        insert_knots(net, &u, Direction::U)?
+        insert_knots(&cut, &u, Direction::U)?
     };
     let v = missing_knots(refined.v_knots(), base.v_knots());
     if v.is_empty() {
@@ -6936,8 +6960,8 @@ mod tests {
         )
         .unwrap();
         let sheet = crate::surface::offset_definition::certified_sheet_surface(
-            lifted,
-            dome,
+            lifted.clone(),
+            dome.clone(),
             2.0,
             bound + 0.01,
         )
@@ -6964,6 +6988,48 @@ mod tests {
             "the sampled {seen} is past the sheet's own bound {own}"
         );
         assert!(seen <= reach, "the reach {reach} holds the sampled {seen}");
+
+        // the kept sheet shrunk to its face, [0.125, 0.875]² of the dome's [0, 1]² (as a solid's
+        // far face is): the new sheet spans the dome's whole domain, so it is cut to the kept
+        // sheet's before its patches are put on the kept sheet's, and the reach is proved there
+        let cut = crate::nurbs::srf_tool::p1::extract_patch(
+            &lifted,
+            crate::nurbs::geom::Rectangle {
+                ul: 0.125,
+                ur: 0.875,
+                vb: 0.125,
+                vt: 0.875,
+            },
+        )
+        .unwrap();
+        let shrunk = crate::surface::offset_definition::certified_sheet_surface(
+            cut,
+            dome,
+            2.0,
+            bound + 0.01,
+        )
+        .unwrap();
+        let implicit = OffsetSurface::new(&kernel, 3.0, shrunk.clone(), true, 0).unwrap();
+        let FirstBase::Composed(composed) = first_base_offset(&kernel, &implicit).unwrap() else {
+            panic!("an offset of a shrunk kept offset is composed")
+        };
+        let (replacement, _) = certified_offset_surface(&kernel, &composed, 1.0e-4).unwrap();
+        let reach = composed_sheet_reach(&kernel, &implicit, &replacement).unwrap();
+        let replaced = Surface::from(OffsetSurface::new(&kernel, 3.0, shrunk, true, 0).unwrap());
+        let mut seen: f64 = 0.0;
+        for a in 0..=20 {
+            for c in 0..=20 {
+                let at = |i: i32| 0.125 + 0.75 * f64::from(i) / 20.0;
+                let uv = Vec2::new(at(a), at(c));
+                let on = replacement.evaluate_point(&kernel, uv).unwrap();
+                let off = replaced.evaluate_point(&kernel, uv).unwrap();
+                seen = seen.max(on.distance(off));
+            }
+        }
+        assert!(
+            seen <= reach,
+            "the shrunk sheet's reach {reach} holds the sampled {seen}"
+        );
     }
 
     #[test]
