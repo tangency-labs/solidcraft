@@ -565,6 +565,7 @@ inspect.section .offset LengthExpr
 inspect.section .plane<Plane>.origin Point3
 inspect.section .slice LengthExpr
 inspect.socket_reach .edge Point3
+inspect.thickness .edge_margin LengthExpr
 inspect.thickness .max LengthExpr
 inspect.thickness .min LengthExpr
 joint.edit .offset LengthExpr
@@ -1573,8 +1574,10 @@ surface.midsurface .max_thickness LengthExpr
 surface.midsurface .min_thickness LengthExpr
 surface.midsurface .pairs[][] Point3
 surface.midsurface .suppress_holes_below LengthExpr
+surface.midsurface .tolerance LengthExpr
 surface.midsurface_analyze .max_thickness LengthExpr
 surface.midsurface_analyze .min_thickness LengthExpr
+surface.midsurface_analyze .tolerance LengthExpr
 surface.morph .base_face Point3
 surface.morph .control_face Point3
 surface.morph .faces[] Point3

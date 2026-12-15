@@ -660,14 +660,14 @@ crate::dialog_descriptor::dialog_descriptors! {
                 name: String,
             },
             RenameGroup {
-                group: u64,
+                group: solidcraft_engine::doc::ids::ObjectId,
                 name: String,
             },
             /// Delete a feature that others depend on.
             ConfirmDelete {
                 features: Vec<u64>,
                 /// Timeline folders deleted with the features.
-                groups: Vec<u64>,
+                groups: Vec<solidcraft_engine::doc::ids::ObjectId>,
                 with: Vec<String>,
                 fail: Vec<String>,
             },
@@ -2278,7 +2278,7 @@ impl Dialog {
         Dialog::new(Kind::Rename { feature, name: name.to_string() }, vec![])
     }
 
-    pub fn rename_group(group: u64, name: &str) -> Dialog {
+    pub fn rename_group(group: solidcraft_engine::doc::ids::ObjectId, name: &str) -> Dialog {
         Dialog::new(Kind::RenameGroup { group, name: name.to_string() }, vec![])
     }
 
@@ -2287,7 +2287,12 @@ impl Dialog {
         Dialog::confirm_delete_many(vec![feature], Vec::new(), with, fail)
     }
 
-    pub fn confirm_delete_many(features: Vec<u64>, groups: Vec<u64>, with: Vec<String>, fail: Vec<String>) -> Dialog {
+    pub fn confirm_delete_many(
+        features: Vec<u64>,
+        groups: Vec<solidcraft_engine::doc::ids::ObjectId>,
+        with: Vec<String>,
+        fail: Vec<String>,
+    ) -> Dialog {
         Dialog::new(Kind::ConfirmDelete { features, groups, with, fail }, vec![])
     }
 
@@ -3309,9 +3314,10 @@ impl Dialog {
                 *at = None;
             }
         }
-        // A list keeps the saved reference of each row still picked (`saved_rows`).
+        // A list keeps the saved reference of each row still picked (`saved_rows`); Trim's tool
+        // list drops its kept fixed plane once another tool is picked.
         if let Some(key) = stored_input_reference_key(self, self.active)
-            && !self.active_input().is_some_and(|i| i.multi)
+            && pick_replaces_stored_reference(self, self.active)
         {
             self.extra.remove(key);
         }
@@ -3454,7 +3460,7 @@ impl Dialog {
             return;
         }
         if let Some(key) = stored_input_reference_key(self, self.active)
-            && !self.active_input().is_some_and(|i| i.multi)
+            && pick_replaces_stored_reference(self, self.active)
         {
             self.extra.remove(key);
         }
@@ -5387,6 +5393,14 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
     }
 }
 
+/// Whether a pick into input `index` replaces the saved reference kept for it. A multi list keeps
+/// the reference of each row still picked (`saved_rows`), except Trim's tool list, whose kept
+/// fixed plane goes once another tool is picked, so clearing that tool cannot bring the old plane
+/// back.
+fn pick_replaces_stored_reference(d: &Dialog, index: usize) -> bool {
+    !d.inputs.get(index).is_some_and(|i| i.multi) || (index == 1 && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Trim { .. })))
+}
+
 /// Selection input rows: label, "N selected" (or a hint) and a clear button; clicking a row
 /// makes it the active input.
 /// Saved planes/vectors/axes are real inputs even when they have no selection chip.
@@ -5435,6 +5449,18 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     }
     if matches!(d.kind, Kind::Mirror) && index == 1 {
         return Some("plane");
+    }
+    // A fixed plane Edit Feature kept, until another pick takes its place.
+    if index == 1 {
+        match &d.kind {
+            Kind::Draft { .. } => return Some("neutral"),
+            Kind::ReplaceFace => return Some("target"),
+            Kind::Surface(crate::dialogs_surface::Surf::SplitFace | crate::dialogs_surface::Surf::Trim { .. }) => return Some("plane"),
+            Kind::Surface(crate::dialogs_surface::Surf::Extend { .. }) if d.extra.get("up_to").is_some_and(|v| v.get("origin").is_some()) => {
+                return Some("up_to");
+            }
+            _ => {}
+        }
     }
     if matches!(d.kind, Kind::Section { .. }) && index == 0 {
         return Some("plane");
@@ -5556,7 +5582,11 @@ fn pick_text(
                 })
         } else if stored_reference.is_some() && matches!(d.kind, Kind::Section { .. }) {
             tr!("ui.viewport_status_section_plane").into()
-        } else if stored_reference.is_some() && (matches!(d.kind, Kind::OffsetPlane { .. }) || (matches!(d.kind, Kind::AnglePlane { .. }) && i == 0))
+        } else if stored_reference.is_some()
+            && (matches!(d.kind, Kind::OffsetPlane { .. })
+                || (matches!(d.kind, Kind::AnglePlane { .. }) && i == 0)
+                || stored_reference.is_some_and(|v| v.get("origin").is_some() && v.get("x_dir").is_some())
+                    && matches!(d.kind, Kind::Draft { .. } | Kind::ReplaceFace | Kind::Surface(_)))
         {
             tr!("sketch_panel.plane_fixed").into()
         } else if stored_reference.is_some() && PATTERN_REFERENCE_LABELS.contains(&inp.label) {
@@ -7291,6 +7321,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     sync_reach(app, &mut d);
     auto_operation(app, &mut d);
+    // Target Bodies as they stand for the operation before it is chosen, so the check below runs
+    // the inputs OK sends: a box the window's first pass adds after it would change the check's
+    // inputs on its next pass (a first frame run again, #32529), setting that check aside.
+    targets::sync(&app.session, &mut d);
     crate::op_auto::update(app, &mut d);
     // A check running beside the window, or waiting for its inputs to stand still, is taken in
     // (and started) on a later frame.
@@ -10560,12 +10594,17 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         }
         Kind::Draft { .. } => {
             need(0, "faces")?;
-            need(1, "the neutral plane")?;
             let Some(Sel::Face { body, .. }) = sels(d, 0).first() else { return Err("select faces first".into()) };
             if sels(d, 0).iter().any(|pick| !matches!(pick, Sel::Face { body: other, .. } if other == body)) {
                 return Err("pick faces of one body".into());
             }
-            let neutral = plane_value(s, sels(d, 1).first()).ok_or("the neutral plane must be a plane or a planar face")?;
+            let neutral = match d.extra.get("neutral") {
+                Some(saved) => saved.clone(),
+                None => {
+                    need(1, "the neutral plane")?;
+                    plane_value(s, sels(d, 1).first()).ok_or("the neutral plane must be a plane or a planar face")?
+                }
+            };
             ("solid.draft", json!({"body": body, "faces": face_points(0), "neutral": neutral}))
         }
         Kind::Mirror => {
@@ -11002,11 +11041,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         }
         Kind::ReplaceFace => {
             need(0, "faces to move")?;
-            need(1, "the target")?;
             let mut p = with_single_body(json!({"faces": face_points(0)}), sels(d, 0));
-            match sels(d, 1).first() {
-                Some(Sel::Plane { name, feature }) => p["target"] = json!(Sel::pick_key(name, *feature)),
-                Some(Sel::Face { point, .. }) => p["target_face"] = pt(*point),
+            match (d.extra.get("target"), sels(d, 1).first()) {
+                (Some(saved), _) => p["target"] = saved.clone(),
+                (None, Some(Sel::Plane { name, feature })) => p["target"] = json!(Sel::pick_key(name, *feature)),
+                (None, Some(Sel::Face { point, .. })) => p["target_face"] = pt(*point),
+                (None, None) => {
+                    need(1, "the target")?;
+                }
                 _ => return Err("pick a plane or planar face".into()),
             }
             ("solid.replace_face", p)
@@ -13139,20 +13181,21 @@ pub(crate) fn plane_sel(s: &Session, pl: &PlaneRef) -> Option<Sel> {
     }
 }
 
+/// A saved fixed plane as a command takes it, placed by `frame` where the design shows it.
+pub(crate) fn fixed_plane_value(frame: &solidcraft_engine::doc::Mat, plane: &cad_values::Plane) -> Value {
+    json!({
+        "origin": pt(solidcraft_engine::doc::apply_point(frame, plane.origin)),
+        "x_dir": pt(solidcraft_engine::doc::apply_vector(frame, plane.x)),
+        "y_dir": pt(solidcraft_engine::doc::apply_vector(frame, plane.y))
+    })
+}
+
 /// Refill a plane input in the feature's authoring frame. A fixed plane is not a nearby face;
 /// keep its explicit world geometry until a replacement pick clears the saved input.
 fn refill_plane_input(s: &Session, d: &mut Dialog, component: u64, base: &PlaneRef, input_index: usize, extra_key: &str) {
     let pick = match base {
         PlaneRef::Custom { plane } => {
-            let frame = feature_frame(s, component);
-            d.extra.insert(
-                extra_key.into(),
-                json!({
-                    "origin": pt(solidcraft_engine::doc::apply_point(&frame, plane.origin)),
-                    "x_dir": pt(solidcraft_engine::doc::apply_vector(&frame, plane.x)),
-                    "y_dir": pt(solidcraft_engine::doc::apply_vector(&frame, plane.y))
-                }),
-            );
+            d.extra.insert(extra_key.into(), fixed_plane_value(&feature_frame(s, component), plane));
             None
         }
         PlaneRef::Origin { name } => {
@@ -13738,10 +13781,14 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     })
                     .collect();
             }
-            if let Some(inp) = d.inputs.get_mut(1) {
+            if let PlaneRef::Custom { .. } = neutral {
+                refill_plane_input(s, &mut d, f.component, neutral, 1, "neutral");
+            } else if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = plane_sel(s, neutral).into_iter().collect();
             }
-            d.extra.insert("pull".into(), pt3(pull.0));
+            // The pull turns with the part, as the neutral plane does, and the command maps it
+            // back from the world into the feature's component.
+            d.extra.insert("pull".into(), pt3(solidcraft_engine::doc::apply_vector(&feature_frame(s, f.component), pull.0)));
             d
         }
         // The mounting hole of press-in hardware is edited in the Hardware window, which keeps the hardware.
@@ -15038,7 +15085,9 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = body_face_sels(s, body.as_deref(), faces);
             }
-            if let Some(inp) = d.inputs.get_mut(1) {
+            if let PlaneRef::Custom { .. } = target {
+                refill_plane_input(s, &mut d, f.component, target, 1, "target");
+            } else if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = plane_sel(s, target).into_iter().collect();
             }
             if let Some(b) = body {

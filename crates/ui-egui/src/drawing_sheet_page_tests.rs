@@ -465,6 +465,63 @@ fn note_tool_places_text_on_the_active_sheet() {
     assert_eq!(note.content.0, vec![solidcraft_engine::geom::cell::Part::Text("Deburr all edges".to_owned())]);
 }
 
+#[test]
+fn an_open_note_editor_preserves_external_wrap_width_changes_and_saves_an_explicit_clear() {
+    use solidcraft_engine::geom::cell::HAlign;
+    let (mut h, _) = plate_sheet();
+    let made = h.app.run("drawing.note.add", json!({"anchor":{"sheet":"Sheet 1"},"at":[60,40],"content":"Deburr all edges"})).unwrap();
+    let id = solidcraft_engine::doc::ids::decode(made["note"].as_str().unwrap()).unwrap();
+    let open = |h: &mut Harness| {
+        crate::drawing_workspace::edit_object(&mut h.app, "note", id);
+        h.frames(4);
+    };
+    let click = |h: &mut Harness, name: &str| {
+        let at = crate::scenario::rect_of(name).unwrap().center();
+        h.step(&json!({"click":[at.x,at.y]})).unwrap();
+        h.frames(2);
+    };
+    let external_width = |h: &mut Harness, width: f64| {
+        h.app.run("drawing.note.edit", json!({"note":made["note"],"set":{"wrap_mm":width}})).unwrap();
+        h.frames(3);
+    };
+    let saved = |h: &Harness| {
+        let note = h.app.session.drawing("drawing.inspect").unwrap().notes.by_id(id).unwrap();
+        (note.wrap_mm, note.align)
+    };
+    // Before the card opens, save a width we can undo while it remains open.
+    external_width(&mut h, 30.0);
+    open(&mut h);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    click(&mut h, "dialog:widget:Wrap width");
+    h.step(&json!({"text":"25"})).unwrap();
+    click(&mut h, "dialog:button::OK");
+    assert_eq!(saved(&h), (Some(25.0), Some(HAlign::Left)));
+
+    open(&mut h);
+    click(&mut h, "dialog:widget:Wrap width");
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"key":"Backspace"})).unwrap();
+    external_width(&mut h, 40.0);
+    click(&mut h, "dialog:button::OK");
+    assert_eq!(saved(&h), (None, Some(HAlign::Left)));
+
+    // A width-only edit must leave an externally changed note's linked content and alignment intact.
+    open(&mut h);
+    click(&mut h, "dialog:widget:Wrap width");
+    h.step(&json!({"text":"25"})).unwrap();
+    let linked = json!([{"text":"Sheet "},{"field":{"source":"sheet","key":"number"}}]);
+    h.app.run("drawing.note.edit", json!({"note":made["note"],"set":{"content":linked,"align":"right"}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::rect_of("drawing:note:text").is_none(), "linked content is read-only");
+    click(&mut h, "dialog:button::OK");
+    assert_eq!(saved(&h), (Some(25.0), Some(HAlign::Right)));
+    let note = h.app.session.drawing("drawing.inspect").unwrap().notes.by_id(id).unwrap();
+    assert!(
+        matches!(note.content.0.as_slice(), [solidcraft_engine::geom::cell::Part::Text(prefix), solidcraft_engine::geom::cell::Part::Field { .. }] if prefix == "Sheet ")
+    );
+}
+
 /// The click that makes a section or a detail view is the tool's own: it never also selects the view
 /// under it, nor opens that view's options. Both tools put themselves away on that click, so the page
 /// asks whether they are in hand before they run, as it asks every other tool. A new detail opens its
