@@ -37313,7 +37313,14 @@ mod named_face_lookup_tests {
         // adding a rim vertex there changes the old result. The exact cap wins.
         let picked = Plane::from_normal(Vec3::ZERO, Vec3::Z).unwrap();
         let (found, note) = face_plane(&st, &picked, Vec3::new(3.0, 4.0, 10.0), None).unwrap();
-        assert_eq!(found.origin, Vec3::new(0.0, 0.0, 10.0));
+        // The cap is at z=10 analytically, but its kernel plane and the offset
+        // round-trip use floating point. Allow eight relative machine epsilons
+        // at this 10 mm scale (less than 1.8e-14 mm), over 50 million times
+        // smaller than the 1e-6 mm separation from the competing upward face.
+        // Bitwise equality incorrectly requires an exactly represented plane.
+        assert_eq!(found.origin.x, 0.0);
+        assert_eq!(found.origin.y, 0.0);
+        assert!((found.origin.z - 10.0).abs() <= 8.0 * f64::EPSILON * 10.0, "{:?}", found.origin);
         assert_eq!(found.normal(), Vec3::Z);
         assert_eq!(note, None);
     }
