@@ -550,3 +550,31 @@ fn a_joint_in_a_motion_link_keeps_the_values_the_link_ties() {
     let e = refused(&mut s, "Thread", "revolute");
     assert!(e.contains("motion link 0 (screw) ties its distance to its other value, and a revolute joint has no distance"), "{e}");
 }
+
+/// G2 follows G1 through a gear: tracing or playing G2's own value moves nothing, and the reply
+/// said nothing about why.
+#[test]
+fn a_trace_or_study_of_a_linked_value_says_a_motion_link_sets_it() {
+    let mut s = gear_train();
+    let why = "G2's angle follows G1's angle through a motion link (gears)";
+    let r = run(&mut s, "motion.trace", json!({"occurrence": "G2", "point": [50, 0, 2.5], "joint": "G2", "from": 0, "to": 90, "samples": 3}));
+    assert_eq!(r["unmoved"][0]["reason"], why, "{r}");
+    run(&mut s, "motion.study", json!({"name": "Follower", "steps": 10, "keys": [{"joint": "G2", "points": [[0, 0], [10, 30]]}]}));
+    for p in [json!({"study": "Follower", "step": 10}), json!({"study": "Follower", "step": 10, "preview": true})] {
+        let r = run(&mut s, "motion.play", p);
+        assert_eq!((&r["moved"], &r["unmoved"][0]["reason"]), (&json!(false), &json!(why)), "{r}");
+    }
+    let r = run(&mut s, "motion.export", json!({"study": "Follower", "samples": 2}));
+    assert_eq!(r["unmoved"][0]["reason"], why, "{r}");
+    let e = s.execute("motion.trace.keep", &json!({"occurrence": "G2", "point": [50, 0, 2.5], "study": "Follower"})).unwrap_err().to_string();
+    assert!(e.contains(why), "{e}");
+    // A study that keys the driver too moves the follower: nothing is unmoved.
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "Both", "steps": 10, "keys": [{"joint": "G1", "points": [[0, 0], [10, 30]]}, {"joint": "G2", "points": [[0, 0], [10, 30]]}]}),
+    );
+    let r = run(&mut s, "motion.play", json!({"study": "Both", "step": 10}));
+    assert_eq!(r["moved"], true, "{r}");
+    assert!(r["unmoved"].as_array().is_none_or(Vec::is_empty), "{r}");
+}

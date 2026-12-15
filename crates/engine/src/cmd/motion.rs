@@ -13,7 +13,7 @@ use solidcraft_geom::{Aabb3, Bvh};
 use solidcraft_kernel::Body;
 
 use super::CommandSpec;
-use super::joints::{apply_solution, cannot_move, drive_solution, effective_values, joint_id, occurrence_id, value};
+use super::joints::{apply_solution, cannot_move, drive_solution, effective_values, joint_id, link_sets, occurrence_id, value};
 use crate::params::{bad, bool_, move3, str_, unique_reference, vec3};
 use crate::schema::motion::{
     ContactCheck, ContactCollision, ContactCreateParams, ContactEditParams, ContactEnableParams, ContactNoParams, ContactSetChange,
@@ -1791,15 +1791,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     let any_moved = !moved.is_empty();
     let shown: Vec<&(String, Mat)> = if bool_(p, "quiet").unwrap_or(false) { moved } else { after.iter().collect() };
     let positions = shown.iter().map(|(n, t)| part_pose(n, t)).collect();
-    let joints: BTreeSet<u64> = m.keys.iter().map(|k| k.joint).collect();
-    let unmoved = joints
-        .iter()
-        .filter_map(|id| {
-            let (reason, _) = cannot_move(s, &sol, *id)?;
-            let name = s.doc.assembly.joints.iter().find(|j| j.id == *id).map(|j| j.name.clone());
-            Some(UnmovedJoint { joint: *id, name, reason })
-        })
-        .collect();
+    let unmoved = unmoved_joints(s, &sol, &keyed(&m));
     typed_reply(cmd, StudyPlayed { drive, moved: any_moved, positions, unmoved, param_warnings: Vec::new() })
 }
 
@@ -1850,15 +1842,7 @@ fn play_preview(s: &mut Session, raw: &MotionStudy, step: f64, cmd: &str) -> Res
     // Motion Study dialog shows them.
     let poses = (sc.doc.assembly.poses != s.doc.assembly.poses).then(|| sc.doc.assembly.poses.clone());
     let moved = !moves.is_empty() || poses.is_some();
-    let joints: BTreeSet<u64> = m.keys.iter().map(|k| k.joint).collect();
-    let unmoved = joints
-        .iter()
-        .filter_map(|id| {
-            let (reason, _) = cannot_move(&sc, &sol, *id)?;
-            let name = sc.doc.assembly.joints.iter().find(|j| j.id == *id).map(|j| j.name.clone());
-            Some(UnmovedJoint { joint: *id, name, reason })
-        })
-        .collect();
+    let unmoved = unmoved_joints(&sc, &sol, &keyed(&m));
     s.drag_preview = Some(crate::DragPreview { design: s.doc.clone(), moves });
     if let Some(preview) = s.play_preview.as_mut() {
         // Shown poses only replace ones this preview showed, never ones a dialog shows.
@@ -1887,6 +1871,32 @@ fn end_play_preview(s: &mut Session) {
     }
 }
 
+/// The driven joints (of the `given` joint values) that can move nothing, each with why: what
+/// [`cannot_move`] says, or else motion links set every value asked of the joint, from values
+/// that are not asked for themselves (a gear's driven side, keyed alone).
+fn unmoved_joints(t: &Session, sol: &joints::Solution, given: &BTreeSet<(u64, usize)>) -> Vec<UnmovedJoint> {
+    let ids: BTreeSet<u64> = given.iter().map(|(id, _)| *id).collect();
+    ids.into_iter()
+        .filter_map(|id| {
+            let j = t.doc.assembly.joints.iter().find(|j| j.id == id);
+            let linked = || {
+                let j = j?;
+                let mut why = None;
+                for &(_, i) in given.iter().filter(|(g, _)| *g == id) {
+                    let (said, from) = link_sets(t, j, i)?;
+                    if given.contains(&from) {
+                        return None;
+                    }
+                    why.get_or_insert_with(|| format!("{}'s {said}", j.name));
+                }
+                why
+            };
+            let reason = cannot_move(t, sol, id).map(|(reason, _)| reason).or_else(linked)?;
+            Some(UnmovedJoint { joint: id, name: j.map(|j| j.name.clone()), reason })
+        })
+        .collect()
+}
+
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.export";
     let i = study_index(s, p, cmd)?;
@@ -1912,15 +1922,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         // The keyed joints that can move nothing (a picked face gone, a suppressed joint), as
         // `motion.play` names them: their samples stand still, and the reply says why.
         if k == 0 {
-            let keyed_joints: BTreeSet<u64> = m.keys.iter().map(|key| key.joint).collect();
-            unmoved = keyed_joints
-                .into_iter()
-                .filter_map(|id| {
-                    let (reason, _) = cannot_move(&t, &sol, id)?;
-                    let name = t.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.name.clone());
-                    Some(UnmovedJoint { joint: id, name, reason })
-                })
-                .collect();
+            unmoved = unmoved_joints(&t, &sol, &keyed(&m));
         }
         let r = drive_report(cmd, r)?;
         rows.push(StudySample {
@@ -2041,15 +2043,7 @@ fn sample_trace(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<Vec3>, TraceRu
         // The driven joints that can move nothing (a picked face gone, suppressed), as
         // `motion.play` names them: said below when the point stands still all the way.
         if k == 0 {
-            let driven: BTreeSet<u64> = given.iter().map(|(id, _)| *id).collect();
-            unmoved = driven
-                .into_iter()
-                .filter_map(|id| {
-                    let (reason, _) = cannot_move(&t, &sol, id)?;
-                    let name = t.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.name.clone());
-                    Some(UnmovedJoint { joint: id, name, reason })
-                })
-                .collect();
+            unmoved = unmoved_joints(&t, &sol, &given);
         }
         points.push(solidcraft_doc::apply_point(&world(&t)?, local));
         if r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object() {
