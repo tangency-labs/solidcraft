@@ -35,10 +35,10 @@ use solidcore::query::circle_edge;
 use solidcore::query::face::p1 as face_p1;
 use solidcore::query::face_normal_angle::{normal_angle_interval, normal_angle_interval_on_rounds};
 use solidcore::topology::brep::mirror::transform_matrix;
-use solidcore::topology::brep::outward_solid_failure;
 use solidcore::topology::brep::p3::{
     brep_copy_mapped, merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
 };
+use solidcore::topology::brep::{outward_solid_failure, solid_allowing_kinks_failure};
 use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::face::p4 as face_p4;
@@ -1329,6 +1329,22 @@ impl Body {
     pub fn check_solid(&self) -> Result<()> {
         measure_body("check_solid", self, |k, b| {
             Ok(match outward_solid_failure(k, b)? {
+                None => Ok(()),
+                Some(test) => Err(Error::NotSolidBecause(test)),
+            })
+        })?
+    }
+
+    /// [`Body::check_solid`] with kinks allowed: a face or edge kinked at a knot of its spline
+    /// passes, as a control-point edit makes one
+    /// (`solidcore::topology::brep::solid_allowing_kinks_failure`, by the checks' typed codes);
+    /// every other test, `AssertValid`'s other findings among them, is the same.
+    ///
+    /// # Errors
+    /// [`Error::NotSolidBecause`]; the kernel's error from the tests.
+    pub fn check_solid_allowing_kinks(&self) -> Result<()> {
+        measure_body("check_solid_allowing_kinks", self, |k, b| {
+            Ok(match solid_allowing_kinks_failure(k, b)? {
                 None => Ok(()),
                 Some(test) => Err(Error::NotSolidBecause(test)),
             })
