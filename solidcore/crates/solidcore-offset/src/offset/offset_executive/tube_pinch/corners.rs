@@ -66,6 +66,8 @@ pub(super) struct CornerRim {
     pub(super) out: Vec3,
     /// The arc's ends, on `P0` and on `P1`.
     pub(super) ends: [Point3; 2],
+    /// The arc's edge.
+    pub(super) edge: EdgeId,
 }
 
 /// A corner whose rims' tubes pinch at its axis.
@@ -84,6 +86,10 @@ pub(super) struct Corner {
     pub(super) rims: Vec<CornerRim>,
     /// The cylinder's radius.
     pub(super) rho: f64,
+    /// Whether the corner's rims pinch but this event does not build it: its wall is a major arc
+    /// (a teardrop's), or something else of the body comes within the distance of its region
+    /// ([`clear`]). Such a corner is refused as its tube's fold.
+    pub(super) blocked: bool,
 }
 
 fn apex_height(rho: f64, d: f64) -> f64 {
@@ -221,6 +227,7 @@ fn pinched_corner(k: &Kernel, b: &Brep, w: FaceId, d: f64, tol: f64) -> Result<O
                 centre,
                 out,
                 ends: ends_,
+                edge: arc,
             });
         } else {
             // a floor: its raised plane must stay under the apex (the dimple not cut)
@@ -234,6 +241,7 @@ fn pinched_corner(k: &Kernel, b: &Brep, w: FaceId, d: f64, tol: f64) -> Result<O
         return Ok(None);
     }
     // a corner, not a slot's end: the arc short of a half turn
+    let mut major = false;
     for rim in &rims {
         let (Some(u0), Some(u1)) = (
             radial(rim.ends[0], rim.centre, rim.out),
@@ -248,7 +256,7 @@ fn pinched_corner(k: &Kernel, b: &Brep, w: FaceId, d: f64, tol: f64) -> Result<O
         // arc): its middle's direction from the axis lies between the ends' directions, on the
         // side of their sum (sharp_corner, short_arc and the torus's turn all take that arc)
         if r_at.dot(u0 + u1) <= 0.0 {
-            return Ok(None);
+            major = true;
         }
     }
     let corner = Corner {
@@ -259,8 +267,13 @@ fn pinched_corner(k: &Kernel, b: &Brep, w: FaceId, d: f64, tol: f64) -> Result<O
         arcs: [e0.0, e1.0],
         rims,
         rho,
+        blocked: major,
     };
-    Ok(clear(k, b, &corner, d, tol)?.then_some(corner))
+    let mut corner = corner;
+    if !corner.blocked {
+        corner.blocked = !clear(k, b, &corner, d, tol)?;
+    }
+    Ok(Some(corner))
 }
 
 /// Whether nothing of `b` but the corner's own faces comes within `d` of its region `R`: each

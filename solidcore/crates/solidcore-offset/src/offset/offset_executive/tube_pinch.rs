@@ -594,6 +594,24 @@ pub fn offset_with_pinched_rims(
     // round corners of pockets, windows and inside corners (the holes' walls are whole
     // cylinders, never corners)
     let corners = or_none(corners::pinched_corners(k, b, distance).map(Some))?.unwrap_or_default();
+    // the same for a round corner this event does not build (a teardrop's major arc, or
+    // something else within the distance of the corner's region)
+    if let Some(c) = corners.iter().find(|c| c.blocked) {
+        if let Some(rim) = c.rims.first() {
+            use crate::error::offset::OffsetFailure;
+            use crate::error::Failure;
+            let largest = (c.rho - b.tolerance()).max(0.0);
+            return Err(Failure::new(
+                OP,
+                OffsetFailure::TubeFolds {
+                    edge: rim.edge,
+                    distance,
+                    largest: (largest > 0.0).then_some(largest),
+                },
+            )
+            .into_error());
+        }
+    }
     if holes.is_empty() && corners.is_empty() {
         return Ok(None);
     }

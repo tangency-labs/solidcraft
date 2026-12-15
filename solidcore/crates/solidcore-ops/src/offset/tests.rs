@@ -17367,8 +17367,9 @@ mod tube_pinch {
     /// along -X), with a 0.5 x 0.5 x 0.5 boss on its top 10 from the corner's axis along that
     /// diagonal, grown by 5. The corner changes the outset out to |K - C| = 4 sqrt 2 from its
     /// axis, and the boss comes within 5 of that (a box of the corner's radius plus 5, 9, would
-    /// miss it along the diagonal): the corner is not this event's, and the outset is refused,
-    /// the body as it came in.
+    /// miss it along the diagonal): the corner is not this event's, and the outset is refused as
+    /// the corner's tube fold, naming the largest distance short of its radius, the body as it
+    /// came in.
     #[test]
     #[allow(clippy::disallowed_methods)] // the test's rotation
     fn a_boss_within_reach_of_a_round_corners_diagonal_is_refused() {
@@ -17402,14 +17403,23 @@ mod tube_pinch {
             .unwrap()
             .unwrap();
         let before = volume(&x);
-        assert!(offset_solid(&x, 5.0, true).is_err());
+        let e = offset_solid(&x, 5.0, true).unwrap_err();
+        let Error::WallFolds {
+            largest: Some(largest),
+            ..
+        } = e
+        else {
+            panic!("{e:?}");
+        };
+        assert!(largest < 4.0 && largest > 4.0 - 1e-3, "largest {largest}");
         assert!(rel(volume(&x), before) < 1e-12);
     }
 
     /// A teardrop window: a circle of radius 3 whose two tangents meet at a right angle, the wall
     /// its major arc (270 degrees) between them, through a 20 x 20 x 4 plate, grown by 4. Its wall
     /// is a cylinder between two tangent planes as a round corner's is, but the arc is not the
-    /// minor one between its ends, so it is not this event's: refused as before.
+    /// minor one between its ends, so it is not this event's: refused as its tube's fold, naming
+    /// the largest distance short of its radius.
     #[test]
     #[allow(clippy::disallowed_methods)] // the profile's points
     fn a_teardrop_windows_major_arc_is_not_a_round_corner() {
@@ -17432,7 +17442,15 @@ mod tube_pinch {
             .unwrap()
             .unwrap();
         let before = volume(&x);
-        assert!(offset_solid(&x, 4.0, true).is_err());
+        let e = offset_solid(&x, 4.0, true).unwrap_err();
+        let Error::WallFolds {
+            largest: Some(largest),
+            ..
+        } = e
+        else {
+            panic!("{e:?}");
+        };
+        assert!(largest < 3.0 && largest > 3.0 - 1e-3, "largest {largest}");
         assert!(rel(volume(&x), before) < 1e-12);
     }
 
