@@ -1469,6 +1469,86 @@ fn a_dome_whose_rim_runs_through_both_poles_of_its_sphere() {
     }
 }
 
+/// A ball whose centre is on an edge of a block, less the block's part of it (#31934): what is
+/// left once a wedge of angle `w` about one of the ball's diameters is taken out, (1 - w/2π) of
+/// the ball, closed by the wedge's two half disks. On the block's bottom and top edges one pole
+/// of the sphere is a vertex of the face's bound and the other lies inside the face, at the end
+/// of the sphere's seam, which the loop runs along out and back. The way round the axis past the
+/// pole on the bound was rounding, and the face, taken for the outside of a patch with no seam,
+/// was turned to another axis with the seam it had still in its loop: refused here, and with
+/// trims made for it read as the block's part of the sphere, a dent.
+#[test]
+fn a_ball_less_a_wedge_through_its_spheres_poles_keeps_its_part() {
+    let cross = |a: V, b: V| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let (r, quarter) = (2.0, 0.5 * PI);
+    let (x, y, z): (V, V, V) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    // The diameter, the wedge's first side, its angle, and the pole inside the face.
+    for (name, e, first, angle, inside) in [
+        ("bottom edge", x, y, quarter, Some(neg(z))),
+        ("top edge", x, neg(z), quarter, Some(z)),
+        ("flat", x, neg(z), PI, None),
+        ("inner upright edge", z, x, 3.0 * quarter, None),
+    ] {
+        for (c, split) in [([0.0; 3], true), ([10.0, 3.0, 17.0], true), ([10.0, 3.0, 17.0], false)] {
+            let at = |d: V| -> V { std::array::from_fn(|i| c[i] + r * d[i]) };
+            let up = cross(e, first);
+            let turned = |t: f64| -> V { std::array::from_fn(|i| det::cos(t) * first[i] + det::sin(t) * up[i]) };
+            let second = turned(angle);
+            let mut w = W::default();
+            let (from, to) = (w.vertex(at(neg(e))), w.vertex(at(e)));
+            let diameter = w.line_edge((from, at(neg(e))), (to, at(e)), true, r);
+            // The half circle from -e through `d` to e, with `split` in two edges where `d` is a pole.
+            let arc = |w: &mut W, d: V| -> Vec<u64> {
+                let k = w.circle(c, cross(neg(e), d), neg(e), r);
+                if split && d[2].abs() > 0.999 {
+                    let v = w.vertex(at(d));
+                    vec![w.add(format!("EDGE_CURVE('',#{from},#{v},#{k},.T.)")), w.add(format!("EDGE_CURVE('',#{v},#{to},#{k},.T.)"))]
+                } else {
+                    vec![w.add(format!("EDGE_CURVE('',#{from},#{to},#{k},.T.)"))]
+                }
+            };
+            let (a, b) = (arc(&mut w, first), arc(&mut w, second));
+            let run = |w: &mut W, edges: &[u64], forward: bool| -> Vec<u64> {
+                if forward { edges.iter().map(|e| w.oe(*e, true)).collect() } else { edges.iter().rev().map(|e| w.oe(*e, false)).collect() }
+            };
+            let mut uses = run(&mut w, &a, true);
+            if let Some(pole) = inside {
+                let k = w.circle(c, cross(e, pole), e, r);
+                let v = w.vertex(at(pole));
+                let seam = w.add(format!("EDGE_CURVE('',#{to},#{v},#{k},.T.)"));
+                uses.extend([w.oe(seam, true), w.oe(seam, false)]);
+            }
+            uses.extend(run(&mut w, &b, false));
+            let bx = w.bound(&uses, true, true);
+            let frame = w.axis(c, z, x);
+            let sphere = w.add(format!("SPHERICAL_SURFACE('',#{frame},{})", real(r)));
+            let ball = w.face(&[bx], sphere, true);
+            let mut uses = run(&mut w, &a, false);
+            uses.push(w.oe(diameter, true));
+            let bx = w.bound(&uses, true, true);
+            let plane = w.plane(c, up, e);
+            let side_a = w.face(&[bx], plane, true);
+            let mut uses = run(&mut w, &b, true);
+            uses.push(w.oe(diameter, false));
+            let bx = w.bound(&uses, true, true);
+            let plane = w.plane(c, cross(second, e), e);
+            let side_b = w.face(&[bx], plane, true);
+            let shell = closed_shell(&mut w, &[ball, side_a, side_b]);
+            let solid = w.add(format!("MANIFOLD_SOLID_BREP('{name}',#{shell})"));
+            let read = read_solids_with(&w.file(&[solid]), &FoldedTrims);
+            assert!(read.failures.is_empty(), "{name} at {c:?}: {:?}", read.failures);
+            let [s] = read.solids.as_slice() else { panic!("{name} at {c:?}: {} solids", read.solids.len()) };
+            let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+            assert!(body.is_manifold_solid().unwrap(), "{name}");
+            let mass = body.mass_properties(1e-9).unwrap();
+            let share = 1.0 - angle / (2.0 * PI);
+            let (volume, area) = (share * 4.0 / 3.0 * PI * r * r * r, share * 4.0 * PI * r * r + PI * r * r);
+            assert!((mass.volume - volume).abs() < 1e-6 * volume, "{name} at {c:?}: {mass:?}, {volume} expected");
+            assert!((mass.area - area).abs() < 1e-6 * area, "{name} at {c:?}: {mass:?}, {area} expected");
+        }
+    }
+}
+
 /// A ball octant of radius 5: one spherical triangle (a quarter of the equator and two meridians
 /// meeting at a vertex on the north pole) and three planar quarter disks, the sphere's frame
 /// turned 15° from the first meridian, so the triangle's u range on the sphere's form does not
@@ -3016,6 +3096,47 @@ fn a_ball_bounded_by_vertex_loops_at_its_poles() {
     faces_away(&s.brep, 0, |_| [0.0; 3]);
 }
 
+/// A ball that touches another body at one point (#31933), as SolidCraft writes it: its one face
+/// is bounded by its seam, from pole to pole and back, and by a vertex loop at the touch point.
+/// The point takes nothing from the face, wherever it lies: the whole ball, 4/3 π r³. The seam's
+/// circle was taken for a round rim, the sphere's axis turned onto the circle's, and the ball
+/// refused, unless the point was on a pole.
+#[test]
+fn a_ball_bounded_by_its_seam_and_a_point_it_touches_at() {
+    let r = 5.0;
+    let sixth = 0.5 * 3.0_f64.sqrt();
+    for d in [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [-sixth, 0.0, 0.5], [0.48, 0.6, 0.64], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]] {
+        let mut w = W::default();
+        let (n, south) = (w.vertex([0.0, 0.0, r]), w.vertex([0.0, 0.0, -r]));
+        // The meridian through +x: angle 0 at the north pole, π at the south.
+        let k = w.circle([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], r);
+        let e = w.add(format!("EDGE_CURVE('',#{n},#{south},#{k},.T.)"));
+        let uses = [w.oe(e, true), w.oe(e, false)];
+        let seam = w.bound(&uses, true, true);
+        let v = if d[2] == 1.0 {
+            n
+        } else if d[2] == -1.0 {
+            south
+        } else {
+            w.vertex(d.map(|x| r * x))
+        };
+        let l = w.add(format!("VERTEX_LOOP('',#{v})"));
+        let point = w.add(format!("FACE_BOUND('',#{l},.T.)"));
+        let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let sphere = w.add(format!("SPHERICAL_SURFACE('',#{a},{})", real(r)));
+        let face = w.face(&[seam, point], sphere, true);
+        let shell = closed_shell(&mut w, &[face]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('ball',#{shell})"));
+        let s = one_solid(&w.file(&[solid]));
+        faces_away(&s.brep, 0, |_| [0.0; 3]);
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        let mass = body.mass_properties(1e-9).unwrap();
+        let (volume, area) = (4.0 / 3.0 * PI * r * r * r, 4.0 * PI * r * r);
+        assert!((mass.volume - volume).abs() < 1e-6 * volume, "touching at {d:?}: {mass:?}, {volume} expected");
+        assert!((mass.area - area).abs() < 1e-6 * area, "touching at {d:?}: {mass:?}, {area} expected");
+    }
+}
+
 /// A disk bounded by a closed quadratic B-spline written unclamped (uniform knots from −2 to 6,
 /// its first two points repeated at the end, as cadmpeg's N04 recipes and periodic writers do):
 /// the curve is clamped to its domain [0, 4] exactly, so its pcurve on the plane is the closed
@@ -3866,15 +3987,105 @@ fn a_solid_with_a_void() {
     let inner = closed_shell(&mut w, &inner);
     let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.F.)"));
     let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
+    let before = crate::kernel::shell_signs_certified();
     let s = one_solid(&w.file(&[solid]));
+    assert_eq!(crate::kernel::shell_signs_certified() - before, 0, "the estimate keeps both shells' sides: no certified enclosure");
     assert_eq!(counts(&s.brep), [3, 2, 12, 24, 16]);
     assert_eq!(s.brep.regions[0], Region { shells: vec![0], void: false });
     assert_eq!(s.brep.regions[1], Region { shells: vec![0, 1], void: false });
     assert_eq!(s.brep.regions[2], Region { shells: vec![1], void: true });
-    // Both shells' sides certified: the region lists the enclosing shell first, as declared.
+    // Both shells' sides met by the volume estimate: the region lists the enclosing shell
+    // first, as declared.
     assert!(s.enclosing_shell_first);
     faces_away(&s.brep, 0, |_| [5.0; 3]);
     // The void's faces face into the cavity, out of the material around it.
+    for (shell, p, n) in sides(&s.brep) {
+        if shell == 1 {
+            let d = sub3([5.0; 3], p);
+            assert!(d[0] * n[0] + d[1] * n[1] + d[2] * n[2] > 0.0, "{p:?} {n:?}");
+        }
+    }
+}
+
+/// A six-shell solid, as a user's part with five voids is: the outer shell out and every void
+/// into its cavity, each side put there by the volume estimate, so the read runs no certified
+/// enclosure at all and still declares the file's shell order.
+#[test]
+fn a_solid_with_five_voids_is_oriented_without_an_enclosure() {
+    let mut w = W::default();
+    let outer = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let outer = closed_shell(&mut w, &outer);
+    let centres = [[1.5, 5.0, 5.0], [3.25, 5.0, 5.0], [5.0, 5.0, 5.0], [6.75, 5.0, 5.0], [8.5, 5.0, 5.0]];
+    let mut voids = Vec::new();
+    for centre in centres {
+        let lo = [centre[0] - 0.5, 4.5, 4.5];
+        let hi = [centre[0] + 0.5, 5.5, 5.5];
+        let inner = box_faces(&mut w, lo, hi, BoxStyle { flip_faces: true, ..Default::default() }, &mut |_, _| Vec::new());
+        let inner = closed_shell(&mut w, &inner);
+        voids.push(w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.F.)")));
+    }
+    let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},({}))", list(&voids)));
+    let before = crate::kernel::shell_signs_certified();
+    let s = one_solid(&w.file(&[solid]));
+    assert_eq!(crate::kernel::shell_signs_certified() - before, 0, "six shells, no certified enclosure");
+    assert_eq!(counts(&s.brep), [7, 6, 36, 72, 48]);
+    assert!(s.enclosing_shell_first);
+    faces_away(&s.brep, 0, |_| [5.0; 3]);
+    for (shell, p, n) in sides(&s.brep) {
+        if shell > 0 {
+            let d = sub3(centres[shell - 1], p);
+            assert!(d[0] * n[0] + d[1] * n[1] + d[2] * n[2] > 0.0, "shell {shell}: {p:?} {n:?}");
+        }
+    }
+}
+
+/// A void written facing out, as the outer shell faces: the volume estimate does not support
+/// the side its place gives it, so the certified enclosure still runs and turns it into the
+/// cavity.
+#[test]
+fn a_void_written_facing_out_is_turned_by_the_certified_check() {
+    let mut w = W::default();
+    let outer = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let outer = closed_shell(&mut w, &outer);
+    let inner = box_faces(&mut w, [4.0; 3], [6.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let inner = closed_shell(&mut w, &inner);
+    let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{inner}))"));
+    let before = crate::kernel::shell_signs_certified();
+    let s = one_solid(&w.file(&[solid]));
+    assert_eq!(crate::kernel::shell_signs_certified() - before, 1, "the void's side, against its place, is certified");
+    assert!(s.enclosing_shell_first);
+    faces_away(&s.brep, 0, |_| [5.0; 3]);
+    for (shell, p, n) in sides(&s.brep) {
+        if shell == 1 {
+            let d = sub3([5.0; 3], p);
+            assert!(d[0] * n[0] + d[1] * n[1] + d[2] * n[2] > 0.0, "{p:?} {n:?}");
+        }
+    }
+}
+
+/// A solid with a void whose outer shell lists one face against its neighbours: parity repair
+/// settles the relative sides, and stage 13 then certifies every shell's absolute side, so the
+/// declared order is kept.
+#[test]
+fn a_parity_repaired_solid_with_a_void_certifies_every_shell() {
+    let mut w = W::default();
+    let outer = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let listed = outer.first().copied().map(|first| {
+        let against = w.add(format!("ORIENTED_FACE('',*,#{first},.F.)"));
+        let mut listed = vec![against];
+        listed.extend(outer.iter().copied().skip(1));
+        listed
+    });
+    let outer = w.add(format!("CLOSED_SHELL('',({}))", list(&listed.unwrap_or_default())));
+    let inner = box_faces(&mut w, [4.0; 3], [6.0; 3], BoxStyle { flip_faces: true, ..Default::default() }, &mut |_, _| Vec::new());
+    let inner = closed_shell(&mut w, &inner);
+    let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.F.)"));
+    let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
+    let before = crate::kernel::shell_signs_certified();
+    let s = one_solid(&w.file(&[solid]));
+    assert_eq!(crate::kernel::shell_signs_certified() - before, 2, "every repaired shell's absolute side is certified");
+    assert!(s.enclosing_shell_first);
+    faces_away(&s.brep, 0, |_| [5.0; 3]);
     for (shell, p, n) in sides(&s.brep) {
         if shell == 1 {
             let d = sub3([5.0; 3], p);

@@ -715,6 +715,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             placements,
             components: pat_components,
             occurrences: _,
+            seeds: _,
             join: _,
             blend_copies_together: _,
         } => {
@@ -823,6 +824,8 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             end_setback: _,
             start_extension: _,
             end_extension: _,
+            k_factor: _,
+            bend_allowance: _,
             profile,
         } => {
             // A flange from a profile sketch (#3516) is reused only with its own sketch.
@@ -1098,6 +1101,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // so a placement that takes an id leaves every evaluation input as it was (#1147).
         next_id: _,
         reserved_body_names,
+        first_box_picks,
         components,
         occurrences: _,
         assembly: _,
@@ -1179,6 +1183,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && features.iter().zip(&b.features).all(|(a, b)| same_feature(a, b))
         && *marker == b.marker
         && *reserved_body_names == b.reserved_body_names
+        && *first_box_picks == b.first_box_picks
         && components.len() == b.components.len()
         && components.iter().zip(&b.components).all(|(a, b)| same_eval_component(a, b))
         && *sheet == b.sheet

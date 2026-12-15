@@ -258,8 +258,9 @@ pub(crate) fn options_items(app: &crate::SolveApp) -> Vec<crate::ui_kit::Item> {
         group.children = layouts;
         items.push(group);
         items.push(act("ui.workspaceSaveLayout", tr!(app, "ui.workspace_options.save_layout"), "save"));
-        // Off while the panels already sit as the workspace's default has them.
-        items.push(cmd(app, "layout.reset", tr!(app, "cmd.layout.reset")).with(json!({})).on(!view.default_matches));
+        // Off while the panels already sit as the workspace's default has them, unless that is
+        // the fallback shown for a saved layout that could not be restored (#32618).
+        items.push(cmd(app, "layout.reset", tr!(app, "cmd.layout.reset")).with(json!({})).on(!view.default_matches || view.restore_pending));
         items.push(Item::sep());
     }
     // The ribbon's own options, as its right-click offers them.
@@ -901,6 +902,9 @@ pub const SECTIONS: &[Section] = &[
     },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "POSITION", promoted: 3, ids: &["occurrence.align", "occurrence.ground", "occurrence.move"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "MOTION", promoted: 2, ids: &["explode.create", "joint.drive"] },
+    // What a drag on a part moves (`drag_scope`), as the Navigation Bar's Drag menu: one button
+    // opening the four choices, its icon the one chosen.
+    Section { tab: ASSEMBLE_MODE_TAB, panel: "DRAG", promoted: 1, ids: &["assembly.drag_scope"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "FINISH ASSEMBLE", promoted: 2, ids: &["assemble.finish", "assemble.cancel"] },
     Section {
         tab: "INSERT",
@@ -1209,6 +1213,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("assemble.begin", "Start"),
     ("assemble.cancel", "Cancel"),
     ("assemble.finish", "Finish"),
+    ("assembly.drag_scope", "Drag"),
     ("component.activate.parent", "Parent"),
     ("component.capture_position", "Capture Pos."),
     ("component.create", "New Comp."),
