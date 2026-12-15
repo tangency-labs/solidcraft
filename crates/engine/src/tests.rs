@@ -9663,6 +9663,37 @@ fn hole_to_a_point_near_a_face_ends_level_with_it_not_on_the_face() {
         assert!(rel(v0 - volume(&mut s), PI * 4.0 * 18.0) < 1e-6, "{to}: {}", (v0 - volume(&mut s)) / (4.0 * PI));
         run(&mut s, "edit.undo", json!({}));
     }
+    // A flat face on a small part, where the display tolerance is under the curved faces' band.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10}));
+    let v0 = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [5, 5, 10], "diameter": 2, "to": [5, 5, 0.02]}));
+    assert!(rel(v0 - volume(&mut s), PI * 9.98) < 1e-6, "{}", (v0 - volume(&mut s)) / PI);
+}
+
+/// A To point on a slanted floor under a roof: each hole ends where its axis meets the floor,
+/// though it meets the roof's underside first. A 60 x 40 x 40 block with a tunnel along Y whose
+/// floor rises 0.2 mm per mm from z = 5 and whose roof is 10 mm thick. A flat 4 mm drill from the
+/// top that ends on the floor at its axis removes the roof, 4 pi 10 mm³, and the sliver of the
+/// uphill half of the floor, 0.2 x (2/3) x 2³ mm³. Ending level with the To point instead, z = 10,
+/// would cut 3 mm into the floor at x = 45 and stop 3 mm short of it at x = 15.
+#[test]
+fn hole_to_a_slanted_floor_under_a_roof_ends_on_the_floor_at_each_axis() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "End"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, -40], [0, -40], [0, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[5, -5], [55, -15], [55, -30], [5, -30], [5, -5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "End", "distance": 40, "operation": "new"}));
+    let v0 = volume(&mut s);
+    assert!(rel(v0, 56000.0) < 1e-9, "{v0}");
+    let y = s.model.state().bodies[0].body.exact_bounds().unwrap().center().y;
+    for x in [15, 45] {
+        run(&mut s, "solid.hole", json!({"position": [x, y, 40], "diameter": 4, "to": [30, y, 10]}));
+        let removed = v0 - volume(&mut s);
+        assert!(rel(removed, PI * 4.0 * 10.0 + 16.0 / 15.0) < 1e-6, "x = {x}: {removed}");
+        run(&mut s, "edit.undo", json!({}));
+    }
 }
 
 /// Hole To Object on a point of another sketch ends level with it where its part puts it, and
