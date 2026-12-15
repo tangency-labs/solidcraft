@@ -9,7 +9,7 @@ use crate::params::{bad, direction3, num, req_vec2, req_vec3};
 use crate::schema::view_navigation::{
     AmbientOcclusionParams, AmbientOcclusionResult, BrowserTreeParams, BrowserTreeResult, CameraReply, DisplayToggleParams, DisplayToggleResult,
     FitHomeParams, FitHomeResult, GraphicsPreset, GraphicsPresetParams, GraphicsPresetResult, HistoryDock, HistoryLayoutParams, HistoryLayoutResult,
-    LayoutMode, LayoutParams, LayoutResult, NavigateParams, NavigateResult, NavigationBarParams, NavigationBarResult, NavigationTool,
+    LayoutMode, LayoutParams, LayoutResult, LevelParams, NavigateParams, NavigateResult, NavigationBarParams, NavigationBarResult, NavigationTool,
     NavigatorParams, NormalToParams, PerspectiveParams, PerspectiveResult, PresetQuality, RenderBrowser, RenderFocus, RenderLive,
     RenderPanelVisibilityParams, RenderPanelVisibilityResult, RenderSelect, RenderStageParams, RenderStageResult, RibbonTabsOnly,
     RibbonTabsOnlyParams, StandardViewParams, TabStep, TabStepParams, TimelinePanelParams, TimelinePanelResult, ToolParams, ToolResult,
@@ -96,8 +96,8 @@ CommandSpec::new("view.home", "Home View", crate::checked!("view.home", home))
     .params("no parameters → home orientation framing the active canvas (with a drawing open, its whole sheet); display only"),
 CommandSpec::new("view.level", "Level View", crate::checked!("view.level", level))
     .icon("camera").noundo().doc_only().any_part()
-    .contract(&FIT_HOME_CONTRACT).output(output_schema_for::<FitHomeResult>)
-    .params("no parameters → turn a rolled view about its line of sight until up (the design's own top, when it has one) is up on the screen; keeps the direction, target, zoom and projection; display only"),
+    .contract(&LEVEL_CONTRACT).output(output_schema_for::<FitHomeResult>)
+    .params("nearest?: bool (level by the smaller turn, upright or upside down; default false: always upright) → turn a rolled view about its line of sight until up (the design's own top, when it has one) is up on the screen; keeps the direction, target, zoom and projection; display only"),
 CommandSpec::new("view.tool", "Navigation Tool", crate::checked!("view.tool", tool))
     .icon("orbit").noundo().doc_only().any_part()
     .contract(&TOOL_CONTRACT).output(output_schema_for::<ToolResult>)
@@ -214,7 +214,7 @@ CommandSpec::new("view.navigate", "Navigate View", crate::checked!("view.navigat
     .doc_only()
     .contract(&NAVIGATE_CONTRACT)
     .output(output_schema_for::<NavigateResult>)
-    .params("camera: Camera; direction?: [x,y,z] in the camera's up-axis frame; or action: left|right|up|down|clockwise|counterclockwise|turn_around|level|home|fit, degrees?: 0..180 (how far left|right|up|down|clockwise|counterclockwise turn; default 90), fit?: bool (frame the whole model from the new direction as well, as home does; default false); or motion: pan|orbit|zoom, delta?: [dx,dy] (pixels, each ±10000), free_orbit?: bool (orbit through poles, default false), viewport?: [width,height] (1..1000000, required for pan or pivot), pivot?: [x,y,z] (also keeps a pivot fixed across direction or turn actions), factor?: 0.05..20 (required for zoom), anchor?: [x,y,z] → camera, fit, continuous?"),
+    .params("camera: Camera; direction?: [x,y,z] in the camera's up-axis frame; or action: left|right|up|down|clockwise|counterclockwise|turn_around|level|home|fit, nearest?: bool (with level: by the smaller turn, upright or upside down; default false), degrees?: 0..180 (how far left|right|up|down|clockwise|counterclockwise turn; default 90), fit?: bool (frame the whole model from the new direction as well, as home does; default false); or motion: pan|orbit|zoom, delta?: [dx,dy] (pixels, each ±10000), free_orbit?: bool (orbit through poles, default false), viewport?: [width,height] (1..1000000, required for pan or pivot), pivot?: [x,y,z] (also keeps a pivot fixed across direction or turn actions), factor?: 0.05..20 (required for zoom), anchor?: [x,y,z] → camera, fit, continuous?"),
 CommandSpec::new("view.normal_to", "Normal to Selection", crate::checked!("view.normal_to", normal_to))
         .icon("camera")
         .noundo()
@@ -391,9 +391,26 @@ fn home(_s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
+const LEVEL_CONTRACT: TypedContract<LevelParams> = TypedContract::new();
+
 fn level(_s: &mut Session, p: &Value) -> Result<Value> {
-    view_params(p, "view.level", &[])?;
+    view_params(p, "view.level", &["nearest"])?;
+    if p.get("nearest").is_some_and(|v| !v.is_boolean()) {
+        return Err(bad("view.level", "nearest must be a boolean"));
+    }
     Ok(json!({}))
+}
+
+/// The roll that levels the horizon of a view rolled by `roll`: none, or with `nearest`, the
+/// nearer of none and a half turn (upright or upside down), so the view turns by at most a
+/// quarter turn (#29141).
+pub fn level_roll(roll: f64, nearest: bool) -> f64 {
+    if !nearest || !roll.is_finite() {
+        return 0.0;
+    }
+    let half = std::f64::consts::PI;
+    let off = (roll + half).rem_euclid(std::f64::consts::TAU) - half;
+    if off.abs() <= half / 2.0 { 0.0 } else { half }
 }
 
 fn tool(_s: &mut Session, p: &Value) -> Result<Value> {
@@ -760,7 +777,13 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
             Some("turn_around") => cam.rotate_in_view(cad_values::Vec3::new(0.0, std::f64::consts::PI, 0.0)),
             // Up is up again: the roll goes, the direction stays (#29141). Roll 0 is upright in
             // the design's own frame when it has one, as the angles are.
-            Some("level") => cam.roll = 0.0,
+            Some("level") => {
+                let nearest = match p.get("nearest") {
+                    None => false,
+                    Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "nearest must be a boolean"))?,
+                };
+                cam.roll = level_roll(cam.roll, nearest);
+            }
             Some("home") => {
                 cam.set_view(StandardView::Iso);
                 fit = true;
@@ -1403,8 +1426,39 @@ mod tests {
             assert_eq!((to.target, to.distance, to.fov, to.yaw, to.pitch), (cam.target, cam.distance, cam.fov, cam.yaw, cam.pitch));
         }
         assert_eq!(s.execute("view.level", &json!({})).unwrap(), json!({}));
-        assert!(s.execute("view.level", &json!({"roll": 1})).is_err(), "no parameters");
+        assert!(s.execute("view.level", &json!({"roll": 1})).is_err(), "no other parameters");
         assert!(s.undo.is_empty(), "display only");
+    }
+
+    /// #29141: `nearest` levels by the smaller turn: a view rolled less than a quarter turn from
+    /// upside down (past the top of a free orbit, seen from below) turns to upside down, never
+    /// more than a quarter turn; nearer upright it stands upright. Left out, Level always stands
+    /// the view upright, as before.
+    #[test]
+    fn level_nearest_turns_the_smaller_way_to_upright_or_upside_down() {
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+        let mut s = Session::default();
+        for (pitch, roll, level) in [(0.6, 0.4, 0.0), (0.6, -1.2, 0.0), (-0.5, PI - 0.6, PI), (-0.5, -PI + 0.6, PI), (-1.3, 2.0, PI), (0.2, 7.0, 0.0)]
+        {
+            let cam = Camera { yaw: 0.7, pitch, roll, target: Vec3::new(5.0, -3.0, 2.0), distance: 120.0, ..Camera::default() };
+            let reply = s.execute("view.navigate", &json!({"camera": cam, "action": "level", "nearest": true})).unwrap();
+            let to: Camera = serde_json::from_value(reply["camera"].clone()).unwrap();
+            let off = |a: f64, b: f64| ((a - b + PI).rem_euclid(TAU) - PI).abs();
+            assert!(off(to.roll, level) < 1e-12, "roll {roll}: to {level}, not {}", to.roll);
+            assert!(off(to.roll, roll) <= FRAC_PI_2 + 1e-12, "roll {roll}: at most a quarter turn");
+            assert!(to.basis().0.dot(to.up_dir()).abs() < 1e-9, "roll {roll}: the horizon is level");
+            assert!((to.back() - cam.back()).len() < 1e-12, "roll {roll}: same direction");
+            assert_eq!((to.target, to.distance, to.yaw, to.pitch), (cam.target, cam.distance, cam.yaw, cam.pitch));
+            let upright = s.execute("view.navigate", &json!({"camera": cam, "action": "level"})).unwrap();
+            assert_eq!(upright["camera"]["roll"], json!(0.0), "roll {roll}: without nearest, upright as before");
+        }
+        assert_eq!(s.execute("view.level", &json!({"nearest": true})).unwrap(), json!({}));
+        assert!(s.execute("view.level", &json!({"nearest": 1})).is_err(), "nearest is a boolean");
+        let cam = Camera::default();
+        assert!(s.execute("view.navigate", &json!({"camera": cam, "action": "level", "nearest": "yes"})).is_err());
+        for roll in [f64::NAN, f64::INFINITY, -f64::INFINITY, 1e300] {
+            assert!(super::level_roll(roll, true).is_finite(), "{roll}");
+        }
     }
 
     #[test]

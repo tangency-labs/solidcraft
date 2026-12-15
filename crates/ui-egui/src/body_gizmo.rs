@@ -820,18 +820,25 @@ mod tests {
         assert_eq!(crate::scenario::rect_of("axis_view:home"), Some(home));
     }
 
-    /// #29141: the custom Navigator shows a Level button only while the view is rolled, clear of
-    /// Home, Turn Around and the arrows. A click runs Level View: the roll goes, and the view
-    /// keeps its direction, target and zoom. With the view level the button goes away.
+    /// #29141: the custom Navigator shows a Level button only while the horizon is tilted, clear
+    /// of Home, Turn Around and the arrows. A click runs Level View by the smaller turn: to
+    /// upright, or to upside down when that is nearer (a view past the top of a free orbit, seen
+    /// from below), never more than a quarter turn. The view keeps its direction, target and
+    /// zoom, and with the horizon level the button goes away.
     #[test]
     fn custom_navigator_level_button_shows_while_rolled_and_levels_the_view() {
+        use std::f64::consts::{FRAC_PI_2, PI};
         let mut h = boxed();
         h.app.animate_view("home");
         h.settle();
         custom(&mut h);
         assert!(crate::scenario::rect_of("axis_view:level").is_none(), "a level view has no Level button");
+        h.app.cam.roll = PI;
+        h.frames(2);
+        assert!(crate::scenario::rect_of("axis_view:level").is_none(), "an upside-down view is level too");
 
-        for roll in [0.4, -1.2, std::f64::consts::PI] {
+        for (pitch, roll, upright_or_not) in [(0.6, 0.4, 0.0), (0.6, -1.2, 0.0), (-0.5, PI - 0.6, PI), (-0.5, -PI + 0.6, PI), (-1.3, 2.0, PI)] {
+            h.app.cam.pitch = pitch;
             h.app.cam.roll = roll;
             h.frames(2);
             let outer = crate::scenario::rect_of("axis_view:outer").unwrap();
@@ -850,7 +857,13 @@ mod tests {
             h.call("ui.click", json!({"x": level.center().x, "y": level.center().y}));
             h.settle();
             let cam = h.app.cam;
-            assert!(cam.roll.abs() < 1e-9, "roll {roll}: levelled, now {}", cam.roll);
+            let turned = (cam.roll - roll + PI).rem_euclid(std::f64::consts::TAU) - PI;
+            assert!(turned.abs() <= FRAC_PI_2 + 1e-9, "roll {roll}: the smaller turn, not {turned}");
+            assert!(
+                ((cam.roll - upright_or_not + PI).rem_euclid(std::f64::consts::TAU) - PI).abs() < 1e-9,
+                "roll {roll}: levelled to {upright_or_not}, now {}",
+                cam.roll
+            );
             assert!(cam.back().dist(before.back()) < 1e-9, "roll {roll}: looks the same way");
             assert!(cam.target.dist(before.target) < 1e-9, "roll {roll}: same target");
             assert!((cam.distance - before.distance).abs() < 1e-9, "roll {roll}: same zoom");

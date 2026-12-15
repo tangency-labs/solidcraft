@@ -61,9 +61,10 @@ fn control(app: &mut SolveApp, ui: &mut egui::Ui, bounds: Rect, action: &str, de
             // that; a `view.navigate` turn only knows the iso view, so the custom navigator's Home
             // button ignored a Home view the person had set (#25913).
             "home" => app.animate_view("home"),
-            // Level runs the Level View command (#29141): the roll goes, the direction stays.
+            // Level runs the Level View command (#29141): the roll goes by the smaller turn, to
+            // upright or to upside down, and the direction stays.
             "level" => {
-                let _ = app.run("view.level", json!({}));
+                let _ = app.run("view.level", json!({"nearest": true}));
             }
             _ => navigate(app, Some(action), None, degrees, custom_pivot(app)),
         }
@@ -182,15 +183,18 @@ pub(super) fn turn_around(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui:
     );
 }
 
-/// Whether the view is rolled, so up on the screen is not the world's up (or the design's own
-/// top): judged where a glide in flight is going, so a view on its way to level counts as level.
+/// Whether the view's horizon is tilted, so the Level button has a level to turn to: upright
+/// and upside-down views (past the top of a free orbit) are level. Judged where a glide in
+/// flight is going, so a view on its way to level counts as level.
 pub(super) fn rolled(app: &SolveApp) -> bool {
     let cam = app.cam_anim.map_or(app.cam, |a| a.end());
-    let roll = (cam.roll + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
-    roll.abs() > LEVEL_TOLERANCE
+    let half = std::f64::consts::PI;
+    let off = (cam.roll + half).rem_euclid(half) - half / 2.0;
+    // `off` is the roll from the nearest level, shifted by a quarter turn: zero is the worst tilt.
+    half / 2.0 - off.abs() > LEVEL_TOLERANCE
 }
 
-/// A roll smaller than this (radians, about 0.06°) is level: the Level button stays hidden.
+/// A tilt smaller than this (radians, about 0.06°) is level: the Level button stays hidden.
 const LEVEL_TOLERANCE: f64 = 1e-3;
 
 /// The Level button at the bottom left of the custom navigator centred at `c`: it runs Level
