@@ -6047,7 +6047,7 @@ fn a_bridged_server_at_strict_refuses_an_unconfirmed_reply() {
     }
 }
 
-/// Plain `mcp` with no app running: the session is headless, says so on every result, and bridges
+/// Plain `mcp` with no control channel: the session is headless, says so on every result, and bridges
 /// to the app once one runs, but only while it holds no work of its own.
 #[test]
 fn auto_session_bridges_to_a_late_app_only_while_empty() {
@@ -6060,14 +6060,16 @@ fn auto_session_bridges_to_a_late_app_only_while_empty() {
     let text = |r: &Value| r["result"]["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
 
     let r = raw_tool(&mut s, "list_commands", json!({}));
-    assert!(text(&r).contains("headless session because the SolidCraft app was not found"), "{r}");
+    let notice = text(&r);
+    assert!(notice.contains("headless session") && notice.contains("control channel"), "{r}");
+    assert!(notice.contains("Preferences > Assistant > Agents through MCP > Let AI agents connect"), "{r}");
     let init = call(&mut s, 1, "initialize", json!({}));
-    assert!(init["result"]["instructions"].as_str().unwrap().contains("was not running when this server started"));
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("control channel"));
 
     // The app appears while the session is empty: the next call goes to it.
     port.set(Some(1));
     let r = raw_tool(&mut s, "inspect_design", json!({}));
-    assert!(!text(&r).contains("headless session because"), "{r}");
+    assert!(!text(&r).contains("headless session"), "{r}");
     assert!(s.backend().has_ui());
     assert!(s.backend().describe().contains("connected to the SolidCraft app"));
     // The headless session's `--param-check` level goes on checking the bridged calls.
@@ -6092,7 +6094,7 @@ fn auto_session_bridges_to_a_late_app_only_while_empty() {
     assert_ne!(r["result"]["isError"], json!(true), "{r}");
     port.set(Some(1));
     let r = raw_tool(&mut s, "inspect_design", json!({}));
-    assert!(text(&r).contains("headless session because the SolidCraft app was not found"), "{r}");
+    assert!(text(&r).contains("stays headless"), "{r}");
     assert!(!s.backend().has_ui());
 }
 
@@ -6118,7 +6120,7 @@ fn auto_session_stays_headless_after_new_design() {
     port.set(Some(1));
     let r = raw_tool(&mut s, "inspect_design", json!({}));
     assert!(!s.backend().has_ui());
-    assert!(text(&r).contains("headless session because the SolidCraft app was not found"), "{r}");
+    assert!(text(&r).contains("stays headless"), "{r}");
 
     // 2) Calling `new_design` directly from a fresh headless session also commits the session to headless.
     let port = Rc::new(Cell::new(None::<u16>));
@@ -6129,7 +6131,7 @@ fn auto_session_stays_headless_after_new_design() {
     port.set(Some(1));
     let r = raw_tool(&mut s, "inspect_design", json!({}));
     assert!(!s.backend().has_ui());
-    assert!(text(&r).contains("headless session because the SolidCraft app was not found"), "{r}");
+    assert!(text(&r).contains("stays headless"), "{r}");
 
     // 3) A failing `engine.script` that already ran `file.new` before a later step failed
     // still commits the session to headless (its `file.new` effect was kept on the session).
