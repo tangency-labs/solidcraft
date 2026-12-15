@@ -11,7 +11,7 @@ use crate::profile::Seg2Geom as _;
 use crate::sketch::plane_normal;
 use crate::space_section::{
     FrameRefusal, close_joints, farthest_off, frame_section, frame_spans, section_frame,
-    section_in_frame, span_in_frame, span_part,
+    section_in_frame, span_beziers, span_in_frame, span_part, span_parts, vector_area,
 };
 use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
 
@@ -430,4 +430,159 @@ fn a_part_of_a_span_that_touches_itself_ends_where_it_does() {
             at(&got, 1.0)
         );
     }
+}
+
+/// A section's frame is square to the area its curves enclose, not their control polygon's: a
+/// cubic (0,0)(10,10)(0,20)(10,0) closed by a line encloses 45 mm² though its control polygon
+/// crosses itself to none; a planar loop of a half circle and its diameter, in a plane tipped
+/// 45° about y, gets that plane exactly.
+#[test]
+fn a_sections_frame_is_square_to_the_area_its_curves_enclose() {
+    let cubic = PathSpan::Bezier(
+        SpaceBezier::cubic([
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(10.0, 10.0, 0.0),
+            Vec3::new(0.0, 20.0, 0.0),
+            Vec3::new(10.0, 0.0, 0.0),
+        ])
+        .unwrap(),
+    );
+    let section = [cubic, line([10.0, 0.0, 0.0], [0.0, 0.0, 0.0])];
+    let area = vector_area(&section, Vec3::new(3.0, 4.0, 0.0)).unwrap();
+    assert!(
+        (area.z + 45.0).abs() < 1e-9 && area.x.abs() < 1e-12 && area.y.abs() < 1e-12,
+        "{area:?}"
+    );
+    let f = frame_section(&section).unwrap();
+    assert!(
+        plane_normal(&f.frame).dist(Vec3::new(0.0, 0.0, -1.0)) < 1e-12,
+        "{:?}",
+        f.frame
+    );
+    let enclosed: f64 = f.segs.iter().map(|s| s.area_term()).sum();
+    assert!((enclosed - 45.0).abs() < 1e-9, "{enclosed}");
+
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let tipped = Plane {
+        origin: Vec3::new(1.0, 2.0, 3.0),
+        x: Vec3::new(s, 0.0, s),
+        y: Vec3::new(0.0, 1.0, 0.0),
+    };
+    let half = [
+        PathSpan::Curve {
+            plane: tipped,
+            seg: Seg2::Arc {
+                center: Vec2::new(0.0, 0.0),
+                radius: 7.0,
+                start: 0.0,
+                sweep: PI,
+            },
+        },
+        PathSpan::Curve {
+            plane: tipped,
+            seg: Seg2::Line {
+                a: Vec2::new(-7.0, 0.0),
+                b: Vec2::new(7.0, 0.0),
+            },
+        },
+    ];
+    let f = section_frame(&half).unwrap();
+    assert!(
+        plane_normal(&f).dist(plane_normal(&tipped)) < 1e-12,
+        "{f:?}"
+    );
+    let a = vector_area(&half, tipped.origin).unwrap();
+    assert!((a.len() - 24.5 * PI).abs() < 1e-9, "{a:?}");
+    // An arc whose centre lies off the axis through `about`, and a full circle: closed form.
+    let circle = [PathSpan::Arc {
+        a: Vec3::new(5.0, 0.0, 2.0),
+        center: Vec3::new(0.0, 0.0, 2.0),
+        axis: Vec3::new(0.0, 0.0, 1.0),
+        angle: TAU,
+    }];
+    let a = vector_area(&circle, Vec3::new(40.0, -3.0, 9.0)).unwrap();
+    assert!(a.dist(Vec3::new(0.0, 0.0, 25.0 * PI)) < 1e-9, "{a:?}");
+}
+
+/// A matched piece that runs across two spans (a circle's halves, its seam turned a quarter
+/// against the piece's) is cut where it crosses from one to the other, each cut placed on its
+/// own span, in the order the piece runs; and a span as Bézier pieces runs through the same
+/// points.
+#[test]
+fn a_piece_across_two_spans_is_cut_at_their_joint() {
+    let half = |a: Vec3| PathSpan::Arc {
+        a,
+        center: Vec3::new(0.0, 0.0, 3.0),
+        axis: Vec3::new(0.0, 0.0, 1.0),
+        angle: PI,
+    };
+    let frame = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(1.0, 0.0, 0.0),
+        y: Vec3::new(0.0, 1.0, 0.0),
+    };
+    let spans = [
+        half(Vec3::new(5.0, 0.0, 3.0)),
+        half(Vec3::new(-5.0, 0.0, 3.0)),
+    ];
+    let sources: Vec<(PathSpan, Seg2)> = spans
+        .iter()
+        .map(|s| (*s, span_in_frame(s, &frame).unwrap()))
+        .collect();
+    // From the top of the circle round the left to its bottom.
+    let piece = Seg2::Arc {
+        center: Vec2::new(0.0, 0.0),
+        radius: 5.0,
+        start: FRAC_PI_2,
+        sweep: PI,
+    };
+    let parts = span_parts(&sources, &piece).unwrap();
+    assert_eq!(parts.len(), 2);
+    let ends = |p: &PathSpan| (at(p, 0.0), at(p, 1.0));
+    let (a0, a1) = ends(&parts[0]);
+    let (b0, b1) = ends(&parts[1]);
+    assert!(
+        a0.dist(Vec3::new(0.0, 5.0, 3.0)) < 1e-9 && a1.dist(Vec3::new(-5.0, 0.0, 3.0)) < 1e-9,
+        "{a0:?} {a1:?}"
+    );
+    assert!(
+        b0.dist(Vec3::new(-5.0, 0.0, 3.0)) < 1e-9 && b1.dist(Vec3::new(0.0, -5.0, 3.0)) < 1e-9,
+        "{b0:?} {b1:?}"
+    );
+    // Run the other way: the second span first.
+    let back = span_parts(&sources, &piece.reversed()).unwrap();
+    assert!(
+        at(&back[0], 0.0).dist(Vec3::new(0.0, -5.0, 3.0)) < 1e-9,
+        "{back:?}"
+    );
+    assert!(
+        at(&back[1], 1.0).dist(Vec3::new(0.0, 5.0, 3.0)) < 1e-9,
+        "{back:?}"
+    );
+    // A piece that is not on the spans in turn.
+    let off = Seg2::Arc {
+        center: Vec2::new(0.0, 0.0),
+        radius: 6.0,
+        start: FRAC_PI_2,
+        sweep: PI,
+    };
+    assert!(span_parts(&sources, &off).is_none());
+
+    let beziers = span_beziers(&parts[0]).unwrap();
+    let first = beziers.first().unwrap().point(0.0).unwrap();
+    let last = beziers.last().unwrap().point(1.0).unwrap();
+    assert!(
+        first.dist(a0) < 1e-12 && last.dist(a1) < 1e-9,
+        "{first:?} {last:?}"
+    );
+    for b in &beziers {
+        let p = b.point(0.5).unwrap();
+        assert!(
+            ((p.x * p.x + p.y * p.y).sqrt() - 5.0).abs() < 1e-9 && (p.z - 3.0).abs() < 1e-12,
+            "{p:?}"
+        );
+    }
+    let line = span_beziers(&line([0.0, 0.0, 0.0], [3.0, 4.0, 0.0])).unwrap();
+    assert_eq!(line.len(), 1);
+    assert_eq!(line[0].degree(), 1);
 }

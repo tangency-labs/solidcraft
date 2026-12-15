@@ -5430,3 +5430,48 @@ fn loft_strip_without_area_finds_curves_on_one_line() {
     let arc = || vec![arc5([1.0, 0.0, 0.0], 0.0, PI)];
     assert_eq!(loft_strip_without_area(&[arc(), arc()], 1, 1e-6), None);
 }
+
+use solidcore_ops::sweep::join_loft_piece_parts;
+
+/// Bézier pieces of different degrees, end to end, are one B-spline of the highest degree: a
+/// line from the origin to (10, 0, 0), then a quarter of the circle of radius 10 about
+/// (10, 10, 0) as a rational quadratic, give one quadratic through the line's middle and the
+/// quarter's end, its weights met at the joint.
+#[test]
+fn loft_piece_parts_of_different_degrees_join_into_one_curve() {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let line = vec![[0.0, 0.0, 0.0, 1.0], [10.0, 0.0, 0.0, 1.0]];
+    // Homogeneous: the corner (20, 0, 0) of weight 1/√2.
+    let quarter = vec![
+        [10.0, 0.0, 0.0, 1.0],
+        [20.0 * w, 0.0, 0.0, w],
+        [20.0, 10.0, 0.0, 1.0],
+    ];
+    let Curve::Nurbs {
+        degree,
+        points,
+        knots,
+    } = join_loft_piece_parts(&[line, quarter]).unwrap()
+    else {
+        panic!("a NURBS curve")
+    };
+    assert_eq!(degree, 2);
+    assert_eq!(points.len(), 5);
+    assert_eq!(knots.len(), points.len() + degree + 1);
+    let at = |i: usize| [points[i][0], points[i][1], points[i][2]];
+    assert_eq!(at(0), [0.0, 0.0, 0.0]);
+    assert!(
+        (at(1)[0] - 5.0).abs() < 1e-12 && (points[1][3] - 1.0).abs() < 1e-12,
+        "{:?}",
+        points[1]
+    );
+    assert_eq!(at(2), [10.0, 0.0, 0.0]);
+    assert!(
+        (at(3)[0] - 20.0).abs() < 1e-12 && (points[3][3] - w).abs() < 1e-12,
+        "{:?}",
+        points[3]
+    );
+    assert_eq!(at(4), [20.0, 10.0, 0.0]);
+    assert!(join_loft_piece_parts(&[]).is_err());
+    assert!(join_loft_piece_parts(&[vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, -1.0]]]).is_err());
+}

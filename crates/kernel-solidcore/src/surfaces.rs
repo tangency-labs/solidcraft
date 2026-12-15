@@ -2389,6 +2389,27 @@ fn drawn_runs(of: &[usize], path: &crate::PointPath) -> Vec<bool> {
     (0..n).map(|i| n > 1 && of.get(i).is_some_and(|c| of.get((i + n - 1) % n) == Some(c) && curve(*c))).collect()
 }
 
+/// The places `ats` of a closed loop of `n` segments, distinct and each next to the one before,
+/// in the loop's order, round its seam when they run across it: `[5, 0, 1]` of six. `None` when
+/// they do not make one run.
+fn in_loop_order(ats: &[usize], n: usize) -> Option<Vec<usize>> {
+    let mut sorted = ats.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.len() != ats.len() || sorted.iter().any(|a| *a >= n) {
+        return None;
+    }
+    let m = sorted.len();
+    // The run starts after the one gap between neighbours (none: it starts at the first).
+    let gaps: Vec<usize> = (0..m).filter(|i| sorted.get((i + 1) % m).is_some_and(|next| *next != (sorted[*i] + 1) % n)).collect();
+    let start = match gaps[..] {
+        [] if m == n => 0,
+        [g] => (g + 1) % m,
+        _ => return None,
+    };
+    Some((0..m).filter_map(|i| sorted.get((start + i) % m).copied()).collect())
+}
+
 /// A planar section of a loft through 3D sketch curves, checked: its frame orthonormal, 1…4096
 /// curves running end to end.
 fn checked_planar_space_section(plane: &Plane, segs: &[Seg2]) -> Result<()> {
@@ -2477,13 +2498,40 @@ fn closed_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool
     };
     let unpaired = || failed("surface loft: the closed sections could not be paired");
     closed_runs(&loops, &flat, Pins::default(), |numbers, plane, s| {
-        let [g] = numbers else { return Err(unpaired()) };
-        let (k, at) = locate(*g).ok_or_else(unpaired)?;
+        let places = numbers.iter().map(|g| locate(*g)).collect::<Option<Vec<_>>>().ok_or_else(unpaired)?;
+        let k = match places.first() {
+            Some((k, _)) if places.iter().all(|(j, _)| j == k) => *k,
+            _ => return Err(unpaired()),
+        };
         match framed.get(k).ok_or_else(unpaired)? {
             None => crate::loft_rails::nurbs(&crate::freeform::segment(plane, s)?.0),
             Some(f) => {
-                let span = f.spans.get(at).zip(f.segs.get(at)).and_then(|(span, given)| span_part(span, given, s)).ok_or_else(unpaired)?;
-                crate::loft_rails::path_seg_nurbs(&span)
+                if let [(_, at)] = places[..] {
+                    let span = f.spans.get(at).zip(f.segs.get(at)).and_then(|(span, given)| span_part(span, given, s)).ok_or_else(unpaired)?;
+                    return crate::loft_rails::path_seg_nurbs(&span);
+                }
+                // A piece the matcher laid across several spans (a seam turned against the
+                // other section's): each span's part of it, joined into one curve.
+                let ats: Vec<usize> = places.iter().map(|(_, at)| *at).collect();
+                let order = in_loop_order(&ats, f.segs.len()).ok_or_else(unpaired)?;
+                let sources = order
+                    .iter()
+                    .map(|at| f.spans.get(*at).copied().zip(f.segs.get(*at).copied()))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(unpaired)?;
+                let parts = cad_geom::space_section::span_parts(&sources, s).ok_or_else(unpaired)?;
+                let mut pieces: Vec<Vec<[f64; 4]>> = Vec::new();
+                for part in &parts {
+                    let beziers = cad_geom::space_section::span_beziers(part).ok_or_else(unpaired)?;
+                    pieces.extend(beziers.iter().map(|b| b.ctrl().iter().map(|h| [h.x, h.y, h.z, h.w]).collect()));
+                }
+                let joined = solidcore_ops::sweep::join_loft_piece_parts(&pieces).map_err(|_| unpaired())?;
+                let solidcore_ops::sweep::Curve::Nurbs { degree, points, knots } = joined else { return Err(unpaired()) };
+                Ok(solidcraft_geom::bspline::CurveN {
+                    degree,
+                    knots,
+                    ctrl: points.iter().map(|q| [q[0] * q[3], q[1] * q[3], q[2] * q[3], q[3]]).collect(),
+                })
             }
         }
     })
