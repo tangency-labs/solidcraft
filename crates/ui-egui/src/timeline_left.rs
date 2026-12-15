@@ -480,8 +480,9 @@ fn group_is_descendant(groups: &[solidcraft_engine::doc::TimelineGroup], group: 
     false
 }
 
+/// The folder and its parents, outermost first, ending with the folder itself.
 /// A parent sorts immediately before its descendants, including folders with only joints.
-fn group_path(groups: &[solidcraft_engine::doc::TimelineGroup], id: ObjectId) -> Vec<ObjectId> {
+pub(crate) fn group_path(groups: &[solidcraft_engine::doc::TimelineGroup], id: ObjectId) -> Vec<ObjectId> {
     let mut path = Vec::new();
     let mut current = Some(id);
     for _ in 0..groups.len() {

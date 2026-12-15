@@ -1241,32 +1241,38 @@ fn push_feature_selection(app: &mut SolveApp, features: &BTreeSet<u64>, keep_oth
 
 /// Helper: constructs visual columns respecting folded group states.
 fn build_visual_columns(doc: &Document, folded_groups: &BTreeSet<ObjectId>) -> Vec<VisualColumn> {
+    let features: Vec<u64> = doc.features.iter().map(|f| f.id).collect();
+    visual_columns_for(&features, &doc.timeline_groups, folded_groups)
+}
+
+/// The columns for features in timeline order. A folded folder takes in the features of the
+/// folders nested in it as well as its own, as the 1D timeline does (#24364); an open folder's
+/// columns name the innermost folder each feature is in.
+fn visual_columns_for(features: &[u64], groups: &[solidcraft_engine::doc::TimelineGroup], folded_groups: &BTreeSet<ObjectId>) -> Vec<VisualColumn> {
+    // Each feature's folders, outermost first; empty for a feature in no folder.
+    let group_paths: std::collections::BTreeMap<ObjectId, Vec<ObjectId>> =
+        groups.iter().map(|g| (g.id, crate::timeline_left::group_path(groups, g.id))).collect();
+    let paths: Vec<&[ObjectId]> = features
+        .iter()
+        .map(|id| groups.iter().find(|g| g.features.contains(id)).and_then(|g| group_paths.get(&g.id)).map_or(&[][..], Vec::as_slice))
+        .collect();
     let mut columns = Vec::new();
     let mut i = 0;
-    let n = doc.features.len();
-
-    while i < n {
-        let f = &doc.features[i];
-        let grp = doc.timeline_groups.iter().find(|g| g.features.contains(&f.id));
-
-        if let Some(g) = grp {
-            if folded_groups.contains(&g.id) {
-                // Collect contiguous features belonging to this group
-                let mut grp_features = Vec::new();
-                while i < n && g.features.contains(&doc.features[i].id) {
-                    grp_features.push(doc.features[i].id);
-                    i += 1;
+    while let (Some(&id), Some(path)) = (features.get(i), paths.get(i)) {
+        // The outermost folded folder holds this feature, with every other feature inside it.
+        if let Some(&folded) = path.iter().find(|g| folded_groups.contains(g)) {
+            let mut grp_features = Vec::new();
+            while let (Some(&id), Some(path)) = (features.get(i), paths.get(i)) {
+                if !path.contains(&folded) {
+                    break;
                 }
-                columns.push(VisualColumn::FoldedGroup { group_id: g.id, features: grp_features });
-                continue;
-            } else {
-                columns.push(VisualColumn::Features { step_number: i + 1, features: vec![f.id], open_group: Some(g.id) });
+                grp_features.push(id);
                 i += 1;
-                continue;
             }
+            columns.push(VisualColumn::FoldedGroup { group_id: folded, features: grp_features });
+            continue;
         }
-
-        columns.push(VisualColumn::Features { step_number: i + 1, features: vec![f.id], open_group: None });
+        columns.push(VisualColumn::Features { step_number: i + 1, features: vec![id], open_group: path.last().copied() });
         i += 1;
     }
     columns
@@ -2392,5 +2398,49 @@ mod tests {
         let rows = [0, 10, 20, 30];
         assert_eq!(occupied_rows(&col, |&id| (id == 2).then_some(&[10][..]), &rows), Some(0..=3));
         assert_eq!(occupied_rows(&col, |&id| Some(if id == 2 { &[10] } else { &[30] }), &rows), Some(1..=3));
+    }
+
+    /// #24364: a folder moved into another belongs to it. Folded, the outer folder is one card
+    /// holding the nested folder's features too, as in the 1D timeline, not two cards side by side.
+    #[test]
+    fn a_folded_folder_holds_the_features_of_the_folder_nested_in_it() {
+        let g = ObjectId::numbered;
+        let (buttons, import) = (g(1), g(2));
+        let groups = vec![
+            solidcraft_engine::doc::TimelineGroup { id: buttons, name: "buttons".into(), parent: None, features: vec![5, 6, 7, 8], joints: vec![] },
+            solidcraft_engine::doc::TimelineGroup {
+                id: import,
+                name: "import".into(),
+                parent: Some(buttons),
+                features: vec![1, 2, 3, 4],
+                joints: vec![],
+            },
+        ];
+        let features = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let shown = |folded: &[ObjectId]| -> Vec<(Option<ObjectId>, bool, Vec<u64>)> {
+            visual_columns_for(&features, &groups, &folded.iter().copied().collect())
+                .iter()
+                .map(|col| match col {
+                    VisualColumn::FoldedGroup { group_id, features } => (Some(*group_id), true, features.clone()),
+                    VisualColumn::Features { features, open_group, .. } => (*open_group, false, features.clone()),
+                })
+                .collect()
+        };
+        let one_card = vec![(Some(buttons), true, vec![1, 2, 3, 4, 5, 6, 7, 8]), (None, false, vec![9])];
+        assert_eq!(shown(&[buttons, import]), one_card, "both folded: one card for the outer folder");
+        assert_eq!(shown(&[buttons]), one_card, "the outer folder folded hides the open folder inside it");
+
+        let mut inner_folded = vec![(Some(import), true, vec![1, 2, 3, 4])];
+        inner_folded.extend((5..=8).map(|id| (Some(buttons), false, vec![id])));
+        inner_folded.push((None, false, vec![9]));
+        assert_eq!(shown(&[import]), inner_folded, "the outer folder open shows the nested folder's card inside it");
+
+        let folder_of = |id: u64| match id {
+            1..=4 => Some(import),
+            5..=8 => Some(buttons),
+            _ => None,
+        };
+        let open: Vec<_> = features.iter().map(|&id| (folder_of(id), false, vec![id])).collect();
+        assert_eq!(shown(&[]), open, "both open: each column names its innermost folder");
     }
 }
