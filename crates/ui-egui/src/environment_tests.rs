@@ -116,14 +116,15 @@ fn a_form_opens_form_mode_and_finish_makes_a_solid() {
         "Form mode keeps the other tabs, as a sketch does: {tabs:?}"
     );
     assert!(h.app.shell.browser.is_some() && h.app.shell.history.is_some(), "the browser and timeline stay shown");
-    let view = h.app.viewport.rect.unwrap();
-    let panel = h.app.shell.workspace_panels.get("forms:panel").copied().unwrap();
-    assert!(
-        panel.left() >= view.right() - 1.0 && panel.top() > view.top(),
-        "the Form panel is beside the view, below the ribbon: {panel:?} {view:?}"
-    );
+    // Form's rows are in the same options card a sketch's are, titled with the Form, with Cancel
+    // and Finish at its foot.
+    let card = crate::scenario::rect_of("sketch_palette:outer").expect("the options card is shown");
+    let ribbon = crate::scenario::rect_of("ribbon:card").unwrap();
     let history = h.app.shell.history.unwrap();
-    assert!(panel.bottom() <= history.top() + 1.0, "the Form panel ends above the timeline: {panel:?} {history:?}");
+    assert!(card.top() >= ribbon.bottom() - 1.0 && card.bottom() <= history.top() + 1.0, "{card:?} {ribbon:?} {history:?}");
+    for handle in ["forms_pick_vertex", "forms_finish", "forms_cancel"] {
+        assert!(card.contains(crate::scenario::handle_at(handle).unwrap()), "{handle} is in the card");
+    }
     assert!(crate::toolbar::contextual_tab(&h.app, FORM_TAB));
     for id in [
         "form.surface",
@@ -270,7 +271,6 @@ fn a_form_combined_as_a_tool_into_another_body_is_ghosted() {
 fn form_mode_panel_is_slim_like_a_sketch() {
     let mut h = Harness::new();
     h.app.home.open = false;
-    assert!(h.app.preferences.forms_compact_editor);
     h.app.run("form.prototype.create", json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":0})).unwrap();
     crate::forms_prototype::opened(&mut h.app);
     h.frames(3);

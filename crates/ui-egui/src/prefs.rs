@@ -5889,17 +5889,6 @@ mod tests {
     }
 
     #[test]
-    fn compact_form_editor_is_the_default_and_resets_with_design() {
-        // Form mode's panel is the compact, sketch-like one out of the box; the full layout
-        // stays one preference away.
-        assert!(super::Prefs::default().forms_compact_editor);
-        let mut prefs = serde_json::from_value::<super::Prefs>(serde_json::json!({"forms_compact_editor":false})).unwrap();
-        assert!(!prefs.forms_compact_editor);
-        assert_eq!(serde_json::to_value(&prefs).unwrap()["forms_compact_editor"], false);
-        super::reset_preferences(&mut prefs, super::PAGE_DESIGN);
-        assert!(prefs.forms_compact_editor);
-    }
-    #[test]
     fn form_drag_feedback_defaults_on_preserves_legacy_and_resets_with_design() {
         assert!(super::Prefs::default().forms_drag_feedback);
         let mut prefs = serde_json::from_value::<super::Prefs>(serde_json::json!({"forms_drag_feedback":false})).unwrap();

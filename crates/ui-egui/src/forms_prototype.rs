@@ -167,9 +167,8 @@ pub struct State {
     finish_requested: bool,
     /// Check Form CAD pressed in the header: started on the next frame, which has the window context.
     check_requested: bool,
-    /// The timeline strip as last measured (before this frame's shell is drawn): the Form panel
-    /// ends above it.
-    history: Option<egui::Rect>,
+    /// Whether the card's More section starts open (tests that reach into it).
+    pub(crate) more_open_by_default: bool,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     finish_worker_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     interchange: Option<interchange::Pending>,
@@ -225,7 +224,7 @@ impl Default for State {
             pending: None,
             finish_requested: false,
             check_requested: false,
-            history: None,
+            more_open_by_default: false,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             finish_worker_gate: Default::default(),
             interchange: None,
@@ -496,7 +495,6 @@ pub(crate) fn source_curves_busy(app: &SolveApp) -> bool {
     curves::busy(app)
 }
 pub(crate) fn background_tick(app: &mut SolveApp, ctx: &egui::Context) {
-    app.forms_prototype.history = app.shell.history;
     selection::drain_region(app);
     repair_entry_tick(app);
     interchange::tick(app, ctx);
@@ -629,14 +627,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         combine_preview::tick(app, ui.ctx());
     }
     context::tick(app, ui.ctx());
-    // The Form panel at the right, below the ribbon and above the timeline, as a sketch's panel;
-    // the view is the rest of the main view, the browser and timeline drawn over it as usual.
+    // The Form's rows are in the shared options card (`card_body`), placed by the shell as a
+    // sketch's are; the view is the whole main view.
     let domain = ui.available_rect_before_wrap();
-    let column = panel_column(app, domain);
-    let mut panel_ui = ui.new_child(egui::UiBuilder::new().id_salt("forms_panel_column").max_rect(column));
-    panel::show(app, &mut panel_ui);
-    let beside = panel_ui.available_rect_before_wrap();
-    crate::shell::register_panel(app, "forms:panel", Some(egui::Rect::from_min_max(egui::pos2(beside.right(), column.top()), column.max)));
     live_cad::restore_fixed_profile_handles(app);
     if app.session.forms_prototype.is_none() {
         ui.ctx().request_repaint();
@@ -648,7 +641,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         || transform_job::released(app)
         || app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some());
     let token = Tokens::get();
-    let rect = egui::Rect::from_min_max(domain.min, egui::pos2(beside.right().clamp(domain.left(), domain.right()), domain.bottom()));
+    let rect = domain;
     // Keep all viewport painting, including tool previews and the CPU renderer,
     // inside the space left by the panel without changing the panel's own clip.
     let mut viewport_ui = ui.new_child(egui::UiBuilder::new().id_salt("forms_viewport").max_rect(rect));
@@ -812,14 +805,33 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     // The navigator and the view's controls are the main view's own (`viewport::show_host_controls`).
 }
-/// Where the Form panel goes in the main view: below the ribbon and above a timeline along the
-/// bottom, at the right.
-fn panel_column(app: &SolveApp, domain: egui::Rect) -> egui::Rect {
-    let mut column = crate::shell::panel_bounds(app, domain);
-    if let Some(history) = app.shell.history.or(app.forms_prototype.history).filter(|h| h.top() > column.center().y) {
-        column.max.y = history.top().clamp(column.top(), column.bottom());
+/// The Form feature open in Form mode, if an existing one is.
+pub(crate) fn editing(app: &SolveApp) -> Option<u64> {
+    app.session.forms_prototype.as_ref().and_then(|f| f.editing_feature)
+}
+/// Whether Form mode's rows are in the shared options card: a Form is open and no sketch is.
+pub(crate) fn card_shown(app: &SolveApp) -> bool {
+    app.session.forms_prototype.is_some() && app.session.active_sketch.is_none()
+}
+/// The shared options card's heading in Form mode: the Form's name and the Form icon, as a
+/// sketch's card is headed with the sketch.
+pub(crate) fn card_presentation(app: &SolveApp) -> Option<crate::panel_runtime::PanelPresentation> {
+    if !card_shown(app) {
+        return None;
     }
-    column
+    let icon = solidcraft_engine::find_command("form.prototype.create").map_or("edit", |spec| spec.icon);
+    Some(crate::panel_runtime::PanelPresentation {
+        title: panel::title(app),
+        icon: icon.into(),
+        status: None,
+        attention: false,
+        actions: Vec::new(),
+        menu_heading: None,
+    })
+}
+/// The shared options card's body in Form mode.
+pub(crate) fn card_body(app: &mut SolveApp, ui: &mut egui::Ui) {
+    panel::show(app, ui);
 }
 fn cancel_transform_gesture(app: &mut SolveApp, ctx: &egui::Context, id: egui::Id) {
     transform_feedback::clear(app);
@@ -1645,7 +1657,7 @@ mod tests {
         h.frames(3);
         // Form mode draws the ribbon (its FORM tab), which places the search box in its own row:
         // the stale place is gone and the box is above the Form panel and view, never over them.
-        let panel = h.app.shell.workspace_panels.get("forms:panel").copied().unwrap();
+        let panel = crate::scenario::rect_of("sketch_palette:outer").expect("the options card");
         let search = h.ctx.data(|d| d.get_temp::<egui::Rect>(slot));
         assert!(search.is_none_or(|search| search != egui::Rect::from_min_size(egui::pos2(900.0, 4.0), egui::vec2(200.0, 24.0))), "stale slot");
         assert!(search.is_none_or(|search| search.bottom() <= panel.top()), "the search box {search:?} is above the Form panel {panel:?}");
@@ -2927,9 +2939,8 @@ mod tests {
         }
     }
     #[test]
-    fn compact_editor_keeps_insertion_controls_focused_and_legacy_layout_available() {
+    fn form_card_keeps_insertion_controls_focused() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.forms_compact_editor = true;
         h.app.run("form.prototype.create", json!({"primitive":"face","segments":[1,1,1],"levels":0})).unwrap();
         h.frames(3);
         let before = h.app.session.forms_prototype.as_ref().unwrap().inspect();
@@ -2965,20 +2976,10 @@ mod tests {
         assert!(handle("forms_refine_selected").is_some());
         assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().inspect(), before);
 
-        h.app.preferences.forms_compact_editor = false;
-        h.frames(3);
-        assert!(handle("forms_create_primitive").expect("legacy primitive controls default open").y < handle("forms_insert_points").unwrap().y);
-        assert!(handle("forms_check_cad").is_some());
-        h.app.preferences.forms_compact_editor = true;
-        h.frames(3);
-        assert!(handle("forms_create_primitive").is_none(), "the compact layout retains its folded primitive settings");
-        h.app.preferences.forms_compact_editor = false;
-        h.frames(3);
-        assert!(handle("forms_create_primitive").is_some(), "the legacy layout retains its open primitive settings");
-        crate::test_support::click(&mut h, "forms_insert_points");
-        h.frames(2);
-        assert!(handle("forms_refine_selected").is_some());
-        assert!(handle("forms_cancel_insertion").is_none());
+        // Making the Form and checking its CAD are under the card's folded More, and on the
+        // FORM tab; there is one layout, with no preference for another.
+        assert!(handle("forms_create_primitive").is_none());
+        assert!(handle("forms_check_cad").is_none());
     }
     #[test]
     fn zoomed_viewport_points_tools_and_gizmo_stay_clipped_while_panel_and_visible_picks_work() {
