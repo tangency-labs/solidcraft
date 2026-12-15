@@ -92,9 +92,9 @@ fn valid_volume(s: &mut Session, body: &str) -> f64 {
 
 /// The equal-area G2 section has a 2 mm footprint but a minimum curvature radius
 /// about 1.2072 mm. The top loop's rolling ball cannot fit at r2; its refusal
-/// must retain a positive focal estimate even when trial section solves fail.
+/// must retain that bound without offering it as a size that builds.
 #[test]
-fn sequential_g2_box_rounds_name_the_radius_that_fits() {
+fn sequential_g2_box_rounds_name_a_bound_without_offering_a_fit() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
     run(&mut s, "sketch.rectangle.center", json!({"center":[0,0], "corner":[30,15]}));
@@ -105,8 +105,11 @@ fn sequential_g2_box_rounds_name_the_radius_that_fits() {
     let want = 36000.0 - 320.0 * (1.0 - std::f64::consts::FRAC_PI_4);
     assert!((valid_volume(&mut s, "Block") - want).abs() < 0.01);
     let before = s.doc.to_json();
-    let error = s.execute("solid.fillet", &json!({"edges":[[0,-15,20]], "radius":2, "type":"curvature"})).unwrap_err().to_string();
-    let marker = "largest radius that fits is ";
+    let error = s.execute("solid.fillet", &json!({"edges":[[0,-15,20]], "radius":2, "type":"curvature"})).unwrap_err();
+    assert_eq!(error.largest_fit(), None, "{error}");
+    let error = error.to_string();
+    assert!(!error.contains("largest radius that fits"), "{error}");
+    let marker = "the geometry limits the radius to ";
     let size: f64 = error.split_once(marker).unwrap_or_else(|| panic!("{error}")).1.split_whitespace().next().unwrap().parse().unwrap();
     assert!(size > 1.0 && size < 1.3, "{error}");
     assert_eq!(s.doc.to_json(), before);
