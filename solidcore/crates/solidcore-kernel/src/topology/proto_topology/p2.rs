@@ -3028,8 +3028,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ///
     /// Absorbs only when:
     /// - `vd0` lies on a face and at most one other proto edge meets `pv` (at least one end
-    ///   would have no other edge on the face), or a trim meets a line seam at `vd0`
-    ///   and the whole stretch projects to one point there within tolerance,
+    ///   would have no other edge on the face), or a trim meets a straight seam at `vd0`,
+    ///   the whole analytic stretch lies in the trim's tolerance tube, and the stretch
+    ///   projects to one point on the seam within tolerance,
     /// - `pt0` and `pt1` are not proved apart by `pv`'s grazing uncertainty regions
     ///   ([`Self::points_not_proved_apart_at`]),
     /// - every edge definition's certified convex hull stays within the grazing span around
@@ -3083,7 +3084,19 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let Some(axis) = a.xor(b).and_then(straight_seam_axis) else {
                 return Ok(None);
             };
-            Some(axis)
+            let trim_side = if a.is_some() { 2 } else { 1 };
+            let Some(trim) = v0.src_topo(trim_side) else {
+                return Ok(None);
+            };
+            let (Some(trim_interval), Some(Some(trim_curve))) =
+                (brep.edge_interval(trim), brep.edge_curve(trim))
+            else {
+                return Ok(None);
+            };
+            let Some(trim_curve) = brep.curve(trim_curve) else {
+                return Ok(None);
+            };
+            Some((axis, trim_curve, trim_interval))
         };
         if !self.points_not_proved_apart_at(k, pv, pt0, vd_tol, pt1, vd_tol) {
             return Ok(None);
@@ -3112,7 +3125,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 {
                     return Ok(None);
                 }
-                if let Some(axis) = seam {
+                if let Some((axis, _, _)) = seam {
                     let offset = seam_projection_offset(axis, centre, hp, err);
                     if !(offset.is_finite() && 2.0 * offset <= min2(vd_tol, pe_tol)) {
                         return Ok(None);
@@ -3120,6 +3133,30 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 }
                 max_cover = max2(max_cover, needed);
                 hull.push((hp, err));
+            }
+            if let Some((_, trim, trim_interval)) = seam {
+                // A collapsed projection alone does not distinguish an arc across
+                // the trim from a second representation of the trim at the contact.
+                // The hull of a traced spline would only prove where its fit lies.
+                let analytic = matches!(
+                    curve.kind(),
+                    CurveKind::Line(_)
+                        | CurveKind::Ellipse(_)
+                        | CurveKind::Hyperbola(_)
+                        | CurveKind::Parabola(_)
+                );
+                if !analytic
+                    || !curve.proved_near(
+                        k,
+                        &ivl,
+                        trim,
+                        &trim_interval,
+                        min2(vd_tol, pe_tol),
+                        &[],
+                    )?
+                {
+                    return Ok(None);
+                }
             }
         }
         if hull.is_empty() {
