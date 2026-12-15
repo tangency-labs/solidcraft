@@ -1,1 +1,0 @@
-offset: a round put back after an offset judges a B-spline face's collapsed offset where the ball touches the face, not at the edge (#23594)

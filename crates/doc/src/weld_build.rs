@@ -148,6 +148,11 @@ impl WeldNotice {
                 values: vec![("joint", *joint as f64), ("stretches", *stretches as f64), ("length", *length)],
                 words: Vec::new(),
             }),
+            WeldNotice::Fillet(crate::weld_fillet::FilletNotice::ConcavityPastStandard { joint, throat, size, source }) => Some(Told {
+                code: "concavity_past_standard",
+                values: vec![("joint", *joint as f64), ("throat", *throat), ("size", *size)],
+                words: vec![("source", (*source).to_owned())],
+            }),
             WeldNotice::HoleUnderToe { joint, part } => {
                 Some(Told { code: "hole_under_toe", values: vec![("joint", *joint as f64)], words: vec![("part", part.clone())] })
             }
@@ -677,6 +682,7 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         ends: [end; 2],
         family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),
         level,
+        concavity: s.tolerances.get(crate::weld_tolerance::Deviation::Concavity.key()).copied(),
         second,
     };
     use crate::weld_fillet::FilletRefusal as R;
