@@ -3,9 +3,9 @@
 //! [`Loop2`], [`Region2`]), how exactly a drawn curve stands for its source ([`CurveAccuracy`]),
 //! a body's face and edge history ([`history`]), a blend face's definition ([`blend`]), the
 //! portable B-rep record with its structural validation ([`brep`]), curve queries' answers
-//! ([`curve_query`]) and planar projections and outlines ([`projection`]). A kernel and the
-//! applications built on it name the same types, so an application that talks to its kernel
-//! through an interface needs no kernel crate for them.
+//! ([`curve_query`]), planar projections and outlines ([`projection`]) and screw threads of the
+//! catalogue ([`threads`]). A kernel and the applications built on it name the same types, so an
+//! application that talks to its kernel through an interface needs no kernel crate for them.
 //! `solidcore-record` re-exports them under its own paths.
 //!
 //! Like the record, this crate computes no geometric quantity: no square roots, trigonometry,
@@ -36,6 +36,7 @@ pub mod plane;
 #[allow(missing_docs)]
 pub mod profile;
 pub mod projection;
+pub mod threads;
 pub mod vec;
 
 pub use accuracy::CurveAccuracy;

@@ -2490,12 +2490,13 @@ fn sheet_fill_profile_search_refuses_shared_conic_clamping_and_tiny_arc_widening
 }
 
 #[test]
-fn sheet_sketch_unsupported_equations_and_centerlines_are_refused_before_solving_or_saving() {
+fn sheet_sketch_equations_and_construction_centerlines_are_refused_before_solving_or_saving() {
     for centerline in [false, true] {
         let mut drawing = read(&paper_sketch_file()).unwrap();
         let record = Arc::make_mut(&mut drawing.sketches[0]);
         let expected = if centerline {
             record.sketch.curves[0].centerline = true;
+            record.sketch.curves[0].construction = true;
             "centerline"
         } else {
             record.sketch.equations.push(solidcraft_sketch::EquationCurve {
