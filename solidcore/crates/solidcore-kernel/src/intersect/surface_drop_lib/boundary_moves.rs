@@ -248,20 +248,21 @@ fn plus(a: IV3, b: IV3) -> IV3 {
 }
 
 impl MoveBound {
-    /// The bound of a B-spline surface, or of an offset of one (its own parameters are
-    /// its net's); `None` for any other kind, a net that does not agree, or a surface (or
-    /// an offset's base) that carries a procedural definition: the kernel evaluates that
-    /// exactly, not its net, so a bound on the net would not hold for it (as
-    /// `offset_executive::face` guards). The procedural drop preserves its traced jets
-    /// with a whole-polygon domain proof; other surfaces without a bound keep the
-    /// upstream fix-up.
+    /// The bound of a surface evaluated directly from a B-spline net (`BSpline`, `Sphere`,
+    /// `Torus`, `SurfOfRevolution`, `SurfOfExtrusion`), or of an offset of a B-spline (its
+    /// own parameters are its net's); `None` for any other kind, a net that does not agree,
+    /// or a surface (or an offset's base) that carries a procedural definition: the kernel
+    /// evaluates that exactly, not its net, so a bound on the net would not hold for it (as
+    /// `offset_executive::face` guards). The procedural drop preserves its traced jets with
+    /// a whole-polygon domain proof; other surfaces without a bound keep the unbounded
+    /// boundary fix-up.
     #[must_use]
     pub fn of(k: &Kernel, surface: &Surface, budget: f64) -> Option<Self> {
         if surface.procedural_definition().is_some() {
             return None;
         }
-        match surface.kind() {
-            SurfaceKind::BSpline(b) => Nurbs::of(b).ok().map(|net| Self {
+        let plain = |b: &crate::nurbs::b_spline_surface::BSplineSurface| {
+            Nurbs::of(b).ok().map(|net| Self {
                 net,
                 offset: None,
                 budget,
@@ -269,7 +270,17 @@ impl MoveBound {
                 refused: Cell::new(false),
                 proved_span: Cell::new(false),
                 exact: None,
-            }),
+            })
+        };
+        match surface.kind() {
+            SurfaceKind::BSpline(b) => plain(b),
+            SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) | SurfaceKind::SurfOfRevolution(_) => {
+                surface.analytic_base_with_nurb(k).ok().and_then(plain)
+            }
+            SurfaceKind::SurfOfExtrusion(_) => surface
+                .extrusion_base_with_nurb(k)
+                .ok()
+                .and_then(|b| plain(&b)),
             SurfaceKind::OffsetSurface(o) => {
                 if o.base_surface().procedural_definition().is_some() {
                     return None;
@@ -1924,5 +1935,89 @@ mod tests {
                 "side {side}: non-monotone turn still flattens"
             );
         }
+    }
+
+    /// #32903: analytic surfaces evaluated directly from their B-spline net (`Sphere`, `Torus`,
+    /// `SurfOfRevolution`, `SurfOfExtrusion`) get a `MoveBound` from that net so boundary
+    /// flattening cannot pull a dropped UV trim past its tolerance budget.
+    #[test]
+    fn analytic_nurb_evaluated_surfaces_have_move_bounds() {
+        use crate::curve::curve::Curve;
+        use crate::curve::line::Line;
+        use crate::geom::extent1d::Extent1d;
+        use crate::math::Vec3;
+        use crate::surface::sphere::{Sphere, SphereOptions};
+        use crate::surface::surf_of_extrusion::SurfOfExtrusion;
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = Kernel::default();
+        let sphere = Surface::from(
+            Sphere::new(
+                &k,
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Extent2d::from_bounds(0.0, -90.0, 360.0, 90.0),
+                10.0,
+                SphereOptions::default(),
+            )
+            .expect("sphere"),
+        );
+        let sb = MoveBound::of(&k, &sphere, 2e-5).expect("sphere bound");
+        let sdom = sphere.natural_uv_domain_with_nurb(&k).expect("sphere dom");
+        // Bound holds across interior knots and right up to the poles (order = 1 never divides by |N|).
+        let (lu, lv) = sb
+            .speed_over([sdom.u_min(), sdom.u_max()], [sdom.v_min(), sdom.v_max()])
+            .expect("sphere speed");
+        assert!(lu.is_finite() && lu > 0.0 && lv.is_finite() && lv > 0.0);
+
+        let torus = Surface::from(
+            Torus::new(
+                &k,
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Extent2d::from_bounds(0.0, 0.0, 360.0, 360.0),
+                10.0,
+                3.0,
+                TorusOptions::default(),
+            )
+            .expect("torus"),
+        );
+        assert!(MoveBound::of(&k, &torus, 2e-5).is_some());
+
+        let gen_line = Curve::from(Line::bounded(
+            Point3::new(5.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            &Extent1d::from_min_max(0.0, 4.0),
+            &crate::curve::line::BoundedLineOptions::default(),
+        ));
+        let rev = Surface::from(
+            SurfOfRevolution::new(
+                &k,
+                gen_line.clone(),
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Extent2d::from_bounds(0.0, 0.0, 180.0, 4.0),
+                false,
+            )
+            .expect("revolution"),
+        );
+        assert!(MoveBound::of(&k, &rev, 2e-5).is_some());
+
+        let ext = Surface::from(
+            SurfOfExtrusion::new(
+                &k,
+                gen_line,
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Extent2d::from_bounds(0.0, 0.0, 4.0, 3.0),
+                false,
+            )
+            .expect("extrusion"),
+        );
+        assert!(MoveBound::of(&k, &ext, 2e-5).is_some());
     }
 }
