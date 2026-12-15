@@ -1106,7 +1106,7 @@ pub(crate) fn gn_enclose_over_using(
     }
 }
 
-/// The feet over `at` (piecewise, no definitions, order `order_s` in s and 0 in tau) where
+/// The feet over `at` (piecewise, no definitions, order `order_s` in s and `n` in tau) where
 /// their first box crosses a face's knot line below [`FEET_BOX_CONTINUITY`] (T-4812): each
 /// face whose part of the box crosses such a line taken on the one polynomial piece the
 /// point `held` (its `(u, v)`) lies in, continued over the box; the other face as
@@ -1134,6 +1134,7 @@ pub(crate) fn gn_enclose_on_held_pieces(
     at: &SpanAt,
     r: [f64; 2],
     side: [f64; 2],
+    n: usize,
     order_s: usize,
     ends: [EndContinuation; 2],
     held: [[f64; 2]; 2],
@@ -1155,7 +1156,7 @@ pub(crate) fn gn_enclose_on_held_pieces(
     let [l0, l1] = low;
     let cells = [cell(n0, l0, u0, v0), cell(n1, l1, u1, v1)];
     match enclose_over_cells(
-        k, faces_n, leader_n, at, r, side, 0, order_s, None, None, ends, cells, None, false,
+        k, faces_n, leader_n, at, r, side, n, order_s, None, None, ends, cells, None, false,
     )? {
         Inner::Proved(e) => {
             let (enc, b) = *e;
@@ -2525,6 +2526,17 @@ pub struct GnVarying {
     pub w: [f64; 2],
 }
 
+impl GnVarying {
+    /// Takes in what `other`, a copy of this one that certified other spans, worked out: the
+    /// enclosures of I it computed that this one has not ([`GnAreaCells::absorb`]), and its
+    /// thumbweight's enclosure (the union). Not upstream.
+    pub fn absorb(&mut self, other: &GnVarying) {
+        self.cells.absorb(&other.cells);
+        let ([lo, hi], [olo, ohi]) = (self.w, other.w);
+        self.w = [cmin(lo, olo), cmax(hi, ohi)];
+    }
+}
+
 /// `sm_GnRowTerms`: the largest `|(sum_ik dg_ikj c'_ik)|` (`x`) and `|W_j|` (`y`),
 /// the least `W_j` (`w_lo`) per row, the largest `|S - O|` (`r`), and the equal area
 /// thumbweight's proved enclosure over the pieces (`w`).
@@ -3538,6 +3550,16 @@ fn covering(level: &CertifiedLevel, a: f64, b: f64) -> Option<Vec<&CertifiedPiec
     });
     let covers = joined && first.s[0] <= a && last.s[1] >= b;
     covers.then_some(meet)
+}
+
+impl SpanReuse<'_> {
+    /// Whether [`gn_certify_span_reusing`] reads `start` for the span from `a` to `b`: not
+    /// where `inherit`'s pieces cover the span, whose levels then go on from that level
+    /// whatever `start` is (the same test it makes).
+    #[must_use]
+    pub fn reads_start(&self, a: f64, b: f64) -> bool {
+        self.inherit.and_then(|l| covering(l, a, b)).is_none()
+    }
 }
 
 /// What [`gn_certify_span_reusing`] knows of a span for every level: its length, the jets
@@ -4666,6 +4688,8 @@ pub fn gn_certify_span_reusing(
     // a halved span's pieces over this half: its level one coarser than theirs
     let mut start = reuse.start.min(SPAN_MAX_LEVEL);
     let inherit = reuse.inherit;
+    // (`SpanReuse::reads_start` makes the same test: the section build takes a span worked
+    // out ahead from another start where this one does not read it)
     if let Some(pieces) = inherit.and_then(|l| covering(l, a.s, b.s)) {
         start = inherit.map_or(1, |l| l.level.max(1));
         let mut acc = LevelAcc::new(bar.w.len());
@@ -7694,6 +7718,7 @@ mod tests {
                 &at,
                 rr,
                 side,
+                0,
                 2,
                 ends,
                 [[x(0.5), r], [u, 0.0]],
@@ -7730,6 +7755,7 @@ mod tests {
             &piece(0.0, 0.25),
             rr,
             side,
+            0,
             2,
             ends,
             [[x(0.1), r], [x(0.1), 0.0]],
@@ -7817,6 +7843,7 @@ mod tests {
             &at,
             [r, r],
             [-1.0, 1.0],
+            0,
             2,
             [EndContinuation::default(); 2],
             [[x(0.5), r], [x(0.5), 0.0]],

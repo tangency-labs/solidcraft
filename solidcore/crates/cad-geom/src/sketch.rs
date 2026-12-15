@@ -778,6 +778,60 @@ pub fn far_half_from_circle(
     on_far_half(centre, other, at, radius.max(other_radius))
 }
 
+/// Whether two arc partitions describe the same complete circle, uniquely.
+pub fn same_closed_arc_circle(old: &[(Vec2, Vec2, Vec2)], fresh: &[(Vec2, Vec2, Vec2)]) -> bool {
+    let Some((center, radius)) = closed_arc_circle(old) else {
+        return false;
+    };
+    let Some((new_center, new_radius)) = closed_arc_circle(fresh) else {
+        return false;
+    };
+    let tol = 1e-8 * (1.0 + radius);
+    len2d(center - new_center) <= tol && (radius - new_radius).abs() <= tol
+}
+
+/// Certify that counter-clockwise arcs partition one whole circle exactly once.
+/// Endpoints must have unique successors; total sweep rules out disjoint cycles.
+/// Bounds the quadratic endpoint comparison for hostile sketch input.
+pub fn closed_arc_circle(arcs: &[(Vec2, Vec2, Vec2)]) -> Option<(Vec2, f64)> {
+    if arcs.len() < 2 || arcs.len() > 512 {
+        return None;
+    }
+    let &(center, start, _) = arcs.first()?;
+    let radius = len2d(center - start);
+    let tol = 1e-8 * (1.0 + radius);
+    if !center.is_finite() || !radius.is_finite() || radius <= tol {
+        return None;
+    }
+    let mut sweep = 0.0;
+    for &(c, a, b) in arcs {
+        if !c.is_finite()
+            || !a.is_finite()
+            || !b.is_finite()
+            || len2d(c - center) > tol
+            || (len2d(a - center) - radius).abs() > tol
+            || (len2d(b - center) - radius).abs() > tol
+            || len2d(a - b) <= tol
+            || arcs
+                .iter()
+                .filter(|(_, next, _)| len2d(b - *next) <= tol)
+                .count()
+                != 1
+            || arcs
+                .iter()
+                .filter(|(_, _, prev)| len2d(a - *prev) <= tol)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        sweep += (crate::det::atan2(b.y - center.y, b.x - center.x)
+            - crate::det::atan2(a.y - center.y, a.x - center.x))
+        .rem_euclid(std::f64::consts::TAU);
+    }
+    ((sweep - std::f64::consts::TAU).abs() <= 1e-8).then_some((center, radius))
+}
+
 /// How the distance from a point to the edge of a circle changes with how far the point lies
 /// from the centre, and with the radius: to the far edge, across the centre, it grows with both
 /// (`far`); outside, to the near edge, it grows with the first only; and for a point within the
@@ -883,6 +937,23 @@ pub fn far_side_along(centre: Vec2, other: Vec2, at: Vec2, dir: Vec2) -> Option<
         return None;
     }
     Some((toward < 0.0) != (click < 0.0))
+}
+
+/// The line from `a` to `b` moved `distance` to its left (negative: to its right), as an offset
+/// copies it; `None` where the two points have no direction between them.
+pub fn line_copy(a: Vec2, b: Vec2, distance: f64) -> Option<(Vec2, Vec2)> {
+    let shift = perp(unit2(b - a)?) * distance;
+    Some((a + shift, b + shift))
+}
+
+/// Whether a piece cut to run from `start` to `end` on the line from `a` to `b` still runs the
+/// way the line does, by more than `tol`: a copy its neighbours have run over comes out with
+/// its ends reversed, or meeting.
+pub fn runs_along(start: Vec2, end: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
+    unit2(b - a).is_some_and(|dir| {
+        let along = end - start;
+        along.x * dir.x + along.y * dir.y > tol
+    })
 }
 
 #[cfg(test)]
@@ -1324,5 +1395,42 @@ mod tests {
         );
         assert_eq!(width_across(v(0.0, 0.0), v(10.0, 0.0), v(3.0, 4.0)), 4.0);
         assert_eq!(width_across(v(1.0, 2.0), v(1.0, 6.0), v(4.0, 2.0)), -3.0);
+    }
+
+    /// A line along +x copies 2 to its left at y = 2 and 2 to its right at y = -2; a copy cut
+    /// from x = 1 to 3 runs along it, one cut from 3 to 1 (run over) or to a point does not.
+    #[test]
+    fn a_line_copy_lies_to_the_left_and_a_run_over_copy_runs_back() {
+        let v = Vec2::new;
+        assert_eq!(
+            line_copy(v(0.0, 0.0), v(4.0, 0.0), 2.0),
+            Some((v(0.0, 2.0), v(4.0, 2.0)))
+        );
+        assert_eq!(
+            line_copy(v(0.0, 0.0), v(4.0, 0.0), -2.0),
+            Some((v(0.0, -2.0), v(4.0, -2.0)))
+        );
+        assert_eq!(line_copy(v(1.0, 1.0), v(1.0, 1.0), 2.0), None);
+        assert!(runs_along(
+            v(1.0, 2.0),
+            v(3.0, 2.0),
+            v(0.0, 0.0),
+            v(4.0, 0.0),
+            1e-7
+        ));
+        assert!(!runs_along(
+            v(3.0, 2.0),
+            v(1.0, 2.0),
+            v(0.0, 0.0),
+            v(4.0, 0.0),
+            1e-7
+        ));
+        assert!(!runs_along(
+            v(3.0, 2.0),
+            v(3.0, 2.0),
+            v(0.0, 0.0),
+            v(4.0, 0.0),
+            1e-7
+        ));
     }
 }
