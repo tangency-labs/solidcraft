@@ -428,18 +428,22 @@ fn nearest_edge_point(k: &Kernel, b: &Brep, f: FaceId, x: Point3) -> Result<Opti
     Ok(best.map(|(_, p)| p))
 }
 
-/// The distance of two points rounded up: `|p - q|` within `gamma_5` of the terms' size.
+/// The distance of two points rounded up, including error in their coordinates.
 fn distance_up(p: Point3, q: Point3) -> f64 {
-    let size = p.x.abs() + p.y.abs() + p.z.abs() + q.x.abs() + q.y.abs() + q.z.abs();
     let distance = p.distance(q);
-    // Squaring distances below this threshold can underflow before rounding.
-    let distance = if distance < f64::MIN_POSITIVE.sqrt() {
+    // Scale before squaring when the unscaled norm can underflow or overflow.
+    let distance = if distance < f64::MIN_POSITIVE.sqrt() || !distance.is_finite() {
         let d = p - q;
         cad_geom::interval::norm3_upper([d.x, d.y, d.z])
     } else {
         distance
     };
-    distance * (1.0 + gamma(5)) + gamma(5) * size
+    let rounding = gamma(8);
+    let slack = [p.x, p.y, p.z, q.x, q.y, q.z]
+        .into_iter()
+        .map(|x| rounding * x.abs())
+        .sum::<f64>();
+    distance * (1.0 + rounding) + slack
 }
 
 /// The closest point of `fp`'s surface to `x`, kept when its face classifies it decisively
@@ -1079,9 +1083,13 @@ fn directed_penetration(
             (lo[1] - p.y).abs().max((hi[1] - p.y).abs()),
             (lo[2] - p.z).abs().max((hi[2] - p.z).abs()),
         ]);
-        let reach = radius * (1.0 + gamma(8))
-            + fp.slack
-            + gamma(8) * (p.length() + (from.origin - Point3::new(0.0, 0.0, 0.0)).length());
+        // Scale each coordinate before summing the rounding allowance. A
+        // finite placement far from the origin can overflow an unscaled norm.
+        let coord_slack = [p.x, p.y, p.z, from.origin.x, from.origin.y, from.origin.z]
+            .into_iter()
+            .map(|x| gamma(12) * x.abs())
+            .sum::<f64>();
+        let reach = radius * (1.0 + gamma(8)) + fp.slack + coord_slack;
         let (lower, centre_upper) = signed_depth_at(
             k,
             target,
