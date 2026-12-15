@@ -970,9 +970,11 @@ fn start_side(ends: &mut FaceEnds, from: Option<f64>, at: f64) -> Result<usize> 
         _ => {}
     }
     let third = (hi - lo) / 3.0;
-    if at - lo < third {
+    // Include the boundary: on a 6 mm face, z=2 is exactly one third.
+    // Mesh rounding previously put this valid pick just inside the interval.
+    if at - lo <= third {
         Ok(0)
-    } else if hi - at < third {
+    } else if hi - at <= third {
         Ok(1)
     } else {
         let alike = if ends.free(0)? { "both ends of the face are free" } else { "material goes on past both ends of the face" };

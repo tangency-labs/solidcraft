@@ -2422,6 +2422,16 @@ fn a_thread_of_some_length_starts_at_the_only_free_end() {
     assert!((z0 - 29.0).abs() < 1e-6 && (z1 - 35.0).abs() < 1e-6, "{th}");
 }
 
+/// A 6 mm shaft's z=2 and z=4 picks lie exactly one third from their nearest end.
+#[test]
+fn a_thread_pick_at_one_third_starts_at_the_nearest_end() {
+    for z in [2, 4] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 6}));
+        run(&mut s, "solid.thread", json!({"face": [3, 0, z], "designation": "M6", "length": 4}));
+    }
+}
+
 /// Ladder 06/003: a pick in the middle of a face whose two ends are both free was a coin toss
 /// (it fell to whichever end rounding favoured). It is refused, naming `from`; with `from` it runs
 /// from that end, and a square stop inside the face takes exactly length / P turns.
