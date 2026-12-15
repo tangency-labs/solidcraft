@@ -116,42 +116,50 @@ fn same_point(p: Vec2, q: Vec2, size: f64) -> bool {
     p.dist(q) <= 1e-6 * size
 }
 
-/// Joins two lines that meet at a point of an edge between two of `faces`, the pieces of one face,
-/// into one. `pair` gives an edge's two faces. `None` when no line goes on from such an end, or
-/// more than one could: a very short piece can lie between two ends that are both within reach, so
-/// the nearest is taken when it is far nearer than the next.
-pub(crate) fn join_lines(mut lines: Vec<Line>, faces: &[u32], pair: impl Fn(usize) -> Option<[u32; 2]>) -> Option<Vec<Line>> {
+/// Joins the lines that meet at a point of an edge between two of `faces`, the pieces of one face:
+/// one line on each face of the edge. `pair` gives an edge's two faces. Each line comes in on one
+/// face. Every junction is read from the lines as they came, so their order says nothing. `None`
+/// when no line goes on from such an end, more than one could, two end where one goes on, or the
+/// lines close into a ring.
+pub(crate) fn join_lines(lines: Vec<Line>, faces: &[u32], pair: impl Fn(usize) -> Option<[u32; 2]>) -> Option<Vec<Line>> {
     let between_pieces = |edges: &[usize]| match edges {
-        [edge] => pair(*edge).filter(|[a, b]| a != b && faces.contains(a) && faces.contains(b)).map(|_| *edge),
+        [edge] => pair(*edge).filter(|[a, b]| a != b && faces.contains(a) && faces.contains(b)).map(|faces| (*edge, faces)),
         _ => None,
     };
-    loop {
-        let next = lines.iter().enumerate().find_map(|(i, line)| Some((i, between_pieces(&line.edges[1])?)));
-        let Some((first, edge)) = next else { return Some(lines) };
-        let line = lines.get(first)?;
+    let mut next: Vec<Option<usize>> = vec![None; lines.len()];
+    let mut goes_on_from: Vec<bool> = vec![false; lines.len()];
+    for (first, line) in lines.iter().enumerate() {
+        let Some((edge, [a, b])) = between_pieces(&line.edges[1]) else { continue };
         // One closed edge can be crossed more than once, so the point is compared too.
-        let mut could: Vec<(usize, f64)> = lines
-            .iter()
-            .enumerate()
-            .filter(|(i, other)| {
-                let size = line.ends[0].dist(line.ends[1]).min(other.ends[0].dist(other.ends[1]));
-                *i != first && other.edges[0] == [edge] && same_point(other.ends[0], line.ends[1], size) && same_side(other.side, line.side)
-            })
-            .map(|(i, other)| (i, other.ends[0].dist(line.ends[1])))
-            .collect();
-        could.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let second = match could[..] {
-            [(only, _)] => only,
-            [(nearest, near), (_, next), ..] if next > 0.0 && near <= 1e-6 * next => nearest,
-            _ => return None,
-        };
-        let second_line = lines.get(second)?.clone();
-        let joined = lines.get_mut(first)?;
-        joined.ends[1] = second_line.ends[1];
-        joined.edges[1] = second_line.edges[1].clone();
-        joined.on.extend(second_line.on);
-        lines.remove(second);
+        let mut could = lines.iter().enumerate().filter(|(i, other)| {
+            let size = line.ends[0].dist(line.ends[1]).min(other.ends[0].dist(other.ends[1]));
+            let across = matches!((line.on.as_slice(), other.on.as_slice()), (&[p], &[q]) if [p, q] == [a, b] || [p, q] == [b, a]);
+            *i != first && across && other.edges[0] == [edge] && same_point(other.ends[0], line.ends[1], size) && same_side(other.side, line.side)
+        });
+        let (second, _) = could.next()?;
+        if could.next().is_some() || std::mem::replace(goes_on_from.get_mut(second)?, true) {
+            return None;
+        }
+        *next.get_mut(first)? = Some(second);
     }
+    let mut joined = Vec::with_capacity(lines.len());
+    let mut used = 0;
+    for (start, line) in lines.iter().enumerate().filter(|(i, _)| goes_on_from.get(*i) == Some(&false)) {
+        let mut line = line.clone();
+        let mut at = start;
+        used += 1;
+        while let Some(&Some(i)) = next.get(at) {
+            let part = lines.get(i)?;
+            line.ends[1] = part.ends[1];
+            line.edges[1] = part.edges[1].clone();
+            line.on.extend(part.on.iter().copied());
+            used += 1;
+            at = i;
+        }
+        joined.push(line);
+    }
+    // A line not reached from a start is on a ring.
+    (used == lines.len()).then_some(joined)
 }
 
 /// The neighbour at each end of `line`: the one face across the edges there, leaving out a seam
@@ -379,14 +387,7 @@ fn piece_lines(st: &ModelState, plane: &Plane, sk: &Sketch, l: &Link, name: &str
     Some(match kept_lines(&saved, &curves, &today, elsewhere) {
         Kept::Short => OnePiece::Short,
         Kept::AsBefore => OnePiece::AsBefore,
-        Kept::Proven(taken) => OnePiece::Proven(
-            held.iter()
-                .map(|(curve, a, b)| {
-                    let (line, &index) = saved.iter().zip(&taken).find(|(line, _)| line.curve == *curve)?;
-                    Some(drawn_as(lines.get(index)?, line.side, *a, *b))
-                })
-                .collect::<Option<_>>()?,
-        ),
+        Kept::Proven(taken) => OnePiece::Proven(onto_held(&saved, &taken, &held, &lines)?),
     })
 }
 
@@ -427,11 +428,17 @@ pub(crate) fn lines_on_pieces(st: &ModelState, plane: &Plane, sk: &Sketch, l: &L
         .iter()
         .map(|line| (neighbours(line, pair, |f| neighbour_name(names.faces.get(f as usize)?, names.verified(f as usize))), line.side))
         .collect();
-    match_lines(&saved, &today)?
-        .into_iter()
-        .zip(held)
-        .zip(saved)
-        .map(|((index, (_, a, b)), line)| Some(drawn_as(lines.get(index)?, line.side, a, b)))
+    onto_held(&saved, &match_lines(&saved, &today)?, &held, &lines)
+}
+
+/// The geometry of the held curves `held`, in their order: the saved line `saved[k]` is today's
+/// `lines[taken[k]]`, and goes to the curve it was saved for, drawn the way that curve is.
+pub(crate) fn onto_held(saved: &[&SectionLine], taken: &[usize], held: &[(String, Vec2, Vec2)], lines: &[Line]) -> Option<Vec<LinkGeom>> {
+    held.iter()
+        .map(|(curve, a, b)| {
+            let (line, &index) = saved.iter().zip(taken).find(|(line, _)| line.curve == *curve)?;
+            Some(drawn_as(lines.get(index)?, line.side, *a, *b))
+        })
         .collect()
 }
 

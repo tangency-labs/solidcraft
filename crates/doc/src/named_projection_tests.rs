@@ -1917,6 +1917,43 @@ fn one_piece_is_followed_only_when_every_saved_line_is_proven_on_it() {
 }
 
 #[test]
+fn each_saved_line_moves_the_curve_it_was_saved_for() {
+    use crate::section_lines::{Line, onto_held};
+    use cad_values::Vec2;
+    use solidcraft_sketch::{LinkGeom, SectionLine};
+
+    let saved = |curve: &str, x: f64| SectionLine {
+        curve: curve.into(),
+        inner: "low".into(),
+        outer: "high".into(),
+        side: Vec2::new(x, 0.0),
+        beside: vec!["high".into(), "low".into()],
+        alone: true,
+        toward: Vec2::new(0.0, 1.0),
+    };
+    let today = |x: f64| Line {
+        ends: [Vec2::new(x, 0.0), Vec2::new(x * 2.0, 10.0)],
+        side: Vec2::new(x.signum(), 0.0),
+        edges: [vec![0], vec![1]],
+        on: vec![0],
+        on_cylinder: false,
+    };
+    let (first, second) = (saved("l1", -1.0), saved("l2", 1.0));
+    // Saved, held and today's lines each in another order; the curve l2 is drawn the other way.
+    let held = [("l2".to_string(), Vec2::new(9.0, 5.0), Vec2::new(8.0, 0.0)), ("l1".to_string(), Vec2::new(-8.0, 0.0), Vec2::new(-9.0, 5.0))];
+    let lines = [today(3.0), today(-4.0)];
+    let geom = onto_held(&[&first, &second], &[1, 0], &held, &lines).unwrap();
+    let ends: Vec<[Vec2; 2]> = geom
+        .iter()
+        .map(|g| match g {
+            LinkGeom::Line(a, b) => [*a, *b],
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(ends, [[Vec2::new(6.0, 10.0), Vec2::new(3.0, 0.0)], [Vec2::new(-4.0, 0.0), Vec2::new(-8.0, 10.0)]]);
+}
+
+#[test]
 fn two_long_pieces_that_meet_are_joined_past_a_short_one_crossing_elsewhere() {
     use crate::section_lines::{Line, join_lines};
     use cad_values::Vec2;
@@ -1929,9 +1966,46 @@ fn two_long_pieces_that_meet_are_joined_past_a_short_one_crossing_elsewhere() {
         on_cylinder: false,
     };
     let pair = |edge| (edge == 11).then_some([1, 2]).or(Some([1, 5]));
-    let lines = vec![part(1, 0.0, 1.0, 129.0, [10, 11]), part(2, 0.0, 129.0 + 1e-9, 257.0, [11, 13])];
-    let joined = join_lines(lines, &[1, 2], pair).unwrap();
-    assert_eq!(joined.len(), 1);
+    // The short line starts within reach of a long one, but not of itself: it goes nowhere.
+    let short = part(2, 0.0, 129.0 + 1e-6, 129.0 + 1e-6 + 1.0 / 16_384.0, [11, 13]);
+    let lines = [part(1, 0.0, 1.0, 129.0, [10, 11]), part(2, 0.0, 129.0 + 1e-9, 257.0, [11, 13]), short];
+    for order in [[0, 1, 2], [2, 1, 0]] {
+        let joined = join_lines(order.into_iter().map(|i| lines[i].clone()).collect(), &[1, 2], pair).unwrap();
+        let mut ends: Vec<[f64; 2]> = joined.iter().map(|line| [line.ends[0].x, line.ends[1].x]).collect();
+        ends.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert_eq!(ends, [[1.0, 257.0], [129.0 + 1e-6, 129.0 + 1e-6 + 1.0 / 16_384.0]], "{order:?}");
+    }
+}
+
+#[test]
+fn junctions_a_hair_apart_are_joined_in_either_order() {
+    use crate::section_lines::{Line, join_lines};
+    use cad_values::Vec2;
+
+    let d = 1.0 / 16_384.0;
+    // Just inside the reach of the short line, at both its ends.
+    let e = 1e-6 * d * (1.0 - 1e-6 / 2.0);
+    let part = |face: u32, from: f64, to: f64, edges: [usize; 2]| Line {
+        ends: [Vec2::new(from, 0.0), Vec2::new(to, 0.0)],
+        side: Vec2::new(1.0, 0.0),
+        edges: [vec![edges[0]], vec![edges[1]]],
+        on: vec![face],
+        on_cylinder: false,
+    };
+    let pair = |edge| match edge {
+        11 => Some([1, 2]),
+        10 => Some([1, 5]),
+        13 => Some([1, 6]),
+        _ => None,
+    };
+    let lines = [part(1, -128.0, 0.0, [10, 11]), part(2, -e, d - e, [11, 11]), part(1, d - 2.0 * e, 128.0 + d - 2.0 * e, [11, 13])];
+    for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0]] {
+        let joined = join_lines(order.into_iter().map(|i| lines[i].clone()).collect(), &[1, 2], pair)
+            .unwrap_or_else(|| panic!("unique chain refused in order {order:?}"));
+        assert_eq!(joined.len(), 1, "{order:?}");
+        assert_eq!(joined[0].ends, [Vec2::new(-128.0, 0.0), Vec2::new(128.0 + d - 2.0 * e, 0.0)]);
+        assert_eq!(joined[0].edges, [vec![10], vec![13]]);
+    }
 }
 
 #[test]
