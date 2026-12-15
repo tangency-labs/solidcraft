@@ -34,9 +34,11 @@ pub struct PartsInsertParams {
     #[serde(deserialize_with = "family")]
     pub family: String,
     /// The size, as `parts.library` lists it: `M6`, `608` for a bearing, `1/2-13 UNC` for an
-    /// inch screw or nut, `1/2` for an inch washer.
-    #[serde(deserialize_with = "size")]
-    pub size: String,
+    /// inch screw or nut, `1/2` for an inch washer. Left out with `at` or `picks`: the size the
+    /// first picked hole was made for.
+    #[serde(default, deserialize_with = "size")]
+    #[schemars(schema_with = "size_schema")]
+    pub size: Option<String>,
     #[serde(default, deserialize_with = "length")]
     #[schemars(schema_with = "length_schema")]
     pub length: Option<f64>,
@@ -172,6 +174,35 @@ pub struct PartsSeats {
     pub param_warnings: Vec<String>,
 }
 
+/// The size the hole a pick names was made for, in one family: what `parts.insert` makes there
+/// when it is given no `size`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct PartsHoleSizeParams {
+    /// The family, as `parts.library` lists it.
+    #[serde(deserialize_with = "family")]
+    pub family: String,
+    /// One face or edge selection on a hole's bore wall or rim (the first pick is answered).
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 1000))]
+    pub picks: Vec<BorePick>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PartsHoleSize {
+    /// The hole's diameter (mm).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diameter: Option<f64>,
+    /// The family's size the hole was made for, when one fits it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    /// The thread the hole's own feature taps it with, when one does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BoreSeat {
     /// Index of the first pick of this hole.
@@ -223,12 +254,21 @@ fn family<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     }
 }
 
-/// The size, with the handler's message for anything that isn't text.
-fn size<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+/// The size, with the handler's message for anything that isn't text: left out or `null` where the
+/// hole picked chooses it.
+fn size<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     match Value::deserialize(d)? {
-        Value::String(s) => Ok(s),
-        _ => Err(D::Error::custom(whole("`size` is required"))),
+        Value::String(s) => Ok(Some(s)),
+        Value::Null => Ok(None),
+        _ => Err(D::Error::custom(whole("`size` must be text"))),
     }
+}
+
+fn size_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "The size, as parts.library lists it (M6, 608 for a bearing, 1/2-13 UNC for an inch screw). Left out with `at` or `picks`: the size the first picked hole was made for.",
+        "type": ["string", "null"]
+    })
 }
 
 /// A part's length, as the handler reads it: `null` is the default, else above 0 and at most
@@ -368,6 +408,8 @@ pub struct InsertedPart {
     pub component: u64,
     /// Its first occurrence's id.
     pub occurrence: u64,
+    /// The size it was made in.
+    pub size: String,
     /// The component's name.
     pub name: String,
     /// How its thread was made (`cosmetic` or `modeled`), for a part with a metric thread.

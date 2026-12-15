@@ -108,9 +108,11 @@ pub struct Pt {
     /// The gallery picked the family (`crate::parts_gallery`): its Type and Unit system lists
     /// would be a second way to the same choice, so the dialog shows the size and the rest only.
     pub from_gallery: bool,
-    /// The diameter of the hole the size was taken from (none: not sized from a hole yet). Set
-    /// once, so a Length the person picks is not put back to the default frame after frame.
+    /// The diameter of the hole the size was taken from (none: not sized from a hole).
     pub hole: Option<f64>,
+    /// The first pick was looked at for a size (`parts.hole_size`): asked once, so a hole no size
+    /// fits is not asked about frame after frame, and a Length the person picks stays.
+    pub looked: bool,
     /// Index into the family's materials (none: its first, the default).
     pub grade: Option<usize>,
     /// The person chose the size (in the gallery's search or in the Size list), so a picked hole
@@ -134,6 +136,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         modeled: false,
         from_gallery: false,
         hole: None,
+        looked: false,
         grade: None,
         sized: false,
     };
@@ -164,6 +167,28 @@ pub(crate) fn library_read(app: &SolveApp) -> Vec<Family> {
     app.session.scratch().execute("parts.library", &json!({})).map(|v| families(&v)).unwrap_or_default()
 }
 
+/// The `picks` a call makes of the faces and edges the dialog has selected: one per pick, with
+/// what names it exactly (the body, the face or edge, and a point on it).
+fn pick_params(holes: &[Sel]) -> Vec<Value> {
+    holes
+        .iter()
+        .filter_map(|h| match h {
+            Sel::Face { body, index, point } => Some(json!({"type": "face", "body": body, "index": index, "point": [point.x, point.y, point.z]})),
+            Sel::Edge { body, index, point } => Some(json!({"type": "edge", "body": body, "index": index, "point": [point.x, point.y, point.z]})),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What the engine reads of the hole a pick names: its diameter (mm) and the family's size it was
+/// made for, where one fits (`parts.hole_size`, the rule `parts.insert` itself makes a part by).
+fn hole_size(app: &SolveApp, family: &str, sel: &Sel) -> Option<(f64, Option<String>)> {
+    let picks = pick_params(std::slice::from_ref(sel));
+    let reply = app.session.scratch().execute("parts.hole_size", &json!({"family": family, "picks": picks})).ok()?;
+    let diameter = reply.get("diameter").and_then(Value::as_f64)?;
+    Some((diameter, reply.get("size").and_then(Value::as_str).map(str::to_string)))
+}
+
 /// The insert command's parameters for the hole picks: one part seated in each.
 pub fn insert_params(lib: &[Family], k: &Pt, holes: &[Sel]) -> Result<Value, String> {
     let f = lib.get(k.family).ok_or("the parts library is empty")?;
@@ -175,14 +200,7 @@ pub fn insert_params(lib: &[Family], k: &Pt, holes: &[Sel]) -> Result<Value, Str
     if let Some(grade) = f.materials.get(k.grade.unwrap_or(0)) {
         p["grade"] = json!(grade);
     }
-    let picks: Vec<Value> = holes
-        .iter()
-        .filter_map(|h| match h {
-            Sel::Face { body, index, point } => Some(json!({"type": "face", "body": body, "index": index, "point": [point.x, point.y, point.z]})),
-            Sel::Edge { body, index, point } => Some(json!({"type": "edge", "body": body, "index": index, "point": [point.x, point.y, point.z]})),
-            _ => None,
-        })
-        .collect();
+    let picks = pick_params(holes);
     if picks.is_empty() {
         p["point"] = json!([0.0, 0.0, 0.0]);
         p["direction"] = json!([0.0, 0.0, 1.0]);
@@ -254,52 +272,6 @@ pub(crate) fn picture_recipe(f: &Family) -> Option<Value> {
     Some(recipe)
 }
 
-/// The diameter of the hole a pick names: a round edge's own circle, or the wall of a round face.
-/// `None` for any other pick, and for a shape the kernel cannot read.
-fn hole_diameter(s: &Session, sel: &Sel) -> Option<f64> {
-    use solidcraft_engine::kernel::FaceSurface;
-    let diameter = match sel {
-        Sel::Edge { body, index, .. } => crate::dialogs::edge_circle(s, body, *index).map(|(_, _, r)| 2.0 * r),
-        Sel::Face { body, index, .. } => {
-            let st = crate::open_meshing::session_world(s);
-            let b = st.body(body)?;
-            match solidcraft_engine::kernel::guard("hole diameter", || Ok(solidcraft_engine::kernel::face_surface(&b.body, *index))).ok().flatten()? {
-                FaceSurface::Cylinder { radius, .. } => Some(2.0 * radius),
-                _ => None,
-            }
-        }
-        _ => None,
-    };
-    diameter.filter(|d| d.is_finite() && *d > 0.0)
-}
-
-/// How near a hole must be to a tap drill to be taken for it: a drilled hole is modelled at the
-/// drill's own diameter, and this keeps a hole 0.05 mm off it its own size.
-const TAP_DRILL_TOL: f64 = 0.03;
-
-/// The size a hole was made for, out of the family's own table. A threaded size takes the size
-/// whose tap drill (its diameter less its pitch) is the hole, else the largest size whose diameter
-/// is smaller than the hole: a 2.5 mm hole sizes to M3, whose tap drill it is, and a 3.2 mm
-/// clearance hole to M3 by its diameter. A family with no thread is not tapped for its hole but
-/// fits inside it, so a size of that diameter or just under takes it (a Ø4 hole takes the Ø4 dowel,
-/// not the Ø3). A family without diameters (bearings) has no such answer.
-fn size_for_hole(f: &Family, hole: f64) -> Option<usize> {
-    let number = |i: usize, key: &str| -> Option<f64> { f.sizes.get(i).and_then(|(_, row)| row.get(key)).and_then(Value::as_f64) };
-    let tap_drill = |i: usize| -> Option<f64> { Some(number(i, "d")? - number(i, "pitch")?) };
-    let largest_fitting = |reach: f64| -> Option<usize> {
-        (0..f.sizes.len())
-            .filter(|i| number(*i, "d").is_some_and(|d| d <= reach))
-            .max_by(|a, b| number(*a, "d").unwrap_or(0.0).total_cmp(&number(*b, "d").unwrap_or(0.0)))
-    };
-    if (0..f.sizes.len()).all(|i| number(i, "pitch").is_none()) {
-        return largest_fitting(hole + TAP_DRILL_TOL);
-    }
-    if let Some(tapped) = (0..f.sizes.len()).find(|i| tap_drill(*i).is_some_and(|drill| (drill - hole).abs() <= TAP_DRILL_TOL)) {
-        return Some(tapped);
-    }
-    largest_fitting(hole - TAP_DRILL_TOL)
-}
-
 /// The resource string of the picture a dialog's part has: what [`prepare_preview`] registers and
 /// what the dialog's model view reads. Empty for a family with no part to draw.
 pub(crate) fn preview_resource_of(f: &Family, k: &Pt) -> String {
@@ -352,21 +324,26 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     };
     // The first hole picked sizes the part, while the size is still the family's own default: a
     // person who has picked a size keeps it, and a gallery card that named one is not overridden.
-    // It fires once, and then the hole is remembered: sizing again on every frame would keep
-    // putting the Length back to the default, so a length picked here could never be kept.
-    if k.hole.is_none()
+    // The engine says which size the hole was made for (#27506). It is asked once: asking on every
+    // frame would keep putting the Length back to the default, so a length picked here could never
+    // be kept.
+    if !k.looked
         && !k.sized
         && k.size == default_size(f)
-        && let Some(hole) = inputs.first().and_then(|i| i.items.first()).and_then(|sel| hole_diameter(&app.session, sel))
-        && let Some(size) = size_for_hole(f, hole)
+        && let Some(sel) = inputs.first().and_then(|i| i.items.first())
     {
-        k.hole = Some(hole);
-        // The length index belonged to the size the hole changes: the new size takes its own,
-        // unless a length was picked here, which stays.
-        if k.length == selected_length(f, k.size, None) {
-            k.length = None;
+        k.looked = true;
+        if let Some((hole, size)) = hole_size(app, &f.id, sel) {
+            k.hole = Some(hole);
+            if let Some(index) = size.and_then(|size| f.sizes.iter().position(|(name, _)| *name == size)) {
+                // The length index belonged to the size the hole changes: the new size takes its
+                // own, unless a length was picked here, which stays.
+                if k.length == selected_length(f, k.size, None) {
+                    k.length = None;
+                }
+                k.size = index;
+            }
         }
-        k.size = size;
     }
     let current_system = SYSTEMS.iter().position(|s| s.0 == f.system).unwrap_or(0);
     let mut system = current_system;
@@ -746,6 +723,7 @@ mod tests {
             modeled: false,
             from_gallery: true,
             hole: None,
+            looked: false,
             grade: None,
             sized: false,
         };
@@ -754,31 +732,6 @@ mod tests {
         assert_eq!(insert_params(&l, &k, &[]).unwrap()["grade"], json!("A2"));
         k.family = 1;
         assert!(insert_params(&l, &k, &[]).unwrap().get("grade").is_none());
-    }
-
-    /// A hole picked before the dialog opens sizes the part: the size whose tap drill it is, else
-    /// the largest smaller one for a threaded part, and the part's own diameter for one that is not
-    /// threaded (#24972). A family the rule cannot answer for keeps its own size.
-    #[test]
-    fn a_hole_sizes_the_part() {
-        let l = families(&solidcraft_engine::Session::default().execute("parts.library", &json!({})).unwrap_or_default());
-        let picked = |id: &str, hole: f64| -> Option<String> {
-            let f = l.iter().find(|f| f.id == id)?;
-            size_for_hole(f, hole).and_then(|i| f.sizes.get(i)).map(|s| s.0.clone())
-        };
-        // A tapped size: 2.5 is M3's tap drill, 3.2 is a clearance hole in M3, 4.5 in M4.
-        assert_eq!(picked("socket_head_cap_screw", 2.5).as_deref(), Some("M3"));
-        assert_eq!(picked("socket_head_cap_screw", 3.2).as_deref(), Some("M3"));
-        assert_eq!(picked("socket_head_cap_screw", 4.5).as_deref(), Some("M4"));
-        assert_eq!(picked("socket_head_cap_screw", 5.3).as_deref(), Some("M5"));
-        assert_eq!(picked("socket_head_cap_screw", 0.5), None, "no size is that small");
-        // A dowel goes into its own hole, not one size under: Ø4 takes the Ø4 pin.
-        assert_eq!(picked("dowel_pin", 4.0).as_deref(), Some("4"));
-        assert_eq!(picked("dowel_pin", 4.1).as_deref(), Some("4"));
-        assert_eq!(picked("dowel_pin", 3.0).as_deref(), Some("3"));
-        // A washer or a bearing has no diameter to go in a hole with.
-        assert_eq!(picked("washer", 3.2), None);
-        assert_eq!(picked("bearing", 8.0), None);
     }
 
     /// A hole pick seats the part (`picks`, preserving the picked face or edge), several picks
@@ -796,6 +749,7 @@ mod tests {
             modeled: false,
             from_gallery: false,
             hole: None,
+            looked: false,
             grade: None,
             sized: false,
         };
@@ -825,6 +779,7 @@ mod tests {
             modeled: false,
             from_gallery: false,
             hole: None,
+            looked: false,
             grade: None,
             sized: false,
         };
@@ -851,6 +806,7 @@ mod tests {
             modeled: false,
             from_gallery: false,
             hole: None,
+            looked: false,
             grade: None,
             sized: false,
         };
@@ -914,6 +870,7 @@ mod tests {
             modeled: true,
             from_gallery: false,
             hole: None,
+            looked: false,
             grade: None,
             sized: false,
         };
@@ -981,6 +938,65 @@ mod tests {
         assert_eq!(chosen(&h)["size"], json!("M2"), "{:?}", chosen(&h));
         // Picking a length in the list sets it on the dialog, as the click does: 20 mm is the
         // eighth standard length, and M2's own default is 5 mm.
+        let Kind::Part(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("not Insert Part") };
+        k.length = Some(8);
+        h.frames(4);
+        assert_eq!(chosen(&h)["length"], json!(20.0), "the picked length stays: {:?}", chosen(&h));
+    }
+
+    /// The named body's wall of a bore of `radius` mm: what a person clicks in the hole.
+    fn bore_wall(h: &crate::scenario::Harness, radius: f64) -> (String, usize) {
+        use solidcraft_engine::kernel::FaceSurface;
+        let body = crate::open_meshing::session_world(&h.app.session).bodies.first().map(|b| b.name.clone()).expect("a body");
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let solid = world.body(&body).expect("the body");
+        let count = solid.body.faces(1e-6).map(|faces| faces.len()).unwrap_or(0);
+        let wall = (0..count)
+            .find(|i| matches!(solidcraft_engine::kernel::face_surface(&solid.body, *i), Some(FaceSurface::Cylinder { radius: r, .. }) if (r - radius).abs() < 1e-6))
+            .expect("the hole's wall");
+        (body, wall)
+    }
+
+    /// A size the gallery's search named is the person's choice even where it is the family's own
+    /// default, so a hole picked afterwards does not size the part over it (#27506, the Size case
+    /// CodeRabbit found: M2 is what a socket head cap screw opens on).
+    #[test]
+    fn a_gallery_size_the_search_named_is_not_sized_over() {
+        let chosen = |h: &crate::scenario::Harness| {
+            let Kind::Part(k) = &h.app.dialog.as_ref().unwrap().kind else { panic!("not Insert Part") };
+            commands(&h.app, k, &[]).unwrap()[0].1.clone()
+        };
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        h.app.run("solid.hole", json!({"position": [20, 15, 10], "diameter": 6.4})).unwrap();
+        let (body, wall) = bore_wall(&h, 3.2);
+        h.app.parts_pick = Some(crate::parts_gallery::Pick { family: "socket_head_cap_screw".into(), size: Some("M2".into()), grade: None });
+        h.app.session.selection = vec![Sel::Face { body, index: wall, point: Vec3::new(23.2, 15.0, 5.0) }];
+        h.app.start("parts.insert");
+        h.frames(4);
+        assert_eq!(chosen(&h)["size"], json!("M2"), "the size the search named stays: {:?}", chosen(&h));
+    }
+
+    /// Opened from the gallery with no size named, the hole the part is dropped in sizes it — M6
+    /// for a Ø6.4 mm hole — and does so once: a Length picked afterwards stays (#27506).
+    #[test]
+    fn a_hole_sizes_a_gallery_part_once() {
+        let chosen = |h: &crate::scenario::Harness| {
+            let Kind::Part(k) = &h.app.dialog.as_ref().unwrap().kind else { panic!("not Insert Part") };
+            commands(&h.app, k, &[]).unwrap()[0].1.clone()
+        };
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        h.app.run("solid.hole", json!({"position": [20, 15, 10], "diameter": 6.4})).unwrap();
+        let (body, wall) = bore_wall(&h, 3.2);
+        h.app.parts_pick = Some(crate::parts_gallery::Pick { family: "socket_head_cap_screw".into(), size: None, grade: None });
+        h.app.session.selection = vec![Sel::Face { body, index: wall, point: Vec3::new(23.2, 15.0, 5.0) }];
+        h.app.start("parts.insert");
+        h.frames(4);
+        assert_eq!(chosen(&h)["size"], json!("M6"), "the hole sizes the part: {:?}", chosen(&h));
+        // A length picked in the list is kept: the sizing ran once, on the frame the hole arrived.
         let Kind::Part(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("not Insert Part") };
         k.length = Some(8);
         h.frames(4);
