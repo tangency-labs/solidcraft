@@ -544,7 +544,7 @@ fn rounded_slots(
     use std::collections::BTreeMap;
     // each state reached at a slot: (own knots placed, whether this slot took one), with the
     // state it came from
-    let mut steps: Vec<BTreeMap<(usize, bool), (usize, bool)>> = Vec::with_capacity(target.len());
+    let mut steps: Vec<BTreeMap<(usize, bool), (usize, bool)>> = Vec::new();
     let mut alive: Vec<(usize, bool)> = vec![(0, false)];
     for (i, &(y, wanted)) in target.iter().enumerate() {
         let free = fixed.get(i).is_some_and(Option::is_none);
