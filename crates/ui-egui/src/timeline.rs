@@ -306,10 +306,14 @@ pub(crate) fn from_view(app: &SolveApp) -> [Option<u64>; 2] {
 
 /// Whether `item` is a curve, point, midpoint or constraint of the open sketch that names no
 /// sketch: it means whichever sketch is open, and a pick of it outlives Finish Sketch (a command
-/// started from it takes it).
+/// started from it takes it). A point Finish Sketch left named with its sketch is not one.
 fn of_open_sketch(item: &solidcraft_engine::Sel) -> bool {
     use solidcraft_engine::Sel;
-    matches!(item, Sel::SketchCurve { sketch: None, .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. })
+    match item {
+        Sel::SketchPoint { id } => Sel::point_sketch(id).is_none(),
+        Sel::SketchCurve { sketch: None, .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } => true,
+        _ => false,
+    }
 }
 
 /// Note which sketch was open when the picks of open-sketch geometry were made. The same picks
