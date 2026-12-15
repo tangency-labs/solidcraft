@@ -723,7 +723,7 @@ mod web {
                 let design = solidcraft_engine::io::is_design_path(&name);
                 let path = if design && intent == Intent::Open {
                     // A design from the computer is kept in the browser (a copy), so Save works.
-                    let path = files::free_name(&name);
+                    let path = disk::free_path(&disk::stored_name(&name), vfs::exists);
                     if let Err(e) = vfs::write(&path, &bytes) {
                         self.app.set_status(e.to_string(), true);
                     }
@@ -1593,6 +1593,8 @@ mod web {
                     }
                 });
             }
+            let session = &self.app.session;
+            *self.files.own.borrow_mut() = session.path.iter().chain(session.drawing_files.values()).cloned().collect();
             self.app.ui(ui);
             self.app.retain_view_pictures(frame.wgpu_render_state());
             self.files.suppress_recovery_after_leave.set(crate::suppress_recovery_after_leave(&self.app.preferences));
@@ -1778,7 +1780,8 @@ mod web {
                                     SaveTarget::Disk => Box::pin(disk::pick_save(&saver, name)),
                                     SaveTarget::Browser => {
                                         saver.say("This browser saves designs in browser storage. File > Download design makes a copy on your computer.", false);
-                                        Box::pin(std::future::ready(Some(format!("{}{name}", files::OPFS))))
+                                        let path = disk::save_as_path(name, &saver.own.borrow(), vfs::exists);
+                                        Box::pin(std::future::ready(Some(path)))
                                     }
                                     SaveTarget::Download => Box::pin(std::future::ready(Some(format!("{}{name}", files::DOWNLOADS)))),
                                 }

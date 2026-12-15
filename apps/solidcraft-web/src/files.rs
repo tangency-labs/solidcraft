@@ -16,7 +16,8 @@ use std::sync::mpsc::{Receiver, Sender};
 use js_sys::{Array, Function, Object, Reflect, Uint8Array};
 use solidcraft_engine::io::vfs;
 
-use crate::{disk, keep};
+use crate::disk::{self, LEGACY_RECOVERY, RECOVERY, RECOVERY_META};
+use crate::keep;
 use wasm_bindgen::{JsCast as _, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
@@ -29,15 +30,6 @@ pub const OPFS: &str = disk::OPFS_PREFIX;
 pub const DOWNLOADS: &str = disk::DOWNLOADS_PREFIX;
 /// Files brought in from the computer.
 pub const UPLOAD: &str = "/upload/";
-/// The autosave of unsaved work (in OPFS: `recovery.sc` and `recovery.json`), named with
-/// `solidcraft_engine::io::DESIGN_EXT`.
-const RECOVERY: &str = "recovery.sc";
-/// The autosaves earlier releases kept, newest first, one per entry of
-/// `solidcraft_engine::io::LEGACY_DESIGN_EXTS` (compatibility shim, docs/compatibility.md): the
-/// newest is recovered when there is no current one.
-const LEGACY_RECOVERY: [&str; 1] = ["recovery.solidcraft"];
-const RECOVERY_META: &str = "recovery.json";
-
 /// A kept copy includes both the document and its unfinished Form revision.
 pub type KeptRevision = (u64, Option<solidcraft_engine::recovery::FormRevision>);
 
@@ -80,6 +72,8 @@ pub struct Files {
     pub unsaved: RefCell<Vec<String>>,
     /// Messages for the status line (errors and confirmations).
     pub messages: RefCell<Vec<(String, bool)>>,
+    /// The files of the design shown, which Save As may replace in the browser's storage.
+    pub own: RefCell<Vec<String>>,
     /// The stored designs are loaded (the app may open them).
     pub ready: Cell<bool>,
     /// The file panel is open.
@@ -761,19 +755,6 @@ fn reloaded() -> bool {
     let Some(performance) = web_sys::window().and_then(|w| w.performance()) else { return false };
     let entry = performance.get_entries_by_type("navigation").get(0);
     Reflect::get(&entry, &"type".into()).ok().and_then(|t| t.as_string()).is_some_and(|t| t == "reload")
-}
-
-/// A stored path for `name` that no stored file has: `name`, else `name (2)`, `name (3)`…
-pub fn free_name(name: &str) -> String {
-    let (stem, ext) = name.rsplit_once('.').map(|(s, e)| (s.to_string(), format!(".{e}"))).unwrap_or((name.to_string(), String::new()));
-    for i in 1..1000 {
-        let n = if i == 1 { name.to_string() } else { format!("{stem} ({i}){ext}") };
-        let p = format!("{OPFS}{n}");
-        if !vfs::exists(&p) {
-            return p;
-        }
-    }
-    format!("{OPFS}{stem} ({}){ext}", js_sys::Date::now() as u64)
 }
 
 pub enum RecoveredCopy {
