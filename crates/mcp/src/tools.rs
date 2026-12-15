@@ -2701,6 +2701,7 @@ fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String> {
             | "file.export_mjcf"
             | "file.export_view_dxf"
             | "file.copy"
+            | "file.copy_with_links"
             | "file.move"
             | "file.trash"
             | "file.import_cache_clear"
