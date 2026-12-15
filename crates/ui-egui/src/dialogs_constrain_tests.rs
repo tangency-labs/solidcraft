@@ -290,9 +290,9 @@ fn cancelled_preselection_respects_new_picks_and_model_changes() {
     assert_eq!(app.session.selection, vec![block], "a newer pick wins");
     app.start("joint.create");
     app.session.execute("edit.undo", &json!({})).unwrap();
-    app.session.clear_selection();
+    assert!(!app.session.has_selection(), "Undo clears the selection");
     crate::dialogs::cancel(&mut app);
-    assert!(!app.session.has_selection(), "the original picks belonged to another model revision");
+    assert!(!app.session.has_selection(), "Cancel must not undo the selection clear from Undo");
 }
 
 #[test]

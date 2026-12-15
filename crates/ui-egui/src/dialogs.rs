@@ -926,6 +926,7 @@ struct HolePlacementDraft {
 #[derive(Clone, Debug)]
 struct Preselection {
     design: solidcraft_engine::plugin::DesignToken,
+    history: (usize, usize),
     sketch: Option<u64>,
     all_bodies: bool,
     items: Vec<Sel>,
@@ -2552,6 +2553,7 @@ impl Dialog {
         if self.wants_picks() && s.has_selection() {
             self.preselection = Some(std::sync::Arc::new(Preselection {
                 design: s.design_token(),
+                history: (s.undo.len(), s.redo.len()),
                 sketch: s.active_sketch,
                 all_bodies: s.all_bodies_selected(),
                 items: std::mem::take(&mut s.selection),
@@ -2563,7 +2565,8 @@ impl Dialog {
     fn restore_preselection(&mut self, s: &mut Session) {
         let Some(saved) = self.preselection.take() else { return };
         // A newer selection wins. Even an identical face index can mean another face after an edit.
-        if s.has_selection() || s.design_token() != saved.design || s.active_sketch != saved.sketch {
+        // Undo also clears picks for steps that leave the authored design unchanged.
+        if s.has_selection() || s.design_token() != saved.design || s.active_sketch != saved.sketch || (s.undo.len(), s.redo.len()) != saved.history {
             return;
         }
         let saved = std::sync::Arc::unwrap_or_clone(saved);
