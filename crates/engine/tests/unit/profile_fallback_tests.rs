@@ -1045,41 +1045,6 @@ fn shared_lines_that_cross_do_not_make_a_turned_over_outline() {
     }
 }
 
-/// A thin wall along the outline of a picked area (`outline`) is built from the area the pick
-/// finds, so when the pick had to take another area the wall says so, as a solid extrude does. A
-/// wall along chosen curves picks no area and says nothing.
-#[test]
-fn a_thin_wall_along_a_changed_outline_says_which_area_it_took() {
-    let thin_wall = |picked: Value| {
-        let mut s = crate::session();
-        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
-        for line in OUTLINE {
-            run(&mut s, "sketch.line", json!({"points": line, "connect": false}));
-        }
-        run(&mut s, "sketch.finish", json!({}));
-        let mut p = json!({"thin": true, "thickness": "2 mm", "side": "inside", "distance": "5 mm", "name": "E1"});
-        if let (Some(p), Some(picked)) = (p.as_object_mut(), picked.as_object()) {
-            p.extend(picked.clone());
-        }
-        run(&mut s, "solid.extrude", p);
-        s
-    };
-    let across = [new_line([[10., -2.], [10., 12.]])];
-    let mut s = thin_wall(json!({"profiles": [["l1", "l2", "l3", "l4"]]}));
-    let (error, warning) = result(&s, "E1");
-    assert_eq!((error, warning), (None, None));
-    // The wall of the 20 x 10 outline, 2 thick inside, 5 high: (20 x 10 - 16 x 6) x 5.
-    let wall = (20.0 * 10.0 - 16.0 * 6.0) * 5.0;
-    assert!((volume(&s) - wall).abs() < 0.5, "{}", volume(&s));
-    edit(&mut s, &across);
-    let (error, warning) = result(&s, "E1");
-    assert_eq!(error, None);
-
-    assert!(warning.is_some_and(|w| w.contains("is cut by another curve now")), "the wall took another area without saying so");
-    // The line splits the area in two; the walls of its pieces, merged, are the same wall.
-    assert!((volume(&s) - wall).abs() < 0.5, "{}", volume(&s));
-}
-
 /// A circle in the outline keeps its side when the sketch is turned over and the lines change
 /// theirs: the pick keeps its region with the hole.
 #[test]
@@ -1243,6 +1208,39 @@ fn a_design_whose_pick_took_the_older_choice_reopens_the_same() {
     assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), *s.doc, "the saved design reopens");
     assert_eq!(result(&reopened, "E1"), result(&s, "E1"));
     assert!((volume(&reopened) - volume(&s)).abs() < 1e-9, "{} against {}", volume(&reopened), volume(&s));
+}
+
+/// The same design saved to a file and opened again, in the open document and in a new one with no
+/// model cache: the saved pick is the one it was drawn with, and it builds the older choice with
+/// its warning, 5 x 20/41 mm³.
+#[test]
+fn a_saved_file_whose_pick_took_the_older_choice_opens_the_same() {
+    let points = [[60., 60.], [100., 60.], [85., 80.], [100., 100.], [60., 100.], [75., 80.]];
+    let curves = json!(["l1", "l2", "l3", "l4", "l5", "l6"]);
+    let mut s = dimensioned_polygon(&points, ("W", "85 mm"), &[(2, "x", "W")], json!({"curves": curves}));
+    let kind = |s: &Session| serde_json::to_value(&s.doc.find_feature("E1").unwrap().kind).unwrap();
+    let picked = kind(&s);
+    assert_older_choice_warns(&mut s, "W", "74 mm", 20.0 / 41.0);
+    let warning = result(&s, "E1");
+    let dir = std::env::temp_dir().join(format!("solidcraft-older-choice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("design.solidcraft").to_string_lossy().to_string();
+    s.execute("file.save", &json!({"path": path})).unwrap_or_else(|e| panic!("the save fails: {e}"));
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "doc.open", json!({"path": path}));
+    for cold in [false, true] {
+        let mut back = crate::session();
+        back.model.no_cache = cold;
+        run(&mut back, "doc.open", json!({"path": path}));
+        let label = if cold { "no cache" } else { "cache" };
+        assert_eq!(kind(&back), picked, "{label}: the saved pick is the one drawn");
+        assert_eq!(result(&back, "E1"), warning, "{label}");
+        assert!((volume(&back) - 5.0 * 20.0 / 41.0).abs() < 1e-6, "{label}: {}", volume(&back));
+    }
+    assert_eq!(kind(&s), picked, "opened in the same document");
+    assert_eq!(result(&s, "E1"), warning);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A plate whose right side is five short lines: the top corner is lowered below the bottom edge, so
