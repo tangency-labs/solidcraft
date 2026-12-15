@@ -12,6 +12,7 @@ use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
+use oxc_syntax::operator::{AssignmentOperator, BinaryOperator};
 use oxc_syntax::scope::ScopeFlags;
 
 struct Blanker<'s> {
@@ -33,16 +34,35 @@ impl<'s> Blanker<'s> {
             self.refused = Some((at, format!("{what} is not erasable TypeScript: write it as plain JavaScript")));
         }
     }
+    /// `**` and `**=` run the platform's `pow`, not the host's deterministic one that `Math.pow` is.
+    fn refuse_pow(&mut self, at: u32) {
+        if self.refused.is_none() {
+            self.refused = Some((at, "`**` uses the platform's maths, which differ between machines: write Math.pow(a, b)".to_owned()));
+        }
+    }
     /// The words before `end` that are TypeScript modifiers (`public`, `readonly`, ...), from `start`.
     fn cut_modifiers(&mut self, start: u32, end: u32) {
-        let text = &self.src[start as usize..end as usize];
-        let mut at = 0usize;
-        for word in text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')) {
-            let here = at;
-            at += word.len() + 1;
-            if matches!(word, "public" | "private" | "protected" | "readonly" | "override" | "declare" | "abstract") {
-                let s = start + here as u32;
-                self.cut(Span::new(s, s + word.len() as u32));
+        let Some(text) = self.src.get(start as usize..end as usize) else { return };
+        let word_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+        // Byte offsets of each word, whatever the separators' widths (U+3000 is three bytes).
+        let mut words: Vec<(usize, usize)> = Vec::new();
+        let mut from: Option<usize> = None;
+        for (i, c) in text.char_indices() {
+            match (word_char(c), from) {
+                (true, None) => from = Some(i),
+                (false, Some(f)) => {
+                    words.push((f, i));
+                    from = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(f) = from {
+            words.push((f, text.len()));
+        }
+        for (f, t) in words {
+            if matches!(&text[f..t], "public" | "private" | "protected" | "readonly" | "override" | "declare" | "abstract") {
+                self.cut(Span::new(start + f as u32, start + t as u32));
             }
         }
     }
@@ -100,6 +120,18 @@ impl<'a, 's> Visit<'a> for Blanker<'s> {
     fn visit_ts_instantiation_expression(&mut self, it: &TSInstantiationExpression<'a>) {
         self.cut(it.type_arguments.span);
         self.visit_expression(&it.expression);
+    }
+    fn visit_binary_expression(&mut self, it: &BinaryExpression<'a>) {
+        if it.operator == BinaryOperator::Exponential {
+            self.refuse_pow(it.span.start);
+        }
+        walk::walk_binary_expression(self, it);
+    }
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        if it.operator == AssignmentOperator::Exponential {
+            self.refuse_pow(it.span.start);
+        }
+        walk::walk_assignment_expression(self, it);
     }
     fn visit_ts_type_assertion(&mut self, it: &TSTypeAssertion<'a>) {
         self.refuse(it.span.start, "a `<T>value` type assertion");
@@ -265,6 +297,7 @@ pub struct StripError {
 
 /// TypeScript to JavaScript, every kept token at its own line and column.
 pub fn strip(source: &str) -> Result<String, StripError> {
+    nesting(source)?;
     let alloc = Allocator::default();
     let ret = Parser::new(&alloc, source, SourceType::ts()).parse();
     if let Some(e) = ret.diagnostics.errors().next() {
@@ -289,18 +322,60 @@ pub fn strip(source: &str) -> Result<String, StripError> {
         }
         let s = s.max(done);
         blank(&mut out, source, s, e);
-        if stmt && s < e {
-            out[s] = b';';
+        // A removed statement keeps its `;`, on a byte that was ASCII (a multibyte character's
+        // blank is more than one byte, and one of them alone is not UTF-8).
+        if stmt && let Some(at) = (s..e).find(|&i| source.as_bytes().get(i).is_some_and(|b| b.is_ascii() && *b != b'\n' && *b != b'\r')) {
+            out[at] = b';';
         }
         done = done.max(e);
     }
     String::from_utf8(out).map_err(|_| StripError { line: 1, column: 1, message: "the stripped text is not UTF-8".to_owned() })
 }
 
+/// The deepest brackets a source may nest. The parser recurses once per level, on the caller's
+/// stack, so a hostile source of thousands of `(` could overflow it.
+pub const MAX_NESTING: usize = 256;
+
+/// Refuse sources nested deeper than [`MAX_NESTING`] before parsing. Brackets in strings and
+/// comments count too, so this can only refuse early, never let a deeper one through.
+fn nesting(source: &str) -> Result<(), StripError> {
+    let mut depth = 0usize;
+    for (i, b) in source.bytes().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_NESTING {
+                    let (line, column) = line_col(source, i);
+                    return Err(StripError {
+                        line,
+                        column,
+                        message: format!("brackets nest more than {MAX_NESTING} deep here: split the expression up"),
+                    });
+                }
+            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Line and column (from 1) of byte `at`: LF, CR, CRLF, U+2028 and U+2029 end a line, as in
+/// ECMAScript; the column counts bytes from the line's start.
 fn line_col(source: &str, at: usize) -> (usize, usize) {
     let at = at.min(source.len());
-    let before = &source[..at];
-    (before.matches('\n').count() + 1, at - before.rfind('\n').map_or(0, |i| i + 1) + 1)
+    let (mut line, mut start) = (1, 0);
+    let mut chars = source[..at].char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let end = match c {
+            '\r' if chars.peek().is_some_and(|&(_, n)| n == '\n') => continue,
+            '\n' | '\r' | '\u{2028}' | '\u{2029}' => i + c.len_utf8(),
+            _ => continue,
+        };
+        line += 1;
+        start = end;
+    }
+    (line, at - start + 1)
 }
 
 /// Blank `src[s..e]` into `out` keeping both byte and UTF-16 offsets, as Node's stripper does: a
@@ -312,7 +387,7 @@ fn blank(out: &mut [u8], src: &str, s: usize, e: usize) {
     for c in text.chars() {
         let n = c.len_utf8();
         let fill: &[u8] = match (c, n) {
-            ('\n' | '\r', _) => &[],
+            ('\n' | '\r' | '\u{2028}' | '\u{2029}', _) => &[],
             (_, 1) => b" ",
             (_, 2) => "\u{a0}".as_bytes(),
             (_, 3) => "\u{2002}".as_bytes(),

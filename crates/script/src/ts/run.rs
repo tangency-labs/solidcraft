@@ -18,6 +18,8 @@ use crate::{Call, HostFn, Maths, Outcome, Run};
 
 /// The file name a script's frames carry, so its errors point at its own lines.
 pub const SCRIPT_FILE: &str = "script.ts";
+/// The deepest value that crosses as JSON (serde_json's parsing limit).
+const JSON_DEPTH: u64 = 128;
 const BOOTSTRAP_FILE: &str = "runtime.js";
 
 /// What ends a run whatever the script does: its `try` / `catch` can't stop these.
@@ -186,10 +188,21 @@ impl TsRuntime {
             if v.is_undefined() || v.is_function() {
                 return Ok(Json::Null);
             }
-            match ctx.json_stringify(v) {
+            let written = ctx.json_stringify(v);
+            // Writing the value runs the script's own `toJSON`: a limit or refusal there wins.
+            if let Some(f) = lock(&state.fatal).take() {
+                return Err(f.into_error());
+            }
+            match written {
                 Ok(Some(s)) => {
                     let text = s.to_string().map_err(|e| internal(e.to_string()))?;
-                    serde_json::from_str(&text).map_err(|e| internal(format!("the script's value is not JSON: {e}")))
+                    serde_json::from_str(&text).map_err(|e| {
+                        if e.to_string().contains("recursion limit") {
+                            ScriptError::Limit { limit: Limit::ValueDepth, value: JSON_DEPTH, call: None }
+                        } else {
+                            internal(format!("the script's value is not JSON: {e}"))
+                        }
+                    })
                 }
                 Ok(None) => Ok(Json::Null),
                 Err(_) => Err(ScriptError::Runtime {
@@ -250,9 +263,15 @@ impl TsRuntime {
 
     /// The typed error for a failed evaluation of `file`.
     fn failure<'js>(&self, ctx: &Ctx<'js>, state: &State, e: CaughtError<'js>, file: &str) -> ScriptError {
-        if let Some(f) = lock(&state.fatal).take() {
-            return f.into_error();
+        let error = self.classify(ctx, e, file);
+        // Reading the error can run script code (a getter, `toJSON`): a limit or refusal there wins.
+        match lock(&state.fatal).take() {
+            Some(f) => f.into_error(),
+            None => error,
         }
+    }
+
+    fn classify<'js>(&self, ctx: &Ctx<'js>, e: CaughtError<'js>, file: &str) -> ScriptError {
         match e {
             CaughtError::Exception(ex) => {
                 let o = ex.as_object();
@@ -260,10 +279,14 @@ impl TsRuntime {
                 let message = ex.message().unwrap_or_default();
                 let stack = ex.stack().unwrap_or_default();
                 let (line, column) = position(&stack, SCRIPT_FILE).unzip();
-                if message.contains("out of memory") {
+                // The engine's own errors, by its exact words: a script's `throw new Error("out of
+                // memory")` is not one.
+                if name == "InternalError" && message == "out of memory" {
                     return ScriptError::Limit { limit: Limit::Memory, value: self.limits.memory_bytes as u64, call: None };
                 }
-                if message.contains("stack overflow") {
+                if matches!(name.as_str(), "RangeError" | "InternalError")
+                    && (message == "Maximum call stack size exceeded" || message.starts_with("stack overflow"))
+                {
                     return ScriptError::Limit { limit: Limit::Stack, value: self.limits.stack_bytes as u64, call: None };
                 }
                 if name == "CommandError"
@@ -303,7 +326,7 @@ impl TsRuntime {
             }
             CaughtError::Error(e) => {
                 let m = e.to_string();
-                if m.contains("out of memory") || m.contains("Allocation") {
+                if matches!(e, rquickjs::Error::Allocation) || m == "out of memory" {
                     ScriptError::Limit { limit: Limit::Memory, value: self.limits.memory_bytes as u64, call: None }
                 } else {
                     ScriptError::Internal { message: m }
@@ -367,7 +390,8 @@ fn host_call(
 fn position(stack: &str, file: &str) -> Option<(usize, usize)> {
     let tag = format!("{file}:");
     stack.lines().find_map(|frame| {
-        let at = frame.find(&tag)?;
+        // The whole file name: `prelude-script.ts:` is not `script.ts:`.
+        let at = frame.match_indices(&tag).map(|(i, _)| i).find(|&i| i == 0 || matches!(frame.as_bytes().get(i - 1), Some(b' ' | b'(')))?;
         let mut nums = frame[at + tag.len()..].split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty());
         let line = nums.next()?.parse().ok()?;
         let column = nums.next().and_then(|c| c.parse().ok()).unwrap_or(1);
@@ -392,7 +416,7 @@ fn bootstrap(names: &[String], maths: bool) -> String {
 'use strict';
 var g = globalThis, host = g.__sc_host, print = g.__sc_print;
 delete g.__sc_host; delete g.__sc_print;
-var at = /{script}:(\d+):(\d+)/;
+var at = /[ (]{script}:(\d+):(\d+)/;
 function call(name, args) {{
   var m = at.exec(new Error().stack || ''), line = m ? +m[1] : 0, column = m ? +m[2] : 0;
   var r = JSON.parse(host(name, JSON.stringify(args), line, column));

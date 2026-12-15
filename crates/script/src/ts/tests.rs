@@ -54,7 +54,8 @@ fn cad() -> (TsRuntime, Arc<AtomicU64>) {
             c.fetch_add(1, Ordering::Relaxed);
             let p = args.first().cloned().unwrap_or(Json::Null);
             match p.get("length").and_then(Json::as_f64) {
-                Some(l) if l > 0.0 => Ok(json!({"body": "Box", "volume": l * l * l})),
+                // A canned reply: the test is about the binding, not geometry.
+                Some(l) if l > 0.0 => Ok(json!({"body": "Box", "volume": 8})),
                 _ => Err(HostError::Command { command: "solid.box".into(), error: json!({"message": "length: expected a positive length"}) }),
             }
         })
@@ -170,7 +171,9 @@ fn a_runaway_loop_stops_at_the_same_place_every_time() {
 fn deep_recursion_and_huge_allocations_are_limits_not_crashes() {
     let r = plain();
     let deep = error(&r, "function f(n: number): number { return f(n + 1) + 1 } f(0)");
-    assert!(matches!(deep, ScriptError::Limit { limit: Limit::Stack, .. } | ScriptError::Runtime { .. }), "{deep:?}");
+    assert!(matches!(deep, ScriptError::Limit { limit: Limit::Stack, .. }), "{deep:?}");
+    // Running out of stack is the engine's catchable RangeError, as in any JavaScript engine.
+    assert_eq!(value(&r, "function g(): number { return g() + 1 } let m = ''; try { g() } catch (e: any) { m = e.name } m"), json!("RangeError"));
     for src in ["const a: number[][] = []; for (;;) a.push(new Array(100000).fill(1))", "let s = 'x'; for (;;) s = s + s", "new Array(1e9).fill(0)"] {
         match error(&r, src) {
             ScriptError::Limit { limit: Limit::Memory | Limit::Operations, .. } => {}
@@ -281,4 +284,54 @@ fn a_host_function_knows_the_script_line_that_called_it() {
     // Through a prelude function, the script's own call site.
     assert_eq!(value(&r, "\n\nviaPrelude()"), json!([3, 1]));
     assert_eq!(value(&r, "atLoad"), Json::Null);
+}
+
+#[test]
+fn review_cases_strip_and_report_as_written() {
+    let r = plain();
+    // `**` would run the platform's pow: refused, with what to write instead.
+    match error(&r, "const a = 2;\nconst b = a ** 0.5;") {
+        ScriptError::Compile { line: Some(2), message, .. } => assert!(message.contains("Math.pow"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(error(&r, "let x = 2; x **= 3"), ScriptError::Compile { .. }));
+    // Brackets nested past the limit are refused before the parser can recurse on them.
+    let deep = format!("{}1{}", "(".repeat(super::strip::MAX_NESTING + 1), ")".repeat(super::strip::MAX_NESTING + 1));
+    assert!(matches!(error(&r, &deep), ScriptError::Compile { line: Some(1), .. }));
+    assert_eq!(value(&r, &format!("{}1{}", "(".repeat(100), ")".repeat(100))), json!(1));
+    // A modifier after a wide separator, and a removed overload whose name is not ASCII.
+    assert_eq!(value(&r, "class C { public\u{3000}readonly x: number = 1 }\nnew C().x"), json!(1));
+    assert_eq!(value(&r, "class C {\n  \u{e9}(x: number): number;\n  \u{e9}(x: number): number { return x }\n}\nnew C().\u{e9}(3)"), json!(3));
+    // Lines end at CR and U+2028 too, in the stripper's errors and the engine's.
+    match error(&r, "const a = 1;\rconst b = ;") {
+        ScriptError::Compile { line: Some(2), .. } => {}
+        other => panic!("{other:?}"),
+    }
+    match error(&r, "type T =\u{2028} number;\nthrow new Error('x')") {
+        ScriptError::Runtime { line: Some(3), .. } => {}
+        other => panic!("{other:?}"),
+    }
+    // A thrown "out of memory" is the script's own error, not the engine's limit.
+    assert!(matches!(error(&r, "throw new Error('out of memory')"), ScriptError::Runtime { .. }));
+    // A value deeper than JSON crosses is a limit, not an internal error.
+    assert!(matches!(error(&r, "let x: unknown = 0; for (let i = 0; i < 130; i++) x = [x]; x"), ScriptError::Limit { limit: Limit::ValueDepth, .. }));
+    // A runaway `toJSON` is the operation limit.
+    assert_eq!(limit_of(error(&r, "({ toJSON() { for (;;) {} } })")), Limit::Operations);
+}
+
+#[test]
+fn a_prelude_named_like_the_script_is_not_the_script() {
+    let p = TsProfile::new(limits())
+        .function("where", |call, _| Ok(json!(call.position.map(|(l, c)| [l, c]))))
+        .prelude("prelude-script.ts", "const atLoad = where();\n");
+    let r = rt(p);
+    assert_eq!(value(&r, "atLoad"), Json::Null);
+}
+
+#[test]
+fn reserved_words_and_date_cannot_be_function_roots() {
+    let f = |_: &crate::Call<'_>, _: &[Json]| Ok(Json::Null);
+    assert!(TsRuntime::new(TsProfile::new(limits()).function("if", f)).is_err());
+    assert!(TsRuntime::new(TsProfile::new(limits()).function("Date.now", f)).is_err());
+    assert!(TsRuntime::new(TsProfile::new(limits()).function("solid.if", f)).is_ok());
 }

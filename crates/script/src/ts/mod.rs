@@ -13,7 +13,10 @@
 //!   script in the same global scope.
 //!
 //! A run ends in an [`crate::Outcome`] or a [`crate::ScriptError`], never a panic. Limits, Stop and
-//! refusals can't be caught by the script's `try` / `catch`.
+//! refusals can't be caught by the script's `try` / `catch`, except the stack: running out of it is
+//! the engine's catchable `RangeError`, as in any JavaScript engine (uncaught, it ends the run as
+//! [`crate::Limit::Stack`]), and the operation budget still stops a script that keeps catching it.
+//! `**` is refused (it would run the platform's `pow`): `Math.pow` is the host's.
 //!
 //! The Rhai runtime beside it ([`crate::Runtime`]) stays as it is until TypeScript has proven
 //! itself (the owner's call on RFC #32260); nothing new goes on it.
@@ -116,6 +119,55 @@ pub struct TsProfile {
 
 /// Global names a profile's function can't take: the language's and the runtime's own.
 const TS_RESERVED: &[&str] = &[
+    // The language's reserved words: `if(...)` can't be called. Later parts may be (`solid.if`).
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "new",
+    "null",
+    "return",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+    "let",
+    "static",
+    "await",
+    "implements",
+    "interface",
+    "package",
+    "private",
+    "protected",
+    "public",
+    // What the bootstrap removes or replaces.
+    "Date",
     "globalThis",
     "Object",
     "Function",
