@@ -391,7 +391,7 @@ pub fn face_onto_plane(at: Vec3, normal: Vec3, target: &Plane) -> Option<FaceOnt
     let to = if along < 0.0 { -tn } else { tn };
     let across = n.cross(to);
     let axis = across.normalized()?;
-    let angle = across.length().atan2(n.dot(to));
+    let angle = crate::det::atan2(across.length(), n.dot(to));
     Some(FaceOntoPlane::Turn {
         origin: at,
         axis,
@@ -407,7 +407,7 @@ mod face_onto_plane_tests {
     /// `p` turned by `angle` about the unit `axis` through `origin` (Rodrigues).
     fn turned(p: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Vec3 {
         let v = p - origin;
-        let (s, c) = angle.sin_cos();
+        let (s, c) = crate::det::sin_cos(angle);
         origin + v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1.0 - c))
     }
 
