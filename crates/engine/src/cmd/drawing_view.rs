@@ -269,8 +269,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .params(concat!(
             "parent: a saved view's id; ",
             "side: left, right, above or below, where it sits (the drawing's projection says which side of the model it shows), or above_right, above_left, below_right or below_left for a pictorial view on that diagonal, which shows what its two neighbours show and is never lined up; ",
-            "place?: {at: [x, y]} or {aligned: n} (a side's default: lined up with its parent, its boundary 20 mm past the parent's; a diagonal's: at the point that puts its boundary 20 mm past the parent's on both axes; a diagonal takes {at} only); ",
-            "axonometry?: a pictorial view's (ISO 5456-3): \"isometric\" (default), \"dimetric\" (its depth at half: for a parent of main importance) or {scales: [x, y, depth]}, its parent's paper x, paper y and depth in that proportion (a trimetric view; each squared at most the other two squared together), refused with a side → {view, sheet: its parent's, scale: its parent's, boundary_mm, outside?}. Its scale and display settings follow its parent; ",
+            "place?: {at: [x, y]} or {aligned: n}, n the view centre's own x (left, right) or y (above, below) on the sheet in mm, not a distance from the parent, with a warning when it lands on the other side (a side's default: lined up with its parent, its boundary 20 mm past the parent's; a diagonal's: at the point that puts its boundary 20 mm past the parent's on both axes; a diagonal takes {at} only); ",
+            "axonometry?: a pictorial view's (ISO 5456-3): \"isometric\" (default), \"dimetric\" (its depth at half: for a parent of main importance) or {scales: [x, y, depth]}, its parent's paper x, paper y and depth in that proportion (a trimetric view; each squared at most the other two squared together), refused with a side → {view, sheet: its parent's, scale: its parent's, boundary_mm, outside?, warnings?}. Its scale and display settings follow its parent; ",
             "drawing.view.edit sets its own. No view is made from a pictorial or flat pattern view yet. One undo step; ",
             "a view of another configuration evaluates a copy of the design; ",
             "the design is unchanged.",
@@ -1890,11 +1890,36 @@ fn projected(s: &mut Session, p: &Value) -> Result<Value> {
             Beside::Diagonal(_) => ViewPlace::At([centre.x, centre.y]),
         };
     }
+    // A view lined up on the wrong side of its parent reads as the other projection (#32894).
+    let warning = match (beside, view.place) {
+        (Beside::Side(side), ViewPlace::Aligned(along)) if request.place.is_some() => wrong_side(side, along, side.along(parent_centre)),
+        _ => None,
+    };
     s.edit_drawing(PROJECTED, |d| {
         d.add_views([Arc::new(view)]);
         d.give_letter(id).map_err(|e| bad(PROJECTED, e.to_string()))
     })?;
-    created(s, PROJECTED, id, false)
+    let mut reply = created(s, PROJECTED, id, false)?;
+    if let Some(warning) = warning {
+        reply["warnings"] = json!([warning]);
+    }
+    Ok(reply)
+}
+
+/// The warning when a view asked for on `side` is lined up at `along`, on or past its parent's
+/// centre `parent` the other way; `along` is a place on the sheet, not a distance from the parent.
+fn wrong_side(side: ProjectedSide, along: f64, parent: f64) -> Option<String> {
+    let (past, axis, asked) = match side {
+        ProjectedSide::Right => (along > parent, "x", "right of"),
+        ProjectedSide::Left => (along < parent, "x", "left of"),
+        ProjectedSide::Above => (along > parent, "y", "above"),
+        ProjectedSide::Below => (along < parent, "y", "below"),
+    };
+    (!past).then(|| {
+        format!(
+            "`place.aligned` is the view centre's {axis} on the sheet, not a distance from its parent: {along} mm doesn't put it {asked} its parent, whose centre is at {axis} {parent} mm"
+        )
+    })
 }
 
 fn auxiliary(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2977,6 +3002,7 @@ fn created_at(s: &Session, cmd: &str, id: u64, fitted: bool, placed: OnSheet) ->
         boundary_mm: BoxResult { min: placed.boundary.min.into(), max: placed.boundary.max.into() },
         letter,
         outside: outside_results(outside),
+        warnings: Vec::new(),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))

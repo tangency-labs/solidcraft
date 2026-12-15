@@ -7717,3 +7717,19 @@ fn the_assembly_sheets_views_keep_what_they_show_through_the_model() {
     assert_eq!(opened.drawing("test").unwrap().to_json().unwrap(), authored, "opened again");
     expect(&mut opened, "opened again", as_made);
 }
+
+/// #32894: `place.aligned` is a place on the sheet; a view it puts on the wrong side says so.
+#[test]
+fn a_projected_view_placed_on_the_wrong_side_of_its_parent_warns() {
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1"}));
+    let parent = ids::encode(front);
+    for (side, along, warns) in
+        [("right", 30.0, true), ("right", 380.0, false), ("left", 380.0, true), ("above", 260.0, false), ("below", 260.0, true)]
+    {
+        let (made, _) = create(&mut s, "drawing.view.projected", json!({"parent": parent, "side": side, "place": {"aligned": along}}));
+        assert_eq!(made.get("warnings").is_some(), warns, "{side} {along}: {made}");
+    }
+    let (made, _) = create(&mut s, "drawing.view.projected", json!({"parent": parent, "side": "above"}));
+    assert!(made.get("warnings").is_none() && made["boundary_mm"]["min"][1].as_f64().unwrap() > 148.5, "{made}");
+}
