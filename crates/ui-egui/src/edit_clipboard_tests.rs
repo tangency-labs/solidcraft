@@ -74,20 +74,23 @@ fn ctrl_c_with_label_text_highlighted_copies_the_text_not_the_sketch_selection()
         modifiers: egui::Modifiers::NONE,
     };
     let frame = |ctx: &egui::Context, h: &mut Harness, events: Vec<egui::Event>| {
-        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
             ui.add(egui::Label::new("Highlighted text").selectable(true));
             let _ = super::handle(&mut h.app, ui.ctx());
-        })
-        .textures_delta
-        .clear();
+        });
+        output.textures_delta.clear();
+        output.platform_output.commands
     };
     frame(&ctx, &mut h, vec![]);
     frame(&ctx, &mut h, vec![egui::Event::PointerMoved(at(1.0)), button(1.0, true)]);
     frame(&ctx, &mut h, vec![egui::Event::PointerMoved(at(80.0))]);
     frame(&ctx, &mut h, vec![button(80.0, false)]);
     assert!(ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection(), "the label text is highlighted");
-    frame(&ctx, &mut h, vec![egui::Event::Copy]);
+    let commands = frame(&ctx, &mut h, vec![egui::Event::Copy]);
     assert!(h.app.session.sketch_clipboard.is_none(), "copying highlighted text must not copy the sketch selection");
+    let copied: Vec<&str> =
+        commands.iter().filter_map(|c| if let egui::OutputCommand::CopyText(text) = c { Some(text.as_str()) } else { None }).collect();
+    assert!(copied.iter().any(|text| !text.is_empty()), "egui copies the highlighted text: {commands:?}");
 }
 
 fn middle_button(pressed: bool) -> egui::Event {
