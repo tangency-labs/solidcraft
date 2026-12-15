@@ -580,11 +580,10 @@ pub enum Stage {
 /// The guided calibration: it records the cap at rest, then each of [`STEPS`] in turn, and moves
 /// on by itself, so the user's hand stays on the cap. A step is done once the cap has been held
 /// out for [`HOLD_SECONDS`] in one go and let go. Before calibration nothing says how far a raw
-/// axis goes, so "held out" only means some raw axis is at least twice as far from rest as it
-/// wandered at rest, each axis measured against its own wander: the least [`Recording::solve`]
-/// accepts. So whatever the solver would accept can be recorded, a noisy axis doesn't hold up a
-/// quiet one, and the solver judges whether each direction went far enough. "Let go" means every
-/// raw axis is back within its rest wander, or the reading has gone steady close to rest
+/// axis goes. A push must move at least one axis beyond what a hand resting on the cap did,
+/// and at least twice as far from rest as that axis wandered with hands off. A noisy axis
+/// doesn't hold up a quiet one. "Let go" means every axis is back within its rest or touch
+/// wander, or the reading has gone steady close to rest
 /// ([`SETTLE_SECONDS`], [`SETTLED_SHARE`]).
 ///
 /// A trackball can't be held out: its reading is a speed, back at rest whenever the ball stops,
@@ -597,6 +596,8 @@ pub struct Wizard {
     stage: Stage,
     kind: Kind,
     recording: Recording,
+    /// How far a resting hand moved each raw axis. Zero for a trackball, which skips Touch.
+    touch_wander: [f64; 6],
     /// Seconds spent in the current stage: at rest, or held out.
     seconds: f64,
     /// The dead zone the user set while calibrating, which the result carries.
@@ -629,6 +630,7 @@ impl Default for Wizard {
             stage: Stage::Rest,
             kind: Kind::default(),
             recording: Recording::default(),
+            touch_wander: [0.0; 6],
             seconds: 0.0,
             dead_zone_share: 0.0,
             run: Samples::default(),
@@ -777,6 +779,11 @@ impl Wizard {
                 }
                 self.seconds += seconds;
                 if self.seconds >= TOUCH_SECONDS {
+                    // Compute the same percentile as the dead zone once, not on every reading.
+                    self.touch_wander = std::array::from_fn(|r| {
+                        let rest = self.recording.rest.rest_and_wander(r).map_or(0.0, |(rest, _)| rest);
+                        self.recording.touch_wander(r, rest)
+                    });
                     let first = self.next_step(0);
                     self.enter(first);
                 }
@@ -795,8 +802,8 @@ impl Wizard {
                     return;
                 }
                 self.settled = None;
-                let away = self.away(raw);
                 let offsets = self.offsets(raw);
+                let away = self.away(offsets);
                 for ((peak, reach), offset) in self.peaks.iter_mut().zip(&mut self.reach).zip(offsets) {
                     *peak = peak.max(offset);
                     *reach = reach.max(offset);
@@ -940,9 +947,13 @@ impl Wizard {
         }
     }
 
-    /// How far each raw axis is from rest, in raw units.
+    /// A resting hand counts as rest for the hold and the peak used to detect release (#32862).
     fn offsets(&self, raw: [i16; 6]) -> [f64; 6] {
-        std::array::from_fn(|r| (f64::from(raw[r]) - self.recording.rest.rest_and_wander(r).map_or(0.0, |(rest, _)| rest)).abs())
+        std::array::from_fn(|r| {
+            let rest = self.recording.rest.rest_and_wander(r).map_or(0.0, |(rest, _)| rest);
+            let offset = (f64::from(raw[r]) - rest).abs();
+            if offset <= self.touch_wander[r] { 0.0 } else { offset }
+        })
     }
 
     /// How far apart raw axis `r`'s readings may be and still be one position: its noise's whole
@@ -963,12 +974,13 @@ impl Wizard {
     /// How far the reading is from rest, on the raw axis furthest out, as a share of what counts as
     /// held out for that axis (twice its rest wander, at least one unit): 1 or more is held out,
     /// half or less is back within its wander.
-    fn away(&self, raw: [i16; 6]) -> f64 {
-        raw.iter()
+    fn away(&self, offsets: [f64; 6]) -> f64 {
+        offsets
+            .into_iter()
             .enumerate()
-            .map(|(r, &value)| {
-                let (rest, wander) = self.recording.rest.rest_and_wander(r).unwrap_or((0.0, 0.0));
-                (f64::from(value) - rest).abs() / (2.0 * wander).max(1.0)
+            .map(|(r, offset)| {
+                let wander = self.recording.rest.rest_and_wander(r).map_or(0.0, |(_, wander)| wander);
+                offset / (2.0 * wander).max(1.0)
             })
             .fold(0.0, f64::max)
     }
@@ -1277,6 +1289,36 @@ mod tests {
         assert_eq!(wizard.stage(), Stage::Step(0));
         assert_eq!(wizard.progress(), 0.0);
         assert!(!wizard.recording.has_step(0));
+    }
+
+    /// #32862: a cap silent with hands off can keep reporting a slight lean under a resting hand.
+    #[test]
+    fn a_resting_hand_neither_completes_a_step_nor_joins_two_nudges() {
+        let mut wizard = Wizard::default();
+        let hand = [12, -5, 3, 0, 4, -30];
+        hold(&mut wizard, [0; 6], REST_SECONDS + 0.02);
+        hold(&mut wizard, hand, TOUCH_SECONDS);
+        assert_eq!(wizard.stage(), Stage::Step(0));
+
+        // Leave the hand where it was during Touch, then lift it off.
+        hold(&mut wizard, hand, 0.5);
+        hold(&mut wizard, [0; 6], 0.1);
+        assert_eq!(wizard.stage(), Stage::Step(0));
+        assert_eq!(wizard.progress(), 0.0);
+
+        // Two short pushes with the hand still on the cap between them.
+        for _ in 0..2 {
+            hold(&mut wizard, PRO[0], 0.24);
+            hold(&mut wizard, hand, 0.1);
+        }
+        assert_eq!(wizard.stage(), Stage::Step(0));
+        assert_eq!(wizard.progress(), 0.0);
+        assert!(!wizard.recording.has_step(0));
+
+        hold(&mut wizard, PRO[0], 0.5);
+        assert_eq!(wizard.stage(), Stage::Step(0));
+        hold(&mut wizard, [0; 6], 0.1);
+        assert_eq!(wizard.stage(), Stage::Step(1));
     }
 
     #[test]
