@@ -4613,7 +4613,7 @@ pub(crate) const FOLDER_JOINTS_KEY: &str = "timeline_joints:";
 #[derive(Clone, Copy)]
 pub(crate) enum JointRun<'a> {
     Loose,
-    Folder { id: u64, name: &'a str },
+    Folder { id: solidcraft_engine::doc::ids::ObjectId, name: &'a str },
 }
 
 impl JointRun<'_> {
@@ -5612,6 +5612,11 @@ pub(crate) struct JointGlyph {
 /// glyph planned before it is faded, unless it is picked. A badge style
 /// (`joint_symbols`) reaches as far as its badge, the same wherever the joint sits.
 pub(crate) fn joint_glyph_plan(app: &SolveApp, proj: &Proj) -> Vec<JointGlyph> {
+    // Sizing joint markers needs the bounds of every occurrence. Wait until
+    // the editable design lands so this draw never tessellates pending parts.
+    if crate::file_load::browser_preview(app) {
+        return Vec::new();
+    }
     let drawn = drawn_joints(app);
     if drawn.is_empty() {
         return Vec::new();
