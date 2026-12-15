@@ -93,7 +93,7 @@ pub fn closest<T, E>(
 
 /// Position, tangent-plane angle (degrees), and relative curvature residual.
 pub fn residual(jet: SurfaceJet, target: Target, order: usize, diagonal: f64) -> Result<[f64; 3]> {
-    let mut out = [jet.point.distance(target.point), 0.0, 0.0];
+    let mut out = [Vec3::from(jet.point).distance(target.point), 0.0, 0.0];
     if !out[0].is_finite() || !diagonal.is_finite() || diagonal < 0.0 || order > 2 {
         return Err(bad("invalid Match residual input"));
     }
@@ -102,6 +102,7 @@ pub fn residual(jet: SurfaceJet, target: Target, order: usize, diagonal: f64) ->
     }
     let normal = jet
         .normal()
+        .map(Vec3::from)
         .ok_or_else(|| bad("Match produced a singular boundary surface"))?;
     let target_normal = target
         .normal
@@ -129,6 +130,7 @@ pub fn residual(jet: SurfaceJet, target: Target, order: usize, diagonal: f64) ->
     let target_sign = if target
         .support
         .normal()
+        .map(Vec3::from)
         .ok_or_else(|| bad("singular Match support"))?
         .dot(target_normal)
         < 0.0
@@ -139,12 +141,12 @@ pub fn residual(jet: SurfaceJet, target: Target, order: usize, diagonal: f64) ->
     };
     for (u, v, weight) in [(a, a, 1.0), (a, b, 2.0), (b, b, 1.0)] {
         let source = jet
-            .curvature(u, v)
+            .curvature(u.into(), v.into())
             .ok_or_else(|| bad("invalid matched curvature"))?
             * source_sign;
         let target = target
             .support
-            .curvature(u, v)
+            .curvature(u.into(), v.into())
             .ok_or_else(|| bad("support curvature is unavailable"))?
             * target_sign;
         error += det::powi(source - target, 2) * weight;
@@ -322,7 +324,7 @@ pub fn step(
             .iter()
             .map(|&[position, ..]| position)
             .collect::<Vec<_>>();
-        let difference = target.point - jet.point;
+        let difference = target.point - Vec3::from(jet.point);
         if station.vertex || target.corner {
             rows.xyz(&position, difference, 10.0)?;
         } else {
@@ -359,7 +361,7 @@ pub fn step(
             .normalized()
             .ok_or_else(|| bad("Match support has no transverse tangent"))?;
         let [u, v] = station.across;
-        let before = original.du * u + original.dv * v;
+        let before = Vec3::from(original.du) * u + Vec3::from(original.dv) * v;
         let scale = before.len();
         if scale < 1e-8 {
             return Err(bad("the source opening has no transverse extent"));
@@ -370,7 +372,7 @@ pub fn step(
         } else {
             projected
         };
-        let across = jet.du * u + jet.dv * v;
+        let across = Vec3::from(jet.du) * u + Vec3::from(jet.dv) * v;
         let coefficients = response
             .iter()
             .map(|&[_, du, dv, ..]| du * u + dv * v)
@@ -390,6 +392,7 @@ pub fn step(
         let sign = if target
             .support
             .normal()
+            .map(Vec3::from)
             .ok_or_else(|| bad("singular Match support"))?
             .dot(normal)
             < 0.0
@@ -408,16 +411,23 @@ pub fn step(
             (transverse, transverse),
         ]
         .into_iter()
-        .map(|(a, b)| target.support.curvature(a, b).map_or(0.0, f64::abs))
+        .map(|(a, b)| {
+            target
+                .support
+                .curvature(a.into(), b.into())
+                .map_or(0.0, f64::abs)
+        })
         .fold(1.0 / diagonal.max(1e-6), f64::max);
         for (field, a, b, actual) in [
             (3, jet.du, jet.du, jet.duu),
             (4, jet.du, jet.dv, jet.duv),
             (5, jet.dv, jet.dv, jet.dvv),
-        ] {
+        ]
+        .map(|(field, a, b, actual)| (field, Vec3::from(a), Vec3::from(b), Vec3::from(actual)))
+        {
             let desired = target
                 .support
-                .curvature(a, b)
+                .curvature(a.into(), b.into())
                 .ok_or_else(|| bad("support curvature is unavailable"))?
                 * sign;
             let residual = desired - normal.dot(actual);
@@ -496,12 +506,12 @@ mod tests {
     #[test]
     fn residual_measures_position_plane_angle_and_oriented_curvature() {
         let flat = SurfaceJet {
-            point: Vec3::ZERO,
-            du: Vec3::X,
-            dv: Vec3::Y,
-            duu: Vec3::ZERO,
-            duv: Vec3::ZERO,
-            dvv: Vec3::ZERO,
+            point: (Vec3::ZERO).into(),
+            du: (Vec3::X).into(),
+            dv: (Vec3::Y).into(),
+            duu: (Vec3::ZERO).into(),
+            duv: (Vec3::ZERO).into(),
+            dvv: (Vec3::ZERO).into(),
         };
         let target = Target {
             corner: false,
@@ -511,8 +521,8 @@ mod tests {
             support: flat,
         };
         let curved = SurfaceJet {
-            duu: Vec3::Z * 0.5,
-            dvv: Vec3::Z * 0.25,
+            duu: (Vec3::Z * 0.5).into(),
+            dvv: (Vec3::Z * 0.25).into(),
             ..flat
         };
         let [position, angle, curvature] = residual(curved, target, 2, 4.0).unwrap();
@@ -520,13 +530,13 @@ mod tests {
         assert_eq!(angle, 0.0);
         assert!((curvature - 0.3125_f64.sqrt() * 4.0).abs() < 1e-12);
         let tilted = SurfaceJet {
-            dv: Vec3::Y + Vec3::Z,
+            dv: (Vec3::Y + Vec3::Z).into(),
             ..flat
         };
         assert!((residual(tilted, target, 1, 4.0).unwrap()[1] - 45.0).abs() < 1e-12);
         assert!(residual(
             SurfaceJet {
-                dv: Vec3::X,
+                dv: (Vec3::X).into(),
                 ..flat
             },
             target,
@@ -539,12 +549,12 @@ mod tests {
     #[test]
     fn interior_curve_match_can_slide_along_its_tangent() {
         let jet = SurfaceJet {
-            point: Vec3::ZERO,
-            du: Vec3::X,
-            dv: Vec3::Y,
-            duu: Vec3::ZERO,
-            duv: Vec3::ZERO,
-            dvv: Vec3::ZERO,
+            point: (Vec3::ZERO).into(),
+            du: (Vec3::X).into(),
+            dv: (Vec3::Y).into(),
+            duu: (Vec3::ZERO).into(),
+            duv: (Vec3::ZERO).into(),
+            dvv: (Vec3::ZERO).into(),
         };
         let target = Target {
             corner: false,

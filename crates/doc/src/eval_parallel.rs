@@ -271,7 +271,7 @@ pub(super) fn prefetch_imports(
                 if kernel::watch::cancelled() {
                     return None;
                 }
-                let digest = records.digest().ok()?.sha256.clone();
+                let digest = solidcraft_kernel::records_digest(records).ok()?.sha256.clone();
                 Some((imp, digest))
             }
         }
@@ -567,6 +567,7 @@ fn eval_component_chain(
         let mut next = (*state).clone();
         next.reserved_body_names.clone_from(&step.reserved);
         next.frame_bodies = Arc::downgrade(frame_bodies);
+        next.fingerprint_texts = Arc::downgrade(&import_digests.texts);
         for b in &mut next.bodies {
             b.made = crate::lineage::Made::Before;
         }
@@ -747,7 +748,7 @@ mod tests {
     }
 
     fn records_box(origin: Vec3, size: Vec3, name: &str) -> kernel::SharedRecords {
-        let brep = kernel::box_solid(origin, origin + size).unwrap().record().clone();
+        let brep = kernel::box_solid(origin, origin + size).unwrap().try_record().unwrap().clone();
         let face_origin = (0..brep.faces.len() as u64).collect();
         kernel::SharedRecords::new(kernel::ImportRecords::new(
             vec![kernel::RecordBody {

@@ -920,7 +920,8 @@ number of bodies, when they take the source's names. **Relink Source and Use Its
 the old names (materials, appearances, later features that name the body) follows each body to
 its new name, and the linked feature takes the source design's name when it still had its
 component's. The component's own name stays yours, and a body whose new name another body
-already has keeps its name and is reported in the warnings. Scripts pass `names: "keep"`
+already has takes the first free numbered name, `Name (2)`, as Insert Design would give it, and
+is reported in the warnings. Scripts pass `names: "keep"`
 (the default) or `names: "sync"`; it applies when the whole component is relinked, not to one
 placement shown by `occurrence`, which shows a component made from the new source.
 
@@ -1001,6 +1002,17 @@ designation) and a description; **Change Part Size** renumbers them, keeping a f
   For an inseparable part, only its purchased descendants become children; a purchased part
   still has no children listed. Parts without a part number are not grouped this way.
 - `component` lists one subassembly's parts instead of the design's.
+
+A part whose bodies a body pattern or mirror in the assembly copied through its placement
+(`solid.pattern.* {bodies, placements}`, `solid.mirror {bodies, placements}`) counts once more for
+each whole copy of its bodies, in every view: a bolt placed once and patterned as bodies 4 times
+counts 4, and its row weighs one bolt. A mirror image counts only when the part is its own mirror
+image (symmetric about one of the mid-planes of its frame, as a bolt or a plain L bracket is): the
+image of a handed part (a left bracket, a handed clip) is the other hand, another part, so it doesn't
+count, and then none of that part's copies count. Copies of some of its bodies only (one more often than another), copies given their own
+material or appearance, copies that join another component (the part or what holds it is placed
+more than once) and copies the part's own features make (a part of several bodies) don't count.
+Copies that don't count stay bodies of the part, weighed as they are.
 
 A list walks at most 64 levels and 100,000 placements in all, the children of folded parts
 included; a larger assembly is refused rather than listed in part.

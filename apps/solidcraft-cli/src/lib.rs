@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! solidcraft-cli run <script.json|-|design.sc|part.step|mesh.3mf> [--in design|part.step|mesh.3mf] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--json-out FILE] [--allow-errors]
-//!                    [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--script-relative]
+//!                    [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--flat-faces shaped|compact] [--curved-faces shaped|chord] [--script-relative]
 //!                    [--param NAME=EXPR]... [--params-file FILE.json]
 //! solidcraft-cli eval <script.json|design.sc|part.step> [--in design.sc|part.step] [--json-out FILE] [--allow-errors] (alias: inspect) measurements as JSON
 //! solidcraft-cli check <design.sc|script.json> [--drawing ID|NAME] [--sheet ID|NAME] [--json-out FILE] Check Drawing on its drawings; exit 1 on findings
@@ -75,7 +75,7 @@ struct Command {
 }
 
 /// `run`'s lines in the usage.
-const USAGE_RUN: &str = "  solidcraft-cli run <script.json|-|design.sc|part.step> [--in design.sc|part.step] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--profile-out trace.json] [--json-out FILE] [--allow-errors] [--validation each_step|each_feature|off]\n                     [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--script-relative]\n                     [--param NAME=EXPR]... [--params-file FILE.json]\n  solidcraft-cli run --in <design.sc|part.step> [--out FILE]...\n      (a timeline feature that fails fails the run and nothing is written; --allow-errors writes anyway)\n      (a body the kernel cannot measure is left out of the totals, so they are not the whole part: the run names it\n       on stderr and fails, as a failed feature does; --allow-errors exits 0 anyway)\n      (a step of the script that fails stops the run, with --allow-errors too: nothing is written, and --results\n       gives {results: those of the steps before it, error: {step, command, error}}, to --json-out FILE as well)\n      (-: read the command script or recipe as JSON from stdin)\n      (--quality: how closely an STL, OBJ or 3MF --out follows curved faces, as file.export's quality: a chord of\n       2e-4, 5e-5 or 1e-5 of each body's size, never under 1 µm, default standard)\n      (--chord MM: instead of --quality, one chord tolerance in mm (0.001 to 1000) for every body in a mesh --out;\n       refused with --quality)\n      (--validation: when SMLib's full check runs on the features computed (diagnostics.validation), default each_feature)\n      (--param-check checks each step against its command's contract: warn reports on stderr, strict stops the run)\n      (--param NAME=EXPR sets an existing parameter as parameters.change does, before the script's own commands run and without\n       touching the file; repeat it to set several, applied in the order given. --params-file FILE.json holds {\"NAME\": \"EXPR\", ...},\n       applied before any --param. The first step that sets a parameter the script adds itself (parameters.add) takes the value\n       given instead, so a script can be a template; its later parameters.change steps still apply. A script given as --in is\n       refused. An unknown name, a missing `=` or a bad expression fails the run. Also taken by eval and snapshot)\n      (--script-relative runs command file paths from the positional script's folder; command-line file paths\n       stay relative to the caller's folder, which remains the default for scripts without this option)\n      (--timings prints {timings: [{index, command, ms}], total_ms} for a script, with --results its results too;\n       --profile adds each command's profile: {boolean_ms, tessellate_ms, other_ms}, the kernel's share)\n      (--profile also records where the time goes, SMLib's calls, kernel operations, features, commands and import stages,\n       and prints the table to stderr: count, total, self time and longest per span; --profile-out FILE writes the spans\n       as a Chrome trace for chrome://tracing or ui.perfetto.dev; SOLIDCRAFT_PROFILE=1 does the same for any command)\n";
+const USAGE_RUN: &str = "  solidcraft-cli run <script.json|-|design.sc|part.step> [--in design.sc|part.step] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--profile-out trace.json] [--json-out FILE] [--allow-errors] [--validation each_step|each_feature|off]\n                     [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--flat-faces shaped|compact] [--curved-faces shaped|chord] [--script-relative]\n                     [--param NAME=EXPR]... [--params-file FILE.json]\n  solidcraft-cli run --in <design.sc|part.step> [--out FILE]...\n      (a timeline feature that fails fails the run and nothing is written; --allow-errors writes anyway)\n      (a body the kernel cannot measure is left out of the totals, so they are not the whole part: the run names it\n       on stderr and fails, as a failed feature does; --allow-errors exits 0 anyway)\n      (a step of the script that fails stops the run, with --allow-errors too: nothing is written, and --results\n       gives {results: those of the steps before it, error: {step, command, error}}, to --json-out FILE as well)\n      (-: read the command script or recipe as JSON from stdin)\n      (--quality: how closely an STL, OBJ or 3MF --out follows curved faces, as file.export's quality: a chord of\n       2e-4, 5e-5 or 1e-5 of each body's size, never under 1 µm, default standard)\n      (--chord MM: instead of --quality, one chord tolerance in mm (0.001 to 1000) for every body in a mesh --out;\n       refused with --quality)\n      (--flat-faces compact: the faces on a plane of an STL, OBJ or 3MF --out meshed from their boundary alone, so a box is 12\n       triangles; --curved-faces chord: the curved faces refined to the chord alone, not shaped to a 25° smallest angle; as\n       file.export's flat_faces and curved_faces, default shaped for both; a --out in another format is written as before,\n       and with no mesh --out at all either is refused)\n      (--validation: when SMLib's full check runs on the features computed (diagnostics.validation), default each_feature)\n      (--param-check checks each step against its command's contract: warn reports on stderr, strict stops the run)\n      (--param NAME=EXPR sets an existing parameter as parameters.change does, before the script's own commands run and without\n       touching the file; repeat it to set several, applied in the order given. --params-file FILE.json holds {\"NAME\": \"EXPR\", ...},\n       applied before any --param. The first step that sets a parameter the script adds itself (parameters.add) takes the value\n       given instead, so a script can be a template; its later parameters.change steps still apply. A script given as --in is\n       refused. An unknown name, a missing `=` or a bad expression fails the run. Also taken by eval and snapshot)\n      (--script-relative runs command file paths from the positional script's folder; command-line file paths\n       stay relative to the caller's folder, which remains the default for scripts without this option)\n      (--timings prints {timings: [{index, command, ms}], total_ms} for a script, with --results its results too;\n       --profile adds each command's profile: {boolean_ms, tessellate_ms, other_ms}, the kernel's share)\n      (--profile also records where the time goes, SMLib's calls, kernel operations, features, commands and import stages,\n       and prints the table to stderr: count, total, self time and longest per span; --profile-out FILE writes the spans\n       as a Chrome trace for chrome://tracing or ui.perfetto.dev; SOLIDCRAFT_PROFILE=1 does the same for any command)\n";
 /// `eval`'s lines in the usage.
 const USAGE_SKILL: &str = "  solidcraft-cli skill [NAME [FILE]]\n      (the guides for AI agents that ship in this build, the ones the MCP server's skill_reference serves. An agent that\n       writes command scripts for run reads the solidcraft-modeling guide and its reference.md before its first command.\n       Alone: each guide, when to use it and its files. NAME prints that guide's SKILL.md; FILE names another of its\n       files, such as reference.md)\n";
 
@@ -231,24 +231,77 @@ fn is_cli_name(program: &std::ffi::OsStr) -> bool {
     std::path::Path::new(program).file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("solidcraft-cli"))
 }
 
-/// Runs the command this process's arguments name, as `solidcraft-cli` does.
+/// A kernel handed to the router: [`compiled_kernels`]'s element type.
+pub type Kernel = std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>;
+
+/// The kernels a binary wrapping this crate added before it started ([`register_kernel`]).
+static REGISTERED: std::sync::Mutex<Vec<Kernel>> = std::sync::Mutex::new(Vec::new());
+
+/// Set once the router has taken [`compiled_kernels`] ([`install_kernel`], [`run`]): a kernel
+/// registered after that would never be asked, so [`register_kernel`] refuses it.
+static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Adds `kernel` to the kernels this binary is built with ([`compiled_kernels`]), for
+/// `SOLIDCRAFT_KERNEL`, `--kernel` and `--kernel-route` to choose by its name. This is the hook for
+/// a kernel whose adapter lives outside this tree (built against `solidcraft-kernel-api` alone,
+/// like `crates/kernel-probe`): its own binary registers the kernel, then runs this crate.
+///
+/// ```ignore
+/// fn main() -> std::process::ExitCode {
+///     if let Err(e) = solidcraft_cli::register_kernel(std::sync::Arc::new(my_adapter::Kernel::new())) {
+///         eprintln!("{e}");
+///         return std::process::ExitCode::FAILURE;
+///     }
+///     solidcraft_cli::run()
+/// }
+/// ```
+///
+/// Nothing in this tree calls it, so the builds we ship have no kernel but solidcore. Refused, by
+/// name: a kernel registered after the router started (it would never be asked), a name the router
+/// handles itself (`solidcore`, `loopback`, `occt`), an empty name, and a name this binary already
+/// has.
+pub fn register_kernel(kernel: Kernel) -> Result<(), String> {
+    let name = kernel.backend().0;
+    if INSTALLED.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(format!("kernel {name} registered after the kernel router started; register it before `run`"));
+    }
+    if name.trim().is_empty() || name.trim() != name {
+        return Err(format!("kernel name `{name}` is empty or has spaces around it"));
+    }
+    if solidcraft_engine::kernel::held_kernel::reserved(name) {
+        return Err(format!("kernel name {name} is one the router handles itself; give the kernel a name of its own"));
+    }
+    if compiled_kernels().iter().any(|k| k.backend().0 == name) {
+        return Err(format!("this binary already has a kernel named {name}"));
+    }
+    REGISTERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(kernel);
+    Ok(())
+}
+
 /// The kernels besides solidcore this binary is built with, for `SOLIDCRAFT_KERNEL` to choose
 /// from: the composition root's list (`docs/design/kernel-layer.md` §3, "Only the composition root
 /// names a kernel"), for the window and the CLI alike. None in the builds we ship; the probe
-/// kernel with the `kernel-probe` feature, for testing the seam.
-pub fn compiled_kernels() -> Vec<std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>> {
-    type Kernel = std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>;
+/// kernel with the `kernel-probe` feature, for testing the seam; and any kernel a binary wrapping
+/// this crate registered ([`register_kernel`]).
+pub fn compiled_kernels() -> Vec<Kernel> {
     #[cfg(feature = "kernel-probe")]
     let probe: Option<Kernel> = Some(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
     #[cfg(not(feature = "kernel-probe"))]
     let probe: Option<Kernel> = None;
-    probe.into_iter().collect()
+    let registered = REGISTERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    probe.into_iter().chain(registered).collect()
+}
+
+/// [`compiled_kernels`], for the router to take: after this no kernel can be registered.
+fn kernels_to_install() -> Vec<Kernel> {
+    INSTALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+    compiled_kernels()
 }
 
 /// Registers the kernel `SOLIDCRAFT_KERNEL` names, of [`compiled_kernels`]: the one place a
 /// binary picks its kernel. Called once at start by the window and the CLI.
 pub fn install_kernel() -> Option<&'static str> {
-    solidcraft_engine::kernel::held_kernel::install(compiled_kernels())
+    solidcraft_engine::kernel::held_kernel::install(kernels_to_install())
 }
 
 /// The CLI's leading `--kernel NAME`, `--kernel-route SPEC` and `--kernel-fallback
@@ -328,6 +381,7 @@ pub fn text_arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Res
         .collect()
 }
 
+/// Runs the command this process's arguments name, as `solidcraft-cli` does.
 pub fn run() -> ExitCode {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
@@ -360,7 +414,7 @@ pub fn run() -> ExitCode {
         solidcraft_engine::kernel::rigor::follow_designs();
     }
     let kernel = solidcraft_engine::kernel::held_kernel::install_with(
-        compiled_kernels(),
+        kernels_to_install(),
         kernel_flags.kernel.as_deref(),
         kernel_flags.route.as_deref(),
         kernel_flags.fallback.as_deref(),
@@ -808,7 +862,8 @@ fn read_session(
     s.param_check = check;
     s.set_validation(validation);
     if solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_mesh_path(path) || solidcraft_engine::io::is_point_cloud_path(path) {
-        s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
+        let opened = s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
+        print_file_warnings(path, &opened);
         return Ok(s);
     }
     let bytes = solidcraft_engine::io::limits::read(path, solidcraft_engine::io::limits::Kind::Design).map_err(|e| format!("{path}: {e}"))?;
@@ -1076,6 +1131,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             "--validation",
             "--quality",
             "--chord",
+            "--flat-faces",
+            "--curved-faces",
             "--param",
             "--params-file",
         ],
@@ -1088,6 +1145,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if quality.is_some() && chord.is_some() {
         return Err("run: give --quality or --chord, not both: --chord sets the tolerance --quality would".into());
     }
+    let face_modes = export_face_modes("run", args)?;
     // The file check comes before `--params-file` is read, so a second file is named, not a read error.
     let path = one_positional("run", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
     let overrides = param_overrides("run", args)?;
@@ -1187,6 +1245,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         }
         if let Some(c) = chord {
             params["chord"] = json!(c);
+        }
+        if writes_mesh(out) {
+            for (key, mode) in &face_modes {
+                params[*key] = json!(mode);
+            }
         }
         let reply = s.execute("file.export", &params).map_err(|e| e.to_string())?;
         // What the export noted (a mesh that is not a clean closed surface, a face short of its
@@ -1502,6 +1565,37 @@ fn export_chord(cmd: &str, args: &[String]) -> Result<Option<f64>, String> {
     }
 }
 
+/// `--flat-faces shaped|compact` and `--curved-faces shaped|chord`: how the meshes `--out` writes
+/// (STL, OBJ, 3MF) mesh flat and curved faces, as `file.export`'s `flat_faces` (#24520) and
+/// `curved_faces` (#25950), as `(key, mode)` pairs for those exports. Checked before anything runs.
+/// A `--out` in another format takes neither, as it ignores `--quality`; with no mesh `--out` at
+/// all, either is refused, since it would change nothing.
+fn export_face_modes<'a>(cmd: &str, args: &'a [String]) -> Result<Vec<(&'static str, &'a str)>, String> {
+    let mut modes = Vec::new();
+    for (option, key, modes_taken) in [("--flat-faces", "flat_faces", ["shaped", "compact"]), ("--curved-faces", "curved_faces", ["shaped", "chord"])]
+    {
+        match flag(args, option) {
+            Some(m) if modes_taken.contains(&m) => modes.push((key, m)),
+            Some(m) => return Err(format!("{cmd}: {option} must be {} or {}, not `{m}`", modes_taken[0], modes_taken[1])),
+            None => {}
+        }
+    }
+    if let Some((key, _)) = modes.first()
+        && !flags(args, "--out").iter().any(|out| writes_mesh(out))
+    {
+        let option = if *key == "flat_faces" { "--flat-faces" } else { "--curved-faces" };
+        return Err(format!("{cmd}: {option} is for an STL, OBJ or 3MF --out, and no --out here writes one"));
+    }
+    Ok(modes)
+}
+
+/// Whether `file.export` writes `out` as a triangle mesh it meshes itself (STL, OBJ, 3MF), the
+/// files `flat_faces` and `curved_faces` apply to.
+fn writes_mesh(out: &str) -> bool {
+    use solidcraft_engine::io::Format;
+    matches!(Format::from_name(out), Ok(Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged | Format::Obj))
+}
+
 /// `--validation MODE` (`diagnostics.validation`): the default, each_feature, when not given.
 fn validation_flag(cmd: &str, args: &[String]) -> Result<solidcraft_engine::kernel::Validation, String> {
     match flag(args, "--validation") {
@@ -1514,14 +1608,19 @@ fn validation_flag(cmd: &str, args: &[String]) -> Result<solidcraft_engine::kern
 /// Refuses an option `cmd` doesn't take, and one missing its value: a typo, or another
 /// command's option, would otherwise be ignored without a word. `positionals` says whether the
 /// command takes a word of its own (a file, a seed): `fuzz` takes none, and would start a run.
+/// A valued option given twice is refused too, unless [`may_repeat`]: only the first is read.
 fn known_args(cmd: &str, args: &[String], valued: &[&str], switches: &[&str], positionals: bool) -> Result<(), String> {
     let mut i = 0;
     while let Some(a) = args.get(i) {
         if valued.contains(&a.as_str()) {
             match args.get(i + 1) {
-                Some(v) if !v.starts_with("--") => i += 2,
+                Some(v) if !v.starts_with("--") => {}
                 _ => return Err(format!("{cmd}: {a} needs a value")),
             }
+            if !may_repeat(cmd, a) && args.iter().take(i).any(|earlier| earlier == a) {
+                return Err(format!("{cmd}: {a} may be given only once"));
+            }
+            i += 2;
         } else if switches.contains(&a.as_str()) {
             i += 1;
         } else if a.starts_with("--") || !positionals {
@@ -1531,6 +1630,13 @@ fn known_args(cmd: &str, args: &[String], valued: &[&str], switches: &[&str], po
         }
     }
     Ok(())
+}
+
+/// Whether every value of `option` counts, or `cmd` checks a second one itself, in its own words.
+fn may_repeat(cmd: &str, option: &str) -> bool {
+    matches!(option, "--param" | "--body" | "--tool" | "--suppress" | "--allow-path" | "--params-file")
+        || (cmd, option) == ("commands", "--id")
+        || (cmd == "run" && matches!(option, "--out" | "--quality" | "--chord"))
 }
 
 /// How `component.update_links` words a feature that fails after the update: `<feature>: <error>`.
@@ -1937,12 +2043,6 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
         &["--no-grid", "--no-axes", "--transparent"],
         true,
     )?;
-    // A snapshot writes one picture. Only --body, --tool and --param take several values.
-    for option in ["--in", "--out", "--width", "--height", "--view", "--camera", "--section", "--quality", "--labels"] {
-        if args.iter().filter(|a| a.as_str() == option).count() > 1 {
-            return Err(format!("snapshot: {option} may be given only once; use a separate call for each picture"));
-        }
-    }
     let path = one_positional("snapshot", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
     if path.is_none() && flag(args, "--in").is_none() {
         return Err(usage());
@@ -2069,11 +2169,6 @@ fn ico(images: &[(usize, Vec<u8>)]) -> Result<Vec<u8>, String> {
 /// Parse `exec [--in FILE] [--save FILE] <command> [json-params]` (flags may appear before or after the command).
 fn parse_exec_args(args: &[String]) -> Result<(Option<&str>, Option<&str>, &str, Option<&str>), String> {
     known_args("exec", args, &["--in", "--save"], &[], true)?;
-    for option in ["--in", "--save"] {
-        if args.iter().filter(|a| a.as_str() == option).count() > 1 {
-            return Err(format!("exec: {option} may be given only once"));
-        }
-    }
     let mut input = None;
     let mut save = None;
     let mut positionals = Vec::new();
@@ -3029,5 +3124,46 @@ mod dispatch_tests {
         // Unsupported script forms fall back conservatively to keeping step evaluations.
         assert!(script_may_undo(&json!({"other": []})));
         assert!(script_may_undo(&json!("not-a-script")));
+    }
+
+    /// A kernel with a name and nothing else: every operation goes to solidcore.
+    #[derive(Debug)]
+    struct Named(&'static str);
+
+    impl solidcraft_engine::kernel::api::HeldKernel for Named {
+        fn backend(&self) -> solidcraft_engine::kernel::api::BackendId {
+            solidcraft_engine::kernel::api::BackendId(self.0)
+        }
+    }
+
+    /// A kernel registered from outside the tree ([`super::register_kernel`]) joins the kernels
+    /// the router can choose from, once. A name the router handles itself, an empty name, a
+    /// second kernel of one name, and any kernel registered once the router has started are
+    /// refused, naming why; none of them joins.
+    #[test]
+    fn registered_kernels_join_the_compiled_ones_until_the_router_starts() {
+        use std::sync::Arc;
+
+        use super::{compiled_kernels, kernels_to_install, register_kernel};
+        let names = || compiled_kernels().iter().map(|k| k.backend().0).collect::<Vec<_>>();
+        let before = names();
+        assert!(register_kernel(Arc::new(Named("registered-test"))).is_ok());
+        assert_eq!(names().iter().filter(|n| **n == "registered-test").count(), 1);
+        let again = register_kernel(Arc::new(Named("registered-test"))).unwrap_err();
+        assert!(again.contains("already has a kernel named registered-test"), "{again}");
+        for reserved in ["solidcore", "loopback", "occt"] {
+            let e = register_kernel(Arc::new(Named(reserved))).unwrap_err();
+            assert!(e.contains("router handles itself"), "{reserved}: {e}");
+        }
+        for bad in ["", " padded "] {
+            let e = register_kernel(Arc::new(Named(bad))).unwrap_err();
+            assert!(e.contains("empty or has spaces"), "{bad:?}: {e}");
+        }
+        assert_eq!(names().len(), before.len() + 1);
+        // The router takes the list: a kernel after that would never be asked.
+        assert!(kernels_to_install().iter().any(|k| k.backend().0 == "registered-test"));
+        let late = register_kernel(Arc::new(Named("late"))).unwrap_err();
+        assert!(late.contains("after the kernel router started"), "{late}");
+        assert!(!names().contains(&"late"));
     }
 }

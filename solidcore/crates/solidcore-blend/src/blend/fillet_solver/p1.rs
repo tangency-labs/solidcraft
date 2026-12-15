@@ -690,6 +690,9 @@ pub struct FilletSolver {
     /// [`FilletSolver::domain_extension`]), when a side edge leaves a corner vertex
     /// obliquely backward past the filleted edge's end.
     pub trace_reach_along: f64,
+    /// Contact curves of continued end faces, in the corresponding rail face's UV.
+    /// The two ends can have different seams. The target's trims keep their original bounds.
+    pub(crate) foot_trims: std::collections::BTreeMap<EdgeuseId, Curve>,
     /// `[surface][u, v]`, whether that parameter direction runs along the filleted edge
     /// (gets [`FilletSolver::trace_reach_along`]).
     pub trace_along: [[bool; 2]; 2],
@@ -741,6 +744,10 @@ pub struct FilletSolver {
     /// Not upstream (tangency-labs/solidcraft#21940): how the rail ends' feet on a closed base
     /// are named before the trace ([`RailEndNames`]).
     pub rail_end_names: RailEndNames,
+    /// Not upstream: the support plan of each end (0: the edge's start, 1: its end) where one
+    /// is kept (`FilletSession::plan_end_supports`).
+    pub(crate) end_plans:
+        [Option<crate::blend::fillet_executive::session::support_plan::EndPlan>; 2],
 }
 
 /// Not upstream (tangency-labs/solidcraft#21940): how [`FilletSolver`]'s rail ends' feet on a
@@ -815,6 +822,7 @@ impl FilletSolver {
             trace_reach: 0.0,
             trace_across: [[true, true], [true, true]],
             trace_reach_along: 0.0,
+            foot_trims: std::collections::BTreeMap::new(),
             trace_along: [[false, false]; 2],
             conversion_tol: EFF_ZERO / 10.0,
             reverse_trim: false,
@@ -829,6 +837,7 @@ impl FilletSolver {
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,
             rail_end_names: RailEndNames::TrimCurveSide,
+            end_plans: [None, None],
             chamfer: None,
             law_corner_pieces: Vec::new(),
         }

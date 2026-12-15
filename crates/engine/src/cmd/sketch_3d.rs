@@ -1675,3 +1675,122 @@ fn edit_drawn(
 #[cfg(test)]
 #[path = "sketch_3d_frame_tests.rs"]
 mod frame_tests;
+
+/// `sketch.insert_dxf` in 3D: the drawing's lines, polylines and points with their Z, as drawn 3D
+/// lines and points of a 3D sketch. With no sketch being edited, a new 3D sketch is made, or with
+/// `by_layer` one per DXF layer named after it; an edited sketch is turned to 3D and takes it all.
+/// `layers` keeps only the named layers. `k` scales, `angle` (radians) turns about Z and `off`
+/// moves in the XY plane.
+pub(super) fn insert_drawing_3d(s: &mut Session, p: &Value, cmd: &str, geom: &[solidcraft_io::Entity3], by_layer: bool) -> Result<Value> {
+    use crate::schema::sketch_import::{DrawingInserted, InsertedLayer};
+    let fresh = s.active_sketch.is_none();
+    let mut groups: Vec<(Option<String>, Vec<&solidcraft_io::Entity3>)> = Vec::new();
+    if by_layer && fresh {
+        for layer in solidcraft_io::layers_3d(geom) {
+            groups.push((Some(layer.clone()), geom.iter().filter(|g| g.layer == layer).collect()));
+        }
+    } else {
+        groups.push((None, geom.iter().collect()));
+    }
+    let (mut first, mut created, mut total_curves, mut info, mut layers) = (None, None, 0usize, None, Vec::new());
+    let mut arcs_left_out = 0usize;
+    for (layer, items) in &groups {
+        if fresh {
+            let mut keys = serde_json::Map::new();
+            if let Some(n) = layer.as_ref().map(|l| Value::String(l.clone())).or_else(|| p.get("name").cloned()) {
+                keys.insert("name".into(), n);
+            }
+            let r = create3d(s, &Value::Object(keys))?;
+            let id = r.get("sketch").and_then(Value::as_u64);
+            created = created.or(id);
+        }
+        let (target, curves, solve, left_out) = insert_entities_3d(s, p, cmd, items)?;
+        arcs_left_out += left_out;
+        first = first.or(Some(target));
+        total_curves += curves;
+        info = info.or(solve);
+        if let Some(layer) = layer {
+            layers.push(InsertedLayer { layer: layer.clone(), sketch: target, curves });
+        }
+        if fresh {
+            let finish = super::find_command("sketch.finish").ok_or_else(|| bad(cmd, "sketch.finish"))?;
+            (finish.run)(s, &json!({}))?;
+        }
+    }
+    let target = first.ok_or_else(|| bad(cmd, "the drawing has nothing to insert"))?;
+    reply(
+        cmd,
+        DrawingInserted {
+            sketch: target,
+            created_sketch: created,
+            curves: total_curves,
+            texts: 0,
+            fixed: None,
+            group: None,
+            info,
+            created: None,
+            layers,
+            warnings: if arcs_left_out > 0 {
+                vec![format!("{arcs_left_out} arcs were left out: the sketch has no room for more 3D curve geometry")]
+            } else {
+                Vec::new()
+            },
+            param_warnings: Vec::new(),
+        },
+    )
+}
+
+/// The entities of one 3D insert into the sketch being edited: returns the sketch, how many curves
+/// and points it took, and its solve.
+fn insert_entities_3d(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    items: &[&solidcraft_io::Entity3],
+) -> Result<(u64, usize, Option<crate::schema::sketch_import::SketchSolve>, usize)> {
+    use solidcraft_io::Geom3;
+    let target = sketch_store::target(s, p, cmd)?;
+    sketch_store::update(s, target, |_, _, sk| {
+        sk.view.three_d = true;
+        Ok(())
+    })?;
+    let inverse = inverse_owner_frame(s, p, cmd)?;
+    let place = |q: Vec3| solidcraft_doc::apply_point(&inverse, q);
+    // Arcs the sketch had no room for: an arc is stored with its samples, so many of them can
+    // outgrow the sketch's budget where the same lines and points do not.
+    let mut left_out = 0usize;
+    let (n, info) = edit(s, p, cmd, false, |sk, doc| {
+        needs_3d(sk, cmd)?;
+        let mut ids = Vec::new();
+        // Lines and points first, so arcs can take only what they leave.
+        let ordered = items.iter().filter(|g| !matches!(g.geom, Geom3::Arc(_))).chain(items.iter().filter(|g| matches!(g.geom, Geom3::Arc(_))));
+        for g in ordered {
+            match &g.geom {
+                Geom3::Point(q) => ids.push(sk.add_drawn_wire_in(&[place(*q)], WireSpace::Component)?),
+                Geom3::Polyline(v) => {
+                    let at: Vec<Vec3> = v.iter().map(|q| place(*q)).collect();
+                    for w in at.windows(2) {
+                        ids.push(sk.add_drawn_wire_in(w, WireSpace::Component)?);
+                    }
+                }
+                Geom3::Arc([from, through, to]) => {
+                    let (from, through, to) = (place(*from), place(*through), place(*to));
+                    // The reader hands over only three points a sketch accepts as an arc, so what
+                    // fails here is the sketch's stored-geometry budget: leave the arc out and say so.
+                    match sk.add_drawn_arc_in(&[from, through, to], WireSpace::Component) {
+                        Ok(id) => ids.push(id),
+                        Err(_) => left_out += 1,
+                    }
+                }
+            }
+        }
+        // Joined end to end where the ends meet, once for the whole layer.
+        join_in(sk, doc, target, &ids)?;
+        Ok(ids.len())
+    })?;
+    let solve = info.get("dof").map(|d| crate::schema::sketch_import::SketchSolve {
+        solved: info.get("solved").and_then(Value::as_bool).unwrap_or(true),
+        dof: d.as_u64().and_then(|d| usize::try_from(d).ok()).unwrap_or(0),
+    });
+    Ok((target, n, solve, left_out))
+}

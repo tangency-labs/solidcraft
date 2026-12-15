@@ -110,6 +110,10 @@ pub const ICON_GROUP_HEIGHT: f32 = 62.0;
 pub const BUTTON_GAP: f32 = 3.0;
 pub const BUTTON_MIN_WIDTH: f32 = 54.0;
 pub const BUTTON_MAX_WIDTH: f32 = 76.0;
+/// How wide a button may grow for a one-word label wider than [`BUTTON_MAX_WIDTH`]
+/// ("Interference", "Perpendicular", German "Schnittansicht"), so the word shows whole instead of
+/// cut with an ellipsis (#9083). A label that can wrap still wraps at [`BUTTON_MAX_WIDTH`].
+pub const BUTTON_WORD_MAX_WIDTH: f32 = 100.0;
 pub const BUTTON_LABEL_PADDING: f32 = 10.0;
 /// Where a button's label starts below the button's top edge, under its icon.
 pub const BUTTON_LABEL_TOP: f32 = 32.0;
@@ -160,7 +164,7 @@ fn shrink(panels: &[PanelSize], room: f32) -> Option<Vec<Plan>> {
     }
     // 1. Narrow together in one-pixel steps, keeping each button's measured width until it
     // reaches its minimum. The gallery's minimum equals its full width.
-    for reduction in 1..=((BUTTON_MAX_WIDTH - BUTTON_MIN_WIDTH) as usize) {
+    for reduction in 1..=((BUTTON_WORD_MAX_WIDTH - BUTTON_MIN_WIDTH) as usize) {
         for (plan, panel) in plans.iter_mut().zip(panels) {
             for (width, button) in plan.widths.iter_mut().zip(&panel.buttons) {
                 *width = (button.width - reduction as f32).max(button.min_width);
@@ -272,22 +276,45 @@ pub fn button_lines(painter: &egui::Painter, label: &str, width: f32) -> Vec<Str
     // so a shortened line loses characters on the left, where the ellipsis then goes.
     let rtl = solidcraft_ui_text::bidi::has_rtl(label);
     for line in &mut lines {
-        if label_width(painter, line) > width {
-            while !line.is_empty() {
-                if rtl {
-                    line.remove(0);
-                } else {
-                    line.pop();
-                }
-                let shortened = if rtl { format!("…{}", line.trim_start()) } else { format!("{}…", line.trim_end()) };
-                if label_width(painter, &shortened) <= width {
-                    break;
-                }
-            }
-            *line = if rtl { format!("…{}", line.trim_start()) } else { format!("{}…", line.trim_end()) };
-        }
+        *line = shortened(line, width, rtl, |text| label_width(painter, text));
     }
     lines
+}
+
+/// `line` as it fits in `width` by `measure`: whole, or cut at Unicode character boundaries with
+/// an ellipsis where the cut is (on the left of a right-to-left line, which comes in display
+/// order).
+fn shortened(line: &str, width: f32, rtl: bool, measure: impl Fn(&str) -> f32) -> String {
+    if measure(line) <= width {
+        return line.to_owned();
+    }
+    let mut line = line.to_owned();
+    let cut = |line: &str| if rtl { format!("…{}", line.trim_start()) } else { format!("{}…", line.trim_end()) };
+    while !line.is_empty() {
+        if rtl {
+            line.remove(0);
+        } else {
+            line.pop();
+        }
+        if measure(&cut(&line)) <= width {
+            break;
+        }
+    }
+    cut(&line)
+}
+
+/// The room a group's name keeps beside it for its drop-down arrow.
+const SECTION_ARROW_ROOM: f32 = 12.0;
+
+/// A group's name as it is drawn in a label row `room` wide: whole when it fits beside its arrow
+/// (the exit group has none), otherwise shortened with an ellipsis, so it never runs past the
+/// group's edges (#31460). Measured in the semibold face the name takes when hovered or open, so
+/// hovering never changes where it is cut.
+pub fn section_label(painter: &egui::Painter, label: &str, room: f32, arrow: bool) -> String {
+    let font = crate::type_face::semibold(solidcraft_theme::Tokens::get().font_caption);
+    let room = (room - if arrow { SECTION_ARROW_ROOM } else { 0.0 }).max(0.0);
+    let measure = |text: &str| painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x;
+    shortened(label, room, solidcraft_ui_text::bidi::has_rtl(label), measure)
 }
 
 pub fn label_width(painter: &egui::Painter, text: &str) -> f32 {
@@ -302,10 +329,18 @@ pub fn label_width(painter: &egui::Painter, text: &str) -> f32 {
     painter.layout_job(job).size().x
 }
 
+/// A button's width for `label`: its lines wrapped at [`BUTTON_MAX_WIDTH`], or up to
+/// [`BUTTON_WORD_MAX_WIDTH`] for a single word that has nowhere to wrap.
 pub fn button_width(painter: &egui::Painter, label: &str) -> f32 {
     let widest =
         label_lines(painter, label, BUTTON_MAX_WIDTH - BUTTON_LABEL_PADDING).iter().map(|line| label_width(painter, line)).fold(0.0_f32, f32::max);
-    (widest + BUTTON_LABEL_PADDING).clamp(BUTTON_MIN_WIDTH, BUTTON_MAX_WIDTH)
+    (widest + BUTTON_LABEL_PADDING).clamp(BUTTON_MIN_WIDTH, button_max_width(label))
+}
+
+/// The widest a button for `label` may be: [`BUTTON_WORD_MAX_WIDTH`] for one word (no space,
+/// slash or line break to wrap at), otherwise [`BUTTON_MAX_WIDTH`].
+pub fn button_max_width(label: &str) -> f32 {
+    if label.trim().chars().any(|c| c.is_whitespace() || c == '/') { BUTTON_MAX_WIDTH } else { BUTTON_WORD_MAX_WIDTH }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -981,9 +1016,10 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
         }
         let open = group.open || hidden_running;
         let font = if open || hot { crate::type_face::semibold(t.font_caption) } else { FontId::proportional(t.font_caption) };
-        let label_width = painter.layout_no_wrap(group.label.to_string(), font, t.text_dim).size().x;
+        let label = section_label(&painter, group.label, lr.width(), !exit);
+        let label_width = painter.layout_no_wrap(label.clone(), font, t.text_dim).size().x;
         let ink = if open { accent.ink } else { t.text_dim };
-        text(ui, lr.center() - vec2(if exit { 0.0 } else { 6.0 }, 0.0), group.label, t.font_caption, ink, open || hot);
+        text(ui, lr.center() - vec2(if exit { 0.0 } else { 6.0 }, 0.0), &label, t.font_caption, ink, open || hot);
         if !exit {
             dropdown_arrow(&painter, pos2(lr.center().x + label_width / 2.0 + 1.0, lr.center().y + 0.5), ink);
         }
