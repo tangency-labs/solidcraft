@@ -630,28 +630,22 @@ pub(crate) fn draft(b: &Body, at: &[Vec3], neutral: &solidcore_record::Plane, pu
     Ok(moved_faces(r, h, b, &picked.input))
 }
 
-fn area([a, b, c]: &[Vec3; 3]) -> f64 {
-    (*b - *a).cross(*c - *a).len()
-}
-
 /// `h` over `[input]` with each result face that lies `distance` (more than half of it) from
 /// the input face it is tagged with recorded as that face's offset, the faces left on their
 /// input face Split only where several still share it, and every edge of an offset face as
 /// where its faces meet. `None` where a face cannot be measured.
-fn with_offsets(result: &Body, input: &Body, mut h: History, distance: f64) -> Option<History> {
-    let chord = (input.size().max(result.size()) * 1e-3).min(distance / 8.0).max(1e-6);
-    let source = input.mesh(&crate::MeshTolerance::chord(chord)).ok()?;
-    let made = result.mesh(&crate::MeshTolerance::chord(chord)).ok()?;
-    let at = |mesh: &solidcraft_geom::Mesh, face: usize| -> Vec<[Vec3; 3]> {
-        mesh.triangles.iter().zip(&mesh.tri_face).filter(|(_, t)| **t as usize == face).filter_map(|(t, _)| mesh.tri(t)).collect()
-    };
+pub(crate) fn with_offsets(result: &Body, input: &Body, mut h: History, distance: f64) -> Option<History> {
+    let bounds = result.exact_bounds().ok()?;
+    let centre = (bounds.min + bounds.max) * 0.5;
+    let centre = [centre.x, centre.y, centre.z];
     let mut offset = vec![false; h.faces.len()];
     for (i, f) in h.faces.iter_mut().enumerate() {
         let [FaceOrigin::Face { operand: 0, face }] = f.origins[..] else { continue };
-        let tris = at(&made, i);
-        let p = tris.iter().max_by(|x, y| area(x).total_cmp(&area(y))).map(|[a, b, c]| (*a + *b + *c) * (1.0 / 3.0))?;
-        let under = at(&source, face);
-        let d = under.iter().map(|[a, b, c]| solidcraft_geom::compare::closest_on_triangle(p, *a, *b, *c).dist(p)).fold(f64::INFINITY, f64::min);
+        // Ask solidcore for a point on the exact trimmed result face, then its
+        // distance to the exact trimmed source face. A triangle centroid lies
+        // inside a curved support and changes with the display tessellation.
+        let p = result.closest_to_point(&[i], &[], centre).ok()??.to;
+        let d = input.closest_to_point(&[face], &[], p).ok()??.distance;
         if !d.is_finite() {
             return None;
         }
