@@ -396,10 +396,10 @@ fn piece_on_face(k: &Kernel, b: &mut Brep, fp: &FacePieces, p: &Piece) -> Result
 /// `uv` decisively inside it; when it classifies it on the face's boundary (within its
 /// tolerance, either side), the nearest point of the face's edges to the surface's point,
 /// which is on the body whichever side `uv` was; `None` outside or not decided.
-fn on_face(k: &Kernel, b: &mut Brep, fp: &FacePieces, uv: Point2) -> Result<Option<Point3>> {
+fn on_face(k: &Kernel, b: &mut Brep, fp: &FacePieces, uv: Point2, allow_edges: bool) -> Result<Option<Point3>> {
     match face_classify_uv(k, b, fp.face, uv) {
         Ok(PointClassType::Face) => Ok(Some(fp.surface.evaluate_point(k, uv)?)),
-        Ok(PointClassType::Edge | PointClassType::Vertex) => {
+        Ok(PointClassType::Edge | PointClassType::Vertex) if allow_edges => {
             let x = fp.surface.evaluate_point(k, uv)?;
             nearest_edge_point(k, b, fp.face, x)
         }
@@ -457,6 +457,7 @@ fn closest_on(
     b: &mut Brep,
     fp: &FacePieces,
     x: Point3,
+    allow_edges: bool,
 ) -> Result<Option<(Point3, Point2)>> {
     let Ok(c) = surface_closest_point(k, &fp.surface, x) else {
         return Ok(None);
@@ -464,7 +465,7 @@ fn closest_on(
     let Some(&uv) = c.uvs.first() else {
         return Ok(None);
     };
-    Ok(on_face(k, b, fp, uv)?.map(|p| (p, uv)))
+    Ok(on_face(k, b, fp, uv, allow_edges)?.map(|p| (p, uv)))
 }
 
 /// The bracket between `a` and `b` (as [`Prepared`]), refined until `stop` says done or the
@@ -598,16 +599,16 @@ fn witness_from(
 ) -> Result<()> {
     let (_, ua) = x.centre();
     let (_, ub) = y.centre();
-    let mut pa_pt = on_face(k, a, fa, Point2::new(ua[0], ua[1]))?;
-    let mut pb_pt = on_face(k, b, fb, Point2::new(ub[0], ub[1]))?;
+    let mut pa_pt = on_face(k, a, fa, Point2::new(ua[0], ua[1]), true)?;
+    let mut pb_pt = on_face(k, b, fb, Point2::new(ub[0], ub[1]), true)?;
     for _ in 0..PROJECTIONS {
         if let Some(p) = pa_pt {
-            if let Some((q, _)) = closest_on(k, b, fb, p)? {
+            if let Some((q, _)) = closest_on(k, b, fb, p, true)? {
                 pb_pt = Some(q);
             }
         }
         if let Some(q) = pb_pt {
-            if let Some((p, _)) = closest_on(k, a, fa, q)? {
+            if let Some((p, _)) = closest_on(k, a, fa, q, true)? {
                 pa_pt = Some(p);
             }
         }
@@ -675,7 +676,7 @@ fn point_in(
             for piece in &fp.pieces {
                 k.check_cancelled(OP)?;
                 let (_, uv) = piece.centre();
-                let Some(p) = on_face(k, inner, fp, Point2::new(uv[0], uv[1]))? else {
+                let Some(p) = on_face(k, inner, fp, Point2::new(uv[0], uv[1]), true)? else {
                     continue;
                 };
                 let mut far = true;
@@ -985,7 +986,7 @@ fn signed_depth_at(
     let mut upper = f64::INFINITY;
     for face in &prepared.faces {
         k.check_cancelled("query::contact::penetration")?;
-        if let Some((near, _)) = closest_on(k, target, face, point)? {
+        if let Some((near, _)) = closest_on(k, target, face, point, false)? {
             upper = upper.min(distance_up(point, near));
         }
     }
