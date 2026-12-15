@@ -4368,6 +4368,8 @@ fn base_line(o: Orient) -> Option<usize> {
 /// length in a small step is seen to turn.
 fn soft_sides(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> {
     const CAP: usize = 256;
+    // The looks the lists may take over all their scans, whatever is recorded.
+    const LOOKS: usize = 8 * CAP;
     let mut on: Vec<(usize, usize, f64)> = Vec::new();
     let mut dists: Vec<(usize, usize, f64)> = Vec::new();
     let mut offsets: Vec<(usize, usize)> = Vec::new();
@@ -4415,14 +4417,26 @@ fn soft_sides(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>
     }
     // Looked up by point (and offsets by line), and left as soon as the list is full: the scan is
     // bounded by what it may record, not by the pairs the constraints make.
+    // Each pair of points once: the same two points given a pile of dimensions make one pair, not
+    // a pile of them.
     let mut on_at: std::collections::BTreeMap<usize, Vec<(usize, f64)>> = std::collections::BTreeMap::new();
+    let mut once = std::collections::BTreeSet::new();
     for &(p, centre, r) in &on {
-        on_at.entry(p).or_default().push((centre, r));
+        if once.insert((p, centre)) {
+            on_at.entry(p).or_default().push((centre, r));
+        }
     }
     let mut dists_at: std::collections::BTreeMap<usize, Vec<(usize, f64)>> = std::collections::BTreeMap::new();
+    let mut once = std::collections::BTreeSet::new();
     for &(p, other, v) in &dists {
-        dists_at.entry(p).or_default().push((other, v));
+        if once.insert((p, other)) {
+            dists_at.entry(p).or_default().push((other, v));
+        }
     }
+    // Pairs of conditions looked at, over all the scans below: a list that is cut short here
+    // records fewer sides, so fewer points are followed, and a point not followed keeps today's
+    // result (what is not recorded is never relied on).
+    let mut looks = 0usize;
     let mut offsets_on: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
     for &(p, l) in &offsets {
         offsets_on.entry(l).or_default().push(p);
@@ -4441,7 +4455,8 @@ fn soft_sides(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>
             for &(centre, size) in centres.chain(others) {
                 #[cfg(test)]
                 follow_override::note_scan();
-                if out.len() >= CAP {
+                looks += 1;
+                if out.len() >= CAP || looks > LOOKS {
                     break 'lines;
                 }
                 if seen.insert((centre, p, l)) {
@@ -4479,7 +4494,8 @@ fn soft_sides(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>
             for &(b, _) in centres.iter().skip(i + 1) {
                 #[cfg(test)]
                 follow_override::note_scan();
-                if out.len() >= CAP {
+                looks += 1;
+                if out.len() >= CAP || looks > LOOKS {
                     break 'turns;
                 }
                 if a != b && !edges.contains(&(a, b)) {

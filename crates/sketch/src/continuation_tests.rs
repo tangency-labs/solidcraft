@@ -1108,7 +1108,7 @@ fn a_walk_that_does_not_arrive_leaves_the_way_before_it_its_whole_budget() {
 fn a_walk_never_takes_from_the_edits_allowance_whether_or_not_it_arrives() {
     let mut walks = Vec::new();
     for limit in [None, Some(5)] {
-        for h in [22.0, 26.0, 30.0, 34.0, 38.0] {
+        for h in [15.0, 22.0, 30.0, 40.0] {
             let (mut sk, _, k) = tangent_through_zero(10.0);
             assert!(solve(&mut sk).ok());
             let old = sk.driving_values();
@@ -1123,7 +1123,11 @@ fn a_walk_never_takes_from_the_edits_allowance_whether_or_not_it_arrives() {
         }
     }
     assert!(walks.iter().any(|(_, _, w)| w.arrived && w.spent > 0), "a walk that arrived and did work: {walks:?}");
-    assert!(walks.iter().any(|(_, _, w)| !w.arrived && w.spent > 0), "a walk that did not arrive and did work: {walks:?}");
+    assert!(walks.iter().any(|(_, _, w)| !w.arrived && !w.held && w.spent > 0), "a walk that did not arrive and did work: {walks:?}");
+    assert!(
+        walks.iter().any(|(_, _, w)| !w.arrived && w.held && w.spent > 0),
+        "a walk that did not arrive, with the one-jump result held: {walks:?}"
+    );
     for (limit, h, w) in &walks {
         assert!(
             w.edit_before.is_some() && w.edit_before == w.edit_after,
@@ -1202,6 +1206,41 @@ fn listing_the_sides_stops_at_its_cap_and_does_not_scan_every_pair() {
     let scans = follow_override::take_scans();
     assert_eq!(sides, 256, "the listing is capped at 256");
     assert!(scans <= 4 * 256, "{scans} looks to list 256 sides of 400 lines");
+}
+
+/// The same two points given a great many distances (a sketch may be made of such a pile of
+/// dimensions, hostile or not) make no more sides than the one pair of them, and the listing does
+/// not look at every pair of the pile: its looks stay a small multiple of what may be recorded.
+#[test]
+fn listing_the_sides_of_a_pile_of_distances_between_two_points_does_not_scan_every_pair() {
+    let mut sk = Sketch::new();
+    let a = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let p = sk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+    for i in 0..400 {
+        sk.add_constraint(ConstraintKind::Distance { p, q: a, value: 5.0 + i as f64 * 1e-6 }, None).unwrap();
+    }
+    assert!(sk.constraints.len() >= 400, "the pile is all there: {}", sk.constraints.len());
+    follow_override::take_scans();
+    soft_sides_of(&sk);
+    let scans = follow_override::take_scans();
+    assert!(scans <= 4 * 256, "{scans} looks at a pile of 400 distances between two points");
+}
+
+/// Points all at a distance from every other (no turn to record between any two, they are joined)
+/// make a great many pairs and no sides: the listing still takes only so many looks.
+#[test]
+fn listing_the_sides_of_points_all_dimensioned_to_one_another_takes_a_bounded_number_of_looks() {
+    let mut sk = Sketch::new();
+    let pts: Vec<usize> = (0..60).map(|i| sk.add_point(Vec2::new(i as f64, (i * i % 7) as f64), None).unwrap()).collect();
+    for (i, &p) in pts.iter().enumerate() {
+        for &q in &pts[i + 1..] {
+            sk.add_constraint(ConstraintKind::Distance { p, q, value: 3.0 + (p * 100 + q) as f64 * 1e-3 }, None).unwrap();
+        }
+    }
+    follow_override::take_scans();
+    soft_sides_of(&sk);
+    let scans = follow_override::take_scans();
+    assert!(scans <= 8 * 256 + 1, "{scans} looks at 1770 dimensions between 60 points");
 }
 
 /// Rule 3 and rule 8 at small sizes (Soren's tiny steps): P slides along a line through Q (a miss
