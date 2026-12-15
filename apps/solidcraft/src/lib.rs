@@ -795,8 +795,14 @@ fn graphics_restart_program(
 }
 
 /// Keep launch-scoped settings through a UI restart. Safe mode and the sample are one-shot;
-/// original file arguments are replaced by the current saved tabs at shutdown.
+/// original file arguments are replaced by the current saved tabs at shutdown. A launch for a
+/// `solidcraft://` link ([`startup::open_url_argument`]) applied none of its other arguments, so
+/// its restart keeps none either.
 fn graphics_restart_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    let args: Vec<String> = args.into_iter().collect();
+    if startup::open_url_argument(args.iter().map(std::ffi::OsString::from)).is_some() {
+        return Vec::new();
+    }
     let mut retained = Vec::new();
     let mut args = args.into_iter();
     while let Some(argument) = args.next() {
