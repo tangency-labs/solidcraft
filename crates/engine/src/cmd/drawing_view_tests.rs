@@ -869,6 +869,61 @@ fn a_base_view_fits_its_sheet_and_saves_the_scale() {
     assert_box(&placeholder, [200.0, 138.5], [220.0, 158.5]);
 }
 
+/// On a sheet with a scale, a base view given none follows it, saved without one of its own, and
+/// changes with it; a scale of its own holds until it is taken away again, which a sheet with no
+/// scale refuses.
+#[test]
+fn a_base_view_follows_its_sheets_scale() {
+    let mut s = block_drawing();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let (made, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1"}));
+    assert_eq!((made["scale"]["text"].as_str(), made["scale"]["fitted"].as_bool()), (Some("1:2"), Some(false)));
+    assert_box(&made, [185.0, 143.5], [235.0, 153.5]);
+    assert_eq!(saved(&s, front).settings, ViewOverrides::default());
+    assert_eq!(inspect_view(&mut s, front)["settings"]["scale"], json!({"value": "1:2", "from": "sheet", "set": null}));
+    let scale = |s: &mut Session| inspect_view(s, front)["settings"]["scale"]["value"].as_str().unwrap().to_string();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    assert_eq!(scale(&mut s), "1:1");
+    edit_view(&mut s, front, json!({"scale": "1:5"}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "2:1"}));
+    assert_eq!(scale(&mut s), "1:5", "its own holds");
+    edit_view(&mut s, front, json!({"scale": null}));
+    assert_eq!(scale(&mut s), "2:1", "it follows again");
+    // Saved and opened again, it still follows.
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    let dir = std::env::temp_dir().join(format!("solidcraft-sheet-scale-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("part.{}", solidcraft_io::DESIGN_EXT));
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    run(&mut opened, "drawing.open", drawing);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(inspect_view(&mut opened, front)["settings"]["scale"], json!({"value": "2:1", "from": "sheet", "set": null}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": null}));
+    assert_eq!(inspect_view(&mut s, front)["settings"]["scale"], json!({"value": "2:1", "from": "this", "set": "2:1"}));
+    let why = edit_refused(&mut s, front, json!({"scale": null}));
+    assert!(why.contains("its sheet has no scale: it keeps a scale"), "{why}");
+}
+
+/// A view at its sheet's scale keeps its size on another sheet, moved or copied there, and follows
+/// on in a copy on its own sheet.
+#[test]
+fn a_view_at_its_sheets_scale_keeps_its_size_on_another_sheet() {
+    let mut s = block_drawing();
+    let second = second_sheet(&mut s);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "scale": "1:10"}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1"}));
+    let own = |s: &Session, id: u64| saved(s, id).settings.scale.map(|scale| scale.to_string());
+    let beside = listed(&to_sheet(&mut s, COPY, json!({"view": ids::encode(front), "sheet": "Sheet 1"})))[0];
+    assert_eq!(own(&s, beside), None);
+    let copied = listed(&to_sheet(&mut s, COPY, json!({"view": ids::encode(front), "sheet": ids::encode(second)})))[0];
+    assert_eq!((own(&s, copied).as_deref(), own(&s, front)), (Some("1:2"), None));
+    to_sheet(&mut s, MOVE, json!({"view": ids::encode(front), "sheet": ids::encode(second)}));
+    assert_eq!((own(&s, front).as_deref(), saved(&s, front).sheet), (Some("1:2"), second));
+}
+
 /// A projected view is lined up with its parent, its boundary 20 mm past the parent's on its side,
 /// and follows its parent's scale and settings: right of the 50 x 10 front view at 1:2 (185..235 x
 /// 143.5..153.5) the 25 x 10 right view goes to 255..280, left of it to 140..165, the 50 x 25 views
@@ -7716,4 +7771,20 @@ fn the_assembly_sheets_views_keep_what_they_show_through_the_model() {
     let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "assembly.solidcraft");
     assert_eq!(opened.drawing("test").unwrap().to_json().unwrap(), authored, "opened again");
     expect(&mut opened, "opened again", as_made);
+}
+
+/// #32894: `place.aligned` is a place on the sheet; a view it puts on the wrong side says so.
+#[test]
+fn a_projected_view_placed_on_the_wrong_side_of_its_parent_warns() {
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1"}));
+    let parent = ids::encode(front);
+    for (side, along, warns) in
+        [("right", 30.0, true), ("right", 380.0, false), ("left", 380.0, true), ("above", 260.0, false), ("below", 260.0, true)]
+    {
+        let (made, _) = create(&mut s, "drawing.view.projected", json!({"parent": parent, "side": side, "place": {"aligned": along}}));
+        assert_eq!(made.get("warnings").is_some(), warns, "{side} {along}: {made}");
+    }
+    let (made, _) = create(&mut s, "drawing.view.projected", json!({"parent": parent, "side": "above"}));
+    assert!(made.get("warnings").is_none() && made["boundary_mm"]["min"][1].as_f64().unwrap() > 148.5, "{made}");
 }

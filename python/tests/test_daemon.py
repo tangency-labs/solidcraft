@@ -75,3 +75,82 @@ def test_shutdown_leaves_a_replacement_session_alone(tmp_path, daemon, replaceme
     server.run.side_effect = lambda: path.write_text(replacement)
     _daemon.serve([], path)
     assert path.read_text() == replacement
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        None,
+        [],
+        {},
+        {"port": 1234},
+        *({"port": 1234, "token": bad} for bad in (None, [], 1, "", "é")),
+        *({"port": bad, "token": "test"} for bad in (None, [], True, 1.5, 0, -1, 65536, 1 << 64)),
+    ],
+)
+def test_invalid_session_files_do_not_open_a_connection(tmp_path, monkeypatch, record):
+    path = tmp_path / "session.json"
+    path.write_text(json.dumps(record))
+    connect = Mock(side_effect=AssertionError("unexpected connection"))
+    monkeypatch.setattr(_daemon.socket, "create_connection", connect)
+    assert not _daemon.daemon_running(path)
+    with pytest.raises(_daemon.SolidCraftError, match="session file"):
+        _daemon.Remote(path)
+
+
+@pytest.fixture
+def endpoint(tmp_path, monkeypatch):
+    path = tmp_path / "session.json"
+    path.write_text(json.dumps({"port": 1234, "token": "test"}))
+    sock = Mock()
+    monkeypatch.setattr(_daemon.socket, "create_connection", Mock(return_value=sock))
+    return path, sock
+
+
+def test_stop_command_closes_the_connection(monkeypatch):
+    from solidcraft import __main__
+
+    remote = Mock()
+    monkeypatch.setattr(__main__, "daemon_running", lambda: True)
+    monkeypatch.setattr(__main__, "Remote", lambda: remote)
+    assert __main__.main(["stop"]) == 0
+    remote.stop.assert_called_once()
+    remote.close.assert_called_once()
+
+
+def test_a_failed_daemon_handshake_closes_the_stream_and_socket(endpoint):
+    path, sock = endpoint
+    stream = sock.makefile.return_value
+    stream.readline.return_value = b'{"error":"bad token"}\n'
+    with pytest.raises(_daemon.SolidCraftError, match="bad token"):
+        _daemon.Remote(path)
+    stream.close.assert_called_once()
+    sock.close.assert_called_once()
+
+
+def test_a_failed_socket_wrap_closes_the_socket(endpoint):
+    path, sock = endpoint
+    sock.makefile.side_effect = OSError("no stream")
+    with pytest.raises(OSError, match="no stream"):
+        _daemon.Remote(path)
+    sock.close.assert_called_once()
+
+
+def test_remote_accepts_a_decimal_port_string(endpoint):
+    path, sock = endpoint
+    path.write_text(json.dumps({"port": "1234", "token": "test"}))
+    sock.makefile.return_value.readline.return_value = b'{"result":{}}\n'
+    remote = _daemon.Remote(path)
+    remote.close()
+    _daemon.socket.create_connection.assert_called_once_with(("127.0.0.1", 1234), timeout=None)
+
+
+def test_remote_closes_the_socket_even_if_the_stream_fails(endpoint):
+    path, sock = endpoint
+    stream = sock.makefile.return_value
+    stream.readline.return_value = b'{"result":{"server_version":"1"}}\n'
+    remote = _daemon.Remote(path)
+    assert remote.server_version == "1"
+    stream.close.side_effect = OSError("flush failed")
+    remote.close()
+    sock.close.assert_called_once()
