@@ -296,6 +296,12 @@ where
     })();
     // (an error here is the one the checks before `op` returned, with `b` as it came in)
     let (before_edges, before_local, before_state) = before?;
+    // The checks may have made a missing UV trim on `b` and raised an edge's tolerance; the
+    // edit keeps what they made, so a raise past the caps refuses it, as it did when they ran
+    // before the edit. (`b` stays as the checks left it, as then.)
+    if !tol_snap.verify_no_growth(b)? {
+        return Ok(false);
+    }
     let backup = b.snapshot()?;
     b.restore(edited);
 
@@ -330,6 +336,12 @@ where
             b.restore(backup);
             return Ok(false);
         }
+    }
+    // The checks above may have made the edit's missing UV trims, raising an edge's
+    // tolerance after the gate before them.
+    if !tol_snap.verify_no_growth(b)? {
+        b.restore(backup);
+        return Ok(false);
     }
     Ok(true)
 }
