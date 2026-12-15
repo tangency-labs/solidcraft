@@ -754,6 +754,21 @@ fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput
     })
 }
 
+/// Whether `at` picks a face of `body`, where the body is modelled or where it is shown from the
+/// active component. A mesh body has no faces to check.
+fn on_a_face(s: &Session, body: &str, at: cad_values::Vec3) -> bool {
+    let state = s.model.state();
+    let Some(mb) = state.body(body).filter(|b| !b.body.is_mesh()) else { return true };
+    let reach = solidcraft_doc::appearance::pick_tolerance(mb);
+    if mb.body.face_at(at, reach).is_some() {
+        return true;
+    }
+    let Some(shown) = s.body_frames().iter().find(|(name, ..)| name == body).map(|f| f.2) else { return false };
+    let active = if s.active_component == 0 { solidcraft_doc::IDENTITY } else { s.active_component_frame() };
+    solidcraft_doc::mat_inverse(&shown)
+        .is_some_and(|back| mb.body.face_at(solidcraft_doc::apply_point(&solidcraft_doc::mat_mul(&back, &active), at), reach).is_some())
+}
+
 /// A list of points under `key`, or an error naming the form.
 fn point_list(p: &Value, key: &str, cmd: &str) -> Result<Vec<cad_values::Vec3>> {
     match p.get(key) {
@@ -1101,6 +1116,11 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(vec3(v).ok_or_else(|| bad(cmd, "`face` must be [x, y, z] on a face"))?),
         None => None,
     };
+    if let Some(at) = face
+        && !on_a_face(s, &body, at) && at.x.is_nan()
+    {
+        return Err(bad(cmd, format!("no face of `{body}` at {at}")));
+    }
     // A free strip's far-curve handles, per chain edge: a list of points, or null for the default.
     let far = match p.get("far").filter(|v| !v.is_null()) {
         None => Vec::new(),
@@ -5656,6 +5676,26 @@ mod tests {
 
     /// A rectangle patch in a plane (`plane`: a sketch plane name), corners (u0, v0) and (u1, v1)
     /// in its coordinates.
+    /// Ruled Surface's `face` picks a face, as the picks of Offset and Untrim do: a point on none is
+    /// refused, not taken as the nearest face, however far.
+    #[test]
+    fn ruled_refuses_a_face_point_on_no_face() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+        sheet(&mut s, "YZ", "B", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true}));
+        let before = s.doc.features.len();
+        let at = |face: Value| json!({"body": "A", "edges": [[0, 5, 0]], "distance": 2, "face": face});
+        for face in [json!([50, 50, 50]), json!([5, 5, 3])] {
+            let said = s.execute("surface.ruled", &at(face.clone())).map(|v| v.to_string()).unwrap_or_else(|e| e.to_string());
+            assert!(said.contains("no face of `A` at"), "{face}: {said}");
+        }
+        assert_eq!(s.doc.features.len(), before);
+        // A point on a face, and one just off it as a pick on the display is.
+        run(&mut s, "surface.ruled", at(json!([5, 5, 0.01])));
+        run(&mut s, "surface.ruled", at(json!([0, 5, 5])));
+    }
+
     fn sheet(s: &mut Session, plane: &str, name: &str, p0: [f64; 2], p1: [f64; 2]) {
         let sk = format!("{name} sketch");
         run(s, "sketch.create", json!({"plane": plane, "name": sk}));
