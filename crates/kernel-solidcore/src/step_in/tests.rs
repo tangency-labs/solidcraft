@@ -1722,6 +1722,42 @@ fn round_trip_spheres_with_faces_cut_or_joined_into_them() {
     round_trip(&joined);
 }
 
+/// A ball joined to a block with its centre on one of the block's edges keeps the part of it that
+/// stands out through a STEP round trip (#31934): three quarters of the ball, or five eighths on
+/// the lower edge of a 45 degree chamfer. One or both poles of its sphere lie on the block's faces
+/// there, so the ball's face is bounded through a pole, and it came back as the other part of the
+/// sphere, the one inside the block: a dent, the volume short by the whole ball.
+#[test]
+fn round_trip_balls_joined_on_an_edge_of_a_block() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+    let chamfered = crate::chamfer(&block, &[Vec3::new(10.0, 0.0, 20.0)], 3.0).unwrap();
+    let narrow = crate::chamfer(&block, &[Vec3::new(10.0, 0.0, 20.0)], 2.0).unwrap();
+    let [half, one, more] = [0.5, 1.0, 1.5].map(|wall| crate::shell(&chamfered, &[], wall).unwrap());
+    let ball = 4.0 / 3.0 * std::f64::consts::PI * 8.0;
+    for (body, centre, volume) in [
+        (&block, Vec3::new(10.0, 0.0, 0.0), 8000.0 + 0.75 * ball),
+        (&block, Vec3::new(10.0, 0.0, 20.0), 8000.0 + 0.75 * ball),
+        (&block, Vec3::new(0.0, 0.0, 10.0), 8000.0 + 0.75 * ball),
+        (&block, Vec3::new(20.0, 20.0, 10.0), 8000.0 + 0.75 * ball),
+        (&chamfered, Vec3::new(10.0, 0.0, 17.0), 7910.0 + 0.625 * ball),
+        (&narrow, Vec3::new(10.0, 0.0, 18.0), 7960.0 + 0.625 * ball),
+        // hollowed first: the ball reaches through the wall into the cavity
+        (&half, Vec3::new(10.0, 0.0, 17.0), 1148.385),
+        (&one, Vec3::new(10.0, 0.0, 17.0), 2153.989),
+        (&more, Vec3::new(10.0, 0.0, 17.0), 3056.545),
+    ] {
+        let joined = boolean(body, &sphere(centre, 2.0).unwrap(), BoolOp::Union).unwrap().unwrap();
+        // The reader says where it gave the ball's face its seam, so [`round_trip`], which takes no
+        // notes, is not for it.
+        let imp = step_import(&step_export(&[&joined], "test").unwrap()).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "at {centre:?}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "at {centre:?}: {:?}", imp.warnings);
+        let (read, made) = (measure(&imp.bodies[0].body).unwrap(), measure(&joined).unwrap());
+        assert!(rel(read.volume, volume) < 1e-6, "at {centre:?}: {}, {volume} expected", read.volume);
+        assert!(rel(read.area, made.area) < 1e-6, "at {centre:?}: {}, {} expected", read.area, made.area);
+    }
+}
+
 /// Robustness seed 17: a thin three-quarter tube shelled with its bottom open reads back whole
 /// (an export once wrote a 270° wall on a quarter of its surface, and the part read back about
 /// 7% short with no warning).
@@ -2819,6 +2855,54 @@ fn tessellated_assembly(item: &str) -> String {
 }
 
 const TETRAHEDRON: &str = "TRIANGULATED_SURFACE_SET('',#771,4,(),(),((1,3,2),(1,2,4),(2,3,4),(3,1,4)))";
+
+/// An AP242 assembly placing `meshes` copies of a tessellated tetrahedron, then `solids` copies
+/// of a B-rep cube, each copy its own NEXT_ASSEMBLY_USAGE_OCCURRENCE on a 20 mm grid.
+fn many_placement_assembly(meshes: usize, solids: usize) -> String {
+    let mut t =
+        HEAD.replace("AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }", "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }");
+    t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += &product(50, "Block");
+    t += &product(70, "Assembly");
+    t += &product(750, "Tetrahedron");
+    t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    t += "#65=AXIS2_PLACEMENT_3D('',#66,$,$);\n#66=CARTESIAN_POINT('',(0.,0.,0.));\n";
+    t += "#760=TESSELLATED_SHAPE_REPRESENTATION('',(#770,#765),#20);\n#761=SHAPE_DEFINITION_REPRESENTATION(#754,#760);\n";
+    t += "#765=AXIS2_PLACEMENT_3D('',#766,$,$);\n#766=CARTESIAN_POINT('',(0.,0.,0.));\n";
+    t += &format!("#771=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.)));\n#770={TETRAHEDRON};\n");
+    let mut targets = Vec::new();
+    for k in 0..meshes + solids {
+        let n = 10_000 + k * 10;
+        let (part, rep, origin) = if k < meshes { (750, 760, 765) } else { (50, 60, 65) };
+        let (x, y) = ((k % 100) * 20, (k / 100) * 20);
+        t += &format!("#{}=CARTESIAN_POINT('',({x}.,{y}.,0.));\n#{}=AXIS2_PLACEMENT_3D('',#{},$,$);\n", n + 5, n + 6, n + 5);
+        targets.push(format!("#{}", n + 6));
+        t += &format!("#{n}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{k}','P:{k}','',#70,#{part},$);\n");
+        t += &format!("#{}=PRODUCT_DEFINITION_SHAPE('','',#{n});\n", n + 1);
+        t += &format!("#{}=ITEM_DEFINED_TRANSFORMATION('','',#{origin},#{});\n", n + 2, n + 6);
+        t += &format!("#{}=(REPRESENTATION_RELATIONSHIP('','',#{rep},#80)", n + 3);
+        t += &format!("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{})SHAPE_REPRESENTATION_RELATIONSHIP());\n", n + 2);
+        t += &format!("#{}=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{},#{});\n", n + 4, n + 3, n + 1);
+    }
+    t += &format!("#80=SHAPE_REPRESENTATION('',({}),#20);\n#88=SHAPE_DEFINITION_REPRESENTATION(#74,#80);\n", targets.join(","));
+    t += TAIL;
+    t
+}
+
+/// #32276: a design places up to 100,000 parts, and an import reads as many. It once stopped at
+/// 10,000 bodies, every placed copy counting and a mesh as much as a solid, so this file of 8,000
+/// placed meshes and then 4,000 placed solids came in with only the first 2,000 of its solids.
+#[test]
+fn an_assembly_of_twelve_thousand_placed_meshes_and_solids_keeps_every_body() {
+    let imp = step_import(&many_placement_assembly(8_000, 4_000)).unwrap();
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 12_000);
+    assert_eq!(imp.bodies.iter().filter(|b| b.body.is_mesh()).count(), 8_000);
+    assert_eq!(imp.bodies.iter().filter(|b| !b.body.is_mesh()).count(), 4_000);
+    assert_eq!(imp.tree[0].children.len(), 12_000);
+}
 
 #[test]
 fn ap242_tessellated_part_keeps_assembly_placement() {
@@ -4443,9 +4527,16 @@ fn knot_multiplicities_are_checked_before_they_are_expanded() {
         solidcore_step::read::Reader::new(&ex, Default::default()).curve(3).map(|_| ())
     };
     // These diagnostics come from the checks before expansion; wall-clock time depends on CI load.
-    let error = read(&curve(1_000_000, 64)).unwrap_err();
+    // Test change (#32001): 1,000,000 entries on 2 points of degree 1 are longer than
+    // 2 + 1 + 1 = 4, so both reads stop before any multiplicity is converted.
+    for mult in [64, 2] {
+        let error = read(&curve(1_000_000, mult)).unwrap_err();
+        assert!(error.contains("too many knots for the control points"), "{error}");
+    }
+    // Lists short enough to reach the multiplicity and sum checks (2 + 2 + 2 is 6, not 4).
+    let error = read(&curve(2, 64)).unwrap_err();
     assert!(error.contains("bad knot multiplicity"), "{error}");
-    let error = read(&curve(1_000_000, 2)).unwrap_err();
+    let error = read(&curve(3, 2)).unwrap_err();
     assert!(error.contains("knot multiplicities do not match"), "{error}");
     // A degree-1 curve with two control points needs exactly four knot values.
     assert!(read(&curve(2, 2)).is_ok());
@@ -5292,6 +5383,29 @@ fn a_cylinder_whose_rim_lies_a_little_off_its_wall_keeps_its_wall() {
     // Between the cylinder's volume and that of one as wide as the upper rim.
     let (low, high) = (std::f64::consts::PI * 10.0 * 10.0 * 5.0, std::f64::consts::PI * 10.0002 * 10.0002 * 5.0);
     assert!(m.volume > low * (1.0 - 1e-6) && m.volume < high * (1.0 + 1e-6), "volume {} outside {low}..{high}", m.volume);
+}
+
+/// `bar_stepped_end_sloped` (tests/step-regressions): a round bar of radius 10 and top at z = 20
+/// whose lower end is two flat cuts meeting along a diameter, one 0.05 mm above the other, each
+/// sloping away from the diameter by 0.05 mm per mm. The wall's lower rim is two half ellipses,
+/// each one rational cubic piece going exactly half way round the axis, and the two short
+/// straight edges of the step. One piece's end angle read a rounding short of half a turn, so it
+/// was not halved: its arc was widened by the tolerance over its hull's distance from the axis,
+/// a rounding, to the whole turn, and the wall, left no angle for its seam, was left out ("a band
+/// whose other loops leave its seam no angle, and no ruling that crosses each of them once"), the
+/// part coming in open. It reads whole, with its closed-form volume.
+#[test]
+fn a_bar_whose_stepped_end_has_sloped_half_turn_spline_rims_keeps_its_wall() {
+    let text = include_str!("../../../../tests/step-regressions/bar_stepped_end_sloped.step");
+    let imp = step_import(text).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported") || w.contains("as surfaces")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!(m.faces, 5);
+    // The bar down to z = 0, less the half disc of the step, plus the two wedges under the slopes.
+    let (r, step, slope) = (10.0_f64, 0.05, 0.05);
+    let volume = std::f64::consts::PI * r * r * (20.0 - step / 2.0) + 4.0 * slope * r * r * r / 3.0;
+    assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
 }
 
 /// `cylinder_rim_two_edges_at_spline_seam` (tests/step-regressions): a cylinder of radius 10
