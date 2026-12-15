@@ -576,14 +576,17 @@ mod imp {
         Ok(super::OpenCorners { sheet, holes })
     }
 
-    /// The body's vertex nearest each point, within the pick tolerance: the ends of its edges.
+    /// The body's vertex nearest each point, within the pick tolerance, at its own position in
+    /// the B-rep ([`Body::vertex_point`], which asks the kernel holding a held body). A mesh's
+    /// edge ends are these same points where the body meshes; read here, a body whose mesh fails
+    /// or leaves an edge out still has every corner, and none is meshed to find them.
     pub(super) fn corner_vertices(body: &Body, picks: impl Iterator<Item = Vec3>) -> Result<Vec<[f64; 3]>> {
-        let mesh = body.mesh(&crate::MeshTolerance::chord((body.size() * 2e-3).max(1e-3)))?;
-        let ends: Vec<Vec3> = mesh.edges.iter().flat_map(|l| l.first().into_iter().chain(l.last())).copied().collect();
+        let vertices: Vec<Vec3> = (0..body.vertex_count()).filter_map(|v| body.vertex_point(v)).collect();
         let reach = pick_tolerance(body);
         picks
             .map(|p| {
-                ends.iter()
+                vertices
+                    .iter()
                     .map(|v| (v.dist(p), *v))
                     .filter(|(d, _)| *d <= reach)
                     .min_by(|a, b| a.0.total_cmp(&b.0))
