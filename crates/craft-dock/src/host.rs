@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::commands::{self, Catalogue, CommandSpec, Origin};
+use crate::commands::{self, Catalogue, CommandSpec, Origin, Taken};
 use crate::envelope::{Class, Envelope, Failure, Progress};
 use crate::protocol::{
     ALL, AdapterId, AnyGuestNote, AnyGuestRequest, COMMANDS, Camera, Clipboard, DESIGN, DESKTOP_PRESENTATION, DOCUMENT, DesignChange, DesignOpen,
@@ -171,8 +171,7 @@ enum Asked {
     List,
 }
 
-/// How long a guest has to exit after `session.close` before it is killed.
-pub const CLOSE_GRACE: Duration = Duration::from_secs(5);
+pub use crate::session::CLOSE_GRACE;
 
 pub struct Host {
     /// The guest process; taken by the reaper when the host goes.
@@ -233,8 +232,9 @@ pub struct Host {
     focus_sent: bool,
     /// The modifiers held, as the host's input last said.
     modifiers: egui::Modifiers,
-    /// The commands the host lets the guest run (feature `commands`).
-    catalogue: Catalogue,
+    /// The host's side of feature `commands`: the commands it lets the guest run, and the guest's
+    /// runs of them still open.
+    commands: commands::Side,
 }
 
 impl Host {
@@ -298,7 +298,7 @@ impl Host {
             focused: HashSet::new(),
             focus_sent: false,
             modifiers: egui::Modifiers::NONE,
-            catalogue: Catalogue::default(),
+            commands: commands::Side::default(),
         })
     }
 
@@ -340,8 +340,10 @@ impl Host {
             Inbound::Note(AnyGuestNote::Commands(commands::Note::Changed(changed)), _) => {
                 events.push(HostEvent::CommandsChanged { revision: changed.revision });
             }
-            // Only a run of the host's commands is answered later; the rest are answered at once.
-            Inbound::Cancel(req) => events.push(HostEvent::RunCancelled(req)),
+            // The feature that holds the request says what a cancel of it stops; the host answers
+            // the guest's other requests at once.
+            Inbound::Cancel(req) if self.commands.runs(req) => events.push(HostEvent::RunCancelled(req)),
+            Inbound::Cancel(req) => log::debug!("the guest cancelled request {req}, already answered"),
             Inbound::Progress(progress) => events.push(HostEvent::Progress(progress)),
             Inbound::Close { req } => {
                 if let Err(e) = self.peer.answer(req, Err(Failure::unknown_method(session::CLOSE))) {
@@ -408,17 +410,9 @@ impl Host {
 
     /// The guest lists the host's commands, or runs one.
     fn guest_command(&mut self, events: &mut Vec<HostEvent>, req: u64, request: commands::Request) {
-        let answer = match request {
-            commands::Request::List(Empty {}) => {
-                serde_json::to_value(&self.catalogue).map_err(|e| Failure::new(Class::Defect, crate::envelope::BAD_PARAMS, e.to_string()))
-            }
-            commands::Request::Run(run) => match self.catalogue.check(&run.name) {
-                Ok(()) => {
-                    events.push(HostEvent::RunRequested { req, name: run.name, params: run.params, origin: run.origin });
-                    return;
-                }
-                Err(failure) => Err(failure),
-            },
+        let answer = match self.commands.take(req, request) {
+            Taken::Answer(answer) => answer,
+            Taken::Run { name, params, origin } => return events.push(HostEvent::RunRequested { req, name, params, origin }),
         };
         if let Err(e) = self.peer.answer(req, answer) {
             let ended = self.peer.end(&format!("the guest stopped listening ({e})"));
@@ -774,11 +768,11 @@ impl Host {
     /// the request's id, which its [`HostEvent::Ran`] answer carries; past `timeout` it fails with
     /// `Timeout` and the guest is told to stop. Refused when the guest is not connected or the
     /// session did not agree [`COMMANDS`].
-    pub fn run(&mut self, command: &str, params: Value, timeout: Option<Duration>) -> Result<u64> {
+    pub fn run(&mut self, command: &str, params: Value, origin: Option<Origin>, timeout: Option<Duration>) -> Result<u64> {
         if self.is_connected() && !self.speaks(COMMANDS) {
             return Err(Error("this version of the guest cannot run commands from the host".into()));
         }
-        let run = commands::Run { name: command.to_owned(), params, origin: None };
+        let run = commands::Run { name: command.to_owned(), params, origin };
         self.peer.request(Asked::Run, &commands::Request::Run(run), timeout)
     }
 
@@ -797,23 +791,25 @@ impl Host {
         self.peer.cancel(req)
     }
 
+    /// [`Host::cancel`], giving the guest `grace` to stop: past it the request is answered as
+    /// cancelled, and the guest's late answer goes to nobody.
+    pub fn cancel_within(&mut self, req: u64, grace: Duration) -> Result<bool> {
+        self.peer.cancel_within(req, grace)
+    }
+
     /// The commands the host lets the guest run, as they are now: the guest is told when they
     /// change (`commands.changed`). Cheap to call every frame.
     pub fn set_catalogue(&mut self, commands: Vec<CommandSpec>) {
-        if let Some(revision) = self.catalogue.publish(commands) {
-            self.note_quietly_commands(commands::Note::Changed(commands::Changed { revision }));
+        if let Some(changed) = self.commands.publish(commands) {
+            self.note_quietly_commands(changed);
         }
     }
 
     /// Answer the guest's run `req` ([`HostEvent::RunRequested`]) with the command's reply or its
     /// failure. Returns whether it was still open (a cancelled run answered already is not).
     pub fn answer_run(&mut self, req: u64, result: std::result::Result<Value, Failure>) -> Result<bool> {
+        self.commands.answered(req);
         self.peer.answer(req, result)
-    }
-
-    /// Say how far the guest's run `req` is (`core.progress`), in the command's own unit.
-    pub fn progress(&mut self, req: u64, done: f64, total: Option<f64>, message: Option<String>) -> Result<bool> {
-        self.peer.progress(&Progress { req, done, total, message })
     }
 
     fn note_quietly_commands(&mut self, note: commands::Note) {

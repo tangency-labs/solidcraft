@@ -8,7 +8,9 @@ use serde_json::Value;
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::TypedContract;
-use crate::schema::dock::{DockCloseParams, DockCommandsParams, DockOpenParams, DockReply, DockRunParams, MAX_COMMAND, MAX_TOOL_SET_ID, MAX_TOOL_SETS};
+use crate::schema::dock::{
+    DockCloseParams, DockCommandsParams, DockOpenParams, DockReply, DockRunParams, MAX_COMMAND, MAX_TOOL_SET_ID, MAX_TOOL_SETS,
+};
 use crate::schema::output_schema_for;
 use crate::{Result, Session};
 

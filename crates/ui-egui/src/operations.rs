@@ -128,6 +128,9 @@ enum Cancel {
     AgentQueued(u64),
     /// The summary row standing for the waiting requests past [`MAX_WAITING_SHOWN`].
     AgentMore,
+    /// A control request another program does ([`solidcraft_control::Delegations`]), by its key:
+    /// the program is asked to stop.
+    Delegated(u64),
 }
 
 impl Row {
@@ -352,6 +355,23 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             ..Row::new("agent".into(), label)
         });
     }
+    // A control request another program does, with how far it says it is.
+    for open in app.delegated.iter() {
+        let progress = open.progress();
+        let percent = progress.as_ref().and_then(|p| {
+            let total = p.total.filter(|total| *total > 0.0)?;
+            Some(((p.done / total).clamp(0.0, 1.0) * 100.0).round() as usize)
+        });
+        rows.push(Row {
+            steps: percent.map(|percent| (percent, 100)),
+            percent: percent.is_some(),
+            text: progress.and_then(|p| p.message),
+            cancelling: open.stopping(),
+            cancel: Some(Cancel::Delegated(open.key())),
+            agent: true,
+            ..Row::new(format!("delegated:{}", open.key()), open.what().to_owned())
+        });
+    }
     // Each design change waiting behind it is an operation of its own, named by its place in the
     // queue (1 runs next).
     for (place, (serial, name)) in app.agent_held().into_iter().enumerate() {
@@ -553,6 +573,12 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         Cancel::AgentQueued(serial) => app.cancel_held(serial),
         // Taken above: it is no row of `current`.
         Cancel::AgentMore => return Ok(()),
+        // The program stops at its next check and answers; its row goes once it has.
+        Cancel::Delegated(key) => {
+            if !app.delegated.stop(key) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
     }
     record(&mut app.operations, &row.key, row.label.clone(), Outcome::Cancelled);
     app.set_status(tr!("operations.cancelled", name = &row.label), false);

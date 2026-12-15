@@ -150,6 +150,22 @@ pub(crate) fn command(app: &mut SolveApp, command: &str, v: Value) -> Result<Val
     }
 }
 
+/// Take a control request for the app inside (`app.dock.run`, `app.dock.commands`), with its
+/// checked `params`: it is answered when the app answers, on a later frame, so the window goes on
+/// meanwhile ([`solidcraft_control::Delegations`]): its cancel reaches the app as `core.cancel`,
+/// and the app's progress shows in `control.pending` and the operations.
+pub(crate) fn start_control(app: &mut SolveApp, id: &'static str, params: Value, req: &crate::control::ControlRequest) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        desktop::start_control(app, id, params, req)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (app, params, req);
+        Err(format!("{id}: another app opens inside SolidCraft only in the desktop app"))
+    }
+}
+
 /// Every frame, shown or not: keep the window's context (the other app's messages wake it from
 /// their own thread), and take in what a hidden app sent (it may have stopped).
 pub(crate) fn frame(app: &mut SolveApp, ctx: &egui::Context) {
@@ -209,6 +225,17 @@ mod desktop {
         said: Vec<(String, bool)>,
     }
 
+    /// A control request for the app inside, answered when the app answers.
+    struct Asking {
+        /// Its key in the window's delegated requests.
+        key: u64,
+        /// The host's request to the app.
+        req: u64,
+        command: &'static str,
+        /// The engine's reply to the request, which the app's answer completes.
+        echo: Value,
+    }
+
     pub(super) struct Hosted {
         which: DockApp,
         known: Known,
@@ -233,6 +260,8 @@ mod desktop {
         copied: Option<String>,
         /// The app's runs of SolidCraft's commands, waiting for this frame (feature `commands`).
         guest_runs: Vec<(u64, String, Value)>,
+        /// The control channel's requests for the app, waiting for its answers.
+        asking: Vec<Asking>,
         /// Whether each command offered to the app can run, as last told to it.
         offered_enabled: Option<Vec<craft_dock::commands::Enabled>>,
         /// A design changed while the app's workspace is hidden, and since when it has held still:
@@ -298,21 +327,10 @@ mod desktop {
                 close(app);
                 Ok(v)
             }
-            "app.dock.run" => {
-                let name = v.get("command").and_then(Value::as_str).unwrap_or_default().to_owned();
-                let params = v.get("params").cloned().unwrap_or(Value::Null);
-                let result = ask_inside(app, "app.dock.run", |host| host.run(&name, params, Some(RUN_WAIT)))?;
-                if let Some(reply) = v.as_object_mut() {
-                    reply.insert("result".into(), result);
-                }
-                Ok(v)
-            }
-            "app.dock.commands" => {
-                let commands = ask_inside(app, "app.dock.commands", |host| host.list_commands(Some(LIST_WAIT)))?;
-                if let Some(reply) = v.as_object_mut() {
-                    reply.insert("commands".into(), commands.get("commands").cloned().unwrap_or(Value::Null));
-                }
-                Ok(v)
+            // Answered when the app answers, so the window does not wait for it
+            // (`start_control`): only a control request carries them.
+            "app.dock.run" | "app.dock.commands" => {
+                Err(format!("{command}: the app inside answers it later; send it as a control request (engine.execute)"))
             }
             other => Err(format!("{other}: not a docking command")),
         }
@@ -359,6 +377,7 @@ mod desktop {
             look_key: None,
             copied: None,
             guest_runs: Vec::new(),
+            asking: Vec::new(),
             offered_enabled: None,
             design_pending: None,
         });
@@ -372,6 +391,7 @@ mod desktop {
         let state = &mut app.dock_workspace.desktop;
         state.shown = false;
         if let Some(mut hosted) = state.hosted.take() {
+            unanswered(&mut app.delegated, &mut hosted, "was closed");
             if let Some(render_state) = &state.render_state {
                 hosted.panel.reset(render_state);
                 hosted.ribbon.reset(render_state);
@@ -384,37 +404,84 @@ mod desktop {
     /// How long `app.dock.run` waits for the inside app's reply; past it the app is told to stop.
     const RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
-    /// Run `command` inside the app open in this window and wait for its reply (feature `commands`).
-    /// The window waits, as it does for its own commands, granting the app the frames it asks for;
-    /// the app answers in a pass of its own, drawn or not. A long job answers at once when started
-    /// with `params.wait` false.
-    fn ask_inside(app: &mut SolveApp, cmd: &str, ask: impl FnOnce(&mut Host) -> craft_dock::Result<u64>) -> Result<Value, String> {
+    pub(super) fn start_control(app: &mut SolveApp, id: &'static str, params: Value, req: &crate::control::ControlRequest) -> Result<(), String> {
+        // What the engine checks and echoes, which the app's answer completes.
+        let echo = app.session.execute(id, &params).map_err(|e| e.to_string())?;
         let Some(hosted) = &mut app.dock_workspace.desktop.hosted else {
-            return Err(format!("{cmd}: no app is open inside SolidCraft (app.dock.open first)"));
+            return Err(format!("{id}: no app is open inside SolidCraft (app.dock.open first)"));
         };
         let label = hosted.known.label;
-        let req = ask(&mut hosted.host).map_err(|e| format!("{cmd}: {label}: {e}"))?;
-        let mut said = Vec::new();
-        let result = loop {
-            // The app answers in a pass of its own: while it is shown it waits for the frame it asked
-            // for, and this window draws none while it waits here, so grant it.
-            hosted.host.begin_frame();
-            // Its answer, its timeout's failure, or the failure of the session ending.
-            if let Some(result) = take_events_until(hosted, &mut said, Some(req)) {
-                break result;
+        // Every control request is an agent's or a script's; SolidCraft counts them as an agent's.
+        let asked = match id {
+            "app.dock.run" => {
+                let name = echo.get("command").and_then(Value::as_str).unwrap_or_default().to_owned();
+                let params = echo.get("params").cloned().unwrap_or(Value::Null);
+                hosted.host.run(&name, params, Some(craft_dock::commands::Origin::Agent), Some(RUN_WAIT))
             }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            _ => hosted.host.list_commands(Some(LIST_WAIT)),
         };
-        tell(app, said);
-        result.map_err(|e| format!("{cmd}: {e}"))
+        let asked = asked.map_err(|e| format!("{id}: {label}: {e}"))?;
+        let what = format!("{label}: {}", echo.get("command").and_then(Value::as_str).unwrap_or(id));
+        let ctx = app.dock_workspace.desktop.ctx.clone();
+        let key = app.delegated.hand(req, what, move || {
+            if let Some(ctx) = &ctx {
+                ctx.request_repaint();
+            }
+        });
+        if let Some(hosted) = &mut app.dock_workspace.desktop.hosted {
+            hosted.asking.push(Asking { key, req: asked, command: id, echo });
+        }
+        Ok(())
+    }
+
+    /// Answer each control request still waiting for the app: it will not answer, as it `why`.
+    fn unanswered(delegated: &mut solidcraft_control::Delegations, hosted: &mut Hosted, why: &str) {
+        for asking in hosted.asking.drain(..) {
+            delegated.answer(asking.key, json!({"ok": false, "error": format!("{}: {} {why}", asking.command, hosted.known.label)}));
+        }
+    }
+
+    /// Tell the app to stop each request the control channel or the operations panel cancelled;
+    /// one it does not stop within [`craft_dock::session::CANCEL_GRACE`] is answered as cancelled.
+    fn cancel_stopped(delegated: &solidcraft_control::Delegations, hosted: &mut Hosted, ctx: &egui::Context) {
+        for asking in hosted.asking.iter().filter(|asking| delegated.take_stop(asking.key)) {
+            match hosted.host.cancel_within(asking.req, craft_dock::session::CANCEL_GRACE) {
+                // The frame after the grace settles it, should nothing else wake the window.
+                Ok(_) => ctx.request_repaint_after(craft_dock::session::CANCEL_GRACE),
+                Err(e) => log::warn!("dock: {}'s {} was not cancelled: {e}", hosted.known.label, asking.command),
+            }
+        }
+    }
+
+    /// Answer the control request waiting for request `req`'s answer, if one is: the engine's
+    /// reply, completed with what the app answered.
+    fn answer_asking(
+        delegated: &mut solidcraft_control::Delegations,
+        hosted: &mut Hosted,
+        req: u64,
+        answer: Result<(&str, Value), craft_dock::envelope::Failure>,
+    ) -> bool {
+        let Some(index) = hosted.asking.iter().position(|asking| asking.req == req) else { return false };
+        let Asking { key, command, mut echo, .. } = hosted.asking.remove(index);
+        let response = match answer {
+            Ok((field, value)) => {
+                if let Some(fields) = echo.as_object_mut() {
+                    fields.insert(field.into(), value);
+                }
+                json!({"ok": true, "result": echo})
+            }
+            Err(failure) => json!({"ok": false, "error": format!("{command}: {}: {failure}", hosted.known.label), "failure": failure}),
+        };
+        delegated.answer(key, response)
     }
 
     /// How long `app.dock.commands` waits for the inside app's catalogue.
     const LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// The commands SolidCraft lets the app inside run (feature `commands`): those that only read,
-    /// and those that change only what the user sees (selection and view commands that make no undo
-    /// step). Their fixed parts are made once; whether each can run now follows the session.
+    /// and those that change only what the user sees of the design (`shows_only`: the camera, the
+    /// selection); never one that switches the design shown. Their fixed parts are made once;
+    /// whether each can run now follows the session.
     fn offered() -> &'static [(&'static solidcraft_engine::CommandSpec, craft_dock::commands::CommandSpec)] {
         static OFFERED: std::sync::OnceLock<Vec<(&'static solidcraft_engine::CommandSpec, craft_dock::commands::CommandSpec)>> =
             std::sync::OnceLock::new();
@@ -424,8 +491,7 @@ mod desktop {
                 .into_iter()
                 .filter_map(|spec| {
                     let reads = spec.effect == craft_plugin::Effect::Read;
-                    let shows = (spec.id.starts_with("select.") || spec.id.starts_with("view.")) && !spec.undoable;
-                    (reads || shows).then(|| {
+                    ((reads || spec.shows_only) && !crate::control::switches_design_id(spec.id)).then(|| {
                         let offered = CommandSpec {
                             name: spec.id.to_owned(),
                             title: spec.label.to_owned(),
@@ -476,7 +542,11 @@ mod desktop {
         let Some(hosted) = &mut app.dock_workspace.desktop.hosted else { return };
         let runs = std::mem::take(&mut hosted.guest_runs);
         for (req, name, params) in runs {
-            let result = app.run(&name, params).map_err(craft_dock::commands::failed);
+            // The session may have moved on since the catalogue said the command can run.
+            let allowed = solidcraft_engine::find_command(&name)
+                .ok_or_else(|| craft_dock::commands::unknown(&name))
+                .and_then(|spec| spec.allowed(&app.session).map_err(|reason| craft_dock::commands::disabled(&name, &reason)));
+            let result = allowed.and_then(|()| app.run(&name, params).map_err(craft_dock::commands::failed));
             let Some(hosted) = &mut app.dock_workspace.desktop.hosted else { return };
             if let Err(e) = hosted.host.answer_run(req, result) {
                 log::warn!("dock: the answer to {}'s run of {name} was not sent: {e}", hosted.known.label);
@@ -517,6 +587,9 @@ mod desktop {
         share_view(app);
         offer_commands(app);
         run_for_guest(app);
+        if let Some(hosted) = &mut app.dock_workspace.desktop.hosted {
+            cancel_stopped(&app.delegated, hosted, ctx);
+        }
         share_look(app);
         if !shown {
             share_design(app, false);
@@ -526,7 +599,7 @@ mod desktop {
         if !state.shown
             && let Some(hosted) = &mut state.hosted
         {
-            let said = take_events(hosted);
+            let said = take_events(&mut app.delegated, hosted);
             tell(app, said);
         }
     }
@@ -664,24 +737,17 @@ mod desktop {
         }
     }
 
-    fn take_events(hosted: &mut Hosted) -> Said {
+    fn take_events(delegated: &mut solidcraft_control::Delegations, hosted: &mut Hosted) -> Said {
         let mut said = Vec::new();
-        let _ = take_events_until(hosted, &mut said, None);
+        let events = hosted.host.poll();
+        handle_events(delegated, hosted, &mut said, events);
         said
     }
 
-    /// Take in everything the app sent, adding what it says for the status line to `said`; the
-    /// reply to command request `awaited`, once it came, is returned.
-    fn take_events_until(hosted: &mut Hosted, said: &mut Said, awaited: Option<u64>) -> Option<Result<Value, String>> {
-        let events = hosted.host.poll();
-        handle_events(hosted, said, events, awaited)
-    }
-
     /// Handle what the app sent ([`Host::poll`]'s events), adding what it says for the status line
-    /// to `said`; the reply to command request `awaited`, when among them, is returned.
-    fn handle_events(hosted: &mut Hosted, said: &mut Said, events: Vec<HostEvent>, awaited: Option<u64>) -> Option<Result<Value, String>> {
+    /// to `said`, and answering the control requests its answers complete.
+    fn handle_events(delegated: &mut solidcraft_control::Delegations, hosted: &mut Hosted, said: &mut Said, events: Vec<HostEvent>) {
         let label = hosted.known.label;
-        let mut answer = None;
         for event in events {
             match event {
                 HostEvent::Connected { app, tool_sets } => {
@@ -695,6 +761,9 @@ mod desktop {
                 }
                 HostEvent::Exited(reason) => {
                     log::warn!("dock: {} stopped: {reason}", hosted.known.label);
+                    // Its runs of SolidCraft's commands are not run for nobody.
+                    hosted.guest_runs.clear();
+                    unanswered(delegated, hosted, "stopped");
                     hosted.stopped = Some(reason);
                 }
                 HostEvent::Warning(message) => log::warn!("dock: {message}"),
@@ -714,16 +783,23 @@ mod desktop {
                     said.push((tr!("ui.dock_design_refused", app = label, reason = &failure.to_string()).to_string(), true));
                 }
                 HostEvent::Design { result: Ok(()), .. } => log::info!("dock: {label} opened the design"),
-                HostEvent::Ran { req, result } if Some(req) == awaited => {
-                    answer = Some(result.map_err(|failure| failure.to_string()));
+                HostEvent::Ran { req, result } => {
+                    if !answer_asking(delegated, hosted, req, result.map(|value| ("result", value))) {
+                        log::warn!("dock: {label} answered command request {req}, which nobody waits for");
+                    }
                 }
-                HostEvent::Ran { req, .. } => log::warn!("dock: {label} answered command request {req}, which nobody waits for"),
                 HostEvent::Copied(text) => hosted.copied = Some(text),
-                // The app's unsaved work and progress are not shown yet: its own panel shows both.
-                HostEvent::Catalogue { req, result } if Some(req) == awaited => {
-                    answer = Some(result.map(|catalogue| json!(catalogue)).map_err(|failure| failure.to_string()));
+                HostEvent::Catalogue { req, result } => {
+                    if !answer_asking(delegated, hosted, req, result.map(|catalogue| ("commands", json!(catalogue.commands)))) {
+                        log::warn!("dock: {label} sent its catalogue for request {req}, which nobody waits for");
+                    }
                 }
-                HostEvent::Catalogue { req, .. } => log::warn!("dock: {label} sent its catalogue for request {req}, which nobody waits for"),
+                HostEvent::Progress(progress) => {
+                    if let Some(asking) = hosted.asking.iter().find(|asking| asking.req == progress.req) {
+                        let craft_dock::envelope::Progress { done, total, message, .. } = progress;
+                        delegated.report(asking.key, solidcraft_control::Progress { done, total, message });
+                    }
+                }
                 HostEvent::RunRequested { req, name, params, origin } => {
                     log::info!("dock: {label} runs {name} ({origin:?})");
                     hosted.guest_runs.push((req, name, params));
@@ -737,14 +813,10 @@ mod desktop {
                         }
                     }
                 }
-                HostEvent::Frame
-                | HostEvent::ToolSetsChanged(_)
-                | HostEvent::Modified(_)
-                | HostEvent::Progress(_)
-                | HostEvent::CommandsChanged { .. } => {}
+                // The app's unsaved work is not shown yet: its own panel shows it.
+                HostEvent::Frame | HostEvent::ToolSetsChanged(_) | HostEvent::Modified(_) | HostEvent::CommandsChanged { .. } => {}
             }
         }
-        answer
     }
 
     pub(super) fn ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) {
@@ -873,7 +945,7 @@ mod desktop {
         if let Some(serial) = moved {
             let events = hosted.host.wait_for_frame(craft_dock::protocol::Surface::Part(Role::Layer3d), serial, LOCKSTEP_WAIT);
             let mut said = Vec::new();
-            let _ = handle_events(hosted, &mut said, events, None);
+            handle_events(&mut app.delegated, hosted, &mut said, events);
             tell_later(&mut app.dock_workspace.desktop, said);
         }
         let state = &mut app.dock_workspace.desktop;
@@ -892,7 +964,7 @@ mod desktop {
         let state = &mut app.dock_workspace.desktop;
         let (Some(hosted), Some(render_state)) = (&mut state.hosted, &state.render_state) else { return };
         hosted.host.set_clear(clear);
-        let said = take_events(hosted);
+        let said = take_events(&mut app.delegated, hosted);
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt("dock-workspace").max_rect(rect));
         let ui = &mut child;
         let Some(reason) = hosted.stopped.clone() else {
@@ -941,6 +1013,22 @@ mod desktop {
             && let Err(error) = app.run(command, params)
         {
             app.set_status(error, true);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        /// The app inside is offered SolidCraft's reading commands and those that change only what
+        /// the user sees, never one that switches the design shown or changes a window or setting.
+        #[test]
+        fn the_docked_app_is_offered_no_command_that_switches_the_design_or_a_setting() {
+            let offered: Vec<&str> = super::offered().iter().map(|(spec, _)| spec.id).collect();
+            for kept in ["view.front", "view.fit", "select.all", "select.clear"] {
+                assert!(offered.contains(&kept), "{kept} is offered");
+            }
+            for left in ["view.next_tab", "view.previous_tab", "view.layout", "view.toolbar_reset_all", "document.close"] {
+                assert!(!offered.contains(&left), "{left} is not offered");
+            }
         }
     }
 }

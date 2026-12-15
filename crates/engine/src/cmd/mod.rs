@@ -565,6 +565,10 @@ pub struct CommandSpec {
     pub selection: Option<FromSelection>,
     /// The part of the design it works on: the model unless it says otherwise.
     pub part: Part,
+    /// It changes only what the user sees of the open design (the camera, the selection): nothing
+    /// saved, no setting, no other tab. What an app docked in SolidCraft may run besides the
+    /// commands that only read (`crate::cmd::dock`).
+    pub shows_only: bool,
 }
 
 impl CommandSpec {
@@ -589,6 +593,7 @@ impl CommandSpec {
             output: None,
             selection: None,
             part: Part::Model,
+            shows_only: false,
         }
     }
     /// This registered operation starts a new edit and commits any open sketch first.
@@ -659,6 +664,11 @@ impl CommandSpec {
     }
     pub const fn enabled(mut self, e: Enabled) -> Self {
         self.enabled = e;
+        self
+    }
+    /// Reviewed to change only what the user sees of the open design: the camera or the selection.
+    pub const fn shows_only(mut self) -> Self {
+        self.shows_only = true;
         self
     }
     /// Explicitly reviewed to leave the design and authoring state unchanged.

@@ -409,6 +409,11 @@ const LOADS_A_FILE: [&str; 5] = ["doc.open", "file.insert_step", "file.insert_me
 const SWITCHES_DESIGN: [&str; 6] =
     ["component.edit_in_place", "component.finish_edit", "view.next_tab", "view.previous_tab", "document.activate", "document.close"];
 
+/// Whether command `id` switches the design shown ([`SWITCHES_DESIGN`]).
+pub(crate) fn switches_design_id(id: &str) -> bool {
+    SWITCHES_DESIGN.contains(&id)
+}
+
 /// Commands that open a design in a tab of its own, and show it, when `new_tab` is true.
 const OPENS_A_TAB: [&str; 2] = ["file.new", "doc.open"];
 
@@ -1056,6 +1061,30 @@ pub(crate) fn host_save(app: &mut SolveApp, req: &ControlRequest) -> bool {
         let level = request_param_check(&req.method, &req.params)?;
         let execute: params::Execute = params::parse(&req.params)?;
         vfs::scoped(scope, || crate::save_job::start_host(app, id, execute.params(), Some(req.reply.clone()), level))
+    };
+    if let Err(e) = start(app)
+        && let Outcome::Done(reply) = err(e)
+    {
+        let _ = req.reply.send(reply);
+    }
+    true
+}
+
+/// A request for the app docked in this window (`app.dock.run`, `app.dock.commands`): answered
+/// when the app answers, on a later frame, so the window goes on meanwhile
+/// ([`crate::dock_workspace::start_control`]). Returns whether `req` was one; a refused one is
+/// answered here.
+pub(crate) fn dock_inside(app: &mut SolveApp, req: &ControlRequest) -> bool {
+    if !matches!(req.method.as_str(), "engine.execute" | "command") {
+        return false;
+    }
+    let Some(id) = command(&req.params).and_then(solidcraft_engine::find_command).map(|spec| spec.id) else { return false };
+    if !matches!(id, "app.dock.run" | "app.dock.commands") {
+        return false;
+    }
+    let start = |app: &mut SolveApp| {
+        let execute: params::Execute = params::parse(&req.params)?;
+        crate::dock_workspace::start_control(app, id, execute.params(), req)
     };
     if let Err(e) = start(app)
         && let Outcome::Done(reply) = err(e)
