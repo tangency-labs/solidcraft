@@ -235,7 +235,8 @@ pub(crate) fn options_items(app: &crate::SolveApp) -> Vec<crate::ui_kit::Item> {
     use crate::context_menu::{act, cmd};
     use crate::ui_kit::Item;
     use serde_json::json;
-    let mut items = Vec::new();
+    // The Simulation workspace's own: FieldCraft in a window of its own, or back.
+    let mut items = crate::dock_workspace::options_items(app);
     if let Ok(view) = crate::panel_runtime::layout_preferences_view(app) {
         let current = json!(view.entries.iter().find(|entry| entry.selected).map(|entry| &entry.name));
         let layouts: Vec<Item> = view

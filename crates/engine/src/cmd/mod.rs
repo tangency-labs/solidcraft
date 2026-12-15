@@ -588,9 +588,21 @@ pub struct CommandSpec {
     /// It changes the design tab shown (another tab, an edit in place): a batch's later steps, or
     /// its rollback, would land in another design.
     pub switches_design: bool,
-    /// Another program answers it, on a later frame (an app docked in the window): only a control
-    /// request of its own runs it, never a batch step or the window's own run of a command.
-    pub delegated: bool,
+    /// Whether another program answers it, on a later frame (an app docked in the window).
+    pub delegated: Delegated,
+}
+
+/// Whether another program answers a command, on a later frame (an app docked in the window).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delegated {
+    /// The app answers it.
+    No,
+    /// A control request of it waits for the other program's answer; the window's own run of it
+    /// does not (its outcome comes later, as an event).
+    Waits,
+    /// Only the other program's answer is its result: only a control request of its own runs it,
+    /// never a batch step or the window's own run of a command.
+    Only,
 }
 
 impl CommandSpec {
@@ -617,7 +629,7 @@ impl CommandSpec {
             part: Part::Model,
             shows_only: false,
             switches_design: false,
-            delegated: false,
+            delegated: Delegated::No,
         }
     }
     /// This registered operation starts a new edit and commits any open sketch first.
@@ -695,9 +707,9 @@ impl CommandSpec {
         self.shows_only = true;
         self
     }
-    /// Another program answers it.
-    pub const fn delegated(mut self) -> Self {
-        self.delegated = true;
+    /// Another program answers it ([`Delegated`]).
+    pub const fn delegated(mut self, delegated: Delegated) -> Self {
+        self.delegated = delegated;
         self
     }
     /// It changes the design tab shown.

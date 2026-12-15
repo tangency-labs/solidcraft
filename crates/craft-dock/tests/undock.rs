@@ -1,0 +1,133 @@
+//! Feature `undock` with two real processes: the guest moves into a window of its own and back.
+//!
+//! A window's event loop must be made on the main thread (winit), which libtest's tests never run
+//! on, so this binary has its own harness: started by the host as its guest
+//! (`craft_dock::is_docked`), it runs the guest on its main thread; started normally, it runs the
+//! host's side of each test the command line selects, as libtest would.
+
+mod common;
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use craft_dock::envelope::Failure;
+use craft_dock::{Host, HostEvent};
+
+use common::*;
+
+/// A test: its name, its body, and whether it runs only when asked for (`--ignored`).
+type Test = (&'static str, fn(), bool);
+
+const TESTS: &[Test] = &[
+    // Opens a window: run with --ignored under a desktop or Xvfb.
+    ("undock_and_dock_keep_the_guests_state", undock_and_dock_keep_the_guests_state, true),
+    ("an_undocked_guest_closes_with_its_host", an_undocked_guest_closes_with_its_host, true),
+    // Where a display is a variable of the environment.
+    ("undock_is_refused_without_a_display", undock_is_refused_without_a_display, !cfg!(all(unix, not(target_vendor = "apple")))),
+];
+
+/// The part of libtest's command line that cargo and nextest use: `--list` (with `--format terse`),
+/// a name filter (`--exact` for the whole name), `--ignored` and `--include-ignored`.
+fn main() {
+    if craft_dock::is_docked() {
+        return run_app_guest();
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |name: &str| args.iter().any(|arg| arg == name);
+    // The values of `--format`, `--test-threads` and the like are not filters.
+    let valued = ["--format", "--test-threads", "--skip", "--color", "-Z"];
+    let filter =
+        args.iter().enumerate().find(|(at, arg)| !arg.starts_with('-') && !(*at > 0 && valued.contains(&args[at - 1].as_str()))).map(|(_, arg)| arg);
+    let wanted = |test: &&Test| {
+        let (name, _, ignored) = **test;
+        let named = filter.is_none_or(|filter| if flag("--exact") { name == filter.as_str() } else { name.contains(filter.as_str()) });
+        named && (flag("--include-ignored") || ignored == flag("--ignored"))
+    };
+    if flag("--list") {
+        for (name, _, _) in TESTS.iter().filter(wanted) {
+            println!("{name}: test");
+        }
+        return;
+    }
+    let mut failed = 0;
+    for (name, test, _) in TESTS.iter().filter(wanted) {
+        let passed = catch_unwind(AssertUnwindSafe(test)).is_ok();
+        println!("test {name} ... {}", if passed { "ok" } else { "FAILED" });
+        failed += usize::from(!passed);
+    }
+    if failed > 0 {
+        std::process::exit(101);
+    }
+}
+
+/// A click into the panel, pressed and released in two passes as egui needs.
+fn click(host: &mut Host) {
+    let at = egui::pos2(30.0, 30.0);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    host.send_input(vec![egui::Event::PointerMoved(at), button(true)], true);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    host.send_input(vec![button(false)], true);
+}
+
+/// The guest's answer to the host's `undock.out` (`docked: false`) or `undock.in` request `req`.
+fn until_moved(host: &mut Host, req: u64, docked: bool) -> Result<(), Failure> {
+    until("the guest's answer to its move", || {
+        pump(host).into_iter().find_map(|event| match event {
+            HostEvent::Undocked { req: answered, result } if !docked && answered == req => Some(result),
+            HostEvent::Docked { req: answered, result } if docked && answered == req => Some(result),
+            HostEvent::Exited(reason) => panic!("guest exited: {reason}"),
+            _ => None,
+        })
+    })
+}
+
+/// The guest moves into a window of its own and back, the same process with the same state: a
+/// click taken before is still drawn after, and a tool set chosen while it was out shows in its
+/// first frame back.
+fn undock_and_dock_keep_the_guests_state() {
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "undock_and_dock_keep_the_guests_state", config(SIZE.0, SIZE.1, Vec::new()));
+    until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the first frame");
+    click(&mut host);
+    until_frame(&gpu, &mut host, SIZE, bgra(CLICKED), "the frame after the click");
+
+    let out = host.undock(None).expect("undock.out");
+    assert!(host.is_undocked());
+    until_moved(&mut host, out, false).expect("the guest's window shows");
+    host.set_tool_sets(vec!["base".into(), "blue".into()]);
+    let back = host.dock().expect("undock.in");
+    assert!(!host.is_undocked());
+    until_moved(&mut host, back, true).expect("the guest is back in the panel");
+    until_frame(&gpu, &mut host, SIZE, bgra(BLUE_SET), "the tool set chosen while the guest was out");
+    host.set_tool_sets(vec!["base".into()]);
+    until_frame(&gpu, &mut host, SIZE, bgra(CLICKED), "the click taken before the round trip");
+    close(&mut host);
+}
+
+/// A guest that cannot open a window (no display to open it on) refuses `undock.out` with
+/// `undock.refused` and stays in the host's panel, drawing.
+fn undock_is_refused_without_a_display() {
+    let Some(gpu) = host_gpu() else { return };
+    let mut command = guest_command("undock_is_refused_without_a_display");
+    command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+    let mut host = Host::spawn(command, &gpu.device, &gpu.queue, &gpu.adapter, config(SIZE.0, SIZE.1, Vec::new()), || {}).expect("spawn guest");
+    until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the first frame");
+    let out = host.undock(None).expect("undock.out");
+    let failure = until_moved(&mut host, out, false).expect_err("no window without a display");
+    assert_eq!(failure.code, craft_dock::protocol::codes::UNDOCK_REFUSED);
+    assert!(!host.is_undocked());
+    host.set_tool_sets(vec!["blue".into()]);
+    until_frame(&gpu, &mut host, SIZE, bgra(BLUE_SET), "a frame in the panel after the refusal");
+    close(&mut host);
+}
+
+/// A guest in its own window ends with its session: the host's `session.close` closes it, window
+/// and all.
+fn an_undocked_guest_closes_with_its_host() {
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "an_undocked_guest_closes_with_its_host", config(SIZE.0, SIZE.1, Vec::new()));
+    until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the first frame");
+    let out = host.undock(None).expect("undock.out");
+    until_moved(&mut host, out, false).expect("the guest's window shows");
+    close(&mut host);
+    assert!(!host.is_undocked(), "a guest that has gone is nowhere");
+}

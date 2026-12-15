@@ -24,6 +24,7 @@ use crate::session::{self, AppInfo, Empty, Features, Hello, Inbound, Peer, Welco
 use crate::surface::{self, ImportSource, SharedTexture};
 use crate::transport::desktop::{self, Fd, Sender};
 use crate::transport::{MessageReceiver, Received};
+use crate::undock;
 use crate::{Error, Result};
 
 /// What the host tells a guest in its answer to `session.hello`, and after.
@@ -104,6 +105,27 @@ pub enum HostEvent {
     },
     /// The guest no longer wants the answer to run `req`: stop it, and answer it once.
     RunCancelled(u64),
+    /// The user asks, from inside the guest, for it to be `docked` in the host or to have a window
+    /// of its own (feature `undock`): the host answers with [`Host::dock`] or [`Host::undock`], or
+    /// does nothing.
+    UndockWanted {
+        docked: bool,
+    },
+    /// The user closed the guest's own window: it goes back into the host, which calls
+    /// [`Host::dock`].
+    UndockClosed,
+    /// The guest's answer to [`Host::undock`] request `req`: `Ok` once its window shows. On a
+    /// failure the guest stays docked.
+    Undocked {
+        req: u64,
+        result: std::result::Result<(), Failure>,
+    },
+    /// The guest's answer to [`Host::dock`] request `req`: `Ok` once its first frame for the host's
+    /// surfaces is ready.
+    Docked {
+        req: u64,
+        result: std::result::Result<(), Failure>,
+    },
 }
 
 /// The frame currently on show.
@@ -169,7 +191,31 @@ enum Asked {
     Look,
     Close,
     List,
+    UndockOut,
+    UndockIn,
 }
+
+/// What the host does not send while the guest is in a window of its own: everything about the
+/// surfaces it does not show (their size, visibility, placement, camera, input and frames).
+fn about_surfaces(note: &HostNote) -> bool {
+    matches!(
+        note,
+        HostNote::Resize(_)
+            | HostNote::Shown(_)
+            | HostNote::FrameNext(_)
+            | HostNote::Pointer(_)
+            | HostNote::Key(_)
+            | HostNote::Text(_)
+            | HostNote::Focus(_)
+            | HostNote::Paste(_)
+            | HostNote::PartPlaced(_)
+            | HostNote::Camera(_)
+    )
+}
+
+/// How long a move between the panel and the guest's own window may take before it fails: opening
+/// a window and drawing its first frame takes a fraction of it.
+const MOVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub use crate::session::CLOSE_GRACE;
 
@@ -235,6 +281,10 @@ pub struct Host {
     /// The host's side of feature `commands`: the commands it lets the guest run, and the guest's
     /// runs of them still open.
     commands: commands::Side,
+    /// The guest is in a window of its own (feature `undock`), from `undock.out` until `undock.in`.
+    undocked: bool,
+    /// The last `undock.out` or `undock.in` sent: only its answer can change where the guest is.
+    last_move: Option<u64>,
 }
 
 impl Host {
@@ -299,6 +349,8 @@ impl Host {
             focus_sent: false,
             modifiers: egui::Modifiers::NONE,
             commands: commands::Side::default(),
+            undocked: false,
+            last_move: None,
         })
     }
 
@@ -307,6 +359,13 @@ impl Host {
         let mut events = Vec::new();
         self.send_releases(&mut events);
         for expired in self.peer.expire(Instant::now()) {
+            // A move out that took too long is undone: the guest is taken back, whatever it did.
+            if matches!(expired.kind, Asked::UndockOut)
+                && self.last_move == Some(expired.req)
+                && let Err(e) = self.dock()
+            {
+                log::info!("the guest was not taken back after its move timed out: {e}");
+            }
             events.extend(failed(expired.req, expired.kind, expired.failure));
         }
         while self.exited.is_none() {
@@ -328,6 +387,10 @@ impl Host {
                 if cancelled && kind == Asked::Design && outcome.as_ref().is_err_and(|failure| failure.class == Class::Cancelled) {
                     return;
                 }
+                // A guest that could not open its window stays in the host's surfaces.
+                if matches!(kind, Asked::UndockOut) && outcome.is_err() && self.last_move == Some(req) {
+                    self.dock_state();
+                }
                 match answered(req, kind, outcome) {
                     Ok(event) => events.extend(event),
                     Err(e) => {
@@ -337,6 +400,10 @@ impl Host {
                 }
             }
             Inbound::Note(AnyGuestNote::Base(note), fds) => self.take_note(events, note, fds),
+            Inbound::Note(AnyGuestNote::Undock(undock::GuestNote::Wanted(undock::Wanted { docked })), _) => {
+                events.push(HostEvent::UndockWanted { docked });
+            }
+            Inbound::Note(AnyGuestNote::Undock(undock::GuestNote::Closed(Empty {})), _) => events.push(HostEvent::UndockClosed),
             Inbound::Note(AnyGuestNote::Commands(commands::Note::Changed(changed)), _) => {
                 events.push(HostEvent::CommandsChanged { revision: changed.revision });
             }
@@ -355,6 +422,7 @@ impl Host {
                     events.extend(failed(req, kind, session::ended(&reason)));
                 }
                 self.exited = Some(reason.clone());
+                self.undocked = false;
                 events.push(HostEvent::Exited(reason));
             }
         }
@@ -523,6 +591,9 @@ impl Host {
 
     /// Send `note` when its feature was agreed; a failed send ends the session.
     fn note(&mut self, events: &mut Vec<HostEvent>, note: HostNote) {
+        if self.undocked && about_surfaces(&note) {
+            return;
+        }
         if let Err(e) = self.peer.note(&note, Vec::new()) {
             let ended = self.peer.end(&format!("the guest stopped listening ({e})"));
             self.take(events, ended);
@@ -532,6 +603,9 @@ impl Host {
     /// [`Host::note`] without anywhere to report a failure; the next `poll` reports the closed
     /// channel.
     fn note_quietly(&mut self, note: HostNote) {
+        if self.undocked && about_surfaces(&note) {
+            return;
+        }
         if let Err(e) = self.peer.note(&note, Vec::new()) {
             log::info!("{} was not sent: {e}", session::Message::name(&note));
         }
@@ -731,7 +805,7 @@ impl Host {
     /// now. A guest whose panel is hidden draws only its placed parts, or nothing, in that pass, so
     /// it keeps up with what the host sends it (a design, a view) without drawing its panel.
     pub fn begin_frame(&mut self) {
-        if self.frame_requested && self.peer.is_running() {
+        if self.frame_requested && self.peer.is_running() && !self.undocked {
             self.frame_requested = false;
             let time_ms = u32::try_from(self.started.elapsed().as_millis()).unwrap_or(u32::MAX);
             self.note_quietly(HostNote::FrameNext(FrameNext { time_ms }));
@@ -920,6 +994,53 @@ impl Host {
         }
     }
 
+    /// Move the guest into a top-level window of its own (feature `undock`), at `rect` in screen
+    /// points (`[x, y, width, height]`, where its panel was) or where the window system puts it.
+    /// From now until [`Host::dock`] the host shows none of the guest's surfaces and sends nothing
+    /// for them: the caller stops showing the panel and its parts. Returns the request's id, which
+    /// its [`HostEvent::Undocked`] answer carries. Refused when the session did not agree
+    /// [`undock::UNDOCK`].
+    pub fn undock(&mut self, rect: Option<[f32; 4]>) -> Result<u64> {
+        let req = self.peer.request(Asked::UndockOut, &undock::HostRequest::Out(undock::Out { rect }), Some(MOVE_TIMEOUT))?;
+        self.undocked = true;
+        self.last_move = Some(req);
+        Ok(req)
+    }
+
+    /// Take the guest back into the host's surfaces (feature `undock`), which the caller shows
+    /// again. Returns the request's id, which its [`HostEvent::Docked`] answer carries.
+    pub fn dock(&mut self) -> Result<u64> {
+        let req = self.peer.request(Asked::UndockIn, &undock::HostRequest::In(Empty {}), Some(MOVE_TIMEOUT))?;
+        self.last_move = Some(req);
+        self.dock_state();
+        Ok(req)
+    }
+
+    /// The guest is in the host's surfaces again: tell it how they are now, which it was not told
+    /// while it was out.
+    fn dock_state(&mut self) {
+        self.undocked = false;
+        self.send_resize();
+        self.note_quietly(HostNote::Shown(Shown { shown: self.shown }));
+        let popups = self.speaks(POPUPS);
+        let placed: Vec<HostNote> = self.parts.iter().map(|placed| placed.note(popups)).collect();
+        for note in placed {
+            self.note_quietly(note);
+        }
+        if let Some(camera) = self.camera {
+            self.note_quietly(HostNote::Camera(camera));
+        }
+        // The guest leaves its window without the keyboard; the host's next input gives it back.
+        self.focused.clear();
+        self.focus_sent = false;
+    }
+
+    /// Whether the guest is in a window of its own: from [`Host::undock`] until [`Host::dock`], or
+    /// until the guest refused to move.
+    pub fn is_undocked(&self) -> bool {
+        self.undocked
+    }
+
     /// Ask the guest to close (`session.close`). It answers and exits, which `poll` reports as
     /// `Exited`.
     pub fn close(&mut self) {
@@ -954,6 +1075,8 @@ fn answered(req: u64, kind: Asked, outcome: std::result::Result<Value, Failure>)
             }
             None
         }
+        Asked::UndockOut => Some(HostEvent::Undocked { req, result: read::<Empty>(kind, outcome)?.map(|_| ()) }),
+        Asked::UndockIn => Some(HostEvent::Docked { req, result: read::<Empty>(kind, outcome)?.map(|_| ()) }),
     })
 }
 

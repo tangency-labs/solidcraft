@@ -14,6 +14,10 @@ log = { workspace = true }
 pollster = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The guest's own window while undocked (src/window.rs; both already in the tree through eframe),
+# on any of the window systems the host may run on, with the clipboard a window run alone has.
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "x11"] }
+egui-winit = { version = "0.37", default-features = false, features = ["clipboard", "links", "wayland", "x11"] }
 # The backends whose textures can be shared between processes: Metal on macOS, Vulkan on Linux and
 # the BSDs, Direct3D 12 on Windows (src/surface/). Each backend's hal API is used directly.
 wgpu = { workspace = true, features = ["metal", "vulkan", "dx12"] }
@@ -47,6 +51,11 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # The stand-in apps (examples/mock-cad.rs, examples/mock-cae.rs) open real windows.
 [dev-dependencies]
 eframe = { workspace = true, features = ["wgpu", "x11", "wayland"] }
+
+# Its guest runs on the main thread, as a window's event loop needs: a harness of its own.
+[[test]]
+name = "undock"
+harness = false
 
 # The workspace lints, except unsafe_code: denied, not forbidden, so that the modules that share
 # GPU memory between processes can allow it (src/channel.rs's Unix half, src/surface/metal.rs,
