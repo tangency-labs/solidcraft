@@ -852,6 +852,12 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let req_offset = offset.unwrap_or(0);
     let st = s.model.state();
     let (vals, perr) = s.doc.param_values();
+    // A parameter's own unit is that of the first parameter of its name, as
+    // `param_display_value` finds it, looked up without a search of the list per row.
+    let mut units: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for p in &s.doc.params {
+        units.entry(p.name.as_str()).or_insert(p.unit.as_str());
+    }
     let params: Vec<DocumentParam> = s
         .doc
         .params
@@ -861,7 +867,10 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             expression: p.expr.clone(),
             unit: p.unit.clone(),
             value: vals.get(&p.name).map(|v| expr::round_reported(expr::reported_value(*v))),
-            display_value: s.doc.param_display_value(&vals, &p.name).map(expr::round_reported),
+            display_value: vals.get(&p.name).map(|v| {
+                let unit = units.get(p.name.as_str()).copied().unwrap_or(p.unit.as_str());
+                expr::round_reported(expr::value_in_unit(*v, unit))
+            }),
             model: p.model,
             comment: p.comment.clone(),
             error: perr.get(&p.name).cloned(),
