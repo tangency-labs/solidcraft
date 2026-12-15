@@ -115,7 +115,7 @@ pub(crate) fn js_failure(call: &str, e: &wasm_bindgen::JsValue) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub use guest::{Guest, GuestEvent};
 #[cfg(not(target_arch = "wasm32"))]
-pub use host::{Host, HostConfig, HostEvent};
+pub use host::{DesignId, Host, HostConfig, HostEvent};
 pub use protocol::ToolSet;
 pub use session::AppInfo;
 #[cfg(not(target_arch = "wasm32"))]

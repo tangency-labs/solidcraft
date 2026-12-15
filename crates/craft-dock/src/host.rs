@@ -271,9 +271,9 @@ pub struct Host {
     started: Instant,
     /// Why the session ended, once it has.
     exited: Option<String>,
-    /// The design file last named to the guest (feature `design`), and the last `design.change`
+    /// The design last named to the guest (feature `design`), and the last `design.change`
     /// request, which a newer one cancels.
-    design: Option<String>,
+    design: Option<DesignId>,
     design_change: Option<u64>,
     /// The camera last sent (feature `layer3d`), and its serial.
     camera: Option<Camera>,
@@ -917,27 +917,24 @@ impl Host {
         }
     }
 
-    /// Name the host's design file as the guest's geometry (feature `design`): `design.open` the
-    /// first time or for another file, `design.change` after, for the same file changed; a newer
-    /// `design.change` cancels the one the guest is still taking. `bodies`: the bodies the user
-    /// works on (empty: all). Returns the request's id, which its [`HostEvent::Design`] answer
-    /// carries. Refused when the guest is not connected or the session did not agree [`DESIGN`].
-    pub fn set_design(&mut self, path: &str, name: &str, bodies: Vec<String>) -> Result<u64> {
+    /// Name design `design`, in file `path`, as the guest's geometry (feature `design`):
+    /// `design.open` the first time or for another design, `design.change` after, for the same
+    /// design changed, in whatever file it is now; a newer `design.change` cancels the one the guest
+    /// is still taking. `bodies`: the bodies the user works on (empty: all). Returns the request's
+    /// id, which its [`HostEvent::Design`] answer carries. Refused when the guest is not connected
+    /// or the session did not agree [`DESIGN`].
+    pub fn set_design(&mut self, design: DesignId, path: &str, name: &str, bodies: Vec<String>) -> Result<u64> {
         if self.is_connected() && !self.speaks(DESIGN) {
             return Err(Error("this version of the guest cannot take the host's design".into()));
         }
-        let change = self.design.as_deref() == Some(path);
-        let request = if change {
-            HostRequest::DesignChange(DesignChange { path: path.to_owned(), bodies })
-        } else {
-            HostRequest::DesignOpen(DesignOpen { path: path.to_owned(), name: name.to_owned(), bodies })
-        };
+        let request = design_request(self.design, design, path, name, bodies);
+        let change = matches!(request, HostRequest::DesignChange(_));
         let req = self.peer.request(Asked::Design, &request, None)?;
         let older = std::mem::replace(&mut self.design_change, change.then_some(req));
         if let Some(older) = older.filter(|_| change) {
             self.peer.cancel(older)?;
         }
-        self.design = Some(path.to_owned());
+        self.design = Some(design);
         Ok(req)
     }
 
@@ -1144,5 +1141,43 @@ impl Drop for Host {
         if let Err(e) = std::thread::Builder::new().name("craft-dock reaper".into()).spawn(reap) {
             log::warn!("the guest could not be given time to close ({e})");
         }
+    }
+}
+
+/// The host's own identity of a design (feature `design`), opaque here: the same identity is the
+/// same design, whatever file holds it now (its own, or a copy of its unsaved changes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesignId(pub u64);
+
+/// What naming `design` in `path` asks of the guest after `last`: a change for the same design,
+/// in any file; an open for another.
+fn design_request(last: Option<DesignId>, design: DesignId, path: &str, name: &str, bodies: Vec<String>) -> HostRequest {
+    if last == Some(design) {
+        HostRequest::DesignChange(DesignChange { path: path.to_owned(), bodies })
+    } else {
+        HostRequest::DesignOpen(DesignOpen { path: path.to_owned(), name: name.to_owned(), bodies })
+    }
+}
+
+#[cfg(test)]
+mod design_tests {
+    use super::*;
+
+    /// A saved design edited (now its unsaved copy) and saved again stays one design: each is a
+    /// change with its file; another design is an open.
+    #[test]
+    fn the_same_design_in_another_file_is_a_change() {
+        let (saved, copy) = ("/work/part.solidcraft", "/cache/dock/design-7.solidcraft");
+        let part = DesignId(7);
+        assert!(matches!(design_request(None, part, saved, "part", Vec::new()), HostRequest::DesignOpen(DesignOpen { path, .. }) if path == saved));
+        let edited = design_request(Some(part), part, copy, "part", Vec::new());
+        assert!(matches!(edited, HostRequest::DesignChange(DesignChange { path, .. }) if path == copy), "an edit moved it to its copy");
+        let resaved = design_request(Some(part), part, saved, "part", Vec::new());
+        assert!(matches!(resaved, HostRequest::DesignChange(DesignChange { path, .. }) if path == saved), "a save moved it back");
+        let other = design_request(Some(part), DesignId(8), saved, "other", Vec::new());
+        assert!(
+            matches!(other, HostRequest::DesignOpen(DesignOpen { path, name, .. }) if path == saved && name == "other"),
+            "another design in the same file"
+        );
     }
 }

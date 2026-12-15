@@ -1177,9 +1177,10 @@ mod desktop {
             _ => write_design_copy(app, key.0),
         };
         let Some(hosted) = &mut app.dock_workspace.desktop.hosted else { return };
+        let design = craft_dock::DesignId(key.0);
         hosted.design = Some(key);
         let label = hosted.known.label;
-        match path.map_err(|e| e.to_string()).and_then(|path| hosted.host.set_design(&path, &name, Vec::new()).map_err(|e| e.to_string())) {
+        match path.map_err(|e| e.to_string()).and_then(|path| hosted.host.set_design(design, &path, &name, Vec::new()).map_err(|e| e.to_string())) {
             Ok(_) => {}
             Err(reason) => {
                 log::warn!("dock: the design was not given to {label}: {reason}");
