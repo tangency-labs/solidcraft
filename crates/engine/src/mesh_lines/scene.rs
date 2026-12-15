@@ -19,7 +19,6 @@ use super::projection::{Drawing, Line, Origin, Owner, Part, Path, View, bounds, 
 
 const MAX_LINES: usize = 1_000_000;
 const MAX_SEGMENTS: usize = 4_000_000;
-const MAX_SHARED_TRIANGLES: usize = 2_000_000;
 const VIEW_NODES_MIB: usize = 256;
 const MAX_VIEW_NODES: usize = VIEW_NODES_MIB * 1024 * 1024 / std::mem::size_of::<Aabb3>();
 const WORK: usize = 200_000_000;
@@ -92,16 +91,20 @@ struct Edge {
     start: usize,
     end: usize,
 }
+/// One side of a triangle while its edges are found: its welded ends (`key`, indices into the weld's
+/// points, lower point first), its own vertices in that order and its triangle. 20 bytes a side, so a
+/// mesh's sides take 60 bytes a triangle while they are sorted (#33179).
 struct Side {
-    key: [[i64; 3]; 2],
+    key: [u32; 2],
     vertices: [u32; 2],
-    triangle: usize,
+    triangle: u32,
 }
 struct Shared {
     mesh: Arc<Mesh>,
     tree: Bvh,
     edges: Vec<Edge>,
-    incident: Vec<usize>,
+    /// Each edge's triangles, `edges` holding the ranges.
+    incident: Vec<u32>,
 }
 impl Shared {
     /// The heap it holds: its mesh's buffers, its tree and its edges' triangles.
@@ -111,11 +114,12 @@ impl Shared {
             + self.tree.nodes.capacity() * size_of::<Node>()
             + self.tree.ids.capacity() * size_of::<usize>()
             + self.edges.capacity() * size_of::<Edge>()
-            + self.incident.capacity() * size_of::<usize>()
+            + self.incident.capacity() * size_of::<u32>()
     }
 
     fn new(mesh: &Arc<Mesh>, eps: f64, progress: &Stage) -> Result<Self, Refused> {
-        let welded = weld(&mesh.positions, eps, progress)?;
+        let Welded { cells, points: welded } = weld(&mesh.positions, eps, progress)?;
+        let cell = |k: u32| cells.get(k as usize).copied().unwrap_or([i64::MAX; 3]);
         let mut boxes = Vec::with_capacity(mesh.triangles.len());
         let mut sides = Vec::new();
         for (i, indices) in mesh.triangles.iter().enumerate() {
@@ -127,6 +131,7 @@ impl Shared {
                 return Err(Refused::Invalid("the model contains invalid coordinates"));
             }
             boxes.push(bounds(points));
+            let triangle = u32::try_from(i).map_err(|_| Refused::Invalid("too many export triangles"))?;
             for (a, b) in [(0, 1), (1, 2), (2, 0)] {
                 let (Some(ia), Some(ib)) = (indices.get(a), indices.get(b)) else {
                     return Err(Refused::Invalid("invalid export edge"));
@@ -137,12 +142,14 @@ impl Shared {
                 if ka == kb {
                     continue;
                 }
-                let (key, vertices) = if ka < kb { ([ka, kb], [*ia, *ib]) } else { ([kb, ka], [*ib, *ia]) };
-                sides.push(Side { key, vertices, triangle: i });
+                let (key, vertices) = if cell(ka) < cell(kb) { ([ka, kb], [*ia, *ib]) } else { ([kb, ka], [*ib, *ia]) };
+                sides.push(Side { key, vertices, triangle });
             }
         }
         let tree = Bvh::new(&boxes, false);
-        sides.sort_unstable_by(|a, b| a.key.cmp(&b.key).then_with(|| a.triangle.cmp(&b.triangle)));
+        // In the order of the ends' rounding cells, as when the sides held the cells themselves.
+        let order = |side: &Side| (cell(side.key[0]), cell(side.key[1]), side.triangle);
+        sides.sort_unstable_by(|a, b| if a.key == b.key { a.triangle.cmp(&b.triangle) } else { order(a).cmp(&order(b)) });
         let mut edges: Vec<Edge> = Vec::new();
         let mut incident = Vec::with_capacity(sides.len());
         let mut previous = None;
@@ -160,11 +167,18 @@ impl Shared {
     }
 }
 
-/// Each position's weld key. Positions within `eps` of one another are one point: a position takes
-/// the key of the first one near it, in its own rounding cell or a neighbouring one, so two copies
-/// of a vertex either side of a cell boundary still meet.
-fn weld(positions: &[Vec3], eps: f64, progress: &Stage) -> Result<Vec<[i64; 3]>, Refused> {
-    let mut first: HashMap<[i64; 3], Vec3> = HashMap::with_capacity(positions.len());
+/// A mesh's positions welded: the rounding cell of each welded point, and each position's point.
+struct Welded {
+    cells: Vec<[i64; 3]>,
+    points: Vec<u32>,
+}
+
+/// Each position's welded point. Positions within `eps` of one another are one point: a position
+/// takes the point of the first one near it, in its own rounding cell or a neighbouring one, so two
+/// copies of a vertex either side of a cell boundary still meet.
+fn weld(positions: &[Vec3], eps: f64, progress: &Stage) -> Result<Welded, Refused> {
+    let mut first: HashMap<[i64; 3], (Vec3, u32)> = HashMap::with_capacity(positions.len());
+    let mut cells = Vec::new();
     let mut keys = Vec::with_capacity(positions.len());
     for (i, p) in positions.iter().enumerate() {
         if i.is_multiple_of(1 << 16) {
@@ -177,15 +191,21 @@ fn weld(positions: &[Vec3], eps: f64, progress: &Stage) -> Result<Vec<[i64; 3]>,
         } else {
             cells.find_map(|(x, y, z)| {
                 let cell = [own[0].saturating_add(x), own[1].saturating_add(y), own[2].saturating_add(z)];
-                first.get(&cell).is_some_and(|q| q.dist(*p) <= eps).then_some(cell)
+                first.get(&cell).is_some_and(|(q, _)| q.dist(*p) <= eps).then_some(cell)
             })
         };
-        keys.push(near.unwrap_or_else(|| {
-            first.insert(own, *p);
-            own
-        }));
+        let point = match near.and_then(|cell| first.get(&cell)) {
+            Some((_, point)) => *point,
+            None => {
+                let point = u32::try_from(cells.len()).map_err(|_| Refused::Invalid("too many export positions"))?;
+                first.insert(own, (*p, point));
+                cells.push(own);
+                point
+            }
+        };
+        keys.push(point);
     }
-    Ok(keys)
+    Ok(Welded { cells, points: keys })
 }
 
 /// A placed triangle in the view.
@@ -322,10 +342,11 @@ impl Projected {
             let mut other = false;
             // The face of a triangle that faces the view names the silhouette (the first one's).
             let mut named = None;
-            for id in shared.incident.get(edge.start..edge.end).ok_or("invalid export adjacency")? {
-                if facing.get(*id).copied().ok_or("invalid export adjacency")? == Facing::Front {
+            for &id in shared.incident.get(edge.start..edge.end).ok_or("invalid export adjacency")? {
+                let id = id as usize;
+                if facing.get(id).copied().ok_or("invalid export adjacency")? == Facing::Front {
                     front = true;
-                    named = named.or(Some(*id));
+                    named = named.or(Some(id));
                 } else {
                     other = true;
                 }
@@ -334,7 +355,7 @@ impl Projected {
             // edge-on one. Edges inside a surface seen edge-on are not silhouettes; each one
             // projects onto the outline its boundary edges already draw (#16814). A side between two faces whose edges are all drawn lies on one of them: the line is that
             // edge's, drawn from its own curve.
-            let face = |t: &usize| shared.mesh.tri_face.get(*t).copied();
+            let face = |t: &u32| shared.mesh.tri_face.get(*t as usize).copied();
             let on_drawn_edge = match shared.incident.get(edge.start..edge.end) {
                 Some([s, t]) => face(s).zip(face(t)).is_some_and(|(f, g)| f != g && placed.joins.binary_search(&[f.min(g), f.max(g)]).is_ok()),
                 _ => false,
@@ -342,7 +363,7 @@ impl Projected {
             if ((front && other) || edge.end - edge.start == 1) && !on_drawn_edge {
                 let a = shared.mesh.positions.get(edge.vertices[0] as usize).ok_or("invalid silhouette")?;
                 let b = shared.mesh.positions.get(edge.vertices[1] as usize).ok_or("invalid silhouette")?;
-                let triangle = named.or_else(|| shared.incident.get(edge.start).copied());
+                let triangle = named.or_else(|| shared.incident.get(edge.start).map(|t| *t as usize));
                 let face = triangle.and_then(|t| shared.mesh.tri_face.get(t)).copied().unwrap_or(0);
                 let origin = Origin::Silhouette(face);
                 if placed.silhouette_clips.is_empty() {
@@ -606,12 +627,9 @@ pub(crate) fn index_kept(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex) -
         return Err(Refused::Invalid("the model contains invalid coordinates"));
     }
     let eps = scale * 1e-8;
-    // Indexed input can have many triangles but very few positions. Bound adjacency/sort
-    // scratch space as well as the retained mesh bytes before starting parallel builders.
-    let unique_triangles = scene.meshes.iter().try_fold(0usize, |n, m| n.checked_add(m.triangle_count()));
-    if unique_triangles.is_none_or(|n| n > MAX_SHARED_TRIANGLES) {
-        return Err(Refused::MeshTriangles(MAX_SHARED_TRIANGLES));
-    }
+    // No count of triangles refuses a view (#33179): what the index keeps grows with the meshes'
+    // own buffers, which the scene has already bounded, and the sides sorted while it is built take
+    // 60 bytes a triangle ([`Side`]).
     let progress = Stage::new("dxf_index", scene.meshes.len());
     let found: &KeptIndex = kept;
     let shared = parallel(&scene.meshes, |m| {
@@ -869,6 +887,47 @@ mod tests {
         assert!(paths.iter().any(|p| p.hidden));
         assert!(paths.iter().any(|p| !p.hidden));
         assert!(paths.iter().all(|p| !p.closed));
+    }
+
+    /// A view whose meshes hold more than the 2,000,000 triangles that once refused it draws
+    /// (#33179): a sheet of 1,000 x 1,000 squares (2,000,000 triangles) beside a box, seen from
+    /// above, gives the sheet's outline and the box's, nothing refused. While the index is built,
+    /// a triangle's three sides take 60 bytes.
+    #[test]
+    fn a_view_of_more_than_two_million_triangles_draws() {
+        const N: u32 = 1000;
+        let mut sheet = Mesh::default();
+        sheet.positions = (0..=N).flat_map(|y| (0..=N).map(move |x| Vec3::new(f64::from(x), f64::from(y), 0.))).collect();
+        let at = |x: u32, y: u32| y * (N + 1) + x;
+        sheet.triangles = (0..N).flat_map(|y| (0..N).flat_map(move |x| [[at(x, y), at(x + 1, y), at(x + 1, y + 1)], [at(x, y), at(x + 1, y + 1), at(x, y + 1)]])).collect();
+        let place = |mesh: usize, offset: Vec3| Placement {
+            mesh,
+            transform: solidcraft_doc::rigid(offset, Vec3::ZERO, Vec3::Z, 0.),
+            visibility: vec![true; 12],
+            edge_clips: Default::default(),
+            silhouette_clips: Vec::new(),
+            tangent: Vec::new(),
+            joins: Vec::new(),
+            reference: false,
+        };
+        let triangles = sheet.triangles.len() + 12;
+        assert!(triangles > 2_000_000);
+        let scene = Scene {
+            meshes: vec![Arc::new(sheet), Arc::new(box_mesh())],
+            placements: vec![place(0, Vec3::ZERO), place(1, Vec3::new(1100., 0., 0.))],
+            triangles,
+            bytes: 0,
+            sources: false,
+            reference_hides_model: true,
+        };
+        let drawing = drawing(&scene, &[], &View::orthographic(&cad_values::Plane::XY)).unwrap();
+        let length = |hidden: bool, x: std::ops::Range<f64>| -> f64 {
+            drawing.lines.iter().filter(|l| l.hidden == hidden && x.contains(&l.a.x) && x.contains(&l.b.x)).map(|l| l.a.dist(l.b)).sum()
+        };
+        // The sheet's outline, 4 x 1,000 mm, and the box's top, 2 x (8 + 6) mm, all seen.
+        assert!((length(false, -1.0..1001.0) - 4000.).abs() < 1e-6, "{}", length(false, -1.0..1001.0));
+        assert!((length(false, 1099.0..1109.0) - 28.).abs() < 1e-6, "{}", length(false, 1099.0..1109.0));
+        assert_eq!(std::mem::size_of::<Side>(), 20);
     }
 
     fn box_mesh() -> Mesh {

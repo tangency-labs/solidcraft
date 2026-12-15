@@ -53,8 +53,6 @@ pub(crate) enum Refused {
     Pieces { most: usize, hidden: usize },
     #[error("the mesh buffers exceed the {0} MiB limit")]
     MeshBuffers(usize),
-    #[error("the meshes contain more than {0} triangles before placement")]
-    MeshTriangles(usize),
     #[error("the projected mesh index exceeds the {0} MiB limit")]
     ViewNodes(usize),
     #[error("the shown sketches contain more than {0} sampled points")]

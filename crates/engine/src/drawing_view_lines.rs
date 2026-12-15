@@ -709,7 +709,6 @@ fn refused(e: Refused) -> String {
         Refused::Work
         | Refused::Pieces { .. }
         | Refused::MeshBuffers(_)
-        | Refused::MeshTriangles(_)
         | Refused::ViewNodes(_)
         | Refused::SketchPoints(_) => {
             format!("{e}: {SIMPLIFY_VIEW}")
@@ -729,7 +728,6 @@ mod tests {
         for (error, reason) in [
             (Refused::Work, "the lines take more work than the limit allows"),
             (Refused::MeshBuffers(512), "the mesh buffers exceed the 512 MiB limit"),
-            (Refused::MeshTriangles(2_000_000), "the meshes contain more than 2000000 triangles before placement"),
             (Refused::ViewNodes(256), "the projected mesh index exceeds the 256 MiB limit"),
         ] {
             assert_eq!(refused(error), format!("{reason}: show fewer parts in the view or use a simpler model"));
