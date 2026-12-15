@@ -5767,10 +5767,6 @@ impl Body {
             }
             self.require_brep(WHAT)?;
             other.require_brep(WHAT)?;
-            // Keep the existing conservative box rejection before preparing the B-reps.
-            if exact_boxes_separate(self, other, reach, scale) {
-                return Ok(false);
-            }
             self.meets_exact(other, reach)
         })
     }
@@ -5778,6 +5774,9 @@ impl Body {
     /// Ask solidcore about the two exact forms at the specified reach.
     pub(crate) fn meets_exact(&self, other: &Body, reach: f64) -> Result<bool> {
         const WHAT: &str = "contact test";
+        if reach.is_finite() && reach > 0.0 && exact_boxes_separate(self, other, reach) {
+            return Ok(false);
+        }
         let a = self.exact_form(WHAT)?;
         let b = other.exact_form(WHAT)?;
         crate::watch::under_stop(|| a.0.meets(&b.0, reach)).map_err(|e| match e {
@@ -5800,7 +5799,8 @@ impl Body {
             other.require_brep("contact test")?;
             let tol = (size.max(other.size()) * 1e-4).max(1e-6);
             let gap = 2.0 * tol;
-            if exact_boxes_separate(self, other, gap, tol) {
+            // The two meshes can each deviate from their exact box by the chord.
+            if exact_boxes_separate(self, other, gap + 2.0 * tol) {
                 contacts.push(false);
                 continue;
             }
@@ -5819,12 +5819,10 @@ impl Body {
     }
 }
 
-/// Whether `a` and `b`'s exact bounding boxes are separated by more than `gap` plus both contact
-/// meshes' chord deviation (`2 * tol`) and record tolerances, proving their `tol`-chord meshes
-/// cannot meet within `gap` without meshing either. Checks cheap inner boxes first so overlapping
-/// bodies skip measuring `exact_bounds`.
-fn exact_boxes_separate(a: &Body, b: &Body, gap: f64, tol: f64) -> bool {
-    let margin = gap + 2.0 * tol + a.tolerance() + b.tolerance();
+/// Whether the exact boxes are separated by more than `reach` plus both record tolerances.
+/// Checks cheap inner boxes first so overlapping bodies skip measuring `exact_bounds`.
+fn exact_boxes_separate(a: &Body, b: &Body, reach: f64) -> bool {
+    let margin = reach + a.tolerance() + b.tolerance();
     if !margin.is_finite() {
         return false;
     }
