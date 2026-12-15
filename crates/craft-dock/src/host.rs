@@ -16,9 +16,9 @@ use crate::commands::{self, Catalogue, CommandSpec, Origin, Taken};
 use crate::envelope::{Class, Envelope, Failure, Progress};
 use crate::protocol::{
     ALL, AdapterId, AnyGuestNote, AnyGuestRequest, Bindings, COMMANDS, Camera, Clipboard, DESIGN, DESKTOP_PRESENTATION, DOCUMENT, DesignChange,
-    DesignOpen, Display, FrameNext, FrameReady, GuestNote, HelloFields, HostNote, HostRequest, KeysTaken, LAYER3D, Look, POPUPS, Part, PartPlaced,
-    PartRemoved, Resize, Role, SURFACES, SaveOutcome, Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, VIEW, ViewSet,
-    ViewState, WelcomeFields, fields_of, read_fields,
+    DesignOpen, Display, FrameNext, FrameReady, GuestNote, HelloFields, HostNote, HostRequest, KeyPressed, KeysTaken, LAYER3D, Look, POPUPS, Part,
+    PartPlaced, PartRemoved, Resize, Role, SURFACES, SaveOutcome, Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, VIEW,
+    ViewSet, ViewState, WelcomeFields, fields_of, read_fields,
 };
 use crate::session::{self, AppInfo, Empty, Features, Hello, Inbound, Peer, Welcome};
 use crate::surface::{self, ImportSource, SharedTexture};
@@ -85,6 +85,9 @@ pub enum HostEvent {
         req: u64,
         result: std::result::Result<KeysTaken, Failure>,
     },
+    /// A key of this action, whose command the host owns, was pressed in the guest (feature `keys`):
+    /// the host runs it as if the key had been pressed in its own window.
+    KeyPressed(String),
     /// Whether the guest has work its file does not hold (feature `document`).
     Modified(bool),
     /// The user copied `text` in the guest: the host puts it on its clipboard (feature `clipboard`).
@@ -526,6 +529,7 @@ impl Host {
             }
             GuestNote::Modified(modified) => events.push(HostEvent::Modified(modified.modified)),
             GuestNote::Copied(Clipboard { text }) => events.push(HostEvent::Copied(text)),
+            GuestNote::KeyPressed(KeyPressed { action }) => events.push(HostEvent::KeyPressed(action)),
         }
     }
 

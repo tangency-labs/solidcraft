@@ -1,7 +1,8 @@
 //! Feature `keys`: the host's keyboard shortcuts for the actions both apps have, which the app
 //! follows while docked (docs/docking-protocol.md, Keys). The host's set reaches the app before a
 //! pass ([`take`], through [`crate::handoff`]); the app binds its commands for the actions it has
-//! and answers which it bound and which it has none for ([`answer`]).
+//! and answers which it bound and which it has none for ([`answer`]). A key of an action whose
+//! command the host owns, pressed in the app, goes to the host instead ([`press`], `keys.pressed`).
 
 use crate::envelope::Failure;
 use crate::protocol::{Bindings, KeysTaken};
@@ -48,6 +49,24 @@ pub fn answer(ctx: &egui::Context, req: u64, taken: KeysTaken) {
     crate::handoff::answer(ctx, req, result);
 }
 
+/// The app: a key of `action`, whose command the host owns, was pressed here. The session sends it to
+/// the host (`keys.pressed`), which runs the action; the app does not.
+pub fn press(ctx: &egui::Context, action: &str) {
+    ctx.data_mut(|data| data.get_temp_mut_or_default::<Pressed>(pressed_id()).0.push(action.to_owned()));
+}
+
+/// The session: the actions pressed in the app since the last call, for `keys.pressed`.
+pub fn pressed(ctx: &egui::Context) -> Vec<String> {
+    ctx.data_mut(|data| std::mem::take(&mut data.get_temp_mut_or_default::<Pressed>(pressed_id()).0))
+}
+
+#[derive(Clone, Default)]
+struct Pressed(Vec<String>);
+
+fn pressed_id() -> egui::Id {
+    egui::Id::unique("craft_dock::keys::pressed")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,6 +86,16 @@ mod tests {
         let taken = KeysTaken { applied: vec![actions::UNDO.to_owned()], refused: [(actions::COPY.to_owned(), "none".to_owned())].into() };
         answer(&ctx, 2, taken.clone());
         assert_eq!(answers(&ctx), vec![(2, Ok(serde_json::to_value(taken).expect("writes")))]);
+    }
+
+    /// The app's presses of host-owned actions go to the session once, in order.
+    #[test]
+    fn presses_go_to_the_session_once() {
+        let ctx = egui::Context::default();
+        press(&ctx, actions::SAVE);
+        press(&ctx, actions::SAVE_AS);
+        assert_eq!(pressed(&ctx), vec![actions::SAVE.to_owned(), actions::SAVE_AS.to_owned()]);
+        assert!(pressed(&ctx).is_empty());
     }
 
     /// Every action is unique and named as the document names it.
