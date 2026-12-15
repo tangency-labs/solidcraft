@@ -1637,9 +1637,10 @@ impl SolveApp {
         self.offload_control_into(ctx, req, JobTarget::App)
     }
 
-    /// Whether `req` should run on a copy off-thread (a reading, or an export with
-    /// `agent_off_thread`), and `target`'s concurrent answering slots are all busy, so it must
-    /// wait in `held` instead of falling back onto the window thread.
+    /// Whether `req` should run on a copy off-thread (a reading, an export with
+    /// `agent_off_thread`, or a dry run's batch, see `discarded_batch`), and `target`'s concurrent
+    /// answering slots are all busy, so it must wait in `held` instead of falling back onto the
+    /// window thread.
     pub(crate) fn copy_read_answering_full(&self, req: &ControlRequest, target: JobTarget) -> bool {
         if self.apply_off_thread.is_none() {
             return false;
