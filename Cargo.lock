@@ -6841,7 +6841,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "solidcore-nurbs",
  "solidcraft-color",
  "solidcraft-derive",
  "solidcraft-feature-cam",

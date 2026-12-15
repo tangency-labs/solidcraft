@@ -41,8 +41,6 @@ solidcraft-feature-route = { workspace = true }
 solidcraft-sketch = { workspace = true }
 cad-values = { workspace = true }
 cad-geom = { workspace = true }
-# The T-spline maths a T-spline Surface is saved and edited with (src/tspline_surface.rs).
-solidcore-nurbs = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-profile = { workspace = true }
 solidcraft-render = { workspace = true }

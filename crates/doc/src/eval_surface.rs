@@ -598,8 +598,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         FeatureKind::SurfaceTspline { definition } => {
             // The saved T-spline is checked as it is read (the file is untrusted), then built
             // exactly as one face: its grid lines carried across give one tensor B-spline.
-            let ts = definition.sheet_spline()?;
-            push_sheet(st, f, numbered(kernel::tspline_sheet(&ts)?));
+            push_sheet(st, f, numbered(definition.sheet()?));
             Ok(())
         }
         FeatureKind::SurfaceNetwork { u, v, operation } => {

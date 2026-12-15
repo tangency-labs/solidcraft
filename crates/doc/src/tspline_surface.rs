@@ -1,23 +1,24 @@
 //! T-spline Surface (`surface.tspline`, #446): a sheet shaped by a cage of control points, whose
 //! squares can be split in four and merged one at a time. The sheet is the control points' own
-//! surface, built exactly (`kernel::tspline_sheet`), with no fitting step.
+//! surface, built exactly (`kernel::tspline::sheet`), with no fitting step.
 //!
 //! What is saved is the T-spline itself, in its own frame ([`Definition::placement`], as a Form
 //! keeps its cage): the knot values of its grid lines, the runs of grid edges present on them, and
-//! one control point and weight per grid vertex. The maths of the cage is solidcore's
-//! (`solidcore_nurbs::tspline`, [`TSpline::flat_cage`] and the methods beside it); this module holds
-//! the saved form, its limits, its frame, and which edit a command asks for.
+//! one control point and weight per grid vertex. The maths of the cage is the kernel's, reached
+//! through the kernel interface (`kernel::tspline`, kernel-api's `TSplines`), so another kernel can
+//! answer it or refuse it; this module holds the saved form, its limits, its frame, and which edit a
+//! command asks for.
 
 use serde::{Deserialize, Serialize};
-use solidcore_nurbs::tspline::{Segment, TMesh, TSpline};
 use solidcraft_kernel::api::Vec3;
+use solidcraft_kernel::tspline::{self as kt, TRun, TSplineDef, TSplineError};
 
 use crate::forms::Placement;
 use crate::{DocError, Result};
 
 /// A square of the cage ([`Definition::squares`]): its middle in parameters, the surface's point
 /// there and its outline as control point indices.
-pub use solidcore_nurbs::tspline::CageSquare as Square;
+pub use solidcraft_kernel::tspline::CageSquare as Square;
 
 /// The most spans a new grid may have each way.
 pub const MAX_SPANS: usize = 64;
@@ -30,7 +31,7 @@ pub const MAX_PICKS: usize = 1024;
 /// The largest size and coordinate a T-spline takes, in millimetres (a placement's own bound).
 pub const MAX_SIZE: f64 = 100_000.0;
 /// The degrees a T-spline Surface may have: linear, or cubic with one hidden frame line at each
-/// side, whose points follow the cage's edge ([`TSpline::edge_shares`]).
+/// side, whose points follow the cage's edge ([`kt::edge_shares`]).
 pub const DEGREES: [usize; 2] = [1, 3];
 
 /// A run of grid edges on one grid line, by line indices: along the column `line` (constant s)
@@ -69,13 +70,13 @@ fn invalid(m: impl Into<String>) -> DocError {
     DocError::Invalid(m.into())
 }
 
-fn spline_err(e: solidcore_nurbs::tspline::SplineError) -> DocError {
+fn spline_err(e: TSplineError) -> DocError {
     invalid(format!("T-spline: {e}"))
 }
 
 impl Definition {
     /// A flat cage of `spans` squares over `size` (width along the frame's x axis, height along its
-    /// y axis), its corner at the frame's origin, degree `degree` both ways ([`TSpline::flat_cage`]:
+    /// y axis), its corner at the frame's origin, degree `degree` both ways ([`kt::flat_cage`]:
     /// the cage's points even, the sheet exactly the rectangle).
     pub fn flat(placement: Placement, size: [f64; 2], spans: [usize; 2], degree: usize) -> Result<Definition> {
         placement.validate()?;
@@ -88,53 +89,22 @@ impl Definition {
         if spans.iter().any(|n| !(1..=MAX_SPANS).contains(n)) {
             return Err(invalid(format!("the spans must be 1 to {MAX_SPANS} each way")));
         }
-        let ts = TSpline::flat_cage(size, spans, degree).map_err(spline_err)?;
-        Definition::from_local(placement, &ts)
+        let ts = kt::flat_cage(size, spans, degree).map_err(spline_err)?;
+        Definition::from_local(placement, ts)
     }
 
-    /// The saved form of `ts`, whose points are in `placement`'s frame.
-    pub fn from_local(placement: Placement, ts: &TSpline) -> Result<Definition> {
-        let mesh = ts.mesh();
-        let (ns, nt) = (mesh.s_knots().len(), mesh.t_knots().len());
-        let mut runs = Vec::new();
-        // The maximal runs of present edges along each line.
-        for i in 0..ns {
-            let mut from = None;
-            for j in 0..nt {
-                let here = j + 1 < nt && mesh.column_edge(i, j);
-                match (here, from) {
-                    (true, None) => from = Some(j),
-                    (false, Some(f)) => {
-                        runs.push(Run::Column([i, f, j]));
-                        from = None;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for j in 0..nt {
-            let mut from = None;
-            for i in 0..ns {
-                let here = i + 1 < ns && mesh.row_edge(i, j);
-                match (here, from) {
-                    (true, None) => from = Some(i),
-                    (false, Some(f)) => {
-                        runs.push(Run::Row([j, f, i]));
-                        from = None;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let d = Definition {
-            placement,
-            degree: ts.degree(),
-            s: mesh.s_knots().to_vec(),
-            t: mesh.t_knots().to_vec(),
-            runs,
-            points: ts.points(),
-            weights: ts.weights(),
-        };
+    /// The saved form of `ts` (as the kernel gives it back: the maximal runs of present edges along
+    /// each line), whose points are in `placement`'s frame.
+    pub fn from_local(placement: Placement, ts: TSplineDef) -> Result<Definition> {
+        let runs = ts
+            .runs
+            .iter()
+            .map(|r| match *r {
+                TRun::Column { i, j0, j1 } => Run::Column([i, j0, j1]),
+                TRun::Row { j, i0, i1 } => Run::Row([j, i0, i1]),
+            })
+            .collect();
+        let d = Definition { placement, degree: ts.degree, s: ts.s, t: ts.t, runs, points: ts.points, weights: ts.weights };
         d.check_size()?;
         Ok(d)
     }
@@ -160,28 +130,42 @@ impl Definition {
         Ok(())
     }
 
-    /// The T-spline in its own frame, checked: the saved file is untrusted.
-    pub fn local_spline(&self) -> Result<TSpline> {
-        self.placement.validate()?;
-        self.check_size()?;
-        let segments: Vec<Segment> = self
+    /// The T-spline with its points as saved, unchecked.
+    fn local_def(&self) -> TSplineDef {
+        let runs = self
             .runs
             .iter()
             .map(|r| match *r {
-                Run::Column([i, j0, j1]) => Segment::Column { i, j0, j1 },
-                Run::Row([j, i0, i1]) => Segment::Row { j, i0, i1 },
+                Run::Column([i, j0, j1]) => TRun::Column { i, j0, j1 },
+                Run::Row([j, i0, i1]) => TRun::Row { j, i0, i1 },
             })
             .collect();
-        let mesh = TMesh::from_segments(self.s.clone(), self.t.clone(), &segments).map_err(spline_err)?;
-        TSpline::new(mesh, self.degree, &self.points, &self.weights).map_err(spline_err)
+        TSplineDef { degree: self.degree, s: self.s.clone(), t: self.t.clone(), runs, points: self.points.clone(), weights: self.weights.clone() }
     }
 
-    /// The T-spline in the frame the feature is in: its control points placed (a rigid move of a
-    /// rational spline's control points moves the surface the same way; the weights stay).
-    pub fn placed_spline(&self) -> Result<TSpline> {
-        let local = self.local_spline()?;
-        let points: Vec<Vec3> = local.points().into_iter().map(|p| self.placement.point(p)).collect();
-        TSpline::new(local.mesh().clone(), local.degree(), &points, &local.weights()).map_err(spline_err)
+    /// The T-spline in its own frame, checked by the kernel: the saved file is untrusted.
+    pub fn local_spline(&self) -> Result<TSplineDef> {
+        self.placement.validate()?;
+        self.check_size()?;
+        let ts = self.local_def();
+        kt::check(&ts).map_err(spline_err)?;
+        // The saved points, not the kernel's read-back: an edit starts from what is saved.
+        Ok(ts)
+    }
+
+    /// The T-spline in the frame the feature is in, checked: its control points placed (a rigid
+    /// move of a rational spline's control points moves the surface the same way; the weights
+    /// stay).
+    pub fn placed_spline(&self) -> Result<TSplineDef> {
+        self.placement.validate()?;
+        self.check_size()?;
+        // The points as the kernel holds them, placed: the same T-spline, moved.
+        let mut ts = self.local_def();
+        let read = kt::check(&ts).map_err(spline_err)?;
+        ts.points = read.points.into_iter().map(|p| self.placement.point(p)).collect();
+        ts.weights = read.weights;
+        kt::check(&ts).map_err(spline_err)?;
+        Ok(ts)
     }
 
     /// The control points in the feature's frame, one per grid vertex.
@@ -191,7 +175,7 @@ impl Definition {
 
     /// Whether each control point is a frame point: hidden, it follows the cage's edge.
     pub fn frame_points(&self) -> Result<Vec<bool>> {
-        Ok(self.local_spline()?.frame_vertices())
+        kt::frame_vertices(&self.local_spline()?).map_err(spline_err)
     }
 
     /// The index of the cage point (not a frame point) nearest `at`, in the feature's frame.
@@ -203,14 +187,14 @@ impl Definition {
 
     /// This T-spline with cage points `moves` moved, each `(index, offset)` with the offset in the
     /// feature's frame, and the frame points moved with them so the edge follows the cage's edge
-    /// points ([`TSpline::edge_shares`], which says where that rule stops near a split). The grid
+    /// points ([`kt::edge_shares`], which says where that rule stops near a split). The grid
     /// does not change.
     pub fn moved(&self, moves: &[(usize, Vec3)]) -> Result<Definition> {
         if moves.len() > MAX_POINTS {
             return Err(invalid(format!("at most {MAX_POINTS} control points move at once")));
         }
         let ts = self.local_spline()?;
-        let frame = ts.frame_vertices();
+        let frame = kt::frame_vertices(&ts).map_err(spline_err)?;
         let mut delta = vec![Vec3::ZERO; self.points.len()];
         for &(k, by) in moves {
             if !by.is_finite() {
@@ -223,7 +207,7 @@ impl Definition {
                 *d += self.placement.local_vector(by);
             }
         }
-        ts.edge_shares(&mut delta);
+        kt::edge_shares(&ts, &mut delta).map_err(spline_err)?;
         let mut out = self.clone();
         for (p, d) in out.points.iter_mut().zip(&delta) {
             *p += *d;
@@ -232,40 +216,40 @@ impl Definition {
         Ok(out)
     }
 
-    /// The cage's lines, as pairs of control point indices ([`TSpline::cage_lines`]).
+    /// The cage's lines, as pairs of control point indices ([`kt::cage_lines`]).
     pub fn net_lines(&self) -> Result<Vec<[usize; 2]>> {
-        Ok(self.local_spline()?.cage_lines())
+        kt::cage_lines(&self.local_spline()?).map_err(spline_err)
     }
 
-    /// The cage's squares, their points in the feature's frame ([`TSpline::cage_squares`]).
+    /// The cage's squares, their points in the feature's frame ([`kt::cage_squares`]).
     pub fn squares(&self) -> Result<Vec<Square>> {
-        self.placed_spline()?.cage_squares().map_err(spline_err)
+        kt::cage_squares(&self.placed_spline()?).map_err(spline_err)
     }
 
     /// This T-spline with the squares that hold the parameter points `squares` split in four
-    /// ([`TSpline::split_squares`]: a cross in each, the new points on the cage).
+    /// ([`kt::split`]: a cross in each, the new points on the cage).
     pub fn split(&self, squares: &[[f64; 2]]) -> Result<Definition> {
         if squares.is_empty() || squares.len() > MAX_PICKS {
             return Err(invalid(format!("split 1 to {MAX_PICKS} squares at once")));
         }
-        let ts = self.local_spline()?.split_squares(squares).map_err(spline_err)?;
-        Definition::from_local(self.placement.clone(), &ts)
+        let ts = kt::split(&self.local_spline()?, squares).map_err(spline_err)?;
+        Definition::from_local(self.placement.clone(), ts)
     }
 
     /// This T-spline with the squares that hold the parameter points `squares` made one
-    /// ([`TSpline::merge_squares`]: two or more that make a rectangle).
+    /// ([`kt::merge`]: two or more that make a rectangle).
     pub fn merge(&self, squares: &[[f64; 2]]) -> Result<Definition> {
         if squares.len() < 2 || squares.len() > MAX_PICKS {
             return Err(invalid(format!("merge 2 to {MAX_PICKS} squares at once")));
         }
-        let ts = self.local_spline()?.merge_squares(squares).map_err(spline_err)?;
-        Definition::from_local(self.placement.clone(), &ts)
+        let ts = kt::merge(&self.local_spline()?, squares).map_err(spline_err)?;
+        Definition::from_local(self.placement.clone(), ts)
     }
 
-    /// The sheet's T-spline: this one in the feature's frame as one tensor surface, so the sheet is
-    /// one face ([`TSpline::as_one_tensor`]).
-    pub fn sheet_spline(&self) -> Result<TSpline> {
-        Ok(self.placed_spline()?.as_one_tensor())
+    /// The sheet: this T-spline in the feature's frame, its grid lines carried across so it is one
+    /// tensor face ([`kt::sheet`]).
+    pub fn sheet(&self) -> Result<solidcraft_kernel::Body> {
+        Ok(kt::sheet(&self.placed_spline()?, true)?)
     }
 }
 
