@@ -710,8 +710,12 @@ workspace that places it, a ribbon button and read-only enter and exit hooks:
 ```
 
 Names in ribbon groups refer to the plugin's declared command entries. The host invokes the same
-namespaced commands and input-schema forms as the Plugins menu. Icons name the host's icon
-registry. The host supplies all drawing, theme colours, plugin badges and panel headers, and
+namespaced commands and input-schema forms as the Plugins menu. Workspace icons name the host's
+icon registry. A panel button or toolbar button `icon` may name either the host's icon registry
+or a relative `.svg` file inside the plugin's package (any value ending in `.svg`), checked with
+the same path, 64 KiB, 64-image, SVG subset and icon palette rules as `x-solidcraft-icon`; a
+missing or refused package icon is logged and left out so the button shows its label alone, and
+`plugin.check` reports it. The host supplies all drawing, theme colours, plugin badges and panel headers, and
 draws the panels with the same widgets as any docked panel. Workspace panel placements must
 respect each panel's allowed zones and place each panel only once. Each workspace has at most six
 ribbon tabs and 60 ribbon entries. `builtin_panels` names existing host panels to retain, such as
@@ -1177,6 +1181,26 @@ the entry. Tool schemas accept omitted keys for hook defaults; the original requ
 checked after the hook. Defaults fill omitted keys; supplied values are preserved. A value outside narrowed
 choices fails with `invalid_input` naming `params.<field>`. An exhausted time/fuel budget returns
 a typed `exhausted` error, and the entry does not run. Programmatic calls never open a dialog.
+
+#### Start a settings dialog from saved data
+
+No extra storage binding is needed. A command entry can save, for example,
+`{"teeth":24}` with `storage.set {"document":{"teeth":24}}`. On the next opening,
+its dialog hook can call `storage.get {}`, read `document.teeth`, and return
+`{"width":{"default":24}}` for a numeric `width` field. Declare `storage@0.1`,
+`dialog@0.1`, a `runtime.data_format`, and `storage.get` in `runtime.commands`,
+and opt the entry into `dialog_hook`. Declare `storage.set` too if an edit entry saves
+these settings. The hook itself cannot save them.
+
+Return an empty patch when no saved setting exists, so the manifest's defaults still
+apply. Validate the saved value against the current field schema before suggesting it;
+old settings may no longer be valid. Use `default` for a suggestion: a user-edited field
+keeps its value. The hook can run again as other fields change, so do not assume it runs
+only once on opening.
+
+For settings that follow the user between designs, use the existing
+[`user-storage@0.1` interface](#per-user-settings-user-storage01) instead. This requires
+its existing capability, with no new file access or storage location.
 
 #### Choices the hook lists
 
