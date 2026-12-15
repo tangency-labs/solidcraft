@@ -113,11 +113,10 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui) {
             repair_settings(app, ui);
             return;
         }
-        if !profile {
+        // An insertion tool's own options; refining faces waits under More.
+        if !profile && tools::active(app) {
             tools::show_options(app, ui, true);
-            if tools::active(app) {
-                return;
-            }
+            return;
         }
         if profile {
             surface_settings(app, ui);
@@ -139,6 +138,9 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 /// Everything that isn't the selection or the active tool: under More, as on Sketch's card.
 fn more_options(app: &mut SolveApp, ui: &mut egui::Ui, profile: bool, pipe: bool, imported: bool) {
+    if !profile {
+        tools::show_options(app, ui, true);
+    }
     ui.horizontal(|ui| {
         let has_edges = app.forms_prototype.elements.iter().any(|e| matches!(e, Element::Edge(_)));
         let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.edge_loop"), crate::ui_kit::Button::Enabled(has_edges));

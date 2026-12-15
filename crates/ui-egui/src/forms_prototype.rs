@@ -2951,6 +2951,8 @@ mod tests {
     fn form_card_keeps_insertion_controls_focused() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("form.prototype.create", json!({"primitive":"face","segments":[1,1,1],"levels":0})).unwrap();
+        // Refining faces is under the card's More.
+        h.app.forms_prototype.more_open_by_default = true;
         h.frames(3);
         let before = h.app.session.forms_prototype.as_ref().unwrap().inspect();
         let handle = crate::scenario::handle_at;
