@@ -20,12 +20,13 @@ use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use cad_geom::facing::{Core, same_way_round};
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Curve;
 use solidcraft_geom::mesh_distance::{MeshClosest, TriangleSet};
-use solidcraft_geom::{Aabb3, Mesh, UnitVec3};
+use solidcraft_geom::{Aabb3, Mesh};
 
 use crate::body::{Body, PointClass};
 use crate::surface_kind::{FaceSurface, surface_of};
@@ -227,54 +228,29 @@ enum Feature {
     Edge(usize),
 }
 
-/// What a feature keeps one distance from: a cylinder's axis, a sphere's centre, the circle in the
-/// middle of a torus's tube, a circular edge's centre, a plane's parallel. The point of another
-/// feature nearest the core is the one that faces the feature.
-#[derive(Clone, Copy, Debug)]
-enum Core {
-    Point(Vec3),
-    Line { origin: Vec3, axis: UnitVec3 },
-    Ring { center: Vec3, axis: UnitVec3, radius: f64 },
-    Plane { point: Vec3, normal: UnitVec3 },
-}
-
-impl Core {
-    /// The cores of feature `f` of `s`, `reach` being the larger body's size: none for a cone, a
-    /// spline or an edge that is not a circle, and one on each side for a plane.
-    fn of(s: &DistanceShape, f: Feature, reach: f64) -> [Option<Core>; 2] {
-        let surface = match f {
-            Feature::Face(i) => s.surface(i),
-            Feature::Edge(i) => {
-                let center = s.body.record().edges.get(i).and_then(|e| match &e.curve {
-                    Curve::Circle { frame, .. } => Some(Core::Point(Vec3::from(frame.origin))),
-                    _ => None,
-                });
-                return [center, None];
-            }
-        };
-        match surface {
-            Some(FaceSurface::Plane { normal, point }) => {
-                let back = normal * (PLANE_CORE_SIZES * reach);
-                [Some(Core::Plane { point: point - back, normal }), Some(Core::Plane { point: point + back, normal })]
-            }
-            Some(FaceSurface::Cylinder { origin, axis, .. }) => [Some(Core::Line { origin, axis }), None],
-            Some(FaceSurface::Sphere { center, .. }) => [Some(Core::Point(center)), None],
-            Some(FaceSurface::Torus { center, axis, major, .. }) => [Some(Core::Ring { center, axis, radius: major }), None],
-            Some(FaceSurface::Cone { .. }) | None => [None, None],
+/// The cores of feature `f` of `s`, `reach` being the larger body's size: none for a cone, a
+/// spline or an edge that is not a circle, and one on each side for a plane. A circular edge's is
+/// its centre, the nearest of it to what faces it in its own plane.
+fn cores_of(s: &DistanceShape, f: Feature, reach: f64) -> [Option<Core>; 2] {
+    let surface = match f {
+        Feature::Face(i) => s.surface(i),
+        Feature::Edge(i) => {
+            let center = s.body.record().edges.get(i).and_then(|e| match &e.curve {
+                Curve::Circle { frame, .. } => Some(Core::Point(Vec3::from(frame.origin))),
+                _ => None,
+            });
+            return [center, None];
         }
-    }
-
-    /// The point of the core nearest `p`; `None` on a ring's axis, where all are as near.
-    fn nearest(self, p: Vec3) -> Option<Vec3> {
-        match self {
-            Core::Point(c) => Some(c),
-            Core::Line { origin, axis } => Some(origin + axis * (p - origin).dot(axis.vec())),
-            Core::Ring { center, axis, radius } => {
-                let w = p - center;
-                UnitVec3::new(w - axis * w.dot(axis.vec())).map(|out| center + out * radius)
-            }
-            Core::Plane { point, normal } => Some(p - normal * (p - point).dot(normal.vec())),
+    };
+    match surface {
+        Some(FaceSurface::Plane { normal, point }) => {
+            let back = normal * (PLANE_CORE_SIZES * reach);
+            [Some(Core::Plane { point: point - back, normal }), Some(Core::Plane { point: point + back, normal })]
         }
+        Some(FaceSurface::Cylinder { origin, axis, .. }) => [Some(Core::Line { origin, axis }), None],
+        Some(FaceSurface::Sphere { center, .. }) => [Some(Core::Point(center)), None],
+        Some(FaceSurface::Torus { center, axis, major, .. }) => [Some(Core::Ring { center, axis, radius: major }), None],
+        Some(FaceSurface::Cone { .. }) | None => [None, None],
     }
 }
 
@@ -360,14 +336,14 @@ fn from_cores_of_b(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Featur
         }
         Pair::new(p, b.project(fb, p, &mut Hint::default())?)
     };
-    Core::of(b, fb, size).into_iter().flatten().filter_map(from).collect()
+    cores_of(b, fb, size).into_iter().flatten().filter_map(from).collect()
 }
 
 /// Where the features cross between the pairs `outside` and `inside`, when the bodies lie the
 /// other way round at `inside`: the pair halving the way between them comes to.
 fn crossing(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, outside: Pair, inside: Pair) -> Option<Pair> {
     let gap = outside.on_a - outside.on_b;
-    if (inside.on_a - inside.on_b).dot(gap) >= 0.0 {
+    if inside.distance == 0.0 || same_way_round(inside.on_a, inside.on_b, gap) {
         return None;
     }
     let (mut ha, mut hb) = (Hint::default(), Hint::default());
@@ -380,7 +356,7 @@ fn crossing(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, outs
         if pair.distance < best.distance {
             best = pair;
         }
-        if (p - q).dot(gap) > 0.0 {
+        if same_way_round(p, q, gap) {
             lo = q;
         } else {
             hi = q;
