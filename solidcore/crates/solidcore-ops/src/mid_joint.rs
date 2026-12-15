@@ -155,7 +155,7 @@ impl Answer for EdgeMove {}
 /// ([`EdgeMove`]).
 ///
 /// # Errors
-/// The kernel's refusal ([`crate::Error::Status`]) of fewer than three or too many corners, a
+/// [`crate::Error::Refused`], the kernel's refusal of fewer than three or too many corners, a
 /// corner or line that is not finite, an edge past the corners, a line's direction of zero
 /// length, or a line outside the polygon's plane.
 pub fn move_edge_onto_line(polygon: &[[f64; 3]], edge: usize, line: &Line) -> Result<EdgeMove> {
@@ -179,8 +179,9 @@ pub fn move_edge_onto_line(polygon: &[[f64; 3]], edge: usize, line: &Line) -> Re
 /// ([`solidcore::surface::mid_joint::sides_on_line`]).
 ///
 /// # Errors
-/// The kernel's refusal ([`crate::Error::Status`]) of fewer than three or too many corners, a
-/// corner or line that is not finite, or a line's direction of zero length.
+/// [`crate::Error::Refused`], the kernel's refusal of fewer than three or too many corners (a
+/// two-corner polygon, say), a corner or line that is not finite, or a line's direction of zero
+/// length.
 pub fn sides_on_line(polygon: &[[f64; 3]], line: &Line) -> Result<Vec<usize>> {
     let corners: Vec<Vec3> = polygon.iter().copied().map(vec).collect();
     let line = Line3 {
@@ -207,9 +208,9 @@ pub enum Along {
 /// seen end on) has none.
 ///
 /// # Errors
-/// The kernel's refusal ([`crate::Error::Status`]) of fewer than three or too many corners, a
-/// corner, point or direction that is not finite, a line's direction of zero length, or a slack
-/// that is negative or not finite.
+/// [`crate::Error::Refused`], the kernel's refusal of fewer than three or too many corners (a
+/// two-corner polygon, say), a corner, point or direction that is not finite, a line's direction
+/// of zero length, or a slack that is negative or not finite.
 pub fn sides_along(polygon: &[[f64; 3]], along: &Along, slack: f64) -> Result<Vec<usize>> {
     let corners: Vec<Vec3> = polygon.iter().copied().map(vec).collect();
     let along = match along {
@@ -1005,7 +1006,10 @@ mod tests {
         };
         assert_eq!(sides_on_line(&sheet, &at(0.0)).unwrap(), vec![3]);
         assert!(sides_on_line(&sheet, &at(5.0)).unwrap().is_empty());
-        assert!(sides_on_line(&sheet[..2], &at(0.0)).is_err());
+        assert!(matches!(
+            sides_on_line(&sheet[..2], &at(0.0)),
+            Err(crate::Error::Refused { .. })
+        ));
         assert_eq!(
             move_edge_onto_line(&sheet, 3, &at(5.0)).unwrap(),
             EdgeMove::Folds { side: 2 }
@@ -1041,8 +1045,15 @@ mod tests {
         assert_eq!(sides_along(&sheet, &top, 1e-9).unwrap(), vec![2]);
         let point = Along::Segment([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]);
         assert!(sides_along(&sheet, &point, 1e-9).unwrap().is_empty());
-        assert!(sides_along(&sheet[..2], &edge, 1e-9).is_err());
-        assert!(sides_along(&sheet, &edge, -1.0).is_err());
+        // Refused, as the docs say: a two-corner polygon, a negative slack.
+        assert!(matches!(
+            sides_along(&sheet[..2], &edge, 1e-9),
+            Err(crate::Error::Refused { .. })
+        ));
+        assert!(matches!(
+            sides_along(&sheet, &edge, -1.0),
+            Err(crate::Error::Refused { .. })
+        ));
     }
 
     /// A record holding only edges: circles of radius 1 about the origin in frame (`x`, `y`), each

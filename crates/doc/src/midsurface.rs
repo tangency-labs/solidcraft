@@ -4053,7 +4053,13 @@ fn join_flat(body: &Body, q: &Query, pairs: &[Pair], built: &mut [(usize, Sheet)
         }
         for i in holding {
             let Some(p) = pairs.get(i).filter(|p| p.round.is_none()) else { continue };
-            let (Ok(s0), Ok(s1)) = (ms::onto_plane(&p.mid, array(p0)), ms::onto_plane(&p.mid, array(p1))) else { continue };
+            // The edge seen on the pair's halfway plane: not seen (a refusal) is no side along it;
+            // work that was stopped stops.
+            let (s0, s1) = match (ms::onto_plane(&p.mid, array(p0)), ms::onto_plane(&p.mid, array(p1))) {
+                (Ok(s0), Ok(s1)) => (s0, s1),
+                (Err(e), _) | (_, Err(e)) if stops(&e) => return Err(ops_error("an edge seen on a halfway plane", e)),
+                _ => continue,
+            };
             for n in sheets_of.get(i).map_or(none, Vec::as_slice).iter().copied() {
                 let Some(before) = original.get(n) else { continue };
                 let mut sides = Vec::new();
@@ -4803,7 +4809,13 @@ pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> 
         for note in s.notes.iter().filter(|n| n.starts_with("filled over")) {
             out.push(format!("the sheet of faces {:?} {note}", s.faces));
         }
-        for note in s.notes.iter().filter(|n| n.starts_with("a joint")) {
+        // A joint not made, a slight kink between two walls, a face closing the wall the sheet
+        // was not moved onto: each keeps the sheet's own edge there.
+        for note in s
+            .notes
+            .iter()
+            .filter(|n| n.starts_with("a joint") || n.starts_with("it meets the sheet of faces") || n.starts_with("its edge where face"))
+        {
             out.push(format!("the sheet of faces {:?}: {note}", s.faces));
         }
         // A tapered wall's shell carries one thickness: the analyst decides whether that will do.
@@ -7536,6 +7548,10 @@ mod tests {
         assert_eq!(s.len(), 1, "{s:?}");
         let whole = 40.0 * len / (d / 2.0).det_cos();
         assert!((area(&s[0].corners) - whole).abs() < whole * 1e-9, "{s:?}");
+        // Its ends on the lines the bisector meets the end faces in: two corners on x = 0, two on
+        // x = 60.
+        let on_end = |x: f64| s[0].corners.iter().filter(|c| (c[0] - x).abs() < 1e-9).count();
+        assert_eq!((on_end(0.0), on_end(len)), (2, 2), "{s:?}");
         let n = s[0].normal;
         assert!((n[2]).abs() < 1e-12 && (n[0].abs() - (d / 2.0).det_sin()).abs() < 1e-9, "{n:?}");
         assert!((s[0].thickness - p.thickness).abs() < 1e-12);
@@ -8967,6 +8983,13 @@ mod tests {
         }
         assert!(not_made(&built).is_empty(), "{built:?}");
         assert!(flat_joints_as_built(&part, &a).is_empty());
+        // The feature's warning says it, for each sheet.
+        let said = report_chosen(&a, &a.pairs, &built);
+        for (mine, theirs) in [(0, 1), (1, 0)] {
+            let line =
+                format!("the sheet of faces {:?}: it meets the sheet of faces {:?} at 0.300 degrees", a.pairs[mine].faces, a.pairs[theirs].faces);
+            assert_eq!(said.iter().filter(|n| n.starts_with(&line)).count(), 1, "{said:?}");
+        }
     }
 
     #[test]
@@ -9000,6 +9023,12 @@ mod tests {
         assert_eq!(sheet.corners[0], [0.0, -5.0, 0.0]);
         assert_eq!(sheet.corners[1], [40.0, -5.0, 0.0]);
         assert_eq!(sheet.corners[2..], corners[2..]);
+        // A face closing the wall that the side was not moved onto says why, in the feature's
+        // warning too.
+        sheet.notes.push(rim_note(7, CLOSED_UP));
+        let said = report_chosen(&Analysis::default(), &[], std::slice::from_ref(&sheet));
+        let line = format!("the sheet of faces [0, 1]: its edge where face 7 closes the wall was not moved onto that face: {CLOSED_UP}");
+        assert!(said.contains(&line), "{said:?}");
     }
 
     #[test]

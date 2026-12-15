@@ -360,7 +360,7 @@ pub fn move_edge_onto_line(
     }
     // The sides beside it converging outward, the line past where they cross: both corners slide
     // forward, past each other, and the side itself turns round.
-    if (new_b - new_a).dot(b - a) < -zone {
+    if (new_b - new_a).dot((b - a).unitize()?) < -zone {
         return Ok(EdgeMove::Folds { side: k });
     }
     let moved = polygon
@@ -1984,6 +1984,19 @@ mod tests {
         assert!((top[2] - v(5.2, 12.0, 0.0)).length() < 1e-12, "{top:?}");
         assert_eq!(
             move_edge_onto_line(&k, &sheet, 1, &at(15.0)).unwrap(),
+            EdgeMove::Folds { side: 1 }
+        );
+        // A narrow one, its top 0.001 wide: moved to y = 2.1 the top would turn round by 0.0012
+        // (its corners to x = 0.0021 and 0.0009), past the zone tolerance: not made, however
+        // short the side.
+        let narrow = [
+            v(0.0, 0.0, 0.0),
+            v(0.001, 1.0, 0.0),
+            v(0.002, 1.0, 0.0),
+            v(0.003, 0.0, 0.0),
+        ];
+        assert_eq!(
+            move_edge_onto_line(&k, &narrow, 1, &at(2.1)).unwrap(),
             EdgeMove::Folds { side: 1 }
         );
     }
