@@ -6512,7 +6512,13 @@ fn solve_inner(
                         let (_, r) = lm_in(sk, &lay, &sub, vars, &mut probe, &col, &mut spare, false);
                         old = edit.holds(r, &State { sk, lay: &lay, x: &probe });
                     }
-                    let kept = old && edit.flipped(&State { sk, lay: &lay, x: &probe }).next().is_none();
+                    let mut kept = old && edit.flipped(&State { sk, lay: &lay, x: &probe }).next().is_none();
+                    if !kept {
+                        // The way before the walk ends as the walk's does: with the symmetry lengths
+                        // kept, which can solve what it left or turn back what it had turned.
+                        let (_, again) = keep_symmetry_lengths(sk, &lay, &sub, vars, &mut probe, &x0, &col, Some(&*edit), &mut spare, give_up);
+                        kept = again.is_some() && edit.flipped(&State { sk, lay: &lay, x: &probe }).next().is_none();
+                    }
                     edit.passed = passed;
                     walk_saved |= !kept;
                 }
