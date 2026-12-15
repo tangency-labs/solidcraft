@@ -26,8 +26,8 @@ use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
 use solidcore::kernel::Kernel;
-use solidcore::query::api_queries::brep_bounding_box;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
+use solidcore::query::api_queries::brep_bounding_box;
 use solidcore::topology::api_files::rebuild_native;
 use solidcore::topology::brep::p3::{brep_copy, collapse_proved_coincident_two_edge_faces};
 use solidcore::topology::brep::p4::shrink_folded_faces;
@@ -555,16 +555,10 @@ fn boundary_witnesses(
     let mut points = Vec::new();
     for (from, against, material) in pairs {
         let reach = brep_bounding_box(k, against, false)?;
-        let (lo, hi) = (reach.min(), reach.max());
         let candidates: Vec<([f64; 3], f64)> = vertices(k, from)?
             .into_iter()
             .filter(|&([x, y, z], tol)| {
-                x >= lo.x - tol
-                    && x <= hi.x + tol
-                    && y >= lo.y - tol
-                    && y <= hi.y + tol
-                    && z >= lo.z - tol
-                    && z <= hi.z + tol
+                reach.contains_point(solidcore::math::Point3::new(x, y, z), tol)
             })
             .collect();
         if candidates.is_empty() {
