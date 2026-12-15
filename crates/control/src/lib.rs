@@ -13,6 +13,7 @@ mod cancel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod client;
 mod delegated;
+pub mod docked;
 mod effect;
 mod request;
 #[cfg(not(target_arch = "wasm32"))]

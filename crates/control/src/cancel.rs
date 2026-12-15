@@ -83,6 +83,11 @@ impl Ticket {
         }
     }
 
+    /// Whether the window handed it to another program ([`Ticket::delegated`]).
+    pub fn is_delegated(&self) -> bool {
+        self.state.load(Ordering::Acquire) == DELEGATED
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.state.load(Ordering::Acquire) == CANCELLED
     }

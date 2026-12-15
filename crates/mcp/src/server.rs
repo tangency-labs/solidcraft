@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use solidcraft_engine::io::vfs::{self, PathScope};
-use solidcraft_mcp_server::{Contents, Info, ProgressReporter, Reference, ResourceError, Tools, notification};
+use solidcraft_mcp_server::{Contents, Info, InvalidParams, ProgressReporter, Reference, ResourceError, Tools, notification};
 #[cfg(not(target_arch = "wasm32"))]
 use solidcraft_mcp_server::{Incoming, cancelled_notification, read_message, response};
 
@@ -40,6 +40,9 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// while the app is not running.
 #[cfg(not(target_arch = "wasm32"))]
 const FAILED_POLL_BACKOFF: Duration = Duration::from_secs(5);
+
+/// The app's name, as `initialize` gives it and docked tools' descriptions name their host.
+const TITLE: &str = "SolidCraft";
 
 /// Callback receiving server-to-client JSON-RPC 2.0 notifications as they are emitted.
 pub type NotificationSink = Box<dyn FnMut(Value)>;
@@ -587,6 +590,11 @@ struct Agent {
     subscriptions: ResourceSubscriptions,
     /// Last observed active design identity, revision, and optional structural inventory.
     last_design: Option<DesignState>,
+    /// Whether the last `tools/list` had tools of apps docked in the app: they go when it does.
+    docked_listed: bool,
+    /// The docked tool whose arguments were just checked ([`Tools::definition`]), with the app and
+    /// name its call goes to, so the call runs as that listing defined it.
+    docked_checked: Option<crate::docked_tools::Route>,
     /// Bridged to the app: the `document_id` of the tab this client last turned to, as the app's
     /// reply named it (#27584): a new design in a new tab, or `document.activate`. A call that names
     /// no `document` acts on it, not on whichever tab another client or the person showed since.
@@ -679,102 +687,8 @@ impl Agent {
         emitted
     }
 
-    /// Query the backend for any design revision change that occurred outside an MCP tool call.
-    /// Returns `None` when the backend could not report its design state.
-    fn poll_external_changes(&mut self) -> Option<usize> {
-        let current = self.backend.design_state()?;
-        Some(self.observe_design_state(current))
-    }
-
-    /// The selection block for a reply (`None` when nothing is selected or the backend cannot say),
-    /// plus any piggybacked `(document_id, revision)` if the backend included them.
-    fn selection(&mut self, tool: &str, result: &Value, document: Option<&Value>) -> (Option<String>, Option<DesignState>) {
-        // `running` and `pending` ask how an earlier request is getting on: they never wait for
-        // another question to the app. Neither does a reply that says a request is still running,
-        // or one that never reached the app.
-        if matches!(tool, "running" | "pending") || Self::result_unavailable(result) || result["isError"] == true {
-            return (None, None);
-        }
-        let params = match document {
-            Some(doc) if crate::tools::is_document_targeted_tool(tool) => json!({"document": doc}),
-            _ => json!({}),
-        };
-        let Ok(reply) = self.backend.call("document.selection", params) else {
-            return (None, None);
-        };
-        let state = DesignState::from_revision_reply(&reply);
-        let selection = reply["selection"].as_str().map(str::to_owned);
-        (selection, state)
-    }
-
-    /// The options tools use now: the server's own, with what the app's Preferences turn on. The
-    /// app is asked until it answers once (it may start after the server, or be busy), and its
-    /// answer then holds for this session, so the tools an agent listed keep their shape.
-    fn options(&mut self) -> Options {
-        if self.app_options.is_none()
-            && let Ok(reply) = self.backend.app_options()
-        {
-            self.app_options = Some(reply.as_ref().map(Options::from_app).unwrap_or_default());
-        }
-        self.options.or(self.app_options.unwrap_or_default())
-    }
-}
-
-/// `--structured`: the result's reply as data, `structuredContent: {"result", "notes"?}`, for a
-/// program calling the tools. `result` is the first text block read as JSON (the text itself when
-/// it is not JSON: a message); `notes` are the text blocks after it (a notice, the selection). It
-/// is built from what every tool already returns, so a new tool is covered without a change here.
-/// Keys a result already carries (`panel_error`, `plugin_error`) stay.
-pub(crate) fn structure(result: &mut Value) {
-    let texts: Vec<&str> =
-        result["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "text").filter_map(|c| c["text"].as_str()).collect();
-    let Some((first, rest)) = texts.split_first() else { return };
-    let reply = serde_json::from_str::<Value>(first).unwrap_or_else(|_| Value::String((*first).to_string()));
-    let notes: Vec<Value> = rest.iter().map(|t| Value::String((*t).to_string())).collect();
-    let mut data = match result.get_mut("structuredContent").map(Value::take) {
-        Some(Value::Object(m)) => m,
-        _ => serde_json::Map::new(),
-    };
-    data.insert("result".into(), reply);
-    if !notes.is_empty() {
-        data.insert("notes".into(), Value::Array(notes));
-    }
-    result["structuredContent"] = Value::Object(data);
-}
-
-impl Tools for Agent {
-    fn instructions(&self) -> String {
-        let instructions = if self.options.core_tools { CORE_INSTRUCTIONS } else { INSTRUCTIONS };
-        format!("{instructions} Backend: {}.", self.backend.describe())
-    }
-
-    fn list(&mut self) -> Vec<Value> {
-        self.listed = self.options();
-        let mut tools = tool_definitions_with(self.listed);
-        if self.listed.core_tools {
-            let include_assistant = self.backend.has_ui() && self.app_options.is_some() && !self.listed.in_app_assistant;
-            tools.retain(|t| t["name"].as_str().is_some_and(|n| CORE_TOOLS.contains(&n) || (include_assistant && ASSISTANT_TOOLS.contains(&n))));
-        }
-        // Every installed, enabled plugin's entries, read afresh: a plugin turned off or removed
-        // since the last listing is gone from this one.
-        tools.extend(crate::plugin_tools::definitions(self.backend.as_mut()));
-        tools
-    }
-
-    fn definition(&mut self, name: &str) -> Option<Value> {
-        self.listed = self.options();
-        if crate::plugin_tools::is_plugin_tool(name) {
-            crate::plugin_tools::definition_for(self.backend.as_mut(), name)
-        } else {
-            tool_definitions_with(self.listed).into_iter().find(|t| t["name"].as_str() == Some(name))
-        }
-    }
-
-    fn call(&mut self, name: &str, args: &Value) -> Value {
-        self.call_with_progress(name, args, None)
-    }
-
-    fn call_with_progress(&mut self, name: &str, args: &Value, progress: Option<&ProgressReporter>) -> Value {
+    /// A call to one of SolidCraft's own or plugin tools.
+    fn call_own(&mut self, name: &str, args: &Value, progress: Option<&ProgressReporter>) -> Value {
         // The open design's folder counts, and goes on counting for the rest of this run when a
         // save-as or open moves the design elsewhere (#7181).
         let open = self.backend.design_path();
@@ -887,6 +801,137 @@ impl Tools for Agent {
         result
     }
 
+    /// The tools of the docked apps changed, or the app with them went away (`gone`): tell the
+    /// client to list the tools again.
+    fn docked_tools_changed(&mut self, gone: bool) {
+        if !self.notifications_active() || (gone && !std::mem::take(&mut self.docked_listed)) {
+            return;
+        }
+        self.emit(notification("notifications/tools/list_changed", None));
+    }
+
+    /// Query the backend for any design revision change that occurred outside an MCP tool call.
+    /// Returns `None` when the backend could not report its design state.
+    fn poll_external_changes(&mut self) -> Option<usize> {
+        let current = self.backend.design_state()?;
+        Some(self.observe_design_state(current))
+    }
+
+    /// The selection block for a reply (`None` when nothing is selected or the backend cannot say),
+    /// plus any piggybacked `(document_id, revision)` if the backend included them.
+    fn selection(&mut self, tool: &str, result: &Value, document: Option<&Value>) -> (Option<String>, Option<DesignState>) {
+        // `running` and `pending` ask how an earlier request is getting on: they never wait for
+        // another question to the app. Neither does a reply that says a request is still running,
+        // or one that never reached the app.
+        if matches!(tool, "running" | "pending") || Self::result_unavailable(result) || result["isError"] == true {
+            return (None, None);
+        }
+        let params = match document {
+            Some(doc) if crate::tools::is_document_targeted_tool(tool) => json!({"document": doc}),
+            _ => json!({}),
+        };
+        let Ok(reply) = self.backend.call("document.selection", params) else {
+            return (None, None);
+        };
+        let state = DesignState::from_revision_reply(&reply);
+        let selection = reply["selection"].as_str().map(str::to_owned);
+        (selection, state)
+    }
+
+    /// The options tools use now: the server's own, with what the app's Preferences turn on. The
+    /// app is asked until it answers once (it may start after the server, or be busy), and its
+    /// answer then holds for this session, so the tools an agent listed keep their shape.
+    fn options(&mut self) -> Options {
+        if self.app_options.is_none()
+            && let Ok(reply) = self.backend.app_options()
+        {
+            self.app_options = Some(reply.as_ref().map(Options::from_app).unwrap_or_default());
+        }
+        self.options.or(self.app_options.unwrap_or_default())
+    }
+}
+
+/// `--structured`: the result's reply as data, `structuredContent: {"result", "notes"?}`, for a
+/// program calling the tools. `result` is the first text block read as JSON (the text itself when
+/// it is not JSON: a message); `notes` are the text blocks after it (a notice, the selection). It
+/// is built from what every tool already returns, so a new tool is covered without a change here.
+/// Keys a result already carries (`panel_error`, `plugin_error`) stay.
+pub(crate) fn structure(result: &mut Value) {
+    let texts: Vec<&str> =
+        result["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "text").filter_map(|c| c["text"].as_str()).collect();
+    let Some((first, rest)) = texts.split_first() else { return };
+    let reply = serde_json::from_str::<Value>(first).unwrap_or_else(|_| Value::String((*first).to_string()));
+    let notes: Vec<Value> = rest.iter().map(|t| Value::String((*t).to_string())).collect();
+    let mut data = match result.get_mut("structuredContent").map(Value::take) {
+        Some(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    data.insert("result".into(), reply);
+    if !notes.is_empty() {
+        data.insert("notes".into(), Value::Array(notes));
+    }
+    result["structuredContent"] = Value::Object(data);
+}
+
+impl Tools for Agent {
+    fn instructions(&self) -> String {
+        let instructions = if self.options.core_tools { CORE_INSTRUCTIONS } else { INSTRUCTIONS };
+        format!("{instructions} Backend: {}.", self.backend.describe())
+    }
+
+    fn list(&mut self) -> Vec<Value> {
+        self.listed = self.options();
+        let host = tool_definitions_with(self.listed);
+        let docked = crate::docked_tools::definitions(self.backend.as_mut(), &host, TITLE);
+        self.docked_listed = !docked.is_empty();
+        let mut tools = host;
+        if self.listed.core_tools {
+            let include_assistant = self.backend.has_ui() && self.app_options.is_some() && !self.listed.in_app_assistant;
+            tools.retain(|t| t["name"].as_str().is_some_and(|n| CORE_TOOLS.contains(&n) || (include_assistant && ASSISTANT_TOOLS.contains(&n))));
+        }
+        // Every installed, enabled plugin's entries, read afresh: a plugin turned off or removed
+        // since the last listing is gone from this one.
+        tools.extend(crate::plugin_tools::definitions(self.backend.as_mut()));
+        tools.extend(docked);
+        tools
+    }
+
+    fn definition(&mut self, name: &str) -> Option<Value> {
+        self.listed = self.options();
+        self.docked_checked = None;
+        if crate::plugin_tools::is_plugin_tool(name) {
+            return crate::plugin_tools::definition_for(self.backend.as_mut(), name);
+        }
+        let host = tool_definitions_with(self.listed);
+        if let Some(t) = host.iter().find(|t| t["name"].as_str() == Some(name)) {
+            return Some(t.clone());
+        }
+        let (definition, route) = crate::docked_tools::find(self.backend.as_mut(), name, &host, TITLE)?;
+        self.docked_checked = Some(route);
+        Some(definition)
+    }
+
+    fn call(&mut self, name: &str, args: &Value) -> Value {
+        self.call_with_progress(name, args, None).unwrap_or_else(|InvalidParams(e)| solidcraft_mcp_server::text_result(e, true))
+    }
+
+    fn call_with_progress(&mut self, name: &str, args: &Value, progress: Option<&ProgressReporter>) -> Result<Value, InvalidParams> {
+        if let Some(route) = self.docked_checked.take().filter(|r| r.tool == name) {
+            // Passed through as the docked app answers it: none of SolidCraft's own additions. The
+            // agent's folders go with it as the call's roots.
+            let open = self.backend.design_path();
+            self.scope = self.scope.take().map(|s| s.with_design(open.as_deref()));
+            self.backend.set_progress(progress.cloned());
+            self.backend.set_cancel_flag(self.cancel.clone());
+            let backend = self.backend.as_mut();
+            let result = vfs::scoped(self.scope.clone(), || crate::docked_tools::call(backend, &route, args));
+            self.backend.set_progress(None);
+            self.backend.set_cancel_flag(None);
+            return result;
+        }
+        Ok(self.call_own(name, args, progress))
+    }
+
     fn resources(&self) -> Vec<Value> {
         vec![
             json!({"uri": "solidcraft://design", "name": "Active design", "description": "document.inspect with measurements", "mimeType": "application/json"}),
@@ -925,6 +970,10 @@ impl Tools for Agent {
     }
 
     fn resource_list_changed(&self) -> bool {
+        true
+    }
+
+    fn tool_list_changed(&self) -> bool {
         true
     }
 
@@ -998,7 +1047,7 @@ pub struct Server {
 
 impl Server {
     pub fn new(backend: Box<dyn Backend>) -> Self {
-        let info = Info { name: "solidcraft", title: "SolidCraft", version: env!("CARGO_PKG_VERSION"), max_line: solidcraft_engine::MAX_LINE };
+        let info = Info { name: "solidcraft", title: TITLE, version: env!("CARGO_PKG_VERSION"), max_line: solidcraft_engine::MAX_LINE };
         let agent = Agent {
             backend,
             scope: None,
@@ -1009,6 +1058,8 @@ impl Server {
             initialized: false,
             subscriptions: ResourceSubscriptions::new(MAX_RESOURCE_SUBSCRIPTIONS),
             last_design: None,
+            docked_listed: false,
+            docked_checked: None,
             own_document: None,
             own_tabs: true,
             notification_sink: None,
@@ -1317,8 +1368,14 @@ impl Server {
             SubscribeOutcome::Subscribed { initial, guard } => {
                 if let Some(state) = initial {
                     self.inner.tools().observe_design_state(state);
-                    let _ = self.flush_notifications(out_tx);
                 }
+                // A new app (a reconnect, or the first bridge from headless) may have docked apps
+                // the client has not listed.
+                let agent = self.inner.tools();
+                if agent.backend.supports_docked_tools() {
+                    agent.docked_tools_changed(false);
+                }
+                let _ = self.flush_notifications(out_tx);
                 self.last_failed_poll = None;
                 *watch = WatchMode::Subscribed { target, _guard: guard };
                 false
@@ -1409,10 +1466,20 @@ impl Server {
             ChangeEvent::Resync => {
                 if self.inner.tools().notifications_active() {
                     self.poll_external_in_serve();
+                    // A dropped event may have said the docked apps' tools changed.
+                    self.inner.tools().docked_tools_changed(false);
                     return self.flush_notifications(out_tx);
                 }
             }
+            ChangeEvent::DockedToolsChanged => {
+                self.inner.tools().docked_tools_changed(false);
+                return self.flush_notifications(out_tx);
+            }
             ChangeEvent::Closed => {
+                self.inner.tools().docked_tools_changed(true);
+                if !self.flush_notifications(out_tx) {
+                    return false;
+                }
                 let now = Instant::now();
                 self.last_failed_poll = Some(now);
                 *watch = WatchMode::Backoff { target: self.backend_target(), since: now };

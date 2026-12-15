@@ -56,7 +56,7 @@ pub const CLIPBOARD: (&str, u32) = ("clipboard", 1);
 
 /// Every feature this crate speaks, at the version it speaks: what a host lists.
 pub const ALL: &[(&str, u32)] =
-    &[CORE, FRAMES, TOOL_SETS, CLIPBOARD, DOCUMENT, SURFACES, POPUPS, LAYER3D, COMMANDS, DESIGN, VIEW, LOOK, crate::undock::UNDOCK];
+    &[CORE, FRAMES, TOOL_SETS, CLIPBOARD, DOCUMENT, SURFACES, POPUPS, LAYER3D, COMMANDS, DESIGN, VIEW, LOOK, crate::undock::UNDOCK, crate::mcp::MCP];
 
 /// What a desktop host requires of a guest: it shows it through shared textures only.
 pub const DESKTOP_PRESENTATION: &[(&str, u32)] = &[FRAMES];
@@ -79,6 +79,12 @@ pub mod codes {
     pub const LOOK_REPLACED: &str = "look.replaced";
     /// `undock.out`: the guest cannot open a window of its own here.
     pub const UNDOCK_REFUSED: &str = "undock.refused";
+    /// `mcp.tools`, `mcp.call`: the guest serves no tools.
+    pub const MCP_NO_TOOLS: &str = "mcp.no_tools";
+    /// `mcp.call`: the guest runs [`crate::mcp::MAX_CALLS`] calls already.
+    pub const MCP_BUSY: &str = "mcp.busy";
+    /// `mcp.call`: the call's roots are not folders the guest can keep it to.
+    pub const MCP_ROOTS: &str = "mcp.roots";
 }
 
 /// What a part of the guest's interface is, which says where a host puts it.
@@ -574,6 +580,7 @@ compose! {
         Base(HostRequest),
         Commands(crate::commands::Request),
         Undock(crate::undock::HostRequest),
+        Mcp(crate::mcp::HostRequest),
     }
 }
 
@@ -598,6 +605,7 @@ compose! {
         Base(GuestNote),
         Commands(crate::commands::Note),
         Undock(crate::undock::GuestNote),
+        Mcp(crate::mcp::GuestNote),
     }
 }
 

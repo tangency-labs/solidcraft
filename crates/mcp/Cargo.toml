@@ -19,6 +19,8 @@ solidcraft-engine = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-mcp-server = { workspace = true }
 serde_json = { workspace = true }
+# Docked apps' tools left out of the listing are logged (stderr with `--debug`).
+log = { workspace = true }
 
 [dev-dependencies]
 # Every command family installed when a test binary loads (engine-app's `test-support`), so no

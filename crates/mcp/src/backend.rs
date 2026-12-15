@@ -54,6 +54,8 @@ pub enum ChangeEvent {
     Changed(DesignState),
     /// Events were dropped on the wire; the caller should query `design_state()` once to resync.
     Resync,
+    /// The tools of the apps docked in the app changed (`mcp.docked.tools`).
+    DockedToolsChanged,
     /// The subscription stream closed (for example because the desktop app quit or restarted).
     Closed,
 }
@@ -101,6 +103,11 @@ pub trait Backend {
     /// Whether this session supports `plugin.tools`. A remote backend asks the app's
     /// capabilities before sending this optional command; an older app gets no lookup.
     fn supports_plugin_tools(&mut self) -> bool {
+        false
+    }
+    /// Whether the app answers `mcp.docked.tools` and `mcp.docked.call`: the tools of the apps
+    /// docked in it. A remote backend asks the app's capabilities.
+    fn supports_docked_tools(&mut self) -> bool {
         false
     }
     /// Whether model renders can include body labels. Bridged apps advertise this capability

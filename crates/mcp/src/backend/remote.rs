@@ -69,6 +69,7 @@ pub struct Remote {
 struct OptionalCapabilities {
     plugin_tools: bool,
     body_labels: bool,
+    docked_tools: bool,
 }
 
 /// Whether `method` with `params` is a lightweight metadata/status read-only query that may run on
@@ -78,7 +79,7 @@ struct OptionalCapabilities {
 /// concurrently when dispatched over a separate `server::side_call` connection.
 pub(crate) fn is_read_only_query(method: &str, params: &Value) -> bool {
     match method {
-        "document.revision" | "document.selection" | "mcp.options" => true,
+        "document.revision" | "document.selection" | "mcp.options" | "mcp.docked.tools" => true,
         "engine.execute" | "command" => params
             .get("command")
             .or_else(|| params.get("id"))
@@ -385,6 +386,7 @@ impl Remote {
             Ok(c) => OptionalCapabilities {
                 plugin_tools: c["plugin_tools"] == true,
                 body_labels: c["screenshot_labels"].as_array().is_some_and(|labels| labels.iter().any(|label| label == "bodies")),
+                docked_tools: c["docked_tools"] == true,
             },
             Err(CallError::Refused(e)) if e.starts_with("unknown method") => OptionalCapabilities::default(),
             Err(e) => return Err(e),
@@ -407,6 +409,9 @@ impl Remote {
 impl Backend for Remote {
     fn supports_plugin_tools(&mut self) -> bool {
         self.optional_capabilities().is_ok_and(|c| c.plugin_tools)
+    }
+    fn supports_docked_tools(&mut self) -> bool {
+        self.optional_capabilities().is_ok_and(|c| c.docked_tools)
     }
     fn supports_body_labels(&mut self) -> Result<bool, String> {
         self.check_body_labels().map_err(Into::into)
@@ -524,6 +529,7 @@ fn parse_subscription_event(msg: &Value) -> Option<ChangeEvent> {
     match event {
         "design.changed" => DesignState::from_revision_reply(msg.get("params")?).map(ChangeEvent::Changed),
         "events.dropped" => Some(ChangeEvent::Resync),
+        solidcraft_control::docked::TOOLS_CHANGED => Some(ChangeEvent::DockedToolsChanged),
         _ => None,
     }
 }
@@ -713,6 +719,13 @@ impl Backend for Auto {
             (None, Some(h)) => h.supports_plugin_tools(),
             (None, None) => false,
         }
+    }
+    fn supports_docked_tools(&mut self) -> bool {
+        if self.remote.is_none() {
+            self.look_for_app();
+        }
+        // A headless session has no docked apps.
+        self.remote.as_mut().is_some_and(Remote::supports_docked_tools)
     }
     fn supports_body_labels(&mut self) -> Result<bool, String> {
         if self.remote.is_none() {

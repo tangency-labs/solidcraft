@@ -31,6 +31,7 @@ pub use schema::tool;
 pub use server::Cancelled;
 pub use server::Incoming;
 pub use server::Info;
+pub use server::InvalidParams;
 pub use server::PROTOCOL_VERSION;
 pub use server::ProgressReporter;
 pub use server::Reference;

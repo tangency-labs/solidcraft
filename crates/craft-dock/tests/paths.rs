@@ -21,6 +21,9 @@
 //!   ([`a_placed_part_is_drawn_on_its_own`]);
 //! - the host running an eframe app's command while its panel is hidden, and the reply coming back
 //!   ([`eframe_app_runs_the_hosts_command`]);
+//! - the host's agents listing and calling an eframe app's tools: a result, refused arguments,
+//!   progress and a cancel ([`the_hosts_agents_call_the_guests_tools`]), and calls the app does not
+//!   stop settled by their grace or their deadline ([`a_tool_call_the_guest_does_not_stop_is_settled`]);
 //! - the host's view reaching an eframe app's viewport and the app's change coming back
 //!   ([`the_view_travels_both_ways`]);
 //! - the host's `GuestPanel` drawing the guest in a host egui pass and forwarding the host's own
@@ -775,6 +778,199 @@ fn a_late_answer_after_a_timeout_keeps_the_session() {
     close(&mut host);
 }
 
+/// The tools a test guest serves: `echo` answers with its arguments and roots, `strict` refuses
+/// its arguments, `slow` reports progress and waits until the host cancels it, `stubborn` takes
+/// [`STUBBORN`] whatever the host says.
+struct TestTools;
+
+impl craft_dock::mcp::Tools for TestTools {
+    fn tools(&self) -> Vec<serde_json::Value> {
+        ["echo", "strict", "slow", "stubborn"].into_iter().map(|name| serde_json::json!({"name": name, "inputSchema": {"type": "object"}})).collect()
+    }
+
+    fn call(&self, call: craft_dock::mcp::Call, running: &craft_dock::mcp::Running) -> Result<serde_json::Value, craft_dock::envelope::Failure> {
+        match call.name.as_str() {
+            "echo" => Ok(
+                serde_json::json!({"content": [{"type": "text", "text": serde_json::json!({"arguments": call.arguments, "roots": call.roots}).to_string()}]}),
+            ),
+            "strict" => Err(craft_dock::envelope::Failure::bad_params("strict", "unknown argument `x`")),
+            "stubborn" => {
+                std::thread::sleep(STUBBORN);
+                Ok(serde_json::json!({"content": [{"type": "text", "text": "done anyway"}]}))
+            }
+            _ => {
+                let (stop, stopped) = std::sync::mpsc::channel();
+                running.on_cancel(move || {
+                    let _ = stop.send(());
+                });
+                running.progress(1.0, Some(4.0), Some("step 1".into()));
+                stopped.recv_timeout(TIMEOUT).map_err(|_| craft_dock::envelope::Failure::refused("test.never", "never cancelled"))?;
+                Err(craft_dock::envelope::Failure::cancelled())
+            }
+        }
+    }
+}
+
+/// How long the `stubborn` tool takes.
+const STUBBORN: Duration = Duration::from_secs(2);
+
+/// An eframe app that serves [`TestTools`] and says once that they changed.
+#[derive(Default)]
+struct McpApp {
+    told: bool,
+}
+
+impl eframe::App for McpApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if !self.told {
+            craft_dock::mcp::tools_changed(ui.ctx());
+            self.told = true;
+        }
+    }
+}
+
+/// The host lists an eframe app's tools and calls them while its panel is hidden: a call answers
+/// with its result and the roots it was given, refused arguments come back as `core.bad_params`,
+/// and a long call reports progress and stops when the host cancels it, its answer saying so.
+#[test]
+fn the_hosts_agents_call_the_guests_tools() {
+    if craft_dock::is_docked() {
+        let options = craft_dock::eframe_guest::Options { mcp: true, ..Default::default() };
+        let creator: craft_dock::eframe_guest::Creator<'_> = Box::new(|cc| {
+            craft_dock::mcp::serve(&cc.egui_ctx, Arc::new(TestTools));
+            Ok(Box::new(McpApp::default()))
+        });
+        craft_dock::eframe_guest::run(&app("McpApp"), Vec::new(), options, creator).expect("eframe guest");
+        return;
+    }
+
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "the_hosts_agents_call_the_guests_tools", config(SIZE.0, SIZE.1, Vec::new()));
+    host.set_shown(false);
+    let mut seen = Vec::new();
+    let hidden = |host: &mut Host, seen: &mut Vec<HostEvent>| {
+        for event in host.poll() {
+            if let HostEvent::Exited(reason) = &event {
+                panic!("guest exited: {reason}");
+            }
+            seen.push(event);
+        }
+    };
+    until("the guest's hello", || {
+        hidden(&mut host, &mut seen);
+        host.is_connected().then_some(())
+    });
+    let listed = host.mcp_tools().expect("mcp.tools");
+    let tools = until("the tools", || {
+        hidden(&mut host, &mut seen);
+        seen.iter().find_map(|event| match event {
+            HostEvent::McpTools { req, result } if *req == listed => Some(result.clone()),
+            _ => None,
+        })
+    });
+    let names: Vec<&str> = tools.as_ref().expect("the tools").iter().filter_map(|tool| tool["name"].as_str()).collect();
+    assert_eq!(names, ["echo", "strict", "slow", "stubborn"]);
+
+    let called = |seen: &[HostEvent], wanted: u64| {
+        seen.iter().find_map(|event| match event {
+            HostEvent::McpCalled { req, result } if *req == wanted => Some(result.clone()),
+            _ => None,
+        })
+    };
+    let echo = host.mcp_call("echo", serde_json::json!({"x": 1}), Some(vec!["/work".into()]), TIMEOUT).expect("mcp.call");
+    let strict = host.mcp_call("strict", serde_json::json!({"x": 1}), None, TIMEOUT).expect("mcp.call");
+    let slow = host.mcp_call("slow", serde_json::json!({}), None, TIMEOUT).expect("mcp.call");
+    let (echoed, refused) = until("the two answers", || {
+        hidden(&mut host, &mut seen);
+        Some((called(&seen, echo)?, called(&seen, strict)?))
+    });
+    let echoed = echoed.expect("echo's result");
+    assert_eq!(echoed["content"][0]["text"], serde_json::json!({"arguments": {"x": 1}, "roots": ["/work"]}).to_string());
+    assert_eq!(refused.expect_err("strict's refusal").code, craft_dock::envelope::BAD_PARAMS);
+
+    until("the slow call's progress", || {
+        hidden(&mut host, &mut seen);
+        seen.iter().any(|event| matches!(event, HostEvent::Progress(progress) if progress.req == slow)).then_some(())
+    });
+    assert!(host.cancel_within(slow, craft_dock::session::CANCEL_GRACE).expect("core.cancel"));
+    let stopped = until("the slow call's answer", || {
+        hidden(&mut host, &mut seen);
+        called(&seen, slow)
+    });
+    assert_eq!(stopped.expect_err("cancelled").class, Class::Cancelled);
+    until("the guest's mcp.tools_changed", || {
+        hidden(&mut host, &mut seen);
+        seen.iter().any(|event| matches!(event, HostEvent::McpToolsChanged)).then_some(())
+    });
+    close(&mut host);
+}
+
+/// A tool call the guest does not stop is settled as cancelled once its grace passes, and one past
+/// its deadline as timed out; the guest's late answers go to nobody, and the session goes on.
+#[test]
+fn a_tool_call_the_guest_does_not_stop_is_settled() {
+    if craft_dock::is_docked() {
+        let options = craft_dock::eframe_guest::Options { mcp: true, ..Default::default() };
+        let creator: craft_dock::eframe_guest::Creator<'_> = Box::new(|cc| {
+            craft_dock::mcp::serve(&cc.egui_ctx, Arc::new(TestTools));
+            Ok(Box::new(McpApp::default()))
+        });
+        craft_dock::eframe_guest::run(&app("McpApp"), Vec::new(), options, creator).expect("eframe guest");
+        return;
+    }
+
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "a_tool_call_the_guest_does_not_stop_is_settled", config(SIZE.0, SIZE.1, Vec::new()));
+    host.set_shown(false);
+    let mut seen = Vec::new();
+    let hidden = |host: &mut Host, seen: &mut Vec<HostEvent>| {
+        for event in host.poll() {
+            if let HostEvent::Exited(reason) = &event {
+                panic!("guest exited: {reason}");
+            }
+            seen.push(event);
+        }
+    };
+    until("the guest's hello", || {
+        hidden(&mut host, &mut seen);
+        host.is_connected().then_some(())
+    });
+    let answers = |seen: &[HostEvent], wanted: u64| {
+        seen.iter()
+            .filter_map(|event| match event {
+                HostEvent::McpCalled { req, result } if *req == wanted => Some(result.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let cancelled = host.mcp_call("stubborn", serde_json::json!({}), None, TIMEOUT).expect("mcp.call");
+    let timed_out = host.mcp_call("stubborn", serde_json::json!({}), None, STUBBORN / 4).expect("mcp.call");
+    assert!(host.cancel_within(cancelled, STUBBORN / 4).expect("core.cancel"));
+    until("both settled", || {
+        hidden(&mut host, &mut seen);
+        (!answers(&seen, cancelled).is_empty() && !answers(&seen, timed_out).is_empty()).then_some(())
+    });
+    // Past the guest's own answers: each arrives, and goes to nobody.
+    let after = Instant::now();
+    while after.elapsed() < STUBBORN * 2 {
+        hidden(&mut host, &mut seen);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let cancelled = answers(&seen, cancelled);
+    assert_eq!(cancelled.len(), 1, "answered once: {cancelled:?}");
+    assert_eq!(cancelled[0].as_ref().map_err(|failure| failure.class), Err(Class::Cancelled));
+    let timed_out = answers(&seen, timed_out);
+    assert_eq!(timed_out.len(), 1, "answered once: {timed_out:?}");
+    assert_eq!(timed_out[0].as_ref().map_err(|failure| failure.class), Err(Class::Timeout));
+    let echo = host.mcp_call("echo", serde_json::json!({"after": true}), None, TIMEOUT).expect("mcp.call");
+    let echoed = until("the next answer", || {
+        hidden(&mut host, &mut seen);
+        answers(&seen, echo).pop()
+    });
+    assert!(echoed.is_ok(), "{echoed:?}");
+    close(&mut host);
+}
+
 /// Turns each view the host gives it a quarter turn about the up axis, as a user orbiting in its
 /// viewport would, and reports that.
 struct ViewApp;
@@ -1265,6 +1461,7 @@ fn eframe_app_draws_with_msaa_and_depth() {
             view: false,
             look: false,
             undock: false,
+            mcp: false,
         };
         craft_dock::eframe_guest::run(&app("DepthApp"), Vec::new(), options, Box::new(make_depth_app)).expect("eframe guest");
         return;

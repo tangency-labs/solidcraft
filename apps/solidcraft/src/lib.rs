@@ -2862,6 +2862,8 @@ pub fn run() -> eframe::Result {
             // yet show its own chrome, or a way back, when it has a host (docs/docking-protocol.md,
             // Open questions).
             undock: false,
+            // Its tools are served to agents by its own MCP server, not yet to a host's.
+            mcp: false,
         };
         craft_dock::eframe_guest::run(
             &solidcraft_ui_egui::dock_workspace::app_info(),

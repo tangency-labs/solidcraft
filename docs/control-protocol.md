@@ -561,7 +561,8 @@ command) "only reads: nothing changes"; one that only writes a file (`file.expor
 `file.save`, `file.save_as`, `file.save_mesh`, another export given a `path`, `ui.render`, or
 `ui.screenshot` with a `path`) "will still write the file when it finishes" and leaves the design
 as it is; any other request "will still apply when it finishes". The connection keeps its reply (#1618). Ask for it
-with `control.pending`: `{"pending": <id>, "method": …, "done": false}` while it runs, then
+with `control.pending`: `{"pending": <id>, "method": …, "done": false, "progress"?: {done, total?,
+message?}}` while it runs (`progress` when whoever does it reports how far it is), then
 `{"pending": <id>, "method": …, "done": true, "reply": {…}}` (its own reply, once), and
 `{"pending": null}` when nothing is outstanding. Until it lands, any other request on that
 connection is refused at once with `{"ok": false, "busy": true, "error": "busy: …"}` and not
@@ -611,6 +612,8 @@ label metadata. The bridged MCP server checks it before requesting a labelled sc
 `joint_drive: true` advertises [interactive joint driving](#driving-a-joint-interactively).
 `joint_pose: true` advertises [reading the solved joint pose](#reading-the-solved-joint-pose).
 `assistant_bridge: true` advertises the [Assistant bridge](#the-assistant-bridge).
+`docked_tools: true` advertises `mcp.docked.tools` and `mcp.docked.call`, the tools of the apps
+docked in the window.
 `version` is the app's version, such as `"0.53.0"`, the one `solidcraft --version` prints; an app
 older than this field leaves it out.
 `patient_wait_ms` is only on a patient connection (the Assistant's own endpoint), where every
@@ -676,11 +679,12 @@ connection`. What happens depends on where the request is:
   and `control.pending` gets its result.
 - **Finished**: its reply comes back as `control.pending` gives it (`done: true, reply`), with
   `cancelled: null`.
-- **Done by another program** (an app docked in the window, which answers it later): that
-  program is asked to stop, `"outcome": "asked"`, and the request stays pending until it answers;
-  its reply says whether it stopped. While it runs, `control.pending` carries the program's own
-  `progress: {done, total?, message?}`, and the window shows it as an operation, whose Stop asks
-  the same.
+- **Done by another program** (an app docked in the window, which answers it later:
+  `app.dock.run`, `mcp.docked.call`): that program is asked to stop, `"outcome": "asked"`, and the
+  request stays pending until it answers; its reply says whether it stopped. The window says such a
+  request is still running as soon as it hands it over, so `control.pending` carries the program's
+  own `progress: {done, total?, message?}` from its first update; the window shows it as an
+  operation, whose Stop asks the same.
 
 With nothing outstanding the reply is `{"cancelled": null, "note": "nothing to cancel: …"}`.
 After a request is cancelled or stopped the connection is free at once (`control.pending` says
@@ -716,6 +720,8 @@ a menu (neither describes the open one).
 | `control.subscribe` | — | `{document_id, revision}`, as `document.revision`; the connection is then sent a `design.changed` line whenever they change, and `design.opened`, `design.closed` and `design.saved` events when a design opens, closes or is saved ([Following the design](#following-the-design)) |
 | `document.inspect` | `measure?`: bool, `sketch_counts?`: bool (default false), `timeline?`: `true` (default), `"summary"` (each feature as `id`, `name`, `type`, with `error`, `warning`, `suppressed` and `rolled_back` only when set) or `false` (left out), `bodies?`: `true` (default), `"names"` (only the body names, nothing measured) or `false` (left out) | parameters, timeline (errors, timings), `timeline_folders` (including empty folders, each with `id`, `name`, `parent` as an ID or `null`, and direct `features` and `joints` as ID lists; omitted with `timeline: false`), bodies, sketches, selection (assembly joints: `engine.execute` `joint.inspect {joint?}`, which reads only: each joint's two origins with the occurrence, the snap as saved, the feature, face, edge or sketch curve its names refer to, and whether it resolves or why not; kind, offset, angle, flip, values, limits, expressions and motion links); with `sketch_counts` each sketch also gives its `plane` and its number of `points` and `constraints` |
 | `mcp.options` | — | `{"compact": bool}`: the output the MCP server bridged to this app should give its agents (Preferences › AI › Agents through MCP, `ui.prefs` `mcp_compact`, default false; [MCP](mcp.md#compact-output)) |
+| `mcp.docked.tools` | — | `{apps: [{id, name, tools}]}`: each app docked in the window (docs/docking-protocol.md, Agents) with its MCP tools as its own MCP server lists them. The MCP server lists them as `<id>_<name>` |
+| `mcp.docked.call` | `app`, `name`, `arguments?`, `timeout_ms?` (default the 3600 s ceiling of a long request) | how tool `name` of docked app `app` ended: `{"result": CallToolResult}` as the app made it, `{"bad_params": message}` (the app refused the arguments), `{"cancelled": message}` or `{"failed": message}`. The app checks the call, with the request's `allow_paths` (and the recovery folder) as its roots; `control.cancel` asks it to stop the call (one it has not stopped 5 s later ends `cancelled`), and `control.pending` reports the app's `progress` `{done, total?, message?}` while it runs |
 | `document.export` | — | `{document_id, name, revision, dirty, format, text}`: the active design as its file holds it, for a host that keeps the files itself ([browser command API](browser-api.md)). `text` is the design's JSON, what a `.json` design file holds; `format` is `"json"`; `document_id` and `revision` are the ones `document.revision` answers for this state, so the reply says which design was read. Only reads |
 | `document.import` | `text`: a design's JSON; `name?`: the name it takes | `{name, features, errors, revision}`: replaces the active design with `text`, timeline and parameters as saved; it opens saved, with a new `document_id` and nothing to undo. It does not ask about unsaved changes in the design it replaces: that is the caller's to decide. A text that does not read changes nothing. Waits behind a file loading or a design change, and evaluates on the window thread in the frame it runs |
 | `document.saved` | `revision`: as `document.export` gave it | `{revision, dirty}`: the host saved the design at that revision, so it counts as saved from there. Refused when the design has changed since |
@@ -981,6 +987,8 @@ closes or is saved (#21184):
   gives no event. A rolled-back batch that saved nothing sends none. One that saved a file reports
   the saved design as opened, saved and closed, since the file was written, and a design it
   replaced as closed and opened again.
+- `mcp.docked_tools.changed` has `{}`. It is sent when an app docks in the window or leaves, or a
+  docked app's tools change; `mcp.docked.tools` lists them again.
 - A connection more than 256 events behind is sent `{"event":"events.dropped","params":{"count":N}}`
   before the events it still gets. The client then reads `ui.documents` again to catch up.
 - Nothing sends these events for autosave or recovery files, exports, `document.saved` (which

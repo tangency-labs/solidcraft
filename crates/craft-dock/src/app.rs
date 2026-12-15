@@ -223,7 +223,8 @@ impl<A: DockableApp> Shell<A> {
                 HostEvent::ToolSetsChanged(enabled) => hosted.enabled = enabled,
                 HostEvent::Warning(message) => log::warn!("{message}"),
                 HostEvent::Exited(reason) => self.status = format!("The docked app stopped: {reason}"),
-                // This shell never asks its partner to save, run anything or share a view.
+                // This shell never asks its partner to save, run anything, share a view or serve its
+                // tools.
                 HostEvent::Saved { .. }
                 | HostEvent::Ran { .. }
                 | HostEvent::Design { .. }
@@ -235,7 +236,10 @@ impl<A: DockableApp> Shell<A> {
                 | HostEvent::CommandsChanged { .. }
                 // The shell offers its partner no commands: its empty catalogue refuses every run.
                 | HostEvent::RunRequested { .. }
-                | HostEvent::RunCancelled(_) => {}
+                | HostEvent::RunCancelled(_)
+                | HostEvent::McpTools { .. }
+                | HostEvent::McpCalled { .. }
+                | HostEvent::McpToolsChanged => {}
                 HostEvent::Copied(text) => ctx.copy_text(text),
                 // The user's ask from inside the partner, or its window closed: this shell agrees.
                 HostEvent::UndockWanted { docked } => {

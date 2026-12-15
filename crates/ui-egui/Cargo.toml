@@ -146,6 +146,8 @@ pollster = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+# The MCP server an agent reaches the docked app's tools through (tests/docked_agents.rs).
+solidcraft-mcp = { workspace = true }
 wat = "1"
 
 [build-dependencies]
@@ -174,6 +176,11 @@ path = "tests/broken_view_preview.rs"
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
+
+# On its own: the window starts this binary again as the docked app, which then runs its one test.
+[[test]]
+name = "docked_agents"
+path = "tests/docked_agents.rs"
 
 [[bench]]
 name = "ui_modules"
