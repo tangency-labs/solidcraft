@@ -1204,8 +1204,8 @@ impl Target {
     }
 }
 
-/// The point nearest `x` of trim part `part` on the patch over `uv`, on the stretch of the part
-/// that is within the patch. A part can go on past the patch (a straight one is never cut to
+/// The point nearest `x` of trim part `part` on the patch over `uv`, on the stretches of the part
+/// that are within the patch. A part can go on past the patch (a straight one is never cut to
 /// it), and there the patch's own polynomial is no longer the face: no foot is looked for there,
 /// and none is found on a part that only passes the patch by.
 fn trim_foot(patch: &EvalSurface, part: &Part, uv: [f64; 4], x: Vec3) -> Option<Foot> {
@@ -1224,8 +1224,11 @@ fn trim_foot(patch: &EvalSurface, part: &Part, uv: [f64; 4], x: Vec3) -> Option<
         }
         return nearest_on(patch, x, chord);
     }
-    let [from, to] = stretch_in_square(&on)?;
-    nearest_on(patch, x, |t| on(from + (to - from) * t))
+    // (a curved part can leave the patch and come back: the nearest foot of its stretches)
+    stretches_in_square(&on)
+        .into_iter()
+        .filter_map(|[from, to]| nearest_on(patch, x, |t| on(from + (to - from) * t)))
+        .min_by(|a, b| a.at.distance(x).total_cmp(&b.at.distance(x)))
 }
 
 /// Whether a place of a patch is in its unit square, grown by [`UV_MARGIN`].
@@ -1234,11 +1237,12 @@ fn in_square(place: [f64; 2]) -> bool {
     place.iter().all(|x| side.contains(x))
 }
 
-/// The parameters between which a curve `on` (over `0..=1`) is in the unit square
-/// ([`in_square`]); `None` where it is not. The curve is one [`Target::meeting`] has cut to about
-/// the square's size: it is looked at in sixteenths, and where it comes in and goes out is found
-/// by halving.
-fn stretch_in_square(on: &impl Fn(f64) -> [f64; 2]) -> Option<[f64; 2]> {
+/// The stretches of a curve `on` (over `0..=1`) in the unit square ([`in_square`]), each by the
+/// parameters it is between; none where the curve is not in it. The curve is one
+/// [`Target::meeting`] has cut to about the square's size: it is looked at in sixteenths, and
+/// where it comes in and goes out is found by halving. A way out and back between two of those
+/// steps is not seen; a foot there only guides the search.
+fn stretches_in_square(on: &impl Fn(f64) -> [f64; 2]) -> Vec<[f64; 2]> {
     // the parameter between `out` (not in the square) and `at` (in it) where the curve crosses
     let crossing = |mut out: f64, mut at: f64| {
         for _ in 0..40 {
@@ -1251,18 +1255,23 @@ fn stretch_in_square(on: &impl Fn(f64) -> [f64; 2]) -> Option<[f64; 2]> {
         }
         at
     };
-    let steps: Vec<f64> = (0..=16).map(|i| f64::from(i) / 16.0).collect();
-    let first = steps.iter().position(|&t| in_square(on(t)))?;
-    let last = steps.iter().rposition(|&t| in_square(on(t)))?;
-    let from = match first.checked_sub(1).and_then(|i| steps.get(i)) {
-        Some(&out) => crossing(out, *steps.get(first)?),
-        None => 0.0,
-    };
-    let to = match steps.get(last + 1) {
-        Some(&out) => crossing(out, *steps.get(last)?),
-        None => 1.0,
-    };
-    Some([from, to])
+    let mut stretches: Vec<[f64; 2]> = Vec::new();
+    // the step before, and whether the curve was in the square there
+    let (mut last, mut within) = (0.0, false);
+    for step in 0..=16 {
+        let t = f64::from(step) / 16.0;
+        let inside = in_square(on(t));
+        if inside && !within {
+            let from = if step == 0 { 0.0 } else { crossing(last, t) };
+            stretches.push([from, 1.0]);
+        } else if within && !inside {
+            if let Some(stretch) = stretches.last_mut() {
+                stretch[1] = crossing(t, last);
+            }
+        }
+        (last, within) = (t, inside);
+    }
+    stretches
 }
 
 /// Where a piece is nearest a point.
@@ -1542,6 +1551,41 @@ mod tests {
         let foot = trim_foot(&patch, &curved, unit, over).unwrap();
         assert!(
             foot.at.distance(Vec3::new(0.25, 0.25, 0.0)) < 1e-6,
+            "{foot:?}"
+        );
+    }
+
+    /// A quadratic trim that leaves the patch and comes back: with the controls (0.875, 0.25),
+    /// (1.375, 0.5), (0.875, 0.75) it is at u = 0.875 + t (1 - t), v = 0.25 + t / 2, so past
+    /// u = 1 between t = 1/2 -+ sqrt(1/8). Seen from over its middle at (1.125, 0.5), where the
+    /// patch is not the face, the nearest points of its two stretches on the patch are their
+    /// ends at u = 1, v = 1/2 -+ sqrt(1/32), as far as each other; from over (1.125, 0.75) the
+    /// upper one is nearer.
+    #[test]
+    fn a_trim_that_leaves_the_patch_and_comes_back_has_no_foot_outside_it() {
+        let flat = [
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0, 1.0],
+        ];
+        let patch = patch(&flat, [1, 1]);
+        let bulge = Part {
+            controls: vec![[0.875, 0.25, 1.0], [1.375, 0.5, 1.0], [0.875, 0.75, 1.0]],
+            error: 0.0,
+            halves: None,
+        };
+        let unit = [0.0, 1.0, 0.0, 1.0];
+        let end = 0.176_776_695;
+        let foot = trim_foot(&patch, &bulge, unit, Vec3::new(1.125, 0.5, 1.0)).unwrap();
+        let [x, y, z] = foot.at.to_array();
+        assert!(
+            (x - 1.0).abs() < 1e-6 && ((y - 0.5).abs() - end).abs() < 1e-6 && z == 0.0,
+            "{foot:?}"
+        );
+        let foot = trim_foot(&patch, &bulge, unit, Vec3::new(1.125, 0.75, 1.0)).unwrap();
+        assert!(
+            foot.at.distance(Vec3::new(1.0, 0.5 + end, 0.0)) < 1e-6,
             "{foot:?}"
         );
     }

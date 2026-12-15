@@ -27,13 +27,21 @@ use crate::form_subdivision::{
     decay_sharpness, is_sharpness, regular_bezier, regular_net, smooth_limit, step_faces,
     step_points, StepEdge, MAX_STEP_FACES, MAX_STEP_POINTS,
 };
-use solidcore_kernel::eval::query::HALVING_UNDERFLOW;
+use solidcore_kernel::eval::query::{halves as bezier_halves, HALVING_UNDERFLOW};
 use solidcore_kernel::eval::vec::VecExt;
 use solidcore_kernel::geom::certified::gamma;
 use solidcore_kernel::{Result, SolidError, Vec3};
 
 fn bad(reason: &'static str) -> SolidError {
     SolidError::invalid_input("Form limit surface", reason)
+}
+
+/// Refuses a sharpness that [`step_points`] does not take.
+fn sharpnesses_checked<'a>(mut all: impl Iterator<Item = &'a f64>) -> Result<()> {
+    if all.any(|&s| !is_sharpness(s)) {
+        return Err(bad("a crease's sharpness is not between 0 and 10"));
+    }
+    Ok(())
 }
 
 /// A control cage: its points, its faces and its creases, as the subdivision rules read them.
@@ -51,7 +59,8 @@ pub struct ControlCage {
     pub error: f64,
 }
 
-/// Which faces and edges of a cage touch which: edges in the order the faces name them.
+/// Which faces and edges of a cage touch which: edges in the order the faces name them, each with
+/// its sharpness. A cage whose faces or edge creases change needs new links; its points can move.
 #[derive(Clone, Debug)]
 pub struct Links {
     edges: Vec<StepEdge>,
@@ -166,11 +175,7 @@ impl ControlCage {
     /// # Errors
     /// `InvalidInput` for a sharpness that is not finite or outside `0..=10`.
     pub(crate) fn creases_checked(&self) -> Result<()> {
-        let mut sharpnesses = self.edges.values().chain(self.vertices.values());
-        if sharpnesses.any(|&s| !is_sharpness(s)) {
-            return Err(bad("a crease's sharpness is not between 0 and 10"));
-        }
-        Ok(())
+        sharpnesses_checked(self.edges.values().chain(self.vertices.values()))
     }
 
     /// The cage's links.
@@ -278,9 +283,17 @@ impl ControlCage {
     }
 
     /// The grid of controls around `face` when the surface over it is one patch ([`regular_net`]).
-    fn net(&self, links: &Links, face: usize) -> Option<[usize; 16]> {
+    /// The links can be older than the cage, so the sharpness of the face's corners, all a
+    /// patch reads of the cage's creases, is asked again here. (An edge's is the links' own.)
+    ///
+    /// # Errors
+    /// `InvalidInput` for a corner whose sharpness [`step_points`] does not take.
+    fn net(&self, links: &Links, face: usize) -> Result<Option<[usize; 16]>> {
+        let corners = self.faces.get(face).into_iter().flatten();
+        sharpnesses_checked(corners.filter_map(|v| self.vertices.get(v)))?;
         let sharp = |v: usize| self.vertices.get(&v).is_some_and(|&s| s > 0.0);
-        regular_net(&self.faces, &links.edges, &links.incident, sharp, face)
+        let (edges, incident) = (&links.edges, &links.incident);
+        Ok(regular_net(&self.faces, edges, incident, sharp, face))
     }
 
     /// The ring of `face` as a cage of its own, and for each of its points the one of `self` it
@@ -409,14 +422,14 @@ impl Cell {
     /// The cell of `face` of `cage`.
     ///
     /// # Errors
-    /// `InvalidInput` for a face the cage does not have or an error that is not a distance; those
-    /// of the ring.
+    /// `InvalidInput` for a face the cage does not have, an error that is not a distance, or a
+    /// corner of the face whose sharpness is not between 0 and 10; those of the ring.
     pub fn of_face(cage: &ControlCage, links: &Links, face: usize) -> Result<Self> {
         let error = cage.error;
         if !(error >= 0.0 && error.is_finite()) {
             return Err(bad("the cage's rounding bound is not a distance"));
         }
-        let Some(net) = cage.net(links, face) else {
+        let Some(net) = cage.net(links, face)? else {
             return Ok(Self {
                 shape: Shape::Ring(Box::new(cage.ring(links, face)?.0)),
                 error,
@@ -596,16 +609,18 @@ fn split_across_u(points: &[Vec3; 16], flat: f64) -> bool {
     }
 }
 
-/// The two halves of a cubic's control points, by the arithmetic of the kernel's own halving
-/// ([`solidcore_kernel::eval::query::halves`], to the bit): each point is halved before it is
-/// added, so the means of finite points are finite. Done here in place, since a cell's split
-/// halves eight cubics.
+/// The two halves of a cubic's control points, by the kernel's own halving ([`bezier_halves`]):
+/// each point is halved before it is added, so the means of finite points are finite.
 fn halve(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> ([Vec3; 4], [Vec3; 4]) {
-    let mean = |p: Vec3, q: Vec3| p * 0.5 + q * 0.5;
-    let (ab, bc, cd) = (mean(a, b), mean(b, c), mean(c, d));
-    let (abc, bcd) = (mean(ab, bc), mean(bc, cd));
-    let middle = mean(abc, bcd);
-    ([a, ab, abc, middle], [middle, bcd, cd, d])
+    let (low, high) = bezier_halves(&[a, b, c, d].map(Vec3::to_array));
+    let half = |points: Vec<[f64; 3]>| {
+        let mut half = [Vec3::ZERO; 4];
+        for (to, from) in half.iter_mut().zip(points) {
+            *to = Vec3::from_array(from);
+        }
+        half
+    };
+    (half(low), half(high))
 }
 
 /// A patch's halves across U or V, the lower one first.
@@ -761,7 +776,8 @@ impl<'a> Weights<'a> {
     /// # Errors
     /// `InvalidInput` for a place the cage does not have: a face past its faces, or cuts that
     /// [`Cell::split`] does not make there (a corner the cell's face does not have, a corner of
-    /// a patch, a half of a ring, a corner after a half). Those of refining its rings.
+    /// a patch, a half of a ring, a corner after a half), or for a corner of its face whose
+    /// sharpness is not between 0 and 10. Those of refining its rings.
     pub fn of(&mut self, place: &Place) -> Result<Vec<(usize, f64)>> {
         self.of_watched(place, &|| Ok(()))
     }
@@ -798,14 +814,14 @@ impl<'a> Weights<'a> {
             }
             halved |= !matches!(cut, Cut::Corner(_));
         }
-        if let Some(net) = self.cage.net(self.links, place.face) {
+        if let Some(net) = self.cage.net(self.links, place.face)? {
             if !corners.is_empty() {
                 return Err(no_such_cut());
             }
             return Ok(on_net(net, u, v).collect());
         }
         let ring = self.ring(place.face, &corners, ask)?;
-        if let Some(net) = ring.cage.net(&ring.links, ring.face) {
+        if let Some(net) = ring.cage.net(&ring.links, ring.face)? {
             return Ok(mixed(&ring.rows, on_net(net, u, v)).into_iter().collect());
         }
         if halved {
@@ -865,7 +881,7 @@ impl<'a> Weights<'a> {
                 // many children as corners: one more would be the next face's first)
                 let children = parent.cage.faces.get(parent.face).map_or(0, Vec::len);
                 if usize::from(corner) >= children
-                    || parent.cage.net(&parent.links, parent.face).is_some()
+                    || parent.cage.net(&parent.links, parent.face)?.is_some()
                 {
                     return Err(no_such_cut());
                 }
@@ -959,7 +975,6 @@ fn refined_rows(
 mod tests {
     use super::*;
     use crate::form_cage::{build, Primitive};
-    use solidcore_kernel::eval::query::halves as bezier_halves;
     use solidcore_kernel::math::det;
 
     /// A cage of a primitive, its points moved a little so nothing is symmetric.
@@ -1241,6 +1256,44 @@ mod tests {
         }
     }
 
+    /// Links can be older than their cage. A corner whose sharpness is no number since they
+    /// were made is refused where a face's patch is chosen, as a step of the cage refuses it,
+    /// for a cell and for a place's weights; another face's patch does not read it.
+    #[test]
+    fn a_sharpness_changed_after_the_links_is_asked_again() {
+        let flat = build(Primitive::Plane, [8.0; 3], [4; 3], [0.0; 2], &[]).unwrap();
+        let mut cage = ControlCage {
+            points: flat.points,
+            faces: flat.faces,
+            ..ControlCage::default()
+        };
+        let links = cage.links().unwrap();
+        let patches: Vec<usize> = cells(&cage, 0)
+            .into_iter()
+            .filter(|(_, c)| matches!(c.shape, Shape::Patch(_)))
+            .map(|(place, _)| place.face)
+            .collect();
+        let (inner, other) = (patches[0], patches[3]);
+        // (the four inner faces share one point; this corner is the first one's alone)
+        let corner = cage.faces[inner]
+            .iter()
+            .copied()
+            .find(|v| !cage.faces[other].contains(v))
+            .unwrap();
+        let place = |face: usize| Place {
+            face,
+            cuts: Vec::new(),
+        };
+        cage.vertices.insert(corner, f64::NAN);
+        assert!(cage.step(&links).is_err());
+        assert!(Cell::of_face(&cage, &links, inner).is_err());
+        assert!(Weights::new(&cage, &links).of(&place(inner)).is_err());
+        assert!(Cell::of_face(&cage, &links, other).is_ok());
+        cage.vertices.insert(corner, 0.0);
+        assert!(Cell::of_face(&cage, &links, inner).is_ok());
+        assert!(Weights::new(&cage, &links).of(&place(inner)).is_ok());
+    }
+
     /// A cubic's halves by hand, and points near the largest number: their means are the points,
     /// where adding two of them first would be infinite.
     #[test]
@@ -1265,18 +1318,6 @@ mod tests {
         let far = Vec3::new(0.75 * f64::MAX, 0.75 * f64::MAX, -0.75 * f64::MAX);
         let (low, high) = halve(far, far, far, far);
         assert_eq!((low, high), ([far; 4], [far; 4]));
-        // To the bit what the kernel's halving gives, whose rounding the bounds are made for:
-        // thirds and tenths, which round at every mean, and a number that underflows.
-        let odd = [
-            v(1.0 / 3.0, 0.1, -5e-324),
-            v(0.7, -1.0 / 3.0, 1e-310),
-            v(-0.3, 1e9 / 3.0, 3.0),
-            v(1e-9 / 7.0, 0.2, -1.0 / 9.0),
-        ];
-        let (low, high) = halve(odd[0], odd[1], odd[2], odd[3]);
-        let (kernel_low, kernel_high) = bezier_halves(&odd.map(Vec3::to_array));
-        assert_eq!(low.map(Vec3::to_array).to_vec(), kernel_low);
-        assert_eq!(high.map(Vec3::to_array).to_vec(), kernel_high);
     }
 
     /// The fan's first quad has four children: a fifth corner is no place of it (it was the next
