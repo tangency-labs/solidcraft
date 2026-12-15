@@ -167,6 +167,13 @@ struct App {
     /// Brackets the touchpad's swipes (winit sends pixels only for it, #15353).
     #[cfg(target_os = "windows")]
     wheel_gestures: solidcraft_ui_egui::WebWheelGestures,
+    /// Hosts the Windows OpenGL surface in a borderless child HWND so its attachment state can be
+    /// reconciled after device recovery or surface recreation (#2063).
+    #[cfg(target_os = "windows")]
+    gl_surface_host: Option<std::sync::Arc<native_frame::GlChildSurfaceHost>>,
+    /// Whether the active window adapter is OpenGL (updated at startup and in `device_recreated`).
+    #[cfg(target_os = "windows")]
+    gl_backend_active: bool,
 }
 
 /// Flushes the stored settings with the background effect off; false when none was stored.
@@ -300,6 +307,8 @@ impl eframe::App for App {
         if system_quit::requested() {
             self.solve.quit_requested = true;
         }
+        #[cfg(target_os = "windows")]
+        self.reconcile_gl_titlebar(ctx);
         // The window shows with its first frame: the starting page, before the slow setup.
         let mut setup = std::mem::take(&mut self.setup);
         let starting = setup.logic(self, ctx);
@@ -920,9 +929,35 @@ impl App {
         self.recovery.setup = Some(setup);
         self.solve.graphics.replaced = self.recovery.losses;
         self.solve.graphics.software = software;
+        #[cfg(target_os = "windows")]
+        {
+            self.gl_backend_active = rs.adapter.get_info().backend == eframe::wgpu::Backend::Gl;
+            let ctx = self.ctx.clone();
+            self.reconcile_gl_titlebar(&ctx);
+        }
         let message = self.recovery.message(self.recovery.switched);
         log::warn!("graphics: {message}");
         self.solve.set_status(message, false);
+    }
+
+    /// Reconciles custom title-bar state after startup (device recovery or surface recreation):
+    /// if a Windows OpenGL surface fell back to presenting directly on the parent window, drop the
+    /// custom title bar and restore OS decorations (#2063, #22530).
+    #[cfg(target_os = "windows")]
+    fn reconcile_gl_titlebar(&mut self, ctx: &egui::Context) {
+        if !self.solve.custom_titlebar || !self.gl_backend_active {
+            return;
+        }
+        let hosted = self.gl_surface_host.as_ref().is_some_and(|host| host.root_hosted());
+        if startup::system_title_bar_for_adapter(true, eframe::wgpu::Backend::Gl, hosted) {
+            self.solve.custom_titlebar = false;
+            self.solve.native_resize_border = false;
+            if let Some(window) = &self.native_window {
+                native_frame::uninstall(window.as_ref());
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+            solidcraft_engine::note!("SolidCraft window: OpenGL child surface unavailable; using the system title bar");
+        }
     }
 
     /// The 3D view's setup on a new device, a step a frame until it is done (`view_step`).
@@ -2809,6 +2844,10 @@ pub fn run() -> eframe::Result {
             window_move,
             #[cfg(target_os = "windows")]
             wheel_gestures: solidcraft_ui_egui::WebWheelGestures::every_point_swipes(),
+            #[cfg(target_os = "windows")]
+            gl_surface_host: gl_surface_host_in_app,
+            #[cfg(target_os = "windows")]
+            gl_backend_active: picked == Some(eframe::wgpu::Backend::Gl),
         })
     };
     #[cfg(target_os = "windows")]

@@ -194,22 +194,38 @@ impl Painter {
         self
     }
 
+    fn create_surface_with_host(
+        &self,
+        host: &dyn crate::SurfaceHost,
+        viewport_id: ViewportId,
+        window: &Arc<winit::window::Window>,
+        backend: wgpu::Backend,
+    ) -> Result<(wgpu::Surface<'static>, bool), wgpu::CreateSurfaceError> {
+        if let Some(target) = host.create_target(viewport_id, window, backend) {
+            match self.instance.create_surface(target) {
+                Ok(surface) => return Ok((surface, false)),
+                Err(error) => {
+                    log::warn!("Hosted surface creation failed ({error}); falling back to window surface");
+                    host.release(viewport_id);
+                }
+            }
+        }
+        let chrome_changed = host.on_direct_fallback(viewport_id, window, backend);
+        Ok((self.instance.create_surface(Arc::clone(window))?, chrome_changed))
+    }
+
     fn create_surface_for(
         &self,
         viewport_id: ViewportId,
         window: &Arc<winit::window::Window>,
         backend: Option<wgpu::Backend>,
     ) -> Result<wgpu::Surface<'static>, wgpu::CreateSurfaceError> {
-        if let (Some(host), Some(backend)) = (&self.surface_host, backend)
-            && let Some(target) = host.create_target(viewport_id, window, backend)
-        {
-            match self.instance.create_surface(target) {
-                Ok(surface) => return Ok(surface),
-                Err(error) => {
-                    log::warn!("Hosted surface creation failed ({error}); falling back to window surface");
-                    host.release(viewport_id);
-                }
+        if let (Some(host), Some(backend)) = (&self.surface_host, backend) {
+            let (surface, chrome_changed) = self.create_surface_with_host(host.as_ref(), viewport_id, window, backend)?;
+            if chrome_changed {
+                self.context.request_repaint_of(viewport_id);
             }
+            return Ok(surface);
         }
         self.instance.create_surface(Arc::clone(window))
     }
@@ -296,10 +312,21 @@ impl Painter {
             return Ok(());
         };
         let (requested_w, requested_h, resizing) = (old_state.requested.0, old_state.requested.1, old_state.resizing);
-        drop(old_state);
 
-        let backend = self.render_state.as_ref().map(|rs| rs.adapter.get_info().backend);
-        let surface = self.create_surface_for(viewport_id, window, backend)?;
+        let surface = if let Some(host) = &self.surface_host
+            && let Some(backend) = self.render_state.as_ref().map(|rs| rs.adapter.get_info().backend)
+        {
+            if host.has_targets() {
+                drop(old_state);
+            }
+            let (surface, chrome_changed) = self.create_surface_with_host(host.as_ref(), viewport_id, window, backend)?;
+            if chrome_changed {
+                self.context.request_repaint_of(viewport_id);
+            }
+            surface
+        } else {
+            self.instance.create_surface(Arc::clone(window))?
+        };
         self.install_surface(surface, viewport_id, requested_w, requested_h, resizing);
         Ok(())
     }
@@ -358,17 +385,22 @@ impl Painter {
             // Once the adapter's backend is known, let the platform surface host replace the
             // initial unconfigured surface with a hosted target (e.g. a borderless child HWND
             // for Windows OpenGL).
-            if let Some(host) = &self.surface_host
-                && let Some(target) = host.create_target(viewport_id, window, backend)
-            {
-                drop(surface);
-                match self.instance.create_surface(target) {
-                    Ok(hosted) => surface = hosted,
-                    Err(error) => {
-                        log::warn!("Hosted surface creation failed ({error}); falling back to window surface");
-                        host.release(viewport_id);
-                        surface = self.instance.create_surface(Arc::clone(window)).map_err(WgpuError::from)?;
+            if let Some(host) = &self.surface_host {
+                if let Some(target) = host.create_target(viewport_id, window, backend) {
+                    drop(surface);
+                    match self.instance.create_surface(target) {
+                        Ok(hosted) => surface = hosted,
+                        Err(error) => {
+                            log::warn!("Hosted surface creation failed ({error}); falling back to window surface");
+                            host.release(viewport_id);
+                            if host.on_direct_fallback(viewport_id, window, backend) {
+                                self.context.request_repaint_of(viewport_id);
+                            }
+                            surface = self.instance.create_surface(Arc::clone(window)).map_err(WgpuError::from)?;
+                        }
                     }
+                } else if host.on_direct_fallback(viewport_id, window, backend) {
+                    self.context.request_repaint_of(viewport_id);
                 }
             }
         }
@@ -941,8 +973,10 @@ impl Painter {
     }
 
     pub fn destroy(&mut self) {
-        self.surfaces.clear();
-        if let Some(host) = &self.surface_host {
+        if let Some(host) = &self.surface_host
+            && host.has_targets()
+        {
+            self.surfaces.clear();
             host.release_all(true);
         }
     }

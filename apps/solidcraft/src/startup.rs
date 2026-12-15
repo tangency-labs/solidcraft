@@ -1596,6 +1596,10 @@ mod tests {
             clear_stored_background: false,
             #[cfg(target_os = "windows")]
             wheel_gestures: solidcraft_ui_egui::WebWheelGestures::every_point_swipes(),
+            #[cfg(target_os = "windows")]
+            gl_surface_host: None,
+            #[cfg(target_os = "windows")]
+            gl_backend_active: false,
         };
         let mut frame = eframe::Frame::_new_kittest();
         let input = egui::RawInput::default();

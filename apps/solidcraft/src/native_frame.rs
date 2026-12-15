@@ -48,6 +48,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::num::NonZeroIsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use raw_window_handle::{
@@ -171,6 +172,35 @@ pub fn install(window: &dyn HasWindowHandle) -> bool {
     let Ok(handle) = window.window_handle() else { return false };
     let RawWindowHandle::Win32(w) = handle.as_raw() else { return false };
     attach(w.hwnd.get() as HWND)
+}
+
+/// Remove [`caption_proc`] from `window` when switching back to OS decorations at runtime.
+pub fn uninstall(window: &dyn HasWindowHandle) {
+    let Ok(handle) = window.window_handle() else { return };
+    let RawWindowHandle::Win32(w) = handle.as_raw() else { return };
+    detach(w.hwnd.get() as HWND);
+}
+
+fn detach(hwnd: HWND) {
+    // SAFETY: plain queries on `hwnd`; restore only on the window's owning thread.
+    if unsafe { IsWindow(hwnd) == 0 || GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) != GetCurrentThreadId() } {
+        return;
+    }
+    let window = window_id(hwnd);
+    let address = previous_address(hwnd);
+    if address == 0 {
+        return;
+    }
+    caption::closed(window);
+    replaced().retain(|(listed, _)| *listed != window);
+    let ours = caption_proc as *const () as isize;
+    // SAFETY: `hwnd` is live on this thread; only restore when `caption_proc` is still the active
+    // window procedure so any subclass installed above it is never overwritten.
+    unsafe {
+        if GetWindowLongPtrW(hwnd, GWLP_WNDPROC) as isize == ours {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, address as _);
+        }
+    }
 }
 
 /// The UI's [`caption::Hook`]: native window `window` has drawn the title bar.
@@ -834,6 +864,7 @@ fn quiet_window_move(smooth_window_drag: bool) -> bool {
 #[derive(Default)]
 pub struct GlChildSurfaceHost {
     children: Mutex<HashMap<egui::ViewportId, isize>>,
+    root_hosted: AtomicBool,
 }
 
 struct ChildSurfaceTarget {
@@ -942,6 +973,11 @@ impl GlChildSurfaceHost {
         unsafe { IsWindow(raw as HWND) != 0 }
     }
 
+    /// Lock-free check of whether the root viewport currently has a hosted child surface.
+    pub fn root_hosted(&self) -> bool {
+        self.root_hosted.load(Ordering::Acquire)
+    }
+
     fn attach_child(&self, viewport_id: egui::ViewportId, parent: HWND) -> Option<solidcraft_window_gpu::wgpu::SurfaceTarget<'static>> {
         let hinstance = ensure_gl_surface_class()?;
         // SAFETY: plain queries on `parent`.
@@ -968,11 +1004,17 @@ impl GlChildSurfaceHost {
                 unsafe {
                     SetWindowPos(child, std::ptr::null_mut(), 0, 0, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_SHOWWINDOW);
                 }
+                if viewport_id == egui::ViewportId::ROOT {
+                    self.root_hosted.store(true, Ordering::Release);
+                }
                 let hwnd = NonZeroIsize::new(raw)?;
                 return Some(solidcraft_window_gpu::wgpu::SurfaceTarget::from(ChildSurfaceTarget { hwnd, hinstance: NonZeroIsize::new(hinstance) }));
             }
             destroy_child_on_owner_thread(child, true);
             self.lock_children().remove(&viewport_id);
+            if viewport_id == egui::ViewportId::ROOT {
+                self.root_hosted.store(false, Ordering::Release);
+            }
         }
 
         let class = gl_surface_class();
@@ -997,9 +1039,15 @@ impl GlChildSurfaceHost {
         };
         let Some(hwnd) = NonZeroIsize::new(child as isize) else {
             log::warn!("SolidCraft window: failed to create OpenGL child surface window");
+            if viewport_id == egui::ViewportId::ROOT {
+                self.root_hosted.store(false, Ordering::Release);
+            }
             return None;
         };
         self.lock_children().insert(viewport_id, hwnd.get());
+        if viewport_id == egui::ViewportId::ROOT {
+            self.root_hosted.store(true, Ordering::Release);
+        }
         Some(solidcraft_window_gpu::wgpu::SurfaceTarget::from(ChildSurfaceTarget { hwnd, hinstance: NonZeroIsize::new(hinstance) }))
     }
 }
@@ -1037,16 +1085,43 @@ impl solidcraft_window_gpu::SurfaceHost for GlChildSurfaceHost {
     }
 
     fn release(&self, viewport_id: egui::ViewportId) {
+        if viewport_id == egui::ViewportId::ROOT {
+            self.root_hosted.store(false, Ordering::Release);
+        }
         if let Some(raw) = self.lock_children().remove(&viewport_id) {
             destroy_child_on_owner_thread(raw as HWND, true);
         }
     }
 
     fn release_all(&self, surfaces_released: bool) {
+        self.root_hosted.store(false, Ordering::Release);
         let children: Vec<isize> = self.lock_children().drain().map(|(_, raw)| raw).collect();
         for raw in children {
             destroy_child_on_owner_thread(raw as HWND, surfaces_released);
         }
+    }
+
+    fn has_targets(&self) -> bool {
+        !self.lock_children().is_empty()
+    }
+
+    fn on_direct_fallback(
+        &self,
+        viewport_id: egui::ViewportId,
+        window: &std::sync::Arc<winit::window::Window>,
+        backend: solidcraft_window_gpu::wgpu::Backend,
+    ) -> bool {
+        if backend != solidcraft_window_gpu::wgpu::Backend::Gl || window.is_decorated() {
+            return false;
+        }
+        if viewport_id == egui::ViewportId::ROOT {
+            self.root_hosted.store(false, Ordering::Release);
+        }
+        // Restore OS decorations and remove the undecorated-frame window procedure before the
+        // fallback GL surface is configured and presented on the parent window (#2063).
+        uninstall(window.as_ref());
+        window.set_decorations(true);
+        true
     }
 }
 
@@ -1360,10 +1435,14 @@ mod tests {
         let host = GlChildSurfaceHost::default();
         let id = egui::ViewportId::ROOT;
         assert!(!host.hosts_viewport(id));
+        assert!(!host.root_hosted());
+        assert!(!host.has_targets());
 
         let target = host.attach_child(id, parent).expect("child surface target must be created");
         drop(target);
         assert!(host.hosts_viewport(id));
+        assert!(host.root_hosted());
+        assert!(host.has_targets());
 
         let child = host.lock_children().get(&id).copied().expect("child hwnd tracked") as HWND;
         // SAFETY: `child` is a live child window created above on this thread.
@@ -1395,7 +1474,19 @@ mod tests {
         // Releasing destroys the child HWND cleanly.
         host.release(id);
         assert!(!host.hosts_viewport(id));
+        assert!(!host.root_hosted());
+        assert!(!host.has_targets());
         // SAFETY: read-only validity check.
         assert_eq!(unsafe { IsWindow(child) }, 0, "released child HWND must be destroyed");
+
+        // Detaching restores the parent's original window procedure when falling back to system decorations.
+        // SAFETY: plain query on the live test window.
+        let before_attach = unsafe { GetWindowLongPtrW(parent, GWLP_WNDPROC) as isize };
+        assert!(attach(parent), "caption_proc must attach to test parent");
+        // SAFETY: plain query.
+        assert_eq!(unsafe { GetWindowLongPtrW(parent, GWLP_WNDPROC) as isize }, caption_proc as *const () as isize);
+        detach(parent);
+        // SAFETY: plain query.
+        assert_eq!(unsafe { GetWindowLongPtrW(parent, GWLP_WNDPROC) as isize }, before_attach, "detach must restore original WndProc");
     }
 }

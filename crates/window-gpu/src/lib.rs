@@ -43,6 +43,21 @@ pub trait SurfaceHost: Send + Sync {
     /// `surfaces_released` is `false` when dropping a lost device's surfaces timed out, so the
     /// host must not destroy native handles that the background release thread may still touch.
     fn release_all(&self, _surfaces_released: bool) {}
+
+    /// Whether this host currently owns any active hosted surface target.
+    /// Used so non-hosted paths keep [`painter::Painter::destroy`] and surface recreation order
+    /// identical to `SurfaceHost`-free builds.
+    fn has_targets(&self) -> bool {
+        false
+    }
+
+    /// Called when [`painter::Painter`] falls back to presenting directly on `window` for
+    /// `backend` because no hosted target could be created or attached, before configuring or
+    /// presenting the fallback surface. Returns `true` if the host changed window chrome and the
+    /// viewport should repaint.
+    fn on_direct_fallback(&self, _viewport_id: egui::ViewportId, _window: &std::sync::Arc<winit::window::Window>, _backend: wgpu::Backend) -> bool {
+        false
+    }
 }
 
 /// The [`FrameCompositor`] the painter hands whole frames to, kept in egui's renderer's callback
