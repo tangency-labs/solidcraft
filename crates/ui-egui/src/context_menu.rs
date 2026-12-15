@@ -198,7 +198,7 @@ pub enum Target {
     },
     /// A note's callout in the view (#1631).
     Note {
-        id: u64,
+        id: solidcraft_engine::doc::ids::ObjectId,
     },
     /// A frame's or datum's box on the model (RFC 0025).
     Annotation {

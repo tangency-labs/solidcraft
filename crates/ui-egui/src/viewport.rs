@@ -15344,7 +15344,7 @@ impl Conflict {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DrawnNote {
     /// The note's id.
-    pub id: u64,
+    pub id: solidcraft_engine::doc::ids::ObjectId,
     /// The projected anchor point (screen space).
     pub anchor: Pos2,
     /// The text box (screen space), offset up-right from the anchor.
