@@ -1194,14 +1194,22 @@ pub(crate) fn takes_drawn_3d_line(cmd: &str) -> bool {
     )
 }
 
-/// Whether `cmd` takes a drawn 3D curve `id` of `sketch`: a drawn 3D line for the line-taking
-/// constraints, or a drawn 3D arc / control-point spline for Tangent (#25294).
+/// Whether `cmd` takes a 3D curve `id` of `sketch`: a drawn or included 3D line for the
+/// line-taking constraints (#29799), an included 3D curve for Coincident, or a drawn/included
+/// 3D curve (line, arc, control-point spline, circle) for Tangent (#25294).
 pub(crate) fn takes_drawn_3d_curve(cmd: &str, sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -> bool {
-    if sketch.is_some_and(|sk| sk.is_drawn_line(id)) {
+    let Some(sk) = sketch else { return false };
+    if sk.wire_index(id).is_none() {
+        return false;
+    }
+    if sk.is_line_operand(id) {
         return takes_drawn_3d_line(cmd);
     }
-    cmd == "sketch.constraint.tangent"
-        && sketch.is_some_and(|sk| sk.is_drawn_arc(id) || sk.is_drawn_control_spline(id) || (sk.wire_index(id).is_some() && sk.is_curve_operand(id)))
+    match cmd {
+        "sketch.constraint.coincident" => sk.is_curve_operand(id),
+        "sketch.constraint.tangent" => sk.is_drawn_arc(id) || sk.is_drawn_control_spline(id) || sk.is_curve_operand(id),
+        _ => false,
+    }
 }
 
 /// Whether `cmd` accepts a plane or planar face as one of its picks in a 3D sketch.
@@ -1522,6 +1530,9 @@ fn foreign_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<String> {
         Hit::SketchPoint { sketch, id, .. } if *sketch != active => Some(json!({"sketch": sketch, "point": id})),
         _ => None,
     })?;
+    if let Some((held, _)) = held_include(app, active, &r) {
+        return Some(held);
+    }
     if let Some((held, _)) = held_projection(app, active, &r, false) {
         return Some(held);
     }
@@ -1583,12 +1594,22 @@ fn project_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
 /// between the projections that follow their source and the frozen ones, which may lie
 /// elsewhere by now.
 fn held_projection(app: &SolveApp, active: u64, r: &Value, frozen: bool) -> Option<(String, bool)> {
+    held_link(app, active, r, solidcraft_engine::sketch::LinkKind::Project, frozen)
+}
+
+/// The 3D-included wire (or in-plane linked curve/point) sketch `active` already holds of another
+/// sketch's entity `r` (#29799).
+fn held_include(app: &SolveApp, active: u64, r: &Value) -> Option<(String, bool)> {
+    held_link(app, active, r, solidcraft_engine::sketch::LinkKind::Include, false)
+}
+
+fn held_link(app: &SolveApp, active: u64, r: &Value, kind: solidcraft_engine::sketch::LinkKind, frozen: bool) -> Option<(String, bool)> {
     use solidcraft_engine::sketch::{LinkKind, LinkSource};
     let source = r.get("sketch")?.as_u64()?;
     let (curve, point) = (r.get("curve").and_then(Value::as_str), r.get("point").and_then(Value::as_str));
     let sk = app.session.doc.sketch(active).ok()?;
     let link = sk.links.iter().find(|l| {
-        l.kind == LinkKind::Project
+        l.kind == kind
             && l.frozen == frozen
             && match &l.source {
                 LinkSource::SketchCurve { sketch, curve: id } => *sketch == source && curve == Some(id.as_str()),
@@ -1596,6 +1617,12 @@ fn held_projection(app: &SolveApp, active: u64, r: &Value, frozen: bool) -> Opti
                 _ => false,
             }
     })?;
+    if kind == LinkKind::Include
+        && sk.view.three_d
+        && let Some(wire) = sk.link_wires(&link.id).first().and_then(|i| sk.wires.get(*i))
+    {
+        return Some((wire.id.clone(), wire.pts.len() > 1));
+    }
     let projected_curve = sk.link_curves(&link.id).first().and_then(|i| sk.curves.get(*i)).map(|c| (c.id.clone(), true));
     let projected_point = || sk.link_points(&link.id).first().and_then(|i| sk.points.get(*i)).map(|p| (p.id.clone(), false));
     projected_curve.filter(|_| curve.is_some()).or_else(projected_point)
