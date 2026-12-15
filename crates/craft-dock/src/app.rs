@@ -99,7 +99,7 @@ pub fn run(app: impl DockableApp, partner: Option<Partner>) -> Result<()> {
 fn run_docked(mut app: impl DockableApp) -> Result<()> {
     // The shell shows the app's own title and menu while its host has it in a window of its own.
     let mut guest = Guest::connect_with(&shell_app(&app), app.tool_sets(), &[crate::undock::UNDOCK], Vec::new(), &crate::guest::default_device)?;
-    let mut offscreen = OffscreenUi::new(&guest, app.name());
+    let mut offscreen = OffscreenUi::new(&guest, egui::ViewportBuilder::default().with_title(app.name()));
     let mut env = AppEnv { docked: true, enabled_tool_sets: app.docked_default(), changed: false };
 
     crate::eframe_guest::pace(&mut guest, &mut offscreen, |guest, offscreen, target, step| {

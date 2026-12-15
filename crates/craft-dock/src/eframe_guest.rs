@@ -51,6 +51,10 @@ pub struct Options {
     /// ([`crate::undock::undocked`]) it shows its own title, menu and status bar, and a way back
     /// into the host that asks with [`crate::undock::ask`].
     pub undock: bool,
+    /// The window the app has on its own (its `NativeOptions::viewport`: title, decorations, app
+    /// id, icon, sizes), from the same constructor: undocked, it shows in that window, as it would
+    /// alone. Its title is the app's name when it names none.
+    pub window: egui::ViewportBuilder,
     /// The app serves its MCP tools to the host's agents (feature `mcp`): it installs them with
     /// [`crate::mcp::serve`] when it is made, and says when they change with
     /// [`crate::mcp::tools_changed`].
@@ -98,7 +102,11 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
         Some(device) => Guest::connect_with(app, tool_sets, &features, parts, device.as_ref())?,
         None => Guest::connect_with(app, tool_sets, &features, parts, &crate::guest::default_device)?,
     };
-    let mut offscreen = OffscreenUi::with_options(&guest, &app.name, options.renderer);
+    let own_window = match options.window.title {
+        Some(_) => options.window.clone(),
+        None => options.window.clone().with_title(&app.name),
+    };
+    let mut offscreen = OffscreenUi::with_options(&guest, own_window, options.renderer);
     offscreen.ctx.set_embed_viewports(true);
     let render_state = offscreen.render_state(&guest);
     // The app's other threads ask for a pass with it ([`waker`]): a tool call that waits for the window.
