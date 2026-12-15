@@ -105,6 +105,7 @@ use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 mod carry_on;
 mod exact_round;
 mod past_opening;
+mod resize;
 mod rim_cone;
 mod room;
 mod wall_carried_down;
@@ -112,6 +113,7 @@ pub use carry_on::{
     carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
     StepFailure,
 };
+pub use resize::{resize_blend, NotABlendWhy, ResizeRefusal, Resized};
 pub use rim_cone::chamfer_end_by_cone;
 pub use room::{band_room, BandRoom, EndRoom, Room};
 pub use solidcore::blend::fit_search::{
