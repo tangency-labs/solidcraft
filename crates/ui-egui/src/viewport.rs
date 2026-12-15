@@ -761,7 +761,7 @@ pub enum Hit {
     },
     /// A visible sampled point of a point cloud (#8933).
     PointCloudPoint {
-        cloud: u64,
+        cloud: solidcraft_engine::doc::ids::ObjectId,
         cloud_name: String,
         index: usize,
         point: Vec3,
