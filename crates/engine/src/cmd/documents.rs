@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .read_only()
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<DocumentListResult>)
-        .params("no parameters → documents: [{document_id, name, path, active, dirty}] of the open designs in tab order; active_document_id: the design every other command acts on; start_page: true while the window's File / Start page covers the designs, so the active design is not on screen (document.activate with its id shows it). The command line and headless servers have one design and no Start page; read-only"),
+        .params("no parameters → documents: [{document_id, name, path, active, dirty}] of the open designs in tab order; active_document_id: the design every other command acts on; shown_document_id: the design on screen, only when the caller's commands run in a background tab; start_page: true while the window's File / Start page covers the designs, so the active design is not on screen (document.activate with its id shows it). The command line and headless servers have one design and no Start page; read-only"),
     CommandSpec::new("document.activate", "Show Design", crate::checked!("document.activate", activate))
         .any_part()
         .icon("list")
@@ -79,6 +79,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         cmd,
         DocumentListResult {
             active_document_id: document.document_id.clone(),
+            shown_document_id: None,
             documents: vec![document],
             start_page: false,
             param_warnings: Vec::new(),
@@ -94,7 +95,14 @@ fn activate(s: &mut Session, p: &Value) -> Result<Value> {
     }
     reply(
         cmd,
-        DocumentActivateResult { document_id: s.document_id.clone(), name: s.doc.name.clone(), path: s.path.clone(), param_warnings: Vec::new() },
+        DocumentActivateResult {
+            document_id: s.document_id.clone(),
+            name: s.doc.name.clone(),
+            path: s.path.clone(),
+            background: false,
+            note: None,
+            param_warnings: Vec::new(),
+        },
     )
 }
 
