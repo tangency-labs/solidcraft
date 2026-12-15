@@ -1,8 +1,9 @@
 //! A profile pick that saves the sides of its curves (`curves` with `sides`, or `sided_curves`)
 //! can save `"before_two_parts": true`: the pick comes from a design saved before a size edit
 //! could turn one line of a region past a corner and leave the rest of it. A region that two parts
-//! of are left then builds as it did, with its warning, where a pick made now is refused and the
-//! person is asked to pick again. It is left out when false, so a pick made by this build saves as
+//! of are left then builds as it did, with its warning (the part that lacks at most one saved
+//! curve, when no other does), where a pick made now is refused and the person is asked to pick
+//! again with the parts named. It is left out when false, so a pick made by this build saves as
 //! before. Every pick of an older design that saves its sides gets it as the design opens, so an
 //! older design is never refused by this change. The last release opens a design saved by this
 //! build with a warning about its newer format number, ignores the field and builds every pick as

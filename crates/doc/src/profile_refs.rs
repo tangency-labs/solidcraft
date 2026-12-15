@@ -1255,7 +1255,8 @@ fn has_tail(sketch: &solidcraft_sketch::Sketch, want: &std::collections::BTreeMa
 /// The rule for a region a size edit turned past a corner: the saved curves alone bound the region
 /// as a kept part and a folded tail (every curve in one or the other). One kept part is what is
 /// left of the region; two or more are a refusal, unless the pick comes from a design saved before
-/// that (`before_two_parts`), which goes on to the rules after this one. `None` where the rule does
+/// that (`before_two_parts`), which keeps the older choice of one of them ([`turned_region`]'s
+/// match) or goes on to the rules after this one. `None` where the rule does
 /// not apply.
 fn turned_region(ss: &SolvedSketch, want: &std::collections::BTreeMap<&str, CurveSide>, before_two_parts: bool) -> Option<Turned> {
     if ss.profiles.len() > 10_000 {
@@ -1265,18 +1266,19 @@ fn turned_region(ss: &SolvedSketch, want: &std::collections::BTreeMap<&str, Curv
     if parts.tails == 0 {
         return None;
     }
-    // One kept region is what is left. Where several are, the one that lacks at most one saved curve
-    // (a side that ran out past a corner takes one curve away) when no other does; otherwise the
-    // outline fell apart into parts and none is the picked one.
+    // One kept region is what is left. Where several are, the outline fell apart into parts and the
+    // geometry does not say which one was meant: a pick made now is refused, naming the parts. A
+    // pick from an older design keeps the choice it had: the one part that lacks at most one saved
+    // curve (a side that ran out past a corner takes one curve away) when no other does.
     let chosen = match parts.kept.as_slice() {
         [] => return None,
         [one] => one,
+        _ if !before_two_parts => return Some(Turned::TwoParts),
         many => {
             let mut near = many.iter().filter(|(_, curves)| curves.len() + 1 >= want.len());
             match (near.next(), near.next()) {
                 (Some(one), None) => one,
-                _ if before_two_parts => return None,
-                _ => return Some(Turned::TwoParts),
+                _ => return None,
             }
         }
     };
@@ -2019,6 +2021,18 @@ mod tests {
         // Before the lines crossed, the same pick is found exactly.
         let apart = solved_polygon(&[[60., 60.], [100., 60.], [85., 80.], [100., 100.], [60., 100.], [75., 80.]]);
         assert!(profile_fallback_notes(&apart, &left_of_all(6, false)).is_empty());
+    }
+
+    #[test]
+    fn a_new_pick_is_refused_the_same_however_an_edge_is_split() {
+        // The same outline with the fifth edge cut in two: six lines and seven give the same answer.
+        let six = [[10., 7.], [4., 8.], [3., 0.], [9., 7.], [9., 6.], [2., 6.]];
+        let seven = [[10., 7.], [4., 8.], [3., 0.], [9., 7.], [9., 6.], [5.5, 6.], [2., 6.]];
+        for (corners, n) in [(&six[..], 6), (&seven[..], 7)] {
+            let sketch = solved_polygon(corners);
+            let refused = profile_selection_indices_lenient(&sketch, &left_of_all(n, false)).unwrap_err().to_string();
+            assert!(refused.contains("two parts") && refused.contains("pick again"), "{n} lines: {refused}");
+        }
     }
 
     #[test]

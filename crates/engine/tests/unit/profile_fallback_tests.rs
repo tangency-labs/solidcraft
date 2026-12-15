@@ -949,6 +949,7 @@ fn strip_with_a_bump(miss: Option<f64>) -> Session {
 #[test]
 fn a_strip_whose_line_rises_across_its_neighbour_stays_the_strip() {
     let mut s = strip_cut_by_a_rising_line();
+    from_an_older_file(&mut s);
     run(&mut s, "parameters.change", json!({"name": "H", "expression": "9 mm"}));
     let (error, _) = result(&s, "E1");
     assert_eq!(error, None, "the extrude keeps its body");
@@ -962,11 +963,31 @@ fn a_strip_whose_line_rises_across_its_neighbour_stays_the_strip() {
 fn a_strip_stays_the_strip_when_the_rest_of_the_disc_misses_a_chord_by_a_hair() {
     for miss in [0.0, 1e-8, 2e-7, -2e-7] {
         let mut s = strip_with_a_bump(Some(miss));
+        from_an_older_file(&mut s);
         run(&mut s, "parameters.change", json!({"name": "H", "expression": "9 mm"}));
         let (error, _) = result(&s, "E1");
         assert_eq!(error, None, "miss {miss}: the extrude keeps its body");
         assert!((volume(&s) - 41.8).abs() < 0.5, "miss {miss}: {}", volume(&s));
     }
+}
+
+/// The same strip in a design made now: after the edit two parts of the region are left, and the
+/// geometry does not say which one was meant, so the extrude is refused with both parts named and
+/// builds again when the size goes back.
+#[test]
+fn a_strip_pick_made_now_is_refused_when_two_parts_are_left() {
+    let mut s = strip_cut_by_a_rising_line();
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "9 mm"}));
+    let (error, _) = result(&s, "E1");
+    let error = error.unwrap_or_default();
+    assert!(error.contains("two parts") && error.contains("pick again"), "{error:?}");
+    for part in ["c1", "l1", "l2", "l3", "a1"] {
+        assert!(error.contains(part), "the error names {part}: {error:?}");
+    }
+    assert!(s.model.state().bodies.is_empty(), "a body was built");
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "6 mm"}));
+    assert_eq!(result(&s, "E1").0, None);
+    assert!((volume(&s) - 507.2).abs() < 1.0, "{}", volume(&s));
 }
 
 /// A 20 × 10 outline of loose lines `l1`..`l4` (`l1` along the bottom), the inside picked by a
