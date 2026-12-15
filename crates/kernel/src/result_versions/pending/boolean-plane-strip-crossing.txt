@@ -1,0 +1,1 @@
+boolean: two plane faces crossing at a small angle, one stopping within the intersection tolerance of the other, are classified by the side of the other plane each strip lies on (a drafted block less a box whose walls its top stops a hair inside) (#32349); and the two ends of a short crossing piece read exactly their tolerance apart are one point, not two (#32502)

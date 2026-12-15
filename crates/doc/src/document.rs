@@ -3600,6 +3600,10 @@ pub enum FeatureKind {
         /// Points a patch on edges passes through.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         points: Vec<Position>,
+        /// The picks are where the source sheet, in another, moved component, is shown
+        /// from this feature's component. Features saved before pick it where it is modelled.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shown_pick: bool,
     },
     /// Surface bodies sewn along shared edges into the first one (a solid when they close).
     Stitch {
@@ -3683,6 +3687,10 @@ pub enum FeatureKind {
         outer: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         in_place: bool,
+        /// The picks are where the source sheet, in another, moved component, is shown
+        /// from this feature's component. Features saved before pick it where it is modelled.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shown_pick: bool,
     },
     /// A surface body turned about an axis from open curve chains and the boundaries of
     /// profiles: walls only, no caps; a full turn that closes them is a closed surface body
@@ -3828,6 +3836,10 @@ pub enum FeatureKind {
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// The picks are where the source sheet, in another, moved component, is shown
+        /// from this feature's component. Features saved before pick it where it is modelled.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shown_pick: bool,
     },
     /// The mid-surfaces of `body`'s thin walls: for each pair of faces that face each other
     /// across material (`faces`, two points a pair, in order: the pairs chosen when the feature
@@ -3896,6 +3908,10 @@ pub enum FeatureKind {
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// The picks are where the source sheet, in another, moved component, is shown
+        /// from this feature's component. Features saved before pick it where it is modelled.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shown_pick: bool,
     },
     /// A surface body's boundary edges through `edges` extended outward: by `distance`, or up
     /// to `up_to`; the surface continued (`mode` natural) or a run-off face along each edge
@@ -6758,8 +6774,8 @@ pub struct DesignLink {
     /// `None`: a link saved before this was kept, whose images cannot be told from the ones the
     /// component got another way; Update Links then leaves every canvas as it is. `Some(empty)`:
     /// a link whose design had no images when it was inserted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub canvases: Option<Vec<(u64, u64)>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::canvas::read_numbered_canvas_pairs")]
+    pub canvases: Option<Vec<(ObjectId, ObjectId)>>,
     /// The linked design's own components, kept as components inside the linked one (a linked
     /// assembly is a subassembly here). `None`: the link keeps no structure and every body of
     /// the linked design is in the linked component itself, as in a link made before structure
@@ -7493,7 +7509,7 @@ impl Document {
             .iter()
             .filter_map(|g| g.id.number())
             .chain(self.timeline_groups.iter().filter_map(|g| g.id.number()))
-            .chain(self.canvases.iter().map(|c| c.id))
+            .chain(self.canvases.iter().filter_map(|c| c.id.number()))
             .chain(self.point_clouds.iter().map(|c| c.id))
             .chain(self.notes.iter().map(|n| n.id))
             .chain(self.annotations.ids())
@@ -9145,16 +9161,32 @@ impl Document {
         Ok(gone)
     }
 
-    /// Remove model parameters not referenced by any dimension, feature or other parameter.
+    /// Remove model parameters not referenced by any dimension, feature or other parameter,
+    /// and their places among the favourites.
     pub fn prune_model_params(&mut self) {
         let used = self.referenced_names();
+        let favorites = &mut self.favorites;
         self.params.retain(|p| {
             #[cfg(test)]
             if p.model {
                 crate::prune_params_tests::count_lookup();
             }
-            !p.model || used.contains(&p.name)
+            let keep = !p.model || used.contains(&p.name);
+            if !keep {
+                favorites.remove(&p.name);
+            }
+            keep
         });
+    }
+
+    /// Forget the comment and favourite of each of `inputs`, the feature inputs of deleted
+    /// features, that no longer names anything: a later feature may take the name.
+    pub fn forget_input_marks(&mut self, inputs: &[String]) {
+        let gone: Vec<&String> = inputs.iter().filter(|name| !self.name_taken(name)).collect();
+        for name in gone {
+            self.param_comments.remove(name);
+            self.favorites.remove(name);
+        }
     }
 
     pub(crate) fn referenced_names(&self) -> std::collections::HashSet<String> {
