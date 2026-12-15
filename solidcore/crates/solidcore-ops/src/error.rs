@@ -46,6 +46,20 @@ pub enum Error {
         /// What was wrong with it.
         reason: &'static str,
     },
+    /// Mesh reduction could not classify a source triangle's orientation.
+    MeshReductionTriangleUncertain {
+        /// Zero-based input triangle index.
+        triangle: usize,
+        /// The three input vertex indices.
+        vertices: [u32; 3],
+    },
+    /// A zero-area triangle is needed to avoid creating a boundary edge.
+    MeshReductionBoundarySeal {
+        /// Zero-based input triangle index.
+        triangle: usize,
+        /// The three input vertex indices.
+        vertices: [u32; 3],
+    },
     /// An argument refused before the kernel saw it: not finite, out of range, or an index
     /// past its list.
     Argument,
@@ -687,6 +701,8 @@ impl Error {
         match self {
             Error::Status(..) => "Status",
             Error::Refused { .. } => "Refused",
+            Error::MeshReductionTriangleUncertain { .. } => "MeshReductionTriangleUncertain",
+            Error::MeshReductionBoundarySeal { .. } => "MeshReductionBoundarySeal",
             Error::Argument => "Argument",
             Error::Mesh(..) => "Mesh",
             Error::Empty => "Empty",
@@ -946,6 +962,8 @@ impl Error {
             | Error::Profile(..)
             | Error::Declined { .. }
             | Error::Degenerate
+            | Error::MeshReductionTriangleUncertain { .. }
+            | Error::MeshReductionBoundarySeal { .. }
             | Error::UnsureRegion { .. }
             | Error::PathUndecided { .. }
             | Error::PathGap { .. }
@@ -1681,6 +1699,14 @@ impl std::fmt::Display for Error {
             Error::Datum(refusal) => write!(f, "{refusal}"),
             Error::Develop(refusal) => write!(f, "{refusal}"),
             Error::Refused { operation, reason } => write!(f, "{operation}: {reason}"),
+            Error::MeshReductionTriangleUncertain { triangle, vertices } => write!(
+                f,
+                "mesh.reduce: numerically uncertain triangle at input index {triangle} (zero-based), vertices {vertices:?}"
+            ),
+            Error::MeshReductionBoundarySeal { triangle, vertices } => write!(
+                f,
+                "mesh.reduce: removing zero-area triangles would expose a boundary edge at input index {triangle} (zero-based), vertices {vertices:?}"
+            ),
             Error::Argument => write!(f, "invalid argument"),
             Error::Empty => write!(f, "the result is empty"),
             Error::EmptyRefuted { at: [x, y, z] } => write!(
@@ -2067,6 +2093,12 @@ fn typed(e: SolidError) -> Error {
     }
     match e {
         SolidError::InvalidInput { operation, reason } => Error::Refused { operation, reason },
+        SolidError::MeshReductionTriangleUncertain { triangle, vertices } => {
+            Error::MeshReductionTriangleUncertain { triangle, vertices }
+        }
+        SolidError::MeshReductionBoundarySeal { triangle, vertices } => {
+            Error::MeshReductionBoundarySeal { triangle, vertices }
+        }
         e @ SolidError::MeshTopology { .. } => Error::Mesh(e.to_string().into()),
         SolidError::NotConverged { .. } => Error::Status(SM_ERR_NOT_CONVERGING),
         SolidError::NotFound { .. } => Error::Status(SM_ERR),

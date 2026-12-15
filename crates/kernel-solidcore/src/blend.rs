@@ -1049,9 +1049,10 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
     })
 }
 
-/// What [`largest_that_fits`] found ([`solidcore_ops::FitSearch`]): the largest size it built,
-/// with its result, or (none built) the smallest size it tried and that candidate's own refusal.
-pub type FitSearch = solidcore_ops::FitSearch<Body, KernelError>;
+/// What [`largest_that_fits`] found (kernel-api's copy of [`solidcore_ops::FitSearch`]): the
+/// largest size it built, with its result, or (none built) the smallest size it tried and that
+/// candidate's own refusal.
+pub type FitSearch = solidcraft_kernel_api::op_values::FitSearch<Body, KernelError>;
 
 /// The largest size below `size` (to three significant digits) at which `blend` works, over at
 /// most [`FIT_CANDIDATES`] blends: the kernel's search ([`solidcore_ops::largest_that_fits`]).
@@ -1099,7 +1100,8 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
         // Not a size the blend could not take: bad input, or the kernel's own fault.
         _ => solidcore_ops::FitRefusal::Stop,
     };
-    solidcore_ops::largest_that_fits(size, hint, budget, candidate, refusal)
+    let s = solidcore_ops::largest_that_fits(size, hint, budget, candidate, refusal)?;
+    Ok(FitSearch { found: s.found, smallest_refused: s.smallest_refused, tried: s.tried })
 }
 
 /// [`fillet_max`] for each group of the edges that may limit each other's radius (sharing a
@@ -3435,6 +3437,8 @@ mod tests {
             E::Solidcore("smlib_chamfer_sides: the kernel's failure".into()),
             E::Refused(Ops::Status(1001)),
             E::Refused(Ops::NoRoom),
+            // a call made inside another is no user's stop: it stays the call's failure
+            E::Refused(Ops::Reentered),
             E::RefusedWithDiagnostic { refusal: Ops::NotSolid, diagnostic: "the shell is open".into() },
             E::Rejected { operation: "blend::chamfer", reason: "the distance is not positive" },
             E::Internal("smlib_chamfer_sides: index out of bounds".into()),
@@ -3480,6 +3484,11 @@ mod tests {
             let made = crate::smlib_error(CALL, e.clone());
             if let solidcraft_smlib::Error::Internal(_) = e {
                 assert!(matches!(made, KernelError::Internal(_)), "{made:?}");
+                continue;
+            }
+            // stopped work is passed on as a stop, in the same words
+            if let solidcraft_smlib::Error::Cancelled(_) = e {
+                assert_eq!(made, KernelError::Stopped(format!("{CALL}: {e}")));
                 continue;
             }
             assert!(
@@ -5183,6 +5192,40 @@ mod tests {
         let removed_all = 2.0 * (0.5 * d * d * perim - (PI / 6.0 + 2.0 / 3.0) * d * d * d);
         let actual_all = before - crate::measure(&explicit).unwrap().volume;
         assert!((actual_all - removed_all).abs() < 2e-3, "kinked explicit: {actual_all} vs {removed_all}");
+    }
+
+    /// A blind hole that breaks out through a plate's side, saved as STEP and read back: the round
+    /// of its rim goes all the way round (#32169). The file's two walls were joined with their
+    /// seam in the middle of the rim, not in the gap at the plate's side, and a round as large as
+    /// the hole is deep stopped there with no message; a smaller one was refused. `removed` is the
+    /// volume between the ball's surface and the hole's wall, cut off at the side: the integral
+    /// over the depth z of the discs of radius r + f - sqrt(z (2 f - z)) less those of r.
+    #[test]
+    fn a_round_goes_all_the_way_round_the_rim_of_an_open_hole_after_step() {
+        // the hole's radius and depth, its axis to the side, the round, the volume it removes
+        for (r, deep, to_side, f, removed) in [
+            (8.0, 3.0, 7.0, 3.0, 84.2417),
+            (8.0, 3.0, 7.0, 1.0, 9.1420),
+            (6.0, 4.0, 5.0, 4.0, 113.0711),
+            (6.0, 4.0, 5.5, 4.0, 118.6886),
+            (4.0, 2.0, 3.5, 2.0, 18.9599),
+            (5.0, 5.0, 4.5, 5.0, 158.2852),
+            (10.0, 4.0, 9.0, 4.0, 190.7491),
+        ] {
+            for side in [Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, -1.0, 0.0)] {
+                let plate = crate::box_solid(Vec3::new(-30.0, -30.0, 0.0), Vec3::new(30.0, 30.0, 12.0)).unwrap();
+                let at = side * (30.0 - to_side);
+                let hole = crate::cylinder(Vec3::new(at.x, at.y, 12.0 - deep), Vec3::new(0.0, 0.0, 1.0), r, deep + 1.0).unwrap();
+                let built = crate::boolean(&plate, &hole, crate::BoolOp::Cut).unwrap().unwrap();
+                let body = crate::step_import(&crate::step_export(&[&built], "test").unwrap()).unwrap().bodies.remove(0).body;
+                let rim = tangent_chain(&body, &[Vec3::new(at.x - side.x * r, at.y - side.y * r, 12.0)]).unwrap();
+                let case = format!("radius {r}, depth {deep}, {to_side} from the side {side:?}, round {f}");
+                let rounded = fillet(&body, &rim, f).unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert!(rounded.validity().is_empty(), "{case}: {:?}", rounded.validity());
+                let off = crate::measure(&body).unwrap().volume - crate::measure(&rounded).unwrap().volume;
+                assert!((off - removed).abs() < 1e-3, "{case}: {off} for {removed}");
+            }
+        }
     }
 
     /// Chamfering both rims of a through-hole cut in a 3 mm bent plate far from the origin must
