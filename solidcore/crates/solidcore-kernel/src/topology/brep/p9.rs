@@ -2273,10 +2273,7 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
             None,
         )?;
     }
-    if original_trim_owner.is_some() {
-        ignore_status(edge::set_tolerance(b, edge_id, 2.0 * max_dist, true, true))?;
-        ignore_status(edge::set_tolerance(b, edge_id, 2.0 * max_dist, true, true))?;
-    }
+    let _ = original_trim_owner;
     vertex::refresh_tolerance(b, start_vertex, false)?;
     vertex::refresh_tolerance(b, end_vertex, false)?;
     // Not upstream (WR-469): each vertex's tolerance grows to twice the farthest edge end
