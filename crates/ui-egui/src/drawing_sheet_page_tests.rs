@@ -2460,6 +2460,37 @@ fn centre_line_tool_joins_two_holes_and_drops_a_hole_clicked_again() {
     assert_eq!(centre_records(&h), (0, 0, 0), "one undo step takes the marks and the line back");
 }
 
+/// A rod seen side on: a click on its outline picks its axis in place of holes, and OK adds one
+/// centre line from one end's centre to the other's, in one undo step (#32740). A second click on
+/// the outline drops it.
+#[test]
+fn centre_line_tool_takes_a_rods_axis_from_its_side_outline() {
+    use crate::drawing_workspace::centre_line::{apply, picked, result};
+    let mut h = rod_dimensioning();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_line"));
+    h.frames(4);
+    click_paper(&mut h, 140.0, 183.0);
+    assert_eq!(picked(&h.app), 1, "the outline picks the rod's axis");
+    assert_eq!(result(&h.app).as_deref(), Some(tr!("ui.drawing_centre_line_tool.axis")));
+    h.frames(30);
+    click_paper(&mut h, 140.0, 183.0);
+    assert_eq!(picked(&h.app), 0, "a second click drops it");
+    h.frames(30);
+    click_paper(&mut h, 140.0, 177.0);
+    let undo = h.app.session.undo.len();
+    apply(&mut h.app);
+    h.frames(2);
+    assert_eq!(centre_records(&h), (0, 1, 0), "one centre line, no marks");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    let line = h.app.session.drawing("drawing.inspect").unwrap().centre_lines[0].id;
+    let read = h.app.run("drawing.center_line.inspect", json!({"line": solidcraft_engine::doc::ids::encode(line)})).unwrap();
+    assert_eq!(read["status"], json!("ok"), "both ends name a rim's centre: {read}");
+    let mut xs: Vec<f64> = (0..2).map(|i| read["points"][i][0].as_f64().unwrap()).collect();
+    xs.sort_by(f64::total_cmp);
+    let on_axis = (0..2).all(|i| (1..3).all(|j| read["points"][i][j].as_f64().is_some_and(|v| v.abs() < 1e-6)));
+    assert!(xs[0].abs() < 1e-6 && (xs[1] - 100.0).abs() < 1e-6 && on_axis, "from end to end along the axis: {read}");
+}
+
 /// Picks stand only for the sheet and design revision they were made on: after an undo or on
 /// another sheet, OK makes nothing from them. A refusal is cleared by the next OK that works.
 #[test]
