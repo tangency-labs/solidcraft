@@ -1400,8 +1400,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             if opts.tapped {
                 enter |= crate::dialogs_thread::hole_rows(host, &app.session.doc, opts);
-                if let Some(r) = opts.custom_rows.as_deref_mut() {
-                    crate::thread_sizes::rows(host, &app.session.doc, &mut app.preferences.thread_sizes, r, &mut opts.thread);
+                // A recalled size takes its own drill, as a size typed in the rows does.
+                let before = opts.thread.clone();
+                if let Some(r) = opts.custom_rows.as_deref_mut()
+                    && crate::thread_sizes::rows(host, &app.session.doc, &mut app.preferences.thread_sizes, r, &mut opts.thread)
+                {
+                    crate::dialogs_thread::switch_drill(opts, before);
                 }
                 crate::dialogs_thread::hole_hand_row(host, &mut opts.hand);
                 render(

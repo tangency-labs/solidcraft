@@ -429,6 +429,17 @@ pub(crate) fn tapped_size(doc: &Document, source: &str) -> Result<ScrewThread, S
     threads::read_thread(&name)
 }
 
+/// A new size goes back to its own drill: the drill typed for the size `before` is kept for it,
+/// and one typed earlier for the size now is restored. Nothing changes while the size is the same.
+pub(crate) fn switch_drill(opts: &mut HoleOpts, before: String) {
+    if opts.thread != before {
+        if let Some(value) = opts.drill.take() {
+            opts.drill_overrides.insert(before, value);
+        }
+        opts.drill = opts.drill_overrides.remove(&opts.thread);
+    }
+}
+
 /// A tapped hole's thread rows in the Hole dialog: the series (those with internal threads, Custom
 /// among them), the size, the diameter and pitch of a size off the series' lists, the designation,
 /// the class and the drill: the service's for the size, or one typed among those the service
@@ -508,13 +519,7 @@ pub(crate) fn hole_rows(host: &mut impl ToolBody, doc: &Document, opts: &mut Hol
         }
     }
     // The drill: the service's for the size, or one the user types among those the class accepts.
-    // A new size goes back to its own drill.
-    if opts.thread != before {
-        if let Some(value) = opts.drill.take() {
-            opts.drill_overrides.insert(before, value);
-        }
-        opts.drill = opts.drill_overrides.remove(&opts.thread);
-    }
+    switch_drill(opts, before);
     let mut drill_enter = false;
     let drilled = hole.as_ref().and_then(|_| drill(&evaluated, class.as_deref()));
     let default = drilled.map(|d| drill_label(d.mm, d.inch));
