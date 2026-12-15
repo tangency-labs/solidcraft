@@ -1,1 +1,0 @@
-blend: Surface Fillet and Surface Chamfer round the seam between surfaces of several faces, which they refused, and a two-sided Surface Chamfer whose reference surface would swap partway along a seam is refused (#32028)
