@@ -655,7 +655,11 @@ fn shell_keeps_a_closed_cavity_of_the_body_empty() {
         (0.0, solidcraft_kernel::PointClass::Inside),
     ] {
         let state = s.model.state();
-        let class = if state.bodies.iter().any(|b| b.body.classify_point(cad_values::Vec3::new(x, 0.0, 10.0)).unwrap() == solidcraft_kernel::PointClass::Inside) {
+        let class = if state
+            .bodies
+            .iter()
+            .any(|b| b.body.classify_point(cad_values::Vec3::new(x, 0.0, 10.0)).unwrap() == solidcraft_kernel::PointClass::Inside)
+        {
             solidcraft_kernel::PointClass::Inside
         } else {
             solidcraft_kernel::PointClass::Outside
