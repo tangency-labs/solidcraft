@@ -46,38 +46,11 @@ pub(super) fn title(app: &SolveApp) -> String {
 /// (`sketch_palette`), titled with the Form. The selection filter, Move or Scale, the insertion
 /// tools and the active tool's options; everything else under More, folded; Cancel and Finish
 /// pinned at the bottom.
+/// The rows of Form mode's card, between its header and Cancel and Finish
+/// (`environment::show_card` draws the card around them).
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
-    if app.session.forms_prototype.is_none() {
-        return;
-    }
-    let at_top = ui_kit::DialogButtons::current(ui.ctx()) == ui_kit::DialogButtons::Top;
-    ui_kit::scope(ui, |ui| {
-        let footer_height = if at_top {
-            footer(app, ui);
-            0.0
-        } else {
-            ui_kit::Panel::pinned_footer(ui, "forms_card_footer", 1, |ui| footer(app, ui)).response.rect.height()
-        };
-        let top = ui.cursor().top();
-        let options = egui::ScrollArea::vertical()
-            .id_salt("forms_card_options")
-            .min_scrolled_height(0.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| egui::Frame::NONE.inner_margin(crate::sketch_palette::body_inset()).show(ui, |ui| body(app, ui)));
-        crate::scenario::publish_rect("forms_card:options", options.inner_rect);
-        crate::panel_runtime::report_content_extent(ui, top, options.content_size.y + footer_height, false);
-    });
-}
-fn footer(app: &mut SolveApp, ui: &mut egui::Ui) {
-    // The same Finish and Cancel as the FORM tab's, as the sketch card repeats SKETCH's.
-    let (cancel, finish) = ui_kit::wide_secondary_and_primary(ui, tr!(app, "cmd.form.prototype.close"), tr!(app, "forms.prototype.finish"));
-    crate::scenario::publish_handle("forms_cancel", cancel.rect.center());
-    crate::scenario::publish_handle("forms_finish", finish.rect.center());
-    if finish.clicked() && !finish_waits(app) {
-        finish::start(app, ui.ctx());
-    }
-    if cancel.clicked() {
-        cancel_form(app);
+    if app.session.forms_prototype.is_some() {
+        body(app, ui);
     }
 }
 fn body(app: &mut SolveApp, ui: &mut egui::Ui) {

@@ -822,25 +822,23 @@ pub(crate) fn editing(app: &SolveApp) -> Option<u64> {
 pub(crate) fn card_shown(app: &SolveApp) -> bool {
     app.session.forms_prototype.is_some() && app.session.active_sketch.is_none()
 }
-/// The shared options card's heading in Form mode: the Form's name and the Form icon, as a
-/// sketch's card is headed with the sketch.
-pub(crate) fn card_presentation(app: &SolveApp) -> Option<crate::panel_runtime::PanelPresentation> {
-    if !card_shown(app) {
-        return None;
-    }
-    let icon = solidcraft_engine::find_command("form.prototype.create").map_or("edit", |spec| spec.icon);
-    Some(crate::panel_runtime::PanelPresentation {
-        title: panel::title(app),
-        icon: icon.into(),
-        status: None,
-        attention: false,
-        actions: Vec::new(),
-        menu_heading: None,
-    })
+/// Form mode's card title: the Form's name, as a sketch's card is titled with the sketch.
+pub(crate) fn card_title(app: &SolveApp) -> String {
+    panel::title(app)
 }
-/// The shared options card's body in Form mode.
-pub(crate) fn card_body(app: &mut SolveApp, ui: &mut egui::Ui) {
+/// Form mode's card rows (`environment::show_card`).
+pub(crate) fn card_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     panel::show(app, ui);
+}
+/// Cancel Form from the card's foot.
+pub(crate) fn cancel_from_card(app: &mut SolveApp) {
+    cancel_form(app);
+}
+/// Finish Form from the card's foot: once what the Form waits on is done.
+pub(crate) fn finish_from_card(app: &mut SolveApp, ctx: &egui::Context) {
+    if app.session.forms_prototype.is_some() && !finish_waits(app) {
+        finish::start(app, ctx);
+    }
 }
 fn cancel_transform_gesture(app: &mut SolveApp, ctx: &egui::Context, id: egui::Id) {
     transform_feedback::clear(app);

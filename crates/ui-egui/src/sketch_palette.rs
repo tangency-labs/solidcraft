@@ -512,8 +512,8 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
         return if image_tool(app) {
             image_tool_presentation(app)
         } else {
-            // Form mode's card, then Assemble mode's.
-            crate::forms_prototype::card_presentation(app).or_else(|| crate::assemble_snap::presentation(app))
+            // An environment's card (Form, Assemble).
+            crate::environment::card_presentation(app)
         };
     }
     if crate::brush_3d::active(app) {
@@ -553,10 +553,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !editing(app) {
         if image_tool(app) {
             image_tool_body(app, ui);
-        } else if crate::forms_prototype::card_shown(app) {
-            crate::forms_prototype::card_body(app, ui);
-        } else if crate::assemble_snap::bar_shown(app) {
-            crate::assemble_snap::bar(app, ui);
+        } else {
+            crate::environment::show_card(app, ui);
         }
         return;
     }
