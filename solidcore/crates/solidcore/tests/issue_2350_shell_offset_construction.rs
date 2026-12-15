@@ -2131,6 +2131,33 @@ fn s2b_plane_intersections_global_closest_point_and_strict_branch_selection() {
         tol,
     )
     .is_err());
+    // The branch selection judges two endpoints distinct the same way. The 80-long line joins
+    // two points 12 tol apart, past the ends' budget of 10 tol: 1.5e-6 in `t`, under the 2e-6
+    // a parameter bound refused (the 800-long mitre of
+    // s2c_thicken_slanted_corner_keeps_a_short_free_segment_on_a_long_mitre puts its 5e-4
+    // free segment at 6.25e-7). It does not join two points 12 tol apart whose feet coincide.
+    let on_long = [(long.clone(), long.natural_interval())];
+    let mid = Point3::new(40.0, 0.0, 0.0);
+    assert!(select_curve_for_endpoints(
+        &k,
+        &on_long,
+        Point3::new(10.0, 0.0, 0.0),
+        Point3::new(10.0 + 12.0 * tol, 0.0, 0.0),
+        mid,
+        tol,
+    )
+    .unwrap()
+    .is_some());
+    assert!(select_curve_for_endpoints(
+        &k,
+        &on_long,
+        Point3::new(10.0, 6.0 * tol, 0.0),
+        Point3::new(10.0, -6.0 * tol, 0.0),
+        mid,
+        tol,
+    )
+    .unwrap()
+    .is_none());
 
     // 7. Full-loop trim re-anchors a closed curve when the requested vertex sits off the seam.
     let top_v = Point3::new(0.0, r, 0.0);

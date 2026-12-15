@@ -697,7 +697,11 @@ pub fn sharp_mitre_curves(
 /// within the endpoint tolerance budget, breaking ties by proximity to `expected_mid`.
 ///
 /// Returns `Ok(None)` when no candidate meets both endpoints (never falls back to a failing
-/// branch).
+/// branch). A branch on which two distinct endpoints land at one place (their feet within
+/// `tol` of each other) does not join them. That is judged in model units, as
+/// [`trim_curve_between_points`] judges a collapse. A parameter bound would scale with the
+/// branch's parametrisation: on a `[0, 1]` mitre 800 long it refused a split corner's free
+/// segment 5e-4 long (tangency-labs/solidcraft#32027).
 ///
 /// # Errors
 ///
@@ -714,12 +718,11 @@ pub fn select_curve_for_endpoints<'a>(
     let end_tol = tol * 10.0;
     for cand in candidates {
         k.check_cancelled(OP)?;
-        let (t0, _, d0) = closest_param_on_curve(k, &cand.0, cand.1, p_start, tol)?;
-        let (t1, _, d1) = closest_param_on_curve(k, &cand.0, cand.1, p_end, tol)?;
+        let (_, q0, d0) = closest_param_on_curve(k, &cand.0, cand.1, p_start, tol)?;
+        let (_, q1, d1) = closest_param_on_curve(k, &cand.0, cand.1, p_end, tol)?;
         let end_err = d0.max(d1);
-        let param_tol = EFF_ZERO_SQRT * (1.0 + cand.1.length());
-        let distinct_params = (t1 - t0).abs() > param_tol || p_start.distance(p_end) <= end_tol;
-        if end_err > end_tol || !distinct_params {
+        let distinct_feet = q0.distance(q1) > tol || p_start.distance(p_end) <= end_tol;
+        if end_err > end_tol || !distinct_feet {
             continue;
         }
         let (_, _, d_mid) = closest_param_on_curve(k, &cand.0, cand.1, expected_mid, tol)?;
