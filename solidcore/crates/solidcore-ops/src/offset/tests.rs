@@ -2566,6 +2566,60 @@ fn a_corner_of_three_curved_faces_offsets_to_the_part_made_at_its_new_radius() {
     }
 }
 
+/// A pin goes through a ball that covers more than half of its side round, so that the
+/// pin's seam lies 5 degrees inside the gap the ball leaves. Moved in by 0.25 or more, the
+/// pin's side meets the ball across that seam. Alone, the pin and the ball lost the solid
+/// ("not a manifold solid"); with a ring on the pin the offset returned a body 543 mm3 too
+/// large as built. Both build the part made again at the new radius.
+#[test]
+fn a_pin_whose_seam_a_ball_moves_across_offsets_to_the_part_made_at_its_new_radius() {
+    all_fixes();
+    let part = |radius: f64, ring: bool| {
+        let pin = make_cylinder([0.0; 3], radius, 44.0).unwrap();
+        // the seam 145 degrees round from +X to +Z, the axis along +Y
+        for (axis, angle) in [([0.0, 0.0, 1.0], 215.0_f64), ([1.0, 0.0, 0.0], -90.0)] {
+            let turn = crate::affine::rotation([0.0; 3], axis, angle * PI / 180.0).unwrap();
+            pin.transform(&turn).unwrap();
+        }
+        let mut tools = vec![make_sphere([3.56, 24.14, 1.84], 7.14).unwrap()];
+        if ring {
+            tools.push(crate::make_torus([-1.42, 30.3, -3.36], 8.26, 2.5).unwrap());
+        }
+        tools.into_iter().fold(pin, |a, b| {
+            crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap()
+        })
+    };
+    for (ring, d) in [
+        (false, -0.2),
+        (false, -0.25),
+        (false, -0.5),
+        (true, -0.2),
+        (true, -0.25),
+        (true, -0.29),
+    ] {
+        let body = part(4.57, ring);
+        let (record, o) = body.to_record().unwrap();
+        let side: Vec<usize> = (0..record.faces.len())
+            .filter(|&i| {
+                matches!(
+                    record.faces[i].surface,
+                    solidcore_record::brep::Surface::Cylinder { .. }
+                )
+            })
+            .collect();
+        offset_faces(&body, &o, &side, d).unwrap_or_else(|e| panic!("ring {ring}, d {d}: {e:?}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "ring {ring}, d {d}: {}", report.text);
+        let (actual, want) = (volume(&body), volume(&part(4.57 + d, ring)));
+        assert!(
+            rel(actual, want) < 1e-8,
+            "ring {ring}, d {d}: {actual:.12} against {want:.12}"
+        );
+    }
+}
+
 /// The same incidence graph before the seam disappears: the outer rim is
 /// 37.99 and the grown drill reaches 37.96, so their meridian still survives.
 #[test]
