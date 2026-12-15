@@ -256,6 +256,10 @@ fn install_spline_span_groups(
     }
     groups.push(group_start..spans.len());
 
+    if groups.iter().any(|group| group.end.saturating_sub(group.start).saturating_add(1) > crate::curves::MAX_SPLINE_POINTS) {
+        return Err(SketchError::Invalid(format!("a spline has at most {} points", crate::curves::MAX_SPLINE_POINTS)));
+    }
+
     let differentiability = degree.saturating_sub(1) / 2;
     let mut ids = Vec::with_capacity(groups.len());
     for (index, group) in groups.into_iter().enumerate() {
@@ -1700,6 +1704,27 @@ mod tests {
 
         assert!(sketch.join_fit_point_splines(first, second, second_start).is_err());
         assert_eq!(sketch, before, "a refused join must leave connected geometry intact");
+    }
+
+    #[test]
+    fn join_refuses_a_spline_that_exceeds_the_document_point_limit() {
+        let mut sketch = Sketch::new();
+        let first_points: Vec<usize> = (0..251).map(|x| sketch.add_point(v(x as f64, 0.0), None).unwrap()).collect();
+        let joint = *first_points.last().unwrap();
+        let mut second_points = vec![joint];
+        second_points.extend((251..501).map(|x| sketch.add_point(v(x as f64, 0.0), None).unwrap()));
+        let first = sketch
+            .add_curve(CurveKind::Spline { pts: first_points, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None)
+            .unwrap();
+        let second = sketch
+            .add_curve(CurveKind::Spline { pts: second_points, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None)
+            .unwrap();
+        let before = sketch.clone();
+
+        let error = sketch.join_fit_point_splines(first, second, joint).unwrap_err();
+
+        assert!(error.to_string().contains("at most 500 points"), "{error}");
+        assert_eq!(sketch, before, "a refused join leaves both source splines unchanged");
     }
 
     #[test]
