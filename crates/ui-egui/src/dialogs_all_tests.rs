@@ -5623,6 +5623,20 @@ fn the_assemble_tabs_pattern_and_mirror_take_components_only() {
         }
         h.app.dialog = None;
     }
+
+    // OK makes a Pattern marked as the Assemble tab's, whose copies the Browser lists under it.
+    h.app.session.selection = component.clone();
+    h.app.start("component.pattern.rectangular");
+    h.frames(2);
+    h.app.dialog.as_mut().unwrap().extra.insert("dir1".into(), json!([1.0, 0.0, 0.0]));
+    let before = h.app.session.doc.features.len();
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.frames(3);
+    let pattern = h.app.session.doc.features.get(before).expect("OK made a Pattern");
+    assert!(matches!(pattern.kind, FeatureKind::Pattern { assembly: true, .. }), "{:?}", pattern.kind);
+    assert!(pattern.kind.lists_copies());
+    let copies = h.app.session.doc.component_copies().into_iter().filter(|c| c.feature == pattern.id).count();
+    assert!(copies > 0, "its copies are listed under it");
 }
 
 /// #22513: Delete offers Bodies and Faces side by side. Modify ▸ Delete with nothing selected opens

@@ -9939,6 +9939,17 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
     }
     crate::length_input::extra(&mut normalized.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
     let mut cmds = dialog_commands(app, &normalized)?;
+    // The Assemble tab's Pattern runs the component command, which marks the Pattern as the
+    // Assemble tab's so its copies are listed under it (#21316). An edit keeps that mark.
+    if d.components_only && d.editing.is_none() {
+        for (command, _) in &mut cmds {
+            match command.as_str() {
+                "solid.pattern.rectangular" => *command = "component.pattern.rectangular".into(),
+                "solid.pattern.circular" => *command = "component.pattern.circular".into(),
+                _ => {}
+            }
+        }
+    }
     apply_keep_removed(d, &mut cmds);
     apply_body_name(d, &mut cmds);
     crate::dialogs_new_component::apply(app, d, &mut cmds)?;

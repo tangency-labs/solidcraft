@@ -2377,6 +2377,12 @@ fn a_mirror_of_components_is_a_timeline_feature_that_owns_its_copies() {
     run(&mut s, "timeline.suppress", json!({"feature": feature.to_string(), "suppressed": false}));
     assert!(s.doc.active_occurrences().any(|o| o.id == copy));
 
+    // Its copies follow the plane they were mirrored across: a new plane is refused, not stored.
+    let doc = s.doc.clone();
+    let refused = s.execute("timeline.edit", &json!({"feature": feature, "set": {"plane": "XZ"}})).unwrap_err().to_string();
+    assert!(refused.contains("keeps its plane"), "{refused}");
+    assert_eq!(s.doc, doc);
+
     run(&mut s, "timeline.delete", json!({"feature": feature}));
     assert!(!s.doc.occurrences.iter().any(|o| o.id == copy), "the copy goes with its feature");
     assert!(s.doc.assembly.mirrors.is_empty(), "and so does its relation");

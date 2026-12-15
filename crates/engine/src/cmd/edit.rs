@@ -2132,6 +2132,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("an edit does not change a feature's `{field}`: {command} does")));
         }
     }
+    // A Mirror of components places its copies through mirror relations made with its plane:
+    // a new plane would be stored while the copies stayed where they are, so it is refused.
+    if let FeatureKind::Mirror { components, plane, .. } = &f.kind
+        && !components.is_empty()
+        && set.get("plane").is_some_and(|given| serde_json::to_value(plane).ok().as_ref() != Some(given))
+    {
+        return Err(bad(cmd, "a Mirror of components keeps its plane: delete it and mirror the components again across the new plane"));
+    }
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     // In a run of edits a batch evaluates once (`Session::set_defer_edit_refreshes`), an edit whose
     // picks are read from the model evaluates the edits before it first (`flush_deferred_edits`);
