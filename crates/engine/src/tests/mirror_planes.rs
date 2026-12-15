@@ -889,3 +889,42 @@ fn a_mirror_of_a_mirror_of_a_body_pattern_ignores_a_later_move_of_the_seed_alone
     centres.sort_by(f64::total_cmp);
     assert!((centres[0] - 10.0).abs() < 1e-6 && (centres[1] - 30.0).abs() < 1e-6, "expected outer Mirror centres at [10, 30], got {centres:?}");
 }
+
+/// #32727: when a body Pattern's two bodies are moved differently after an inner Mirror AND
+/// the inner Mirror's own copies are moved together by +4 in X (to centres -6 and -26), a
+/// second Mirror over YZ puts its copies at centres +6 and +26, and preview markers for a
+/// Pattern of the inner Mirror land at the moved inner Mirror copies' patterned positions.
+#[test]
+fn a_nested_mirror_and_pattern_markers_track_per_body_moves_after_inner_mirror() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [5, 0, 0], "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Body1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20}));
+    let pat_copy = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    let pat = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    let before_inner = s.model.state().bodies.len();
+    run(&mut s, "solid.mirror", json!({"features": [pat], "plane": "YZ"}));
+    let inner_bodies: Vec<String> = s.model.state().bodies[before_inner..].iter().map(|b| b.name.clone()).collect();
+    let inner = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    let inner_id = s.doc.features.last().map(|f| f.id).unwrap();
+    // Move the Pattern's two bodies differently, and move the inner Mirror's copies together by +4.
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [10, 0, 0]}));
+    run(&mut s, "solid.move", json!({"bodies": [pat_copy], "translate": [-5, 0, 0]}));
+    run(&mut s, "solid.move", json!({"bodies": inner_bodies, "translate": [4, 0, 0]}));
+    // Preview markers for a Pattern shifting the inner Mirror by +100 in Y: centres at x = -26 and -6.
+    let pattern: solidcraft_doc::PatternKind =
+        serde_json::from_value(serde_json::json!({"type": "rectangular", "dir1": [0, 1, 0], "count1": "2", "spacing1": "100"})).unwrap();
+    let st = s.model.state();
+    let info = solidcraft_doc::pattern_marker_info(&s.doc, &st, 0, &pattern, &[solidcraft_doc::FeatureId(inner_id)], &[], &[]).unwrap();
+    let mut marker_xs: Vec<f64> = info.markers.iter().map(|m| m.positions[0].x).collect();
+    marker_xs.sort_by(f64::total_cmp);
+    assert_eq!(marker_xs.len(), 2, "{marker_xs:?}");
+    assert!((marker_xs[0] + 26.0).abs() < 1e-6 && (marker_xs[1] + 6.0).abs() < 1e-6, "expected markers at [-26, -6], got {marker_xs:?}");
+    // Outer Mirror over YZ places its copies at centres +6 and +26.
+    let before = s.model.state().bodies.len();
+    run(&mut s, "solid.mirror", json!({"features": [inner], "plane": "YZ"}));
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), before + 2);
+    let mut centres: Vec<f64> = st.bodies[before..].iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().centroid.x).collect();
+    centres.sort_by(f64::total_cmp);
+    assert!((centres[0] - 6.0).abs() < 1e-6 && (centres[1] - 26.0).abs() < 1e-6, "expected outer Mirror centres at [6, 26], got {centres:?}");
+}
