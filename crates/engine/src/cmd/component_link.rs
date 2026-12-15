@@ -5603,7 +5603,9 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         let structured = keep.structure();
         let same_bytes = link.file_sha256.as_deref().is_some_and(|kept| sha256.matches_with_bytes(kept, bytes));
         let cacheable = link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(|p| p.faces.is_some()));
-        let kept_faces = s.doc.feature(link.feature).filter(|_| cacheable && (!structured || same_bytes)).map(|f| digest(f.link_faces.as_slice()));
+        // An older link may have the same bodies without a record of the source's suppressions.
+        let reuse_tree = link.tree.as_ref().is_none_or(|tree| same_bytes && !tree.missing_suppressions());
+        let kept_faces = s.doc.feature(link.feature).filter(|_| cacheable && reuse_tree).map(|f| digest(f.link_faces.as_slice()));
         if let Some(known) = kept_faces.and_then(|faces| {
             let meshes = link_meshes(s, *comp, link);
             unchanged_read(

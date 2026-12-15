@@ -1184,7 +1184,7 @@ fn sync_doc_inner(
     let carried_joints = joints.values().map(BTreeMap::len).max().unwrap_or(0);
     let tree = keep.structure().then(|| LinkTree {
         components: components.clone(),
-        suppressing: source.suppressing.clone(),
+        suppressing: (!components.is_empty()).then(|| source.suppressing.clone()),
         occurrences,
         flexible: joints,
         fixed,

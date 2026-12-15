@@ -651,7 +651,7 @@ pub fn suppressing_components(doc: &Document) -> impl Iterator<Item = u64> + '_ 
         .links
         .values()
         .filter_map(|link| link.tree.as_ref())
-        .flat_map(|tree| tree.suppressing.iter().filter_map(move |id| tree.components.get(id).copied()));
+        .flat_map(|tree| tree.suppressing.iter().flatten().filter_map(move |id| tree.components.get(id).copied()));
     own.chain(linked)
 }
 
