@@ -1168,8 +1168,11 @@ impl<'t> Assembly<'t> {
         let retained: HashSet<u32> = shells.iter().flatten().map(|(f, _)| *f).collect();
         for (f, _) in before_shells.iter().flatten() {
             if !retained.contains(f) {
-                let origin = self.faces.get(*f as usize).ok_or("face reference")?.origin;
-                notes.push(format!("face #{origin} not imported: its flat void shell encloses no volume"));
+                if let Some(face) = self.faces.get(*f as usize) {
+                    notes.push(format!("face #{} not imported: its flat void shell encloses no volume", face.origin));
+                } else {
+                    notes.push(format!("face index {f} not imported: no face at the discarded flat void reference"));
+                }
             }
         }
         if flat_voids > 0 {

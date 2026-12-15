@@ -3906,6 +3906,12 @@ fn a_void_of_no_volume_is_left_out() {
     let s = one_solid(&w.file(&[solid]));
     assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
     assert!(s.notes.iter().any(|n| n.starts_with("1 voids of no volume left out")), "{:?}", s.notes);
+    for face in faces {
+        let prefix = format!("face #{face} not imported:");
+        let notes: Vec<_> = s.notes.iter().filter(|n| n.starts_with(&prefix)).collect();
+        assert_eq!(notes.len(), 1, "{:?}", s.notes);
+        assert!(notes[0].contains("flat void shell"), "{:?}", notes);
+    }
 }
 
 fn tetrahedron_with_doubled_voids(triangles: &[([usize; 3], V)]) -> Solid {
@@ -10018,6 +10024,40 @@ fn an_unbuildable_face_left_out_is_named_in_import_notes() {
     let skip = HashSet::from([bad]);
     let solid = read_solid_without(&ex, item, units::Context::default(), &NoTrims, &skip).unwrap();
     assert!(solid.notes.iter().any(|n| n.contains(&format!("face #{bad} not imported:"))), "{:?}", solid.notes);
+}
+
+/// Diagnostic provenance must not undo a successful recovery read. All six box
+/// faces remain; the extra shell entry has no geometry and is explicitly excluded.
+#[test]
+fn unresolved_excluded_shell_faces_do_not_refuse_import() {
+    struct NoTrims;
+    impl Trims for NoTrims {
+        fn trims(&self, _: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+            Err("no trims".into())
+        }
+    }
+    for case in 0..3 {
+        let mut w = W::default();
+        let mut faces = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+        // No entity, a malformed wrapper, and a wrapper with a missing element.
+        let missing = 1_000_000;
+        let bad = match case {
+            0 => missing,
+            1 => w.add("ORIENTED_FACE('',*,$,.T.)"),
+            _ => w.add(format!("ORIENTED_FACE('',*,#{missing},.T.)")),
+        };
+        // Repeated listings must still produce only one diagnostic for this id.
+        faces.extend([bad, bad]);
+        let shell = closed_shell(&mut w, &faces);
+        let item = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+        let ex = w.file(&[item]);
+        let solid = read_solid_without(&ex, item, units::Context::default(), &NoTrims, &HashSet::from([bad])).unwrap();
+        solidcore_ops::record_check::validate(&solid.brep).unwrap();
+        // A box has six faces, twelve edges and eight vertices.
+        assert_eq!(counts(&solid.brep)[2..], [6, 12, 8]);
+        assert_eq!(solid.notes.len(), 1, "case {case}: {:?}", solid.notes);
+        assert!(solid.notes[0].starts_with(&format!("face #{bad} not imported:")), "{:?}", solid.notes);
+    }
 }
 
 /// An upper half-tube sector straddling the torus's U=0 seam. Its boundary consists of
