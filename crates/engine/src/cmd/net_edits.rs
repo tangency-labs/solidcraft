@@ -32,7 +32,7 @@ const REBUILD_CONTRACT: TypedContract<RebuildParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("surface.rebuild", "Rebuild Surface", crate::checked!("surface.rebuild", rebuild))
     .begins_edit()
-    .icon("spline_cv")
+    .icon("surface_fair")
     .contract(&REBUILD_CONTRACT)
     .output(output_schema_for::<RebuildResult>)
     .params(
