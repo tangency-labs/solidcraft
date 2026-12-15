@@ -1959,6 +1959,9 @@ pub struct TextResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// Warnings about the text, such as characters the chosen font lacks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// What `sketch.edit_text` returns for `edits`.
@@ -1972,6 +1975,9 @@ pub struct TextEditsResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// Warnings about the edited texts, such as characters a chosen font lacks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// What `sketch.edit_text` returns: one text's result, or each edit's.

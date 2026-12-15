@@ -278,7 +278,8 @@ fn a_slot_weld_follows_its_plates() {
 fn a_fillet_weld_between_two_parts_follows_them_read_back() {
     let build = |there: bool| -> Vec<Body> {
         let [web, base] = [block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0])];
-        let [web, base] = if there { [&web, &base].map(|b| Body::from_record(moved_body(b).record().clone()).unwrap()) } else { [web, base] };
+        let [web, base] =
+            if there { [&web, &base].map(|b| Body::from_record(moved_body(b).try_record().unwrap().clone()).unwrap()) } else { [web, base] };
         let weld = FilletWeld {
             part: &web,
             others: vec![&base],
@@ -295,6 +296,8 @@ fn a_fillet_weld_between_two_parts_follows_them_read_back() {
             ends: [crate::weld_fillet::End::Square; 2],
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
+            concavity: None,
+            second: None,
         };
         vec![fillet_weld(&weld).unwrap().body]
     };
@@ -308,7 +311,8 @@ fn a_fillet_weld_round_a_rod_on_a_plate_follows_them_read_back() {
     let build = |there: bool| -> Vec<Body> {
         let rod = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, 8.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 30.0).unwrap();
         let plate = block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]);
-        let [rod, plate] = if there { [&rod, &plate].map(|b| Body::from_record(moved_body(b).record().clone()).unwrap()) } else { [rod, plate] };
+        let [rod, plate] =
+            if there { [&rod, &plate].map(|b| Body::from_record(moved_body(b).try_record().unwrap().clone()).unwrap()) } else { [rod, plate] };
         let weld = FilletWeld {
             part: &rod,
             others: vec![&plate],
@@ -322,6 +326,8 @@ fn a_fillet_weld_round_a_rod_on_a_plate_follows_them_read_back() {
             ends: [crate::weld_fillet::End::Square; 2],
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
+            concavity: None,
+            second: None,
         };
         vec![fillet_weld(&weld).unwrap().body]
     };
@@ -351,6 +357,8 @@ fn a_fillet_weld_follows_its_part() {
             ends: [crate::weld_fillet::End::Square; 2],
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
+            concavity: None,
+            second: None,
         };
         vec![fillet_weld(&weld).unwrap().body]
     };
@@ -360,7 +368,7 @@ fn a_fillet_weld_follows_its_part() {
 /// `b` moved as [`moved_body`] moves it, then read back from its record as a saved document holds
 /// it.
 pub(crate) fn moved_read_back(b: &Body) -> Body {
-    Body::from_record(moved_body(b).record().clone()).unwrap()
+    Body::from_record(moved_body(b).try_record().unwrap().clone()).unwrap()
 }
 
 /// tacks along the joint of a stem standing on a plate (two parts), both moved and read back.
