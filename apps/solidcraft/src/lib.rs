@@ -1598,7 +1598,9 @@ fn mcmaster_folders() -> Option<solidcraft_mcmaster::launcher::Folders> {
 fn mcmaster_open(events: std::sync::mpsc::Sender<solidcraft_mcmaster::protocol::Event>) -> Result<(), String> {
     static WINDOW: std::sync::Mutex<Option<solidcraft_mcmaster::launcher::Browser>> = std::sync::Mutex::new(None);
     let mut window = WINDOW.lock().map_err(|_| "the McMaster-Carr window could not be reached".to_string())?;
-    if let Some(open) = window.as_mut().filter(|w| w.running()) {
+    if let Some(open) = window.as_mut()
+        && open.running()
+    {
         return open.show().map_err(|e| e.to_string());
     }
     let folders = mcmaster_folders().ok_or("no per-user data folder for McMaster-Carr parts")?;
