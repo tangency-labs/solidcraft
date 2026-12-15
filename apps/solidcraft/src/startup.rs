@@ -493,7 +493,9 @@ impl AdapterChoice {
 /// substring convention among surface-compatible adapters. A saved preference prefers an
 /// exact (then case-insensitive) name among compatible adapters, and if the named card is
 /// only listed as incompatible with the surface still picks it (#8341: otherwise the
-/// preference is kept in the dialog while wgpu silently uses another GPU).
+/// preference is kept in the dialog while wgpu silently uses another GPU). Only then does it
+/// take the same card under another graphics API's name (`same_graphics_card`: a card chosen
+/// under OpenGL is still found under Direct3D 12, and the other way round).
 /// No match leaves selection to the normal wgpu request.
 pub fn choose_adapter(adapters: &[AdapterChoice], environment: Option<&str>, preference: Option<&str>) -> Option<usize> {
     // wgpu's environment helper panics on a missing name; an override must remain recoverable.
@@ -512,6 +514,8 @@ pub fn choose_adapter(adapters: &[AdapterChoice], environment: Option<&str>, pre
         .or_else(|| find(&|a| a.name.eq_ignore_ascii_case(name), true))
         .or_else(|| find(&|a| a.name == name, false))
         .or_else(|| find(&|a| a.name.eq_ignore_ascii_case(name), false))
+        .or_else(|| find(&|a| solidcraft_ui_egui::prefs::same_graphics_card(name, &a.name), true))
+        .or_else(|| find(&|a| solidcraft_ui_egui::prefs::same_graphics_card(name, &a.name), false))
 }
 
 /// Automatic leaves the adapter to wgpu's own request (no selector). The software renderer
@@ -862,6 +866,17 @@ mod tests {
         assert_eq!(choose_adapter(&cards, Some(""), Some("Discrete small")), Some(1));
         assert_eq!(choose_adapter(&cards, None, Some("discrete small")), Some(1), "preference matches without regard to case");
         assert_eq!(choose_adapter(&cards, None, Some("Discrete")), None, "a preference is the full name, not a substring");
+        // One card, two names: OpenGL adds the driver's suffix, Direct3D 12 and Vulkan don't.
+        let card = |name: &str| AdapterChoice { name: name.into(), compatible: true };
+        let dx12 = [card("Intel(R) UHD Graphics 630"), card("NVIDIA GeForce RTX 3080")];
+        let gl = [card("Intel(R) UHD Graphics 630"), card("NVIDIA GeForce RTX 3080/PCIe/SSE2")];
+        assert_eq!(choose_adapter(&dx12, None, Some("NVIDIA GeForce RTX 3080/PCIe/SSE2")), Some(1), "chosen under OpenGL, found under Direct3D 12");
+        assert_eq!(choose_adapter(&gl, None, Some("NVIDIA GeForce RTX 3080")), Some(1), "chosen under Direct3D 12, found under OpenGL");
+        assert_eq!(choose_adapter(&dx12, None, Some("NVIDIA GeForce RTX 3090/PCIe/SSE2")), None, "another card is still missing");
+        assert_eq!(choose_adapter(&dx12, None, Some("NVIDIA GeForce/PCIe/SSE2")), None, "a part of the name is not the card");
+        assert_eq!(choose_adapter(&dx12, None, Some("/PCIe/SSE2")), None);
+        let both = [card("NVIDIA GeForce RTX 3080"), card("NVIDIA GeForce RTX 3080/PCIe/SSE2")];
+        assert_eq!(choose_adapter(&both, None, Some("NVIDIA GeForce RTX 3080/PCIe/SSE2")), Some(1), "the exact name comes first");
     }
 
     #[test]
