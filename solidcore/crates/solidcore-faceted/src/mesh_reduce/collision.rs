@@ -453,7 +453,7 @@ pub(super) fn orient2(a: [f64; 3], b: [f64; 3], c: [f64; 3], axis: usize) -> Opt
     orient2_exact(a, b, c, axis)
 }
 
-fn orient2_exact(a: [f64; 3], b: [f64; 3], c: [f64; 3], axis: usize) -> Option<i8> {
+pub(super) fn orient2_exact(a: [f64; 3], b: [f64; 3], c: [f64; 3], axis: usize) -> Option<i8> {
     let (x, y) = match axis {
         0 => (1, 2),
         1 => (2, 0),
