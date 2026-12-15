@@ -160,6 +160,7 @@ fn hosted(halves: Halves, token: Token, shared: Rc<Shared>) -> Option<Session> {
         Event::Inbound(Inbound::Note(AnyGuestNote::Base(GuestNote::KeyPressed(KeyPressed { action })), _)) => {
             shared.hear(WebHeard::KeyPressed(action))
         }
+        Event::Inbound(Inbound::Note(AnyGuestNote::Base(GuestNote::Modified(modified)), _)) => shared.hear(WebHeard::Modified(modified.modified)),
         Event::Inbound(Inbound::Response { req, kind: Asked::Save, outcome, .. }) => {
             let outcome = outcome.and_then(|value| serde_json::from_value::<SaveOutcome>(value).map_err(Failure::unwritable));
             shared.hear(WebHeard::Saved { req, outcome });
