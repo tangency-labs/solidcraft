@@ -150,3 +150,61 @@ fn missing_font_static_with_curves_keeps_saved_outlines_while_expr_and_path_warn
     assert_eq!(total_warnings.len(), 1, "{total_warnings:?}");
     assert!(total_warnings[0].contains("Liberation Sans") && total_warnings[0].contains("'Ⅱ'"), "{total_warnings:?}");
 }
+
+#[test]
+fn adopting_saved_model_restores_missing_glyph_warning_without_reevaluation_or_duplication() {
+    let mut doc = Document::new("saved missing glyph");
+    let mut sketch = Sketch::default();
+    let source = LinkSource::Text {
+        text: "A \u{2161} B".into(),
+        at: Vec2::ZERO,
+        height: 6.0,
+        angle: 0.0,
+        font: None,
+        style: Default::default(),
+        exprs: Default::default(),
+    };
+    let outline = sketch.text_source_geometry(&source).unwrap();
+    sketch.add_link(solidcraft_sketch::LinkKind::Text, source, &outline).unwrap();
+    let sketch_id = doc.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+    doc.add_feature(
+        crate::FeatureKind::Extrude {
+            sketch: crate::SketchId(sketch_id),
+            profiles: crate::ProfileSel::All,
+            extent: serde_json::from_str(r#"{"distance":"2"}"#).unwrap(),
+            operation: crate::Operation::NewBody,
+            targets: Vec::new(),
+            thin: None,
+        },
+        None,
+    )
+    .unwrap();
+
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let eval_warning = model.result(sketch_id).and_then(|r| r.warning.clone()).expect("fresh evaluation warns");
+    assert!(eval_warning.contains("Liberation Sans") && eval_warning.contains("'Ⅱ'"), "{eval_warning}");
+    let eval_curves = model.state().sketch(sketch_id).unwrap().sketch.curves.clone();
+    let eval_bodies: Vec<String> = model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert!(!eval_bodies.is_empty());
+
+    // Simulate a design cache saved before missing-glyph warnings were stored on sketch results.
+    let mut legacy_saved = model.saved(&doc).expect("saved model");
+    legacy_saved.records["features"][0].as_object_mut().unwrap().remove("warning");
+    let mut adopted_legacy = crate::Model::adopt(&doc, &legacy_saved).unwrap();
+    assert_eq!(adopted_legacy.last_recomputed, 0);
+    assert_eq!(adopted_legacy.result(sketch_id).and_then(|r| r.warning.as_deref()), Some(eval_warning.as_str()));
+    assert_eq!(adopted_legacy.state().sketch(sketch_id).unwrap().sketch.curves, eval_curves);
+    assert_eq!(adopted_legacy.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), eval_bodies);
+
+    // Re-evaluating the adopted model hits the populated cache with zero recomputation and keeps the warning.
+    adopted_legacy.evaluate(&doc);
+    assert_eq!(adopted_legacy.last_recomputed, 0);
+    assert_eq!(adopted_legacy.result(sketch_id).and_then(|r| r.warning.as_deref()), Some(eval_warning.as_str()));
+
+    // Adopting a cache that already stores the missing-glyph warning does not duplicate it.
+    let current_saved = model.saved(&doc).expect("saved model");
+    let adopted_current = crate::Model::adopt(&doc, &current_saved).unwrap();
+    assert_eq!(adopted_current.last_recomputed, 0);
+    assert_eq!(adopted_current.result(sketch_id).and_then(|r| r.warning.as_deref()), Some(eval_warning.as_str()));
+}

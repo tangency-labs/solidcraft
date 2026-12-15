@@ -2124,7 +2124,7 @@ impl Model {
             {
                 poses.insert(f.id, pose);
             }
-            let result = FeatureResult {
+            let mut result = FeatureResult {
                 id: f.id,
                 name: f.name.clone(),
                 error: error.filter(|_| failed),
@@ -2167,6 +2167,9 @@ impl Model {
                     .any(|b| b.feature == f.id && !result.state.frame_members.iter().any(|m| m.feature == f.id && m.body == b.name))
             {
                 return Err(bad("saved model: frame members"));
+            }
+            if !result.skipped && !result.unkept && result.error.is_none() {
+                result.warning = crate::eval::with_missing_glyph_notes(eval_doc, result.warning.take(), f, &result.state);
             }
             if result.unkept || (!result.skipped && pose_only(f) && !poses.contains_key(&f.id)) {
                 pass1_cache = None;
