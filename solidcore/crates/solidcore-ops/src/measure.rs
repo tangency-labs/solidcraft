@@ -1368,6 +1368,59 @@ impl Body {
         }))
     }
 
+    /// Whether a trimmed curve lies within `tol` of a stretch of one of the given record
+    /// edges. The kernel proves coverage of the curve's whole interval.
+    ///
+    /// # Errors
+    ///
+    /// An invalid edge index, curve, interval or tolerance, or an error from the kernel query.
+    pub fn curve_on_edges(
+        &self,
+        order: &Order,
+        edges: &[usize],
+        curve: &solidcore_record::brep::Curve,
+        interval: [f64; 2],
+        tol: f64,
+    ) -> Result<bool> {
+        use solidcore::curve::from_parameters::from_parameters;
+        use solidcore::intersect::curve_class::p3::curve_within_edge;
+        use solidcore_record::brep::{check_curve, check_interval, Budget};
+
+        if !(tol.is_finite() && tol > 0.0)
+            || check_curve(curve, &mut Budget::input()).is_err()
+            || check_interval(&interval, curve.natural()).is_err()
+        {
+            return Err(Error::Argument);
+        }
+        let curve = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
+        let ids = edges
+            .iter()
+            .map(|&i| order::edge(order, i))
+            .collect::<Result<Vec<_>>>()?;
+        read_body("curve_on_edges", self, |k, b| {
+            let curve = from_parameters(k, &curve, interval)?;
+            for id in ids {
+                k.check_cancelled("curve_on_edges")?;
+                let e = b.edge(id)?;
+                let Some(target) = e.curve.as_ref() else {
+                    continue;
+                };
+                let start = edge::start_vertex(b, id)?;
+                let closed = start.is_some() && start == edge::end_vertex(b, id)?;
+                if curve_within_edge(
+                    k,
+                    (&curve.curve, &curve.interval),
+                    (target, &e.interval),
+                    closed,
+                    tol,
+                )? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
     /// The point of record edge `edge` nearest the ray from `origin` along `direction` (the
     /// kernel's `query::edge::closest_point_to_ray`), with the ray's point nearest it: a pick
     /// through the view lands on the edge drawn under the pointer in any view, where the edge

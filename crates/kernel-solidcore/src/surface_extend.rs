@@ -900,7 +900,7 @@ fn crosses_nothing(body: &Body, r: &brep::Brep, f: usize, piece: &Body, skip: &[
             continue;
         }
         let crosses = if near.contains(&h) {
-            meets_off_shared(piece, body, h, &shared_edges(r, f, h), chord)?
+            meets_off_shared(piece, body, h, &shared_edges(r, f, h))?
         } else {
             meet(piece, None, body, Some(&[h]), chord)?
         };
@@ -918,31 +918,24 @@ fn shared_edges(r: &brep::Brep, f: usize, g: usize) -> Vec<usize> {
 }
 
 /// Whether `piece` meets face `g` of `body`, a face it is sewn to along `body`'s edges `shared`,
-/// anywhere but along those edges: SMLib's imprint each way
-/// ([`crate::intersection::meeting_edges`]), less every meeting edge each point of which lies on
-/// one of `shared` (within [`on_tolerance`]). A side run on past a corner and back into another
+/// anywhere but along those edges: SMLib's imprint each way, less every meeting curve proved to
+/// lie on one of `shared` over its whole interval (within [`on_tolerance`]). The imprint splits
+/// curves at the operands' edge boundaries. A side run on past a corner and back into another
 /// part of the face it stands on (the far arm of a U) meets it off the edges they share.
-fn meets_off_shared(piece: &Body, body: &Body, g: usize, shared: &[usize], chord: f64) -> Result<bool> {
-    let mut met = crate::intersection::meeting_edges(piece, None, body, Some(&[g]), chord)?;
-    met.extend(crate::intersection::meeting_edges(body, Some(&[g]), piece, None, chord)?);
-    if met.is_empty() {
+fn meets_off_shared(piece: &Body, body: &Body, g: usize, shared: &[usize]) -> Result<bool> {
+    let met =
+        [crate::intersection::imprinted_edges(piece, None, body, Some(&[g]))?, crate::intersection::imprinted_edges(body, Some(&[g]), piece, None)?];
+    if met.iter().all(Option::is_none) {
         return Ok(false);
     }
     let form = body.ops_body().ok_or_else(|| failed("crossing", "the surface has no solidcore form"))?;
     let (ops, order) = &*form;
     let tol = on_tolerance(piece, body);
-    let on_shared = |p: &Vec3| -> Result<bool> {
-        for &e in shared {
-            let near = ops.edge_closest_point(order, e, [p.x, p.y, p.z]).map_err(|err| failed("crossing", err.to_string()))?;
-            if near.is_some_and(|c| c.distance <= tol) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
-    for m in &met {
-        for p in &m.points {
-            if !on_shared(p)? {
+    for (cut, indices) in met.into_iter().flatten() {
+        for i in indices {
+            let e = cut.record().edges.get(i).ok_or_else(|| failed("crossing", "the imprint edge is missing"))?;
+            let on = ops.curve_on_edges(order, shared, e.parameters(), e.interval, tol).map_err(|err| failed("crossing", err.to_string()))?;
+            if !on {
                 return Ok(true);
             }
         }
@@ -980,7 +973,7 @@ fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
         let near = neighbours(o, i);
         for g in (0..o.faces.len()).filter(|g| *g != i) {
             let crosses = if near.contains(&g) {
-                meets_off_shared(&piece, out, g, &shared_edges(o, i, g), chord)?
+                meets_off_shared(&piece, out, g, &shared_edges(o, i, g))?
             } else {
                 meet(&piece, None, out, Some(&[g]), chord)?
             };
@@ -4281,7 +4274,7 @@ mod tests {
 
         assert_eq!(disk.face_count(), 1);
         assert_eq!(wall.face_count(), 1);
-        assert!(meets_off_shared(&wall, &disk, 0, &rim, 0.01).unwrap());
+        assert!(meets_off_shared(&wall, &disk, 0, &rim).unwrap());
     }
 
     /// Up to a target running along the face grown, not across it, the extension is refused, not
