@@ -1,0 +1,1 @@
+make: a pipe along a path that starts on a 3D sketch arc or spline takes its section square to the curve, not to the chord to its first display point
