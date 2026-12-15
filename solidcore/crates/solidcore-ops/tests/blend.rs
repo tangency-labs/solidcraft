@@ -18491,6 +18491,54 @@ fn a_step_corners_rounds_build_the_same_whichever_edge_is_picked_first() {
     }
 }
 
+/// Two step corners in one body (solidcore#3314), at the web's two ends (y = 0 and y = 60),
+/// whose picked edges share no vertex: each is ordered on its own, its vertical wall's round
+/// first. Picked as narrow A, wide A, wide B, narrow B, the two ends' colourings start on
+/// opposite sides; ordering the whole pick by one end would refuse the other. Picked that way
+/// and with every edge's sides the same way round, the body builds the same to the volume's
+/// last digits.
+#[test]
+fn two_separate_step_corners_are_each_ordered_on_their_own() {
+    all_fixes();
+    let part = make_sloped_step_part(false);
+    let far: Vec<Curve> = {
+        let pts = [
+            [0.0, 60.0, 0.0],
+            [0.0, 60.0, -100.0],
+            [0.0, 140.0, -100.0],
+            [0.0, 140.0, -60.0],
+        ];
+        (0..pts.len())
+            .map(|i| Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % pts.len()],
+            })
+            .collect()
+    };
+    let cheek = extrude(&far, [1.0, 0.0, 0.0], 16.0, 0.0, DraftCorner::default(), true).unwrap();
+    let part = solidcore_ops::boolean::boolean(part, cheek, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let narrow_a = edge_at(&part, [8.0, 0.0, 0.0]);
+    let wide_a = edge_at(&part, [18.0, 0.0, 0.0]);
+    let narrow_b = edge_at(&part, [8.0, 60.0, 0.0]);
+    let wide_b = edge_at(&part, [18.0, 60.0, 0.0]);
+    let r = 5.0;
+    let volumes = [
+        [narrow_a, wide_a, wide_b, narrow_b],
+        [narrow_a, wide_a, narrow_b, wide_b],
+    ]
+    .map(|edges| {
+        let b = part.copy().unwrap();
+        blend(&b, Blend::Round, &edges, &[r; 4], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{edges:?}: refused: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{edges:?}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{edges:?}");
+        volume(&b)
+    });
+    assert!(rel(volumes[0], volumes[1]) < 1e-12, "{volumes:?}");
+}
+
 /// SolidCraft #24772: a slot cut into a ring using an intersection with a wide planar slab
 /// (±2000 or asymmetric [-500, 3500]) tilted at 60° produces exact-class fillets supported by
 /// that wide plane. Re-importing the filleted body through its record must keep the plane's

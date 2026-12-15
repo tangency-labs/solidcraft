@@ -52,6 +52,8 @@ use crate::math::{Point3, Vec3};
 use crate::query::api_queries::edge_inward;
 use crate::query::continuity::principal_curvatures;
 use crate::query::edge_turn::leaving;
+use crate::surface::surface::SurfaceKind;
+use crate::topology::brep::trim_extend::is_straight;
 use crate::topology::face::p2 as face2;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
@@ -248,9 +250,12 @@ pub fn plan(
 /// The order is decided here, from the geometry, and turn 0 is the one built first: at each
 /// planned vertex, the side whose round reaches farther onto the shared face F
 /// ([`rail_reach`], the round of radius `each[i]` of picked edge `i`). That round's end on the
-/// end face then holds the other side's narrower round, which ends against it. `None` where
-/// a reach cannot be worked out, or the vertices do not agree on which turn reaches farther:
-/// the order is then not known, and nothing is planned.
+/// end face then holds the other side's narrower round, which ends against it. Each set of
+/// picked edges joined through their vertices is ordered on its own: [`plan`]'s two turns are
+/// labels coloured per such set, so two separate step corners each run their farther side
+/// first whichever edges were picked first. `None` where a reach cannot be worked out
+/// exactly, or the vertices of one set do not agree on which turn reaches farther: the order
+/// is then not known, and nothing is planned.
 ///
 /// # Errors
 /// Cancellation, and failures reading the B-rep, classifying an edge's convexity or reading a
@@ -265,7 +270,9 @@ pub fn plan_run_on(
     let Some(mut planned) = plan_run_on_turns(k, b, picked, tangent)? else {
         return Ok(None);
     };
-    let mut first: Option<usize> = None;
+    let set_of = joined_sets(b, picked)?;
+    // per set (by its label in `set_of`), the turn of its farther side
+    let mut first: Vec<Option<usize>> = vec![None; picked.len()];
     for pinch in &planned.pinches {
         let [i, j] = pinch.edges;
         let (Some(&ei), Some(&ej), Some(&ri), Some(&rj)) =
@@ -284,20 +291,63 @@ pub fn plan_run_on(
             Some(std::cmp::Ordering::Less) => j,
             _ => return Ok(None),
         };
-        let Some(&turn) = planned.turn_of.get(farther) else {
+        let (Some(&turn), Some(slot)) = (
+            planned.turn_of.get(farther),
+            set_of.get(i).and_then(|&set| first.get_mut(set)),
+        ) else {
             return Ok(None);
         };
-        match first {
+        match *slot {
             Some(t) if t != turn => return Ok(None),
-            _ => first = Some(turn),
+            _ => *slot = Some(turn),
         }
     }
-    if first == Some(1) {
-        for t in &mut planned.turn_of {
+    for (i, t) in planned.turn_of.iter_mut().enumerate() {
+        if set_of.get(i).and_then(|&set| first.get(set)) == Some(&Some(1)) {
             *t = 1 - *t;
         }
     }
     Ok(Some(planned))
+}
+
+/// Per picked edge, a label of the set of picked edges joined to it through shared vertices
+/// (the lowest index in the set).
+///
+/// # Errors
+/// Failures reading the edges' vertices.
+fn joined_sets(b: &Brep, picked: &[EdgeId]) -> Result<Vec<usize>> {
+    let mut ends = Vec::new();
+    for &e in picked {
+        let (start, end) = edge::start_end_vertices(b, e)?;
+        ends.push([start, end]);
+    }
+    let mut set_of: Vec<usize> = (0..picked.len()).collect();
+    // relabel to the lower label until no shared vertex joins two labels
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, a) in ends.iter().enumerate() {
+            for (j, z) in ends.iter().enumerate().skip(i + 1) {
+                let shares = a
+                    .iter()
+                    .flatten()
+                    .any(|v| z.iter().flatten().any(|w| w == v));
+                let (Some(&li), Some(&lj)) = (set_of.get(i), set_of.get(j)) else {
+                    continue;
+                };
+                if shares && li != lj {
+                    let (lo, hi) = if li < lj { (li, lj) } else { (lj, li) };
+                    for l in &mut set_of {
+                        if *l == hi {
+                            *l = lo;
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        }
+    }
+    Ok(set_of)
 }
 
 /// The vertices and turns of [`plan_run_on`], before its order.
@@ -331,8 +381,11 @@ fn plan_run_on_turns(
 /// touches `e`'s other face W. Worked out in the section square to `e` at `v`: F a line, W the
 /// circle of its normal curvature across `e` there (Euler's formula over its principal
 /// curvatures; a line where it is flat). A plane W at material angle `a` gives `r cot(a / 2)`.
-/// `None` where the section has no such ball (a W that bends back within the ball) or a
-/// direction or curvature cannot be read.
+/// The reach is worked out only where that section is the faces' exact one, the same at every
+/// point of `e` ([`exact_section`]): `e` straight, F a plane, W a plane or a cylinder whose
+/// axis runs along `e`. Elsewhere the circle would be an estimate, and an estimate may not
+/// pick the order. `None` there, where the section has no such ball (a W that bends back
+/// within the ball), or where a direction or curvature cannot be read.
 ///
 /// # Errors
 /// Those of reading the faces' directions and W's curvature.
@@ -351,6 +404,9 @@ fn rail_reach(
         return Ok(None);
     };
     let wall = if fe[0] == shared { fe[1] } else { fe[0] };
+    if !exact_section(b, e, shared, wall)? {
+        return Ok(None);
+    }
     let along_f = edge_inward(k, b, e, shared)?;
     let along_w = edge_inward(k, b, e, wall)?;
     let (Ok(x), Ok(w)) = (along_f.unitize(), along_w.unitize()) else {
@@ -392,6 +448,41 @@ fn rail_reach(
         hi
     };
     Ok((s.is_finite() && s > 0.0).then_some(s))
+}
+
+/// Whether the section square to edge `e` across its faces `f` and `w` is a line and a line
+/// or circle, the same at every point of `e`: `e` straight (a line, or a spline within the
+/// body's tolerance of its chord), `f` a plane, and `w` a plane or a cylinder whose axis runs
+/// along `e` (within [`crate::math::EFF_ZERO_DEG`]). Then each face's direction square to `e`
+/// and `w`'s curvature across it do not vary along `e`, and [`rail_reach`]'s section is exact.
+///
+/// # Errors
+/// Failures reading the edge's curve and the faces' surfaces.
+fn exact_section(b: &Brep, e: EdgeId, f: FaceId, w: FaceId) -> Result<bool> {
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(false);
+    };
+    if !is_straight(curve, b.tolerance())? {
+        return Ok(false);
+    }
+    if !matches!(
+        face2::surface(b, f)?.map(crate::surface::surface::Surface::kind),
+        Some(SurfaceKind::Plane(_))
+    ) {
+        return Ok(false);
+    }
+    match face2::surface(b, w)?.map(crate::surface::surface::Surface::kind) {
+        Some(SurfaceKind::Plane(_)) => Ok(true),
+        Some(SurfaceKind::Cone(cone)) if cone.is_cylinder() => {
+            let (Some(s), Some(t)) = edge::start_end_vertices(b, e)? else {
+                return Ok(false);
+            };
+            let along = vertex::point(b, t)? - vertex::point(b, s)?;
+            let axis = cone.rev().position().z_axis();
+            Ok(along.is_parallel_to(axis, crate::math::EFF_ZERO_DEG))
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Whether `v` is a vertex of four edges where the picked edges `first` and `second` run on
