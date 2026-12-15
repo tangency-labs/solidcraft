@@ -301,6 +301,27 @@ impl ContinuedWall {
         }
     }
 
+    /// The unit normal facing away from the material at the point of the continued wall
+    /// nearest `point`; `None` on a cone's axis, where it has none.
+    #[must_use]
+    pub fn outward_normal(&self, point: Point3) -> Option<Vec3> {
+        match *self {
+            Self::Plane { outward, .. } => Some(outward),
+            Self::Cone {
+                origin,
+                axis,
+                tan_angle,
+                material_inside,
+                ..
+            } => {
+                let v = point - origin;
+                let radial = (v - axis * v.dot(axis)).unitize().ok()?;
+                let n = (radial - axis * tan_angle).unitize().ok()?;
+                Some(if material_inside { n } else { -n })
+            }
+        }
+    }
+
     /// Unsigned distance of `point` from the infinite continued wall surface.
     #[must_use]
     pub fn distance(&self, point: Point3) -> f64 {

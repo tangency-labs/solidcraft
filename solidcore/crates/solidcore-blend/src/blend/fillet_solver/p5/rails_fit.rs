@@ -87,7 +87,7 @@ pub struct RailsFit {
     /// The classified return boundary of each judged off-face run between two on-face
     /// stretches. Kept separate so the corner Roll-over retains its exit-only contract.
     pub return_across: Vec<Option<EdgeId>>,
-    /// Rail crossings handed to a planar cliff joined to the next blend span.
+    /// Rail crossings handed to a cliff joined to the next blend span.
     pub continued_cliffs: Vec<(EdgeId, FaceId)>,
     /// Not the fork's (tangency-labs/solidcore#2175): a closed rail leaves its face past
     /// one end of the filleted edge and comes back onto it past the other, round the far
@@ -369,8 +369,9 @@ fn rail_jet(
 const JET_SHORT: &str = "a curve evaluated with one derivative returned fewer than two values: \
                          `Curve::evaluate` returns the point and each derivative asked for";
 
-/// Whether the run off the support leaves through the rim of the planar cliff
-/// of a neighboring span, on the cliff's outward side. The joined corner does
+/// Whether the run off the support leaves through the rim of the cliff (a plane, or an
+/// analytic cylinder or cone continued as itself) of a neighboring span, on the cliff's
+/// outward side. The joined corner does
 /// not cut off that interval: the cliff trims the full continuous blend.
 fn continued_cliff_crossing(
     solver: &FilletSolver,
@@ -393,9 +394,11 @@ fn continued_cliff_crossing(
         let Some(wall) = context.continued_cliff(end, rim) else {
             continue;
         };
-        let (origin, normal) = crate::blend::fillet_overflow::outward_plane(k, target, wall)?;
+        let Some(cliff) = crate::blend::fillet_overflow::ContinuedWall::of(k, target, wall)? else {
+            continue;
+        };
         let point = rail.evaluate_point(k, outside_param)?;
-        if (point - origin).dot(normal) > solver.approx_tol_3d {
+        if cliff.signed_outward_distance(point) > solver.approx_tol_3d {
             return Ok(Some((rim, wall)));
         }
     }
