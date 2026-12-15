@@ -853,11 +853,18 @@ what only the host can (select a body, show a parameter), without a second conne
 - `origin` is `Ui`, `Script` or `Agent`, for logs and undo labels only; a command never behaves
   differently by origin.
 - **What a guest may run on the host.** The host lists to the guest only the commands it lets a
-  guest run, and refuses others with `Unavailable`. SolidCraft lists its `Read` commands and the
-  ones that change only what the user sees (selection, visibility, the view). A guest's `Design`
-  change to the host's design runs as one undo step labelled with the guest's name.
+  guest run, and refuses others with `Unavailable`. SolidCraft lists the commands it marks as
+  reading only (`Read`) and those it marks as changing only what the user sees of the design (the
+  camera, the selection: `shows_only`), never one that switches the design shown (another tab, an
+  edit in place) or changes a window or a setting. It checks each run again when it runs it: a
+  command the session no longer allows is `commands.disabled`. A guest's `Design` change to the
+  host's design runs as one undo step labelled with the guest's name.
 - The host exposes the guest's commands as its own (SolidCraft: `app.dock.run { command, params }`,
   and the catalogue under `app.dock.commands`), so a script can mix both apps' commands in order.
+  Its window does not wait for the guest: such a control request is delegated to the guest
+  (control-protocol.md, Cancelling a request) and answered when the guest answers; the guest's
+  `core.progress` shows in `control.pending` and the host's operations (`ui.operations`), and the
+  control channel's `control.cancel` of it is the guest's `core.cancel`.
 
 ## Agents
 

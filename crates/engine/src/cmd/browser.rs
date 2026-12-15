@@ -159,7 +159,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "no parameters → views: [{name, target, yaw, pitch, distance, fov, roll, up, frame?}] (mm and radians, as view.save takes a camera), \
              the design's named views in the order of their last save: view.save over a name moves that view to the end",
         ),
-    CommandSpec::new("view.apply", "Restore Named View", crate::checked!("view.apply", view_apply))
+    CommandSpec::new("view.apply", "Restore Named View", crate::checked!("view.apply", view_apply)).shows_only()
         .icon("camera")
         .noundo()
         .contract(&VIEW_APPLY_CONTRACT)
@@ -167,7 +167,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "view?: front|back|top|bottom|left|right|iso|home (frames the model; these names come first, in any letter case, so a saved view of the same name is not reached) | a named view's name; or camera?: {target: [x,y,z], yaw, pitch, distance, fov?, roll?} (radians, mm, about the frame the camera is in: the design's own FRONT and TOP when it has them, else its up axis; yaw: heading of the line of sight, 0 along +Y (Front), π/2 along +X (Left), π (Back), −π/2 (Right); pitch: the eye's elevation, within ±π/2, π/2 = Top; roll defaults to 0, turns the picture clockwise, must be finite and is clamped to ±π; frame? is the design frame the angles are in, {front, top} or null for none (ui.camera and the view commands always give it, so a camera given back shows the view it was captured at; missing: the design's current frame; anything else is refused); the View angles readout shows these in degrees; up is refused: the up axis comes from the design settings) → camera. The viewport (and the MCP screenshot) moves there. View state: not saved, not an undo step",
     ),
-    CommandSpec::new("view.frame", "Set View Orientation", crate::checked!("view.frame", view_frame))
+    CommandSpec::new("view.frame", "Set View Orientation", crate::checked!("view.frame", view_frame)).shows_only()
         .icon("camera")
         .contract(&VIEW_FRAME_CONTRACT)
         .output(output_schema_for::<ViewFrameResult>)

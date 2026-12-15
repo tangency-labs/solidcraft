@@ -104,7 +104,7 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
     let result = pace(&mut guest, &mut offscreen, |guest, offscreen, index, step| {
         let close = step.closing;
         crate::document::give(&offscreen.ctx, step.saves);
-        crate::commands::give(&offscreen.ctx, step.runs);
+        crate::commands::context::give(&offscreen.ctx, step.runs);
         crate::design::give(&offscreen.ctx, step.designs);
         if let Some(enabled) = step.tool_sets {
             crate::tool_sets::give(&offscreen.ctx, enabled);
@@ -131,23 +131,18 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
             modified = now;
             guest.modified(now)?;
         }
-        let (answers, progress) = crate::commands::answers(&offscreen.ctx);
+        // The catalogue first: a run that comes after this pass is checked against it.
+        if let Some(catalogue) = crate::commands::context::published(&offscreen.ctx) {
+            guest.publish_catalogue(catalogue)?;
+        }
+        let (answers, progress) = crate::commands::context::answers(&offscreen.ctx);
         for (req, result) in answers {
             guest.ran(req, result)?;
         }
-        for crate::commands::Progress { req, done, total, message } in progress {
-            guest.progress(crate::envelope::Progress { req, done, total, message });
+        for progress in progress {
+            guest.progress(progress);
         }
         guest.flush_progress()?;
-        if let Some(catalogue) = crate::commands::published(&offscreen.ctx) {
-            guest.publish_catalogue(catalogue)?;
-        }
-        for (ticket, run) in crate::commands::to_host(&offscreen.ctx) {
-            if let Err(e) = guest.run_on_host(ticket, run) {
-                let failure = crate::envelope::Failure::new(crate::envelope::Class::Unavailable, crate::envelope::NOT_AGREED, e.to_string());
-                crate::commands::give_host_answer(&offscreen.ctx, ticket, Err(failure));
-            }
-        }
         for (req, result) in crate::design::answers(&offscreen.ctx) {
             guest.design_answer(req, result)?;
         }
@@ -221,6 +216,9 @@ pub(crate) fn pace(
     // A frame can be drawn when the panel has a free texture, or when the host hides the panel and
     // only the placed parts are drawn.
     let drawable = |guest: &Guest| !guest.panel_shown() || guest.acquire().is_some();
+    // The first pass comes before anything the host sent is read: it shows the app's state as it
+    // starts, its catalogue among it, which the host's first requests are then checked against.
+    let mut first = true;
     loop {
         // Ask before waiting: the answer is what ends the wait.
         if changed && !may_draw && !requested {
@@ -237,7 +235,8 @@ pub(crate) fn pace(
             (false, Some(at)) => at.saturating_duration_since(Instant::now()).min(IDLE),
             (false, None) => IDLE,
         };
-        for event in guest.wait(timeout) {
+        let events = if std::mem::take(&mut first) { Vec::new() } else { guest.wait(timeout) };
+        for event in events {
             match event {
                 GuestEvent::Close => closing = true,
                 GuestEvent::Resized { clear } => {
@@ -272,20 +271,12 @@ pub(crate) fn pace(
                     runs.push(crate::commands::RunRequest { req, command, params, origin });
                     changed = true;
                 }
-                GuestEvent::HostCatalogue(catalogue) => {
-                    crate::commands::give_host_catalogue(&offscreen.ctx, catalogue);
-                    changed = true;
-                }
-                GuestEvent::HostAnswer { ticket, result } => {
-                    crate::commands::give_host_answer(&offscreen.ctx, ticket, result);
-                    changed = true;
-                }
                 // Not taken yet (still queued here, or in the app's context): answered here; the app
                 // stops one it has and answers it.
                 GuestEvent::CancelRun(req) => {
                     let queued = runs.len();
                     runs.retain(|run: &crate::commands::RunRequest| run.req != req);
-                    if runs.len() != queued || crate::commands::cancel(&offscreen.ctx, req) {
+                    if runs.len() != queued || crate::commands::context::cancel(&offscreen.ctx, req) {
                         guest.cancelled(req)?;
                     }
                     changed = true;

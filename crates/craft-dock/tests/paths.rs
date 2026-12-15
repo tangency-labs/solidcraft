@@ -32,8 +32,9 @@
 //! - a frame on its way when its textures are replaced ([`a_frame_in_flight_across_a_new_pool_keeps_the_session`]),
 //!   a request left open when the guest goes ([`a_request_open_when_the_guest_goes_fails`]), and an
 //!   answer after its request timed out ([`a_late_answer_after_a_timeout_keeps_the_session`]);
-//! - feature `commands`: the catalogues and runs both ways, a refusal
-//!   ([`the_catalogues_and_runs_go_both_ways`]), and a long command's progress and cancel
+//! - feature `commands`: the catalogues and runs both ways, refusals
+//!   ([`the_host_lists_and_runs_the_apps_commands`], [`a_guest_lists_and_runs_the_hosts_commands`]),
+//!   and a long command's progress and cancel, the host's frames going on
 //!   ([`a_long_command_reports_progress_and_stops_on_cancel`]).
 
 // The helpers outside the test functions print why a test was skipped (no GPU of the platform's
@@ -612,8 +613,8 @@ fn a_parts_menu_reaches_past_it() {
 // Feature `commands`: the host runs the guest's commands
 // ---------------------------------------------------------------------------------------------
 
-/// An eframe app that runs one command, `echo`, answering with its parameters.
-/// `slow` answers [`SLOW`] after it is asked, with its parameters.
+/// An eframe app with two commands: `echo` answers with its parameters, `slow` answers with them
+/// [`SLOW`] after it is asked.
 #[derive(Default)]
 struct CommandApp {
     slow: Vec<(u64, Instant, serde_json::Value)>,
@@ -622,13 +623,30 @@ struct CommandApp {
 /// How long [`CommandApp`]'s `slow` takes.
 const SLOW: Duration = Duration::from_millis(400);
 
+/// A catalogue of commands named `names`, none long.
+fn commands_named(names: &[&str]) -> Vec<craft_dock::commands::CommandSpec> {
+    use craft_dock::commands::{CommandSpec, Effect, Enabled};
+    let spec = |name: &&str| CommandSpec {
+        name: (*name).into(),
+        title: (*name).into(),
+        description: format!("the test's {name}"),
+        params: serde_json::json!({"type": "object"}),
+        result: serde_json::json!({}),
+        effect: Effect::Read,
+        long: false,
+        enabled: Enabled::YES,
+    };
+    names.iter().map(spec).collect()
+}
+
 impl eframe::App for CommandApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        craft_dock::commands::publish(ui.ctx(), commands_named(&["echo", "slow"]));
+        // The runner gives only commands of the catalogue.
         for run in craft_dock::commands::take_runs(ui.ctx()) {
             match run.command.as_str() {
-                "echo" => craft_dock::commands::answer(ui.ctx(), run.req, Ok(run.params)),
                 "slow" => self.slow.push((run.req, Instant::now(), run.params)),
-                other => craft_dock::commands::answer(ui.ctx(), run.req, Err(craft_dock::commands::unknown(other))),
+                _ => craft_dock::commands::answer(ui.ctx(), run.req, Ok(run.params)),
             }
         }
         let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.slow).into_iter().partition(|(_, at, _)| at.elapsed() >= SLOW);
@@ -668,8 +686,8 @@ fn eframe_app_runs_the_hosts_command() {
         hidden(&mut host, &mut seen);
         host.is_connected().then_some(())
     });
-    let echo = host.run("echo", serde_json::json!({"mesh": 3}), None).expect("run");
-    let unknown = host.run("nothing", serde_json::json!({}), None).expect("run");
+    let echo = host.run("echo", serde_json::json!({"mesh": 3}), None, None).expect("run");
+    let unknown = host.run("nothing", serde_json::json!({}), None, None).expect("run");
     let answer = |seen: &[HostEvent], req: u64| {
         seen.iter().find_map(|event| match event {
             HostEvent::Ran { req: answered, result } if *answered == req => Some(result.clone()),
@@ -688,34 +706,19 @@ fn eframe_app_runs_the_hosts_command() {
 
 /// The app's catalogue for [`CatalogueApp`]: `echo`, and `count`, a long command.
 fn catalogue_app_commands() -> Vec<craft_dock::commands::CommandSpec> {
-    use craft_dock::commands::{CommandSpec, Effect, Enabled};
-    let spec = |name: &str, long: bool| CommandSpec {
-        name: name.into(),
-        title: name.into(),
-        description: format!("the test app's {name}"),
-        params: serde_json::json!({"type": "object"}),
-        result: serde_json::json!({}),
-        effect: Effect::Read,
-        long,
-        enabled: Enabled::YES,
-    };
-    vec![spec("echo", false), spec("count", true)]
+    let mut commands = commands_named(&["echo", "count"]);
+    commands[1].long = true;
+    commands
 }
 
 /// How far [`CatalogueApp`]'s `count` goes before it ends by itself.
 const COUNT_TO: f64 = 10_000.0;
 
 /// Publishes its catalogue; `count` counts up one each pass, saying how far it is, until the host
-/// cancels it. Once it has the host's catalogue it runs the host's `host.echo` and a command the
-/// host does not offer, then reports both answers by running `host.done`.
+/// cancels it.
 #[derive(Default)]
 struct CatalogueApp {
     counting: Option<(u64, f64)>,
-    asked_host: bool,
-    echo: Option<u64>,
-    refused: Option<u64>,
-    answers: std::collections::HashMap<u64, Result<serde_json::Value, craft_dock::envelope::Failure>>,
-    reported: bool,
 }
 
 impl eframe::App for CatalogueApp {
@@ -725,9 +728,8 @@ impl eframe::App for CatalogueApp {
         commands::publish(&ctx, catalogue_app_commands());
         for run in commands::take_runs(&ctx) {
             match run.command.as_str() {
-                "echo" => commands::answer(&ctx, run.req, Ok(run.params)),
                 "count" => self.counting = Some((run.req, 0.0)),
-                other => commands::answer(&ctx, run.req, Err(commands::unknown(other))),
+                _ => commands::answer(&ctx, run.req, Ok(run.params)),
             }
         }
         for req in commands::take_cancels(&ctx) {
@@ -745,19 +747,6 @@ impl eframe::App for CatalogueApp {
             }
             ctx.request_repaint();
         }
-        if !self.asked_host && commands::host_catalogue(&ctx).is_some_and(|catalogue| catalogue.find("host.echo").is_some()) {
-            self.asked_host = true;
-            self.echo = Some(commands::run_on_host(&ctx, "host.echo", serde_json::json!({"x": 1}), None));
-            self.refused = Some(commands::run_on_host(&ctx, "host.nothing", serde_json::json!({}), None));
-        }
-        self.answers.extend(commands::take_host_answers(&ctx));
-        if let (false, Some(echo), Some(refused)) = (self.reported, self.echo, self.refused)
-            && let (Some(echoed), Some(Err(failure))) = (self.answers.get(&echo), self.answers.get(&refused))
-        {
-            self.reported = true;
-            let report = serde_json::json!({"echoed": echoed.clone().ok(), "refused": failure.code});
-            commands::run_on_host(&ctx, "host.done", report, None);
-        }
     }
 }
 
@@ -768,53 +757,90 @@ fn run_catalogue_app() {
         .expect("eframe guest");
 }
 
-/// The host's catalogue for the guest: `host.echo` and `host.done`.
-fn host_commands() -> Vec<craft_dock::commands::CommandSpec> {
-    catalogue_app_commands()
-        .into_iter()
-        .take(1)
-        .flat_map(|spec| ["host.echo", "host.done"].map(|name| craft_dock::commands::CommandSpec { name: name.into(), long: false, ..spec.clone() }))
-        .collect()
-}
-
-/// Each side lists the other's catalogue and runs its commands: the host lists the app's and runs
-/// `echo`; the app, given the host's catalogue, runs `host.echo`, and a command the host does not
-/// offer is refused `Unavailable` (`commands.unknown`) without reaching the host.
+/// The host lists the app's catalogue and runs one of its commands; a command the catalogue lacks
+/// is refused by the guest's side `Unavailable` (`commands.unknown`) before the app sees it.
 #[test]
-fn the_catalogues_and_runs_go_both_ways() {
+fn the_host_lists_and_runs_the_apps_commands() {
     if craft_dock::is_docked() {
         return run_catalogue_app();
     }
     let Some(gpu) = host_gpu() else { return };
-    let mut host = spawn(&gpu, "the_catalogues_and_runs_go_both_ways", config(SIZE.0, SIZE.1, Vec::new()));
+    let mut host = spawn(&gpu, "the_host_lists_and_runs_the_apps_commands", config(SIZE.0, SIZE.1, Vec::new()));
     let mut seen = Vec::new();
-    until("the guest's hello", || {
-        poll(&mut host, &mut seen);
-        host.is_connected().then_some(())
-    });
-    host.set_catalogue(host_commands());
-    // The app publishes in its first pass: list once it said its catalogue changed.
     until("the app's catalogue", || {
         poll(&mut host, &mut seen);
         seen.iter().any(|event| matches!(event, HostEvent::CommandsChanged { .. })).then_some(())
     });
     let listed = host.list_commands(None).expect("list");
-    let catalogue = until("the app's catalogue", || {
+    let echo = host.run("echo", serde_json::json!({"y": 2}), None, None).expect("run");
+    let unknown = host.run("host.nothing", serde_json::json!({}), None, None).expect("run");
+    let answers = until("the answers", || {
         poll(&mut host, &mut seen);
-        seen.iter().find_map(|event| match event {
+        let catalogue = seen.iter().find_map(|event| match event {
             HostEvent::Catalogue { req, result } if *req == listed => Some(result.clone()),
             _ => None,
-        })
-    })
-    .expect("a catalogue");
-    assert_eq!(catalogue.commands, catalogue_app_commands());
-    let echo = host.run("echo", serde_json::json!({"y": 2}), None).expect("run");
-    let report = until("the app's runs of the host's commands", || {
+        })?;
+        let ran = |asked: u64| {
+            seen.iter().find_map(|event| match event {
+                HostEvent::Ran { req, result } if *req == asked => Some(result.clone()),
+                _ => None,
+            })
+        };
+        Some((catalogue, ran(echo)?, ran(unknown)?))
+    });
+    let (catalogue, echoed, refused) = answers;
+    assert_eq!(catalogue.expect("a catalogue").commands, catalogue_app_commands());
+    assert_eq!(echoed, Ok(serde_json::json!({"y": 2})));
+    let refused = refused.expect_err("refused");
+    assert_eq!((refused.class, refused.code.as_str()), (Class::Unavailable, "commands.unknown"));
+    close(&mut host);
+}
+
+/// A guest lists the host's catalogue and runs its commands: the host hands an offered command to
+/// its app (`RunRequested`, with its origin) and refuses one it does not offer `Unavailable`
+/// without its app seeing it. The guest here speaks the protocol by hand and reports what it got by
+/// running `host.done`.
+#[test]
+fn a_guest_lists_and_runs_the_hosts_commands() {
+    if craft_dock::is_docked() {
+        let (mut tx, rx) = raw_guest();
+        let hello = serde_json::json!({"protocol": 2, "app": app("raw"), "features": {"core": 2, "frames": 1, "commands": 2}});
+        tx.send(&request(1, "session.hello", hello), Vec::new()).expect("send session.hello");
+        assert!(response(&rx).outcome.is_ok(), "the host welcomes the guest");
+        // The host offers its commands once it has; list until they are there.
+        let catalogue = loop {
+            tx.send(&request(2, "commands.list", serde_json::json!({})), Vec::new()).expect("list");
+            let listed = response(&rx).outcome.expect("a catalogue");
+            if listed["commands"].as_array().is_some_and(|commands| !commands.is_empty()) {
+                break listed;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let run = |name: &str, params: serde_json::Value| serde_json::json!({"name": name, "params": params, "origin": "Agent"});
+        tx.send(&request(3, "commands.run", run("host.echo", serde_json::json!({"x": 1}))), Vec::new()).expect("run");
+        let echoed = response(&rx).outcome.expect("an answer");
+        tx.send(&request(4, "commands.run", run("host.nothing", serde_json::json!({}))), Vec::new()).expect("run");
+        let refused = response(&rx).outcome.expect_err("a refusal");
+        let report = serde_json::json!({"listed": catalogue["commands"].as_array().map_or(0, Vec::len), "echoed": echoed, "refused": refused.code});
+        tx.send(&request(5, "commands.run", run("host.done", report)), Vec::new()).expect("report");
+        let _ = response(&rx);
+        return;
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "a_guest_lists_and_runs_the_hosts_commands", config(SIZE.0, SIZE.1, Vec::new()));
+    let mut seen = Vec::new();
+    until("the guest's hello", || {
+        poll(&mut host, &mut seen);
+        host.is_connected().then_some(())
+    });
+    host.set_catalogue(commands_named(&["host.echo", "host.done"]));
+    let report = until("the guest's report", || {
         poll(&mut host, &mut seen);
         let mut report = None;
         for event in std::mem::take(&mut seen) {
             match event {
-                HostEvent::RunRequested { req, name, params, .. } if name == "host.echo" => {
+                HostEvent::RunRequested { req, name, params, origin } if name == "host.echo" => {
+                    assert_eq!(origin, Some(craft_dock::commands::Origin::Agent));
                     host.answer_run(req, Ok(params)).expect("answer");
                 }
                 HostEvent::RunRequested { req, name, params, .. } if name == "host.done" => {
@@ -826,17 +852,12 @@ fn the_catalogues_and_runs_go_both_ways() {
         }
         report
     });
-    assert_eq!(report, serde_json::json!({"echoed": {"x": 1}, "refused": "commands.unknown"}));
-    let echoed = seen.iter().find_map(|event| match event {
-        HostEvent::Ran { req, result } if *req == echo => Some(result.clone()),
-        _ => None,
-    });
-    assert_eq!(echoed, Some(Ok(serde_json::json!({"y": 2}))));
+    assert_eq!(report, serde_json::json!({"listed": 2, "echoed": {"x": 1}, "refused": "commands.unknown"}));
     close(&mut host);
 }
 
-/// A long command says how far it is (`core.progress`, its count rising) while it runs, and the
-/// host's cancel stops it: its answer is `Cancelled`.
+/// A long command says how far it is (`core.progress`, its count rising) while it runs, the host
+/// goes on drawing frames meanwhile, and the host's cancel stops it: its answer is `Cancelled`.
 #[test]
 fn a_long_command_reports_progress_and_stops_on_cancel() {
     if craft_dock::is_docked() {
@@ -849,7 +870,7 @@ fn a_long_command_reports_progress_and_stops_on_cancel() {
         pump(&mut host);
         host.is_connected().then_some(())
     });
-    let count = host.run("count", serde_json::json!({}), None).expect("run");
+    let count = host.run("count", serde_json::json!({}), Some(craft_dock::commands::Origin::Agent), None).expect("run");
     let progress = |seen: &[HostEvent]| {
         seen.iter()
             .filter_map(|event| match event {
@@ -862,6 +883,9 @@ fn a_long_command_reports_progress_and_stops_on_cancel() {
         seen.extend(pump(&mut host));
         (progress(&seen).len() >= 3).then_some(())
     });
+    // The host's loop never waits on the run: its frames go on while the run is open.
+    let frames = seen.iter().filter(|event| matches!(event, HostEvent::Frame)).count();
+    assert!(frames >= 3, "{frames} frames while the run was open");
     let done = progress(&seen);
     assert!(done.windows(2).all(|pair| pair[0] < pair[1]), "the count rises: {done:?}");
     assert!(host.cancel(count).expect("cancel"));
@@ -893,7 +917,7 @@ fn a_late_answer_after_a_timeout_keeps_the_session() {
         poll(&mut host, &mut seen);
         host.is_connected().then_some(())
     });
-    let slow = host.run("slow", serde_json::json!({"n": 1}), Some(SLOW / 8)).expect("run");
+    let slow = host.run("slow", serde_json::json!({"n": 1}), None, Some(SLOW / 8)).expect("run");
     let answers = |seen: &[HostEvent], req: u64| {
         seen.iter()
             .filter_map(|event| match event {
@@ -915,7 +939,7 @@ fn a_late_answer_after_a_timeout_keeps_the_session() {
     let timed_out = answers(&seen, slow);
     assert_eq!(timed_out.len(), 1, "the timed-out request is answered once: {timed_out:?}");
     assert_eq!(timed_out[0].as_ref().map_err(|failure| failure.class), Err(Class::Timeout));
-    let echo = host.run("echo", serde_json::json!({"after": true}), None).expect("run");
+    let echo = host.run("echo", serde_json::json!({"after": true}), None, None).expect("run");
     let echoed = until("the next answer", || {
         poll(&mut host, &mut seen);
         answers(&seen, echo).pop()
@@ -1754,7 +1778,7 @@ fn fieldcraft_docks() {
         poll(&mut host, &mut seen);
         host.frame_of(Surface::Part(Role::Ribbon)).map(|_| ())
     });
-    let asked = host.run("no.such.method", serde_json::json!({}), None).expect("run");
+    let asked = host.run("no.such.method", serde_json::json!({}), None, None).expect("run");
     let answer = until("FieldCraft's answer", || {
         poll(&mut host, &mut seen);
         seen.iter().find_map(|event| match event {

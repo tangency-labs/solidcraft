@@ -117,6 +117,14 @@ pub struct SessionError {
     pub message: String,
 }
 
+/// How long a guest has to end after `session.close` before the host ends it: a desktop guest
+/// is killed, a web guest's `iframe` removed.
+pub const CLOSE_GRACE: Duration = Duration::from_secs(5);
+
+/// How long a host waits for a request it cancelled before it settles it as cancelled itself
+/// ([`Peer::cancel_within`]): a guest that does not stop cannot hold the host's caller.
+pub const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
 /// The params or result `{}`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Empty {}
@@ -201,6 +209,8 @@ pub enum Decode {
 /// One side's methods or notes of the features, each by its name, the feature and version it
 /// belongs to, and its params.
 pub trait Message: Sized {
+    /// Whether `name` is one of these messages.
+    fn knows(name: &str) -> bool;
     /// Read `name` with its params.
     fn decode(name: &str, params: Value) -> std::result::Result<Self, Decode>;
     /// The name on the wire.
@@ -459,7 +469,11 @@ impl<S: MessageSender, K> Peer<S, K> {
         }
         let request = self.outgoing.request(kind, method, params, timeout);
         let req = request.req;
-        self.tx.send(&Envelope::Request(request), Vec::new())?;
+        // A request that did not go is not open: nothing will answer it, so nothing fails it later.
+        if let Err(e) = self.tx.send(&Envelope::Request(request), Vec::new()) {
+            self.outgoing.answered(req);
+            return Err(e.into());
+        }
         Ok(req)
     }
 
@@ -478,6 +492,16 @@ impl<S: MessageSender, K> Peer<S, K> {
     /// was sent; its answer still comes, marked cancelled.
     pub fn cancel(&mut self, req: u64) -> Result<bool> {
         if self.ended || !self.outgoing.cancel(req) {
+            return Ok(false);
+        }
+        self.send_core(envelope::CANCEL, &Cancel { req })?;
+        Ok(true)
+    }
+
+    /// [`Peer::cancel`], giving the other side `grace` to stop: past it the request fails as
+    /// cancelled ([`Peer::expire`]) and its late answer goes to nobody.
+    pub fn cancel_within(&mut self, req: u64, grace: Duration) -> Result<bool> {
+        if self.ended || !self.outgoing.cancel_within(req, grace) {
             return Ok(false);
         }
         self.send_core(envelope::CANCEL, &Cancel { req })?;
@@ -578,6 +602,10 @@ macro_rules! messages {
         }
 
         impl $crate::session::Message for $name {
+            fn knows(name: &str) -> bool {
+                [$($wire),*].contains(&name)
+            }
+
             fn decode(name: &str, params: serde_json::Value) -> std::result::Result<Self, $crate::session::Decode> {
                 match name {
                     $($wire => serde_json::from_value(params).map(Self::$variant).map_err(|e| $crate::session::Decode::BadParams(e.to_string())),)*
@@ -635,11 +663,16 @@ macro_rules! compose {
         }
 
         impl $crate::session::Message for $name {
+            fn knows(name: &str) -> bool {
+                false $(|| <$list as $crate::session::Message>::knows(name))*
+            }
+
             fn decode(name: &str, params: serde_json::Value) -> std::result::Result<Self, $crate::session::Decode> {
-                $(match <$list as $crate::session::Message>::decode(name, params.clone()) {
-                    Err($crate::session::Decode::Unknown) => {}
-                    decoded => return decoded.map(Self::$variant),
+                // The one list that has the name reads the params.
+                $(if <$list as $crate::session::Message>::knows(name) {
+                    return <$list as $crate::session::Message>::decode(name, params).map(Self::$variant);
                 })*
+                drop(params);
                 Err($crate::session::Decode::Unknown)
             }
 
@@ -700,6 +733,28 @@ mod tests {
         assert_eq!(code(hello(2, &[])), Err(REFUSED_CORE.to_owned()));
         assert_eq!(code(hello(2, &[("core", 3)])), Err(REFUSED_CORE.to_owned()));
         assert_eq!(code(hello(2, &[("core", 2)])), Err(REFUSED_PRESENTATION.to_owned()));
+    }
+
+    /// A sender whose channel has failed.
+    struct Broken;
+
+    impl MessageSender for Broken {
+        type Handle = std::convert::Infallible;
+
+        fn send<M: Serialize>(&mut self, _: &M, _: Vec<Self::Handle>) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    /// A request whose send fails is refused to its caller once, and is not left open for the
+    /// session's end to fail it again.
+    #[test]
+    fn a_request_that_did_not_go_is_answered_once() {
+        let mut peer: Peer<Broken, char> = Peer::awaiting_hello(Broken);
+        peer.agreed = Some(features(&[("core", 2)]));
+        assert!(peer.session_request('p', PING, None).is_err());
+        let Inbound::<(), (), char, ()>::Ended { unanswered, .. } = peer.end("gone") else { panic!("the session ends") };
+        assert!(unanswered.is_empty(), "the request that did not go is not answered again: {unanswered:?}");
     }
 
     /// A feature's handshake fields travel beside the session's, untouched by it.

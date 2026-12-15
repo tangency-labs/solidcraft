@@ -274,7 +274,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning, \
          report? (what the last build counted, for features that keep it: Living Hinge's slots to band_width_mm)",
     ),
-    CommandSpec::new("select.set", "Select", crate::checked!("select.set", select_set)).any_part().icon("select")
+    CommandSpec::new("select.set", "Select", crate::checked!("select.set", select_set)).shows_only().any_part().icon("select")
         .noundo()
         .contract(&SELECT_SET_CONTRACT)
         .output(output_schema_for::<SelectSetResult>)
@@ -282,48 +282,48 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("select.filter", "Selection filter", crate::checked!("select.filter", select_filter)).icon("select").noundo().doc_only()
         .contract(&SELECT_FILTER_CONTRACT).output(output_schema_for::<SelectFilterResult>)
         .params("mode: body|face|component → validated UI pick granularity; headless echo only, no document edits or undo"),
-    CommandSpec::new("select.boundary", "Select Boundary", crate::checked!("select.boundary", select_boundary))
+    CommandSpec::new("select.boundary", "Select Boundary", crate::checked!("select.boundary", select_boundary)).shows_only()
         .icon("select")
         .noundo()
         .doc_only()
         .contract(&BOUNDARY_CONTRACT)
         .output(output_schema_for::<crate::schema::select::BoundaryResult>)
         .params("body?: world body name, faces?: face indices of it (default: the selected faces, else the last selected body), holes?: bool, add?: bool → selects the edges that bound exactly one face of the set (exact topology), outer loops only unless holes (a hole: a walk of the faces' inner loops only); a body alone gives its free edges → selected, body, edges, loops, holes_left"),
-    CommandSpec::new("select.clear", "Clear Selection", crate::checked!("select.clear", select_clear))
+    CommandSpec::new("select.clear", "Clear Selection", crate::checked!("select.clear", select_clear)).shows_only()
         .any_part()
         .icon("select")
         .noundo()
         .contract(&SELECT_CLEAR_CONTRACT)
         .output(output_schema_for::<SelectClearResult>)
         .params("no parameters → selected: 0. Deselects everything; not an undo step"),
-    CommandSpec::new("select.invert", "Invert Selection", crate::checked!("select.invert", select_invert))
+    CommandSpec::new("select.invert", "Invert Selection", crate::checked!("select.invert", select_invert)).shows_only()
         .icon("select")
         .noundo()
         .contract(&SELECT_INVERT_CONTRACT)
         .output(output_schema_for::<SelectSetResult>)
         .params("no parameters → in place of the selected faces, edges or bodies, the other faces or edges of their bodies, or the other shown bodies; a body selected with some of its faces or edges inverts inside it; other items stay selected"),
-    CommandSpec::new("select.same_look", "Select Same Look", crate::checked!("select.same_look", select_same_look))
+    CommandSpec::new("select.same_look", "Select Same Look", crate::checked!("select.same_look", select_same_look)).shows_only()
         .icon("select")
         .noundo()
         .doc_only()
         .contract(&SAME_LOOK_CONTRACT)
         .output(output_schema_for::<SelectSetResult>)
         .params("body?: world body name, face?: face index; defaults to the current body/face selection → selects objects using the resolved appearance"),
-    CommandSpec::new("select.sharp_edges", "Select Sharp Edges", crate::checked!("select.sharp_edges", select_sharp_edges))
+    CommandSpec::new("select.sharp_edges", "Select Sharp Edges", crate::checked!("select.sharp_edges", select_sharp_edges)).shows_only()
         .icon("select")
         .noundo()
         .doc_only()
         .contract(&SHARP_EDGES_CONTRACT)
         .output(output_schema_for::<SelectSetResult>)
         .params("angle_deg?: 1…179 (default 30), body?: solid body name (default: every shown solid body), add?: bool → selects the edges whose faces' normals turn by more than angle_deg, measured on the exact surfaces; tangent edges never"),
-    CommandSpec::new("select.edge_loop", "Select Edge Loop", crate::checked!("select.edge_loop", select_edge_loop))
+    CommandSpec::new("select.edge_loop", "Select Edge Loop", crate::checked!("select.edge_loop", select_edge_loop)).shows_only()
         .icon("select")
         .noundo()
         .doc_only()
         .contract(&EDGE_LOOP_CONTRACT)
         .output(output_schema_for::<EdgeLoopResult>)
         .params("body?: world body name and edge?: edge index, together (default: the last selected edge), face?: which of the edge's faces, add?: bool → selects the closed loop of edges of that face that holds the edge (exact topology); without face: a flat face, then one with more than one loop, then the lowest index → selected, face, edges"),
-    CommandSpec::new("select.all", "Select All", crate::checked!("select.all", select_all))
+    CommandSpec::new("select.all", "Select All", crate::checked!("select.all", select_all)).shows_only()
         .icon("select")
         .key("Ctrl+A")
         .noundo()
@@ -356,7 +356,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "on?: bool (omitted: switch) → on?; a plain click on a face also shows the dimensions that made it, to drag or type \
              (window setting, off by default)",
         ),
-    CommandSpec::new("select.parallel_edges", "Select Parallel Edges", crate::checked!("select.parallel_edges", select_parallel_edges))
+    CommandSpec::new("select.parallel_edges", "Select Parallel Edges", crate::checked!("select.parallel_edges", select_parallel_edges)).shows_only()
         .icon("select")
         .noundo()
         .doc_only()

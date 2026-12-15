@@ -189,6 +189,8 @@ pub const BAD_PARAMS: &str = "core.bad_params";
 pub const TIMEOUT: &str = "core.timeout";
 pub const CANCELLED: &str = "core.cancelled";
 pub const NOT_AGREED: &str = "core.not_agreed";
+/// An answer that did not write (a `Defect` of the side that answers).
+pub const UNWRITABLE: &str = "core.unwritable";
 
 /// `core.cancel`: stop working on request `req`. Sent by the side that sent the request; the
 /// receiver still answers it once, with its result or a `Cancelled` failure.
@@ -227,6 +229,8 @@ struct Open<K> {
     deadline: Option<(Instant, Duration)>,
     /// This side sent `core.cancel` for it: its answer is still awaited, and expected.
     cancelled: bool,
+    /// Cancelled with a grace: past it the request is settled as cancelled, stopped or not.
+    grace: Option<(Instant, Duration)>,
     /// It failed by its deadline already: its answer, which still comes, goes to nobody.
     settled: bool,
 }
@@ -271,7 +275,7 @@ impl<K> Outgoing<K> {
         let req = self.last;
         let timeout_ms = timeout.map(|after| u32::try_from(after.as_millis()).unwrap_or(u32::MAX));
         let deadline = timeout.map(|after| (Instant::now() + after, after));
-        self.open.insert(req, Open { kind, method: method.to_owned(), deadline, cancelled: false, settled: false });
+        self.open.insert(req, Open { kind, method: method.to_owned(), deadline, cancelled: false, grace: None, settled: false });
         Request { req, method: method.to_owned(), params, timeout_ms }
     }
 
@@ -292,9 +296,19 @@ impl<K> Outgoing<K> {
         self.open.get_mut(&req).is_some_and(|open| !std::mem::replace(&mut open.cancelled, true))
     }
 
-    /// The requests whose deadline has passed at `now`, each with its `Timeout` failure. Each stays
-    /// open, cancelled and settled: the other side still answers it once, and that answer goes to
-    /// nobody.
+    /// [`Outgoing::cancel`], giving the other side `grace` to stop: past it the request is settled
+    /// as cancelled ([`Outgoing::expired`]), and its answer goes to nobody.
+    pub fn cancel_within(&mut self, req: u64, grace: Duration) -> bool {
+        let Some(open) = self.open.get_mut(&req) else { return false };
+        if open.grace.is_none() && !open.settled {
+            open.grace = Some((Instant::now() + grace, grace));
+        }
+        !std::mem::replace(&mut open.cancelled, true)
+    }
+
+    /// The requests whose deadline has passed at `now`, each with its `Timeout` failure, and those
+    /// cancelled whose grace has passed, each as cancelled. Each stays open, cancelled and settled:
+    /// the other side still answers it once, and that answer goes to nobody.
     pub fn expired(&mut self, now: Instant) -> Vec<Expired<K>>
     where
         K: Clone,
@@ -303,14 +317,21 @@ impl<K> Outgoing<K> {
             .open
             .iter_mut()
             .filter_map(|(req, open)| {
-                let (at, after) = open.deadline?;
-                if now < at {
+                if open.settled {
                     return None;
                 }
-                open.deadline = None;
+                let failure = match (open.grace, open.deadline) {
+                    (Some((at, grace)), _) if now >= at => Failure::new(
+                        Class::Cancelled,
+                        CANCELLED,
+                        format!("{}: not stopped within {} ms of its cancel", open.method, grace.as_millis()),
+                    ),
+                    (_, Some((at, after))) if now >= at => Failure::timeout(&open.method, after),
+                    _ => return None,
+                };
                 open.cancelled = true;
                 open.settled = true;
-                Some(Expired { req: *req, kind: open.kind.clone(), failure: Failure::timeout(&open.method, after) })
+                Some(Expired { req: *req, kind: open.kind.clone(), failure })
             })
             .collect();
         expired.sort_by_key(|expired| expired.req);
@@ -400,6 +421,20 @@ mod tests {
         assert!(outgoing.expired(Instant::now()).is_empty(), "a request expires once");
         // Its late answer still comes, and is taken as for nobody.
         assert_eq!(outgoing.answered(2), Some(Answered { kind: 'b', cancelled: true, settled: true }));
+    }
+
+    /// A request cancelled with a grace that passes is settled as cancelled, once, and its late
+    /// answer goes to nobody.
+    #[test]
+    fn a_cancel_with_a_grace_settles_the_request() {
+        let mut outgoing = Outgoing::default();
+        let req = outgoing.request((), "mcp.call", json!({}), None).req;
+        assert!(outgoing.cancel_within(req, Duration::ZERO));
+        let expired = outgoing.expired(Instant::now());
+        assert_eq!(expired.len(), 1);
+        assert_eq!((expired[0].req, expired[0].failure.class, expired[0].failure.code.as_str()), (req, Class::Cancelled, CANCELLED));
+        assert!(outgoing.expired(Instant::now()).is_empty(), "settled once");
+        assert_eq!(outgoing.answered(req), Some(Answered { kind: (), cancelled: true, settled: true }));
     }
 
     /// A cancel is sent once per open request, and its answer says it was cancelled; an incoming

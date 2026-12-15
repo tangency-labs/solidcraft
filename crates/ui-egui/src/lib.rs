@@ -1358,6 +1358,8 @@ pub struct SolveApp {
     pub frame_rate: frame_rate::FrameRate,
     /// The operations under way, in the view's corner ([`operations`]).
     pub operations: operations::Panel,
+    /// Control requests another program answers later (a docked app), each shown as an operation.
+    pub(crate) delegated: solidcraft_control::Delegations,
     pub synthetic: Vec<egui::Event>,
     /// The window's time and the time egui was given in the last frame that took queued input
     /// ([`SolveApp::synthetic_input`]); none between bursts.
@@ -1767,6 +1769,7 @@ impl SolveApp {
             personal_materials: Vec::new(),
             portable_prefs: std::sync::Mutex::new(None),
             operations: operations::Panel::default(),
+            delegated: Default::default(),
             synthetic: Vec::new(),
             synthetic_clock: None,
             synthetic_primary_press: false,
@@ -7124,6 +7127,10 @@ impl SolveApp {
             return;
         };
         if control::host_save(self, &req) {
+            ctx.request_repaint();
+            return;
+        }
+        if control::dock_inside(self, &req) {
             ctx.request_repaint();
             return;
         }
