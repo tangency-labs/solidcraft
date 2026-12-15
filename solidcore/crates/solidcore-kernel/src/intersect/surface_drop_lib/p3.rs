@@ -1223,25 +1223,18 @@ fn knot_line_crossing(
 /// `crossing` would split off at a span end is no longer than the pole tolerance of
 /// `SmBSplineCurve::Test #15` (`ZONE_TOL_3D / 10`): a span of that length, flushed as a
 /// cubic Hermite, has its four control points within the tolerance of one another and is
-/// refused as `Bad Repeated CPts`. The piece is measured on the dropped curve between the
-/// crossing's and the span end's parameters: a restored end's `crv_pd` is not taken back
-/// from the span stack, and a sliver's control points lie in its chord's hull, so a chord
-/// within the tolerance keeps the whole polygon there.
-fn crossing_leaves_a_sliver(
-    k: &Kernel,
-    curve: &Curve,
-    start: &DropPt,
-    end: &DropPt,
-    crossing: &DropPt,
-) -> Result<bool> {
+/// refused as `Bad Repeated CPts`. The piece is measured in the surface's (u, v): the
+/// space of the 2D trim whose control points the check compares, so a surface whose
+/// parameter runs slower than its 3D size is measured by what the check sees. A restored
+/// end's `crv_pd` is not taken back from the span stack, and a sliver's control points
+/// lie in its chord's hull, so a chord within the tolerance keeps the whole polygon
+/// there.
+fn crossing_leaves_a_sliver(start: &DropPt, end: &DropPt, crossing: &DropPt) -> bool {
     let pole_tol = ZONE_TOL_3D / 10.0;
-    let at_crossing = crossing.crv_pd[0];
-    for pt in [start, end] {
-        if at_crossing.distance(curve.evaluate_point(k, pt.t)?) <= pole_tol {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let at_crossing = crossing.uv_pd[0];
+    [start, end]
+        .iter()
+        .any(|pt| at_crossing.distance(pt.uv_pd[0]) <= pole_tol)
 }
 
 /// The outcome upstream stores for a failed `GetNextPoint` (see the module notes).
@@ -3167,16 +3160,8 @@ impl Surface {
                             // a span whose four cubic control points lie within
                             // `SmBSplineCurve::Test #15`'s tolerance: the split is skipped,
                             // the span keeps its whole range
-                            let crossing = match crossing {
-                                Some(crossing)
-                                    if !crossing_leaves_a_sliver(
-                                        k, curve, &start, &end, &crossing,
-                                    )? =>
-                                {
-                                    Some(crossing)
-                                }
-                                _ => None,
-                            };
+                            let crossing =
+                                crossing.filter(|c| !crossing_leaves_a_sliver(&start, &end, c));
                             if let Some(crossing) = crossing {
                                 if stack.len() >= MAX_SPAN_DEPTH {
                                     return Err(SolidError::NotConverged {
@@ -5998,8 +5983,9 @@ mod tests {
         let interval = Extent1d::from_min_max(0.0, 3.0);
 
         // the line crosses the knot line at t = 2.5, and carries its own knot a
-        // `1e-6 mm` step past it: the 3D chord of the piece between the crossing and
-        // the knot is about `0.11 * delta`, under the pole tolerance
+        // `1e-6 mm` step past it: the piece between the crossing and the knot is about
+        // `0.14 * delta` long in (u, v), under the pole tolerance the check compares
+        // the trim's control points in
         let delta = 2.0e-6;
         let knot = 2.5 + delta;
         let points: Vec<Point3> = [0.0, knot, 3.0]
@@ -6039,6 +6025,36 @@ mod tests {
                 .all(|&kn| !((2.499_999..2.5 + delta).contains(&kn))),
             "the crossing was split off: {knots:?}"
         );
+
+        // and `SmBSplineCurve::Test #15` passes on the trim: every span of the
+        // piecewise curve, taken alone, has its control points farther than the pole
+        // tolerance apart. The flush's interior knots carry multiplicity 3, so each
+        // span's four control points are consecutive in the canonical data; each run
+        // of four, taken as its own Bezier, is refused exactly as the check refuses a
+        // flushed span (the check that refused the sliver before the skip).
+        let canonical = uv.canonical().unwrap();
+        assert_eq!(canonical.degree, 3);
+        assert_eq!(canonical.dim, 2);
+        for (i, span) in canonical.control_points.windows(4).step_by(3).enumerate() {
+            let piece = BSplineCurve::create_canonical(&CanonicalData {
+                dim: 2,
+                degree: 3,
+                control_points: span,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[4, 4],
+                knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap();
+            assert!(
+                !piece
+                    .has_repeated_end_control_points(&k, ZONE_TOL_3D)
+                    .unwrap(),
+                "span {i} of the trim has control points within the pole tolerance"
+            );
+        }
 
         // and still follows the exact UV curve: mapped onto the surface, the trim runs
         // along the line
