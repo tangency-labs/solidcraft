@@ -58,6 +58,9 @@ pub(crate) fn load_all(
     }
     named.sort();
     named.dedup();
+    for rel in named.iter().skip(MAX_IMAGES) {
+        log::warn!("plugin {plugin_id}: image {rel}: the package names more than {MAX_IMAGES} images");
+    }
     let mut images = BTreeMap::new();
     for rel in named.into_iter().take(MAX_IMAGES) {
         match read(dir, plugin_id, &rel) {
