@@ -313,15 +313,15 @@ pub(crate) enum Kept {
     /// Nothing of the saved lines is on another piece: the link is read from this one as from any
     /// face.
     AsBefore,
-    /// Following the piece would leave out a saved line, or part of one.
+    /// Following the piece would leave out a saved line.
     Short,
 }
 
 /// Which lines of one piece of a face, `today`, are the lines a link saved, `held` being the curves
-/// the link still has and `elsewhere` whether another piece has a line of the section too. A saved
-/// line is proven by the neighbour at each end and its side; with no line of the section on any
-/// other piece, also by being the only one saved and the only one here on its side.
-pub(crate) fn kept_lines(saved: &[&SectionLine], held: &[&str], today: &[([Neighbour; 2], Vec2)], elsewhere: bool) -> Kept {
+/// the link still has. A saved line is proven by the neighbour at each end and its side, or by being
+/// the only one saved and the only one here on its side. A line stopped by another face of the
+/// section, as a groove does, is still the line: it is followed to where it stops, as it was.
+pub(crate) fn kept_lines(saved: &[&SectionLine], held: &[&str], today: &[([Neighbour; 2], Vec2)]) -> Kept {
     if !saved.iter().all(|line| held.contains(&line.curve.as_str())) {
         return Kept::Short;
     }
@@ -331,7 +331,7 @@ pub(crate) fn kept_lines(saved: &[&SectionLine], held: &[&str], today: &[([Neigh
     }
     let saved_on = |side: Vec2| saved.iter().filter(|line| same_side(line.side, side)).count();
     let today_on = |side: Vec2| today.iter().filter(|(_, found)| same_side(*found, side)).count();
-    if elsewhere || today.len() < held.len() || saved.iter().any(|line| today_on(line.side) < saved_on(line.side)) {
+    if today.len() < held.len() || saved.iter().any(|line| today_on(line.side) < saved_on(line.side)) {
         return Kept::Short;
     }
     if one_each && today.len() == saved.len() && saved.iter().all(|line| saved_on(line.side) == 1 && today_on(line.side) == 1) {
@@ -348,7 +348,7 @@ pub(crate) enum OnePiece {
     /// Move the link's lines to these, in the order of its curves and each drawn the way its curve
     /// is.
     Proven(Vec<LinkGeom>),
-    /// Refuse: a saved line, or part of one, would be left out.
+    /// Refuse: a saved line would be left out.
     Short,
 }
 
@@ -358,13 +358,12 @@ pub(crate) fn on_one_piece(st: &ModelState, plane: &Plane, sk: &Sketch, l: &Link
     if l.kind != LinkKind::Intersect || l.placement.is_some() || l.section_lines.is_empty() || !in_pieces(st, name, body) {
         return OnePiece::AsBefore;
     }
-    piece_lines(st, plane, sk, l, name, body, face).unwrap_or(OnePiece::Short)
+    piece_lines(st, plane, sk, l, body, face).unwrap_or(OnePiece::Short)
 }
 
 /// [`on_one_piece`] of a face in pieces; `None` when the piece or its siblings cannot be read.
-fn piece_lines(st: &ModelState, plane: &Plane, sk: &Sketch, l: &Link, name: &str, body: &str, face: usize) -> Option<OnePiece> {
+fn piece_lines(st: &ModelState, plane: &Plane, sk: &Sketch, l: &Link, body: &str, face: usize) -> Option<OnePiece> {
     let target = st.body(body)?;
-    let wanted = whole(name)?;
     let face = u32::try_from(face).ok()?;
     let lines = face_lines(target, plane, &[face])?;
     let held = held_lines(sk, &l.id)?;
@@ -378,13 +377,9 @@ fn piece_lines(st: &ModelState, plane: &Plane, sk: &Sketch, l: &Link, name: &str
             (between, line.side)
         })
         .collect();
-    let elsewhere = (0u32..)
-        .zip(names.faces.iter())
-        .filter(|(piece, found)| *piece != face && whole(found).as_ref() == Some(&wanted))
-        .any(|(piece, _)| face_lines(target, plane, &[piece]).is_none_or(|lines| !lines.is_empty()));
     let saved: Vec<&SectionLine> = l.section_lines.iter().collect();
     let curves: Vec<&str> = held.iter().map(|(curve, _, _)| curve.as_str()).collect();
-    Some(match kept_lines(&saved, &curves, &today, elsewhere) {
+    Some(match kept_lines(&saved, &curves, &today) {
         Kept::Short => OnePiece::Short,
         Kept::AsBefore => OnePiece::AsBefore,
         Kept::Proven(taken) => OnePiece::Proven(onto_held(&saved, &taken, &held, &lines)?),

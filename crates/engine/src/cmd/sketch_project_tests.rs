@@ -8567,9 +8567,10 @@ fn a_line_shortened_on_the_piece_that_has_all_of_it_is_followed() {
 }
 
 #[test]
-fn half_lines_are_not_taken_while_the_rest_of_them_is_on_another_piece() {
+fn a_ring_groove_across_both_lines_builds_the_link_with_each_line_stopped_at_the_groove() {
     // A ring groove parts the face into a lower piece, which the saved point lies on, and an upper
-    // one: each has a line on each side, so as many lines as were saved, but only half of each.
+    // one. Each line is stopped by the groove; the link is built, as it was before the pieces were
+    // read, and each line is whole between its saved ends.
     let (s, cut, _, _) = slotted_cylinder(false);
     let mut s = plain_named(&s, cut, |_| {});
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
@@ -8587,7 +8588,12 @@ fn half_lines_are_not_taken_while_the_rest_of_them_is_on_another_piece() {
     let at = doc.features.iter().position(|feature| feature.id == cut).unwrap();
     doc.features.splice(at..at, groove);
     let s = Session::new(doc);
-    assert!(refused(&s, cut), "{:?} {:?}", s.model.result(cut), section_line_ends(&s, cut));
+    assert!(!refused(&s, cut), "{:?}", s.model.result(cut));
+    let ends = section_line_ends(&s, cut);
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    for (_, [a, b]) in &ends {
+        assert!(a.x.abs() > 9.99 && (a.x - b.x).abs() < 1e-6 && a.y.abs() < 1e-6 && (b.y - 20.0).abs() < 1e-6, "{ends:?}");
+    }
 }
 
 /// The design of `s` with the sketches that draw the slotted cylinder moved along `y`.

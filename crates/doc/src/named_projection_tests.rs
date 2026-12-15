@@ -1912,18 +1912,16 @@ fn one_piece_is_followed_only_when_every_saved_line_is_proven_on_it() {
     let lines = [&first, &second];
     let line = |outer: &str, x: f64| ([Some("low".to_string()), Some(outer.to_string())], Vec2::new(x, 0.0));
     let whole = [line("high", 1.0), line("high", -1.0)];
-    assert_eq!(kept_lines(&lines, &["l1", "l2"], &whole, false), Kept::Proven(vec![1, 0]));
-    // Stopped at another face, with nothing of the section left anywhere else: the sides say which.
+    assert_eq!(kept_lines(&lines, &["l1", "l2"], &whole), Kept::Proven(vec![1, 0]));
+    // Stopped at another face, the sides say which, a groove or not.
     let stopped = [line("groove", -1.0), line("groove", 1.0)];
-    assert_eq!(kept_lines(&lines, &["l1", "l2"], &stopped, false), Kept::Proven(vec![0, 1]));
-    // The same with a line of the section on another piece: part of a saved line may be there.
-    assert_eq!(kept_lines(&lines, &["l1", "l2"], &stopped, true), Kept::Short);
+    assert_eq!(kept_lines(&lines, &["l1", "l2"], &stopped), Kept::Proven(vec![0, 1]));
     // A side with no line, and a saved curve the link no longer holds.
-    assert_eq!(kept_lines(&lines, &["l1", "l2"], &[line("high", 1.0), line("groove", 1.0)], false), Kept::Short);
-    assert_eq!(kept_lines(&lines, &["l1"], &whole, false), Kept::Short);
+    assert_eq!(kept_lines(&lines, &["l1", "l2"], &[line("high", 1.0), line("groove", 1.0)]), Kept::Short);
+    assert_eq!(kept_lines(&lines, &["l1"], &whole), Kept::Short);
     // Two lines on one side are not told apart by it.
     let cut = [line("groove", -1.0), line("groove", 1.0), line("groove", 1.0)];
-    assert_eq!(kept_lines(&lines, &["l1", "l2"], &cut, false), Kept::AsBefore);
+    assert_eq!(kept_lines(&lines, &["l1", "l2"], &cut), Kept::AsBefore);
 }
 
 #[test]
