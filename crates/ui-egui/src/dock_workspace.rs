@@ -491,6 +491,8 @@ mod desktop {
         view: Option<ViewState>,
         /// The look last given to the app, as it was made (feature `look`).
         look: Option<super::LookNow>,
+        /// The actions the app asked for with a key pressed in it (feature `keys`), run next frame.
+        pressed: Vec<String>,
         /// What the user last copied in the app, for this window's clipboard.
         copied: Option<String>,
         /// The app's runs of SolidCraft's commands, waiting for this frame (feature `commands`).
@@ -628,6 +630,7 @@ mod desktop {
             design: None,
             view: None,
             look: None,
+            pressed: Vec::new(),
             copied: None,
             guest_runs: Vec::new(),
             asking: Vec::new(),
@@ -804,6 +807,7 @@ mod desktop {
             super::delegate::cancel_stopped(&app.delegated, &hosted.asking, &mut hosted.host, hosted.known.label, ctx);
         }
         share_look_and_keys(app);
+        press_for_guest(app);
         if !shown {
             share_design(app, false);
         }
@@ -849,6 +853,26 @@ mod desktop {
         if hosted.look != Some(now) {
             hosted.host.set_look(&super::look_of(now));
             hosted.look = Some(now);
+        }
+    }
+
+    /// The actions the app asked for with a key pressed in it (`keys.pressed`), each run as if its key
+    /// were pressed in this window: the key goes into a later frame's input, where SolidCraft keeps
+    /// it. Only the actions whose commands SolidCraft owns.
+    fn press_for_guest(app: &mut SolveApp) {
+        let Some(hosted) = &mut app.dock_workspace.desktop.hosted else { return };
+        for action in std::mem::take(&mut hosted.pressed) {
+            let Some(shortcut) = crate::keymap::owned_key(app, &action) else {
+                log::warn!("dock: {} asked for {action}, which is not SolidCraft's to run", super::LABEL);
+                continue;
+            };
+            let (key, modifiers) = (shortcut.logical_key, shortcut.modifiers);
+            app.synthetic.extend([
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
+                egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            ]);
         }
     }
 
@@ -976,6 +1000,7 @@ mod desktop {
                     log::info!("dock: {label} follows SolidCraft's keys for {:?}; not for {:?}", taken.applied, taken.refused)
                 }
                 HostEvent::KeysTaken { result: Err(failure), .. } => log::warn!("dock: {label} kept its own keys: {failure}"),
+                HostEvent::KeyPressed(action) => hosted.pressed.push(action),
                 HostEvent::Saved { outcome, .. } => {
                     log::info!("dock: {label} answered a save: {outcome:?}");
                     said.push(match outcome {
@@ -1513,7 +1538,7 @@ mod look_tests {
         let _theme = crate::theme::scoped_file(&file);
         let now = super::look_now();
         let look = super::look_of(now);
-        assert_eq!((look.radii.get("radius_md"), look.radii.get("control_radius")), (Some(&3), Some(&2)));
+        assert_eq!((look.radii.get("radius_md"), look.radii.get("control_radius")), (Some(&json!(3)), Some(&json!(2))));
         assert!(look.borders.contains_key("control") && look.borders.contains_key("bevel"), "{:?}", look.borders);
         assert!(look.icon_palette.contains_key("solid"), "{:?}", look.icon_palette);
         let tables = LookTables { colors: look.colors, radii: look.radii, borders: look.borders, icon_palette: look.icon_palette };

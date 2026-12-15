@@ -16,8 +16,9 @@ use crate::envelope::{Envelope, Failure, Progress};
 use crate::input::Translator;
 use crate::protocol::{
     AdapterId, AnyHostNote, AnyHostRequest, CLIPBOARD, Clipboard, DesignChange, DesignOpen, FRAMES, Format, FrameNext, FrameReady, GuestNote,
-    HelloFields, HostNote, HostRequest, KeysSet, LookSet, Modified, POPUPS, Part, PartPlaced, PartRemoved, PopupsShown, Resize, Role, SURFACES,
-    SaveOutcome, Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, ViewSet, WelcomeFields, fields_of, read_fields,
+    HelloFields, HostNote, HostRequest, KeyPressed, KeysSet, LookSet, Modified, POPUPS, Part, PartPlaced, PartRemoved, PopupsShown, Resize, Role,
+    SURFACES, SaveOutcome, Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, ViewSet, WelcomeFields, fields_of,
+    read_fields,
 };
 use crate::session::{self, AppInfo, CORE, Empty, Features, Hello, Inbound, NoteSender, Peer, Reason, Welcome};
 use crate::surface::{self, POOL_SIZE, SharedTexture};
@@ -771,6 +772,11 @@ impl Guest {
     /// The user copied `text`: it goes to the host's clipboard (feature `clipboard`).
     pub fn copied(&mut self, text: String) -> Result<()> {
         self.peer.note(&GuestNote::Copied(Clipboard { text }), Vec::new()).map(|_| ())
+    }
+
+    /// A key of `action`, whose command the host owns, was pressed in the app (feature `keys`).
+    pub fn key_pressed(&mut self, action: String) -> Result<()> {
+        self.peer.note(&GuestNote::KeyPressed(KeyPressed { action }), Vec::new()).map(|_| ())
     }
 
     /// Ask the host for one [`GuestEvent::FrameNext`].

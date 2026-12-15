@@ -520,6 +520,13 @@ pub struct LookSet {
     pub look: Look,
 }
 
+/// `keys.pressed`: a key of `action`, whose command the host owns, was pressed in the guest; the host
+/// runs the action as if the key had been pressed in its own window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyPressed {
+    pub action: String,
+}
+
 /// `keys.set`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeysSet {
@@ -608,6 +615,7 @@ messages! {
         "view.changed" (VIEW) => ViewChanged(ViewSet),
         "document.modified" (DOCUMENT) => Modified(Modified),
         "clipboard.copied" (CLIPBOARD) => Copied(Clipboard),
+        "keys.pressed" (KEYS) => KeyPressed(KeyPressed),
     }
 }
 

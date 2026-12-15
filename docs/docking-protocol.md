@@ -12,8 +12,8 @@ The document's own changes, newest first; each commit is on SolidCraft's `dock` 
 
 | Date | Commit | Change |
 |---|---|---|
-| 2026-12-14 | | `keys`: the host's keyboard shortcuts for the actions both apps have, which the guest follows while docked; `look` carries every table a theme file sets (radii, borders, icon palette besides the colours) |
 | 2026-12-15 | | Web: the host clips the `iframe` around its own overlays and takes its pointer under a modal; a reloaded guest page is docked again once, then shown as left; `session.close` on the web; the token is the gate where `frame-ancestors` cannot be sent; the clipboard always allowed |
+| 2026-12-14 | | `keys`: the host's keyboard shortcuts for the actions both apps have, which the guest follows while docked, and a key of an action the host owns pressed in the guest goes to the host (`keys.pressed`); the host keeps its own keys while the guest has the keyboard; `look` carries every table a theme file sets (radii, borders, icon palette besides the colours) |
 | 2026-12-14 | | Web, as measured: the guest asks for its bootstrap (`Ready`), the host answers once; the `iframe`'s clipboard is allowed at its creation; `frame-ancestors` needs a header GitHub Pages cannot send; an `iframe` over a canvas-drawn host takes only the part its controls leave free |
 | 2026-12-14 | | `commands` version 2 built: catalogues both ways (`commands.list`, `commands.changed`), runs both ways, long commands with `core.progress` and `core.cancel`; `commands.unknown`, `commands.disabled`, `commands.failed` |
 | 2026-12-14 | | `clipboard` built (paste into the guest, its copies to the host); `session.presentation` and `session.ended`; `layer3d` version 1 has no depth texture, version 2 adds it; `look.refused`, `look.replaced` |
@@ -421,7 +421,7 @@ guest  note     undock.closed  {}
 | `view` | 1 | no | features | `view.set`, `view.changed` |
 | `look` | 1 | no | features | `look.set` |
 | `preferences` | 1 | no | features | `preferences.set` |
-| `keys` | 1 | no | features | `keys.set` |
+| `keys` | 1 | no | features | `keys.set`, `keys.pressed` |
 | `settings` | 1 | no | features | `settings.*` |
 | `notices` | 1 | no | features | `notices.show` |
 | `clipboard` | 1 | no | features | `clipboard.copied`, `clipboard.paste` |
@@ -1080,7 +1080,8 @@ Feature `keys`. Wayland: none; the nearest is a desktop's global shortcuts porta
 other way.
 
 ```
-host  request  keys.set  { bindings: {String: [Chord]} }   → { applied: [String], refused: {String: String} }
+host   request  keys.set      { bindings: {String: [Chord]} }   → { applied: [String], refused: {String: String} }
+guest  note     keys.pressed  { action: String }
 ```
 
 The host's keyboard shortcuts for the actions both apps have, so a key does the same thing in
@@ -1121,8 +1122,11 @@ for. New actions are added here, never renamed:
   guest as `input.key` while it has the keyboard ([Input](#input)), and on the web the browser
   gives them to the `iframe`.
 - An action whose command the host owns ([Commands the host owns](#commands-the-host-owns)) is the
-  host's: the guest refuses it and does not run it from any key, whenever the host comes to own
-  it. On the desktop the host keeps its keys ([Input](#input)).
+  host's: the guest refuses it and does not run it, whenever the host comes to own it. On the
+  desktop the host keeps its keys ([Input](#input)). A key of it that reaches the guest all the
+  same (on the web, where the browser gives every key to the focused `iframe`) goes to the host as
+  `keys.pressed`, and the host runs the action as if the key had been pressed in its own window: a
+  save pressed in the guest saves the host's document and, through `document.save`, the guest's.
 
 ### Settings
 
@@ -1253,10 +1257,6 @@ one leaves out on purpose:
 - **Results on the host's view on the web.** A transparent `iframe` has no depth test. Doing it
   would need the guest to send its layer as an image the host draws with its own depth
   (`OffscreenCanvas` transfer), or the host to draw it from data, which rule 4 excludes.
-- **The host's keys on the web.** The browser gives every key to the focused `iframe`, so a key of
-  a command the host owns (its Save) pressed in the guest reaches neither app. The candidates: the
-  guest sends such a key to the host as a note, or the host runs the action when the guest asks
-  with `commands.run`.
 - **A docked guest's catalogue before it runs.** An agent could find `fieldcraft_` tools before
   FieldCraft starts if the host kept a copy of the catalogue from the last session; version 2 lists
   them only while the guest runs.
@@ -1382,6 +1382,7 @@ host  {"req":5,"method":"look.set","params":{"look":{"dark":false,"colors":{"acc
 guest {"res":5,"result":{}}
 host  {"req":6,"method":"keys.set","params":{"bindings":{"edit.undo":[{"key":"u","alt":true}],"edit.redo":[{"key":"y","command":true},{"key":"z","command":true,"shift":true}],"edit.select_all":[{"key":"a","command":true}],"commands.search":[{"key":"s"}]}}}
 guest {"res":6,"result":{"applied":["commands.search","edit.redo","edit.undo"],"refused":{"edit.select_all":"FieldCraft has no command for it"}}}
+guest {"note":"keys.pressed","params":{"action":"file.save"}}
 host  {"req":7,"method":"document.save","params":{}}
 guest {"res":7,"result":{"Saved":{"path":"/home/me/bracket.fieldcraft"}}}
 host  {"req":8,"method":"session.close","params":{}}
