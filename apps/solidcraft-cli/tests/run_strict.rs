@@ -67,10 +67,8 @@ fn cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
 }
 
-/// A partial STEP import succeeds, but the CLI must not hide the solid it left out (#29636).
-#[test]
-fn run_and_eval_report_import_refusals_even_when_quiet() {
-    let dir = Scratch::new();
+/// Paths for a complete and a partial import, and the exact warning for the missing box.
+fn step_inputs(dir: &Scratch) -> (PathBuf, PathBuf, String) {
     let script = dir.0.join("boxes.json");
     let valid = dir.0.join("boxes.step");
     let partial = dir.0.join("partial.step");
@@ -102,7 +100,14 @@ fn run_and_eval_report_import_refusals_even_when_quiet() {
     let refusal = format!("solid 'Rejected': not imported: shell #{shell_id} has no faces");
     assert!(opened["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str().is_some_and(|text| text.contains(&refusal))), "{opened}");
     assert_eq!(opened["bodies"].as_array().unwrap().len(), 1, "{opened}");
+    (valid, partial, refusal)
+}
 
+/// A partial STEP import succeeds, but the CLI must not hide the solid it left out (#29636).
+#[test]
+fn run_and_eval_report_import_refusals_even_when_quiet() {
+    let dir = Scratch::new();
+    let (valid, partial, refusal) = step_inputs(&dir);
     for mode in ["run", "eval"] {
         let control = cli().arg(mode).arg(&valid).output().unwrap();
         let stderr = String::from_utf8_lossy(&control.stderr);
@@ -125,7 +130,7 @@ fn run_and_eval_report_import_refusals_even_when_quiet() {
                 let output = command.output().unwrap();
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let case = format!("{mode}, --in={use_in}, --quiet={quiet}");
-                // This change reports partial imports; it does not change their exit status.
+                // By default a partial import still succeeds.
                 assert!(output.status.success(), "{case}: {stderr}");
                 assert_eq!(stderr.matches(&refusal).count(), 1, "{case}: {stderr}");
                 assert!(stderr.contains("partial.step: warning:"), "{case}: {stderr}");
@@ -140,6 +145,53 @@ fn run_and_eval_report_import_refusals_even_when_quiet() {
             }
         }
     }
+}
+
+#[test]
+fn fail_on_import_warnings_stops_before_scripts_exports_and_reports() {
+    let dir = Scratch::new();
+    let (valid, partial, refusal) = step_inputs(&dir);
+    let save = dir.0.join("saved.sc");
+    let export = dir.0.join("export.step");
+    let report = dir.0.join("report.json");
+    let marker = dir.0.join("from-script.step");
+    let script = dir.0.join("export.json");
+    std::fs::write(&script, json!([{"command":"file.export","params":{"path":marker}}]).to_string()).unwrap();
+
+    for mode in ["run", "eval", "inspect"] {
+        let control = cli().args([mode, "--fail-on-import-warnings"]).arg(&valid).output().unwrap();
+        assert!(control.status.success(), "{mode}: {}", String::from_utf8_lossy(&control.stderr));
+        let measured: Value = serde_json::from_slice(&control.stdout).unwrap();
+        assert_eq!(measured["bodies"].as_array().unwrap().len(), 2);
+
+        for with_script in [false, true] {
+            let mut command = cli();
+            command.args([mode, "--fail-on-import-warnings"]);
+            if with_script {
+                command.arg(&script).args(["--allow-errors", "--quiet", "--in"]);
+            }
+            command.arg(&partial).arg("--json-out").arg(&report);
+            if mode == "run" {
+                command.arg("--save").arg(&save).arg("--out").arg(&export);
+                if with_script {
+                    command.arg("--results");
+                }
+            }
+            let output = command.output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let case = format!("{mode}, with_script={with_script}: {stderr}");
+            assert_eq!(output.status.code(), Some(1), "{case}");
+            assert_eq!(stderr.matches(&refusal).count(), 1, "{case}");
+            assert!(stderr.contains("--fail-on-import-warnings"), "{case}");
+            assert!(output.stdout.is_empty(), "{case}");
+            for path in [&save, &export, &report, &marker] {
+                assert!(!path.exists(), "{case} wrote {path:?}");
+            }
+        }
+    }
+
+    let control = cli().args(["run", "--fail-on-import-warnings", "--in"]).arg(valid).arg(script).arg("--results").output().unwrap();
+    assert!(control.status.success() && marker.exists(), "{}", String::from_utf8_lossy(&control.stderr));
 }
 
 #[test]
