@@ -12,7 +12,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
-use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick, LinePick, MAX_CHAIN_POINTS, MAX_SET_TARGETS, TextPlace};
+use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick, LinePick, MAX_CHAIN_POINTS, MAX_SET_TARGETS, TextDirection, TextPlace};
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
 
 use super::Point2;
@@ -631,6 +631,11 @@ pub struct DimensionSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub text_height: Option<Option<f64>>,
+    /// How its text sits: `aligned` with and above its line, or `unidirectional` (horizontal), or
+    /// `null` to sit as the drawing's standard sets it again.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub text_direction: Option<Option<TextDirection>>,
     /// How it writes its length, `decimal` or `fractional_inch`, or `null` to write it as the
     /// drawing does again.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]

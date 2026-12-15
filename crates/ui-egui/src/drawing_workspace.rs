@@ -2014,6 +2014,37 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
     }
 
+    /// A dimension's card sets how its text sits: Horizontal sends it as its own, in one undo step,
+    /// and As the drawing clears it again.
+    #[test]
+    fn a_dimensions_card_sets_its_own_text_direction() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::dimension::TextDirection;
+        let mut h = Harness::new();
+        drawing_with_a_view(&mut h).unwrap();
+        let view = solidcraft_engine::doc::ids::encode(h.app.session.drawing("test").unwrap().views[0].id);
+        h.app.run("drawing.dimension.add", json!({"view": view, "kind": {"length": {"edge": [20, 0, 3]}}})).unwrap();
+        let id = h.app.session.drawing("test").unwrap().dimensions[0].id;
+        let own = |h: &Harness| h.app.session.drawing("test").unwrap().dimension(id).and_then(|d| d.text_direction);
+        let pick = |h: &mut Harness, way: &str| {
+            edit_object(&mut h.app, "dimension", id);
+            h.frames(4);
+            h.step(&json!({"click": {"handle": "dialog:Text direction"}})).unwrap();
+            h.frames(3);
+            let at = crate::scenario::rect_of(&format!("dialog:Text direction:{way}")).unwrap_or_else(|| panic!("the {way} choice")).center();
+            h.step(&json!({"click": [at.x, at.y]})).unwrap();
+            h.frames(3);
+            h.step(&json!({"widget": "OK"})).unwrap();
+            h.frames(3);
+        };
+        let steps = h.app.session.undo.len();
+        pick(&mut h, "Horizontal");
+        assert_eq!(own(&h), Some(TextDirection::Unidirectional));
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+        pick(&mut h, "As the drawing");
+        assert_eq!(own(&h), None, "follows its drawing again");
+    }
+
     fn drawing_with_a_view(h: &mut Harness) -> Option<u64> {
         h.app.preferences.workspace_follows_view = false;
         h.app.home.open = false;
