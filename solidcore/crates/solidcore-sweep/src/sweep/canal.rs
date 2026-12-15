@@ -269,7 +269,7 @@ fn split(net: &[H], u: Ivl) -> (Vec<H>, Vec<H>) {
     (left, right)
 }
 
-fn halve(cell: &Cell) -> Option<(Cell, Cell)> {
+fn halve(cell: &Cell) -> (Cell, Cell) {
     let (a, b) = split(&cell.net, ivl(0.5));
     let child = |net: Vec<H>| Cell {
         net,
@@ -279,12 +279,17 @@ fn halve(cell: &Cell) -> Option<(Cell, Cell)> {
         after: 0.0,
     };
     let (mut first, mut second) = (child(a), child(b));
-    let (la, lb) = (bounds(&first)?.length, bounds(&second)?.length);
+    // a half's own bound where it has one, else the whole's (a piece of a curve is no longer
+    // than the curve), else none: a cell whose enclosure is too wide to bound it (a rational
+    // piece whose weights swing) is halved until it is
+    let whole = bounds(cell).map_or(f64::INFINITY, |b| b.length);
+    let length = |c: &Cell| bounds(c).map_or(whole, |b| b.length.min(whole));
+    let (la, lb) = (length(&first), length(&second));
     first.before = cell.before;
     first.after = (ivl(cell.after) + ivl(lb)).hi;
     second.before = (ivl(cell.before) + ivl(la)).hi;
     second.after = cell.after;
-    Some((first, second))
+    (first, second)
 }
 
 /// The Bézier pieces of a B-spline of degree `p` on `knots` (clamped), homogeneous, each with
@@ -577,14 +582,18 @@ pub fn canal_clear(
             let b = bounds(&cell);
             let settled = b.is_some_and(|b| b.curvature * radius < 1.0 && b.length <= target);
             if let (true, Some(b)) = (settled, b) {
-                leaves.push((cell, b));
+                // a leaf's lengths before and after it are counted from the leaf itself
+                leaves.push((
+                    Cell {
+                        before: 0.0,
+                        after: 0.0,
+                        ..cell
+                    },
+                    b,
+                ));
                 continue;
             }
-            let halves = if cell.depth < MAX_DEPTH {
-                halve(&cell)
-            } else {
-                None
-            };
+            let halves = (cell.depth < MAX_DEPTH).then(|| halve(&cell));
             let Some((first, second)) = halves else {
                 // a cell this small: its bound is as good as a sample there
                 let bends = bounds(&cell).is_some_and(|b| b.curvature * radius >= 1.0);
@@ -676,12 +685,12 @@ fn pairs(leaves: &[(Cell, Bounds)], near: f64, r: f64, tolerance: f64) -> Result
                 }
                 let split_a = ab.length >= bb.length && a.depth < MAX_DEPTH;
                 let split_b = !split_a && b.depth < MAX_DEPTH;
-                // halve the longer piece; one too small to enclose apart from its rounding
-                // (`halve` gives `None`) is settled as at the depth limit
+                // halve the longer piece; halves too small to enclose apart from their rounding
+                // (no bounds) are settled as at the depth limit
                 let halves = if split_a {
-                    halve(&a).map(|h| (true, h))
+                    Some((true, halve(&a)))
                 } else if split_b {
-                    halve(&b).map(|h| (false, h))
+                    Some((false, halve(&b)))
                 } else {
                     None
                 };
@@ -810,6 +819,30 @@ mod tests {
             matches!(crossing, Err(Refusal::ComesBack | Refusal::Unproved)),
             "{crossing:?}"
         );
+    }
+
+    /// A quarter arc of radius 10 as a rational quadratic (as a sketch hands it over), between
+    /// two lines tangent to it: its first enclosure is too wide to bound its speed away from
+    /// nought (its weights swing), so it is halved until it is, and the path is clear for a ball
+    /// of radius 2.
+    #[test]
+    fn a_rational_quarter_arc_between_lines_is_clear() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let quarter = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [30.0, 10.0, 10.0, 1.0],
+                [40.0 * w, 10.0 * w, 10.0 * w, w],
+                [40.0, 20.0, 10.0, 1.0],
+            ],
+        };
+        let path = vec![
+            line([10.0, 10.0, 10.0], [30.0, 10.0, 10.0]),
+            (quarter, [0.0, 1.0]),
+            line([40.0, 20.0, 10.0], [40.0, 30.0, 10.0]),
+        ];
+        let c = canal_clear(&path, 2.0, 2e-5).unwrap();
+        assert!(c.curvature * 2.0 < 1.0, "{c:?}");
     }
 
     /// A helix-like spline whose turns are 1.5 r apart comes back; 3 r apart is clear.
