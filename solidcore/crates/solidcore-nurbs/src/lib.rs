@@ -32,7 +32,7 @@ pub mod basis;
 #[rustfmt::skip]
 mod span;
 
-pub use span::{basis_ders, basis_ders_into, basis_funs, span_of};
+pub use span::{basis_ders, basis_ders_into, basis_ders_upto, basis_funs, span_of};
 
 mod knot_span;
 pub use knot_span::{find_span, reversed_metadata, DOMAIN_ROUNDING};

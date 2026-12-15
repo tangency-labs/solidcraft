@@ -351,14 +351,14 @@ impl EvalSurface {
 /// the knot range by no more than rounding (a boundary point carried off by a pcurve's
 /// evaluation, which [`nurbs_derivs`] takes as it is) is that end: the basis functions are zero
 /// outside their supports, so the derivatives there would not exist.
-fn basis_second(knots: &[f64], p: usize, n: usize, t: f64) -> Option<(usize, Vec<[f64; 3]>)> {
-    let (first, ders) = basis::basis_derivatives(knots, p, n, onto_knots(knots, p, n, t)?, 2)?;
-    Some((
-        first + p,
-        ders.iter()
-            .map(|d| Some([*d.first()?, *d.get(1)?, *d.get(2)?]))
-            .collect::<Option<_>>()?,
-    ))
+fn basis_second(knots: &[f64], p: usize, n: usize, t: f64) -> Option<(usize, [[f64; 3]; W])> {
+    let (first, [d0, d1, d2]) =
+        basis::basis_derivatives_array::<3>(knots, p, n, onto_knots(knots, p, n, t)?, 2)?;
+    let mut out = [[0.0; 3]; W];
+    for (o, ((a, b), c)) in out.iter_mut().zip(d0.iter().zip(&d1).zip(&d2)).take(p + 1) {
+        *o = [*a, *b, *c];
+    }
+    Some((first + p, out))
 }
 
 /// `t`, or the end of the knot range of a spline of degree `p` over `n` points when `t` is past
@@ -401,8 +401,8 @@ fn nurbs_second(
     );
     // Homogeneous sums: [A, A_u, A_v, A_uu, A_uv, A_vv].
     let mut a = [[0.0f64; 4]; 6];
-    for (j, bj) in bv.iter().enumerate() {
-        for (i, bi) in bu.iter().enumerate() {
+    for (j, bj) in bv.iter().enumerate().take(pv + 1) {
+        for (i, bi) in bu.iter().enumerate().take(pu + 1) {
             let c = ctrl.get((sv + j - pv) * nu + su + i - pu)?;
             let w = [
                 bi[0] * bj[0],
