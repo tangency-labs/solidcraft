@@ -1,0 +1,38 @@
+[package]
+name = "solidcraft-mcmaster"
+description = "SolidCraft's McMaster-Carr browser: mcmaster.com in a native web view, whose 3-D STEP downloads become parts in the open design"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+# The browser window itself (`browser`), on the system's own web view through wry: WebKitGTK on
+# Linux (needs libwebkit2gtk-4.1), WebView2 on Windows, WKWebView on macOS. Off by default, so the
+# rest of the crate (part names, the recent list, the line protocol, the launcher) builds anywhere,
+# the browser build included.
+webview = ["dep:wry", "dep:gtk", "dep:winit"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wry = { version = "0.58", default-features = false, features = ["os-webview"], optional = true }
+
+# Linux: the web view lives in a GTK window and GTK's main loop runs it (wry's `build_gtk`), on
+# X11 and Wayland alike.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.19", optional = true }
+
+# Windows and macOS: a plain window from winit (already in the tree through eframe) holds it.
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06"], optional = true }
+
+[[example]]
+name = "mcmaster-browser"
+path = "examples/browser.rs"
+required-features = ["webview"]

@@ -1,0 +1,90 @@
+//! The app's side: start the browser window as a child process of the same executable, read its
+//! events on a thread, and bring it to the front again instead of starting a second one.
+//!
+//! The browser runs in its own process so its web engine and its main loop (GTK's on Linux) never
+//! share the app's window thread, and a crash in the web view cannot take a design with it.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::Sender;
+
+use crate::protocol::{self, Event, Request};
+
+/// The argument that starts the executable as the browser window.
+pub const ARG: &str = "--mcmaster-browser";
+
+/// Where the browser keeps its files.
+#[derive(Clone, Debug)]
+pub struct Folders {
+    /// The STEP files and the recent list.
+    pub parts: PathBuf,
+    /// The web view's own data (cookies, so a McMaster sign-in is kept between runs).
+    pub profile: PathBuf,
+}
+
+impl Folders {
+    /// Under SolidCraft's per-user data folder.
+    pub fn under(data_dir: &Path) -> Self {
+        let root = data_dir.join("mcmaster");
+        Self { parts: root.join("parts"), profile: root.join("webview") }
+    }
+}
+
+/// The running browser window.
+pub struct Browser {
+    child: Child,
+    stdin: Option<ChildStdin>,
+}
+
+impl Browser {
+    /// Start `exe ARG <parts> <profile>`; its events go to `events` until it ends.
+    pub fn spawn(exe: &Path, folders: &Folders, events: Sender<Event>) -> std::io::Result<Self> {
+        let mut child = Command::new(exe)
+            .arg(ARG)
+            .arg(&folders.parts)
+            .arg(&folders.profile)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let stdin = child.stdin.take();
+        if let Some(stdout) = child.stdout.take() {
+            std::thread::Builder::new().name("mcmaster-events".into()).spawn(move || {
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    if let Some(event) = protocol::parse::<Event>(&line) {
+                        if events.send(event).is_err() {
+                            break;
+                        }
+                    }
+                }
+            })?;
+        }
+        Ok(Self { child, stdin })
+    }
+
+    /// Whether the window is still open.
+    pub fn running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Bring the window to the front.
+    pub fn show(&mut self) -> std::io::Result<()> {
+        self.send(&Request::Show)
+    }
+
+    fn send(&mut self, request: &Request) -> std::io::Result<()> {
+        let Some(stdin) = self.stdin.as_mut() else { return Err(std::io::Error::other("the browser window has no input")) };
+        writeln!(stdin, "{}", protocol::line(request))?;
+        stdin.flush()
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        // The app is closing: close the window with it.
+        let _ = self.send(&Request::Quit);
+        self.stdin = None;
+    }
+}
