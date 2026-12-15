@@ -5856,7 +5856,7 @@ fn a_ray_through_a_hole_opening_projects_its_rim() {
     assert!(from_side.as_ref().is_some_and(|r| matches!(r.edges.len(), 1 | 2)), "{from_side:?}");
     assert!(solidcraft_doc::project::hole_rim_along_ray(&st, cad_values::Vec3::new(5.0, 5.0, 80.0), down, |_| true).is_none());
     assert!(
-        solidcraft_doc::project::hole_rim_along_ray(&st, cad_values::Vec3::new(20.0, 15.0, 80.0), cad_values::Vec3::new(0.0, 0.0, 1.0), |_| true)
+        solidcraft_doc::project::hole_rim_along_ray(&st, cad_values::Vec3::new(20.0, 15.0, 80.0), cad_values::Vec3::new(0.0, 0.0, 1.0), |_| { true })
             .is_none()
     );
     assert!(solidcraft_doc::project::hole_rim_along_ray(&st, cad_values::Vec3::new(20.0, 15.0, 80.0), down, |_| false).is_none());
@@ -6309,6 +6309,94 @@ fn a_partial_cylinders_side_seen_across_its_axis_keeps_following_the_face() {
     assert!(!lost(&s), "{:?}", s.model.results.iter().filter_map(|r| r.warning.clone()).collect::<Vec<_>>());
     run(&mut s, "sketch.edit", json!({"sketch": sketch}));
     expect(&inspect(&mut s), 16.0);
+}
+
+/// A design saved before that interior line was dropped (#32007) kept the projection marked lost.
+/// Opening it keeps results only up to the first feature whose sketch number is not this build's
+/// (what the rebuild beside the window does), then solves the sketch again, and the outline
+/// follows the face. A save from this build keeps the sketch it stored.
+#[test]
+fn a_partial_cylinder_saved_before_the_interior_line_was_dropped_follows_the_face_on_open() {
+    let deg = |d: f64| d * std::f64::consts::PI / 180.0;
+    let polar = |d: f64| {
+        let a = deg(d);
+        [40.0 * a.det_cos(), 40.0 * a.det_sin()]
+    };
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let start = polar(-30.0);
+    let end = polar(100.0);
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0.0, 0.0], "start": start, "sweep": 130.0}));
+    run(&mut s, "sketch.line", json!({"points": [end, [0.0, 0.0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 0.0], start]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm", "operation": "new_body"}));
+    run(&mut s, "component.create", json!({"activate": true}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    let face = polar(35.0);
+    run(&mut s, "sketch.project", json!({"refs": [{"body": "Body1", "face": [face[0], face[1], 5.0]}], "projection_link": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let link = s.doc.sketch(sketch).unwrap().links.iter().find(|l| !l.lost).unwrap();
+    // A silhouette was added and the interior line removed, so the piece count can match while
+    // the pieces are not the edges that were named. Those names are not kept.
+    assert!(link.curve_edges.is_empty(), "{:?}", link.curve_edges);
+    let saved = s.model.saved(&s.doc).expect("the model saves");
+    let sketch_now = solidcraft_kernel::result_versions::version(solidcraft_kernel::result_versions::Family::Sketch);
+    let mut as_saved_before = solidcraft_doc::SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+    let features = as_saved_before.records["features"].as_array_mut().unwrap();
+    let at = features.iter().position(|f| f["id"] == json!(sketch)).expect("the projection sketch");
+    assert_eq!(features[at]["results"]["sketch"], json!(sketch_now));
+    features[at]["results"]["sketch"] = json!(sketch_now - 1);
+    for record in as_saved_before.records["sketches"].as_array_mut().unwrap() {
+        if record["feature"] != json!(sketch) {
+            continue;
+        }
+        let mut held: solidcraft_sketch::Sketch = serde_json::from_value(record["sketch"].clone()).unwrap();
+        assert!(!held.links.is_empty());
+        for link in &mut held.links {
+            link.lost = true;
+        }
+        held.points.iter_mut().find(|p| p.link.is_some()).expect("a projected point").pos.x += 3.0;
+        record["sketch"] = serde_json::to_value(&held).unwrap();
+    }
+    let doc = (*s.doc).clone();
+    assert_eq!(doc.features[at].id, sketch);
+    // The number is not this build's, so the projection sketch and everything after it are solved
+    // again. The features before it stay as saved.
+    let kept = as_saved_before.up_to_first_changed(&doc).expect("kept up to the projection sketch");
+    assert!(kept.records["features"][at].get("state").is_none(), "the older sketch number is solved again");
+    if at > 0 {
+        assert!(kept.records["features"][at - 1].get("state").is_some(), "features before the sketch stay");
+    }
+    let opened = Session::opened(doc, Some(&kept));
+    assert!(opened.model.last_recomputed >= 1, "the older sketch number solves the sketch again");
+    let st = opened.model.state();
+    let ss = st.sketch(sketch).unwrap();
+    assert!(ss.sketch.links.iter().all(|l| !l.lost), "the projection follows the face");
+    let mut corners: Vec<[f64; 2]> = ss.sketch.points.iter().filter(|p| p.link.is_some()).map(|p| [p.pos.x, p.pos.y.abs()]).collect();
+    corners.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    corners.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9);
+    assert_eq!(corners.len(), 4, "{corners:?}");
+    let x_far = 40.0 * deg(100.0).det_cos();
+    let want = [[x_far, 0.0], [x_far, 10.0], [40.0, 0.0], [40.0, 10.0]];
+    for (p, want) in corners.iter().zip(want) {
+        assert!((p[0] - want[0]).abs() < 1e-8 && (p[1] - want[1]).abs() < 1e-8, "{corners:?} vs {want:?}");
+    }
+    // This build's own number keeps the stored sketch, including one marked lost on purpose.
+    let mut current = solidcraft_doc::SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+    for record in current.records["sketches"].as_array_mut().unwrap() {
+        if record["feature"] != json!(sketch) {
+            continue;
+        }
+        let mut held: solidcraft_sketch::Sketch = serde_json::from_value(record["sketch"].clone()).unwrap();
+        held.links.iter_mut().for_each(|l| l.lost = true);
+        record["sketch"] = serde_json::to_value(&held).unwrap();
+    }
+    let kept_now = current.up_to_first_changed(&s.doc).expect("this build's number keeps every feature");
+    assert!(kept_now.records["features"][at].get("state").is_some(), "this build's number keeps the sketch");
+    let kept = Session::opened((*s.doc).clone(), Some(&kept_now));
+    assert_eq!(kept.model.last_recomputed, 0, "this build's number keeps the stored sketch");
+    assert!(kept.model.state().sketch(sketch).unwrap().sketch.links.iter().any(|l| l.lost));
 }
 
 /// A filleted spline blob: a closed fit spline through seven points, extruded 10 mm, its top rim
