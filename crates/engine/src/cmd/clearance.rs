@@ -766,7 +766,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let missing: Vec<usize> = chunk_bodies.iter().copied().filter(|&i| shapes.get(i).is_some_and(Option::is_none)).collect();
         if !missing.is_empty() {
-            let built = resolve_sets(&missing, avail, &s.clearance_cache, box_key, &index);
+            let built = resolve_sets(&missing, avail, &s.clearance_cache, box_key, index);
             for (&i, item) in missing.iter().zip(built) {
                 let set = item.ok_or_else(|| bad(cmd, "worker failed while indexing body for inspect.clearance"))??;
                 if let (Some(slot), Some(set), Some(b), Some((m, mat))) =
@@ -921,7 +921,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
                 if !missing.is_empty() {
-                    let built = resolve_sets(&missing, avail, kept_cache, box_key, &index);
+                    let built = resolve_sets(&missing, avail, kept_cache, box_key, index);
                     for (&i, item) in missing.iter().zip(built) {
                         let set = match item {
                             Some(Ok(set)) => set,
