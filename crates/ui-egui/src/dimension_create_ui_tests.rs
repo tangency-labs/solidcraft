@@ -2883,7 +2883,7 @@ fn plate_height(h: &Harness) -> f64 {
 
 /// Edit Dimensions on the plate's top face, seen from the iso view: the feature's own values
 /// show with its sketch's dimensions. Returns the Distance's parameter.
-fn plate_values_shown() -> (Harness, String) {
+pub(crate) fn plate_values_shown() -> (Harness, String) {
     crate::feature_dims::cancel();
     let (mut h, extrude) = plate_without_dimensions();
     h.call("ui.view", json!({"view":"iso"}));

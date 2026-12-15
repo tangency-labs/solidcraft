@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.tablet.sketch_touch_tip": "Use Pencil or one finger with the active sketch tool. Use two fingers to pan and pinch to zoom."
+  },
+  "de": {
+    "ui.tablet.sketch_touch_tip": "Mit dem aktiven Skizzenwerkzeug Pencil oder einen Finger verwenden. Mit zwei Fingern die Ansicht verschieben und zum Zoomen auseinander- oder zusammenziehen."
+  },
+  "ar": {
+    "ui.tablet.sketch_touch_tip": "استخدم Pencil أو إصبعًا واحدًا مع أداة الرسم التخطيطي النشطة. استخدم إصبعين للتحريك وباعد بينهما أو قرّبهما للتكبير والتصغير."
+  },
+  "he": {
+    "ui.tablet.sketch_touch_tip": "השתמשו ב-Pencil או באצבע אחת עם כלי הסקיצה הפעיל. השתמשו בשתי אצבעות להזזת התצוגה, וקרבו או הרחיקו אותן לשינוי התקריב."
+  },
+  "ja": {
+    "ui.tablet.sketch_touch_tip": "使用中のスケッチツールはPencilまたは指1本で操作できます。指2本で移動し、ピンチで拡大・縮小します。"
+  },
+  "vi": {
+    "ui.tablet.sketch_touch_tip": "Dùng Pencil hoặc một ngón tay với công cụ phác thảo đang hoạt động. Dùng hai ngón tay để di chuyển khung nhìn, chụm hoặc tách ngón tay để thu phóng."
+  },
+  "zh": {
+    "ui.tablet.sketch_touch_tip": "使用Pencil或单指操作当前草图工具。用双指平移，捏合或张开双指缩放。"
+  },
+  "ko": {
+    "ui.tablet.sketch_touch_tip": "활성 스케치 도구는 Pencil 또는 한 손가락으로 사용합니다. 두 손가락으로 화면을 이동하고, 두 손가락을 벌리거나 오므려 확대·축소합니다."
+  }
+}

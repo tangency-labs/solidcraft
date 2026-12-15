@@ -662,14 +662,20 @@ fn redefine_panel_moves_the_sketch_after_a_later_plane_and_says_so() {
     let line = h.app.run("sketch.line", json!({"points":[[0,0],[0,40]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
     h.app.finish_sketch();
     h.app.run("construct.plane.along_path", json!({"path":{"sketch":"Sketch5","curve":line},"t":0.5,"name":"Plane5"})).unwrap();
+    let plane_id = h.app.session.doc.find_feature("Plane5").unwrap().id;
     let order = |h: &Harness| h.app.session.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
     assert_eq!(order(&h), ["Sketch4", "Sketch5", "Plane5"]);
     crate::browser::redefine_sketch(&mut h.app, sketch);
     h.frames(5);
     assert!(scenario::rect_of("dialog:hint:moves_sketch").is_none(), "no hint before a plane is chosen");
-    h.step(&json!({"widget":"Plane5"})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:action:construction_plane_{plane_id}")}})).unwrap();
     h.settle();
     h.frames(3);
+    assert_eq!(
+        h.app.tree.redefine_draft.as_ref().and_then(|draft| draft.candidate.as_ref()),
+        Some(&json!(plane_id.to_string())),
+        "the panel picks the construction plane by its stable feature id"
+    );
     assert!(scenario::rect_of("dialog:hint:moves_sketch").is_some(), "the panel says the sketch moves");
     assert_eq!(h.app.preview.error, None);
     assert_eq!(order(&h), ["Sketch4", "Sketch5", "Plane5"], "the preview moves nothing");

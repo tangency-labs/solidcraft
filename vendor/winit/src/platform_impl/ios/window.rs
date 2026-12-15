@@ -80,7 +80,13 @@ impl WinitUIWindow {
         frame: CGRect,
         view_controller: &UIViewController,
     ) -> Retained<Self> {
-        let this: Retained<Self> = unsafe { msg_send_id![mtm.alloc(), initWithFrame: frame] };
+        let this: Retained<Self> = if let Some(scene) = super::scene::current() {
+            // SAFETY: Scene notifications and window construction run on the main thread.
+            // Adopt the scene's frame and orientation before attaching views.
+            unsafe { msg_send_id![mtm.alloc(), initWithWindowScene: &*scene] }
+        } else {
+            unsafe { msg_send_id![mtm.alloc(), initWithFrame: frame] }
+        };
 
         this.setRootViewController(Some(view_controller));
 
@@ -506,7 +512,10 @@ impl Window {
             Some(Fullscreen::Borderless(None)) | None => &main_screen,
         };
 
-        let screen_bounds = screen.bounds();
+        let screen_bounds = super::scene::current().map_or_else(|| screen.bounds(), |scene| {
+            // SAFETY: The active scene is retained and accessed on the main thread.
+            unsafe { scene.coordinateSpace().bounds() }
+        });
 
         let frame = match window_attributes.inner_size {
             Some(dim) => {

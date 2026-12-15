@@ -101,7 +101,9 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Se
     let (rect, response) = ui.allocate_exact_size(
         vec2(
             desired,
-            if page_switch {
+            if crate::touch::active(ui.ctx()) {
+                crate::touch::target_size()
+            } else if page_switch {
                 t.control_height + t.space_2
             } else if catalog {
                 t.space_16
@@ -155,11 +157,15 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Se
             response.request_focus();
         }
         let on = states.get(index).copied().unwrap_or(*selected == index);
-        let rounding = egui::CornerRadius {
-            nw: if index == 0 { t.control_radius } else { 0 },
-            sw: if index == 0 { t.control_radius } else { 0 },
-            ne: if index + 1 == options.len() { t.control_radius } else { 0 },
-            se: if index + 1 == options.len() { t.control_radius } else { 0 },
+        let rounding = if crate::touch::active(ui.ctx()) {
+            egui::CornerRadius::same(t.space_8 as u8)
+        } else {
+            egui::CornerRadius {
+                nw: if index == 0 { t.control_radius } else { 0 },
+                sw: if index == 0 { t.control_radius } else { 0 },
+                ne: if index + 1 == options.len() { t.control_radius } else { 0 },
+                se: if index + 1 == options.len() { t.control_radius } else { 0 },
+            }
         };
         if !page_switch && (on || response.hovered()) {
             ui.painter().rect_filled(
@@ -176,7 +182,7 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Se
                 },
             );
         }
-        if !page_switch && index > 0 {
+        if !page_switch && index > 0 && !crate::touch::active(ui.ctx()) {
             ui.painter().vline(segment.left(), segment.y_range(), t.control_border_stroke(t.control_border));
         }
         let font = if on { crate::type_face::semibold(font_size) } else { egui::FontId::proportional(font_size) };

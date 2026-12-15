@@ -145,7 +145,7 @@ pub fn apply(text: &mut dyn TextBuffer, range: Option<CCursorRange>, edit: Edit,
 const LAST: &str = "sc_text_menu_last";
 /// The selection a right press landed in, kept while the button is down.
 const KEPT: &str = "sc_text_menu_kept";
-/// The clipboard's text, read when the menu opened.
+/// The clipboard state recorded when the menu opened.
 const CLIP: &str = "sc_text_menu_clip";
 /// The field whose menu is open, and the pass that drew it.
 const OPEN: &str = "sc_text_menu_open";
@@ -163,15 +163,62 @@ thread_local! {
     pub static TEST_CLIPBOARD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Clipboard snapshot recorded when the text menu opens.
+/// On iOS, stores only `UIPasteboard.hasStrings` and defers reading `UIPasteboard.string`
+/// until the user explicitly selects Paste so opening the menu for Copy or Select All does
+/// not trigger iOS 16+'s paste-permission prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MenuClipboard {
+    #[cfg_attr(all(not(test), target_os = "ios"), allow(dead_code))]
+    Text(Option<String>),
+    #[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+    Deferred(bool),
+}
+
+impl MenuClipboard {
+    fn snapshot() -> Self {
+        #[cfg(all(not(test), target_os = "ios"))]
+        {
+            Self::Deferred(solidcraft_window_gpu::ios_clipboard_has_text())
+        }
+        #[cfg(not(all(not(test), target_os = "ios")))]
+        {
+            Self::Text(clipboard_text())
+        }
+    }
+
+    fn has_text(&self) -> bool {
+        match self {
+            Self::Text(text) => text.as_ref().is_some_and(|t| !t.is_empty()),
+            Self::Deferred(has) => *has,
+        }
+    }
+
+    fn text_for(&self, edit: Edit, read: impl FnOnce() -> Option<String>) -> Option<String> {
+        if edit != Edit::Paste {
+            return None;
+        }
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Deferred(true) => read(),
+            Self::Deferred(false) => None,
+        }
+    }
+}
+
 /// The system clipboard's text, if it holds any.
 fn clipboard_text() -> Option<String> {
     #[cfg(test)]
     {
         TEST_CLIPBOARD.with(|c| c.borrow().clone())
     }
-    #[cfg(all(not(test), not(target_arch = "wasm32")))]
+    #[cfg(all(not(test), not(target_arch = "wasm32"), not(target_os = "ios")))]
     {
         arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok().filter(|t| !t.is_empty())
+    }
+    #[cfg(all(not(test), target_os = "ios"))]
+    {
+        solidcraft_window_gpu::ios_clipboard_text().filter(|t| !t.is_empty())
     }
     #[cfg(all(not(test), target_arch = "wasm32"))]
     {
@@ -232,6 +279,7 @@ fn keep_selection(ui: &Ui, response: &Response, len: usize) -> Option<CCursorRan
 /// The right-click menu of the text field `response` draws, editing `text`: call it right after
 /// adding the field's `TextEdit`. A change made from the menu marks `response` changed.
 pub fn menu(ui: &Ui, response: &mut Response, text: &mut dyn TextBuffer, field: Field) {
+    keep_clipped_mobile_ime(ui, response, text.is_mutable(), field.secret);
     let id = response.id;
     let len = text.as_str().chars().count();
     if response.has_focus() {
@@ -243,15 +291,15 @@ pub fn menu(ui: &Ui, response: &mut Response, text: &mut dyn TextBuffer, field: 
     }
     let keyboard_open = response.has_focus() && ui.input(|input| input.modifiers.shift && input.key_pressed(egui::Key::F10));
     if !super::Menu::response_is_open(response) || response.secondary_clicked() || keyboard_open {
-        let clip = clipboard_text();
+        let clip = MenuClipboard::snapshot();
         ui.ctx().data_mut(|d| d.insert_temp(id.with(CLIP), clip));
     }
-    let clip = || ui.ctx().data(|d| d.get_temp::<Option<String>>(id.with(CLIP))).flatten();
+    let clip = || ui.ctx().data(|d| d.get_temp::<MenuClipboard>(id.with(CLIP)));
     let state = State {
         editable: text.is_mutable() && ui.is_enabled(),
         selected: range.is_some_and(|r| !r.is_empty()),
         secret: field.secret,
-        pastable: clip().is_some_and(|c| !c.is_empty()),
+        pastable: clip().is_some_and(|c| c.has_text()),
         text: len > 0,
     };
     let entries = Edit::ALL
@@ -278,7 +326,8 @@ pub fn menu(ui: &Ui, response: &mut Response, text: &mut dyn TextBuffer, field: 
         ui.ctx().memory_mut(|m| m.request_focus(id));
     }
     let Some(edit) = picked else { return };
-    let done = apply(text, range, edit, clip().as_deref(), field);
+    let pasted = clip().and_then(|c| c.text_for(edit, clipboard_text));
+    let done = apply(text, range, edit, pasted.as_deref(), field);
     let ctx = ui.ctx();
     if let Some(copied) = done.copied {
         ctx.copy_text(copied);
@@ -291,5 +340,218 @@ pub fn menu(ui: &Ui, response: &mut Response, text: &mut dyn TextBuffer, field: 
     ctx.memory_mut(|m| m.request_focus(id));
     if done.changed {
         response.mark_changed();
+    }
+}
+
+/// Keep the software keyboard active and scroll a focused editable field back into view
+/// when a docked mobile keyboard shrinks `content_rect` and temporarily clips it.
+pub(crate) fn keep_clipped_mobile_ime(ui: &Ui, response: &Response, mutable: bool, secret: bool) {
+    keep_clipped_mobile_ime_when(ui, response, mutable, secret, cfg!(target_os = "ios"));
+}
+
+fn keep_clipped_mobile_ime_when(ui: &Ui, response: &Response, mutable: bool, secret: bool, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let keep = ui.is_visible()
+        && ui.is_enabled()
+        && mutable
+        && response.has_focus()
+        && response.sense.interactive()
+        && ui.memory(|mem| mem.owns_ime_events(response.id));
+    let state_id = response.id.with("sc_ime_content_rect");
+    let prev_content_rect = ui.ctx().data(|d| d.get_temp::<egui::Rect>(state_id));
+    let current_content_rect = keep.then(|| ui.ctx().content_rect());
+    if prev_content_rect != current_content_rect {
+        ui.ctx().data_mut(|d| match current_content_rect {
+            Some(rect) => {
+                d.insert_temp(state_id, rect);
+            }
+            None => d.remove::<egui::Rect>(state_id),
+        });
+    }
+    if !keep {
+        return;
+    }
+    // Only snap-scroll when the viewport content rect itself changed (docked keyboard / rotation)
+    // and clipped the focused edit, never when the user manually scrolled an ancestor ScrollArea.
+    let content_changed = prev_content_rect.is_some() && prev_content_rect != current_content_rect;
+    if content_changed && !ui.clip_rect().contains_rect(response.rect) {
+        ui.scroll_to_rect(response.rect, None);
+    }
+    // Compute layer transform outside `output_mut` to avoid nested egui context locks (#21091).
+    let to_global = ui.ctx().layer_transform_to_global(ui.layer_id()).unwrap_or_default();
+    let rect = to_global * response.rect;
+    ui.output_mut(|o| {
+        if o.ime.is_none() {
+            o.ime = Some(egui::output::IMEOutput {
+                purpose: if secret { egui::IMEPurpose::Password } else { egui::IMEPurpose::Normal },
+                rect,
+                cursor_rect: rect,
+                should_interrupt_composition: false,
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod mobile_ime_tests {
+    use super::keep_clipped_mobile_ime_when;
+    use egui::{Context, RawInput, Rect, TextBuffer, TextEdit, pos2, vec2};
+
+    #[test]
+    fn keyboard_insets_keep_focused_edit_alive_and_scroll_it_back_into_view() {
+        let ctx = Context::default();
+        let id = egui::Id::unique("keyboard_insets_field");
+        let mut value = "https://solidcraft-consent-ui.invalid/v1".to_owned();
+        let mut time = 0.0;
+        let mut frame = |height, events| {
+            time += 1.0 / 60.0;
+            let mut field = Rect::NOTHING;
+            let mut clip = Rect::NOTHING;
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, height))),
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).animated(false).show(ui, |ui| {
+                        ui.add_space(300.0);
+                        let response = ui.add_sized(vec2(300.0, 40.0), TextEdit::singleline(&mut value).id(id));
+                        keep_clipped_mobile_ime_when(ui, &response, value.is_mutable(), false, true);
+                        field = response.rect;
+                        clip = ui.clip_rect();
+                        ui.add_space(100.0);
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            (output.platform_output.ime, field, clip)
+        };
+
+        let (_, field, _) = frame(600.0, vec![]);
+        let at = field.center();
+        frame(
+            600.0,
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        let (ime, _, _) = frame(
+            600.0,
+            vec![
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerGone,
+            ],
+        );
+        assert!(ctx.memory(|memory| memory.has_focus(id)), "tap focuses the field");
+        assert!(ime.is_some(), "visible focused field requests the keyboard");
+
+        let (ime, field, clip) = frame(160.0, vec![]);
+        assert!(!clip.intersects(field), "keyboard initially clips the focused field");
+        assert!(ime.is_some(), "clipping after keyboard appears must not disable IME");
+
+        let (ime, _, clip) = frame(160.0, vec![]);
+        let ime = ime.expect("keyboard stays enabled during scroll reveal");
+        assert!(clip.intersects(ime.cursor_rect), "field is scrolled back into view");
+
+        frame(
+            160.0,
+            vec![
+                egui::Event::PointerMoved(pos2(20.0, 40.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, 600.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        for _ in 0..3 {
+            let (ime, _, clip) = frame(160.0, vec![]);
+            let ime = ime.expect("manual scrolling does not dismiss the keyboard");
+            assert!(!clip.intersects(ime.cursor_rect), "manual scrolling must not snap back to the edit");
+        }
+
+        ctx.memory_mut(|memory| memory.surrender_focus(id));
+        assert!(frame(160.0, vec![]).0.is_none(), "blur still dismisses the keyboard");
+    }
+
+    #[test]
+    fn clipped_mobile_ime_respects_hidden_disabled_readonly_and_blurred_states() {
+        for case in ["clipped", "hidden", "disabled", "noninteractive", "readonly", "blurred"] {
+            let ctx = Context::default();
+            let id = egui::Id::unique(("clipped_ime_controls", case));
+            let mut value = "API endpoint".to_owned();
+            let raw = || RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 600.0))), ..Default::default() };
+            let mut output = ctx.run_ui(raw(), |ui| {
+                ui.memory_mut(|memory| memory.request_focus(id));
+                let response = ui.add(TextEdit::singleline(&mut value).id(id));
+                keep_clipped_mobile_ime_when(ui, &response, value.is_mutable(), false, true);
+            });
+            output.textures_delta.clear();
+            assert!(output.platform_output.ime.is_some(), "{case}: initially focused and editable");
+            let mut output = ctx.run_ui(raw(), |ui| {
+                ui.set_clip_rect(Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 100.0)));
+                ui.add_space(300.0);
+                match case {
+                    "hidden" => ui.set_invisible(),
+                    "disabled" => ui.disable(),
+                    "blurred" => ui.memory_mut(|memory| memory.surrender_focus(id)),
+                    _ => {}
+                }
+                if case == "readonly" {
+                    let mut text = value.as_str();
+                    let response = ui.add(TextEdit::singleline(&mut text).id(id));
+                    keep_clipped_mobile_ime_when(ui, &response, text.is_mutable(), false, true);
+                } else {
+                    let response = ui.add(TextEdit::singleline(&mut value).id(id).interactive(case != "noninteractive"));
+                    keep_clipped_mobile_ime_when(ui, &response, value.is_mutable(), false, true);
+                }
+            });
+            output.textures_delta.clear();
+            assert_eq!(output.platform_output.ime.is_some(), case == "clipped", "{case}");
+        }
+    }
+
+    #[test]
+    fn deferred_ios_clipboard_reads_only_when_paste_is_selected() {
+        use super::{Edit, MenuClipboard};
+        let mut reads = 0;
+        let present = MenuClipboard::Deferred(true);
+        assert!(present.has_text());
+        for edit in [Edit::Copy, Edit::Cut, Edit::SelectAll] {
+            assert_eq!(
+                present.text_for(edit, || {
+                    reads += 1;
+                    Some("secret".to_owned())
+                }),
+                None
+            );
+        }
+        assert_eq!(reads, 0, "non-paste actions must not read UIPasteboard.string");
+        assert_eq!(
+            present.text_for(Edit::Paste, || {
+                reads += 1;
+                Some("pasted".to_owned())
+            }),
+            Some("pasted".to_owned())
+        );
+        assert_eq!(reads, 1, "Paste reads UIPasteboard.string once on demand");
+
+        let empty = MenuClipboard::Deferred(false);
+        assert!(!empty.has_text());
+        assert_eq!(
+            empty.text_for(Edit::Paste, || {
+                reads += 1;
+                Some("unexpected".to_owned())
+            }),
+            None
+        );
+        assert_eq!(reads, 1, "empty pasteboard skips reading UIPasteboard.string");
     }
 }

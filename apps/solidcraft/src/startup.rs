@@ -1605,6 +1605,8 @@ mod tests {
             nav_bridge: crate::nav_bridge::NavBridge::inactive(),
             openaxis: crate::openaxis::OpenAxis::inactive(),
             pointers: crate::winit_pointers::WinitPointers::default(),
+            #[cfg(all(unix, not(target_os = "macos")))]
+            x11: Default::default(),
             dialog_folder: crate::DialogFolder::default(),
             ctx: ctx.clone(),
             #[cfg(target_os = "windows")]
