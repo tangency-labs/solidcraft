@@ -2493,6 +2493,46 @@ fn centre_line_tool_drops_stale_picks_and_clears_an_old_refusal() {
     assert_eq!(result(&h.app).as_deref(), Some("3 holes: a pitch circle through them."), "the old refusal is gone");
 }
 
+/// Finish and Apply keep a set at the Overshoot field's length, even one typed after its holes were
+/// picked: the line and its marks are placed again at it. A length the engine refuses keeps the set
+/// and the tool, and says why.
+#[test]
+fn centre_line_tool_keeps_a_set_at_the_overshoot_typed_after_its_holes() {
+    use crate::drawing_workspace::centre_line::{apply, picked, set_overshoot};
+    let lengths = |h: &Harness| {
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let lines: Vec<f64> = drawing.centre_lines.iter().map(|line| line.overshoot_mm).collect();
+        let marks: Vec<f64> = drawing.centre_marks.iter().map(|mark| mark.overshoot_mm).collect();
+        (lines, marks)
+    };
+    let (mut h, _) = bolt_circle_plate();
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    set_overshoot(&mut h.app, "-1 mm");
+    assert!(!crate::drawing_workspace::finish_tool(&mut h.app), "Finish with a set keeps the tool");
+    assert_eq!(picked(&h.app), 2, "a refused length keeps the set");
+    assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "and says why: {:?}", h.app.status);
+    assert_eq!(lengths(&h), (vec![2.0], vec![2.0, 2.0]), "nothing changed");
+
+    set_overshoot(&mut h.app, "5 mm");
+    crate::drawing_workspace::finish_tool(&mut h.app);
+    assert_eq!(picked(&h.app), 0, "Finish keeps the set");
+    assert_eq!(lengths(&h), (vec![5.0], vec![5.0, 5.0]), "the line and both marks at the 5 mm typed after the holes");
+
+    h.frames(30);
+    click_paper(&mut h, RIMS[1].0, RIMS[1].1);
+    click_paper(&mut h, RIMS[3].0, RIMS[3].1);
+    set_overshoot(&mut h.app, "3 mm");
+    apply(&mut h.app);
+    let (lines, marks) = lengths(&h);
+    assert_eq!(picked(&h.app), 0, "Apply keeps the set");
+    assert_eq!(
+        (lines.iter().filter(|mm| **mm == 3.0).count(), marks.iter().filter(|mm| **mm == 3.0).count()),
+        (1, 2),
+        "Apply places the new set's line and marks at 3 mm: {lines:?} {marks:?}"
+    );
+}
+
 /// Esc drops the tool's picks first and keeps the tool, as in a sketch; the next Esc leaves it.
 #[test]
 fn centre_line_tool_escape_drops_picks_then_the_tool() {

@@ -6,7 +6,8 @@
 //! comes from `drawing.center_marks.from_holes`. A click on a hole of the set drops it from the set.
 //! Finish, on the card or as a right-click on the sheet, keeps the set and starts the next one, the
 //! tool still in hand; with no set started, Finish puts the tool away. Apply and Enter keep a set
-//! of two or more holes too. Esc drops the set being made and takes it off the sheet; with none, it
+//! of two or more holes too. What is kept has the Overshoot field's length, even one typed after
+//! the holes were picked. Esc drops the set being made and takes it off the sheet; with none, it
 //! puts the tool away. One hole is the Center Mark tool's (#25430). A hole is a circle or an arc in
 //! the model seen face on, picked and shaded with the drawing tools' shared pick ([`edge_pick`]).
 use serde_json::{Map, Value, json};
@@ -54,6 +55,8 @@ struct Picks {
     holes: Vec<Picked>,
     /// The steps that take the set's records off the sheet again, one for each record.
     removes: Vec<(&'static str, Value)>,
+    /// The overshoot the records were placed with, in millimetres on paper.
+    overshoot_mm: f64,
 }
 
 /// How a set's holes go on the sheet ([`placing_for`]).
@@ -140,10 +143,10 @@ fn click_hole(app: &mut SolveApp, draft: &mut Draft, (sheet, view): (u64, u64), 
 fn change_set(app: &mut SolveApp, draft: &mut Draft, (sheet, view): (u64, u64), holes: Vec<Picked>) {
     let removes = draft.picks.as_ref().map(|picks| picks.removes.clone()).unwrap_or_default();
     match place(app, &draft.overshoot, view, &holes, removes) {
-        Ok(removes) => {
+        Ok((removes, overshoot_mm)) => {
             let revision = app.session.revision;
             draft.refused = None;
-            draft.picks = (!holes.is_empty()).then_some(Picks { sheet, revision, view, holes, removes });
+            draft.picks = (!holes.is_empty()).then_some(Picks { sheet, revision, view, holes, removes, overshoot_mm });
         }
         Err(why) => {
             app.set_status(why.clone(), true);
@@ -154,14 +157,14 @@ fn change_set(app: &mut SolveApp, draft: &mut Draft, (sheet, view): (u64, u64), 
 
 /// Runs, as one undo step, `removes` (the steps that take the set's records off the sheet) and the
 /// steps that put on what `holes` make in view `view` ([`groups`]). The steps that take the new
-/// records off again. One hole or none makes nothing.
+/// records off again, and the overshoot they were placed with. One hole or none makes nothing.
 fn place(
     app: &mut SolveApp,
     overshoot: &str,
     view: u64,
     holes: &[Picked],
     removes: Vec<(&'static str, Value)>,
-) -> Result<Vec<(&'static str, Value)>, String> {
+) -> Result<(Vec<(&'static str, Value)>, f64), String> {
     let groups = if holes.len() < 2 { Vec::new() } else { groups(app, view, holes)? };
     // Only what goes on the sheet reads the overshoot, so a drop is never refused for it.
     let overshoot_mm = if groups.is_empty() { 0.0 } else { overshoot_mm(&app.session.doc, overshoot)? };
@@ -173,7 +176,7 @@ fn place(
         (FROM_HOLES, json!({"view": view, "holes": holes, "overshoot_mm": overshoot_mm}))
     }));
     let replies = app.run_as_one_with_replies(&steps)?;
-    Ok(replies.iter().skip(made_from).flat_map(removes_of).collect())
+    Ok((replies.iter().skip(made_from).flat_map(removes_of).collect(), overshoot_mm))
 }
 
 /// The holes each `drawing.center_marks.from_holes` step takes ([`placing_for`]): all of them, or a
@@ -241,24 +244,54 @@ fn drop_stale(app: &mut SolveApp) {
     }
 }
 
-/// OK (Apply or Enter): keeps a set of two or more holes, already on the sheet, and the next click
-/// starts a new set. One hole stays picked, waiting for another.
+/// OK (Apply or Enter): keeps a set of two or more holes at the Overshoot field's value
+/// ([`keep_set`]), and the next click starts a new set. One hole stays picked, waiting for another.
 pub(crate) fn apply(app: &mut SolveApp) {
     drop_stale(app);
-    if let Some(draft) = app.drawing_workspace.centre_line.as_mut()
-        && draft.picks.as_ref().is_some_and(|picks| picks.holes.len() >= 2)
-    {
-        (draft.picks, draft.refused) = (None, None);
+    if app.drawing_workspace.centre_line.as_ref().and_then(|draft| draft.picks.as_ref()).is_some_and(|picks| picks.holes.len() >= 2) {
+        keep_set(app);
     }
 }
 
 /// Finish's question for Center Line ([`super::finish_tool`]): with a set started, Finish keeps it
-/// and the tool stays in hand for the next one (true); with none, the tool may go (false).
+/// ([`keep_set`]) and the tool stays in hand for the next one (true); with none, the tool may go
+/// (false).
 pub(super) fn finish_set(app: &mut SolveApp) -> bool {
     drop_stale(app);
-    let Some(draft) = app.drawing_workspace.centre_line.as_mut() else { return false };
-    draft.refused = None;
-    draft.picks.take().is_some()
+    let started = app.drawing_workspace.centre_line.as_ref().is_some_and(|draft| draft.picks.is_some());
+    if started {
+        keep_set(app);
+    }
+    started
+}
+
+/// Keeps the set being made, put on the sheet again first when the Overshoot field reads other than
+/// what the set was placed with, so that what is kept is what the card shows ([`place`]). A refused
+/// value keeps the set and says why, on the status line and in the card.
+fn keep_set(app: &mut SolveApp) {
+    let Some(mut draft) = app.drawing_workspace.centre_line.take() else { return };
+    match place_at_overshoot(app, &mut draft) {
+        Ok(()) => (draft.picks, draft.refused) = (None, None),
+        Err(why) => {
+            app.set_status(why.clone(), true);
+            draft.refused = Some(why);
+        }
+    }
+    app.drawing_workspace.centre_line = Some(draft);
+}
+
+/// Puts a set of two or more holes on the sheet again, in one undo step, when the Overshoot field's
+/// length differs from the one its records have. One hole has no records to change.
+fn place_at_overshoot(app: &mut SolveApp, draft: &mut Draft) -> Result<(), String> {
+    let Some(picks) = draft.picks.as_ref().filter(|picks| picks.holes.len() >= 2) else { return Ok(()) };
+    if overshoot_mm(&app.session.doc, &draft.overshoot)?.to_bits() == picks.overshoot_mm.to_bits() {
+        return Ok(());
+    }
+    let (sheet, view, holes) = (picks.sheet, picks.view, picks.holes.clone());
+    let (removes, overshoot_mm) = place(app, &draft.overshoot, view, &holes, picks.removes.clone())?;
+    let revision = app.session.revision;
+    draft.picks = Some(Picks { sheet, revision, view, holes, removes, overshoot_mm });
+    Ok(())
 }
 
 /// Enter with the sheet, not a field, taking keys: OK, when OK is on (two or more holes in the
