@@ -1872,3 +1872,35 @@ fn a_line_of_a_face_that_is_whole_again_is_only_the_one_that_was_alone_and_still
     // A line on the other side of the axis is not it.
     assert_eq!(merged_line(&saved, &[([Some(a.to_string()), Some(b.to_string())], Vec2::new(-1.0, 0.0), up)]), None);
 }
+
+/// One closed shared edge can cross the same generator twice, bounding an
+/// island B in A. Endpoints distinguish the two crossings of the same edge.
+#[test]
+fn joining_a_section_through_one_closed_edge_is_independent_of_piece_order() {
+    use crate::section_lines::{Line, join_lines};
+    use cad_values::Vec2;
+
+    let part = |face: u32, from: f64, to: f64, edges: [usize; 2]| Line {
+        ends: [Vec2::new(from, 0.0), Vec2::new(to, 0.0)],
+        side: Vec2::new(1.0, 0.0),
+        edges: [vec![edges[0]], vec![edges[1]]],
+        on: vec![face],
+        on_cylinder: false,
+    };
+    let pair = |edge| match edge {
+        11 => Some([1, 2]),
+        10 => Some([1, 5]),
+        13 => Some([1, 6]),
+        _ => None,
+    };
+    let lines = [part(1, 1.0, 2.0, [10, 11]), part(2, 2.0, 3.0, [11, 11]), part(1, 3.0, 4.0, [11, 13])];
+    // Face A first is a realistic face-grouped order; B first reaches the same
+    // exact chain but currently avoids the spurious two-candidate check.
+    for order in [[1, 0, 2], [0, 1, 2]] {
+        let joined = join_lines(order.into_iter().map(|i| lines[i].clone()).collect(), &[1, 2], pair)
+            .unwrap_or_else(|| panic!("unique endpoint-connected chain refused in order {order:?}"));
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].ends, [Vec2::new(1.0, 0.0), Vec2::new(4.0, 0.0)]);
+        assert_eq!(joined[0].edges, [vec![10], vec![13]]);
+    }
+}

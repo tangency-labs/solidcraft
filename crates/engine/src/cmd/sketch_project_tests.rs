@@ -8265,3 +8265,158 @@ fn a_merged_face_without_the_saved_neighbours_is_lost_as_before() {
     set(&mut s, "h", "6 mm");
     assert_lost(&s, sketch);
 }
+
+/// A single connected cone face whose positive-Y generator can be removed without
+/// removing its negative-Y generator. The Y=0 split is off when the link is picked.
+fn a_section_link_before_one_side_is_removed() -> (Session, u64, String) {
+    // Wide enough to take the revolve's seam with the line, so that one face is left.
+    a_section_link_with_an_eraser([[-1.0, -0.5], [6.0, -0.5], [6.0, 6.0], [-1.0, 6.0]])
+}
+
+/// The same with the slot that takes the line out drawn as `eraser`.
+fn a_section_link_with_an_eraser(eraser: [[f64; 2]; 4]) -> (Session, u64, String) {
+    let mut s = thin_cone();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "EraseFrontProfile"}));
+    run(&mut s, "sketch.line", json!({"points": [[-1, 0.5], [1, 0.5], [1, 6], [-1, 6]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    // A permanent short slot gives the two half-cones different neighbours,
+    // rather than pieces distinguished only by unproven numeric suffixes.
+    run(&mut s, "solid.extrude", json!({"sketch": "EraseFrontProfile", "operation": "cut", "distance": 1, "name": "FrontRelief"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "EraserProfile"}));
+    run(&mut s, "sketch.line", json!({"points": eraser, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "EraserProfile", "operation": "cut", "distance": 60, "name": "EraseFront"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "EraseFront", "suppressed": true}));
+    run(&mut s, "solid.split_face", json!({"body": "Pin", "faces": [[-1.8, -2.4, 30]], "plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}}));
+    let split = s.doc.features.last().unwrap().name.clone();
+    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": true}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Cut"}));
+    run(&mut s, "sketch.intersect", json!({"refs": [{"face": [-1.8, -2.4, 30], "body": "Pin"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let cut = s.doc.features.last().unwrap().id;
+    assert!(!refused(&s, cut));
+    assert_eq!(section_line_ends(&s, cut).len(), 2);
+    assert_eq!(saved_sketch(&s, cut).links[0].section_lines.len(), 2);
+    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": false}));
+    assert_section_source_has_proven_pieces(&s, cut);
+    assert!(!refused(&s, cut), "the initial split must recover both lines");
+    assert_eq!(section_line_ends(&s, cut).len(), 2);
+    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": true}));
+    (s, cut, split)
+}
+
+fn assert_section_source_has_proven_pieces(s: &Session, cut: u64) {
+    use solidcraft_doc::persistent_name::{FaceName, Suffix};
+    let whole = |name: &str| {
+        let mut face = FaceName::parse(name).unwrap();
+        while matches!(face.suffixes.last(), Some(Suffix::Piece(_) | Suffix::Numbered(_))) {
+            face.suffixes.pop();
+        }
+        face
+    };
+    let saved = saved_sketch(s, cut);
+    let wanted = whole(saved.links[0].face_name.as_deref().unwrap());
+    let state = s.model.state();
+    let body = state.body("Pin").unwrap();
+    let names = solidcraft_doc::naming::face_names(body);
+    let pieces: Vec<_> = names.iter().enumerate().filter(|(_, name)| whole(name) == wanted).map(|(i, _)| i).collect();
+    assert!(pieces.len() >= 2, "setup must reach split-face recovery: {pieces:?}");
+    assert!(
+        pieces.iter().all(|i| solidcraft_doc::naming::face_name_exact(body, *i)),
+        "setup must not refuse at the unproven-piece guard: {pieces:?}"
+    );
+}
+
+#[test]
+fn a_missing_saved_section_line_refuses_the_split_face_link_without_an_intermediate_edit() {
+    let (mut s, cut, split) = a_section_link_before_one_side_is_removed();
+    let saved = saved_sketch(&s, cut);
+    // The whole face keeps its legacy behavior: just the negative-Y line remains.
+    run(&mut s, "timeline.suppress", json!({"feature": "EraseFront", "suppressed": false}));
+    assert!(!refused(&s, cut));
+    let current = section_line_ends(&s, cut);
+    assert_eq!(current.len(), 1, "setup must remove exactly one generator: {current:?}");
+    assert!(current[0].1.iter().all(|p| p.x < 0.0), "{current:?}");
+    assert_eq!(saved_sketch(&s, cut), saved);
+    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": false}));
+    assert_section_source_has_proven_pieces(&s, cut);
+    assert!(refused(&s, cut), "one original saved line has no current match");
+    assert_eq!(saved_sketch(&s, cut), saved);
+}
+
+fn a_section_link_after_a_whole_face_update_is_saved() -> (Session, u64, String) {
+    let (mut s, cut, split) = a_section_link_before_one_side_is_removed();
+    let original = saved_sketch(&s, cut).links[0].section_lines.clone();
+    run(&mut s, "timeline.suppress", json!({"feature": "EraseFront", "suppressed": false}));
+    assert!(!refused(&s, cut));
+    let current = section_line_ends(&s, cut);
+    assert_eq!(current.len(), 1, "setup must remove exactly one generator: {current:?}");
+    assert!(current[0].1.iter().all(|p| p.x < 0.0), "{current:?}");
+    // A harmless ordinary curve persists the refreshed whole-face link. It does
+    // not repick the source, so both original saved section-line keys must stay.
+    run(&mut s, "sketch.edit", json!({"sketch": cut}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 40], [45, 47]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let saved = saved_sketch(&s, cut);
+    assert_eq!(saved.links[0].section_lines, original);
+    let held: Vec<_> = saved.curves.iter().filter(|c| c.link.is_some()).collect();
+    assert_eq!(held.len(), 1);
+    // Distinguish the intended source path from a rebuild that assigned a new ID.
+    assert!(original.iter().any(|line| line.curve == held[0].id), "the surviving line must keep its saved identity");
+    assert_eq!(saved.curves.iter().filter(|c| c.link.is_none()).count(), 1);
+    (s, cut, split)
+}
+
+#[test]
+fn a_missing_saved_section_line_still_refuses_after_a_whole_face_update_is_saved() {
+    let (mut s, cut, split) = a_section_link_after_a_whole_face_update_is_saved();
+    let saved = saved_sketch(&s, cut);
+    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": false}));
+    assert_section_source_has_proven_pieces(&s, cut);
+    assert!(refused(&s, cut), "an edit must not turn a missing original saved line into an ignorable extra: {:?}", section_line_ends(&s, cut));
+    assert_eq!(saved_sketch(&s, cut), saved);
+}
+
+#[test]
+fn restoring_the_body_after_a_saved_one_line_update_never_silently_omits_an_original_line() {
+    let (mut s, cut, split) = a_section_link_after_a_whole_face_update_is_saved();
+    let saved = saved_sketch(&s, cut);
+    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": false}));
+    run(&mut s, "timeline.suppress", json!({"feature": "EraseFront", "suppressed": true}));
+    assert_section_source_has_proven_pieces(&s, cut);
+    // The cone is geometrically back to the body picked, merely split at Y=0.
+    // A successful recovery cannot call an original saved line an extra and omit it.
+    if !refused(&s, cut) {
+        let found = section_line_ends(&s, cut);
+        let mut ids: Vec<_> = found.into_iter().map(|(id, _)| id).collect();
+        let mut original: Vec<_> = saved.links[0].section_lines.iter().map(|line| line.curve.clone()).collect();
+        ids.sort();
+        original.sort();
+        assert_eq!(ids, original, "successful recovery silently omitted an original saved line after a body round trip");
+        assert!(s.model.state().sketch(cut).unwrap().sketch.links.iter().all(|link| !link.lost));
+    }
+    assert_eq!(saved_sketch(&s, cut), saved);
+}
+
+#[test]
+fn a_slot_that_leaves_the_face_in_two_faces_and_takes_a_saved_line_refuses_the_link() {
+    // A narrow slot: the seam stays, and with the slot it parts the face in two.
+    let (mut s, cut, _) = a_section_link_with_an_eraser([[-1.0, 0.5], [1.0, 0.5], [1.0, 6.0], [-1.0, 6.0]]);
+    run(&mut s, "timeline.suppress", json!({"feature": "EraseFront", "suppressed": false}));
+    assert!(refused(&s, cut), "{:?}", section_line_ends(&s, cut));
+}
+
+#[test]
+fn a_section_line_the_user_deleted_does_not_refuse_anything_at_the_next_split() {
+    let (mut s, cut, split) = a_section_link_before_one_side_is_removed();
+    let lines = section_line_ends(&s, cut);
+    run(&mut s, "sketch.edit", json!({"sketch": cut}));
+    run(&mut s, "sketch.delete", json!({"entities": [lines[0].0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": false}));
+    assert!(!refused(&s, cut), "{:?}", s.model.result(cut));
+    // Deleting one line of a section link breaks the link: the other stays as plain geometry.
+    let sketch = saved_sketch(&s, cut);
+    assert!(sketch.links.is_empty(), "{:?}", sketch.links);
+    assert!(sketch.curves.iter().any(|c| c.id == lines[1].0), "{:?}", sketch.curves);
+}

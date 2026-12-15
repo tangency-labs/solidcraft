@@ -3392,6 +3392,10 @@ pub(crate) fn refresh_sketch_links_with(
                         continue;
                     }
                 }
+            // A cone face in several pieces: the lines the link saved, where each is proven,
+            // wherever on the pieces the saved point lies.
+            } else if let Some(geom) = relative.is_none().then(|| crate::section_lines::lines_on_pieces(st, plane, sk, l, name, body)).flatten() {
+                on_pieces = Some(geom);
             } else {
                 let found = st.body(body).and_then(|target| {
                     if l.kind == LinkKind::Project {
@@ -3409,18 +3413,15 @@ pub(crate) fn refresh_sketch_links_with(
                     Some(hit)
                 });
                 match found {
-                    Some((index, p)) => {
+                    // Never a piece that would leave out a line the link saved.
+                    Some((index, p)) if relative.is_some() || !crate::section_lines::drops_a_line(st, plane, l, name, body, index) => {
                         *at = p;
                         named_face = Some((body.clone(), index, p));
                     }
-                    // A cone face in several pieces: the lines the link saved, where each is proven.
-                    None => match relative.is_none().then(|| crate::section_lines::lines_on_pieces(st, plane, sk, l, name, body)).flatten() {
-                        Some(geom) => on_pieces = Some(geom),
-                        None => {
-                            lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
-                            continue;
-                        }
-                    },
+                    _ => {
+                        lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
+                        continue;
+                    }
                 }
             }
         }

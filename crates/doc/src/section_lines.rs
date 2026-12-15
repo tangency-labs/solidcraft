@@ -98,8 +98,14 @@ fn face_lines(body: &ModelBody, plane: &Plane, faces: &[u32]) -> Option<Vec<Line
     Some(lines)
 }
 
-/// Joins two lines that meet at an edge between two of `faces`, the pieces of one face, into one.
-/// `pair` gives an edge's two faces. `None` when more than one line could go on from an end.
+/// Whether two points of the sketch are one point of the section.
+fn same_point(p: Vec2, q: Vec2) -> bool {
+    p.dist(q) <= 1e-6 * (1.0 + p.dist(Vec2::new(0.0, 0.0)))
+}
+
+/// Joins two lines that meet at a point of an edge between two of `faces`, the pieces of one face,
+/// into one. `pair` gives an edge's two faces. `None` when more than one line could go on from an
+/// end.
 pub(crate) fn join_lines(mut lines: Vec<Line>, faces: &[u32], pair: impl Fn(usize) -> Option<[u32; 2]>) -> Option<Vec<Line>> {
     let between_pieces = |edges: &[usize]| match edges {
         [edge] => pair(*edge).filter(|[a, b]| a != b && faces.contains(a) && faces.contains(b)).map(|_| *edge),
@@ -109,7 +115,10 @@ pub(crate) fn join_lines(mut lines: Vec<Line>, faces: &[u32], pair: impl Fn(usiz
         let next = lines.iter().enumerate().find_map(|(i, line)| Some((i, between_pieces(&line.edges[1])?)));
         let Some((first, edge)) = next else { return Some(lines) };
         let line = lines.get(first)?;
-        let mut goes_on = lines.iter().enumerate().filter(|(i, other)| *i != first && other.edges[0] == [edge] && same_side(other.side, line.side));
+        // One closed edge can be crossed more than once, so the point is compared too.
+        let mut goes_on = lines.iter().enumerate().filter(|(i, other)| {
+            *i != first && other.edges[0] == [edge] && same_point(other.ends[0], line.ends[1]) && same_side(other.side, line.side)
+        });
         let (second, _) = goes_on.next()?;
         if goes_on.next().is_some() {
             return None;
@@ -230,10 +239,9 @@ fn captured(st: &ModelState, plane: &Plane, sk: &Sketch, link: &str) -> Option<V
     let mut taken = Vec::new();
     held.into_iter()
         .map(|(curve, a, b)| {
-            let same = |p: Vec2, q: Vec2| p.dist(q) <= 1e-6 * (1.0 + p.dist(Vec2::new(0.0, 0.0)));
             let mut found = lines.iter().enumerate().filter(|(_, line)| {
                 let [p, q] = line.ends;
-                (same(p, a) && same(q, b)) || (same(p, b) && same(q, a))
+                (same_point(p, a) && same_point(q, b)) || (same_point(p, b) && same_point(q, a))
             });
             let (index, line) = found.next()?;
             if found.next().is_some() || taken.contains(&index) {
@@ -251,6 +259,31 @@ fn captured(st: &ModelState, plane: &Plane, sk: &Sketch, link: &str) -> Option<V
             Some(saved)
         })
         .collect()
+}
+
+/// Whether every line the link saved still has its curve. One that lost it to an update of the
+/// model was part of the pick all the same; one the user deleted has no record left.
+fn holds_every_saved_line(l: &Link, held: &[(String, Vec2, Vec2)]) -> bool {
+    l.section_lines.iter().all(|line| held.iter().any(|(curve, _, _)| *curve == line.curve))
+}
+
+/// Whether the face `name` of `body` is in pieces now and its piece `face` has fewer lines on some
+/// side than the link saved there: following that piece alone would leave a line out.
+pub(crate) fn drops_a_line(st: &ModelState, plane: &Plane, l: &Link, name: &str, body: &str, face: usize) -> bool {
+    if l.kind != LinkKind::Intersect || l.placement.is_some() || l.section_lines.is_empty() {
+        return false;
+    }
+    let Some(target) = st.body(body).filter(|b| !b.body.is_mesh() && b.body.face_count() <= MAX_FACES) else { return false };
+    let Some(wanted) = whole(name).filter(|wanted| wanted.to_string() == name) else { return false };
+    let names = crate::naming::names(target);
+    if names.faces.iter().filter(|found| whole(found).as_ref() == Some(&wanted)).count() < 2 {
+        return false;
+    }
+    let Some(lines) = u32::try_from(face).ok().and_then(|face| face_lines(target, plane, &[face])) else { return true };
+    l.section_lines.iter().any(|saved| {
+        let on = |side: Vec2| same_side(side, saved.side);
+        lines.iter().filter(|line| on(line.side)).count() < l.section_lines.iter().filter(|other| on(other.side)).count()
+    })
 }
 
 /// The lines of the link `l` on the pieces its face `name` of `body` is in now, in the order of the
@@ -273,6 +306,9 @@ pub(crate) fn lines_on_pieces(st: &ModelState, plane: &Plane, sk: &Sketch, l: &L
         return None;
     }
     let held = held_lines(sk, &l.id)?;
+    if !holds_every_saved_line(l, &held) {
+        return None;
+    }
     let saved: Vec<&SectionLine> =
         held.iter().map(|(curve, _, _)| l.section_lines.iter().find(|line| line.curve == *curve)).collect::<Option<_>>()?;
     let topology = target.body.topology();
@@ -372,6 +408,9 @@ pub(crate) fn merged_line(saved: &SectionLine, today: &[Merged]) -> Option<usize
 pub(crate) fn merged_lines(st: &ModelState, plane: &Plane, sk: &Sketch, l: &Link, body: &str, face: u32) -> Option<Vec<LinkGeom>> {
     let target = st.body(body)?;
     let held = held_lines(sk, &l.id)?;
+    if !holds_every_saved_line(l, &held) {
+        return None;
+    }
     let lines = face_lines(target, plane, &[face])?;
     let names = crate::naming::names(target);
     let topology = target.body.topology();
