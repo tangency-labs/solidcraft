@@ -1484,7 +1484,7 @@ mod tests {
             json!({"body": "Can", "faces": [[10, 0, 10], [0, 10, 10]], "distance": -3, "body_name": "Sleeve", "name": "Offset"}),
         );
         let id = s.doc.find_feature("Offset").unwrap().id;
-        s.doc.feature_mut(id).unwrap().face_names = vec!["F1:side#1".into(), "F1:side#2".into()];
+        s.doc_mut().feature_mut(id).unwrap().face_names = vec!["F1:side#1".into(), "F1:side#2".into()];
         let saved = s.doc.to_json();
         let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
         assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
