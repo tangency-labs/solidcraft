@@ -1629,6 +1629,8 @@ surface.patch .continuity[].edge Point3
 surface.patch .edges[] Point3
 surface.patch .points[] Point3
 surface.patch .profiles<Profiles>[].point Point2
+surface.rebuild .faces<RebuildFaces>[] Point3
+surface.rebuild .tolerance LengthExpr
 surface.reverse_normal .faces[] Point3
 surface.revolve .axis<RevolveAxis>.edge Point3
 surface.revolve .axis<RevolveAxis>.face Point3
