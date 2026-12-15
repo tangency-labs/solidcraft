@@ -43,8 +43,8 @@ fn open_section(frame: &Frame, at: Point2) -> SolidError {
 /// loop holding it.
 ///
 /// A planar face of `b` lying in the plane (parallel to it, every vertex within `tol` of it) is
-/// its own section there and is taken whole: the section curves along its edges are left out (they are only some
-/// of its edges, an open run). A section curve given twice (the plane through a blend's tangent
+/// its own section there and is taken whole: the section curves along its edges are left out
+/// (they are only some of its edges, an open run). A section curve given twice (the plane through a blend's tangent
 /// seam gives the seam from both faces) is taken once.
 ///
 /// # Errors
