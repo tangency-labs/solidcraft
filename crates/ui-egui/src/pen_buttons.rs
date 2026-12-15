@@ -130,6 +130,9 @@ pub struct State {
     held: [Option<Held>; 4],
     /// Where Select Other's hold moved on with a Hold job set: the job starts there next frame.
     hold_at: Option<Pos2>,
+    /// The Hold's Right-click was pressed last frame: if no pen wheel took the press, it is let go
+    /// at once, so it is a click (the menu, a tool's finish) and not a drag.
+    hold_fresh: bool,
     /// How many held buttons press the synthetic right button: it goes down with the first and
     /// up with the last, so two buttons on Right-click make one press.
     right: u8,
@@ -206,6 +209,7 @@ pub(crate) fn hold_moved(app: &mut SolveApp, at: Pos2) -> bool {
 pub(crate) fn apply(app: &mut SolveApp, raw: &mut RawInput) {
     let jobs: Vec<(usize, PenButton, PenJob)> =
         PenButton::ALL.iter().enumerate().filter_map(|(slot, &button)| Some((slot, button, job(app, button)?))).collect();
+    let wheel_open = crate::pen_wheel::is_open(app);
     let state = &mut app.pen_buttons;
     state.take_orbit();
     if let Some(m) = raw.events.iter().rev().find_map(|e| if let Event::ModifiersChanged(m) = e { Some(*m) } else { None }) {
@@ -235,11 +239,19 @@ pub(crate) fn apply(app: &mut SolveApp, raw: &mut RawInput) {
     let mut eraser = state.held.get(2).is_some_and(Option::is_some);
     let mut run = Vec::new();
     let hold_slot = PenButton::ALL.iter().position(|&b| b == PenButton::Hold).unwrap_or(3);
+    // The tip has moved on since the press, so egui would never call its release a click.
+    if std::mem::take(&mut state.hold_fresh)
+        && !wheel_open
+        && let Some(from) = state.held.get(hold_slot).and_then(Option::as_ref).filter(|h| h.job == PenJob::RightClick).map(|h| h.from)
+    {
+        state.end(hold_slot, Some(from), &mut ended);
+    }
     if let Some(at) = state.hold_at.take()
         && let Some((.., job)) = jobs.iter().find(|(slot, ..)| *slot == hold_slot)
         && state.held.get(hold_slot).is_some_and(Option::is_none)
     {
         heard = true;
+        state.hold_fresh = true;
         state.start(hold_slot, job, at, &mut out, &mut run);
     }
     for e in &events {

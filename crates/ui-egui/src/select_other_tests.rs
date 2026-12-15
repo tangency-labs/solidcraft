@@ -2241,3 +2241,41 @@ fn without_a_pen_hold_job_a_held_then_moved_tip_box_selects() {
     assert!(boxed && !wheel);
     assert_eq!(sorted(curves(&h)), ["l1", "l2"]);
 }
+
+/// With the pen wheel off, the Hold's Right-click still opens the view's menu, though the tip has
+/// moved on since the press.
+#[test]
+fn a_pen_hold_right_click_opens_the_menu_with_the_pen_wheel_off() {
+    let (mut h, _, _) = two_lines_apart();
+    h.app.preferences.pen_wheel = false;
+    h.app.preferences.pen_buttons.insert(crate::pen_buttons::PenButton::Hold, crate::pen_buttons::PenJob::RightClick);
+    let (from, _) = around_both_lines(&mut h);
+    let (boxed, wheel) = pen_hold_then_move(&mut h, from, from + egui::vec2(60.0, 0.0));
+    assert!(!boxed && !wheel);
+    assert!(h.app.viewport.context_menu.is_some(), "the menu opened under the tip");
+    assert!(!h.ctx.input(|i| i.pointer.secondary_down()));
+}
+
+/// A tip that moves on and lifts in the same frame never hands the hold over: the right button is
+/// not left down with no lift to come.
+#[test]
+fn a_pen_hold_that_moves_and_lifts_in_one_frame_leaves_no_button_down() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    let (mut h, _, _) = two_lines_apart();
+    h.app.preferences.pen_buttons.insert(crate::pen_buttons::PenButton::Hold, crate::pen_buttons::PenJob::RightClick);
+    let (from, to) = around_both_lines(&mut h);
+    let mut down = PointerFrame::default();
+    down.push(PointerEvent { buttons: 1, on_canvas: true, ..PointerEvent::new(Source::Pen, 1, Phase::Down, from, 0.0) });
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.frame_with_input(vec![egui::Event::PointerMoved(from), button(from, true)], down);
+    for _ in 0..45 {
+        h.frame_with_input(vec![], PointerFrame::default());
+    }
+    let mut lift = PointerFrame::default();
+    lift.push(PointerEvent { buttons: 1, on_canvas: true, ..PointerEvent::new(Source::Pen, 1, Phase::Move, to, 0.0) });
+    lift.push(PointerEvent { buttons: 0, on_canvas: true, ..PointerEvent::new(Source::Pen, 1, Phase::Up, to, 0.0) });
+    h.frame_with_input(vec![egui::Event::PointerMoved(to), button(to, false), egui::Event::PointerGone], lift);
+    h.frames(3);
+    assert!(!h.ctx.input(|i| i.pointer.secondary_down()), "no right button left down");
+    assert!(!crate::pen_wheel::is_open(&h.app));
+}

@@ -1256,7 +1256,7 @@ pub fn track_hold(
             // The cancelled press stays consumed until it lifts, so a new tool cannot click it.
         } else {
             let moved = hover.is_some_and(|p| p.distance(p0) > TOUCH_HOLD_SLOP);
-            if !area && moved && by == By::Pen && crate::pen_buttons::hold_moved(app, p0) {
+            if !area && moved && down && by == By::Pen && crate::pen_buttons::hold_moved(app, p0) {
                 // The pen's Hold job takes the press from here; it stays consumed until it lifts.
                 app.viewport.select_other.armed = None;
             } else {
