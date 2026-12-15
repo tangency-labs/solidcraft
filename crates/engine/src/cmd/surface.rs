@@ -6831,6 +6831,49 @@ mod tests {
         assert_eq!(low(&s, &slab), [0.0, 0.0, 0.0]);
     }
 
+    /// A closed surface sweep in a moved part is still a sheet where it is shown: it thickens as
+    /// a new body there, and cuts a block it meets.
+    #[test]
+    fn thicken_takes_a_closed_sheet_in_a_moved_part() {
+        for operation in ["new_body", "cut"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [70, -5, -10], "length": 20, "width": 10, "height": 20, "body_name": "Block"}));
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 40}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Ring"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 5}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.sweep", json!({"sketch": "Ring", "curves": ["c1"], "path_sketch": "Path", "path": ["c1"], "body_name": "Torus"}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [30, 0, 0]}));
+            assert!(s.model.state().body("Torus").unwrap().is_closed_sheet());
+            let made = run(&mut s, "surface.thicken", json!({"bodies": ["Torus"], "thickness": 2, "operation": operation}));
+            if operation == "cut" {
+                assert!(volume(&s, "Block") < 4000.0 - 1.0, "{}", volume(&s, "Block"));
+            } else {
+                let slab = made["created_bodies"][0].as_str().unwrap().to_string();
+                let max = bbox(&s, &slab).max.x;
+                assert!(max > 74.9 && max < 77.1, "{max}");
+            }
+        }
+    }
+
+    /// `thicken-new-moved-part-0.63.0.sc`: a new body thickened from a sheet in a part moved 7 mm
+    /// along x, saved by SolidCraft 0.63.0, which made the slab at x 0 rather than on the sheet.
+    /// The file opens showing what it saved, and the rebuild beside the window says it came out
+    /// differently.
+    #[test]
+    fn a_thickened_new_body_saved_by_0_63_from_a_moved_part_rebuilds_once() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thicken-new-moved-part-0.63.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!(bbox(&s, "Body1").min.x.abs() < 1e-6, "shown as saved: {}", bbox(&s, "Body1").min.x);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    }
+
     /// `thicken-cut-moved-part-0.62.0.sc`: the cut of
     /// `thicken_cuts_and_joins_a_solid_in_a_placed_component_where_it_is_shown`, made before the
     /// block's part was moved 7 mm along x and saved by SolidCraft 0.62.0, which cut the block at
