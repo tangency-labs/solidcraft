@@ -891,6 +891,25 @@ pub fn brep_bounding_box(k: &Kernel, brep: &Brep, tight: bool) -> Result<Extent3
     }
 }
 
+/// Not upstream: for each `(point, tolerance)`, whether it lies in the B-rep's loose box
+/// ([`brep_bounding_box`] not tight) grown by its tolerance. A point outside it is clear of the
+/// B-rep, without locating it.
+///
+/// # Errors
+///
+/// Those of [`brep_bounding_box`].
+pub fn brep_loose_box_holds(
+    k: &Kernel,
+    brep: &Brep,
+    points: &[([f64; 3], f64)],
+) -> Result<Vec<bool>> {
+    let reach = brep_bounding_box(k, brep, false)?;
+    Ok(points
+        .iter()
+        .map(|&([x, y, z], tol)| reach.contains_point(Point3::new(x, y, z), tol))
+        .collect())
+}
+
 /// Not upstream: a box every point of the B-rep lies in, without a solved extremum: the loose
 /// box ([`brep_bounding_box`] not tight) widened by the surface box of each face that is linear
 /// in one direction ([`crate::query::face::p1::linear_face_surface_box`]), which the loose box
