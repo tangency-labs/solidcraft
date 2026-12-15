@@ -221,7 +221,7 @@ fn not_a_size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: 
     }
     let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, &c.kind)? else { return None };
     let st = s.model.state();
-    let frame = s.doc.annotation_plane_frame(&s.doc.param_values().0, &st, plane).ok()?;
+    let frame = s.doc.annotation_plane_frame(&s.doc.evaluation_values(), &st, plane).ok()?;
     let (along, across, side) = (frame.dir_to_world(dir), frame.normal(), frame.dir_to_world(dir.perp()));
     // A step a thousandth of the size, within reason: past the end along the dimension, and a
     // step either way across and beside it, for an end on an edge or a corner.

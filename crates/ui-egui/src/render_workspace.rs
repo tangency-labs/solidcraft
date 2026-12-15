@@ -4009,7 +4009,7 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             images: screens,
             clouds: Vec::new(),
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             access: None,
             outline: false,
             // Product rendering has its own lighting; AO is a Design viewport setting.
@@ -4268,6 +4268,10 @@ pub(crate) fn environment_overlay(app: &mut SolveApp, ui: &mut egui::Ui, viewpor
 
 pub(crate) fn interactive_command_info(app: &SolveApp, command: &solidcraft_engine::CommandSpec) -> solidcraft_engine::CommandInfo {
     let mut info = ribbon::command_info(app, command);
+    // Drag on the Assemble Mode tab shows the choice it is set to, as the Navigation Bar's does.
+    if command.id == crate::drag_scope::COMMAND {
+        info.icon = crate::drag_scope::icon(app.ui.drag_scope);
+    }
     if let Some(action) = solidcraft_engine::panels::ContextualPanelAction::from_command_id(command.id) {
         info.disabled_reason = app.panel_contextual_disabled_reason(action);
         info.enabled = info.disabled_reason.is_none();
