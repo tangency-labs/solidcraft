@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<policyDefinitionResources xmlns="http://www.microsoft.com/GroupPolicy/PolicyDefinitions" revision="1.7" schemaVersion="1.0">
+<policyDefinitionResources xmlns="http://www.microsoft.com/GroupPolicy/PolicyDefinitions" revision="1.10" schemaVersion="1.0">
   <displayName>SolidCraft</displayName>
   <description>Settings an organization sets for the people who use SolidCraft on its computers.</description>
   <resources>
@@ -8,6 +8,7 @@
       <string id="SUPPORTED_SolidCraft_0_44">SolidCraft 0.44 or later</string>
       <string id="SUPPORTED_SolidCraft_0_46">SolidCraft 0.46 or later</string>
       <string id="SUPPORTED_SolidCraft_0_51">SolidCraft 0.51 or later</string>
+      <string id="SUPPORTED_SolidCraft_0_54">SolidCraft 0.54 or later</string>
       <string id="CheckForUpdates">Check for updates</string>
       <string id="CheckForUpdates_Explain">Controls whether SolidCraft asks GitHub for the latest release at start and once a day.
 
@@ -18,6 +19,16 @@ Disabled: SolidCraft never checks for updates, and Check now is unavailable. Use
 Not configured: each person chooses in Preferences, General, Updates.
 
 In Preferences the setting shows as set by the organization. The change applies the next time SolidCraft starts.</string>
+      <string id="UpdateCheckInterval">Hours between update checks</string>
+      <string id="UpdateCheckInterval_Explain">How often an open SolidCraft asks GitHub for the latest release. The check at start stays.
+
+Enabled: enter 1 to 168 hours (one hour to one week). A value outside that range counts as Not configured.
+
+Disabled or Not configured: SolidCraft checks every 24 hours.
+
+GitHub allows 60 anonymous requests an hour for each IP address, which every computer behind one address shares. After a failed check SolidCraft still tries again an hour later, and it still waits as long as GitHub says after a rate limit. This changes nothing when Check for updates is disabled.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="UsageStatistics">Anonymous usage statistics</string>
       <string id="UsageStatistics_Explain">Controls whether SolidCraft may send anonymous usage statistics: a random installation ID, the version, operating system and architecture, the minutes of use and how often each command ran, at most once a day.
 
@@ -150,6 +161,16 @@ Disabled: SolidCraft adds itself to no AI app and takes out the entries it added
 Not configured: each person chooses in Preferences.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="UpdateFeedUrl">Update feed</string>
+      <string id="UpdateFeedUrl_Explain">An https address that SolidCraft asks for the latest release instead of GitHub, for networks that cannot reach api.github.com or organizations that host the packages they approve.
+
+Enabled: enter the address, for example https://updates.example.org/solidcraft/latest.json. It must answer in the shape of GitHub's releases/latest: tag_name, optional prerelease and draft flags, and assets, each with name and browser_download_url, including SHA256SUMS.txt. Up to 2048 characters on one line. Addresses with a user name or password, and addresses that do not start with https://, are ignored.
+
+SolidCraft still checks every downloaded package against SHA256SUMS.txt from the same answer. If the feed does not answer, or its answer is unusable, that check fails (the log says so) and tries again at the next check. GitHub is never asked.
+
+Disabled or Not configured: SolidCraft asks GitHub. Check for updates set to Disabled still turns all checks off.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="ThemeFile">Theme file</string>
       <string id="ThemeFile_Explain">A SolidCraft theme file (.json) that sets the colours for everyone, for example your organization's colours (Preferences, Interface, Theme, Follow a theme file).
 
@@ -160,6 +181,22 @@ If the file is missing or is not a theme file, the last theme that loaded stays 
 Disabled or Not configured: each person chooses in Preferences.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="AllowCrashReports">Allow crash reports</string>
+      <string id="AllowCrashReports_Explain">When SolidCraft crashes or hits an internal error, it writes a crash report in its crashes folder on this computer. A report often holds the design and the commands that led to the error. Reports are never sent anywhere unless a person sends one with Report a problem.
+
+Enabled or Not configured: SolidCraft writes crash reports.
+
+Disabled: SolidCraft writes no crash report, so it keeps no copy of a design for one. Reports written before stay in the folder until they are deleted.
+
+The change applies the next time SolidCraft starts.</string>
+      <string id="SettingsProfile">Settings profile</string>
+      <string id="SettingsProfile_Explain">A settings profile file (.json) that gives each new person your preferred settings, such as the toolbar buttons and the Donate and Discord buttons. Export it in SolidCraft with the settings.profile.export command.
+
+Enabled: enter the full path of the file, for example C:\ProgramData\ACME\solidcraft-profile.json or a file on a network share. SolidCraft applies it once, the first time a person starts it with no saved settings. It locks nothing: people can change every setting afterwards, and a change to the file is not applied again. A setting that another policy sets keeps that policy's value.
+
+If the file is missing, cannot be read or is not a settings profile, SolidCraft applies nothing.
+
+Disabled or Not configured: each person starts with the usual defaults.</string>
       <string id="AllowEasyPrint">Allow Open with EasyPrint</string>
       <string id="AllowEasyPrint_Explain">Open with EasyPrint uploads the chosen bodies of a design, as a mesh, to Printables' servers and opens them there in the browser.
 
@@ -228,6 +265,17 @@ In the Save As Mesh dialog the setting shows as set by the organization. The per
       <string id="MeshExportQuality_standard">Standard</string>
       <string id="MeshExportQuality_fine">Fine</string>
       <string id="MeshExportQuality_finest">Finest</string>
+      <string id="SavedModelCompression">Saved model compression</string>
+      <string id="SavedModelCompression_Explain">How hard a save compresses the saved model, the part of a design file that lets it open without rebuilding. A design opens the same at every choice; only the file's size and the time a save takes change.
+
+Enabled: saves from the window use the choice made here, and people cannot change it in Preferences. A design that has a level of its own, and a save that names a level, keep theirs.
+
+Disabled or Not configured: each person chooses in Preferences, General, Files.
+
+In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="SavedModelCompression_fastest">Fastest</string>
+      <string id="SavedModelCompression_balanced">Balanced</string>
+      <string id="SavedModelCompression_smallest">Smallest</string>
       <string id="DxfOrigin">Zero point of DXF view exports</string>
       <string id="DxfOrigin_Explain">Where File, Export Current View as DXF puts the drawing's 0,0: the point the camera looks at, or the model's origin as seen from the camera.
 
@@ -322,9 +370,22 @@ In the export dialog the setting shows as set by the organization. The person's 
       <string id="Theme_solarized-light">Solarized Light</string>
       <string id="Theme_solidcraft-95">SolidCraft 95</string>
       <string id="Theme_tokyo-night">Tokyo Night</string>
+      <string id="LogFolder">Log folder</string>
+      <string id="LogFolder_Explain">The folder SolidCraft writes its log in: solidcraft.log, and the run before's solidcraft.previous.log. The log has every command and how it went and every message shown, and a problem report attaches its end.
+
+Enabled: enter the full path of a folder on this computer, for example C:\ProgramData\ACME\SolidCraft logs. The path may use environment variables, filled in for the person running SolidCraft: %LOCALAPPDATA%\ACME\SolidCraft logs, or C:\ProgramData\ACME\SolidCraft logs\%USERNAME%. SolidCraft makes the folder if it is missing; logs already in its data folder stay there until deleted. Choose a local folder: SolidCraft writes each line as it happens, so a slow network share slows it down. Everyone who uses SolidCraft needs to be able to write there. Two people running SolidCraft at once with the same folder share the one log; use %USERNAME% in the path, or a variable such as %LOCALAPPDATA%, to give each person their own folder.
+
+If the folder can't be made or written, SolidCraft keeps its log in its data folder and the log says why. A path that is not a full path, has more than one line, or uses a variable that is not set (or a % that doesn't start or end a variable) is ignored.
+
+Disabled or Not configured: the log stays in the logs folder of SolidCraft's data folder.
+
+The change applies the next time SolidCraft starts.</string>
     </stringTable>
     <presentationTable>
       <presentation id="CheckForUpdates" />
+      <presentation id="UpdateCheckInterval">
+        <decimalTextBox refId="UpdateCheckInterval" defaultValue="24">Hours between checks (1 to 168):</decimalTextBox>
+      </presentation>
       <presentation id="UsageStatistics" />
       <presentation id="OrganizationName">
         <textBox refId="OrganizationName">
@@ -352,9 +413,20 @@ In the export dialog the setting shows as set by the organization. The person's 
       </presentation>
       <presentation id="AiToolbarButton" />
       <presentation id="ConnectAiApps" />
+      <presentation id="UpdateFeedUrl">
+        <textBox refId="UpdateFeedUrl">
+          <label>Update feed address:</label>
+        </textBox>
+      </presentation>
       <presentation id="ThemeFile">
         <textBox refId="ThemeFile">
           <label>Theme file path:</label>
+        </textBox>
+      </presentation>
+      <presentation id="AllowCrashReports" />
+      <presentation id="SettingsProfile">
+        <textBox refId="SettingsProfile">
+          <label>Settings profile path:</label>
         </textBox>
       </presentation>
       <presentation id="AllowEasyPrint" />
@@ -367,6 +439,9 @@ In the export dialog the setting shows as set by the organization. The person's 
       </presentation>
       <presentation id="MeshExportQuality">
         <dropdownList refId="MeshExportQuality" noSort="true" defaultItem="0">Quality:</dropdownList>
+      </presentation>
+      <presentation id="SavedModelCompression">
+        <dropdownList refId="SavedModelCompression" noSort="true" defaultItem="1">Compression:</dropdownList>
       </presentation>
       <presentation id="DxfOrigin">
         <dropdownList refId="DxfOrigin" noSort="true" defaultItem="0">Zero point:</dropdownList>
@@ -388,6 +463,11 @@ In the export dialog the setting shows as set by the organization. The person's 
       <presentation id="DxfTolerance">
         <textBox refId="DxfTolerance">
           <label>Tolerance in mm (0.001 to 1):</label>
+        </textBox>
+      </presentation>
+      <presentation id="LogFolder">
+        <textBox refId="LogFolder">
+          <label>Log folder path:</label>
         </textBox>
       </presentation>
     </presentationTable>

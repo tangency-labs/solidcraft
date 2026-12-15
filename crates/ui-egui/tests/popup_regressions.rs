@@ -1,6 +1,5 @@
 //! Raster checks for the real Parameters and Crash Reports cards at device scales.
-#[path = "support/raster.rs"]
-mod raster;
+use crate::raster;
 
 use egui::{ColorImage, Rect, TextureId, pos2};
 use serde_json::json;

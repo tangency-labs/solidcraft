@@ -69,3 +69,26 @@ fn a_preview_draws_with_and_without_a_picture_at_any_size() {
     assert!(!output.shapes.is_empty());
     output.textures_delta.clear();
 }
+
+#[test]
+fn the_grid_keeps_its_screen_coordinates_in_a_cropped_preview() {
+    let ctx = Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(600., 360.));
+    let slot = Rect::from_min_size(pos2(350., 150.), vec2(160., 120.));
+    let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        file_preview(ui, Id::unique("part"), slot, None, false, 1.);
+    });
+    let mut textures = std::collections::HashMap::new();
+    crate::test_support::textures_update(&mut textures, &frame.textures_delta);
+    frame.textures_delta.clear();
+    let full = crate::test_support::raster(&ctx, frame.shapes.clone(), frame.pixels_per_point, screen, &textures);
+    let crop = crate::test_support::raster(&ctx, frame.shapes, frame.pixels_per_point, slot, &textures);
+    let mut mismatches = 0;
+    for (x, y, actual) in crop.enumerate_pixels() {
+        let expected = full.get_pixel(x + 350, y + 150);
+        if actual.0.iter().zip(expected.0).any(|(a, b)| a.abs_diff(b) > 3) {
+            mismatches += 1;
+        }
+    }
+    assert!(mismatches < 30, "{mismatches} pixels changed in a crop of the same grid");
+}

@@ -909,6 +909,57 @@ fn a_rows_quantity_adds_up_its_placements() {
     assert_eq!(of(&q, "Pack"), Some(Quantity::Pieces(16.0)));
 }
 
+/// The quantity column of a parts list is what one of the row above holds, as it is for a part
+/// without a typed quantity.
+#[test]
+fn a_parts_list_gives_a_typed_quantity_in_one_of_the_row_above() {
+    let mut doc = Document::default();
+    let (kit, _) = add(&mut doc, "Kit", 0);
+    place(&mut doc, kit, 0);
+    let (pack, _) = add(&mut doc, "Pack", kit);
+    set(&mut doc, pack, "bom_quantity", "4");
+    let (cable, _) = add(&mut doc, "Cable", kit);
+    set(&mut doc, cable, "bom_quantity", "1.5 m");
+    // Of one part number: a box of 4 and a loose one.
+    let (boxed, _) = add(&mut doc, "Box", kit);
+    let (loose, _) = add(&mut doc, "Loose", kit);
+    number(&mut doc, boxed, "K-1");
+    number(&mut doc, loose, "K-1");
+    set(&mut doc, boxed, "bom_quantity", "4");
+    let shown = |doc: &Document| -> Vec<(String, Option<String>)> {
+        let list = listed(doc, view(View::AllLevels)).unwrap();
+        let parts = crate::drawing::table::PartsList {
+            of: crate::drawing::SheetComponent::UNBOUND,
+            view: View::AllLevels,
+            group: Group::default(),
+            fold: false,
+            purchased_contents: false,
+            mass: Default::default(),
+            hardware: false,
+        };
+        parts.rows(&list, "mm").into_iter().map(|r| (r.fields["name"].clone(), r.fields.get("quantity").cloned())).collect()
+    };
+    let one = |name: &str, quantity: &str| (name.to_string(), Some(quantity.to_string()));
+    assert_eq!(shown(&doc), [one("Kit", "2"), one("Box; Loose", "5"), one("Cable", "1500.00 mm"), one("Pack", "4")]);
+}
+
+/// Two assemblies of one part number whose cables are different lengths have no one quantity.
+#[test]
+fn a_parts_list_leaves_out_a_quantity_that_differs_between_the_rows_above() {
+    let mut doc = Document::default();
+    for (name, length) in [("A", "1 m"), ("B", "2 m")] {
+        let (frame, _) = add(&mut doc, name, 0);
+        number(&mut doc, frame, "F-1");
+        let (cable, _) = add(&mut doc, &format!("Cable {name}"), frame);
+        number(&mut doc, cable, "C-1");
+        set(&mut doc, cable, "bom_quantity", length);
+    }
+    let list = listed(&doc, view(View::AllLevels)).unwrap();
+    let rows = list.rows_deep();
+    let cable = rows.iter().find(|(_, r)| r.part_number == "C-1").map(|(_, r)| (r.count, r.each, r.quantity, r.each_quantity));
+    assert_eq!(cable, Some((2, 1, Quantity::Length(3000.0), Some(Quantity::Unknown(Uncounted::Mixed)))));
+}
+
 #[test]
 fn a_virtual_component_holding_something_is_named() {
     let mut doc = Document::default();
@@ -939,6 +990,40 @@ fn a_quantity_uses_its_parameters_as_any_expression_does() {
     assert_eq!(doc.rename_param("span", "width").unwrap(), 1);
     assert_eq!(doc.components[0].metadata.bom_quantity(), Some("2 * width"));
     assert_eq!(amount(&doc, "2 * width").unwrap(), Amount::Length(200.0));
+}
+
+/// #26038: a part number built from an expression follows the parameters it reads, and they can't
+/// go while it reads them; a rename reaches inside it.
+#[test]
+fn a_part_number_built_from_parameters_follows_them() {
+    use crate::metadata::PART_NUMBER_EXPRESSION;
+    let mut doc = Document::default();
+    doc.set_param("k", "4", Some(""), None).unwrap();
+    doc.set_param("code", "STRIP", Some("text"), None).unwrap();
+    let (strip, _) = add(&mut doc, "Strip", 0);
+    set(&mut doc, strip, PART_NUMBER_EXPRESSION, "code + '-' + number(k, 0)");
+    doc.metadata.0.insert(PART_NUMBER_EXPRESSION.into(), json!("'KIT-' + number(k * 2, 0)"));
+    doc = doc.refreshed_part_numbers().expect("the part numbers are built");
+    assert_eq!((doc.components[0].metadata.part_number(), doc.metadata.part_number()), (Some("STRIP-4"), Some("KIT-8")));
+    assert!(doc.refreshed_part_numbers().is_none(), "up to date");
+
+    doc.set_param("k", "12", None, None).unwrap();
+    doc = doc.refreshed_part_numbers().expect("k changed");
+    assert_eq!((doc.components[0].metadata.part_number(), doc.metadata.part_number()), (Some("STRIP-12"), Some("KIT-24")));
+
+    let users = [
+        crate::ParamUser::PartNumber { component: 0, name: "the design".into() },
+        crate::ParamUser::PartNumber { component: strip, name: "Strip".into() },
+    ];
+    assert_eq!(doc.param_users("k"), users);
+    assert!(doc.remove_param("code").unwrap_err().to_string().contains("component Strip (part number)"));
+    assert_eq!(doc.rename_param("k", "pins").unwrap(), 2);
+    assert_eq!(doc.components[0].metadata.text(PART_NUMBER_EXPRESSION), Some("code + '-' + number(pins, 0)"));
+    assert_eq!(doc.metadata.text(PART_NUMBER_EXPRESSION), Some("'KIT-' + number(pins * 2, 0)"));
+
+    // One that can't be worked out keeps the part number it had.
+    set(&mut doc, strip, PART_NUMBER_EXPRESSION, "'A' + nope");
+    assert!(doc.refreshed_part_numbers().is_none());
 }
 
 /// A balloon's item reads the row its part is counted in, by a path from the top of the design: in
@@ -982,14 +1067,12 @@ fn boxed(doc: &mut Document, component: u64, suppressed: bool) -> u64 {
 /// A rectangle sketch in `component`, and an extrude of it, suppressed or not: the sketch's id.
 fn sketched(doc: &mut Document, component: u64, extrude_suppressed: Option<bool>) -> u64 {
     let mut sketch = solidcraft_sketch::Sketch::new();
-    let corners: Vec<_> = [(0., 0.), (5., 0.), (5., 5.), (0., 5.)]
-        .into_iter()
-        .map(|(x, y)| sketch.add_point(solidcore_record::Vec2::new(x, y), None).unwrap())
-        .collect();
+    let corners: Vec<_> =
+        [(0., 0.), (5., 0.), (5., 5.), (0., 5.)].into_iter().map(|(x, y)| sketch.add_point(cad_values::Vec2::new(x, y), None).unwrap()).collect();
     for i in 0..4 {
         sketch.add_line_pts(corners[i], corners[(i + 1) % 4], None).unwrap();
     }
-    let plane = crate::PlaneRef::Custom { plane: solidcore_record::Plane::XY };
+    let plane = crate::PlaneRef::Custom { plane: cad_values::Plane::XY };
     let sk = doc.add_feature(crate::FeatureKind::Sketch { plane, sketch }, None).unwrap();
     doc.feature_mut(sk).unwrap().component = component;
     if let Some(suppressed) = extrude_suppressed {
@@ -1284,4 +1367,25 @@ fn parallel_bom_mass_matches_sequential_body_volumes_bit_for_bit() {
     assert!(matches!(par_bom.total.mass, Mass::Grams(g) if g > 0.0));
     assert_eq!(mass_bits(par_comp.0), mass_bits(seq_comp.0));
     assert_eq!(par_comp.1, seq_comp.1);
+}
+
+/// A body weighed while its watcher asked to stop (a bill of materials listed in a job that was
+/// cancelled) gets no volume, and keeps none: the next list, not stopped, weighs it, as a body
+/// shares its measure with every copy of the model.
+#[test]
+fn a_volume_a_cancel_stopped_is_measured_again() {
+    let mut doc = Document::default();
+    let (part, _) = add(&mut doc, "Part", 0);
+    boxed(&mut doc, part, false);
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let progress = std::sync::Arc::new(crate::progress::Progress::default());
+    progress.cancel();
+    let stopped = crate::progress::watch(progress, || state.bodies.iter().map(ModelBody::volume).collect::<Vec<_>>());
+    assert_eq!(stopped, vec![None]);
+    let mut tree = Tree::new(&doc, &state);
+    let bom = list(&mut tree, &Request { mass: true, ..Request::default() }).unwrap();
+    assert!(matches!(bom.total.mass, Mass::Grams(g) if g > 0.0), "{:?}", bom.total.mass);
+    assert!(state.bodies.iter().all(|b| b.volume().is_some_and(|v| (v - 1000.0).abs() < 1e-6)));
 }

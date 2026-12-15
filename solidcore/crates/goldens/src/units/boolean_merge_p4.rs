@@ -6,7 +6,7 @@
 //! Both sides' B-reps are compared with each loop use's start edge use chosen
 //! canonically ([`canonical_loop_starts`]): upstream's `BooleanPostProcess` deletes
 //! the intersection edges in `m_sIntersectionEdges` order, which `GetMappedBrepObjects`
-//! takes from a pointer-keyed map (`plan/upstream-issues.md` ND-258), and each
+//! takes from a pointer-keyed map (ND-258), and each
 //! `DeleteEdge` -> `SmLoopuse::CollectEdgeuses` resets the loop's start, so the native
 //! start (and the walk numbering it seeds) depends on heap addresses.
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};

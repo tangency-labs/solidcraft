@@ -98,8 +98,9 @@ fn graded(r: f64) {
     let report = body.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "r {r}: {}", report.text);
     let (k, b) = kernel_copy(&body);
-    // the tee's 5, one round per edge of the half ellipse
-    assert_eq!(b.face_list().len(), 8, "r {r}");
+    // the tee's 5 and one round: the half ellipse is a mitre's half between the pipes, its
+    // pieces joined across the pipes' seams turned through its end, so one face rounds it
+    assert_eq!(b.face_list().len(), 6, "r {r}");
 
     // both rails on the half ellipse x = z, G1, at stations along the spine
     let big_r = 8.0 + r;

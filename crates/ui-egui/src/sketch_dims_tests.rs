@@ -1,5 +1,6 @@
 //! Real keyboard input must stay inside the dimensions of the shape being drawn.
 
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 
@@ -170,7 +171,7 @@ fn two_point_circle_takes_a_typed_diameter() {
     assert!(sk.radius(0).is_some_and(|r| (r - 15.0).abs() < 1e-6), "{:?}", sk.radius(0));
     let c = sk.center(0).unwrap();
     // From the first point (the origin) toward the cursor at (20, 10).
-    let dir = solidcore_record::Vec2::new(20.0, 10.0).normalized().unwrap();
+    let dir = cad_values::Vec2::new(20.0, 10.0).normalized().unwrap();
     assert!((c - dir * 15.0).len() < 1e-6, "{c:?}");
 }
 
@@ -200,7 +201,7 @@ fn an_ellipse_takes_a_typed_major_and_minor_radius() {
     };
     let (c, m) = (sk.point(c).unwrap(), sk.point(m).unwrap());
     // From the centre (the origin) toward the cursor at (20, 10).
-    let dir = solidcore_record::Vec2::new(20.0, 10.0).normalized().unwrap();
+    let dir = cad_values::Vec2::new(20.0, 10.0).normalized().unwrap();
     assert!(c.len() < 1e-6 && (m - dir * 25.0).len() < 1e-6, "{c:?} {m:?}");
     assert!((r - 8.0).abs() < 1e-6, "{r}");
     let doc = &h.app.session.doc;
@@ -270,7 +271,7 @@ fn a_typed_rho_shapes_the_conic_whose_apex_is_placed_next() {
         .expect("the typed value placed a conic");
     assert!((rho - 0.8).abs() < 1e-9, "typed rho reached the command: {rho}");
     // The apex lands where the cursor was, within the pixel the cursor was converted through.
-    assert!(sketch.point(apex).unwrap().dist(solidcore_record::Vec2::new(20.0, 20.0)) < 0.5, "{:?}", sketch.point(apex));
+    assert!(sketch.point(apex).unwrap().dist(cad_values::Vec2::new(20.0, 20.0)) < 0.5, "{:?}", sketch.point(apex));
 }
 
 /// A rho the command would refuse stays in its box to be corrected, and places nothing.
@@ -335,6 +336,182 @@ fn rounded_rectangle_clicks_use_a_default_radius() {
     let r: f64 = 0.2 * 20.0;
     let want = w * hh - (4.0 - std::f64::consts::PI) * r * r;
     assert!((sketch.profiles[0].area - want).abs() < 0.05 * want, "area {} want about {want}", sketch.profiles[0].area);
+}
+
+#[test]
+fn a_typed_rectangle_side_still_previews_while_the_other_side_is_collapsed() {
+    let h = Harness::new();
+    crate::tool_modifiers::set_square_rectangle(false);
+    for command in ["sketch.rectangle.two_point", "sketch.rectangle.center", "sketch.rectangle.rounded"] {
+        for axis in 0..2 {
+            let mut tool = crate::tools::Tool::for_command(command).unwrap();
+            tool.pts.push((super::Vec2::ZERO, None));
+            tool.dims = super::boxes_for(command, 1);
+            tool.dims[axis].value = "10".into();
+            tool.dims[axis].locked = true;
+            let extent = if command == "sketch.rectangle.center" { 5.0 } else { 10.0 };
+            let (pointer, expected) = if axis == 0 {
+                (super::Vec2::new(20.0, 0.0), super::Vec2::new(extent, 0.0))
+            } else {
+                (super::Vec2::new(0.0, 20.0), super::Vec2::new(0.0, extent))
+            };
+            assert_eq!(super::effective(&h.app, &tool, pointer), expected, "{command}: typed axis {axis}");
+        }
+    }
+}
+
+#[test]
+fn a_typed_square_side_drops_a_matching_corner_snap_so_the_size_can_change() {
+    let h = Harness::new();
+    for command in ["sketch.rectangle.two_point", "sketch.rectangle.center", "sketch.rectangle.rounded"] {
+        let mut tool = crate::tools::Tool::for_command(command).unwrap();
+        tool.pts.push((super::Vec2::ZERO, None));
+        tool.dims = super::boxes_for(command, 1);
+        tool.dims[0].value = "10".into();
+        tool.dims[0].locked = true;
+        tool.square = true;
+        let extent = if command == "sketch.rectangle.center" { 5.0 } else { 10.0 };
+        let corner = super::Vec2::new(extent, extent);
+        let snapped = (corner, Some(format!("on:side:{extent},{extent}")));
+        assert_eq!(super::placed(&h.app, &tool, &snapped), (corner, None), "{command}: the typed side must remain free to resize");
+        tool.dims[0].locked = false;
+        assert_eq!(super::placed(&h.app, &tool, &snapped), snapped, "{command}: an untyped square keeps a corner already on its snap");
+    }
+}
+
+#[test]
+fn square_rectangle_keeps_a_single_typed_size_after_shift_is_released() {
+    for command in ["sketch.rectangle.two_point", "sketch.rectangle.center", "sketch.rectangle.rounded"] {
+        let mut h = drawing(command);
+        h.app.preferences.sketch_square_rectangles = true;
+        h.step(&json!({"move": {"world": [20, 10, 0]}})).unwrap();
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"move": {"world": [20, 10, 0]}, "shift": true})).unwrap();
+        h.step(&json!({"text": "10", "shift": true})).unwrap();
+        h.step(&json!({"move": {"world": [25, 4, 0]}})).unwrap();
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{command}: {:?}", h.app.status);
+        assert!(!h.app.tool.as_ref().unwrap().square, "{command}: the next shape starts without a latched modifier");
+        let state = h.app.session.world_state().unwrap();
+        let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        let want = if command == "sketch.rectangle.rounded" { 100.0 - (4.0 - std::f64::consts::PI) * 4.0 } else { 100.0 };
+        assert_eq!(sketch.profiles.len(), 1, "{command}");
+        assert!((sketch.profiles[0].area - want).abs() < 1e-6, "{command}: area {} want {want}", sketch.profiles[0].area);
+        assert!(sketch.sketch.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Equal { .. })), "{command}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{command}: one undo step");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.world_state().unwrap().sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.curves.is_empty());
+    }
+}
+
+#[test]
+fn a_typed_square_keeps_the_rectangles_can_turn_option_after_shift_is_released() {
+    use solidcraft_engine::sketch::ConstraintKind;
+
+    for command in ["sketch.rectangle.two_point", "sketch.rectangle.center"] {
+        let mut h = drawing(command);
+        h.app.preferences.sketch_square_rectangles = true;
+        h.app.tool.as_mut().unwrap().rotatable = true;
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"move": {"world": [20, 10, 0]}, "shift": true})).unwrap();
+        h.step(&json!({"text": "10", "shift": true})).unwrap();
+        assert!(h.app.tool.as_ref().unwrap().square, "{command}: typing under Shift holds the square action");
+        h.step(&json!({"move": {"world": [25, 4, 0]}})).unwrap();
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{command}: {:?}", h.app.status);
+
+        let tool = h.app.tool.as_ref().unwrap();
+        assert!(tool.pts.is_empty() && !tool.square, "{command}: the next rectangle starts without a latched square");
+        assert!(tool.rotatable, "{command}: finishing a square keeps Can turn selected");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{command}: the square and its typed side share one undo step");
+
+        let state = h.app.session.world_state().unwrap();
+        let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        assert!(sketch.report.ok(), "{command}: {:?}", sketch.report);
+        assert_eq!(sketch.profiles.len(), 1, "{command}");
+        assert!((sketch.profiles[0].area - 100.0).abs() < 1e-6, "{command}: the single typed 10 mm side sets both sides");
+        let count = |kind: fn(&ConstraintKind) -> bool| sketch.sketch.constraints.iter().filter(|constraint| kind(&constraint.kind)).count();
+        let horizontal = count(|kind| matches!(kind, ConstraintKind::Horizontal { .. }));
+        let vertical = count(|kind| matches!(kind, ConstraintKind::Vertical { .. }));
+        let parallel = count(|kind| matches!(kind, ConstraintKind::Parallel { .. }));
+        let perpendicular = count(|kind| matches!(kind, ConstraintKind::Perpendicular { .. }));
+        let equal = count(|kind| matches!(kind, ConstraintKind::Equal { .. }));
+        // Can turn supplies one removable horizontal constraint and relative side constraints.
+        // The typed square adds Equal; neither option may replace the other in run_shape.
+        assert_eq!((horizontal, vertical, parallel, perpendicular, equal), (1, 0, 2, 1, 1), "{command}: {:?}", sketch.sketch.constraints);
+    }
+}
+
+#[test]
+fn releasing_shift_before_typing_keeps_a_rectangle_and_two_typed_sizes_override_a_square() {
+    for both in [false, true] {
+        let mut h = drawing("sketch.rectangle.two_point");
+        h.app.preferences.sketch_square_rectangles = true;
+        h.step(&json!({"move": {"world": [20, 10, 0]}, "shift": true})).unwrap();
+        h.step(&json!({"move": {"world": [20, 10, 0]}})).unwrap();
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        if both {
+            h.step(&json!({"move": {"world": [20, 10, 0]}, "shift": true})).unwrap();
+        }
+        h.step(&json!({"text": "30", "shift": both})).unwrap();
+        if both {
+            tab(&mut h, false);
+            type_value(&mut h, "12");
+        }
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+        let state = h.app.session.world_state().unwrap();
+        let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        let want = if both { 360.0 } else { 300.0 };
+        assert!((sketch.profiles[0].area - want).abs() < 1e-6, "area {} want {want}", sketch.profiles[0].area);
+        assert!(!sketch.sketch.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Equal { .. })));
+    }
+}
+
+#[test]
+fn shift_makes_rounded_and_rotated_three_point_rectangles_square() {
+    for command in ["sketch.rectangle.rounded", "sketch.rectangle.three_point"] {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.preferences.sketch_square_rectangles = true;
+        h.step(&json!({"start": command})).unwrap();
+        h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
+        if command == "sketch.rectangle.three_point" {
+            h.step(&json!({"click": {"sketch": [6, 8]}})).unwrap();
+        }
+        h.step(&json!({"move": {"sketch": [20, -3]}, "shift": true})).unwrap();
+        h.step(&json!({"click": {"sketch": [20, -3]}, "shift": true})).unwrap();
+        assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{command}: {:?}", h.app.status);
+        let state = h.app.session.world_state().unwrap();
+        let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        let want = if command == "sketch.rectangle.rounded" { 400.0 - (4.0 - std::f64::consts::PI) * 16.0 } else { 100.0 };
+        assert_eq!(sketch.profiles.len(), 1, "{command}");
+        assert!((sketch.profiles[0].area - want).abs() < 1e-6, "{command}: area {} want {want}", sketch.profiles[0].area);
+        assert!(sketch.sketch.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Equal { .. })), "{command}");
+    }
+}
+
+#[test]
+fn automatic_dimensions_give_a_square_one_driving_side_and_one_undo_step() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.preferences.sketch_square_rectangles = true;
+    h.app.preferences.sketch_auto_dimensions = true;
+    h.step(&json!({"start": "sketch.rectangle.two_point"})).unwrap();
+    h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click": {"sketch": [20, 10]}, "shift": true})).unwrap();
+    assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.params.iter().filter(|p| p.model).count(), 1, "one side defines a square");
+    let state = h.app.session.world_state().unwrap();
+    let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert!((sketch.profiles[0].area - 400.0).abs() < 1e-6);
+    assert!(sketch.sketch.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Equal { .. })));
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.session.doc.params.iter().all(|p| !p.model));
 }
 
 /// "Dimension new shapes" (Preferences › Sketch) is off by default: shapes drawn by clicks get no
@@ -439,7 +616,7 @@ fn a_line_end_on_a_spline_snaps_on_it_and_stays_on_it() {
         sk.constraints
     );
     let end = sk.point(b).unwrap();
-    let to_segment = |a: solidcore_record::Vec2, b: solidcore_record::Vec2| {
+    let to_segment = |a: cad_values::Vec2, b: cad_values::Vec2| {
         let ab = b - a;
         let t = ((end - a).dot(ab) / ab.len2().max(1e-300)).clamp(0.0, 1.0);
         (a + ab * t).dist(end)
@@ -455,7 +632,7 @@ fn a_line_end_on_a_spline_snaps_on_it_and_stays_on_it() {
 /// snaps to horizontal or vertical, so the click must place exactly that line, on the circle.
 #[test]
 fn a_line_end_on_a_circle_within_the_axis_snap_lands_on_the_quadrant_the_preview_shows() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_engine::sketch::{ConstraintKind, CurveKind};
     let r = 30.0_f64;
     for (deg, end, horizontal) in [(-1.5_f64, Vec2::new(r, 0.0), true), (91.8, Vec2::new(0.0, r), false), (178.0, Vec2::new(-r, 0.0), true)] {
@@ -499,7 +676,7 @@ fn a_line_end_on_a_circle_within_the_axis_snap_lands_on_the_quadrant_the_preview
 /// Outside the axis snap a line end on a circle stays where the cursor meets the circle.
 #[test]
 fn a_line_end_on_a_circle_outside_the_axis_snap_stays_at_the_cursor() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_engine::sketch::CurveKind;
     let mut h = Harness::new();
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
@@ -636,14 +813,18 @@ fn rectangle_boxes_sit_beside_it_between_the_panels_too() {
     h.call("ui.view", json!({"view":"top"}));
     h.settle();
     let layout = h.app.viewport.layout.clone().unwrap();
+    let open = |rect: egui::Rect| layout.usable.as_ref().is_some_and(|u| u.contains_rect(crate::panel_runtime::logical_rect(rect.expand(30.0))));
+    let at_top = |top: f32| egui::Rect::from_two_pos(egui::pos2(400.0, top), egui::pos2(900.0, top + 200.0));
+    // One rectangle inside `drawable` and one in the open view outside it, wherever the
+    // panels leave those (the Sketch Options column starts below the navigator).
+    let inside = (0..60).map(|i| 100.0 + i as f32 * 10.0).find(|top| open(at_top(*top)) && layout.drawable.contains_rect(at_top(*top)));
+    // Well inside the open view, so a box beside it is never pushed back by the view's edge.
+    let roomy = |rect: egui::Rect| layout.usable.as_ref().is_some_and(|u| u.contains_rect(crate::panel_runtime::logical_rect(rect.expand(90.0))));
+    let outside = (0..60).map(|i| 100.0 + i as f32 * 10.0).find(|top| roomy(at_top(*top)) && !layout.drawable.contains_rect(at_top(*top)));
+    let (inside, outside) = (inside.expect("a rectangle inside drawable"), outside.expect("a rectangle in the open view outside drawable"));
     let mut offsets = Vec::new();
-    for top in [250.0f32, 650.0] {
+    for top in [outside, inside] {
         let (a, b) = (egui::pos2(400.0, top), egui::pos2(900.0, top + 200.0));
-        let rect = egui::Rect::from_two_pos(a, b);
-        // Both are in the open view; only the lower one is inside `drawable`.
-        let open = layout.usable.as_ref().is_some_and(|u| u.contains_rect(crate::panel_runtime::logical_rect(rect.expand(30.0))));
-        assert!(open, "{rect:?} is in the open view");
-        assert_eq!(layout.drawable.contains_rect(rect), top > 600.0, "{rect:?} against {:?}", layout.drawable);
         h.step(&json!({"start":"sketch.rectangle.two_point"})).unwrap();
         h.step(&json!({"click": [a.x, a.y]})).unwrap();
         h.step(&json!({"move": [b.x, b.y]})).unwrap();
@@ -1329,7 +1510,7 @@ fn a_lines_length_and_angle_boxes_do_not_overlap_in_an_isometric_view() {
     for length in [4.0, 8.0, 15.0] {
         for deg in (0..360).step_by(15) {
             let t = f64::from(deg).to_radians();
-            h.step(&json!({"move":{"sketch":[length * t.cos(), length * t.sin()]}})).unwrap();
+            h.step(&json!({"move":{"sketch":[length * t.det_cos(), length * t.det_sin()]}})).unwrap();
             h.frames(3);
             let boxes: Vec<_> =
                 (0..2usize).map(|i| h.ctx.memory(|m| m.area_rect(egui::Id::unique(("sc_dim_area", i)))).expect("value box shown")).collect();
@@ -1406,11 +1587,48 @@ fn edge_center_rectangle_typed_length_and_width_become_dimensions() {
     assert_eq!(sketch.sketch.constraints.iter().filter(|c| c.kind.is_dimension()).count(), 2);
 }
 
+/// #29733: the 3-Point Rectangle shows Length and Angle for its first edge and the Width across
+/// it, and typed values place the edge and the rectangle as the boxes say.
+#[test]
+fn a_three_point_rectangle_shows_its_edge_length_angle_and_width_boxes() {
+    use solidcraft_engine::sketch::ConstraintKind;
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.step(&json!({"start": "sketch.rectangle.three_point"})).unwrap();
+    h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
+    h.step(&json!({"move": {"sketch": [10, 5]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().dims.iter().map(|d| d.label).collect::<Vec<_>>(), ["Length", "Angle"]);
+    type_value(&mut h, "30");
+    tab(&mut h, false);
+    type_value(&mut h, "0 deg");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    // The typed length and angle place the first edge exactly as a line's would.
+    let t = h.app.tool.as_ref().unwrap();
+    assert_eq!(t.pts.len(), 2);
+    let b = t.pts[1].0;
+    assert!((b.x - 30.0).abs() < 1e-6 && b.y.abs() < 1e-6, "{b:?}");
+    // Once the edge is placed the Width box asks for the width across it.
+    h.step(&json!({"move": {"sketch": [30, 9]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().unwrap().dims.iter().map(|d| d.label).collect::<Vec<_>>(), ["Width"]);
+    type_value(&mut h, "12");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+    let state = h.app.session.world_state().unwrap();
+    let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    // The cursor at (30, 9) only picked the side: 30 long, 12 wide, above the edge.
+    let mut corners: Vec<_> = sk.points.iter().map(|p| (p.pos.x.round() as i64, p.pos.y.round() as i64)).collect();
+    corners.sort_unstable();
+    corners.dedup();
+    assert_eq!(corners, [(0, 0), (0, 12), (30, 0), (30, 12)], "{corners:?}");
+    assert_eq!(sk.constraints.iter().filter(|c| c.kind.is_dimension()).count(), 3, "length, angle and width drive it: {:?}", sk.constraints);
+    assert!(!sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Equal { .. })), "a typed width fixes the shape on its own");
+}
+
 /// #20719: the third point of a typed sweep keeps its height off the chord for a tiny sweep, where
 /// `1 - cos` would round to zero and leave the three points on one line.
 #[test]
 fn a_tiny_typed_sweep_keeps_the_third_point_off_the_chord() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let (s, e, h) = (Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.5, 1.0));
     let ordinary = super::arc_through(s, e, h, None, Some(std::f64::consts::FRAC_PI_2)).unwrap();
     assert!((ordinary.x - 0.5).abs() < 1e-12 && (ordinary.y - (0.5f64.sqrt() * (1.0 - 0.5f64.sqrt()))).abs() < 1e-12, "{ordinary:?}");
@@ -1423,7 +1641,7 @@ fn a_tiny_typed_sweep_keeps_the_third_point_off_the_chord() {
 /// with, and only those.
 #[test]
 fn the_arc_centre_guides_join_the_ends_it_lines_up_with() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let at = Vec2::new;
     // The corner of an L: level with one end and plumb with the other.
     let l = super::centre_guides(at(0.0, 0.0), [at(0.0, 50.0), at(50.0, 0.0)], 0.1);
@@ -1531,4 +1749,258 @@ fn a_typed_line_length_keeps_its_value_when_the_pointer_lands_on_its_field() {
     assert!(!moved.expand(2.0).contains(spot), "the typed field at {moved:?} is under the pointer at {spot:?}");
     let length = &h.app.tool.as_ref().unwrap().dims[0];
     assert_eq!((length.label, length.value.as_str(), length.locked), ("Length", "25", true));
+}
+
+#[test]
+fn newly_activated_dimension_preserves_focus_through_area_sizing() {
+    for command in ["sketch.line", "sketch.rectangle.two_point", "sketch.circle.center", "sketch.arc.center_point"] {
+        let mut h = drawing(command);
+        let mut tool = h.app.tool.take().unwrap();
+        tool.dims_focus = true;
+        // A fresh context forces the inline areas through their initial invisible layout.
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let cam = h.app.cam;
+        let proj = crate::viewport::Proj { cam, vp: cam.view_proj(960.0 / 600.0, 100.0), rect, bounds: None };
+        ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            super::boxes(&h.app, ui, &proj, &mut tool);
+        })
+        .textures_delta
+        .clear();
+        let pending = ctx.data_mut(|data| data.get_temp::<Option<egui::Id>>(egui::Id::unique("sc_dim_refocus"))).flatten();
+        assert_eq!(pending, Some(crate::sketch_dims::box_id(0)), "{command}: initial focus must survive sizing");
+        ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            super::boxes(&h.app, ui, &proj, &mut tool);
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(crate::sketch_dims::box_id(0)), "{command}");
+        ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events: vec![egui::Event::Text("25".to_owned())], ..Default::default() }, |ui| {
+            super::boxes(&h.app, ui, &proj, &mut tool);
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(tool.dims[0].value, "25", "{command}: typing must reach the newly visible field");
+        assert!(tool.dims[0].locked, "{command}: typing must lock the dimension");
+    }
+}
+
+/// #26206: placing a line in a chain, finishing a chain and starting another line, or undoing a
+/// line must leave the next segment's Length box ready for typed input before its second click.
+#[test]
+fn consecutive_lines_accept_typed_length_before_second_click() {
+    let mut h = drawing("sketch.line");
+    h.step(&json!({"click": {"world": [20, 0, 0]}})).unwrap();
+    h.step(&json!({"move": {"world": [20, 15, 0]}})).unwrap();
+    assert_focus(&h, 0);
+    h.step(&json!({"text": "15"})).unwrap();
+    let length = &h.app.tool.as_ref().unwrap().dims[0];
+    assert_eq!((length.label, length.value.as_str(), length.locked), ("Length", "15", true));
+    h.step(&json!({"key": "Enter"})).unwrap();
+
+    // End the chain, start a separate line, and type before its second click.
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.step(&json!({"click": {"world": [10, -10, 0]}})).unwrap();
+    h.step(&json!({"move": {"world": [10, 5, 0]}})).unwrap();
+    assert_focus(&h, 0);
+    h.step(&json!({"text": "12"})).unwrap();
+    let length = &h.app.tool.as_ref().unwrap().dims[0];
+    assert_eq!((length.label, length.value.as_str(), length.locked), ("Length", "12", true));
+    h.step(&json!({"key": "Enter"})).unwrap();
+
+    let state = h.app.session.world_state().unwrap();
+    let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert_eq!(sketch.sketch.curves.len(), 3);
+}
+
+#[test]
+fn undo_during_line_keeps_typed_length_input_working() {
+    let mut h = drawing("sketch.line");
+    h.step(&json!({"click": {"world": [20, 0, 0]}})).unwrap();
+    assert_focus(&h, 0);
+
+    // Ctrl+Z while the unlocked Length box is focused must undo the placed line, not be swallowed.
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.step(&json!({"move": {"world": [10, 10, 0]}})).unwrap();
+    {
+        let state = h.app.session.world_state().unwrap();
+        let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        assert_eq!(sketch.sketch.curves.len(), 0);
+    }
+    assert_focus(&h, 0);
+    h.step(&json!({"text": "18"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    {
+        let state = h.app.session.world_state().unwrap();
+        let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        assert_eq!(sketch.sketch.curves.len(), 1);
+        assert!(sketch.sketch.points.iter().any(|p| (p.pos.len() - 18.0).abs() < 1e-6));
+    }
+
+    // Undo triggered outside the viewport (such as the Undo button) still restores focus cleanly.
+    h.ctx.memory_mut(|m| m.surrender_focus(super::box_id(0)));
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(1);
+    h.step(&json!({"move": {"world": [0, 12, 0]}})).unwrap();
+    assert_focus(&h, 0);
+    h.step(&json!({"text": "22"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    let state = h.app.session.world_state().unwrap();
+    let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert_eq!(sketch.sketch.curves.len(), 1);
+    assert!(sketch.sketch.points.iter().any(|p| (p.pos.len() - 22.0).abs() < 1e-6));
+}
+
+fn right_click(h: &mut Harness, at: [f64; 3]) {
+    h.step(&json!({"click": {"world": at}, "button": "right"})).unwrap();
+    h.frames(2);
+}
+
+fn menu_open(h: &Harness) -> bool {
+    h.app.viewport.context_menu.is_some()
+}
+
+fn switch_item(h: &Harness) -> crate::ui_kit::Item {
+    crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport).remove(0)
+}
+
+/// Click the menu's Switch to Radius / Diameter row where it is drawn.
+fn click_switch_row(h: &mut Harness) {
+    assert_eq!(switch_item(h).id, "ui.togglePlacementDiameter");
+    h.step(&json!({"click": {"handle": "menu:ui.togglePlacementDiameter"}})).unwrap();
+    h.frames(2);
+    assert!(!menu_open(h), "the row closes the menu");
+}
+
+fn box_labels(h: &Harness) -> Vec<&'static str> {
+    h.app.tool.as_ref().unwrap().dims.iter().map(|b| b.label).collect()
+}
+
+fn sketch_constraints(h: &Harness) -> Vec<solidcraft_engine::sketch::ConstraintKind> {
+    let sid = h.app.session.active_sketch.unwrap();
+    h.app.session.model.state().sketch(sid).unwrap().sketch.constraints.iter().map(|c| c.kind.clone()).collect()
+}
+
+/// #26227: a right-click while a circle is being placed keeps the circle and opens the normal
+/// menu with Switch to Radius on top; the switch turns the Diameter box into a Radius box.
+#[test]
+fn right_click_while_drawing_a_circle_keeps_it_and_offers_radius() {
+    use solidcraft_engine::sketch::ConstraintKind;
+    let mut h = drawing("sketch.circle.center");
+    right_click(&mut h, [20.0, 10.0, 0.0]);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1), "the tool and its first point stay");
+    assert!(menu_open(&h));
+    assert_eq!(h.app.menu.target, crate::context_menu::Target::Viewport);
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    assert_eq!((menu[0].id.as_str(), menu[0].label.as_str()), ("ui.togglePlacementDiameter", "Switch to Radius"));
+    assert_eq!(menu[1].id, "-");
+    assert!(menu.iter().any(|i| i.id == "ui.finishSketch"), "the whole sketch menu follows");
+    click_switch_row(&mut h);
+    assert_eq!(box_labels(&h), ["Radius"]);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1), "the row click places no point");
+    let state = crate::open_meshing::session_world(&h.app.session);
+    assert!(state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.curves.is_empty(), "the row click placed a circle");
+    assert_eq!(switch_item(&h).label, "Switch to Diameter");
+    type_value(&mut h, "5");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    assert_eq!(sk.curves.len(), 1, "{:?}", h.app.status);
+    assert!(sk.radius(0).is_some_and(|r| (r - 5.0).abs() < 1e-6), "{:?}", sk.radius(0));
+    assert!(sketch_constraints(&h).iter().any(|k| matches!(k, ConstraintKind::Radius { value, .. } if (*value - 5.0).abs() < 1e-6)));
+}
+
+/// #26227: the same for a centre-point arc, whose Radius box switches to Diameter and whose
+/// typed value stays a Diameter dimension once the sweep is placed.
+#[test]
+fn right_click_while_drawing_a_center_arc_offers_diameter() {
+    use solidcraft_engine::sketch::ConstraintKind;
+    let mut h = drawing("sketch.arc.center_point");
+    assert_eq!(box_labels(&h), ["Radius"]);
+    right_click(&mut h, [20.0, 10.0, 0.0]);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1));
+    assert_eq!(switch_item(&h).label, "Switch to Diameter");
+    click_switch_row(&mut h);
+    assert_eq!(box_labels(&h), ["Diameter"]);
+    type_value(&mut h, "10");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(2), "{:?}", h.app.status);
+    h.step(&json!({"click": {"world": [0, 5, 0]}})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    assert_eq!(sk.curves.len(), 1, "{:?}", h.app.status);
+    assert!(sk.radius(0).is_some_and(|r| (r - 5.0).abs() < 1e-6), "{:?}", sk.radius(0));
+    assert!(sketch_constraints(&h).iter().any(|k| matches!(k, ConstraintKind::Diameter { value, .. } if (*value - 10.0).abs() < 1e-6)));
+}
+
+/// #26227: the click that closes the menu only closes it, and Escape closes the menu before it
+/// ends the shape and then the tool.
+#[test]
+fn closing_the_placement_menu_does_not_place_a_point_and_escape_exits_in_steps() {
+    let mut h = drawing("sketch.circle.center");
+    right_click(&mut h, [20.0, 10.0, 0.0]);
+    assert!(menu_open(&h));
+    h.step(&json!({"click": {"world": [-30, -30, 0]}})).unwrap();
+    h.frames(2);
+    assert!(!menu_open(&h));
+    let state = crate::open_meshing::session_world(&h.app.session);
+    assert!(state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.curves.is_empty(), "no circle was placed");
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1));
+
+    right_click(&mut h, [20.0, 10.0, 0.0]);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(!menu_open(&h), "Escape closes the menu");
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1), "and only the menu");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(0));
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(h.app.tool.is_none());
+}
+
+/// #28157: clearing a Sketch draw tool's dimension box (Length on Line, Width on Two-Point
+/// Rectangle) means "not typed" rather than an empty-expression error: clicking or pressing
+/// Enter places the geometry freely without a bogus dimension or `expression: empty expression`.
+#[test]
+fn clearing_sketch_draw_dim_box_does_not_error_and_draws_freely() {
+    let no_error = |h: &Harness| h.app.status.as_ref().is_none_or(|(_, _, err)| !*err);
+
+    // 1. Line tool: type a length, clear it with Backspace, press Enter -> draws freely at cursor.
+    let mut h = drawing("sketch.line");
+    h.step(&json!({"move": {"world": [24, 0, 0]}})).unwrap();
+    assert_focus(&h, 0);
+    h.step(&json!({"text": "15"})).unwrap();
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"key": "Backspace"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(no_error(&h), "clearing Line Length must not report an error: {:?}", h.app.status);
+    {
+        let state = h.app.session.world_state().unwrap();
+        let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        assert_eq!(sketch.sketch.curves.len(), 1, "Line should be placed freely after clearing Length");
+        assert!(
+            !sketch.sketch.constraints.iter().any(|c| c.kind.is_dimension()),
+            "cleared Length must not create a dimension constraint: {:?}",
+            sketch.sketch.constraints
+        );
+    }
+
+    // 2. Two-Point Rectangle: clear Width, Tab to Height (Width unlocks cleanly), enter Height,
+    //    then press Enter -> places rectangle freely along X with Height=10 and no error.
+    let mut h = drawing("sketch.rectangle.two_point");
+    h.step(&json!({"move": {"world": [30, 18, 0]}})).unwrap();
+    assert_focus(&h, 0);
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"key": "Backspace"})).unwrap();
+    assert!(no_error(&h), "clearing Rectangle Width must not error: {:?}", h.app.status);
+    assert!(!super::has_locked(h.app.tool.as_ref().unwrap(), "Width"), "cleared Width must not count as a typed lock");
+    h.step(&json!({"key": "Tab"})).unwrap();
+    assert!(!h.app.tool.as_ref().unwrap().dims[0].locked, "Tabbing away from cleared Width unlocks it so cursor tracking resumes");
+    h.step(&json!({"text": "10"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(no_error(&h), "finishing Rectangle after clearing Width must not error: {:?}", h.app.status);
+    let state = h.app.session.world_state().unwrap();
+    let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert_eq!(sketch.sketch.curves.len(), 4, "Two-Point Rectangle should place all 4 edges");
 }

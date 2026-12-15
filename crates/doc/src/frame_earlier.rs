@@ -40,14 +40,14 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use solidcore_record::{Region2, Vec2, Vec3};
+use cad_values::{Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{self as kernel, PointClass};
 
-use super::super::{ModelState, mirror_matrix, pattern_transforms, point, val};
+use super::super::{ModelState, mirror_matrix, own_copies, point, val};
 use super::{
-    Axes, CutEnd, Layout, Reach, copes, frame_ends, frame_member_id, gap_value, layout, member_line_ids, member_lines_of, member_tool, members_at,
-    overlap_overrides, overlap_parent, overrides, pieced, placer, plans, section_axes, section_reach, turned_at,
+    Axes, CutEnd, Layout, Reach, copes, frame_ends, frame_member_id, gap_value, layout, member_line_ids, member_lines_of, member_placing,
+    member_tool, members_at, overlap_overrides, overlap_parent, overrides, pieced, placer, plans, section_axes, section_reach,
 };
 use crate::expr::{Kind, Value};
 use crate::frame::MAX_MEMBERS;
@@ -67,7 +67,8 @@ type Pose = (u64, Mat, Option<usize>);
 /// Every tube made before feature `f` by a FrameMember feature, and every moved / mirrored / patterned copy of
 /// one, as a cutting tool placed where that body is now: (body name, tool), and each one's id as an overlap piece's id
 /// names it (ruling O4): a Frame Member's own tube `<feature id>:<member id>` ([`frame_member_id`]), a copy (or a tube
-/// whose member isn't found) its body name; and each one's [`Reach`], its member's line placed where the tool is.
+/// whose member isn't found) its body name; each one's [`Reach`], its member's line placed where the tool is; and
+/// whether each one's section is open (an angle, a channel, a beam: [`frame_multi_trim::is_open`]).
 /// Tools are built once per call, each the tube's real shape when `f` copes ([`copes`]), grown by the weld gap `gap`
 /// (the fitted frame's, for what its ends are fitted to; 0 for the tubes as they are).
 pub fn earlier_tools(
@@ -76,7 +77,7 @@ pub fn earlier_tools(
     f: &Feature,
     st: &ModelState,
     gap: f64,
-) -> Result<(Vec<(String, Traced)>, Vec<String>, Vec<Reach>)> {
+) -> Result<(Vec<(String, Traced)>, Vec<String>, Vec<Reach>, Vec<bool>)> {
     let Some(here) = doc.features.iter().position(|g| g.id == f.id) else { return Ok(Default::default()) };
     let coped = copes(&f.kind);
     // Each Frame Member's own tube's id.
@@ -127,8 +128,8 @@ pub fn earlier_tools(
                 continue;
             }
             FeatureKind::Move { bodies, .. } => (bodies.as_slice(), &[], move_matrix(vals, &g.kind).into_iter().collect()),
-            FeatureKind::Pattern { features, pattern, bodies, .. } => {
-                (bodies.as_slice(), features.as_slice(), pattern_transforms(doc, vals, st, g.component, pattern).unwrap_or_default())
+            FeatureKind::Pattern { features, bodies, .. } => {
+                (bodies.as_slice(), features.as_slice(), own_copies(doc, vals, st, g).unwrap_or_default())
             }
             FeatureKind::Mirror { features, plane, bodies, combine: false, .. } => {
                 let mirror = doc.resolve_plane_in(vals, plane, 0, g.component, Some(st)).map(|pl| mirror_matrix(&pl));
@@ -167,6 +168,7 @@ pub fn earlier_tools(
     let mut out = Vec::new();
     let mut ids = Vec::new();
     let mut reach = Vec::new();
+    let mut open = Vec::new();
     for b in &st.bodies {
         let Some((_, poses)) = tracked.get(&b.name) else { continue };
         let (Some(to_f), false, Ok(bounds)) = (into_f(b.component), b.body.is_mesh(), b.body.exact_bounds()) else { continue };
@@ -203,15 +205,17 @@ pub fn earlier_tools(
                     None => continue,
                     // A member's own body, whole: its middle, as before overlaps (#4003).
                     Some(_) if !pieces.contains(&b.name) && points.get(1).is_some_and(inside) => false,
-                    // A piece of a tube an overlap split, or a body a cut or a notch left without its middle: the point
-                    // at the middle of the body's own span along the member (points run linearly along it), and the
-                    // tool cut to that span.
+                    // A piece of a tube an overlap split, or a body a cut, a trim or a notch left without its middle:
+                    // the middle of the body's own span along the member, else a quarter of the way into it from either
+                    // end (a notch over a tube crossing it may have taken the middle away), points running linearly
+                    // along it, and the tool cut to that span, so nothing trimmed away is fitted to.
                     Some(_) => {
                         let (pa, pz) = (crate::apply_point(m, a), crate::apply_point(m, z));
                         let Some((lo, hi)) = extent((pa, pz), &bounds, &crate::IDENTITY) else { continue };
-                        let t = (lo + hi) * 0.5 / pa.dist(pz).max(f64::MIN_POSITIVE);
+                        let len = pa.dist(pz).max(f64::MIN_POSITIVE);
                         let [p1, _, p3] = points;
-                        if !inside(&(p1 + (p3 - p1) * ((t - 0.25) / 0.5))) {
+                        let at = |share: f64| p1 + (p3 - p1) * (((lo + (hi - lo) * share) / len - 0.25) / 0.5);
+                        if ![0.5, 0.25, 0.75].iter().any(|&share| inside(&at(share))) {
                             continue;
                         }
                         true
@@ -238,11 +242,12 @@ pub fn earlier_tools(
                 out.push((b.name.clone(), tool));
                 ids.push(ids_of.get(&b.name).cloned().unwrap_or_else(|| b.name.clone()));
                 reach.push((crate::apply_point(&at, a), crate::apply_point(&at, z), source.reach(k) * stretch(&at)));
+                open.push(source.open(k));
                 break 'body;
             }
         }
     }
-    Ok((out, ids, reach))
+    Ok((out, ids, reach, open))
 }
 
 /// How much `m` may lengthen a distance: 1 for a rigid move or a mirror, else infinite (no pair is then ruled out by
@@ -270,10 +275,10 @@ fn extent((a, b): (Vec3, Vec3), piece: &solidcraft_geom::Aabb3, to: &Mat) -> Opt
 fn span(tool: &Traced, (a, b): (Vec3, Vec3), piece: &solidcraft_geom::Aabb3, to_f: &Mat) -> Result<Traced> {
     let d = (b - a).normalized().ok_or_else(|| DocError::Invalid("an earlier tube's line has no length".into()))?;
     let (from, to) = extent((a, b), piece, to_f).ok_or_else(|| DocError::Invalid("an earlier piece has no span".into()))?;
+    let _span = solidcraft_profile::span("doc", "earlier_span");
     let mut body = tool.body.clone();
     for (at, normal) in [(from, d), (to, -d)] {
-        let plane =
-            solidcore_record::Plane::from_normal(a + d * at, normal).ok_or_else(|| DocError::Invalid("an earlier piece has no span".into()))?;
+        let plane = cad_values::Plane::from_normal(a + d * at, normal).ok_or_else(|| DocError::Invalid("an earlier piece has no span".into()))?;
         body = kernel::half_space(&body, &plane, true)?.0.ok_or_else(|| DocError::Invalid("an earlier piece's tool is empty".into()))?;
     }
     Ok(crate::lineage::numbered_tool(body))
@@ -324,7 +329,9 @@ struct Members {
 
 impl Members {
     fn of(doc: &Document, vals: &BTreeMap<String, Value>, g: &Feature, st: &ModelState, (coped, gap): (bool, f64)) -> Result<Members> {
-        if let Some(features) = crate::frame::group_features(g)? {
+        if !crate::frame::groups_joined(&g.kind)
+            && let Some(features) = crate::frame::group_features(g)?
+        {
             let groups = features.iter().map(|f| Self::of(doc, vals, f, st, (coped, gap))).collect::<Result<Vec<_>>>()?;
             let segments = groups.iter().flat_map(|g| g.segments.iter().cloned()).collect();
             let points = groups.iter().flat_map(|g| g.points.iter().copied()).collect();
@@ -344,7 +351,7 @@ impl Members {
         let FeatureKind::FrameMember { corner, corners, gap: own_gap, .. } = &g.kind else {
             return Err(DocError::Invalid("not a frame member feature".into()));
         };
-        let Layout { segments, regions, at, turn, sketch_x, drawn, planes, turns, centre, up, .. } = layout(doc, vals, g, st)?;
+        let Layout { segments, regions, at, turn, sketch_x, drawn, planes, turns, centre, placing, up, .. } = layout(doc, vals, g, st)?;
         let own_gap = gap_value(vals, own_gap.as_ref(), "`gap`")?;
         let corners = &overrides(*corner, (&segments, &planes, &drawn, sketch_x), corners, Some((vals, own_gap)))?;
         // ponytail: an earlier frame's corner or chain corner that its own Fit Ends left Free is cut here as jointed
@@ -354,11 +361,10 @@ impl Members {
         let overlaps = overlap_overrides(*corner, &segments, &planes, corners);
         // Where crossings cut its lines its members are their pieces, as `member_line_ids` lists them.
         // Its members turned by its Rotate steps (#15070), as it built them.
-        let own: Vec<f64> =
-            member_lines_of(&segments, plan.as_ref().or(crossing.as_ref())).iter().map(|l| turns.get(l).copied().unwrap_or(0.0)).collect();
-        let ats: Vec<Vec2> = own.iter().map(|t| turned_at(at, centre, *t)).collect();
+        let lines = member_lines_of(&segments, plan.as_ref().or(crossing.as_ref()));
+        let (ats, group_turns, own) = member_placing(&lines, &placing, (at, turn), &turns, centre);
         let (segments, planes, drawn) = pieced(segments, planes, drawn, plan.as_ref().or(crossing.as_ref()))?;
-        let (axes, _) = section_axes(&segments, &planes, plan.as_ref(), turn, &own, up)?;
+        let (axes, _) = section_axes(&segments, &planes, plan.as_ref(), &group_turns, &own, up)?;
         let inside = regions.first().map(|r| r.interior_point()).ok_or_else(|| DocError::Invalid("the member profile has no area".into()))?;
         let (ends, points) = {
             let placed = placer(&axes, &ats);
@@ -381,6 +387,17 @@ impl Members {
         }
         let ext = self.ends.get(m).map_or(0.0, |e| e.iter().flatten().map(|c| c.1).fold(0.0, f64::max));
         section_reach(&self.regions, self.ats.get(m).copied().unwrap_or(Vec2::ZERO)) + ext
+    }
+
+    /// Whether member m's section is open ([`frame_multi_trim::is_open`]).
+    fn open(&self, mut m: usize) -> bool {
+        for group in &self.groups {
+            if m < group.segments.len() {
+                return group.open(m);
+            }
+            m = m.saturating_sub(group.segments.len());
+        }
+        crate::frame_multi_trim::is_open(&self.regions)
     }
 
     /// Member m's tool, built the first time it is asked for.

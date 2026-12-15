@@ -1,0 +1,17 @@
+[package]
+name = "solidcore-numerics"
+description = "solidcore's lowest maths: outward rounding by one ulp (next_up, next_down) on plain f64, with no kernel type. Applications may depend on it directly."
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+repository = "https://github.com/tangency-labs/solidcore"
+keywords = ["cad", "numerics", "interval"]
+categories = ["mathematics"]
+
+# Layers §3: the bottom of the kernel's crates. It has no dependencies at all: its functions take
+# plain numbers.
+[dependencies]
+
+[lints]
+workspace = true

@@ -5,7 +5,7 @@
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use solidcore_record::brep::Brep;
+use solidcraft_kernel::api::record::brep::Brep;
 use solidcraft_kernel::{SmlibCheck, box_solid, validity};
 
 use super::*;
@@ -16,7 +16,7 @@ const UP: [f64; 3] = [0.0, 0.0, 1.0];
 
 /// What a body is: its record.
 fn record(b: &Body) -> Brep {
-    b.record().clone()
+    b.try_record().unwrap().clone()
 }
 
 /// A box from corner `a` to corner `b`.

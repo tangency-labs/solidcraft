@@ -2,8 +2,8 @@
 //! one.
 
 use serde_json::{Value, json};
-use solidcraft_doc::FeatureKind;
 use solidcraft_doc::expr::Kind;
+use solidcraft_doc::{FeatureKind, MeshConvertMethod};
 use solidcraft_geom::PlaneGeom;
 
 use super::{
@@ -28,7 +28,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("import")
         .contract(&MESH_CONVERT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("body?: mesh body name (default: the selected mesh body); tolerance?: length expression (default 0.05 mm): rebuild a closed mesh as an editable solid — supported straight-extrusion parts and planar shoulders as planar and cylindrical faces, other closed meshes as the faceted solid their triangles describe — with a parametric timeline feature in the mesh body's owning component (the active component must be that component or an ancestor; otherwise activate the named component first); the active component is unchanged; for meshes over the conversion triangle limit, run Reduce Mesh (mesh.reduce) on the source and convert the reduced copy; name?"),
+        .params("body?: mesh body name (default: the selected mesh body); tolerance?: length expression (default 0.05 mm); method?: standard (default) or reconstruct (the mesh painted into faces, each fitted a plane, cylinder, cone, sphere or torus; others stay facets); repair?: bool (default false: repair the mesh first without moving it, filling holes over their own corners, putting doubled, flipped and stray facets right and leaving edges of more than two triangles with two; refused, naming the edges left, when it cannot close the mesh, before either method): rebuild a closed mesh as an editable solid — supported straight-extrusion parts and planar shoulders as planar and cylindrical faces, other closed meshes as the faceted solid their triangles describe — with a parametric timeline feature in the mesh body's owning component (the active component must be that component or an ancestor; otherwise activate the named component first); the active component is unchanged; for meshes over the conversion triangle limit, run Reduce Mesh (mesh.reduce) on the source and convert the reduced copy; name?"),
     CommandSpec::new("mesh.reduce", "Reduce Mesh", crate::checked!("mesh.reduce", reduce))
         .icon("mesh_reduce")
         .contract(&MESH_REDUCE_CONTRACT)
@@ -256,9 +256,9 @@ fn section_stack(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The first plane, as the sketches will have it, and the body's reach along its normal.
     let base = super::sketch::plane_ref(s, &json!({ "plane": plane_value }), cmd)?;
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     let plane = s.doc.resolve_plane_in(&vals, &base, 0, s.active_component, Some(state.as_ref())).map_err(|e| bad(cmd, e.to_string()))?;
-    let v3 = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+    let v3 = |v: cad_values::Vec3| [v.x, v.y, v.z];
     let reach = solidcraft_kernel::affine::span_along(v3(bounds.min), v3(bounds.max), v3(plane.origin), v3(plane.normal()))
         .map_err(|_| bad(cmd, "the mesh body's reach along the plane's normal is not a finite length"))?;
     let from = length(s, p, "from", cmd)?.unwrap_or(reach[0]);
@@ -449,10 +449,15 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let tolerance = expr(p, "tolerance").unwrap_or_else(|| "0.05 mm".into());
     check_expr(s, &tolerance, Kind::Length, cmd, "tolerance")?;
+    let method = match p.get("method") {
+        None | Some(Value::Null) => MeshConvertMethod::Standard,
+        Some(v) => serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "`method` must be standard or reconstruct"))?,
+    };
     // Conversion edits the component definition, independent of its occurrence placement.
     let active_component = std::mem::replace(&mut s.active_component, owner);
     let active_occurrence_path = s.active_occurrence_path.take();
-    let result = add_feature(s, p, FeatureKind::MeshConvert { body: body.into(), tolerance });
+    let repair = bool_(p, "repair").unwrap_or(false);
+    let result = add_feature(s, p, FeatureKind::MeshConvert { body: body.into(), tolerance, method, repair });
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
     result
@@ -515,6 +520,53 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     result["target_triangles"] = target.into();
     result["achieved_triangles"] = achieved.into();
     Ok(result)
+}
+
+/// The facet of the mesh body `b` nearest `p` and its distance: a mesh body has no exact faces, its
+/// facets (the faces its triangles are grouped in) are its faces. `None` for a B-rep body, whose
+/// faces are found on its exact geometry, or a mesh with no triangle.
+pub(crate) fn nearest_facet(b: &solidcraft_doc::ModelBody, p: cad_values::Vec3) -> Option<(u32, f64)> {
+    if !b.body.is_mesh() {
+        return None;
+    }
+    let m = b.mesh();
+    let mut near: Option<(u32, f64)> = None;
+    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+        let Some([a, bb, c]) = m.tri(t) else { continue };
+        let d = point_triangle_dist(p, a, bb, c);
+        if near.is_none_or(|(_, nd)| d < nd) {
+            near = Some((*f, d));
+        }
+    }
+    near
+}
+
+/// The normals of facet `facet`'s triangles of the mesh body `b`, in triangle order (a degenerate
+/// triangle has none). Empty for a B-rep body, whose face normals come from its exact surface.
+pub(crate) fn facet_normals(b: &solidcraft_doc::ModelBody, facet: u32) -> Vec<cad_values::Vec3> {
+    use solidcraft_geom::prelude::*;
+    if !b.body.is_mesh() {
+        return Vec::new();
+    }
+    let m = b.mesh();
+    m.triangles
+        .iter()
+        .zip(&m.tri_face)
+        .filter(|(_, tf)| **tf == facet)
+        .filter_map(|(t, _)| m.tri(t))
+        .filter_map(|[a, b, c]| (b - a).cross(c - a).normalized())
+        .collect()
+}
+
+/// The distance from `p` to the triangle abc (to its nearest side for a degenerate one: infinite).
+pub(crate) fn point_triangle_dist(p: cad_values::Vec3, a: cad_values::Vec3, b: cad_values::Vec3, c: cad_values::Vec3) -> f64 {
+    use solidcraft_geom::prelude::*;
+    let n = (b - a).cross(c - a);
+    let Some(nn) = n.normalized() else { return f64::INFINITY };
+    let h = (p - a).dot(nn);
+    let q = p - nn * h;
+    let inside = [(a, b), (b, c), (c, a)].iter().all(|(u, v)| (*v - *u).cross(q - *u).dot(n) >= -1e-12);
+    if inside { h.abs() } else { [(a, b), (b, c), (c, a)].iter().map(|(u, v)| p.dist_to_segment(*u, *v)).fold(f64::INFINITY, f64::min) }
 }
 
 #[cfg(test)]

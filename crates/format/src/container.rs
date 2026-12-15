@@ -408,10 +408,13 @@ impl<R: Read + Seek> Reader<R> {
                 return Err(invalid("duplicate or invalid archive entry"));
             }
             total = total.checked_add(part.size()).ok_or_else(|| invalid("expanded size overflow"))?;
-            if limits.exceeds_expanded(&name, part.size(), total) {
-                return Err(invalid("expanded package too large"));
+            if part.size() > (limits.part_limit)(&name) as u64 {
+                return Err(FormatError::TooLarge { size: part.size(), limit: (limits.part_limit)(&name) as u64 });
             }
             exceeds_expanded_open_limit |= open_limits.is_some_and(|open| open.exceeds_expanded(&name, part.size(), total));
+        }
+        if total > (limits.max_expanded)() as u64 {
+            return Err(FormatError::TooLarge { size: total, limit: (limits.max_expanded)() as u64 });
         }
         Ok(Self { zip, blobs: BTreeMap::new(), hydrated: 0, document: None, exceeds_expanded_open_limit, limits })
     }
@@ -444,6 +447,11 @@ impl<R: Read + Seek> Reader<R> {
         self.zip.file_names().enumerate().filter_map(|(index, name)| name.ok().map(|name| (name.into_owned(), index))).collect()
     }
 
+    /// The length the directory declares for a part, before reading or decompressing it.
+    pub fn part_length(&mut self, name: &str) -> Result<u64, FormatError> {
+        self.zip.by_name(name).map(|part| part.size()).map_err(|e| invalid(format!("required part `{name}`: {e}")))
+    }
+
     /// The part of this name, at most `limit` bytes.
     pub fn limited_part(&mut self, name: &str, limit: usize) -> Result<Vec<u8>, FormatError> {
         let part = self.zip.by_name(name).map_err(|e| invalid(format!("required part `{name}`: {e}")))?;
@@ -454,6 +462,27 @@ impl<R: Read + Seek> Reader<R> {
     pub fn limited_part_at(&mut self, index: usize, limit: usize) -> Result<Vec<u8>, FormatError> {
         let part = self.zip.by_index(index).map_err(|e| invalid(format!("part {index}: {e}")))?;
         read_limited(part, limit)
+    }
+
+    /// Read a part through a callback that consumes its stream to EOF. The
+    /// callback receives the part's declared uncompressed length.
+    pub fn read_part_with<T, E>(&mut self, name: &str, limit: usize, read: impl FnOnce(&mut dyn Read, usize) -> Result<T, E>) -> Result<T, E>
+    where
+        E: From<FormatError>,
+    {
+        let part = self.zip.by_name(name).map_err(|e| invalid(format!("required part `{name}`: {e}")))?;
+        let expected = part.size();
+        if expected > limit as u64 {
+            return Err(invalid("part too large").into());
+        }
+        // A compressed part may expand beyond its declared size (a decompression bomb): stop
+        // one byte past it instead of at the limit.
+        let mut source = part.take(expected + 1);
+        let value = read(&mut source, expected as usize)?;
+        if source.limit() != 1 || source.read(&mut [0]).map_err(invalid)? != 0 {
+            return Err(invalid("part too large or length mismatch").into());
+        }
+        Ok(value)
     }
 
     /// The blob `value`'s `field` names, of this extension, within its part limit.

@@ -2,9 +2,10 @@
 //! against its revolved volume; the same collar from the foot edge, the side face and a point; a
 //! foot within and beyond the tolerance off the face, a leaning stud; the parts unchanged.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_kernel::{SmlibCheck, box_solid, cylinder, validity};
 
 use super::*;
@@ -33,11 +34,11 @@ fn collar_volume(d: f64, c: StudCollar) -> f64 {
         if w < h {
             let cc = (ro * ro - r * r - h * h) / (2.0 * w);
             let rad = ro - cc;
-            (rad * rad - (rho - cc).powi(2)).max(0.0).sqrt()
+            (rad * rad - (rho - cc).det_powi(2)).max(0.0).sqrt()
         } else {
             let k = (h * h - w * w) / (2.0 * h);
             let rad = h - k;
-            k + (rad * rad - (rho - r).powi(2)).max(0.0).sqrt()
+            k + (rad * rad - (rho - r).det_powi(2)).max(0.0).sqrt()
         }
     };
     let n = 200_000;
@@ -120,7 +121,7 @@ fn side(stud: &Body) -> usize {
 #[test]
 fn the_collar_is_the_same_from_the_foot_edge_the_side_face_and_a_point() {
     let (plate, stud) = scene(0.0);
-    let (rp, rs) = (plate.record().clone(), stud.record().clone());
+    let (rp, rs) = (plate.try_record().unwrap().clone(), stud.try_record().unwrap().clone());
     let want = collar_volume(10.0, StudCollar { outer: 13.0, height: 4.0 });
     let face = top(&plate);
     let from_edge =
@@ -134,8 +135,8 @@ fn the_collar_is_the_same_from_the_foot_edge_the_side_face_and_a_point() {
         let bb = s.body.exact_bounds().unwrap();
         assert!(bb.min.z.abs() < 1e-9 && (bb.max.z - 4.0).abs() < 1e-9, "{what}: {bb:?}");
     }
-    assert_eq!(plate.record(), &rp, "plate changed");
-    assert_eq!(stud.record(), &rs, "stud changed");
+    assert_eq!(plate.try_record().unwrap(), &rp, "plate changed");
+    assert_eq!(stud.try_record().unwrap(), &rs, "stud changed");
 }
 
 #[test]
@@ -192,7 +193,7 @@ fn a_collar_past_the_face_s_edge_is_refused_with_the_diameter_that_fits() {
 fn a_leaning_stud_builds_round_its_axis_with_a_notice() {
     let plate = box_solid(Vec3::new(-15.0, -15.0, -4.0), Vec3::new(15.0, 15.0, 0.0)).unwrap();
     let lean = 2.0_f64.to_radians();
-    let stud = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(lean.sin(), 0.0, lean.cos()), 5.0, 14.0).unwrap();
+    let stud = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(lean.det_sin(), 0.0, lean.det_cos()), 5.0, 14.0).unwrap();
     let foot = stud.edges(0.01).unwrap().iter().find(|e| e.mid.z.abs() < 0.5).unwrap().index;
     let s = stud_site_from_edge(&stud, foot, &plate, top(&plate), StudProcess::DrawnArc, None, &WeldSettings::default(), Level::C).unwrap();
     check(&s.body, "leaning");

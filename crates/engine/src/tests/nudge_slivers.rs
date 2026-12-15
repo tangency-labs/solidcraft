@@ -4,7 +4,7 @@
 //! later round on the body was then refused for it ("the rounds would leave openings"), even
 //! one 36 mm away. A round is now refused only for crossed faces it makes.
 
-use serde_json::json;
+use solidcraft_derive::json;
 
 use super::run;
 use crate::Session;
@@ -48,6 +48,7 @@ fn wall(s: &Session) -> solidcraft_kernel::Body {
     s.model.state().body("Wall").map(|b| b.body.clone()).unwrap()
 }
 
+#[cfg(feature = "solidcore")]
 /// The R1 round on the slab's end edge at x = −60 works after the join, as it does on the 3 mm
 /// slab (and on the 3.5 mm one before the loft), and adds no crossed face of its own.
 #[test]

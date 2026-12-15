@@ -95,21 +95,19 @@ pub fn seam_continuity(definition: &Definition, body: &crate::kernel::Body, patc
 
 /// Each record edge's kind; `None` for an edge that is not a seam between two faces.
 fn seam_kinds(definition: &Definition, body: &crate::kernel::Body, patch_roots: Option<&[usize]>) -> Result<Vec<Option<SeamKind>>> {
-    let record = body.record();
-    let faces: Vec<Vec<u32>> = record
-        .edges
-        .iter()
-        .map(|edge| {
-            let mut faces: Vec<u32> = edge.uses.iter().map(|u| u.face).collect();
+    let topology = body.topology();
+    let ends: Vec<[u32; 2]> = (0..topology.edge_count()).map(|e| topology.edge_vertices(e).unwrap_or_default()).collect();
+    let faces: Vec<Vec<u32>> = (0..topology.edge_count())
+        .map(|e| {
+            let mut faces: Vec<u32> = topology.edge_uses(e).into_iter().flatten().map(|u| u.face).collect();
             faces.sort_unstable();
             faces.dedup();
             faces
         })
         .collect();
     // Per vertex: the edges that meet there, and whether one of them is on an open boundary.
-    let mut meets = vec![(0_usize, false); record.vertices.len()];
-    for (edge, faces) in record.edges.iter().zip(&faces) {
-        let [start, end] = edge.vertices;
+    let mut meets = vec![(0_usize, false); topology.vertex_count()];
+    for (&[start, end], faces) in ends.iter().zip(&faces) {
         for vertex in if start == end { vec![start] } else { vec![start, end] } {
             if let Some(meet) = meets.get_mut(vertex as usize) {
                 meet.0 += 1;
@@ -118,9 +116,9 @@ fn seam_kinds(definition: &Definition, body: &crate::kernel::Body, patch_roots: 
         }
     }
     let star = |vertex: u32| meets.get(vertex as usize).is_some_and(|&(edges, boundary)| if boundary { edges > 3 } else { edges != 4 });
-    let mut star_face = vec![false; record.faces.len()];
-    for (edge, faces) in record.edges.iter().zip(&faces) {
-        if edge.vertices.iter().any(|&v| star(v)) {
+    let mut star_face = vec![false; topology.face_count()];
+    for (vertices, faces) in ends.iter().zip(&faces) {
+        if vertices.iter().any(|&v| star(v)) {
             for &face in faces {
                 if let Some(slot) = star_face.get_mut(face as usize) {
                     *slot = true;
@@ -129,17 +127,16 @@ fn seam_kinds(definition: &Definition, body: &crate::kernel::Body, patch_roots: 
         }
     }
     let creased = creased_face_pairs(definition, patch_roots)?;
-    Ok(record
-        .edges
+    Ok(ends
         .iter()
         .zip(&faces)
-        .map(|(edge, faces)| {
+        .map(|(vertices, faces)| {
             let &[a, b] = faces.as_slice() else { return None };
             let root = |face: u32| patch_roots.and_then(|roots| roots.get(face as usize)).copied();
             let on_crease = matches!((root(a), root(b)), (Some(ra), Some(rb)) if creased.contains(&(ra.min(rb), ra.max(rb))));
             Some(if on_crease {
                 SeamKind::Crease
-            } else if edge.vertices.iter().any(|&v| star(v)) {
+            } else if vertices.iter().any(|&v| star(v)) {
                 SeamKind::EndingAtStarPoint
             } else if [a, b].iter().any(|&f| star_face.get(f as usize).copied().unwrap_or(false)) {
                 SeamKind::BesideStarPoint
@@ -195,7 +192,7 @@ fn creased_face_pairs(definition: &Definition, patch_roots: Option<&[usize]>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_geom::subdivision::{EdgeCrease, primitives::Parameters};
+    use solidcraft_feature_forms::{EdgeCrease, primitives::Parameters};
 
     /// A Form of the 2×2 flat sheet's points with `faces` and these cage edges creased.
     fn sheet(faces: Vec<Vec<usize>>, creased: &[[usize; 2]]) -> Definition {
