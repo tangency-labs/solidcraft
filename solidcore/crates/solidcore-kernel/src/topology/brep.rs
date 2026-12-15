@@ -173,6 +173,50 @@ pub fn outward_solid_failure(
     valid_and_outward_failure(k, b)
 }
 
+/// As [`outward_solid_failure`], with `AssertValid`'s kink findings allowed: a curve kinked at
+/// an interior knot, or a surface G1 or C0 discontinuous across a knot, decided by their
+/// reports' typed codes ([`crate::geom::assert_array::labels::KINKS`]). A kink is a legitimate
+/// shape for a solid's face or edge: a control-point move kinks a circle's net at its joints
+/// (solidcraft#32569). Any other `AssertValid` failure, or a failed `AssertValid` with no
+/// failing report, is still [`SolidTest::Invalid`]; the other tests, and their order, are
+/// [`outward_solid_failure`]'s.
+///
+/// # Errors
+///
+/// As [`outward_solid_failure`].
+pub fn solid_allowing_kinks_failure(
+    k: &mut crate::kernel::Kernel,
+    b: &mut crate::topology::Brep,
+) -> crate::Result<Option<SolidTest>> {
+    if !is_manifold_solid(b)? {
+        return Ok(Some(SolidTest::NotManifold));
+    }
+    let c = validation::check_brep(k, b, validation::CheckLevel::Level0)?;
+    // `AssertValid` does not run (`None`) where a pointer report failed
+    if !c.pointers.is_passed() || c.assert_valid.is_none() {
+        return Ok(Some(SolidTest::PointersInvalid));
+    }
+    if c.assert_valid != Some(true) {
+        let mut failing = c
+            .reports
+            .reports()
+            .iter()
+            .filter(|r| !r.ok && !r.is_warning())
+            .peekable();
+        let only_kinks = failing.peek().is_some()
+            && failing.all(crate::geom::assert_array::AssertReport::is_kink);
+        if !only_kinks {
+            return Ok(Some(SolidTest::Invalid));
+        }
+    }
+    crate::mass::integrator::properties::no_unsure_region(b)?;
+    Ok(match crate::mass::enclosure::volume_sign(k, b)? {
+        crate::mass::enclosure::VolumeSign::Positive(_) => None,
+        crate::mass::enclosure::VolumeSign::Negative(_) => Some(SolidTest::VolumeNegative),
+        crate::mass::enclosure::VolumeSign::Undecided(_) => Some(SolidTest::VolumeUndecided),
+    })
+}
+
 /// As [`is_outward_solid`], the body allowed to be closed solids touching along edges or at
 /// vertices ([`crate::query::api_queries::brep_is_closed_touching_solids`]), as a boolean's
 /// result may be.
@@ -270,6 +314,32 @@ mod tests {
     use crate::primitive::api_primitives::{create_box, create_plane};
     use crate::topology::face::p1::flip_face_orientation;
 
+    /// The kink codes are the kink checks' labels, and no other check is one: a surface's
+    /// internal pole (`SmBSplineSurface` test 2) or a curve that kinks back on itself
+    /// (`SmBSplineCurve` tests 9 and 10, a cusp) still fails [`super::solid_allowing_kinks_failure`].
+    #[test]
+    fn the_kink_codes_are_the_kink_checks_and_no_others() {
+        use crate::geom::assert_array::labels::{
+            is_kink, label_list, B_SPLINE_CURVE_TYPE, B_SPLINE_SURFACE_TYPE, KINKS, SURFACE_TYPE,
+        };
+        for &(t, list, test) in KINKS {
+            let label = &label_list(t, list)[usize::try_from(test).unwrap()];
+            assert!(
+                matches!(label.name, "Bad CurveKink" | "Bad Surf Discontinuity"),
+                "{t} {list} {test}: {}",
+                label.name
+            );
+        }
+        assert_eq!(
+            label_list(B_SPLINE_SURFACE_TYPE, 0)[2].name,
+            "Bad Internal Pole"
+        );
+        assert!(!is_kink(B_SPLINE_SURFACE_TYPE, 0, 2));
+        assert_eq!(label_list(B_SPLINE_CURVE_TYPE, 0)[9].name, "Bad CurveCusp");
+        assert!(!is_kink(B_SPLINE_CURVE_TYPE, 0, 9) && !is_kink(B_SPLINE_CURVE_TYPE, 0, 10));
+        assert!(is_kink(SURFACE_TYPE, 0, 4));
+    }
+
     /// A box faces out; the same box with every face flipped (still manifold, its volume still
     /// positive) does not, nor does a sheet.
     #[test]
@@ -284,5 +354,17 @@ mod tests {
         assert!(!is_outward_solid(&mut k, &mut b).unwrap());
         let mut sheet = create_plane(&mut k, Vec3::ZERO, 1.0, 1.0).unwrap();
         assert!(!is_outward_solid(&mut k, &mut sheet).unwrap());
+        // and so for the solid test that allows kinks: a box has none, its flip is no solid
+        let mut b = create_box(&mut k, Vec3::ZERO, 20.0, 20.0, 20.0).unwrap();
+        assert_eq!(
+            super::solid_allowing_kinks_failure(&mut k, &mut b).unwrap(),
+            None
+        );
+        for f in b.face_list().to_vec() {
+            flip_face_orientation(&mut b, f).unwrap();
+        }
+        assert!(super::solid_allowing_kinks_failure(&mut k, &mut b)
+            .unwrap()
+            .is_some());
     }
 }
