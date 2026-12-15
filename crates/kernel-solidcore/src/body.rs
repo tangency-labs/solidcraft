@@ -2612,13 +2612,19 @@ impl Body {
     }
 
     /// Exact curves where `plane` cuts a trimmed face. A missed face has no curves.
-    pub fn face_plane_section(&self, face: usize, plane: &Plane) -> Result<Vec<(Curve, [f64; 2])>> {
+    pub fn face_plane_section(&self, face: usize, plane: &solidcore_record::Plane) -> Result<Vec<(Curve, [f64; 2])>> {
         let form = self.ops_body().ok_or_else(|| KernelError::Invalid("plane section requires an exact body".into()))?;
         let (body, order) = &*form;
         let p = plane.origin;
         let n = plane.normal();
         guard("plane section", || match solidcore_ops::sweep::face_section(body, order, face, [p.x, p.y, p.z], [n.x, n.y, n.z], self.tolerance()) {
-            Ok(curves) => Ok(curves),
+            Ok(curves) => curves
+                .into_iter()
+                .map(|(curve, interval)| {
+                    let record = curve.to_record().map_err(|e| KernelError::Failed(format!("plane section curve: {e}")))?;
+                    Ok((record.nurbs.unwrap_or(record.curve), interval))
+                })
+                .collect(),
             Err(solidcore_ops::Error::Empty) => Ok(Vec::new()),
             Err(e) => Err(KernelError::Failed(format!("plane section: {e}"))),
         })
