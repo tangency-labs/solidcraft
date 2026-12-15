@@ -1532,6 +1532,21 @@ pub(crate) fn forget_options(app: &mut SolveApp, plugin: &str) {
     app.plugin_menu.dialogs.retain(|dialog| dialog.plugin.id != plugin);
 }
 
+/// A paused dialog cannot be cancelled from its window. Release it and its
+/// picks when the owning tab closes, even if another design is active.
+pub(crate) fn document_closing(menu: &mut State, session: u64) {
+    menu.dialogs.retain(|dialog| {
+        if dialog.session != session {
+            return true;
+        }
+        if let Some(running) = &dialog.running {
+            running.ticket.stop();
+            menu.folder_consents.remove(&running.serial);
+        }
+        false
+    });
+}
+
 /// The dialog of one plugin entry.
 pub(crate) struct EntryDialog {
     /// Names this dialog's window and its runs; no other open dialog has it.
@@ -2599,9 +2614,9 @@ fn keep_picks(app: &mut SolveApp, picker: &crate::dialogs::Dialog) {
     }
 }
 
-/// Face indices are only meaningful on the exact bodies they were picked on.
+/// A face pick needs both its original geometry and its placement in the world.
 /// Weak identities do not keep an old model alive while a sketch is open.
-pub(crate) type SketchFaces = std::collections::BTreeMap<String, solidcraft_kernel::WeakBodyIdentity>;
+pub(crate) type SketchFaces = std::collections::BTreeMap<String, (solidcraft_kernel::WeakBodyIdentity, solidcraft_engine::doc::SharedMat)>;
 
 /// Only pause dialogs whose picks are all faces on this revision. Other
 /// selection kinds still follow the usual invalidation rule on a design edit.
@@ -2627,7 +2642,8 @@ pub(crate) fn before_sketch(app: &mut SolveApp) -> Vec<(u64, SketchFaces)> {
                 let Input::Selection(picks) = input else { continue };
                 for pick in picks {
                     let Sel::Face { body, .. } = pick else { return None };
-                    faces.insert(body.clone(), world.as_ref()?.body(body)?.body.weak_identity());
+                    let placed = world.as_ref()?.body(body)?;
+                    faces.insert(body.clone(), (placed.body.weak_identity(), placed.source_transform.clone()));
                 }
             }
             (!faces.is_empty()).then_some((dialog.id, faces))
@@ -2684,13 +2700,18 @@ fn sync_picks(app: &mut SolveApp) {
         if dialog.sketch_faces.is_some() && app.session.active_sketch.is_some() {
             continue;
         }
-        if let Some(faces) = dialog.sketch_faces.take()
-            && let Ok(world) = app.session.world_state()
-            && faces.iter().all(|(name, old)| world.body(name).is_some_and(|now| old.matches(&now.body)))
-        {
-            dialog.picked_on = Some(doc.clone());
-        }
-        if dialog.picked_on.as_ref().is_none_or(|on| Arc::ptr_eq(on, &doc)) {
+        if let Some(faces) = dialog.sketch_faces.take() {
+            // Cancelling a sketch restores the old document, but a pending move
+            // can still place its bodies elsewhere. Check the displayed model.
+            if let Ok(world) = app.session.world_state()
+                && faces
+                    .iter()
+                    .all(|(name, (old, placement))| world.body(name).is_some_and(|now| old.matches(&now.body) && &now.source_transform == placement))
+            {
+                dialog.picked_on = Some(doc.clone());
+                continue;
+            }
+        } else if dialog.picked_on.as_ref().is_none_or(|on| Arc::ptr_eq(on, &doc)) {
             continue;
         }
         if dialog.form_guard.is_some() {
