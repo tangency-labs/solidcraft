@@ -1338,6 +1338,22 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
             (b.clone(), *pt, n)
         })
         .collect();
+    // Faces that already show the look, by an entry of their own at that spot: left as they are,
+    // so a repeat changes nothing. Any other assignment goes to the end, where it wins over an
+    // earlier one on the same face.
+    let shown: Vec<bool> = st_names
+        .iter()
+        .map(|(body, pt, name)| {
+            look.as_ref().is_some_and(|l| {
+                let entry = s.doc.appearances.faces.iter().any(|f| f.body == *body && f.point.dist(*pt) < 1e-9 && f.look == *l && f.name == *name);
+                entry
+                    && st.body(body).is_some_and(|mb| {
+                        solidcraft_doc::appearance::face_index_at(mb, *pt)
+                            .is_some_and(|i| s.doc.face_colors(mb).iter().any(|(face, seen)| *face == i && seen == l))
+                    })
+            })
+        })
+        .collect();
     let previous_body_looks: Vec<(String, Option<solidcraft_doc::appearance::Look>)> =
         bodies.iter().map(|b| (b.clone(), s.doc.appearances.bodies.get(b).cloned())).collect();
     let doc = s.doc_mut();
@@ -1362,18 +1378,18 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let a = &mut doc.appearances;
-    for (body, pt) in &faces {
-        // One entry per face: a new one replaces any at the same spot, in its place in the list,
-        // so the look it already has leaves the design as it was.
-        let at = a.faces.iter().position(|f| f.body == *body && f.point.dist(*pt) < 1e-9);
+    for ((body, pt), shown) in faces.iter().zip(shown) {
+        if shown {
+            continue;
+        }
+        // One entry per face: a new one replaces any at the same spot.
         a.faces.retain(|f| !(f.body == *body && f.point.dist(*pt) < 1e-9));
         if let Some(l) = &look {
             if a.faces.len() >= 100_000 {
                 return Err(bad(cmd, "too many face appearances"));
             }
             let name = st_names.iter().find(|(b, p, _)| b == body && p.dist(*pt) < 1e-12).and_then(|(_, _, n)| n.clone());
-            let entry = FaceLook { body: body.clone(), point: *pt, look: l.clone(), name, strict_name: false, certificate: None };
-            a.faces.insert(at.map_or(a.faces.len(), |at| at.min(a.faces.len())), entry);
+            a.faces.push(FaceLook { body: body.clone(), point: *pt, look: l.clone(), name, strict_name: false, certificate: None });
         }
     }
     for c in &comps {
