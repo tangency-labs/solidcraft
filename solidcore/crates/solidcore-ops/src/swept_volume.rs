@@ -954,10 +954,18 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
             "swept volume along a curve: only a ball or a solid of revolution is carried along a curve yet; another solid needs its envelope, not built yet",
         ));
     };
-    // every slice of the mill square to its axis is a disc no wider than its widest radius:
+    // every slice of the mill square to its axis is a disc no wider than its widest radius
+    // (its farthest corner, edge or face from its axis):
     // the canal of that radius along the path holds what it sweeps, so where that canal is
     // certified clear of itself the mill's sweep is too
-    canal_clear(path, kernel::bulge(&surfaces), record.tolerance)?;
+    let curves = record
+        .edges
+        .iter()
+        .map(|e| solidcore_convert::curve(e.nurbs.as_ref().unwrap_or(&e.curve)).map_err(invalid))
+        .collect::<Result<Vec<_>>>()?;
+    let corners: Vec<[f64; 3]> = record.vertices.iter().map(|v| v.point).collect();
+    let reach = kernel::revolution_reach(point, axis, &surfaces, &curves, &corners);
+    canal_clear(path, reach, record.tolerance)?;
     upright_along(body, &surfaces, point, axis, start, tangent, path)
 }
 

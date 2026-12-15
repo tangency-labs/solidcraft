@@ -1587,6 +1587,56 @@ pub fn shadow_stations(n: usize, reversed: bool, range: [f64; 2]) -> (Vec<f64>, 
     )
 }
 
+/// How far a solid of revolution about the line through `point` along the unit `axis` reaches
+/// from it: the farthest of its corners `points`, of its edges `curves` (a circle by its centre's
+/// distance and its radius, a spline by its control points, which hold it with positive weights,
+/// a line by its ends) and of [`bulge`] over its faces `surfaces`. A cone held by its apex has no
+/// radius of its own there, so its rim's edge and corners carry its reach.
+#[must_use]
+pub fn revolution_reach(
+    point: V,
+    axis: V,
+    surfaces: &[Surface],
+    curves: &[Curve],
+    points: &[V],
+) -> f64 {
+    let off = |p: V| {
+        let d = sub(p, point);
+        norm(sub(d, mul(axis, dot(d, axis))))
+    };
+    let mut out = bulge(surfaces);
+    for p in points {
+        out = out.max(off(*p));
+    }
+    for c in curves {
+        out = out.max(curve_reach(&off, c));
+    }
+    out
+}
+
+/// How far `curve` reaches, `off` the distance of a point from the axis: a circle by its
+/// centre's distance and its radius, a spline by its control points (which hold it with
+/// positive weights), a line or polyline by its points, a traced intersection by its leader and
+/// its tolerance.
+fn curve_reach(off: &impl Fn(V) -> f64, curve: &Curve) -> f64 {
+    match curve {
+        Curve::Line { start, end } => off(*start).max(off(*end)),
+        Curve::Circle { frame, radius } => off(frame.origin) + radius,
+        Curve::Ellipse { frame, radii } => off(frame.origin) + radii[0].max(radii[1]),
+        Curve::Polyline { points } | Curve::Spline { points, .. } => {
+            points.iter().map(|p| off(*p)).fold(0.0, f64::max)
+        }
+        Curve::RationalSpline { homogeneous, .. } => homogeneous
+            .iter()
+            .filter(|h| h[3] > 0.0)
+            .map(|h| off([h[0] / h[3], h[1] / h[3], h[2] / h[3]]))
+            .fold(0.0, f64::max),
+        Curve::SurfaceIntersection {
+            leader, tolerance, ..
+        } => curve_reach(off, leader) + tolerance,
+    }
+}
+
 /// How far a wall's corner may lean before its curve is carried on past it: the sine of 3°,
 /// well clear of the check's own 0.5° for a corner whose two directions are parallel.
 const WALL_CORNER_LEAN: f64 = 0.052_335_956_242_943_83;
@@ -1609,8 +1659,8 @@ fn lean(a: V, b: V) -> f64 {
 /// ([`Continuity::Cmax`](crate::nurbs::crv_adv::p1::Continuity), the same conic or polynomial,
 /// its parameters on `interval` unchanged), so the wall is the same surface over the edge and
 /// only reaches past it; the face is trimmed as before. `None` where no end needs it, or the
-/// curve is not a spline that ends at that end of `interval`, or carrying it on does not
-/// clear the corner.
+/// curve is not a spline that ends at that end of `interval`, or carrying it on gives a weight
+/// that is not positive or does not clear the corner.
 #[must_use]
 pub fn slide_wall_curve(by: V, curve: &Curve, interval: [f64; 2]) -> Option<Curve> {
     use crate::nurbs::crv_adv::p1::{Continuity, CurveEnd};
@@ -1661,6 +1711,13 @@ pub fn slide_wall_curve(by: V, curve: &Curve, interval: [f64; 2]) -> Option<Curv
         }
     }
     let net: Vec<[f64; 4]> = c.cpts().iter().map(|p| [p.x, p.y, p.z, p.w]).collect();
+    // a rational end span carried on can turn a weight round (a heavy conic): no such curve
+    if net
+        .iter()
+        .any(|h| h[3].partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater))
+    {
+        return None;
+    }
     let (s0, s1) = ends(&net)?;
     let clear =
         (!start || lean(s0, by) >= WALL_CORNER_LEAN) && (!end || lean(s1, by) >= WALL_CORNER_LEAN);
@@ -2013,6 +2070,30 @@ pub fn flat_wall(wall: &Surface, domain: [[f64; 2]; 2]) -> Option<(Surface, [[f6
 
 #[cfg(test)]
 mod tests {
+
+    /// A heavy rational end span (weights 1, 1, 0.01: a hyperbolic arc) whose end runs along the
+    /// slide: carried on past its end, its weights turn round, so no such curve is given; any
+    /// curve that is given has every weight positive.
+    #[test]
+    fn a_heavy_rational_wall_curve_is_not_carried_on_through_a_weight() {
+        let curve = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0, 1.0],
+                [0.02, 0.0002, 0.0, 0.01],
+            ],
+        };
+        let carried = slide_wall_curve([1.0, 0.0, 0.0], &curve, [0.0, 1.0]);
+        match carried {
+            None => {}
+            Some(Curve::RationalSpline { homogeneous, .. }) => {
+                assert!(homogeneous.iter().all(|h| h[3] > 0.0), "{homogeneous:?}");
+            }
+            Some(other) => panic!("not a rational spline: {other:?}"),
+        }
+    }
+
     use super::*;
 
     fn close(a: V, b: V) -> bool {

@@ -1346,3 +1346,33 @@ fn a_mill_along_a_looping_path_is_refused_by_name() {
         "{r:?}"
     );
 }
+
+/// A V-bit (a cone from its point at the origin to a rim of radius 2 three up) along the same
+/// looping cubic: its cone has no radius of its own at its point, so its reach is its rim's.
+/// Refused by the path's certificate, never built through itself.
+#[test]
+fn a_v_bit_along_a_looping_path_is_refused_by_name() {
+    let bit = revolve(
+        &polygon(&[[0.0, 0.0, 0.0], [2.0, 0.0, 3.0], [0.0, 0.0, 3.0]]),
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        TAU,
+        true,
+    )
+    .unwrap();
+    let path = Curve::Nurbs {
+        degree: 3,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [30.0, 20.0, 0.0, 1.0],
+            [-10.0, 20.0, 0.0, 1.0],
+            [20.0, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let r = swept_volume_along_curve(&bit, &[path]);
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.starts_with("swept volume along a curve: the path")),
+        "{r:?}"
+    );
+}
