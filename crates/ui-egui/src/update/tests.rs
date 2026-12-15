@@ -2259,7 +2259,7 @@ fn a_cancelled_switch_stays_busy_until_its_worker_stops() {
     let ctx = h.ctx.clone();
     versions::switch(&mut h.app, &ctx);
     assert!(h.app.updater.versions.busy());
-    versions::cancel(&mut h.app);
+    versions::cancel_switch(&mut h.app);
     for _ in 0..5 {
         versions::poll(&mut h.app);
     }

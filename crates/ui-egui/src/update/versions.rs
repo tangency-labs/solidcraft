@@ -709,7 +709,7 @@ pub fn switch(app: &mut SolveApp, ctx: &egui::Context) {
 
 /// Cancel the switch downloading. Its job stays until the worker has stopped ([`poll`]), so
 /// [`Versions::busy`] holds and no other switch or update starts beside it.
-pub fn cancel(app: &mut SolveApp) {
+pub fn cancel_switch(app: &mut SolveApp) {
     if let Some((_, progress)) = &app.updater.versions.job {
         progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1039,7 +1039,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 app.updater.versions.installed = None;
             }
         }
-        (State::Downloading, ui_kit::Action::Cancel) => cancel(app),
+        (State::Downloading, ui_kit::Action::Cancel) => cancel_switch(app),
         (_, ui_kit::Action::Cancel) => {
             app.updater.versions.open = false;
             app.updater.versions.notice = None;
