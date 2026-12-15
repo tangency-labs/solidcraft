@@ -11848,16 +11848,31 @@ fn a_face_pattern_by_name_is_on_the_body_the_name_finds() {
 }
 
 /// A pick is read by the kernel's exact distance to a face: one far from every face of the body
-/// finds none, and one a little off the pocket's floor is still the floor.
+/// finds none and says so, and one a little off the pocket's floor is still the floor.
 #[test]
-fn a_face_pattern_pick_is_a_face_by_exact_distance() {
+fn a_face_pattern_pick_far_from_every_face_finds_none() {
     let mut s = a_plate_with_a_pocket();
     let before = s.doc.to_json();
     let far = json!([[40, 0, 6], [30, 0, 8], [50, 0, 8], [40, -5, 8], [40, 5, 8], [40, 0, 80]]);
     let error = s.execute("solid.pattern.circular", &json!({"faces": far, "axis": "Z", "count": 6})).unwrap_err().to_string();
-    assert!(!error.is_empty());
+    assert!(error.contains("no face of Plate at"), "{error}");
     assert_eq!(s.doc.to_json(), before);
     let near = json!([[40, 0, 6.05], [30.05, 0, 8], [49.95, 0, 8], [40, -4.95, 8], [40, 4.95, 8]]);
     run(&mut s, "solid.pattern.circular", json!({"faces": near, "axis": "Z", "count": 6}));
     assert_solid(&mut s, Some(36), 144000.0 - 6.0 * 800.0);
+}
+
+/// A pick on a round boss's wall 0.001 mm above the plate is the wall, at every angle round it.
+/// The display mesh of the wall lies inside the cylinder by up to a fifth of a millimetre, so
+/// there the plate's top is the nearer face by the mesh, and picking it would not copy the boss.
+#[test]
+fn a_face_pattern_pick_on_a_curved_wall_beside_a_flat_face_is_the_wall() {
+    for degrees in [3.0_f64, 11.0, 19.0, 27.0, 33.0, 41.0, 58.0, 97.0, 143.0, 211.0] {
+        let mut s = a_face_pattern_plate();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 5, "base": [40, 0, 10], "operation": "join"}));
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let pick = json!([[40.0 + 5.0 * cos, 5.0 * sin, 10.001]]);
+        run(&mut s, "solid.pattern.circular", json!({"faces": pick, "axis": "Z", "count": 6}));
+        assert_solid(&mut s, None, 144000.0 + 6.0 * 125.0 * PI);
+    }
 }

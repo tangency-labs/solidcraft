@@ -3752,6 +3752,34 @@ fn edit_feature_on_a_face_pattern_in_a_moved_component_selects_its_faces() {
     }
 }
 
+/// The same for a pattern made in a component on the faces of a body outside it: the picks are in
+/// that body's frame, not the component's, so the component moving does not move them.
+#[test]
+fn edit_feature_on_a_face_pattern_made_in_a_moved_component_on_a_root_body_selects_its_faces() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length":120,"width":120,"height":10,"center":[0,0,5],"body_name":"Slab"})).unwrap();
+    s.execute("sketch.create", &json!({"plane":"XY","offset":10})).unwrap();
+    s.execute("sketch.rectangle.center", &json!({"center":[40,0],"corner":[50,5]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &json!({"distance":4,"direction":"reverse","operation":"cut","name":"Pocket"})).unwrap();
+    s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap();
+    s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[300,0,0],"body_name":"Peg"})).unwrap();
+    s.execute("occurrence.move", &json!({"occurrence":"Part:1","translate":[0,100,0]})).unwrap();
+    let faces = json!([[40, 0, 6], [30, 0, 8], [50, 0, 8], [40, -5, 8], [40, 5, 8]]);
+    let made = s.execute("solid.pattern.rectangular", &json!({"faces":faces,"dir1":[0,1,0],"count1":2,"spacing1":30})).unwrap();
+    let id = made["feature"].as_u64().unwrap();
+    s.execute("occurrence.move", &json!({"occurrence":"Part:1","translate":[0,30,0]})).unwrap();
+    let app = SolveApp::new(s, Services::default());
+    let d = crate::dialogs::for_feature(&app, id, None).unwrap();
+    let items = &d.inputs[0].items;
+    assert_eq!(items.len(), 5, "{items:?}");
+    for item in items {
+        let Sel::Face { body, point, .. } = item else { panic!("{item:?}") };
+        assert_eq!(body, "Slab");
+        assert!((point.x - 40.0).abs() < 11.0 && point.y.abs() < 6.0, "{point:?} is not on the pocket of the root body");
+    }
+}
+
 /// Edit Feature on a moved component: the dialog shows the feature's picks where the
 /// component is (its stored points are in the component's frame).
 #[test]
