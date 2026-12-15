@@ -1120,6 +1120,7 @@ mod tests {
     /// record with the others, in its place.
     #[test]
     fn a_held_bodys_faces_at_many_points_are_its_kernels_point_by_point() {
+        use cad_geom::det::DetMath;
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         #[derive(Debug)]
         struct Counted {
@@ -1161,7 +1162,7 @@ mod tests {
         let mut pts: Vec<Vec3> = (0..80)
             .map(|k: i32| {
                 let (t, d) = (f64::from(k) / 80.0 * std::f64::consts::TAU, [0.0, 1e-9, 1e-4, 0.03, 0.5][k as usize % 5]);
-                Vec3::new(5.0 + (3.0 + d) * t.cos(), 5.0 + (3.0 + d) * t.sin(), 30.0 * f64::from(k % 7) / 6.0)
+                Vec3::new(5.0 + (3.0 + d) * t.det_cos(), 5.0 + (3.0 + d) * t.det_sin(), 30.0 * f64::from(k % 7) / 6.0)
             })
             .collect();
         pts.extend([Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0), Vec3::new(0.0, 15.0, 15.0), Vec3::new(5.0, 15.0, 30.01), Vec3::new(50.0, 50.0, 50.0)]);
