@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -296,7 +297,7 @@ fn holes_off_the_board_are_skipped_with_a_warning_and_overlapping_ones_are_fine(
     assert!(all.contains("4 mm hole at (40, 10)") && all.contains("(0.5, 10)") && all.contains("slot from (25, 25) to (25, 30)"), "{all}");
     // Two 4 mm holes 2 mm apart: their union is two discs less the lens they share.
     let (r2, d) = (2.0f64, 2.0f64);
-    let lens = 2.0 * r2 * r2 * (d / (2.0 * r2)).acos() - (d / 2.0) * (4.0 * r2 * r2 - d * d).sqrt();
+    let lens = 2.0 * r2 * r2 * (d / (2.0 * r2)).det_acos() - (d / 2.0) * (4.0 * r2 * r2 - d * d).sqrt();
     near(volume(&mut s), (600.0 - (2.0 * PI * r2 * r2 - lens)) * 1.6);
 }
 
@@ -332,7 +333,7 @@ fn arcs_and_cut_outs_shape_the_board() {
 fn an_outline_drawn_twice_with_arcs_at_its_corners_builds_once() {
     let (w, h, r) = (34.0, 16.0, 1.0);
     let corners = [(v(w - r, r), -PI / 2.0), (v(w - r, h - r), 0.0), (v(r, h - r), PI / 2.0), (v(r, r), PI)];
-    let at = |c: Vec2, angle: f64| c + v(angle.cos(), angle.sin()) * r;
+    let at = |c: Vec2, angle: f64| c + v(angle.det_cos(), angle.det_sin()) * r;
     let mut once = Vec::new();
     let mut stepped = Vec::new();
     for (k, (c, from)) in corners.into_iter().enumerate() {
@@ -522,7 +523,7 @@ fn vias_are_kept_in_a_sketch_not_cut() {
 fn an_outline_drawn_in_tiny_steps_is_read_as_its_arcs() {
     let (w, h, r) = (30.0, 20.0, 2.0);
     let corner = |c: Vec2, from: f64| -> Vec<Vec2> {
-        (0..=200).map(|k| c + v((from + PI / 2.0 * k as f64 / 200.0).cos(), (from + PI / 2.0 * k as f64 / 200.0).sin()) * r).collect()
+        (0..=200).map(|k| c + v((from + PI / 2.0 * k as f64 / 200.0).det_cos(), (from + PI / 2.0 * k as f64 / 200.0).det_sin()) * r).collect()
     };
     let mut pts = Vec::new();
     for (c, from) in [(v(w - r, r), -PI / 2.0), (v(w - r, h - r), 0.0), (v(r, h - r), PI / 2.0), (v(r, r), PI)] {

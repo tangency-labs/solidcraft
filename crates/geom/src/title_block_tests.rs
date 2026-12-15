@@ -138,7 +138,7 @@ fn the_default_block_has_the_iso_7200_cells_above_the_rest() {
         .map(|name| block.cells.iter().find(|c| c.name == name).and_then(|c| c.label.as_ref()).map(|l| l.text.clone()))
         .into_iter()
         .collect();
-    let expected = ["Scale", "Document type", "Document status", "Language", "Revision", "Dimensions in", "Department"].map(|t| Some(t.to_string()));
+    let expected = ["Scale", "Document type", "Document status", "Lang.", "Revision", "Dimensions in", "Department"].map(|t| Some(t.to_string()));
     assert_eq!(labels, expected);
     // All seven lie in the row from 49 to 61 mm, side by side across the block.
     let mut row: Vec<[f64; 4]> = block.cells.iter().filter(|c| c.rect_mm[1] == 49.0).map(|c| c.rect_mm).collect();

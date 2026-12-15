@@ -18,6 +18,12 @@ use crate::Session;
 mod helpers;
 pub(crate) use helpers::*;
 
+/// A new session, for the shared helpers (test_helpers.rs): the lib tests run without the family
+/// crates, so a plain one.
+fn new_session() -> Session {
+    Session::default()
+}
+
 fn parse<T: DeserializeOwned>(v: Value) -> Option<T> {
     serde_json::from_value(v).ok()
 }
@@ -318,7 +324,8 @@ fn extrude_keywords() {
     assert!(parse::<DirectionParam>(json!("flip")).is_some());
     assert!(parse::<DirectionParam>(json!(" symmetric")).is_none(), "not trimmed");
     assert!(parse::<ExtentKeyword>(json!("Through_All")).is_some());
-    assert!(parse::<ExtentKeyword>(json!("to_next")).is_none());
+    assert_eq!(parse::<ExtentKeyword>(json!("To_Next")), Some(ExtentKeyword::ToNext));
+    assert!(parse::<ExtentKeyword>(json!("to_object")).is_none());
     assert!(parse::<ConventionParam>(json!("total_distance")).is_some());
     assert!(parse::<ConventionParam>(json!("Total_Distance")).is_none(), "serde, case-sensitive");
     assert!(parse::<ThinSideParam>(json!(" Two-Sides ")).is_some(), "ThinSide::parse trims and maps '-'");
@@ -327,10 +334,23 @@ fn extrude_keywords() {
 
 #[test]
 fn profiles_match_features_profiles() {
-    for v in [json!("all"), json!("ALL"), json!(0), json!([0, 1]), json!([{"point": [1, 2]}]), json!([["l1", "l2"]]), json!([{"curves": ["l1"]}])] {
+    for v in [
+        json!("all"),
+        json!("ALL"),
+        json!(0),
+        json!([0, 1]),
+        json!([{"point": [1, 2]}]),
+        json!([["l1", "l2"]]),
+        json!([{"curves": ["l1"]}]),
+        // A list that mixes forms is read with the feature's sketch.
+        json!([0, {"point": [1, 2]}]),
+        json!([{"curves": ["l1"]}, {"point": [1, 2]}]),
+    ] {
         assert!(parse::<ProfilesParam>(v.clone()).is_some(), "{v}");
     }
-    for v in [json!("none"), json!([]), json!([true]), json!(null), json!(-1), json!([0, {"point": [1, 2]}])] {
+    for v in
+        [json!("none"), json!([]), json!([true]), json!(null), json!(-1), json!([0, {"point": "x"}]), json!([0, {"point": [1, 2], "curves": []}])]
+    {
         assert!(parse::<ProfilesParam>(v.clone()).is_none(), "{v}");
     }
     let c = TypedContract::<ExtrudeParams>::new();
@@ -710,6 +730,18 @@ fn the_profiles_schema_matches_the_contract() {
         json!([{"point": [1, 2], "curves": ["a"]}, {"curves": ["b"]}]),
         json!([{"point": [0, 0], "loops": [{"curves": ["l1"]}]}, {"curves": "l2"}]),
         json!({"type": "offset_boundaries", "associations": ["a"], "offset_boundaries": []}),
+        // Lists that mix forms.
+        json!([{"curves": ["l1"]}, {"point": [1, 2]}]),
+        json!([["l1"], 0, {"loops": [{"curves": ["l2"]}]}]),
+        json!([0, {"point": "x"}]),
+        json!([0, {"point": null}]),
+        json!([0, {"point": [1, 2], "curves": []}]),
+        json!([0, {"point": [1, 2], "loops": [{"curves": ["l1"]}]}]),
+        json!([0, {}]),
+        json!([0, -1]),
+        json!([0, "l1"]),
+        json!([0, [[]]]),
+        json!([{"point": [0, 0], "curves": ["l1"]}, {"point": [1, 2]}]),
     ] {
         assert_eq!(conforms(root, node, &v), accepted(&v), "{v}");
     }
@@ -838,8 +870,8 @@ fn face_and_edge_refs_match_the_pick_readers() {
     assert_eq!(parse::<FaceRef>(json!({"point": [1, 2, 3]})), Some(FaceRef::Point(cad_values::Vec3::new(1.0, 2.0, 3.0))));
 }
 
-/// The pick lists take 1 to 1000 picks, as `face_points` and `edge_points` do, and so do their
-/// schemas.
+/// The pick lists take 1 to 4096 faces ([`crate::schema::MAX_FACE_PICKS`], #28161) and 1 to
+/// 1000 edges, as `face_points` and `edge_points` do, and so do their schemas.
 #[test]
 fn pick_lists_match_the_list_readers() {
     let faces = input_schema_for::<FaceRefs>();
@@ -852,7 +884,6 @@ fn pick_lists_match_the_list_readers() {
         (json!(vec![point.clone(); 1000]), true),
         (json!([point, {"point": [4, 5, 6]}]), true),
         (json!([]), false),
-        (json!(vec![point.clone(); 1001]), false),
         (json!([point, [1, 2]]), false),
         (json!(point), false),
         (json!(null), false),
@@ -863,6 +894,17 @@ fn pick_lists_match_the_list_readers() {
         assert_eq!(parse::<EdgeRefs>(v.clone()).is_some(), accepted, "{v}");
         assert_eq!(conforms(edges, edges, &v), accepted, "edges {v}");
     }
+    // The limits differ: the first list longer than each one is refused, and the longest is taken.
+    let face_limit = crate::schema::MAX_FACE_PICKS;
+    for (n, face, edge) in [(1001, true, false), (face_limit, true, false), (face_limit + 1, false, false)] {
+        let v = json!(vec![point.clone(); n]);
+        assert_eq!(parse::<FaceRefs>(v.clone()).is_some(), face, "{n} faces");
+        assert_eq!(conforms(faces, faces, &v), face, "{n} faces in the schema");
+        assert_eq!(parse::<EdgeRefs>(v.clone()).is_some(), edge, "{n} edges");
+        assert_eq!(conforms(edges, edges, &v), edge, "{n} edges in the schema");
+    }
+    assert_eq!(faces["maxItems"], face_limit);
+    assert_eq!(edges["maxItems"], 1000);
     // Names are faces, not edges; `{body, index}` is an edge, not a face.
     let mixed = json!(["F1", {"body": "A", "index": 0}]);
     assert!(parse::<FaceRefs>(json!(["F1"])).is_some() && parse::<EdgeRefs>(json!(["F1"])).is_none());
@@ -950,7 +992,7 @@ fn feature_common_errors_keep_their_place() {
             "list[1].participants",
             "`list[1].participants` must be a name or a list of names",
         ),
-        (json!({"options": probe, "list": [{"radius": 1, "faces": []}]}), "list[0].faces", "select 1…1000 faces"),
+        (json!({"options": probe, "list": [{"radius": 1, "faces": []}]}), "list[0].faces", "select 1…4096 faces, not 0"),
     ] {
         let issues = c.check(&p);
         assert_eq!(messages(&issues), vec![message], "{p}");
@@ -1277,6 +1319,18 @@ fn revolve_keywords_match_the_handler() {
     assert!(parse::<RevolveToPoint>(json!([1, 2, 3])).is_some() && parse::<RevolveToPoint>(json!([1, 2])).is_none());
 }
 
+/// Revolve's `to` takes a plane and a construction point as `solid.revolve` does (#8527), so a
+/// strict check lets them through; anything else is refused with the handler's message.
+#[test]
+fn revolve_to_takes_a_plane_and_a_construction_point() {
+    for v in [json!({"plane": "Stop"}), json!("XZ"), json!({"construct_point": "P1"}), json!([1, 2, 3])] {
+        assert!(parse::<RevolveToPoint>(v.clone()).is_some(), "{v}");
+    }
+    for v in [json!([1, 2]), json!({"edge": [1, 2, 3]}), json!(5)] {
+        assert!(parse::<RevolveToPoint>(v.clone()).is_none(), "{v}");
+    }
+}
+
 /// A construction plane's name is refused when `features::check_plane_name` refuses it. (The
 /// schema can't say which names: see `PlaneName`.)
 #[test]
@@ -1346,6 +1400,7 @@ fn step_and_component_link_schema_keys_and_replies() {
             "overwrite",
             "parent",
             "path",
+            "pmi",
             "reader",
             "split_folder",
             "split_to_files",
@@ -1355,7 +1410,7 @@ fn step_and_component_link_schema_keys_and_replies() {
             "up",
         ],
     );
-    assert_keys(input_schema_for::<UpdateLinksParams>(), &["component", "components", "linked_bodies"]);
+    assert_keys(input_schema_for::<UpdateLinksParams>(), &["allow_failing_features", "component", "components", "linked_bodies"]);
     assert_keys(input_schema_for::<BreakLinkParams>(), &["component"]);
     assert_keys(input_schema_for::<LinksParams>(), &[]);
     let examples = [

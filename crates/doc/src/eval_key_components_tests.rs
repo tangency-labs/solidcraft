@@ -216,3 +216,74 @@ fn eval_key_components_bench() {
         println!("| {features} | {own} + {pass} | {pass} | {:.1}x |", (own + pass) as f64 / pass.max(1) as f64);
     }
 }
+
+/// The keys an adopted (or evaluated) model's cache holds: those of the whole models and of the
+/// changes, sorted, and each feature's reached digest by feature id.
+type CacheKeys = (Vec<u64>, Vec<u64>, Vec<(u64, u64)>);
+
+fn cache_keys(model: &Model) -> CacheKeys {
+    let cache = model.cache.lock().expect("the cache");
+    let mut states: Vec<u64> = cache.states.map.keys().copied().collect();
+    let mut changes: Vec<u64> = cache.changes.map.keys().copied().collect();
+    states.sort_unstable();
+    changes.sort_unstable();
+    let mut reached: Vec<(u64, u64)> = model.component_keys.iter().map(|(&id, &k)| (id, k)).collect();
+    reached.sort_unstable();
+    (states, changes, reached)
+}
+
+/// A design of `features` boxes and cuts over six parts, evaluated, its saved model adopted:
+/// the adopted model, the evaluated one, and the timelines the adoption mapped.
+fn adopted(features: usize) -> (Model, Model, usize) {
+    let mut doc = Document::new("adopt key components");
+    boxes(&mut doc, 11, features, 6);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    let saved = model.saved(&doc).expect("the model is saved");
+    let mut taken = None;
+    let maps = counted(|| taken = Some(Model::adopt(&doc, &saved).expect("the saved model is adopted"))).feature_maps;
+    (taken.expect("adopted"), model, maps)
+}
+
+/// Adopting a saved model stores each result under the key an evaluation gives it, reading the
+/// pass's one map of the timeline: a key building its own set for each feature mapped the whole
+/// timeline again for every feature that read a body.
+#[test]
+fn adopting_a_saved_model_maps_the_timeline_once_and_keeps_its_keys() {
+    let (adopted, evaluated, maps) = adopted(96);
+    let ((states, changes, reached), (evaluated_states, evaluated_changes, evaluated_reached)) = (cache_keys(&adopted), cache_keys(&evaluated));
+    // An evaluation keeps more whole models than the adoption stores; each one stored is one of them.
+    assert!(!states.is_empty() && states.iter().all(|k| evaluated_states.binary_search(k).is_ok()), "a whole model stored under another key");
+    assert_eq!(changes, evaluated_changes, "the changes are stored under the keys an evaluation gives them");
+    assert_eq!(reached, evaluated_reached);
+    // One map for the adoption's own walk, one more when it evaluates a feature the file left out.
+    assert!(maps <= 2, "the adoption mapped the timeline {maps} times");
+}
+
+/// `cargo test -p solidcraft-doc --lib adopt_cost_ -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn adopt_cost_maps() {
+    for features in [256, 1024] {
+        let mut doc = Document::new("adopt key components cost");
+        boxes(&mut doc, 11, features, 6);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let saved = model.saved(&doc).expect("the model is saved");
+        let start = std::time::Instant::now();
+        let mut taken = None;
+        let maps = counted(|| taken = Some(Model::adopt(&doc, &saved).expect("the saved model is adopted"))).feature_maps;
+        let adopt_ms = start.elapsed().as_secs_f64() * 1e3;
+        let (states, changes, _) = cache_keys(&taken.expect("adopted"));
+        // What mapping the timeline that many times costs on its own.
+        let id = doc.features.last().expect("a feature").id;
+        let start = std::time::Instant::now();
+        for _ in 0..maps {
+            std::hint::black_box(FeatureComponents::new(&doc).component(&doc, id));
+        }
+        let map_ms = start.elapsed().as_secs_f64() * 1e3;
+        let stored = states.len() + changes.len();
+        println!("ADOPT_COST_MAPS features={features} feature_maps={maps} stored={stored} adopt_ms={adopt_ms:.2} map_ms={map_ms:.2}");
+    }
+}

@@ -20,7 +20,7 @@ fn cuboid(a: [f64; 3], b: [f64; 3]) -> Body {
 
 /// The face of box `b` whose outward normal is `n`.
 fn face(b: &Body, n: [f64; 3]) -> usize {
-    (0..b.record().faces.len())
+    (0..b.try_record().unwrap().faces.len())
         .find(|&f| b.planar_face(f).and_then(|p| p.x.cross(p.y).normalized()).is_some_and(|m| m.dot(Vec3::from(n)) > 1.0 - 1e-9))
         .unwrap()
 }
@@ -31,7 +31,7 @@ fn tee() -> (Body, Body) {
 }
 
 fn pick(point: Option<[f64; 3]>, face: Option<[f64; 3]>, body: Option<&str>, index: Option<usize>) -> WeldPick {
-    WeldPick { point, edge: None, face, body: body.map(Into::into), index, name: None, from_edges: None }
+    WeldPick { point, edge: None, face, body: body.map(Into::into), index, name: None, from_edges: None, source: None }
 }
 
 /// A fillet in the corner between the base's top and the plate's +x side, on `side`.

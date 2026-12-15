@@ -57,7 +57,21 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ChamferDistanceAngleParams>(), &["a", "angle", "b", "distance", "point", "points", "sketch"]);
     assert_keys(
         input_schema_for::<OffsetParams>(),
-        &["chain", "curves", "direction", "distance", "distance2", "flip", "instances", "side", "sketch", "symmetric"],
+        &[
+            "chain",
+            "construction",
+            "curves",
+            "direction",
+            "distance",
+            "distance2",
+            "flip",
+            "instances",
+            "param",
+            "param2",
+            "side",
+            "sketch",
+            "symmetric",
+        ],
     );
     assert_keys(input_schema_for::<OffsetBreakParams>(), &["curve", "sketch"]);
     assert_keys(input_schema_for::<MirrorParams>(), &["entities", "line", "sketch"]);
@@ -188,6 +202,8 @@ fn strict_keeps_todays_errors() {
         ("sketch.offset", json!({"curves": ["l1"], "distance": 1, "instances": ["2"]})),
         ("sketch.offset", json!({"curves": ["l1"], "distance": 1, "instances": " "})),
         ("sketch.offset", json!({"curves": ["l1"], "distance": 1, "sketch": []})),
+        ("sketch.offset", json!({"curves": ["l1"], "distance": 1, "param": 5})),
+        ("sketch.offset", json!({"curves": ["l1"], "distance": 1, "distance2": 2, "param2": true})),
         ("sketch.offset.break", json!({})),
         ("sketch.offset.break", json!({"curve": 5})),
         ("sketch.offset.break", json!({"curve": null})),
@@ -663,6 +679,7 @@ fn offset_replies_match_the_output_schema() {
         json!({"curves": ["l1"], "distance": 2, "distance2": 3, "side": [0, 30]}),
         json!({"curves": ["l1"], "distance": 2, "instances": 3, "side": [0, 30]}),
         json!({"curves": ["l1"], "distance": 2, "direction": "one_side", "instances": "1 + 1", "side": [0, 30]}),
+        json!({"curves": ["l1"], "distance": 2, "distance2": 3, "side": [0, 30], "param": "inner", "param2": "outer", "sketch": null}),
     ] {
         let (mut s, _) = editing(ParamCheck::Warn);
         let r = run(&mut s, "sketch.offset", p.clone());
@@ -816,6 +833,9 @@ fn replies_keep_their_shape() {
         serde_json::to_value(&side).unwrap_or_default(),
         json!({"distance": 1.5, "curves": ["l1"], "param": null, "instance": 1, "association": "o1"})
     );
-    let trimmed = TrimOutcome::Trimmed { trimmed: "l1".into(), offset_released: Vec::new() }.released(vec!["l9".into()]);
+    let trimmed = TrimOutcome::Trimmed { trimmed: "l1".into(), offset_released: Vec::new(), follows: None }.released(vec!["l9".into()]);
     assert_eq!(serde_json::to_value(&trimmed).unwrap_or_default(), json!({"trimmed": "l1", "offset_released": ["l9"]}));
+    // A piece cut from a projected edge names the edge it follows (#8979).
+    let live = TrimOutcome::Trimmed { trimmed: "l7".into(), offset_released: Vec::new(), follows: None }.following(Some("l2".into()));
+    assert_eq!(serde_json::to_value(&live).unwrap_or_default(), json!({"trimmed": "l7", "follows": "l2"}));
 }

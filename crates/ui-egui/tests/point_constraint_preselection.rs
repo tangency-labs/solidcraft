@@ -101,7 +101,7 @@ fn rejected_and_ambiguous_preselection_preserve_document_and_selection() {
     // Incompatible / over-limit selection is unselected and enters tool-first picking empty.
     let mut h = setup();
     let doc_before = h.app.session.doc.to_json();
-    let over = vec![Sel::SketchPoint { id: "a".into() }, Sel::SketchPoint { id: "b".into() }, Sel::Axis { name: "X".into() }];
+    let over = vec![Sel::SketchPoint { id: "a".into() }, Sel::SketchPoint { id: "b".into() }, Sel::Axis { name: "X".into(), feature: None }];
     h.app.session.selection = over;
     h.step(&json!({"start":"sketch.constraint.coincident"})).unwrap();
     assert!(h.app.tool.as_ref().unwrap().picks.is_empty());

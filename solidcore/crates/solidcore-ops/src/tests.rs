@@ -40,22 +40,35 @@ fn a_failed_feature_lookup_leaves_ring_removal_unmatched() {
 fn an_unmatched_ring_does_not_export_the_input_for_history() {
     use solidcore::curve::line::Line;
     use solidcore::geom::extent1d::Extent1d;
-    use solidcore::topology::brep::p5::create_wire_edge_from_curve;
+    use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use solidcore::topology::brep::p2::ArenaNotifyState;
+    use solidcore::topology::brep::p3::make_wire_edge_vertex;
     use solidcore::{Kernel, Vec3};
 
     let body = make_box([0.0; 3], [1.0; 3]).unwrap();
     let (_, order) = body.to_record().unwrap();
     let mut brep = body.into_inner();
-    // The box faces keep their indices. The separate wire is valid in the kernel,
-    // but the record exporter cannot represent it.
-    let line = Line::create_canonical(Vec3::new(4.0, 4.0, 4.0), Vec3::new(1.0, 0.0, 0.0));
-    create_wire_edge_from_curve(
+    // The box faces keep their indices. A wire edge from a box corner lies in the box's own
+    // shell: valid in the kernel, but the record cannot carry a wire edge embedded in a face
+    // shell (a separate wire shell it can).
+    let corner = brep.vertex_list()[0];
+    let start = brep.vertex(corner).unwrap().point;
+    let away = start - Vec3::new(0.5, 0.5, 0.5);
+    let line = Line::create_canonical(start, away);
+    let mut state = ArenaNotifyState::new(&brep);
+    make_wire_edge_vertex(
         &mut Kernel::default(),
         &mut brep,
+        &mut state.env(None),
+        None,
+        corner,
         line.into(),
-        Extent1d::from_min_max(0.0, 1.0),
+        &Extent1d::from_min_max(0.0, 1.0),
+        OrientType::Same,
+        start + away,
     )
     .unwrap();
+    brep.refresh_cached_topology();
     let body = Body::new(brep);
     assert!(body.to_record().is_err());
     assert!(crate::trim::remove_ring_groove(&body, &order, &[0])
@@ -321,7 +334,7 @@ fn a_local_check_tests_the_gaps_of_the_edges_it_is_given() {
     assert!(!local.is_valid(), "{local}");
     let pass = |test: u32| {
         local.text.lines().any(|l| {
-            l.starts_with(&format!("SmBrep::Test #{test} ")) && l.ends_with("[owner SmEdgeuse]")
+            l.starts_with(&format!("SmBrep::Test #{test} ")) && l.contains("[owner SmEdgeuse]")
         })
     };
     assert!(pass(4), "the edge/face gap: {local}");
@@ -330,6 +343,43 @@ fn a_local_check_tests_the_gaps_of_the_edges_it_is_given() {
         .check_local(&order, &[], &[apart], CheckLevel::Basic)
         .unwrap();
     assert!(r.is_valid(), "edge {apart}: {r}");
+}
+
+/// The lines of a local check of a moved edge whose owner is an edge use end with the edge's
+/// `[edge N]`, N the index the body gives that edge.
+#[test]
+fn a_local_check_names_the_edge_of_an_edge_use_owner() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::geom::vector3d::{Point3, Vec3};
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let order = b.to_record().unwrap().1;
+    let moved = crate::order::edge(&order, 0).unwrap();
+    with_body("move an edge", &b, |k, br| {
+        let shift = Axis2Placement::from_stored(
+            Point3::new(0.01, 0.01, 0.01),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        br.edge_mut(moved)?
+            .curve
+            .as_mut()
+            .expect("a box edge has its curve")
+            .transform(k, &shift, None)?;
+        Ok(())
+    })
+    .unwrap();
+    let local = b.check_local(&order, &[], &[0], CheckLevel::Basic).unwrap();
+    let tag = format!("[edge {}]", moved.index());
+    let lines: Vec<&str> = local
+        .text
+        .lines()
+        .filter(|l| l.starts_with("SmBrep::Test #4 ") && l.contains("[owner SmEdgeuse]"))
+        .collect();
+    assert!(!lines.is_empty(), "{local}");
+    for l in lines {
+        assert!(l.ends_with(&tag), "{l}");
+    }
 }
 
 /// A vertex whose tolerance is below the body's fails the check with its numbered line; a

@@ -53,8 +53,8 @@ use crate::math::det;
 use core::cell::RefCell;
 
 use crate::blend::fillet_section::certificate::{
-    curve_derivs_over, knot_cuts, nurbs_partials_over_piece, nurbs_partials_over_piece_about,
-    partials_hull, NurbsCurve,
+    curve_derivs_over, knot_cuts, nurbs_partials_over_piece, partials_hull, partials_over_piece,
+    NurbsCurve, Shift,
 };
 use crate::blend::fillet_section::definition_box::{
     definition_enclosable, definition_partials_over_box, gn_def_face_of, GnDefFace,
@@ -66,7 +66,8 @@ use crate::error::Result;
 use crate::geom::certified::{next_down, next_up};
 use crate::geom::expansion::two_sum;
 use crate::geom::krawczyk::{
-    contraction, inverse_of_columns3, krawczyk, krawczyk_region, newton, plus_c_times, Linearised,
+    contraction, contraction_in, inverse_of_columns3, krawczyk, krawczyk_region, newton,
+    plus_c_times, radii_in, Linearised,
 };
 use crate::geom::vector3d::sqrt;
 use crate::kernel::Kernel;
@@ -94,7 +95,8 @@ const CONTRACTION_LEVELS: u32 = 4;
 
 /// The contraction at and past which a piece's box contracts weakly ([`CONTRACTION_LEVELS`]):
 /// the solves over the box ([`solve_over`]) enclose their solutions in `1 / (1 - q)` times
-/// their centre's step, more than twice it from here, and are refused from 1. On #25641's
+/// their centre's step, more than twice it from here, and from 1 hold only where the scaled
+/// norm contracts ([`contraction_of`]). `q` here is the plain maximum norm. On #25641's
 /// round a piece at `q = 0.991` was bounded at 0.26 against a tolerance of 4e-5; halved, its
 /// `q` is about half and the factor about 2.
 const CONTRACTED: f64 = 0.5;
@@ -141,7 +143,8 @@ pub(super) enum Bound {
     Over,
     /// A piece not bounded at all: the rib's root, its path or a derivative not enclosed
     /// (Krawczyk's test does not contract), or an error not enclosed over the box the
-    /// curves' errors widen.
+    /// curves' errors widen; also a piece over the tolerance after the last halving whose
+    /// plain `q` is 1 or more, bounded only in the scaled norm ([`contraction_of`]).
     Unenclosed,
     /// The first span only: at least one graded piece is certified, the pieces stop at
     /// `t*` (a piece not bounded at all, no Newton root, or the last of [`GRADES`]), and
@@ -290,10 +293,16 @@ fn cells(n: &Nurbs, u: Ivl, v: Ivl, continuity: usize, past_knots: bool) -> Opti
 type CellCuts = (Vec<(f64, f64, usize)>, Vec<(f64, f64, usize)>);
 
 /// The partials `P[a][b]`, `a + b <= lk`, of `S − o` over `u x v`, enclosed: for NURBS data
-/// the hull over the pieces the box covers ([`nurbs_partials_over_piece_about`]: a rational
-/// face's quotient then scales with the size of `S − o`, not with its distance from the
-/// origin); for a definition its enclosure ([`definition_partials`]) less `o`, which is
-/// not taken about `o`. `None` where a part is not enclosed.
+/// the hull over the pieces the box covers, each taken about `o` ([`partials_over_piece`]
+/// with [`Shift::ControlAbout`]): every control point is taken less `o` before the basis
+/// products are summed, so the sum's terms are of the size of the net's distances from
+/// `o`, not from the origin, and its rounding with them (a sum's rounding grows with the
+/// size of its terms; a control point of a weight `w` other than 1 is taken less `o w`,
+/// which is rounded once at the size of `o w`). A rational face's quotient scales with the
+/// size of `S − o`. Near a tangent end the faces stand apart by less than the rounding of
+/// a sum taken as the net lies ([`Rib::separation_over`]). For a definition its enclosure
+/// ([`definition_partials`]) less `o`, which is not taken about `o`. `None` where a part
+/// is not enclosed.
 fn partials_about(f: &Face<'_>, u: Ivl, v: Ivl, lk: usize, o: [f64; 3]) -> Option<Partials<Ivl>> {
     let (n, past_knots) = match f {
         Face::Nurbs { net, past_knots } => (net, *past_knots),
@@ -309,7 +318,8 @@ fn partials_about(f: &Face<'_>, u: Ivl, v: Ivl, lk: usize, o: [f64; 3]) -> Optio
     let mut out: Option<Partials<Ivl>> = None;
     for &(a0, a1, ku) in &us {
         for &(b0, b1, kv) in &vs {
-            let p = nurbs_partials_over_piece_about(n, ku, kv, a0, a1, b0, b1, lk, o).ok()?;
+            let shift = Shift::ControlAbout(o);
+            let p = partials_over_piece(n, ku, kv, a0, a1, b0, b1, lk, None, shift).ok()?;
             out = Some(match out {
                 None => p,
                 Some(h) => partials_hull(h, &p, lk),
@@ -379,24 +389,51 @@ fn norm(a: V3<Ivl>) -> f64 {
     (sq(a.x) + sq(a.y) + sq(a.z)).sqrt().hi
 }
 
-/// The solutions `x` of `J x = b` for every matrix of the columns `cols` and every `b`,
-/// enclosed: with `C` the inverse of `J`'s middle and `q = ||I − C J|| < 1`,
-/// `|x| <= |C b| / (1 − q)` and `x ∈ C b + (I − C J) x`. `None` where `q >= 1`.
-fn solve_over(cols: [V3<Ivl>; 3], b: V3<Ivl>) -> Option<[Ivl; 3]> {
-    let mid = cols.map(|c| [c.x.mid(), c.y.mid(), c.z.mid()]);
-    let c = inverse_of_columns3(&mid)?;
+/// `I − C J` over the matrices of the columns `cols` and its norm `q`, for `C` the inverse
+/// of their middle `mid`: [`contraction_in`], the maximum norm where that is below 1, else
+/// the maximum norm scaled by the unknowns' own scales where that is smaller (#13692), with
+/// those scales. The rib's unknowns are the fillet surface's `alpha` and the end surface's
+/// `u` and `v`: on a large round a unit of `alpha` moves the fillet by hundreds of
+/// millimetres and a unit of `u` the end by one, and the plain row sums add the two
+/// (#28037).
+fn contraction_of(
+    c: &[[f64; 3]; 3],
+    cols: [V3<Ivl>; 3],
+    mid: &[[f64; 3]; 3],
+) -> ([[Ivl; 3]; 3], f64, Option<[f64; 3]>) {
     let cols = cols.map(arr);
     let rows: [[Ivl; 3]; 3] =
         core::array::from_fn(|r| cols.map(|col| col.get(r).copied().unwrap_or(ZERO)));
-    let (cm, q) = contraction(&c, &rows);
+    let jm: [[f64; 3]; 3] =
+        core::array::from_fn(|r| mid.map(|col| col.get(r).copied().unwrap_or(f64::NAN)));
+    contraction_in(c, &rows, &jm)
+}
+
+/// The solutions `x` of `J x = b` for every matrix of the columns `cols` and every `b`,
+/// enclosed: with `C` the inverse of `J`'s middle and `q = ||I − C J|| < 1` in the norm
+/// [`contraction_of`] takes, `|x| <= |C b| / (1 − q)` in that norm ([`radii_in`]) and
+/// `x ∈ C b + (I − C J) x`. `None` where `q >= 1`.
+fn solve_over(cols: [V3<Ivl>; 3], b: V3<Ivl>) -> Option<[Ivl; 3]> {
+    let mid = cols.map(|c| [c.x.mid(), c.y.mid(), c.z.mid()]);
+    let c = inverse_of_columns3(&mid)?;
+    let (cm, q, scales) = contraction_of(&c, cols, &mid);
     (q < 1.0).then_some(())?;
     let cb = times(&c, arr(b));
-    let size = cb.iter().fold(0.0_f64, |m, x| cmax(m, x.mag()));
-    let r = (Ivl::from(size) / (Ivl::from(1.0) - Ivl::from(q))).hi;
-    if !r.is_finite() {
+    let r = match scales {
+        None => {
+            let size = cb.iter().fold(0.0_f64, |m, x| cmax(m, x.mag()));
+            [(Ivl::from(size) / (Ivl::from(1.0) - Ivl::from(q))).hi; 3]
+        }
+        Some(d) => radii_in(
+            &cb.map(Ivl::mag),
+            (Ivl::from(1.0) - Ivl::from(q)).lo,
+            Some(&d),
+        ),
+    };
+    if !r.iter().all(|x| x.is_finite()) {
         return None;
     }
-    Some(plus_c_times(cb, &cm, &[Ivl::new(-r, r); 3]))
+    Some(plus_c_times(cb, &cm, &r.map(|ri| Ivl::new(-ri, ri))))
 }
 
 /// The rib's definition and its three curves, for the certificate of its spans.
@@ -646,6 +683,15 @@ impl Rib<'_, '_> {
     /// Krawczyk's test runs on `z = y − c(t)`, `c` the quadratic through the three Newton
     /// roots: `F(t, c(t))` is enclosed by its mean-value form about the middle, which
     /// shrinks with the piece's width squared where a fixed centre's shrinks with it once.
+    /// Its slope is `S_sigma sigma′ + F_y c′` (with a standoff, plus `lambda′ n`),
+    /// `c′ = beta + 2 (t − t_m) gamma`, taken as `F_y beta + 2 (t − t_m) (F_y gamma)`: each
+    /// product is summed over the Jacobian's columns before the piece's `t − t_m` scales it.
+    /// Near a tangent end the roots are ill conditioned along the Jacobian's least singular
+    /// direction, and `gamma`, their second difference over `h²`, carries their rounding
+    /// magnified by `1 / h²`. Where that rounding lies along the direction the columns
+    /// cancel in, `F_y gamma` stays small, while columns scaled each by its own
+    /// `beta_i + 2 (t − t_m) gamma_i` are as wide as `gamma_i` is large, and their widths
+    /// add: `F(t, c(t))` then keeps a width that no halving shrinks (#28037).
     /// `None` also where an end's box ([`End::root`]) is not inside the path there: its
     /// errors are then not proved to be the path's.
     fn path_over(&self, a: &End, b: &End, mid: [f64; 3]) -> Result<Option<Path>> {
@@ -671,7 +717,10 @@ impl Rib<'_, '_> {
         let d = t - Ivl::from(tm);
         let two = Ivl::from(2.0);
         let c = coef.map(|(m, be, ga)| Ivl::from(m) + Ivl::from(be) * d + Ivl::from(ga) * (d * d));
-        let [dc0, dc1, dc2] = coef.map(|(_, be, ga)| Ivl::from(be) + two * Ivl::from(ga) * d);
+        let [be, ga] = [
+            coef.map(|(_, be, _)| Ivl::from(be)),
+            coef.map(|(_, _, ga)| Ivl::from(ga)),
+        ];
         let shift = |[z0, z1, z2]: [Ivl; 3]| {
             let [c0, c1, c2] = c;
             [c0 + z0, c1 + z1, c2 + z2]
@@ -689,9 +738,17 @@ impl Rib<'_, '_> {
             let Some(e) = partials_over(self.end, cu, cv, 1) else {
                 return Ok(None);
             };
+            // F_y c′ = F_y beta + 2 (t − t_m) (F_y gamma): each product summed over the
+            // Jacobian's columns before t − t_m scales it
+            let jac = |[c0, c1, c2]: [Ivl; 3]| {
+                v_add(
+                    v_scale(s(0, 1), c0),
+                    neg(v_add(v_scale(e.at(1, 0), c1), v_scale(e.at(0, 1), c2))),
+                )
+            };
             let slope = v_add(
-                v_add(v_scale(s(1, 0), ds), v_scale(s(0, 1), dc0)),
-                neg(v_add(v_scale(e.at(1, 0), dc1), v_scale(e.at(0, 1), dc2))),
+                v_add(v_scale(s(1, 0), ds), jac(be)),
+                v_scale(jac(ga), two * d),
             );
             // (with a standoff F's derivative in t gains lambda' n)
             let slope = match self.shift(t) {
@@ -872,8 +929,9 @@ impl Rib<'_, '_> {
     ///
     /// Also, where the piece is not bounded within `tol`, the contraction `q` of the rib's
     /// Jacobian over its box ([`Self::contraction_over`]) when it is [`CONTRACTED`] or more:
-    /// the solves its errors' derivatives take over the box are refused there, or enclose
-    /// more than twice their step, and a narrower piece contracts better
+    /// the solves its errors' derivatives take over the box enclose more than twice their
+    /// step there, or from 1 hold only in the scaled norm ([`contraction_of`]) or are
+    /// refused, and a narrower piece contracts better
     /// ([`CONTRACTION_LEVELS`], #25641).
     fn piece(
         &self,
@@ -896,9 +954,12 @@ impl Rib<'_, '_> {
     }
 
     /// `q = ||I − C J||` of the rib's Jacobian `J = [S_alpha, −E_u, −E_v]` over the piece `t`
-    /// (its root in the box `y`), `C` the inverse of `J` at the box's middle, as
-    /// [`solve_over`] takes it: the solves over the box hold only below 1. `None` where `J`
-    /// is not enclosed or its middle is singular.
+    /// (its root in the box `y`), `C` the inverse of `J` at the box's middle, in the plain
+    /// maximum norm: the halvings past [`LEVELS`] ([`CONTRACTION_LEVELS`], [`CONTRACTED`])
+    /// are measured in it. [`solve_over`] takes it where it is below 1, else the scaled norm
+    /// where that is smaller ([`contraction_of`]), so a piece's solves may hold here at
+    /// `q >= 1`; its halvings stay those of the plain norm. `None` where `J` is not enclosed
+    /// or its middle is singular.
     fn contraction_over(&self, t: Ivl, y: [Ivl; 3]) -> Option<f64> {
         let [a, u, v] = y;
         let s = self.fillet_over(self.sigma(t).0, a, 1)?;
@@ -1049,6 +1110,10 @@ impl Rib<'_, '_> {
                     pieces.push((m, b, depth + 1));
                     pieces.push((a, m, depth + 1));
                 }
+                // bounded only in the scaled norm (the plain `q` 1 or more over the box, where
+                // the plain norm refuses every solve): unenclosed, as in the plain norm, so a
+                // regular start's first span still goes on to its graded pieces (#28037)
+                Some(_) if q.is_some_and(|q| q >= 1.0) => return Ok(Bound::Unenclosed),
                 Some(_) => return Ok(Bound::Over),
                 None => return Ok(Bound::Unenclosed),
             }
@@ -1704,5 +1769,38 @@ mod tests {
         assert!(path.holds(0.25, around(0.5, 1e-12)));
         assert!(!path.holds(0.25, around(0.5 + 2e-9, 1e-12)));
         assert!(!path.holds(0.25, around(0.5, 2e-9)));
+    }
+
+    /// A system whose unknowns differ in scale by 275 (#28037: a unit of the fillet's
+    /// `alpha` against one of a plane's `u`) is solved where the plain maximum norm's `q`
+    /// is 2, and its enclosure holds every solution. `J` has columns `(275, s, 0)`,
+    /// `(0, 1, 0)`, `(0, 0, 1)` with `s` in `[−2, 2]` and `b = (275, 1, 1)`, so `x = (1, 1 −
+    /// s, 1)`: `I − C J` has the entry `s` (plain `q` 2), scaled by the columns `s / 275`.
+    #[test]
+    fn a_system_on_unlike_scales_is_solved_and_enclosed() {
+        let at = Ivl::from;
+        let col = |x: Ivl, y: Ivl, z: Ivl| V3 { x, y, z };
+        let cols = [
+            col(at(275.0), Ivl::new(-2.0, 2.0), at(0.0)),
+            col(at(0.0), at(1.0), at(0.0)),
+            col(at(0.0), at(0.0), at(1.0)),
+        ];
+        let mid = cols.map(|c| [c.x.mid(), c.y.mid(), c.z.mid()]);
+        let c = inverse_of_columns3(&mid).unwrap();
+        let rows: [[Ivl; 3]; 3] = core::array::from_fn(|r| cols.map(|k| arr(k)[r]));
+        assert!(contraction(&c, &rows).1 >= 1.0);
+        let x = solve_over(cols, col(at(275.0), at(1.0), at(1.0))).unwrap();
+        for s in [-2.0, -1.0, 0.0, 1.5, 2.0] {
+            let exact = [1.0, 1.0 - s, 1.0];
+            for (xi, e) in x.iter().zip(exact) {
+                assert!(xi.lo <= e && e <= xi.hi, "{x:?} misses {exact:?}");
+            }
+        }
+        // `alpha` and `v` stay tight; `u` spans the solutions, within twice their width
+        assert!(
+            x[0].hi - x[0].lo < 1e-9 && x[2].hi - x[2].lo < 1e-9,
+            "{x:?}"
+        );
+        assert!(x[1].hi - x[1].lo < 8.0, "{x:?}");
     }
 }
