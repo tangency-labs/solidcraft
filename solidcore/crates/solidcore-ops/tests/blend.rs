@@ -18515,7 +18515,15 @@ fn two_separate_step_corners_are_each_ordered_on_their_own() {
             })
             .collect()
     };
-    let cheek = extrude(&far, [1.0, 0.0, 0.0], 16.0, 0.0, DraftCorner::default(), true).unwrap();
+    let cheek = extrude(
+        &far,
+        [1.0, 0.0, 0.0],
+        16.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
     let part = solidcore_ops::boolean::boolean(part, cheek, solidcore_ops::BooleanOp::Union)
         .unwrap()
         .unwrap();
