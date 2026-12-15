@@ -94,27 +94,37 @@ fn move_wall() -> (Brep, Vec<FaceId>, solidcore::Result<()>) {
     (b, faces, result)
 }
 
-/// The replacement r11 cylinder now keeps the wall's own parameters, so its seam
-/// closes. The unchanged r2 round is still tangent to r10, not r11: lifting the
-/// tangent edge onto one surface and dropping it onto the other crosses a gap.
-/// Refuse that loose tangent edge rather than the repaired seam.
+/// The replacement r11 cylinder keeps the wall's own parameters, so its seam closes.
+/// In a meridian section the unchanged r2 round has centre (r, z) = (12, 12):
+/// (r - 12)^2 + (z - 12)^2 = 4. The new r11 wall meets its supporting torus at
+/// z = 12 +/- sqrt(3), rather than at the old tangent edge (r, z) = (10, 12).
+/// At that old edge both surface gradients are radial, so the three-equation
+/// reach certificate's Newton seed has a singular Jacobian. Subdividing the edge
+/// cannot remove this rotationally symmetric degeneracy: no meeting bound is
+/// certified. This is not a proof that the surfaces never meet. ReachUncertified
+/// is the correct first refusal, before lifting/dropping can diagnose a loose edge.
 #[test]
-fn wr_530_moved_boss_wall_beside_its_round_is_refused_as_loose() {
+fn wr_530_moved_boss_wall_beside_its_round_is_refused_as_reach_uncertified() {
     use solidcore::error::offset::OffsetFailure;
     use solidcore::error::Reason;
     let (b, faces, result) = move_wall();
     let e = result.unwrap_err();
-    let Some(Reason::Offset(OffsetFailure::LooseTangentEdge {
-        edge: Some(edge),
-        max_drop_to_surf,
-        meet_tol,
-    })) = e.failure().map(|f| &f.reason)
+    let Some(Reason::Offset(OffsetFailure::ReachUncertified { face })) =
+        e.failure().map(|f| &f.reason)
     else {
         panic!("{e}");
     };
-    assert!(max_drop_to_surf > meet_tol, "{e}");
-    let adjacent = solidcore::topology::edge::faces(&b, *edge, None).unwrap();
-    assert!(adjacent.iter().any(|f| faces.contains(f)), "{e}");
+    // Reach is asked on both sides of a moved wall's edges; the reported face
+    // must be that wall or one of its neighbours, without relying on face ids.
+    assert!(b.face(*face).is_ok(), "{e}");
+    assert!(
+        faces.contains(face)
+            || b.edges().iter().any(|(edge, _)| {
+                let adjacent = solidcore::topology::edge::faces(&b, edge, None).unwrap();
+                adjacent.contains(face) && adjacent.iter().any(|f| faces.contains(f))
+            }),
+        "{e}"
+    );
     assert_eq!(e.sm_status(), Some(SM_ERR));
 }
 
