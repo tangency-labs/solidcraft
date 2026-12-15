@@ -12489,6 +12489,14 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && app.viewport.draw_drag.is_none();
     let resting = hover.filter(|p| free_pointer && rect.contains(*p) && !axes.contains(*p) && !crate::shell::covered(app, *p));
     crate::sketch_line_arc::follow_pointer(app, ui.ctx(), &proj, resting);
+    // A pen shaken in the air between taps switches as a shake with the tip down does.
+    if app.preferences.line_pen_shake_tangent_arc && resting.is_some()
+        && app.viewport.pen_line_stroke.is_none()
+        // A tip-down frame is the stroke's, even while its press waits to be replayed.
+        && !app.pointers.frame().events.iter().any(|e| e.buttons != 0 || e.phase == crate::input_sources::Phase::Down)
+    {
+        crate::sketch_line_arc::follow_pen(app, &[]);
+    }
     // #10600: a running tool's own floating value box (or its construction/normal switch) must
     // not swallow a click that lands on a sketch point: the click places the point there, and
     // the box keeps the keyboard for typed values. A click on the box away from any sketch point

@@ -1361,6 +1361,32 @@ fn pen_wiggle_frame(h: &mut Harness, phase: crate::input_sources::Phase, p: egui
     h.frame_with_input(events, PointerFrame { events: vec![e], ..Default::default() });
 }
 
+/// Lines placed by taps: the shake comes with the pen hovering, tip up. An ELAN pen on Linux
+/// shook up and down about 18 points with a turn every 80 to 100 ms; here at 125 Hz.
+#[test]
+fn pen_wiggle_a_shake_in_the_air_between_taps_switches() {
+    use crate::input_sources::{Phase, PointerFrame, Source};
+    use egui::Event;
+    let mut h = chain_with_a_line(false);
+    let b = pen_wiggle_screen(&mut h, [20., 15.]);
+    let hover = |h: &mut Harness, p: egui::Pos2, time: f64| {
+        let mut e = wiggle_event(Source::Pen, Phase::Move, p, time);
+        e.buttons = 0;
+        h.frame_with_input(vec![Event::PointerMoved(p)], PointerFrame { events: vec![e], ..Default::default() });
+    };
+    // Moving over to where the next point goes is not a shake.
+    for i in 0..40 {
+        hover(&mut h, b + egui::vec2(-40. + i as f32, 0.), i as f64 * 0.008);
+    }
+    assert_eq!(tool(&h), Some("sketch.line"));
+    for i in 0..30 {
+        let phase = (i % 22) as f32 / 11.;
+        let y = 18. * if phase <= 1. { phase } else { 2. - phase };
+        hover(&mut h, b + egui::vec2(0., y), 0.4 + i as f64 * 0.008);
+    }
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+}
+
 #[test]
 fn pen_wiggle_a_short_shaken_stroke_is_an_arc_even_inside_the_pen_tap_distance() {
     use crate::input_sources::Phase;

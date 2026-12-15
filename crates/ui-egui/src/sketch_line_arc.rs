@@ -33,6 +33,8 @@ pub(crate) struct PenWiggle {
     pub(crate) switched: bool,
     contact: Option<i64>,
     motion: solidcraft_pen_input::Wiggle,
+    /// A pen hovering between taps: placing points by tapping, the shake comes in the air.
+    hover: solidcraft_pen_input::Wiggle,
 }
 
 impl PenWiggle {
@@ -53,6 +55,13 @@ impl PenWiggle {
                 self.motion.sample(e.sample.pos, e.sample.time);
             }
             return 0;
+        }
+        if self.contact.is_none() {
+            if e.phase != Phase::Move || e.buttons != 0 || !e.on_canvas {
+                self.hover = Default::default();
+                return 0;
+            }
+            return e.coalesced.iter().chain(std::iter::once(&e.sample)).filter(|s| self.hover.sample(s.pos, s.time)).count();
         }
         if self.contact != Some(e.id) {
             return 0;
@@ -81,8 +90,9 @@ impl PenWiggle {
     }
 }
 
-/// Read the reported tip samples while the viewport owns a pen stroke. This shares the hold
-/// trigger's switch and chip, but does not require the mouse hover preference.
+/// Read the reported pen samples while the viewport owns a pen stroke, or while the pen hovers
+/// between taps. This shares the hold trigger's switch and chip, but does not require the mouse
+/// hover preference.
 pub(crate) fn follow_pen(app: &mut SolveApp, replay: &[crate::input_sources::PointerEvent]) {
     if !app.tool.as_ref().is_some_and(can_switch) || app.dialog.is_some() || crate::dim_view::editing() {
         let switched = app.viewport.pen_line_wiggle.switched;
