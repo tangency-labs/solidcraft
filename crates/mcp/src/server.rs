@@ -1479,6 +1479,19 @@ impl Server {
         agent.own_tabs = false;
         agent.own_document = None;
     }
+    /// Give every HTTP session a fresh server made on the dispatch thread. As in shared
+    /// HTTP mode, use OS-generated session ids unless the caller supplied a generator.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn serve_http_sessions(
+        listener: std::net::TcpListener,
+        config: solidcraft_mcp_server::HttpConfig,
+        idle: Duration,
+        mut make: impl FnMut() -> std::io::Result<Self>,
+    ) -> std::io::Result<()> {
+        let config =
+            if config.session_id_generator.is_none() { config.with_session_id_generator(solidcraft_control::server::new_token) } else { config };
+        solidcraft_mcp_server::Server::serve_http_sessions(listener, config, idle, || make().map(|server| server.inner))
+    }
     /// Serve MCP Streamable HTTP on an already-bound loopback `listener` until `config.shutdown`
     /// is triggered. Multiple local MCP clients share this warm session in strict FIFO order.
     #[cfg(not(target_arch = "wasm32"))]
