@@ -86,9 +86,13 @@
 //! operand's face has a notch, lies over the notch, where the other operand has no material:
 //! #32502's review). The point must classify into the face and its foot into the other face,
 //! against their loops; a face whose point does not is left to the radial sector. The planes
-//! must cross: two parallel planes within the tolerance are the
-//! coincident case of docs/booleans.md §5. And the two faces must bound their bodies on the
-//! same side (outward normals within a quarter turn): each body then runs on into the other
+//! must cross: two parallel planes within the tolerance are the coincident case of
+//! docs/booleans.md §5, and so are two whose gap changes by no more than the intersection
+//! tolerance across both faces' box (the sine of their angle times its diagonal): they part
+//! nowhere either face reaches (two ribs' sides drawn at one angle from rounded points, 1.3e-7
+//! rad apart, which taken for strips lost the ring's rib side from a union). And the two faces
+//! must bound their bodies on the same side (outward normals within a quarter turn): each body
+//! then runs on into the other
 //! past the strip, as the block's top runs into the box. Two faces facing each other are two
 //! bodies touching along a sliver within the tolerance (two cubes, one turned a few degrees,
 //! whose faces stay within the tolerance across a strip), which stays a contact: their overlap
@@ -317,6 +321,7 @@ fn plane_strip_witness(
     let size = vertices
         .iter()
         .fold(0.0_f64, |m, p| m.max(p.max_dimension()));
+    let own_box = crate::query::api_queries::face_bounding_box(k, source, f, false)?;
     for g in bp1::faces(opposite, None)? {
         let Some((origin, normal)) = outward_plane(opposite, g)? else {
             continue;
@@ -327,6 +332,19 @@ fn plane_strip_witness(
         // sliver within the tolerance (docs/booleans.md §5, near-coincident strips), which
         // stays a contact
         if own.cross(normal).length() <= PARALLEL || own.dot(normal) <= 0.0 {
+            continue;
+        }
+        // the planes part across the two faces by more than the intersection tolerance: two
+        // planes whose gap changes by less over both faces' box stand within the tolerance of
+        // each other everywhere either face reaches, the coincident case of §5, not a crossing
+        // (two ribs' sides drawn at the same angle from rounded points, 1.3e-7 rad apart over
+        // 80 mm, are 1e-5 apart at most: taken for a strip, the ring's rib side took the class
+        // of a point past the tube's and the union deleted it,
+        // `a_rounded_tube_rib_root_joins_a_ring_with_the_same_ribs`)
+        let bounds = crate::query::api_queries::face_bounding_box(k, opposite, g, false)?;
+        let gap = own.cross(normal).length() * bounds.union(&own_box).size().length();
+        // (a NaN gap is not proved to part)
+        if gap.is_nan() || gap <= reach {
             continue;
         }
         let size = size.max(origin.max_dimension());
@@ -366,7 +384,6 @@ fn plane_strip_witness(
         }
         // the strip lies along `g`: every vertex's foot within `g`'s box (the cheap test; the
         // witness's own foot is classified against `g` below)
-        let bounds = crate::query::api_queries::face_bounding_box(k, opposite, g, false)?;
         if !vertices
             .iter()
             .zip(&offsets)

@@ -1062,8 +1062,13 @@ What the port does today:
   `a_drafted_block_less_a_notched_box_whose_strip_is_u_shaped`). A
   cut then drops both and ends the walls at the crossing line, a union keeps the wall's strip
   and an intersection the side's. Two parallel planes within the tolerance are the coincident
-  case of §5, not a strip. The two faces must also bound their bodies on the same side (outward
-  normals within a quarter turn), so that each body runs on into the other past the strip, as
+  case of §5, not a strip, and so are two whose gap changes by no more than the intersection
+  tolerance across both faces' box, the sine of their angle times its diagonal: they part nowhere
+  either face reaches (a ring's and a tube's rib sides drawn at one angle from rounded points,
+  1.3e-7 rad apart over 80 mm, taken for strips, lost the ring's rib side from the union;
+  `a_rounded_tube_rib_root_joins_a_ring_with_the_same_ribs`). The two faces must also bound
+  their bodies on the same side (outward normals within a quarter turn), so that each body runs
+  on into the other past the strip, as
   the block's top runs into the box: two faces facing each other across such a strip are two
   bodies touching along a sliver within the tolerance (two cubes, one turned a few degrees,
   `wr_619_imprint_skips_collapsed_definition`), whose overlap is under the tolerance
