@@ -1836,6 +1836,16 @@ fn a_section_line_is_joined_back_onto_a_piece_it_left() {
     let mut forked = lines;
     forked.push(part(2, 2.0, 2.5, [11, 13]));
     assert!(join_lines(forked, &[1, 2], pair).is_none());
+
+    // A fork that starts a hair past the end is as much a candidate: both qualify, none is joined,
+    // whatever the order.
+    let near = part(2, 2.0 + 1e-7, 2.5, [11, 13]);
+    let base = [part(1, 1.0, 2.0, [10, 11]), part(2, 2.0, 3.0, [11, 12]), part(1, 3.0, 4.0, [12, 13])];
+    for order in [[0, 1, 2, 3], [3, 1, 0, 2], [1, 3, 2, 0]] {
+        let all: Vec<Line> = base.iter().cloned().chain([near.clone()]).collect();
+        let lines = order.into_iter().map(|i| all[i].clone()).collect();
+        assert!(join_lines(lines, &[1, 2], pair).is_none(), "{order:?}");
+    }
 }
 
 #[test]
