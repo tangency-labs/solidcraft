@@ -1917,6 +1917,8 @@ fn one_piece_is_followed_only_when_every_saved_line_is_proven_on_it() {
     assert_eq!(kept_lines(&lines, &["l1", "l2", "l3"], &whole), Kept::AsBefore);
     // The same where one of the saved lines is not proven: refused.
     assert_eq!(kept_lines(&lines, &["l1", "l2", "l3"], &[line("high", 1.0), line("groove", 1.0)]), Kept::Short);
+    // Both sides remain and only one outer neighbour changed: the sides are the proof, as before.
+    assert_eq!(kept_lines(&lines, &["l1", "l2", "l3"], &[line("high", 1.0), line("groove", -1.0)]), Kept::AsBefore);
     // Stopped at another face, the sides say which, a groove or not.
     let stopped = [line("groove", -1.0), line("groove", 1.0)];
     assert_eq!(kept_lines(&lines, &["l1", "l2"], &stopped), Kept::Proven(vec![0, 1]));

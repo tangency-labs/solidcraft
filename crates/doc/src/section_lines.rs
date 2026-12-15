@@ -336,7 +336,7 @@ pub(crate) fn kept_lines(saved: &[&SectionLine], held: &[&str], today: &[([Neigh
     }
     let saved_on = |side: Vec2| saved.iter().filter(|line| same_side(line.side, side)).count();
     let today_on = |side: Vec2| today.iter().filter(|(_, found)| same_side(*found, side)).count();
-    if today.len() < held.len() || saved.iter().any(|line| today_on(line.side) < saved_on(line.side)) {
+    if saved.iter().any(|line| today_on(line.side) < saved_on(line.side)) {
         return Kept::Short;
     }
     if one_each && today.len() == saved.len() && saved.iter().all(|line| saved_on(line.side) == 1 && today_on(line.side) == 1) {
