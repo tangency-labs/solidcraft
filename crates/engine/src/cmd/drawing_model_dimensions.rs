@@ -482,15 +482,18 @@ fn chain(mut tried: Vec<Measure>) -> Option<Measure> {
 
 /// The design's own circular edges about the line through `centre` along `plane`'s normal, of
 /// `radius` when one is given, nearest the plane first: where a circle of a sketch on `plane`
-/// shows on the model when no edge lies on the plane itself (#33303). Read from the bodies' exact
-/// edges; a mesh body has none.
+/// shows on the model when no edge lies on the plane itself (#33303). Read from the exact edges
+/// of the design's own bodies; a mesh body has none.
 fn round_edges(s: &Session, state: &ModelState, plane: &Plane, centre: Vec3, radius: Option<f64>) -> Vec<(EdgePick, ModelEdge)> {
     use cad_geom::vec_geom::line_point_distance;
     use solidcraft_kernel::EdgeCurveKind;
     let normal = plane.normal();
     let near = |a: f64, b: f64| (a - b).abs() <= AGREES * b.abs().max(1.0);
     let mut found: Vec<(f64, EdgePick, ModelEdge)> = Vec::new();
-    for body in state.bodies.iter().filter(|b| !b.body.is_mesh()) {
+    // The design's own bodies only: a component's body keeps its geometry in its component's
+    // frame, where a circle about the same numbers is another circle.
+    let own = |b: &&solidcraft_doc::ModelBody| !b.body.is_mesh() && s.doc.body_component(&b.name, b.feature) == 0;
+    for body in state.bodies.iter().filter(own) {
         for index in 0..body.body.topology().edge_count() {
             let EdgeCurveKind::Circle { center, axis, radius: r, .. } = body.body.edge_curve_kind(index) else { continue };
             // About the same line: the edge's centre on it, and its axis along it (the tip of
