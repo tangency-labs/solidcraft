@@ -44,6 +44,13 @@ fn new_edges(cut: &solidcraft_smlib::Brep) -> Result<impl Iterator<Item = usize>
     Ok(history.edges.into_iter().enumerate().filter_map(|(i, e)| e.origins.is_empty().then_some(i)))
 }
 
+/// Whether the imprint makes an edge that neither operand already had.
+pub(crate) fn has_meeting_edges(a: &Body, a_face: Option<&[usize]>, b: &Body, b_face: Option<&[usize]>) -> Result<bool> {
+    let Some(cut) = imprint(a, a_face, b, b_face)? else { return Ok(false) };
+    let has_edge = new_edges(&cut)?.next().is_some();
+    Ok(has_edge)
+}
+
 /// The imprint's body and the indices of its new edges in record order numbering.
 pub(crate) fn imprinted_edges(a: &Body, a_face: Option<&[usize]>, b: &Body, b_face: Option<&[usize]>) -> Result<Option<(Body, Vec<usize>)>> {
     let Some(cut) = imprint(a, a_face, b, b_face)? else { return Ok(None) };

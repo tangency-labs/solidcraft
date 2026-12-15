@@ -894,16 +894,12 @@ fn neighbours(r: &brep::Brep, f: usize) -> BTreeSet<usize> {
 /// too ([`runs_free`]).
 fn crosses_nothing(body: &Body, r: &brep::Brep, f: usize, piece: &Body, skip: &[usize]) -> Result<()> {
     let near = neighbours(r, f);
-    let chord = body.size().max(1e-6) * 1e-3;
     for h in 0..r.faces.len() {
         if h == f || skip.contains(&h) {
             continue;
         }
-        let crosses = if near.contains(&h) {
-            meets_off_shared(piece, body, h, &shared_edges(r, f, h))?
-        } else {
-            meet(piece, None, body, Some(&[h]), chord)?
-        };
+        let crosses =
+            if near.contains(&h) { meets_off_shared(piece, body, h, &shared_edges(r, f, h))? } else { meet(piece, None, body, Some(&[h]))? };
         if crosses {
             return Err(KernelError::Invalid(format!("the extended face would cross face {h} of the surface")));
         }
@@ -944,13 +940,11 @@ fn meets_off_shared(piece: &Body, body: &Body, g: usize, shared: &[usize]) -> Re
 }
 
 /// Whether `a` (or its faces `a_face`) and `b` (or its faces `b_face`) meet anywhere their own
-/// edges don't already: SMLib's imprint of each by the other
-/// ([`crate::intersection::meeting_edges`]). One way alone misses a side of the one lying inside a
+/// edges don't already: SMLib's imprint of each by the other. One way alone misses a side of the one lying inside a
 /// face of the other: the curve where they meet is that side, an edge the one imprinted already
 /// had, while in the other it is new.
-fn meet(a: &Body, a_face: Option<&[usize]>, b: &Body, b_face: Option<&[usize]>, chord: f64) -> Result<bool> {
-    Ok(!crate::intersection::meeting_edges(a, a_face, b, b_face, chord)?.is_empty()
-        || !crate::intersection::meeting_edges(b, b_face, a, a_face, chord)?.is_empty())
+fn meet(a: &Body, a_face: Option<&[usize]>, b: &Body, b_face: Option<&[usize]>) -> Result<bool> {
+    Ok(crate::intersection::has_meeting_edges(a, a_face, b, b_face)? || crate::intersection::has_meeting_edges(b, b_face, a, a_face)?)
 }
 
 /// Refuses `out` (a body extended, its history over the body it was) where a face made from one
@@ -964,7 +958,6 @@ fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
     }
     let h = out.history().ok_or_else(|| failed("crossing", "the result has no history"))?;
     let o = out.record();
-    let chord = out.size().max(1e-6) * 1e-3;
     for (i, fp) in h.faces.iter().enumerate() {
         if !matches!(fp.origins.as_slice(), [FaceOrigin::Face { operand: 0, face }] if free.contains(face)) {
             continue;
@@ -972,11 +965,8 @@ fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
         let piece = crate::surfaces::taken(out, o, &[(i, false)])?;
         let near = neighbours(o, i);
         for g in (0..o.faces.len()).filter(|g| *g != i) {
-            let crosses = if near.contains(&g) {
-                meets_off_shared(&piece, out, g, &shared_edges(o, i, g))?
-            } else {
-                meet(&piece, None, out, Some(&[g]), chord)?
-            };
+            let crosses =
+                if near.contains(&g) { meets_off_shared(&piece, out, g, &shared_edges(o, i, g))? } else { meet(&piece, None, out, Some(&[g]))? };
             if crosses {
                 return Err(KernelError::Invalid(format!("the extended face would cross face {g} of the surface")));
             }
@@ -1935,17 +1925,16 @@ fn cut_surface(r: &brep::Brep, e: usize, f: usize, long: &Body, corner: u32, rea
 fn cut_where_met(body: &Body, r: &brep::Brep, f: usize, long: &Body, tool: &Body, reach: f64) -> Result<Met> {
     let inside = crate::surface_untrim::face_point(body, f)?;
     let alone = crate::surfaces::taken(body, r, &[(f, false)])?;
-    let chord = body.size().max(1e-6) * 1e-3;
     match crate::surface_trim::stop_extension(long, &alone, &[inside], tool) {
         Ok(cut) => Ok(Met::Cut(cut)),
         // Why the stop refused: read again exactly, the face alone first.
         Err(KernelError::Invalid(_)) => {
-            if !crate::intersection::meeting_edges(&alone, None, tool, None, chord)?.is_empty() {
+            if crate::intersection::has_meeting_edges(&alone, None, tool, None)? {
                 return Err(KernelError::Invalid(
                     "the other face's surface cuts into this face itself: the two faces meet behind their end edges, not past them".into(),
                 ));
             }
-            if crate::intersection::meeting_edges(long, None, tool, None, chord)?.is_empty() {
+            if !crate::intersection::has_meeting_edges(long, None, tool, None)? {
                 return Ok(Met::Short(KernelError::Invalid(format!("the two faces don't meet within {reach:.6} mm past their end edges"))));
             }
             Ok(Met::Short(KernelError::Invalid(
