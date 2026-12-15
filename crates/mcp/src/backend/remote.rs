@@ -670,6 +670,17 @@ pub struct Auto {
 }
 
 impl Auto {
+    fn headless_notice(&self) -> &'static str {
+        // A batch can edit Headless directly before look_for_app updates had_work.
+        if self.had_work || self.headless.as_ref().is_some_and(Self::headless_has_work) {
+            "This session stays headless to keep the work started here. The user cannot see it in the app"
+        } else {
+            "The user cannot see this headless session in the app. No SolidCraft control channel was found. \
+             To connect, ask the user to open SolidCraft if needed and enable Preferences > Assistant > Agents through MCP > Let AI agents connect. \
+             The next call can connect while no work has started here"
+        }
+    }
+
     pub fn new(headless: Headless, discover: Box<dyn FnMut() -> Option<u16>>, token: Option<&str>) -> Self {
         let had_work = Self::headless_has_work(&headless);
         Auto {
@@ -842,11 +853,7 @@ impl Backend for Auto {
     fn describe(&self) -> String {
         match (&self.remote, &self.headless) {
             (Some(r), _) => r.describe(),
-            (None, Some(h)) => format!(
-                "{}, because the SolidCraft app was not running when this server started; if it starts before any design work \
-                 is done here, the next call is bridged to it",
-                h.describe()
-            ),
+            (None, Some(h)) => format!("{}. {}", h.describe(), self.headless_notice()),
             (None, None) => String::new(),
         }
     }
@@ -914,11 +921,6 @@ impl Backend for Auto {
         }
     }
     fn notice(&self) -> Option<String> {
-        self.headless.as_ref().map(|_| {
-            "Note: this is a headless session because the SolidCraft app was not found; the user cannot see this work. \
-             Ask them to start SolidCraft. While this session has no features, the next call connects to the app; once it \
-             has work, it stays here."
-                .to_owned()
-        })
+        self.headless.as_ref().map(|_| format!("{}.", self.headless_notice()))
     }
 }
