@@ -746,7 +746,7 @@ impl SessionRefusal {
 ///   fit under `SM_FILERR_NO_ROOM`) is [`Error::TooLarge`] with the size, what it sizes, and
 ///   the kernel's reason ([`RoomReason`]), unless the corners step noted an unsupported
 ///   vertex; a chamfer's fit by radius whose offsets are equal as its
-///   distance ([`FilletSession::chamfer_fit`], a knife edge's included), or [`Error::NoRoom`]
+///   distance ([`FilletSession::chamfer_fit`]), or [`Error::NoRoom`]
 ///   where it cannot be read so.
 /// - Otherwise, a vertex no corner kind handles (noted by the corners step, `call.corner`, or
 ///   by the failing step) is [`Error::CornerUnsupported`]; any other blend too large is

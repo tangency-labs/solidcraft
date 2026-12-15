@@ -2036,36 +2036,11 @@ impl FilletSession<'_> {
             );
             Ok(NoRoomReason::CornersTakeWholeEdge)
         } else {
-            // not the fork's (#15250): a knife edge's equal chamfer between a plane and a
-            // cylinder tangent to it keeps nothing past the distance its chord's sweep takes
-            // the whole body at, computed from the geometry; open, so less the fit margin.
-            // The radius that fits is its distance (`FilletSession::chamfer_fit`). Named
-            // only below the size asked: a chamfer that keeps nothing short of that limit
-            // fails for another cause, and keeps the overflow's own bound.
-            let margin = 1000.0 * edge::tolerance(target, e)?;
-            let knife = if self.objects.knife_chamfers.contains(&e) {
-                super::fit_size::knife_chamfer_keeps_nothing(k, target, e)?
-                    .map(|limit| smos_max(0.0, limit - margin))
-                    .filter(|&fit| fit < own.abs())
-            } else {
-                None
-            };
-            if let Some(fit) = knife {
-                self.executive.note_fit_radius(
-                    fit,
-                    Some(FilletObject::Topology(
-                        FilletBody::Target,
-                        EntityRef::Edge(e),
-                    )),
-                    crate::blend::fillet_executive::FitKind::Radius,
-                );
-            } else {
-                // not the fork's (#2401): no corner takes any of the edge (its ends are open
-                // ends the round runs out to), so the trim took it all: the overflow's own
-                // bound, where its rails stay on their faces
-                self.executive
-                    .note_fit_on_its_faces(k, &mut self.objects, solver)?;
-            }
+            // not the fork's (#2401): no corner takes any of the edge (its ends are open
+            // ends the round runs out to), so the trim took it all: the overflow's own
+            // bound, where its rails stay on their faces
+            self.executive
+                .note_fit_on_its_faces(k, &mut self.objects, solver)?;
             Ok(NoRoomReason::OverflowKeepsNothing)
         }
     }
