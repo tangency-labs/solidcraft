@@ -3,10 +3,11 @@
 //!
 //! Each picked face is refitted on its own parameter box by the kernel
 //! ([`solidcore::nurbs::srf_rebuild::refit`]), so the kernel's certified bound
-//! ([`certified_distance_in`]) compares the two surfaces as they are, at every parameter. Both
-//! the fit and the bound are sized before either runs (samples, and the bound's Bézier patches:
-//! [`refit_certificate`]) and refused past their budgets, and both poll the session's cancel
-//! token. Each edge
+//! ([`certified_distance_in`]) compares the two surfaces as they are, at every parameter. The
+//! knots each fit will have are planned before any fit (the space's, each held row's own, each
+//! inner edge's shared; [`refit_knots`]), so both the fit and the bound are sized before either
+//! runs (samples, and the bound's Bézier patches on exactly those knots: [`certificate_points`])
+//! and refused past their budgets, and both poll the session's cancel token. Each edge
 //! of a picked face is then one of five kinds ([`EdgeKind`]), decided from its uses and the
 //! geometry, never from a face's type:
 //! - **free** (one use): it moves with its face;
@@ -49,13 +50,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use solidcore::math::EFF_ZERO_PARAM;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::crv_basic::Boundary;
 use solidcore::nurbs::math::CPoint;
+use solidcore::nurbs::nurbs_crv::knots_fixup_would_move;
 use solidcore::nurbs::srf_basic::{Direction, Surface as NurbSurface};
 use solidcore::nurbs::srf_deviation::certified_distance_in;
 use solidcore::nurbs::srf_rebuild::{
-    held_row, knots_match, knots_onto, refit, refit_budget, refit_certificate, HeldRow,
+    certificate_points, held_row, knots_match, knots_onto, refit, refit_budget, refit_knots,
+    HeldRow,
 };
 use solidcore::topology::edgeuse::p3::trim_deviation_bound;
 use solidcore::SolidError;
@@ -72,7 +76,7 @@ use crate::Error;
 
 /// The most sample points one [`edit_faces`] call fits, its faces together (each face at most
 /// [`REBUILD_MAX_SAMPLES`]); the same budgets bound the Bézier patch points its certified bounds
-/// cut each surface into ([`refit_certificate`]).
+/// cut each surface into ([`certificate_points`]).
 pub const EDIT_MAX_SAMPLES: usize = 1 << 22;
 
 /// The stations along each edge the continuity guard measures.
@@ -243,7 +247,7 @@ pub enum EditRefusal {
         /// The largest normal angle after, degrees.
         angle_after_deg: f64,
     },
-    /// More sample points, or certificate patch points ([`refit_certificate`]), than a face, or
+    /// More sample points, or certificate patch points ([`certificate_points`]), than a face, or
     /// the call, takes.
     TooManySamples {
         /// The samples asked.
@@ -271,6 +275,11 @@ struct Picked {
     /// Each use of the face's one loop: its edge, the side of the box it runs along, and whether
     /// its pcurve runs up that side (towards the larger parameter).
     uses: Vec<(usize, Boundary, Option<bool>)>,
+    /// The degrees asked for, u and v.
+    degree: [usize; 2],
+    /// The knots the refit is made to have, u and v: planned before any fit (the space's, then
+    /// each held row's own, then each inner edge's shared), and installed on the fit after it.
+    knots: [Vec<f64>; 2],
     bound: f64,
 }
 
@@ -304,17 +313,10 @@ pub fn edit_faces(
     let mut picked: BTreeMap<usize, Picked> = BTreeMap::new();
     // every net read before any is fitted, so a face the edit cannot take costs no fit
     for asked in edits {
-        picked.insert(asked.face, read(body, asked.face)?);
+        picked.insert(asked.face, read(body, asked)?);
     }
-    certificates(edits, &picked)?;
-    for asked in edits {
-        let p = picked.get_mut(&asked.face).ok_or(Error::Argument)?;
-        let original = &p.original;
-        p.fit = run(CALL, |k| {
-            refit(k, original, asked.degree, asked.spans, REBUILD_MAX_SAMPLES).map(Ok::<_, Error>)
-        })??;
-    }
-    // each edge's kind, and the rows it sets
+    // each edge's kind, and the rows it sets, from the nets and the knots the refits will have:
+    // no fit is needed to decide them
     let mut kinds: BTreeMap<usize, EdgeKind> = BTreeMap::new();
     let mut changed: BTreeMap<usize, Vec<Boundary>> = BTreeMap::new();
     let mut held: Vec<(usize, Boundary, HeldRow)> = Vec::new();
@@ -388,14 +390,11 @@ pub fn edit_faces(
             }
         }
     }
-    // the rows: each held row first (exact, on the knots it comes with); then every inner edge's
-    // two rows on one knot vector, and every corner shared across a seam or an inner edge at one
-    // agreed point; then a seam's second row made its first and an inner edge's second face's row
-    // the first's
+    // the knots each refit will have, planned before any fit: each held row's own (exact, as it
+    // comes), then every inner edge's two faces on one knot vector
     for (f, side, row) in &held {
         let p = picked.get_mut(f).ok_or(Error::Argument)?;
-        set_row(&mut p.fit, *side, &row.points).map_err(status)?;
-        set_knots(&mut p.fit, *side, &row.knots).map_err(status)?;
+        *planned_mut(p, direction(*side)) = row.knots.clone();
     }
     let mut shared: Vec<Shared> = Vec::new();
     for (&e, sharing) in &inner {
@@ -413,7 +412,7 @@ pub fn edit_faces(
             picked.get(&f).ok_or(Error::Argument)?,
             picked.get(&g).ok_or(Error::Argument)?,
         );
-        let ((df, kf), (dg, kg)) = (along(&pf.fit, sf), along(&pg.fit, sg));
+        let ((df, kf), (dg, kg)) = (planned(pf, direction(sf)), planned(pg, direction(sg)));
         if df != dg || kf.len() != kg.len() {
             return Err(EditRefusal::SpansDiffer {
                 edge: e,
@@ -423,6 +422,42 @@ pub fn edit_faces(
         shared.push((e, (f, sf), (g, sg), rf != rg));
     }
     share_knots(&mut picked, &held, &shared)?;
+    // knots the sheet's constructor would fix up (closer than the kernel's zero for parameters)
+    // would not be the knots certified: refused before any fit
+    for p in picked.values() {
+        for knots in &p.knots {
+            if knots_fixup_would_move(knots, EFF_ZERO_PARAM).is_some() {
+                return Err(EditRefusal::Argument(
+                    "knots closer than the kernel's zero for parameters (ask for fewer spans)",
+                ));
+            }
+        }
+    }
+    // the certificates' budgets, on exactly the knots they will be run on
+    certificates(&picked, |p| {
+        let [u, v] = &p.knots;
+        [u.as_slice(), v.as_slice()]
+    })?;
+    // the fits, each on its planned knots, its held rows its own
+    for asked in edits {
+        let p = picked.get_mut(&asked.face).ok_or(Error::Argument)?;
+        let original = &p.original;
+        let mut fit = run(CALL, |k| {
+            refit(k, original, asked.degree, asked.spans, REBUILD_MAX_SAMPLES).map(Ok::<_, Error>)
+        })??;
+        let [u, v] = &p.knots;
+        set_knots(&mut fit, side_along(0), u).map_err(status)?;
+        set_knots(&mut fit, side_along(1), v).map_err(status)?;
+        p.fit = fit;
+    }
+    for (f, side, row) in &held {
+        let p = picked.get_mut(f).ok_or(Error::Argument)?;
+        set_row(&mut p.fit, *side, &row.points).map_err(status)?;
+    }
+    // the budgets again on the knots installed: only a fit on other knots than planned fails it
+    certificates(&picked, |p| [p.fit.u_knots(), p.fit.v_knots()])?;
+    // then every corner shared across a seam or an inner edge at one agreed point, and a seam's
+    // second row made its first and an inner edge's second face's row the first's
     agree_corners(&mut picked, &held, &seams, &shared)?;
     for &(e, f, s1, s2) in &seams {
         let across = matches!(
@@ -585,8 +620,8 @@ fn check(edits: &[FaceRebuild], limits: &EditLimits) -> Result<(), EditRefusal> 
     if edits.is_empty() {
         return Err(EditRefusal::Argument("no faces to edit"));
     }
-    if !(limits.tolerance.is_finite() && limits.tolerance >= 0.0) {
-        return Err(EditRefusal::Argument("a tolerance not finite or negative"));
+    if !(limits.tolerance.is_finite() && limits.tolerance > 0.0) {
+        return Err(EditRefusal::Argument("a tolerance not finite and positive"));
     }
     let mut seen = BTreeSet::new();
     let mut total: usize = 0;
@@ -624,19 +659,17 @@ fn check(edits: &[FaceRebuild], limits: &EditLimits) -> Result<(), EditRefusal> 
 }
 
 /// The certificates' budgets: the Bézier patch points each face's bound cuts each surface into
-/// ([`refit_certificate`]), at most [`REBUILD_MAX_SAMPLES`] a face and [`EDIT_MAX_SAMPLES`] in
-/// all, counted from the knots before any fit (the patches are made all at once, so their count
-/// is the memory the bound takes).
-fn certificates(
-    edits: &[FaceRebuild],
-    picked: &BTreeMap<usize, Picked>,
+/// ([`certificate_points`]) on the knots `knots` gives for its refit, at most
+/// [`REBUILD_MAX_SAMPLES`] a face and [`EDIT_MAX_SAMPLES`] in all (the patches are made all at
+/// once, so their count is the memory the bound takes). Counted on the planned knots before any
+/// fit, and again on the knots installed.
+fn certificates<'a>(
+    picked: &'a BTreeMap<usize, Picked>,
+    knots: impl Fn(&'a Picked) -> [&'a [f64]; 2],
 ) -> Result<(), EditRefusal> {
     let mut total: usize = 0;
-    for asked in edits {
-        let p = picked.get(&asked.face).ok_or(Error::Argument)?;
-        let points = refit_certificate(&p.original, asked.degree, asked.spans)
-            .map_err(status)?
-            .unwrap_or(usize::MAX);
+    for p in picked.values() {
+        let points = certificate_points(&p.original, p.degree, knots(p)).unwrap_or(usize::MAX);
         if points > REBUILD_MAX_SAMPLES {
             return Err(EditRefusal::TooManySamples {
                 samples: points,
@@ -656,7 +689,8 @@ fn certificates(
 
 /// Face `face` of `body` read ([`face_spline`]: a B-spline face of its own, untrimmed, clamped,
 /// not rational), its fit for now the surface itself.
-fn read(body: &Brep, face: usize) -> Result<Picked, EditRefusal> {
+fn read(body: &Brep, asked: &FaceRebuild) -> Result<Picked, EditRefusal> {
+    let face = asked.face;
     let (read, original) = face_spline(body, face, REBUILD_MAX_SAMPLES)
         .map_err(|why| EditRefusal::Net { face, why })?;
     if read.rational {
@@ -673,6 +707,9 @@ fn read(body: &Brep, face: usize) -> Result<Picked, EditRefusal> {
             Ok((e, side, rises(&u.pcurve, side)))
         })
         .collect::<Result<Vec<_>, Error>>()?;
+    let [uk, vk] = refit_knots(&original, asked.degree, asked.spans)
+        .map_err(status)?
+        .ok_or(EditRefusal::Argument("a degree or span count out of range"))?;
     Ok(Picked {
         before: NetShape {
             degree: read.net.degree,
@@ -681,6 +718,8 @@ fn read(body: &Brep, face: usize) -> Result<Picked, EditRefusal> {
         fit: original.clone(),
         original,
         uses,
+        degree: asked.degree,
+        knots: [uk, vk],
         bound: 0.0,
     })
 }
@@ -792,6 +831,27 @@ fn side_along(d: usize) -> Boundary {
     }
 }
 
+/// The degree and planned knots of `p`'s refit in direction `d` ([`direction`]).
+fn planned(p: &Picked, d: usize) -> (usize, &[f64]) {
+    let [du, dv] = p.degree;
+    let [uk, vk] = &p.knots;
+    if d == 0 {
+        (du, uk)
+    } else {
+        (dv, vk)
+    }
+}
+
+/// The planned knots of `p`'s refit in direction `d`, to change.
+fn planned_mut(p: &mut Picked, d: usize) -> &mut Vec<f64> {
+    let [uk, vk] = &mut p.knots;
+    if d == 0 {
+        uk
+    } else {
+        vk
+    }
+}
+
 /// The net index of the corner where the row of `s` along `side` starts (in the order
 /// [`row_of`] reads it), or where it ends for `last`.
 fn corner_at(s: &NurbSurface, side: Boundary, last: bool) -> (usize, usize) {
@@ -857,15 +917,16 @@ fn groups<K: Ord + Copy>(links: &Links<K>) -> Vec<Group<K>> {
 }
 
 /// Every inner edge's two rows (`shared`: the edge, its two faces' sides, and whether the rows
-/// run opposite ways) put on one knot vector, up to the affine map between the two faces'
-/// domains ([`knots_onto`]). The faces' directions an inner edge links are one group
+/// run opposite ways) planned on one knot vector, up to the affine map between the two faces'
+/// domains ([`knots_onto`]): the planned knots change, before any fit. The faces' directions an inner edge links are one group
 /// ([`groups`]), whose knots are its first held member's own ([`HeldRow::knots`], untouched)
 /// where one has a held row along it, or else its least member's. Every member not held takes
 /// them (it is being refitted, so its knots may move). A held boundary is kept bit for bit, so
 /// another held member keeps its knots only where they are the group's carried onto its domain
 /// exactly; otherwise the edit is refused ([`EditRefusal::SpansDiffer`], naming the face whose
 /// knots the group has and that member's face): two held boundaries even an ulp apart there
-/// disagree, as their neighbours do. A group whose links run a direction both ways round takes
+/// disagree, as their neighbours do. A member whose domain cannot hold the group's spans is
+/// refused the same way. A group whose links run a direction both ways round takes
 /// knots that read the same reversed, or is refused the same way. Degrees and counts are already
 /// one along each link.
 fn share_knots(
@@ -886,7 +947,7 @@ fn share_knots(
     let knots_of = |picked: &BTreeMap<usize, Picked>, (f, d): (usize, usize)| {
         picked
             .get(&f)
-            .map(|p| along(&p.fit, side_along(d)).1.to_vec())
+            .map(|p| planned(p, d).1.to_vec())
             .ok_or(EditRefusal::Failed(Error::Argument))
     };
     for group in groups(&links) {
@@ -912,19 +973,22 @@ fn share_knots(
                 continue;
             }
             let onto = knots_of(picked, member)?;
+            // `None`: the member's domain cannot hold the group's spans
             let carried = knots_onto(&knots, &onto, way != lead_way).map_err(status)?;
+            let refused = || EditRefusal::SpansDiffer {
+                edge: via.unwrap_or_default(),
+                faces: [lead.0, member.0],
+            };
+            let carried = carried.ok_or_else(refused)?;
             if held_along(member) {
                 // a held boundary keeps its knots: they must be the group's already
                 if carried != onto {
-                    return Err(EditRefusal::SpansDiffer {
-                        edge: via.unwrap_or_default(),
-                        faces: [lead.0, member.0],
-                    });
+                    return Err(refused());
                 }
                 continue;
             }
             let p = picked.get_mut(&member.0).ok_or(Error::Argument)?;
-            set_knots(&mut p.fit, side_along(member.1), &carried).map_err(status)?;
+            *planned_mut(p, member.1) = carried;
         }
     }
     Ok(())
@@ -1091,7 +1155,7 @@ fn unproved(out: &Brep, followed: &[(usize, usize)]) -> Result<Vec<(usize, usize
 /// The picked face's own boundary row along `side` in its refit's space there, when that space
 /// holds it (the kernel's [`held_row`]).
 fn hold(p: &Picked, side: Boundary) -> Result<Option<HeldRow>, EditRefusal> {
-    let (degree, knots) = along(&p.fit, side);
+    let (degree, knots) = planned(p, direction(side));
     let original = &p.original;
     let row = run(CALL, |_| {
         held_row(original, side, degree, knots).map(Ok::<_, Error>)

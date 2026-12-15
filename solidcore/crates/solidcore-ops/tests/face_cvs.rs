@@ -14,12 +14,14 @@
     clippy::float_cmp
 )]
 
+use solidcore::nurbs::srf_deviation::patch_points;
+use solidcore::nurbs::srf_rebuild::{knots_onto, uniform_on};
 use solidcore_ops::continuity::ContinuityTolerances;
 use solidcore_ops::stitch::{open_edges, sew};
 use solidcore_ops::surface_cvs::{
     edit_faces, face_net, falloff_weight, move_face_cvs, move_face_net, tied_points, EdgeKind,
     EditLimits, EditRefusal, EditReport, FacePoint, FaceRebuild, Falloff, Net, NetRefusal, Picks,
-    SeamMismatch, Shape, EDIT_MAX_SAMPLES,
+    SeamMismatch, Shape, EDIT_MAX_SAMPLES, REBUILD_MAX_SAMPLES,
 };
 use solidcore_ops::sweep::{extrude, loft, Curve as Curve3, DraftCorner};
 use solidcore_ops::{
@@ -800,7 +802,7 @@ fn a_rebuild_s_arguments_are_refused_before_it_runs() {
         }],
         &limits,
     ));
-    for tolerance in [f64::NAN, -1.0, f64::INFINITY] {
+    for tolerance in [f64::NAN, -1.0, 0.0, -0.0, f64::INFINITY] {
         argument(edit_faces(
             &r,
             &[ok],
@@ -1268,16 +1270,18 @@ fn four_faces_rebuilt_round_one_corner_agree_on_it() {
 /// segment, the middle three raised by `bow` (a quarter, a half and a quarter of it) in z, so a
 /// curve, not a line.
 fn bowed_on(a: [f64; 3], b: [f64; 3], bow: f64, knots: &[f64]) -> Curve3 {
-    let lift = [0.0, 0.5, 1.0, 0.5, 0.0];
+    // a cubic's control points, as many as its knots take, lifted most at the middle
+    let n = knots.len() - 4;
     Curve3::Nurbs {
         degree: 3,
-        points: (0..5)
+        points: (0..n)
             .map(|i| {
-                let t = i as f64 / 4.0;
+                let t = i as f64 / (n - 1) as f64;
+                let lift = 1.0 - (2.0 * t - 1.0).abs();
                 [
                     a[0] + (b[0] - a[0]) * t,
                     a[1] + (b[1] - a[1]) * t,
-                    a[2] + (b[2] - a[2]) * t + bow * lift[i],
+                    a[2] + (b[2] - a[2]) * t + bow * lift,
                     1.0,
                 ]
             })
@@ -1398,6 +1402,147 @@ fn a_held_boundary_is_kept_bit_for_bit_and_gives_its_knots() {
     assert_eq!(tied.len(), 2, "{tied:?}");
     assert!(tied.iter().all(|t| t.ties.is_ok()), "{tied:?}");
     Body::from_record(&after, false).unwrap();
+}
+
+/// A strip of two panels ([`knot_strip`]), each a cubic of `spans` uniform spans along the
+/// shared edge on its own domain, `domains[k]` for panel `k`, both rebuilt to cubics of `spans`
+/// spans each way, so every edge but the shared one is free. With the strip, its faces, the
+/// rebuilds, and the knots the faces' refits will have along the shared edge (the first face's
+/// own uniform knots carried onto the second's domain), for the face of each panel.
+fn carried_strip(
+    domains: [[f64; 2]; 2],
+    spans: usize,
+) -> (Brep, Vec<usize>, [FaceRebuild; 2], [Vec<f64>; 2]) {
+    let own: Vec<Vec<f64>> = domains
+        .iter()
+        .map(|&d| uniform_on(spans + 3, 3, d).unwrap())
+        .collect();
+    let (r, faces) = knot_strip(&[&own[0], &own[1]]);
+    // the knots go from the face of least index (the shared group's first) to the other
+    let lead = usize::from(faces[1] < faces[0]);
+    let carried = knots_onto(&own[lead], &own[1 - lead], false)
+        .unwrap()
+        .unwrap();
+    let mut planned = [own[0].clone(), own[1].clone()];
+    planned[1 - lead] = carried;
+    let rebuild = |face| FaceRebuild {
+        face,
+        degree: [3, 3],
+        spans: [spans, spans],
+    };
+    let rebuilds = [rebuild(faces[0]), rebuild(faces[1])];
+    (r, faces, rebuilds, planned)
+}
+
+/// solidcraft#32946's review: the certificates are sized on the knots the refits will have, which
+/// an inner edge carries from one face onto the other's domain an ulp or so off the other's own
+/// uniform knots. Two panels on `[0, 3]` and `[0, 1]`, five spans each: knots carried from `[0, 3]`
+/// onto `[0, 1]` are an ulp off at 0.2, 0.4 and 0.6. The edit is made, either face first, and each
+/// face comes out on exactly the knots planned (and counted) for it, the shared rows one.
+#[test]
+fn knots_carried_an_ulp_off_are_the_knots_counted_and_kept() {
+    let mut off = false;
+    for domains in [[[0.0, 3.0], [0.0, 1.0]], [[0.0, 1.0], [0.0, 3.0]]] {
+        let (r, faces, rebuilds, planned) = carried_strip(domains, 5);
+        let was = [
+            face_net(&r, faces[0]).unwrap(),
+            face_net(&r, faces[1]).unwrap(),
+        ];
+        off |= (0..2).any(|k| planned[k] != was[k].knots[1]);
+        let limits = EditLimits {
+            tolerance: 1e-6,
+            keep: None,
+        };
+        let (after, _) = edit_faces(&r, &rebuilds, &limits).unwrap();
+        for k in 0..2 {
+            let n = face_net(&after, faces[k]).unwrap();
+            assert_eq!(n.knots[1], planned[k], "{domains:?} panel {k}");
+        }
+        let tied = tied_points(&after).unwrap();
+        assert!(tied.iter().all(|t| t.ties.is_ok()), "{tied:?}");
+    }
+    assert!(off, "a knot carried an ulp off its face's own");
+}
+
+/// solidcraft#32946's review: a face whose certificate passes its budget only on the knots carried
+/// onto it is refused before any fit. Two panels of 250 spans each way: on its own uniform knots a
+/// face's certificate is 250 x 250 patches of 16 points (1,000,000, within 2^20), but knots
+/// carried from `[1e7, 1e7 + 1]` onto `[0, 3]` fall beside nearly every knot of its own (the
+/// first domain's coarser rounding), so the face's bound would cut nearly twice as many patches.
+/// The edit is refused as too many samples for one face, before it fits anything.
+#[test]
+fn a_certificate_past_its_budget_on_the_carried_knots_is_refused() {
+    let mut refused = false;
+    for domains in [
+        [[1e7, 1e7 + 1.0], [0.0, 3.0]],
+        [[0.0, 3.0], [1e7, 1e7 + 1.0]],
+    ] {
+        let (r, faces, rebuilds, planned) = carried_strip(domains, 250);
+        let was = [
+            face_net(&r, faces[0]).unwrap(),
+            face_net(&r, faces[1]).unwrap(),
+        ];
+        let target = uniform_on(253, 3, [0.0, 1.0]).unwrap();
+        let points = |k: usize, along: &[f64]| {
+            patch_points(
+                [&was[k].knots[0], &target],
+                [&was[k].knots[1], along],
+                (3, 3),
+            )
+            .unwrap()
+        };
+        // on its own knots each face is within the budget; on the carried ones one is not
+        let over: Vec<usize> = (0..2)
+            .filter(|&k| {
+                assert!(points(k, &was[k].knots[1]) <= REBUILD_MAX_SAMPLES);
+                points(k, &planned[k]) > REBUILD_MAX_SAMPLES
+            })
+            .collect();
+        let [k] = over[..] else {
+            continue;
+        };
+        refused = true;
+        let limits = EditLimits {
+            tolerance: 1e-3,
+            keep: None,
+        };
+        match edit_faces(&r, &rebuilds, &limits) {
+            Err(EditRefusal::TooManySamples { samples, max }) => {
+                assert_eq!(max, REBUILD_MAX_SAMPLES);
+                assert_eq!(samples, points(k, &planned[k]));
+            }
+            other => panic!("{domains:?}: {:?}", other.map(|_| ())),
+        }
+    }
+    assert!(
+        refused,
+        "one order carries the coarse knots onto the fine domain"
+    );
+}
+
+/// solidcraft#32946's review: the sheet a refit is stored as keeps its knots only where they are
+/// at least the kernel's zero for parameters apart (its constructor's fix-up spreads closer ones),
+/// so knots closer than that are refused before any fit, not certified and then moved. A cubic
+/// panel on a domain 2e-8 long along its sections: one span there is itself (its knots its own),
+/// four spans would put knots 5e-9 apart.
+#[test]
+fn knots_the_sheet_would_fix_up_are_refused_before_any_fit() {
+    let short = [0.0, 0.0, 0.0, 0.0, 2e-8, 2e-8, 2e-8, 2e-8];
+    let (r, faces) = knot_strip(&[&short]);
+    let limits = EditLimits {
+        tolerance: 1e-6,
+        keep: None,
+    };
+    let rebuild = |spans| FaceRebuild {
+        face: faces[0],
+        degree: [3, 3],
+        spans,
+    };
+    assert!(edit_faces(&r, &[rebuild([1, 1])], &limits).is_ok());
+    match edit_faces(&r, &[rebuild([1, 4])], &limits) {
+        Err(EditRefusal::Argument(why)) => assert!(why.contains("zero for parameters"), "{why}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
 }
 
 /// The wavy wall rebuilt as a quadratic: its edges on the caps cannot be held (a cubic is no
