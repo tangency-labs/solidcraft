@@ -887,3 +887,43 @@ fn a_square_thread_with_a_run_out() {
         822.633_576_989_3,
     );
 }
+
+/// A ball-nose groove milled along a real tool path, not a bench case: a ball of radius 2, its
+/// centre in a plate's top face, run along a straight 10, a quarter arc of radius 8 and a
+/// straight 10, tangent at both joints (as a CAM program moves a cutter round a corner). Half of
+/// the canal is below the face: the plate less `½(πr²L + 4πr³/3)`, L = 20 + 8·π/2, its area the
+/// plate's less the groove's opening `2rL + πr²` plus half the tube `πrL` and a half ball's
+/// `2πr²`.
+#[test]
+fn a_ball_nose_groove_round_a_corner() {
+    let r = 2.0;
+    let plate = make_box([-15.0, -15.0, -5.0], [45.0, 45.0, 5.0]).unwrap();
+    let ball = make_sphere([0.0; 3], r).unwrap();
+    let path = [
+        Curve::Line {
+            start: [0.0; 3],
+            end: [10.0, 0.0, 0.0],
+        },
+        Curve::Arc {
+            center: [10.0, 8.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [0.0, -1.0, 0.0],
+            radius: 8.0,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+        Curve::Line {
+            start: [18.0, 8.0, 0.0],
+            end: [18.0, 18.0, 0.0],
+        },
+    ];
+    let swept = swept_volume_along_curve(&ball, &path).unwrap();
+    let l = 20.0 + 8.0 * FRAC_PI_2;
+    let (plate_volume, plate_area) = (45.0 * 45.0 * 5.0, 2.0 * 45.0 * 45.0 + 4.0 * 45.0 * 5.0);
+    matches(
+        "ball-nose groove round a corner",
+        &cut(plate, swept),
+        plate_volume - 0.5 * (PI * r * r * l + 4.0 * PI * r * r * r / 3.0),
+        plate_area - (2.0 * r * l + PI * r * r) + (PI * r * l + 2.0 * PI * r * r),
+    );
+}
