@@ -1323,3 +1323,26 @@ fn a_ball_along_a_coil_tighter_than_the_ball_is_refused() {
         "{r:?}"
     );
 }
+
+/// A bull-nose mill (radius 2) along the cubic Bézier of brep-bench
+/// swept/bull-nose-along-a-looping-spline, which crosses itself and turns tighter than the mill:
+/// refused by the path's certificate, never built through itself.
+#[test]
+fn a_mill_along_a_looping_path_is_refused_by_name() {
+    let mill = make_cylinder([0.0, 0.0, -1.5], 2.0, 6.5).unwrap();
+    let path = Curve::Nurbs {
+        degree: 3,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [30.0, 20.0, 0.0, 1.0],
+            [-10.0, 20.0, 0.0, 1.0],
+            [20.0, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let r = swept_volume_along_curve(&mill, &[path]);
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.starts_with("swept volume along a curve: the path")),
+        "{r:?}"
+    );
+}

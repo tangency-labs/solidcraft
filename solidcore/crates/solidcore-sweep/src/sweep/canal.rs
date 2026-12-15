@@ -74,11 +74,11 @@ impl Refusal {
     #[must_use]
     pub fn reason(self) -> &'static str {
         match self {
-            Self::Bends => "swept volume along a curve: the path bends tighter than the ball, so its canal would fold through itself",
-            Self::ComesBack => "swept volume along a curve: the path comes back within the ball's diameter of itself, so its canal would pass through itself; not swept yet",
+            Self::Bends => "swept volume along a curve: the path bends tighter than the tool reaches, so its canal would fold through itself",
+            Self::ComesBack => "swept volume along a curve: the path comes back within the tool's diameter of itself, so its canal would pass through itself; not swept yet",
             Self::Corner => "swept volume along a curve: the path's pieces do not meet end to end and tangent",
             Self::Kind => "swept volume along a curve: a path piece that is not a line, an arc or a spline with positive weights",
-            Self::Unproved => "swept volume along a curve: the path could not be proved clear of itself by the ball's diameter",
+            Self::Unproved => "swept volume along a curve: the path could not be proved clear of itself by the tool's diameter",
         }
     }
 }

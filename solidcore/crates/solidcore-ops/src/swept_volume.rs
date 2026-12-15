@@ -954,6 +954,10 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
             "swept volume along a curve: only a ball or a solid of revolution is carried along a curve yet; another solid needs its envelope, not built yet",
         ));
     };
+    // every slice of the mill square to its axis is a disc no wider than its widest radius:
+    // the canal of that radius along the path holds what it sweeps, so where that canal is
+    // certified clear of itself the mill's sweep is too
+    canal_clear(path, kernel::bulge(&surfaces), record.tolerance)?;
     upright_along(body, &surfaces, point, axis, start, tangent, path)
 }
 
