@@ -14618,12 +14618,7 @@ fn issue_32800_viviani_cylinder_inward_near_sphere_pole() {
             Pose::TurnedFar,
         ),
         ("R10000 g=-2e-5 skew", 10_000.0, -0.00002, Pose::Skew),
-        (
-            "R10000 g=-2e-5 skew+far",
-            10_000.0,
-            -0.00002,
-            Pose::SkewFar,
-        ),
+        ("R10000 g=-2e-5 skew+far", 10_000.0, -0.00002, Pose::SkewFar),
         // Sweep across the #32800 gap table at R = 10_000, R = 10, R = 0.1.
         ("R10000 g=-1e-3 origin", 10_000.0, -0.001, Pose::Origin),
         ("R10000 g=-3e-5 origin", 10_000.0, -0.00003, Pose::Origin),
@@ -14649,6 +14644,7 @@ fn issue_32800_viviani_cylinder_inward_near_sphere_pole() {
             let r_cyl = r_sph * 0.5;
             let want_vol = sphere_minus_cyl_inward(r_sph, r_cyl, g);
             let a = make_sphere([0.0; 3], r_sph).unwrap();
+            // Match `solid.cylinder`: extrude a full circle starting at SEAM_ANGLE = 0.6131.
             let seam = 0.6131_f64;
             let circle = Curve::Arc {
                 center: [r_cyl + g, 0.0, -1.5 * r_sph],
@@ -14678,7 +14674,7 @@ fn issue_32800_viviani_cylinder_inward_near_sphere_pole() {
                     let chk_raw = res.check(CheckLevel::All).unwrap();
                     let chk = res_rt.check(CheckLevel::All).unwrap();
                     let mut pole_on_cyl = false;
-                    if g.abs() >= 2e-5 {
+                    if g.abs() > 1.2e-5 {
                         for face in &rrec.faces {
                             if !matches!(face.surface, Surface::Cylinder { .. }) {
                                 continue;
