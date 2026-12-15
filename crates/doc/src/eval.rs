@@ -4274,6 +4274,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // axis meets another of its faces first (a cut face both halves of a split keep, #31265),
         // rebuild once.
         "hole-to-depth-31265".hash(&mut h);
+        // Nor do ones that ran on to a face near their To point, or past the To face behind another.
+        "hole-to-face-of-point".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Hole { .. }) {
         // Saved holes rebuild once (#31891): the run-on above the entry face now leaves out of
@@ -18464,9 +18466,22 @@ pub(crate) fn hole_depth_to(
     // split keep the cut face, #31138), and the axis may meet that one.
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
         let Some(fi) = crate::appearance::face_index_at(b, *t) else { continue };
-        if let Some((h, hit_face)) = ray_face(b, *at + dir * 1e-6, dir)
-            && hit_face == fi
-        {
+        // A click's tolerance (5% of the body) finds the face; the point stands for that face
+        // only when it lies on it. A point near a face, such as a sketch point or typed
+        // coordinates, ends the hole level with itself.
+        // Only a curved face's mesh sags, so only it takes the wider band.
+        let tol = if b.body.planar_face(fi).is_some() { b.display_tol() } else { b.display_tol().max(CURVED_FACE_BAND) };
+        if !matches!(b.body.point_lies_on_face(fi, *t, tol), Ok(Some(_))) {
+            continue;
+        }
+        // Where the axis meets that face, whatever it meets first (a roof over a floor); of two
+        // meetings (a round face), the one nearest the point's level.
+        let from = *at + dir * 1e-6;
+        let met = match b.body.face_hits_by_ray([from.x, from.y, from.z], [dir.x, dir.y, dir.z]) {
+            Ok(hits) => hits.iter().filter(|h| h.face == fi).map(|h| h.distance).min_by(|x, y| (x - d).abs().total_cmp(&(y - d).abs())),
+            Err(_) => ray_face(b, from, dir).filter(|(_, face)| *face == fi).map(|(h, _)| h),
+        };
+        if let Some(h) = met {
             d = h + 1e-6;
             break;
         }

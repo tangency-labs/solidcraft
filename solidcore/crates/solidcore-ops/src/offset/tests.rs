@@ -2893,6 +2893,114 @@ fn a_dome_inset_by_half_its_radius_or_more_keeps_its_ball_as_a_void_of_its_own()
     assert!(rel(volume(&b), before) < 1e-12);
 }
 
+/// solidcraft#31454: a ball r 5 on a side of a 60 x 40 x 30 block, joined or cut, its centre on
+/// the side or up to 4 inside it, shelled inward closed and open at the top. The ball's poles lie
+/// along z: on the rim where it meets the side, or beside it. Each was refused with the centre on
+/// the side ("a gap in its offset's loops cannot be bridged within tolerance"), and joined with
+/// it inside ("the body built is not a manifold solid"), though the same ball on the top, its
+/// rim round its axis, builds.
+///
+/// Closed form, the centre `s` out from the side (into the block for a negative `s`), wall w.
+/// Joined, the part is the block and the ball's cap past the side, h = r + s high, and the
+/// cavity the block's, (60 - 2w)(40 - 2w)(30 - 2w) or (30 - w) high when open, and the ball
+/// r - w past the plane w inside the side: h = (r - w) + s + w = r + s too. Cut, the part is the
+/// block less the cap h = r - s deep, and the cavity the block's less the ball r + w past that
+/// plane, h = (r + w) - s - w = r - s. A cap is pi h^2 (3 r - h) / 3.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_ball_on_the_side_of_a_block_shells_to_its_closed_form() {
+    use crate::BooleanOp::{Subtract, Union};
+    all_fixes();
+    let r = 5.0;
+    let cap = |r: f64, h: f64| PI * h * h * (3.0 * r - h) / 3.0;
+    // the side the ball stands on, by the ball's centre `s` out from it
+    let on_y = |s: f64| [5.0, -20.0 - s, 15.0];
+    let on_x = |s: f64| [30.0 + s, 0.0, 15.0];
+    let shelled = |op: crate::BooleanOp, at: [f64; 3], s: f64, w: f64, open: bool| {
+        let blk = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 30.0]).unwrap();
+        let ball = make_sphere(at, r).unwrap();
+        let b = crate::boolean::boolean(blk, ball, op).unwrap().unwrap();
+        let o = order(&b);
+        let top = face(&b, &o, |bx| (bx.min().z - 30.0).abs() < 1e-9);
+        let floors = if open { 1.0 } else { 2.0 };
+        let room = (60.0 - 2.0 * w) * (40.0 - 2.0 * w) * (30.0 - floors * w);
+        let want = match op {
+            Union => 72000.0 + cap(r, r + s) - room - cap(r - w, r + s),
+            _ => 72000.0 - cap(r, r - s) - room + cap(r + w, r - s),
+        };
+        let opened: &[usize] = if open { &[top] } else { &[] };
+        let what = format!("{op:?} at {at:?}, open {open}");
+        shells_to(&b, opened, w, want, &what);
+        // the trims made again from its record, as the app's check reads it
+        let (read, _) = Body::from_record(&b.to_record().unwrap().0, true).unwrap();
+        let check = read.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(check.failures, 0, "{what}, wall {w}: {}", check.text);
+    };
+    for op in [Union, Subtract] {
+        for w in [0.2, 1.0, 2.0] {
+            shelled(op, on_y(0.0), 0.0, w, false);
+            shelled(op, on_x(0.0), 0.0, w, false);
+        }
+        shelled(op, on_y(0.0), 0.0, 1.0, true);
+        shelled(op, on_x(0.0), 0.0, 1.0, true);
+        for s in [-4.0, -0.1] {
+            shelled(op, on_y(s), s, 1.0, false);
+        }
+    }
+}
+
+/// The ball of [`a_ball_on_the_side_of_a_block_shells_to_its_closed_form`] with its centre less
+/// than the wall inside the side, walls 1 and 2, closed and open at the top: its rim, one closed
+/// edge that meets no other, lies on one side of the ball's poles and the rim's offset on the
+/// other. Kept whole as the rim of a cut ball is (#32528), the offset ran the wrong way round the
+/// face: joined, "its pointer check fails", and cut, "the body built is not a manifold solid",
+/// which had built before. Volumes as there.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_shell_moves_a_balls_rim_past_its_poles() {
+    use crate::BooleanOp::{Subtract, Union};
+    all_fixes();
+    let r = 5.0;
+    let cap = |r: f64, h: f64| PI * h * h * (3.0 * r - h) / 3.0;
+    for op in [Union, Subtract] {
+        for (s, w, open) in [
+            (-0.5, 1.0, false),
+            (-0.5, 2.0, true),
+            (-0.01, 1.0, true),
+            (-0.01, 2.0, false),
+        ] {
+            let blk = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 30.0]).unwrap();
+            let ball = make_sphere([5.0, -20.0 - s, 15.0], r).unwrap();
+            let b = crate::boolean::boolean(blk, ball, op).unwrap().unwrap();
+            let top = face(&b, &order(&b), |bx| (bx.min().z - 30.0).abs() < 1e-9);
+            let floors = if open { 1.0 } else { 2.0 };
+            let room = (60.0 - 2.0 * w) * (40.0 - 2.0 * w) * (30.0 - floors * w);
+            let want = match op {
+                Union => 72000.0 + cap(r, r + s) - room - cap(r - w, r + s),
+                _ => 72000.0 - cap(r, r - s) - room + cap(r + w, r - s),
+            };
+            let opened: &[usize] = if open { &[top] } else { &[] };
+            shells_to(&b, opened, w, want, &format!("{op:?} at {s}, open {open}"));
+        }
+    }
+}
+
+/// A ball r 5 centred on a corner of the block of
+/// [`a_ball_on_the_side_of_a_block_shells_to_its_closed_form`], joined: placed about its rims'
+/// axis it closes with a vertex 1 mm off its faces. The shell is refused as it was, naming the
+/// gap, and gives no such body.
+#[test]
+fn a_ball_on_the_corner_of_a_block_is_refused_naming_its_gap() {
+    all_fixes();
+    let blk = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 30.0]).unwrap();
+    let ball = make_sphere([30.0, -20.0, 30.0], 5.0).unwrap();
+    let b = crate::boolean::boolean(blk, ball, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let e = shell_with(&b, &order(&b), &[], -1.0, Contract::Closed).unwrap_err();
+    assert!(e.to_string().contains("a gap in its offset's loops"), "{e}");
+}
+
 /// The capsule with its dome split in two at z = 12, a band and a cap, shelled 1 inward and
 /// open at both (#13704). The side's offset run on meets the dome's sphere at z = 13,
 /// sqrt 10 from the edge, on the cap: past the band the side borders, whose other edge, the
