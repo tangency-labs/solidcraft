@@ -238,6 +238,15 @@ pub type FilletOverflowScope = solidcraft_kernel_solidcore::OverflowScopeHandle;
 #[derive(Debug)]
 pub struct FilletOverflowScope;
 
+#[cfg(not(feature = "solidcore"))]
+impl FilletOverflowScope {
+    /// Whether a fillet made meanwhile kept edges: always, as far as this build tells.
+    #[must_use]
+    pub fn kept_edges(&self) -> bool {
+        true
+    }
+}
+
 /// Every fillet this thread makes takes `overflow` until the returned scope is dropped: what a
 /// lone constant round bigger than a face beside its edge does at that face's far edge (#30466).
 /// With none held a fillet rolls past it ([`FilletOverflow::RollPast`]), as before the choice.
