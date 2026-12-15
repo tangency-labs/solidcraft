@@ -465,7 +465,10 @@ fn toggle_or_reveal(app: &mut SolveApp, only_show: bool) {
         if let Err(reason) = app.dispatch_panel_layout(action) {
             app.agent_chat.open = was_open;
             let _ = crate::panel_runtime::refresh_production(app);
-            app.set_status(solidcraft_engine::panels::commands::error_text(reason), true);
+            let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+            let subject = crate::panel_runtime::PanelSubject::Panel(tr!(language, "ui.assistant"));
+            let message = crate::panel_runtime::panel_error_message(language, subject, &reason);
+            app.set_localized_status(message, true);
         }
         return;
     }

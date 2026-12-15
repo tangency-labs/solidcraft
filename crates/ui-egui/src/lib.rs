@@ -3402,7 +3402,7 @@ impl SolveApp {
         let id = if id == "solid.scale" && brush_3d::has_stroke_selection(self) { brush_3d::SCALE } else { id };
         if solidcraft_engine::panels::commands::is_command(id) {
             if let Err(why) = self.run(id, json!({})) {
-                self.set_status(why, true);
+                self.report_layout_error(id, &why);
             }
             return;
         }
@@ -7255,7 +7255,11 @@ pub fn display_user_path(path: &str) -> &str {
 
 /// An engine error with the command's label instead of its id: "Shell: offset must be …".
 /// The command label and catalogued engine messages follow the interface language.
+/// A panel or layout command's structured error reads as a sentence, not as its JSON (#31020).
 pub fn friendly_error(id: &str, e: &str) -> String {
+    if let Some(message) = panel_runtime::panel_command_message(id, e) {
+        return message;
+    }
     let label = solidcraft_ui_text::tr_command(id, command_label(id));
     let msg = e.replace(&format!("invalid parameters for `{id}`: "), "").replace(&format!("{id}: "), "").replace(&format!("`{id}`"), label);
     let msg = i18n::tr_engine_error(&msg);
