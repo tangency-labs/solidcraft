@@ -392,9 +392,10 @@ fn runs_on_a_copy(command: &str, params: &Value) -> bool {
 }
 
 /// The batch of a request whose client throws away what it changes (`discard: true`, a dry run),
-/// when every step runs on a copy as it runs here ([`runs_on_a_copy`]): it is answered whole from
-/// a copy, so the window's design is never changed, restored or evaluated again for it. `None`:
-/// it runs here, as before.
+/// when every step runs on a copy as it runs here ([`runs_on_a_copy`]) and no run of consecutive
+/// `timeline.edit` steps defers its refreshes on the window (`defers_to_next_edit`): it is
+/// answered whole from a copy, so the window's design is never changed, restored or evaluated
+/// again for it. `None`: it runs here, as before.
 fn discarded_batch(session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<crate::control_params::Batch> {
     if req.method != "engine.batch" || req.params.get("discard").and_then(Value::as_bool) != Some(true) {
         return None;
@@ -410,7 +411,10 @@ fn discarded_batch(session: &solidcraft_engine::Session, req: &ControlRequest) -
         return None;
     }
     let q: crate::control_params::Batch = crate::control_params::parse(&req.params).ok()?;
-    let copied = q.commands.len() <= crate::control::MAX_BATCH
+    let defers_edits =
+        q.rollback && crate::control::defer_edit_runs() && (0..q.commands.len()).any(|i| crate::control::defers_to_next_edit(&q.commands, i));
+    let copied = !defers_edits
+        && q.commands.len() <= crate::control::MAX_BATCH
         && crate::control::batch_refusal(&q.commands).is_none()
         && batch_runs(&req.params).into_iter().all(|run| run.is_some_and(|(command, params)| runs_on_a_copy(&command, &params)));
     copied.then_some(q)
@@ -3128,6 +3132,54 @@ mod tests {
         assert!(left.is_none(), "a reading runs on the copy with the rest");
         assert_eq!(h.app.control_answering.len(), 1);
         assert!(Arc::ptr_eq(&doc, &h.app.session.doc), "nothing ran on the window");
+    }
+
+    /// A dry run's batch with consecutive `timeline.edit` steps stays on the window path so it
+    /// defers refreshes like the window and answers `completed: 2` without `failed` when an
+    /// intermediate edit (`height: "0"`) is repaired by the next (`height: "20"`).
+    #[test]
+    fn a_dry_run_batch_of_edits_stays_on_the_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let box_id = h.app.session.doc.features[0].id;
+        let doc = h.app.session.doc.clone();
+        let request = |id: u64| {
+            json!({
+                "commands": [
+                    {"command": "timeline.edit", "params": {"feature": id, "set": {"height": "0"}}},
+                    {"command": "timeline.edit", "params": {"feature": id, "set": {"height": "20"}}},
+                ],
+                "rollback": true,
+                "timings": true,
+            })
+        };
+        let mut dry = request(box_id);
+        dry["discard"] = json!(true);
+        let (left, reply) = offload(&mut h, &dry);
+        let req = left.expect("consecutive timeline.edit steps stay on the window thread");
+        assert!(h.app.control_answering.is_empty(), "not run on a copy");
+        h.app.run_control(&h.ctx, req);
+        let here = reply.try_recv().expect("answered on the window thread");
+        assert_eq!(here["ok"], true, "{here}");
+        assert_eq!(here["result"]["completed"], 2, "{here}");
+        assert!(here["result"].get("failed").is_none(), "{here}");
+        assert!(here["result"].get("discarded").is_none(), "{here}");
+
+        // The same batch on a twin's window thread replies the same.
+        let mut twin = crate::scenario::Harness::new();
+        twin.app.home.open = false;
+        twin.app.apply_off_thread = None;
+        twin.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let twin_id = twin.app.session.doc.features[0].id;
+        assert_eq!(twin_id, box_id);
+        assert!(*doc == *twin.app.session.doc, "the design the batch was sent for");
+        let (req_twin, reply_twin) = offload(&mut twin, &request(twin_id));
+        twin.app.run_control(&twin.ctx, req_twin.expect("runs at once"));
+        let window = reply_twin.try_recv().expect("answered at once");
+        assert_eq!(untimed(&here), untimed(&window));
     }
 
     #[test]
