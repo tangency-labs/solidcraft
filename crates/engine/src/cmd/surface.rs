@@ -5255,6 +5255,43 @@ mod tests {
         }
     }
 
+    /// #32916, the issue's loft: four fit-point splines at y = 0, 40, 80, 120 (heights in their
+    /// planes' y, which is world z), lofted into one B-spline face 100 by 120 whose rows across
+    /// its edge at y = 120 differ. That edge extended 20, Natural and Tangent: every point of the
+    /// new face lies within 20 of the old face, so the box grows by at most 20 each way past the
+    /// old one's (y to 140, z within -7.1 - 20 and 10.5 + 20); measured at the side's middle only
+    /// (before #32916) it ran to z = 47.1. The extension meets the distance all along, so it says
+    /// nothing.
+    #[test]
+    fn extend_a_lofted_edge_the_distance_all_along_it() {
+        let mut s = Session::default();
+        let sections = [
+            (0, [[0.0, 0.0], [30.0, 0.0], [60.0, 0.0], [100.0, 0.0]]),
+            (40, [[0.0, 0.0], [30.0, 8.0], [60.0, -4.0], [100.0, 2.4]]),
+            (80, [[0.0, 0.0], [30.0, -6.0], [60.0, 3.0], [100.0, -1.8]]),
+            (120, [[0.0, 0.0], [30.0, 10.0], [60.0, -5.0], [100.0, 3.0]]),
+        ];
+        for (k, (y, points)) in sections.iter().enumerate() {
+            let name = format!("S{k}");
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, *y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": name}));
+            run(&mut s, "sketch.spline.fit_point", json!({"sketch": name, "points": points, "ids": ["s1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let loft: Vec<_> = (0..4).map(|k| json!({"sketch": format!("S{k}"), "curves": ["s1"]})).collect();
+        run(&mut s, "surface.loft", json!({"sections": loft, "name": "Loft", "body_name": "Sheet"}));
+        let old = bbox(&s, "Sheet");
+        for mode in ["natural", "tangent"] {
+            let reply = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[30, 120, 10]], "distance": 20, "mode": mode}));
+            assert!(reply["warning"].is_null(), "{mode}: {reply}");
+            let id = s.doc.features.last().unwrap().id;
+            assert!(s.model.result(id).unwrap().warning.is_none(), "{mode}");
+            let bb = bbox(&s, "Sheet");
+            assert!(bb.max.y > 135.0 && bb.max.y <= 140.0 + 1e-6, "{mode}: {bb:?}");
+            assert!(bb.max.z <= old.max.z + 20.0 + 1e-6 && bb.min.z >= old.min.z - 20.0 - 1e-6, "{mode}: {bb:?} from {old:?}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+
     /// #30989: a trimmed edge of a curved sheet extends up to a target too. The half cylinder
     /// cut flat at z = 15, its top extended up to the plane z = 25, to a face of a block whose
     /// underside is z = 25 (its plane), and to the whole block: each the half cylinder 25 high,

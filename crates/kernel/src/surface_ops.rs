@@ -208,6 +208,17 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_
     adapter::extend_surface(body, at, opts)
 }
 
+/// [`extend_surface`], with what the caller may want to say about the extension
+/// ([`adapter::extend_surface_noted`]: an extension by a distance met at the side's middle only,
+/// where it could not be met all along the edge).
+///
+/// # Errors
+/// Those of [`extend_surface`].
+pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_>) -> Result<(Body, Vec<crate::ExtendNote>)> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    adapter::extend_surface_noted(body, at, opts)
+}
+
 /// A blend surface between edge chains of two bodies, sewn to them when `stitch` says, with the
 /// largest gap left at its boundaries ([`adapter::blend_between`]).
 ///

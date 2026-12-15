@@ -475,7 +475,16 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => (mb.body.clone(), None),
             };
             let out = match up_to {
-                None => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::Distance(val(vals, distance, Kind::Length)?)))?,
+                None => {
+                    let d = val(vals, distance, Kind::Length)?;
+                    let (out, notes) = kernel::extend_surface_noted(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::Distance(d)))?;
+                    // Never silent: an edge whose distance is met at its side's middle only.
+                    let said: Vec<String> = notes.iter().filter_map(|n| middle_only(n, d)).collect();
+                    if !said.is_empty() {
+                        *warning = Some(said.join("; "));
+                    }
+                    out
+                }
                 Some(crate::ExtendTo::Bounds) => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::Bounds))?,
                 Some(crate::ExtendTo::EachOther) => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::EachOther))?,
                 Some(crate::ExtendTo::Plane(plane)) => {
@@ -2342,9 +2351,44 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
         .collect())
 }
 
+/// What Surface Extend says about an edge whose distance `d` is met at the middle of its side
+/// only ([`kernel::ExtendNote::MiddleOnly`]); nothing for a note it does not know.
+fn middle_only(n: &kernel::ExtendNote, d: f64) -> Option<String> {
+    match n {
+        kernel::ExtendNote::MiddleOnly { uniform_up_to, .. } => Some(match uniform_up_to {
+            Some(up_to) => format!(
+                "the extension is {d} mm from its edge at the edge's middle only: the surface can be extended the same distance all along that edge up to {up_to:.3} mm"
+            ),
+            None => {
+                format!("the extension is {d} mm from its edge at the edge's middle only: the surface can't be extended {d} mm all along that edge")
+            }
+        }),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #32916: an edge whose distance is met at its side's middle only is said, with how far
+    /// the same distance all along it builds where the kernel names that.
+    #[test]
+    fn an_extension_met_at_the_middle_only_says_so() {
+        let at = Vec3::new(30.0, 120.0, 10.0);
+        let named = kernel::ExtendNote::MiddleOnly { at, uniform_up_to: Some(12.3456) };
+        assert_eq!(
+            middle_only(&named, 20.0).as_deref(),
+            Some(
+                "the extension is 20 mm from its edge at the edge's middle only: the surface can be extended the same distance all along that edge up to 12.346 mm"
+            )
+        );
+        let unnamed = kernel::ExtendNote::MiddleOnly { at, uniform_up_to: None };
+        assert_eq!(
+            middle_only(&unnamed, 20.0).as_deref(),
+            Some("the extension is 20 mm from its edge at the edge's middle only: the surface can't be extended 20 mm all along that edge")
+        );
+    }
 
     fn too_large(why: &str) -> DocError {
         DocError::Kernel(kernel::KernelError::TooLarge(why.into()))

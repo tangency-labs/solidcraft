@@ -17,7 +17,10 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 mod common;
 
-use solidcore_ops::extend::{extend_sheet, Continuation};
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::extend::{
+    extend_sheet, extend_sheet_measured, Continuation, ExtendNote, Measure,
+};
 use solidcore_ops::sweep::{extrude, loft, planar_faces, Curve, DraftCorner};
 use solidcore_ops::trim::trim_sheet;
 use solidcore_ops::{Body, Error, Order};
@@ -464,4 +467,313 @@ fn a_procedural_blend_face_grows_past_its_top_rail() {
         ),
     }
     assert!(k.work_counters.moved_edges_unproved() > 0);
+}
+
+/// Every continuation.
+const HOWS: [Continuation; 3] = [
+    Continuation::Natural,
+    Continuation::Tangent,
+    Continuation::Curvature,
+];
+
+/// The cubic Bezier section at `y` through x = 0, 30, 70, 100 with heights `z` (the issue's
+/// sections, #32916).
+fn wavy(y: f64, z: [f64; 4]) -> Curve {
+    Curve::Nurbs {
+        degree: 3,
+        points: vec![
+            [0.0, y, z[0], 1.0],
+            [30.0, y, z[1], 1.0],
+            [70.0, y, z[2], 1.0],
+            [100.0, y, z[3], 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    }
+}
+
+/// The issue's loft (#32916): four wavy sections at y = 0, 40, 80, 120, skinned cubic across
+/// them: one B-spline face, 100 by 120, whose rows across its edge at y = 120 differ (their
+/// heights there run 0, 10, -5, 3 along it), and its order.
+fn issue_loft() -> (Body, Order) {
+    let body = loft(
+        &[
+            vec![wavy(0.0, [0.0, 0.0, 0.0, 0.0])],
+            vec![wavy(40.0, [0.0, 8.0, -4.0, 2.4])],
+            vec![wavy(80.0, [0.0, -6.0, 3.0, -1.8])],
+            vec![wavy(120.0, [0.0, 10.0, -5.0, 3.0])],
+        ],
+        3,
+        false,
+    )
+    .unwrap();
+    assert_eq!(body.counts().unwrap()[0], 1);
+    let (_, order) = body.to_record().unwrap();
+    (body, order)
+}
+
+/// Points along record edge `e` of `body`: `n + 1` evenly in its parameter.
+fn along_edge(body: &Body, e: usize, n: u32) -> Vec<[f64; 3]> {
+    let (r, _) = body.to_record().unwrap();
+    let edge = &r.edges[e];
+    let c = ExactCurve::read(edge.parameters()).unwrap();
+    let [t0, t1] = edge.interval;
+    (0..=n)
+        .map(|i| {
+            let p = c
+                .point(t0 + (t1 - t0) * f64::from(i) / f64::from(n))
+                .unwrap();
+            [p.x, p.y, p.z]
+        })
+        .collect()
+}
+
+/// The record edge of `body` whose ends both pass `beyond`.
+fn edge_where(body: &Body, beyond: impl Fn([f64; 3]) -> bool) -> usize {
+    let (r, _) = body.to_record().unwrap();
+    let mut found = (0..r.edges.len()).filter(|&i| {
+        r.edges[i]
+            .vertices
+            .iter()
+            .all(|&v| beyond(r.vertices[v as usize].point))
+    });
+    let e = found.next().expect("an edge past the old one");
+    assert!(found.next().is_none(), "one edge past the old one");
+    e
+}
+
+/// The straight distance from `p` to the polyline `line`.
+#[allow(clippy::disallowed_methods, reason = "the test's own measure: a root")]
+fn to_polyline(p: [f64; 3], line: &[[f64; 3]]) -> f64 {
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    line.windows(2)
+        .map(|w| {
+            let (d, q) = (sub(w[1], w[0]), sub(p, w[0]));
+            let t = (dot(q, d) / dot(d, d)).clamp(0.0, 1.0);
+            let f = sub(q, [d[0] * t, d[1] * t, d[2] * t]);
+            dot(f, f).sqrt()
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// The issue's loft (#32916), its edge at y = 120 extended 10 and 20 in every continuation:
+/// every point of the new edge lies the distance from the old edge across the surface. Measured
+/// here independently, straight: the chord to the old edge is no longer than the path across
+/// the surface (`<= d`), and no shorter than it by more than `(kappa d)^2 / 24` of it, the
+/// rows across the side bending by under `kappa = 0.02` a mm (heights within 10 over 40 mm):
+/// at most 0.07 % at 20, so within 1 % below. Measured at the middle, as before (and as the
+/// faces of a sheet grown one by one still are), the far edge is the distance there only.
+#[test]
+fn a_lofted_sheet_is_extended_the_distance_all_along_its_edge() {
+    let (sheet, order) = issue_loft();
+    let edge = edge_through(&sheet, &order, [50.0, 120.0, 2.25]);
+    let old = along_edge(&sheet, edge, 4000);
+    let far_of = |out: &Body| {
+        let far = edge_where(out, |p| p[1] > 121.0);
+        along_edge(out, far, 40)
+    };
+    for d in [10.0, 20.0] {
+        for how in HOWS {
+            let (out, note) =
+                extend_sheet_measured(&sheet, &order, edge, d, how, Measure::AllAlong)
+                    .unwrap_or_else(|e| panic!("{d} {how:?}: {e:?}"));
+            assert_eq!(note, None, "{d} {how:?}");
+            assert_eq!(out.counts().unwrap()[0], 1, "{d} {how:?}");
+            for p in far_of(&out) {
+                let at = to_polyline(p, &old);
+                assert!(
+                    at <= d * (1.0 + 1e-6) && at >= 0.99 * d,
+                    "{d} {how:?}: {at} at {p:?}"
+                );
+            }
+            // extend_sheet asks all along
+            let plain = extend_sheet(&sheet, &order, edge, d, how).unwrap();
+            assert_eq!(plain.to_record().unwrap().0, out.to_record().unwrap().0);
+        }
+    }
+    let (out, note) = extend_sheet_measured(
+        &sheet,
+        &order,
+        edge,
+        20.0,
+        Continuation::Natural,
+        Measure::AtMiddle,
+    )
+    .unwrap();
+    assert_eq!(note, None);
+    let at: Vec<f64> = far_of(&out).iter().map(|&p| to_polyline(p, &old)).collect();
+    // at the middle 20, but more than a tenth past it elsewhere (the issue measured up to 41.75
+    // on its fit-point sections)
+    assert!(at.iter().any(|&a| a > 22.0), "{at:?}");
+}
+
+/// A cone as a loft (#32916): the quarter circles of radius 10 at z = 0 and 5 at z = 10 about
+/// the z axis, skinned: one B-spline face on the cone whose apex is (0, 0, 20). Its straight
+/// edge at 90 degrees extended 2 round the axis: the cone unrolls flat (half angle
+/// `asin(1/sqrt 5)`, a point at slant `rho` from the apex and angle `theta` round it lies at
+/// `rho sin(theta / sqrt 5)` from the edge's line, unrolled), so every point of the new edge
+/// lies 2 from it there. Measured at the middle (radius 7.5) the turn is 2 / 7.5 radians:
+/// 22.36 sin(0.2667 / sqrt 5) = 2.66 from the line at the bottom.
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the test's closed form: roots and angles"
+)]
+fn a_cone_is_extended_round_its_axis_the_distance_from_its_line() {
+    let (sheet, order) = skin(&[
+        vec![quarter([10.0, 0.0], [10.0, 10.0], [0.0, 10.0], 0.0)],
+        vec![quarter([5.0, 0.0], [5.0, 5.0], [0.0, 5.0], 10.0)],
+    ]);
+    let edge = edge_through(&sheet, &order, [0.0, 7.5, 5.0]);
+    // the distance from the edge's line, unrolled
+    let unrolled = |p: [f64; 3]| {
+        let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+        let rho = (r * r + (20.0 - p[2]) * (20.0 - p[2])).sqrt();
+        let theta = solidcore::math::det::atan2(p[1], p[0]) - PI / 2.0;
+        rho * solidcore::math::det::sin(theta / 5.0_f64.sqrt())
+    };
+    for how in HOWS {
+        let (out, note) = extend_sheet_measured(&sheet, &order, edge, 2.0, how, Measure::AllAlong)
+            .unwrap_or_else(|e| panic!("{how:?}: {e:?}"));
+        assert_eq!(note, None, "{how:?}");
+        let far = edge_where(&out, |p| p[0] < -0.1);
+        for p in along_edge(&out, far, 20) {
+            let at = unrolled(p);
+            assert!((at - 2.0).abs() < 1e-5, "{how:?}: {at} at {p:?}");
+        }
+    }
+    let out = extend_sheet_measured(
+        &sheet,
+        &order,
+        edge,
+        2.0,
+        Continuation::Natural,
+        Measure::AtMiddle,
+    )
+    .unwrap()
+    .0;
+    let far = edge_where(&out, |p| p[0] < -0.1);
+    let bottom = along_edge(&out, far, 20)
+        .into_iter()
+        .find(|p| p[2].abs() < 1e-6)
+        .expect("the far edge's bottom end");
+    assert!(unrolled(bottom) > 2.5, "{bottom:?}");
+}
+
+/// Where one step is one distance all along the side (#32916), the surface grows past it as
+/// before, bit for bit, measured all along or at the middle: a half cylinder up its axis and
+/// round it, and the parabola z = x^2 / 40, x from 0 to 20, skinned between y = 0 and y = 30
+/// (a B-spline whose rows are translates), continued 5 past x = 20 along itself, to the x where
+/// its arc length from 20 is 5 (23.388) and the area 30 times its arc length from 0
+/// (838.676).
+#[test]
+fn a_side_one_step_extends_all_along_grows_its_surface_as_before() {
+    let cylinder = extrude(
+        &[half_circle([0.0, 0.0, 0.0], 10.0)],
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::default(),
+        false,
+    )
+    .unwrap();
+    let (_, cyl_order) = cylinder.to_record().unwrap();
+    let parabola = |y: f64| Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [0.0, y, 0.0, 1.0],
+            [10.0, y, 0.0, 1.0],
+            [20.0, y, 10.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    };
+    let (para, para_order) = skin(&[vec![parabola(0.0)], vec![parabola(30.0)]]);
+    let cases = [
+        (&cylinder, &cyl_order, [0.0, 10.0, 20.0]),
+        (&cylinder, &cyl_order, [10.0, 0.0, 10.0]),
+        (&para, &para_order, [20.0, 15.0, 10.0]),
+        (&para, &para_order, [10.0, 30.0, 2.5]),
+    ];
+    for (sheet, order, p) in cases {
+        let edge = edge_through(sheet, order, p);
+        for how in HOWS {
+            let (along, note) =
+                extend_sheet_measured(sheet, order, edge, 5.0, how, Measure::AllAlong)
+                    .unwrap_or_else(|e| panic!("{p:?} {how:?}: {e:?}"));
+            assert_eq!(note, None);
+            let (middle, _) =
+                extend_sheet_measured(sheet, order, edge, 5.0, how, Measure::AtMiddle).unwrap();
+            assert_eq!(
+                along.to_record().unwrap().0,
+                middle.to_record().unwrap().0,
+                "{p:?} {how:?}"
+            );
+        }
+    }
+    let edge = edge_through(&para, &para_order, [20.0, 15.0, 10.0]);
+    let out = extend_sheet(&para, &para_order, edge, 5.0, Continuation::Natural).unwrap();
+    assert!(rel(out.area(1e-9).unwrap(), 838.676_144_817_791_2) < 1e-6);
+    assert!(has_vertex(
+        &out,
+        [23.388_225_855_808_73, 0.0, 13.675_227_717_058]
+    ));
+}
+
+/// Where the offset across the surface cannot be built, the surface grows as before, said so
+/// (#32916): a sheet ruled from the line y = 0, z = 0 (x from 0 to 20) to the half circle at
+/// z = 5 about (10, 30) of radius 10 from (0, 30) through (10, 20) to (20, 30), bulging into the
+/// sheet. Its curved edge moved 20 outward runs past the half circle's centre (radius 10): its
+/// offset folds over itself. Measured all along, the sheet grows as measured at the middle,
+/// bit for bit, with the note; nothing that builds at the middle is refused. A distance within
+/// the body's tolerance is answered as at the middle too.
+#[test]
+fn an_offset_that_cannot_be_built_keeps_the_middle_extension_and_says_so() {
+    let line = line([0.0, 0.0, 0.0], [20.0, 0.0, 0.0]);
+    let half = Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [0.0, 30.0, 5.0, 1.0],
+            [0.0, 20.0, 5.0, W],
+            [10.0, 20.0, 5.0, 1.0],
+            [20.0, 20.0, 5.0, W],
+            [20.0, 30.0, 5.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+    };
+    let (sheet, order) = skin(&[vec![line], vec![half]]);
+    assert_eq!(sheet.counts().unwrap()[0], 1);
+    let edge = edge_through(&sheet, &order, [10.0, 20.0, 5.0]);
+    let (along, note) = extend_sheet_measured(
+        &sheet,
+        &order,
+        edge,
+        20.0,
+        Continuation::Natural,
+        Measure::AllAlong,
+    )
+    .unwrap();
+    assert!(
+        matches!(note, Some(ExtendNote::MiddleOnly { .. })),
+        "{note:?}"
+    );
+    let (middle, _) = extend_sheet_measured(
+        &sheet,
+        &order,
+        edge,
+        20.0,
+        Continuation::Natural,
+        Measure::AtMiddle,
+    )
+    .unwrap();
+    assert_eq!(along.to_record().unwrap().0, middle.to_record().unwrap().0);
+
+    let (sheet, order) = issue_loft();
+    let edge = edge_through(&sheet, &order, [50.0, 120.0, 2.25]);
+    for d in [1e-9, f64::MIN_POSITIVE] {
+        let r = |m| {
+            extend_sheet_measured(&sheet, &order, edge, d, Continuation::Natural, m)
+                .map(|(b, note)| (b.to_record().unwrap().0, note))
+        };
+        assert_eq!(r(Measure::AllAlong), r(Measure::AtMiddle), "{d:e}");
+    }
 }
