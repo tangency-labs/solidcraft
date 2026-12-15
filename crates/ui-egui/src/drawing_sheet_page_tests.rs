@@ -3490,6 +3490,33 @@ fn esc_during_a_placed_drag_moves_nothing() {
     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (original, undo), "Esc put it back, no undo step");
 }
 
+/// A drag that goes on after a command ran with the button held moves in a step after that
+/// command's: the command's own step stays, so one undo takes back the drag's later move alone.
+#[test]
+fn a_command_run_during_a_rested_drag_keeps_its_own_undo_step() {
+    let (mut h, _) = plate_sheet();
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let table = h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    let note = h.app.run("drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [50, 50], "content": "Other"})).unwrap()["note"].clone();
+    let from = screen_of(&mut h, table);
+    let undo = h.app.session.undo.len();
+    let (first, second) = (egui::vec2(40.0, 25.0), egui::vec2(-20.0, 30.0));
+    drag_in_frames(&mut h, from, first, 20);
+    h.frames(3);
+    h.app.run("drawing.note.delete", json!({"note": note})).unwrap();
+    let deleted = h.app.session.doc.to_json();
+    for k in 1..=10 {
+        h.frame_with(vec![egui::Event::PointerMoved(from + first + second * (k as f32 / 10.0))]);
+    }
+    h.frames(3);
+    assert_ne!(h.app.session.doc.to_json(), deleted, "the second rest moved the table on");
+    release(&mut h, from + first + second);
+    assert_eq!(h.app.session.undo.len(), undo + 3, "the first rest's step, the delete's and the later move's");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), deleted, "one undo takes back the later move, and the note stays deleted");
+}
+
 /// A drag that rests, moves on and is let go is still one undo step, and ends where one move by the
 /// whole way puts the table: the rest moved part of the way, the release the rest. One undo puts the
 /// table back exactly where it was.
@@ -5304,6 +5331,90 @@ fn a_drag_picture_of_long_diagonal_lines_tests_only_the_pixels_along_them() {
     let covered = every.iter().filter(|p| **p == ink).count();
     assert!(covered > 100_000, "the lines cover {covered} pixels");
     assert!(pixels == every, "the same pixels as testing every centre of each box");
+}
+
+/// A drag picture's work follows its ink, not the boxes round its triangles: long diagonal lines,
+/// two thin triangles each, test a few pixels a row, where testing each triangle's box costs its
+/// width times its height (a view's lines in a group drag, #30733). And it paints exactly the
+/// pixels testing the whole box does, near-horizontal and near-vertical edges too.
+#[test]
+fn a_drag_picture_at_every_slope_paints_what_testing_each_whole_box_paints() {
+    use egui::epaint::Vertex;
+    let colour = Color32::from_rgba_premultiplied(40, 60, 90, 160);
+    let line = |a: [f32; 2], b: [f32; 2], width: f32| {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let n = (dx * dx + dy * dy).sqrt();
+        let (nx, ny) = (-dy / n * width / 2.0, dx / n * width / 2.0);
+        let corners = [[a[0] + nx, a[1] + ny], [b[0] + nx, b[1] + ny], [b[0] - nx, b[1] - ny], [a[0] - nx, a[1] - ny]];
+        egui::Mesh {
+            vertices: corners.iter().map(|&[x, y]| Vertex { pos: Pos2::new(x, y), uv: egui::epaint::WHITE_UV, color: colour }).collect(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            ..Default::default()
+        }
+    };
+    let (size, rows) = ([800usize, 600], 600u64);
+    let lines: Vec<egui::Mesh> = (0..200).map(|k| line([1.0 + k as f32 * 2.0, 0.5], [399.0 + k as f32 * 2.0, 599.5], 1.5)).collect();
+    let (pixels, tests) = picture_counted(&lines, [0, 0], size, 1.0);
+    assert!(pixels.iter().any(|p| *p != Color32::TRANSPARENT), "the lines paint");
+    // Each triangle spans every row, and each row about 2.5 pixels of it: a pixel more each side, and
+    // a pixel for rounding, is under 8. Its box is about 400 by 600 pixels.
+    let triangles = 2 * lines.len() as u64;
+    assert!(tests as u64 <= triangles * rows * 8, "{tests} tests for {triangles} triangles over {rows} rows");
+
+    // The same pixels as testing every pixel in each triangle's box, over lines at all slopes.
+    let mut mixed: Vec<egui::Mesh> = (0..24)
+        .map(|k| {
+            let t = k as f32 * 0.27;
+            let c = [40.0 + 7.3 * k as f32 % 30.0, 35.0 + 3.1 * k as f32 % 25.0];
+            line([c[0] - 30.0 * t.cos(), c[1] - 30.0 * t.sin()], [c[0] + 30.0 * t.cos(), c[1] + 30.0 * t.sin()], 0.7 + 0.13 * k as f32)
+        })
+        .collect();
+    mixed.push(line([2.0, 20.25], [78.0, 20.2500005], 3.0));
+    mixed.push(line([20.5, 1.0], [20.5000005, 70.0], 1.0));
+    mixed.push(line([3.0, 3.0], [77.0, 4.0], 0.9));
+    let boxed = picture_by_boxes(&mixed, [0, 0], [80, 72], 1.0);
+    assert_eq!(picture_of(&mixed, [0, 0], [80, 72], 1.0), boxed, "the same pixels as testing each whole box");
+}
+
+/// [`picture_of`] as it tested every pixel centre in each triangle's box, to compare against.
+fn picture_by_boxes(meshes: &[egui::Mesh], origin: [i32; 2], size: [usize; 2], ppp: f32) -> Vec<Color32> {
+    let [width, height] = size;
+    let mut pixels = vec![Color32::TRANSPARENT; width * height];
+    let place = |v: &egui::epaint::Vertex| [v.pos.x * ppp - origin[0] as f32, v.pos.y * ppp - origin[1] as f32];
+    let rgba = |c: Color32| [c.r(), c.g(), c.b(), c.a()].map(f32::from);
+    let edge = |p0: [f32; 2], p1: [f32; 2], p: [f32; 2]| (p1[0] - p0[0]) * (p[1] - p0[1]) - (p1[1] - p0[1]) * (p[0] - p0[0]);
+    let counts = |w: f32, p0: [f32; 2], p1: [f32; 2]| w > 0.0 || (w == 0.0 && (p1[1] < p0[1] || (p1[1] == p0[1] && p1[0] > p0[0])));
+    for mesh in meshes {
+        for &[i, j, k] in mesh.indices.as_chunks::<3>().0 {
+            let v = |n: u32| &mesh.vertices[n as usize];
+            let (a, mut b, mut c) = ((place(v(i)), rgba(v(i).color)), (place(v(j)), rgba(v(j).color)), (place(v(k)), rgba(v(k).color)));
+            let mut area = edge(a.0, b.0, c.0);
+            if area == 0.0 {
+                continue;
+            }
+            if area < 0.0 {
+                std::mem::swap(&mut b, &mut c);
+                area = -area;
+            }
+            let range = |lo: f32, hi: f32, n: usize| ((lo - 0.5).ceil().max(0.0) as usize, ((hi - 0.5).floor() + 1.0).clamp(0.0, n as f32) as usize);
+            let (x0, x1) = range(a.0[0].min(b.0[0]).min(c.0[0]), a.0[0].max(b.0[0]).max(c.0[0]), width);
+            let (y0, y1) = range(a.0[1].min(b.0[1]).min(c.0[1]), a.0[1].max(b.0[1]).max(c.0[1]), height);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = [x as f32 + 0.5, y as f32 + 0.5];
+                    let (wa, wb, wc) = (edge(b.0, c.0, p), edge(c.0, a.0, p), edge(a.0, b.0, p));
+                    if !(counts(wa, b.0, c.0) && counts(wb, c.0, a.0) && counts(wc, a.0, b.0)) {
+                        continue;
+                    }
+                    let src: [f32; 4] = std::array::from_fn(|i| (wa * a.1[i] + wb * b.1[i] + wc * c.1[i]) / area / 255.0);
+                    let dst = rgba(pixels[y * width + x]);
+                    let out: [u8; 4] = std::array::from_fn(|i| ((src[i] + dst[i] / 255.0 * (1.0 - src[3])) * 255.0).round().clamp(0.0, 255.0) as u8);
+                    pixels[y * width + x] = Color32::from_rgba_premultiplied(out[0], out[1], out[2], out[3]);
+                }
+            }
+        }
+    }
+    pixels
 }
 
 /// A drag that brings ink outside the picture on screen draws the picture again where the drag
