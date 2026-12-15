@@ -6810,6 +6810,32 @@ mod exporters {
     }
 
     #[test]
+    fn exporter_step_bytes_respect_the_hosts_command_check() {
+        let (mut s, root) = installed("step-host-check");
+        s.set_command_check(Some(std::sync::Arc::new(|name, params, _| {
+            if name == "file.export_step" {
+                assert_eq!(params, &json!({"scope":"visible"}));
+                Err("STEP export refused by the host".into())
+            } else {
+                Ok(())
+            }
+        })));
+        let before = s.doc.to_json();
+        let revision = s.design_token().revision;
+        {
+            let mut host = design_host(s.scratch());
+            host.session.plugin_state.exporter_bytes = true;
+            host.begin_transaction().unwrap();
+            let refusal = host.run_command("file.export_step", &json!({"scope":"visible"})).unwrap_err().to_string();
+            assert!(refusal.contains("STEP export refused by the host"), "{refusal}");
+            let session = host.transaction.as_ref().unwrap_or(&host.session);
+            assert_eq!(session.doc.to_json(), before);
+            assert_eq!(session.design_token().revision, revision);
+        }
+        assert!(files(&root).is_empty());
+    }
+
+    #[test]
     fn exporter_sheet_bytes_are_read_only_and_keep_file_commands_confined() {
         for bent in [false, true] {
             let (mut s, root) = installed(if bent { "bent-bytes" } else { "flat-bytes" });
@@ -6844,8 +6870,24 @@ mod exporters {
                     assert!(bytes.starts_with("ISO-10303-21;"));
                 } else {
                     assert!(bytes.contains("$INSUNITS"));
-                    assert!(!bytes.contains("BEND_UP"));
-                    assert!(!bytes.contains("BEND_DOWN"));
+                    // Layer-table declarations remain even when no bend entities are drawn.
+                    let bend_lines = |dxf: &str| {
+                        let lines: Vec<_> = dxf.lines().map(str::trim).collect();
+                        let pairs: Vec<_> = lines.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+                        let mut line = false;
+                        let mut count = 0;
+                        for (code, value) in pairs {
+                            if code == "0" {
+                                line = value == "LINE";
+                            } else if line && code == "8" && matches!(value, "BEND_UP" | "BEND_DOWN") {
+                                count += 1;
+                            }
+                        }
+                        count
+                    };
+                    assert_eq!(bend_lines(bytes), 0);
+                    let with_bends = host.run_command("sheet.export_dxf", &json!({"units":"inches","bend_lines":true})).unwrap();
+                    assert_eq!(bend_lines(with_bends["dxf"].as_str().unwrap()) > 0, bent);
                 }
                 // Exercise manifest checking, the runtime's read-only catalogue and final output.
                 // This fixture returns the JSON reply verbatim; a real exporter decodes `field`

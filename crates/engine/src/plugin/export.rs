@@ -199,6 +199,12 @@ pub(super) fn read_bytes(s: &mut Session, name: &str, params: &Value) -> Result<
     }
     // This includes implicit readers, such as fonts: no external file is accessible.
     solidcraft_io::vfs::scoped(Some(Default::default()), || {
-        if name == "file.export_step" { crate::cmd::file::export_step_bytes(s, params) } else { s.execute(name, params) }
+        if name == "file.export_step" {
+            let spec = crate::find_command(name).ok_or_else(|| EngineError::UnknownCommand(name.into()))?;
+            s.check_command(spec, params)?;
+            crate::cmd::file::export_step_bytes(s, params)
+        } else {
+            s.execute(name, params)
+        }
     })
 }
