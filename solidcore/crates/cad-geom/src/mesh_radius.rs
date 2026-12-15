@@ -26,8 +26,9 @@ pub fn face_min_radius<'a>(
         else {
             continue;
         };
-        for k in 0..3 {
-            let (i, j) = (t[k] as usize, t[(k + 1) % 3] as usize);
+        let &[a, b, c] = t;
+        for (i, j) in [(a, b), (b, c), (c, a)] {
+            let (i, j) = (i as usize, j as usize);
             let (Some(pi), Some(pj), Some(ni), Some(nj)) = (
                 positions.get(i),
                 positions.get(j),
