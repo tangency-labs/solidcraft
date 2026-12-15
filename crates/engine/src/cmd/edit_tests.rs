@@ -5,12 +5,18 @@ use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_doc::ids::ObjectId;
 use solidcraft_geom::MeshGeom;
 
 use crate::{EngineError, Sel, Session};
 
 fn run(s: &mut Session, id: &str, params: Value) -> Value {
     s.execute(id, &params).unwrap_or_else(|e| panic!("{id} {params}: {e}"))
+}
+
+/// The timeline folder `timeline.group` made, as its reply names it.
+fn new_folder(s: &mut Session, params: Value) -> ObjectId {
+    ObjectId::from_json(&run(s, "timeline.group", params)["group"]).unwrap()
 }
 
 #[test]
@@ -1014,7 +1020,7 @@ fn timeline_reorders_selected_features_as_one_block_and_removes_folders_in_one_s
     assert_eq!(names(&s), vec!["Second", "First", "Third"]);
     run(&mut s, "edit.undo", json!({}));
 
-    let first = run(&mut s, "timeline.group", json!({"name": "One", "features": ["First"]}))["group"].as_u64().unwrap();
+    let first = new_folder(&mut s, json!({"name": "One", "features": ["First"]}));
     run(&mut s, "edit.undo", json!({}));
     assert!(s.doc.timeline_groups.is_empty(), "creating a folder is undoable");
     run(&mut s, "edit.redo", json!({}));
@@ -1112,7 +1118,7 @@ fn timeline_move_many_is_atomic_and_one_undo_step() {
 
     let child = run(&mut s, "timeline.group", json!({"name": "Child", "features": ["Second"]}))["group"].as_u64().unwrap();
     let before_parent = (*s.doc).clone();
-    let parent = run(&mut s, "timeline.group", json!({"name": "Parent", "groups": [group, child]}))["group"].as_u64().unwrap();
+    let parent = new_folder(&mut s, json!({"name": "Parent", "groups": [group, child]}));
     assert!(s.doc.timeline_groups.iter().filter(|folder| folder.parent == Some(parent)).count() == 2);
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(*s.doc, before_parent, "creating a parent for selected folders is one undo step");
@@ -1208,7 +1214,7 @@ fn timeline_move_many_with_allow_errors_moves_block_into_folder_and_lists_broken
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Base"}));
     run(&mut s, "solid.chamfer", json!({"edges": [[10, 5, 10]], "distance": 1, "name": "Bevel"}));
-    let group = run(&mut s, "timeline.group", json!({"name": "Body", "features": ["Base", "Bevel"]}))["group"].as_u64().unwrap();
+    let group = new_folder(&mut s, json!({"name": "Body", "features": ["Base", "Bevel"]}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 2, "name": "Extension"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, -5], "p1": [15, 15]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -1287,8 +1293,8 @@ fn timeline_move_many_with_active_true_reports_features_broken_after_marker_adva
 fn timeline_folders_can_nest_and_reject_cycles() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Base"}));
-    let root = run(&mut s, "timeline.group", json!({"name": "Root"}))["group"].as_u64().unwrap();
-    let child = run(&mut s, "timeline.group", json!({"name": "Child", "parent": root}))["group"].as_u64().unwrap();
+    let root = new_folder(&mut s, json!({"name": "Root"}));
+    let child = new_folder(&mut s, json!({"name": "Child", "parent": root}));
     assert_eq!(s.doc.timeline_groups.iter().find(|group| group.id == child).unwrap().parent, Some(root));
     run(&mut s, "timeline.move_to_group", json!({"groups": [child], "group": null}));
     assert_eq!(s.doc.timeline_groups.iter().find(|group| group.id == child).unwrap().parent, None);
@@ -1363,9 +1369,9 @@ fn timeline_keys_prefer_exact_case_and_refuse_an_ambiguous_fallback() {
 #[test]
 fn timeline_delete_takes_a_folder_with_its_features_and_nested_folders() {
     let mut s = four_boxes();
-    let outer = run(&mut s, "timeline.group", json!({"name": "Outer", "features": ["Second"]}))["group"].as_u64().unwrap();
-    let inner = run(&mut s, "timeline.group", json!({"name": "Inner", "features": ["Third"], "parent": outer}))["group"].as_u64().unwrap();
-    let keep = run(&mut s, "timeline.group", json!({"name": "Keep", "features": ["Fourth"]}))["group"].as_u64().unwrap();
+    let outer = new_folder(&mut s, json!({"name": "Outer", "features": ["Second"]}));
+    let inner = new_folder(&mut s, json!({"name": "Inner", "features": ["Third"], "parent": outer}));
+    let keep = new_folder(&mut s, json!({"name": "Keep", "features": ["Fourth"]}));
     let before = s.doc.clone();
 
     let out = run(&mut s, "timeline.delete", json!({"groups": [outer]}));
@@ -1387,7 +1393,7 @@ fn timeline_delete_takes_a_folder_with_its_features_and_nested_folders() {
     run(&mut s, "timeline.delete", json!({"groups": [inner], "features": ["First"]}));
     assert_eq!(feature_names(&s), ["Second", "Fourth"]);
     assert_eq!(s.doc.timeline_groups.iter().map(|group| group.name.as_str()).collect::<Vec<_>>(), ["Outer", "Keep"]);
-    let empty = run(&mut s, "timeline.group", json!({"name": "Empty"}))["group"].as_u64().unwrap();
+    let empty = new_folder(&mut s, json!({"name": "Empty"}));
     assert_eq!(run(&mut s, "timeline.delete", json!({"groups": [empty]}))["deleted"], json!([]));
     assert!(!s.doc.timeline_groups.iter().any(|group| group.id == empty));
 
@@ -1405,14 +1411,13 @@ fn timeline_delete_takes_a_folder_with_its_features_and_nested_folders() {
 fn component_delete_takes_the_timeline_folders_it_empties() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"name": "Base", "corner": [0, 0, -20], "length": 10, "width": 10, "height": 10}));
-    let keep = run(&mut s, "timeline.group", json!({"name": "Keep", "features": ["Base"]}))["group"].as_u64().unwrap();
-    let empty = run(&mut s, "timeline.group", json!({"name": "Empty"}))["group"].as_u64().unwrap();
+    let keep = new_folder(&mut s, json!({"name": "Keep", "features": ["Base"]}));
+    let empty = new_folder(&mut s, json!({"name": "Empty"}));
     run(&mut s, "component.create", json!({"name": "Part A", "activate": true}));
     run(&mut s, "solid.box", json!({"name": "Box A", "corner": [0, 0, 0], "length": 20, "width": 20, "height": 10}));
     run(&mut s, "solid.box", json!({"name": "Box B", "corner": [30, 0, 0], "length": 20, "width": 20, "height": 10}));
-    let outer = run(&mut s, "timeline.group", json!({"name": "Parts", "features": ["Box A", "Box B"]}))["group"].as_u64().unwrap();
-    let folder =
-        run(&mut s, "timeline.group", json!({"name": "Part A folder", "features": ["Box A", "Box B"], "parent": outer}))["group"].as_u64().unwrap();
+    let outer = new_folder(&mut s, json!({"name": "Parts", "features": ["Box A", "Box B"]}));
+    let folder = new_folder(&mut s, json!({"name": "Part A folder", "features": ["Box A", "Box B"], "parent": outer}));
     run(&mut s, "component.activate", json!({"component": 0}));
     let folders = |s: &Session| s.doc.timeline_groups.iter().map(|g| g.id).collect::<Vec<_>>();
     assert_eq!(folders(&s), [keep, empty, outer, folder]);
@@ -3540,7 +3545,7 @@ fn feature_and_folder_names_count_characters_not_bytes() {
         assert!(error.contains("1…128 characters"), "{command}: {error}");
     }
     // A new folder is given such a name too.
-    let made = run(&mut s, "timeline.group", json!({"name": too_long.chars().skip(1).collect::<String>()}))["group"].as_u64().unwrap();
+    let made = new_folder(&mut s, json!({"name": too_long.chars().skip(1).collect::<String>()}));
     assert_eq!(s.doc.timeline_groups.iter().find(|g| g.id == made).map(|g| g.name.chars().count()), Some(128));
     // A design with such names is saved and opens again.
     let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).map_err(|e| e.to_string());
@@ -4466,7 +4471,7 @@ fn timeline_folders_stop_at_what_a_design_file_holds() {
     let mut s = Session::default();
     let cap = solidcraft_doc::MAX_FEATURES;
     let folders = (0..cap as u64 - 1).map(|i| solidcraft_doc::TimelineGroup {
-        id: 1_000 + i,
+        id: ObjectId::numbered(1_000 + i),
         name: format!("Folder{i}"),
         parent: None,
         features: Vec::new(),
@@ -5885,4 +5890,44 @@ fn timeline_rename_renames_the_feature_in_the_flat_pattern_refusal() {
     run(&mut s, "timeline.rename", json!({"feature": "Pad", "name": "Lug"}));
     run(&mut s, "timeline.suppress", json!({"feature": "Lug", "suppressed": false}));
     check(&mut s, "Lug");
+}
+
+/// #32654: `timeline.edit` accepts `center` (and `centre`) on a `BoxFeature`, matching `solid.box`,
+/// and refuses an ambiguous `corner` edit on a centred box unless `centred: false` is passed.
+#[test]
+fn timeline_edit_box_accepts_center_and_guards_centred_corner() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"name": "Foot", "length": 4, "width": 2, "height": 1, "center": [0, 0, 0]}));
+
+    // Exact repro from #32654: editing a centred box via `center` succeeds and keeps it centred.
+    run(&mut s, "timeline.edit", json!({"feature": "Foot", "set": {"length": 2, "width": 1.8, "height": 0.4, "center": [5.5, 0, 7.8]}}));
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    let m = s.world_state().unwrap().bodies[0].mesh_bounds();
+    assert!(near(m.min.x, 4.5) && near(m.max.x, 6.5), "{m:?}");
+    assert!(near(m.min.y, -0.9) && near(m.max.y, 0.9), "{m:?}");
+    assert!(near(m.min.z, 7.6) && near(m.max.z, 8.0), "{m:?}");
+
+    // Passing `corner` on a centred box without `centred: false` is refused with guidance.
+    let err = s.execute("timeline.edit", &json!({"feature": "Foot", "set": {"corner": [1, 2, 3]}})).unwrap_err().to_string();
+    assert!(err.contains("centred") && err.contains("center"), "{err}");
+
+    // Passing `corner` AND `center` together is refused.
+    let both = s.execute("timeline.edit", &json!({"feature": "Foot", "set": {"corner": [1, 2, 3], "center": [1, 2, 3]}})).unwrap_err().to_string();
+    assert!(both.contains("not both"), "{both}");
+
+    // Passing `corner` with `centred: false` switches cleanly to a corner-anchored box.
+    run(&mut s, "timeline.edit", json!({"feature": "Foot", "set": {"corner": [10, 20, 30], "centred": false}}));
+    let m2 = s.world_state().unwrap().bodies[0].mesh_bounds();
+    assert!(near(m2.min.x, 10.0) && near(m2.max.x, 12.0), "{m2:?}");
+    assert!(near(m2.min.z, 30.0) && near(m2.max.z, 30.4), "{m2:?}");
+
+    // Passing `centre` on a corner-anchored box switches cleanly back to a centred box.
+    run(&mut s, "timeline.edit", json!({"feature": "Foot", "set": {"centre": {"x": 0, "y": 0, "z": 0}}}));
+    let m3 = s.world_state().unwrap().bodies[0].mesh_bounds();
+    assert!(near(m3.min.x, -1.0) && near(m3.max.x, 1.0), "{m3:?}");
+    assert!(near(m3.min.z, -0.2) && near(m3.max.z, 0.2), "{m3:?}");
+
+    // Non-boolean `centred` alongside `center` is rejected instead of being overwritten.
+    let bad_flag = s.execute("timeline.edit", &json!({"feature": "Foot", "set": {"center": [0, 0, 0], "centred": "false"}})).unwrap_err().to_string();
+    assert!(bad_flag.contains("true or false"), "{bad_flag}");
 }

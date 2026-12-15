@@ -2057,7 +2057,7 @@ fn pocket_json(p: &solidcraft_doc::sheet::SheetPocket, t: f64, summary: bool) ->
 /// A converted body's flat as `sheet.flat_pattern` reports a sheet's, with how many of its panels are rolls
 /// and the largest stretch any panel's flat leaves.
 fn surface_flat_json(sk: &solidcraft_doc::SurfaceSheet) -> Result<Value> {
-    surface_flat_json_with_summary(sk, false)
+    surface_flat_json_with_summary(&sk.shown(), false)
 }
 
 #[cfg(test)]
@@ -2072,10 +2072,11 @@ pub(crate) fn flats_worked_out() -> u64 {
     FLATS_WORKED_OUT.with(std::cell::Cell::get)
 }
 
-fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bool) -> Result<Value> {
+/// The flat reply from a validated sheet already mirrored by `SurfaceSheet::shown`. A drawing
+/// creation shares that exact surface between its alignment and reply, transforming it only once.
+pub(crate) fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bool) -> Result<Value> {
     #[cfg(test)]
     FLATS_WORKED_OUT.with(|n| n.set(n.get() + 1));
-    let sk = &sk.shown();
     let loops: Vec<Ring<Vec2>> = sk.regions.iter().map(|r| r.outer.polyline(1e-3)).collect();
     let size = loops.iter().fold(Aabb2::EMPTY, |b, l| b.union(&l.bounds())).size();
     let pt = |v: &Vec2| json!([v.x, v.y]);
@@ -2267,7 +2268,7 @@ fn flat_pattern(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let sk = surfaces_named(s, str_(p, "body"), cmd)?;
     sk.flat_matches_body()?;
-    at_design_rigor(s, || surface_flat_json_with_summary(&sk, summary))
+    at_design_rigor(s, || surface_flat_json_with_summary(&sk.shown(), summary))
 }
 
 /// `sheet.flat_pattern`'s reply for the sheet metal body `body` (else the last one): what the
@@ -2276,6 +2277,13 @@ pub(crate) fn flat_reply(s: &Session, body: Option<&str>, cmd: &str) -> Result<V
     let sk = surfaces_named(s, body, cmd)?;
     sk.flat_matches_body()?;
     at_design_rigor(s, || surface_flat_json(&sk))
+}
+
+/// The validated, shown exact sheet behind the flat reply, before display-only outline sampling.
+pub(crate) fn flat_sheet(s: &Session, body: Option<&str>, cmd: &str) -> Result<solidcraft_doc::SurfaceSheet> {
+    let sk = surfaces_named(s, body, cmd)?;
+    sk.flat_matches_body()?;
+    Ok(at_design_rigor(s, || sk.shown()))
 }
 
 /// The press-in hardware holes (#20112) [`flat_reply`] lists for the sheet metal body `body` (else the last
@@ -2296,7 +2304,7 @@ pub(crate) fn flat_hardware(s: &Session, body: Option<&str>, cmd: &str) -> Resul
 
 /// Runs `f` at the rigor of `s`'s design ("Certify geometry", as the application follows it): the
 /// flat outline's and the DXF's arc fits are proved when it is on and sampled when it is off.
-fn at_design_rigor<R>(s: &Session, f: impl FnOnce() -> R) -> R {
+pub(crate) fn at_design_rigor<R>(s: &Session, f: impl FnOnce() -> R) -> R {
     solidcraft_kernel::with_rigor(solidcraft_kernel::rigor::for_design(s.doc.certify_geometry), f)
 }
 
