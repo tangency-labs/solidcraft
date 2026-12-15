@@ -4,6 +4,11 @@ use crate::scenario::{Harness, handle_at, rect_of};
 use crate::semantic_content::{self, ContentOwner, ContentRequest};
 use crate::ui_kit::{LayoutMode, SHELL_GAP};
 
+/// The group a `browser.group` reply made.
+fn made_group(reply: &Value) -> ObjectId {
+    ObjectId::from_json(&reply["group"]).unwrap()
+}
+
 #[test]
 fn clicked_browser_folders_toggle_visibility_with_v() {
     for mode in [LayoutMode::Floating, LayoutMode::Docked] {
@@ -49,6 +54,7 @@ fn clicked_browser_folders_toggle_visibility_with_v() {
 #[test]
 fn v_on_the_clicked_origin_row_hides_the_origin() {
     let mut h = Harness::new();
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new_body","body_name":"One"})).unwrap();
     h.settle();
@@ -116,9 +122,7 @@ fn f2_on_a_clicked_browser_group_renames_the_group() {
         // The group's row sits inside a placement, which starts closed (#9274).
         h.app.preferences.browser_components_open = true;
         let body = h.app.session.model.state().bodies[0].name.clone();
-        let group = h.app.run("browser.group", json!({"component":component,"folder":"bodies","items":[body],"name":"Group"})).unwrap()["group"]
-            .as_u64()
-            .unwrap();
+        let group = made_group(&h.app.run("browser.group", json!({"component":component,"folder":"bodies","items":[body],"name":"Group"})).unwrap());
         h.app.preferences.browser_bodies_folders = crate::prefs::BodiesFolders::Always;
         h.settle();
         let world_body = crate::open_meshing::session_world(&h.app.session).bodies[0].name.clone();
@@ -222,7 +226,7 @@ fn a_refused_inline_rename_keeps_the_editor_and_shows_the_error() {
 fn a_refused_inline_group_rename_keeps_the_editor() {
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A"})).unwrap();
-    let group = h.app.run("browser.group", json!({"folder":"bodies","items":["A"],"name":"Held"})).unwrap()["group"].as_u64().unwrap();
+    let group = made_group(&h.app.run("browser.group", json!({"folder":"bodies","items":["A"],"name":"Held"})).unwrap());
     h.app.preferences.browser_bodies_folders = crate::prefs::BodiesFolders::Always;
     h.settle();
     h.step(&json!({"click":{"handle":"row:Held"}})).unwrap();
@@ -517,6 +521,70 @@ fn a_construction_row_renames_on_a_delayed_second_click() {
     );
 }
 
+/// #30163: a double-click on a construction plane's row opens its editor instead of renaming
+/// it, as its row in the Features folder does: an open sketch finishes first, and a plane of a
+/// placed component is edited with that component active, which is given back afterwards.
+#[test]
+fn a_double_click_on_a_construction_row_edits_it() {
+    let mut h = Harness::new();
+    let feature = h.app.run("construct.plane.offset", json!({"base":"XY","offset":20,"name":"Datum"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.tree.expanded.insert("c0/construction".into());
+    h.settle();
+    let editing = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.editing).map(|(id, _)| id);
+    let close = |h: &mut Harness| {
+        crate::dialogs::cancel(&mut h.app);
+        h.settle();
+        // Long enough that the next click is not a double click.
+        h.frames(40);
+    };
+    let datum = json!({"handle": "row:Datum"});
+    h.step(&json!({"click": datum, "double": true})).unwrap();
+    h.frames(30);
+    assert!(h.app.menu.rename.is_none(), "{:?}", h.app.menu.rename.as_ref().map(|r| &r.what));
+    assert_eq!(editing(&h), Some(feature), "the plane's editor opens");
+    close(&mut h);
+
+    h.app.run("sketch.create", json!({"plane":"YZ"})).unwrap();
+    h.settle();
+    h.step(&json!({"click": datum, "double": true})).unwrap();
+    h.frames(30);
+    assert_eq!(h.app.session.active_sketch, None, "the open sketch finishes");
+    assert_eq!(editing(&h), Some(feature), "and the plane's editor opens");
+    close(&mut h);
+
+    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap();
+    let component = part["component"].as_u64().unwrap();
+    let occurrence = part["occurrence"].as_u64().unwrap();
+    let placement = occurrence_key(&[occurrence]);
+    let peg = h.app.run("construct.plane.offset", json!({"base":"XY","offset":30,"name":"Peg"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    let sketch = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.tree.expanded.insert(placement.clone());
+    h.app.tree.expanded.insert(format!("{placement}/construction"));
+    h.settle();
+    h.step(&json!({"click": {"handle": "row:Peg"}, "double": true})).unwrap();
+    h.frames(30);
+    assert_eq!(editing(&h), Some(peg), "the component's plane's editor opens");
+    assert_eq!(h.app.session.active_component, component, "with its component active");
+    close(&mut h);
+    assert_eq!(h.app.session.active_component, 0, "the design is active again");
+
+    // The component's sketch, opened from its row, finishes, and the plane is still edited
+    // with the component active.
+    h.app.edit_sketch_in(sketch, Some((component, &[occurrence])));
+    h.settle();
+    assert_eq!((h.app.session.active_sketch, h.app.session.active_component), (Some(sketch), component));
+    h.step(&json!({"click": {"handle": "row:Peg"}, "double": true})).unwrap();
+    h.frames(30);
+    assert_eq!(h.app.session.active_sketch, None, "the component's sketch finishes");
+    assert_eq!(editing(&h), Some(peg), "the plane's editor opens");
+    assert_eq!(h.app.session.active_component, component, "still with its component active");
+    close(&mut h);
+    assert_eq!(h.app.session.active_component, 0, "the design is active again");
+}
+
 #[test]
 fn browser_sketch_rename_stays_inline() {
     let mut h = Harness::new();
@@ -669,8 +737,7 @@ fn card_and_column_keep_body_eyes_menus_and_group_drops() {
         for (name, x) in [("One", 0), ("Two", 20)] {
             h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
         }
-        let group =
-            h.app.run("browser.group", json!({"component":0,"folder":"bodies","items":["One"],"name":"Group"})).unwrap()["group"].as_u64().unwrap();
+        let group = made_group(&h.app.run("browser.group", json!({"component":0,"folder":"bodies","items":["One"],"name":"Group"})).unwrap());
         h.settle();
         h.step(&json!({"click":{"handle":"eye:Two"}})).unwrap();
         assert!(h.app.session.visibility.hidden_bodies.iter().any(|name| name == "Two"));
@@ -989,12 +1056,12 @@ fn an_eye_at_the_row_end_takes_its_click_from_the_scroll_bar() {
 #[test]
 fn a_group_dragged_onto_another_group_nests_in_it_or_goes_before_it() {
     let mut h = Harness::new();
-    let ids: Vec<u64> = ["Alpha", "Beta", "Gamma"]
+    let ids: Vec<ObjectId> = ["Alpha", "Beta", "Gamma"]
         .into_iter()
         .enumerate()
         .map(|(i, name)| {
             h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[i as f64 * 20.0,0,0],"body_name":name})).unwrap();
-            h.app.run("browser.group", json!({"component":0,"folder":"bodies","items":[name],"name":name})).unwrap()["group"].as_u64().unwrap()
+            made_group(&h.app.run("browser.group", json!({"component":0,"folder":"bodies","items":[name],"name":name})).unwrap())
         })
         .collect();
     let (alpha, beta, gamma) = (ids[0], ids[1], ids[2]);
@@ -1004,7 +1071,7 @@ fn a_group_dragged_onto_another_group_nests_in_it_or_goes_before_it() {
         assert_eq!(h.call("ui.drag", json!({"x0":from.x,"y0":from.y,"x1":to.x,"y1":to.y + dy,"steps":12}))["ok"], true);
         h.settle();
     };
-    let parent = |h: &Harness, id: u64| h.app.session.doc.browser_group(id).unwrap().parent;
+    let parent = |h: &Harness, id: ObjectId| h.app.session.doc.browser_group(id).unwrap().parent;
     drag(&mut h, &format!("row:group:{alpha}"), &format!("row:group:{beta}"), 0.0);
     assert_eq!(parent(&h, alpha), Some(beta));
     drag(&mut h, &format!("row:group:{beta}"), &format!("row:group:{alpha}"), 0.0);
@@ -1074,9 +1141,8 @@ fn ctrl_click_placement_eye_isolates_the_selected_copy() {
 fn alt_click_group_eye_shows_or_hides_everything_in_the_group() {
     let mut h = Harness::new();
     three_bodies(&mut h);
-    let outer =
-        h.app.run("browser.group", json!({"component":0,"folder":"bodies","items":["One"],"name":"Parts"})).unwrap()["group"].as_u64().unwrap();
-    let inner = h.app.run("browser.group", json!({"component":0,"parent":outer,"items":["Two"],"name":"Inner"})).unwrap()["group"].as_u64().unwrap();
+    let outer = made_group(&h.app.run("browser.group", json!({"component":0,"folder":"bodies","items":["One"],"name":"Parts"})).unwrap());
+    let inner = made_group(&h.app.run("browser.group", json!({"component":0,"parent":outer,"items":["Two"],"name":"Inner"})).unwrap());
     let (outer_key, inner_key) = (format!("c0/g{outer}"), format!("c0/g{inner}"));
     h.app.run("browser.visibility", json!({"items":["One","Three"],"visible":false})).unwrap();
     h.app.run("browser.visibility", json!({"tree_folders":[inner_key.clone()],"visible":false})).unwrap();
@@ -1113,6 +1179,62 @@ fn alt_click_group_eye_shows_or_hides_everything_in_the_group() {
     let item = group_items(&h.app, outer, "c0").into_iter().find(|i| i.id == "ui.groupContentsVisible").unwrap();
     crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
     assert!(!h.app.session.folder_hidden(&outer_key) && h.app.body_visible("One") && h.app.body_visible("Two"));
+}
+
+/// #31170: while the Bodies folder or a group is hidden, the rows of a body in it and of the
+/// feature that made it say so, on the eye and on the row, and leave the folder as it is. A row
+/// whose own eye is off only offers to show it.
+#[test]
+fn eyes_in_a_hidden_folder_name_the_folder() {
+    fn tooltip(h: &mut Harness, at: &str) -> Vec<String> {
+        let mut texts = Vec::new();
+        h.step(&json!({"move":[5,5]})).unwrap();
+        h.frames(3);
+        h.step(&json!({"move":{"handle":at}})).unwrap();
+        h.frames(6);
+        for clipped in &h.shapes {
+            crate::ui_kit::test_support::each_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(text) = shape {
+                    texts.push(text.galley.job.text.clone());
+                }
+            });
+        }
+        texts
+    }
+    let mut h = Harness::new();
+    h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    three_bodies(&mut h);
+    let group =
+        h.app.run("browser.group", json!({"component":0,"folder":"bodies","items":["One"],"name":"Frame"})).unwrap()["group"].as_u64().unwrap();
+    h.app.tree.expanded.insert("c0/features".into());
+    h.settle();
+    let says = |texts: &[String], note: &str| texts.iter().any(|text| text.contains(note));
+    for at in ["eye:One", "row:One", "eye:Box1"] {
+        let texts = tooltip(&mut h, at);
+        assert!(!says(&texts, "Hidden by the folder"), "{at}, all shown: {texts:?}");
+    }
+    for (key, name) in [("c0/bodies".to_string(), "Bodies"), (format!("c0/g{group}"), "Frame")] {
+        h.app.run("browser.visibility", json!({"tree_folders":[key],"visible":false})).unwrap();
+        h.settle();
+        let note = format!("Hidden by the folder {name}. Show the folder to see it.");
+        for at in ["eye:One", "row:One", "eye:Box1", "row:Box1"] {
+            let texts = tooltip(&mut h, at);
+            assert!(says(&texts, &note), "{at} in hidden {name}: {texts:?}");
+        }
+        // Off and on again by its own eye: the folder stays hidden, and the eye still says so.
+        h.step(&json!({"click":{"handle":"eye:Box1"}})).unwrap();
+        h.settle();
+        assert!(body_hidden(&h, "One"));
+        let texts = tooltip(&mut h, "eye:Box1");
+        assert!(!says(&texts, &note), "its own eye is off: {texts:?}");
+        h.step(&json!({"click":{"handle":"eye:Box1"}})).unwrap();
+        h.settle();
+        assert!(!body_hidden(&h, "One") && h.app.session.folder_hidden(&key) && !h.app.body_visible("One"));
+        let texts = tooltip(&mut h, "eye:Box1");
+        assert!(says(&texts, &note), "its own eye is on again: {texts:?}");
+        h.app.run("browser.visibility", json!({"tree_folders":[key],"visible":true})).unwrap();
+        h.settle();
+    }
 }
 
 /// Alt-click on the Sketches folder's eye shows every sketch in it, grouped or not, and hides
@@ -1244,7 +1366,7 @@ fn group_contents_in_a_placed_copy_go_by_that_copys_bodies() {
     let (k, first) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
     h.app.run("solid.box", json!({"body_name":"KB","length":10,"width":10,"height":10})).unwrap();
     let second = h.app.run("occurrence.copy", json!({"occurrence":first})).unwrap()["occurrence"].as_u64().unwrap();
-    let group = h.app.run("browser.group", json!({"component":k,"folder":"bodies","items":["KB"]})).unwrap()["group"].as_u64().unwrap();
+    let group = made_group(&h.app.run("browser.group", json!({"component":k,"folder":"bodies","items":["KB"]})).unwrap());
     let copy = h.app.session.doc.world_body_name(&h.app.session.model.state(), "KB", k, &[second]);
     h.app.run("browser.visibility", json!({"items":[copy.clone()],"visible":false})).unwrap();
     h.settle();
@@ -1267,7 +1389,7 @@ fn isolate_in_a_placed_copys_group_menu_goes_by_that_copys_bodies() {
     let (k, first) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
     h.app.run("solid.box", json!({"body_name":"KB","length":10,"width":10,"height":10})).unwrap();
     let second = h.app.run("occurrence.copy", json!({"occurrence":first})).unwrap()["occurrence"].as_u64().unwrap();
-    let group = h.app.run("browser.group", json!({"component":k,"folder":"bodies","items":["KB"]})).unwrap()["group"].as_u64().unwrap();
+    let group = made_group(&h.app.run("browser.group", json!({"component":k,"folder":"bodies","items":["KB"]})).unwrap());
     h.settle();
     let copy = h.app.session.doc.world_body_name(&h.app.session.model.state(), "KB", k, &[second]);
     let isolated = |scope: &str| {
@@ -1388,6 +1510,7 @@ fn row_drag_held_at_the_rows_bottom_edge_scrolls_them() {
 #[test]
 fn eye_drag_from_the_origin_is_its_own_undo_step_and_leaves_an_earlier_show_alone() {
     let mut h = Harness::new();
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"One"})).unwrap();
     h.app.run("browser.visibility", json!({"items":["One"],"visible":false})).unwrap();
     h.app.run("browser.visibility", json!({"items":["One"],"visible":true})).unwrap();
@@ -1830,7 +1953,7 @@ fn semantic_drop_runs_once_in_either_owner_submission_order() {
         for owner in [ContentOwner::BROWSER, ContentOwner::HISTORY] {
             let mut h = Harness::new();
             three_bodies(&mut h);
-            let group = h.app.run("browser.group", json!({"component":0,"folder":"bodies","name":"Destination"})).unwrap()["group"].as_u64().unwrap();
+            let group = made_group(&h.app.run("browser.group", json!({"component":0,"folder":"bodies","name":"Destination"})).unwrap());
             for _ in 0..3 {
                 semantic_frame(&mut h, &owners, Vec::new(), egui::Modifiers::NONE);
             }
@@ -2218,8 +2341,7 @@ fn hidden_body_or_group_drag_source_cannot_drop_through_a_surviving_history_targ
             if group_source {
                 h.app.run("browser.group", json!({"component":0,"folder":"bodies","name":"Source","items":["One"]})).unwrap();
             }
-            let destination =
-                h.app.run("browser.group", json!({"component":0,"folder":"bodies","name":"Destination"})).unwrap()["group"].as_u64().unwrap();
+            let destination = made_group(&h.app.run("browser.group", json!({"component":0,"folder":"bodies","name":"Destination"})).unwrap());
             let owners = [ContentOwner::BROWSER, ContentOwner::HISTORY];
             for _ in 0..3 {
                 semantic_frame(&mut h, &owners, Vec::new(), egui::Modifiers::NONE);
@@ -3241,7 +3363,7 @@ fn folder_and_group_menus_fold_their_branch_and_shortcuts_fold_the_tree() {
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Wall"})).unwrap();
     h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Floor"})).unwrap();
-    let outer = h.app.run("browser.group", json!({"folder": "bodies", "name": "Outer", "items": ["Wall"]})).unwrap()["group"].as_u64().unwrap();
+    let outer = made_group(&h.app.run("browser.group", json!({"folder": "bodies", "name": "Outer", "items": ["Wall"]})).unwrap());
     let inner = h.app.run("browser.group", json!({"folder": "bodies", "name": "Inner", "parent": outer, "items": ["Floor"]})).unwrap()["group"]
         .as_u64()
         .unwrap();

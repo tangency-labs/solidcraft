@@ -648,6 +648,19 @@ impl Line {
             Extent1d::from_min_max(self.anal_domain.min() + h, self.anal_domain.max() + h);
     }
 
+    /// The same line at the speed `scale` on its STEP parameters (`SetLineScale`), its point
+    /// moved so that the middle of its analytic domain stays where it was. Not upstream: a
+    /// cone's generator whose speed was read off a short stretch of its form is set to the
+    /// semi-angle's speed (`implicit::AnalyticSupport::build`, #29944). A domain without a
+    /// finite middle only takes the speed.
+    pub(crate) fn set_line_scale_about_middle(&mut self, scale: f64) {
+        let middle = 0.5 * (self.anal_domain.min() + self.anal_domain.max());
+        if middle.is_finite() {
+            self.point += middle * self.vector * (self.scale - scale);
+        }
+        self.scale = scale;
+    }
+
     /// `TRUE` (`IsAnalytic`).
     #[must_use]
     pub const fn is_analytic(&self) -> bool {
@@ -797,11 +810,21 @@ impl Line {
     /// ones are zero.
     #[must_use]
     pub fn evaluate(&self, t: f64, num_derivs: usize) -> Vec<Vec3> {
-        // convert to STEP parameter
-        let step_param = self.convert_t_from_nurbs_to_step(t);
-
         // Set 2nd order and higher derivatives to zero
         let mut out = vec![Vec3::ZERO; num_derivs + 1];
+        self.evaluate_into(t, num_derivs, &mut out);
+        out
+    }
+
+    /// Not upstream: [`Line::evaluate`] written into `out` (the entries past `num_derivs`
+    /// or past its end are left as they are; those from 2 to `num_derivs` are set to zero),
+    /// without an allocation.
+    pub fn evaluate_into(&self, t: f64, num_derivs: usize, out: &mut [Vec3]) {
+        // convert to STEP parameter
+        let step_param = self.convert_t_from_nurbs_to_step(t);
+        for d in out.iter_mut().take(num_derivs.saturating_add(1)).skip(2) {
+            *d = Vec3::ZERO;
+        }
 
         // position
         if let Some(p) = out.first_mut() {
@@ -820,7 +843,6 @@ impl Line {
                 };
             }
         }
-        out
     }
 
     /// Position and derivatives `0..=num_derivs` at STEP parameter `t`

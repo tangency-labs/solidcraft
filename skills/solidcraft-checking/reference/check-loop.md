@@ -1,6 +1,6 @@
 # Build, check, fix: the checks and the commands that run them
 
-The loop is in `solidcraft-checking` (SKILL.md, "The check loop"). This file maps each kind of check to the command that answers it with a number, then works two designs through the loop. Every command here runs through `execute` or as a `batch` step; `describe_command {"id":...}` (or `find_commands` in the core listing) gives its full parameters.
+The loop is in `solidcraft-checking` (SKILL.md, "The check loop"). This file maps each kind of check to the command that answers it with a number, then works two designs through the loop. Every command here runs through `call_command` or as a `batch` step; `describe_command {"id":...}` (or `find_commands` in the core listing) gives its full parameters.
 
 ## Write the checks first
 
@@ -13,8 +13,8 @@ Before the first build call, write a table: what must be true, the command that 
 ## Which command answers which check
 
 **Size and shape**
-- `batch` with `report: true`, or `execute` with `delta: true`: which bodies each step added, removed or changed and which features newly fail. Compare with what you said the step would do; a cut that changed no body has missed.
-- `expect {bodies, bbox}` on `batch` or `execute`: the server checks the body count and bounding box after the call and answers `expectation.ok` with a `mismatch` list.
+- `batch` with `report: true`, or `call_command` with `delta: true`: which bodies each step added, removed or changed and which features newly fail. Compare with what you said the step would do; a cut that changed no body has missed.
+- `expect {bodies, bbox}` on `batch` (a one-step `batch` for a single command; `call_command` does not take it): the server checks the body count and bounding box after the call and answers `expectation.ok` with a `mismatch` list.
 - `measure {}` per body: bbox, face count, `closed`. `inspect.measure {"within":{...}}` measures only what lies in a box.
 - `body_topology {"body":...,"faces":"cylinders"}`: each round hole or boss with `radius`, `origin` and `axis`. `inspect.holes {"body":...}` lists every hole with `center`, `axis`, `diameter`, `depth`, `through` and its thread.
 - `inspect.parameter_sweep {"parameter":..., "from":..., "to":..., "steps":...}`: rebuilds a copy at each value and answers `ok`, `failed`, `sketches_flipped` and `joints_lost` per value. `inspect.parameter_variants` compares named sets of values.
@@ -27,10 +27,27 @@ Before the first build call, write a table: what must be true, the command that 
 - `motion.trace {"occurrence":..., "point":..., "joint":..., "from":..., "to":...}` and `motion.plot` give a point's path, speed and acceleration without changing the design.
 
 **Interference and clearance**
-- `inspect.interference {}`: overlapping bodies at the pose now, `count` and `interferences`. `inspect.clearance {"clearance":2}` lists `overlaps` and the pairs closer than 2 mm (`near`, nearest first).
+- `inspect.interference {}`: overlapping bodies at the pose now, `count` and `interferences`. `inspect.clearance {"clearance":2}` lists `overlaps` and the pairs closer than 2 mm (`near`, nearest first). A part that rubs or will not fit with real tolerances often overlaps nothing: run `inspect.clearance` with the smallest gap you accept, not only `inspect.interference`.
+- Each overlap has an `intent`: `unintended`, or `intended:` and why (a Combine takes both bodies, a screw in its own tapped hole, or a pair you declared). Declare the joins that are meant to be there once, with a reason: `inspect.interference {"exclude_pairs":[["Wire:1","Board:1","soldered to its pad"]]}`. Each side is a body or an occurrence; an occurrence covers every body under it. That call leaves the pair out; later checks in the same session list it as `intended: declared (soldered to its pad)`, so only the real clashes are `unintended`. Opening the design again forgets the declarations, so keep the list in your script. `skip_within: "occurrence"` leaves out pairs inside one part, such as the bodies of an imported connector.
+- To check one part against the rest, name it in `bodies` and the others in `against` (`inspect.interference {"bodies":[...], "against":"*"}`: against every other body). This is much faster on a big assembly than every pair. `"against": "*"` without `bodies` checks every pair, as leaving `against` out does. A list in `against` without `bodies` checks only the listed bodies against everything else, not the other bodies against each other.
 - `motion.interference {"study":..., "occurrences":[...], "against":[...], "exclude_pairs":[[a,b]]}`: plays a motion study on a copy and answers `clear: true` only when every sample was checked and nothing collides. `truncated: true` means it stopped early: give it more `budget_s` and run it again.
 - `inspect.sweep_clearance {"occurrence":..., "joint":..., "from":..., "to":..., "step":..., "against":[...], "clearance":...}`: per pair the `min_clearance`, where it is (`at`) and `first_contact`.
 - `joint.sweep` answers how far a joint can go before two parts touch (`stopped_at`, `stopped_by`, `min_gap_mm`).
+
+**Placing parts and checking how they go in**
+- Place a part by its faces, not by a rotation matrix you compose: `occurrence.align {"occurrence":..., "from_face":[x,y,z], "to_face":[x,y,z]}` turns and moves it so the picked planar face lies on the target face's plane. `coaxial: true` with two `{"at":[x,y,z],"snap":"circle_center"}` sides puts a pin or plug on a hole's axis and keeps its place along it.
+- Seat a part until it touches: `inspect.sweep_clearance {"occurrence":..., "direction":[x,y,z], "from":0, "to":20, "step":0.5, "contact_tolerance":0.01}` slides it on a copy and answers each pair's `first_contact`, the distance along `direction`. `direction` is in world coordinates, so move it there in world coordinates too: `occurrence.move {"occurrence":..., "space":"world", "translate":[...]}` (the default, `local`, is the parent's axes, which point another way in a turned parent). With a slider joint and a contact set (`contact.create`), `joint.drive` past the contact stops at it instead (`stopped_by_contact`).
+- An insertion or removal path (a plug into its socket, a battery sliding out): the same `inspect.sweep_clearance` call along the path, with `against` the parts it must miss and `clearance` the gap it needs. Read `overlap_intervals` and `unchecked_steps`: any run of positions means it does not go in, and the path is clear only when there is none and `unchecked_steps` is 0 (a position that could not be measured is not a clear one). It checks only the positions `step` apart, so choose a `step` smaller than the thinnest part in the way. `ignore_after_contact` leaves out the pair that is meant to meet at the end.
+- Tool access: `inspect.socket_reach {"edge":[x,y,z], "diameter":..., "length":...}` checks a cylinder of the tool's diameter out from a circular edge (a screw head, a hole's rim) and answers `clear` and what `blocked` it. A soldering iron at a round pad, or at a pin's rim, is the same check with the iron's diameter. It needs a circular edge: a rectangular pad has none, and the call refuses it.
+
+**Holes and free space on bought parts**
+- An imported STEP part is exact geometry: read it with commands, not by parsing the file. `inspect.holes {"body":...}` lists each hole with `center`, `axis`, `diameter` and `depth`; `inspect.hole_stacks {}` finds holes that line up through several parts, such as a board stack's mounting holes.
+- Insert a bought part with `file.insert_step {"path":...}`. It keeps a link to the STEP file by default, but a new design still saves a copy of the linked bodies. Save it once with `file.save {"linked_bodies": false}` to keep only the link (see "Kept in a repo" in SKILL.md, which lists when the bodies are kept all the same). `component.insert_design` is for SolidCraft designs and files an importer plugin reads; it does not read STEP files.
+- Free space: `view.pick {"rays":[{"origin":[x,y,z],"dir":[dx,dy,dz]}]}` answers where each ray first meets a body, with its `point`, `normal`, `face` and `depth` (the distance), on the exact faces and with no app needed. `all: true` lists every body the ray passes, nearest first. A few rays give a bay's floor height and wall positions without a mesh export. Rays meet only shown bodies (`bodies` narrows them to some of the shown ones): show a hidden part first for a ray to hit it.
+
+**Cables and wires**
+- Save a run as a route: `route.create {"anchors":[{"occurrence":..., "point":[x,y,z]}, ...], "od":...}`. Each anchor is kept on its part, so the route follows the part when it moves; `route.list` names any anchor whose part was deleted or replaced.
+- `route.check {"route":..., "joint":..., "from":..., "to":..., "radius":...}` walks a motion. `lengths_mm` is the straight line through the anchors at every pose, and `length.min_mm`, `max_mm` and `swing_mm` sum it up: the anchors' reach, not the cable along its bends. `routed_mm` is the cable's length along the path the route lays, bends included. It also answers each bend (`turns`) and with `cut_length` the spare length and the deepest `slack_loop`. With the cable's `lengths`, `shape` solves the curve the cable takes: `tightest` is its smallest bend radius, `poses_below_radius` counts the poses that bend it tighter than the `radius` you give, and with `od` it reports `self_contact`, a bend so tight the cable runs into itself. `against` checks the tube around the route for clearance to the parts you name.
 
 **Mass and stability**
 - `assembly.mass_properties {}`: mass, centre of mass and inertia per occurrence and per rigid group.
@@ -39,7 +56,7 @@ Before the first build call, write a table: what must be true, the command that 
 **Manufacturability**
 - `inspect.machinability {"bodies":[...], "machine":"3plus2", "min_internal_radius_mm":3, "tool_diameters_mm":[6,10]}`: `summary.errors`, `summary.machinable_in_setups`, and each `issues` entry with its `location`.
 - `inspect.thickness {"min":"2 mm"}`: `thinnest` (`body`, `thickness`, `point`) of all the bodies measured; `left_out` and `measuring` name bodies it has no number for yet.
-- `inspect.minimum_radius {"faces":[[x,y,z]]}`: `min_radius` and `at`; with no picks, every face of every body.
+- `inspect.minimum_radius {"faces":[[x,y,z]]}`: `min_radius` and `at`; with no picks, every face of every shown body; a pick finds only shown bodies.
 - `inspect.overhang.report {"angle":45}` for 3D printing; `body.print_faces` before an STL or 3MF export.
 - `inspect.draft {"pull":[0,0,1],"angle":1}` shades the view only and answers no numbers: use it to look, and check moulded faces' draft from the feature's own angle.
 

@@ -13,6 +13,8 @@ profile = ["solidcore-kernel/profile"]
 
 [dependencies]
 solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
+# The winding-number volume a fitted part is checked against (`mesh_reduce::volume`).
+solidcore-faceted = { version = "1.0.1", path = "../solidcore-faceted" }
 # The constrained triangulation that caps a fitted part's open ends.
 spade = { version = "2.15", default-features = false, features = ["std"] }
 
