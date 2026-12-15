@@ -3277,11 +3277,36 @@ fn a_sketch_point_selected_during_in_place_edit_stays_that_sketchs_point_after_f
     let measured_cmd = run(&mut s, "inspect.measure", json!({"items": [it]}));
     assert!(close3(&measured_cmd["items"][0]["position"], [30.0, 40.0, 0.0]), "inspect.measure must be the first sketch's corner5: {measured_cmd}");
 
-    // A point already naming another sketch stays qualified for that sketch across finish.
+    // Re-entering the sketch in place turns its qualified points back into bare ids so selection-driven
+    // sketch commands keep resolving them, while another sketch's point stays qualified.
     run(&mut s, "sketch.edit", json!({"sketch": first, "restore_marker": false}));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: "corner5".into() }]);
+
+    // A point already naming another sketch stays qualified for that sketch across re-entry and finish.
     run(&mut s, "select.set", json!({"items": [{"type": "sketch_point", "sketch": second, "id": "corner5"}]}));
     run(&mut s, "sketch.finish", json!({}));
     assert_eq!(s.selection, [Sel::SketchPoint { id: format!("{second}:corner5") }]);
+
+    // `sketch.finish_auto_constrain` qualifies bare points of the finished sketch as `sketch.finish` does.
+    run(&mut s, "sketch.edit", json!({"sketch": first, "restore_marker": false}));
+    run(&mut s, "select.set", json!({"items": [{"type": "sketch_point", "sketch": first, "id": "corner5"}]}));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: "corner5".into() }]);
+    run(&mut s, "sketch.finish_auto_constrain", json!({}));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: named.clone() }]);
+    let measured = s.measure_items(&s.selection);
+    assert!(close3(&measured["items"][0]["position"], [30.0, 40.0, 0.0]), "{measured}");
+
+    // Implicitly closing an open sketch via another view/edit transition (`finish_open_edits`)
+    // when another view is focused also keeps its bare points qualified instead of restoring raw ids.
+    run(&mut s, "sketch.edit", json!({"sketch": first, "restore_marker": false}));
+    run(&mut s, "select.set", json!({"items": [{"type": "sketch_point", "sketch": first, "id": "corner5"}]}));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: "corner5".into() }]);
+    let view = s.sketching_view.unwrap_or(1) + 99;
+    s.sketching_view = Some(view);
+    s.prepare_view_close(view).unwrap();
+    assert_eq!(s.selection, [Sel::SketchPoint { id: named }]);
+    let measured = s.measure_items(&s.selection);
+    assert!(close3(&measured["items"][0]["position"], [30.0, 40.0, 0.0]), "{measured}");
 }
 
 /// #18233: Select All takes every shown body; in an open sketch, every curve of the sketch
