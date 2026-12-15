@@ -17047,6 +17047,7 @@ fn an_extruded_rounded_square_with_a_chamfered_rim_keeps_mains_shell() {
 ///    of the planar chamfer lies beyond the drafted plane while its AABB corner `(18.5, y, 1.5)`
 ///    does not, plus a 4.0 deg control where the chamfer remains as a 7-face solid.
 #[test]
+#[allow(clippy::disallowed_methods, reason = "closed-form Draft test oracle")]
 fn issue_33411_draft_swallows_adjacent_bottom_chamfer() {
     use crate::sweep::{extrude, Curve, DraftCorner};
 
