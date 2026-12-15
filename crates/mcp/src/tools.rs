@@ -761,6 +761,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              so it is turned by default (`up: \"z\"` keeps its axes). `names` picks what the bodies are named after when the solids' own names say nothing useful. \
              An OpenUSD file (.usd/.usda/.usdc/.usdz) opens as meshes, turned to Z up when the stage says Y is up; `geometry: \"exact\"` brings its exact B-rep \
              where it has one (as SolidCraft's own OpenUSD exports carry) as B-rep bodies of an Import feature instead. \
+             When the desktop app reuses an open tab, the reply includes `already_open: true`, `reloaded: false` and `dirty` (unsaved changes). \
+             The counts describe the tab, which can differ from the file on disk even when clean. \
              A file of another kind opens with an installed importer plugin that claims its extension (the `<plugin>.<entry>` tools \
              titled \"Open .ext files with …\" list them). \
              A KiCad board takes the options `thickness`, `components`, `copper`, `silkscreen`, `color` and `representation`, the same as \
@@ -1177,6 +1179,10 @@ impl Backend for DocumentScopedBackend<'_> {
     #[cfg(not(target_arch = "wasm32"))]
     fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(crate::backend::ChangeEvent) + Send>) -> crate::backend::SubscribeOutcome {
         self.inner.subscribe_changes(on_event)
+    }
+
+    fn disconnect(&mut self) {
+        self.inner.disconnect();
     }
 }
 
@@ -2556,7 +2562,8 @@ fn script_file(a: &Map<String, Value>) -> Result<Option<Vec<Value>>, String> {
         return Err("give `commands` or `path`, not both".into());
     }
     let text = vfs::read_to_string(path, MAX_SCRIPT_BYTES).map_err(|e| format!("script file `{path}`: {e}"))?;
-    let script: Value = serde_json::from_str(&text).map_err(|e| format!("script file `{path}` is not JSON: {e}"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let script: Value = serde_json::from_str(text).map_err(|e| format!("script file `{path}` is not JSON: {e}"))?;
     let steps = match script {
         Value::Array(steps) => steps,
         Value::Object(mut o) => match o.remove("commands") {
@@ -2765,7 +2772,16 @@ fn finish_dry_run(
         }
         crate::batch_report::attach(b, before, &mut reply);
     }
-    match exec(b, "edit.restore_checkpoint", json!({"checkpoint": checkpoint_id})) {
+    // An app that ran the batch on a copy (`discarded`) left the design as it was: the checkpoint
+    // is dropped, not restored, so the design is not evaluated again.
+    let discarded = reply.as_object_mut().and_then(|o| o.remove("discarded")).and_then(|v| v.as_bool()) == Some(true);
+    let back = if discarded {
+        forget_checkpoint(b, Some(checkpoint_id));
+        Ok(Value::Null)
+    } else {
+        exec(b, "edit.restore_checkpoint", json!({"checkpoint": checkpoint_id}))
+    };
+    match back {
         Ok(_) => {
             if let Some(o) = reply.as_object_mut() {
                 o.insert("dry_run".into(), json!(true));
@@ -3084,6 +3100,16 @@ fn batch_run(
         o.insert("timings".into(), Value::Bool(true));
         o.insert("profile".into(), Value::Bool(profile));
     }
+    // A dry run that reads nothing of the simulated design afterwards (no `expect`, no `report`):
+    // an app that can runs it whole on a copy of the design and says so (`discarded`), leaving
+    // the design as it was. An app that does not know the field runs it as before.
+    if dry_run
+        && expect.is_none()
+        && !report
+        && let Some(o) = params.as_object_mut()
+    {
+        o.insert("discard".into(), Value::Bool(true));
+    }
     let fits_transport = params.to_string().len().saturating_add(64 * 1024) <= solidcraft_engine::MAX_LINE;
     let one_request = fits_transport && !step_deltas;
     // Oversized bridged dry runs go step by step: refuse unrecognized commands before taking a checkpoint.
@@ -3134,7 +3160,13 @@ fn batch_run(
                         failed.insert("error".into(), Value::String(error));
                     }
                 }
-                let (reply, is_err) = batch_reply(&r, steps.len(), rollback, verbose, &narrow);
+                let (mut reply, is_err) = batch_reply(&r, steps.len(), rollback, verbose, &narrow);
+                // Ran on a copy: the design never changed, so the dry run's checkpoint is only dropped.
+                if r.get("discarded").and_then(Value::as_bool) == Some(true)
+                    && let Some(o) = reply.as_object_mut()
+                {
+                    o.insert("discarded".into(), Value::Bool(true));
+                }
                 if let Some(reporter) = &ctx.progress
                     && reporter.count() == 0
                 {
@@ -3143,7 +3175,6 @@ fn batch_run(
                     let message = if is_err { format!("batch stopped at step {done}/{total}") } else { format!("completed {done}/{total} steps") };
                     reporter.report(done as f64, Some(total as f64), Some(&message));
                 }
-                let mut reply = reply;
                 if delta && let Some(o) = reply.as_object_mut() {
                     o.insert(
                         "delta_note".into(),

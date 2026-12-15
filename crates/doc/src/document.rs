@@ -129,6 +129,10 @@ pub enum PlaneRef {
         /// turning the base about the line where it is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         through_axis: bool,
+        /// No plane was picked. `base` is the authoring XY frame, not a fixed choice of
+        /// reference: use its XZ instead whenever the current axis is square to XY.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_base: bool,
     },
     /// A construction plane feature (by id).
     Construction {
@@ -459,6 +463,13 @@ fn default_cell_dot_grid() -> solidcraft_feature_cell_grid::data::DotGrid {
 
 fn default_cell_clip() -> solidcraft_feature_cell_grid::data::Clip {
     solidcraft_feature_cell_grid::data::Clip::Snap
+}
+
+/// The smallest slot length, bridge, row spacing and slot width of a living hinge, in mm.
+pub const LIVING_HINGE_MIN_SIZE: f64 = solidcraft_feature_cell_grid::living_hinge::MIN_SIZE;
+
+fn default_hinge_clip() -> solidcraft_feature_cell_grid::living_hinge::data::HingeClip {
+    solidcraft_feature_cell_grid::living_hinge::data::HingeClip::RunOut
 }
 
 /// A plate of a Tab and Slot feature: its body, and the point that picked it, when one did.
@@ -2764,6 +2775,49 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
     },
+    /// A living hinge (#17484): rows of staggered slots cut through a plate inside a sketch's
+    /// closed profiles (an outer loop is the area, a loop inside it a keep-out), so the plate can
+    /// bend there. The slots are planned by
+    /// `solidcraft_feature_cell_grid::route::plan_living_hinge` and cut in one
+    /// boolean.
+    LivingHinge {
+        /// Feature id of the sketch.
+        sketch: SketchId,
+        /// Which of the sketch's profiles hold the area and its keep-outs.
+        #[walk(profiles_of = sketch)]
+        profiles: ProfileSel,
+        /// A slot's length, tip to tip.
+        #[walk(length = "Slot length")]
+        slot_length: Expr,
+        /// The material between two slots in one row.
+        #[walk(length = "Bridge")]
+        bridge: Expr,
+        /// Centre line to centre line between rows.
+        #[walk(length = "Row spacing")]
+        row_spacing: Expr,
+        /// The cut's width (default 0.2 mm).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Slot width")]
+        slot_width: Option<Expr>,
+        /// The slots' direction, the bend axis (default 0).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(angle = "Angle")]
+        angle: Option<Expr>,
+        /// A slot of row 0 is centred here, projected onto the sketch plane (default: centred).
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_point_expr")]
+        #[walk(placement)]
+        anchor: Option<PointExpr>,
+        /// Slots the edges cross.
+        #[serde(default = "default_hinge_clip")]
+        clip: solidcraft_feature_cell_grid::living_hinge::data::HingeClip,
+        /// The least material between a slot's end and an edge (default 0).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Margin")]
+        margin: Option<Expr>,
+        /// The plate, as resolved when the feature was made.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        targets: Vec<BodyName>,
+    },
     /// Tab and Slot (#17422): tabs on the tab plates' edges where they meet the slot plates, and
     /// matching slots cut through the slot plates, planned by solidcore
     /// (`solidcore_ops::tab_slot`). Nothing measured from the model is stored: thicknesses,
@@ -3596,6 +3650,10 @@ pub enum FeatureKind {
         /// Points a patch on edges passes through.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         points: Vec<Position>,
+        /// The picks are where the source sheet, in another, moved component, is shown
+        /// from this feature's component. Features saved before pick it where it is modelled.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shown_pick: bool,
     },
     /// Surface bodies sewn along shared edges into the first one (a solid when they close).
     Stitch {
@@ -3679,6 +3737,10 @@ pub enum FeatureKind {
         outer: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         in_place: bool,
+        /// The picks are where the source sheet, in another, moved component, is shown
+        /// from this feature's component. Features saved before pick it where it is modelled.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shown_pick: bool,
     },
     /// A surface body turned about an axis from open curve chains and the boundaries of
     /// profiles: walls only, no caps; a full turn that closes them is a closed surface body
@@ -3824,6 +3886,10 @@ pub enum FeatureKind {
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// The picks are where the source sheet, in another, moved component, is shown
+        /// from this feature's component. Features saved before pick it where it is modelled.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shown_pick: bool,
     },
     /// The mid-surfaces of `body`'s thin walls: for each pair of faces that face each other
     /// across material (`faces`, two points a pair, in order: the pairs chosen when the feature
@@ -3892,6 +3958,10 @@ pub enum FeatureKind {
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// The picks are where the source sheet, in another, moved component, is shown
+        /// from this feature's component. Features saved before pick it where it is modelled.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shown_pick: bool,
     },
     /// A surface body's boundary edges through `edges` extended outward: by `distance`, or up
     /// to `up_to`; the surface continued (`mode` natural) or a run-off face along each edge
@@ -4012,6 +4082,27 @@ pub enum FeatureKind {
         keep_edges: bool,
         #[walk(length = "Tolerance")]
         tolerance: Expr,
+    },
+    /// The B-spline faces at `faces` of `body` rebuilt (`surface.rebuild`): each face's surface
+    /// refitted to the `degree` and number of `spans` asked for in u and v, and the result
+    /// refused unless the kernel certifies that every point of the new face lies within
+    /// `tolerance` of the old one. It takes untrimmed faces only (a face whose boundary is not its
+    /// surface's parameter box is refused, `trimmed`). The body's topology is kept: the same
+    /// faces, edges and vertices, in the same order, though the boundary geometry of a rebuilt
+    /// face can move within the bound. `continuity` says what the faces next to a rebuilt face
+    /// must keep with it across their shared edge: the tangent and curvature they had (`keep`), or
+    /// only position (`g0`). A free edge, a seam and an edge between two rebuilt faces move with
+    /// the faces; an edge to a face not rebuilt is held exactly where the new space holds it,
+    /// else followed where the kernel proves it on that face, else the feature is refused.
+    SurfaceRebuild {
+        body: BodyName,
+        faces: Vec<FacePick>,
+        degree: NetCounts,
+        spans: NetCounts,
+        #[walk(length = "Tolerance")]
+        tolerance: Expr,
+        #[serde(default, skip_serializing_if = "NetContinuity::is_keep")]
+        continuity: NetContinuity,
     },
     /// Morph a solid or sheet body (or selected `faces` of it) by mapping a base reference surface
     /// (`base`, optional `base_face` pick) onto a target reference surface (`control`, optional
@@ -4386,6 +4477,30 @@ impl FilletTurn {
             FilletTurn::Swept => solidcraft_kernel::FilletTurn::Auto,
             FilletTurn::Auto => solidcraft_kernel::FilletTurn::MitreFirst,
         }
+    }
+}
+
+/// A count in each direction of a surface's control net (a degree, a number of spans).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetCounts {
+    pub u: u32,
+    pub v: u32,
+}
+
+/// What a face next to a rebuilt one keeps with it across their shared edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetContinuity {
+    /// The continuity the edge had: tangent faces stay tangent, curvature-continuous ones stay so.
+    #[default]
+    Keep,
+    /// Position only: the faces still meet, at whatever angle the rebuild leaves.
+    G0,
+}
+
+impl NetContinuity {
+    pub fn is_keep(&self) -> bool {
+        *self == NetContinuity::Keep
     }
 }
 
@@ -5685,6 +5800,7 @@ impl FeatureKind {
             FeatureKind::SheetRecognize { .. } => "RecognizeSheetMetalFeature",
             FeatureKind::Coil { .. } => "CoilFeature",
             FeatureKind::CellGrid { .. } => "CellGridFeature",
+            FeatureKind::LivingHinge { .. } => "LivingHingeFeature",
             FeatureKind::TabSlot { .. } => "TabSlotFeature",
             FeatureKind::ShaftSpline { .. } => "ShaftSplineFeature",
             FeatureKind::Rib { web: false, .. } => "RibFeature",
@@ -5701,6 +5817,7 @@ impl FeatureKind {
             FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => "BoundaryFeature",
             FeatureKind::SurfaceMatch { .. } => "MatchFeature",
             FeatureKind::SurfaceFair { .. } => "FairFeature",
+            FeatureKind::SurfaceRebuild { .. } => "RebuildFeature",
             FeatureKind::SurfaceMorph { .. } => "MorphFeature",
             FeatureKind::Stitch { .. } => "StitchFeature",
             FeatureKind::Thicken { .. } => "ThickenFeature",
@@ -5777,6 +5894,7 @@ impl FeatureKind {
             FeatureKind::Align { .. } => "align",
             FeatureKind::Coil { .. } => "coil",
             FeatureKind::CellGrid { .. } => "cell_grid",
+            FeatureKind::LivingHinge { .. } => "living_hinge",
             FeatureKind::TabSlot { .. } => "tab_slot",
             FeatureKind::ShaftSpline { .. } => "shaft_spline",
             FeatureKind::SheetBase { .. } => "sheet_base",
@@ -5819,6 +5937,7 @@ impl FeatureKind {
             FeatureKind::SurfaceNetwork { .. } => "surface_network",
             FeatureKind::SurfaceMatch { .. } => "surface_match",
             FeatureKind::SurfaceFair { .. } => "surface_fair",
+            FeatureKind::SurfaceRebuild { .. } => "surface_rebuild",
             FeatureKind::SurfaceMorph { .. } => "surface_morph",
             FeatureKind::SurfaceTrim { .. } => "surface_trim",
             FeatureKind::SurfaceFillet { .. } => "surface_fillet",
@@ -5909,6 +6028,7 @@ impl FeatureKind {
             "RecognizeSheetMetalFeature" => "sheet_recognize",
             "CoilFeature" => "coil",
             "CellGridFeature" => "cell_grid",
+            "LivingHingeFeature" => "living_hinge",
             "TabSlotFeature" => "tab_slot",
             "ShaftSplineFeature" => "shaft_spline",
             "RibFeature" | "WebFeature" => "rib",
@@ -5924,6 +6044,7 @@ impl FeatureKind {
             "BoundaryFeature" => "surface_boundary",
             "MatchFeature" => "surface_match",
             "FairFeature" => "surface_fair",
+            "RebuildFeature" => "surface_rebuild",
             "MorphFeature" => "surface_morph",
             "StitchFeature" => "stitch",
             "ThickenFeature" => "thicken",
@@ -6033,6 +6154,7 @@ impl FeatureKind {
             FeatureKind::SheetRecognize { .. } => DefaultFeatureKind::RecognizeSheetMetal,
             FeatureKind::Coil { .. } => DefaultFeatureKind::Coil,
             FeatureKind::CellGrid { .. } => DefaultFeatureKind::CellGrid,
+            FeatureKind::LivingHinge { .. } => DefaultFeatureKind::LivingHinge,
             FeatureKind::TabSlot { .. } => DefaultFeatureKind::TabSlot,
             FeatureKind::ShaftSpline { .. } => DefaultFeatureKind::ShaftSpline,
             FeatureKind::Rib { web: false, .. } => DefaultFeatureKind::Rib,
@@ -6049,6 +6171,7 @@ impl FeatureKind {
             FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => DefaultFeatureKind::Boundary,
             FeatureKind::SurfaceMatch { .. } => DefaultFeatureKind::Match,
             FeatureKind::SurfaceFair { .. } => DefaultFeatureKind::Fair,
+            FeatureKind::SurfaceRebuild { .. } => DefaultFeatureKind::Rebuild,
             FeatureKind::SurfaceMorph { .. } => DefaultFeatureKind::Morph,
             FeatureKind::Stitch { .. } => DefaultFeatureKind::Stitch,
             FeatureKind::Thicken { .. } => DefaultFeatureKind::Thicken,
@@ -6188,6 +6311,7 @@ define_default_feature_kinds!(
     RecognizeSheetMetal => ("RecognizeSheetMetal", "feature_name.RecognizeSheetMetal", Some("cmd.sheet_recognize")),
     Coil => ("Coil", "feature_name.Coil", Some("ui.coil")),
     CellGrid => ("CellGrid", "feature_name.CellGrid", Some("cmd.solid_cell_grid")),
+    LivingHinge => ("LivingHinge", "feature_name.LivingHinge", Some("cmd.solid_living_hinge")),
     TabSlot => ("TabSlot", "feature_name.TabSlot", Some("cmd.solid_tab_slot")),
     ShaftSpline => ("Shaft Spline", "feature_name.Shaft Spline", Some("cmd.shaft_spline_insert")),
     Rib => ("Rib", "feature_name.Rib", Some("cmd.solid_rib")),
@@ -6204,6 +6328,7 @@ define_default_feature_kinds!(
     Boundary => ("Boundary", "feature_name.Boundary", None),
     Match => ("Match", "feature_name.Match", Some("cmd.surface_match")),
     Fair => ("Fair", "feature_name.Fair", Some("cmd.surface_fair")),
+    Rebuild => ("Rebuild", "feature_name.Rebuild", Some("cmd.surface_rebuild")),
     Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),
     Stitch => ("Stitch", "feature_name.Stitch", Some("cmd.surface_stitch")),
     Thicken => ("Thicken", "feature_name.Thicken", Some("cmd.surface_thicken")),
@@ -6619,6 +6744,12 @@ fn onto_axis(base: Plane, at: Vec3, dir: Vec3) -> Result<Plane> {
     Plane::new(origin.into(), x.into(), y.into()).ok_or_else(|| DocError::Invalid("degenerate plane".into()))
 }
 
+/// Plane at Angle at 0° without a picked base. Try XY on every rebuild. If the axis
+/// is square to XY, use XZ (x, −z) in the same frame, even inside a rotated component.
+pub fn angle_axis_plane(xy: Plane, origin: Vec3, dir: Vec3) -> Result<Plane> {
+    onto_axis(xy, origin, dir).or_else(|_| onto_axis(Plane { origin: xy.origin, x: xy.x, y: -xy.normal() }, origin, dir))
+}
+
 /// A standard part (fastener, pin, bearing) inserted as a component.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StandardPart {
@@ -6748,8 +6879,8 @@ pub struct DesignLink {
     /// `None`: a link saved before this was kept, whose images cannot be told from the ones the
     /// component got another way; Update Links then leaves every canvas as it is. `Some(empty)`:
     /// a link whose design had no images when it was inserted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub canvases: Option<Vec<(u64, u64)>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::canvas::read_numbered_canvas_pairs")]
+    pub canvases: Option<Vec<(ObjectId, ObjectId)>>,
     /// The linked design's own components, kept as components inside the linked one (a linked
     /// assembly is a subassembly here). `None`: the link keeps no structure and every body of
     /// the linked design is in the linked component itself, as in a link made before structure
@@ -6797,6 +6928,11 @@ pub struct LinkTree {
     /// The component here, by the linked design's component id.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub components: std::collections::BTreeMap<u64, u64>,
+    /// Components with a suppressed feature, by their ids in the linked design. Its timeline
+    /// stays there, but the bill of materials here still needs to recognize switched-off parts.
+    /// An empty set records that none were suppressed. Older links have no record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressing: Option<std::collections::BTreeSet<u64>>,
     /// The occurrence here, by the linked design's occurrence id.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub occurrences: std::collections::BTreeMap<u64, u64>,
@@ -6819,6 +6955,13 @@ pub struct LinkTree {
     /// link is flexible.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub nested: std::collections::BTreeSet<u64>,
+}
+
+impl LinkTree {
+    /// Update Links must read the source to learn which of these parts were switched off.
+    pub fn missing_suppressions(&self) -> bool {
+        !self.components.is_empty() && self.suppressing.is_none()
+    }
 }
 
 impl DesignLink {
@@ -7483,7 +7626,7 @@ impl Document {
             .iter()
             .filter_map(|g| g.id.number())
             .chain(self.timeline_groups.iter().filter_map(|g| g.id.number()))
-            .chain(self.canvases.iter().map(|c| c.id))
+            .chain(self.canvases.iter().filter_map(|c| c.id.number()))
             .chain(self.point_clouds.iter().map(|c| c.id))
             .chain(self.notes.iter().map(|n| n.id))
             .chain(self.annotations.ids())
@@ -9135,16 +9278,32 @@ impl Document {
         Ok(gone)
     }
 
-    /// Remove model parameters not referenced by any dimension, feature or other parameter.
+    /// Remove model parameters not referenced by any dimension, feature or other parameter,
+    /// and their places among the favourites.
     pub fn prune_model_params(&mut self) {
         let used = self.referenced_names();
+        let favorites = &mut self.favorites;
         self.params.retain(|p| {
             #[cfg(test)]
             if p.model {
                 crate::prune_params_tests::count_lookup();
             }
-            !p.model || used.contains(&p.name)
+            let keep = !p.model || used.contains(&p.name);
+            if !keep {
+                favorites.remove(&p.name);
+            }
+            keep
         });
+    }
+
+    /// Forget the comment and favourite of each of `inputs`, the feature inputs of deleted
+    /// features, that no longer names anything: a later feature may take the name.
+    pub fn forget_input_marks(&mut self, inputs: &[String]) {
+        let gone: Vec<&String> = inputs.iter().filter(|name| !self.name_taken(name)).collect();
+        for name in gone {
+            self.param_comments.remove(name);
+            self.favorites.remove(name);
+        }
     }
 
     pub(crate) fn referenced_names(&self) -> std::collections::HashSet<String> {
@@ -9429,7 +9588,7 @@ impl Document {
                 let b = self.resolve_plane_in(vals, base, depth + 1, component, st)?;
                 Ok(b.offset(length(distance)?))
             }
-            PlaneRef::AtAngle { base, axis_origin, axis_dir, angle, line, direction_only, pivot, through_axis } => {
+            PlaneRef::AtAngle { base, axis_origin, axis_dir, angle, line, direction_only, pivot, through_axis, auto_base } => {
                 let b = self.resolve_plane_in(vals, base, depth + 1, component, st)?;
                 let a = Self::eval_in(vals, angle, Kind::Angle)?;
                 let (axis_origin, axis_dir) = match line {
@@ -9468,7 +9627,11 @@ impl Document {
                     let d = axis_dir.normalized().ok_or_else(|| DocError::Invalid("rotation axis".into()))?;
                     (axis_origin, d)
                 };
-                let b = if *through_axis && !*direction_only { onto_axis(b, axis_origin, d)? } else { b };
+                let b = if *through_axis && !*direction_only {
+                    if *auto_base { angle_axis_plane(b, axis_origin, d)? } else { onto_axis(b, axis_origin, d)? }
+                } else {
+                    b
+                };
                 solidcraft_kernel::datum::plane_at_angle(&b, (axis_origin, d), a).map_err(DocError::from)
             }
             PlaneRef::Flipped { base, about_y } => Ok(self.resolve_plane_in(vals, base, depth + 1, component, st)?.flipped(*about_y)),
