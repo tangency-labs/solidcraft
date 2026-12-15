@@ -493,8 +493,8 @@ fn rib_tool(
     let mut pts = chain_points(ss, ids)?;
     // The curves as drawn, from where `pts` starts, before its ends are run on.
     let drawn = pts.first().copied().zip(pts.last().copied());
-    let meshes: Vec<_> = st.bodies.iter().map(|b| b.mesh()).collect();
-    let reach = meshes.iter().map(|m| m.bounds()).fold(0.0f64, |acc, bb| acc.max((bb.max - bb.min).len()));
+    let bounds = st.bodies.iter().map(|b| b.body.exact_bounds()).collect::<kernel::Result<Vec<_>>>()?;
+    let reach = bounds.iter().fold(0.0f64, |acc, bb| acc.max((bb.max - bb.min).len()));
     if extend {
         extend_rib_ends(st, ss, &mut pts, t, reach);
     }
@@ -503,34 +503,24 @@ fn rib_tool(
     let tol = 1e-7 * (1.0 + reach);
     let normal = ss.plane.normal();
     // Whether `q`, moved `off` along the sketch normal (across the wall's thickness), is in a body:
-    // the bodies' meshes' own answer, each ray testing only the triangles whose boxes it may meet,
-    // not every triangle of every body for every point (#28136).
-    let insides: Vec<_> = meshes.iter().map(|m| m.inside_index()).collect();
+    // classified against the bodies' exact B-reps, independently of display tessellation.
     let inside = |q: Vec2, off: f64| {
         let w = ss.plane.to_world(q) + normal * off;
-        insides.iter().any(|m| m.contains(w))
+        st.bodies.iter().any(|b| b.body.contains(w))
     };
     // Where the body begins and ends again from `q` along `d` (a unit direction in the plane),
     // up to `limit`: the ray's crossings of the bodies' surfaces, with the first beyond `limit`,
     // each span between two tested at its middle. Fixed steps passed over thin walls or landed
     // on their faces, so whether a rib found the floor of a long tray hung on its length (#16874).
     // `off` moves the ray along the sketch normal, to one of the wall's faces or between them.
-    let entry = |q: Vec2, d: Vec2, limit: f64, off: f64| -> Option<(f64, f64)> {
+    let entry = |q: Vec2, d: Vec2, limit: f64, off: f64| -> Result<Option<(f64, f64)>> {
         let (o, dir) = (ss.plane.to_world(q) + normal * off, ss.plane.dir_to_world(d));
         let mut cuts = Vec::new();
-        for m in &meshes {
-            let mut from = 0.0;
-            while cuts.len() < 4096 {
-                let Some((s, _)) = m.raycast(o + dir * from, dir) else { break };
-                from += s;
-                cuts.push(from);
-                if !(from <= limit) {
-                    break;
-                }
-                from += tol;
-            }
+        for m in &st.bodies {
+            let hits = m.body.face_hits_by_ray([o.x, o.y, o.z], [dir.x, dir.y, dir.z])?;
+            cuts.extend(hits.into_iter().map(|hit| hit.distance));
         }
-        ray_entry(cuts, tol, |s| inside(q + d * s, off)).filter(|(h, _)| *h <= limit)
+        Ok(ray_entry(cuts, tol, |s| inside(q + d * s, off)).filter(|(h, _)| *h <= limit))
     };
     let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
     let samples = ((len / (t.min(len) * 0.25).max(len / 400.0)).ceil() as usize).clamp(2, 400);
@@ -538,17 +528,17 @@ fn rib_tool(
     // Toward the material: the side of the curve whose points reach a body across the plane
     // (the nearer body when both sides do), unless flipped.
     let mut n = chord.perp();
-    let probe = |side: Vec2| {
+    let probe = |side: Vec2| -> Result<(usize, f64)> {
         let (mut reached, mut nearest) = (0usize, f64::INFINITY);
         for q in along.iter().step_by((along.len() / 24).max(1)) {
-            if let Some((h, _)) = entry(*q, side, reach * 2.0 + 1.0, 0.0) {
+            if let Some((h, _)) = entry(*q, side, reach * 2.0 + 1.0, 0.0)? {
                 reached += 1;
                 nearest = nearest.min(h);
             }
         }
-        (reached, nearest)
+        Ok((reached, nearest))
     };
-    let (ahead, behind) = (probe(n), probe(n * -1.0));
+    let (ahead, behind) = (probe(n)?, probe(n * -1.0)?);
     if behind.0 > ahead.0 || (behind.0 == ahead.0 && behind.1 < ahead.1) {
         n = n * -1.0;
     }
@@ -571,8 +561,15 @@ fn rib_tool(
     // beyond where the nearest leaves it again; where no flat end can do both (a thin curved wall),
     // it is found on the sketch plane as before.
     let across = |q: Vec2, n: Vec2| -> Result<f64> {
-        let centre = entry(q, n, limit, 0.0);
-        let hits: Vec<(f64, f64)> = [-0.5, -0.25, 0.25, 0.5].iter().filter_map(|k| entry(q, n, limit, k * t)).chain(centre).collect();
+        let centre = entry(q, n, limit, 0.0)?;
+        let hits: Vec<(f64, f64)> = [-0.5, -0.25, 0.25, 0.5]
+            .iter()
+            .map(|k| entry(q, n, limit, k * t))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .chain(centre)
+            .collect();
         let Some(nearest) = centre.or_else(|| hits.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0))) else {
             return depth.ok_or_else(|| DocError::Invalid("the rib curves do not face a body (give a depth)".into()));
         };
@@ -645,14 +642,13 @@ fn rib_tool(
     // the wall (#31260): from the end's edge, `tip` to `tip + n * h`, the points where a run on
     // in `dir` meets the body, so the outline follows the wall down to the floor. Only where the
     // end touches the body; none when the end edge is in the open.
-    let end_fill = |tip: Vec2, h: f64, dir: Vec2| -> Vec<Vec2> {
+    let end_fill = |tip: Vec2, h: f64, dir: Vec2| -> Result<Vec<Vec2>> {
         // A curve often ends exactly on the wall's top edge, where a ray can slip past, so ask a
-        // hair down the end's edge. The rays meet the body's mesh, whose chords stand a little off a
-        // curved wall: reach past that.
+        // hair down the end's edge. The rays meet the body's exact faces.
         let beside = tip + n * nudge.max(tol);
-        let touches = inside(beside, 0.0) || entry(beside - dir * nudge, dir, nudge + 0.25 * overlap, 0.0).is_some();
+        let touches = inside(beside, 0.0) || entry(beside - dir * nudge, dir, nudge + 0.25 * overlap, 0.0)?.is_some();
         if !touches || h <= tol {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         const PARTS: usize = 16;
         let mut out = Vec::new();
@@ -661,8 +657,15 @@ fn rib_tool(
             // As in `across`: a wall curving across the thickness stands further off at the rib's
             // faces than at its middle (#18261), so reach the furthest of them, and go on into it.
             // No body within the edge's own length twice adds no point.
-            let centre = entry(p, dir, 2.0 * h, 0.0);
-            let hits: Vec<(f64, f64)> = [-0.5, -0.25, 0.25, 0.5].iter().filter_map(|k| entry(p, dir, 2.0 * h, k * t)).chain(centre).collect();
+            let centre = entry(p, dir, 2.0 * h, 0.0)?;
+            let hits: Vec<(f64, f64)> = [-0.5, -0.25, 0.25, 0.5]
+                .iter()
+                .map(|k| entry(p, dir, 2.0 * h, k * t))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .chain(centre)
+                .collect();
             let Some(nearest) = centre.or_else(|| hits.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0))) else { continue };
             let far = hits.iter().map(|(d, _)| *d).fold(f64::NEG_INFINITY, f64::max);
             let leaves = hits.iter().map(|(_, o)| *o).fold(f64::INFINITY, f64::min);
@@ -673,12 +676,12 @@ fn rib_tool(
             let d = if far < leaves { far + overlap.min(0.5 * (leaves - far)) } else { nearest.0 + overlap.min(0.5 * (nearest.1 - nearest.0)) };
             out.push(p + dir * d);
         }
-        out
+        Ok(out)
     };
-    let ends = |wall: &[(Vec2, f64)]| -> (Vec<Vec2>, Vec<Vec2>) {
-        let (Some(&(q0, h0)), Some(&(q1, h1))) = (wall.first(), wall.last()) else { return (Vec::new(), Vec::new()) };
+    let ends = |wall: &[(Vec2, f64)]| -> Result<(Vec<Vec2>, Vec<Vec2>)> {
+        let (Some(&(q0, h0)), Some(&(q1, h1))) = (wall.first(), wall.last()) else { return Ok((Vec::new(), Vec::new())) };
         let (dir0, dir1) = cad_geom::vec_geom::end_directions(&along, chord);
-        (end_fill(q0, h0, dir0), end_fill(q1, h1, dir1))
+        Ok((end_fill(q0, h0, dir0)?, end_fill(q1, h1, dir1)?))
     };
     if symmetric {
         // Both sides, each to its own next face: one band about the curves, its ends square. A
@@ -708,7 +711,7 @@ fn rib_tool(
     let mut along: Vec<Vec2> = wall.iter().map(|(q, _)| *q).collect();
     along.dedup_by(|b, a| b.dist(*a) <= tol);
     let far: Vec<Vec2> = wall.iter().map(|(q, h)| *q + n * *h).collect();
-    let fills = ends(&wall);
+    let fills = ends(&wall)?;
     if whole_curves && let Some(exact) = exact_rib_outline(ss, ids, drawn, &pts, &wall, n, tol, &fills) {
         let (region, owners) = exact;
         // Spans of one free-form curve are one wall; lines and arcs join as Extrude's do.
@@ -915,37 +918,29 @@ fn rib_tool_normal(
     let samples = ((len / (t * 0.5).max(len / 400.0)).ceil() as usize).clamp(2, 400);
     let along: Vec<Vec3> = (0..=samples).map(|k| ss.plane.to_world(point_on_polyline(&pts, len * k as f64 / samples as f64))).collect();
     let normal = ss.plane.normal();
-    let meshes: Vec<_> = st.bodies.iter().map(|b| b.mesh()).collect();
-    let reach = meshes.iter().map(|m| m.bounds()).fold(0.0f64, |acc, bb| acc.max((bb.max - bb.min).len()));
+    let bounds = st.bodies.iter().map(|b| b.body.exact_bounds()).collect::<kernel::Result<Vec<_>>>()?;
+    let reach = bounds.iter().fold(0.0f64, |acc, bb| acc.max((bb.max - bb.min).len()));
     let tol = 1e-7 * (1.0 + reach);
-    let inside = |q: Vec3| meshes.iter().any(|m| m.contains(q));
+    let inside = |q: Vec3| st.bodies.iter().any(|b| b.body.contains(q));
     // Where the body begins from each point of the curves, along `sign` × the sketch normal:
     // the ray's crossings of the bodies' surfaces, each span between two tested at its middle,
     // so no thin wall is stepped over (#16874).
     let limit = reach * 2.0 + 1.0;
     let step = (limit / 400.0).max(1e-3);
-    let hits = |sign: f64| -> Vec<(Vec3, f64, f64)> {
+    let hits = |sign: f64| -> Result<Vec<(Vec3, f64, f64)>> {
         let dir = normal * sign;
         let mut out = Vec::new();
         for q in &along {
             let mut cuts = Vec::new();
-            for m in &meshes {
-                let mut from = 0.0;
-                while cuts.len() < 4096 {
-                    let Some((s, _)) = m.raycast(*q + dir * from, dir) else { break };
-                    from += s;
-                    cuts.push(from);
-                    if !(from <= limit) {
-                        break;
-                    }
-                    from += tol;
-                }
+            for m in &st.bodies {
+                let hits = m.body.face_hits_by_ray([q.x, q.y, q.z], [dir.x, dir.y, dir.z])?;
+                cuts.extend(hits.into_iter().map(|hit| hit.distance));
             }
             if let Some((h, out_d)) = ray_entry(cuts, tol, |s| inside(*q + dir * s)).filter(|(h, _)| *h <= limit) {
                 out.push((*q, h, out_d));
             }
         }
-        out
+        Ok(out)
     };
     // How far the wall runs along a side of the sketch plane: `depth`, or to the farthest entry
     // of `reached` and on into its material at most half way through it, so the wall does not
@@ -957,7 +952,7 @@ fn rib_tool_normal(
         }
     };
     let no_body = || DocError::Invalid("the rib curves do not face a body along the sketch normal (give a depth)".into());
-    let (front, back) = (hits(1.0), hits(-1.0));
+    let (front, back) = (hits(1.0)?, hits(-1.0)?);
     let (a, b, probes) = if symmetric {
         // Both sides of the sketch plane, each to its own next face; one that meets none gets
         // no wall unless a depth is given.
@@ -978,7 +973,7 @@ fn rib_tool_normal(
         let mut reached = if sign > 0.0 { front } else { back };
         if flip {
             sign = -sign;
-            reached = hits(sign);
+            reached = hits(sign)?;
         }
         let h = run(&reached).ok_or_else(no_body)?;
         let dir = normal * sign;
@@ -4321,6 +4316,47 @@ fn apply_emboss_pieces(body: Traced, pieces: Vec<Body>, depth: f64) -> Result<Tr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// At y = 3, the cylinder x-axis cross-section satisfies y² + (z + 10)² = 25,
+    /// so the first entry below z = 0 is exactly z = -6 and the exit is -14.
+    /// Thickness 2 gives overlap 1, hence the normal rib ends at -7. Mesh chords
+    /// at y = 3 generally meet above/below -6 depending on tessellation density.
+    #[test]
+    fn rib_normal_extent_uses_exact_cylinder_crossings() {
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        let a = sketch.add_point(Vec2::new(-0.5, 3.0), Some("a")).unwrap();
+        let b = sketch.add_point(Vec2::new(0.5, 3.0), Some("b")).unwrap();
+        sketch.add_curve(solidcraft_sketch::CurveKind::Line { a, b }, Some("line")).unwrap();
+        let report = solidcraft_sketch::solve(&mut sketch);
+        let ss = SolvedSketch {
+            feature: 1,
+            name: "Rib".into(),
+            plane: Plane::XY,
+            sketch,
+            report,
+            profiles: Vec::new(),
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+        };
+        let body = kernel::cylinder(Vec3::new(-2.0, 0.0, -10.0), Vec3::new(1.0, 0.0, 0.0), 5.0, 4.0).unwrap();
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Cylinder".into(), body, 2));
+        let rib = rib_tool_normal(&st, &ss, &["line".into()], 2.0, None, false, false, false).unwrap();
+        let bounds = rib.body.exact_bounds().unwrap();
+        assert!((bounds.min.z - (-7.0)).abs() < 1e-9, "{bounds:?}");
+        assert_eq!(bounds.max.z, 0.0);
+        // In-plane growth towards y = -10 probes z = ±4 at thickness 8.
+        // There y = -10 + sqrt(25 - 16) = -7. Four intervals along the unit
+        // curve give overlap 2 × (1/4) = 0.5, ending at y = -7.5.
+        // A faceted circular section changes that entry just as for normal growth.
+        st.bodies.clear();
+        let body = kernel::cylinder(Vec3::new(-2.0, -10.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 5.0, 4.0).unwrap();
+        st.bodies.push(ModelBody::new("Cylinder".into(), body, 2));
+        let rib = rib_tool(&st, &ss, &["line".into()], 8.0, None, false, false, false, false).unwrap();
+        let bounds = rib.body.exact_bounds().unwrap();
+        assert!((bounds.min.y - (-7.5)).abs() < 1e-9, "{bounds:?}");
+        assert_eq!(bounds.max.y, 3.0);
+    }
 
     /// A flipped base's sketch region mirrors in the sketch's x axis exactly: its arc stays an arc
     /// and bulges the mirrored way, and the outline keeps its sense.
