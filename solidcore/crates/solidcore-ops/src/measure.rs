@@ -4022,13 +4022,21 @@ pub(crate) mod tests {
         );
 
         // Both ends drop onto x = 0, and the farthest point is 8e-6 mm from it.
-        let near_vertex = Curve::Line {
-            start: [-8e-6, 0.0, 1.0],
-            end: [-3e-6, 0.0, 1.0],
-        };
+        let start = [-8e-6, 0.0, 1.0];
+        let end = [-3e-6, 0.0, 1.0];
+        let near_vertex = Curve::Line { start, end };
         assert_eq!(
             body.curve_on_edges(&order, &[edge], &near_vertex, [0.0, 1.0], tol),
             Ok(true)
+        );
+        // The same ends do not cover the quadratic, whose midpoint is 2e-5 mm off the line.
+        let bowed_away = Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: vec![start, [-5.5e-6, 4e-5, 1.0], end],
+        };
+        assert_eq!(
+            body.curve_on_edges(&order, &[edge], &bowed_away, [0.0, 1.0], tol),
+            Ok(false)
         );
     }
 
