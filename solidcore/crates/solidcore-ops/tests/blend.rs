@@ -7805,6 +7805,10 @@ fn a_chamfered_tray_floor_rounds_at_its_inside_corner_radius() {
         blend(&body, Blend::Chamfer, &rim, &[4.0], &[], Corners::Filled).unwrap();
 
         let mut picks = inside.map(|[x, y]| [x, y, radius]);
+        // Each corner's ball sits on the floor (z = radius) inside the wall's
+        // corner cylinder of the same radius, so its centre is on that axis.
+        let mut centres = [[20.0, 40.0], [-20.0, 40.0], [20.0, -40.0], [-20.0, -40.0]]
+            .map(|[x, y]| Vec3::new(x, y, 2.0 * radius));
         if turned {
             // Compose two 3-4-5 rotations, tipping the floor off every coordinate plane.
             let motion = solidcore::Transform {
@@ -7817,6 +7821,7 @@ fn a_chamfered_tray_floor_rounds_at_its_inside_corner_radius() {
             };
             body.transform(&motion.m).unwrap();
             picks = picks.map(|p| motion.transform_point(Vec3::from_array(p)).to_array());
+            centres = centres.map(|c| motion.transform_point(c));
         }
         let floor = picks.map(|p| edge_at(&body, p));
         assert_eq!(
@@ -7827,6 +7832,12 @@ fn a_chamfered_tray_floor_rounds_at_its_inside_corner_radius() {
             8
         );
         let before = volume(&body);
+        let old_faces = body
+            .kernel()
+            .face_list()
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
         let rounded = blend(&body, Blend::Round, &floor, &[radius], &[], Corners::Filled)
             .unwrap_or_else(|e| panic!("turned={turned}: {e:?}"));
         assert_eq!(rounded.dropped, vec![false; 8]);
@@ -7850,30 +7861,74 @@ fn a_chamfered_tray_floor_rounds_at_its_inside_corner_radius() {
         assert!((actual - added).abs() < 1e-4, "{actual} vs {added}");
 
         let seams = {
+            let (k, _) = kernel_copy(&body);
             let brep = body.kernel();
             let mut cylinders = 0;
-            let mut balls = 0;
+            let mut at_corner = Vec::new();
+            // The new rounds: four cylinders along the straight runs and, where
+            // each floor arc offsets to its corner axis, a circle spine of zero
+            // radius about that axis, a piece of the ball (class Circle, #2403).
+            // The shell's four corner cylinders also have radius 5 and are old.
             let rounds = brep
                 .face_list()
                 .iter()
                 .copied()
+                .filter(|id| !old_faces.contains(id))
                 .filter(|&id| {
                     let surface = face::surface(&brep, id).unwrap().unwrap();
                     let Some(BlendRef::Exact { round, .. }) = surface.procedural_blend() else {
                         return false;
                     };
-                    if round.radius().to_bits() != radius.to_bits() {
+                    if !matches!(round.class, ExactClass::Line | ExactClass::Circle) {
                         return false;
                     }
+                    assert!(
+                        (round.radius() - radius).abs() <= 1e-12 * radius,
+                        "turned={turned} {id:?}: radius {}",
+                        round.radius()
+                    );
                     match round.class {
                         ExactClass::Line => cylinders += 1,
-                        ExactClass::Point => balls += 1,
-                        _ => return false,
+                        ExactClass::Circle => {
+                            // A 5 x 5 grid over the face's domain lies on one
+                            // corner's ball.
+                            let d = face::uv_domain(&brep, id).unwrap();
+                            let grid = (0..5).flat_map(|a| {
+                                (0..5).map(move |e| {
+                                    Point2::new(
+                                        d.u_min() + (d.u_max() - d.u_min()) * f64::from(a) / 4.0,
+                                        d.v_min() + (d.v_max() - d.v_min()) * f64::from(e) / 4.0,
+                                    )
+                                })
+                            });
+                            let points = grid
+                                .map(|uv| surface.evaluate_point(&k, uv).unwrap())
+                                .collect::<Vec<_>>();
+                            let corner = centres
+                                .iter()
+                                .position(|&c| (points[12].distance(c) - radius).abs() <= 1e-9)
+                                .unwrap_or_else(|| panic!("turned={turned} {id:?} off every ball"));
+                            for p in &points {
+                                let off = (p.distance(centres[corner]) - radius).abs();
+                                assert!(
+                                    off <= 1e-9,
+                                    "turned={turned} {id:?}: {off:e} off its ball"
+                                );
+                            }
+                            at_corner.push(corner);
+                        }
+                        _ => {}
                     }
                     true
                 })
                 .collect::<Vec<_>>();
-            assert_eq!([cylinders, balls], [4, 4]);
+            at_corner.sort_unstable();
+            assert_eq!(cylinders, 4, "turned={turned}");
+            assert_eq!(
+                at_corner,
+                [0, 1, 2, 3],
+                "turned={turned}: one ball per corner"
+            );
             order
                 .edges
                 .iter()
