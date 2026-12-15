@@ -1693,7 +1693,7 @@ fn midpoint_trim_drops_the_relation_and_uses_its_point_as_a_boundary() {
     sk.wires.iter_mut().find(|w| w.id == held).unwrap().ink_diameter = Some(1.0);
     let p = sk.point_operand(&held).unwrap();
     sk.add_wire_constraint(WireConstraintKind::Midpoint { p, line: l.clone() }).unwrap();
-    let frame = crate::WireFrame::identity(sk.frame.0);
+    let frame = crate::WireFrame::identity(cad_values::Plane::XY);
     sk.trim_drawn_wire(&l, &frame, crate::WirePick::World(v(9.0, 0.0, 0.0))).unwrap();
     // Removing the right half leaves [0,5], while the held point stays at the old midpoint 5.
     assert!(close(at(&sk, &format!("{l}.start")), v(0.0, 0.0, 0.0)));
@@ -1713,7 +1713,7 @@ fn midpoint_extend_releases_the_moved_line_or_arc_end() {
         };
         let target = line(&mut sk, v(10.0, -2.0, 0.0), v(10.0, 2.0, 0.0));
         sk.add_wire_constraint(WireConstraintKind::Midpoint { p: sk.wire_point(&format!("{w}.end")).unwrap(), line: target }).unwrap();
-        let frame = crate::WireFrame::identity(sk.frame.0);
+        let frame = crate::WireFrame::identity(cad_values::Plane::XY);
         sk.extend_drawn_wire(&w, &frame, crate::WirePick::World(v(10.0, 0.0, 0.0))).unwrap();
         assert!(sk.wire_constraints.is_empty());
         assert!(!close(at(&sk, &format!("{w}.end")), v(10.0, 0.0, 0.0)));
