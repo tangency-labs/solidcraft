@@ -11560,6 +11560,96 @@ fn a_bored_balls_rim_takes_a_two_distance_round_to_its_closed_form() {
     assert!(rod.check(CheckLevel::All).unwrap().is_valid());
 }
 
+/// The volume and area of the bored ball of [`bored_ball_rim_chamfer`] with its upper rim rounded
+/// by the tangent conic of two distances, `on_ball` on the ball and `down_bore` down the bore,
+/// each the straight line from the edge to its foot. In (rho, z) the feet are as there, Q on the
+/// ball and `P = (2, sqrt 21 - down_bore)` on the bore. The section between them is the
+/// fillet's tangent conic (`tangent_conic` in solidcore-blend's fillet solver): the rational
+/// quadratic from Q to P whose middle control point C is where the faces' tangent lines at the
+/// feet cross, weighted by `sqrt((1 + n_Q . n_P) / 2)`, the cosine of half the angle between
+/// the faces' inward normals there (`-Q / 5` on the ball, `(1, 0)` on the bore). Volume and
+/// area are Pappus on the section: the ball's arc and the bore exactly, as in
+/// [`bored_ball_rim_chamfer`], the conic by Gauss-Legendre in its parameter.
+fn bored_ball_rim_conic(on_ball: f64, down_bore: f64) -> (f64, f64) {
+    let root21 = 21f64.sqrt();
+    let rim = det::atan2(root21, 2.0);
+    let t = rim - 2.0 * det::asin(on_ball / 10.0);
+    let (sin_t, cos_t) = det::sin_cos(t);
+    let q = [5.0 * cos_t, 5.0 * sin_t];
+    let p = [2.0, root21 - down_bore];
+    let n_q = [-cos_t, -sin_t];
+    let weight = (0.5 * (1.0 + n_q[0])).sqrt();
+    // the tangent line at Q, (X - Q) . n_Q = 0, where it meets the bore's line rho = 2
+    let c = [2.0, q[1] - (2.0 - q[0]) * n_q[0] / n_q[1]];
+    let point = |u: f64| {
+        let (a, b, d) = ((1.0 - u) * (1.0 - u), 2.0 * u * (1.0 - u) * weight, u * u);
+        let den = a + b + d;
+        let x = [0, 1].map(|i| (a * q[i] + b * c[i] + d * p[i]) / den);
+        let dn = [0, 1].map(|i| {
+            -2.0 * (1.0 - u) * q[i] + 2.0 * (1.0 - 2.0 * u) * weight * c[i] + 2.0 * u * p[i]
+        });
+        let dd = -2.0 * (1.0 - u) + 2.0 * (1.0 - 2.0 * u) * weight + 2.0 * u;
+        (x, [0, 1].map(|i| (dn[i] - x[i] * dd) / den))
+    };
+    let conic_moment = gauss(
+        &|u: f64| {
+            let (x, dx) = point(u);
+            x[0] * x[0] * dx[1]
+        },
+        0.0,
+        1.0,
+        20,
+        16,
+    );
+    let conic_area = gauss(
+        &|u: f64| {
+            let (x, dx) = point(u);
+            x[0] * (dx[0] * dx[0] + dx[1] * dx[1]).sqrt()
+        },
+        0.0,
+        1.0,
+        20,
+        16,
+    );
+    let arc = |t: f64| 125.0 * (det::sin(t) - det::powi(det::sin(t), 3) / 3.0);
+    let bore = (-root21 - p[1]) * 4.0;
+    let volume = PI * (arc(t) - arc(-rim) + conic_moment + bore).abs();
+    let area = 10.0 * PI * (q[1] + root21) + 2.0 * PI * conic_area + 4.0 * PI * (p[1] + root21);
+    (volume, area)
+}
+
+/// A two-distance (conic) round of a bored ball's rim keeps its feet at the distances asked,
+/// as its chamfer does ([`a_bored_balls_rim_chamfer_is_the_size_asked_where_its_offsets_change_sign`]):
+/// the conic's sizes go through the same section, where 1 on the ball and 2 down the bore
+/// put the offsets' meeting point 0.188 inside the bore. Those sizes were measured on the
+/// straight section before, which put the feet 2.22 down the bore and a chord of 1.69 round
+/// the ball. Each builds one valid solid of the closed form ([`bored_ball_rim_conic`]).
+#[test]
+fn a_bored_balls_rim_conic_round_keeps_the_distances_asked() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+
+    all_fixes();
+    let root21 = 21f64.sqrt();
+    for (on_ball, down_bore) in [(1.0, 2.0), (2.0, 1.0), (1.0, 3.0), (1.0, 1.0)] {
+        let case = format!("{on_ball} on the ball, {down_bore} down the bore");
+        let ball = make_sphere([0.0; 3], 5.0).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();
+        let body = boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let rim = edge_at(&body, [0.0, 2.0, root21]);
+        // the first distance along the face facing up most at the rim: the ball
+        fillet_two_distances(&body, &[rim], [on_ball, down_bore], false)
+            .unwrap_or_else(|e| panic!("{case}: the round does not build: {e:?}"));
+        assert!(body.is_manifold_solid().unwrap(), "{case}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        let (volume, area) = bored_ball_rim_conic(on_ball, down_bore);
+        let (v, a) = (body.volume(1e-12).unwrap(), body.area(1e-12).unwrap());
+        assert!(rel(v, volume) <= 1e-8, "{case}: volume {v}, not {volume}");
+        assert!(rel(a, area) <= 1e-8, "{case}: area {a}, not {area}");
+    }
+}
+
 /// #32168 on balls of other sizes, as pockets and standing on the plate (the same section the
 /// other way up), their centre on the plate's face: a chamfer of the rim is refused at every
 /// size past the ball's radius `r`, where its line touches the ball at its foot there. Past it
