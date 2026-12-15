@@ -37302,7 +37302,9 @@ mod named_face_lookup_tests {
     fn face_plane_uses_exact_circular_cap_distance() {
         let mut st = ModelState::default();
         let pin = kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
-        let above = kernel::box_solid(Vec3::new(2.0, 3.0, 10.0), Vec3::new(4.0, 5.0, 10.000001)).unwrap();
+        // Keep the competing top at 10 + 1e-6 mm, but give the box a
+        // 1 + 1e-6 mm height: a 1e-6 mm solid is below the kernel minimum.
+        let above = kernel::box_solid(Vec3::new(2.0, 3.0, 9.0), Vec3::new(4.0, 5.0, 10.000001)).unwrap();
         st.bodies.push(ModelBody::new("Pin".into(), pin, 1));
         st.bodies.push(ModelBody::new("Above".into(), above, 2));
         // 3² + 4² = 5²: the saved point is exactly on the circular cap at z=10.
