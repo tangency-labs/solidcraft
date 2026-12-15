@@ -303,6 +303,14 @@ pub(super) fn geo(s: &Session, v: Option<&Value>, cmd: &str, what: &str) -> Resu
     geo_in(s, v, cmd, what, &s.model.state())
 }
 
+/// [`geo`], its picked faces, edges and vertices named on the model body `body` alone: a body of
+/// another placement with a face at the same point in its own frame is not named instead.
+pub(super) fn geo_on_body(s: &Session, v: Option<&Value>, cmd: &str, what: &str, body: &str) -> Result<GeoRef> {
+    let mut st = (*s.model.state()).clone();
+    st.bodies.retain(|b| b.name == body);
+    geo_in(s, v, cmd, what, &st)
+}
+
 /// [`geo`], with its picked faces and edges named in `st`: the state the reference is found in.
 fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft_doc::ModelState) -> Result<GeoRef> {
     let v = v.ok_or_else(|| bad(cmd, format!("`{what}` is required: {REF}")))?;

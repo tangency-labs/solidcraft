@@ -23,22 +23,7 @@ use crate::{KernelError, Result};
 /// Most iso curves each way [`iso_grid`] draws across one face.
 pub const MAX_ISO_COUNT: usize = 100;
 
-/// One piece of an isoparametric curve of a face, inside the face.
-#[derive(Clone, Debug, PartialEq)]
-pub struct IsoLine {
-    /// The curve runs along the surface's first parameter (u runs, v is held), or its second.
-    pub along_u: bool,
-    /// The parameter held: v when `along_u`, else u.
-    pub fixed: f64,
-    /// The exact record curve on `interval` of its own parameter.
-    pub curve: brep::Curve,
-    pub interval: [f64; 2],
-    /// The surface parameter that runs along the curve (u when `along_u`, else v), from the
-    /// start of `interval` to its end.
-    pub span: [f64; 2],
-    /// Its points from the start of `interval` to its end, at the chord tolerance asked for.
-    pub points: Vec<Vec3>,
-}
+pub use solidcraft_kernel_api::op_values::IsoLine;
 
 /// A face's surface and its loops in (u, v), read once for any number of iso lines.
 pub(crate) struct FaceTrims<'a> {
@@ -156,7 +141,7 @@ impl<'a> FaceTrims<'a> {
     }
 
     /// The face's own extent in (u, v), including the trims' interior turns.
-    fn extent(&self) -> [[f64; 2]; 2] {
+    pub(crate) fn extent(&self) -> [[f64; 2]; 2] {
         let mut bounds = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
         for span in &self.spans {
             for q in [span.start.1, span.end.1] {
@@ -237,7 +222,7 @@ impl<'a> FaceTrims<'a> {
     }
 
     /// The ranges of the running parameter where the iso line at `fixed` is inside the face.
-    fn ranges(&self, along_u: bool, fixed: f64) -> Result<Vec<(f64, f64)>> {
+    pub(crate) fn ranges(&self, along_u: bool, fixed: f64) -> Result<Vec<(f64, f64)>> {
         let held = usize::from(along_u);
         let [lo, hi] = self.domain[1 - held];
         let along = 1 - held;
