@@ -310,6 +310,34 @@ fn a_small_overlap_with_a_large_envelope_is_found() {
     assert!((f(&env["interferences"][0]["volume_mm3"]) - 32.0).abs() < 1e-6, "{env}");
 }
 
+/// #31930: a 30 m rod cuts 0.01 mm into the top of a 60 m plate. The small
+/// circular segment along the rod shares about 4,000 mm³ with the plate,
+/// below the plate's volume threshold of about 440,000 mm³.
+#[test]
+fn the_rod_sunk_into_a_large_plate_is_counted_below_threshold() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.box",
+        json!({
+            "length": 60000, "width": 40000, "height": 25000, "corner": [0, 0, 0],
+            "operation": "new", "name": "A", "body_name": "A"
+        }),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({
+            "radius": 5000, "height": 30000, "base": [15000, 20000, 29999.99], "axis": [1, 0, 0],
+            "operation": "new", "name": "B", "body_name": "B"
+        }),
+    );
+    let result = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(result["count"], 0, "{result}");
+    assert_eq!(result["unchecked"], json!([]), "{result}");
+    assert_eq!(result["pairs_below_threshold"], 1, "{result}");
+}
+
 /// #31930: for a 2000 mm cube the volume threshold is 1e-9 × (2000√3)³ ≈ 41.6 mm³.
 /// A shared corner of side 0.5 mm (0.125 mm³) falls below it, one of side 5 mm (125 mm³)
 /// counts as interference, and touching or separated cubes share no volume at all.
