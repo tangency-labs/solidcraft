@@ -1237,6 +1237,8 @@ fn feature_row_body(
         name: &display_name,
         icon_accent: crate::workspace::feature_icon_accent(ty, icon),
         selected,
+        editing: crate::timeline::editing_feature(app) == Some(id),
+        recent: crate::timeline::last_edited(app, id),
         hovered: response.hovered() || rows.from_view.contains(&Some(id)) || rows.linked_hover == Some(id),
         dim: rolled,
         suppressed: *suppressed,

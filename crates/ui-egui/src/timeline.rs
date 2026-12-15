@@ -1072,6 +1072,23 @@ const OPEN_REBUILD_IDLE: f32 = 1.5;
 /// rebuilds it beside the window ([`solidcraft_engine::Session::settle_recheck`]): started once
 /// the window has been idle a moment (no input, no file being read or saved, no feature editor
 /// open), so it never competes with what the user does first, and taken on an idle frame too.
+/// The feature open for editing: in its window (Edit Feature), or the sketch being drawn on.
+pub(crate) fn editing_feature(app: &SolveApp) -> Option<u64> {
+    app.dialog.as_ref().and_then(|d| d.editing.map(|(id, _)| id)).or(app.session.active_sketch)
+}
+
+/// Keeps the feature last open for editing, so the History marks it after its window closes.
+pub(crate) fn tick_last_edited(app: &mut SolveApp) {
+    if let Some(id) = editing_feature(app) {
+        app.tree.last_edited = Some(id);
+    }
+}
+
+/// Whether `id` was the last feature open for editing and nothing is open now.
+pub(crate) fn last_edited(app: &SolveApp, id: u64) -> bool {
+    app.tree.last_edited == Some(id) && editing_feature(app).is_none()
+}
+
 /// The running rebuild asks for no frames: it wakes the window once when it ends, and a body that
 /// came out differently is said on the status line with the feature that made it.
 pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
@@ -1831,6 +1848,8 @@ impl history_bar::Contents for BarSteps<'_> {
                 icon_accent: self.rows.accents.get(at).copied().flatten(),
                 state: history_bar::StepState {
                     selected: picked.contains(id),
+                    editing: editing_feature(app) == Some(*id),
+                    recent: last_edited(app, *id),
                     highlighted: strip.from_view.contains(&Some(*id)),
                     rolled_back: rolled,
                     suppressed: *suppressed,
@@ -4493,6 +4512,23 @@ mod tests {
                     if marker.contains(c.center) && c.fill == t.timeline && c.stroke == egui::Stroke::new(t.space_2, accent.color))));
             }
         }
+    }
+
+    /// The History marks the feature open in its window, and after its window closes it keeps
+    /// marking the one that was last open.
+    #[test]
+    fn the_feature_open_for_editing_is_marked_and_the_last_one_edited_stays_marked() {
+        let mut h = two_boxes(false);
+        let (first, second) = (h.app.session.doc.features[0].clone(), h.app.session.doc.features[1].id);
+        assert!(super::editing_feature(&h.app).is_none() && !super::last_edited(&h.app, first.id));
+        h.call("ui.editFeature", json!({"feature": first.name}));
+        h.settle();
+        assert_eq!(super::editing_feature(&h.app), Some(first.id), "open in its window");
+        assert!(!super::last_edited(&h.app, first.id), "an open one is drawn as open, not as the last");
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        h.settle();
+        assert!(super::editing_feature(&h.app).is_none(), "closed");
+        assert!(super::last_edited(&h.app, first.id) && !super::last_edited(&h.app, second), "the first stays marked");
     }
 
     /// Boxes named `names`, in that order, nothing selected.
