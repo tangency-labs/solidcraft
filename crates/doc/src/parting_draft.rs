@@ -435,10 +435,10 @@ fn refusal_error(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], angle
             let name = names.get(k).cloned().unwrap_or_else(|| format!("face {k}"));
             let made = made_by(doc, mb, &name);
             let mut kind = crate::refused_faces::kind_of(mb_facts.get(k), &name);
-            // An inside round drawn as an arc in a profile that makes or joins the body is a
-            // round, not a hole: a hole there is a whole circle of its sketch.
+            // An inside round drawn as an arc in a profile is a round, not a hole: a hole is a
+            // whole circle there, or a cut's, a hole's or a tube's bore.
             if kind == crate::RefusedKind::HoleWall
-                && made.as_ref().and_then(|(at, ..)| doc.features.get(*at)).is_some_and(|f| shapes_the_body(f) && !side_of_a_circle(doc, f, &name))
+                && made.as_ref().and_then(|(at, ..)| doc.features.get(*at)).is_some_and(|f| side_of_an_arc(doc, f, &name))
             {
                 kind = crate::RefusedKind::Round;
             }
@@ -477,17 +477,20 @@ fn refusal_error(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], angle
     DocError::RefusedFaces { message, faces: Box::new(faces), code: None }
 }
 
-/// Whether the face named `name` is a side of feature `f`'s profile (`F<n>:side:<curve>`, an
-/// extrude's or a revolve's) drawn by a whole circle of its sketch: a hole drawn in the profile,
-/// where an arc draws an inside round.
-fn side_of_a_circle(doc: &Document, f: &Feature, name: &str) -> bool {
+/// Whether the face named `name` is a side of feature `f`'s profile drawn by an arc of its sketch
+/// (`F<n>:side:<arc>`, an extrude's or a revolve's): an inside round drawn in the profile, where a
+/// hole would be a whole circle or another feature's cut. Its name is compared whole with each
+/// arc's side name (pieces and a copy's suffix set aside), so any curve id reads right.
+fn side_of_an_arc(doc: &Document, f: &Feature, name: &str) -> bool {
     let sketch = match &f.kind {
         crate::FeatureKind::Extrude { sketch, .. } | crate::FeatureKind::Revolve { sketch, .. } => *sketch,
         _ => return false,
     };
-    let Some((_, rest)) = name.split_once(":side:") else { return false };
-    let curve = rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or_default();
-    doc.sketch(sketch.0).is_ok_and(|s| s.curves.iter().any(|c| c.id == curve && matches!(c.kind, solidcraft_sketch::CurveKind::Circle { .. })))
+    let stem = crate::naming::strip_piece(name);
+    let stem = stem.split_once("@F").map_or(stem, |(s, _)| s);
+    doc.sketch(sketch.0).is_ok_and(|s| {
+        s.curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Arc { .. }) && stem == format!("F{}:side:{}", f.id, c.id))
+    })
 }
 
 /// Whether Parting Draft's refusal of `faces` is one a certified run gives again: every face is

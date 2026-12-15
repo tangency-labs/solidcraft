@@ -6622,12 +6622,13 @@ fn refused_rounds_advice(group: &solidcraft_engine::doc::RefusedGroup) -> String
         said.push(tr!("refused_faces.too_little_advice_square", features = &refused_feature_list(&group.draw_square)).to_string());
     }
     match &group.cannot_follow {
-        _ if said.is_empty() => said.push(solidcraft_ui_text::tr_by_id("refused_faces.too_little_advice").to_string()),
-        Some(from) if from.is_empty() => said.push(solidcraft_ui_text::tr_by_id("refused_faces.too_little_advice_others").to_string()),
+        _ if said.is_empty() => said.push(tr!("refused_faces.too_little_advice").to_string()),
+        Some(from) if from.is_empty() => said.push(tr!("refused_faces.too_little_advice_others").to_string()),
         Some(from) => said.push(tr!("refused_faces.too_little_advice_full_some", features = &refused_feature_list(from)).to_string()),
         None => {}
     }
-    said.join(solidcraft_ui_text::tr_by_id("refused_faces.sentence_separator"))
+    let between = tr!("refused_faces.sentence_separator").to_string();
+    said.join(&between)
 }
 
 /// `names` as one phrase: "HoleA", "HoleA and HoleB", "HoleA, HoleB and Slot".

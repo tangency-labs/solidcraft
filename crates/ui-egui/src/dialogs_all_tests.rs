@@ -6562,6 +6562,11 @@ fn parting_draft_s_advice_names_the_features_to_move_it_before() {
         advice(rounds(&[], &["Base"], Some(&[]))),
         "Draw these corners square in Base, then round them after the draft. The others can't follow the drafted walls yet."
     );
+    assert_eq!(
+        advice(rounds(&["Fillet1"], &["Base"], Some(&["Housing"]))),
+        "Move Parting Draft before Fillet1 in the History, so the rounds come after it. Draw these corners square in Base, then round them after \
+         the draft. Those from Housing can't follow the drafted walls yet."
+    );
     let mut unproved = plain(RefusedWhy::Unproved);
     assert_eq!(advice(unproved.clone()), "Draft these faces by hand.");
     unproved.move_before = names(&["Fillet1"]);
