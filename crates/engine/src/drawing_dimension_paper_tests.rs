@@ -555,7 +555,7 @@ fn an_ordinate_leader_on_a_turned_view_starts_past_its_outline() {
         kind: ObjectKind::View,
         items: vec![stroke((0..4).map(side).collect(), None), stroke(vec![Seg2::Line { a: turned([-5.0, 21.5]), b: turned([65.0, 21.5]) }], hidden)],
     };
-    let shape = ViewShape { boundary: Some(corners.into_iter().collect()), lines: Some(&outline), neighbours: &[] };
+    let shape = ViewShape { boundary: Some(corners.into_iter().collect()), lines: Some(&outline), neighbours: &[], centre_strokes: &[] };
     let fonts = PaperFonts::new("", "en", true);
     let leaders = |shape| {
         let d = dimension(kind.clone(), 10.0, TextPlace::Centred);
@@ -601,7 +601,7 @@ fn an_ordinate_set_on_a_view_turned_45_degrees_stands_10_past_its_outline() {
             pattern: None,
         }],
     };
-    let shape = ViewShape { boundary: Some(corners.into_iter().collect()), lines: Some(&outline), neighbours: &[] };
+    let shape = ViewShape { boundary: Some(corners.into_iter().collect()), lines: Some(&outline), neighbours: &[], centre_strokes: &[] };
     let d = dimension(kind, 10.0, TextPlace::Centred);
     let fonts = PaperFonts::new("", "en", true);
     let lines =
@@ -1404,7 +1404,7 @@ fn a_sets_line_is_dragged_past_its_outermost_point() {
     }
     // The view draws up to y 14: the ordinate's offset is from there, a baseline's from its highest hole.
     let boundary: Aabb2 = [at(-5.0, -2.0), at(70.0, 14.0)].into_iter().collect();
-    let view = || ViewShape { boundary: Some(boundary), lines: None, neighbours: &[] };
+    let view = || ViewShape { boundary: Some(boundary), lines: None, neighbours: &[], centre_strokes: &[] };
     assert!(close(drag(&ordinate, view(), at(25.0, 34.0)).unwrap().offset_mm, 20.0));
     assert!(close(drag(&baseline, view(), at(25.0, 34.0)).unwrap().offset_mm, 26.0));
     // Nearer the view than the shortest set, its leaders end where the layout draws them.
@@ -1522,4 +1522,60 @@ fn linear_extension_lines_clear_edge_on_rim_reach_with_gap() {
     let on = paper_group(&d, &parallel, &view, 0.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, ViewShape::default(), TEXT_MM).unwrap();
     let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
     assert!(close(exts[0][0].y, SIZES.gap), "parallel reach ignored: {:?}", exts[0][0]);
+}
+
+/// Linear extension lines anchored to a hole's centre start `SIZES.gap` past the end of the hole's
+/// centre mark or centreline stroke instead of from the hole's centre, while non-centre corner
+/// endpoints are unaffected.
+#[test]
+fn linear_extension_lines_start_past_hole_centre_mark_ends() {
+    let pt = |edge: &str, centre: bool| {
+        solidcraft_doc::drawing::dimension::ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+            body: "Plate".into(),
+            origin_feature: 1,
+            edges: vec![edge.into()],
+            centre,
+            end_of_first: None,
+            path: Vec::new(),
+        })
+    };
+    let linear_kind = DimensionKind::Linear {
+        a: pt("F1:hole_a", true),
+        b: pt("F1:hole_b", true),
+        direction: LinearDirection::Horizontal,
+        reading: Reading::Projected,
+    };
+    let r = read(&[[-20.0, 0.0], [20.0, 0.0]], "40.00");
+    // Left hole R4 + 2 mm overshoot (±6 mm), right hole R6 + 2 mm overshoot (±8 mm).
+    let strokes = [
+        (Vec2::new(-26.0, 0.0), Vec2::new(-14.0, 0.0)),
+        (Vec2::new(-20.0, -6.0), Vec2::new(-20.0, 6.0)),
+        (Vec2::new(12.0, 0.0), Vec2::new(28.0, 0.0)),
+        (Vec2::new(20.0, -8.0), Vec2::new(20.0, 8.0)),
+    ];
+    let shape = ViewShape { centre_strokes: &strokes, ..ViewShape::default() };
+    let fonts = PaperFonts::new("", "en", true);
+    let view = view_at("1:1");
+
+    for (offset, sign) in [(25.0, 1.0), (-25.0, -1.0)] {
+        let d = dimension(linear_kind.clone(), offset, TextPlace::Centred);
+        let on = paper_group(&d, &r, &view, 0.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, shape, TEXT_MM).unwrap();
+        let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
+        assert_eq!(exts.len(), 2, "two extension lines at offset {offset}");
+        assert!(close(exts[0][0].x, -20.0) && close(exts[0][0].y, sign * (6.0 + SIZES.gap)), "left hole ext {:?}", exts[0][0]);
+        assert!(close(exts[1][0].x, 20.0) && close(exts[1][0].y, sign * (8.0 + SIZES.gap)), "right hole ext {:?}", exts[1][0]);
+    }
+
+    // A non-centre corner that happens to lie on a centreline is not shifted by centre_strokes.
+    let corner_kind = DimensionKind::Linear {
+        a: pt("F1:corner_a", false),
+        b: pt("F1:hole_b", true),
+        direction: LinearDirection::Horizontal,
+        reading: Reading::Projected,
+    };
+    let d = dimension(corner_kind, 25.0, TextPlace::Centred);
+    let on = paper_group(&d, &r, &view, 0.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, shape, TEXT_MM).unwrap();
+    let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
+    assert!(close(exts[0][0].y, SIZES.gap), "non-centre corner stays at gap: {:?}", exts[0][0]);
+    assert!(close(exts[1][0].y, 8.0 + SIZES.gap), "centre endpoint clears mark: {:?}", exts[1][0]);
 }

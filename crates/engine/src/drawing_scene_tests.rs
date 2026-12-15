@@ -11719,7 +11719,12 @@ fn ordinate_search_builds_one_leader_per_member() {
         let shape = view_shape_now(&s, d, view).unwrap();
         assert_eq!(shape.neighbours.len(), 4, "only the ISO sheet edges bound the view");
         let fonts = PaperFonts::new(&d.font, &d.language, true);
-        let local = paper::ViewShape { boundary: shape.boundary, lines: shape.lines.as_deref(), neighbours: &shape.neighbours };
+        let local = paper::ViewShape {
+            boundary: shape.boundary,
+            lines: shape.lines.as_deref(),
+            neighbours: &shape.neighbours,
+            centre_strokes: &shape.centre_strokes,
+        };
 
         LEADERS.with(|count| count.set(0));
         let laid = paper::paper_group(

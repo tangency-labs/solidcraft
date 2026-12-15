@@ -15,7 +15,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Resolved, ResolvedTolerance, TextPlace};
+use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, ModelPoint, Resolved, ResolvedTolerance, TextPlace};
 use solidcraft_doc::drawing::line_maths::{LineCoords, covers, side_of, spread_along};
 use solidcraft_doc::drawing::measure::LinearDirection;
 use solidcraft_geom::drawing_break::BreakMap;
@@ -116,6 +116,10 @@ pub struct ViewShape<'a> {
     /// (not turned): what a set moved off its place keeps off, so it never lands over another view or
     /// off the paper.
     pub neighbours: &'a [Aabb2],
+    /// Straight centre-mark and centreline strokes drawn on this view (view-local paper coordinates),
+    /// so linear dimensions anchored to a circle or hole centre start their extension lines a gap
+    /// past the end of the centre mark or centreline instead of from the centre.
+    pub centre_strokes: &'a [(Vec2, Vec2)],
 }
 
 /// One laid-out piece of a dimension: a chain and a baseline set have one for each of their members.
@@ -303,7 +307,12 @@ pub fn paper_group(
         let outline = Outline::of(shape, turn);
         ordinate(&on, *direction, dimension.offset_mm, resolved, &outline, &set, stack_mm_for(text_height_mm), &mut drawn)?;
     } else {
-        for piece in pieces(dimension, resolved, &on, reach, &set, lettering, text_height_mm)? {
+        let centre_strokes: Vec<(Vec2, Vec2)> = if matches!(dimension.kind, DimensionKind::Linear { .. }) && !shape.centre_strokes.is_empty() {
+            shape.centre_strokes.iter().map(|&(a, b)| (turn.back(a), turn.back(b))).collect()
+        } else {
+            Vec::new()
+        };
+        for piece in pieces(dimension, resolved, &on, reach, &centre_strokes, &set, lettering, text_height_mm)? {
             let piece = if in_paper { turn_piece(turn, rotation, piece) } else { piece };
             let layout = dim_layout_sized(&piece.frame, piece.at, &sizes, piece.text.half, piece.reach);
             drawn.text(piece.text, layout.text, layout.text_dir);
@@ -476,13 +485,50 @@ fn merge_fonts(groups: impl IntoIterator<Item = Vec<Font>>) -> Vec<Font> {
     by_id.into_values().collect()
 }
 
+/// Expands a linear dimension endpoint's `reach` segment along `coords`'s extension-line axis with
+/// any straight centre-mark or centreline stroke in `strokes` that runs square to `coords.unit`
+/// through `anchor`, so extension lines start a gap past the end of the centre mark or centreline
+/// rather than from the hole's centre.
+fn centre_reach(anchor: Vec2, is_centre: bool, existing: Option<(Vec2, Vec2)>, coords: LineCoords, strokes: &[(Vec2, Vec2)]) -> Option<(Vec2, Vec2)> {
+    if !is_centre || strokes.is_empty() {
+        return existing;
+    }
+    let ta = coords.across(anchor);
+    let mut acc = existing.map(|(r0, r1)| {
+        let (t0, t1) = (coords.across(r0), coords.across(r1));
+        if t0 <= t1 { (r0, t0, r1, t1) } else { (r1, t1, r0, t0) }
+    });
+    for &(s0, s1) in strokes {
+        let len = s0.dist(s1);
+        if len <= EPS || coords.along(s1 - s0).abs() > 1e-5 * len || coords.along(anchor - s0).abs() > 1e-3 {
+            continue;
+        }
+        let (t0, t1) = (coords.across(s0), coords.across(s1));
+        let (lo_p, lo_t, hi_p, hi_t) = if t0 <= t1 { (s0, t0, s1, t1) } else { (s1, t1, s0, t0) };
+        if ta < lo_t - 1e-3 || ta > hi_t + 1e-3 {
+            continue;
+        }
+        acc = Some(match acc {
+            Some((a_p, a_t, b_p, b_t)) => {
+                let (min_p, min_t) = if lo_t < a_t { (lo_p, lo_t) } else { (a_p, a_t) };
+                let (max_p, max_t) = if hi_t > b_t { (hi_p, hi_t) } else { (b_p, b_t) };
+                (min_p, min_t, max_p, max_t)
+            }
+            None => (lo_p, lo_t, hi_p, hi_t),
+        });
+    }
+    acc.map(|(lo, _, hi, _)| (lo, hi))
+}
+
 /// What `dimension` lays out, from what it measures on paper (`on`, as [`Resolved::points`] orders
 /// them), each text set by `set`, at `cap_mm` where a stacked tolerance's lines step down from it.
+#[allow(clippy::too_many_arguments)]
 fn pieces(
     dimension: &Dimension,
     resolved: &Resolved,
     on: &[Vec2],
     reach: [Option<(Vec2, Vec2)>; 2],
+    centre_strokes: &[(Vec2, Vec2)],
     set: &impl Fn(Option<&str>) -> Text,
     lettering: &PaperFonts,
     cap_mm: f64,
@@ -490,7 +536,7 @@ fn pieces(
     let (offset, place) = (dimension.offset_mm, &dimension.text);
     let text = || set_dimension_text(resolved, lettering, cap_mm);
     match (&dimension.kind, on) {
-        (DimensionKind::Linear { direction, .. }, &[a, b]) => {
+        (DimensionKind::Linear { a: a_ref, b: b_ref, direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
             // Only reach along a rim projected square to the measurement direction, so each
             // extension line stays colinear with the measured point and starts a gap past the outer
@@ -501,6 +547,11 @@ fn pieces(
                     len > EPS && coords.along(r1 - r0).abs() <= 1e-5 * len
                 })
             });
+            let is_centre = |p: &ModelPoint| matches!(p, ModelPoint::Body(bp) if bp.centre);
+            let reach = [
+                centre_reach(a, is_centre(a_ref), reach[0], coords, centre_strokes),
+                centre_reach(b, is_centre(b_ref), reach[1], coords, centre_strokes),
+            ];
             Some(vec![Piece { reach, ..linear(a, b, coords, offset, place, text()) }])
         }
         (DimensionKind::Length { direction, .. }, &[a, b]) => {

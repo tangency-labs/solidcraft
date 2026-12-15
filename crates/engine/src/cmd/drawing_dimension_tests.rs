@@ -6108,3 +6108,55 @@ fn edge_on_circle_linear_dimension_extension_lines_start_outside_rim() {
         assert!((exts[1][0].y - (centre.y + sign * 7.0)).abs() < 1e-6, "step ext start {:?}", exts[1][0]);
     }
 }
+
+/// A linear dimension between two face-on holes with centre marks starts each extension line
+/// 1.0 mm past the end of that hole's centre mark (radius + overshoot + gap) rather than from the
+/// centre of the hole.
+#[test]
+fn hole_centre_mark_linear_dimension_extension_lines_start_past_mark_end() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 6, "corner": [-50, -30, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [-20, 0, 6], "direction": [0, 0, -1], "diameter": 8, "targets": ["Plate"]}));
+    run(&mut s, "solid.hole", json!({"position": [20, 0, 6], "direction": [0, 0, -1], "diameter": 12, "targets": ["Plate"]}));
+    run(&mut s, "drawing.create", json!({}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [200, 150]}));
+    let (rim_a, rim_b) = {
+        let state = s.model.state();
+        let mesh = state.body("Plate").unwrap().mesh();
+        let at_xy = |cx: f64, r: f64| {
+            mesh.edges
+                .iter()
+                .position(|l| !l.is_empty() && l.iter().all(|p| (p.z - 6.0).abs() < 1e-4 && (cad_geom::det::hypot(p.x - cx, p.y) - r).abs() < 1e-3))
+                .unwrap()
+        };
+        (at_xy(-20.0, 4.0), at_xy(20.0, 6.0))
+    };
+    run(&mut s, "drawing.center_mark.add", json!({"view": view["view"], "edge": {"body": "Plate", "index": rim_a}, "overshoot_mm": 2.0}));
+    run(&mut s, "drawing.center_mark.add", json!({"view": view["view"], "edge": {"body": "Plate", "index": rim_b}, "overshoot_mm": 2.0}));
+    let kind = json!({
+        "linear": {
+            "a": {"centre": {"body": "Plate", "index": rim_a}},
+            "b": {"centre": {"body": "Plate", "index": rim_b}},
+            "direction": "horizontal"
+        }
+    });
+    let added = run(&mut s, ADD, json!({"view": view["view"], "kind": kind, "line_through_mm": [200, 195]}));
+    reads(&added, 40.0, "40.00");
+
+    // Inspect lays out the dimension via `alone_on_sheet` (with `view_shape_now` centre strokes).
+    let inspected = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
+    let exts: Vec<[f64; 2]> = inspected["layout"]["extension_lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            let p = l[0].as_array().unwrap();
+            [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()]
+        })
+        .collect();
+    assert_eq!(exts.len(), 2, "two extension lines: {inspected}");
+    // Left hole: R4 + 2 mm overshoot + 1 mm gap = 7 mm above view centre (150 -> 157).
+    // Right hole: R6 + 2 mm overshoot + 1 mm gap = 9 mm above view centre (150 -> 159).
+    assert!((exts[0][1] - 157.0).abs() < 1e-4, "left hole ext start {:?}", exts[0]);
+    assert!((exts[1][1] - 159.0).abs() < 1e-4, "right hole ext start {:?}", exts[1]);
+}
