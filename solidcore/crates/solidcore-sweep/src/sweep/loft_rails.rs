@@ -2241,6 +2241,34 @@ mod tests {
             .collect()
     }
 
+    /// Refinement must not insert a second interior knot into a degree-one follower
+    /// whose existing knot differs from the leader's within the pairing tolerance.
+    #[test]
+    fn refined_near_knots_remain_valid_for_rail_stations() {
+        let section = |knot, z| SectionCurve {
+            degree: 1,
+            knots: vec![0.0, 0.0, knot, 1.0, 1.0],
+            points: vec![
+                [10.0, 0.0, z, 1.0],
+                [0.0, 10.0, z, 1.0],
+                [-10.0, 0.0, z, 1.0],
+            ],
+        };
+        // Exercise both column orders: the decision must consider the follower too.
+        for knots in [[0.5 + 1e-10, 0.5], [0.5, 0.5 + 1e-10]] {
+            let columns = vec![vec![section(knots[0], 0.0), section(knots[1], 20.0)]];
+            let refined = refine_for_rails(&columns, 3).unwrap();
+            let column = &refined[0];
+            for c in column {
+                // Three original points plus six new knots; 0.5 is skipped together.
+                assert_eq!(c.points.len(), 9);
+                crate::sweep::loft_sections::runs::check(c).unwrap();
+            }
+            let station = interpolate_rail_station(&column[..1], &column[1..], 0.5).unwrap();
+            assert!(station[0].points.iter().all(|p| (p[2] - 10.0).abs() < 1e-12));
+        }
+    }
+
     #[test]
     fn rail_stations_keep_equal_sections_equal_before_a_taper() {
         let root = square_lines();
