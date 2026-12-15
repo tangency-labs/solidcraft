@@ -2784,9 +2784,9 @@ fn judge_patches<T>(
 ///
 /// # Errors
 ///
-/// A cancel, polled once per row of patches and once after the last row (the walk runs after
-/// the construction's last poll, and its callers return the net it ends with; #28777 review):
-/// it is no `None`, which leaves the caller to compute the bound itself.
+/// A cancel, polled once per row of patches and once after the last row or the one it gives up
+/// at (the walk runs after the construction's last poll, and its callers return the net it ends
+/// with; #28777 review): it is no `None`, which leaves the caller to compute the bound itself.
 #[allow(clippy::too_many_arguments)]
 fn record_bound(
     k: &Kernel,
@@ -2806,6 +2806,7 @@ fn record_bound(
         k.check_cancelled(OP)?;
         let Some(w) = record_row_bound([ub, vb, gub, gvb], ps, (iu, row), &mut proofs, worst, d, b)
         else {
+            k.check_cancelled(OP)?;
             return Ok(None);
         };
         worst = w;
@@ -7298,6 +7299,24 @@ mod tests {
         token.cancel();
         cancelled.set_cancel_token(token);
         let err = normal_turn_within(&cancelled, &turns, n_hat, 1.0, 1e-9).unwrap_err();
+        assert!(err.is_cancelled(), "{err:?}");
+    }
+
+    /// #28777 (review): a cancel that comes while [`record_bound`] walks the row it gives up at is
+    /// met as a cancel, not answered `None`: without "Certify geometry" the caller reads no record
+    /// bound, and would keep the net. The row has no breakpoints, so the walk gives up there; the
+    /// token turns cancelled at the second poll, the first after the row's own.
+    #[test]
+    fn a_record_bound_given_up_meets_a_cancel_that_came_in_its_row() {
+        use crate::kernel::CancelToken;
+        let b = Binomials::new();
+        let bound = |polls: u64| {
+            let mut k = Kernel::default();
+            k.set_cancel_token(CancelToken::after_polls(polls));
+            record_bound(&k, &[], &[], &[], &[], &[], &[Vec::new()], &[], 1.0, &b)
+        };
+        assert_eq!(bound(u64::MAX).unwrap(), None);
+        let err = bound(2).unwrap_err();
         assert!(err.is_cancelled(), "{err:?}");
     }
 
