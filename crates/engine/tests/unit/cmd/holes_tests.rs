@@ -816,9 +816,11 @@ fn a_hole_cut_open_by_a_pocket_wall_keeps_its_place_and_depth() {
     let out = run(&mut s, "inspect.holes", json!({}));
     let holes = out["holes"].as_array().unwrap();
     assert_eq!(holes.len(), 2, "{out}");
-    for hole in holes {
+    for (x, name) in [(28.0, "BoltHole"), (-28.0, "BoltHole2")] {
+        let at = |h: &&serde_json::Value| (h["center"][0].as_f64().unwrap() - x).abs() < 1e-6 && h["center"][1].as_f64().unwrap().abs() < 1e-6;
+        let hole = holes.iter().find(at).unwrap_or_else(|| panic!("no hole at x = {x}: {out}"));
         assert!((hole["center"][2].as_f64().unwrap() - 8.0).abs() < 1e-6, "{out}");
         assert!((hole["depth"].as_f64().unwrap() - 8.0).abs() < 1e-6, "{out}");
-        assert!(hole["source_feature"].is_object(), "{out}");
+        assert_eq!(hole["source_feature"]["name"], name, "{out}");
     }
 }
