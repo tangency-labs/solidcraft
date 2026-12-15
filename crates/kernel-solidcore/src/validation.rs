@@ -1167,6 +1167,7 @@ mod tests {
             let bodies = bodies.unwrap_or_else(|e| panic!("region {i}: {e}"));
             assert!(!deferred, "region {i}: no check left for the feature's end");
             for b in &bodies {
+                assert!(b.holds_kernel_form(), "region {i}: the SMLib form is made, as the skipped check made it");
                 assert_eq!(failing_check(b).unwrap(), Checked::Passed, "region {i}");
             }
             let (checked, _) = validating(Validation::EachStep, || crate::extrude(&Plane::XY, std::slice::from_ref(r), 0.0, 3.0));

@@ -366,11 +366,23 @@ mod imp {
 
     /// [`body_of`] for a result valid by construction ([`crate::validation::step_certified`]):
     /// checked only where the evaluation checks every step, and never left for the feature's end.
+    /// Its SMLib form is made now, from its record, as the check at the feature's end made it
+    /// (and kept it for the operations after): only the check is skipped, not the form. A record
+    /// SMLib's import refuses is not taken as proved: it goes to the check as [`body_of`]'s does.
     fn body_of_certified(brep: Brep, what: &str) -> Result<Body> {
         use crate::validation::Step;
-        let step = crate::validation::step_certified();
         let body = crate::native::body_from_smlib(&brep)?;
         drop(brep);
+        if body.smlib().is_err() {
+            let step = crate::validation::step();
+            if step == Step::Check
+                && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), body.record())?
+            {
+                return Err(failed(what, format!("SMLib's check refuses the result: {detail}")));
+            }
+            return Ok(if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body });
+        }
+        let step = crate::validation::step_certified();
         if step == Step::Check
             && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), body.record())?
         {
