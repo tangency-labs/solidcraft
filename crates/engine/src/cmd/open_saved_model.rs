@@ -566,9 +566,7 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
             for _ in 0..rebuilt.bodies.len() {
                 let mut changed = false;
                 for piece in &rebuilt.bodies {
-                    if saved_state.body(&piece.name).is_none()
-                        && piece.split_from.as_ref().is_some_and(|parent| removed.contains(parent))
-                    {
+                    if saved_state.body(&piece.name).is_none() && piece.split_from.as_ref().is_some_and(|parent| removed.contains(parent)) {
                         changed |= removed.insert(piece.name.clone());
                     }
                 }
