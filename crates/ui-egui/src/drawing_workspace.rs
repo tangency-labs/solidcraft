@@ -3207,14 +3207,12 @@ mod tests {
             Some(inspected["settings"]["scale"]["value"].clone())
         };
         assert_eq!(place(&mut h, &tool), Some(serde_json::json!("1:1")), "full size until another is chosen");
-        for listed in ["1:100", "1:50", "1:20", "1:10", "1:5", "1:4", "1:2", "2:1", "4:1"] {
+        for listed in ["1:200", "1:50", "1:4", "5:1", "50:1"] {
             assert!(tool.choose_scale(listed), "{listed} is listed");
             assert_eq!(place(&mut h, &tool), Some(serde_json::json!(listed)));
         }
-        assert!(!tool.choose_scale("10:1"), "10:1 is typed, not listed");
-        for (typed, placed) in
-            [("10:1", "10:1"), ("5:1", "5:1"), ("1:75", "1:75"), (" 1 : 30 ", "1:30"), ("0.04", "1:25"), ("1/8", "1:8"), ("3", "3:1")]
-        {
+        assert!(!tool.choose_scale("3:1"), "3:1 is typed, not listed");
+        for (typed, placed) in [("100:1", "100:1"), ("1:75", "1:75"), (" 1 : 30 ", "1:30"), ("0.04", "1:25"), ("1/8", "1:8"), ("3", "3:1")] {
             tool.type_scale(typed);
             assert_eq!(place(&mut h, &tool), Some(serde_json::json!(placed)), "typed {typed:?}");
         }

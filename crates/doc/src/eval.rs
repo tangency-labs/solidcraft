@@ -4309,6 +4309,18 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // where it is shown, rebuild once.
         "mutual-trim-shown-frame".hash(&mut h);
     }
+    if matches!(
+        f.kind,
+        FeatureKind::Unstitch { .. }
+            | FeatureKind::ReverseNormal { .. }
+            | FeatureKind::SurfaceRuled { face: Some(_), .. }
+            | FeatureKind::SurfaceFillet { .. }
+            | FeatureKind::SurfaceChamfer { .. }
+    ) {
+        // Saved face picks of these, read from the corners and middles of display triangles, took
+        // a neighbouring face for a point near an edge of a long one: they rebuild once.
+        "surface-face-picks-exact".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SplitFace { tool: None, sketch: Some(_), .. }) {
         // Saved splits by a sketch predating its plane being read where it is shown, for a body
         // of a moved part or a placed body, rebuild once.

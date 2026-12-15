@@ -36,13 +36,11 @@ pub(super) const ISOMETRIC_ORIENTATIONS: [(NamedView, &str, &str); 4] = [
 ];
 
 const QUARTER_TURNS: [(f64, &str); 4] = [(0.0, "0°"), (90.0, "90°"), (180.0, "180°"), (270.0, "270°")];
-/// The scales the Base View panel lists: the reductions and enlargements drawings use, smallest
-/// first, round [`FULL_SIZE`]. After them the list has one more entry, for a scale typed in (#32932):
-/// with it, and the entry that follows the sheet's scale before them, the list is as long as opens
-/// without scrolling, so that entry is in sight.
-const SCALES: [&str; 10] = ["1:100", "1:50", "1:20", "1:10", "1:5", "1:4", "1:2", "1:1", "2:1", "4:1"];
-/// Where `1:1` is in [`SCALES`]: the scale a placement starts at.
-const FULL_SIZE: usize = 7;
+/// The reductions and enlargements of ISO 5455, with 1:4 and 4:1 (#32932). After them the list
+/// has one more entry, for a scale typed in.
+const SCALES: [&str; 15] = ["1:200", "1:100", "1:50", "1:20", "1:10", "1:5", "1:4", "1:2", "1:1", "2:1", "4:1", "5:1", "10:1", "20:1", "50:1"];
+/// Where the panel starts: 1:1.
+const FULL_SIZE: usize = 8;
 const STYLES: [VisualStyle; 2] = [VisualStyle::Visible, VisualStyle::VisibleHidden];
 
 /// Parse an angle typed in degrees (with an optional `°` or `deg` suffix), normalized to
@@ -497,4 +495,20 @@ pub(crate) fn on_sheet(
     }
     app.drawing_workspace.placement = Some(placement);
     true
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+
+    #[test]
+    fn the_scale_list_starts_at_full_size_and_the_command_takes_every_entry() {
+        assert_eq!(SCALES.get(FULL_SIZE), Some(&"1:1"));
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        for scale in SCALES {
+            h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": scale, "position_mm": [200, 150]})).unwrap();
+        }
+    }
 }

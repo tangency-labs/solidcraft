@@ -13,6 +13,7 @@
 
 pub mod aabb2;
 pub mod affine;
+pub mod annotation;
 pub mod arc_fit;
 pub mod bezier;
 pub mod blend_groups;
