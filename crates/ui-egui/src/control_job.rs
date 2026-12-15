@@ -528,7 +528,7 @@ enum Work {
         answers: Option<Arc<ReadAnswers>>,
     },
     /// Run on a copy; the reply comes from there.
-    Answer { inspection: Option<(u64, usize)> },
+    Answer { inspection: Option<(u64, usize)>, writes_file: bool },
     /// Read an immutable Form input. A cancelled read keeps its slot until the worker drains.
     #[cfg(not(target_arch = "wasm32"))]
     FormValidation { replied: bool },
@@ -649,7 +649,7 @@ impl ControlJob {
             self.req.started.store(false, Ordering::Relaxed);
             Some(self.req)
         } else {
-            let writes_file = matches!(self.work, Work::Plugin { .. });
+            let writes_file = matches!(self.work, Work::Plugin { .. } | Work::Answer { writes_file: true, .. });
             let _ = self.req.reply.send(stopped_reply(&self.label, writes_file));
             None
         }
@@ -1592,7 +1592,7 @@ impl SolveApp {
         let stopped = match self.control_job.take().or_else(|| self.chat_jobs.job.take()) {
             Some(job) => {
                 job.req.ticket.stop();
-                let writes_file = matches!(job.work, Work::Plugin { .. });
+                let writes_file = matches!(job.work, Work::Plugin { .. } | Work::Answer { writes_file: true, .. });
                 Some((job.req.reply, job.label, writes_file))
             }
             None => self.agent.stop().map(|(reply, label)| (reply, label, false)),
@@ -1745,6 +1745,43 @@ impl SolveApp {
             requeue_held(held, req);
             return None;
         }
+        // A model render (`ui.render`): drawn beside the window from a copy, preference or not, as
+        // a reading is. Building its scene and drawing it took the window seconds on a large design.
+        if cfg!(not(target_arch = "wasm32"))
+            && answering_len < MAX_ANSWERING
+            && let Some(render) = crate::control::ui_render_beside(self, &req)
+        {
+            let writes_file = render.writes_file();
+            #[cfg(test)]
+            let gate = self.apply_gate.clone();
+            let Some(done) = draw_beside(
+                render,
+                &req.ticket,
+                #[cfg(test)]
+                gate,
+            ) else {
+                return Some(req);
+            };
+            let job = ControlJob {
+                label: label(self, "ui.render"),
+                req,
+                work: Work::Answer { inspection: None, writes_file },
+                done,
+                started: crate::now_ms(),
+                steps: None,
+            };
+            match within_wait(self, &job.done) {
+                Some(reply) => self.answered(job, reply),
+                None => {
+                    job.req.ticket.computing(writes_file);
+                    match target {
+                        JobTarget::App => self.control_answering.push(job),
+                        JobTarget::Chat => self.chat_jobs.answering.push(job),
+                    }
+                }
+            }
+            return None;
+        }
         if !self.preferences.agent_off_thread {
             return Some(req);
         }
@@ -1823,12 +1860,20 @@ impl SolveApp {
             Some(reply)
         });
         let Some(rx) = rx else { return Some(req) };
-        let job = ControlJob { label: label(self, id), req, work: Work::Answer { inspection }, done: rx, started: crate::now_ms(), steps: None };
+        let writes_file = ANSWERED_ON_A_COPY.contains(&id);
+        let job = ControlJob {
+            label: label(self, id),
+            req,
+            work: Work::Answer { inspection, writes_file },
+            done: rx,
+            started: crate::now_ms(),
+            steps: None,
+        };
         match within_wait(self, &job.done) {
             Some(reply) => self.answered(job, reply),
             None => {
                 // Stopped, an export's worker may still write its file; a reading writes none.
-                job.req.ticket.computing(ANSWERED_ON_A_COPY.contains(&id));
+                job.req.ticket.computing(writes_file);
                 match target {
                     JobTarget::App => self.control_answering.push(job),
                     JobTarget::Chat => self.chat_jobs.answering.push(job),
@@ -2698,8 +2743,9 @@ fn answered_on(
         return;
     }
     let export = executed(&job.req.params).and_then(|(command, _)| spec_id(command)).is_some_and(|id| ANSWERED_ON_A_COPY.contains(&id));
+    let writes_file = export || matches!(job.work, Work::Answer { writes_file: true, .. });
     if !job.req.ticket.back() {
-        let _ = job.req.reply.send(stopped_reply(&job.label, export));
+        let _ = job.req.reply.send(stopped_reply(&job.label, writes_file));
         return;
     }
     let mut reply = reply.unwrap_or_else(|| json!({"ok": false, "error": format!("`{}` ended without a reply", job.label)}));
@@ -2711,7 +2757,7 @@ fn answered_on(
         && let (Some(id), Some(path)) = (reply.pointer("/result/manifest/id").and_then(Value::as_str), params.get("path").and_then(Value::as_str))
     {
         let current = match job.work {
-            Work::Answer { inspection: Some((uid, version)) } if uid == session.uid => {
+            Work::Answer { inspection: Some((uid, version)), .. } if uid == session.uid => {
                 let key = (uid, id.to_owned());
                 if inspection_versions.get(&key).is_some_and(|latest| *latest > version) {
                     false
@@ -2803,10 +2849,11 @@ fn answer_on_a_copy_for(
         Some(reply)
     });
     let Some(rx) = rx else { return Some(req) };
+    let writes_file = ANSWERED_ON_A_COPY.contains(&id);
     let job = ControlJob {
         label: label_for(&bg.preferences.language, id),
         req,
-        work: Work::Answer { inspection },
+        work: Work::Answer { inspection, writes_file },
         done: rx,
         started: crate::now_ms(),
         steps: None,
@@ -2814,11 +2861,27 @@ fn answer_on_a_copy_for(
     match within_wait_duration(apply_off_thread, &job.done) {
         Some(reply) => answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply),
         None => {
-            job.req.ticket.computing(ANSWERED_ON_A_COPY.contains(&id));
+            job.req.ticket.computing(writes_file);
             slot.jobs.chat_jobs.answering.push(job);
         }
     }
     None
+}
+
+/// Draw `render` on a worker, in the request's folders, stopping once `ticket` is cancelled: the
+/// channel its reply comes on, or `None` when no worker starts (it is drawn here then).
+fn draw_beside(
+    mut render: crate::control::RenderBeside,
+    ticket: &Ticket,
+    #[cfg(test)] gate: Option<Arc<std::sync::Mutex<Receiver<()>>>>,
+) -> Option<Receiver<Option<Value>>> {
+    spawn(render.take_scope(), progress_of(ticket), move || {
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            let _ = gate.lock().ok()?.recv();
+        }
+        render.draw()
+    })
 }
 
 /// Whether `req` for a background tab's design would wait on the window thread for the SMLib
@@ -2981,6 +3044,31 @@ fn offload_background_chat_control(
         requeue_held(&mut slot.jobs.chat_jobs.held, req);
         return None;
     }
+    // A model render: drawn beside the window from a copy, as on the active design.
+    if cfg!(not(target_arch = "wasm32"))
+        && slot.jobs.chat_jobs.answering.len() < MAX_ANSWERING
+        && let Some(render) = crate::control::ui_render_beside_tab(slot, bg, &req)
+    {
+        let writes_file = render.writes_file();
+        let Some(done) = draw_beside(
+            render,
+            &req.ticket,
+            #[cfg(test)]
+            apply_gate.clone(),
+        ) else {
+            return Some(req);
+        };
+        let label = label_for(&bg.preferences.language, "ui.render");
+        let job = ControlJob { label, req, work: Work::Answer { inspection: None, writes_file }, done, started: crate::now_ms(), steps: None };
+        match within_wait_duration(apply_off_thread, &job.done) {
+            Some(reply) => answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply),
+            None => {
+                job.req.ticket.computing(writes_file);
+                slot.jobs.chat_jobs.answering.push(job);
+            }
+        }
+        return None;
+    }
     if !bg.preferences.agent_off_thread {
         return Some(req);
     }
@@ -3041,8 +3129,14 @@ mod tests {
         let (req, _reply) = ControlRequest::new("engine.batch", request);
         // The worker never answers: the batch stays where the test puts it.
         let (_worker, done) = std::sync::mpsc::channel();
-        h.app.control_job =
-            Some(ControlJob { req, work: Work::Answer { inspection: None }, done, started: 0.0, label: String::new(), steps: Some(steps.clone()) });
+        h.app.control_job = Some(ControlJob {
+            req,
+            work: Work::Answer { inspection: None, writes_file: false },
+            done,
+            started: 0.0,
+            label: String::new(),
+            steps: Some(steps.clone()),
+        });
         let rows = |h: &mut crate::scenario::Harness| {
             let listed = crate::operations::control(&mut h.app, &json!({})).unwrap();
             listed["operations"].as_array().unwrap().clone()
@@ -3067,8 +3161,14 @@ mod tests {
         let steps = Steps::new(&h.app, &mixed, &commands);
         let (req, _reply) = ControlRequest::new("engine.batch", mixed);
         let (_worker, done) = std::sync::mpsc::channel();
-        h.app.control_job =
-            Some(ControlJob { req, work: Work::Answer { inspection: None }, done, started: 0.0, label: String::new(), steps: Some(steps.clone()) });
+        h.app.control_job = Some(ControlJob {
+            req,
+            work: Work::Answer { inspection: None, writes_file: false },
+            done,
+            started: 0.0,
+            label: String::new(),
+            steps: Some(steps.clone()),
+        });
         steps.now.store(1, Ordering::Relaxed);
         let rows = rows(&mut h);
         assert_eq!(rows[0]["steps"], json!({"done": 0, "total": 3}));
@@ -3151,7 +3251,7 @@ mod tests {
             h.app.control_answering.push(ControlJob {
                 label: String::new(),
                 req: dummy_req,
-                work: Work::Answer { inspection: None },
+                work: Work::Answer { inspection: None, writes_file: false },
                 done,
                 started: 0.0,
                 steps: None,
@@ -3215,7 +3315,7 @@ mod tests {
             h.app.control_answering.push(ControlJob {
                 label: String::new(),
                 req: dummy_req,
-                work: Work::Answer { inspection: None },
+                work: Work::Answer { inspection: None, writes_file: false },
                 done,
                 started: 0.0,
                 steps: None,

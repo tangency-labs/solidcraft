@@ -4587,6 +4587,63 @@ fn large_revolved_half_disc_with_south_pole_at_origin_builds() {
     );
 }
 
+/// Affine knot changes preserve the parabolic sections and their corner pairing.
+#[test]
+fn loft_parabolic_sections_ignore_knot_span() {
+    fn section(h: f64, a: f64, z: f64, scaled: bool) -> Vec<Curve> {
+        let span = if scaled {
+            2.0 * det::sqrt(h * h + a * a)
+        } else {
+            1.0
+        };
+        vec![
+            Curve::Nurbs {
+                degree: 2,
+                points: vec![[-h, 0.0, z, 1.0], [0.0, 2.0 * a, z, 1.0], [h, 0.0, z, 1.0]],
+                knots: vec![0.0, 0.0, 0.0, span, span, span],
+            },
+            Curve::Line {
+                start: [h, 0.0, z],
+                end: [-h, 0.0, z],
+            },
+        ]
+    }
+    // Keep the unit/unit and scaled/scaled cases, and vary either section alone.
+    // Affine knot scaling leaves every geometric expectation below unchanged.
+    for (first_scaled, second_scaled) in
+        [(false, false), (true, true), (false, true), (true, false)]
+    {
+        let body = loft(
+            &[
+                section(20.0, 12.0, 0.0, first_scaled),
+                section(12.0, 18.0, 25.0, second_scaled),
+            ],
+            3,
+            true,
+        )
+        .unwrap();
+        assert_eq!(body.check(CheckLevel::All).unwrap().failures, 0);
+        let (record, order) = body.to_record().unwrap();
+        assert_eq!(record.faces.len(), 4);
+        // A(z) is quadratic: Simpson's rule is exact, with A = 320, 320, 288.
+        assert!((body.volume(1e-9).unwrap() - 23600.0 / 3.0).abs() < 1e-5);
+        let mut areas = Vec::new();
+        for i in 0..record.faces.len() {
+            if matches!(
+                solidcore_ops::datum::face_analytic(&record, i),
+                Ok(solidcore_ops::datum::Analytic::Plane { .. })
+            ) {
+                areas.push(body.face_area(&order, i, 1e-9).unwrap());
+            }
+        }
+        areas.sort_by(f64::total_cmp);
+        assert_eq!(areas.len(), 3);
+        for (actual, expected) in areas.iter().zip([288.0, 320.0, 800.0]) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+    }
+}
+
 /// A circular meridian meets the axis at a pole and the flat end at a circular rim.
 #[test]
 fn full_revolve_closes_a_circular_arc_at_the_axis() {

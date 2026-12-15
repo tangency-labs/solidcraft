@@ -65,6 +65,13 @@ fn cores() -> usize {
     solidcore_par::threads()
 }
 
+/// The items a caller that works its items out a round at a time hands over at once: one for
+/// each thread a call shares them over (the caller and the kept workers), and never fewer
+/// than 8, the most threads a call took before it took every core.
+pub(crate) fn one_round() -> usize {
+    cores().max(8)
+}
+
 /// Whether [`work_beside`] works nothing out beside each other for `k`, whatever the items:
 /// with fewer than 2 threads (the browser build without its worker pool); for a cancel token whose polls are counted
 /// or observed ([`crate::kernel::CancelToken::counts_polls`]: polls on several threads would
