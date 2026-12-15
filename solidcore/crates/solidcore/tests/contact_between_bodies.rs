@@ -8,7 +8,7 @@
 
 use solidcore::boolean::api_brep::boolean_difference;
 use solidcore::geom::certified::Verdict;
-use solidcore::kernel::Kernel;
+use solidcore::kernel::{CancelToken, Kernel};
 use solidcore::math::det;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
 use solidcore::query::contact::{boundary_distance, meets, penetration};
@@ -225,7 +225,10 @@ fn cube_penetration_stays_in_its_bracket_after_turning() {
                 "{angle} rad, {y} mm at {shift:?}: [{lower}, {upper}]"
             );
             if exact == 0.0 {
-                assert!(upper <= TOL, "{angle} rad, {y} mm at {shift:?}: [{lower}, {upper}]");
+                assert!(
+                    upper <= TOL,
+                    "{angle} rad, {y} mm at {shift:?}: [{lower}, {upper}]"
+                );
             } else {
                 assert!(
                     upper <= lower + TOL / 8.0,
@@ -234,4 +237,14 @@ fn cube_penetration_stays_in_its_bracket_after_turning() {
             }
         }
     }
+}
+
+#[test]
+fn boundary_depth_honours_the_kernel_work_poll() {
+    let mut k = k();
+    let a = cube(&mut k, [0.0; 3], 10.0);
+    let b = cube(&mut k, [0.0, 8.0, 0.0], 10.0);
+    k.set_cancel_token(CancelToken::after_polls(32));
+    let error = penetration(&mut k, &a, &b, 0.001).unwrap_err();
+    assert!(error.is_cancelled(), "{error}");
 }

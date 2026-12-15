@@ -298,6 +298,7 @@ impl Prepared {
     pub fn new(k: &Kernel, b: &Brep, origin: Point3) -> Result<Self> {
         let mut faces = Vec::new();
         for &f in b.face_list() {
+            k.check_cancelled(OP)?;
             let face = b.face(f)?;
             let surface = face
                 .surface
