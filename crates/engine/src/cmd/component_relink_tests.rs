@@ -4667,9 +4667,12 @@ fn update_links_split_face_follows_each_stored_pick() {
     assembly.doc_mut().print_faces.insert(whole_face.body.clone(), whole_face.clone());
     assembly.doc_mut().configs.columns.push(solidcraft_doc::config::Column::FaceAppearance(whole_face.clone()));
     assembly.doc_mut().appearances.faces.push(solidcraft_doc::appearance::FaceLook {
-        body: whole_face.body.clone(), point: whole_face.point,
+        body: whole_face.body.clone(),
+        point: whole_face.point,
         look: solidcraft_doc::appearance::Look::custom([190, 20, 30], 1.0),
-        name: Some(whole_face.name.clone()), strict_name: true, certificate: whole_face.certificate.clone(),
+        name: Some(whole_face.name.clone()),
+        strict_name: true,
+        certificate: whole_face.certificate.clone(),
     });
     let names = assembly.doc.to_json();
     run(&mut assembly, "component.update_links", json!({}));
@@ -4700,10 +4703,14 @@ fn update_links_split_face_follows_each_stored_pick() {
     let frame = solidcraft_doc::joints::resolve_origin(&assembly.doc, &state, &named.origin).unwrap();
     assert!(solidcraft_doc::apply_point(&frame, crate::Vec3::ZERO).x > 22., "the named origin follows the right piece beyond the slot");
     let print = assembly.doc.print_faces.get(&whole_face.body).unwrap();
-    let solidcraft_doc::config::Column::FaceAppearance(configured) = assembly.doc.configs.columns.last().unwrap() else { panic!("not a face column") };
+    let solidcraft_doc::config::Column::FaceAppearance(configured) = assembly.doc.configs.columns.last().unwrap() else {
+        panic!("not a face column")
+    };
     let appearance = assembly.doc.appearances.faces.iter().find(|f| f.look.color == [190, 20, 30]).unwrap();
     let painted = solidcraft_doc::config::ConfigFaceTarget {
-        name: appearance.name.clone().unwrap(), certificate: appearance.certificate.clone(), ..whole_face.clone()
+        name: appearance.name.clone().unwrap(),
+        certificate: appearance.certificate.clone(),
+        ..whole_face.clone()
     };
     for target in [print, configured, &painted] {
         let pieces = assembly.doc.configuration_face_indices(body, target).unwrap();

@@ -239,8 +239,13 @@ impl Document {
         };
         // A joint face that Update Links split follows the piece at its own pick, per source.
         for &(feature, before, after) in links {
-            for origin in self.assembly.joints.iter_mut().flat_map(|joint| [&mut joint.a, &mut joint.b])
-                .chain(self.assembly.origins.iter_mut().map(|named| &mut named.origin)) {
+            for origin in self
+                .assembly
+                .joints
+                .iter_mut()
+                .flat_map(|joint| [&mut joint.a, &mut joint.b])
+                .chain(self.assembly.origins.iter_mut().map(|named| &mut named.origin))
+            {
                 let Some(component) = self.occurrences.iter().find(|o| o.id == origin.part()).map(|o| o.component) else { continue };
                 for (name, pick) in joint_face_picks(&mut origin.snap) {
                     for old in before.bodies.iter().filter(|b| b.component == component && b.feature == feature) {
@@ -248,11 +253,8 @@ impl Document {
                         if crate::naming::faces_with_stem(new, name).len() == 1 {
                             continue;
                         }
-                        let local = self
-                            .body_offsets
-                            .get(old.definition_name())
-                            .and_then(crate::mat_inverse)
-                            .map_or(pick, |m| crate::apply_point(&m, pick));
+                        let local =
+                            self.body_offsets.get(old.definition_name()).and_then(crate::mat_inverse).map_or(pick, |m| crate::apply_point(&m, pick));
                         if let Some(index) = linked_face_at(old, new, name, local)
                             && let Some(replacement) = crate::naming::face_names(new).get(index)
                         {
