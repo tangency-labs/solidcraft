@@ -367,7 +367,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         && ["joints", "occurrences", "components", "canvases", "point_clouds"].iter().all(|key| keys(p, key).is_empty());
     // The canvases asked for, found before anything goes: one of a component deleted here goes
     // with it, and a name several share means the one it meant when asked.
-    let images: Vec<(String, Option<u64>)> = keys(p, "canvases")
+    let images: Vec<(String, Option<ids::ObjectId>)> = keys(p, "canvases")
         .into_iter()
         .map(|k| {
             let id = s.doc.canvases.iter().find(|c| c.id.to_string() == k || c.name == k).map(|c| c.id);

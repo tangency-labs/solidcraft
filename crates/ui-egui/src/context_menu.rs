@@ -155,7 +155,7 @@ pub enum Target {
     },
     /// A canvas (reference image).
     Canvas {
-        id: u64,
+        id: solidcraft_engine::doc::ids::ObjectId,
     },
     /// A point cloud.
     PointCloud {
@@ -387,7 +387,7 @@ pub enum RenameWhat {
     Component(u64),
     Group(solidcraft_engine::doc::ids::ObjectId),
     TimelineGroup(solidcraft_engine::doc::ids::ObjectId),
-    Canvas(u64),
+    Canvas(solidcraft_engine::doc::ids::ObjectId),
     View(String),
     /// A named selection, by name (#18716).
     Selection(String),

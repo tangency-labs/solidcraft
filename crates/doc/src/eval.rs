@@ -98,6 +98,8 @@ impl PlacementCell {
     }
 }
 
+type CamCurves = Vec<Vec<Vec3>>;
+
 /// A body in the evaluated model.
 #[derive(Clone, Debug)]
 pub struct ModelBody {
@@ -140,10 +142,8 @@ pub struct ModelBody {
     /// The definition's measure for a proper rigid occurrence placement: every placement of a
     /// body is measured from the one measure of the body it places (#27247).
     measure_placement: Option<Arc<placed_mesh::PlacedMeasure>>,
-    /// The mesh a cam's profile is read from: the body's edges at the cam's own tolerance. Made
-    /// once and kept, so a solve that works the cam's table out again does not mesh the body
-    /// again (#3389).
-    cam_mesh: Arc<OnceLock<Arc<Mesh>>>,
+    /// Retained curve samples for cams, independent of display tessellation.
+    cam_curves: Arc<OnceLock<Arc<CamCurves>>>,
     /// The body's edges as polylines ([`ModelBody::edge_lines`]), drawn once and shared by clones.
     edge_lines: Arc<OnceLock<kernel::EdgeLines>>,
     /// Where two pieces of one edge run on into each other ([`ModelBody::running_on`]), worked
@@ -500,7 +500,7 @@ impl ModelBody {
             edge_measures: Default::default(),
             mesh_placement: None,
             measure_placement: None,
-            cam_mesh: Arc::new(OnceLock::new()),
+            cam_curves: Arc::new(OnceLock::new()),
             edge_lines: Arc::new(OnceLock::new()),
             running_on: Arc::new(std::sync::Mutex::new(None)),
             blend_edge_lines: Arc::new(OnceLock::new()),
@@ -1207,27 +1207,21 @@ impl ModelBody {
         self.mesh.get().cloned()
     }
 
-    /// The mesh a cam's profile is read from: the body's edges at the cam's own tolerance (finer
-    /// than the display mesh, as the profile follows the body's outline). The cam reads its
-    /// profile from it, and it is kept with the body, so that a solve which works the cam's
-    /// table out again does not mesh the body again (#3389). `make` meshes the body: the
-    /// profile is a decision made on a mesh (`xtask/mesh-decisions.txt`), so the meshing stays
-    /// with the cam.
     /// The body's edges as polylines, for the edge nearest a point ([`kernel::Body::edge_lines`]):
     /// drawn once, as the display mesh is, not again for every point a design names.
     pub(crate) fn edge_lines(&self) -> &kernel::EdgeLines {
         self.edge_lines.get_or_init(|| self.body.edge_lines())
     }
 
-    pub(crate) fn cam_mesh(&self, make: impl FnOnce() -> kernel::Result<Mesh>) -> Result<Arc<Mesh>> {
-        if let Some(mesh) = self.cam_mesh.get() {
-            return Ok(mesh.clone());
+    pub(crate) fn cam_curves(&self, make: impl FnOnce() -> kernel::Result<CamCurves>) -> Result<Arc<CamCurves>> {
+        if let Some(curves) = self.cam_curves.get() {
+            return Ok(curves.clone());
         }
         #[cfg(test)]
         cost_tests::count(|c| c.cam_meshes += 1);
-        let mesh = Arc::new(make()?);
-        // Another thread may have made it first: the mesh is the same either way.
-        Ok(self.cam_mesh.get_or_init(|| mesh).clone())
+        let curves = Arc::new(make()?);
+        // Another thread may have made it first: the curves are the same either way.
+        Ok(self.cam_curves.get_or_init(|| curves).clone())
     }
 
     /// The isoparametric curves of face `face` for Isocurve Analysis: `count` each way, evenly
@@ -4261,6 +4255,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // their modelled place rather than where they are shown (#31348): they rebuild once.
         "thicken-cut-join-shown-31348".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::BoundaryFill { .. }) && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) {
+        // Saved fills in a design with placed components read their tools where they are
+        // modelled rather than where they are shown: they rebuild once.
+        "boundary-fill-shown-frame".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Hole { to: Some(_), .. } | FeatureKind::Hole { to_ref: Some(_), .. }) {
         // Saved holes with a To Object, built before the depth search went on past a body whose
         // axis meets another of its faces first (a cut face both halves of a split keep, #31265),
@@ -4284,6 +4283,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // beside (#31196) rebuild once, so a design that comes out differently says so.
         "sheet-return-gap-31196".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SheetHem { .. }) {
+        // Saved hems predating one beside a contour flange's bend stopping where the bend starts
+        // (#29606) rebuild once, so a design that comes out differently says so.
+        "hem-stops-at-bend-29606".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);
@@ -4304,6 +4308,18 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // which cut a surface of another, moved component where it is modelled rather than
         // where it is shown, rebuild once.
         "mutual-trim-shown-frame".hash(&mut h);
+    }
+    if matches!(
+        f.kind,
+        FeatureKind::Unstitch { .. }
+            | FeatureKind::ReverseNormal { .. }
+            | FeatureKind::SurfaceRuled { face: Some(_), .. }
+            | FeatureKind::SurfaceFillet { .. }
+            | FeatureKind::SurfaceChamfer { .. }
+    ) {
+        // Saved face picks of these, read from the corners and middles of display triangles, took
+        // a neighbouring face for a point near an edge of a long one: they rebuild once.
+        "surface-face-picks-exact".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SplitFace { tool: None, sketch: Some(_), .. }) {
         // Saved splits by a sketch predating its plane being read where it is shown, for a body
@@ -8348,8 +8364,9 @@ fn reads_none_of(f: &Feature, st: &ModelState, moved: &[(u64, Vec<ModelBody>)], 
                 return false;
             }
             let mut reads: Vec<String> = reads.bodies.into_iter().collect();
-            // A Thicken's slab is built from its sheets, which a pose-only feature can move too.
-            if let FeatureKind::Thicken { bodies, .. } = kind {
+            // A Thicken's slab is built from its sheets, and a Boundary Fill's cells from its
+            // tools, which a pose-only feature can move too.
+            if let FeatureKind::Thicken { bodies, .. } | FeatureKind::BoundaryFill { tools: bodies, .. } = kind {
                 reads.extend(bodies.iter().map(|b| b.0.clone()));
             }
             reads
@@ -9043,6 +9060,17 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 }
             }
         }
+        // These find their picks on the source where it is shown from this feature's component.
+        FeatureKind::SurfaceOffset { body, shown_pick: true, .. } => reads.placed_body(st, body.as_ref().map_or("", |b| b)),
+        FeatureKind::SurfaceRuled { body, shown_pick: true, .. } => reads.placed_body(st, body),
+        FeatureKind::SurfaceUntrim { face, shown_pick: true, .. } => reads.placed_body(st, &face.body),
+        FeatureKind::Patch { body, shown_pick: true, .. } => {
+            reads.placed_body(st, body.as_ref().map_or("", |b| b));
+            // The loop may also lie on other surfaces.
+            for other in st.into_iter().flat_map(|st| &st.bodies).filter(|b| b.body.is_surface()) {
+                reads.placed_body(st, &other.name);
+            }
+        }
         // A blend finds each rim where its body is shown from this feature's component.
         FeatureKind::SurfaceBlend { from, to, .. } => {
             reads.placed_body(st, &from.body);
@@ -9250,6 +9278,15 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 reads.placed_body(st, body);
             }
             reads.drawn_targets(st, f);
+        }
+        // A Boundary Fill makes its cells from its tools where they are placed.
+        FeatureKind::BoundaryFill { tools, operation, .. } => {
+            for tool in tools {
+                reads.placed_body(st, tool);
+            }
+            if *operation != Operation::NewBody {
+                reads.drawn_targets(st, f);
+            }
         }
         // Joins, cuts and intersects meet their targets where those are placed (#3383).
         kind if drawn_tools_change_bodies(kind) => reads.drawn_targets(st, f),
@@ -32743,8 +32780,24 @@ fn eval_feature_kind(
             if tools.is_empty() || tools.len() + planes.len() > 64 || cells.is_empty() || cells.len() > 1000 {
                 return Err(DocError::Invalid("Boundary Fill needs 1…64 tool bodies and 1…1000 cells".into()));
             }
-            let tb: Vec<ModelBody> =
-                tools.iter().map(|t| st.body(t).cloned().ok_or_else(|| DocError::Unknown(format!("body `{t}`")))).collect::<Result<_>>()?;
+            // The cell points are in the frame of the first tool, where they were picked, so they
+            // move with that tool's part. The other tools and the planes are brought into it, and
+            // the cells come back to the feature's own frame.
+            let frame = doc.component_transform(f.component);
+            let base = tools.first().and_then(|t| st.body(t)).map_or(frame, |b| body_world(doc, b));
+            let inverse = crate::mat_inverse(&base).ok_or_else(|| DocError::Invalid("the first tool's placement cannot be inverted".into()))?;
+            let back = crate::mat_inverse(&frame)
+                .map(|m| crate::mat_mul(&m, &base))
+                .ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+            let tb: Vec<ModelBody> = tools
+                .iter()
+                .map(|t| {
+                    let b = st.body(t).ok_or_else(|| DocError::Unknown(format!("body `{t}`")))?;
+                    let world = body_world(doc, b);
+                    let moved = if world == base { crate::IDENTITY } else { crate::mat_mul(&inverse, &world) };
+                    st.body_in_frame(b, &moved).map_err(|e| DocError::Invalid(format!("body `{t}` cannot be moved into the frame: {e}")))
+                })
+                .collect::<Result<_>>()?;
             // This construction combines solid interiors; open sheets do not define one.
             if tb.iter().any(|b| b.body.is_mesh() || b.body.is_surface()) {
                 return Err(DocError::Invalid("Boundary Fill needs closed solid tools; open surface and mesh tools are not supported".into()));
@@ -32757,7 +32810,8 @@ fn eval_feature_kind(
             let mut cut_planes: Vec<Plane> = Vec::new();
             for pr in planes {
                 // A construction plane of another component is stored in that component's frame.
-                cut_planes.push(doc.resolve_plane_in(vals, &*construction_planes_in_frame(doc, st, f.component, pr)?, 0, f.component, Some(&*st))?);
+                let pl = doc.resolve_plane_in(vals, &*construction_planes_in_frame(doc, st, f.component, pr)?, 0, f.component, Some(&*st))?;
+                cut_planes.push(if base == frame { pl } else { placed_plane(&crate::mat_mul(&inverse, &frame), &pl)? });
             }
             let universe = match cells.first() {
                 Some(first) if !cut_planes.is_empty() => {
@@ -32843,6 +32897,9 @@ fn eval_feature_kind(
                 }
                 if cell.body.is_surface() {
                     return Err(DocError::Invalid("Boundary Fill did not produce a closed solid cell".into()));
+                }
+                if !crate::is_identity(&back) {
+                    cell = Traced::step(kernel::transform_matrix(&cell.body, back)?, &[&cell]);
                 }
                 made.push(cell);
             }
@@ -35219,7 +35276,8 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
         | FeatureKind::Coil { operation, .. }
-        | FeatureKind::Thicken { operation, .. } => *operation != Operation::NewBody,
+        | FeatureKind::Thicken { operation, .. }
+        | FeatureKind::BoundaryFill { operation, .. } => *operation != Operation::NewBody,
         FeatureKind::CellGrid { .. } | FeatureKind::Hole { position_in_component: true, .. } => true,
         _ => false,
     }
