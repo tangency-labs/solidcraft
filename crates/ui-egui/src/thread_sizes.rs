@@ -196,10 +196,10 @@ pub(crate) fn rows(
             error: state.error.filter(|_| state.prompt.is_none()),
         },
     );
+    // A pick recalls the size even when it is the one picked already: the rows may have been
+    // edited since.
     let mut picked = false;
-    if let Some(selected) = intent.select
-        && selected != state.selected
-    {
+    if let Some(selected) = intent.select {
         state.selected = selected;
         state.prompt = None;
         state.confirming_delete = false;
@@ -235,6 +235,12 @@ pub(crate) fn rows(
         *state = PersonalState::default();
     } else if intent.cancel {
         state.confirming_delete = false;
+    }
+    // The rows are read again from the size picked, even when the designation did not change (a
+    // row edit that failed leaves it as it was), keeping the section's own state.
+    if picked && let Some(mut fresh) = CustomRows::of(designation) {
+        fresh.saved = std::mem::take(&mut r.saved);
+        *r = fresh;
     }
     picked
 }

@@ -1375,9 +1375,9 @@ fn custom_rows(
     face: Option<f64>,
 ) -> bool {
     if rows.as_ref().is_none_or(|r| r.source != *designation) {
-        let saved = rows.as_mut().map(|r| std::mem::take(&mut r.saved)).unwrap_or_default();
         if let Some(mut read) = CustomRows::of(designation) {
-            read.saved = saved;
+            // New rows, the same Saved sizes section: its pick, prompt and error carry over.
+            read.saved = rows.as_mut().map(|r| std::mem::take(&mut r.saved)).unwrap_or_default();
             let evaluated = evaluated_designation(doc, designation);
             if thread(&evaluated).is_none() {
                 read.refusal = threads::read_thread(&evaluated).err();
@@ -1385,7 +1385,6 @@ fn custom_rows(
             *rows = Some(Box::new(read));
         } else if rows.is_none() {
             let mut fresh = CustomRows::for_face(face);
-            fresh.saved = saved;
             if designation.trim().is_empty() {
                 if let Some(made) = fresh.compose(doc) {
                     *designation = made;
