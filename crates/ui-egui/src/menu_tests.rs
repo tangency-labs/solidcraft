@@ -1692,7 +1692,7 @@ fn canvas_menu_hides_renames_calibrates_and_deletes() {
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let id = app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap();
+    let id = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"]).unwrap();
     let t = Target::Canvas { id };
     act(&mut app, &t, "Show/Hide");
     assert!(!app.session.doc.canvases[0].visible);
@@ -1740,8 +1740,8 @@ fn deleting_sketch_entities_ignores_a_canvas_removed_by_undo() {
         png.extend(2u32.to_be_bytes());
         png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
         let data = crate::scenario::image_file(&png);
-        let kept = app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"].as_u64().unwrap();
-        let removed = app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"].as_u64().unwrap();
+        let kept = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"]).unwrap();
+        let removed = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"]).unwrap();
         // A Browser selection is UI state, so Undo leaves the removed canvas picked.
         app.tree.picked_canvases = vec![removed];
         app.run("edit.undo", json!({})).unwrap();
@@ -1781,8 +1781,8 @@ fn edit_canvas_from_the_toolbar_edits_the_picked_canvas() {
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let first = app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap();
-    let second = app.run("canvas.insert", json!({"path": data, "plane": "XZ", "width": 80})).unwrap()["canvas"].as_u64().unwrap();
+    let first = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"]).unwrap();
+    let second = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XZ", "width": 80})).unwrap()["canvas"]).unwrap();
     app.tree.picked_canvases = vec![second];
     assert!(!crate::sketch_tools::start_hook(&mut app, "canvas.edit"));
     let panel = app.tree.canvas_panel.clone().unwrap();
@@ -1892,9 +1892,9 @@ fn show_hide_and_lock_take_every_selected_canvas_and_construction_row() {
     let png = crate::scenario::image_file(&[
         0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0, 0, 0, 0,
     ]);
-    let canvases: Vec<u64> = ["XY", "XZ", "YZ"]
+    let canvases: Vec<ObjectId> = ["XY", "XZ", "YZ"]
         .iter()
-        .map(|plane| app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"].as_u64().unwrap())
+        .map(|plane| ObjectId::from_json(&app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"]).unwrap())
         .collect();
     app.tree.picked_canvases = canvases[..2].to_vec();
     let state = |app: &SolveApp| app.session.doc.canvases.iter().map(|c| (c.visible, c.locked)).collect::<Vec<_>>();
@@ -2302,7 +2302,7 @@ fn rename_shows_f2_and_f2_with_a_menu_open_renames_what_the_menu_is_for() {
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let canvas = h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap();
+    let canvas = ObjectId::from_json(&h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"]).unwrap();
     let rename_key = |app: &SolveApp, target: &Target| {
         context_menu::entries(app, target)
             .into_iter()
@@ -3036,7 +3036,7 @@ fn every_context_target_has_identified_icon_rows_including_submenus() {
         Target::NamedViews,
         Target::ViewGizmo,
         Target::NamedView { name: "Top".into() },
-        Target::Canvas { id: 1 },
+        Target::Canvas { id: ObjectId::numbered(1) },
         Target::Section { plane: 1 },
         Target::Analysis,
         Target::Folder { component: 0, folder: "bodies".into(), scope: "c0".into() },
@@ -3321,9 +3321,9 @@ fn browser_plane_canvas_and_joint_delete_take_every_selected_row() {
     let png = crate::scenario::image_file(&[
         0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0, 0, 0, 0,
     ]);
-    let canvases: Vec<u64> = ["XY", "XZ", "YZ"]
+    let canvases: Vec<ObjectId> = ["XY", "XZ", "YZ"]
         .iter()
-        .map(|plane| h.app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"].as_u64().unwrap())
+        .map(|plane| ObjectId::from_json(&h.app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"]).unwrap())
         .collect();
     h.app.tree.picked_canvases = canvases[..2].to_vec();
     delete_from_menu(&mut h, &Target::Canvas { id: canvases[0] });

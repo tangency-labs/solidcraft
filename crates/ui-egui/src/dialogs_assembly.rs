@@ -341,12 +341,22 @@ pub struct JointForm {
     /// Primary-origin resolution is reused until the authored picks or source revision change.
     alignment_primary_key: Option<u64>,
     alignment_primary_cache: [Option<JointOrigin>; 2],
+    /// Edit Joint, per side, kept with `alignment_primary_cache`: why the joint's own origin
+    /// can't be found, and why the side as the dialog has it now can't (#32614).
+    lost_sides: [LostSide; 2],
     /// Backend A/B -> primary UI row, captured when this creation dialog opens.
     pub primary_order: [usize; 2],
     /// As-built: each component picked whole (its Browser row, or the component selected when
     /// the dialog opened). Its bodies are one side, not parts to separate; a record goes once any
     /// of its bodies leaves Components.
     pub whole_components: Vec<WholeComponent>,
+}
+
+/// See [`JointForm::lost_sides`]. Both `None` for a side that is found.
+#[derive(Clone, Debug, Default)]
+struct LostSide {
+    saved: Option<String>,
+    now: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -394,6 +404,7 @@ impl JointForm {
             alignment_revision: 0,
             alignment_primary_key: None,
             alignment_primary_cache: [None, None],
+            lost_sides: Default::default(),
             primary_order: [0, 1],
             whole_components: Vec::new(),
         }
@@ -2128,6 +2139,9 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     let _ = app.run("occurrence.ground", json!({ "occurrence":held.occurrence,"grounded":false }));
                 }
             }
+            for (i, line) in joint_error_lines(app, f).iter().enumerate() {
+                host.show([Field::error_status(&format!("joint_error_{i}"), line)]);
+            }
             let mut selected = f.kind;
             host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS)]);
             kind_icons(host, &mut selected);
@@ -3076,6 +3090,44 @@ fn resolve_primary_alignment_origin(s: &Session, f: &JointForm, inputs: &[SelInp
     s.joint_origin_for_alignment(&snap.param).ok()
 }
 
+/// Which sides of the joint being edited can't be found, with `f.alignment_primary_cache` just
+/// resolved. A side that was lost stays so until a pick in its place is found.
+fn lost_sides(s: &Session, f: &JointForm) -> [LostSide; 2] {
+    let Some(j) = f.editing.and_then(|id| s.doc.assembly.joints.iter().find(|j| j.id == id)) else { return Default::default() };
+    let st = s.model.state();
+    let why = |o: &JointOrigin| solidcraft_engine::doc::joints::resolve_origin(&s.doc, &st, o).err().map(|e| e.to_string());
+    let side = |saved: &JointOrigin, now: &Option<JointOrigin>| {
+        let Some(lost) = why(saved) else { return LostSide::default() };
+        let now = match now {
+            Some(o) if o != saved => why(o),
+            _ => Some(lost.clone()),
+        };
+        LostSide { saved: Some(lost), now }
+    };
+    let [a, b] = &f.alignment_primary_cache;
+    [side(&j.a, a), side(&j.b, b)]
+}
+
+/// What Edit Joint says of a joint the last solve left out (#32614): each side still to be picked
+/// again, with why it is lost, or the solver's reason when that is not a lost side.
+fn joint_error_lines(app: &SolveApp, f: &JointForm) -> Vec<String> {
+    let s = &app.session;
+    let Some(id) = f.editing else { return Vec::new() };
+    let Some(error) = s.joint_issues().errors.get(&id) else { return Vec::new() };
+    let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id && !j.suppressed) else { return Vec::new() };
+    if !f.lost_sides.iter().any(|side| side.saved.as_ref() == Some(error)) {
+        return vec![tr!("joint.does_not_hold", joint = &crate::i18n::tr_name(&j.name), reason = &crate::i18n::tr_diagnostic(error))];
+    }
+    ["Component 1", "Component 2"]
+        .into_iter()
+        .zip(&f.lost_sides)
+        .filter_map(|(side, lost)| {
+            let reason = crate::i18n::tr_diagnostic(lost.now.as_ref()?);
+            Some(tr!("joint.pick_side_again", joint = &crate::i18n::tr_name(&j.name), side = solidcraft_ui_text::tr_label(side), reason = &reason))
+        })
+        .collect()
+}
+
 fn alignment_occurrences(s: &Session, f: &JointForm, inputs: &[SelInput]) -> Option<[u64; 2]> {
     Some([alignment_primary_origin(s, f, inputs, 0)?.occurrence, alignment_primary_origin(s, f, inputs, 1)?.occurrence])
 }
@@ -3091,6 +3143,7 @@ pub(crate) fn resolve_alignment_order(s: &Session, d: &mut Dialog, interaction: 
     let key = alignment_primary_key(s, f, &d.inputs);
     if f.alignment_primary_key != Some(key) {
         f.alignment_primary_cache = std::array::from_fn(|side| resolve_primary_alignment_origin(s, f, &d.inputs, side));
+        f.lost_sides = lost_sides(s, f);
         f.alignment_primary_key = Some(key);
     }
     let supported = (0..2).all(|side| {
@@ -4945,6 +4998,12 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
     }
 }
 
+/// The eye belongs to the joint even in a placement's folder. Only the root
+/// folder can hide every glyph without switching the individual eyes off.
+fn joint_eye_note(folder_shown: bool) -> Option<String> {
+    (!folder_shown).then(|| tr!("browser.hidden_by_folder", folder = tr!("ui.joints")))
+}
+
 /// The Joints folder at the top of the Browser: a row per joint (double-click edits, the menu
 /// edits, drives, suppresses or deletes). Returns the joint whose row is under the pointer.
 pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, depth: usize) -> Option<u64> {
@@ -5003,6 +5062,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
     }
     let mut dialog: Option<Dialog> = None;
     let mut hovered = None;
+    let hidden = joint_eye_note(folder_shown);
     for (id, name, kind, suppressed, constraint) in joints {
         let visible = app.session.joint_visible(id);
         let selected = app.tree.picked_joints.contains(&id);
@@ -5022,6 +5082,8 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
                 rename: true,
                 selected,
                 dim: suppressed || !visible || !folder_shown,
+                eye_note: hidden.as_deref().filter(|_| visible),
+                count: if suppressed { solidcraft_ui_text::tr_label("Suppressed") } else { "" },
                 emphasis,
                 status: joint_status(app, id, suppressed),
                 status_tip: status_tip.as_ref(),
@@ -5279,12 +5341,24 @@ fn joint_group(
         return None;
     }
     let open = is_open(app, key, false);
+    let folder_shown = !app.session.folder_hidden("c0/joints");
+    let hidden = joint_eye_note(folder_shown);
     // A closed group shows the worst state of the joints in it (#27039).
     let (status, status_tip) = if open { (None, None) } else { worst_joint_status(app, &joints.iter().map(|j| j.id).collect::<Vec<_>>()) };
     let r = node_row(
         rows,
         Spec { key, ..Default::default() },
-        Row { depth, fold: Some(open), icon, label, status, status_tip: status_tip.as_ref(), ..Default::default() },
+        Row {
+            depth,
+            fold: Some(open),
+            icon,
+            label,
+            dim: !folder_shown,
+            tip: hidden.as_deref(),
+            status,
+            status_tip: status_tip.as_ref(),
+            ..Default::default()
+        },
     );
     if r.fold || r.clicked {
         toggle(app, key, false);
@@ -5292,8 +5366,6 @@ fn joint_group(
     if !open {
         return None;
     }
-    // Hiding the root folder hides every glyph: these rows fade with it, as its own rows do.
-    let folder_shown = !app.session.folder_hidden("c0/joints");
     let mut dialog: Option<Dialog> = None;
     let mut hovered = None;
     for j in joints.iter().cloned() {
@@ -5316,6 +5388,8 @@ fn joint_group(
                 rename: true,
                 selected,
                 dim: j.suppressed || !visible || !folder_shown,
+                eye_note: hidden.as_deref().filter(|_| visible),
+                count: if j.suppressed { solidcraft_ui_text::tr_label("Suppressed") } else { "" },
                 status: joint_status(app, id, j.suppressed),
                 status_tip: status_tip.as_ref(),
                 ..Default::default()

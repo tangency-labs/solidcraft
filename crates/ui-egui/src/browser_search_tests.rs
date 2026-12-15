@@ -1156,10 +1156,11 @@ fn canvases_appear_in_the_kind_list_filter_the_tree_and_select_all() {
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let front =
-        h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80, "name": "Front blueprint"})).unwrap()["canvas"].as_u64().unwrap();
-    let logo =
-        h.app.run("canvas.insert", json!({"path": data, "plane": "XZ", "width": 40, "name": "Logo decal"})).unwrap()["canvas"].as_u64().unwrap();
+    let insert = |h: &mut crate::scenario::Harness, p: serde_json::Value| {
+        solidcraft_engine::doc::ids::ObjectId::from_json(&h.app.run("canvas.insert", p).unwrap()["canvas"]).unwrap()
+    };
+    let front = insert(&mut h, json!({"path": data, "plane": "XY", "width": 80, "name": "Front blueprint"}));
+    let logo = insert(&mut h, json!({"path": data, "plane": "XZ", "width": 40, "name": "Logo decal"}));
     h.frames(3);
 
     open(&mut h);
