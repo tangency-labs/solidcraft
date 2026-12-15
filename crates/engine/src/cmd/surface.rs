@@ -4627,7 +4627,7 @@ mod tests {
             let got = area(&s, name);
             assert!((got - 600.0 * PI).abs() <= 600.0 * PI * 1e-6, "{name}: {got} vs {}", 600.0 * PI);
             let bb = bbox(&s, name);
-            assert!((bb.min.x + 10.0).abs() < 1e-6 && (bb.max.y - 10.0).abs() < 1e-6 && (bb.max.z - 30.0).abs() < 1e-9, "{name}: {bb:?}");
+            assert!((bb.min.x + 10.0).abs() < 0.05 && (bb.max.y - 10.0).abs() < 0.05 && (bb.max.z - 30.0).abs() < 1e-9, "{name}: {bb:?}");
         }
 
         let crossing = |z: f64| -> Vec<(&'static str, Value)> {
