@@ -972,6 +972,14 @@ fn a_chain_and_a_set_run_through_centre_annotations() {
     assert_eq!(texts(&set), ["24.02", "50.00"], "from the plate's corner: {set}");
     let added = run(&mut s, DIMENSION_EDIT, json!({"dimension": set["dimension"], "set": {"targets": {"add": [right_end]}}}));
     assert_eq!(texts(&run(&mut s, DIMENSION_INSPECT, json!({"dimension": added["dimension"]}))), ["24.02", "50.00", "75.98"]);
+    // Each lists the centre annotations it measures, in order: what its lines never break, and what
+    // a deleted annotation loses or repairs.
+    let id = |reply: &Value| ids::decode(reply.as_str().unwrap()).unwrap();
+    let measured = vec![id(&mark), id(&circle), id(&line)];
+    let d = s.drawing("test").unwrap();
+    let annotations = |dimension: &Value| d.dimensions.iter().find(|x| x.id == id(dimension)).unwrap().kind.centre_annotations();
+    assert_eq!(annotations(&chain["dimension"]), measured, "the chain's points");
+    assert_eq!(annotations(&added["dimension"]), measured, "the set's origin and targets");
 
     let before = s.drawing("test").unwrap().to_json().unwrap();
     let chained =
