@@ -14025,7 +14025,9 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
         // Delete takes a point's curves with it. A window or lasso must leave a point out
         // if it leaves any of those curves out (#33163). With curves filtered out the user
-        // is picking points directly, as in a dialog that asks for points.
+        // is picking points directly, as in a dialog that asks for points. A hidden curve
+        // (construction geometry switched off) cannot be taken at all, so its points stay
+        // pickable as before.
         let whole_curves = app.dialog.is_none() && !bx.crossing && !off("sketch_points");
         let mut points_on_missed_curves = std::collections::HashSet::new();
         for (i, c) in ss.sketch.curves.iter().enumerate().filter(|_| !off("sketch") && !off("sketch_curves")) {
@@ -14035,7 +14037,10 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
                 continue;
             }
             let selected_handle = c.spline_handle_of.as_ref().is_some_and(|parent| selected_splines.contains(parent));
-            if (shown.get(i).copied().unwrap_or(false) || selected_handle) && box_takes_curve(app, ss, i, proj, &bx, selected_handle) {
+            if !shown.get(i).copied().unwrap_or(false) && !selected_handle {
+                continue;
+            }
+            if box_takes_curve(app, ss, i, proj, &bx, selected_handle) {
                 out.push(Sel::SketchCurve { id: c.id.clone(), sketch: None });
             } else if whole_curves {
                 points_on_missed_curves.extend(c.kind.point_ids());
