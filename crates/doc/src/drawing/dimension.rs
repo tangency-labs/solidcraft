@@ -1423,25 +1423,30 @@ impl Document {
         }
         let mut picker = Picker::new(self, model, path);
         let (body, edges) = match pick {
-            CornerPick::Point(p) => match picker.corner_if_any(*p, &drawn)? {
-                // A corner only bodies the view leaves out have: on a section, where the cut
-                // crosses an edge the view draws at the same point is the corner it shows.
-                Some(corner) if !picker.state.bodies.get(corner.0).is_some_and(|b| drawn(&b.name)) => match view.and_then(section_plane) {
-                    Some(Ok(plane)) => match self.crossing_at(model, &mut picker, *p, path, plane, &drawn) {
-                        Ok(Some(crossing)) if matches!(&crossing, ModelPoint::Crossing(c) if drawn(&c.crossing.edge.body)) => return Ok(crossing),
-                        _ => corner,
-                    },
-                    _ => corner,
-                },
-                Some(corner) => corner,
-                // No corner of the model: on a section, where an edge crosses its cut.
-                None => {
-                    let no_corner = format!("no corner at {}", at(&EdgePick::Point(*p)));
-                    let Some(section) = view.and_then(section_plane) else { return Err(DocError::Invalid(no_corner)) };
-                    let plane = section.map_err(|cause| DocError::Invalid(format!("{no_corner}: {cause}")))?;
-                    return self.crossing_at(model, &mut picker, *p, path, plane, &drawn)?.ok_or(DocError::Invalid(no_corner));
+            CornerPick::Point(p) => {
+                let found = picker.corners_at(*p, &drawn);
+                // Corners only bodies the view leaves out have, one or several: on a section,
+                // where the cut crosses an edge the view draws at the same point is the corner it
+                // shows. Otherwise the corner, a hidden one included, as without the cut.
+                let hidden = found.first().is_some_and(|(i, _)| !picker.state.bodies.get(*i).is_some_and(|b| drawn(&b.name)));
+                if hidden
+                    && let Some(Ok(plane)) = view.and_then(section_plane)
+                    && let Ok(Some(crossing)) = self.crossing_at(model, &mut picker, *p, path, plane, &drawn)
+                    && matches!(&crossing, ModelPoint::Crossing(c) if drawn(&c.crossing.edge.body))
+                {
+                    return Ok(crossing);
                 }
-            },
+                match picker.corner_among(*p, found)? {
+                    Some(corner) => corner,
+                    // No corner of the model: on a section, where an edge crosses its cut.
+                    None => {
+                        let no_corner = format!("no corner at {}", at(&EdgePick::Point(*p)));
+                        let Some(section) = view.and_then(section_plane) else { return Err(DocError::Invalid(no_corner)) };
+                        let plane = section.map_err(|cause| DocError::Invalid(format!("{no_corner}: {cause}")))?;
+                        return self.crossing_at(model, &mut picker, *p, path, plane, &drawn)?.ok_or(DocError::Invalid(no_corner));
+                    }
+                }
+            }
             CornerPick::Edges(picks) => {
                 // One past the most a corner names, so the record's rule refuses the rest.
                 let picked = picks.iter().take(MAX_VERTEX_EDGES + 1).map(|e| picker.edge(e)).collect::<Result<Vec<_>>>()?;
@@ -1491,7 +1496,7 @@ impl Document {
     /// Where an edge crosses the cutting plane `plane` at `p`, saved as that crossing: `None` when
     /// no edge crosses it there. Every edge of the bodies placed here is crossed with the plane by
     /// the kernel, from its exact curve, and one must cross at `p` itself. As for a corner
-    /// ([`Picker::corner_if_any`]), bodies `drawn` turns away are set aside when a body the view
+    /// ([`Picker::corners_at`]), bodies `drawn` turns away are set aside when a body the view
     /// draws crosses there too.
     fn crossing_at(
         &self,
@@ -3420,11 +3425,12 @@ impl<'a> Picker<'a> {
         }
     }
 
-    /// The corner at `p`: the body whose edges end there, and those edges; `None` when no edge of
-    /// any body ends there. Bodies `drawn` turns away are set aside when another body at `p` is
+    /// The bodies with a corner at `p`, each with its edges that end there; [`Picker::corner_among`]
+    /// takes the one corner. Bodies `drawn` turns away are set aside when another body at `p` is
     /// drawn, so a corner two bodies share is the one the view draws (#25952). When none of the
-    /// bodies there are drawn, every body stays.
-    fn corner_if_any(&mut self, p: Vec3, drawn: impl Fn(&str) -> bool) -> Result<Option<(usize, Vec<usize>)>> {
+    /// bodies there are drawn, every body stays. Either way, the bodies given are all drawn, or
+    /// none is.
+    fn corners_at(&mut self, p: Vec3, drawn: impl Fn(&str) -> bool) -> Vec<(usize, Vec<usize>)> {
         let mut found: Vec<(usize, Vec<usize>, bool)> = Vec::new();
         for i in 0..self.state.bodies.len() {
             if self.placed(i).is_none() {
@@ -3449,6 +3455,12 @@ impl<'a> Picker<'a> {
         if !shown.is_empty() {
             found = shown;
         }
+        found
+    }
+
+    /// The corner at `p` among `found`, the bodies with a corner there ([`Picker::corners_at`]):
+    /// the body whose edges end there, and those edges; `None` when no edge of any body ends there.
+    fn corner_among(&self, p: Vec3, mut found: Vec<(usize, Vec<usize>)>) -> Result<Option<(usize, Vec<usize>)>> {
         let corner = at(&EdgePick::Point(p));
         // The end of one open edge that no other edge reaches is a corner too: where a revolved
         // face closes on its axis (#30320). A closed edge's one vertex is only where it starts.
