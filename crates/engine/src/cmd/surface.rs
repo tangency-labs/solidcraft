@@ -1166,8 +1166,30 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
     add_feature(s, p, kind)
 }
 
-fn bodies_param(s: &Session, p: &Value, cmd: &str) -> Result<Vec<String>> {
-    let bodies = string_list(cmd, p, "bodies")?;
+/// `names` with the names of another placement of the active component's bodies (`Sheet (Part:2)`,
+/// a copy of the part) as the bodies' own names. A feature of that component makes its result in
+/// it, so every placement shows the result where it shows the bodies. The names stay as given,
+/// and are refused below, unless they are all bodies of the active component seen in one
+/// placement: elsewhere the result would be made at the component's first placement.
+fn own_names(s: &Session, names: Vec<String>) -> Vec<String> {
+    let st = s.model.state();
+    if names.iter().all(|n| st.body(n).is_some()) {
+        return names;
+    }
+    let shown = s.placed_document().body_frames_with_source(&st);
+    let mut own = Vec::with_capacity(names.len());
+    let mut placement = None;
+    for name in &names {
+        let Some((_, body, component, path, _)) = shown.iter().find(|(world, ..)| world == name) else { return names };
+        if *component != s.active_component || *placement.get_or_insert(path) != path {
+            return names;
+        }
+        own.push(body.clone());
+    }
+    own
+}
+
+fn bodies_param(s: &Session, bodies: Vec<String>, cmd: &str) -> Result<Vec<String>> {
     if bodies.is_empty() {
         return Err(bad(cmd, "`bodies` must list bodies"));
     }
@@ -1185,7 +1207,7 @@ fn bodies_param(s: &Session, p: &Value, cmd: &str) -> Result<Vec<String>> {
 
 fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.stitch";
-    let bodies = bodies_param(s, p, cmd)?;
+    let bodies = bodies_param(s, own_names(s, string_list(cmd, p, "bodies")?), cmd)?;
     let tolerance = expr(p, "tolerance").unwrap_or_else(|| "0".into());
     check_expr(s, &tolerance, Kind::Length, cmd, "tolerance")?;
     let allow_open = bool_(p, "allow_open").unwrap_or(false);
@@ -1198,7 +1220,18 @@ fn thicken(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.thicken";
-    let bodies = bodies_param(s, p, cmd)?;
+    let operation = operation(p, cmd)?;
+    let mut bodies = string_list(cmd, p, "bodies")?;
+    let mut targets = string_list(cmd, p, "targets")?;
+    // Sheets and targets are renamed together or not at all: all are of one placement. A cut, join
+    // or intersect names its targets, or it would find them from the part's first placement.
+    if operation == solidcraft_doc::Operation::NewBody || !targets.is_empty() {
+        let sheets = bodies.len();
+        bodies.append(&mut targets);
+        bodies = own_names(s, bodies);
+        targets = bodies.split_off(sheets);
+    }
+    let bodies = bodies_param(s, bodies, cmd)?;
     let thickness = required_expr(p, "thickness", cmd, "`thickness` is required")?;
     check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
     let symmetric = bool_(p, "symmetric").unwrap_or(false);
@@ -1235,8 +1268,8 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
         symmetric,
         form_half_walls,
         form_planar_walls: planar.iter().any(|&wall| wall).then_some(planar),
-        operation: operation(p, cmd)?,
-        targets: string_list(cmd, p, "targets")?.into_iter().map(BodyName).collect(),
+        operation,
+        targets: targets.into_iter().map(BodyName).collect(),
     };
     add_feature(s, p, kind)
 }
@@ -3109,6 +3142,78 @@ mod tests {
         }
     }
 
+    /// A part placed twice, edited in its copy: Stitch and Thicken take the sheets by the names
+    /// that copy shows them under (`A (Part:2)`), and the result is shown on them in both.
+    #[test]
+    fn stitch_and_thicken_take_the_sheets_of_a_copy_of_the_active_part() {
+        let low = |s: &Session, name: &str| {
+            let st = s.world_state().unwrap();
+            let bb = st.body(name).unwrap().mesh().bounds();
+            [bb.min.x.round(), bb.min.y.round(), bb.min.z.round()]
+        };
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
+        sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+        sheet(&mut s, "XY", "B", [10.0, 0.0], [20.0, 10.0]);
+        sheet(&mut s, "XY", "C", [0.0, 20.0], [5.0, 25.0]);
+        run(&mut s, "solid.box", json!({"corner": [0, 20, 0], "length": 10, "width": 10, "height": 5, "body_name": "Block"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let copy = run(&mut s, "occurrence.copy", json!({"component": "Part"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "occurrence.move", json!({"occurrence": copy, "space": "world", "translate": [0, 40, 0]}));
+        let [a, b] = ["A", "B"].map(|n| s.doc.world_body_name(&s.model.state(), n, part, &[copy]));
+        assert_eq!(a, "A (Part:2)");
+
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [0, 20, 0], "length": 10, "width": 10, "height": 5, "body_name": "Outside", "operation": "new_body"}),
+        );
+        let c = s.doc.world_body_name(&s.model.state(), "C", part, &[copy]);
+
+        sheet(&mut s, "XY", "Loose", [0.0, 60.0], [5.0, 65.0]);
+
+        // With the root active the result would be made at the part's first placement: refused.
+        for (cmd, params) in
+            [("surface.stitch", json!({"bodies": [a, b]})), ("surface.thicken", json!({"bodies": [a], "thickness": 2, "operation": "new_body"}))]
+        {
+            let e = s.execute(cmd, &params).unwrap_err().to_string();
+            assert!(e.contains("no body `A (Part:2)`"), "{cmd}: {e}");
+        }
+
+        run(&mut s, "component.activate", json!({"component": "Part", "occurrence": copy, "path": [copy]}));
+        // One sheet from each placement: they are apart where they are shown.
+        let e = s.execute("surface.stitch", &json!({"bodies": ["A", b]})).unwrap_err().to_string();
+        assert!(e.contains("no body `B (Part:2)`"), "{e}");
+
+        run(&mut s, "surface.stitch", json!({"bodies": [a, b]}));
+        let slab = run(&mut s, "surface.thicken", json!({"bodies": [a], "thickness": 2, "operation": "new_body"}));
+        let slab = slab["created_bodies"][0].as_str().unwrap().to_string();
+        let on_copy = s.doc.world_body_name(&s.model.state(), &slab, part, &[copy]);
+        // A copy's sheet with a body outside the part, or with targets left to be found, would be
+        // cut from the part's first placement; so would a target of the copy with another's sheet.
+        for params in [
+            json!({"bodies": [c], "thickness": 2, "operation": "cut", "targets": ["Outside"]}),
+            json!({"bodies": [c], "thickness": 2, "operation": "cut"}),
+            json!({"bodies": ["C"], "thickness": 2, "operation": "cut", "targets": [s.doc.world_body_name(&s.model.state(), "Block", part, &[copy])]}),
+            json!({"bodies": ["Loose"], "thickness": 2, "operation": "cut", "targets": [s.doc.world_body_name(&s.model.state(), "Block", part, &[copy])]}),
+        ] {
+            let e = s.execute("surface.thicken", &params).unwrap_err().to_string();
+            assert!(e.contains("(Part:2)`"), "{params}: {e}");
+        }
+
+        // A target named as the copy shows it is cut too.
+        let block = s.doc.world_body_name(&s.model.state(), "Block", part, &[copy]);
+        run(&mut s, "surface.thicken", json!({"bodies": [c], "thickness": 2, "operation": "cut", "targets": [block]}));
+        assert!((volume(&s, "Block") - 450.0).abs() < 1e-6, "{}", volume(&s, "Block"));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for s in [&s, &cold] {
+            // The stitched sheet, C, the block and the new slab, each in both placements.
+            assert_eq!(s.world_state().unwrap().bodies.len(), 10);
+            assert_eq!(low(s, &slab), [0.0, 0.0, 0.0]);
+            assert_eq!(low(s, &on_copy), [0.0, 40.0, 0.0]);
+        }
+    }
+
     /// Sheets placed by a body offset (as an imported or linked part's bodies are) are sewn
     /// where they are shown too. A and B side by side in one part moved 7 mm along x, both
     /// placed by the same offset of -5 mm along x: they meet as drawn, and are sewn (7 edges)
@@ -3189,6 +3294,78 @@ mod tests {
         assert_eq!(edge_count(&s, "A"), 10, "kept as saved");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(edge_count(&s, "A"), 7, "the rebuilt sheet, sewn where B is shown");
+    }
+
+    /// The faces of `body` as (area, unit normal), from `model.faces`.
+    fn flat_faces(s: &mut Session, body: &str) -> Vec<(f64, [f64; 3])> {
+        let listed = run(s, "model.faces", json!({"body": body}));
+        let number = |v: &Value| v.as_f64().unwrap_or(f64::NAN);
+        listed["faces"]
+            .as_array()
+            .map(|faces| {
+                faces
+                    .iter()
+                    .map(|f| (number(&f["area"]), [number(&f["plane_normal"][0]), number(&f["plane_normal"][1]), number(&f["plane_normal"][2])]))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Unstitch and Reverse Normal take the face the point lies on, however near it is to an edge
+    /// of a long face. A 100 × 100 × 1 plate: (50, 1, 1) is on its top, 1 mm from the front wall,
+    /// whose display triangle has a middle and corners nearer the point than the top's have.
+    #[test]
+    fn a_face_pick_beside_an_edge_of_a_long_face_takes_that_face() {
+        for (point, z) in [([50.0, 1.0, 1.0], 1.0), ([1.0, 50.0, 1.0], 1.0), ([50.0, 3.0, 0.0], 0.0)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 100]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Square", "distance": 1}));
+            run(&mut s, "surface.unstitch", json!({"body": "Body1", "faces": [point]}));
+            let taken = bbox(&s, "Body2");
+            assert!((area(&s, "Body2") - 10_000.0).abs() < 1e-6, "{point:?}: {} mm2 taken", area(&s, "Body2"));
+            assert!((taken.min.z - z).abs() < 1e-9 && (taken.max.z - z).abs() < 1e-9, "{point:?}: {taken:?}");
+
+            // The five faces left are one sheet: turn over the other wide face, picked the same way.
+            let other = [point[0], point[1], 1.0 - z];
+            let before = flat_faces(&mut s, "Body1");
+            run(&mut s, "surface.reverse_normal", json!({"body": "Body1", "faces": [other]}));
+            let after = flat_faces(&mut s, "Body1");
+            let turned: Vec<f64> = before.iter().zip(&after).filter(|(a, b)| a.1 != b.1).map(|(a, _)| a.0).collect();
+            assert!(turned.len() == 1 && (turned[0] - 10_000.0).abs() < 1e-6, "{point:?}: turned faces of area {turned:?}");
+        }
+    }
+
+    #[test]
+    fn a_surface_fillet_to_a_solid_face_picked_beside_an_edge_rounds_onto_that_face() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 1, "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 10], [100, 10]], "ids": ["w"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": ["w"], "distance": 11, "body_name": "Wall"}));
+        let fillet = json!({"a": {"body": "Wall", "point": [50, 10, 8]}, "b": {"body": "Plate", "point": [50, 1, 1]}, "radius": 2});
+        run(&mut s, "surface.fillet", fillet);
+        // The wall above the round, 100 x 8, and a quarter cylinder of radius 2 along it.
+        let want = 800.0 + std::f64::consts::PI * 100.0;
+        assert!((area(&s, "Wall") - want).abs() < 1e-6, "{}", area(&s, "Wall"));
+        let b = s.model.state().body("Wall").unwrap().body.outline_bounds();
+        assert!((b.min.z - 1.0).abs() < 1e-6 && (b.min.y - 8.0).abs() < 1e-6, "on the plate's top: {b:?}");
+    }
+
+    /// `unstitch-face-near-edge-0.64.0.sc`: the plate above unstitched at (50, 1, 1) by SolidCraft
+    /// 0.64.0, which took the 100 mm² front wall. It opens showing what it saved; the rebuild
+    /// beside the window takes the top the point lies on, says so, and Undo shows it.
+    #[test]
+    fn an_unstitch_saved_by_0_64_beside_an_edge_rebuilds_once() {
+        let mut s = opened_0_62_0("unstitch-face-near-edge-0.64.0.sc");
+        assert!((area(&s, "Body2") - 100.0).abs() < 1e-6, "shown as saved");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        assert!((area(&s, "Body2") - 100.0).abs() < 1e-6, "kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "Body2") - 10_000.0).abs() < 1e-6, "the top, on which the point lies");
     }
 
     /// A cylindrical wall's seam is used twice by its face; only the two circular rims are open.

@@ -11021,6 +11021,41 @@ fn edges_kept_counts_the_blends_that_keep_edges() {
     assert_eq!(rounded(&[front, back], BlendOptions::default()), 0);
 }
 
+/// A [`Turn::MitreFirst`] round refused where no session came to a Turn corner is not built again
+/// with Auto's turns: the sessions read the turns at a Turn corner only, so Auto's would be the
+/// mitre's again, refused the same way. The block's front top edge alone at r 100, where
+/// overflowing keeps nothing of the block, is refused naming the largest radius that fits, and
+/// runs as many blend sessions as the mitre alone or Auto alone (a lone round keeping its edges,
+/// each session counted by [`solidcore_ops::edges_kept`]), one fewer than with the Auto rerun.
+#[test]
+fn a_mitre_first_round_refused_at_no_turn_corner_is_not_built_again() {
+    rig_fixes();
+    let refused = |turn: Turn| {
+        let b = block();
+        let e = edge_at(&b, [15.0, 0.0, 10.0]);
+        let before = solidcore_ops::edges_kept();
+        let options = BlendOptions {
+            turn,
+            ..BlendOptions::default()
+        };
+        let err = blend_with(
+            &b,
+            Blend::Round,
+            &[e],
+            &[100.0],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .expect_err("a round of 100 on the block's top edge is refused");
+        (format!("{err:?}"), solidcore_ops::edges_kept() - before)
+    };
+    let mitre = refused(Turn::Mitre);
+    assert!(mitre.0.contains("TooLarge"), "{mitre:?}");
+    assert_eq!(refused(Turn::MitreFirst), mitre);
+    assert_eq!(refused(Turn::Auto), mitre);
+}
+
 /// #17616 rolling past (`EdgeOverflow::RollPast`, how fillets saved before #30466 build): the
 /// R10 round on the tab's top outside edge runs onto the inside face x = 87 and is trimmed at its
 /// crease there, its ball's centre (80, 40) in x, z: it takes off, per unit length, the tab's

@@ -2103,6 +2103,10 @@ impl SectionPlane {
     }
 }
 
+/// Commands that only set values: given the values already there, they add no undo step.
+const SETS_A_VALUE: [&str; 6] =
+    ["parameters.change", "appearance.assign", "material.assign", "occurrence.ground", "body.collision", "component.physical_override"];
+
 impl Session {
     /// The Section Analysis as an undo step keeps it.
     pub fn section_state(&self) -> SectionState {
@@ -5827,6 +5831,17 @@ impl Session {
             && let Some(next) = self.doc.refreshed_part_numbers()
         {
             self.doc = Arc::new(next);
+        }
+        // A value set to what it already is changes nothing: the design stays the one it was, so
+        // there is no undo step and what could be redone still can.
+        if outermost
+            && self.replacements == replacements
+            && SETS_A_VALUE.contains(&spec.id)
+            && r.is_ok()
+            && !Arc::ptr_eq(&self.doc, &before.doc)
+            && *self.doc == *before.doc
+        {
+            self.doc = before.doc.clone();
         }
         // A parameter error that did not name the command names it here: the engine knows which
         // command ran, and the reader of the parameters may not (#6651).
