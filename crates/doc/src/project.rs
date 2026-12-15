@@ -163,10 +163,13 @@ pub fn reframe_link_sketch_placements(sketch: &mut Sketch, author: &crate::Mat, 
 }
 
 /// A sketch in the root reads every source at its live placement. A sketch that is moved or pasted
-/// there gives up the relationships captured in the part it came from.
+/// there gives up the relationships captured in the part it came from. While a link holds them,
+/// its occurrence `placement` is not read and can name a part the sketch has left, so it goes
+/// with them. A link that holds only an occurrence placement is left as it is.
 pub fn release_link_sketch_placements(sketch: &mut Sketch) {
-    for link in &mut sketch.links {
+    for link in sketch.links.iter_mut().filter(|link| !link.sketch_placements.is_empty()) {
         link.sketch_placements.clear();
+        link.placement = None;
     }
 }
 

@@ -446,6 +446,36 @@ fn linked_sketch_pasted_into_the_root_follows_the_joint() {
 }
 
 #[test]
+fn root_sketch_drops_the_picked_copy_its_stored_placement_had_replaced() {
+    // A link to a sketch of a part placed twice names the copy it reads. A move into another part
+    // also stores the source placement, which is then what the link reads. In the root neither holds.
+    for paste in [false, true] {
+        let mut s = route_linked_to_a_hinged_arm();
+        let arm = occ(&s, "Arm");
+        run(&mut s, "component.activate", json!({"component":"root"}));
+        let copy = run(&mut s, "occurrence.copy", json!({"occurrence":arm}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "occurrence.move", json!({"occurrence":copy, "translate":[0,0,50], "capture":true}));
+        run(&mut s, "component.activate", json!({"component":"Harness"}));
+        let mut id = run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Picked"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"refs":[{"sketch":"Source", "curve":"c1", "path":[arm]}], "projection_link":true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "component.create", json!({"name":"Part", "parent":"root", "grounded":true}));
+        run(&mut s, "component.move_features", json!({"features":["Picked"], "component":"Part"}));
+        let link = s.doc.sketch(id).unwrap().links[0].clone();
+        assert!(link.placement.is_some() && link.sketch_placements.len() == 1, "{link:?}");
+        if paste {
+            run(&mut s, "timeline.copy", json!({"features":["Picked"]}));
+            run(&mut s, "timeline.paste", json!({"component":"root"}));
+            id = s.doc.features.last().unwrap().id;
+        } else {
+            run(&mut s, "component.move_features", json!({"features":["Picked"], "component":"root"}));
+        }
+        assert!(!s.model.state().sketch(id).unwrap().sketch.links[0].lost, "paste={paste}");
+        check_route_follows_the_hinge(s, id);
+    }
+}
+
+#[test]
 fn saved_root_sketch_with_a_source_placement_builds_as_saved() {
     // Designs saved before #27441 can hold a root sketch that kept its source placement.
     // Opening one changes nothing: the sketch reads its source where the placement says.
