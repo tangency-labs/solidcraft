@@ -673,6 +673,12 @@ surface_fair
   inputs:
     Tolerance = sfair.tolerance (Length)
   expressions: sfair.tolerance
+surface_move_control_points
+  inputs:
+    X offset = smcp.x (Length)
+    Y offset = smcp.y (Length)
+    Z offset = smcp.z (Length)
+  expressions: smcp.x, smcp.y, smcp.z
 surface_morph
   inputs:
     Scale factor = smorph.scale (Unitless)

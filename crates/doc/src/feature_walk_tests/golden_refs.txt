@@ -282,6 +282,8 @@ surface_match
   remap_bodies: body
 surface_fair
   remap_bodies: body
+surface_move_control_points
+  remap_bodies: body
 surface_morph
   remap_bodies: base, body, control
 unstitch

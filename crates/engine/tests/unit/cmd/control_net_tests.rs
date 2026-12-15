@@ -357,7 +357,12 @@ fn moved_control_points_are_a_feature_that_reruns_on_rebuild() {
     run(&mut s, "parameters.add", json!({"name": "lift", "expression": "5 mm"}));
     let line = second_line(&mut s);
     let before = net_points(&mut s);
-    run(&mut s, "surface.move_control_points", json!({"body": "Sheet", "face": [0, 0, 10], "points": line, "offset": [0, "lift", 0]}));
+    let report = run(&mut s, "surface.move_control_points", json!({"body": "Sheet", "face": [0, 0, 10], "points": line, "offset": [0, "lift", 0]}));
+    assert_eq!(report["body"], "Sheet");
+    assert_eq!(report["face"], 0);
+    assert_eq!(report["moved_points"], 2);
+    assert!((num(&report["largest_move_mm"]) - 5.0).abs() < 1e-9);
+    assert_eq!(report["changed_faces"], json!([0]));
     let moved = net_points(&mut s);
     assert_eq!(moved.len(), before.len());
     for z in [0.0, 20.0] {
