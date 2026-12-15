@@ -186,7 +186,7 @@ pub(super) fn turn_around(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui:
 /// Whether the view's horizon is tilted, so the Level button has a level to turn to: upright
 /// and upside-down views (past the top of a free orbit) are level. Judged where a glide in
 /// flight is going, so a view on its way to level counts as level.
-pub(super) fn rolled(app: &SolveApp) -> bool {
+pub(crate) fn rolled(app: &SolveApp) -> bool {
     let cam = app.cam_anim.map_or(app.cam, |a| a.end());
     let half = std::f64::consts::PI;
     let off = (cam.roll + half).rem_euclid(half) - half / 2.0;
