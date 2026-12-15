@@ -130,8 +130,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 let _ = file_load::begin_request(app, request);
             }
         }
-        ui_kit::Action::Cancel => app.mesh_units = None,
-        ui_kit::Action::None if closed => app.mesh_units = None,
+        ui_kit::Action::Cancel => {
+            file_load::cancel_zip_options(app, &ask.path);
+            app.mesh_units = None;
+        }
+        ui_kit::Action::None if closed => {
+            file_load::cancel_zip_options(app, &ask.path);
+            app.mesh_units = None;
+        }
         _ => app.mesh_units = Some(ask),
     }
     if app.mesh_units.is_none() && !app.import_options_waiting.is_empty() {

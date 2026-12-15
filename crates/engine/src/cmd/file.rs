@@ -2438,7 +2438,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_arg(p, "doc.open")?;
     if solidcraft_io::is_zip_path(path)
         && !solidcraft_io::vfs::read(path, solidcraft_io::open_zip::MAX_TOTAL_BYTES as usize)
-            .is_ok_and(|bytes| solidcraft_io::is_design_container(&bytes))
+            .is_ok_and(|bytes| solidcraft_io::open_zip::is_native_archive(&bytes))
     {
         let bytes = solidcraft_io::vfs::read(path, solidcraft_io::open_zip::MAX_TOTAL_BYTES as usize).map_err(|e| bad("doc.open", e.to_string()))?;
         let entries = solidcraft_io::open_zip::read(&bytes).map_err(|e| bad("doc.open", &e))?;
@@ -2455,19 +2455,18 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             params.remove("entry");
             params.insert("archive_source".into(), json!(true));
         }
-        return solidcraft_io::open_zip::with_archive(&bytes, selected, |path| {
-            if let Some(params) = params.as_object_mut() {
-                params.insert("path".into(), json!(path));
-            }
-            let scope = solidcraft_io::vfs::current_scope()
-                .map(|scope| scope.with_staging_folder(std::path::Path::new(path).parent().unwrap_or_else(|| std::path::Path::new(path))));
-            let result = solidcraft_io::vfs::scoped(scope, || open(s, &params));
-            if result.is_ok() {
-                s.path = None;
-            }
-            result
-        })
-        .map_err(|e| bad("doc.open", &e))?;
+        let (dir, path) = solidcraft_io::open_zip::stage_archive(&bytes, selected).map_err(|e| bad("doc.open", e))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let scope = solidcraft_io::vfs::current_scope().map(|scope| scope.with_staging_folder(dir.path()));
+        #[cfg(target_arch = "wasm32")]
+        let scope = solidcraft_io::vfs::current_scope();
+        params["path"] = json!(path);
+        let result = solidcraft_io::vfs::scoped(scope, || open(s, &params));
+        if result.is_ok() {
+            s.path = None;
+            s.archive_staging = Some(std::sync::Arc::new(dir));
+        }
+        return result;
     }
 
     if p.get("body_index").is_some_and(|v| !v.is_null())
@@ -3337,6 +3336,10 @@ fn write(
     sign: bool,
     signing_key: Option<&str>,
 ) -> Result<Value> {
+    if s.archive_staging.is_some() && !s.doc.links.is_empty() {
+        let links = s.doc.links.values().map(|link| link.path.as_str()).collect::<Vec<_>>().join(", ");
+        return Err(bad(cmd, format!("Cannot keep archive links when saving: {links}. Package the design before saving it outside the archive.")));
+    }
     // A path outside the agent's folders says so first, whatever its name.
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;
     if s.forms_prototype.is_some() {

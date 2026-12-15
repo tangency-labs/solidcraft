@@ -1474,6 +1474,9 @@ pub(crate) struct StudyModelBaseline {
 }
 
 pub struct Session {
+    /// Private archive sources, owned by this document and its worker snapshots.
+    pub archive_staging: Option<Arc<solidcraft_io::open_zip::ArchiveStaging>>,
+
     /// Active Forms draft. Idle sessions and their UI snapshots only reserve a pointer.
     pub forms_prototype: Option<Box<forms_prototype::Form>>,
     pub doc: Arc<Document>,
@@ -2686,6 +2689,7 @@ impl Session {
             deferred_edits: Vec::new(),
             deferred_dirty: false,
             saved: doc.clone(),
+            archive_staging: None,
             forms_prototype: None,
             doc,
             model,
@@ -5565,6 +5569,13 @@ impl Session {
     }
 
     fn execute_registered(&mut self, spec: &CommandSpec, params: &Value) -> Result<Value> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let (Some(staging), Some(scope)) = (self.archive_staging.clone(), solidcraft_io::vfs::current_scope()) {
+            let scope = scope.with_staging_folder(staging.path());
+            return solidcraft_io::vfs::scoped(Some(scope), || {
+                self.run_copy_command(spec.id, params, |session| session.execute_registered_inner(spec, params))
+            });
+        }
         self.run_copy_command(spec.id, params, |session| session.execute_registered_inner(spec, params))
     }
 
@@ -6390,6 +6401,7 @@ impl Session {
             stop: self.stop.clone(),
             is_copy: true,
             stamp_as: None,
+            archive_staging: self.archive_staging.clone(),
             forms_prototype: self.forms_prototype.clone(),
             background_checks: false,
             answers_import_checks: false,

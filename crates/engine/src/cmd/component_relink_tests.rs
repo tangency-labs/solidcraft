@@ -5173,3 +5173,60 @@ fn update_links_keeps_references_off_the_body_that_took_a_deleted_bodys_number()
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+#[test]
+fn open_zip_linked_part_survives_open_and_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("part.sc");
+    part(&source, 30);
+    let assembly = dir.path().join("assembly.sc");
+    let mut original = Session::default();
+    run(&mut original, "component.insert_design", json!({"path": source}));
+    run(&mut original, "file.save", json!({"path": assembly, "linked_bodies": false}));
+    let zip = dir.path().join("assembly.zip");
+    let a = std::fs::read(&assembly).unwrap();
+    let b = std::fs::read(&source).unwrap();
+    std::fs::write(&zip, solidcraft_io::safe_zip::write(&[("assembly.sc", &a), ("part.sc", &b)]).unwrap()).unwrap();
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": zip, "entry": "assembly.sc"}));
+    assert!((volume(&mut opened) - 6000.0).abs() < 1e-5);
+    solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([dir.path().to_path_buf()])), || {
+        run(&mut opened, "component.update_links", json!({}));
+    });
+    opened.rebuild_on_kernel();
+    assert!((volume(&mut opened) - 6000.0).abs() < 1e-5);
+    let staging = opened.archive_staging.as_ref().unwrap().path().to_path_buf();
+    assert!(staging.join("part.sc").exists());
+    let error = opened.execute("file.save_as", &json!({"path": dir.path().join("saved.sc")})).unwrap_err().to_string();
+    assert!(error.contains("part.sc"), "{error}");
+    drop(opened);
+    assert!(!staging.exists());
+}
+
+#[test]
+fn open_zip_confined_absolute_link_is_refused() {
+    let allowed = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let source = outside.path().join("secret.sc");
+    part(&source, 30);
+    let mut original = Session::default();
+    run(&mut original, "component.insert_design", json!({"path": source}));
+    let assembly = allowed.path().join("assembly.sc");
+    run(&mut original, "file.save", json!({"path": assembly, "linked_bodies": false}));
+    let (mut hostile, _) = solidcraft_io::read_design_with_model(&std::fs::read(&assembly).unwrap()).unwrap();
+    for link in hostile.links.values_mut() {
+        link.path = source.to_string_lossy().into_owned();
+        assert!(Path::new(&link.path).is_absolute());
+    }
+    let bytes = solidcraft_io::write_design_container(&hostile).unwrap();
+    let zip = allowed.path().join("assembly.zip");
+    std::fs::write(&zip, solidcraft_io::safe_zip::write(&[("assembly.sc", &bytes)]).unwrap()).unwrap();
+    solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([allowed.path().to_path_buf()])), || {
+        let mut opened = Session::default();
+        let result = run(&mut opened, "doc.open", json!({"path": zip}));
+        assert_eq!(result["errors"], 1, "{result}");
+        assert!(volume(&mut opened).abs() < 1e-5);
+        let error = opened.execute("component.update_links", &json!({})).unwrap_err().to_string();
+        assert!(error.contains("outside"), "{error}");
+    });
+}

@@ -82,6 +82,8 @@ impl Kind {
 }
 
 pub struct Request {
+    archive_staging: Option<Arc<solidcraft_engine::io::open_zip::ArchiveStaging>>,
+
     /// The file, or for a recovery the design's name.
     pub path: String,
     /// Name of a web copy whose path is only a temporary download.
@@ -167,6 +169,7 @@ impl Request {
 
     pub fn new(path: &str, kind: Kind) -> Self {
         Request {
+            archive_staging: None,
             path: path.into(),
             linked_name: None,
             kind,
@@ -986,6 +989,29 @@ pub(crate) fn preferred_options(app: &SolveApp, path: &str) -> serde_json::Map<S
     out
 }
 
+/// Give the staged loader the chosen entry's real path and retained resource tree.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn stage_zip_request(request: &mut Request) -> Result<(), String> {
+    if request.kind != Kind::Open || request.plugin_import || !solidcraft_engine::io::is_zip_path(&request.path) {
+        return Ok(());
+    }
+    let Some(entry) = request.options.get("entry").and_then(Value::as_str) else { return Ok(()) };
+    let bytes =
+        solidcraft_engine::io::vfs::read(&request.path, solidcraft_engine::io::open_zip::MAX_TOTAL_BYTES as usize).map_err(|e| e.to_string())?;
+    let entries = solidcraft_engine::io::open_zip::read(&bytes)?;
+    let selected = entries.iter().find(|candidate| candidate.name == entry).ok_or("Zip entry not found")?;
+    let (staging, path) = solidcraft_engine::io::open_zip::stage_archive(&bytes, selected)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        request.scope = request.scope.take().map(|scope| scope.with_staging_folder(staging.path()));
+    }
+    request.archive_staging = Some(Arc::new(staging));
+    request.path = path;
+    request.options.remove("entry");
+    request.options.insert("archive_source".into(), json!(true));
+    Ok(())
+}
+
 /// Queue a file operation; on the web (no threads) it runs now.
 pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), String> {
     if let Some(index) = app.file_load.zip_options.iter().position(|(path, _)| path == &request.path) {
@@ -993,6 +1019,8 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
         archive.options.extend(request.options);
         request = archive;
     }
+    #[cfg(target_arch = "wasm32")]
+    stage_zip_request(&mut request)?;
     if request.kind == Kind::Open
         && request.reply.is_none()
         && !request.plugin_import
@@ -1113,6 +1141,11 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
             }
             Kind::Open => {
                 let r = app.open_path_with(&request.path, &request.options);
+                #[cfg(target_arch = "wasm32")]
+                if r.is_ok() && request.archive_staging.is_some() {
+                    app.session.archive_staging = request.archive_staging.clone();
+                    app.session.path = None;
+                }
                 // Opened in place of the blank tab it made, with no switch to it.
                 crate::edit_in_place::attach(app);
                 r.map(|()| Value::Null)
@@ -1911,7 +1944,15 @@ fn step_staged(running: &mut Running) {
     let progress = running.progress.clone();
     let scope = running.request.scope.clone();
     let path = running.request.path.clone();
+    let archive_staging = running.request.archive_staging.clone();
     let send = |staged: &mut Staged, job: Job| {
+        let job = job.map(|mut made| {
+            if archive_staging.is_some() {
+                made.session.archive_staging = archive_staging.clone();
+                made.session.path = None;
+            }
+            made
+        });
         let _ = staged.tx.send(job);
         staged.session = None;
         staged.reading = None;
@@ -3624,6 +3665,12 @@ fn zip_entry_size(bytes: u64) -> String {
     }
 }
 
+pub(crate) fn cancel_zip_options(app: &mut SolveApp, path: &str) {
+    if let Some(index) = app.file_load.zip_options.iter().position(|(entry, _)| entry == path) {
+        app.file_load.zip_options.remove(index);
+    }
+}
+
 fn begin_zip_entry(app: &mut SolveApp, request: Request, entry: &str) -> Result<(), String> {
     if crate::mesh_units::ask(app, entry, false) || crate::import_options::ask(app, entry, false) {
         app.file_load.zip_options.push((entry.into(), request));
@@ -3687,6 +3734,48 @@ fn show_zip(app: &mut SolveApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn open_zip_chosen_bytes_use_staged_loading_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = solidcraft_engine::io::write_design_container(&solidcraft_engine::doc::Document::new("Chosen")).unwrap();
+        let zip = dir.path().join("parts.zip");
+        std::fs::write(&zip, solidcraft_engine::io::safe_zip::write(&[("chosen.sc", &bytes)]).unwrap()).unwrap();
+        let mut request = Request::new(&zip.to_string_lossy(), Kind::Open);
+        request.options.insert("entry".into(), json!("chosen.sc"));
+        stage_zip_request(&mut request).unwrap();
+        assert!(staged_kind(&request));
+        assert_eq!(solidcraft_engine::io::vfs::read(&request.path, 256 << 20).unwrap(), bytes);
+        assert!(!request.options.contains_key("entry"));
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.file_load.queued.push_back(request);
+        start_staged(&mut app);
+        assert!(app.file_load.running.as_ref().unwrap().staged.is_some());
+        app.file_load.cancel();
+        assert!(app.file_load.running.is_none());
+        assert!(app.session.doc.links.is_empty());
+    }
+
+    #[test]
+    fn open_zip_entry_prompts_and_cancellation() {
+        for (entry, handle) in [("part.stl", "mesh_units:cancel"), ("part.step", "import_options:cancel")] {
+            let mut h = crate::scenario::Harness::new();
+            let mut request = Request::new("parts.zip", Kind::Open);
+            request.options.insert("entry".into(), json!(entry));
+            begin_zip_entry(&mut h.app, request, entry).unwrap();
+            h.frames(3);
+            assert_eq!(h.app.file_load.zip_options.len(), 1);
+            if entry.ends_with(".stl") {
+                assert_eq!(h.app.mesh_units.as_ref().unwrap().path, entry);
+            } else {
+                assert_eq!(h.app.import_options.as_ref().unwrap().path, entry);
+            }
+            h.step(&json!({"click": {"handle": handle}})).unwrap();
+            h.frames(2);
+            assert!(h.app.file_load.zip_options.is_empty());
+            assert!(h.app.file_load.idle());
+        }
+    }
 
     #[test]
     fn open_zip_picker_lists_entries() {

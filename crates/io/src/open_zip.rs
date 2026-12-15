@@ -13,8 +13,17 @@ pub struct Entry {
     pub bytes: Vec<u8>,
 }
 
+/// ZIP magic alone also identifies ordinary archives; native designs have both records.
+pub fn is_native_archive(bytes: &[u8]) -> bool {
+    if bytes.len() as u64 > MAX_TOTAL_BYTES {
+        return false;
+    }
+    zip::ZipArchive::new(Cursor::new(bytes))
+        .is_ok_and(|mut archive| archive.by_name("document.json").is_ok() && archive.by_name("container.json").is_ok())
+}
+
 pub fn read(bytes: &[u8]) -> Result<Vec<Entry>, String> {
-    if crate::is_design_container(bytes) {
+    if is_native_archive(bytes) {
         return Ok(vec![Entry { name: "design.sc".into(), size: bytes.len() as u64, format: "solidcraft", bytes: bytes.to_vec() }]);
     }
     let entries: Vec<_> = read_tree(bytes)?.into_iter().filter(|e| !e.format.is_empty()).collect();
@@ -126,7 +135,15 @@ pub fn with_entry<T>(entry: &Entry, f: impl FnOnce(&str) -> T) -> Result<T, Stri
 /// Stage validated resources beside the selected file for path-based importers.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn with_archive<T>(bytes: &[u8], selected: &Entry, f: impl FnOnce(&str) -> T) -> Result<T, String> {
-    let entries = read_tree(bytes)?;
+    let (dir, path) = stage_archive(bytes, selected)?;
+    let scope = crate::vfs::current_scope().map(|scope| scope.with_staging_folder(dir.path()));
+    Ok(crate::vfs::scoped(scope, || f(&path)))
+}
+
+/// Owned staging for documents whose links must remain readable after opening.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn stage_archive(bytes: &[u8], selected: &Entry) -> Result<(tempfile::TempDir, String), String> {
+    let entries = if is_native_archive(bytes) { read(bytes)? } else { read_tree(bytes)? };
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     for entry in entries {
         let relative = crate::safe_zip::checked_path(&entry.name).map_err(|e| e.to_string())?;
@@ -136,15 +153,15 @@ pub fn with_archive<T>(bytes: &[u8], selected: &Entry, f: impl FnOnce(&str) -> T
         }
         std::fs::write(path, entry.bytes).map_err(|e| e.to_string())?;
     }
-    let scope = crate::vfs::current_scope().map(|scope| scope.with_staging_folder(dir.path()));
-    Ok(crate::vfs::scoped(scope, || f(&dir.path().join(&selected.name).to_string_lossy())))
+    let path = dir.path().join(&selected.name).to_string_lossy().into_owned();
+    Ok((dir, path))
 }
 
 #[cfg(target_arch = "wasm32")]
 pub fn with_archive<T>(bytes: &[u8], selected: &Entry, f: impl FnOnce(&str) -> T) -> Result<T, String> {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let root = format!("/zip-open/{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    let entries = read_tree(bytes)?;
+    let entries = if is_native_archive(bytes) { read(bytes)? } else { read_tree(bytes)? };
     let mut paths = Vec::new();
     for entry in entries {
         let path = format!("{root}/{}", entry.name);
@@ -156,4 +173,37 @@ pub fn with_archive<T>(bytes: &[u8], selected: &Entry, f: impl FnOnce(&str) -> T
         let _ = crate::vfs::remove(&path);
     }
     Ok(result)
+}
+
+/// A private archive tree retained by its open document.
+#[cfg(not(target_arch = "wasm32"))]
+pub type ArchiveStaging = tempfile::TempDir;
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug)]
+pub struct ArchiveStaging {
+    paths: Vec<String>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for ArchiveStaging {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = crate::vfs::remove(path);
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn stage_archive(bytes: &[u8], selected: &Entry) -> Result<(ArchiveStaging, String), String> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let root = format!("/zip-document/{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let entries = if is_native_archive(bytes) { read(bytes)? } else { read_tree(bytes)? };
+    let mut staging = ArchiveStaging { paths: Vec::new() };
+    for entry in entries {
+        let path = format!("{root}/{}", entry.name);
+        crate::vfs::insert(&path, entry.bytes);
+        staging.paths.push(path);
+    }
+    Ok((staging, format!("{root}/{}", selected.name)))
 }

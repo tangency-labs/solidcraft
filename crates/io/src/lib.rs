@@ -3005,6 +3005,17 @@ mod test_unmeshable {
 mod tests {
 
     #[test]
+    fn open_zip_native_container_stages_as_one_design() {
+        let bytes = crate::write_design_container(&solidcraft_doc::Document::new("Native")).unwrap();
+        let entries = crate::open_zip::read(&bytes).unwrap();
+        assert_eq!(entries.len(), 1);
+        crate::open_zip::with_archive(&bytes, &entries[0], |path| {
+            assert_eq!(crate::vfs::read(path, 256 << 20).unwrap(), bytes);
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn open_zip_lists_supported_entries_and_nested_files() {
         let inner = crate::safe_zip::write(&[("nested.stp", b"STEP")]).unwrap();
         let bytes = crate::safe_zip::write(&[("part.step", b"STEP"), ("mesh.stl", b"STL"), ("notes.txt", b"text"), ("inner.zip", &inner)]).unwrap();
