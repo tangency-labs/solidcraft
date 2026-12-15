@@ -2497,10 +2497,11 @@ mod tests;
 /// listed moved it that many times, each placement turning the move its own way, so the copies
 /// flew apart. When `bodies` name one part through two or more placements, each listed body's
 /// placement is moved instead, in the world, as `occurrence.move` moves it. A placement held by
-/// a rigid group (an imported assembly) moves with the outermost placement that holds it, and one
-/// inside another placement being moved is not moved again. Bodies of the root component, which
-/// have no placement, are moved as bodies (`bodies`). `None`: an ordinary move of bodies (no part
-/// named through two placements, or a copy).
+/// a rigid group (an imported assembly) moves with the outermost holding placement whose placed
+/// bodies were all listed (never lifting when unselected bodies sit in that ancestor, #33161),
+/// and one inside another placement being moved is not moved again. Bodies of the root component,
+/// which have no placement, are moved as bodies (`bodies`). `None`: an ordinary move of bodies
+/// (no part named through two placements, or a copy).
 pub(crate) struct PlacementMove {
     /// Occurrence paths (root first) to move.
     pub paths: Vec<Vec<u64>>,
@@ -2513,6 +2514,13 @@ pub(crate) fn placements_moved(s: &Session, params: &Value) -> Option<PlacementM
         return None;
     }
     let names: Vec<&str> = params.get("bodies")?.as_array()?.iter().filter_map(Value::as_str).collect();
+    placements_moved_for_bodies(s, &names)
+}
+
+pub(crate) fn placements_moved_for_bodies(s: &Session, names: &[&str]) -> Option<PlacementMove> {
+    if !placed(s) {
+        return None;
+    }
     let st = s.model.state();
     let doc = s.placed_document();
     let frames = doc.body_frames_with_source(&st);
@@ -2522,6 +2530,7 @@ pub(crate) fn placements_moved(s: &Session, params: &Value) -> Option<PlacementM
     if !repeated {
         return None;
     }
+    let listed_names: std::collections::HashSet<&str> = listed.iter().map(|f| f.0.as_str()).collect();
     let mut paths: Vec<Vec<u64>> = Vec::new();
     let mut bodies = Vec::new();
     for (world, _, _, path, _) in listed {
@@ -2529,9 +2538,14 @@ pub(crate) fn placements_moved(s: &Session, params: &Value) -> Option<PlacementM
             bodies.push(world.clone());
             continue;
         }
-        // Up through the rigid groups that hold it (as `occurrence.move` asks for).
+        // Up through the rigid groups that hold it (as `occurrence.move` asks for), only when
+        // every body placed under that ancestor was listed: otherwise lifting would silently
+        // move unselected bodies of the holding assembly or linked subassembly (#33161).
         let mut k = path.len();
-        while k > 1 && path.get(k - 1).is_some_and(|o| s.held_by_rigid_group(*o).is_some()) {
+        while k > 1
+            && path.get(k - 1).is_some_and(|o| s.held_by_rigid_group(*o).is_some())
+            && frames.iter().filter(|f| f.3.starts_with(&path[..k - 1])).all(|f| listed_names.contains(f.0.as_str()))
+        {
             k -= 1;
         }
         let target = path[..k].to_vec();
@@ -2543,4 +2557,13 @@ pub(crate) fn placements_moved(s: &Session, params: &Value) -> Option<PlacementM
     let all = paths.clone();
     paths.retain(|p| !all.iter().any(|q| q.len() < p.len() && p.starts_with(q)));
     Some(PlacementMove { paths, bodies })
+}
+
+impl Session {
+    /// Occurrence paths that `solid.move` moves as placements when moving `bodies` without
+    /// `copy` (two or more placements of one part), or `None` for an ordinary body move.
+    pub fn move_body_placements(&self, bodies: &[String]) -> Option<Vec<Vec<u64>>> {
+        let names: Vec<&str> = bodies.iter().map(String::as_str).collect();
+        placements_moved_for_bodies(self, &names).map(|p| p.paths)
+    }
 }
