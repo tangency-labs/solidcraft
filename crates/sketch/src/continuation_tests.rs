@@ -1099,6 +1099,34 @@ fn a_walk_that_does_not_arrive_leaves_the_way_before_it_its_whole_budget() {
     }
 }
 
+/// A walk that does not arrive names the lines it was asked about, though the way before it leaves
+/// every line the way it began: the warning is for the unfinished walk, not for a line that
+/// came out turned. Short of the height where the line is zero long, the line is the same way
+/// round at the end, so only the unfinished walk can name it.
+#[test]
+fn an_unfinished_walk_names_its_lines_though_none_ends_turned() {
+    let (mut sk, tangent, k) = tangent_through_zero(10.0);
+    assert!(solve(&mut sk).ok());
+    let old = sk.driving_values();
+    let ends = |sk: &Sketch| {
+        let (a, b) = sk.curves[tangent].kind.ends().unwrap();
+        sk.points[b].pos - sk.points[a].pos
+    };
+    let before = ends(&sk);
+    sk.constraints[k].kind.set_value(15.0);
+    follow_override::take_walks();
+    follow_override::set(Some(5));
+    edit_work_override::set(Some(4_000_000_000));
+    let report = switch::without_differential(|| solve_after_value_edit(&mut sk, &old));
+    edit_work_override::set(None);
+    follow_override::set(None);
+    let walks = follow_override::take_walks();
+    assert!(report.ok(), "{report:?}");
+    assert!(walks.iter().any(|w| !w.arrived), "the walk was to run out before it arrived: {walks:?}");
+    assert!(before.dot(ends(&sk)) > 0.0, "the line ends the way round it began");
+    assert!(report.turned.iter().any(|t| t.contains("turned round")), "the unfinished walk is named: {report:?}");
+}
+
 /// Rule 7 for the components after it: the walk that follows the lines spends an allowance of its
 /// own whether it arrives or not, whether the one-jump result held or not, and leaves the edit's
 /// allowance as it found it, so the next component starts with all of it. Edits to several
