@@ -4994,7 +4994,7 @@ mod tests {
 
     fn radii(s: &Session) -> Vec<(f64, f64)> {
         let st = s.world_state().unwrap();
-        st.bodies.iter().flat_map(|b| b.mesh().positions.clone()).map(|p| (p.x.hypot(p.y), p.z)).collect()
+        st.bodies.iter().flat_map(|b| b.mesh().positions.clone()).map(|p| (p.x.det_hypot(p.y), p.z)).collect()
     }
 
     /// A DIN 7997 wood screw is a 90° cone under a short cylindrical rim, with no thread
