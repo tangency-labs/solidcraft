@@ -324,7 +324,9 @@ pub(crate) enum Kept {
 pub(crate) fn kept_lines(saved: &[&SectionLine], held: &[&str], today: &[([Neighbour; 2], Vec2)]) -> Kept {
     // Each curve the link holds is a saved line, and the other way round: only then does a proven
     // piece say which line goes to which curve.
-    let one_each = saved.len() == held.len() && saved.iter().all(|line| held.contains(&line.curve.as_str()));
+    // Saved ids that repeat are not one line for each curve.
+    let distinct = saved.iter().enumerate().all(|(i, line)| saved.iter().take(i).all(|other| other.curve != line.curve));
+    let one_each = distinct && saved.len() == held.len() && saved.iter().all(|line| held.contains(&line.curve.as_str()));
     if one_each && let Some(taken) = match_lines(saved, today) {
         return Kept::Proven(taken);
     }

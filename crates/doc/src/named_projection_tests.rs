@@ -1927,6 +1927,9 @@ fn one_piece_is_followed_only_when_every_saved_line_is_proven_on_it() {
     // A saved line the link no longer holds is not a reason by itself: the sides are the proof.
     assert_eq!(kept_lines(&lines, &["l1"], &whole), Kept::AsBefore);
     assert_eq!(kept_lines(&lines, &["l1"], &[line("high", 1.0)]), Kept::Short);
+    // Two saved lines with one id are no proof by curve: the sides are, as before.
+    let (twin, same) = (saved("l1", -1.0), saved("l1", 1.0));
+    assert_eq!(kept_lines(&[&twin, &same], &["l1", "l2"], &whole), Kept::AsBefore);
     // Two lines on one side are not told apart by it.
     let cut = [line("groove", -1.0), line("groove", 1.0), line("groove", 1.0)];
     assert_eq!(kept_lines(&lines, &["l1", "l2"], &cut), Kept::AsBefore);
