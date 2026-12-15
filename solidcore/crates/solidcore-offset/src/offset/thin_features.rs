@@ -14,7 +14,9 @@
 //! [`defeature_and_rebuild`], its footprint capped with a plane on both sides), shells what
 //! is left, and joins the feature back on, solid. A feature is a set of faces, at most half
 //! the body's, reached from a face across convex edges (a feature's own faces meet at convex
-//! edges; the face it stands on meets it at concave ones); the smallest are tried first, one
+//! edges; the face it stands on meets it at concave ones), and across concave edges where
+//! neither face is a plane (a thread's flank and root: the face a feature stands on is a
+//! plane); the smallest are tried first, one
 //! at a time, until the shell of what is left builds. A set of more than half the faces (a
 //! lofted neck of five faces on a cylinder of three, solidcraft#22790) is a feature only by
 //! an exact certificate that it holds no cavity: it stands on a hole in one planar face and
@@ -22,7 +24,7 @@
 //! is a feature only where its inset collapses and it meets the faces it stands on at creases
 //! (a dome, a sphere's cap on a face, inset by its radius or more): its offset has no surface
 //! at all, so the offset of the body is the offset of the body without it. One is taken off
-//! only where the room test finds no cavity in it ([`feature_wall_room`] shows no witness: the
+//! only where that certificate holds, or the room test finds no cavity in it ([`feature_wall_room`] shows no witness: the
 //! room test proves a cavity, it does not prove there is none; it asks for a thousandth of the
 //! wall beyond it, so a feature a few micrometres wider than two walls is still one the wall
 //! fills, where a shell keeps a cavity from 1e-4 on), and the whole result stands
@@ -64,7 +66,7 @@ const MAX_DIRECTIONS: usize = 64;
 
 /// The angle within which two faces at an edge count as tangent (degrees): a tangent edge is
 /// not crossed, so a feature is never grown across a blend into the face it stands on.
-const TANGENT_DEG: f64 = 0.5;
+pub(in crate::offset) const TANGENT_DEG: f64 = 0.5;
 
 /// Whether `e` is the refusal of an offset by a feature narrower than twice the wall: a face
 /// whose offset collapses, folds, or meets its opposite face, or an edge whose offset closes
@@ -325,7 +327,7 @@ fn boss_cylinder(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3
     Ok(Some((origin, axis, radius)))
 }
 
-/// A set of faces reached across convex edges ([`feature_from`]).
+/// A set of faces reached across a feature's own edges ([`feature_from`]).
 struct Reached {
     /// The faces, in id order.
     faces: Vec<FaceId>,
@@ -334,8 +336,21 @@ struct Reached {
     tangent_rim: bool,
 }
 
-/// The faces reached from `seed` across convex edges, `None` when that is every face of `b`
-/// (no feature: the seed's convex neighbours are the whole body).
+/// Whether one of `faces` lies on a plane.
+fn on_a_plane(b: &Brep, faces: &[FaceId]) -> Result<bool> {
+    for &g in faces {
+        if plane(b, g)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The faces reached from `seed` across convex edges, and across concave edges between two
+/// faces neither of which is a plane (a modelled thread's flank meets its root there),
+/// `None` when that is every face of `b` (no feature: the seed's neighbours are the whole
+/// body). The face a feature stands on is a plane ([`take_off`] caps its footprint with
+/// one), and the edges between them are concave, so the walk never crosses into it.
 fn feature_from(k: &Kernel, b: &mut Brep, seed: FaceId) -> Result<Option<Reached>> {
     let all = b.faces().ids().count();
     let mut found: BTreeSet<FaceId> = BTreeSet::from([seed]);
@@ -358,7 +373,7 @@ fn feature_from(k: &Kernel, b: &mut Brep, seed: FaceId) -> Result<Option<Reached
             let Some(eu) = on_f else {
                 continue;
             };
-            // a seam, a tangent edge or a concave one is not crossed
+            // a seam or a tangent edge is not crossed, nor a concave one at a plane
             if faces.len() != 2 || faces.first() == faces.get(1) {
                 continue;
             }
@@ -366,7 +381,9 @@ fn feature_from(k: &Kernel, b: &mut Brep, seed: FaceId) -> Result<Option<Reached
                 tangent_rim = true;
                 continue;
             }
-            if !eu2::is_convex_radial_sector(k, b, eu, 5, false, TANGENT_DEG)? {
+            if !eu2::is_convex_radial_sector(k, b, eu, 5, false, TANGENT_DEG)?
+                && on_a_plane(b, &faces)?
+            {
                 continue;
             }
             for g in edge::faces(b, e, None)? {
@@ -479,7 +496,17 @@ fn thin_on_a_planar_foot(k: &Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> R
     within_width(k, b, faces, &directions, 2.0 * wall)
 }
 
-/// The features of `b`: each set of faces reached from a face across convex edges
+/// [`thin_on_a_planar_foot`], a failure of the certificate (not a cancellation, nor an
+/// unported step) read as not shown.
+fn proved_thin(k: &Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<bool> {
+    match thin_on_a_planar_foot(k, b, faces, wall) {
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(false),
+        ok => ok,
+    }
+}
+
+/// The features of `b`: each set of faces reached from a face across its own edges
 /// ([`feature_from`]), at most half of them or shown narrower than twice `wall` by an exact
 /// certificate ([`thin_on_a_planar_foot`]), smallest first, each once. A single face is one
 /// only where it stands on its neighbours at creases (a dome, not a round).
@@ -503,12 +530,7 @@ fn features(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<FaceId>>> {
             continue;
         }
         // a feature is the smaller part, at most half the faces, or one shown thin
-        let thin = || match thin_on_a_planar_foot(k, b, &faces, wall) {
-            Err(e) if e.is_unported_or_cancelled() => Err(e),
-            Err(_) => Ok(false),
-            ok => ok,
-        };
-        if 2 * faces.len() <= b.faces().ids().count() || thin()? {
+        if 2 * faces.len() <= b.faces().ids().count() || proved_thin(k, b, &faces, wall)? {
             found.push(faces);
         }
     }
@@ -562,19 +584,29 @@ fn steps(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<Vec<FaceId>>>> {
 /// `b` with `faces` taken off as a feature: the base and the feature, each closed by a planar
 /// cap on the footprint. `None` when it does not come off, when the feature does not come off
 /// as a closed solid (the wall room test is for one, so such a feature shows no room and the
-/// search goes on to the next candidate), or has room for a cavity of `wall`.
+/// search goes on to the next candidate), or has room for a cavity of `wall`. The room is
+/// not looked for where the certificate shows there is none ([`proved_thin`]).
 fn take_off(k: &mut Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<Option<(Brep, Brep)>> {
-    // the footprint capped with its plane (the module's claim holds over a planar one only);
+    // the footprint capped with its plane (the module's claim holds over a planar one only):
+    // where it is a hole in one planar face, that face's own plane, since a plane fitted to the
+    // hole's edges can lie too far off the face for the cap's rim to come out; over any other
+    // footprint there is no one face to take it from, and the plane is fitted
+    let on_one_plane = match foot(b, faces)? {
+        Some((on, _)) => plane(b, on)?.is_some(),
+        None => false,
+    };
+    let [for_base, for_feature] = if on_one_plane {
+        [
+            RebuildBrepType::ExtendSurface,
+            RebuildBrepType::FromOtherBrep,
+        ]
+    } else {
+        [RebuildBrepType::PlanarCap, RebuildBrepType::PlanarCap]
+    };
     // the base is shelled and the feature joined back, so both keep the faces' definitions
     let mut base = b.clone_standing_for_self_keeping_definitions()?;
-    let mut feature = match defeature_and_rebuild(
-        k,
-        &mut base,
-        faces,
-        RebuildBrepType::PlanarCap,
-        RebuildBrepType::PlanarCap,
-    ) {
-        Ok(Some(f)) => f,
+    let mut feature = match defeature_and_rebuild(k, &mut base, faces, for_base, for_feature) {
+        Ok(Some(feature)) => feature,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         _ => return Ok(None),
     };
@@ -585,6 +617,11 @@ fn take_off(k: &mut Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<Opt
     // test needs one), so it is not one taken off; the search goes on to the next candidate
     if !is_manifold_solid(&feature)? {
         return Ok(None);
+    }
+    // a feature shown narrower than two walls holds no cavity, so none is looked for: over a
+    // modelled thread's winding faces the search took a minute and a half (solidcraft#29710)
+    if proved_thin(k, b, faces, wall)? {
+        return Ok(Some((base, feature)));
     }
     // a feature with room for a cavity is not one the wall fills
     Ok(match feature_wall_room(k, &mut feature, &[], wall)? {

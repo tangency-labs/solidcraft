@@ -145,6 +145,7 @@
 //! - **Arguments.** Out-params become return values; `iDebugLevel` and debug drawing
 //!   are dropped. No recursion.
 
+use super::p1::SplitHints;
 use crate::blend::fillet_corner::p3::{ExecutiveErrorObject, FilletCorner};
 use crate::blend::fillet_executive::p3::ErrorInfo;
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, FilletSurfaceGenerator};
@@ -155,7 +156,6 @@ use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
-use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::kernel::Kernel;
@@ -855,10 +855,10 @@ fn fillet_edge_update_split_face(
     new_face: Option<FaceId>,
     target: &mut Brep,
     corners: &[FilletCorner],
-    new_face_box: Option<&Extent3d>,
+    split: SplitHints<'_>,
 ) -> Result<()> {
     // fork 9b7cd48 passes this on (SER)
-    fb.update_edge_split_face_apart_from(k, e, orig_face, new_face, target, corners, new_face_box)
+    fb.update_edge_split_face_apart_from(k, e, orig_face, new_face, target, corners, split)
 }
 
 /// Actual solver records and extended surfaces used by a corner edge calculation.
@@ -2545,7 +2545,6 @@ impl FilletBrep {
         target: &Brep,
         orig_edge: EdgeId,
     ) -> Result<()> {
-        const OP_SEAM: &str = "blend::fillet_geom::p5::FilletBrep::calc_edge_on_tangent_seam";
         let (start_fv, end_fv) = self.edge_ends(e, OP_SEAM)?;
         let seam_curve =
             edge::curve(target, orig_edge)?.ok_or_else(|| broken_link(OP_SEAM, SEAM_NO_CURVE))?;
@@ -2570,6 +2569,18 @@ impl FilletBrep {
             .at(EntityRef::Edge(orig_edge))
             .into_error());
         }
+        let points = [self.vertex_point(start_fv)?, self.vertex_point(end_fv)?];
+        let tol = smax(
+            edge::tolerance(target, orig_edge)?,
+            corner.this_approx_tol_3d(),
+        );
+        if let Some((_, foot)) = corner
+            .continued_foot
+            .as_deref()
+            .filter(|(id, _)| *id == orig_edge)
+        {
+            return self.trim_tangent_cap(k, e, foot.clone(), points, tol);
+        }
         let mut seam = seam_curve.clone();
 
         // Continue T at both ends by as far as the farther vertex lies from the edge's ends.
@@ -2578,7 +2589,6 @@ impl FilletBrep {
             seam.evaluate_point(k, ivl.min())?,
             seam.evaluate_point(k, ivl.max())?,
         ];
-        let points = [self.vertex_point(start_fv)?, self.vertex_point(end_fv)?];
         let mut reach = 0.0;
         for p in points {
             reach = smax(reach, smin(p.distance(ends[0]), p.distance(ends[1])));
@@ -2613,11 +2623,19 @@ impl FilletBrep {
             seam
         };
 
+        self.trim_tangent_cap(k, e, curve, points, tol)
+    }
+
+    /// Cut the seam between the vertex on the old edge and the new contact.
+    fn trim_tangent_cap(
+        &mut self,
+        k: &Kernel,
+        e: EdgeId,
+        curve: Curve,
+        points: [Point3; 2],
+        tol: f64,
+    ) -> Result<()> {
         // T's points at the two vertices: both lie on it, to the fillet's tolerance.
-        let tol = smax(
-            edge::tolerance(target, orig_edge)?,
-            corner.this_approx_tol_3d(),
-        );
         let curve_ivl = curve.natural_interval();
         let mut params = [0.0_f64; 2];
         for (param, p) in params.iter_mut().zip(points) {
@@ -3944,7 +3962,15 @@ impl FilletBrep {
         target: &mut Brep,
         corners: &[FilletCorner],
     ) -> Result<()> {
-        self.update_geom_split_face_apart_from(k, g, orig_face, new_face, target, corners, None)
+        self.update_geom_split_face_apart_from(
+            k,
+            g,
+            orig_face,
+            new_face,
+            target,
+            corners,
+            SplitHints::default(),
+        )
     }
 
     /// [`Self::update_geom_split_face`] with a proved box holding the split-off face: a
@@ -3958,7 +3984,7 @@ impl FilletBrep {
         new_face: Option<FaceId>,
         target: &mut Brep,
         corners: &[FilletCorner],
-        new_face_box: Option<&Extent3d>,
+        split: SplitHints<'_>,
     ) -> Result<()> {
         // For both rails:
         for ii in 0..2 {
@@ -3974,14 +4000,7 @@ impl FilletBrep {
             });
             for rail in all_rails {
                 fillet_edge_update_split_face(
-                    self,
-                    k,
-                    rail,
-                    orig_face,
-                    new_face,
-                    target,
-                    corners,
-                    new_face_box,
+                    self, k, rail, orig_face, new_face, target, corners, split,
                 )?;
             }
         }
@@ -3991,14 +4010,7 @@ impl FilletBrep {
             if let Some(fe) = self.brep().edgeuse(feu)?.edge {
                 if self.fillet_edge(fe).is_ok() {
                     fillet_edge_update_split_face(
-                        self,
-                        k,
-                        fe,
-                        orig_face,
-                        new_face,
-                        target,
-                        corners,
-                        new_face_box,
+                        self, k, fe, orig_face, new_face, target, corners, split,
                     )?;
                 }
             }
@@ -4305,6 +4317,8 @@ const EXTENDED_FACE_NO_SURFACE: &str = "a face of the extended edge has no surfa
 /// Why a turned-back cap edge does not end at the foot edge's vertex.
 const TURNED_BACK_OFF_N: &str = "neither end of the turned-back cap edge is on the foot edge's \
      vertex, though the corner makes the cap edge with an end there";
+/// Source of errors constructing and trimming a tangent seam.
+const OP_SEAM: &str = "blend::fillet_geom::p5::FilletBrep::calc_edge_on_tangent_seam";
 /// Why the tangent seam has no curve.
 const SEAM_NO_CURVE: &str = "the tangent seam has no curve, though the corner found it tangent \
      by evaluating its curve at the vertex";

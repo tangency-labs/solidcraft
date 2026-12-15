@@ -670,6 +670,7 @@ fn circles_drawn_twice_are_cut_once() {
     assert_eq!(faces_twice, faces_once);
 }
 
+#[cfg(feature = "solidcore")]
 /// #1985: the STEP export of a small enclosure never finished. The export reads its own file
 /// back, and meshing the screw hole's seam cylinder never ended: the boundary walk took
 /// projected angles millions of turns apart. The file is written, reads back cleanly, and holds
@@ -686,6 +687,7 @@ fn step_export_of_an_enclosure_with_a_screw_hole_finishes_and_reads_back() {
     assert_eq!(file_faces, 27);
 }
 
+#[cfg(feature = "solidcore")]
 /// #1985, the reporter's second reproduction: the same walk on a standoff of a flanged
 /// enclosure without a screw hole.
 #[test]
@@ -710,6 +712,7 @@ fn a_flanged_enclosure_s_near_coplanar_walls_merge_and_the_body_is_valid() {
     assert!(v.ok(), "{v:?}");
 }
 
+#[cfg(feature = "solidcore")]
 /// The body's STEP text, which reads back without warnings as one closed solid of the same
 /// volume and area, and the number of faces the file holds.
 fn read_back(s: &Session, body: &solidcraft_kernel::Body) -> (String, usize) {
@@ -1726,6 +1729,7 @@ fn cut_of_a_whole_face_beside_round_corners_after_a_chamfer() {
     assert!((top - 15.0).abs() < 1e-6, "top at {top}");
 }
 
+#[cfg(feature = "solidcore")]
 /// The display tessellation of loft bodies joined into a bike frame plans at every display
 /// quality and every refinement step. The edge nodes on an intersection of two lofts once
 /// stepped back along the curve (the edge's fit rang where truck's parameter changes speed, and
@@ -3581,6 +3585,7 @@ fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, divisions: usize)
     ]
 }
 
+#[cfg(feature = "solidcore")]
 /// #15701: arches offset to 97 points lofted to arches offset to 193. The loft split the small
 /// section to 200 segments and paired the vertices in turn from the start that lined up best: the
 /// small arch started near its crown, the large ones at a foot, so the side faces ran through each
@@ -5095,6 +5100,119 @@ fn a_band_cut_by_a_cylinder_with_a_full_depth_chamfered_pocket_split_at_an_arc_b
     assert!(band < pocket && band > pocket - fill_bound, "band {band} outside ({}, {pocket})", pocket - fill_bound);
 }
 
+/// A circular pocket of radius 0.36 mm debossed 0.2 mm into a radius-30 cylinder and
+/// chamfered 0.2 mm (the full depth), cut from a revolved band (radii 29 to 30) whose flat
+/// ends sit at z = 14.64 and z = 15.36, tangent to the pocket's rim (#29753). Before
+/// merging adjacent same-edge intervals whose common split point lies on a neighbour edge,
+/// both ends left an unmated vertex ~0.003 mm off the apex and failed in `make_faceuse`
+/// ("no radial sector lies between the faces") or in `create_line_segment` for a wider band.
+#[test]
+fn a_band_cut_by_a_cylinder_with_a_full_depth_chamfered_round_pocket_builds() {
+    const R: f64 = 30.0;
+    const HEIGHT: f64 = 40.0;
+    const RADIUS: f64 = 0.36;
+    const DEPTH: f64 = 0.2;
+    const ZC: f64 = 15.0;
+
+    fn run_round_pocket(z_lo: f64, z_hi: f64, chamfer: f64) -> (solidcraft_kernel::BodyMeasure, f64) {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("solid.cylinder", json!({"radius": R, "height": HEIGHT, "body_name": "Sleeve"})),
+            ("sketch.create", json!({"plane": {"origin": [0, R, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Dots"})),
+            ("sketch.circle.center", json!({"center": [0.0, ZC], "radius": RADIUS})),
+            ("sketch.finish", json!({})),
+            (
+                "solid.emboss",
+                json!({"sketch": "Dots", "profiles": "all", "face": [0, R, ZC], "depth": DEPTH, "mode": "deboss", "targets": ["Sleeve"]}),
+            ),
+            ("solid.chamfer", json!({"body": "Sleeve", "edges": [[-0.0, R - DEPTH, ZC + RADIUS]], "distance": format!("{chamfer} mm")})),
+            ("sketch.create", json!({"plane": "XZ", "name": "Ring"})),
+            ("sketch.line", json!({"points": [[R - 1.0, -z_lo], [R, -z_lo], [R, -z_hi], [R - 1.0, -z_hi]], "closed": true})),
+            ("sketch.finish", json!({})),
+            (
+                "solid.revolve",
+                json!({"sketch": "Ring", "axis": "y", "angle": "360 deg", "operation": "new", "body_name": "Band", "profiles": [{"point": [R - 0.5, -(z_lo + z_hi) / 2.0]}]}),
+            ),
+            ("solid.combine", json!({"operation": "cut", "target": "Band", "tools": ["Sleeve"], "keep_tools": true})),
+        ] {
+            let result = s.execute(command, &params);
+            assert!(result.is_ok(), "z=[{z_lo}, {z_hi}] chamfer={chamfer} {command}: {result:?}");
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+        assert!(errors.is_empty(), "z=[{z_lo}, {z_hi}] chamfer={chamfer}: {errors:?}");
+        let state = s.model.state();
+        for name in ["Band", "Sleeve"] {
+            let body = &state.body(name).unwrap().body;
+            let validity = body.validity();
+            assert!(validity.is_empty(), "z=[{z_lo}, {z_hi}] chamfer={chamfer} {name}: {validity:?}");
+            assert_eq!(body.shell_count(), 1, "z=[{z_lo}, {z_hi}] chamfer={chamfer} {name}");
+        }
+        let band_body = &state.body("Band").unwrap().body;
+        let sleeve_body = &state.body("Sleeve").unwrap().body;
+        let m_band = solidcraft_kernel::measure(band_body).unwrap();
+        assert!(
+            m_band.bbox.min.x >= -RADIUS - 1e-3 && m_band.bbox.max.x <= RADIUS + 1e-3,
+            "z=[{z_lo}, {z_hi}] chamfer={chamfer} Band x bbox outside pocket: {:?}",
+            m_band.bbox
+        );
+        assert!(
+            m_band.bbox.min.y >= R - DEPTH - 1e-2 && m_band.bbox.max.y <= R + 1e-3,
+            "z=[{z_lo}, {z_hi}] chamfer={chamfer} Band y bbox outside pocket: {:?}",
+            m_band.bbox
+        );
+        assert!(
+            m_band.bbox.min.z >= ZC - RADIUS - 1e-3 && m_band.bbox.max.z <= ZC + RADIUS + 1e-3,
+            "z=[{z_lo}, {z_hi}] chamfer={chamfer} Band z bbox outside pocket: {:?}",
+            m_band.bbox
+        );
+        let tol = solidcraft_kernel::MeshTolerance::chord(0.001);
+        let band_mesh = band_body.mesh(&tol).unwrap();
+        let sleeve_mesh = sleeve_body.mesh(&tol).unwrap();
+        let in_pocket = Vec3::new(0.0, R - 0.05, ZC);
+        assert!(band_mesh.contains(in_pocket) && !sleeve_mesh.contains(in_pocket), "pocket interior should stay in Band");
+        for outside in [Vec3::new(1.0, R - 0.5, ZC), Vec3::new(0.0, R - 0.5, ZC), Vec3::new(0.0, -(R - 0.5), ZC)] {
+            assert!(!band_mesh.contains(outside) && sleeve_mesh.contains(outside), "point {outside:?} should be removed from Band");
+        }
+        if (chamfer - DEPTH).abs() < 1e-9 {
+            let in_chamfer = Vec3::new(0.30, R - DEPTH + 0.03, ZC);
+            assert!(!band_mesh.contains(in_chamfer) && sleeve_mesh.contains(in_chamfer), "full chamfer bevel should be outside Band");
+        }
+        let sleeve = volume(&s, "Sleeve");
+        (m_band, sleeve)
+    }
+
+    let cylinder = std::f64::consts::PI * R * R * HEIGHT;
+    let area = std::f64::consts::PI * RADIUS * RADIUS;
+    let pocket = area / R * (R * R - (R - DEPTH).det_powi(2)) / 2.0;
+    let fill_bound = DEPTH * DEPTH / 2.0 * (2.0 * std::f64::consts::PI * RADIUS);
+
+    let (m_band, sleeve) = run_round_pocket(ZC - RADIUS, ZC + RADIUS, DEPTH);
+    let band = m_band.volume;
+    assert_eq!(m_band.faces, 6, "touching full-chamfer Band faces: {:?}", m_band);
+    assert!((band + sleeve - cylinder).abs() < 1e-6 * cylinder, "band {band} + sleeve {sleeve} vs cylinder {cylinder}");
+    assert!(band < pocket && band > pocket - fill_bound, "band {band} outside ({}, {pocket})", pocket - fill_bound);
+    assert!(m_band.centroid.x.abs() < 1e-5, "Band centroid x not symmetric: {:?}", m_band.centroid);
+    assert!((m_band.centroid.z - ZC).abs() < 1e-5, "Band centroid z not centered at {ZC}: {:?}", m_band.centroid);
+
+    let (m_wide, sleeve_wide) = run_round_pocket(14.5, 15.5, DEPTH);
+    let band_wide = m_wide.volume;
+    assert_eq!(m_wide.faces, 6, "wide full-chamfer Band faces: {:?}", m_wide);
+    assert!((band_wide + sleeve_wide - cylinder).abs() < 1e-6 * cylinder, "band_wide {band_wide} + sleeve_wide {sleeve_wide} vs cylinder {cylinder}");
+    assert!((band_wide - band).abs() < 1e-6, "band_wide {band_wide} vs touching band {band}");
+
+    let (m_half, sleeve_half_chamfer) = run_round_pocket(ZC - RADIUS, ZC + RADIUS, 0.1);
+    let band_half_chamfer = m_half.volume;
+    assert_eq!(m_half.faces, 8, "half-chamfer Band faces: {:?}", m_half);
+    assert!(
+        (band_half_chamfer + sleeve_half_chamfer - cylinder).abs() < 1e-6 * cylinder,
+        "half chamfer conservation failed: {band_half_chamfer} + {sleeve_half_chamfer} vs {cylinder}"
+    );
+    assert!(
+        band < band_half_chamfer && band_half_chamfer < pocket,
+        "expected band ({band}) < half_chamfer ({band_half_chamfer}) < pocket ({pocket})"
+    );
+}
+
 /// #28719: cutting a revolved ring with a coaxial cylinder whose debossed slot's floor chamfer
 /// meets the outer rim (depth == chamfer distance == 0.2 mm). During intersection-loop closing,
 /// `IIREdgeBrep` split the rim B-spline edge while both classifications still pointed to the
@@ -5188,6 +5306,71 @@ fn joining_almost_overlapping_cylindrical_bosses_builds() {
     assert!((got - want).abs() < 1e-7, "{got} expected {want}");
 }
 
+// Refs #500: disc volume 2π40² minus the tool overlap π20² × 1.
+#[test]
+fn revolved_cut_removes_only_the_overlapping_half_of_a_disc() {
+    let mut s = crate::session();
+    for (command, params) in [
+        ("solid.cylinder", json!({"radius": 40, "height": 2, "base": [-1, 0, 0], "axis": "X", "body_name": "Disc"})),
+        ("sketch.create", json!({"plane": "XZ", "name": "R"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 20]})),
+        ("sketch.finish", json!({})),
+        ("solid.revolve", json!({"sketch": "R", "axis": "X", "operation": "cut", "targets": ["Disc"]})),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.shell_count(), 1);
+    let expected = 2800.0 * std::f64::consts::PI;
+    let actual = volume(&s, "Disc");
+    assert!((actual - expected).abs() < 1e-5, "{actual} expected {expected}");
+}
+
+// Refs #559: 70×50×30 − 66×46×28 = 19992; subtract the Ø1 × 30 bore.
+#[test]
+fn rim_hole_removes_a_full_height_cylinder_from_the_shell() {
+    let mut s = crate::session();
+    for (command, params) in [
+        ("solid.box", json!({"corner": [-35, -25, 0], "length": 70, "width": 50, "height": 30})),
+        ("solid.shell", json!({"faces": [[0, 0, 30]], "thickness": 2})),
+        ("solid.hole", json!({"position": [0, 24, 30], "diameter": 1})),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.shell_count(), 1);
+    let expected = 19992.0 - 30.0 * std::f64::consts::PI * cad_geom::det::powi(0.5_f64, 2);
+    let actual = volume(&s, "Body1");
+    assert!((actual - expected).abs() < 1e-5, "{actual} expected {expected}");
+}
+
+// Refs #562: four R3 corners remove 9(4−π) from each section; height becomes 11.
+#[test]
+fn pulling_a_rounded_floor_preserves_its_analytic_section() {
+    let mut s = crate::session();
+    for (command, params) in [
+        ("solid.box", json!({"corner": [-30, -20, 0], "length": 60, "width": 40, "height": 10})),
+        ("solid.fillet", json!({"edges": [[30, 20, 5], [-30, 20, 5], [-30, -20, 5], [30, -20, 5]], "radius": 3})),
+        ("solid.press_pull", json!({"face": [0, 0, 0], "distance": 1})),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.shell_count(), 1);
+    let expected = 11.0 * (60.0 * 40.0 - 9.0 * (4.0 - std::f64::consts::PI));
+    let actual = volume(&s, "Body1");
+    assert!((actual - expected).abs() < 1e-5, "{actual} expected {expected}");
+}
+
 /// Joining a bevelled tongue (`y = -5 + 5e-10`) into a spline arc wall across its
 /// planar-to-BSpline seam keeps vertex images within the proto vertex's absorbed ball as one solid
 /// instead of failing in `make_faceuse` when a closed-loop partner edge leaves `vertex_mate`
@@ -5235,6 +5418,171 @@ fn spline_arc_seam_join_tongue_builds_one_solid() {
         (v_joined + v_int - (v_wall + v_tongue)).abs() < 1e-4,
         "volume conservation failed: join={v_joined} intersect={v_int} wall={v_wall} tongue={v_tongue}"
     );
+}
+
+/// Mirroring an open 5-face box across its open boundary plane with `combine: true` closes the
+/// shell into a watertight closed surface body (area 600, volume 0, 1 shell, 0 open edges)
+/// instead of failing with `portable B-rep: shell count`; `surface.stitch` then turns it into a
+/// 10x10x10 solid (#31037).
+#[test]
+fn mirror_combine_open_surface_closes_shell_31037() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "OpenBox", "corner": [0, -5, -5], "length": 5, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "OpenBox", "faces": [[0, 0, 0]], "heal": false})).unwrap();
+    assert!(s.model.state().body("OpenBox").unwrap().is_surface());
+
+    s.execute("solid.mirror", &json!({"bodies": ["OpenBox"], "plane": "YZ", "combine": true})).unwrap();
+    {
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let mb = state.body("OpenBox").unwrap();
+        assert!(mb.is_surface(), "mirrored combined shell should stay a surface body");
+        assert!(mb.is_closed_sheet(), "mirrored combined shell should be a closed sheet");
+        assert!(!mb.is_closed(), "mirrored combined shell should not be a solid yet");
+        assert_eq!(mb.body.shell_count(), 1);
+        assert_eq!(mb.body.open_edge_count().unwrap(), 0);
+        assert_eq!(mb.body.material_region_count(), 0);
+        assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+        let m = solidcraft_kernel::measure(&mb.body).unwrap();
+        assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+        assert!(m.volume.abs() < 1e-9, "volume={}", m.volume);
+        let bb = mb.body.exact_bounds().unwrap();
+        assert!((bb.min.x + 5.0).abs() < 1e-4 && (bb.max.x - 5.0).abs() < 1e-4, "bbox={bb:?}");
+        assert!((bb.min.y + 5.0).abs() < 1e-4 && (bb.max.y - 5.0).abs() < 1e-4, "bbox={bb:?}");
+        assert!((bb.min.z + 5.0).abs() < 1e-4 && (bb.max.z - 5.0).abs() < 1e-4, "bbox={bb:?}");
+    }
+    let measured = s.execute("inspect.measure", &json!({"bodies": ["OpenBox"]})).unwrap();
+    assert_eq!(measured["bodies"][0]["closed"].as_bool(), Some(false), "{measured}");
+    assert!(measured["bodies"][0]["volume_mm3"].is_null(), "{measured}");
+
+    s.execute("surface.stitch", &json!({"bodies": ["OpenBox"]})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("OpenBox").unwrap();
+    assert!(!mb.is_surface());
+    assert!(!mb.is_closed_sheet());
+    assert!(mb.is_closed());
+    assert_eq!(mb.body.shell_count(), 1);
+    assert_eq!(mb.body.material_region_count(), 1);
+    assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.volume - 1000.0).abs() < 1e-4, "volume={}", m.volume);
+    assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+}
+
+/// Mirroring a reversed open 5-face box across its open boundary plane with `combine: true`
+/// closes as a surface body and `surface.stitch` orients it outward with positive volume (#31037).
+#[test]
+fn mirror_combine_reversed_open_surface_closes_as_sheet_and_stitches_outward() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "OpenBox", "corner": [0, -5, -5], "length": 5, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "OpenBox", "faces": [[0, 0, 0]], "heal": false})).unwrap();
+    s.execute("surface.reverse_normal", &json!({"body": "OpenBox"})).unwrap();
+    s.execute("solid.mirror", &json!({"bodies": ["OpenBox"], "plane": "YZ", "combine": true})).unwrap();
+    {
+        let state = s.model.state();
+        let mb = state.body("OpenBox").unwrap();
+        assert!(mb.is_surface());
+        assert!(mb.is_closed_sheet());
+        assert!(!mb.is_closed());
+        assert_eq!(mb.body.shell_count(), 1);
+        assert_eq!(mb.body.open_edge_count().unwrap(), 0);
+        let m = solidcraft_kernel::measure(&mb.body).unwrap();
+        assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+        assert!(m.volume.abs() < 1e-9, "volume={}", m.volume);
+    }
+
+    s.execute("surface.stitch", &json!({"bodies": ["OpenBox"]})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("OpenBox").unwrap();
+    assert!(!mb.is_surface());
+    assert!(mb.is_closed());
+    assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.volume - 1000.0).abs() < 1e-4, "volume={}", m.volume);
+    assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+}
+
+/// Mirroring an open 5-face box whose open boundary is past the mirror plane (`x = -1`, mirrored
+/// across `YZ`) with `combine: true` closes as a surface body, and `surface.stitch` turns it into
+/// a 10x10x10 solid (#31037).
+#[test]
+fn mirror_combine_crossing_open_surface_closes_shell() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "OpenBox", "corner": [-1, -5, -5], "length": 6, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "OpenBox", "faces": [[-1, 0, 0]], "heal": false})).unwrap();
+    s.execute("solid.mirror", &json!({"bodies": ["OpenBox"], "plane": "YZ", "combine": true})).unwrap();
+    {
+        let state = s.model.state();
+        let mb = state.body("OpenBox").unwrap();
+        assert!(mb.is_surface());
+        assert!(mb.is_closed_sheet());
+        assert!(!mb.is_closed());
+        assert_eq!(mb.body.shell_count(), 1);
+        assert_eq!(mb.body.open_edge_count().unwrap(), 0);
+        let m = solidcraft_kernel::measure(&mb.body).unwrap();
+        assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+        assert!(m.volume.abs() < 1e-9, "volume={}", m.volume);
+    }
+
+    s.execute("surface.stitch", &json!({"bodies": ["OpenBox"]})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("OpenBox").unwrap();
+    assert!(!mb.is_surface());
+    assert!(mb.is_closed());
+    assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.volume - 1000.0).abs() < 1e-4, "volume={}", m.volume);
+    assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+}
+
+/// Mirroring an open 4-face tube across its boundary plane with `combine: true` stays an open
+/// surface body (#31037).
+#[test]
+fn mirror_combine_open_tube_stays_open() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "Tube", "corner": [0, -5, -5], "length": 5, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "Tube", "faces": [[0, 0, 0], [5, 0, 0]], "heal": false})).unwrap();
+    s.execute("solid.mirror", &json!({"bodies": ["Tube"], "plane": "YZ", "combine": true})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("Tube").unwrap();
+    assert!(mb.is_surface(), "open tube should remain a surface body");
+    assert!(!mb.is_closed_sheet(), "open tube must not report as a closed sheet");
+    assert!(mb.body.open_edge_count().unwrap() > 0);
+    assert_eq!(mb.body.face_count(), 4);
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.area - 400.0).abs() < 1e-4, "area={}", m.area);
+}
+
+/// Circular pattern of an open 5-face box (`join: true`, 2 copies over 360 deg around Z) closes
+/// as a surface body, and `surface.stitch` turns it into a valid 10x10x10 solid (#31037).
+#[test]
+fn circular_pattern_join_open_surface_closes_shell() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "OpenBox", "corner": [0, -5, -5], "length": 5, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "OpenBox", "faces": [[0, 0, 0]], "heal": false})).unwrap();
+    s.execute("solid.pattern.circular", &json!({"bodies": ["OpenBox"], "axis": "Z", "count": 2, "angle": "360 deg", "join": true})).unwrap();
+    {
+        let state = s.model.state();
+        let mb = state.body("OpenBox").unwrap();
+        assert!(mb.is_surface());
+        assert!(mb.is_closed_sheet());
+        assert!(!mb.is_closed());
+        assert_eq!(mb.body.shell_count(), 1);
+        assert_eq!(mb.body.open_edge_count().unwrap(), 0);
+        let m = solidcraft_kernel::measure(&mb.body).unwrap();
+        assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+        assert!(m.volume.abs() < 1e-9, "volume={}", m.volume);
+    }
+
+    s.execute("surface.stitch", &json!({"bodies": ["OpenBox"]})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("OpenBox").unwrap();
+    assert!(!mb.is_surface());
+    assert!(mb.is_closed());
+    assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.volume - 1000.0).abs() < 1e-4, "volume={}", m.volume);
+    assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
 }
 
 /// Refs #12785: refilling a hex pocket must preserve a side hole ending at its corner.

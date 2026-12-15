@@ -13,12 +13,18 @@ use std::sync::{Arc, Weak};
 use egui::{Pos2, vec2};
 use serde_json::json;
 use solidcraft_engine::browser_find::{self, Kind, MAX_PATTERN_CHARS, Pattern, Search};
-use solidcraft_engine::doc::{Document, FeatureKind, ModelState};
+use solidcraft_engine::doc::ids::ObjectId;
+use solidcraft_engine::doc::{Document, FeatureKind, ModelState, WorldNames};
 use solidcraft_engine::{Sel, Session};
 
 use crate::SolveApp;
 use crate::ui_kit::{BackingTooltipExt as _, Item};
 use solidcraft_theme::Tokens;
+
+/// The group a found group's key names: the key is its id as text.
+fn group_key(key: &str) -> Option<ObjectId> {
+    key.parse().ok().map(ObjectId::numbered)
+}
 
 /// The search, kept with the browser's state.
 #[derive(Default)]
@@ -115,7 +121,7 @@ pub(crate) struct Hits {
     canvases: HashSet<u64>,
     features: HashMap<Vec<u64>, HashSet<u64>>,
     /// Matching browser group ids of each placement, in Bodies, Sketches and Construction.
-    groups: HashMap<Vec<u64>, [HashSet<u64>; 3]>,
+    groups: HashMap<Vec<u64>, [HashSet<ObjectId>; 3]>,
 }
 
 fn folder_index(folder: &str) -> usize {
@@ -175,7 +181,7 @@ impl Hits {
                     continue;
                 }
                 Kind::Group => {
-                    if let Ok(id) = f.key.parse::<u64>()
+                    if let Some(id) = group_key(&f.key)
                         && let Some(group) = app.session.doc.browser_group(id)
                     {
                         hits.holds.insert(f.path.clone());
@@ -224,7 +230,7 @@ impl Hits {
 
     /// Is the group with `id` in a folder (bodies, sketches or construction) of the placement at
     /// `path` a match?
-    pub(crate) fn group(&self, path: &[u64], folder: &str, id: u64) -> bool {
+    pub(crate) fn group(&self, path: &[u64], folder: &str, id: ObjectId) -> bool {
         self.groups.get(path).and_then(|f| f.get(folder_index(folder))).is_some_and(|ids| ids.contains(&id))
     }
 
@@ -273,7 +279,7 @@ impl Hits {
         self.search.found.iter().any(|f| {
             matches!(f.kind, Kind::Body | Kind::Component)
                 || (f.kind == Kind::Group
-                    && f.key.parse::<u64>().ok().is_some_and(|id| {
+                    && group_key(&f.key).is_some_and(|id| {
                         doc.browser_groups
                             .iter()
                             .any(|g| g.folder == "bodies" && doc.group_within(g.id, id) && g.item_keys().any(|name| state.body(name).is_some()))
@@ -548,17 +554,33 @@ fn nothing_found(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
 }
 
-/// World body names in a `bodies` browser group (and any nested subgroups) at `path`.
-pub(crate) fn group_world_bodies(session: &Session, id: u64, path: &[u64]) -> Vec<String> {
-    let state = session.model.state();
+/// The design's names indexed for a placement (`WorldNames`, built from the session's current
+/// state) and that placement's path; `None` for the design itself.
+pub(crate) type Placed<'a> = Option<(&'a WorldNames<'a>, &'a [u64])>;
+
+/// World body names in a `bodies` browser group (and any nested subgroups) at `path`. `names` is
+/// one index of the design's names for every group a search found, built when a placement first
+/// needs it, not once per group.
+fn group_world_bodies<'a>(
+    session: &'a Session,
+    state: &'a ModelState,
+    names: &mut Option<WorldNames<'a>>,
+    id: ObjectId,
+    path: &[u64],
+) -> Vec<String> {
+    let names = (!path.is_empty()).then(|| &*names.get_or_insert_with(|| WorldNames::new(&session.doc, state)));
+    group_world_bodies_placed(session, state, id, names.map(|names| (names, path)))
+}
+
+/// The world body names in a `bodies` browser group (and any nested subgroups): at the placement
+/// `placed` gives, or in the design itself. `state` is the one `placed` was indexed from.
+pub(crate) fn group_world_bodies_placed(session: &Session, state: &ModelState, id: ObjectId, placed: Placed<'_>) -> Vec<String> {
     let doc = &session.doc;
-    // In a placement, one index names every body (`WorldNames`), not a scan of the design each.
-    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(doc, &state));
     let mut out = Vec::new();
     for g in doc.browser_groups.iter().filter(|g| g.folder == "bodies" && doc.group_within(g.id, id)) {
         for name in g.item_keys() {
             if state.body(name).is_some() && !session.body_removed_later(name) {
-                let world = names.as_ref().map_or_else(|| name.to_string(), |names| names.name(name, g.component, path));
+                let world = placed.map_or_else(|| name.to_string(), |(names, path)| names.name(name, g.component, path));
                 out.push(world);
             }
         }
@@ -574,6 +596,8 @@ pub(crate) fn select_found(app: &mut SolveApp) {
     // A sketch or plane of a component is listed in every placement of it, as one item.
     let (mut bodies, mut features, mut planes) = (HashSet::new(), HashSet::new(), HashSet::new());
     let (mut joints, mut canvases) = (Vec::new(), Vec::new());
+    let state = app.session.model.state();
+    let mut names = None;
     for f in &hits.search.found {
         match &f.item {
             Some(Sel::Body { name }) => {
@@ -587,8 +611,8 @@ pub(crate) fn select_found(app: &mut SolveApp) {
             None if f.kind == Kind::Canvas => canvases.extend(f.key.parse::<u64>().ok()),
             None if f.kind == Kind::Joint => joints.extend(f.key.parse::<u64>().ok()),
             None if f.kind == Kind::Group => {
-                if let Ok(id) = f.key.parse::<u64>() {
-                    for name in group_world_bodies(&app.session, id, &f.path) {
+                if let Some(id) = group_key(&f.key) {
+                    for name in group_world_bodies(&app.session, &state, &mut names, id, &f.path) {
                         if bodies.insert(name.clone()) {
                             items.push(Sel::Body { name });
                         }
@@ -627,13 +651,15 @@ pub(crate) fn select_found(app: &mut SolveApp) {
 pub(crate) fn hide_others(app: &mut SolveApp) {
     let Some(hits) = app.tree.search.hits().filter(|h| h.search.complete()) else { return };
     let mut keep: Vec<String> = Vec::new();
+    let state = app.session.model.state();
+    let mut names = None;
     for f in &hits.search.found {
         match (&f.kind, &f.item) {
             (Kind::Body, Some(Sel::Body { name })) => keep.push(name.clone()),
             (Kind::Component, _) => keep.extend(app.session.occurrence_bodies(&f.path, true).unwrap_or_default()),
             (Kind::Group, _) => {
-                if let Ok(id) = f.key.parse::<u64>() {
-                    keep.extend(group_world_bodies(&app.session, id, &f.path));
+                if let Some(id) = group_key(&f.key) {
+                    keep.extend(group_world_bodies(&app.session, &state, &mut names, id, &f.path));
                 }
             }
             _ => {}

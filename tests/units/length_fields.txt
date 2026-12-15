@@ -436,10 +436,12 @@ drawing.view.edit .set<ViewSet>.boundary<DetailBoundaryParam>.rectangle.min Poin
 drawing.view.edit .set<ViewSet>.boundary_mm<DetailBoundaryParam>.circle.centre Point2
 drawing.view.edit .set<ViewSet>.boundary_mm<DetailBoundaryParam>.rectangle.max Point2
 drawing.view.edit .set<ViewSet>.boundary_mm<DetailBoundaryParam>.rectangle.min Point2
+drawing.view.edit .set<ViewSet>.line<CuttingLineParam>.points[] Point2
 drawing.view.flat .position_mm Point2
 drawing.view.move .to_mm Point2
 drawing.view.move_to_sheet .position_mm Point2
 drawing.view.section .line<CuttingLineParam>.points[] Point2
+drawing.view.section .line_mm<CuttingLineParam>.points[] Point2
 drawing.view.snapshot .measure[]<MeasureParam>.aligned.from Point3
 drawing.view.snapshot .measure[]<MeasureParam>.aligned.to Point3
 drawing.view.snapshot .measure[]<MeasureParam>.angle.edge[] Point3
@@ -449,6 +451,7 @@ drawing.view.snapshot .measure[]<MeasureParam>.linear.to Point3
 drawing.view.snapshot .position_mm Point2
 face.delete .faces<FaceRefs>[]<FaceRef> Point3
 face.delete .faces<FaceRefs>[]<FaceRef>.point Point3
+file.export_face_dxf .point Point3
 file.insert_step .matrix<MoveMatrixExprs> LengthExpr
 file.insert_step .origin Point3
 form.prototype.make_symmetric .plane<PlaneOrFace>.face Point3
@@ -562,6 +565,7 @@ inspect.section .offset LengthExpr
 inspect.section .plane<Plane>.origin Point3
 inspect.section .slice LengthExpr
 inspect.socket_reach .edge Point3
+inspect.thickness .edge_margin LengthExpr
 inspect.thickness .max LengthExpr
 inspect.thickness .min LengthExpr
 joint.edit .offset LengthExpr
@@ -703,6 +707,7 @@ sheet.convert .skip[]<FaceRef> Point3
 sheet.convert .skip[]<FaceRef>.point Point3
 sheet.corner_join .gap LengthExpr
 sheet.corner_join .overlap LengthExpr
+sheet.flange .bend_allowance LengthExpr
 sheet.flange .corner_relief LengthExpr
 sheet.flange .corners[]<FlangeCornerParams>.gap LengthExpr
 sheet.flange .corners[]<FlangeCornerParams>.overlap LengthExpr
@@ -956,6 +961,7 @@ sketch.detach_point .offset Move2
 sketch.dimension .entities<DimensionEntities>[].edge Point3
 sketch.dimension .entities<DimensionEntities>[].face Point3
 sketch.dimension .entities<DimensionEntities>[].vertex Point3
+sketch.dimension .far<FarEntities>[].edge Point3
 sketch.dimension .text_at Point2
 sketch.dimension .value LengthExpr
 sketch.dimension_text .at Point2
@@ -1418,6 +1424,7 @@ solid.revolve .axis<RevolveAxis>.origin<PointExpr3>[] LengthExpr
 solid.revolve .face Point3
 solid.revolve .profiles<Profiles>[].point Point2
 solid.revolve .to Point3
+solid.revolve .to.face Point3
 solid.revolve .to.plane<Plane>.origin PointExpr3
 solid.revolve .to.plane<Plane>.origin<PointExpr3>.x LengthExpr
 solid.revolve .to.plane<Plane>.origin<PointExpr3>.y LengthExpr
@@ -1567,8 +1574,10 @@ surface.midsurface .max_thickness LengthExpr
 surface.midsurface .min_thickness LengthExpr
 surface.midsurface .pairs[][] Point3
 surface.midsurface .suppress_holes_below LengthExpr
+surface.midsurface .tolerance LengthExpr
 surface.midsurface_analyze .max_thickness LengthExpr
 surface.midsurface_analyze .min_thickness LengthExpr
+surface.midsurface_analyze .tolerance LengthExpr
 surface.morph .base_face Point3
 surface.morph .control_face Point3
 surface.morph .faces[] Point3

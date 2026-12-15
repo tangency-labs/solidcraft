@@ -1298,8 +1298,9 @@ fn is_manifold_solid(brep: &Brep) -> Result<bool> {
 ///
 /// # Errors
 ///
-/// [`SolidError::Failed`] ([`crate::error::boolean::BooleanFailure::Defect`]) for a result
-/// that fails either check; those of the check.
+/// [`SolidError::Failed`] ([`crate::error::boolean::BooleanFailure::ResultBoundsNoMaterial`]
+/// or [`crate::error::boolean::BooleanFailure::Defect`]) for a result that fails either
+/// check; those of the check.
 fn solid_result_holds(
     k: &mut Kernel,
     result: &mut Brep,
@@ -1321,11 +1322,9 @@ fn solid_result_holds(
         }
     }
     if !material {
-        return Err(SolidError::boolean_defect(
+        return Err(SolidError::boolean(
             OP_BOOLEAN,
-            BooleanStage::Classify,
-            "the result of two solids keeps faces that bound no material: every region of it \
-             is void, so its volume is 0 though faces are left",
+            crate::error::boolean::BooleanFailure::ResultBoundsNoMaterial,
         ));
     }
     let mut crowded = Vec::new();
