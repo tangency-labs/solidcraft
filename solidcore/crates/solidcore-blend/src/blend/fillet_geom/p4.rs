@@ -1133,12 +1133,18 @@ pub fn create_uv_curve_on_face(
     // the two-solution case first so either count gives the iso-curve through
     // the other end. Joining two arbitrary names can wind away from the
     // shared section even though both endpoints are correct.
-    if num_solutions1 == 1 && num_solutions2 == 1 {
-        let on_side1 = degenerate_side_at(k, surface, &uv_domain, start_uv, start_pnt, approx_tol)?;
-        let on_side2 = degenerate_side_at(k, surface, &uv_domain, end_uv, end_pnt, approx_tol)?;
+    let scale = bbox.size().max_dimension();
+    if num_solutions1 == 1 && num_solutions2 == 1 && approx_tol.is_finite() && scale.is_finite() {
+        let pole_tol = approx_tol.min(EFF_ZERO * (1.0 + scale));
+        let on_side1 = degenerate_side_at(k, surface, &uv_domain, start_uv, start_pnt, pole_tol)?;
+        let on_side2 = degenerate_side_at(k, surface, &uv_domain, end_uv, end_pnt, pole_tol)?;
         match (on_side1, on_side2) {
-            (Some(side), None) => start_uv = side.through(end_uv),
-            (None, Some(side)) => end_uv = side.through(start_uv),
+            (Some(side), None) if uv_domain.contains_point(end_uv, 0.0) => {
+                start_uv = side.through(end_uv);
+            }
+            (None, Some(side)) if uv_domain.contains_point(start_uv, 0.0) => {
+                end_uv = side.through(start_uv);
+            }
             _ => {}
         }
     }
@@ -1327,10 +1333,9 @@ impl DegenerateSide {
     }
 }
 
-/// Not in the fork (#2403): the side of `uv_domain` a drop of `point` at `uv` lies
-/// on when that side is degenerate, one point (`IsDegenerate` of its iso-curve at
-/// `SM_EFF_ZERO`, as `CreateNaturalUVTrimCurves` culls such sides): the side's point
-/// under `uv` is `point` to `tol`. `None` off every degenerate side.
+/// The collapsed side containing the endpoint to a rounding-sized distance
+/// `tol` in the surface's local scale. Every point of the exact side must fit
+/// in this distance of the endpoint, whichever free parameter the trim takes.
 fn degenerate_side_at(
     k: &Kernel,
     surface: &Surface,
@@ -1339,6 +1344,11 @@ fn degenerate_side_at(
     point: Point3,
     tol: f64,
 ) -> Result<Option<DegenerateSide>> {
+    use crate::geom::certified::next_up;
+
+    if !tol.is_finite() || surface.certified_bound() != 0.0 {
+        return Ok(None);
+    }
     let (lo, hi) = (uv_domain.min(), uv_domain.max());
     for (iso, value) in [
         (SurfParamType::U, lo.x),
@@ -1347,13 +1357,26 @@ fn degenerate_side_at(
         (SurfParamType::V, hi.y),
     ] {
         let side = DegenerateSide { iso, value };
-        if surface.evaluate_point(k, side.through(uv))?.distance(point) > tol {
+        let near = surface.evaluate_point(k, side.through(uv))?.distance(point) <= tol;
+        if !near {
             continue;
         }
-        let curve = surface
-            .create_iso_parametric_curve(k, iso, value, 0.0, Some(uv_domain), false)?
-            .curve;
-        if curve.is_degenerate(k, EFF_ZERO, None)? {
+        let seam =
+            surface.create_iso_parametric_curve(k, iso, value, 0.0, Some(uv_domain), false)?;
+        if seam.max_gap_3d != 0.0 {
+            continue;
+        }
+        let curve = seam.curve;
+        let Some(bounds) = curve.certified_bounding_box(k, &curve.natural_interval())? else {
+            continue;
+        };
+        // The sum of the farthest component distances bounds the Euclidean
+        // distance without squaring tiny or large coordinate differences.
+        let far = |a: f64, b: f64, p: f64| next_up((a - p).abs().max((b - p).abs()));
+        let x = far(bounds.min.x, bounds.max.x, point.x);
+        let y = far(bounds.min.y, bounds.max.y, point.y);
+        let z = far(bounds.min.z, bounds.max.z, point.z);
+        if next_up(next_up(x + y) + z) <= tol {
             return Ok(Some(side));
         }
     }
