@@ -480,7 +480,7 @@ fn face_name_on(b: &ModelBody, at: Vec3) -> Option<String> {
 
 /// Does `at` lie on the surface of a mesh body, within the pick tolerance? Only mesh bodies:
 /// their triangles are the body itself.
-fn lies_on_mesh(b: &ModelBody, at: Vec3) -> bool {
+pub fn lies_on_mesh(b: &ModelBody, at: Vec3) -> bool {
     if !b.body.is_mesh() {
         return false;
     }
@@ -701,7 +701,7 @@ fn sketch_curves(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<(Curve
         }
         if wire.fit.len() >= 3 {
             let spline = kernel::PathPiece::Spline { fit: wire.fit.clone(), reversed: false };
-            if let Some(spans) = spline.spans()? {
+            if let Some(spans) = kernel::piece_spans(&spline)? {
                 return Ok(kernel::datum::record_curves(&spans)?);
             }
         }
@@ -983,7 +983,15 @@ fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
             line_of_edge(b, i)
         }
         GeoRef::Face { at, name, body } => {
-            let (b, fi, _) = face_of(st, *at, name, body)?;
+            let (b, fi) = if let Some(name) = name {
+                let hit = crate::name_lookup::locate_axis_face(st, body.as_ref().map(|b| b.0.as_str()), name, *at)
+                    .ok_or_else(|| DocError::reselect(name))?;
+                let body = st.bodies.get(hit.body).ok_or_else(|| DocError::reselect(name))?;
+                (body, hit.face)
+            } else {
+                let (body, face, _) = face_of(st, *at, name, body)?;
+                (body, face)
+            };
             match kernel::face_surface(&b.body, fi) {
                 Some(s) => kernel::datum::surface_axis(s).map_err(|e| worded(Asked::FaceAxis, e)),
                 None => Err(bad("the face is not a cylinder, cone or torus")),
@@ -1763,7 +1771,8 @@ fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     let GeoRef::Face { at, name: Some(n), .. } = g else { return touched(ctx, g) };
     match touched(ctx, g) {
         Err(DocError::Reselect { .. }) => {
-            let hit = crate::name_lookup::whole_again_surface_face(ctx.st, n, *at)
+            let hit = crate::name_lookup::merged_surface_face(ctx.st, n, *at)
+                .or_else(|| crate::name_lookup::whole_again_surface_face(ctx.st, n, *at))
                 .or_else(|| crate::name_lookup::coplanar_level_face(ctx.st, n, *at))
                 .ok_or_else(|| DocError::reselect(n.as_str()))?;
             let b = ctx.st.bodies.get(hit.body).filter(|b| hit.face < b.body.face_count()).ok_or_else(|| DocError::reselect(n.as_str()))?;
@@ -2264,6 +2273,7 @@ impl PlaneRef {
             direction_only: false,
             pivot: None,
             through_axis: false,
+            auto_base: false,
         }
     }
 
