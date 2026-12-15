@@ -14,13 +14,13 @@ use crate::*;
 
 /// One glyph of the test font: its character, advance width and contours (font units, y up; an outer
 /// contour runs clockwise, a counter counter-clockwise, as in TrueType).
-struct Glyph {
-    ch: char,
-    advance: u16,
-    contours: Vec<Vec<(i16, i16)>>,
+pub(crate) struct Glyph {
+    pub(crate) ch: char,
+    pub(crate) advance: u16,
+    pub(crate) contours: Vec<Vec<(i16, i16)>>,
 }
 
-fn block(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<(i16, i16)> {
+pub(crate) fn block(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<(i16, i16)> {
     vec![(x0, y0), (x0, y1), (x1, y1), (x1, y0)]
 }
 
@@ -30,7 +30,7 @@ fn hole(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<(i16, i16)> {
 
 /// A TrueType font of 1000 units per em with these glyphs (and an empty `.notdef`), named `family`. It has
 /// no OS/2 table, so it has no capital height of its own.
-fn build_font(family: &str, glyphs: &[Glyph]) -> Vec<u8> {
+pub(crate) fn build_font(family: &str, glyphs: &[Glyph]) -> Vec<u8> {
     build_font_with(family, glyphs, [800, -200, 0], &[])
 }
 
@@ -669,4 +669,105 @@ fn hindi_and_indic_conjuncts_shape_with_harfrust() {
         "abc ".chars().count() + pure_dev.glyphs.len(),
         "{family}: mixed-script Latin prefix must not disable Devanagari shaping"
     );
+}
+
+#[test]
+fn indic_sketch_text_falls_back_per_run_without_changing_latin_outlines() {
+    let dev_font = build_font("Fallback Devanagari", &[Glyph { ch: '\u{0915}', advance: 700, contours: vec![block(100, 0, 600, 700)] }]);
+    let folder = Folder::new("indic-fallback");
+    std::fs::write(folder.0.join("dev.ttf"), dev_font).unwrap();
+    let dirs = std::slice::from_ref(&folder.0);
+
+    let a_only = text_geometry("A", Vec2::ZERO, 10.0, 0.0).unwrap();
+    let mixed = crate::text::text_geometry_styled_in(dirs, None, "A\u{0915}B", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None).unwrap();
+    assert_eq!(&mixed[..a_only.len()], a_only.as_slice(), "Latin prefix keeps built-in Liberation Sans outlines");
+    let question = text_geometry("A?B", Vec2::ZERO, 10.0, 0.0).unwrap();
+    assert_ne!(mixed, question, "Indic character must use fallback font instead of '?'");
+
+    let mut sk = Sketch::new();
+    let source = LinkSource::Text {
+        text: "A\u{0915}B".into(),
+        at: Vec2::ZERO,
+        height: 10.0,
+        angle: 0.0,
+        font: None,
+        style: Default::default(),
+        exprs: Default::default(),
+    };
+    sk.add_link(LinkKind::Text, source, &mixed).unwrap();
+    assert!(find_profiles(&sk).len() >= 3, "Latin and Indic outlines must close into extrudable profiles");
+
+    assert_eq!(crate::text::sketch_text_font_note_in(dirs, None, "AB", false, false), None);
+    assert_eq!(
+        crate::text::sketch_text_font_note_in(dirs, None, "A\u{0915}B", false, false),
+        Some(SketchTextFontNote { fallback_families: vec!["Fallback Devanagari".into()], missing_scripts: Vec::new() })
+    );
+    assert_eq!(
+        crate::text::sketch_text_font_note_in(&[], None, "A\u{0915}B", false, false),
+        Some(SketchTextFontNote { fallback_families: Vec::new(), missing_scripts: vec!["Devanagari"] })
+    );
+
+    // Primary has base letter U+0915 but lacks combining virama U+094D; fallback has both.
+    let base_only = build_font("Base Only Dev", &[Glyph { ch: '\u{0915}', advance: 700, contours: vec![block(0, 0, 500, 700)] }]);
+    let base_path = folder.0.join("base-only.ttf");
+    std::fs::write(&base_path, base_only).unwrap();
+    let seq_font = build_font(
+        "Seq Fallback Dev",
+        &[
+            Glyph { ch: '\u{0915}', advance: 700, contours: vec![block(100, 0, 600, 700)] },
+            Glyph { ch: '\u{094D}', advance: 200, contours: vec![block(0, -100, 150, 0)] },
+        ],
+    );
+    let seq_dir = Folder::new("indic-seq-fallback");
+    std::fs::write(seq_dir.0.join("seq.ttf"), seq_font).unwrap();
+    let base_data = font_data(Some(&base_path.to_string_lossy())).unwrap();
+    let (seq_geom, unresolved, used_fallback) = crate::text::lay_text_in(
+        std::slice::from_ref(&seq_dir.0),
+        &base_data,
+        false,
+        "\u{0915}\u{094D}",
+        Vec2::ZERO,
+        10.0,
+        0.0,
+        &TextStyle::default(),
+        None,
+    )
+    .unwrap();
+    assert!(!unresolved, "combining sequence moved to fallback that covers both base and mark");
+    assert!(used_fallback, "combining sequence used the fallback face");
+    assert_eq!(seq_geom.len(), 8, "both base and mark outlined from fallback");
+
+    // A saved text whose run uses a system fallback face reports a SavedFontNote so static text
+    // keeps its saved outlines when reopened on another machine with a different fallback font.
+    let (_saved_geom, saved_note) =
+        crate::text::saved_text_geometry_in(dirs, None, "A\u{0915}B", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None).unwrap();
+    assert!(saved_note.is_some(), "fallback run must return a SavedFontNote so saved outlines stay pinned");
+}
+
+#[test]
+fn hindi_sketch_text_in_default_font_shapes_when_indic_font_is_installed() {
+    let families = ["Nirmala UI", "Mangal", "Noto Sans Devanagari", "Kohinoor Devanagari", "Lohit Devanagari"];
+    if !families.iter().any(|name| font_data(Some(name)).is_ok()) {
+        return;
+    }
+    let note = sketch_text_font_note(None, "Part नमस्ते", false, false).expect("built-in font lacks Devanagari");
+    assert!(!note.fallback_families.is_empty(), "{note:?}");
+    assert!(note.missing_scripts.is_empty(), "{note:?}");
+
+    let geom = text_geometry("Part नमस्ते", Vec2::ZERO, 10.0, 0.0).unwrap();
+    assert!(!geom.is_empty());
+    assert_ne!(geom, text_geometry("Part ??????", Vec2::ZERO, 10.0, 0.0).unwrap());
+
+    let mut sk = Sketch::new();
+    let source = LinkSource::Text {
+        text: "Part नमस्ते".into(),
+        at: Vec2::ZERO,
+        height: 10.0,
+        angle: 0.0,
+        font: None,
+        style: Default::default(),
+        exprs: Default::default(),
+    };
+    sk.add_link(LinkKind::Text, source, &geom).unwrap();
+    assert!(!find_profiles(&sk).is_empty(), "mixed Latin + Hindi text must produce closed profiles");
 }
