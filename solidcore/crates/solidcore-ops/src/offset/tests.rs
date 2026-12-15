@@ -13821,6 +13821,36 @@ fn a_shell_thicker_than_a_chamfer_round_a_notch_drops_it_from_its_cavity() {
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
+/// tangency-labs/solidcore#3668, the issue's stand-in: a 60 x 36 x 15 box, its four upright
+/// edges rounded 4 and its four bottom edges chamfered 1, shelled with a wall of 3, open at
+/// the top and closed, axis-aligned and turned. With c = 4 - π, the body is 14 above the
+/// chamfer at 2160 - 16 c and, s from 1 to 0 inside its outline below, the frame
+/// ∫ ((60 - 2s)(36 - 2s) - c (4 - s)²) ds = 2160 - 96 + 4/3 - 37 c / 3 in the chamfer:
+/// 32102.4630638. The chamfer's inset closes at a wall of 1 / (2 - √2) = 1.707, so the
+/// hollow is the 54 x 30 box with corners of 1, 12 high when open (19429.6991118, leaving
+/// 12672.7639520) and 9 when closed (14572.2743339, leaving 17530.1887299). The outside has
+/// 18 faces (top, bottom, 4 sides, 4 rounds, 4 strips, 4 cones), 40 edges in five rings of
+/// 8 and 24 vertices; the hollow 8 walls and a floor (and a ceiling when closed), 24 edges
+/// and 16 vertices.
+#[test]
+fn the_stand_in_shell_of_a_rounded_box_with_a_chamfered_bottom_builds_at_a_wall_of_3() {
+    all_fixes();
+    let size = [60.0, 36.0, 15.0];
+    // the helper's closed form against the sums above
+    let whole = chamfered_bottom_volume(size, [0.0; 2], 4.0, 4.0, 1.0);
+    assert!(rel(whole, 32_102.463_063_798_38) < 1e-12, "{whole}");
+    for (high, left) in [(12.0, 12_672.763_951_955_3), (9.0, 17_530.188_729_916_07)] {
+        let hollow = chamfered_bottom_volume([54.0, 30.0, high], [0.0; 2], 1.0, 7.0, 0.0);
+        assert!(rel(whole - hollow, left) < 1e-12, "{high}: {hollow}");
+    }
+    let cases = [(4.0, 1.0, 3.0)];
+    let misses = chamfered_bottom_shell_misses(size, [0.0; 2], None, &cases);
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+    let turn = crate::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let misses = chamfered_bottom_shell_misses(size, [0.0; 2], Some(&turn), &cases);
+    assert!(misses.is_empty(), "turned:\n{}", misses.join("\n"));
+}
+
 /// A second chamfer follows the entire bottom rim of a box with two rounded back corners
 /// and an existing bevel along the front. The 1 mm chamfer's side strips have five edges
 /// where they meet that bevel. At a wall of 2 the side strips and two corner cones disappear
