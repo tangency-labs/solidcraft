@@ -5707,6 +5707,24 @@ fn a_drawing_file_opens_on_the_design_it_draws_and_saves_back_to_its_file() {
     assert_eq!((opened.doc.drawings.len(), &again["drawing"]), (1, &made["id"]));
 }
 
+/// The web app renames a stored drawing file: the design that keeps its drawing there saves to
+/// the new file from then on, not to the old name again.
+#[test]
+fn a_renamed_drawing_file_is_the_one_saved() {
+    let folder = Folder::new("drawing-file-renamed");
+    let (part, file, renamed) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("sheet.scdwg"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    std::fs::rename(&file, &renamed).unwrap();
+    s.follow_file_rename(&file, &renamed);
+    run(&mut s, "drawing.set", json!({"name": "After the rename"}));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_drawing_file(&renamed).unwrap().name, "After the rename");
+    assert!(!std::path::Path::new(&file).exists(), "the old name does not come back");
+}
+
 /// A design recovered after a crash still keeps its drawing in the drawing file: saving writes it
 /// there and leaves it out of the design's file.
 #[test]

@@ -24,7 +24,7 @@
 //! solidcraft-cli kernel-cases [--json] [--dumps=DIR] [--validation=MODE] <case-dir>... the kernel regression rig (tests/kernel-cases)
 //! solidcraft-cli mcp [--headless] [--in design|script] [--connect HOST:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]
 //!                    [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools] [--step-mode] [--step-log FILE]
-//!                    [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE]]
+//!                    [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE] [--http-session-designs]]
 //!                                                             MCP server on stdio or local loopback Streamable HTTP (docs/mcp.md)
 //! solidcraft-cli mcp setup [--dry-run] [--client NAME] [--live] (alias: mcp install) add it to OpenCode, Claude Desktop, Claude Code, Cursor
 //! solidcraft-cli plugin check <folder|plugin.zip> [--json]    what Install and a call would refuse, with fixes
@@ -112,7 +112,7 @@ const USAGE_KERNEL_CASES: &str = "  solidcraft-cli kernel-cases <case-dir>... [-
 const USAGE_FUZZ: &str =
     "  solidcraft-cli fuzz [--from N] [--count N] [--jobs J] [--timeout S] [--steps N] [--minimise] [--out DIR] [--report FILE]\n";
 /// `mcp`'s lines in the usage.
-const USAGE_MCP: &str = "  solidcraft-cli mcp [--headless] [--in design.sc|script.json] [--connect 127.0.0.1:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]\n                     [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools] [--step-mode] [--step-log FILE]\n                     [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE]]\n      (--http ADDR: serve MCP Streamable HTTP on a loopback address (127.0.0.1:PORT, 127.0.0.1:0, or [::1]:PORT;\n       non-loopback addresses are refused) so multiple local clients share one warm session; requires Authorization:\n       Bearer <token> supplied via --http-token-file / SOLIDCRAFT_MCP_TOKEN, or generated from OS entropy and\n       written to --http-info-file FILE as {\"url\", \"token\", \"pid\"} (0600 on Unix; on Windows place it in a\n       user-private directory); generated tokens are never printed to stderr)\n      (--compact, SOLIDCRAFT_MCP_COMPACT=1 or the app's Preferences › AI (with --connect): compact tool output for\n       agents: inspect_design summarises sketches and takes `sketches` by name and a `bodies` filter, and tool JSON\n       is not pretty-printed; off by default)\n      (--structured: every tool result also carries its reply as data, structuredContent {result, notes?}, for\n       programs that call the tools, such as a Python client; chat clients leave it off; off by default)\n      (tools/list gives the core tools: find_commands and call_command, which reach every command, with batch, measure,\n       inspect_design, body_topology, screenshot, skill_reference and pending (plus the six assistant_* tools when connected to the\n       desktop app for external clients); every other tool still answers by name. --all-tools or\n       SOLIDCRAFT_MCP_ALL_TOOLS=1 lists them all)\n      (--step-mode or SOLIDCRAFT_MCP_STEP_MODE=1: execute, call_command and batch add `delta`, what each command did\n       to the design, unless a call says delta: false; for local models, where checking every step costs time, not\n       tokens; off by default)\n      (--step-log FILE or SOLIDCRAFT_MCP_STEP_LOG=FILE: append one JSON line per step that gets a delta, or that is\n       refused while one was asked: {tool, index?, command, params, delta or error, expect?, expectation?}; local only)\n  solidcraft-cli mcp setup [--dry-run] [--client opencode|claude-desktop|claude-code|cursor] [--live]\n      (adds a `solidcraft` server, with this program's path, to each installed AI client; --live adds `solidcraft-live` for the running app; alias: mcp install)\n";
+const USAGE_MCP: &str = "  solidcraft-cli mcp [--headless] [--in design.sc|script.json] [--connect 127.0.0.1:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]\n                     [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools] [--step-mode] [--step-log FILE]\n                     [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE] [--http-session-designs]]\n      (--http ADDR: serve MCP Streamable HTTP on a loopback address (127.0.0.1:PORT, 127.0.0.1:0, or [::1]:PORT;\n       non-loopback addresses are refused) so local clients share one warm session by default; requires Authorization:\n       Bearer <token> supplied via --http-token-file / SOLIDCRAFT_MCP_TOKEN, or generated from OS entropy and\n       written to --http-info-file FILE as {\"url\", \"token\", \"pid\"} (0600 on Unix; on Windows place it in a\n       user-private directory); generated tokens are never printed to stderr)\n      (--http-session-designs with --http and --headless: start each session with a blank design, up to 8.\n       Save before closing the session or leaving it idle for an hour. Cannot use --in or --connect.)\n      (--compact, SOLIDCRAFT_MCP_COMPACT=1 or the app's Preferences › AI (with --connect): compact tool output for\n       agents: inspect_design summarises sketches and takes `sketches` by name and a `bodies` filter, and tool JSON\n       is not pretty-printed; off by default)\n      (--structured: every tool result also carries its reply as data, structuredContent {result, notes?}, for\n       programs that call the tools, such as a Python client; chat clients leave it off; off by default)\n      (tools/list gives the core tools: find_commands and call_command, which reach every command, with batch, measure,\n       inspect_design, body_topology, screenshot, skill_reference and pending (plus the six assistant_* tools when connected to the\n       desktop app for external clients); every other tool still answers by name. --all-tools or\n       SOLIDCRAFT_MCP_ALL_TOOLS=1 lists them all)\n      (--step-mode or SOLIDCRAFT_MCP_STEP_MODE=1: execute, call_command and batch add `delta`, what each command did\n       to the design, unless a call says delta: false; for local models, where checking every step costs time, not\n       tokens; off by default)\n      (--step-log FILE or SOLIDCRAFT_MCP_STEP_LOG=FILE: append one JSON line per step that gets a delta, or that is\n       refused while one was asked: {tool, index?, command, params, delta or error, expect?, expectation?}; local only)\n  solidcraft-cli mcp setup [--dry-run] [--client opencode|claude-desktop|claude-code|cursor] [--live]\n      (adds a `solidcraft` server, with this program's path, to each installed AI client; --live adds `solidcraft-live` for the running app; alias: mcp install)\n";
 /// The plugin operations' lines in the usage. The macro holds one text for each operation, so
 /// `plugin --help` prints both and an operation's own `--help` prints its own lines alone
 /// (#19237): what the operation does, its arguments and its exit codes.
@@ -2255,6 +2255,7 @@ const MCP_VALUED_FLAGS: &[&str] = &[
 ];
 const MCP_SWITCH_FLAGS: &[&str] = &[
     "--headless",
+    "--http-session-designs",
     "--allow-any-path",
     "--require-allow-path",
     "--render-gpu",
@@ -2265,6 +2266,7 @@ const MCP_SWITCH_FLAGS: &[&str] = &[
 ];
 
 struct McpHttpArgs {
+    session_designs: bool,
     addr: std::net::SocketAddr,
     token: String,
     token_source: solidcraft_mcp::http::TokenSource,
@@ -2303,6 +2305,12 @@ fn parse_mcp_http_args(args: &[String]) -> Result<Option<McpHttpArgs>, String> {
     let raw_addr = single_value_flag(args, "--http", "a loopback address such as 127.0.0.1:8765 or 127.0.0.1:0")?;
     let token_file = single_value_flag(args, "--http-token-file", "a token file path")?.map(std::path::PathBuf::from);
     let info_file = single_value_flag(args, "--http-info-file", "an info file path")?.map(std::path::PathBuf::from);
+    let session_designs = args.iter().any(|arg| arg == "--http-session-designs");
+    if session_designs
+        && (raw_addr.is_none() || !args.iter().any(|arg| arg == "--headless") || flag(args, "--connect").is_some() || flag(args, "--in").is_some())
+    {
+        return Err("mcp: --http-session-designs requires --http and --headless and cannot be combined with --in or --connect".into());
+    }
     let Some(raw_addr) = raw_addr else {
         if token_file.is_some() || info_file.is_some() {
             return Err("mcp: --http-token-file and --http-info-file require --http".into());
@@ -2317,7 +2325,7 @@ fn parse_mcp_http_args(args: &[String]) -> Result<Option<McpHttpArgs>, String> {
             solidcraft_mcp::http::TOKEN_ENV
         ));
     }
-    Ok(Some(McpHttpArgs { addr, token, token_source, info_file }))
+    Ok(Some(McpHttpArgs { addr, token, token_source, info_file, session_designs }))
 }
 
 /// MCP server on stdio or local loopback Streamable HTTP (`--http`): headless (optionally starting
@@ -2380,6 +2388,27 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
             solidcraft_engine::note!("solidcraft mcp: the design's folder is left out because {why}; add it with --allow-path if you mean it");
         }
     }
+    let fresh = || -> Result<solidcraft_mcp::Headless, String> {
+        let mut headless = solidcraft_mcp::Headless::default();
+        headless.session.param_check = param_check;
+        if render_gpu {
+            headless.session.register_render_job_host(solidcraft_gpu::path::host().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        }
+        Ok(headless)
+    };
+    if let Some(http @ McpHttpArgs { session_designs: true, .. }) = http {
+        let step_log = solidcraft_mcp::StepLog::named(flag(args, solidcraft_mcp::STEP_LOG_FLAG)).map_err(|e| format!("mcp: {e}"))?;
+        return serve_mcp_http(http, |listener, config| {
+            // Each client holds a complete model, rather than only an HTTP session id.
+            solidcraft_mcp::Server::serve_http_sessions(listener, config.with_max_sessions(8), std::time::Duration::from_secs(3600), || {
+                let backend = fresh().map_err(std::io::Error::other)?;
+                Ok(solidcraft_mcp::Server::new(Box::new(backend))
+                    .with_path_scope(scope.clone())
+                    .with_options(options)
+                    .with_step_log(step_log.clone()))
+            })
+        });
+    }
     let backend: Box<dyn solidcraft_mcp::Backend> = match (flag(args, "--connect"), flag(args, "--in")) {
         (Some(_), Some(_)) => return Err("mcp: use either --connect or --in, not both".into()),
         (Some(addr), None) => {
@@ -2412,11 +2441,7 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
                 }
                 Box::new(solidcraft_mcp::Remote::new(&format!("127.0.0.1:{port}"), flag(args, "--token")).with_param_check(param_check))
             } else {
-                let mut headless = solidcraft_mcp::Headless::default();
-                headless.session.param_check = param_check;
-                if render_gpu {
-                    headless.session.register_render_job_host(solidcraft_gpu::path::host().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-                }
+                let headless = fresh()?;
                 if auto {
                     // The app may start after the agent: look for it again until there is work here.
                     Box::new(solidcraft_mcp::Auto::new(headless, Box::new(discover_app), flag(args, "--token")).with_render_gpu(render_gpu))
@@ -2428,7 +2453,13 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
     };
     let step_log = solidcraft_mcp::StepLog::named(flag(args, solidcraft_mcp::STEP_LOG_FLAG)).map_err(|e| format!("mcp: {e}"))?;
     match http {
-        Some(http) => serve_mcp_http(backend, scope, options, step_log, http),
+        Some(http) => serve_mcp_http(http, |listener, config| {
+            solidcraft_mcp::Server::new(backend)
+                .with_path_scope(scope)
+                .with_options(options)
+                .with_step_log(step_log)
+                .serve_http_listener(listener, config)
+        }),
         None => serve_mcp(backend, scope, options, step_log),
     }
 }
@@ -2446,16 +2477,13 @@ fn serve_mcp(
         .with_path_scope(scope)
         .with_options(options)
         .with_step_log(step_log)
-        .serve(stdin, stdout)
+        .serve_stdio(stdin, stdout)
         .map_err(|e| e.to_string())
 }
 
 fn serve_mcp_http(
-    backend: Box<dyn solidcraft_mcp::Backend>,
-    scope: Option<solidcraft_engine::io::vfs::PathScope>,
-    options: solidcraft_mcp::Options,
-    step_log: Option<solidcraft_mcp::StepLog>,
     http: McpHttpArgs,
+    serve: impl FnOnce(std::net::TcpListener, solidcraft_mcp::http::HttpConfig) -> std::io::Result<()>,
 ) -> Result<(), String> {
     let listener = solidcraft_mcp::http::bind_loopback(http.addr).map_err(|e| format!("mcp: {e}"))?;
     let local_addr = listener.local_addr().map_err(|e| format!("mcp: {e}"))?;
@@ -2481,12 +2509,7 @@ fn serve_mcp_http(
         solidcraft_engine::note!("solidcraft mcp: connection info written to {}", path.display());
     }
     let config = solidcraft_mcp::http::HttpConfig::new(http.token);
-    solidcraft_mcp::Server::new(backend)
-        .with_path_scope(scope)
-        .with_options(options)
-        .with_step_log(step_log)
-        .serve_http_listener(listener, config)
-        .map_err(|e| format!("mcp: {e}"))
+    serve(listener, config).map_err(|e| format!("mcp: {e}"))
 }
 
 /// The port of the running desktop app: the one its discovery file names, if something listens
@@ -2729,7 +2752,7 @@ mod tests {
 
     use super::{
         MCP_SWITCH_FLAGS, MCP_VALUED_FLAGS, SCRIPT_ON_A_DESIGN, eval_problems, export_chord, known_args, measure_ok, one_positional, parse_exec_args,
-        read_session, skipped_body_lines,
+        parse_mcp_http_args, read_session, skipped_body_lines,
     };
 
     /// An argument that is not valid Unicode is refused, by name, never a crash (`std::env::args`
@@ -2978,6 +3001,21 @@ mod tests {
     }
 
     #[test]
+    fn http_session_designs_require_blank_headless_http_sessions() {
+        for flags in [
+            &["--headless"][..],
+            &["--http", "127.0.0.1:0"],
+            &["--headless", "--http", "127.0.0.1:0", "--in", "a.sc"],
+            &["--headless", "--http", "127.0.0.1:0", "--connect", "127.0.0.1:7878"],
+        ] {
+            let mut args = strs(flags);
+            args.push("--http-session-designs".into());
+            let Err(error) = parse_mcp_http_args(&args) else { panic!("accepted {flags:?}") };
+            assert!(error.contains("--http-session-designs"), "{flags:?}: {error}");
+        }
+    }
+
+    #[test]
     fn mcp_known_args_rejects_typos_and_accepts_every_documented_flag() {
         let valid = strs(&[
             "--headless",
@@ -3008,6 +3046,7 @@ mod tests {
             "mcp.token",
             "--http-info-file",
             "mcp-info.json",
+            "--http-session-designs",
         ]);
         assert!(known_args("mcp", &valid, MCP_VALUED_FLAGS, MCP_SWITCH_FLAGS, false).is_ok());
 
