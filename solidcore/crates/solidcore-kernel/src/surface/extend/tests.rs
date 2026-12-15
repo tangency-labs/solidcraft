@@ -4542,6 +4542,38 @@ fn distance_is_uniform_on_every_kind_and_side() {
             }
         }
     }
+    // a line revolved about z on a quarter turn: on the meridian plane y = 0 (a cylinder's
+    // quarter), uniform along it continued Natural; off it, (2, t, t) for t in 0..1, its rows
+    // (the line turned) not square to the parallels (R' = (0, 1, 1) against the circle's
+    // tangent (0, 2, 0) at t = 0): never uniform
+    let revolved = |dy: f64| {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        let pw = vec![
+            CPoint::new(2.0, 0.0, 0.0, NOW),
+            CPoint::new(2.0, dy, 1.0, NOW),
+        ];
+        let line = NurbCurve::new(pw, 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let generator = crate::curve::curve::Curve::from(BSplineCurve::from_nurb(line, 3, false));
+        let d = Extent2d::from_bounds(0.0, 0.0, 90.0, 1.0);
+        let mut rev =
+            SurfOfRevolution::new(&kk, generator, Vec3::ZERO, Vec3::X, Vec3::Y, d, false).unwrap();
+        rev.make_nurb(&kk).unwrap();
+        Surface::from(rev)
+    };
+    let (meridian, askew) = (revolved(0.0), revolved(1.0));
+    for side in BoxSide::ALL {
+        let along = !round_the_axis(&meridian, side).unwrap();
+        for how in modes {
+            assert_eq!(
+                uniform(&meridian, side, how),
+                along && how == Continuity::Natural,
+                "meridian {side:?} {how:?}"
+            );
+            assert!(!uniform(&askew, side, how), "askew {side:?} {how:?}");
+        }
+    }
     // a net one ulp off translated rows: not uniform that way
     let ulp = f64::from_bits(1.0_f64.to_bits() + 1);
     let row = |x: f64, y: f64, z1: f64| vec![[x, y, 0.0, 1.0], [x, y, z1, 1.0]];

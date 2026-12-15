@@ -46,10 +46,11 @@ impl Surface {
     /// - a cone or cylinder: along its lines (its generators, each the shortest path from the
     ///   circle it leaves, widened as itself); a cylinder round its axis too (its circles, one
     ///   translated along the axis, square to it);
-    /// - a sphere, torus or surface of revolution: along its generator, continued Natural (its
-    ///   rows one generator turned, each square to the parallels); not for another
-    ///   continuation, whose rows between sections are the generator stretched, nor round the
-    ///   axis, whose circles differ in radius;
+    /// - a sphere, torus or surface of revolution whose generator lies on a meridian plane:
+    ///   along its generator, continued Natural (its rows one generator turned, each square to
+    ///   the parallels); not for a generator off that plane, whose rows cross the parallels at
+    ///   a slant, nor for another continuation, whose rows between sections are the generator
+    ///   stretched, nor round the axis, whose circles differ in radius;
     /// - a plane: always (its parameter axes square, widened as itself);
     /// - a surface of extrusion or a B-spline: where the rows across the side of the
     ///   B-spline form the extension continues are translates of one another, square to the
@@ -71,8 +72,13 @@ impl Surface {
             // its parameter axes square (an orthonormal placement), widened as itself
             SurfaceKind::Plane(_) => true,
             SurfaceKind::Cone(c) => along_generator || c.is_cylinder(),
-            SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) | SurfaceKind::SurfOfRevolution(_) => {
+            SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) => {
                 along_generator && how == Continuity::Natural
+            }
+            // its rows are square to the parallels only where its generator lies on a meridian
+            // plane (as the surface itself decides it on construction)
+            SurfaceKind::SurfOfRevolution(r) => {
+                r.planar_generator && along_generator && how == Continuity::Natural
             }
             SurfaceKind::SurfOfExtrusion(_) | SurfaceKind::BSpline(_) => {
                 // the form the extension continues, as `extended_by_distance` reads it
