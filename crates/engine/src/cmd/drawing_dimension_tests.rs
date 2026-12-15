@@ -4937,29 +4937,30 @@ fn a_silhouettes_line_can_run_between_their_ends() {
     assert!(past["record"]["between_mm"].is_null() && !layout_lines(&past, "extension_lines").is_empty(), "{past}");
 }
 
-/// Two slanted walls dimensioned `horizontal` take a line between their ends (#24363): a box with its
-/// top edges along Y chamfered 4, the two chamfer faces seen edge-on as slanted lines in the front view.
-/// The line dragged to their middle runs across at that height, from one slanted wall to the other.
+/// Two parallel slanted walls dimensioned `horizontal` take a line between their ends (#24363): a box
+/// with its top-left and bottom-right edges along Y chamfered 20, the two chamfer faces seen edge-on as
+/// parallel slanted lines in the front view, sharing heights 10 to 20. The line dragged to the middle
+/// of what they share runs across at that height, from one slanted wall to the other.
 #[test]
 fn horizontal_faces_on_slanted_walls_take_a_line_between_their_ends() {
     let (mut s, view) = front_view();
     let drawing = s.drawing("test").unwrap().id;
     run(&mut s, "drawing.close", json!({}));
-    run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 30], [80, 20, 30]], "distance": 4, "body": "Box"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 30], [80, 20, 0]], "distance": 20, "body": "Box"}));
     run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
-    let kind = json!({"faces": {"a": [2, 20, 28], "b": [78, 20, 28], "direction": "horizontal"}});
+    let kind = json!({"faces": {"a": [10, 20, 20], "b": [70, 20, 10], "direction": "horizontal"}});
     let usual = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": kind}));
     assert!(!layout_lines(&usual, "extension_lines").is_empty(), "{usual}");
-    // The chamfers reach from height 26 to 30, that is 161 to 165 on the sheet (the box is centred on (200, 150)).
-    let added = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": kind, "line_through_mm": [200, 163]}));
+    // Height 15 is 150 on the sheet (the box is centred on (200, 150), its middle at x 40, z 15): there the
+    // walls are at x 5 and 75, that is 165 and 235.
+    let added = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": kind, "line_through_mm": [200, 150]}));
     assert!(layout_lines(&added, "extension_lines").is_empty(), "{added}");
     let lines = layout_lines(&added, "dimension_lines");
-    assert!(!lines.is_empty() && lines.iter().all(|l| off_the_line(l, Vec2::new(200.0, 163.0)) < 1e-9), "{added}");
+    assert!(!lines.is_empty() && lines.iter().all(|l| off_the_line(l, Vec2::new(200.0, 150.0)) < 1e-9), "{added}");
     assert!(added["record"]["between_mm"].is_number(), "{added}");
-    // The line runs from one wall to the other at that height: the walls are 2 and 78 from the box's end.
     let points: Vec<Vec2> = lines.iter().flatten().copied().collect();
     let (left, right) = points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.x), hi.max(p.x)));
-    assert!((left - 162.0).abs() < 1.0 && (right - 238.0).abs() < 1.0, "{left} {right}: {added}");
+    assert!((left - 165.0).abs() < 1.0 && (right - 235.0).abs() < 1.0, "{left} {right}: {added}");
 }
 
 /// A drawing whose units are micrometres spelled with Greek mu (`\u{3bc}m`) scales dimension
