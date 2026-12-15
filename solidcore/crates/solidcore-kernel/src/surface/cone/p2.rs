@@ -166,12 +166,22 @@ fn linear_iso_param(s: &BSplineSurface) -> SurfParamType {
 
 /// `pIsoCrv->IsArc(5, dScaledZero, ..)` of a plain B-spline iso curve.
 fn iso_arc(k: &Kernel, curve: &BSplineCurve, scaled_zero: f64) -> Result<Option<IsoArc>> {
+    iso_arc_within(k, curve, scaled_zero, scaled_zero)
+}
+
+/// Like [`iso_arc`], checking degeneracy at `degen_tol` while fitting the arc within `fit_tol`.
+fn iso_arc_within(
+    k: &Kernel,
+    curve: &BSplineCurve,
+    degen_tol: f64,
+    fit_tol: f64,
+) -> Result<Option<IsoArc>> {
     let arc = crate::curve::curve::p5::is_arc_base(
         k,
         curve,
-        |c, tol| c.is_degenerate(k, tol, None),
+        |c, _| c.is_degenerate(k, degen_tol, None),
         5,
-        scaled_zero,
+        fit_tol,
     )?;
     Ok(arc.map(|(frame, radius, start_ang, end_ang)| IsoArc {
         frame,
@@ -565,18 +575,22 @@ fn end_circles(
         Err(e) => return Ok(EndCircles::IsoFailed(e)),
     };
 
-    // classify IsoparamCurves
-    let top_degenerate = top_iso.is_degenerate(k, scaled_zero, None)?;
-    let bot_degenerate = bot_iso.is_degenerate(k, scaled_zero, None)?;
+    // Classify IsoparamCurves. Use the unscaled `EFF_ZERO` floor (`scaled_zero /
+    // ANALYTIC_TOL_SCALE`) for degeneracy so a real small-radius end circle far from the
+    // origin is not collapsed into a zero-radius cone apex while keeping `scaled_zero` as the
+    // arc fit tolerance.
+    let degen_tol = scaled_zero / ANALYTIC_TOL_SCALE;
+    let top_degenerate = top_iso.is_degenerate(k, degen_tol, None)?;
+    let bot_degenerate = bot_iso.is_degenerate(k, degen_tol, None)?;
     let top_arc = if top_degenerate {
         None
     } else {
-        iso_arc(k, &top_iso, scaled_zero)?
+        iso_arc_within(k, &top_iso, degen_tol, scaled_zero)?
     };
     let bot_arc = if bot_degenerate {
         None
     } else {
-        iso_arc(k, &bot_iso, scaled_zero)?
+        iso_arc_within(k, &bot_iso, degen_tol, scaled_zero)?
     };
 
     //  2 Arcs                       = were good, continue

@@ -778,9 +778,14 @@ fn issue_32442_shell_chamfered_ball_pocket_across_positions() {
 fn issue_32854_thicken_lofted_cone_near_tip_far_from_origin() {
     use solidcore_ops::check::CheckLevel;
     use solidcore_ops::offset::thicken;
-    use solidcore_ops::sweep::{loft_sheet, Curve};
+    use solidcore_ops::sweep::{loft_runs, loft_sheet, Curve, LoftCurve, LoftRunSection};
 
     all_fixes();
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
 
     // Exact Pappus volume of a frustum (base radius r0, top radius r1, height h) thickened
     // outward normal to the wall by `t`: meridian cross-section is an L x t rectangle.
@@ -791,41 +796,50 @@ fn issue_32854_thicken_lofted_cone_near_tip_far_from_origin() {
     };
     assert!((exact_vol(15.00002, 2e-5, 20.0, 2.0) - (415_001.0 / 500.0) * PI).abs() < 1e-9);
     assert!(
-        (exact_vol(15_000.00002, 2e-5, 20_000.0, 2000.0) - 830_000_002_000.0 * PI).abs() < 1e-3
+        (exact_vol(15_000.000_02, 2e-5, 20_000.0, 2000.0) - 830_000_002_000.0 * PI).abs() < 1e-3
     );
 
-    // Exact 8-span rational quadratic NURBS circle (`u` spans of 1/8 = 0.125, matching
-    // SolidCraft's `surface.loft` circle skin with tip patch u in [0.875, 1]).
-    let circle_nurb = |center: [f64; 3], radius: f64| {
+    // Exact 4-span rational quadratic NURBS circle in homogeneous coordinates, passed through
+    // `loft_runs(..., true, true)` as SolidCraft's `surface.loft` does.
+    let circle_section = |center: [f64; 3], radius: f64| -> LoftRunSection {
         let [cx, cy, cz] = center;
-        let n = 8_usize;
-        let dtheta = std::f64::consts::TAU / (n as f64);
-        let half = 0.5 * dtheta;
-        let w_mid = half.cos();
-        let r_mid = radius / w_mid;
-        let mut points = Vec::with_capacity(2 * n + 1);
-        for i in 0..n {
-            let a0 = (i as f64) * dtheta;
-            let am = a0 + half;
-            points.push([cx + radius * a0.cos(), cy + radius * a0.sin(), cz, 1.0]);
-            points.push([cx + r_mid * am.cos(), cy + r_mid * am.sin(), cz, w_mid]);
-        }
-        points.push([cx + radius, cy, cz, 1.0]);
-        let mut knots = vec![0.0, 0.0, 0.0];
-        for i in 1..n {
-            let k = (i as f64) / (n as f64);
-            knots.push(k);
-            knots.push(k);
-        }
-        knots.extend_from_slice(&[1.0, 1.0, 1.0]);
-        Curve::Nurbs {
-            degree: 2,
-            points,
-            knots,
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let pts = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, w),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, w),
+            (-1.0, 0.0, 1.0),
+            (-1.0, -1.0, w),
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, w),
+            (1.0, 0.0, 1.0),
+        ];
+        let points = pts
+            .iter()
+            .map(|&(dx, dy, wi)| {
+                [
+                    (cx + radius * dx) * wi,
+                    (cy + radius * dy) * wi,
+                    cz * wi,
+                    wi,
+                ]
+            })
+            .collect();
+        let knots = vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        LoftRunSection {
+            pieces: vec![LoftCurve {
+                degree: 2,
+                knots,
+                points,
+            }],
+            joins: vec![false],
         }
     };
 
-    let cases: &[(&str, f64, f64, f64, f64, [f64; 3])] = &[
+    let cases = [
         ("s1 origin t=2", 15.00002, 2e-5, 20.0, 2.0, [0.0, 0.0, 0.0]),
         (
             "s1 (1e5,0,0) t=2",
@@ -917,7 +931,7 @@ fn issue_32854_thicken_lofted_cone_near_tip_far_from_origin() {
         ),
         (
             "s1000 origin t=2000",
-            15_000.00002,
+            15_000.000_02,
             2e-5,
             20_000.0,
             2000.0,
@@ -925,7 +939,7 @@ fn issue_32854_thicken_lofted_cone_near_tip_far_from_origin() {
         ),
         (
             "s1000 (1e5,-2e5,5e4) t=2000",
-            15_000.00002,
+            15_000.000_02,
             2e-5,
             20_000.0,
             2000.0,
@@ -934,21 +948,46 @@ fn issue_32854_thicken_lofted_cone_near_tip_far_from_origin() {
     ];
 
     let mut failures = Vec::new();
-    for &(label, r0, r1, h, t, origin) in cases {
+    for (label, r0, r1, h, t, origin) in cases {
         let want = exact_vol(r0, r1, h, t);
-        let s0 = vec![circle_nurb(origin, r0)];
-        let s1 = vec![circle_nurb([origin[0], origin[1], origin[2] + h], r1)];
-        let (sheet, _) = loft_sheet(&[s0, s1], 1).unwrap();
+        let given = [
+            circle_section(origin, r0),
+            circle_section([origin[0], origin[1], origin[2] + h], r1),
+        ];
+        let runs = loft_runs(&given, true, true).unwrap();
+        let sections: Vec<Vec<Curve>> = runs
+            .into_iter()
+            .map(|sec| {
+                sec.into_iter()
+                    .map(|run| {
+                        let points = run
+                            .curve
+                            .points
+                            .iter()
+                            .map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3], h[3]])
+                            .collect();
+                        Curve::Nurbs {
+                            degree: run.curve.degree,
+                            points,
+                            knots: run.curve.knots,
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let (sheet, _) = loft_sheet(&sections, 1).unwrap();
+        let sheet = rt(&sheet);
         match thicken(&sheet, -t, false) {
             Ok(()) => {
+                let sheet = rt(&sheet);
                 let report = sheet.check(CheckLevel::All).unwrap();
-                if !report.is_valid() {
-                    failures.push(format!("{label}: invalid: {}", report.text));
-                } else {
+                if report.is_valid() {
                     let got = sheet.volume(1e-7).unwrap();
                     if !got.is_finite() || rel(got, want) > 1e-6 {
                         failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
                     }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
                 }
             }
             Err(e) => failures.push(format!("{label}: thicken failed: {e:?}")),
