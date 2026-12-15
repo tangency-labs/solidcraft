@@ -1245,12 +1245,11 @@ fn region_parts(sketch: &solidcraft_sketch::Sketch, want: &std::collections::BTr
     want.keys().all(|id| used.contains(*id)).then_some(Parts { kept, tails })
 }
 
-/// Whether the region the saved sides `want` name has a part folded over past a corner in
-/// `sketch` ([`Parts::tails`]) that a saved curve was seen on and not on a kept region: the sketch
-/// where the rule below would warn that a curve turned past a corner and left the region.
-fn has_tail(sketch: &solidcraft_sketch::Sketch, want: &std::collections::BTreeMap<&str, CurveSide>) -> bool {
-    region_parts(sketch, want)
-        .is_some_and(|parts| parts.tails > 0 && want.keys().any(|id| !parts.kept.iter().any(|(_, curves)| curves.contains(*id))))
+/// Whether, in `sketch`, the region the saved sides `want` name has a part folded over past a
+/// corner ([`Parts::tails`]) and the saved curve `id` lies on no kept region: the sketch where the
+/// rule below would warn that `id` turned past a corner and left the region.
+fn has_tail(sketch: &solidcraft_sketch::Sketch, want: &std::collections::BTreeMap<&str, CurveSide>, id: &str) -> bool {
+    region_parts(sketch, want).is_some_and(|parts| parts.tails > 0 && !parts.kept.iter().any(|(_, curves)| curves.contains(id)))
 }
 
 /// The rule for a region a size edit turned past a corner: the saved curves alone bound the region
@@ -1310,9 +1309,10 @@ fn two_parts_error(ss: &SolvedSketch, curves: &[String]) -> DocError {
 }
 
 /// For a feature's profile pick, whether the region it names shows the turn of a line that a size
-/// edit turned round (`turned`, curve ids): the region has a part folded over past a corner (and a
-/// saved curve left it) before the edit or after it. `None` when the pick has no saved sides or no curve it names is
-/// one of `turned`. A pick of several loops shows it when every loop that names a turned line does.
+/// edit turned round (`turned`, curve ids): the region has a part folded over past a corner, with the
+/// line off every kept part, before the edit or after it, not both. `None` when the pick has no saved
+/// sides or no curve it names is one of `turned`. Every turned line a loop names must show it, and
+/// a pick of several loops shows it when every loop that names a turned line does.
 pub fn pick_shows_turn(
     before: &solidcraft_sketch::Sketch,
     after: &solidcraft_sketch::Sketch,
@@ -1325,7 +1325,8 @@ pub fn pick_shows_turn(
             return;
         }
         let want: std::collections::BTreeMap<&str, CurveSide> = sided.iter().map(|s| (s.curve.as_str(), s.side)).collect();
-        let shown = has_tail(before, &want) || has_tail(after, &want);
+        // Each line of this loop that turned must show it: past a corner in one state, not both.
+        let shown = sided.iter().filter(|s| turned.contains(&s.curve)).all(|s| has_tail(before, &want, &s.curve) != has_tail(after, &want, &s.curve));
 
         asked = Some(asked.unwrap_or(true) && shown);
     };
@@ -2029,6 +2030,10 @@ mod tests {
         assert_eq!(pick_shows_turn(&before.sketch, &after.sketch, &pick, &turned), Some(true));
         assert_eq!(pick_shows_turn(&after.sketch, &before.sketch, &pick, &turned), Some(true), "the way back shows it too");
         assert_eq!(pick_shows_turn(&before.sketch, &before.sketch, &pick, &turned), Some(false), "no part is folded over before or after");
+        assert_eq!(pick_shows_turn(&after.sketch, &after.sketch, &pick, &turned), Some(false), "folded over in both states is not shown");
+        // Each turned line must show it: `l4` stays on the kept part, so naming it too fails the pick.
+        let two = vec!["l2".to_string(), "l4".to_string()];
+        assert_eq!(pick_shows_turn(&before.sketch, &after.sketch, &pick, &two), Some(false));
         assert_eq!(pick_shows_turn(&before.sketch, &after.sketch, &pick, &["other".to_string()]), None, "a line that is in no pick is not asked");
         let without = ProfileSel::Curves { loops: vec![vec!["l1".into(), "l2".into()]], sides: Vec::new(), before_two_parts: false };
         assert_eq!(pick_shows_turn(&before.sketch, &after.sketch, &without, &turned), None, "no saved sides, no tail");
