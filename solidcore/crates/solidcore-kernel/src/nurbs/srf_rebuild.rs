@@ -461,37 +461,17 @@ pub fn held_row(
             None => rounded.push((x, m)),
         }
     }
-    // each rounded own knot, in order, takes the earliest free slot within the slack that holds
-    // it as often as it is there and keeps the placed knots rising: above the knot placed in the
-    // slot before (every slot before it is settled by then) and below the target's next knot (or
-    // the domain's end). The earliest such slot leaves the most room for the knots after it.
-    let mut from = 0_usize;
-    for (x, m) in rounded {
-        let placed_at = |i: usize| -> Option<f64> {
-            let &(y, _) = target.get(i)?;
-            Some(matched.get(i)?.map_or(y, |(own, _)| own))
-        };
-        let fits = |at: usize| -> bool {
-            let (Some(&(y, wanted)), Some(None)) = (target.get(at), matched.get(at)) else {
-                return false;
-            };
-            let before = match at.checked_sub(1) {
-                Some(i) => placed_at(i),
-                None => Some(a),
-            };
-            let after = target
-                .get(at.saturating_add(1))
-                .map_or(b, |&(next, _)| next);
-            (x - y).abs() <= slack && m <= wanted && before.is_some_and(|p| p < x) && x < after
-        };
-        let Some(at) = (from..target.len()).find(|&at| fits(at)) else {
-            return Ok(None);
-        };
+    // the rounded own knots take target slots in order, decided over all of them at once
+    // ([`rounded_slots`]): the first slot within the slack can break the order with a target knot
+    // after it, and a later one can leave a slot before it to a knot that needs it
+    let Some(taken) = rounded_slots(&target, &matched, &rounded, slack, a) else {
+        return Ok(None);
+    };
+    for (at, (x, m)) in taken.into_iter().zip(rounded) {
         let Some(slot) = matched.get_mut(at) else {
             return Ok(None);
         };
         *slot = Some((x, m));
-        from = at.saturating_add(1);
     }
     // the own values kept in place must still rise with the target's
     let placed: Vec<f64> = target
@@ -540,6 +520,76 @@ pub fn held_row(
         points: row,
         knots: refined_knots.to_vec(),
     }))
+}
+
+/// The target slots the rounded own knots `own` take ([`held_row`]), one each, in order, so that
+/// own knot `j` is within `slack` of its slot's value, the slot wants it at least as often as it
+/// is there, the slot is not one an exact match holds already (`fixed`), and the knots placed
+/// rise from `start`: an own knot in each slot it takes, the target's own value in every other.
+/// `None` where no such slots exist.
+///
+/// A walk of the slots in order, each state the own knots placed so far and whether the slot
+/// before took one (which says the value placed there), each step keeping the target's value
+/// where it rises or placing the next own knot where it may go. Each state remembers the one
+/// it came from, so the slots are read back from the end. An own knot is placed only within the
+/// slack of a slot, so a state whose next own knot no later slot comes within the slack of is
+/// dropped, and the states alive at a slot are the few own knots near it.
+fn rounded_slots(
+    target: &[(f64, usize)],
+    fixed: &[Option<(f64, usize)>],
+    own: &[(f64, usize)],
+    slack: f64,
+    start: f64,
+) -> Option<Vec<usize>> {
+    use std::collections::BTreeMap;
+    // each state reached at a slot: (own knots placed, whether this slot took one), with the
+    // state it came from
+    let mut steps: Vec<BTreeMap<(usize, bool), (usize, bool)>> = Vec::with_capacity(target.len());
+    let mut alive: Vec<(usize, bool)> = vec![(0, false)];
+    for (i, &(y, wanted)) in target.iter().enumerate() {
+        let free = fixed.get(i).is_some_and(Option::is_none);
+        let mut next: BTreeMap<(usize, bool), (usize, bool)> = BTreeMap::new();
+        for &(j, took) in &alive {
+            // the value placed in the slot before: the last own knot placed, the target's, or
+            // the domain's start
+            let before = if took {
+                own.get(j.checked_sub(1)?)?.0
+            } else {
+                match i.checked_sub(1) {
+                    Some(k) => target.get(k)?.0,
+                    None => start,
+                }
+            };
+            if y > before {
+                next.entry((j, false)).or_insert((j, took));
+            }
+            let fits = |&(x, m): &(f64, usize)| {
+                free && (x - y).abs() <= slack && m <= wanted && x > before
+            };
+            if own.get(j).is_some_and(fits) {
+                next.entry((j.saturating_add(1), true)).or_insert((j, took));
+            }
+        }
+        // an own knot below every later slot's reach is lost
+        if let Some(&(later, _)) = target.get(i.saturating_add(1)) {
+            next.retain(|&(j, _), _| own.get(j).is_none_or(|&(x, _)| later - x <= slack));
+        }
+        if next.is_empty() {
+            return None;
+        }
+        alive = next.keys().copied().collect();
+        steps.push(next);
+    }
+    let mut at = alive.into_iter().find(|&(j, _)| j == own.len())?;
+    let mut slots = vec![0_usize; own.len()];
+    for (i, step) in steps.iter().enumerate().rev() {
+        let &before = step.get(&at)?;
+        if at.1 {
+            *slots.get_mut(at.0.checked_sub(1)?)? = i;
+        }
+        at = before;
+    }
+    Some(slots)
 }
 
 /// The boundary row of `s` along `side` as a surface of its own: the row and a copy of it, one
@@ -1084,6 +1134,54 @@ mod tests {
             let refined = insert_knots(&s, &[2.5], Direction::V).unwrap();
             assert_eq!(held.knots, refined.v_knots(), "{own:?} in {space:?}");
             assert_eq!(held.points, refined.row(0).unwrap(), "{own:?} in {space:?}");
+        }
+    }
+
+    /// solidcraft#32569's review: rounded own knots take slots in order over all of them, not
+    /// one at a time. The space's knots 2.5 and 2.5 + 1 ulp, own knots 2.5 + 2 ulps and 2.5 + 3
+    /// ulps (all within the slack of both): the first takes 2.5's slot and the second the next.
+    /// Taken one at a time, the first took the second slot (in the first, the space's 2.5 + 1 ulp
+    /// after it stood below it) and left the second none. The row is held on its own knots,
+    /// nothing inserted.
+    #[test]
+    fn rounded_knots_take_their_slots_in_order() {
+        let y2 = 2.5_f64.next_up();
+        let (x1, x2) = (y2.next_up(), y2.next_up().next_up());
+        let s = insert_knots(&bent(), &[x1, x2], Direction::V).unwrap();
+        let knots: Vec<f64> = [1.0; 4]
+            .into_iter()
+            .chain([2.5, y2])
+            .chain([4.0; 4])
+            .collect();
+        let held = held_row(&s, Boundary::Left, 3, &knots)
+            .unwrap()
+            .expect("two own knots, two slots, in order");
+        assert_eq!(held.knots, s.v_knots());
+        assert_eq!(held.points, s.row(0).unwrap());
+    }
+
+    /// Rounded own knots with no slots to take in order are not held: two own knots within the
+    /// slack of the space's one knot there (the space's other knot far off), and one own knot
+    /// twice where each nearby slot of the space wants it once.
+    #[test]
+    fn rounded_knots_with_no_slots_in_order_are_not_held() {
+        let y2 = 2.5_f64.next_up();
+        let (x1, x2) = (y2, y2.next_up());
+        for (own, space) in [
+            (vec![x1, x2], vec![2.5, 3.25]),
+            (vec![x2, x2], vec![2.5, y2]),
+        ] {
+            let s = insert_knots(&bent(), &own, Direction::V).unwrap();
+            let knots: Vec<f64> = [1.0; 4]
+                .into_iter()
+                .chain(space.iter().copied())
+                .chain([4.0; 4])
+                .collect();
+            assert_eq!(
+                held_row(&s, Boundary::Left, 3, &knots).unwrap(),
+                None,
+                "{own:?} in {space:?}"
+            );
         }
     }
 
