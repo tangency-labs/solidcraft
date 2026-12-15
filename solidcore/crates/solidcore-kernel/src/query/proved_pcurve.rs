@@ -89,10 +89,10 @@ pub fn proved_pcurve(
     let Some(nodes) = proved_polyline(k, &surf, &patches, &rail_at, &spans, q0, a, b, tol)? else {
         return Ok(None);
     };
-    let mut knots = Vec::with_capacity(nodes.len() + 2);
-    knots.push(t0);
-    knots.extend(nodes.iter().map(|n| n.t));
-    knots.push(t1);
+    let knots = std::iter::once(t0)
+        .chain(nodes.iter().map(|n| n.t))
+        .chain(std::iter::once(t1))
+        .collect();
     let points = nodes.iter().map(|n| [n.uv.x, n.uv.y]).collect();
     Ok(Some((knots, points)))
 }
