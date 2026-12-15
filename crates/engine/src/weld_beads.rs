@@ -4,6 +4,7 @@
 use crate::Session;
 use solidcraft_doc::kernel::Body;
 use solidcraft_doc::weld::{WeldPick, WeldSettings};
+use solidcraft_doc::weld_build::{BuiltWeld, WeldBuildRefusal};
 use solidcraft_doc::{Mat, ModelBody, ModelState, apply_point};
 use solidcraft_geom::Aabb3;
 use solidcraft_kernel::api::record::Vec3;
@@ -59,6 +60,9 @@ const CLEAR_MM: f64 = 2.0 * solidcraft_doc::weld_joints::DEFAULT_REACH_MM;
 fn untouched(built: &Built, now: &Arc<ModelState>) -> bool {
     if Arc::ptr_eq(&built.model, now) {
         return true;
+    }
+    if !solidcraft_doc::weld_build::same_float_path(&built.settings, &built.model, now) {
+        return false;
     }
     let changed = changed(&built.model, now);
     if changed.is_empty() {
@@ -208,9 +212,20 @@ fn gap_tolerance(settings: &WeldSettings, parts: &[&ModelBody]) -> f64 {
     settings.tolerance(joint, Deviation::Gap, sizes, level).map_or(f64::INFINITY, |band| band.silent)
 }
 
-/// The bead bodies of `settings` among the model's bodies `parts` (by name), or why none.
-pub(crate) fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Vec<Body>, String> {
-    solidcraft_doc::weld_build::build_weld(settings, parts).map(|built| built.bodies).map_err(|e| e.to_string())
+/// The bead bodies of `settings` among the bodies of `world` (by name), a floating weld's along
+/// its sketch there, or why none.
+pub(crate) fn build(settings: &WeldSettings, world: &ModelState) -> Result<Vec<Body>, String> {
+    built(settings, world).map(|built| built.bodies).map_err(|e| e.to_string())
+}
+
+/// The weld `settings` describe built on `world`: a floating weld along its sketch path there
+/// (T79), any other among its bodies.
+fn built(settings: &WeldSettings, world: &ModelState) -> Result<BuiltWeld, WeldBuildRefusal> {
+    if settings.path.is_some() {
+        return solidcraft_doc::weld_build::build_floating(settings, world);
+    }
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::build_weld(settings, &parts)
 }
 
 /// The beads of `settings` on the model `world` (the slow half of [`Session::weld_preview`], which
@@ -222,8 +237,7 @@ pub fn build_weld_preview(settings: &WeldSettings, world: &ModelState) -> Result
 /// [`build_weld_preview`] with what the weld tool tells the user about the weld that built (a
 /// size that did not fit and was made smaller, say), in words.
 pub fn build_weld_preview_noted(settings: &WeldSettings, world: &ModelState) -> Result<(Vec<Body>, Vec<String>), String> {
-    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    solidcraft_doc::weld_build::build_weld(settings, &parts)
+    built(settings, world)
         .map(|built| {
             let notes = built.notices.iter().filter_map(solidcraft_doc::weld_build::WeldNotice::text).collect();
             (built.bodies, notes)
@@ -252,8 +266,7 @@ pub struct WeldPreview {
 /// builder tells of the weld's path.
 pub fn build_weld_preview_saving(settings: &mut WeldSettings, world: &ModelState) -> Result<WeldPreview, String> {
     use solidcraft_doc::weld_build::WeldNotice;
-    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    solidcraft_doc::weld_build::build_saving_start(settings, &parts)
+    built_saving_start(settings, world)
         .map(|built| WeldPreview {
             notes: built.notices.iter().filter_map(WeldNotice::text).collect(),
             path_length: built.notices.iter().find_map(|n| match n {
@@ -278,8 +291,17 @@ pub fn build_weld_preview_saving(settings: &mut WeldSettings, world: &ModelState
 }
 
 /// [`build`], saving in `settings` the start it chose afresh ([`build_weld_preview_saving`]).
-pub(crate) fn build_saving_start(settings: &mut WeldSettings, parts: &[(&str, &Body)]) -> Result<Vec<Body>, String> {
-    solidcraft_doc::weld_build::build_saving_start(settings, parts).map(|built| built.bodies).map_err(|e| e.to_string())
+pub(crate) fn build_saving_start(settings: &mut WeldSettings, world: &ModelState) -> Result<Vec<Body>, String> {
+    built_saving_start(settings, world).map(|built| built.bodies).map_err(|e| e.to_string())
+}
+
+/// [`built`], saving in `settings` the start it chose afresh; a floating weld has none to choose.
+fn built_saving_start(settings: &mut WeldSettings, world: &ModelState) -> Result<BuiltWeld, WeldBuildRefusal> {
+    if settings.path.is_some() {
+        return solidcraft_doc::weld_build::build_floating(settings, world);
+    }
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::build_saving_start(settings, &parts)
 }
 
 /// The shape of the groove a butt weld of `settings` lies in, as the two plates are cut on the
@@ -349,9 +371,8 @@ fn start_building(shared: &Arc<Mutex<WeldBeads>>, world: &Arc<ModelState>, model
         .name("weld-beads".into())
         .spawn(move || {
             let done = Building(shared);
-            let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
             for weld in stale {
-                let beads = build(&weld.settings, &parts).map(|beads| named(&weld.name, &weld.settings.weld_type, beads));
+                let beads = build(&weld.settings, &world).map(|beads| named(&weld.name, &weld.settings.weld_type, beads));
                 // the beads' boxes measured here, kept in the bodies, not under the lock the window
                 // thread waits on ([`region`])
                 for bead in beads.iter().flatten() {
@@ -422,7 +443,7 @@ impl Session {
     /// None when it has no picks; why not when `params` are not a weld.
     pub fn weld_preview_plan(&self, params: &serde_json::Value) -> Result<Option<(WeldSettings, Arc<ModelState>)>, String> {
         let settings = crate::cmd::weld::settings_of(self, params).map_err(|e| e.to_string())?;
-        if settings.picks.values().all(Vec::is_empty) {
+        if settings.picks.values().all(Vec::is_empty) && settings.path.is_none() {
             return Ok(None);
         }
         let world = self.world_state().map_err(|e| e.to_string())?;
@@ -488,9 +509,8 @@ impl Session {
                 held.building = true;
             } else {
                 rebuilt = true;
-                let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
                 for weld in stale {
-                    let beads = build(&weld.settings, &parts).map(|beads| named(&weld.name, &weld.settings.weld_type, beads));
+                    let beads = build(&weld.settings, &world).map(|beads| named(&weld.name, &weld.settings.weld_type, beads));
                     keep_rebuilt(held, weld, beads, &model);
                 }
             }

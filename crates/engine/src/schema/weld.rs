@@ -105,6 +105,7 @@ mod tests {
             &[
                 "add_fillet",
                 "all_around",
+                "angle",
                 "blend_toes",
                 "both_sides",
                 "corners",
@@ -115,6 +116,7 @@ mod tests {
                 "face",
                 "field_weld",
                 "filler",
+                "flip_up",
                 "groove",
                 "last_end",
                 "merge_crossing",
@@ -124,6 +126,7 @@ mod tests {
                 "overlap",
                 "passes",
                 "passes_shown",
+                "path",
                 "penetration",
                 "penetration_shown",
                 "picks",
@@ -465,6 +468,67 @@ mod tests {
         }
         assert!(s.execute("weld.create", &json!({"weld_type":"fillet","symbol_look":{"font_size":0}})).is_err());
     }
+
+    /// Floating welds (T79) along a sketch line with no part: a fillet with legs 6 along a 40 mm
+    /// line is a prism of 18 mm² × 40 = 720 mm³; one at 60° below the sketch, and a V groove in
+    /// plates 6 thick, their sections × 40. A path with picks too, a sketch that is not there, a
+    /// groove with no depth or welded from both sides, an angle without a path or of 180°, and a
+    /// thickness t on a butt weld without a path, a floating spot weld and an edge weld with no
+    /// width are refused, the design unchanged. Tacks along the line build as domes.
+    #[test]
+    fn weld_floating_along_a_sketch() {
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let line = s.execute("sketch.line", &json!({"points":[[0, 0], [40, 0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let path = json!({"sketch":sketch,"curves":line["curves"]});
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"z":6},"face":"flat","path":path})).unwrap();
+        let shown = s.with_weld_beads(s.world_state().unwrap());
+        let beads: Vec<_> = shown.bodies.iter().filter(|b| b.name.starts_with("W1")).collect();
+        assert_eq!(beads.len(), 1, "one bead");
+        let volume = beads[0].body.volume_at(1e-9).unwrap();
+        assert!((volume - 720.0).abs() <= 1e-6 * 720.0, "volume {volume}");
+        // its 3D symbol stands on the line, its leader from above the sketch
+        let tie = solidcraft_doc::weld_symbol_place::float_tie(&s.doc.welds[0].settings, &s.world_state().unwrap()).unwrap();
+        let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-9);
+        assert!(near(tie.run[0], [0.0; 3]) && near(tie.run[1], [40.0, 0.0, 0.0]) && near(tie.side, [0.0, 0.0, 1.0]), "{:?}", tie.run);
+        // legs 6 at 60° below the sketch: ½ · 6 · 6 · sin 60° × 40; a V groove (ISO 9692-1 Table
+        // 1 ref. 1.3, α 50°, b 2, c 1) in plates 6 thick: (2 + (4 + 10 tan 25°) / 2 · 5) × 40
+        let v_groove = 2.0 + (4.0 + 10.0 * 25f64.to_radians().tan()) / 2.0 * 5.0;
+        for (weld, area) in [
+            (json!({"weld_type":"fillet","size":{"z":6},"face":"flat","angle":60,"flip_up":true,"path":path}), 18.0 * 60f64.to_radians().sin()),
+            (json!({"weld_type":"butt","groove":"v","size":{"t":6},"path":path}), v_groove),
+        ] {
+            let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+            let number = s.doc.welds.iter().find(|w| w.id == id).unwrap().number;
+            let shown = s.with_weld_beads(s.world_state().unwrap());
+            let bead = shown.bodies.iter().find(|b| b.name.starts_with(&format!("W{number} "))).unwrap_or_else(|| panic!("{weld}"));
+            let volume = bead.body.volume_at(1e-9).unwrap();
+            assert!((volume - area * 40.0).abs() <= 1e-6 * area * 40.0, "{weld}: volume {volume}");
+        }
+        // tacks with the basic sizes (5 long, 40 apart): domes on the line, none below the sketch
+        let id = s.execute("weld.create", &json!({"weld_type":"tack","path":path})).unwrap()["id"].as_u64().unwrap();
+        let number = s.doc.welds.iter().find(|w| w.id == id).unwrap().number;
+        let shown = s.with_weld_beads(s.world_state().unwrap());
+        let tacks: Vec<_> = shown.bodies.iter().filter(|b| b.name.starts_with(&format!("W{number} "))).collect();
+        assert!(!tacks.is_empty(), "tacks along the line");
+        assert!(tacks.iter().all(|t| t.body.exact_bounds().unwrap().min.z > -1e-9), "standing on the sketch");
+        let point = json!({"point":[0, 0, 0]});
+        for bad in [
+            json!({"weld_type":"fillet","size":{"z":6},"path":path,"picks":{"point":[point]}}),
+            json!({"weld_type":"fillet","size":{"z":6},"path":{"sketch":sketch + 1000,"curves":line["curves"]}}),
+            json!({"weld_type":"butt","size":{"h":1},"path":path}),
+            json!({"weld_type":"spot","size":{"d":5},"path":path}),
+            json!({"weld_type":"edge","path":path}),
+            json!({"weld_type":"fillet","size":{"z":6},"angle":60}),
+            json!({"weld_type":"fillet","size":{"z":6},"angle":180,"path":path}),
+            json!({"weld_type":"butt","size":{"t":6}}),
+        ] {
+            let before = s.doc.clone();
+            assert!(s.execute("weld.create", &bad).is_err(), "{bad}");
+            assert_eq!(s.doc, before, "{bad}");
+        }
+    }
 }
 use super::types::{LengthExpr, NumberExpr, Point3};
 use schemars::JsonSchema;
@@ -498,7 +562,8 @@ pub struct WeldCreateParams {
     /// backing strip, with a backing root). Default: empty.
     #[serde(default)]
     pub picks: Option<BTreeMap<String, Vec<WeldPickParams>>>,
-    /// Type-specific positive sizes: a,z,z1,z2,h,s,d,w,t,l,e (length expressions), n (unitless positive integer).
+    /// Type-specific positive sizes: a,z,z1,z2,h,s,d,w,t,l,e (length expressions), n (unitless
+    /// positive integer). A butt weld's t only with path (a floating groove's plate thickness).
     #[serde(default)]
     pub size: Option<BTreeMap<String, LengthExpr>>,
     /// Face: standard (no surface finish given), flat, convex or concave. Default: flat for
@@ -528,6 +593,21 @@ pub struct WeldCreateParams {
     /// in the row (1 the first from the weld's start). Omitted: the row as laid.
     #[serde(default)]
     pub sections: Option<Vec<WeldSectionParams>>,
+    /// A floating weld (fillet, butt, edge, tack or surfacing; spot, seam, plug and stud welds
+    /// need their parts): sketch curves it runs along, in place of picks. A floating groove takes
+    /// its plates' thickness as size t (s with partial penetration; a flare groove's rounds'
+    /// diameter), an edge weld its width w, a surfacing weld a closed profile. Omitted: the weld
+    /// is placed by its picks.
+    #[serde(default)]
+    pub path: Option<WeldPathParams>,
+    /// With path: a fillet's angle between its legs, or a groove's opening α (V, Y) or bevel β
+    /// (bevel, half-Y, U, J), in degrees over 0 and under 180. Omitted: 90 for a fillet, ISO
+    /// 9692-1 Table 1's for a groove.
+    #[serde(default)]
+    pub angle: Option<f64>,
+    /// With path: the second leg, or the groove, below the sketch's plane. Default: false.
+    #[serde(default)]
+    pub flip_up: Option<bool>,
     /// both sides. Default: false.
     #[serde(default)]
     pub both_sides: Option<bool>,
@@ -722,6 +802,15 @@ pub struct WeldSectionParams {
     /// Left out. Default: false.
     #[serde(default)]
     pub skip: Option<bool>,
+}
+
+/// A floating weld's path: the sketch (its feature id) and its curves' ids, chained end to end
+/// from the first curve's start; the second leg stands on the sketch's normal side.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WeldPathParams {
+    pub sketch: u64,
+    pub curves: Vec<String>,
 }
 
 /// A fixed point, or an edge/face with a body name and exact topology index.

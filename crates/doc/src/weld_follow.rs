@@ -24,7 +24,7 @@ use crate::name_lookup::{faces_with_stem, locate_edge, locate_on};
 use crate::naming::{edge_names, face_names, face_spot};
 use crate::persistent_name::{EdgeName, FaceName, FeatureId};
 use crate::weld::{FromEdges, WeldPick, WeldSettings};
-use crate::weld_build::{BuiltWeld, TOUCH, WeldBuildRefusal, build_saving_start};
+use crate::weld_build::{BuiltWeld, TOUCH, WeldBuildRefusal, build_floating, build_saving_start};
 use crate::weld_fillet_apart::FilletRefusal as ApartRefusal;
 use crate::weld_fusion::FusionRefusal;
 use crate::weld_groove::GrooveRefusal;
@@ -90,15 +90,30 @@ fn follow(settings: &WeldSettings, parts: &[&ModelBody]) -> (FollowedWeld, Optio
     name_new_picks(&mut now, parts);
     let followed = match result {
         Ok(built) => FollowedWeld { settings: now, status: WeldStatus::Built, built: Some(built) },
-        Err(refusal) => {
-            let status = match size_that_fits(&refusal) {
-                Some((size, fits)) => WeldStatus::NoLongerFits { why: refusal.to_string(), size, fits },
-                None => WeldStatus::Failed(refusal.to_string()),
-            };
-            FollowedWeld { settings: now, status, built: None }
-        }
+        Err(refusal) => FollowedWeld { settings: now, status: refused(&refusal), built: None },
     };
     (followed, None)
+}
+
+/// Where a weld whose builder refused it stands: no longer fitting where the refusal gives the
+/// size that fits, failed otherwise.
+fn refused(refusal: &WeldBuildRefusal) -> WeldStatus {
+    match size_that_fits(refusal) {
+        Some((size, fits)) => WeldStatus::NoLongerFits { why: refusal.to_string(), size, fits },
+        None => WeldStatus::Failed(refusal.to_string()),
+    }
+}
+
+/// A floating weld (T79) followed onto `state`: built along its sketch path as it is drawn now,
+/// lost where its sketch or a curve of it is gone. It has no picks to follow.
+pub(crate) fn follow_floating(settings: &WeldSettings, state: &ModelState) -> FollowedWeld {
+    let (status, built) = match build_floating(settings, state) {
+        Ok(built) => (WeldStatus::Built, Some(built)),
+        // a sketch left out by a suppressed or rolled back feature: [`follow_document`] tells it
+        Err(WeldBuildRefusal::Path(why)) => (WeldStatus::Lost(why), None),
+        Err(refusal) => (refused(&refusal), None),
+    };
+    FollowedWeld { settings: settings.clone(), status, built }
 }
 
 /// A weld of a design followed onto its model ([`follow_document`]).
@@ -123,6 +138,16 @@ pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWe
     let out = left_out(&doc.features, doc.marker);
     let mut followed = Vec::with_capacity(doc.welds.len());
     for record in &mut doc.welds {
+        if let Some(path) = &record.settings.path {
+            let f = follow_floating(&record.settings, state);
+            // a sketch a suppressed or rolled back feature is: it comes back with the feature
+            let status = match (f.status, out.get(&path.sketch)) {
+                (WeldStatus::Lost(_), Some((sketch, why))) => WeldStatus::Suppressed(format!("its sketch `{}` is {why}", sketch.name)),
+                (other, _) => other,
+            };
+            followed.push(DocumentWeld { id: record.id, status, built: f.built, saved: false });
+            continue;
+        }
         let (f, lost) = follow(&record.settings, &parts);
         // only the pick that was lost says why: another pick's feature being left out does not
         let status = match (f.status, lost) {

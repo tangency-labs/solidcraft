@@ -147,6 +147,84 @@ fn a_groove_between_two_sketched_walls_fills_them() {
     close(volume(&body), (6.0 + 1.0) / 2.0 * 6.0 * 100.0, "groove");
 }
 
+/// The grooves of ISO 9692-1:2004 Table 1 in plates 6 thick along a 100 mm line, at the middle of
+/// the table's ranges: a V (α 50°, b 2, c 1) is 2 · 1 below the root face's top and a trapezoid
+/// 5 high from 2 wide to 2 + 10 tan 25° above it; a bevel (β 47.5°, b 3, c 1.5) is 3 · 6 and a
+/// triangle 4.5 high, 4.5 tan 47.5° wide. Each flip mirrors the section, the same volume. Table
+/// 2's, prepared from both faces of plates 20 thick, two bodies, one per face: an X (α 50°, b 2,
+/// c 1) each half 2 · 0.5 and a trapezoid 9.5 high from 2 to 2 + 19 tan 25°; a K (β 47.5°, b 2.5,
+/// c 1) each half 2.5 · 10 and a triangle 9.5 high. Flare grooves between rounds 10 across:
+/// two rounds 2r² - πr²/2, a round and a plate r² - πr²/4. A U, a J, a double U and a double J
+/// build valid; an unknown groove and a U too shallow for its radius are refused.
+#[test]
+fn a_groove_prepared_as_iso_9692_1_fills_its_plates() {
+    let path = lines(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0)]);
+    // every section of a groove filled along the path, checked, and their volume
+    let filled = |groove: &str, depth: f64, gap: Option<f64>, angle: Option<f64>, flips: (bool, bool)| -> f64 {
+        let sections = groove_sections(groove, depth, gap, angle, flips.0, flips.1).unwrap();
+        sections.iter().map(|section| volume(&one(&path, section, &flat()).0)).sum()
+    };
+    let tan = |deg: f64| deg.to_radians().tan();
+    let v_area = 2.0 + (2.0 + 2.0 + 10.0 * tan(25.0)) / 2.0 * 5.0;
+    let bevel_area = 18.0 + 4.5 * 4.5 * tan(47.5) / 2.0;
+    let x_area = 2.0 * (1.0 + (4.0 + 19.0 * tan(25.0)) / 2.0 * 9.5);
+    let k_area = 2.0 * (25.0 + 9.5 * 9.5 * tan(47.5) / 2.0);
+    let r: f64 = 5.0;
+    let flare_v = r * r * (2.0 - PI / 2.0);
+    let flare_bevel = r * r * (1.0 - PI / 4.0);
+    let grooves = [
+        ("v", 6.0, v_area),
+        ("bevel", 6.0, bevel_area),
+        ("x", 20.0, x_area),
+        ("k", 20.0, k_area),
+        ("flare_v", 10.0, flare_v),
+        ("flare_bevel", 10.0, flare_bevel),
+    ];
+    for (groove, depth, area) in grooves {
+        for flips in [(false, false), (true, false), (false, true), (true, true)] {
+            close(filled(groove, depth, None, None, flips), area * 100.0, &format!("{groove} {flips:?}"));
+        }
+    }
+    assert_eq!(groove_sections("x", 20.0, None, None, false, false).unwrap().len(), 2, "an X: one section per face");
+    // an angle typed: a V's α is its whole opening, 60° here
+    close(filled("v", 6.0, Some(0.0), Some(60.0), (false, false)), 25.0 * tan(30.0) * 100.0, "a V opened 60° with no gap");
+    for groove in ["u", "j", "uu", "jj"] {
+        filled(groove, 40.0, None, None, (false, false));
+    }
+    assert!(matches!(groove_sections("w", 6.0, None, None, false, false), Err(FloatRefusal::Invalid(_))), "unknown");
+    assert!(groove_sections("u", 3.0, None, None, false, false).is_err(), "too shallow for its radius");
+}
+
+/// A floating edge weld's cap 6 wide melted 2 into the edges, flat: 12 mm² along 100. Tacks 10
+/// long at 10..20 and 50..60: half ellipsoids ½ · 4/3 π · 5 · r² with r = 10 / 2.25, each valid,
+/// standing on the sketch (none of them below it). A layer 2 thick on a 10 mm square, run either
+/// way round: 200; an open profile is refused.
+#[test]
+fn an_edge_cap_tacks_and_a_layer_float_on_a_sketch() {
+    let path = lines(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0)]);
+    let (cap, _) = one(&path, &edge_section(6.0, 2.0, false).unwrap(), &flat());
+    close(volume(&cap), 1200.0, "edge cap");
+    let r = 10.0 / crate::weld_tack::LENGTH_OVER_RADIUS;
+    let tacks = float_tacks(&path, UP, &[[10.0, 20.0], [50.0, 60.0]], r).unwrap();
+    assert_eq!(tacks.len(), 2);
+    for tack in &tacks {
+        check(tack, "tack");
+        close(volume(tack), 0.5 * 4.0 / 3.0 * PI * 5.0 * r * r, "tack");
+        let bounds = tack.exact_bounds().unwrap();
+        assert!(bounds.min.z > -1e-9, "standing on the sketch: {bounds:?}");
+    }
+    assert!((path_length(&path).unwrap() - 100.0).abs() < 1e-12);
+    let square = [v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0), v(10.0, 10.0, 0.0), v(0.0, 10.0, 0.0), v(0.0, 0.0, 0.0)];
+    let mut backwards = square;
+    backwards.reverse();
+    for points in [square, backwards] {
+        let layer = float_layer(&lines(&points), UP, 2.0).unwrap();
+        check(&layer, "layer");
+        close(volume(&layer), 200.0, "layer");
+    }
+    assert!(float_layer(&lines(&square[..4]), UP, 2.0).is_err(), "an open profile");
+}
+
 #[test]
 fn along_an_arc_the_weld_is_its_section_turned_either_way() {
     // a quarter circle of radius 50 about the origin from (50, 0, 0): turning left about +Z the

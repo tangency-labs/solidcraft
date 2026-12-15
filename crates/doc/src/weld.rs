@@ -42,7 +42,8 @@ const MAX_NUMBER: u32 = 1_000_000;
 pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
     match weld_type {
         "fillet" => &["a", "z", "z1", "z2", "h", "s"],
-        "butt" => &["h", "s"],
+        // t: a floating groove's plate thickness, its depth (it has no plates to read it from)
+        "butt" => &["h", "s", "t"],
         "edge" => &["w", "h", "c"],
         "seam" => &["w", "l"],
         "plug" => &["h", "e"],
@@ -91,6 +92,30 @@ pub struct WeldSection {
     /// Left out (the Weld panel's Instances to skip).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub skip: bool,
+}
+/// A floating weld's path (T79): curves of one sketch, by id, chained end to end from the first
+/// one's start. The weld is built along them as they are drawn now, so it follows the sketch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeldPath {
+    /// The sketch's feature id.
+    pub sketch: u64,
+    pub curves: Vec<String>,
+}
+impl WeldPath {
+    /// As many curves as a sweep's path takes.
+    pub const MAX_CURVES: usize = 1000;
+    const MAX_ID_BYTES: usize = 256;
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.curves.is_empty() || self.curves.len() > Self::MAX_CURVES {
+            return Err(format!("a weld's path needs 1 to {} sketch curves", Self::MAX_CURVES));
+        }
+        if self.curves.iter().any(|id| id.is_empty() || id.len() > Self::MAX_ID_BYTES || id.chars().any(char::is_control)) {
+            return Err("a weld's path names a curve by an id that is empty, too long or has control characters".into());
+        }
+        Ok(())
+    }
 }
 /// Fixed points or exact topology references in the body/index form used by other commands.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -359,6 +384,20 @@ pub struct WeldSettings {
     /// the file when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<WeldSection>,
+    /// A floating weld's path (T79): sketch curves in place of picks on parts. Left out of the
+    /// file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<WeldPath>,
+    /// A floating weld's angle in degrees, over 0 and under 180: a fillet's between its legs
+    /// (Q183), a groove's opening α (V, Y) or bevel β (bevel, half-Y, U, J). None: 90 for a
+    /// fillet, the groove's own ([`crate::weld_float::groove_section`]). Left out of the file when
+    /// none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub angle: Option<f64>,
+    /// A floating weld's second leg (a groove's depth) below the sketch's plane, not above it
+    /// (Q181). Left out of the file when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub flip_up: bool,
 }
 impl Default for WeldSettings {
     fn default() -> Self {
@@ -416,6 +455,9 @@ impl Default for WeldSettings {
             other_side: None,
             extent: None,
             sections: Vec::new(),
+            path: None,
+            angle: None,
+            flip_up: false,
         }
     }
 }
@@ -720,6 +762,17 @@ impl WeldSettings {
         }
         for pick in self.picks.values().flatten() {
             pick.validate()?;
+        }
+        if let Some(path) = &self.path {
+            path.validate()?;
+            if self.picks.values().any(|group| !group.is_empty()) {
+                return Err("a floating weld's path takes the place of its picks: give one or the other".into());
+            }
+        } else if self.angle.is_some() || self.flip_up || (self.weld_type == "butt" && self.size.contains_key("t")) {
+            return Err("an angle, an up flip and a groove's thickness t belong to a floating weld (one with a path)".into());
+        }
+        if self.angle.is_some_and(|a| !(a.is_finite() && a > 0.0 && a < 180.0)) {
+            return Err("a floating weld's angle is over 0 and under 180 degrees".into());
         }
         if let Some(look) = &self.symbol_look {
             look.validate()?;
