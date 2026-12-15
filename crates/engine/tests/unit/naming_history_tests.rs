@@ -2559,7 +2559,7 @@ fn saved_center_on_numbered_whole_cylinder_edge_reopens() {
 }
 
 #[test]
-fn saved_fillet_on_numbered_half_cylinder_rim_requires_reselect_on_reopen() {
+fn saved_fillet_on_numbered_cylinder_rim_reopens() {
     let mut s = crate::session_new(solidcraft_doc::Document::default());
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
@@ -2567,19 +2567,21 @@ fn saved_fillet_on_numbered_half_cylinder_rim_requires_reselect_on_reopen() {
     run(&mut s, "solid.extrude", json!({"distance": 20, "name": "Cylinder"}));
     run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 20]], "radius": 1, "name": "Round"}));
     assert_eq!(error(&s, "Round"), None);
+    let expected_volume = volume_of(&s, "Body1");
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let round = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Round").unwrap();
     let canonical = round["edge_names"][0].as_str().unwrap();
     assert!(canonical.contains(":side:c1") && canonical.contains(":top"), "{canonical}");
-    // The old numbered side described half the rim, not today's full circle.
+    // A numbered face piece recovers the unique rim between today's whole faces.
     let old = canonical.replace(":side:c1", ":side:c1#2");
     round["edge_names"] = json!([old]);
     let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     cold.model.no_cache = true;
     cold.refresh();
-    assert_eq!(reselect(&cold, "Round").as_deref(), Some(old.as_str()));
-    // Refusing the missing half-rim leaves the cylinder: pi r² h = 2000 pi mm³.
-    assert!((volume_of(&cold, "Body1") - 2000.0 * std::f64::consts::PI).abs() < 1e-7);
+    assert_eq!(error(&cold, "Round"), None);
+    assert_eq!(reselect(&cold, "Round"), None);
+    // Renaming the same rim must preserve the fillet's material result.
+    assert!((volume_of(&cold, "Body1") - expected_volume).abs() < 1e-7);
 }
 
 #[test]
@@ -2629,6 +2631,72 @@ fn numbered_round_wall_pattern_axis_reopens_on_the_same_rim() {
     ring["pattern"]["axis_ref"]["at"] = json!([10, 0, 2.5]);
     let refused = reopen(&saved);
     assert_eq!(reselect(&refused, "Ring").as_deref(), Some(old.as_str()));
+}
+
+/// A former half of a shelled cylinder still defines the same supporting axis (#5553).
+#[test]
+fn saved_numbered_shell_wall_axis_reopens() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "name": "Cylinder"}));
+    run(&mut s, "solid.shell", json!({"faces": [[0, 0, 20]], "thickness": 2, "direction": "inside", "name": "Shell"}));
+    run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": [8, 0, 10]}, "name": "Axis"}));
+    let expected_axis = crate::view::construction_axes(&s);
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let axis = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Axis").unwrap();
+    axis["def"]["face"]["name"] = json!("F2:inner:F1:side#1");
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    reopened.refresh();
+    assert_eq!(error(&reopened, "Axis"), None);
+    assert_eq!(crate::view::construction_axes(&reopened), expected_axis);
+    let state = reopened.model.state();
+    let hit = solidcraft_doc::naming::locate_face(&state, "F2:inner(F1:side)", Vec3::new(8., 0., 10.)).unwrap();
+    let body = &state.bodies[hit.body];
+    assert_eq!(solidcraft_doc::naming::face_names(body)[hit.face], "F2:inner(F1:side)");
+    // Outer cylinder minus the open cavity: pi * (10² * 20 - 8² * 18).
+    let expected = std::f64::consts::PI * (100. * 20. - 64. * 18.);
+    assert!((solidcraft_kernel::measure(&body.body).unwrap().volume - expected).abs() < 1e-6);
+    // Moving the saved pick away from the cylinder must not attach by name alone.
+    saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Axis").unwrap()["def"]["face"]["at"] = json!([7, 0, 10]);
+    let mut moved = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    moved.refresh();
+    assert_eq!(reselect(&moved, "Axis").as_deref(), Some("F2:inner:F1:side#1"));
+}
+
+/// #4361: a tangent plane saved on the extension's separate cylindrical wall still
+/// touches that surface after the kernel merges it into the base's wall.
+#[test]
+fn saved_tangent_plane_follows_a_verified_merged_surface_alias() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "name": "Base"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "start_offset": 10, "operation": "join", "name": "Extension"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [5, 0, 15]}, "name": "Touch"}));
+    let old_name = format!("F{}:side:c", id(&s, "Extension"));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let touch = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Touch").unwrap();
+    touch["plane"]["face"]["name"] = json!(old_name);
+    let cold = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert_eq!(error(&cold, "Touch"), None);
+    assert!(cold.model.results.iter().all(|r| r.error.is_none()));
+    let state = cold.model.state();
+    let pick = Vec3::new(5.0, 0.0, 15.0);
+    let hit = solidcraft_doc::naming::merged_surface_face(&state, &old_name, pick).unwrap();
+    let body = &state.bodies[hit.body];
+    assert_eq!(solidcraft_doc::naming::face_names(body)[hit.face], format!("F{}:side:c", id(&cold, "Base")));
+    let plane = crate::view::construction_planes(&cold).into_iter().find(|p| p.1 == "Touch").unwrap().2;
+    assert!(cad_geom::sketch::plane_normal(&plane).x > 1.0 - 1e-10);
+    assert!((plane.origin.x - 5.0).abs() < 1e-10);
+    // Two joined cylinders: pi * r² * (h1 + h2) = 500 pi mm³.
+    assert!(has_volume(&cold, "Body1", 500.0 * std::f64::consts::PI));
+    // The strict material-face lookup still refuses the enlarged face.
+    assert!(solidcraft_doc::naming::locate_face(&state, &old_name, pick).is_none());
+    assert!(solidcraft_doc::naming::merged_surface_face(&state, &old_name, Vec3::new(6.0, 0.0, 15.0)).is_none());
+    assert!(solidcraft_doc::naming::merged_surface_face(&state, "F999:side:c", pick).is_none());
+    let mut ambiguous = (*state).clone();
+    ambiguous.bodies.push(body.clone());
+    assert!(solidcraft_doc::naming::merged_surface_face(&ambiguous, &old_name, pick).is_none());
 }
 
 /// #11588: the round wall's old half number also occurs inside the chamfer's name.

@@ -638,30 +638,18 @@ fn heal_ring_groove(body: &Body, selected: &BTreeSet<usize>, neighbours: &BTreeS
 }
 
 /// Delete faces (indices in the body's face order, as in its mesh's `tri_face`) and heal the
-/// gap by extending the neighbours. The result's history is over `[body]`.
+/// gap by extending the neighbours. The result's history is over `[body]`. The lines the body's
+/// faces were split along on purpose stay on the result, so the pieces of another split face
+/// stay apart through a further Delete Face (a pattern's next copy), as a shell's do.
 pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "delete_faces");
-    heal_selection(body, faces).map_err(|e| match &e {
+    heal_selection(body, faces).map(|healed| healed.inherit_split_lines(&[body])).map_err(|e| match &e {
         KernelError::Invalid(m) if m.ends_with(OPEN_GAP) => open_gap_with_faces_to_add(body, faces).unwrap_or(e),
         _ => e,
     })
 }
 
-/// Why [`delete_faces_grown`] deleted faces beyond the pick.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Growth {
-    /// Faces whose every edge borders the pick: a blind hole's floor when its wall is picked.
-    Enclosed,
-    /// Neighbours the heal shrinks to nothing: the rest of a wedge or tetra, the other wall of
-    /// a notch.
-    Emptied,
-    /// Faces the pick leaves standing with at most one other face to meet: the last side of a
-    /// wall whose top, ends and other side are picked.
-    Stranded,
-    /// The rest of a boss or pocket that what is left of it cannot close round: a box boss
-    /// short of a side or its top.
-    Lump,
-}
+pub use solidcraft_kernel_api::op_values::Growth;
 
 /// A Delete Face that may delete more than the pick: the healed body (history over `[body]`) and
 /// the faces of the input deleted beyond the pick, with why. `added` is empty when the pick
@@ -4837,6 +4825,48 @@ mod tests {
             let grown = delete_faces_grown(body, &[face]).unwrap();
             assert!(grown.added.is_empty(), "{name}");
             assert_eq!(grown.body.face_count(), plain.face_count(), "{name}");
+        }
+    }
+
+    /// The lines a box's sides were split along (at z = 5) stay through deleting the +X side's
+    /// upper piece, healed or left open, and through an offset or draft of it: a second Delete
+    /// Face of the +Y side's upper piece, as a pattern's next copy makes it, takes that piece
+    /// alone, not the +Y side's lower piece with it. Before, the result had no split lines, so
+    /// the two pieces of the +Y side, on one plane, were taken together.
+    #[test]
+    fn split_lines_stay_through_delete_offset_and_draft() {
+        let b = box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let mut sides = Vec::new();
+        for on in [
+            |p: Vec3| (p.x - 20.0).abs() < 1e-6,
+            |p: Vec3| (p.x + 20.0).abs() < 1e-6,
+            |p: Vec3| (p.y - 20.0).abs() < 1e-6,
+            |p: Vec3| (p.y + 20.0).abs() < 1e-6,
+        ] {
+            sides.extend(faces_where(&b, on));
+        }
+        let plane = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..solidcore_record::Plane::XY };
+        let split = crate::split_faces(&b, &sides, &crate::SplitTool::Plane(plane)).unwrap();
+        assert_eq!(split.split_lines().map(|l| l.len()), Some(4), "a line round each side");
+        let upper_x = faces_where(&split, |p| (p.x - 20.0).abs() < 1e-6 && p.z > 5.0 - 1e-6);
+        let at = [Vec3::new(20.0, 0.0, 7.5)];
+        let neutral = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..solidcore_record::Plane::XY };
+        let results = [
+            ("left open", crate::remove_faces(&split, &upper_x).unwrap()),
+            ("healed", delete_faces(&split, &upper_x).unwrap()),
+            ("offset", crate::offset_faces(&split, &at, 1.0).unwrap()),
+            ("drafted", crate::draft(&split, &at, &neutral, Vec3::Z, 0.1).unwrap()),
+        ];
+        for (what, after) in results {
+            assert_eq!(after.split_lines(), split.split_lines(), "{what}");
+            if what == "healed" {
+                // The heal moves the corner at (20, 20, 5) up to the top, so the +Y side's pieces
+                // meet on a slanted edge off the split line; that is the heal's own matter.
+                continue;
+            }
+            let upper_y = faces_where(&after, |p| (p.y - 20.0).abs() < 1e-6 && p.z > 5.0 - 1e-6);
+            assert_eq!(upper_y.len(), 1, "{what}: {upper_y:?}");
+            assert_eq!(crate::with_same_surface(&after, &upper_y), upper_y, "{what}: the +Y side's upper piece alone");
         }
     }
 }

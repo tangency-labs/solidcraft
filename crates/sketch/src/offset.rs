@@ -683,6 +683,40 @@ impl Sketch {
                 _ => Vec2::new(0.0, 0.0),
             };
             let n = pieces.len();
+            // A short line the offset left out when it was made, because the copies of the
+            // pieces beside it met before its own copy started (#32535), is still drawn between
+            // two sources that no longer touch. While it stays run over, the pieces beside it
+            // meet at their crossing as they did. Once its copy has room (a smaller distance, a
+            // longer line), that crossing lies outside the outline: the offset is refused rather
+            // than drawn across the corner.
+            for i in 0..if offset.closed { n } else { n.saturating_sub(1) } {
+                let j = (i + 1) % n;
+                let (Some(from), Some(to)) = (outline.get(i), outline.get(j)) else { continue };
+                // Where source `i` ends and source `j` starts, the way the chain runs.
+                let (e, s) = (if from.3 == Some(false) { from.1 } else { from.2 }, if to.3 == Some(false) { to.2 } else { to.1 });
+                let Some((ca, cb)) = cad_geom::sketch::line_copy(e, s, offset.distance) else { continue };
+                let near = |p: usize, q: Vec2| self.point(p).is_some_and(|at| at.dist(q) <= 1e-6);
+                let drawn = e.dist(s) > 1e-6
+                    && self
+                        .curves
+                        .iter()
+                        .any(|c| matches!(c.kind, CurveKind::Line { a, b } if (near(a, e) && near(b, s)) || (near(a, s) && near(b, e))));
+                if !drawn {
+                    continue;
+                }
+                let (Some(x), Some(y)) = (pieces.get(i), pieces.get(j)) else { continue };
+                let copy = Shape::Line { a: ca, b: cb };
+                let nearest =
+                    |shape: &Shape, guess: Vec2| intersections(shape, &copy).into_iter().min_by(|p, q| p.dist(guess).total_cmp(&q.dist(guess)));
+                if let (Some(ja), Some(jb)) = (nearest(&x.0, (x.2 + ca) * 0.5), nearest(&y.0, (y.1 + cb) * 0.5))
+                    && cad_geom::sketch::runs_along(ja, jb, e, s, 1e-7)
+                {
+                    return Err(SketchError::Invalid(
+                        "a short line this offset left out has room for a copy now: delete the offset and make it again to follow the whole outline"
+                            .into(),
+                    ));
+                }
+            }
             // The outputs past the sources' own are rounds (#8107): each an arc of the offset
             // distance about the point where two sources touch, where their copies move apart and
             // no longer meet, as the ends of a dog bone do drawn inside it. Keyed by the piece

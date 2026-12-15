@@ -857,7 +857,8 @@ mod delete {
         h.app.ui.show_browser = false;
         h.app.preferences.timeline_left = true;
         let feature = h.app.session.doc.features[0].id;
-        let group = h.app.run("timeline.group", json!({"name": "History", "features": [feature]})).unwrap()["group"].as_u64().unwrap();
+        let reply = h.app.run("timeline.group", json!({"name": "History", "features": [feature]})).unwrap();
+        let group = solidcraft_engine::doc::ids::ObjectId::from_json(&reply["group"]).unwrap();
         h.app.tree.picked_timeline_groups.push(group);
         h.frames(3);
         let before = features(&h);
@@ -1794,7 +1795,7 @@ fn delete_after_picking_a_joint_leaves_the_note_that_was_selected() {
     crate::delete::delete_selection(&mut h.app);
     assert_eq!(h.app.session.doc.notes.len(), 1, "the note still stays");
     // A History folder picked earlier goes when a note is selected: Delete takes the note.
-    h.app.tree.picked_timeline_groups = vec![1];
+    h.app.tree.picked_timeline_groups = vec![solidcraft_engine::doc::ids::ObjectId::numbered(1)];
     crate::model_notes::select(&mut h.app, Some(note));
     assert!(h.app.tree.picked_timeline_groups.is_empty());
 }
