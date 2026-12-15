@@ -73,6 +73,49 @@ fn a_hole_drilled_through_a_folded_sheet_is_a_cut_out_of_its_flat() {
     assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
 }
 
+/// #32780: a base, a leg bent up from it, and on the leg an end flange folded back over the base
+/// and a side flange whose top end stands 1 mm into the end flange's thickness. The end flange's
+/// faces show that end unevenly, before any cut. A hole 2 mm deep in the base under the end
+/// flange, 78 mm below it, was refused as reaching a bend or a seam: read with the cut, the end
+/// flange was held to faces that agree, though the hole left it as it was. The hole is cut,
+/// π · 2.5² · 2 mm³, where the same hole clear of the end flange always was, and stays through an
+/// unfold and a refold.
+#[test]
+fn a_hole_in_the_base_under_a_flange_whose_faces_differ_is_cut() {
+    // The sheet's body, whatever it is called.
+    let exact_volume =
+        |s: &Session| s.model.state().bodies.first().map_or(f64::NAN, |b| solidcraft_kernel::measure_mass(&b.body).map_or(f64::NAN, |m| m.volume));
+    // Under the end flange in the middle, clear of it, and under it near the side flange.
+    for (x, y) in [(12.0, 30.0), (60.0, 30.0), (12.0, 5.0)] {
+        let mut s = session();
+        run(&mut s, "sheet.manage_rules", json!({"name": "AL2", "thickness": "2 mm", "k_factor": 0.44, "bend_radius": "2 mm", "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "name": "Web"}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[0, 30, 2]], "height": "80", "angle": "90 deg", "position": "inside", "name": "Leg"}),
+        );
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[2, 30, 80]], "height": "25", "angle": "90 deg", "position": "inside", "name": "End"}),
+        );
+        let side = json!({"type": "edge", "edges": [[2, 0, 40]], "height": "25", "angle": "90 deg", "position": "inside", "start_setback": "1",
+            "end_setback": "1", "name": "Side"});
+        run(&mut s, "sheet.flange", side);
+        let v0 = exact_volume(&s);
+        run(&mut s, "solid.hole", json!({"position": [x, y, 0], "direction": [0, 0, 1], "diameter": "5", "depth": "2", "name": "H"}));
+        let want = v0 - PI * 2.5 * 2.5 * 2.0;
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "at {x}, {y}: {} vs {want}", exact_volume(&s));
+        run(&mut s, "sheet.unfold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "at {x}, {y}, refolded: {} vs {want}", exact_volume(&s));
+    }
+}
+
 /// A vertical base carries a web with two parallel flanges bent down from it. A triangle below
 /// the bends clips the free corner of each flange in one Through All cut.
 #[test]
@@ -2383,4 +2426,38 @@ fn a_blind_hole_whose_floor_fills_its_rim_is_a_pocket_of_the_flat() {
             [mid(0), mid(1)]
         );
     }
+}
+
+/// `sheet-slot-equal-halves-0.62.0.sc` was saved by SolidCraft 0.62.0: a 20 x 10 x 1 panel read
+/// with `sheet.recognize`, a 0.2 mm slot cut down its middle, then a flange on the edge at x = 20.
+/// 0.62.0 kept the right half as the panel. The left half is kept now, so the flange's edge is on a
+/// loose piece. Opened, the design says it came out differently and keeps what was saved.
+#[test]
+fn a_saved_flange_on_the_half_no_longer_kept_says_it_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slot-halves.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-slot-equal-halves-0.62.0.sc")).unwrap();
+    let mut s = Session::default();
+    let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(opened.to_string().contains("came out differently"), "{opened}");
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or_default();
+    assert!((volume(&mut s) - 231.562).abs() < 0.01, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(volume(&mut s) < 199.0, "rebuilt, the flange has no edge: {}", volume(&mut s));
+    assert!(s.model.results.iter().any(|r| r.error.is_some()), "and says so");
+}
+
+/// A Base Flange is a lone panel: a slot down its middle leaves two equal halves, and the panel
+/// keeps the left one, so a flange goes on the edge at x = 0 (the right half's was kept before).
+#[test]
+fn a_slot_down_a_base_flange_keeps_its_left_half() {
+    let mut s = session();
+    rule(&mut s, "Test", T, 0.44, 2.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    engrave(&mut s, "Slot", 5.0, [9.9, -1.0], [10.1, 11.0], 10.0, true);
+    run(&mut s, "sheet.flange", json!({"edges": [[0, 5, T]], "height": 5}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
