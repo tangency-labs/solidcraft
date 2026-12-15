@@ -1259,6 +1259,7 @@ fn a_surface_pair_left_by_the_budget_is_listed_not_checked() {
     assert_eq!(unchecked.len(), 1, "{i}");
     assert_eq!((&unchecked[0]["a"], &unchecked[0]["b"]), (&json!("Box"), &json!("Lid")), "{i}");
     assert!(unchecked[0]["reason"].as_str().is_some_and(|r| r.contains("time budget")), "{i}");
+    assert_eq!(kept(&s), 0, "the timed-out contact cannot be reused");
 
     // A later call can finish the contact test and report its open-body result.
     let i = run(&mut s, "inspect.interference", json!({}));
