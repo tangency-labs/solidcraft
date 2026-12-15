@@ -3642,8 +3642,20 @@ impl AnalyticSupport {
         }
         match self.on_form(k, form, Reading::AboutAxis) {
             Ok(about) if evaluates_as(k, &about, form)? => Ok(Some(about)),
+            // knots the canonical ones to rounding are kept canonical (`exact_form_converter`);
+            // where those do not prove the form, its own knots are tried (#25712)
+            Ok(mut about) => {
+                if let SurfaceKind::Cone(c) = about.kind_mut() {
+                    match exact_form_converter(c, form, true) {
+                        Ok(true) if evaluates_as(k, &about, form)? => return Ok(Some(about)),
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        _ => {}
+                    }
+                }
+                Ok(None)
+            }
             Err(e) if e.is_unported_or_cancelled() => Err(e),
-            Ok(_) | Err(_) => Ok(None),
+            Err(_) => Ok(None),
         }
     }
 
@@ -3916,7 +3928,7 @@ impl AnalyticSupport {
                     own_converter(k, c, &form)?;
                 } else {
                     c.rev.base = form.copy();
-                    exact_form_converter(c, &form)?;
+                    exact_form_converter(c, &form, false)?;
                 }
             }
             (
@@ -3941,7 +3953,7 @@ impl AnalyticSupport {
                     own_converter(k, c, &form)?;
                 } else {
                     c.rev.base = form.copy();
-                    exact_form_converter(c, &form)?;
+                    exact_form_converter(c, &form, false)?;
                 }
             }
             (SurfaceKind::Sphere(sp), Self::Sphere { placement, radius }) => {
@@ -4084,7 +4096,7 @@ fn own_converter(k: &Kernel, c: &mut Cone, form: &BSplineSurface) -> Result<()> 
     c.rev.polar = own.rev.polar;
     c.rev.polar_curve = own.rev.polar_curve;
     c.rev.base = form.copy();
-    exact_form_converter(c, form)?;
+    exact_form_converter(c, form, false)?;
     Ok(())
 }
 
@@ -4103,7 +4115,7 @@ fn own_converter(k: &Kernel, c: &mut Cone, form: &BSplineSurface) -> Result<()> 
 /// # Errors
 ///
 /// Those of reading the form's sweep knots or constructing the reknotted polar curve.
-fn exact_form_converter(c: &mut Cone, form: &BSplineSurface) -> Result<bool> {
+fn exact_form_converter(c: &mut Cone, form: &BSplineSurface, rounding_too: bool) -> Result<bool> {
     use crate::curve::curve::CurveKind;
     use crate::nurbs::b_spline_surface::SurfParamType;
     use crate::nurbs::crv_basic::Curve as NurbCurve;
@@ -4119,8 +4131,21 @@ fn exact_form_converter(c: &mut Cone, form: &BSplineSurface) -> Result<bool> {
         SurfParamType::U
     };
     let (knots, mults) = form.knots(sweep_param, None)?;
+    // Not upstream (solidcraft#32347 follow-up): unless `rounding_too`, knots that are the
+    // canonical ones to `are_same`, the tolerance the polar converter's own check holds them
+    // to (`PolarConversion::is_current`), are left canonical. Taking the form's here moved
+    // them by a unit in the last place on every cylinder a screw sweep makes (knots of arc
+    // length 400 to 2200 apart by 1e-13 to 9e-13), which changed where a later boolean split
+    // its proto edges: a box screwed inside a rod a hundred times larger was refused.
+    // `AnalyticSupport::proved_about_axis` passes `rounding_too` when the canonical knots do
+    // not prove the form (#25712).
     if knots.len() != c.rev.polar.natural_knots.len()
         || knots == c.rev.polar.natural_knots
+        || (!rounding_too
+            && knots
+                .iter()
+                .zip(&c.rev.polar.natural_knots)
+                .all(|(&a, &b)| crate::geom::tol::are_same(a, b)))
         || mults.first().copied() != Some(3)
         || mults.last().copied() != Some(3)
         || !mults
