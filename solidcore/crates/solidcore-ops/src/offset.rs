@@ -1087,8 +1087,8 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
 /// `made`, an offset's result, with each face the executive left on an implicit offset surface
 /// given its certified sheet within `tolerance` (the input body's), which keeps the face's
 /// definition: its base, distance and bound (solidcraft#32919, as the shell's and the closed
-/// thicken's faces are; `replace_implicit_offsets_simple`). A face with no certified sheet (a
-/// crease inside it) stays the exact implicit offset it is, which the body's writer fits as
+/// thicken's faces are; `replace_implicit_offsets_simple`). A face with no certified sheet it can keep
+/// (a crease inside it, or a knot where it is only C0) stays the exact implicit offset it is, which the body's writer fits as
 /// it always has, so nothing that built before is refused.
 ///
 /// # Errors

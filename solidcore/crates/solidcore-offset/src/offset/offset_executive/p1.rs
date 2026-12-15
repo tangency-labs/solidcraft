@@ -1502,6 +1502,17 @@ impl OffsetExecutive {
             else {
                 continue;
             };
+            // a base only C0 at a knot gives a net that keeps that knot (its parametrisation is the
+            // base's): left for the writer to fit as it always has, without certifying a net only
+            // to put it aside ([`has_interior_c0_knot`]; a crease inside the face is such a knot)
+            if uncertifiable == Uncertifiable::KeepImplicit {
+                let base = offset
+                    .extended_base_surface()
+                    .unwrap_or_else(|| offset.base_surface());
+                if has_interior_c0_knot(kernel, base)? {
+                    continue;
+                }
+            }
             // (with "Certify geometry" off the net is sampled, not proved: the shell's and the
             // thicken's sheets are its main cost)
             let made =
@@ -4152,8 +4163,10 @@ fn defect(why: &'static str, status: i32) -> SolidError {
 }
 
 /// What [`OffsetExecutive::replace_implicit_offsets_where`] does with a face whose offset has
-/// no certified sheet (a crease inside it, a base with no B-spline form, a net the budget does
-/// not certify). Not upstream (solidcraft#32919).
+/// no certified sheet it can keep: a base only `C0` at a knot (a crease inside it, or a smooth
+/// face whose knot is only `C0` in its parameter, such as a revolved spline's at its quarter
+/// knots; [`has_interior_c0_knot`]), a net certified with such a knot, a base with no B-spline
+/// form, a net the budget does not certify. Not upstream (solidcraft#32919).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Uncertifiable {
     /// The replacement fails with the certificate's error: the shell's and the thicken's.
@@ -6601,6 +6614,66 @@ mod tests {
         forget_seconds(&mut x.edgeuse_to_edgeuses, &gone, Some(&live)).unwrap();
         assert_eq!(x.edgeuse_to_edgeuses.all_seconds(), vec![elsewhere]);
         assert_eq!(x.edgeuse_to_edgeuses.seconds(originals[1]), vec![elsewhere]);
+    }
+
+    /// #32919: under `KeepImplicit` a face with no certified sheet (here an offset of an offset,
+    /// whose base has no B-spline form) is left the implicit offset it is, for the writer to fit,
+    /// while the plane beside it keeps its surface; under `Refuse` the same body is refused.
+    #[test]
+    fn keep_implicit_leaves_a_face_with_no_certified_sheet_as_it_is() {
+        use crate::surface::offset_surface::OffsetSurface;
+        let mut kernel = Kernel::default();
+        let body = |kernel: &Kernel| {
+            let inner = OffsetSurface::new(kernel, 0.25, plane(0.0), true, 0).unwrap();
+            let offset = OffsetSurface::new(kernel, 0.25, Surface::from(inner), true, 0).unwrap();
+            let mut brep = Brep::new();
+            let (plain, _) = add_face(&mut brep, plane(1.0));
+            let (kept, _) = add_face(&mut brep, Surface::from(offset));
+            (brep, plain, kept)
+        };
+        let (mut records, mut attributes) =
+            (topology::NotifyRecords::new(), AttributeStore::default());
+        let mut stores = NotificationStores {
+            records: &mut records,
+            attributes: &mut attributes,
+            key_of: &loopuse::notify_ref,
+        };
+        let (mut refused, _, _) = body(&kernel);
+        let (mut brep, plain, kept) = body(&kernel);
+        assert!(OffsetExecutive::replace_implicit_offsets_where(
+            &mut kernel,
+            &mut refused,
+            1.0e-6,
+            Uncertifiable::Refuse,
+            &mut stores,
+        )
+        .is_err());
+        OffsetExecutive::replace_implicit_offsets_where(
+            &mut kernel,
+            &mut brep,
+            1.0e-6,
+            Uncertifiable::KeepImplicit,
+            &mut stores,
+        )
+        .unwrap();
+        let kind = |f| brep.face(f).unwrap().surface.as_ref().unwrap().kind();
+        assert!(matches!(kind(plain), SurfaceKind::Plane(_)));
+        assert!(matches!(kind(kept), SurfaceKind::OffsetSurface(_)));
+    }
+
+    /// A bilinear patch has no interior knot; a plane's B-spline form none either.
+    #[test]
+    fn a_patch_without_interior_knots_has_no_c0_knot() {
+        let kernel = Kernel::default();
+        let patch = BSplineSurface::create_bilinear_surface(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+        )
+        .unwrap();
+        assert!(!has_interior_c0_knot(&kernel, &Surface::from(patch)).unwrap());
+        assert!(!has_interior_c0_knot(&kernel, &plane(0.0)).unwrap());
     }
 
     #[test]

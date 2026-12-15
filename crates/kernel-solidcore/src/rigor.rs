@@ -124,7 +124,7 @@ impl crate::Body {
 
     /// The faces (indices in the body's face order, sorted) its record holds as a net fitted to a
     /// surface the kernel could not keep, each with the tolerance the net is fitted to, checked at
-    /// samples, not proved: an offset face whose offset has no certified sheet (a crease inside its
+    /// samples, not proved: an offset face whose offset has no certified sheet it can keep (a crease inside its
     /// base, #32919). Every other face of an offset keeps its offset as its definition. Empty for a
     /// body no offset made so.
     #[must_use]

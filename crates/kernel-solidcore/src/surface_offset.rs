@@ -5,7 +5,8 @@
 //! edge (meeting smoothly) keep sharing it, and across a sharp edge they come apart. Faces that
 //! close up make a solid. An offset SMLib cannot make (one that would fold a face over) is its
 //! error. A spline face's offset is a certified net that keeps the offset as its definition (base,
-//! distance, bound); one with no certified sheet (a crease inside the face) is a net fitted to it,
+//! distance, bound); one with no certified sheet it can keep (a crease inside the face, or a knot where
+//! it is only C0) is a net fitted to it,
 //! as every offset face was before #32919, and the body names it ([`Body::fitted_faces`]).
 
 use crate::body::Body;

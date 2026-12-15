@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::face_debug::{BlendKind, face_debug};
+use crate::measure;
 use crate::rigor::{Rigor, with_rigor};
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_geom::prelude::*;
@@ -70,6 +72,8 @@ fn a_spline_face_keeps_its_offset_as_its_definition() {
         assert!(off.fitted_faces().is_empty() && off.unchecked_faces().is_empty(), "{d}");
         lies_off(&base, &off, d, bound);
         let back = Body::from_record(off.record().clone()).unwrap();
+        // (its import into the kernel proves the stored definition again, as a reopen does)
+        assert!(back.smlib().is_ok(), "{d}: {:?}", back.smlib_refusal());
         let again = face_debug(&back, 0).unwrap();
         assert_eq!((again.blend, again.offset, again.bound), (info.blend, info.offset, info.bound), "{d}: read back");
     }
@@ -88,6 +92,7 @@ fn a_fast_spline_offset_is_sampled_and_unchecked() {
     let bound = info.bound.unwrap();
     assert!(bound > 0.0, "{bound}");
     let back = Body::from_record(off.record().clone()).unwrap().with_unchecked_faces(off.unchecked_faces());
+    assert!(back.smlib().is_ok(), "taken as stated: {:?}", back.smlib_refusal());
     assert_eq!(face_debug(&back, 0).unwrap().proved, Some(false));
     // offset again from the unchecked face: it goes in as stated, never refused for want of a proof
     let twice = with_rigor(Rigor::Fast, || offset_surface(&off, &[0], 1.0, 0.01)).unwrap();
@@ -110,7 +115,7 @@ fn a_creased_spline_face_builds_as_before_reported_as_fitted() {
     let [(0, tol)] = fitted.as_slice() else { panic!("one fitted face: {fitted:?}") };
     assert!(*tol > 0.0 && *tol <= off.tolerance(), "{tol}");
     assert_eq!((info.bound, info.proved), (Some(*tol), Some(false)));
-    let turn = 2.0 * 0.8f64.atan();
+    let turn = 2.0 * 0.8f64.det_atan();
     let (a, b) = (measure(&base).unwrap().area, measure(&off).unwrap().area);
     let other = measure(&offset_surface(&base, &[0], -2.0, 0.01).unwrap()).unwrap().area;
     let shrunk = a - 30.0 * 2.0 * turn;

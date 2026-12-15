@@ -1217,8 +1217,8 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
 /// Each face keeps its offset as its definition: the face it came from, the distance and the net's
 /// bound off the exact offset, proved, or with "Certify geometry" off ([`crate::rigor`]) sampled
 /// and the face unchecked ([`Body::unchecked_faces`]); a picked face built so goes in with its bound
-/// as stated, never proved on the way (#32919). A face whose offset has no certified sheet (a
-/// crease inside it) is a net fitted to the offset, as every offset face was before, and says so
+/// as stated, never proved on the way (#32919). A face whose offset has no certified sheet it can keep (a
+/// crease inside it, or a knot where it is only C0) is a net fitted to the offset, as every offset face was before, and says so
 /// ([`Body::fitted_faces`]).
 pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
     let r = body.record();
@@ -2947,7 +2947,6 @@ mod imp {
     /// built so itself, and goes in with its bound as stated. With them, the faces the record
     /// holds as a net fitted to the offset (a crease inside the face), each with its fit's
     /// tolerance (`solidcraft_smlib::Brep::fitted_faces`).
-    #[allow(clippy::type_complexity)]
     pub(super) fn offset_face(r: &Brep, f: usize, d: f64, unchecked: bool) -> Result<(Brep, Vec<usize>, Vec<(usize, f64)>)> {
         let one = Parts::of(r, &[(f, false)])?.canonical()?;
         let sheet = if unchecked { SmBrep::from_record_unchecked(&one.brep, true, &[0]) } else { SmBrep::from_record(&one.brep, true) }

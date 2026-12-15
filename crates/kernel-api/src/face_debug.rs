@@ -186,7 +186,7 @@ pub struct FaceDebug {
     pub offset: Option<OffsetOf>,
     /// How far the face's net may be from the surface it stands for (mm): an offset face's
     /// bound off its definition, or a fitted face's fit tolerance (an offset with no certified
-    /// sheet, a crease inside its base). `None` where the net is the face's own surface.
+    /// sheet it can keep: a crease inside its base, or a knot where it is only C0). `None` where the net is the face's own surface.
     pub bound: Option<f64>,
     /// Whether `bound` is proved at every parameter (`Some(true)`), or only checked at samples
     /// (`Some(false)`: built with "Certify geometry" off and not proved yet, or fitted).

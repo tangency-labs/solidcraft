@@ -298,17 +298,21 @@ pub(crate) fn fitted_faces(body: &Body) -> Result<Vec<(usize, f64)>> {
 
 /// [`fitted_faces`] of `b`.
 fn fitted_faces_of(k: &Kernel, b: &Brep) -> Result<Vec<(usize, f64)>> {
-    let xsect = record_tolerance(b, max_zone_tol(b)?);
-    let mut out = Vec::new();
+    let mut fitted = Vec::new();
     for (i, &f) in b.face_list().iter().enumerate() {
         let Some(surface) = b.face(f).map_err(sc("SmFace::GetSurface"))?.surface.as_ref() else {
             continue;
         };
         if bspline_surface_part(k, surface)?.is_none() {
-            out.push((i, approximation_tolerance(face_tolerance(b, f)?, xsect)));
+            fitted.push((i, f));
         }
     }
-    Ok(out)
+    if fitted.is_empty() {
+        // (most bodies: the record's tolerance, a walk over every entity, is not needed)
+        return Ok(Vec::new());
+    }
+    let xsect = record_tolerance(b, max_zone_tol(b)?);
+    fitted.into_iter().map(|(i, f)| Ok((i, approximation_tolerance(face_tolerance(b, f)?, xsect)))).collect()
 }
 
 /// The tolerance the arrays state for `b` (`TOLERANCE`), from its largest zone `zone`: twice its

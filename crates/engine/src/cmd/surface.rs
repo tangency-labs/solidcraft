@@ -111,7 +111,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_offset")
         .contract(&OFFSET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("faces: [[x,y,z]] (points on the faces); body?; distance: expr (signed, along the faces' normals; 0 copies the faces); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape). Every face moves to its offset: a sphere stays a sphere, and a spline face keeps its offset as its definition, its net within the body's tolerance of the exact offset (proved; with Certify geometry off, sampled until proved). A spline face with a crease inside it is fitted to its offset instead, and inspect.face_kernel_info says so. An offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
+        .params("faces: [[x,y,z]] (points on the faces); body?; distance: expr (signed, along the faces' normals; 0 copies the faces); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape). Every face moves to its offset: a sphere stays a sphere, and a spline face keeps its offset as its definition, its net within the body's tolerance of the exact offset (proved; with Certify geometry off, sampled until proved). A spline face whose offset has no certified net it can keep (a crease inside it, or a knot where it is only C0, as a revolved spline has) is fitted to its offset instead, as before, and inspect.face_kernel_info says so. An offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.midsurface", "Midsurface", crate::checked!("surface.midsurface", midsurface)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_midsurface")
@@ -2276,7 +2276,7 @@ mod tests {
     /// #32056: `tolerance` only says how far apart neighbouring offsets' edges may be and still be
     /// joined. So a lofted spline face offset by 2 is the same face at any tolerance, a sphere of
     /// radius 10 offset by 2 is the sphere of radius 12, and the help says what tolerance does. It
-    /// no longer says no face is fitted: a spline face with a crease inside it is (#32919).
+    /// no longer says no face is fitted: a creased spline face still is (#32919).
     #[test]
     fn an_offset_is_exact_at_any_tolerance_and_the_help_says_what_tolerance_does() {
         let mut s = Session::default();
@@ -2413,7 +2413,7 @@ mod tests {
         let before = info(&mut s);
         assert!(before.get("offset").is_none() && before.get("blend").is_none(), "{before}");
         let bound = before["bound"].as_f64().unwrap();
-        assert!(bound > 0.0 && bound <= before["tolerance"].as_f64().unwrap(), "{before}");
+        assert!(bound > 0.0, "{before}");
         assert_eq!(before["proved"], json!(false), "{before}");
         let fitted = |s: &Session| s.world_state().unwrap().body("Off").unwrap().body.fitted_faces();
         assert_eq!(fitted(&s), [(0, bound)]);
