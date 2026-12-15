@@ -14,8 +14,10 @@
 //! comes after an Enter, and it gets a Leave when it moves off the window (the master pointer's
 //! Leave, which names the device that caused it), or on Xorg when it goes out of range above it
 //! (XInput 1's ProximityOut; XInput 2 has no proximity events). XWayland gives a pen no proximity
-//! class and sends nothing when it goes out of range, so there a pen only leaves by moving off. A thread waits on the connection and wakes the
-//! app for each event, so a pen taken out of range over an idle window still ends its hover.
+//! class and sends nothing when it goes out of range or moves onto a Wayland window (most windows
+//! on KDE and GNOME), so there a pen only leaves by moving onto another X11 window, or when the
+//! mouse takes the cursor away. A thread waits on the connection and wakes the app for each event,
+//! so a pen taken out of range over an idle window still ends its hover.
 //! X has one cursor for the mouse and the pen: when the mouse takes it off the window, a pen still
 //! in range leaves too, since X sends the pen's events, its ProximityOut included, to whatever
 //! window the cursor is over now.
@@ -351,7 +353,7 @@ impl Reader {
     }
 
     /// XInput 1's event class for a device's ProximityOut; `None` when the device has no
-    /// proximity, as every XWayland pen (its pen then leaves only by moving off the window).
+    /// proximity, as every XWayland pen (its pen then leaves only by moving onto another X11 window).
     fn proximity_out(&self, device: u16) -> Option<u32> {
         use x11rb::protocol::xinput::{ConnectionExt, InputClass};
 
@@ -637,7 +639,7 @@ mod tests {
 
     /// A pen as XWayland reports it: no XInput type, the pressure and tilt axes, and no proximity
     /// class. It is still a pen, and with no ProximityOut it stays over the window until it moves
-    /// off it.
+    /// onto another X11 window.
     #[test]
     fn an_xwayland_pen_leaves_only_by_moving_off() {
         let xwayland = classify(
