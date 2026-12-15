@@ -1334,8 +1334,12 @@ fn the_x_ring_sets_x_angle() {
 #[test]
 fn floating_section_eye_restores_only_the_visible_planes_and_close_dismisses_it() {
     let mut h = box_in_view();
-    corner(&mut h);
+    // A saved section's eye removes the cut. Temporary planes have individual hidden states.
+    h.app.run("inspect.section", json!({"plane":"XY","offset":5})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"YZ","offset":12,"add":true})).unwrap();
+    h.frames(3);
     click(&mut h, "eye:Section 1");
+    assert_eq!(ids(&h.app.session.section_hidden), [1]);
     let cut = only_cut(&h);
     let eye = "viewport_status:Section:inspect.section:icon";
     click(&mut h, eye);
