@@ -3379,6 +3379,8 @@ pub(crate) fn refresh_sketch_links_with(
         let plane = &plane;
         let mut named_face = None;
         let mut on_pieces = None;
+        // An older link saved nothing to tell its lines by, so it can only follow one piece.
+        let mut one_of_pieces = false;
         if !l.auto_face
             && let (Some(name), LinkSource::Face { body, at }) = (&l.face_name, &mut source)
         {
@@ -3414,7 +3416,8 @@ pub(crate) fn refresh_sketch_links_with(
                 });
                 match found {
                     // Never a piece that would leave out a line the link saved.
-                    Some((index, p)) if relative.is_some() || !crate::section_lines::drops_a_line(st, plane, l, name, body, index) => {
+                    Some((index, p)) if relative.is_some() || !crate::section_lines::drops_a_line(st, plane, sk, l, name, body, index) => {
+                        one_of_pieces = l.kind == LinkKind::Intersect && l.section_lines.is_empty() && crate::section_lines::in_pieces(st, name, body);
                         *at = p;
                         named_face = Some((body.clone(), index, p));
                     }
@@ -3634,6 +3637,7 @@ pub(crate) fn refresh_sketch_links_with(
                 // An attached face whose fresh outline cannot be matched to the link's (#9001's checks
                 // find its loops too changed to tell apart) is still the face its anchor finds.
                 let before = (l.auto_face && anchor.is_some()).then(|| sk.clone());
+                let had = sk.link_curves(&l.id).len();
                 let mut updated = read_into(sk, &r, &mut warn, false);
                 // Both readings below make the link from another outline than the one it was
                 // matched to, so its curves may change: they are taken only while nothing outside
@@ -3685,6 +3689,13 @@ pub(crate) fn refresh_sketch_links_with(
                             && let Some(placement) = link.placement.as_mut()
                         {
                             placement.seen = Some(now);
+                        }
+                        let has = sk.link_curves(&l.id).len();
+                        if one_of_pieces && has < had {
+                            warn.push(format!(
+                                "projected {}: its face is in pieces now and only one is followed, with {has} of its {had} curves",
+                                l.source.describe_with(&|id| doc.feature_label(id))
+                            ));
                         }
                         if update.rebuilt && !update.dropped.is_empty() {
                             warn.push(format!(

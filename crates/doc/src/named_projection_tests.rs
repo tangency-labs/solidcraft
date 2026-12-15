@@ -1883,6 +1883,31 @@ fn a_line_of_a_face_that_is_whole_again_is_only_the_one_that_was_alone_and_still
     assert_eq!(merged_line(&numbered, &[line(c2, b, up)]), None);
 }
 
+#[test]
+fn one_piece_is_followed_only_when_every_saved_line_is_proven_on_it() {
+    use crate::section_lines::piece_keeps_every_line;
+    use cad_values::Vec2;
+    use solidcraft_sketch::SectionLine;
+
+    let saved = |curve: &str, x: f64| SectionLine {
+        curve: curve.into(),
+        inner: "low".into(),
+        outer: "high".into(),
+        side: Vec2::new(x, 0.0),
+        beside: vec!["high".into(), "low".into()],
+        alone: true,
+        toward: Vec2::new(0.0, 1.0),
+    };
+    let lines = [saved("l1", -1.0), saved("l2", 1.0)];
+    let line = |outer: &str, x: f64| ([Some("low".to_string()), Some(outer.to_string())], Vec2::new(x, 0.0));
+    let whole = [line("high", -1.0), line("high", 1.0)];
+    assert!(piece_keeps_every_line(&lines, &["l1", "l2"], &whole));
+    // As many lines on each side, but they stop at another face.
+    assert!(!piece_keeps_every_line(&lines, &["l1", "l2"], &[line("groove", -1.0), line("groove", 1.0)]));
+    // A saved curve the link no longer holds.
+    assert!(!piece_keeps_every_line(&lines, &["l1"], &whole));
+}
+
 /// One closed shared edge can cross the same generator twice, bounding an
 /// island B in A. Endpoints distinguish the two crossings of the same edge.
 #[test]
@@ -1903,14 +1928,22 @@ fn joining_a_section_through_one_closed_edge_is_independent_of_piece_order() {
         13 => Some([1, 6]),
         _ => None,
     };
-    let lines = [part(1, 1.0, 2.0, [10, 11]), part(2, 2.0, 3.0, [11, 11]), part(1, 3.0, 4.0, [11, 13])];
+    let drawn = [part(1, 1.0, 2.0, [10, 11]), part(2, 2.0, 3.0, [11, 11]), part(1, 3.0, 4.0, [11, 13])];
     // Face A first is a realistic face-grouped order; B first reaches the same
     // exact chain but currently avoids the spurious two-candidate check.
-    for order in [[1, 0, 2], [0, 1, 2]] {
-        let joined = join_lines(order.into_iter().map(|i| lines[i].clone()).collect(), &[1, 2], pair)
-            .unwrap_or_else(|| panic!("unique endpoint-connected chain refused in order {order:?}"));
-        assert_eq!(joined.len(), 1);
-        assert_eq!(joined[0].ends, [Vec2::new(1.0, 0.0), Vec2::new(4.0, 0.0)]);
-        assert_eq!(joined[0].edges, [vec![10], vec![13]]);
+    // Far from the origin too: the tolerance goes by the lines' size, not by where they lie.
+    for far in [0.0, 1_000_000.0] {
+        let shift = Vec2::new(far, 0.0);
+        let lines = drawn.clone().map(|mut line| {
+            line.ends = line.ends.map(|p| p + shift);
+            line
+        });
+        for order in [[1, 0, 2], [0, 1, 2]] {
+            let joined = join_lines(order.into_iter().map(|i| lines[i].clone()).collect(), &[1, 2], pair)
+                .unwrap_or_else(|| panic!("unique endpoint-connected chain refused in order {order:?} at {far}"));
+            assert_eq!(joined.len(), 1);
+            assert_eq!(joined[0].ends, [Vec2::new(1.0, 0.0) + shift, Vec2::new(4.0, 0.0) + shift]);
+            assert_eq!(joined[0].edges, [vec![10], vec![13]]);
+        }
     }
 }

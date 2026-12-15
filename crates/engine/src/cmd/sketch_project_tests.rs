@@ -8297,12 +8297,42 @@ fn a_section_link_with_an_eraser(eraser: [[f64; 2]; 4]) -> (Session, u64, String
     assert!(!refused(&s, cut));
     assert_eq!(section_line_ends(&s, cut).len(), 2);
     assert_eq!(saved_sketch(&s, cut).links[0].section_lines.len(), 2);
+    (s, cut, split)
+}
+
+#[test]
+fn a_split_that_parts_the_two_section_lines_keeps_both() {
+    let (mut s, cut, split) = a_section_link_before_one_side_is_removed();
+    let before = section_line_ends(&s, cut);
     run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": false}));
     assert_section_source_has_proven_pieces(&s, cut);
-    assert!(!refused(&s, cut), "the initial split must recover both lines");
-    assert_eq!(section_line_ends(&s, cut).len(), 2);
-    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": true}));
-    (s, cut, split)
+    assert!(!refused(&s, cut), "{:?}", s.model.result(cut));
+    assert_eq!(section_line_ends(&s, cut), before);
+}
+
+/// The sketch `cut` as a design from before the lines' neighbours were saved has it.
+fn without_section_lines(s: &Session, cut: u64) -> Session {
+    let mut doc = (*s.doc).clone();
+    for feature in &mut doc.features {
+        if feature.id == cut
+            && let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
+        {
+            sketch.links.iter_mut().for_each(|link| link.section_lines.clear());
+        }
+    }
+    Session::new(doc)
+}
+
+#[test]
+fn an_older_link_that_follows_one_piece_says_that_a_line_is_gone() {
+    let (s, cut, split) = a_section_link_before_one_side_is_removed();
+    let mut s = without_section_lines(&s, cut);
+    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": false}));
+    let result = s.model.result(cut).unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    assert_eq!(section_line_ends(&s, cut).len(), 1);
+    let warning = result.warning.clone().unwrap_or_default();
+    assert!(warning.contains("in pieces") && warning.contains("1 of its 2 curves"), "{warning:?}");
 }
 
 fn assert_section_source_has_proven_pieces(s: &Session, cut: u64) {
