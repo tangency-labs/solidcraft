@@ -1984,19 +1984,58 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
     } else if let Some(parts) = cut_scope(s, &p, operation, sketch, face_body, cmd)? {
         p.to_mut()["participants"] = json!(parts);
     }
-    let kind = FeatureKind::Extrude {
-        sketch: SketchId(sketch),
-        profiles: match face_profile {
-            Some(f) => f,
-            None if thin.is_some() => outline.unwrap_or(ProfileSel::All),
-            None => profiles_or_default(s, &p, sketch, cmd)?,
-        },
-        extent,
-        operation,
-        targets: targets.into_iter().map(BodyName).collect(),
-        thin,
+    let profiles = match face_profile {
+        Some(f) => f,
+        None if thin.is_some() => outline.unwrap_or(ProfileSel::All),
+        None => profiles_or_default(s, &p, sketch, cmd)?,
     };
-    add_feature(s, &p, kind)
+    let kind =
+        FeatureKind::Extrude { sketch: SketchId(sketch), profiles, extent, operation, targets: targets.into_iter().map(BodyName).collect(), thin };
+    let mut reply = add_feature(s, &p, kind)?;
+    append_extrude_advice(s, &p, &mut reply);
+    Ok(reply)
+}
+
+/// A profile choice is advice for this call, separate from any warning on the evaluated
+/// feature. Both creation and redefinition report it alongside that warning.
+pub(super) fn append_extrude_advice(s: &Session, params: &Value, reply: &mut Value) {
+    if params.get("profiles").is_some() {
+        return;
+    }
+    let Some(feature) = reply.get("feature").and_then(Value::as_u64).and_then(|id| s.doc.feature(id)) else { return };
+    if let FeatureKind::Extrude { sketch, profiles: ProfileSel::All, operation: Operation::Join, thin: None, .. } = &feature.kind
+        && s.model.state().sketch(sketch.0).is_some_and(has_projected_rim)
+    {
+        append_reply_warning(
+            reply,
+            "Join filled the area inside the offset. The projected outline is reference geometry. \
+             To join the rim instead, set `profiles` to `[{\"point\":[x,y]}]` with a point between the two loops.",
+        );
+    }
+}
+
+/// A projected outline and its inward offset (#32645). The solved profiles must show just the
+/// rim and its centre. A separate projection, an outward offset or a pad drawn on a face does
+/// not imply a rim.
+fn has_projected_rim(ss: &solidcraft_doc::SolvedSketch) -> bool {
+    let sk = &ss.sketch;
+    if sk.offsets.is_empty() || sk.links.is_empty() || ss.profiles.len() != 2 {
+        return false;
+    }
+    let Some(rim) = ss.profiles.iter().find(|p| !p.hole_curves.is_empty()) else { return false };
+    let Some((outer, holes)) = rim.whole_curve_boundaries() else { return false };
+    let [inner] = holes.as_slice() else { return false };
+    // Whole boundaries list each curve once, sorted by id.
+    let links: std::collections::HashSet<_> = sk.links.iter().filter(|l| l.kind == solidcraft_sketch::LinkKind::Project).map(|l| &l.id).collect();
+    let projected = sk.curves.iter().filter(|c| c.link.as_ref().is_some_and(|id| links.contains(id)));
+    projected.filter(|c| outer.binary_search(&c.id).is_ok()).count() == outer.len()
+        && sk.offsets.iter().any(|offset| {
+            offset.closed
+                && offset.sources.len() == outer.len()
+                && offset.outputs.len() == inner.len()
+                && offset.sources.iter().all(|(id, _)| outer.binary_search(id).is_ok())
+                && offset.outputs.iter().all(|id| inner.binary_search(id).is_ok())
+        })
 }
 
 /// The bodies an extrude To Object from `sketch` runs to ([`solidcraft_doc::to_object_body`]),
