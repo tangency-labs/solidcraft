@@ -399,14 +399,17 @@ impl EdgeEdit {
     }
 }
 
-/// One edge of an edited face: its index in the body's record, how it went into the result, and
-/// the farthest it can have moved (the certified bound of the faces it bounds that were edited;
-/// 0 where it was held).
+/// One edge of an edited face: its index in the body's record, how it went into the result, the
+/// farthest it can have moved (the certified bound of the faces it bounds that were edited; 0
+/// where it was held), and the largest angle between its two faces' normals after the edit, in
+/// degrees, at the stations measured (`None` for an edge of one face), under either
+/// [`Continuity`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgeEdited {
     pub edge: usize,
     pub kind: EdgeEdit,
     pub moved_at_most: f64,
+    pub angle_after_deg: Option<f64>,
 }
 
 /// What an edit did: each edited face in the order the edit asked for them, and each edge of one
@@ -479,6 +482,10 @@ pub enum NetEditRefused {
     /// The kernel failed: why.
     #[error("the edit failed: {0}")]
     Failed(String),
+    /// The work stopped before it gave an answer (cancelled, or out of fuel): not a refusal of the
+    /// faces, so a caller passes it on as the kernel's stopped work rather than as an answer.
+    #[error("the edit was stopped: {0}")]
+    Stopped(String),
 }
 
 impl NetEditRefused {
@@ -498,6 +505,7 @@ impl NetEditRefused {
             NetEditRefused::Argument(_) => "argument",
             NetEditRefused::Unsupported => "unsupported",
             NetEditRefused::Failed(_) => "failed",
+            NetEditRefused::Stopped(_) => "stopped",
         }
     }
 }
@@ -601,6 +609,7 @@ mod tests {
             NetEditRefused::Argument("no face"),
             NetEditRefused::Unsupported,
             NetEditRefused::Failed("why".into()),
+            NetEditRefused::Stopped("cancelled".into()),
         ];
         let mut codes: Vec<&str> = all.iter().map(NetEditRefused::code).collect();
         codes.sort_unstable();

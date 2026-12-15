@@ -149,6 +149,8 @@ fn edit_refused(r: EditRefusal) -> NetEditRefused {
         }
         EditRefusal::TooManySamples { samples, max } => NetEditRefused::TooManySamples { samples, max },
         EditRefusal::Argument(why) => NetEditRefused::Argument(why),
+        // stopped work (cancelled, out of fuel) is passed on as stopped, not as a failure
+        EditRefusal::Failed(e) if crate::body::ops_stopped(&e) => NetEditRefused::Stopped(e.to_string()),
         EditRefusal::Failed(e) => NetEditRefused::Failed(e.to_string()),
     }
 }
@@ -175,6 +177,7 @@ fn edited(r: EditReport) -> NetEdited {
                     EdgeKind::Held => EdgeEdit::Held,
                 },
                 moved_at_most: e.moved_at_most,
+                angle_after_deg: e.angle_after_deg,
             })
             .collect(),
     }
@@ -211,9 +214,14 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
         }
     }
     let ops_limits = limits(l);
-    let made = crate::guard("net edit", || Ok(edit_faces(body.record(), &asked, &ops_limits))).map_err(|e| NetEditRefused::Failed(e.to_string()))?;
+    // under the job's stop token, so a cancelled build stops the edit at the kernel's next check
+    let made = crate::guard("net edit", || Ok(crate::watch::under_stop(|| edit_faces(body.record(), &asked, &ops_limits))))
+        .map_err(|e| NetEditRefused::Failed(e.to_string()))?;
     let (record, report) = made.map_err(edit_refused)?;
-    let failed = |e: crate::KernelError| NetEditRefused::Failed(e.to_string());
+    let failed = |e: crate::KernelError| match e {
+        crate::KernelError::Stopped(words) => NetEditRefused::Stopped(words),
+        e => NetEditRefused::Failed(e.to_string()),
+    };
     let smlib = solidcraft_smlib::Brep::from_record(&record, true).map_err(|e| failed(crate::smlib_error("net edit: SMLib", e)))?;
     let (result, order) = crate::native::body_from_smlib_ordered(&smlib).map_err(failed)?;
     // The topology is the body's own, so the order is the body's: anything else is a failure,
@@ -304,5 +312,20 @@ mod tests {
         };
         assert_eq!(after(super::edit_refused(lost(None))), None);
         assert_eq!(after(super::edit_refused(lost(Some(0)))), Some(0));
+    }
+
+    /// solidcraft#32569's review: a cancelled or out-of-fuel edit is passed on as stopped work,
+    /// with its own code, not as a failure; another failure stays `failed`.
+    #[test]
+    fn a_stopped_edit_is_passed_on_as_stopped() {
+        use solidcore_ops::surface_cvs::EditRefusal;
+        use solidcraft_kernel_api::nets::NetEditRefused;
+        for e in [solidcore_ops::Error::Cancelled, solidcore_ops::Error::OutOfFuel { op: "edit_faces", spent: 10, limit: 5 }] {
+            let words = e.to_string();
+            let r = super::edit_refused(EditRefusal::Failed(e));
+            assert_eq!(r, NetEditRefused::Stopped(words));
+            assert_eq!(r.code(), "stopped");
+        }
+        assert!(matches!(super::edit_refused(EditRefusal::Failed(solidcore_ops::Error::Degenerate)), NetEditRefused::Failed(_)));
     }
 }

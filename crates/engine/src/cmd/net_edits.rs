@@ -46,7 +46,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("surface.rebuild", "Reb
          cannot keep the edge (held_edge), the face is trimmed, rational or no spline (trimmed, rational, \
          not_spline). → the feature's result, plus body, tolerance_mm, faces [{face, face_name, before {degree {u,v}, \
          count {u,v}}, after {…}, bound_mm, area_mm2_before, area_mm2_after}] and edges [{edge, kind: \
-         free|seam|inner|followed|held, moved_at_most_mm}]",
+         free|seam|inner|followed|held, moved_at_most_mm, angle_after_deg (largest normal angle after, null for an edge of one face)}]",
     )];
 
 /// A net's degree and count for the reply.
@@ -180,7 +180,7 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
     let edges = report
         .edges
         .iter()
-        .map(|e| RebuiltEdge { edge: e.edge, kind: e.kind.code().to_owned(), moved_at_most_mm: e.moved_at_most })
+        .map(|e| RebuiltEdge { edge: e.edge, kind: e.kind.code().to_owned(), moved_at_most_mm: e.moved_at_most, angle_after_deg: e.angle_after_deg })
         .collect::<Vec<_>>();
     let json = |v: serde_json::Result<Value>| v.map_err(|e| EngineError::Other(e.to_string()));
     if let Some(o) = out.as_object_mut() {

@@ -251,6 +251,9 @@ pub struct RebuiltEdge {
     pub kind: String,
     /// The farthest the edge can have moved, in mm (0 where it was held).
     pub moved_at_most_mm: f64,
+    /// The largest angle between its two faces' normals after the rebuild, in degrees, at the
+    /// stations measured along it, with either continuity; null for an edge of one face.
+    pub angle_after_deg: Option<f64>,
 }
 
 /// What `surface.rebuild` returns: [`FeatureResult`]'s fields, plus each rebuilt face and each of

@@ -220,6 +220,32 @@ fn a_shared_edge_is_held_by_both_faces_or_refused() {
     assert!(r["edges"].as_array().unwrap().iter().any(|e| e["kind"] == "inner"), "{r}");
 }
 
+/// solidcraft#32569's review: with `continuity: g0` the rebuild still reports each edge's largest
+/// normal angle after it. The stitched lofts are one vertical sheet, tangent across the shared
+/// edge (both faces stand on the one wave). Both rebuilt to 4 x 4 cubic spans: each refit is fitted
+/// to samples whose x and y do not depend on z, on the same knots along the wave, so both faces
+/// stand on one fitted curve again and their normals along the edge agree to rounding: the inner
+/// edge's angle is at most 1e-6 degrees. An edge of one face (the sheet's border) has no angle.
+#[test]
+fn a_g0_rebuild_reports_the_angle_after_at_each_edge() {
+    let mut s = Session::default();
+    two_lofts(&mut s);
+    let low = [20.0, 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * 20.0 / 19.0), 10.0];
+    let high = [20.0, low[1], 30.0];
+    let r = run(
+        &mut s,
+        "surface.rebuild",
+        json!({"faces": [low, high], "degree": {"u": 3, "v": 3}, "spans": {"u": 4, "v": 4}, "tolerance": 5.0, "continuity": "g0"}),
+    );
+    let edges = r["edges"].as_array().unwrap();
+    let inner: Vec<&Value> = edges.iter().filter(|e| e["kind"] == "inner").collect();
+    assert_eq!(inner.len(), 1, "{r}");
+    let angle = inner[0]["angle_after_deg"].as_f64().unwrap_or_else(|| panic!("an inner edge's angle: {r}"));
+    eprintln!("g0: the inner edge's normals {angle:e} degrees apart after");
+    assert!((0.0..=1e-6).contains(&angle), "{r}");
+    assert!(edges.iter().filter(|e| e["kind"] == "free").all(|e| e["angle_after_deg"].is_null()), "{r}");
+}
+
 /// T6: a fit spline turned a quarter turn about Y is a rational surface, whose refit has no
 /// certified bound: refused (rational).
 #[test]

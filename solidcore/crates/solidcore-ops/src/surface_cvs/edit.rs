@@ -65,7 +65,9 @@ use solidcore::topology::edgeuse::p3::trim_deviation_bound;
 use solidcore::SolidError;
 use solidcore_record::brep::{Brep, Curve2, Loop, MAX_SPLINE_DEGREE};
 
-use super::{face_spline, sided_loop, splice, Edit, NetRefusal, REBUILD_MAX_SAMPLES};
+use super::{
+    face_spline, sided_loop, solid_verdict, splice_judged, Edit, NetRefusal, REBUILD_MAX_SAMPLES,
+};
 use crate::body::Body;
 use crate::continuity::{closed_seam_report, ContinuityTolerances, SeamReport};
 use crate::error::status;
@@ -78,6 +80,17 @@ use crate::Error;
 /// [`REBUILD_MAX_SAMPLES`]); the same budgets bound the Bézier patch points its certified bounds
 /// cut each surface into ([`certificate_points`]).
 pub const EDIT_MAX_SAMPLES: usize = 1 << 22;
+
+/// Tolerances that judge nothing (every order's test refused at 0): under no `keep`, an edge's
+/// continuity is measured only for the angles reported, which the stations give whatever the
+/// tolerances are.
+const ANGLE_ONLY: ContinuityTolerances = ContinuityTolerances {
+    gap_mm: 0.0,
+    angle_rad: 0.0,
+    curvature_per_mm: 0.0,
+    curvature_change_per_mm2: 0.0,
+    curvature_change_rate_per_mm3: 0.0,
+};
 
 /// The stations along each edge the continuity guard measures.
 const GUARD_STATIONS: usize = 33;
@@ -164,6 +177,11 @@ pub struct EdgeEdited {
     pub kind: EdgeKind,
     /// The most it moved: the largest bound of its picked faces; 0 for a held edge.
     pub moved_at_most: f64,
+    /// The largest angle between its two faces' normals after the edit, degrees, at the stations
+    /// the continuity guard measures: for an edge between two faces and a closed face's own seam,
+    /// with or without [`EditLimits::keep`]; `None` for an edge of one face, or one no station
+    /// measured.
+    pub angle_after_deg: Option<f64>,
 }
 
 /// What [`edit_faces`] did: each face's nets and bound, in the order asked, and each edge of the
@@ -523,7 +541,9 @@ pub fn edit_faces(
         }
         p.bound = bound;
     }
-    // the continuity before
+    // the input as the kernel takes it, built once: its solid verdict and its continuity before
+    let (before_body, before_order) = Body::from_record(body, true)?;
+    let was_solid = solid_verdict(&before_body)?;
     let two_faced: Vec<usize> = kinds
         .keys()
         .copied()
@@ -531,7 +551,7 @@ pub fn edit_faces(
         .collect();
     let before = match limits.keep {
         Some(t) => Some((
-            edge_orders(body, &two_faced, t)?,
+            edge_orders(&before_body, &before_order, &two_faced, t)?,
             seam_orders(&picked, &seams, t, |p| &p.original)?,
         )),
         None => None,
@@ -548,17 +568,26 @@ pub fn edit_faces(
             dims: (p.fit.n().saturating_add(1), p.fit.m().saturating_add(1)),
         });
     }
-    let out = splice(body, &list, true)?;
+    // the result, built once as the kernel takes it, for every check of it that follows
+    let (out, after_body, after_order) = splice_judged(body, &list, true, was_solid)?;
     // each followed edge proved on its neighbour's surface, as the splice made its pcurve there
     let followed: Vec<(usize, usize)> = outer.iter().map(|&(e, _, _, n)| (e, n)).collect();
-    if let Some(&(edge, neighbour)) = unproved(&out, &followed)?.first() {
+    if let Some(&(edge, neighbour)) =
+        unproved(&after_body, &after_order, out.tolerance, &followed)?.first()
+    {
         return Err(EditRefusal::HeldEdge { edge, neighbour });
     }
-    // the continuity after
-    if let (Some(t), Some((edges_before, seams_before))) = (limits.keep, before) {
-        let edges_after = edge_orders(&out, &two_faced, t)?;
-        let seams_after = seam_orders(&picked, &seams, t, |p| &p.fit)?;
-        for (was, now) in [(edges_before, edges_after), (seams_before, seams_after)] {
+    // the continuity after, measured with or without `keep` for the angles reported
+    let t = limits.keep.unwrap_or(ANGLE_ONLY);
+    let edges_after = edge_orders(&after_body, &after_order, &two_faced, t)?;
+    let seams_after = seam_orders(&picked, &seams, t, |p| &p.fit)?;
+    let angles: BTreeMap<usize, f64> = edges_after
+        .iter()
+        .chain(&seams_after)
+        .map(|(&e, &(_, angle))| (e, angle))
+        .collect();
+    if let Some((edges_before, seams_before)) = before {
+        for (was, now) in [(edges_before, &edges_after), (seams_before, &seams_after)] {
             for (&e, &(order, angle)) in &was {
                 let Some(order) = order else {
                     continue;
@@ -610,6 +639,7 @@ pub fn edit_faces(
             edge,
             kind,
             moved_at_most,
+            angle_after_deg: angles.get(&edge).copied(),
         });
     }
     Ok((out, report))
@@ -1107,20 +1137,20 @@ fn held_kept(
 /// prove in `out`: the edge's use on that face has no pcurve whose image on the face's surface is
 /// within the body's tolerance of the edge at every parameter ([`trim_deviation_bound`], at that
 /// tolerance), in the order given.
-fn unproved(out: &Brep, followed: &[(usize, usize)]) -> Result<Vec<(usize, usize)>, EditRefusal> {
+fn unproved(
+    kb: &Body,
+    order: &crate::Order,
+    tol: f64,
+    followed: &[(usize, usize)],
+) -> Result<Vec<(usize, usize)>, EditRefusal> {
     if followed.is_empty() {
         return Ok(Vec::new());
     }
-    let tol = out.tolerance;
-    let (kb, order) = Body::from_record(out, true)?;
     let mut ids = Vec::new();
     for &(e, n) in followed {
-        ids.push((
-            crate::order::edge(&order, e)?,
-            crate::order::face(&order, n)?,
-        ));
+        ids.push((crate::order::edge(order, e)?, crate::order::face(order, n)?));
     }
-    let failed = read_body(CALL, &kb, |k, b| {
+    let failed = read_body(CALL, kb, |k, b| {
         use solidcore::topology::edgeuse::p1 as eu1;
         let mut failed: Vec<usize> = Vec::new();
         for (x, &(e, f)) in ids.iter().enumerate() {
@@ -1251,9 +1281,11 @@ fn measured(s: &SeamReport) -> (Option<usize>, f64) {
     (s.order_at_stations.map(|o| o.min(GUARD_ORDER)), angle)
 }
 
-/// The continuity of each edge of `edges` (each between two faces) of `body`, by record index.
+/// The continuity of each edge of `edges` (each between two faces) of `kb`, a record's body in
+/// `order`, by record index.
 fn edge_orders(
-    body: &Brep,
+    kb: &Body,
+    order: &crate::Order,
     edges: &[usize],
     tolerances: ContinuityTolerances,
 ) -> Result<BTreeMap<usize, (Option<usize>, f64)>, EditRefusal> {
@@ -1261,8 +1293,7 @@ fn edge_orders(
     if edges.is_empty() {
         return Ok(out);
     }
-    let (kb, order) = Body::from_record(body, true)?;
-    let report = kb.continuity_report(&order, edges, GUARD_STATIONS, tolerances)?;
+    let report = kb.continuity_report(order, edges, GUARD_STATIONS, tolerances)?;
     for s in &report.seams {
         out.insert(s.edge, measured(s));
     }

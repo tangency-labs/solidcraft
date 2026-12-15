@@ -713,6 +713,41 @@ fn a_lone_panel_rebuilt_into_its_own_space_is_itself() {
     Body::from_record(&after, false).unwrap();
 }
 
+/// solidcraft#32569's review: a cancelled rebuild is a cancel, not a refusal of the faces. The
+/// lone panel rebuilt under a cancelled token stops with `Cancelled`, passed on as the edit's
+/// failure (which the application reads as stopped work), and the same rebuild with no token is
+/// made; its free edges measure no angle (an edge of one face).
+#[test]
+fn a_cancelled_rebuild_is_a_cancel() {
+    use solidcore_ops::cancel::{within, CancelToken};
+    let a = record(
+        &loft(
+            &[
+                vec![cubic(0.0, [0.0; 4])],
+                vec![cubic(0.5, [0.2, 0.0, 0.0, 0.2])],
+                vec![seam_curve()],
+            ],
+            2,
+            false,
+        )
+        .unwrap(),
+    );
+    let asked = rebuild_as(&a, 0, own);
+    let limits = EditLimits {
+        tolerance: 1e-9,
+        keep: None,
+    };
+    let token = CancelToken::new();
+    token.cancel();
+    let stopped = within(&token, || edit_faces(&a, &[asked], &limits));
+    assert_eq!(
+        stopped.map(|_| ()),
+        Err(EditRefusal::Failed(Error::Cancelled))
+    );
+    let (_, report) = edit_faces(&a, &[asked], &limits).unwrap();
+    assert!(report.edges.iter().all(|e| e.angle_after_deg.is_none()));
+}
+
 /// A panel's bilinear refit is no closer than its bend: refused with the certified bound it
 /// reached; a looser tolerance takes the same refit, its corners where they were.
 #[test]

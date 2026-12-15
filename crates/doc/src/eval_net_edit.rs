@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::{NetContinuity, NetCounts};
-use kernel::nets::{Continuity, EditLimits, FaceEdit, NetEdit};
+use kernel::nets::{Continuity, EditLimits, FaceEdit, NetEdit, NetEditRefused};
 
 /// The largest tolerance a rebuild takes, in mm: a refit that may move a face farther is not a
 /// rebuild of it.
@@ -53,6 +53,16 @@ pub(crate) fn rebuild_edits(faces: &[usize], degree: NetCounts, spans: NetCounts
         .collect()
 }
 
+/// The kernel's refusal of a rebuild as the design's error: work that was stopped (cancelled, out
+/// of fuel) is the kernel's stopped work, [`DocError::Kernel`], passed on as other features pass
+/// it on, never as an answer; a refusal is [`DocError::Invalid`], with its code.
+pub(crate) fn refused(why: NetEditRefused) -> DocError {
+    match why {
+        NetEditRefused::Stopped(words) => DocError::Kernel(kernel::KernelError::Stopped(format!("Rebuild Surface: {words}"))),
+        why => DocError::Invalid(format!("Rebuild Surface: {why} ({})", why.code())),
+    }
+}
+
 /// `SurfaceRebuild`: the faces of `body` at the feature's picks rebuilt in place.
 pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     let FeatureKind::SurfaceRebuild { body, faces, degree, spans, tolerance, continuity } = &f.kind else {
@@ -83,8 +93,7 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
     }
     let edits = rebuild_edits(&picked, *degree, *spans);
     let limits = EditLimits { tolerance: tol, continuity: kernel_continuity(*continuity) };
-    let (rebuilt, report) =
-        kernel::nets::edit_nets(&mb.body, &edits, &limits).map_err(|why| DocError::Invalid(format!("Rebuild Surface: {why} ({})", why.code())))?;
+    let (rebuilt, report) = kernel::nets::edit_nets(&mb.body, &edits, &limits).map_err(refused)?;
     let points = |n: [usize; 2]| n[0].saturating_mul(n[1]);
     let larger = report.faces.iter().filter(|e| points(e.after.count) > points(e.before.count)).count();
     if larger > 0 {
@@ -107,7 +116,21 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
 
 #[cfg(test)]
 mod tests {
-    use crate::FeatureKind;
+    use crate::{DocError, FeatureKind};
+    use solidcraft_kernel::KernelError;
+    use solidcraft_kernel::nets::NetEditRefused;
+
+    /// solidcraft#32569's review: a stopped rebuild is passed on as the kernel's stopped work, as
+    /// midsurface passes it on; a refusal stays the design's invalid input, with its code.
+    #[test]
+    fn a_stopped_rebuild_is_the_kernel_s_stop() {
+        assert_eq!(
+            super::refused(NetEditRefused::Stopped("cancelled".into())),
+            DocError::Kernel(KernelError::Stopped("Rebuild Surface: cancelled".into()))
+        );
+        let refusal = super::refused(NetEditRefused::Argument("no face"));
+        assert!(matches!(&refusal, DocError::Invalid(w) if w.contains("(argument)")), "{refusal:?}");
+    }
 
     /// solidcraft#32569's review: a rebuild's picks are named, and moved back on replay, on its
     /// own body only, so a face of another body touching the pick never takes its name.
