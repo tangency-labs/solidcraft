@@ -9,7 +9,9 @@ use solidcraft_geom::prelude::*;
 
 use crate::construct::switch;
 use crate::model::{ConstraintKind, CurveKind, Sketch};
-use crate::solver::{DrivingValues, edit_work_override, follow_override, followed_points, lm_work, soft_sides_of, solve, solve_after_value_edit};
+use crate::solver::{
+    DrivingValues, edit_work_override, follow_override, followed_points, lm_work, reach_probe, soft_sides_of, solve, solve_after_value_edit,
+};
 
 struct Lcg(u64);
 impl Lcg {
@@ -1060,5 +1062,40 @@ fn a_line_that_passes_zero_in_a_tiny_step_turns_and_its_point_stays() {
             assert!(rep.keeps_orientation() && at.dist(before) < 1e-5, "P from {from} to {to}: R at {at:?}, stays at {before:?}; {rep:?}");
             assert!(rep.turned.contains(&name), "P from {from} to {to}: {:?}", rep.turned);
         }
+    }
+}
+
+/// Rule 8: the reach test's middle must keep the sides the walk records, as the two ends do.
+/// A small edit that turns nothing reaches its values by the straight way with its own signs, and
+/// not with any one of them turned over (the middle shows the turned side as lost).
+#[test]
+fn the_middle_of_a_reach_keeps_the_recorded_sides() {
+    let (mut sk, _, k) = tangent_through_zero(10.0);
+    assert!(solve(&mut sk).ok());
+    let before = sk.clone();
+    let old = sk.driving_values();
+    sk.constraints[k].kind.set_value(10.5);
+    let rep = solve_after_value_edit(&mut sk, &old);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(reach_probe(&before, &sk, false), Some(true), "its own signs are kept in the middle");
+    assert_eq!(reach_probe(&before, &sk, true), Some(false), "a side turned over is not kept in the middle");
+}
+
+/// A line that is exactly nothing at a step of the walk is taken beside it: P goes from 16 to -16
+/// and the line is of no length at the halfway step, then turns and R stays.
+#[test]
+fn a_line_of_no_length_at_a_step_of_the_walk_is_taken_beside_it() {
+    for sign in [1.0, -1.0] {
+        let (from, to) = (sign * 16.0, -sign * 16.0);
+        let mut sk = Sketch::new();
+        let (l, r, k) = add_near_miss(&mut sk, Vec2::new(0.0, 0.0), from, 0.0);
+        assert!(solve(&mut sk).ok());
+        let (before, name) = (sk.points[r].pos, format!("{} turned round; check the sketch", sk.curves[l].id));
+        let old = sk.driving_values();
+        sk.constraints[k].kind.set_value(100.0 + to);
+        let rep = solve_after_value_edit(&mut sk, &old);
+        let at = sk.points[r].pos;
+        assert!(rep.keeps_orientation() && at.dist(before) < 1e-5, "P from {from} to {to}: R at {at:?}, stays at {before:?}; {rep:?}");
+        assert!(rep.turned.contains(&name), "P from {from} to {to}: {:?}", rep.turned);
     }
 }

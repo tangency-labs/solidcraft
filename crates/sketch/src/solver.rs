@@ -4930,6 +4930,8 @@ fn continue_values(
     let mut trial = x.to_vec();
     let stops = budget.numeric_stops();
     while t < steps && spent < limit && proof < proof_cap() && !(stops && budget.numeric_exhausted()) {
+        // The signs this step would carry on with: kept only if the step is.
+        let mut carry: Option<Vec<Option<f64>>> = None;
         let next = (t + h).min(steps);
         if let Some(kinds) = arena.get(next) {
             edit.point_at(&mut blocks, kinds);
@@ -4973,7 +4975,7 @@ fn continue_values(
         let mut through = vec![false; edit.orients.len()];
         if lines && ok {
             // A step on which no line turned must have reached its middle: see `reach_ok`.
-            ok = reach_ok(sk, lay, sub, vars, col, edit, (x, t as f64 / steps as f64), (&trial, next as f64 / steps as f64), &mut proof);
+            ok = reach_ok(sk, lay, sub, vars, col, edit, (x, t as f64 / steps as f64), (&trial, next as f64 / steps as f64), &signs, &mut proof);
         }
         if follow
             && !ok
@@ -4998,7 +5000,7 @@ fn continue_values(
                 *t = *c > 0;
             }
             if ok {
-                signs = after;
+                carry = Some(after);
             }
         }
         // A finished line of no length is no line; a step on the way is taken beside it.
@@ -5017,6 +5019,9 @@ fn continue_values(
                 *p |= *t;
             }
             over = false;
+            if let Some(after) = carry.take() {
+                signs = after;
+            }
             dirs = seen.iter().zip(&dirs).map(|(n, d)| n.or(*d)).collect();
             last = Some((x.to_vec(), t));
             x.copy_from_slice(&trial);
@@ -5057,6 +5062,7 @@ fn reach_ok(
     edit: &ValueEdit,
     from: (&[f64], f64),
     to: (&[f64], f64),
+    signs: &[Option<f64>],
     runs: &mut usize,
 ) -> bool {
     let lines = edit.lines();
@@ -5073,7 +5079,9 @@ fn reach_ok(
     }
     let (its, residual) = lm_capped(sk, lay, &blocks, vars, &mut mid, col, MAX_ITERS.min(left));
     *runs += its.max(1);
-    if residual >= ACCEPT {
+    // The middle keeps every side the walk records, as the two ends do: a line that kept its way
+    // at both ends but went round the other way between them is not reached by the straight way.
+    if residual >= ACCEPT || !edit.keeps_signs(signs, &State { sk, lay, x: &mid }) {
         return false;
     }
     let vector = |x: &[f64], l: usize| {
@@ -5116,6 +5124,27 @@ pub(crate) fn soft_sides_of(sk: &Sketch) -> usize {
     let sub: Vec<(Block, Vec<usize>)> =
         sk.constraints.iter().enumerate().filter(|(_, c)| !c.driven).map(|(i, c)| (Block::User(i, &c.kind), Vec::new())).collect();
     soft_sides(&state, &sub).len()
+}
+
+/// Whether the reach test passes for the edit from `before` (solved for the old values) to
+/// `after` (the same sketch with new values, solved), with the signs the edit records (`flip`:
+/// each turned over), for tests of what the middle must keep.
+#[cfg(test)]
+pub(crate) fn reach_probe(before: &Sketch, after: &Sketch, flip: bool) -> Option<bool> {
+    let lay = layout(after, &Hold::default());
+    let (x0, x1) = (initial_x(before, &lay), initial_x(after, &lay));
+    let (sub, _) = build_blocks(after, &lay, &points_on_curves(after));
+    let was = before.driving_values();
+    let old: Vec<Option<f64>> = after.constraints.iter().map(|c| was.get(&c.id).copied()).collect();
+    let edit = ValueEdit::of(&State { sk: after, lay: &lay, x: &x0 }, &sub, &old)?;
+    let signs: Vec<Option<f64>> = edit.signs().into_iter().map(|s| if flip { s.map(|s| -s) } else { s }).collect();
+    let mut vars: Vec<usize> = sub.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+    vars.sort_unstable();
+    vars.dedup();
+    let mut col = vec![usize::MAX; lay.n];
+    columns(&mut col, &vars, &vars);
+    let mut runs = 0;
+    Some(reach_ok(after, &lay, &sub, &vars, &col, &edit, (&x0, 0.0), (&x1, 1.0), &signs, &mut runs))
 }
 
 /// The points the walk would follow in `sk` as it stands (those `covered_points` finds, with the
@@ -6236,7 +6265,9 @@ fn solve_inner(
         let reached = !plainly
             || edit.as_ref().is_none_or(|edit| {
                 let mut runs = 0;
-                !edit.has_lines() || !edit.continuable() || reach_ok(sk, &lay, &sub, vars, &col, edit, (&x0, 0.0), (&x, 1.0), &mut runs)
+                !edit.has_lines()
+                    || !edit.continuable()
+                    || reach_ok(sk, &lay, &sub, vars, &col, edit, (&x0, 0.0), (&x, 1.0), &edit.signs(), &mut runs)
             });
         let asked = edit.is_some() && (!plainly || !reached);
         let mut walked: Option<bool> = None;
