@@ -1624,7 +1624,7 @@ Other `ui.prefs` parameters:
 
 - `open` opens Preferences at General; Look: Appearance, Layout, Graphics; Work: Design, Sketch, Tools; Input: Navigation, 3D mouse, Shortcuts; or Extend: Assistant, Plugins, Privacy. Names are case-insensitive. Legacy aliases remain accepted: Interface → Appearance, Interface/navigation bar → Layout, Keyboard Shortcuts → Shortcuts, AI → Assistant, and Selection, Sketch & selection or Sketch and selection → Sketch. Replies use the canonical page name. The corresponding legacy `prefs:page:<name>` scenario handles also remain aliases of the canonical page rows.
 - `button`: `ok`, `cancel`, `apply`, `defaults`
-- Removed preferences a request may still send are accepted and ignored, and the rest of the request applies; the reply lists them in `ignored`. Removed this way: `cosmetic_threads` (cosmetic thread markings are always shown, 2026-12-14). Other names this version doesn't have are refused.
+- Removed preferences a request may still send are accepted and ignored, and the rest of the request applies; the reply lists them in `ignored`. Removed this way: `cosmetic_threads` (cosmetic thread markings are always shown, 2026-12-14), `forms_compact_editor` (Form mode has one layout, the shared environment card, 2026-12-15). Other names this version doesn't have are refused.
 - `stand_up: true` stands up a just-opened Y-up file, `stand_up: false` leaves it as it is ("Leave it": the offer, dialog or note, closes and `offer_stand_up` stays on)
 - the dialog's buttons are the handles `stand_up:stand`, `stand_up:leave` and `stand_up:never`
 
