@@ -31,6 +31,7 @@ pub(crate) mod placement;
 pub(crate) mod print;
 mod revision_table;
 pub(crate) mod revision_tag;
+pub(crate) mod section;
 pub(crate) mod table_window;
 mod templates;
 mod view_bodies;
@@ -54,6 +55,7 @@ pub struct State {
     /// when the session or any of those changes.
     browser_bodies: std::collections::HashMap<u64, (u64, view_bodies::ReadFrom, Option<std::sync::Arc<[view_bodies::Listed]>>)>,
     detail: Option<detail::Draft>,
+    section: Option<section::Draft>,
     detail_edit: Option<detail::DetailEdit>,
     breaks: Option<breaks::Draft>,
     export: Option<export::ExportForm>,
@@ -139,6 +141,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.gdt = None;
         app.drawing_workspace.view_edit = None;
         app.drawing_workspace.detail = None;
+        app.drawing_workspace.section = None;
         app.drawing_workspace.breaks = None;
         app.drawing_workspace.dimension = None;
         app.drawing_workspace.edge_hover = None;
@@ -382,6 +385,10 @@ pub(crate) fn placing_detail(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Detail(None))
 }
 
+pub(crate) fn placing_section(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::Section)
+}
+
 pub(crate) fn placing_note(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Note(None))
 }
@@ -550,6 +557,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.revision_tag = None;
     app.drawing_workspace.view_edit = None;
     app.drawing_workspace.detail = None;
+    app.drawing_workspace.section = None;
     app.drawing_workspace.detail_edit = None;
     app.drawing_workspace.breaks = None;
     app.drawing_workspace.export = None;
@@ -728,6 +736,17 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
     if sheet_dxf {
         app.drawing_workspace.export.get_or_insert_default().format = export::DXF_FORMAT;
     }
+    true
+}
+
+/// Section View on view `parent`'s right-click menu: the tool, as the ribbon's button opens it, with
+/// that view picked, so the first click starts its line.
+pub(crate) fn start_section(app: &mut SolveApp, parent: u64) -> bool {
+    let sheet = app.session.drawing("drawing.inspect").ok().and_then(|d| d.view(parent)).map(|view| view.sheet);
+    if sheet.is_none() || !start(app, "drawing.view.section.planned") || !placing_section(app) {
+        return false;
+    }
+    app.drawing_workspace.section = Some(section::Draft { sheet, parent: Some(parent), ..section::Draft::default() });
     true
 }
 
@@ -1817,6 +1836,10 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         if breaks::panel(app, ui) {
             close_panel(app);
         }
+    } else if app.drawing_workspace.options == Some(Tool::Section) {
+        if section::panel(app, ui) {
+            close_panel(app);
+        }
     } else if app.drawing_workspace.options == Some(Tool::Export) {
         if export::panel(app, ui) {
             close_panel(app);
@@ -2277,7 +2300,11 @@ mod tests {
         h.frames(3);
         let menu = crate::context_menu::describe(&h.app);
         let rows: Vec<&str> = menu["items"].as_array().unwrap().iter().filter_map(|item| item["label"].as_str()).collect();
-        assert_eq!(&rows[..6], ["Edit View", "Rename", "Projected View", "Move View to Sheet", "Copy View to Sheet", "Delete"], "{rows:?}");
+        assert_eq!(
+            &rows[..7],
+            ["Edit View", "Rename", "Projected View", "Section View", "Move View to Sheet", "Copy View to Sheet", "Delete"],
+            "{rows:?}"
+        );
         crate::context_menu::close(&mut h.app);
         h.frames(2);
 
@@ -2821,6 +2848,7 @@ mod tests {
         h.frames(6);
         for (tab, id, tool) in [
             ("DRAWING LAYOUT", "drawing.view.base.planned", Tool::Base),
+            ("DRAWING LAYOUT", "drawing.view.section.planned", Tool::Section),
             ("DRAWING ANNOTATE", "drawing.dimension", Tool::Dimension(None)),
             ("DRAWING ANNOTATE", "drawing.centre_mark", Tool::CentreMark),
             ("DRAWING ANNOTATE", "drawing.centre_line", Tool::CentreLine),
@@ -2842,8 +2870,8 @@ mod tests {
             let spec = solidcraft_engine::find_command(id).unwrap();
             assert!(!crate::toolbar::coming_soon(&h.app, spec), "{id} is drawn as a working tool, not faded");
         }
-        let section = solidcraft_engine::find_command("drawing.view.section.planned").unwrap();
-        assert!(crate::toolbar::coming_soon(&h.app, section), "Section View opens nothing yet: faded, coming soon");
+        let auxiliary = solidcraft_engine::find_command("drawing.view.auxiliary.planned").unwrap();
+        assert!(crate::toolbar::coming_soon(&h.app, auxiliary), "Auxiliary View opens nothing yet: faded, coming soon");
         assert_eq!(h.app.tr_by_id("ui.drawing_ribbon.planned"), "Coming soon");
     }
 
@@ -3710,7 +3738,7 @@ mod tests {
             assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc));
             assert_eq!(h.app.cam, cam);
         }
-        assert!(!can_open_options("drawing.view.section.planned"));
+        assert!(!can_open_options("drawing.view.auxiliary.planned"));
     }
 
     /// Update Drawing, Check Drawing and Revision Table run their commands on the open drawing

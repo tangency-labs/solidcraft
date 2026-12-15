@@ -5315,3 +5315,32 @@ fn issue_31749_revolve_tiny_hole_far_from_origin() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn planar_faces_single_loop_off_origin_sliver_with_sub_tolerance_gap() {
+    let thin = |z: f64, gap: f64| {
+        vec![
+            line([0.0, 0.0, z], [7.0, 0.0, z]),
+            line([7.0, 0.0, z], [7.0, 1e-4, z]),
+            line([7.0, 1e-4, z], [0.0, gap, z]),
+        ]
+    };
+    let wide = |z: f64, gap: f64| {
+        vec![
+            line([0.0, 0.0, z], [7.0, 0.0, z]),
+            line([7.0, 0.0, z], [3.0, 4.0, z]),
+            line([3.0, 4.0, z], [0.0, gap, z]),
+        ]
+    };
+    for (label, curves) in [
+        ("thin z=0 gap=5e-6", thin(0.0, 5e-6)),
+        ("thin z=21 gap=0", thin(21.0, 0.0)),
+        ("wide z=21 gap=5e-6", wide(21.0, 5e-6)),
+        ("thin z=21 gap=5e-6", thin(21.0, 5e-6)),
+        ("thin z=1e4 gap=5e-6", thin(1e4, 5e-6)),
+    ] {
+        let body = planar_faces(&curves).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "{label}: invalid:\n{}", chk.text);
+    }
+}
