@@ -6767,7 +6767,7 @@ impl EvalKey {
         });
         // An import's key of what it reads holds whatever bodies come before it already
         // ([`ImportChange`]): it has no relative form of its own.
-        let relative = reads.as_ref().filter(|(_, read)| !read.import).map(|(_, read)| {
+        let relative = reads.as_ref().filter(|(_, read)| !read.import && !matches!(&f.kind, FeatureKind::Pattern { pattern: crate::PatternKind::Rectangular { distance1, distance2, .. }, .. } if *distance1 == crate::PatternDistance::CountTotal || *distance2 == crate::PatternDistance::CountTotal)).map(|(_, read)| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             "relative".hash(&mut h);
             own_inputs(doc, vals, f, local, shared, steps, &mut h);
@@ -24657,17 +24657,7 @@ pub fn pattern_matrices(doc: &Document, st: &ModelState, p: &crate::PatternKind)
         && (*distance1 == crate::PatternDistance::CountTotal || *distance2 == crate::PatternDistance::CountTotal)
     {
         let direct = doc.features.iter().find(|f| matches!(&f.kind, FeatureKind::Pattern { pattern, .. } if std::ptr::eq(pattern, p)));
-        let f = match direct {
-            Some(f) => f,
-            None => {
-                let mut matches = doc.features.iter().filter(|f| matches!(&f.kind, FeatureKind::Pattern { pattern, .. } if pattern == p));
-                let f = matches.next().ok_or_else(|| DocError::Invalid("total length requires a seed body".into()))?;
-                if matches.next().is_some() {
-                    return Err(DocError::Invalid("total length requires an unambiguous seed feature".into()));
-                }
-                f
-            }
-        };
+        let f = direct.ok_or_else(|| DocError::Invalid("total length requires the saved pattern feature and its seeds".into()))?;
         return own_copies(doc, &vals, st, f);
     }
     pattern_transforms(doc, &vals, st, 0, p, None)
@@ -25276,7 +25266,11 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
             }
             ComponentPatternPlan::Chained { features } => chained_pattern_seed_origin(doc, feature_component, features),
         };
-        let mats = pattern_transforms(doc, &vals, st, feature_component, &pattern, seed)?;
+        let mats = match pattern_transforms(doc, &vals, st, feature_component, &pattern, seed) {
+            Ok(mats) => mats,
+            // An invalid pattern must not prevent unrelated component patterns updating.
+            Err(_) => continue,
+        };
         let previous = match &doc.feature(feature_id).map(|f| &f.kind) {
             Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.clone(),
             _ => Vec::new(),
@@ -25538,15 +25532,9 @@ fn source_pattern_transforms(
     p: &crate::PatternKind,
     sources: PatternSources<'_>,
 ) -> Result<Vec<Mat>> {
-<<<<<<< HEAD
     let resolved = pattern_total_extent(doc, vals, st, component, &sources, p)?;
     let p = &resolved;
-    let PatternSources { features, bodies, placements, seed } = sources;
-||||||| 6d385ce74c
-    let PatternSources { features, bodies, placements, seed } = sources;
-=======
     let PatternSources { features, bodies, placements, seed, copier } = sources;
->>>>>>> origin/main
     let count = |e: &str| pattern_count(vals, e);
     let mut out = Vec::new();
     match p {
@@ -27215,7 +27203,7 @@ fn pattern_total_extent(
     if *distance1 != D::CountTotal && *distance2 != D::CountTotal {
         return Ok(resolved);
     }
-    let PatternSources { bodies, placements, features, seed } = sources;
+    let PatternSources { bodies, placements, features, seed, .. } = sources;
     if seed.is_some() {
         return Err(DocError::Invalid("total length requires body or feature seeds".into()));
     }
@@ -27224,25 +27212,35 @@ fn pattern_total_extent(
     if !bodies.is_empty() {
         for (i, name) in bodies.iter().enumerate() {
             let path = placements.get(i).map(Vec::as_slice);
-            let mb = body_index_for_placement(doc, st, name, path)
-                .and_then(|i| st.bodies.get(i))
-                .ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+            let Some(mb) = body_index_for_placement(doc, st, name, path).and_then(|i| st.bodies.get(i)) else {
+                // The normal body-pattern evaluator reports the missing seed as a warning.
+                continue;
+            };
             let frame = match mirrored_placement(doc, component, mb, path)? {
                 Some((_, _, source)) => source,
                 None => crate::mat_mul(&inverse, &body_world(doc, mb)),
             };
-            seeds.push((&mb.body, frame));
+            seeds.push((mb.body.clone(), frame));
         }
     } else {
-        let sources = replayed_sources(doc, features);
-        for mb in &st.bodies {
-            if sources.iter().any(|src| src.id == mb.feature) {
-                seeds.push((&mb.body, crate::mat_mul(&inverse, &body_world(doc, mb))));
+        for src in replayed_sources(doc, features) {
+            let _frames = ToolFrames::install(doc, src, st);
+            let tools = feature_tools_with_constructor(
+                doc, vals, src, st, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, false,
+            ).map_err(|e| DocError::Invalid(format!(
+                "total length cannot measure the replayed geometry of feature `{}`: {e}; use Quantity and Pitch", src.name
+            )))?;
+            if tools.is_empty() {
+                return Err(DocError::Invalid(format!("total length has no replayed geometry for feature `{}`; use Quantity and Pitch", src.name)));
             }
+            let frame = tools_component(doc, src).map_or(crate::IDENTITY, |c| component_in(doc, component, c).unwrap_or(crate::IDENTITY));
+            seeds.extend(tools.into_iter().map(|tool| (tool.body, frame)));
         }
     }
-    if seeds.is_empty() {
-        return Err(DocError::Invalid("total length requires a seed body".into()));
+    if *distance2 == D::CountTotal && (dir2.is_none() || count2.is_none() || extent2.is_none()) {
+        *distance2 = D::CountSpacing;
+        *count2 = None;
+        *spacing2 = None;
     }
     // Resolving Direction 1 must not complete an otherwise incomplete Direction 2.
     let mut unused_spacing: crate::Expr = "0 mm".into();
@@ -27251,6 +27249,10 @@ fn pattern_total_extent(
         [(distance1, extent1, Some(count1.as_str()), Some(*dir1), spacing1), (distance2, extent2, count2.as_deref(), *dir2, second_spacing)]
     {
         if *distance != D::CountTotal {
+            continue;
+        }
+        if dir.is_none() || count.is_none() || extent.is_none() {
+            *distance = D::CountSpacing;
             continue;
         }
         let dir = dir.ok_or_else(|| DocError::Invalid("total length requires a direction".into()))?;
@@ -27270,7 +27272,10 @@ fn pattern_total_extent(
                 Some(old) => bb.union(&old),
             });
         }
-        let bb = bounds.ok_or_else(|| DocError::Invalid("total length requires a seed body".into()))?;
+        let Some(bb) = bounds else {
+            *distance = D::CountSpacing;
+            continue;
+        };
         let width = solidcraft_kernel::affine::extent_along(bb.min.into(), bb.max.into(), &crate::IDENTITY, [1.0, 0.0, 0.0])
             .map_err(|e| DocError::Invalid(format!("invalid seed bounds: {e:?}")))?;
         let travel = total - width;

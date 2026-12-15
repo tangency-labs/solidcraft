@@ -3736,7 +3736,7 @@ fn rectangular_pattern_total_length_sends_and_reopens() {
     h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
     let mut d = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
     d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
-    d.inputs[1].items = vec![Sel::Axis { name: "X".into() }];
+    d.inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
     d.extra.insert("distance1".into(), json!("count_total"));
     if let Kind::PatternRect { count, extent, .. } = &mut d.kind {
         *count = "3".into();
@@ -3749,7 +3749,7 @@ fn rectangular_pattern_total_length_sends_and_reopens() {
     assert!(p.get("spacing1").is_none());
     h.app.dialog = Some(d);
     h.settle();
-    assert!(scenario::rect_of("dialog:row:ui.pattern_total_length").is_some());
+    assert!(scenario::rect_of("dialog:row:extent1").is_some());
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
     h.app.run(id, p.clone()).unwrap();
     let name = h.app.session.doc.features.last().unwrap().name.clone();
@@ -6528,4 +6528,21 @@ fn edit_feature_shows_a_plane_at_angles_construction_axis() {
     let id = h.app.session.doc.features.last().unwrap().id;
     let d = crate::dialogs::for_feature(&h.app, id, None).expect("the plane opens for editing");
     assert!(matches!(d.inputs[1].items.as_slice(), [Sel::Axis { .. }]), "{:?}", d.inputs[1].items);
+}
+
+#[test]
+fn rectangular_pattern_total_length_fields_have_distinct_ids() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
+    d.inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+    d.inputs[2].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    d.extra.insert("distance1".into(), json!("count_total"));
+    d.extra.insert("distance2".into(), json!("count_total"));
+    h.app.dialog = Some(d);
+    h.settle();
+    let first = scenario::rect_of("dialog:row:extent1").unwrap();
+    let second = scenario::rect_of("dialog:row:extent2").unwrap();
+    assert_ne!(first, second);
 }

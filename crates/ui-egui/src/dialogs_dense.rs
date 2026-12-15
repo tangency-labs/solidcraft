@@ -464,7 +464,11 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
         };
         let [first, second, total, third, fourth] = SOLID_PATTERN_DISTANCES.map(|(_, label)| label);
         let labels = [first, second, total, third, fourth, "ui.pattern_up_to_reference"];
-        let options = if references { &labels[..] } else { &labels[..reference_choice] };
+        let component_labels = [first, second, third, fourth];
+        if !references && chosen >= 2 {
+            chosen = chosen.saturating_sub(1);
+        }
+        let options = if references { &labels[..] } else { &component_labels[..] };
         render(host, [Field::choice(type_key, type_label, &mut chosen, options).reveals(&[reference_label])]);
         let to_reference = chosen == reference_choice;
         if had_reference != to_reference {
@@ -490,6 +494,7 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
             d.extra.insert(key.into(), json!(offset));
             return enter;
         }
+        let chosen = if !references && chosen >= 2 { chosen + 1 } else { chosen };
         let distance = SOLID_PATTERN_DISTANCES.get(chosen).map(|(kind, _)| *kind).unwrap_or_default();
         if distance.is_default() {
             d.extra.remove(type_key);
@@ -512,7 +517,7 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             if distance.uses_extent() {
                 let label = if distance == PatternDistance::CountTotal { "ui.pattern_total_length" } else { extent_label };
-                enter |= render(host, [Field::positive(label, label, extent, "")]);
+                enter |= render(host, [Field::positive(if index == 0 { "extent1" } else { "extent2" }, label, extent, "")]);
             }
             if distance.uses_list() {
                 enter |=
