@@ -5067,12 +5067,12 @@ pub(super) fn flexible_inside_refusal(s: &Session, subtree: &std::collections::B
 /// name, or takes `<name> (<component>)` when this design already has an image so named. Returns
 /// what was added, as (the image's id in the linked design, its id here), which the link keeps
 /// ([`DesignLink::canvases`]).
-fn add_design_images(s: &mut Session, comp: u64, component: &str, images: Vec<solidcraft_doc::canvas::Canvas>) -> Result<Vec<(u64, u64)>> {
+fn add_design_images(s: &mut Session, comp: u64, component: &str, images: Vec<solidcraft_doc::canvas::Canvas>) -> Result<Vec<(ObjectId, ObjectId)>> {
     let mut brought = Vec::with_capacity(images.len());
     for mut image in images {
         let doc = s.doc_mut();
         let from = image.id;
-        image.id = doc.allocate_id()?;
+        image.id = doc.new_object_id()?;
         image.component = comp;
         brought.push((from, image.id));
         let taken = |n: &str| doc.canvases.iter().any(|c| c.name == n);
@@ -5099,11 +5099,11 @@ fn reconcile_design_images(s: &mut Session, comp: u64, component: &str, images: 
     let Some(brought) = s.doc.links.get(&comp).and_then(|link| link.canvases.clone()) else {
         return Ok((false, warnings));
     };
-    let now: std::collections::BTreeSet<u64> = images.iter().map(|image| image.id).collect();
+    let now: std::collections::BTreeSet<ObjectId> = images.iter().map(|image| image.id).collect();
     // What the link brought and the design still has keeps its place; the rest leaves with the
     // design.
-    let mut next: Vec<(u64, u64)> = brought.iter().copied().filter(|(source, _)| now.contains(source)).collect();
-    let gone: Vec<u64> = brought.iter().filter(|(source, _)| !now.contains(source)).map(|(_, here)| *here).collect();
+    let mut next: Vec<(ObjectId, ObjectId)> = brought.iter().copied().filter(|(source, _)| now.contains(source)).collect();
+    let gone: Vec<ObjectId> = brought.iter().filter(|(source, _)| !now.contains(source)).map(|(_, here)| *here).collect();
     let mut changed = false;
     if !gone.is_empty() {
         let doc = s.doc_mut();
@@ -5603,7 +5603,9 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         let structured = keep.structure();
         let same_bytes = link.file_sha256.as_deref().is_some_and(|kept| sha256.matches_with_bytes(kept, bytes));
         let cacheable = link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(|p| p.faces.is_some()));
-        let kept_faces = s.doc.feature(link.feature).filter(|_| cacheable && (!structured || same_bytes)).map(|f| digest(f.link_faces.as_slice()));
+        // An older link may have the same bodies without a record of the source's suppressions.
+        let reuse_tree = link.tree.as_ref().is_none_or(|tree| same_bytes && !tree.missing_suppressions());
+        let kept_faces = s.doc.feature(link.feature).filter(|_| cacheable && reuse_tree).map(|f| digest(f.link_faces.as_slice()));
         if let Some(known) = kept_faces.and_then(|faces| {
             let meshes = link_meshes(s, *comp, link);
             unchanged_read(
