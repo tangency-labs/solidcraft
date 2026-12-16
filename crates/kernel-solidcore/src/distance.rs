@@ -634,7 +634,7 @@ pub fn penetration_pair(a: &Body, a_frame: &[[f64; 4]; 4], b: &Body, b_frame: &[
 }
 
 /// Deepest penetration of either boundary inside the other body, on the trimmed faces.
-/// A touch within `tol` has no depth. A mesh body or undecided depth returns an error.
+/// The caller interprets the returned bracket at its tolerance. A mesh body returns an error.
 pub fn penetration(a: &Body, b: &Body, tol: f64, remaining: &mut usize) -> Result<Penetration> {
     crate::guard("penetration", || {
         if let (Some(ha), Some(hb)) = (a.held_body(), b.held_body())
@@ -650,8 +650,7 @@ pub fn penetration(a: &Body, b: &Body, tol: f64, remaining: &mut usize) -> Resul
             return Err(KernelError::Failed("penetration requires two B-rep bodies".into()));
         };
         match a.0.penetration(&b.0, tol, remaining) {
-            Ok(Some(depth)) => Ok(Penetration::Depth(depth)),
-            Ok(None) => Ok(Penetration::Clear),
+            Ok((lower, upper)) => Ok(Penetration::Bracket([lower, upper])),
             Err(solidcore_ops::Error::OutOfFuel { .. }) => Ok(Penetration::WorkLimit),
             Err(solidcore_ops::Error::Cancelled) => Err(KernelError::Stopped("penetration cancelled".into())),
             Err(e) => Err(failed(&e)),

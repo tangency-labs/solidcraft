@@ -8,7 +8,7 @@ use solidcraft_doc::{Mat, apply_point};
 use solidcraft_geom::{Aabb3, Bvh, Mesh, MeshGeom};
 use solidcraft_kernel::api::record::Vec3;
 
-use super::{CachedBody, ContactGeometry, Gap, MEASURED, Member, MemberKey, Outlines, PLACED, Placed, member_pair, reach_box};
+use super::{CachedBody, ContactDepth, ContactGeometry, Gap, MEASURED, Member, MemberKey, Outlines, PLACED, Placed, member_pair, reach_box};
 use crate::{Result, Session};
 
 fn run(s: &mut Session, command: &str, p: Value) -> Value {
@@ -58,11 +58,11 @@ fn contact_depth_reads_the_solids_instead_of_their_meshes() {
             b[3] = [shift.x, shift.y, shift.z, 1.0];
             let frames = geometry.bodies.iter().map(|body| if body.path == [moving] { b } else { a }).collect();
             let placed = Placed::new(&geometry.bodies, frames);
-            let depth = geometry.depth(0, &placed, &mut 0, usize::MAX).unwrap_or_else(|error| panic!("{origin}, {sin}, {x}: {error}"));
+            let depth = geometry.depth(0, &placed, &mut 0, usize::MAX, None).unwrap_or_else(|error| panic!("{origin}, {sin}, {x}: {error}"));
             if let Some(expected) = expected {
-                assert!(depth.is_some_and(|d| d >= expected - precision && d <= expected + 1e-8), "{origin}, {sin}, {x}: {depth:?}");
+                assert!(depth.lower >= expected - precision && depth.lower <= expected + 1e-8, "{origin}, {sin}, {x}: {depth:?}");
             } else {
-                assert_eq!(depth, None, "{x}");
+                assert!(depth.upper <= depth.tolerance, "{x}: {depth:?}");
             }
         }
     }
@@ -90,11 +90,11 @@ fn contact_depth_of_contained_spheres_uses_their_radii() {
         let mut b = a;
         b[3][0] = offset;
         let placed = Placed::new(&geometry.bodies, vec![a, b]);
-        let depth = geometry.depth(0, &placed, &mut 0, usize::MAX).unwrap();
+        let depth = geometry.depth(0, &placed, &mut 0, usize::MAX, None).unwrap();
         if let Some(expected) = expected {
-            assert!(depth.is_some_and(|d| (d - expected).abs() < 1e-8), "{offset}: {depth:?}");
+            assert!((depth.lower - expected).abs() < 1e-8 && depth.upper >= expected, "{offset}: {depth:?}");
         } else {
-            assert_eq!(depth, None, "{offset}");
+            assert!(depth.upper <= depth.tolerance, "{offset}: {depth:?}");
         }
     }
 }
@@ -107,7 +107,7 @@ fn contact_depth_refuses_an_overflowing_placement() {
     let mut b = a;
     b[0][0] = f64::MAX;
     let placed = Placed::new(&geometry.bodies, vec![a, b]);
-    let error = geometry.depth(0, &placed, &mut 0, usize::MAX).unwrap_err();
+    let error = geometry.depth(0, &placed, &mut 0, usize::MAX, None).unwrap_err();
     assert_eq!(error.to_string(), "the operation failed: measure: invalid argument");
 }
 
@@ -788,11 +788,15 @@ fn same<T: PartialEq + std::fmt::Debug>(new: &Result<T>, old: &Result<T>, what: 
 type Hit = (Member, Member, u64);
 
 fn hit_bits(r: Result<Vec<(Member, Member, f64)>>) -> Result<Vec<Hit>> {
-    r.map(|v| v.into_iter().map(|(a, b, d)| (a, b, d.to_bits())).collect())
+    r.map(|hits| hits.into_iter().map(|(a, b, d)| (a, b, d.to_bits())).collect())
 }
 
-fn depth_bits(r: Result<Vec<f64>>) -> Result<Vec<u64>> {
-    r.map(|v| v.into_iter().map(f64::to_bits).collect())
+fn bracket_bits(d: ContactDepth) -> [u64; 2] {
+    [d.lower.to_bits(), d.upper.to_bits()]
+}
+
+fn depth_bits(r: Result<Vec<ContactDepth>>) -> Result<Vec<[u64; 2]>> {
+    r.map(|v| v.into_iter().map(bracket_bits).collect())
 }
 
 /// A fixed-seed generator.
@@ -847,8 +851,8 @@ fn checks_on_random_drives_match_fresh_measurements() {
         errors += usize::from(new.is_err());
         hits_found += new.as_ref().map_or(0, Vec::len);
         let (mut new_work, mut old_work) = (start, start);
-        let new = depth_bits(g.depths(&s, &mut new_work, budget));
-        let old = depth_bits(uncached(&g, |fresh| fresh.depths(&s, &mut old_work, budget)));
+        let new = depth_bits(g.depths(&s, &mut new_work, budget, None));
+        let old = depth_bits(uncached(&g, |fresh| fresh.depths(&s, &mut old_work, budget, None)));
         same(&new, &old, &format!("depths at step {step}, {value}, budget {budget}"));
         assert_eq!(new_work, old_work, "depths work at step {step}");
     }
@@ -899,8 +903,8 @@ fn only_frames_the_same_to_the_bit_reuse_a_measure() {
         let (before, ref_before) = (measured(), ref_measured());
         for i in 0..g.pairs.len() {
             let (mut new_work, mut old_work) = (0, 0);
-            let new = g.depth(i, &placed, &mut new_work, usize::MAX).map(|d| d.map(f64::to_bits));
-            let old = uncached(&g, |fresh| fresh.depth(i, &placed, &mut old_work, usize::MAX)).map(|d| d.map(f64::to_bits));
+            let new = g.depth(i, &placed, &mut new_work, usize::MAX, None).map(bracket_bits);
+            let old = uncached(&g, |fresh| fresh.depth(i, &placed, &mut old_work, usize::MAX, None)).map(bracket_bits);
             same(&new, &old, &format!("{what}: pair {i}"));
             assert_eq!(new_work, old_work, "{what}: pair {i}");
         }
@@ -954,8 +958,8 @@ fn another_geometry_measures_anew() {
     assert_eq!(measured(), before + 2);
     let (mut new_work, mut old_work) = (0, 0);
     same(
-        &depth_bits(taken.depths(&s, &mut new_work, usize::MAX)),
-        &depth_bits(uncached(&taken, |fresh| fresh.depths(&s, &mut old_work, usize::MAX))),
+        &depth_bits(taken.depths(&s, &mut new_work, usize::MAX, None)),
+        &depth_bits(uncached(&taken, |fresh| fresh.depths(&s, &mut old_work, usize::MAX, None))),
         "one pair",
     );
     assert_eq!(new_work, old_work);
@@ -1059,7 +1063,9 @@ fn only_pairs_near_each_other_have_their_meshes_placed() {
     let before = meshes_placed();
     assert!(g.gaps(&s, 1e-3, &mut 0, usize::MAX).unwrap().is_empty());
     assert!(g.hits(&s, &mut 0, usize::MAX, true).unwrap().is_empty());
-    assert_eq!(g.depths(&s, &mut 0, usize::MAX).unwrap(), [0.0]);
+    let depths = g.depths(&s, &mut 0, usize::MAX, None).unwrap();
+    assert_eq!(depths.len(), 1);
+    assert!(depths.iter().all(|d| d.upper <= d.tolerance));
     assert_eq!(meshes_placed(), before, "apart: nothing placed");
     assert_eq!(g.gaps(&s, f64::INFINITY, &mut 0, usize::MAX).unwrap().len(), 1);
     assert_eq!(meshes_placed(), before + 2, "asked how far: both placed, once");

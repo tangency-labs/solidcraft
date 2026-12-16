@@ -28,10 +28,8 @@ pub struct BodyDistance {
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Penetration {
-    /// There is no depth greater than the contact tolerance.
-    Clear,
-    /// The witnessed depth in millimetres.
-    Depth(f64),
+    /// The witnessed lower bound and the certified upper bound, in millimetres.
+    Bracket([f64; 2]),
     /// The search spent its work allowance before it reached an answer.
     WorkLimit,
 }

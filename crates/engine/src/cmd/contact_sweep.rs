@@ -39,6 +39,7 @@ const OUT_OF_SAMPLES: &str = "motion exceeds contact sweep sampling budget; driv
 const OUT_OF_TRANSFORMS: &str = "motion exceeds contact sweep transform budget; simplify the contact set or use smaller increments";
 const OUT_OF_INTERSECTIONS: &str = "motion exceeds contact sweep intersection budget; simplify the contact set or use smaller increments";
 const OUT_OF_COLLISION_WORK: &str = "motion exceeds contact sweep collision budget; simplify the contact set or use smaller increments";
+pub(super) const CONTACT_DEPTH_UNDECIDED: &str = "the contact depth bounds do not decide whether the overlap increased";
 const OUT_OF_GAP_WORK: &str = "gaps exceed the work budget; check fewer parts or leave out report_gaps";
 /// A drive whose closed loops took more work to follow than one solve may spend (the budget grows
 /// with how far the driven values travel, up to a cap): the loops were not followed to the end.
@@ -54,6 +55,7 @@ pub(super) fn ran_out(e: &crate::EngineError) -> Option<&'static str> {
         (OUT_OF_TRANSFORMS, "work"),
         (OUT_OF_INTERSECTIONS, "intersections"),
         (OUT_OF_COLLISION_WORK, "work"),
+        (CONTACT_DEPTH_UNDECIDED, "bisections"),
         (OUT_OF_GAP_WORK, "work"),
         (OUT_OF_LOOP_WORK, "work"),
     ]
@@ -263,7 +265,14 @@ pub(super) struct ContactGeometry {
 /// How deep two bodies (by index) were last measured passing into each other, with the frames
 /// that placed them then. A geometry's bodies never change, so the same frames, to the bit, place
 /// the same solids and give the same answer again.
-type Measured = RefCell<HashMap<(usize, usize), (Mat, Mat, Option<f64>, usize)>>;
+type Measured = RefCell<HashMap<(usize, usize), (Mat, Mat, ContactDepth, usize)>>;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ContactDepth {
+    pub(super) lower: f64,
+    pub(super) upper: f64,
+    tolerance: f64,
+}
 
 /// The bodies of a geometry where one placement puts them. A body's mesh is placed the first time
 /// a pair asks for it: most pairs are apart by their boxes alone, and their meshes are not placed.
@@ -885,28 +894,37 @@ impl ContactGeometry {
             if found.contains(&key) {
                 continue;
             }
-            if let Some(depth) = self.depth(i, &placed, work, budget)? {
+            let depth = self.depth(i, &placed, work, budget, None)?;
+            if depth.lower > depth.tolerance {
                 found.insert(key);
-                out.push((oa.clone(), ob.clone(), depth));
+                out.push((oa.clone(), ob.clone(), depth.lower));
                 if !all {
                     break;
                 }
+            } else if depth.upper > depth.tolerance {
+                return Err(limit("the contact depth bounds straddle the hit tolerance"));
             }
         }
         Ok(out)
     }
 
-    /// How deep the bodies of each pair pass into each other in `s` (0 where they don't), in
-    /// the order of the pairs. `work` adds up the cost, refused past `budget`.
-    pub(super) fn depths(&self, s: &Session, work: &mut usize, budget: usize) -> Result<Vec<f64>> {
-        Ok(self.depths_but(s, work, budget, |_| false)?.into_iter().map(|d| d.unwrap_or(0.0)).collect())
+    /// Enclose each pair's starting depth, in pair order, at the sweep's resolution.
+    pub(super) fn depths(&self, s: &Session, work: &mut usize, budget: usize, tolerance: Option<f64>) -> Result<Vec<ContactDepth>> {
+        let placed = self.place(s)?;
+        (0..self.pairs.len()).map(|i| self.depth(i, &placed, work, budget, tolerance)).collect()
     }
 
-    /// [`ContactGeometry::depths`] of the pairs `skip` does not take; `None` for those it takes,
-    /// which are not measured and cost nothing.
-    pub(super) fn depths_but(&self, s: &Session, work: &mut usize, budget: usize, skip: impl Fn(usize) -> bool) -> Result<Vec<Option<f64>>> {
+    /// Enclose the depths of pairs the sweep still needs. Skipped pairs cost nothing.
+    pub(super) fn depths_but(
+        &self,
+        s: &Session,
+        work: &mut usize,
+        budget: usize,
+        tolerance: f64,
+        skip: impl Fn(usize) -> bool,
+    ) -> Result<Vec<Option<ContactDepth>>> {
         let placed = self.place(s)?;
-        (0..self.pairs.len()).map(|i| if skip(i) { Ok(None) } else { Ok(Some(self.depth(i, &placed, work, budget)?.unwrap_or(0.0))) }).collect()
+        (0..self.pairs.len()).map(|i| if skip(i) { Ok(None) } else { self.depth(i, &placed, work, budget, Some(tolerance)).map(Some) }).collect()
     }
 
     /// Whether the bodies of pair `i` stand in `to` as they stood in `from` but for a turn of one
@@ -999,22 +1017,21 @@ impl ContactGeometry {
         Ok(total)
     }
 
-    /// How deep the bodies of pair `i` pass into each other as `placed`, when more than a touch. A
+    /// Bracket the depth of the bodies of pair `i` in the given placement. A
     /// pair whose bodies stand where they stood when it was last measured, to the bit, is answered
     /// as it was then (a part held still while another moves): its work is counted all the same.
-    fn depth(&self, i: usize, placed: &Placed<'_>, work: &mut usize, budget: usize) -> Result<Option<f64>> {
+    fn depth(&self, i: usize, placed: &Placed<'_>, work: &mut usize, budget: usize, tolerance: Option<f64>) -> Result<ContactDepth> {
         let Some((a, b, _, _)) = self.pairs.get(i) else { return Err(limit("invalid contact geometry pair")) };
         let (Some(ba), Some(bb), Some(fa), Some(fb)) = (self.bodies.get(*a), self.bodies.get(*b), placed.frames.get(*a), placed.frames.get(*b))
         else {
             return Err(limit("invalid contact geometry pair"));
         };
-        let tol = 1e-4 * ba.size.max(bb.size).max(1.0);
-        if let Some((depth, cost)) = self
-            .measured
-            .try_borrow()
-            .ok()
-            .and_then(|m| m.get(&(*a, *b)).filter(|(xa, xb, _, _)| same_bits(xa, fa) && same_bits(xb, fb)).map(|k| (k.2, k.3)))
-        {
+        let tol = tolerance.unwrap_or(1e-4 * ba.size.max(bb.size).max(1.0));
+        if let Some((depth, cost)) = self.measured.try_borrow().ok().and_then(|m| {
+            m.get(&(*a, *b))
+                .filter(|(xa, xb, depth, _)| same_bits(xa, fa) && same_bits(xb, fb) && depth.tolerance.to_bits() == tol.to_bits())
+                .map(|k| (k.2, k.3))
+        }) {
             if cost > budget.saturating_sub(*work) {
                 *work = budget.saturating_add(1);
                 return Err(limit(OUT_OF_COLLISION_WORK));
@@ -1022,7 +1039,9 @@ impl ContactGeometry {
             *work += cost;
             return Ok(depth);
         }
-        let Some((pa, pb)) = solidcraft_kernel::penetration_pair(&ba.body, fa, &bb.body, fb, tol)? else { return Ok(None) };
+        let Some((pa, pb)) = solidcraft_kernel::penetration_pair(&ba.body, fa, &bb.body, fb, tol)? else {
+            return Ok(ContactDepth { lower: 0.0, upper: tol, tolerance: tol });
+        };
         let allowed = budget.saturating_sub(*work);
         let mut remaining = allowed;
         #[cfg(test)]
@@ -1031,8 +1050,7 @@ impl ContactGeometry {
         let cost = allowed.saturating_sub(remaining);
         *work += cost;
         let depth = match depth? {
-            Penetration::Clear => None,
-            Penetration::Depth(depth) => Some(depth),
+            Penetration::Bracket([lower, upper]) => ContactDepth { lower, upper, tolerance: tol },
             Penetration::WorkLimit => {
                 *work = budget.saturating_add(1);
                 return Err(limit(OUT_OF_COLLISION_WORK));

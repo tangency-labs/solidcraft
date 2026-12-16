@@ -74,18 +74,14 @@ pub fn poisoned(bodies: &[&Body]) -> Result<()> {
 }
 
 impl Body {
-    /// Greatest witnessed boundary penetration on the trimmed faces of both bodies.
-    /// A touch within `tol` has no depth. A witness beyond `tol` proves contact
-    /// once the maximum is enclosed to one eighth of the tolerance.
+    /// Enclose the greatest boundary penetration of either body inside the other.
+    /// The kernel refines the bracket relative to `tol`. The caller decides how to
+    /// use both bounds if the geometric search reaches its work limit.
     ///
     /// # Errors
-    /// Refuses a bracket that cannot decide the depth at this tolerance.
-    pub fn penetration(
-        &self,
-        other: &Body,
-        tol: f64,
-        remaining: &mut usize,
-    ) -> Result<Option<f64>> {
+    /// Invalid operands, cancellation or exhausted caller fuel, and failures of
+    /// the exact contact query.
+    pub fn penetration(&self, other: &Body, tol: f64, remaining: &mut usize) -> Result<(f64, f64)> {
         poisoned(&[self, other])?;
         const CALL: &str = "contact::penetration";
         // The kernel bounds its subdivisions. Charge each poll to the caller's
@@ -111,14 +107,7 @@ impl Body {
                 limit,
             });
         }
-        let (lower, upper) = depth?;
-        if upper <= tol {
-            Ok(None)
-        } else if lower > tol && upper <= lower + tol * 0.125 {
-            Ok(Some(lower))
-        } else {
-            Err(Error::PenetrationUndecided { lower, upper })
-        }
+        depth
     }
 
     /// Whether this body and `other` meet at `tol` (the caller's: ops invents none): share
