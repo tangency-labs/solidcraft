@@ -1642,6 +1642,27 @@ mod tests {
         assert!(refused.model.result(id).unwrap().error.is_some());
     }
 
+    #[test]
+    fn new_body_cylinder_keeps_own_faces_over_a_box_after_reopen() {
+        let mut s = Session::default();
+        // The box's top coincides with the cylinder's top, and its bottom with
+        // the cylinder's bottom. A separate solid still owns all three faces.
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 20, "body_name": "Plate"}),
+        );
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "body_name": "Pin", "name": "Pin"}));
+        let id = s.doc.find_feature("Pin").unwrap().id;
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for session in [&mut s, &mut reopened] {
+            let faces = run(session, "model.faces", json!({"body": "Pin"}));
+            let mut names: Vec<_> = faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+            names.sort_unstable();
+            assert_eq!(names, vec![format!("F{id}:bottom"), format!("F{id}:side"), format!("F{id}:top")]);
+        }
+    }
+
     /// Surface Fillet (#769): two crossing sheets are cut at their seam, sewn into the first
     /// body, and the seam rounded with an exact quarter cylinder.
     #[test]

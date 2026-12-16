@@ -921,12 +921,19 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
     if !b.names.retains_ancestors() || b.frame_member_line.is_some() {
         return None;
     }
-    // Cylinder offset recovery needs the original constructor and its input state.
     if let Some(o) = b.names.origin.as_ref()
         && matches!(
             o.feature.kind,
-            FeatureKind::Cylinder { .. } | FeatureKind::FrameMember { .. } | FeatureKind::Align { .. } | FeatureKind::Move { copy: false, .. }
+            FeatureKind::FrameMember { .. } | FeatureKind::Align { .. } | FeatureKind::Move { copy: false, .. }
         )
+    {
+        return None;
+    }
+    // Only unchanged new-body Cylinders need their constructor state for offset recovery.
+    if let Some(o) = b.names.origin.as_ref()
+        && o.feature.id == b.feature
+        && o.before.body(&b.name).is_none()
+        && matches!(o.feature.kind, FeatureKind::Cylinder { operation: crate::Operation::NewBody, .. })
     {
         return None;
     }
@@ -1018,6 +1025,7 @@ pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec
     let independent_solid = matches!(
         o.feature.kind,
         FeatureKind::Box { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::Cylinder { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Sphere { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Torus { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Wedge { operation: crate::Operation::NewBody, .. }
