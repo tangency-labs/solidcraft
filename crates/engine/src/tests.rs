@@ -11710,6 +11710,36 @@ fn drawn_material_is_taken_only_where_it_is_the_default() {
     assert!(refused(s.execute("timeline.edit", &json!({"feature": "Fin", "set": {"profiles": given}}))));
 }
 
+/// On a face sketch, whose projected edges outline the face around the drawing, the default pick
+/// names the same regions for an editor and a preview (`profile_selection_indices`) as the
+/// feature builds (`select_profiles`): with a hole, the drawn plate less it; once the hole is
+/// deleted, the drawn plate, not the face around it (#33362).
+#[test]
+fn the_default_pick_names_the_regions_it_builds_on_a_face_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+    let sk = run(&mut s, "sketch.create", json!({"plane": {"face": [30, 20, 20]}, "name": "Top", "project_edges": true}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [50, 30]}));
+    let hole = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 15], "p1": [40, 25]}))["created"]["curves"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let areas = |s: &Session| {
+        let st = s.model.state();
+        let ss = st.sketch(sk).unwrap();
+        let sel = solidcraft_doc::ProfileSel::DrawnMaterial;
+        let named: f64 = solidcraft_doc::profile_selection_indices(ss, &sel).unwrap().iter().map(|i| ss.profiles[*i].area).sum();
+        let built: f64 = solidcraft_doc::select_profiles(ss, &sel).unwrap().iter().map(|r| r.area()).sum();
+        (named, built)
+    };
+    let (named, built) = areas(&s);
+    assert!((named - 600.0).abs() < 1e-6 && (built - 600.0).abs() < 1e-6, "with the hole: named {named}, built {built}");
+    run(&mut s, "sketch.edit", json!({"sketch": sk}));
+    let items: Vec<_> = hole.as_array().unwrap().iter().map(|id| json!({"type": "sketch_curve", "id": id})).collect();
+    run(&mut s, "selection.delete", json!({"items": items}));
+    run(&mut s, "sketch.finish", json!({}));
+    let (named, built) = areas(&s);
+    assert!((named - 800.0).abs() < 1e-6 && (built - 800.0).abs() < 1e-6, "without it: named {named}, built {built}");
+}
+
 /// A sketch on a face with a hole in it, nothing drawn: the default takes the face, saved as the
 /// face it projects (`linked_faces`), which keeps the face's name on the join, and is left as it
 /// was (#33362).

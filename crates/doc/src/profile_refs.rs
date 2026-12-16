@@ -235,6 +235,27 @@ pub fn default_profile_selection(ss: &SolvedSketch) -> ProfileSel {
     }
 }
 
+/// The profiles of `ss` that make up what "every profile" builds ([`crate::select_profiles`] with
+/// [`ProfileSel::All`]): what was drawn, projected reference geometry only where the drawn curves
+/// make no profile, letters without their counters. Drawn profiles are found without the
+/// references, so a profile of `ss` is taken when its inside lies in one of them, which also
+/// takes every piece of a drawn region that a projected edge cuts in two. Used for the default
+/// pick once the sketch has no loop inside another (#33362), so its regions in an editor and a
+/// preview are the ones the feature builds.
+fn drawn_profile_indices(ss: &SolvedSketch) -> Vec<usize> {
+    let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
+    let chosen = solidcraft_sketch::without_text_counters(&ss.sketch, if drawn.is_empty() { ss.profiles.clone() } else { drawn });
+    ss.profiles
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            let probe = p.region.interior_point();
+            chosen.iter().any(|d| d.contains(probe))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// The profiles of `ps` that are material: inside an even number of the others' holes, and not
 /// a gap (`gaps`, by index; none when empty).
 pub fn material_profiles<'a>(ps: &'a [solidcraft_sketch::Profile], gaps: &[bool]) -> Vec<&'a solidcraft_sketch::Profile> {
@@ -557,6 +578,7 @@ fn selection_indices_in(
         // Never itself: `default_profile_selection` gives All, Indices or Curves.
         ProfileSel::DrawnMaterial => match default_profile_selection(ss) {
             ProfileSel::DrawnMaterial => return Err(DocError::Invalid("the default profile selection named itself".into())),
+            ProfileSel::All => drawn_profile_indices(ss),
             sel => selection_indices_in(ss, &sel, notes.as_deref_mut(), gone)?,
         },
         ProfileSel::Curves { loops, sides } => {
