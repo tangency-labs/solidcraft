@@ -19,10 +19,7 @@ use solidcore::Vec3;
 use common::*;
 use solidcore_ops::blend::{blend, Blend, Corners};
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::{
-    largest_that_fits, make_box, with_estimated_sizes, Body, BooleanOp, CheckLevel, Error,
-    FitRefusal, RoomReason, FIT_CANDIDATES,
-};
+use solidcore_ops::{make_box, Body, BooleanOp, CheckLevel, Error, RoomReason};
 
 /// The prism of the polygon `pts` (in xy, counter-clockwise) from z = 0 to `h`.
 fn prism(pts: &[(f64, f64)], h: f64) -> Body {
@@ -269,7 +266,9 @@ fn a_ridge_below_or_above_the_top_is_rounded() {
         "{}",
         before - v
     );
-    assert!(rel(removed_below(2.0, 0.0), removed(2.0)) < 1e-12);
+    // at h0 = 0 the width's square root has an infinite slope at the top, which Simpson only
+    // meets to about 1e-7 there
+    assert!(rel(removed_below(2.0, 0.0), removed(2.0)) < 1e-6);
     let above = part(1.0);
     let edges = [edge_at(&above, LEFT), edge_at(&above, RIGHT)];
     blend(&above, Blend::Round, &edges, &[2.0], &[], Corners::Filled).unwrap();
