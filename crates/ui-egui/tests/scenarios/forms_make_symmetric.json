@@ -3,6 +3,8 @@
   {"call": "ui.resize", "params": {"width": 1280, "height": 1400}},
   {"call": "engine.execute", "params": {"command": "form.prototype.create", "params": {"primitive": "plane", "dimensions": [24, 18, 1], "segments": [2, 1, 1], "levels": 1}}},
   {"call": "engine.execute", "params": {"command": "form.prototype.set_vertices", "params": {"vertices": [5], "positions": [[16, 11, 3]]}}},
+  {"until": {"shown_handles": ["forms_card:more"]}},
+  {"click": {"handle": "forms_card:more"}},
   {"until": {"shown_handles": ["forms.prototype.symmetry_pivot"]}},
   {"until": {"not_shown": "No current CAD fit report."}},
   {"until": {"not_shown": "The CAD fit report is updating…"}},
