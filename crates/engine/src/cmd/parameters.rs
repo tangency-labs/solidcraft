@@ -434,7 +434,7 @@ fn normalize_negative_dimension(s: &mut Session, name: &str, expr_text: &str) ->
                 let matched: Vec<ConstraintKind> = sketch
                     .constraints
                     .iter()
-                    .filter(|c| !c.driven && c.param.as_deref() == Some(name) && !c.kind.is_angle())
+                    .filter(|c| c.drives() && !c.driven && c.param.as_deref() == Some(name) && !c.kind.is_angle())
                     .map(|c| c.kind.clone())
                     .collect();
                 (!matched.is_empty()).then_some((f.id, matched))

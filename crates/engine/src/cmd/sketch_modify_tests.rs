@@ -11225,3 +11225,76 @@ fn only_missing_glyphs_path_text_and_whitespace_font_warn_once_through_roundtrip
     let reopened_warn = reopened.model.result(sketch_id).and_then(|res| res.warning.as_deref()).unwrap_or_default();
     assert_eq!(reopened_warn, warn);
 }
+
+#[test]
+fn a_negative_value_for_a_suppressed_dimension_moves_nothing() {
+    for (kind, entities) in [("horizontal", json!(["l1"])), ("length", json!(["l1"]))] {
+        let after = |suppress: bool| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 5]]}));
+            run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.start"}));
+            let d = run(&mut s, "sketch.dimension", json!({"entities": entities, "type": kind}));
+            let id = d["created"]["dimensions"][0].clone();
+            if suppress {
+                run(&mut s, "sketch.suppress", json!({"constraints": [id], "suppressed": true}));
+            } else {
+                run(&mut s, "sketch.delete", json!({"entities": [id]}));
+            }
+            let changed = s.execute("parameters.change", &json!({"name": d["param"], "expression": "-20 mm"})).map(|_| ()).map_err(|e| e.to_string());
+            (changed, sketch(&s).points.iter().map(|p| (p.pos.x, p.pos.y)).collect::<Vec<_>>())
+        };
+        let ((changed, points), (deleted_changed, deleted_points)) = (after(true), after(false));
+        assert_eq!(changed, deleted_changed, "{kind}");
+        assert!(points.iter().zip(&deleted_points).all(|(a, b)| close(a.0, b.0) && close(a.1, b.1)), "{kind}: {points:?} {deleted_points:?}");
+    }
+}
+
+#[test]
+fn a_break_at_a_point_a_suppressed_midpoint_names_is_as_with_it_deleted() {
+    let after = |suppress: bool| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [20, 10]}));
+        let sk = sketch(&s);
+        let hold = sk.constraints.iter().find_map(|c| match c.kind {
+            ConstraintKind::Midpoint { l, .. } => Some((c.id.clone(), l)),
+            _ => None,
+        });
+        let (hold, held) = hold.unwrap();
+        let other = sk.curves.iter().enumerate().find(|(i, c)| c.construction && *i != held).unwrap().1.id.clone();
+        if suppress {
+            run(&mut s, "sketch.suppress", json!({"constraints": [hold], "suppressed": true}));
+        } else {
+            run(&mut s, "sketch.delete", json!({"entities": [hold]}));
+        }
+        run(&mut s, "sketch.break", json!({"curve": other, "points": [[0, 0]]}));
+        let out = run(&mut s, "sketch.drag", json!({"entity": "p1", "from": [-20, -10], "to": [-25, -14]}));
+        let sk = sketch(&s);
+        let points: Vec<(f64, f64)> = sk.points.iter().map(|p| (p.pos.x, p.pos.y)).collect();
+        (out["sketch"]["dof"].clone(), sk.driving_constraints().count(), points)
+    };
+    let ((dof, ties, points), (deleted_dof, deleted_ties, deleted_points)) = (after(true), after(false));
+    assert_eq!((dof, ties), (deleted_dof, deleted_ties));
+    assert!(points.iter().zip(&deleted_points).all(|(a, b)| close(a.0, b.0) && close(a.1, b.1)), "{points:?} {deleted_points:?}");
+}
+
+#[test]
+fn a_suppressed_arc_length_lets_a_chamfer_shorten_the_arc_as_with_it_deleted() {
+    let after = |suppress: bool| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 10]], "ids": ["side"]}));
+        let a = run(&mut s, "sketch.arc.three_point", json!({"start": "side.end", "end": [10, 0], "through": [7.0710678, 7.0710678]}));
+        let a = ids(&a["curves"])[0].clone();
+        let end = format!("{a}.end");
+        let d = run(&mut s, "sketch.dimension", json!({"entities": [a.clone(), end], "value": std::f64::consts::FRAC_PI_2 * 10.0}));
+        let id = d["created"]["dimensions"][0].clone();
+        if suppress {
+            run(&mut s, "sketch.suppress", json!({"constraints": [id], "suppressed": true}));
+        } else {
+            run(&mut s, "sketch.delete", json!({"entities": [id]}));
+        }
+        s.execute("sketch.chamfer.equal_distance", &json!({"a": "side", "b": a, "distance": 2})).map(|_| ()).map_err(|e| e.to_string())
+    };
+    assert_eq!(after(true), after(false));
+}

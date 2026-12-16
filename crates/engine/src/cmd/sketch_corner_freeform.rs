@@ -316,7 +316,7 @@ fn refuse_arc_extent(sk: &Sketch, sides: [usize; 2], cmd: &str) -> Result<()> {
             ConstraintKind::SlotOverallLength { a, b, .. } => a == c || b == c,
             _ => false,
         };
-        if let Some(k) = sk.constraints.iter().find(|k| measures(&k.kind)) {
+        if let Some(k) = sk.driving_constraints().find(|k| measures(&k.kind)) {
             let id = id_of(sk, c);
             return Err(bad(
                 cmd,

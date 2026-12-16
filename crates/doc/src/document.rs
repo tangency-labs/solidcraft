@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::Continuity;
 pub use solidcraft_kernel::SharedRecords;
-use solidcraft_sketch::Sketch;
+use solidcraft_sketch::{ConstraintKind, Sketch};
 
 use crate::construct::{AxisDef, GeoRef, PointDef};
 use crate::expr::{self, Expr, Kind};
@@ -9885,13 +9885,32 @@ impl Document {
         self.apply_equation_values(vals, sk)?;
         self.apply_pattern_values(vals, sk)?;
         for c in &mut sk.constraints {
-            if let (Some(p), false) = (&c.param, c.driven) {
+            if let (Some(p), false, true) = (&c.param, c.driven, c.drives()) {
                 let kind = if c.kind.is_angle() { Kind::Angle } else { Kind::Length };
                 let v = vals.get(p).copied().ok_or_else(|| DocError::Unknown(format!("parameter `{p}`")))?.to_kind(kind)?;
                 c.kind.set_value(v);
             }
         }
-        for c in &sk.constraints {
+        // A suppressed dimension is as if deleted (#26053): it refuses nothing. It follows its
+        // parameter while the sketch could take the value.
+        let followed: Vec<(usize, ConstraintKind)> = sk
+            .constraints
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.driven && !c.drives())
+            .filter_map(|(i, c)| {
+                let kind = if c.kind.is_angle() { Kind::Angle } else { Kind::Length };
+                let mut followed = c.kind.clone();
+                followed.set_value(vals.get(c.param.as_deref()?)?.to_kind(kind).ok()?);
+                sk.validate(&followed).is_ok().then_some((i, followed))
+            })
+            .collect();
+        for (i, followed) in followed {
+            if let Some(c) = sk.constraints.get_mut(i) {
+                c.kind = followed;
+            }
+        }
+        for c in sk.driving_constraints() {
             sk.validate(&c.kind)?;
         }
         sk.refresh_pattern_spacings()?;

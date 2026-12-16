@@ -586,7 +586,8 @@ fn tie_to_source(sk: &mut Sketch, ci: usize) -> Result<()> {
     // Only the tie of the piece's kind counts: Equal between lines is an equal length, which
     // does not hold the piece on the source's line.
     let line = matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Line { .. }));
-    let tied = sk.constraints.iter().any(|k| match k.kind {
+    // A suppressed tie is as if deleted (#26053): `add_c` then makes it drive again.
+    let tied = sk.driving_constraints().any(|k| match k.kind {
         ConstraintKind::Collinear { a, b } if line => (a == ci && b == src) || (a == src && b == ci),
         ConstraintKind::Equal { a, b } if !line => (a == ci && b == src) || (a == src && b == ci),
         _ => false,
@@ -1163,7 +1164,7 @@ fn held_middle(sk: &Sketch, at: Vec2, on: impl Fn(usize) -> bool) -> Option<usiz
 
 /// A line other than `ci` that holds a point at `at` at its middle.
 fn middle_holder(sk: &Sketch, at: Vec2, ci: usize) -> Option<usize> {
-    sk.constraints.iter().find_map(|k| match k.kind {
+    sk.driving_constraints().find_map(|k| match k.kind {
         ConstraintKind::Midpoint { p, l } if l != ci && sk.point(p).is_some_and(|q| q.dist(at) < TOL * 10.0) => Some(l),
         _ => None,
     })
