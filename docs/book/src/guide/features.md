@@ -490,13 +490,13 @@ need to pick faces. It is meant for a pattern or a casting that splits at a part
 are the faces that run along the direction of pull, which is square to the parting plane: flat
 sides, and the round sides of bosses and holes whose axis runs along the pull. Tops and bottoms,
 which face along the pull, are left alone, and so are rounds the parting plane cuts through their
-axis, which have natural draft. Certain shapes are refused, including a face that leans back
+axis, which have natural draft. A hole whose axis lies in the parting plane has natural draft too,
+since each half is open at the parting line; a long or small one is often cored when cast.
+Certain shapes are refused, including a face that leans back
 toward the parting plane (an undercut), a hole or inside round not square to the parting plane,
 and a round that can't follow the drafted walls. The refusal, shown in the dialog, names the faces
 and says how to deal with them. **Keep undrafted** leaves a face exactly
-as drawn, which suits a cored bore or a machined face. A hole whose axis lies in the parting plane
-is left as drawn, since each half is open at the parting line and needs no draft; a long or small
-one is often cored when cast.
+as drawn, which suits a cored bore or a machined face.
 
 **Method** sets where the walls keep the size you designed. **Enlarge at parting line** (the
 default) adds material: both sides grow to one outline at the parting line, H × tan(angle)

@@ -399,7 +399,10 @@ fn advice(doc: &Document, mb: &ModelBody, why: Why, faces: &[(String, bool)], an
     let rounds = names.iter().all(|n| crate::naming::blend_sides(n).is_some());
     match why {
         Why::Undercut => "keep them undrafted, or check the parting plane".into(),
-        Why::KeptTangent => "take them out of Keep undrafted, or keep the walls they touch too".into(),
+        Why::KeptTangent => {
+            let listed = if faces.len() == 1 { "the listed face" } else { "the listed faces" };
+            format!("remove {listed} from Keep undrafted, or add the walls next to {listed} to Keep undrafted")
+        }
         Why::HoleAcross => "keep them undrafted".into(),
         Why::DraftedLess => format!("give them at least {} where they're made: their sketch or an earlier draft", degrees(angle)),
         Why::NearlySquare => "make them exactly along the pull where they're made".into(),
@@ -472,16 +475,16 @@ fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], ang
             }
             Why::KeptTangent => {
                 if one {
-                    "is kept undrafted but is tangent to a drafted wall, so it can't stay as drawn"
+                    "is tangent to a drafted wall and cannot be kept undrafted"
                 } else {
-                    "are kept undrafted but are tangent to a drafted wall, so they can't stay as drawn"
+                    "are tangent to a drafted wall and cannot be kept undrafted"
                 }
             }
             Why::NearlySquare => {
                 if one {
-                    "is within 0.01° of square to the pull, but not exactly"
+                    "is almost, but not exactly, along the pull (within 0.01°)"
                 } else {
-                    "are within 0.01° of square to the pull, but not exactly"
+                    "are almost, but not exactly, along the pull (within 0.01°)"
                 }
             }
             Why::Unproved => "can't be checked for draft",
@@ -954,7 +957,7 @@ pub(crate) fn evaluate(
     let kept = kept_names(doc, &mb, &done);
     // The two sides are independent: drafted at the same time (one after the other in the
     // browser build), as the kernel's draft is most of the feature's time.
-    let jobs = [(pos_cut, 1.0, "the walls on the pos side", pos_sorted.done), (neg_cut, -1.0, "the walls on the neg side", neg_sorted.done)];
+    let jobs = [(pos_cut, 1.0, "the walls on the normal side", pos_sorted.done), (neg_cut, -1.0, "the walls on the other side", neg_sorted.done)];
     let mut sides =
         kernel::map_on_threads(&jobs, 2, |(cut, side, which, done)| carried(|| draft_side(cut.clone(), *side, which, &kept, done))).into_iter();
     let mut next_side = || {
@@ -1046,12 +1049,13 @@ pub(crate) fn evaluate(
         } else {
             format!(", where {} (left alone: axis in the parting plane) meets a wall drafted on the other side", still.join(", "))
         };
+        // With Shrink there's nothing to try: the message names the cause and stops there.
         let try_this = match method {
-            PartingMethod::Enlarge => "Try Shrink, which keeps the walls' size at the parting line, or move the parting plane",
-            PartingMethod::Shrink => "Move the parting plane",
+            PartingMethod::Enlarge => ". Try Shrink, which keeps the walls' size at the parting line, or check the parting plane",
+            PartingMethod::Shrink => "",
         };
         return Err(DocError::Invalid(format!(
-            "the two sides don't meet on the same outline at the parting line: the draft would leave a step{at}. {try_this}"
+            "the two sides don't meet on the same outline at the parting line: the draft would leave a step{at}{try_this}"
         )));
     }
     if let Some(slot) = st.bodies.get_mut(i) {
