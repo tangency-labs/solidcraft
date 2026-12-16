@@ -3217,21 +3217,30 @@ fn apply_feature_body_renames(
     for (i, f) in d.features.iter_mut().enumerate().filter(|(_, f)| f.id != fid) {
         // An unbuilt pattern's copies named after a renamed source take the new name (#22761),
         // unless a template names them itself (#23605) or another feature already names a copy.
-        for ((old, target, derived), named_elsewhere) in follows.iter().zip(&copies_named_elsewhere) {
-            if !*named_elsewhere
-                && unbuilt.contains(&f.id)
-                && matches!(&f.kind, FeatureKind::Pattern { bodies, body_name_template: None, .. } if bodies.iter().any(|b| b.0 == *old))
-            {
-                let new_names: Vec<String> = f
-                    .body_names
-                    .iter()
-                    .map(|stored| copy_number(stored, derived).map(|number| format!("{target} ({number})")).unwrap_or_else(|| stored.clone()))
-                    .collect();
-                if new_names.iter().zip(&f.body_names).all(|(new, stored)| new == stored || !taken.contains(new)) {
-                    renamed_copies.extend(
-                        f.body_names.iter().zip(&new_names).filter(|(stored, new)| stored != new).map(|(stored, new)| (stored.clone(), new.clone())),
-                    );
-                    f.body_names = new_names;
+        if !follows.is_empty()
+            && unbuilt.contains(&f.id)
+            && matches!(&f.kind, FeatureKind::Pattern { body_name_template: None, .. })
+        {
+            let before = f.body_names.clone();
+            for ((old, target, derived), named_elsewhere) in follows.iter().zip(&copies_named_elsewhere) {
+                if !*named_elsewhere
+                    && matches!(&f.kind, FeatureKind::Pattern { bodies, body_name_template: None, .. } if bodies.iter().any(|b| b.0 == *old))
+                {
+                    let new_names: Vec<String> = f
+                        .body_names
+                        .iter()
+                        .map(|stored| copy_number(stored, derived).map(|number| format!("{target} ({number})")).unwrap_or_else(|| stored.clone()))
+                        .collect();
+                    if new_names.iter().zip(&f.body_names).all(|(new, stored)| new == stored || !taken.contains(new)) {
+                        f.body_names = new_names;
+                    }
+                }
+            }
+            // Emit one (initial, final) pair per copy so chained follow rewrites (A -> B -> C)
+            // transfer body-keyed overrides directly in `rename_body_keys_batch`.
+            for (orig, final_name) in before.iter().zip(&f.body_names) {
+                if orig != final_name {
+                    renamed_copies.push((orig.clone(), final_name.clone()));
                 }
             }
         }
@@ -8173,5 +8182,67 @@ mod tests {
             let (a, b) = (volume(&mut off), volume(&mut on));
             assert!((a - b).abs() < 1e-9 * a, "the same round either way: {a} vs {b}");
         });
+    }
+
+    #[test]
+    fn unbuilt_pattern_chain_and_swap_preserve_copy_overrides() {
+        // Part 1: chained follow rewrites (A -> B, B -> C) over an unbuilt pattern must emit one
+        // (initial, final) pair so body-keyed overrides on `A (2)` land under `C (2)`.
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [30, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new", "name": "BaseExt"}));
+        run(&mut s, "body.rename", json!({"body": "Body1", "name": "A"}));
+        run(&mut s, "body.rename", json!({"body": "Body2", "name": "B"}));
+        let ext_id = s.doc.find_feature("BaseExt").unwrap().id;
+
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": ["A"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40, "name": "Pat"}),
+        );
+        let pat_id = s.doc.find_feature("Pat").unwrap().id;
+        assert_eq!(s.doc.feature(pat_id).unwrap().body_names, ["A (2)"]);
+
+        // Roll back so `Pat` is unbuilt, add `"B"` as a source, and set an override on `A (2)` (#4942821809).
+        run(&mut s, "timeline.rollback", json!({"position": 2}));
+        if let solidcraft_doc::FeatureKind::Pattern { bodies, .. } = &mut s.doc_mut().feature_mut(pat_id).unwrap().kind {
+            bodies.push(solidcraft_doc::BodyRef("B".into()));
+        }
+        s.doc_mut().materials.insert("A (2)".into(), "Aluminum".into());
+        let st = s.model.state();
+        let pairs = vec![("A".to_string(), "B".to_string()), ("B".to_string(), "C".to_string())];
+        let renames: std::collections::BTreeMap<String, String> = pairs.iter().cloned().collect();
+        super::apply_feature_body_renames(&mut s, "body.rename", ext_id, &pairs, &renames, &st).unwrap();
+        assert_eq!(s.doc.feature(pat_id).unwrap().body_names, ["C (2)"]);
+        assert_eq!(s.doc.materials.get("C (2)").map(String::as_str), Some("Aluminum"));
+        assert!(!s.doc.materials.contains_key("B (2)"));
+        assert!(!s.doc.materials.contains_key("A (2)"));
+
+        // Part 2: an A <-> B relink swap keeps body-keyed overrides attached to the swapped names.
+        let dir = std::env::temp_dir().join(format!("solidcraft-relink-swap-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part_path = dir.join("swapped.json");
+        let save_part = |names_pair: (&str, &str)| {
+            let mut p = Session::default();
+            run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": names_pair.0}));
+            run(&mut p, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [30, 0, 0], "operation": "new", "body_name": names_pair.1}));
+            run(&mut p, "file.save", json!({"path": part_path}));
+        };
+        save_part(("A", "B"));
+        let mut asm = Session::default();
+        let inserted = run(&mut asm, "component.insert_design", json!({"path": part_path}));
+        let comp = inserted["component"].as_u64().unwrap();
+        run(&mut asm, "material.assign", json!({"bodies": ["A"], "material": "Brass"}));
+        run(&mut asm, "material.assign", json!({"bodies": ["B"], "material": "Copper"}));
+        save_part(("B", "A"));
+        let relinked = run(&mut asm, "component.relink", json!({"component": comp, "path": part_path, "names": "sync"}));
+        assert!(relinked.get("warnings").and_then(|w| w.as_array()).is_none_or(Vec::is_empty), "{relinked}");
+        assert_eq!(asm.doc.materials.get("B").map(String::as_str), Some("Brass"));
+        assert_eq!(asm.doc.materials.get("A").map(String::as_str), Some("Copper"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
