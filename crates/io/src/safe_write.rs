@@ -272,9 +272,24 @@ fn set_path_permissions(p: &Path, perms: &fs::Permissions) -> std::io::Result<()
     fs::set_permissions(p, perms.clone())
 }
 
-/// One rename over an existing file at a time in this process: the last look of
-/// [`rewrite_design_if`] and its rename are one step for the app's own saves.
-static REPLACING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+type FileLock = std::sync::Mutex<()>;
+
+/// The lock on replacing the file at `path`, shared by everything in this process that replaces
+/// it: the last look of [`rewrite_design_if`] and its rename are one step for the app's own saves.
+/// One per file, so a slow or lost network drive holds up no write elsewhere.
+fn replacing(path: &Path) -> std::sync::Arc<FileLock> {
+    use std::sync::{Arc, Mutex, PoisonError, Weak};
+    static REPLACING: Mutex<Vec<(PathBuf, Weak<FileLock>)>> = Mutex::new(Vec::new());
+    let file = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut all = REPLACING.lock().unwrap_or_else(PoisonError::into_inner);
+    all.retain(|(_, lock)| lock.strong_count() > 0);
+    if let Some(lock) = all.iter().find(|(of, _)| *of == file).and_then(|(_, lock)| lock.upgrade()) {
+        return lock;
+    }
+    let lock = Arc::new(FileLock::new(()));
+    all.push((file, Arc::downgrade(&lock)));
+    lock
+}
 
 // Retrying only the already-synced atomic rename avoids rewriting a large image
 // or deleting/truncating its existing target. ACL/read-only/other permanent
@@ -283,8 +298,9 @@ fn replace_synced(source: &Path, destination: &Path) -> std::io::Result<()> {
     // A read-only target is refused for good: fail at once rather than wait for it.
     let read_only = fs::metadata(destination).is_ok_and(|m| m.permissions().readonly());
     let windows = cfg!(windows);
+    let lock = replacing(destination);
     let replace = || {
-        let _one = REPLACING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _one = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         fs::rename(source, destination)
     };
     rename_with_retry(replace, windows && !read_only, std::thread::sleep).map_err(|error| explain_refusal(error, windows, read_only))
@@ -607,8 +623,8 @@ pub fn write_design_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<Option<
 
 /// Replace the existing design at `path` with `bytes` only while `still` agrees. It is asked once
 /// the new content is flushed beside the file, and again before every rename attempt under
-/// [`REPLACING`]: an error leaves the original file untouched. No backup. Never written in place:
-/// a document portal's file is refused.
+/// the file's own lock: an error leaves the original file untouched. No backup. Never written in
+/// place: a document portal's file is refused.
 pub fn rewrite_design_if(path: &Path, bytes: &[u8], still: impl Fn() -> std::io::Result<()>) -> std::io::Result<Option<FileStamp>> {
     if cfg!(target_arch = "wasm32") {
         still()?;
@@ -625,12 +641,13 @@ pub fn rewrite_design_if(path: &Path, bytes: &[u8], still: impl Fn() -> std::io:
     let tmp = temp_beside(&target, "new");
     let mut stamp = None;
     let windows = cfg!(windows);
+    let lock = replacing(&target);
     let written = write_synced(&tmp, bytes, true, permissions.as_ref())
         .map(|file| stamp = FileStamp::from_file(&file))
         .and_then(|()| keep_permissions(&permissions, &tmp))
         .and_then(|()| {
             let replace = || {
-                let _one = REPLACING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _one = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 still()?;
                 fs::rename(&tmp, &target)
             };

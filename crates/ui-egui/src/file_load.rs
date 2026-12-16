@@ -6026,8 +6026,6 @@ M30
         src.execute("file.save_as", &json!({"path": path})).unwrap();
 
         let mut app = SolveApp::new(Session::default(), Default::default());
-        // Not blank: the opened design gets a tab of its own.
-        app.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
         let ctx = crate::fonts::test_context();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
