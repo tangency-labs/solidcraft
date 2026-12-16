@@ -233,13 +233,7 @@ fn scratch(name: &str) -> std::path::PathBuf {
 
 /// World `(x, y)` translations of every occurrence of `component_name`, sorted by `(x, y)`.
 fn component_xy_positions(s: &Session, component_name: &str) -> Vec<(f64, f64)> {
-    let comp = s
-        .doc
-        .components
-        .iter()
-        .find(|c| c.name == component_name)
-        .unwrap_or_else(|| panic!("component `{component_name}` not found"))
-        .id;
+    let comp = s.doc.components.iter().find(|c| c.name == component_name).unwrap_or_else(|| panic!("component `{component_name}` not found")).id;
     let mut pts: Vec<(f64, f64)> = s
         .doc
         .occurrences
@@ -257,10 +251,7 @@ fn component_xy_positions(s: &Session, component_name: &str) -> Vec<(f64, f64)> 
 fn assert_xy_close(actual: &[(f64, f64)], expected: &[(f64, f64)], context: &str) {
     assert_eq!(actual.len(), expected.len(), "{context}: expected {expected:?}, got {actual:?}");
     for (a, e) in actual.iter().zip(expected) {
-        assert!(
-            (a.0 - e.0).abs() < 1e-4 && (a.1 - e.1).abs() < 1e-4,
-            "{context}: expected {expected:?}, got {actual:?}"
-        );
+        assert!((a.0 - e.0).abs() < 1e-4 && (a.1 - e.1).abs() < 1e-4, "{context}: expected {expected:?}, got {actual:?}");
     }
 }
 
@@ -346,18 +337,8 @@ fn linked_pattern_copies_follow_seed_solved_pose_across_all_parameter_paths() {
     );
 
     let mut host_flat = Session::default();
-    run(
-        &mut host_flat,
-        "component.insert_design",
-        json!({"path": unit_126, "name": "Unit", "structure": false, "parameters": {"S": "150 mm"}}),
-    );
-    let mut body_ys: Vec<f64> = host_flat
-        .world_state()
-        .unwrap()
-        .bodies
-        .iter()
-        .map(|b| b.body.exact_bounds().unwrap().center().y)
-        .collect();
+    run(&mut host_flat, "component.insert_design", json!({"path": unit_126, "name": "Unit", "structure": false, "parameters": {"S": "150 mm"}}));
+    let mut body_ys: Vec<f64> = host_flat.world_state().unwrap().bodies.iter().map(|b| b.body.exact_bounds().unwrap().center().y).collect();
     body_ys.sort_by(f64::total_cmp);
     assert_eq!(body_ys.len(), 2, "flattened linked design should have two boxes: {body_ys:?}");
     assert!(
@@ -369,16 +350,8 @@ fn linked_pattern_copies_follow_seed_solved_pose_across_all_parameter_paths() {
     let mut host_set_param = Session::default();
     run(&mut host_set_param, "component.insert_design", json!({"path": unit_126, "name": "Unit", "structure": true}));
     assert_xy_close(&component_xy_positions(&host_set_param, "Seed"), &[(0.0, -63.0), (0.0, 63.0)], "before set_link_parameters");
-    run(
-        &mut host_set_param,
-        "component.set_link_parameters",
-        json!({"component": "Unit", "parameters": {"S": "150 mm"}}),
-    );
-    assert_xy_close(
-        &component_xy_positions(&host_set_param, "Seed"),
-        &[(0.0, -75.0), (0.0, 75.0)],
-        "set_link_parameters to S=150",
-    );
+    run(&mut host_set_param, "component.set_link_parameters", json!({"component": "Unit", "parameters": {"S": "150 mm"}}));
+    assert_xy_close(&component_xy_positions(&host_set_param, "Seed"), &[(0.0, -75.0), (0.0, 75.0)], "set_link_parameters to S=150");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -389,21 +362,13 @@ fn linked_2x2_component_pattern_stays_on_two_symmetric_rows() {
     let unit = dir.join("unit_2x2.sc");
 
     let (mut source, _) = jointed_seed_pattern(Some(2));
-    assert_xy_close(
-        &component_xy_positions(&source, "Seed"),
-        &[(0.0, -63.0), (0.0, 63.0), (40.0, -63.0), (40.0, 63.0)],
-        "initial 2x2 at S=126",
-    );
+    assert_xy_close(&component_xy_positions(&source, "Seed"), &[(0.0, -63.0), (0.0, 63.0), (40.0, -63.0), (40.0, 63.0)], "initial 2x2 at S=126");
     run(&mut source, "file.save", json!({"path": unit}));
 
     let expected = [(0.0, -75.0), (0.0, 75.0), (40.0, -75.0), (40.0, 75.0)];
 
     let mut host_insert = Session::default();
-    run(
-        &mut host_insert,
-        "component.insert_design",
-        json!({"path": unit, "name": "Unit", "structure": true, "parameters": {"S": "150 mm"}}),
-    );
+    run(&mut host_insert, "component.insert_design", json!({"path": unit, "name": "Unit", "structure": true, "parameters": {"S": "150 mm"}}));
     assert_xy_close(&component_xy_positions(&host_insert, "Seed"), &expected, "2x2 insert_design with S=150");
 
     let mut host_set = Session::default();
@@ -425,16 +390,8 @@ fn component_pattern_copies_follow_expressed_move_seed_in_one_refresh() {
     let seed_occ = made["occurrence"].as_u64().unwrap();
     run(&mut source, "solid.box", json!({"length": 20, "width": 10, "height": 10, "center": [0, 0, 5], "operation": "new", "body_name": "Block"}));
     run(&mut source, "component.activate", json!({"component": "root"}));
-    run(
-        &mut source,
-        "occurrence.move",
-        json!({"occurrence": seed_occ, "translate": [0, "S / 2", 0], "capture": true}),
-    );
-    run(
-        &mut source,
-        "solid.pattern.rectangular",
-        json!({"components": ["Seed"], "dir1": [0, -1, 0], "count1": 2, "spacing1": "S"}),
-    );
+    run(&mut source, "occurrence.move", json!({"occurrence": seed_occ, "translate": [0, "S / 2", 0], "capture": true}));
+    run(&mut source, "solid.pattern.rectangular", json!({"components": ["Seed"], "dir1": [0, -1, 0], "count1": 2, "spacing1": "S"}));
     assert!(source.doc.assembly.joints.is_empty(), "test verifies expressed move without joints");
     assert_xy_close(&component_xy_positions(&source, "Seed"), &[(0.0, -63.0), (0.0, 63.0)], "initial expressed move S=126");
     run(&mut source, "file.save", json!({"path": unit}));
@@ -445,11 +402,7 @@ fn component_pattern_copies_follow_expressed_move_seed_in_one_refresh() {
     assert_xy_close(&component_xy_positions(&single, "Seed"), &[(0.0, -75.0), (0.0, 75.0)], "single refresh after expressed move");
 
     let mut host = Session::default();
-    run(
-        &mut host,
-        "component.insert_design",
-        json!({"path": unit, "name": "Unit", "structure": true, "parameters": {"S": "150 mm"}}),
-    );
+    run(&mut host, "component.insert_design", json!({"path": unit, "name": "Unit", "structure": true, "parameters": {"S": "150 mm"}}));
     assert_xy_close(&component_xy_positions(&host, "Seed"), &[(0.0, -75.0), (0.0, 75.0)], "linked expressed move S=150");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -462,13 +415,12 @@ fn joint_on_component_pattern_copy_converges_in_one_refresh() {
 
     let (mut source, seed_occ) = jointed_seed_pattern(None);
     let seed_comp = source.doc.components.iter().find(|c| c.name == "Seed").unwrap().id;
-    let copy_occ = source
-        .doc
-        .occurrences
-        .iter()
-        .find(|o| o.component == seed_comp && o.id != seed_occ)
-        .unwrap()
-        .id;
+    let copy_occ = source.doc.occurrences.iter().find(|o| o.component == seed_comp && o.id != seed_occ).unwrap().id;
+
+    // Two plane datums with `flip: true` mate via `diag(1, -1, -1, 1)` (180 deg around X in
+    // `solidcraft_doc::joints::flip_of`), so Seed and its copy have local +Y along world -Y.
+    let copy_world = solidcraft_doc::joints::occurrence_world(&source.doc, copy_occ);
+    assert!((copy_world[1][1] - (-1.0)).abs() < 1e-9, "copy local +Y should point along world -Y: {copy_world:?}");
 
     let rider = run(&mut source, "component.create", json!({"name": "Rider", "grounded": false}));
     let rider_occ = rider["occurrence"].as_u64().unwrap();
@@ -487,24 +439,31 @@ fn joint_on_component_pattern_copy_converges_in_one_refresh() {
         }),
     );
 
-    assert_xy_close(&component_xy_positions(&source, "Seed"), &[(0.0, -63.0), (0.0, 63.0)], "initial Seed at S=126");
-    assert_xy_close(&component_xy_positions(&source, "Rider"), &[(25.0, -73.0)], "initial Rider at S=126");
+    let assert_rider_offset = |s: &Session, expected_copy_y: f64, context: &str| {
+        let seeds = component_xy_positions(s, "Seed");
+        let riders = component_xy_positions(s, "Rider");
+        assert_xy_close(&seeds, &[(0.0, expected_copy_y), (0.0, -expected_copy_y)], context);
+        // `offset_y: -10 mm` in Copy's flipped frame (`local +Y = world -Y`) yields world `+10 mm`.
+        let expected_rider = (25.0, expected_copy_y + 10.0);
+        assert_xy_close(&riders, &[expected_rider], context);
+        let delta = (riders[0].0 - seeds[0].0, riders[0].1 - seeds[0].1);
+        assert!(
+            (delta.0 - 25.0).abs() < 1e-4 && (delta.1 - 10.0).abs() < 1e-4,
+            "{context}: Rider - Copy must stay constant (25, +10), got {delta:?}"
+        );
+    };
+
+    assert_rider_offset(&source, -63.0, "initial Rider at S=126");
     run(&mut source, "file.save", json!({"path": unit}));
 
     let mut single = Session::new(Document::from_json(&source.doc.to_json()).unwrap());
     single.refresh();
     set_s_and_single_refresh(&mut single, "150 mm");
-    assert_xy_close(&component_xy_positions(&single, "Seed"), &[(0.0, -75.0), (0.0, 75.0)], "single refresh Seed at S=150");
-    assert_xy_close(&component_xy_positions(&single, "Rider"), &[(25.0, -85.0)], "single refresh Rider converges on copy at S=150");
+    assert_rider_offset(&single, -75.0, "single refresh Rider converges on copy at S=150");
 
     let mut host = Session::default();
-    run(
-        &mut host,
-        "component.insert_design",
-        json!({"path": unit, "name": "Unit", "structure": true, "parameters": {"S": "150 mm"}}),
-    );
-    assert_xy_close(&component_xy_positions(&host, "Seed"), &[(0.0, -75.0), (0.0, 75.0)], "linked Seed at S=150");
-    assert_xy_close(&component_xy_positions(&host, "Rider"), &[(25.0, -85.0)], "linked Rider converges on copy at S=150");
+    run(&mut host, "component.insert_design", json!({"path": unit, "name": "Unit", "structure": true, "parameters": {"S": "150 mm"}}));
+    assert_rider_offset(&host, -75.0, "linked Rider converges on copy at S=150");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -524,26 +483,11 @@ fn unchanged_refresh_with_joint_and_component_pattern_preserves_doc_arc() {
 
 #[test]
 fn chained_component_pattern_and_subassembly_seed_follow_solved_pose_in_one_refresh() {
-    // Part A: Chained component pattern (pattern 2 references pattern 1).
+    // Part A: Chained component pattern (pattern 2 references pattern 1 by name).
     let (mut chained, _) = jointed_seed_pattern(None);
-    let pat1 = chained
-        .doc
-        .features
-        .iter()
-        .rev()
-        .find(|f| matches!(f.kind, FeatureKind::Pattern { .. }))
-        .unwrap()
-        .id;
-    run(
-        &mut chained,
-        "solid.pattern.rectangular",
-        json!({"features": [pat1], "dir1": [1, 0, 0], "count1": 2, "spacing1": "40 mm"}),
-    );
-    assert_xy_close(
-        &component_xy_positions(&chained, "Seed"),
-        &[(0.0, -63.0), (0.0, 63.0), (40.0, -63.0), (40.0, 63.0)],
-        "chained initial at S=126",
-    );
+    let pat1 = chained.doc.features.iter().rev().find(|f| matches!(f.kind, FeatureKind::Pattern { .. })).unwrap().name.clone();
+    run(&mut chained, "solid.pattern.rectangular", json!({"features": [pat1], "dir1": [1, 0, 0], "count1": 2, "spacing1": "40 mm"}));
+    assert_xy_close(&component_xy_positions(&chained, "Seed"), &[(0.0, -63.0), (0.0, 63.0), (40.0, -63.0), (40.0, 63.0)], "chained initial at S=126");
     set_s_and_single_refresh(&mut chained, "150 mm");
     assert_xy_close(
         &component_xy_positions(&chained, "Seed"),
@@ -571,11 +515,7 @@ fn chained_component_pattern_and_subassembly_seed_follow_solved_pose_in_one_refr
             "offset_y": "S / 2",
         }),
     );
-    run(
-        &mut nested,
-        "solid.pattern.rectangular",
-        json!({"components": ["Seed"], "dir1": [0, -1, 0], "count1": 2, "spacing1": "S"}),
-    );
+    run(&mut nested, "solid.pattern.rectangular", json!({"components": ["Seed"], "dir1": [0, -1, 0], "count1": 2, "spacing1": "S"}));
     assert_xy_close(&component_xy_positions(&nested, "Seed"), &[(0.0, -63.0), (0.0, 63.0)], "subassembly seed initial at S=126");
     set_s_and_single_refresh(&mut nested, "150 mm");
     assert_xy_close(&component_xy_positions(&nested, "Seed"), &[(0.0, -75.0), (0.0, 75.0)], "subassembly seed single refresh at S=150");
