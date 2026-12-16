@@ -508,9 +508,9 @@ impl Query {
         let mut untested = None;
         for (f, face) in self.record.faces.iter().enumerate() {
             let Some(surface) = face.surface.as_ref() else {
-                if !self
+                if self
                     .face_box(f)
-                    .is_some_and(|(lo, hi)| !ray_reaches_box(o, d, lo, hi, accept, reach))
+                    .is_none_or(|(lo, hi)| ray_reaches_box(o, d, lo, hi, accept, reach))
                 {
                     untested = untested.or(Some(f));
                 }
