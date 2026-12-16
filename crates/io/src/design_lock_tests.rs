@@ -231,3 +231,17 @@ fn statuses_and_reasons_have_their_words() {
         ["expired", "dead_process", "recycled_pid"]
     );
 }
+
+/// A design whose name is as long as a file system allows still gets a lock, under a shorter name
+/// of its own; a short name's lock keeps the name it always had.
+#[test]
+fn a_design_with_a_very_long_name_is_locked() {
+    let folder = folder();
+    let [a, b] = ["x", "y"].map(|end| folder.path().join(format!("{}{end}.sc", "l".repeat(251))));
+    let lock = Lock::mine(now_secs());
+    write(&a, &lock).unwrap();
+    assert_eq!(read(&a), Some(lock));
+    assert_eq!(read(&b), None);
+    assert!(lock_path(&a).file_name().unwrap().len() <= 255);
+    assert_eq!(lock_path(Path::new("plate.sc")), Path::new(".~plate.sc.lock"));
+}

@@ -406,6 +406,14 @@ fn update_links_follows_the_canvases_a_linked_design_brings() {
         updated["updated"].as_array().is_some_and(|u| u.len() == 1) && updated["unchanged"].as_array().is_some_and(|u| u.is_empty()),
         "a change in the design's images is an update: {updated}"
     );
+    // The link saves each pair of canvas ids as two numbers (#1017), and a text id there does not load.
+    let link = &s.doc.links[&component];
+    let saved = serde_json::to_value(link).unwrap();
+    let pairs = saved["canvases"].as_array().unwrap();
+    assert!(!pairs.is_empty() && pairs.iter().all(|p| p.as_array().is_some_and(|p| p.len() == 2 && p.iter().all(|id| id.is_u64()))), "{saved}");
+    let mut text = saved.clone();
+    text["canvases"][0][0] = json!("00000000000000000000000034");
+    assert!(serde_json::from_value::<solidcraft_doc::DesignLink>(text).is_err(), "a text canvas id in a link is refused");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -4937,4 +4945,231 @@ fn relink_sync_names_batch_updates_placed_combine_tool_after_freeing_label() {
     assert!(res.error.is_none(), "Combine should stay valid: {:?}", res.error);
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A linked part whose block is made again (a new feature, the same box) names its faces
+/// otherwise. A relink finds the face a joint was on where it was, so the joint keeps working and
+/// nothing moves; the reply says the joint's face was found again. A block made again 1 mm taller
+/// has no face where the joint's face was: its top is near, but it is not that face, so the joint
+/// stays in error and nothing moves.
+#[test]
+fn relink_finds_again_a_joint_face_whose_feature_was_made_again() {
+    let dir = folder("remade-block-joint-face");
+    let (before, after, taller, cap_file) = (dir.join("block-v1.sc"), dir.join("block-v2.sc"), dir.join("block-v2-taller.sc"), dir.join("cap.sc"));
+    let block = |height: f64| json!({"length": 100, "width": 40, "height": height, "corner": [0, 0, 0], "body_name": "Block"});
+    let mut part_doc = Session::default();
+    run(&mut part_doc, "solid.box", block(20.0));
+    run(&mut part_doc, "file.save", json!({"path": before}));
+    let box_id = part_doc.doc.features.first().unwrap().id;
+    run(&mut part_doc, "timeline.delete", json!({"feature": box_id}));
+    run(&mut part_doc, "solid.box", block(20.0));
+    run(&mut part_doc, "file.save", json!({"path": after}));
+    let box_id = part_doc.doc.features.first().unwrap().id;
+    run(&mut part_doc, "timeline.delete", json!({"feature": box_id}));
+    run(&mut part_doc, "solid.box", block(21.0));
+    run(&mut part_doc, "file.save", json!({"path": taller}));
+    part(&cap_file, 10);
+
+    let faces = |s: &Session| -> Vec<String> {
+        s.doc.assembly.joints.iter().find(|j| j.name == "TopSeat").map(|j| j.a.snap.face_names().into_iter().cloned().collect()).unwrap_or_default()
+    };
+    // The block as it was, grounded, and a cap seated on its top by a rigid joint.
+    let assembly = || -> (Session, u64) {
+        let mut asm = Session::default();
+        let inserted = run(&mut asm, "component.insert_design", json!({"path": before, "name": "Block"}));
+        let comp = inserted["component"].as_u64().unwrap();
+        let occurrence = inserted["occurrence"].as_u64().unwrap();
+        run(&mut asm, "occurrence.ground", json!({"occurrence": occurrence, "grounded": true}));
+        let cap = run(&mut asm, "component.insert_design", json!({"path": cap_file, "name": "Cap", "translate": [45, 10, 20]}));
+        let cap_occurrence = cap["occurrence"].as_u64().unwrap();
+        run(&mut asm, "occurrence.ground", json!({"occurrence": cap_occurrence, "grounded": false}));
+        let created = run(
+            &mut asm,
+            "joint.create",
+            json!({"name": "TopSeat", "type": "rigid",
+                "a": {"occurrence": occurrence, "face": [50, 20, 20]},
+                "b": {"occurrence": cap_occurrence, "face": [5, 10, 0]}}),
+        );
+        assert_eq!(created["errors"], json!([]), "{created}");
+        (asm, comp)
+    };
+
+    let (mut asm, comp) = assembly();
+    let picked = faces(&asm);
+    assert!(picked.iter().any(|f| f.contains(":link:")), "{picked:?}");
+    let relinked = run(&mut asm, "component.relink", json!({"component": comp, "path": after}));
+    assert_eq!(relinked["joint_errors"], json!([]), "{relinked}");
+    assert_eq!(relinked["moved_occurrences"], json!([]), "{relinked}");
+    let listed = run(&mut asm, "joint.list", json!({}));
+    assert_eq!(listed["errors"], json!([]), "{listed}");
+    // The face was named otherwise: the joint names it as it is called now.
+    assert_ne!(faces(&asm), picked, "{relinked}");
+    let warnings: Vec<&str> = relinked["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(warnings.iter().any(|w| w.starts_with("joint TopSeat named a face the new design calls otherwise")), "{warnings:?}");
+
+    // 1 mm taller: the top is 1 mm above where the joint's face was. It is not taken.
+    let (mut asm, comp) = assembly();
+    let picked = faces(&asm);
+    let relinked = run(&mut asm, "component.relink", json!({"component": comp, "path": taller}));
+    let errors: Vec<&str> = relinked["joint_errors"].as_array().unwrap().iter().filter_map(|e| e["name"].as_str()).collect();
+    assert!(errors.contains(&"TopSeat") && errors.iter().all(|n| *n == "TopSeat"), "the joint stays in error: {relinked}");
+    assert_eq!(relinked["moved_occurrences"], json!([]), "{relinked}");
+    assert_eq!(faces(&asm), picked, "the joint keeps the face it named: {relinked}");
+    let warnings: Vec<&str> = relinked["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(!warnings.iter().any(|w| w.contains("calls otherwise")), "{warnings:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A gear's pitch circle picked on a linked wheel names the wheel's round face. When the wheel is
+/// made again (a new feature, the same cylinder), a relink finds that face again where it was,
+/// and the warning names the motion link it did that for, as it names a joint.
+#[test]
+fn relink_names_a_motion_link_whose_gear_circle_was_found_again() {
+    let dir = folder("remade-wheel-gear-circle");
+    let (before, after) = (dir.join("wheel-v1.sc"), dir.join("wheel-v2.sc"));
+    let wheel = json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 10, "height": 5, "body_name": "Wheel"});
+    let mut part_doc = Session::default();
+    run(&mut part_doc, "solid.cylinder", wheel.clone());
+    run(&mut part_doc, "file.save", json!({"path": before}));
+    let made = part_doc.doc.features.first().unwrap().id;
+    run(&mut part_doc, "timeline.delete", json!({"feature": made}));
+    run(&mut part_doc, "solid.cylinder", wheel);
+    run(&mut part_doc, "file.save", json!({"path": after}));
+
+    let mut asm = Session::default();
+    run(&mut asm, "component.create", json!({"name": "Base"}));
+    run(&mut asm, "solid.box", json!({"length": 80, "width": 60, "height": 5, "corner": [-20, -30, -10]}));
+    run(&mut asm, "component.activate", json!({"component": "root"}));
+    run(&mut asm, "occurrence.ground", json!({"occurrence": "Base", "grounded": true}));
+    run(&mut asm, "component.create", json!({"name": "Mate", "grounded": false}));
+    run(&mut asm, "solid.cylinder", json!({"base": [30, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 5}));
+    run(&mut asm, "component.activate", json!({"component": "root"}));
+    let inserted = run(&mut asm, "component.insert_design", json!({"path": before, "name": "Wheel"}));
+    let (comp, wheel) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
+    run(&mut asm, "occurrence.ground", json!({"occurrence": wheel, "grounded": false}));
+    // `flip`: b's z along a's, so the wheel and the mate stay as they are (not turned over onto
+    // z < 0, where the gear's circle is picked on nothing).
+    let axis = |occurrence: Value, x: f64| json!({"occurrence": occurrence, "point": [x, 0, 0], "z": [0, 0, 1]});
+    for (name, b, x) in [("Drive", json!(wheel), 0.0), ("Driven", json!("Mate"), 30.0)] {
+        run(&mut asm, "joint.create", json!({"type": "revolute", "name": name, "flip": true, "a": axis(json!("Base"), x), "b": axis(b, x)}));
+    }
+    let gear = run(&mut asm, "joint.gear", json!({"a": "Drive", "b": "Driven", "ra": {"occurrence": wheel, "circle": [10, 0, 2.5]}, "rb": 20}));
+    assert_eq!(gear["link"], json!(0), "{gear}");
+    let coupling = |s: &Session| s.doc.assembly.links.first().and_then(|l| l.coupling.clone());
+    let picked = coupling(&asm);
+
+    let relinked = run(&mut asm, "component.relink", json!({"component": comp, "path": after}));
+    // The circle names the wheel's round face as it is called now, and the link still works.
+    assert_ne!(coupling(&asm), picked, "{relinked}");
+    let listed = run(&mut asm, "joint.list", json!({}));
+    assert!(listed["links"][0].get("error").is_none_or(Value::is_null), "{listed}");
+    let warnings: Vec<&str> = relinked["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let named = |w: &&str| w.contains("motion link Drive -> Driven") && w.contains("named a face the new design calls otherwise");
+    assert!(warnings.iter().any(named), "{warnings:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A body the linked design renamed is another body to the link, and what was set on it here
+/// goes with the old one. Update Links, Relink and opening a design saved without link bodies say
+/// so, naming the body and what was lost, and say nothing about a body nothing was set on.
+#[test]
+fn update_and_relink_say_which_overrides_a_renamed_linked_body_took_with_it() {
+    for how in ["update", "relink", "open"] {
+        let relink = how == "relink";
+        let dir = folder(&format!("lost-overrides-{how}"));
+        let file = dir.join("src.sc");
+        let mut source = Session::default();
+        for (i, name) in ["Pin", "Cap", "Nut"].into_iter().enumerate() {
+            run(&mut source, "solid.box", json!({"length": 10 + i, "width": 10, "height": 10, "corner": [i * 100, 0, 0], "body_name": name}));
+        }
+        run(&mut source, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        let component = run(&mut s, "component.insert_design", json!({"path": file}))["component"].clone();
+        run(&mut s, "material.assign", json!({"bodies": ["Pin"], "material": "Brass"}));
+        run(&mut s, "appearance.assign", json!({"bodies": ["Pin"], "color": "#010203"}));
+
+        let host = dir.join("host.sc");
+        if how == "open" {
+            run(&mut s, "file.save", json!({"path": host, "linked_bodies": false}));
+        }
+        run(&mut source, "body.rename", json!({"body": "Pin", "name": "Stud"}));
+        run(&mut source, "body.rename", json!({"body": "Cap", "name": "Lid"}));
+        let changed = dir.join(if relink { "changed.sc" } else { "src.sc" });
+        run(&mut source, "file.save", json!({"path": changed}));
+        let reply = match how {
+            "relink" => run(&mut s, "component.relink", json!({"component": component, "path": changed})),
+            "open" => run(&mut Session::default(), "doc.open", json!({"path": host})),
+            _ => run(&mut s, "component.update_links", json!({})),
+        };
+        let warnings: Vec<&str> = reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        let lost: Vec<&&str> = warnings.iter().filter(|w| w.contains("set on it here")).collect();
+        assert_eq!(lost.len(), 1, "{how}: {warnings:?}");
+        assert!(
+            lost[0].contains("no body called `Pin` now") && lost[0].contains("material and appearance set on it here were removed"),
+            "{how}: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A linked custom material whose definition was edited here is a local override though its name
+/// is the one the link brought; one left alone is not.
+#[test]
+fn update_links_says_an_edited_custom_material_went_with_a_renamed_linked_body() {
+    for edited in [true, false] {
+        let dir = folder(&format!("lost-custom-{edited}"));
+        let file = dir.join("src.sc");
+        let mut source = properties_part(&file, "Alloy", Some(3.0), [12, 34, 56]);
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": file}));
+        if edited {
+            s.doc_mut().user_materials.iter_mut().find(|m| m.name == "Alloy").unwrap().density = 4.0;
+        }
+        run(&mut source, "body.rename", json!({"body": "Cube", "name": "Block"}));
+        run(&mut source, "file.save", json!({}));
+        let warnings = run(&mut s, "component.update_links", json!({}))["warnings"].to_string();
+        assert_eq!(warnings.contains("the material set on it here was removed"), edited, "edited {edited}: {warnings}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Bodies the design left unnamed take the file's name, numbered in build order (`src`,
+/// `src (2)`). Deleting one in the design passes its number on, so the numbers say nothing about
+/// which body is which: the host's references must stay on the bodies their faces and design
+/// names show, and one to the deleted body must fail instead of taking its neighbour.
+#[test]
+fn update_links_keeps_references_off_the_body_that_took_a_deleted_bodys_number() {
+    for deleted in [0, 1] {
+        let dir = folder(&format!("renumbered-{deleted}"));
+        let src = dir.join("src.sc");
+        let mut source = Session::default();
+        for i in 0..3 {
+            run(&mut source, "solid.box", json!({"length": 10 + i, "width": 10, "height": 10, "corner": [i * 100, 0, 0], "operation": "new"}));
+        }
+        run(&mut source, "file.save", json!({"path": src}));
+        let mut s = Session::default();
+        let linked = run(&mut s, "component.insert_design", json!({"path": src, "name": "L"}));
+        run(&mut s, "component.activate", json!({"component": linked["component"]}));
+        let names = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&s), ["src", "src (2)", "src (3)"]);
+        let picked = names(&s)[deleted].clone();
+        run(&mut s, "solid.move", json!({"bodies": [picked], "translate": [0, 0, 50]}));
+
+        let first = source.doc.features[deleted].id;
+        run(&mut source, "timeline.delete", json!({"features": [first.to_string()]}));
+        run(&mut source, "file.save", json!({"path": src}));
+        let updated = run(&mut s, "component.update_links", json!({}));
+
+        let mut left = vec!["src", "src (2)", "src (3)"];
+        let gone = left.remove(deleted);
+        assert_eq!(names(&s), left, "deleted {deleted}");
+        let warnings = updated["warnings"].to_string();
+        assert!(warnings.contains(&format!("unknown body `{gone}`")), "deleted {deleted}: {warnings}");
+        // Neither surviving body was moved in the deleted one's place.
+        for b in s.model.state().bodies.iter() {
+            let z = solidcraft_kernel::measure(&b.body).unwrap().centroid.z;
+            assert!((z - 5.0).abs() < 1e-6, "deleted {deleted}: {} at z {z}", b.name);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -19,6 +19,12 @@ While the window is open it follows the selection: selecting another component p
 that placement, and selecting bodies shows theirs, so two parts are compared without reopening
 it. Selecting nothing, or a face, an edge or a sketch, leaves the window as it is.
 
+With several component placements selected in the Browser the window measures them together:
+it is titled by their count, the figures are their totals, and **Placements** lists each one
+with its mass and volume. Position and Rotation are left out, being one placement's. A
+selection that holds a placement and another inside it is not measured (its bodies would count
+twice), and the window stays as it was.
+
 The same measurements are available through commands:
 
 ```json
@@ -34,6 +40,16 @@ The same measurements are available through commands:
 several instances of its parent; supply `path` (the complete list of occurrence ids from the
 root) to choose one of those placements. An ambiguous occurrence without a path returns an
 error. Both commands accept `descendants: false` to measure only directly owned bodies.
+
+`occurrence.properties` takes `with`, a list of other placements (each a path of occurrence ids
+from the root) measured together with the one asked for: `bodies` and `total` then cover them
+all, and `placements` has a row for each, the one asked for first, with its `occurrence`,
+`path`, `name`, `body_count`, `mass_g`, `volume_mm3` and `area_mm2`. A placement listed twice
+counts once; one inside another of them is refused.
+
+```json
+{"command":"occurrence.properties","params":{"occurrence":5,"with":[[8],[11]]}}
+```
 
 `occurrence.properties` also says where the instance sits, as `placement`: `in_parent` (its own
 placement in the component it is placed in) and `world` (every placement above it applied),
