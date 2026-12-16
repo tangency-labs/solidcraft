@@ -1845,7 +1845,7 @@ fn cylinder_cross_hole_reads_back() {
     assert!((part.volume(1e-9).unwrap() - expected).abs() < tolerance);
     let (record, _) = part.to_record().unwrap();
     let text = bodies(
-        vec![ExportBody { name: "cross hole".into(), record: &record, color: None, faces: Vec::new(), layer: String::new() }],
+        vec![ExportBody { name: "cross hole".into(), record: &record, color: None, faces: Vec::new(), layer: String::new(), material: None }],
         &Header::default(),
     )
     .unwrap();
