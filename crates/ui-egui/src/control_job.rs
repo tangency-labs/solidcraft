@@ -3469,6 +3469,113 @@ mod tests {
         assert_eq!(behind_got["ok"], true, "{behind_got}");
     }
 
+    #[test]
+    fn background_close_with_then_activate_waits_behind_held_active_edits_while_plain_close_answers() {
+        let mut h = desktop_window_with_a_box();
+        let doc_a = h.app.session.document_id.clone();
+        let docs_a_before = h.app.session.doc.features.len();
+        crate::documents::new_tab(&mut h.app);
+        let doc_b = h.app.session.document_id.clone();
+        crate::documents::new_tab(&mut h.app);
+        let doc_c = h.app.session.document_id.clone();
+        let docs_c_before = h.app.session.doc.features.len();
+        crate::documents::new_tab(&mut h.app);
+        let doc_d = h.app.session.document_id.clone();
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.session.document_id, doc_a);
+        h.frames(1);
+
+        let end = h.app.session.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+
+        let (held_read, held_read_reply) = ControlRequest::new("document.revision", json!({}));
+        let (held_box, held_box_reply) =
+            ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {"length": 3, "width": 3, "height": 3}}));
+        let (close_activate, close_activate_reply) = ControlRequest::new(
+            "engine.execute",
+            json!({"document": doc_b, "command": "document.close", "params": {"document_id": doc_b, "then_activate": doc_c}}),
+        );
+        for req in [held_read, held_box, close_activate] {
+            tx.send(req).unwrap();
+        }
+        h.frames(1);
+
+        assert!(h.app.session.model.checking_features(), "check still runs");
+        assert_eq!(h.app.session.document_id, doc_a, "close with then_activate must not switch active tab while held requests wait");
+        assert_eq!(h.app.docs.count(), 4, "tab B must remain open behind held requests");
+        assert!(held_read_reply.try_recv().is_err());
+        assert!(held_box_reply.try_recv().is_err());
+        assert!(close_activate_reply.try_recv().is_err());
+
+        // Plain background close without `then_activate` still answers right away during checks.
+        let (plain_close, plain_close_reply) = ControlRequest::new("document.close", json!({"document": doc_d}));
+        tx.send(plain_close).unwrap();
+        let plain_got = frames_until(&mut h, &plain_close_reply);
+        assert_eq!(plain_got["ok"], true, "{plain_got}");
+        assert!(h.app.session.model.checking_features(), "check still runs after plain background close");
+        assert_eq!(h.app.session.document_id, doc_a);
+        assert_eq!(h.app.docs.count(), 3);
+
+        end();
+        let held_got = frames_until(&mut h, &held_read_reply);
+        let box_got = frames_until(&mut h, &held_box_reply);
+        let close_got = frames_until(&mut h, &close_activate_reply);
+        assert_eq!(held_got["ok"], true, "{held_got}");
+        assert_eq!(box_got["ok"], true, "{box_got}");
+        assert_eq!(close_got["ok"], true, "{close_got}");
+        assert_eq!(h.app.session.document_id, doc_c, "C becomes active after A's edits finish");
+        assert_eq!(h.app.session.doc.features.len(), docs_c_before, "C must remain untouched");
+        assert_eq!(h.app.docs.count(), 2, "B closed cleanly");
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.session.document_id, doc_a);
+        assert_eq!(h.app.session.doc.features.len(), docs_a_before + 1, "box landed in A, not C");
+    }
+
+    #[test]
+    fn control_checks_barrier_stays_up_when_held_loop_hits_frame_budget() {
+        let mut h = desktop_window_with_a_box();
+        let rev_before = h.app.session.revision;
+        let end = h.app.session.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+
+        let mut read_replies = Vec::with_capacity(70);
+        for _ in 0..70 {
+            let (req, rep) = ControlRequest::new("document.revision", json!({}));
+            tx.send(req).unwrap();
+            read_replies.push(rep);
+        }
+        let (edit_req, edit_reply) =
+            ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {"length": 4, "width": 4, "height": 4}}));
+        tx.send(edit_req).unwrap();
+
+        // Drain all 71 requests into `control_held` over 2 frames (`PER_FRAME = 64`) while checks hold.
+        h.frames(2);
+        assert_eq!(h.app.control_held.len(), 71, "all 71 requests queued in control_held");
+        assert!(h.app.control_checks_waiting);
+
+        // Settle checks and run 1 frame (executes 64 reads; 6 reads + solid.box remain held).
+        end();
+        h.frames(1);
+        assert!(!h.app.control_held.is_empty(), "budget of 64 left remaining requests held");
+        assert!(edit_reply.try_recv().is_err(), "box still waits in control_held");
+
+        // Send a newer read while `solid.box` is still waiting in `control_held`.
+        let (late_read, late_reply) = ControlRequest::new("document.revision", json!({}));
+        tx.send(late_read).unwrap();
+        let late_got = frames_until(&mut h, &late_reply);
+        let edit_got = frames_until(&mut h, &edit_reply);
+        assert_eq!(edit_got["ok"], true, "{edit_got}");
+        assert_eq!(late_got["ok"], true, "{late_got}");
+        let post_rev = h.app.session.revision;
+        assert!(post_rev > rev_before);
+        assert!(
+            late_got["result"]["revision"].as_u64().unwrap() >= post_rev,
+            "late read must observe the edit ahead of it (before={rev_before}, after={post_rev}, got={late_got})"
+        );
+    }
+
     /// #29136 measure (`--include-ignored`): how long the window is held by an agent's read
     /// (`document.selection`, sent after every MCP tool reply) that comes while SMLib checks the
     /// user's last edit, a pattern of `n` x `n` holes through a plate. Both sides take the same
