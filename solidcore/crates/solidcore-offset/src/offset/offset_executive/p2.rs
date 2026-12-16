@@ -628,6 +628,9 @@ fn face_regularity(
     })
 }
 
+/// A face's fold ([`face_fold`]): the largest wall that works on it and the point where it folds.
+type FaceFold = Option<(f64, Option<[f64; 3]>)>;
+
 /// Not upstream (T-5017): the fold of the offset surface `offset` of `face`, if it folds:
 /// the largest wall that works on it and the point where it folds; `None` where it does
 /// not fold, is not certified either way, or has no NURB base. The test is
@@ -637,7 +640,7 @@ fn face_fold(
     original: &Brep,
     face: FaceId,
     offset: &crate::surface::offset_surface::OffsetSurface,
-) -> Result<Option<(f64, Option<[f64; 3]>)>> {
+) -> Result<FaceFold> {
     use crate::offset::construction::sheets::{least_wall, Regularity};
     let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, offset.base_surface())? else {
         return Ok(None);
@@ -3704,10 +3707,9 @@ impl OffsetExecutive {
             .collect();
         // the fold of face `f`'s offset, on kernel `k`; `None` where it does not fold or cannot
         // be built or tested here
-        let fold = |k: &Kernel, f: FaceId| -> Result<Option<(f64, Option<[f64; 3]>)>> {
+        let fold = |k: &Kernel, f: FaceId| -> Result<FaceFold> {
             k.check_cancelled(operation)?;
-            let Ok(faceuse) = select_offset_faceuse(original, f, extended, inset, operation)
-            else {
+            let Ok(faceuse) = select_offset_faceuse(original, f, extended, inset, operation) else {
                 return Ok(None);
             };
             let surface = match super::face::build(k, &creator, original, faceuse, true) {
@@ -3733,7 +3735,7 @@ impl OffsetExecutive {
                 rest.get(i).map_or(Ok(None), |&f| fold(k, f))
             })
         };
-        let found: Vec<Result<Option<(f64, Option<[f64; 3]>)>>> = match beside {
+        let found: Vec<Result<FaceFold>> = match beside {
             Some(made) => made.into_iter().map(|answer| answer.take(kernel)).collect(),
             None => rest.iter().map(|&f| fold(kernel, f)).collect(),
         };

@@ -298,7 +298,11 @@ fn a_fold_names_the_least_wall_over_every_face() {
         let sheet = two_parabola_sheet(&mut k, heights);
         let faces = sheet.face_list().to_vec();
         assert_eq!(faces.len(), 2);
-        let tight = if heights[0] > heights[1] { faces[0] } else { faces[1] };
+        let tight = if heights[0] > heights[1] {
+            faces[0]
+        } else {
+            faces[1]
+        };
         let err = thicken(&mut k, sheet, 11.0).unwrap_err();
         let Some(&Reason::Offset(OffsetFailure::Folds { face, largest, .. })) =
             err.failure().map(|f| &f.reason)
