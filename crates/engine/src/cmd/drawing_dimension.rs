@@ -924,9 +924,8 @@ fn outside_the_flat(s: &Session, drawing: &Drawing, view: u64, direction: Linear
     let basis = resolved.basis;
     let (a, b) = (basis.to_local(*points.first()?), basis.to_local(*points.last()?));
     let n = LineCoords::forward(direction, b - a)?.normal;
-    let middle = ((a + b) * 0.5).dot(n);
-    let across = flat.edges.iter().flat_map(|e| [e.a, e.b]).map(|p| basis.to_local(p.extend(0.0)).dot(n) - middle);
-    let (low, high) = across.fold((0.0_f64, 0.0_f64), |(low, high), d| (low.min(d), high.max(d)));
+    let ends: Vec<Vec2> = flat.edges.iter().flat_map(|e| [e.a, e.b]).map(|p| basis.to_local(p.extend(0.0))).collect();
+    let [low, high] = cad_geom::vec_geom::reach_from_middle(&ends, a, b, n)?;
     // The view's paper only scales and shifts its own axes.
     let factor = resolved.scale.value.factor();
     Some(if high <= -low { high * factor + DEFAULT_OFFSET_MM } else { low * factor - DEFAULT_OFFSET_MM })
