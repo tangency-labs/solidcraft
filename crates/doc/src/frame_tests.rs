@@ -2674,19 +2674,14 @@ fn a_plate_without_weld_round_trips_unchanged() {
     assert_eq!(back.feature(id), doc.feature(id));
 }
 
-/// Review N1: a reach of 520 on the stock K joint puts the last pair of each brace's holes (two
-/// lines, eleven holes a brace) about 30 mm past the brace's end (424 mm long), inside the box
-/// of the 45° brace but clear of its metal (from 490 the pair only clips the end, losing part of
-/// a hole). The plate is refused, naming the brace, not built with holes its member doesn't
-/// have (its far wall is checked first).
+/// Review N1: a reach of 520 on the stock K joint runs past the end of each brace (424 mm long).
+/// The holes stop on the braces, so the plate builds (each hole finds its far wall), where a pair
+/// past the end was once refused.
 #[test]
-fn a_hole_past_a_braces_end_fails_by_name() {
+fn a_reach_past_a_braces_end_keeps_its_holes_on_the_brace() {
     let (_, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "two", "reach": "520"}));
-    let st = model.state();
-    let b1 = st.bodies.iter().find(|b| b.frame_member_line.as_deref() == Some("b1")).unwrap();
-    let want = format!("a hole misses the far wall of `{}`", b1.name);
-    let error = error_of(&model, id);
-    assert!(error.contains(&want), "{want:?} in {error:?}");
+    assert_eq!(error_of(&model, id), "");
+    assert_eq!(joint_plate_bodies(&model, id).len(), 1);
 }
 
 /// Review I1: a K joint with members long enough for the longest reach (1500 mm), asking for the
