@@ -1283,8 +1283,10 @@ impl BSplineCurve {
     /// the two goes by the piece the derivatives are of: the one ending at `t`
     /// ([`Side::Right`], `from_left == false`) arrives, the one starting there
     /// ([`Side::Left`], `from_left == true`) leaves; the start of the curve always leaves
-    /// and its end always arrives. Upstream took the second derivative only, negated past
-    /// the middle of the interval, and only when two derivatives were asked for (#33566).
+    /// and its end always arrives. Derivatives past order `GW_MAX_DERIV` (5) are not read,
+    /// so a curve whose first five are all zero there keeps its zero. Upstream took the
+    /// second derivative only, negated past the middle of the interval, and only when two
+    /// derivatives were asked for (#33566).
     ///
     /// # Errors
     ///
