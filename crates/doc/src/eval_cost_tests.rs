@@ -15110,6 +15110,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         modelled_threads: None,
         clear_of: Arc::from([]),
         clear_read_indices: Arc::from([]),
+        neighbours: Arc::from([]),
         relative: Some(Arc::new(Relative { read: Vec::new(), made: vec![made], counter: CARRIED + 1 })),
     }));
 
@@ -19398,8 +19399,13 @@ fn beside_design(on_turned: bool) -> Beside {
     block(&mut doc, Vec3::new(at.x + 5.0, at.y + 20.0, up + 2.0), [10.0, 8.0, 3.0], "Pad");
     let mut seed = Model::new();
     seed.evaluate(&doc);
-    let arm = seed.state().bodies.iter().find(|b| doc.model_body_component(b) == turned && b.name != "Plate" && b.name != "Screw" && b.name != "Pad");
-    let arm = arm.map(|b| b.name.clone()).unwrap();
+    let state = seed.state();
+    let arm = state
+        .bodies
+        .iter()
+        .find(|b| doc.model_body_component(b) == turned && b.name != "Plate" && b.name != "Screw" && b.name != "Pad")
+        .map(|b| b.name.clone())
+        .unwrap();
     // The root part's cut into the arm: where the arm is, the cut is.
     let pocket = block(&mut doc, Vec3::new(50.0, -103.0, 47.0), [4.0, 4.0, 4.0], "Pocket");
     {
