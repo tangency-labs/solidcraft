@@ -393,6 +393,8 @@ pub struct ViewportState {
     simplified_edges: SimplifiedEdges,
     /// Where each weld bead's mesh lies along and across its run ([`BeadStrips`]).
     bead_strips: BeadStrips,
+    /// The weld beads' meshes as they are shown ([`BeadMeshes`]).
+    bead_meshes: BeadMeshes,
     /// The model scene key of the last scene built (`scene_key`).
     pub(crate) key: u64,
     /// That key without the display refinement's generation ([`scene_key_base`]): a refinement
@@ -1437,6 +1439,7 @@ fn base_scene_key_with_names(
 ) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     app.ui.visual_style.hash(&mut h);
+    app.preferences.weld_section_lines.hash(&mut h);
     app.preferences.vertex_markers.hash(&mut h);
     // The cached ground AO receiver and the ellipse share the selected ground plane.
     app.preferences.ground_shadow_follows_model.hash(&mut h);
@@ -2230,7 +2233,8 @@ fn drawn_plan(
     opaque: bool,
 ) -> Option<std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>> {
     let shaded = app.ui.visual_style != 2;
-    (shaded && opaque && app.viewport.gpu.is_some_and(|g| g.tess))
+    // (a bead's plan has each strip's own normals: it is drawn from its smooth mesh)
+    (shaded && opaque && app.viewport.gpu.is_some_and(|g| g.tess) && !is_bead(app, &b.name))
         .then(|| match refined(app, b) {
             Some((plan, _)) => Some(plan as std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>),
             None if repeated_copy(app, b) => None,
@@ -2331,8 +2335,9 @@ fn shown_mesh(
     if let Some(map) = thickness_of(app, b) {
         return map.mesh.clone();
     }
-    // A bead with its process's texture is drawn from its triangles too, not from a plan.
-    if bead_look(app, &b.name).is_some() {
+    // A bead, with its process's texture or drawn as one skin, is drawn from its triangles too,
+    // not from a plan.
+    if shown_as_skin(app, &b.name) || bead_look(app, &b.name).is_some() {
         return drawn_mesh(app, b);
     }
     if let Some((_, mesh)) = refined(app, b) {
@@ -2361,13 +2366,23 @@ fn drawn_mesh(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> std::syn
     if let Some(map) = thickness_of(app, b) {
         return map.mesh.clone();
     }
-    if let Some((_, mesh)) = refined(app, b) {
-        return mesh;
-    }
-    match crate::prefs::drawn_quality(app) {
-        solidcraft_engine::doc::display_quality::DisplayQuality::Normal => b.mesh(),
-        q => b.plan_mesh_at(q).unwrap_or_else(|| b.mesh()),
-    }
+    let mesh = match (refined(app, b), crate::prefs::drawn_quality(app)) {
+        (Some((_, mesh)), _) => mesh,
+        (None, solidcraft_engine::doc::display_quality::DisplayQuality::Normal) => b.mesh(),
+        (None, q) => b.plan_mesh_at(q).unwrap_or_else(|| b.mesh()),
+    };
+    if shown_as_skin(app, &b.name) { app.viewport.bead_meshes.of(&mesh, app.preferences.weld_section_lines) } else { mesh }
+}
+
+/// Whether `name` is a weld's bead: a placed weld's, or one of the open Weld panel's preview.
+fn is_bead(app: &SolveApp, name: &str) -> bool {
+    crate::dialogs_weld::is_preview(app, name) || app.session.weld_of_body(name).is_some()
+}
+
+/// Whether body `name` is a bead drawn as one smooth skin ([`BeadMeshes`]): in every style but
+/// Wireframe, which has nothing but its edges to show.
+fn shown_as_skin(app: &SolveApp, name: &str) -> bool {
+    app.ui.visual_style != 2 && is_bead(app, name)
 }
 
 /// The process's texture body `name` is shown with (W73), where it is a weld's bead or the open
@@ -3055,6 +3070,41 @@ impl BeadStrips {
     }
 }
 
+/// Each weld bead's mesh as it is shown: one smooth skin with lines round and across it
+/// ([`solidcraft_engine::doc::weld_contact::bead_mesh`]), by the address of the mesh it is made
+/// from, which is held so its address stays its own. Made once for each mesh.
+#[derive(Clone, Default)]
+struct BeadMeshes(std::sync::Arc<std::sync::Mutex<BeadMap>>);
+
+type BeadMap = std::collections::HashMap<(usize, bool), [std::sync::Arc<solidcraft_engine::geom::Mesh>; 2]>;
+
+impl BeadMeshes {
+    /// `sections`: with the lines across the bead too.
+    fn of(&self, mesh: &std::sync::Arc<solidcraft_engine::geom::Mesh>, sections: bool) -> std::sync::Arc<solidcraft_engine::geom::Mesh> {
+        let key = (std::sync::Arc::as_ptr(mesh) as usize, sections);
+        if let Ok(map) = self.0.lock()
+            && let Some([_, shown]) = map.get(&key)
+        {
+            return shown.clone();
+        }
+        let shown = std::sync::Arc::new(solidcraft_engine::doc::weld_contact::bead_mesh(mesh, sections));
+        if let Ok(mut map) = self.0.lock() {
+            map.insert(key, [mesh.clone(), shown.clone()]);
+        }
+        shown
+    }
+
+    /// Let go of the beads nothing else holds any more.
+    fn prune(&self) {
+        if let Ok(mut map) = self.0.lock() {
+            // (a mesh kept with its lines and without is held twice here)
+            let held: std::collections::HashSet<usize> =
+                map.iter().filter(|((at, lines), _)| map.contains_key(&(*at, !lines))).map(|((at, _), _)| *at).collect();
+            map.retain(|(at, _), [mesh, _]| std::sync::Arc::strong_count(mesh) > 1 + usize::from(held.contains(at)));
+        }
+    }
+}
+
 /// Whether a placement keeps distances (its turn orthonormal, as a rigid move or a mirror is): its
 /// edges simplified before it moves them are the same as simplified after.
 fn keeps_distances(m: &solidcraft_engine::doc::Mat) -> bool {
@@ -3121,6 +3171,8 @@ struct BodyDraw {
     no_edges: bool,
     /// Ordinary edges would cover this body's shaded faces at the current zoom.
     thin: bool,
+    /// A weld's bead in a shaded style: the lines between its faces are left out where it is smooth.
+    shaded_bead: bool,
     /// The edge ends that are no vertex ([`solidcraft_engine::doc::ModelBody::running_on`]),
     /// which its vertex markers leave out; none unless markers are drawn.
     running_on: std::sync::Arc<solidcraft_engine::kernel::RunningOn>,
@@ -3162,6 +3214,7 @@ impl BodyDraw {
         self.no_edges.hash(&mut h);
         self.thin.hash(&mut h);
         self.triangle_edge.map(|s| s.0).hash(&mut h);
+        self.shaded_bead.hash(&mut h);
         // The block holds the slot its box is tested under: another slot is another block.
         self.motion.hash(&mut h);
         self.values.as_ref().map(|v| std::sync::Arc::as_ptr(v) as usize).hash(&mut h);
@@ -3218,8 +3271,11 @@ impl BodyDraw {
         // (most do). A body drawn from its own mesh simplifies its own: nothing would share them.
         let shared = (edges && !self.edges_shared && self.edge_tol > 0.0 && self.place.as_ref().is_some_and(keeps_distances))
             .then(|| self.simplified.of(m, self.edge_tol));
+        let bead_lines = (shaded && edges && self.shaded_bead && !self.edges_shared)
+            .then(|| solidcraft_engine::doc::weld_contact::shaded_bead_edges(m));
         for (ei, e) in m.edges.iter().enumerate().filter(|_| edges && !self.edges_shared) {
-            if !m.edge_visible(ei) || (shaded && !m.shaded_edge_visible(ei)) {
+            if !m.edge_visible(ei) || (shaded && !m.shaded_edge_visible(ei))
+                || bead_lines.as_ref().is_some_and(|visible| !visible[ei]) {
                 continue;
             }
             let mut emit = |a: [f32; 3], b: [f32; 3]| {
@@ -4098,6 +4154,7 @@ fn build_scene_published(app: &SolveApp) -> (GpuScene, PublishedBlocks) {
     let mut kept = app.viewport.blocks.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default();
     let (mut sc, made, draws) = body_scene(app, &st, |_| true, true, &mut kept);
     app.viewport.simplified_edges.prune();
+    app.viewport.bead_meshes.prune();
     app.viewport.bead_strips.prune();
     keep_body_tris(app, &made);
     if let Ok(mut b) = app.viewport.blocks.lock() {
@@ -4652,8 +4709,11 @@ fn body_scene(
         // A body set to draw no edge lines (`body.edge_lines`), unless an Isolate shows it as them.
         // It is drawn from its own triangles: an instance draws its mesh's shared edges, which
         // every copy of that mesh shares.
+        // A weld uses the selected viewport style. Filter only joins
+        // between the patches of its face when shaded edges are enabled.
+        let shaded_bead = shaded && (crate::dialogs_weld::is_preview(app, &b.name) || app.session.weld_of_body(&b.name).is_some());
         let no_edges = !wire && s.doc.edgeless_bodies.contains(&b.name);
-        let instanced = if on_gpu || wire || no_edges || thickness.is_some() || bead.is_some() {
+        let instanced = if on_gpu || wire || no_edges || shaded_bead || thickness.is_some() || bead.is_some() {
             None
         } else if face_looks.is_empty() {
             instances.place(b, slots.instance, edge_colours, look, oit, slots.motion)
@@ -4699,6 +4759,7 @@ fn body_scene(
                 wire,
                 no_edges,
                 thin,
+                shaded_bead,
                 running_on: running_on.clone(),
                 values: None,
                 strips: None,
@@ -4725,6 +4786,7 @@ fn body_scene(
                 wire,
                 no_edges,
                 thin,
+                shaded_bead,
                 running_on,
                 values: thickness.map(|m| m.values.clone()),
                 strips: bead.map(|(_, strips, _)| strips),
@@ -7470,7 +7532,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     };
     for i in edge_bodies {
         let Some(b) = st.bodies.get(i) else { continue };
-        if passed_over(&b.name) {
+        // A bead is picked by its face alone: the lines between its strips are not shown, and
+        // one of them was always nearer the pointer than the face.
+        if passed_over(&b.name) || is_bead(app, &b.name) {
             continue;
         }
         // A ghosted frame member's vertices are picked, its edges are not.
@@ -9866,6 +9930,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     crate::prefs::hover_edge_width(&app.preferences).to_bits().hash(&mut h);
     app.viewport.hover_feature.hash(&mut h);
     app.viewport.hover_bodies.hash(&mut h);
+    crate::browser::selected_weld(app).hash(&mut h);
     crate::select_other::hovered_body(app).hash(&mut h);
     crate::select_other::hovered_occurrence(app).hash(&mut h);
     crate::select_other::hovered_face(app).hash(&mut h);
@@ -18438,6 +18503,46 @@ mod tests {
         assert!(plane.origin.dist(Vec3::new(0., 50., 10.)) < 1e-9, "{plane:?}");
     }
 
+    /// Right on the lines between a bead's faces, where an edge was always picked: the pointer
+    /// takes the bead's face, and the bead is drawn with its outline.
+    #[test]
+    fn a_weld_bead_is_picked_by_its_face_and_drawn_with_its_outline() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        for (name, width, height, corner) in [("Plate", 60, 8, [-50, -30, -8]), ("Stem", 8, 40, [-50, -4, 0])] {
+            let params = json!({"length":100,"width":width,"height":height,"corner":corner,"operation":"new","body_name":name});
+            app.run("solid.box", params).unwrap();
+        }
+        let state = app.session.world_state().unwrap();
+        let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+            let body = &state.body(name).unwrap().body;
+            let on = |f: &usize| body.face_square_level(*f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9);
+            json!({"face":p,"body":name,"index":(0..body.face_count()).find(on).unwrap()})
+        };
+        let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+        app.run("weld.create", json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":line}})).unwrap();
+        let world = crate::open_meshing::shown_world(&app);
+        let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)));
+        let mut faces = 0;
+        for b in world.bodies.iter().filter(|b| app.session.weld_of_body(&b.name).is_some()) {
+            let drawn = drawn_mesh(&app, b);
+            let lines = |m: &solidcraft_engine::geom::Mesh| (0..m.edges.len()).filter(|&e| m.edge_visible(e)).count();
+            assert!(lines(&drawn) > 0 && lines(&drawn) <= lines(&b.mesh()), "{} keeps its outline", b.name);
+            assert!(std::sync::Arc::ptr_eq(&drawn, &drawn_mesh(&app, b)), "made once");
+            for e in &b.mesh().edges {
+                let (Some(p), Some(q)) = (e.first(), e.last()) else { continue };
+                let Some(at) = proj.to_screen((*p + *q) * 0.5) else { continue };
+                for hit in pick(&app, &proj, at) {
+                    match hit {
+                        Hit::Edge { body, .. } | Hit::Vertex { body, .. } => assert!(app.session.weld_of_body(&body).is_none(), "a line of {body} was picked"),
+                        Hit::Face { body, .. } if app.session.weld_of_body(&body).is_some() => faces += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(faces > 0, "no pick took the bead's face");
+    }
+
     #[test]
     fn point_pick_tie_at_origin_prefers_the_drawn_point_after_deleting_coincident() {
         let mut s = solidcraft_engine_app::session();
@@ -20491,6 +20596,7 @@ mod tests {
             wire: false,
             no_edges: false,
             thin: false,
+            shaded_bead: false,
             running_on: Default::default(),
             values: None,
             strips: None,
@@ -20584,6 +20690,7 @@ mod tests {
             wire: false,
             thin: false,
             no_edges: false,
+            shaded_bead: false,
             running_on: Default::default(),
             values: None,
             strips: None,

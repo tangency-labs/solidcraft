@@ -38,8 +38,14 @@ use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{
-    Body, BoolOp, Contour, FaceSurface, FillOptions, KernelError, PathSeg, extrude_planar_regions, face_surface, fill_channel, revolve,
+    Body, BoolOp, Contour, EdgeCurveKind, FaceSurface, FillOptions, KernelError, PathSeg, extrude_planar_regions, face_surface, fill_channel, revolve,
 };
+
+mod contact;
+pub mod curved;
+
+pub(crate) use contact::boundary_points;
+pub use contact::{WeldEdit, WeldTask, build_weld_with, curved_joint_ends, curved_joint_roots, fillet_joint_roots};
 
 use crate::up_to;
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
@@ -246,6 +252,8 @@ pub enum WeldNotice {
     },
     /// A floating weld's unusual corner (T79, Q199).
     Float(crate::weld_float::FloatNote),
+    /// What the curved bead builder left out or could not do ([`curved`]), in words.
+    Curved(String),
 }
 
 impl WeldNotice {
@@ -317,6 +325,7 @@ impl WeldNotice {
                 "The path turns {:.0}° out of the sketch's plane: the weld's section is carried round the corner.",
                 angle.to_degrees()
             )),
+            Self::Curved(what) => Some(what.clone()),
             _ => None,
         }
     }
@@ -487,6 +496,12 @@ pub fn build_saving_start(settings: &mut WeldSettings, parts: &[(&str, &Body)]) 
 
 /// [`build_weld`], and the `start` pick a fillet's intermittent lengths chose afresh.
 fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    build_with(settings, parts, None, curved::on())
+}
+
+/// [`build`], for an open weld editor's `task`, with the joints the curved bead builder takes
+/// ([`curved`]) built by it where `curved`.
+fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask>, curved: bool) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let _span = solidcraft_profile::span("weld", "build_weld");
     let s = settings;
     // a floating weld reads its sketch, which only the model has ([`build_floating`])
@@ -501,6 +516,9 @@ fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld,
         other_side_added(&mut built, far, true);
         // shortcut: no start saved for a weld on both sides apart, until its sides save their own
         return Ok((built, None));
+    }
+    if curved && let Some(joint) = curved::joint(s, parts, task) {
+        return Ok((curved::build(s, parts, &joint, task)?, None));
     }
     let level = level(s);
     let mut start = None;
@@ -1796,6 +1814,22 @@ pub fn fillet_runs_closed(settings: &WeldSettings, parts: &[(&str, &Body)]) -> b
         return false;
     }
     let Ok(line) = picked(settings, "line", parts) else { return false };
+    // No ring has a straight edge: with one picked, the parts need not be asked about every pick
+    // (1.6 s for six picks on an 18-tube frame).
+    let straight = |p: &Picked| {
+        p.edge && parts.get(p.part).and_then(|(_, body)| body.edge_curve(p.index)).is_some_and(|c| matches!(c.kind(), EdgeCurveKind::Line))
+    };
+    if line.iter().any(straight) {
+        return false;
+    }
+    // Every joint has to be a ring: one edge alone mostly says no already, and the others need not
+    // be asked about (on a post picked edge by edge they were two thirds of the wait for its beads).
+    if line.len() > 1
+        && let Some(edge) = line.iter().position(|p| p.edge)
+        && fillet_joints(&line[edge..=edge], parts).0.iter().any(|pick| !closed_joint(pick, parts))
+    {
+        return false;
+    }
     let (picks, _) = fillet_joints(&line, parts);
     !picks.is_empty() && picks.iter().all(|pick| closed_joint(pick, parts))
 }
@@ -3275,7 +3309,7 @@ fn straight_section(root: Vec2, toes: [Vec2; 2], face: FilletFace) -> Option<Reg
 /// between the toes by its face: flat, or an arc `height` over or `depth` under the chord from
 /// toe to toe, as the kernel's bead has it. `None` where the kernel's fill refuses the face (a
 /// convex one past half a circle, a concave one that reaches a wall).
-fn faced_section(root: Vec2, toes: [Vec2; 2], walls: [Vec<Seg2>; 2], face: FilletFace) -> Option<Region2> {
+pub(crate) fn faced_section(root: Vec2, toes: [Vec2; 2], walls: [Vec<Seg2>; 2], face: FilletFace) -> Option<Region2> {
     let contour = match face {
         FilletFace::Flat => Contour::Flat,
         FilletFace::Convex { height } => Contour::Convex { height },

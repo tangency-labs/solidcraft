@@ -8,6 +8,7 @@ use crate::{
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::kernel::Body;
+use solidcraft_engine::doc::weld_build::{WeldEdit, WeldTask};
 use solidcraft_engine::doc::{ModelBody, ModelState};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -92,10 +93,30 @@ struct Jobs {
     stand_in: Option<(String, Slot<Option<Vec<Body>>>)>,
     /// The last preview shown and what it was built from: a spot clicked after it builds alone.
     last: Option<Arc<(solidcraft_engine::doc::weld::WeldSettings, Arc<ModelState>, solidcraft_engine::weld_beads::WeldPreview)>>,
+    /// What the curved beads of the preview keep between its builds, and the request building now.
+    editor: Arc<OpenEditor>,
+    /// Since when curved beads are being worked out, until the user is told that they are slow.
+    since: Option<web_time::Instant>,
+}
+
+/// How long a weld may build before the user is told that it is slow.
+const SLOW_WELD: std::time::Duration = std::time::Duration::from_secs(20);
+
+// Workers own revision tokens, never the dialog lifetime. Closing the
+// last copy of the editor stops queued branches at the next boundary.
+#[derive(Default)]
+struct OpenEditor(WeldEdit);
+
+impl Drop for OpenEditor {
+    fn drop(&mut self) {
+        self.0.next_task();
+    }
 }
 
 /// A preview worked out off the window thread.
 struct Built {
+    /// The request it was built for: curved beads stop when a newer one comes.
+    task: WeldTask,
     /// Its beads, what the user is told about them and its path's length, or why there are none.
     beads: Result<solidcraft_engine::weld_beads::WeldPreview, String>,
     /// For a butt weld, the shape of the groove the plates are cut to.
@@ -340,7 +361,12 @@ fn start_telling(world: Arc<ModelState>, items: &[Sel]) -> Option<Slot<Option<&'
     Some(off_thread(move || {
         let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
         let picks: Vec<(&str, usize, bool, [f64; 3])> = picks.iter().map(|(n, i, e, p)| (n.as_str(), *i, *e, *p)).collect();
-        solidcraft_engine::doc::weld_build::weld_type_for(&parts, &picks)
+        let started = web_time::Instant::now();
+        let told = solidcraft_engine::doc::weld_build::weld_type_for(&parts, &picks);
+        if std::env::var_os("PG_FRAME_TRACE").is_some() {
+            eprintln!("APP weld type told in {:.2} s", started.elapsed().as_secs_f64());
+        }
+        told
     }))
 }
 
@@ -608,14 +634,31 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     restyle(state);
     // one preview is worked out at a time: a newer one starts when the one running is done
     let waiting = key != state.previewed && state.jobs.build.is_some();
+    if waiting {
+        // (curved beads stop where they next ask; every other build runs to its end)
+        state.jobs.editor.0.next_task();
+    }
     if key != state.previewed && state.jobs.build.is_none() {
         state.previewed = key.clone();
+        state.jobs.since = None;
+        app.session.drop_weld_draft();
         let plan = if shown.is_empty() { Ok(None) } else { app.session.weld_preview_plan(&p) };
         match plan {
             Ok(Some((mut settings, world))) => {
+                let task = state.jobs.editor.0.next_task();
+                // curved beads take seconds: Done need not wait for them
+                let slow = solidcraft_engine::doc::weld_build::curved::on()
+                    && settings.weld_type == "fillet"
+                    && settings.path.is_none()
+                    && settings.extent.is_none()
+                    && settings.spans.is_none();
+                if slow {
+                    app.session.keep_weld_draft(settings.clone(), &world, Vec::new());
+                    state.jobs.since = Some(web_time::Instant::now());
+                }
                 // a weld whose exact build takes seconds shows a quick stand-in first
-                let (quick, on) = (settings.clone(), world.clone());
-                state.jobs.stand_in = Some((key.clone(), off_thread(move || solidcraft_engine::weld_beads::weld_stand_in(&quick, &on))));
+                let (quick, on, asked) = (settings.clone(), world.clone(), task.clone());
+                state.jobs.stand_in = Some((key.clone(), off_thread(move || solidcraft_engine::weld_beads::weld_stand_in_for(&asked, &quick, &on))));
                 let last = state.jobs.last.clone();
                 state.jobs.build = Some((
                     key,
@@ -628,7 +671,8 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                         t_one_face: solidcraft_engine::weld_beads::weld_t_cut_one_face(&settings, &world),
                         // (the start its From/To or intermittent lengths chose afresh is saved in
                         // the settings kept with the preview, for OK to place)
-                        beads: solidcraft_engine::weld_beads::build_weld_preview_adding(&mut settings, &world, last.as_deref()),
+                        beads: solidcraft_engine::weld_beads::build_weld_preview_for(&task, &mut settings, &world, last.as_deref()),
+                        task,
                         from: (settings, world),
                     }),
                 ));
@@ -642,6 +686,11 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             Err(why) => show_preview(state, Err(why)),
         }
     }
+    // Slow curved beads say so, as any notice, and keep building: nothing stops them.
+    if state.jobs.since.is_some_and(|since| since.elapsed() >= SLOW_WELD) {
+        state.jobs.since = None;
+        app.set_status("This weld takes a while. Press Done to carry on: it finishes in the background.", false);
+    }
     let quick = state.jobs.stand_in.as_ref().and_then(|(key, slot)| take(slot).map(|b| (key.clone(), b)));
     if let Some((key, quick)) = quick {
         state.jobs.stand_in = None;
@@ -650,6 +699,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             && state.jobs.build.as_ref().is_some_and(|(building, _)| *building == key)
             && let Some(beads) = quick
         {
+            app.session.show_weld_draft(&beads);
             show_beads(state, beads, None);
         }
     }
@@ -659,11 +709,18 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     if ended && built.is_none() {
         // the build broke off with no answer: said, and the next change is previewed again
         state.jobs.build = None;
+        state.jobs.since = None;
+        app.session.drop_weld_draft();
         show_preview(state, Err("the weld could not be built: change a setting to try again".into()));
     }
     if let Some((key, built)) = built {
         state.jobs.build = None;
         state.jobs.stand_in = None;
+        if key == state.previewed && built.beads.is_err() && !built.task.current() {
+            // (stopped for a change that was taken back since: asked for again)
+            state.previewed.clear();
+            return true;
+        }
         if key == state.previewed {
             // the corners that turn either way get a ghost of the shape a click gives (pg2 W2):
             // built once more after the beads are shown, so the preview never waits for it
@@ -677,8 +734,10 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             // OK places these beads as they are: the weld is not built a second time, which
             // would hold the window for as long as the preview took
             state.jobs.last = built.beads.as_ref().ok().map(|preview| Arc::new((built.from.0.clone(), built.from.1.clone(), preview.clone())));
-            if let Ok(preview) = &built.beads {
-                app.session.keep_weld_preview(built.from.0, &built.from.1, preview.beads.clone());
+            state.jobs.since = None;
+            match &built.beads {
+                Ok(preview) => app.session.keep_weld_preview(built.from.0, &built.from.1, preview.beads.clone()),
+                Err(_) => app.session.drop_weld_draft(),
             }
             // edges picked all round the plates close an edge weld's loop: all around as well
             let loop_closed = built.beads.as_ref().is_ok_and(|preview| {
@@ -755,6 +814,19 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::Se
     })
 }
 
+/// Tell the user what became of welds placed while they were still being worked out, as any
+/// notice is told.
+pub(crate) fn tell_news(app: &mut SolveApp) {
+    use solidcraft_engine::weld_beads::WeldNews;
+    for news in app.session.take_weld_news() {
+        match news {
+            WeldNews::Placed(weld) => app.set_localized_status(format!("{weld} is still being calculated. It finishes in the background."), false),
+            WeldNews::Ready(weld) => app.set_localized_status(format!("{weld} is ready."), false),
+            WeldNews::Failed(weld, why) => app.set_localized_status_sticky(format!("{weld} has no bead: {why}. Edit it or delete it in the Welds folder.")),
+        }
+    }
+}
+
 /// Whether each click on a face is a place of its own for this weld type: the spots on one
 /// sheet, and a stud placed by a click on a flat face. For every other type a face is one pick.
 fn takes_places(kind: WeldType) -> bool {
@@ -798,19 +870,30 @@ fn collect_for_type(d: &mut Dialog) {
         input.items.retain(|sel| !matches!(sel, Sel::Face { .. }) || faces.insert(sel));
     }
     let floating = input.items.iter().any(|sel| sketched(sel).is_some());
-    // Tangent Chain, offered for a sketch's curves and on from the first one picked
-    if !floating {
-        input.chain = None;
+    let Kind::Weld(state) = &d.kind else { return };
+    // Tangent Chain, offered for a sketch's curves and on from the first one picked; with the
+    // curved bead builder for a fillet's edges too, off until ticked (the playground's own builder
+    // follows the edges by itself)
+    let was_floating = state.panel.floating;
+    let on_edges = !floating && state.panel.weld_type == WeldType::Fillet && solidcraft_engine::doc::weld_build::curved::on();
+    if floating {
+        if !was_floating || input.chain.is_none() {
+            input.chain = Some(true);
+        }
+    } else if on_edges && !was_floating {
+        input.chain = input.chain.or(Some(false));
+    } else {
+        input.chain = on_edges.then_some(false);
         input.chain_seeds.clear();
         input.chain_written.clear();
-    } else if input.chain.is_none() {
-        input.chain = Some(true);
     }
+    let tangent_chain = on_edges && input.chain == Some(true);
     let chain = input.chain.filter(|_| input.items.iter().any(|sel| sketch_curve(sel).is_some()));
     let none = input.items.is_empty();
     if let Kind::Weld(state) = &mut d.kind {
         let p = &mut state.panel;
-        (p.floating, p.sketch_chain) = (floating, chain);
+        (p.floating, p.sketch_chain) = (floating, if on_edges { Some(tangent_chain) } else { chain });
+        p.tangent_chain = tangent_chain;
         // what was read of plates no longer picked
         if none || floating {
             p.groove_read = false;
@@ -828,8 +911,12 @@ fn collect_for_type(d: &mut Dialog) {
 
 /// `sel`, and where it is a sketch's curve every curve that carries it on smoothly (Tangent Chain,
 /// [`solidcraft_engine::doc::sketch::Sketch::tangent_chain`]; a 3D curve's,
-/// [`solidcraft_engine::doc::weld_path::wire_tangent_chain`]).
+/// [`solidcraft_engine::doc::weld_path::wire_tangent_chain`]); a part's edge brings the edges it runs
+/// on into.
 pub(crate) fn tangent_curves(s: &solidcraft_engine::Session, sel: &Sel) -> Vec<Sel> {
+    if matches!(sel, Sel::Edge { .. }) {
+        return crate::dialogs::curve_edges(s, sel);
+    }
     let alone = vec![sel.clone()];
     let Some((sketch, id)) = sketch_curve(sel) else { return alone };
     let state = s.model.state();
@@ -857,6 +944,22 @@ fn sketch_curve(sel: &Sel) -> Option<(u64, &str)> {
         Sel::ExternalSketchCurve { sketch, id } | Sel::SketchCurve { id, sketch: Some(sketch) } => Some((*sketch, id.as_str())),
         _ => None,
     }
+}
+
+/// Takes the last pick out of `input` where another is left: with Tangent Chain on, the edge
+/// clicked last with the edges it brought.
+fn take_last_pick(input: &mut crate::selection::SelInput) -> Option<Sel> {
+    if input.chain != Some(true) {
+        return if input.items.len() >= 2 { input.items.pop() } else { None };
+    }
+    if input.chain_seeds.len() < 2 {
+        return None;
+    }
+    let (pick, _) = input.chain_seeds.pop()?;
+    let left = crate::selection::ItemSet::of(input.chain_seeds.iter().filter_map(|(_, chain)| chain.as_ref()).flatten());
+    input.items.retain(|sel| left.contains(sel));
+    input.chain_written = input.items.clone();
+    Some(pick)
 }
 
 fn next_number(app: &SolveApp) -> String {
@@ -1564,7 +1667,7 @@ fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
     let Kind::Weld(state) = &mut d.kind else { return };
     state.panel.size_target_active = false;
     let armed = state.size_from.take();
-    let target = d.inputs.first_mut().and_then(|input| if armed.is_some_and(|n| input.items.len() > n.max(1)) { input.items.pop() } else { None });
+    let target = d.inputs.first_mut().and_then(|input| if armed.is_some_and(|n| input.items.len() > n.max(1)) { take_last_pick(input) } else { None });
     let Some(target) = target else { return };
     let key = match &d.kind {
         Kind::Weld(state) if state.panel.legs_unequal() || state.panel.unequal_legs => "z1",
@@ -1928,6 +2031,17 @@ pub(crate) fn applied_again(app: &SolveApp, state: &mut WeldDialog) {
     state.panel.picks = Picks::default();
     state.panel.notices.clear();
     state.panel.number = next_number(app);
+}
+
+#[test]
+fn weld_editor_closure_retires_background_work() {
+    let jobs = Jobs::default();
+    let copy = jobs.clone();
+    let task = jobs.editor.0.next_task();
+    drop(jobs);
+    assert!(task.current());
+    drop(copy);
+    assert!(!task.current());
 }
 
 #[cfg(test)]

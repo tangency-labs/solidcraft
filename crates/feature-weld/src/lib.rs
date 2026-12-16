@@ -12,6 +12,7 @@ pub mod symbol_place;
 pub mod up_to;
 pub mod weld;
 pub mod weld_build;
+pub mod weld_contact;
 pub mod weld_edge;
 pub mod weld_fillet;
 pub mod weld_fillet_apart;
@@ -36,6 +37,7 @@ pub mod weld_symbol_place;
 pub mod weld_tab_slot;
 pub mod weld_tack;
 pub mod weld_tolerance;
+pub mod weld_touch;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

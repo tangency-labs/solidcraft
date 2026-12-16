@@ -147,23 +147,27 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         }
     }
     // A weld placed on the model must build: one whose bead cannot is refused, never saved. A weld
-    // without picks or a path (a floating weld's, T79) is a symbol only.
+    // without picks or a path (a floating weld's, T79) is a symbol only. (The weld tool may place
+    // one it is still working out: its beads are then built in the background, and the user told
+    // if they cannot be.)
     let mut placed = None;
+    let mut early = None;
     if settings.picks.values().any(|group| !group.is_empty()) || settings.path.is_some() {
         let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
         // the bead the weld tool previewed for exactly this weld on this model is placed as it
         // is: building it again here would hold the window for as long as the preview took
         // (either way the weld keeps the start its From/To or intermittent lengths chose, T345)
-        let beads = match s.previewed_weld_beads(&settings, &state) {
-            Some((beads, start)) => {
-                if let Some(start) = start {
-                    settings.picks.entry("start".into()).or_insert(start);
-                }
-                beads
+        if let Some((beads, start)) = s.previewed_weld_beads(&settings, &state) {
+            if let Some(start) = start {
+                settings.picks.entry("start".into()).or_insert(start);
             }
-            None => crate::weld_beads::build_saving_start(&mut settings, &state).map_err(|why| bad(CMD, why))?,
-        };
-        placed = Some((state.clone(), beads));
+            placed = Some((state.clone(), beads));
+        } else if let Some(beads) = s.drafted_weld_beads(&settings, &state) {
+            early = Some(beads);
+        } else {
+            let beads = crate::weld_beads::build_saving_start(&mut settings, &state).map_err(|why| bad(CMD, why))?;
+            placed = Some((state.clone(), beads));
+        }
     }
     if let Some(old) = replace {
         let at = s.doc.welds.iter().position(|w| w.id == old).ok_or_else(|| bad(CMD, "the weld to replace does not exist"))?;
@@ -172,6 +176,8 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         let (id, number) = (weld.id, weld.number);
         if let Some((world, beads)) = placed {
             s.keep_weld_beads(id, &world, beads);
+        } else if let Some(beads) = early {
+            s.keep_early_weld(id, beads);
         }
         return serde_json::to_value(WeldCreated { id, number: format!("W{number}"), param_warnings: Vec::new() })
             .map_err(|e| bad(CMD, e.to_string()));
@@ -195,6 +201,8 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
     s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol, symbol_place: None, suppressed: false, symbol_deleted: false });
     if let Some((world, beads)) = placed {
         s.keep_weld_beads(id, &world, beads);
+    } else if let Some(beads) = early {
+        s.keep_early_weld(id, beads);
     }
     serde_json::to_value(WeldCreated { id, number: format!("W{number}"), param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }

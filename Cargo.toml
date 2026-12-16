@@ -36,6 +36,8 @@ solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit", default-featur
 solidcraft-feature-fabrication = { path = "crates/feature-fabrication", default-features = false }
 solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline", default-features = false }
 solidcraft-feature-weld = { path = "crates/feature-weld", default-features = false }
+# Weld playground (local only, never a PR): the curved-face bead builder
+solidcraft-weld-curved = { path = "crates/weld-curved", default-features = false }
 solidcraft-feature-plastic = { path = "crates/feature-plastic", default-features = false }
 solidcraft-feature-cam = { path = "crates/feature-cam" }
 solidcraft-feature-forms = { path = "crates/feature-forms", default-features = false }
@@ -334,6 +336,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.solidcraft-doc]
 opt-level = 2
+# The curved-face bead builder (crates/weld-curved, local only): its own sums, fully optimised.
+[profile.dev.package.solidcraft-weld-curved]
+opt-level = 3
 
 # Tests and lints (`cargo xtask ci`, GitHub CI): quick to build, quick enough to run. Light
 # optimisation, line tables only (file:line in backtraces), no LTO, no debug assertions.

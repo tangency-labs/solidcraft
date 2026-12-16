@@ -3877,7 +3877,7 @@ fn fillet_edges(s: &Session, sel: &Sel, chain: bool) -> Vec<Sel> {
 /// What a pick into an input with Tangent Chain on stands for: an edge with every edge that
 /// continues it smoothly as a curve, from the model's exact edges
 /// ([`solidcraft_engine::doc::ModelBody::curve_chain`]), the pick first; anything else alone.
-fn curve_edges(s: &Session, sel: &Sel) -> Vec<Sel> {
+pub(crate) fn curve_edges(s: &Session, sel: &Sel) -> Vec<Sel> {
     let mut out = vec![sel.clone()];
     if let Sel::Edge { body, index, .. } = sel
         && let Some(b) = crate::open_meshing::session_world(s).body(body)

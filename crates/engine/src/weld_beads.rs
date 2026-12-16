@@ -4,7 +4,7 @@
 use crate::Session;
 use solidcraft_doc::kernel::Body;
 use solidcraft_doc::weld::{WeldPick, WeldSettings};
-use solidcraft_doc::weld_build::{BuiltWeld, WeldBuildRefusal};
+use solidcraft_doc::weld_build::{BuiltWeld, WeldBuildRefusal, WeldTask};
 use solidcraft_doc::{Mat, ModelBody, ModelState, apply_point};
 use solidcraft_geom::Aabb3;
 use solidcraft_kernel::api::record::Vec3;
@@ -51,7 +51,44 @@ pub struct WeldBeads {
     building: bool,
     /// The beads the weld tool last previewed: the model and the weld they were built from.
     /// Placing exactly that weld on that model takes them as they are ([`Session::keep_weld_preview`]).
-    previewed: Option<(Weak<ModelState>, WeldSettings, Vec<Body>)>,
+    previewed: Kept,
+    /// The weld the weld tool is still working out, and what can be shown of it so far
+    /// ([`Session::keep_weld_draft`]).
+    drafted: Kept,
+    /// Welds placed before their beads were worked out.
+    early: BTreeSet<u64>,
+    /// What the user is still to be told of those.
+    news: Vec<WeldNews>,
+}
+
+/// What became of a weld placed before its beads were worked out, by its name.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WeldNews {
+    Placed(String),
+    Ready(String),
+    /// Why it has no bead.
+    Failed(String, String),
+}
+
+/// Beads the weld tool made, with the model and the weld they were made from.
+type Kept = Option<(Weak<ModelState>, WeldSettings, Vec<Body>)>;
+
+/// The beads `kept` holds, when they were made for `settings` on `world`, and the `start` picks
+/// they were made with. The groove's name builds nothing: the bead follows the plates as they are
+/// cut; nor does a start the preview chose afresh, which the weld asked for has not got yet.
+fn made_for(kept: &Kept, settings: &WeldSettings, world: &Arc<ModelState>) -> Option<(Vec<Body>, Option<Vec<WeldPick>>)> {
+    let (built_on, built_from, beads) = kept.as_ref()?;
+    let start = built_from.picks.get("start").cloned();
+    let same = {
+        let mut built_from = built_from.clone();
+        built_from.groove.clone_from(&settings.groove);
+        (built_from.bead_colour, built_from.plain_texture) = (settings.bead_colour, settings.plain_texture);
+        if !settings.picks.contains_key("start") {
+            built_from.picks.remove("start");
+        }
+        built_from == *settings
+    };
+    (same && built_on.upgrade().is_some_and(|w| Arc::ptr_eq(&w, world))).then(|| (beads.clone(), start))
 }
 
 struct Built {
@@ -311,8 +348,30 @@ pub struct WeldPreview {
 /// lengths chose afresh (a `start` pick, T345), for OK to place with the weld; with what the
 /// builder tells of the weld's path.
 pub fn build_weld_preview_saving(settings: &mut WeldSettings, world: &ModelState) -> Result<WeldPreview, String> {
+    let built = built_saving_start(settings, world);
+    preview_of(built, settings, world)
+}
+
+/// [`build_weld_preview_adding`] for the request `task` of the open Weld panel: a newer request
+/// stops a fillet's curved beads, and they are cut from the ones [`weld_stand_in_for`] sewed.
+pub fn build_weld_preview_for(
+    task: &WeldTask,
+    settings: &mut WeldSettings,
+    world: &Arc<ModelState>,
+    last: Option<&(WeldSettings, Arc<ModelState>, WeldPreview)>,
+) -> Result<WeldPreview, String> {
+    if settings.weld_type != "fillet" || settings.path.is_some() {
+        return build_weld_preview_adding(settings, world, last);
+    }
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    let built = task.build_saving_start(settings, &parts);
+    preview_of(built, settings, world)
+}
+
+/// What the Weld panel shows of `built`, the weld `settings` on the model `world`.
+fn preview_of(built: Result<BuiltWeld, WeldBuildRefusal>, settings: &WeldSettings, world: &ModelState) -> Result<WeldPreview, String> {
     use solidcraft_doc::weld_build::WeldNotice;
-    built_saving_start(settings, world)
+    built
         .map(|built| WeldPreview {
             course: course(settings, world),
             notes: built.notices.iter().filter_map(WeldNotice::text).collect(),
@@ -440,6 +499,13 @@ pub fn weld_stand_in(settings: &WeldSettings, world: &ModelState) -> Option<Vec<
     solidcraft_doc::weld_build::stand_in(settings, &parts)
 }
 
+/// [`weld_stand_in`] for the request `task` of the open Weld panel: a fillet's curved beads as sewn,
+/// not yet cut off at the other parts, where the curved builder takes it.
+pub fn weld_stand_in_for(task: &WeldTask, settings: &WeldSettings, world: &ModelState) -> Option<Vec<Body>> {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    task.draft_beads(settings, &parts).map(|(beads, _)| beads).or_else(|| weld_stand_in(settings, world))
+}
+
 /// Whether a fillet weld of `settings` runs closed round its joint on the model `world` (a ring
 /// round a stud, a rod or a tube): all around by itself, with no ends and no other side. False
 /// for another weld type. For a thread of its own, like the preview.
@@ -499,7 +565,16 @@ struct Stale {
 /// when they cannot be rebuilt.
 fn keep_rebuilt(held: &mut WeldBeads, weld: Stale, beads: Result<Vec<ModelBody>, String>, model: &Arc<ModelState>) {
     let mut beads = beads;
+    let early = held.early.remove(&weld.id);
+    if early {
+        held.news.push(match &beads {
+            Ok(_) => WeldNews::Ready(weld.name.clone()),
+            Err(why) => WeldNews::Failed(weld.name.clone(), why.clone()),
+        });
+    }
+    // (what an early weld shows so far is no bead to fall back on)
     if beads.is_err()
+        && !early
         && let Some(kept) = held.built.remove(&weld.id)
         && kept.settings == weld.settings
         && kept.name == weld.name
@@ -578,27 +653,67 @@ impl Session {
     pub fn keep_weld_preview(&self, settings: WeldSettings, world: &Arc<ModelState>, beads: Vec<Body>) {
         if let Ok(mut held) = self.weld_beads.lock() {
             held.previewed = Some((Arc::downgrade(world), settings, beads));
+            held.drafted = None;
         }
+    }
+
+    /// Say that the weld `settings` on `world` is being worked out off the window thread, with
+    /// `beads` to show until then: placing it meanwhile does not wait, and the view builds its
+    /// beads in the background ([`Session::take_weld_news`]).
+    pub fn keep_weld_draft(&self, settings: WeldSettings, world: &Arc<ModelState>, beads: Vec<Body>) {
+        if let Ok(mut held) = self.weld_beads.lock() {
+            held.drafted = Some((Arc::downgrade(world), settings, beads));
+        }
+    }
+
+    /// What can be shown by now of the weld being worked out ([`Session::keep_weld_draft`]).
+    pub fn show_weld_draft(&self, beads: &[Body]) {
+        if let Ok(mut held) = self.weld_beads.lock()
+            && let Some((.., shown)) = &mut held.drafted
+        {
+            *shown = beads.to_vec();
+        }
+    }
+
+    /// No weld is being worked out any more.
+    pub fn drop_weld_draft(&self) {
+        if let Ok(mut held) = self.weld_beads.lock() {
+            held.drafted = None;
+        }
+    }
+
+    /// What [`Session::keep_weld_draft`] kept, when it is for `settings` on `world`.
+    pub(crate) fn drafted_weld_beads(&self, settings: &WeldSettings, world: &Arc<ModelState>) -> Option<Vec<Body>> {
+        made_for(&self.weld_beads.lock().ok()?.drafted, settings, world).map(|(beads, _)| beads)
+    }
+
+    /// Weld `id` was placed before its beads were worked out: show `beads` until they are.
+    pub(crate) fn keep_early_weld(&self, id: u64, beads: Vec<Body>) {
+        let Some(weld) = self.doc.welds.iter().find(|w| w.id == id) else { return };
+        let name = weld.name();
+        let mut beads = Ok(named(&name, &weld.settings, beads));
+        if let Ok(mut held) = self.weld_beads.lock() {
+            if held.standard.is_some() {
+                paint(&mut beads, &weld.settings, held.standard);
+            }
+            held.early.insert(id);
+            held.news.push(WeldNews::Placed(name.clone()));
+            // (built on an empty model, with no region: stale, so the view builds it)
+            let model = Arc::new(ModelState::default());
+            held.built.insert(id, Built { model, settings: weld.settings.clone(), name, beads, course: None, region: None });
+            held.shown = None;
+        }
+    }
+
+    /// What to tell the user of welds placed before their beads were worked out, each once.
+    pub fn take_weld_news(&self) -> Vec<WeldNews> {
+        self.weld_beads.lock().map(|mut held| std::mem::take(&mut held.news)).unwrap_or_default()
     }
 
     /// The beads kept by [`Session::keep_weld_preview`], when they are the beads of `settings`
     /// on `world`, and the `start` picks the preview saved (T345), for the weld to keep.
     pub(crate) fn previewed_weld_beads(&self, settings: &WeldSettings, world: &Arc<ModelState>) -> Option<(Vec<Body>, Option<Vec<WeldPick>>)> {
-        let held = self.weld_beads.lock().ok()?;
-        let (built_on, built_from, beads) = held.previewed.as_ref()?;
-        let start = built_from.picks.get("start").cloned();
-        // the groove's name builds nothing: the bead follows the plates as they are cut; nor does
-        // a start the preview chose afresh, which the weld asked for has not got yet
-        let same = {
-            let mut built_from = built_from.clone();
-            built_from.groove.clone_from(&settings.groove);
-            (built_from.bead_colour, built_from.plain_texture) = (settings.bead_colour, settings.plain_texture);
-            if !settings.picks.contains_key("start") {
-                built_from.picks.remove("start");
-            }
-            built_from == *settings
-        };
-        (same && built_on.upgrade().is_some_and(|w| Arc::ptr_eq(&w, world))).then(|| (beads.clone(), start))
+        made_for(&self.weld_beads.lock().ok()?.previewed, settings, world)
     }
 
     /// The beads `weld.create` with `params` would place on the model as it is now (the Weld

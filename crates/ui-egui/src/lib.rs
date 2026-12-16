@@ -5959,6 +5959,7 @@ impl SolveApp {
         if self.session.weld_beads_building() {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
+        dialogs_weld::tell_news(self);
         // Routing survives a layout re-pass, but never the next input frame. The legacy
         // policy retains its original per-pass cancellation flag behavior.
         if fresh_input {

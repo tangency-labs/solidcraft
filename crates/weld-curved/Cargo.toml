@@ -1,0 +1,28 @@
+[package]
+name = "solidcraft-weld-curved"
+description = "Weld playground (local only, never a PR): fillet beads sewn from the parts' own planes and cylinders"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = ["solidcore"]
+solidcore = ["solidcraft-kernel/solidcore"]
+# The kernel's own timers compiled in, for the timing probe (tests/frame_times.rs), which prints
+# where the kernel's time went. Off, the spans named here are empty inline calls.
+kernel-times = ["solidcraft-profile/enabled"]
+
+[dependencies]
+solidcraft-geom = { workspace = true }
+solidcraft-kernel = { workspace = true }
+solidcraft-profile = { workspace = true }
+
+# The Test_Frame probe (tests/frame_upper.rs) reads the model and the joint's roots.
+[dev-dependencies]
+solidcraft-doc = { workspace = true }
+solidcraft-io = { workspace = true }
+serde_json = { workspace = true }

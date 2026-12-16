@@ -559,6 +559,40 @@ fn weld_panel_lists_the_welds_made_and_opens_one_again() {
     assert_eq!(listed(&app, &mut d).len(), 2);
 }
 
+/// The fillet's Tangent Chain (offered with the curved bead builder on): ticked, one edge of a rim
+/// with rounded corners stands for the whole rim; unticked, for itself again. Size up to takes out
+/// the edge clicked last with its chain.
+#[test]
+fn weld_tangent_chain_takes_the_rim_one_edge_is_on_and_gives_it_back() {
+    let mut app = app();
+    app.run("solid.box", json!({"length":60,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Plate"})).unwrap();
+    app.run("solid.fillet", json!({"edges":[[-30,-20,4],[30,-20,4],[30,20,4],[-30,20,4]],"radius":5})).unwrap();
+    let world = crate::open_meshing::session_world(&app.session);
+    let mesh = world.body("Plate").expect("the plate").mesh();
+    // the straight edge along the plate's front at height z
+    let front = |z: f64| {
+        let index = (0..mesh.edges.len())
+            .find(|&i| mesh.edges[i].len() >= 2 && mesh.edges[i].iter().all(|p| (p.y + 20.0).abs() < 1e-6 && (p.z - z).abs() < 1e-6))
+            .expect("the front edge");
+        Sel::Edge { body: "Plate".into(), index, point: mesh.edges[index][0] }
+    };
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].chain = Some(false);
+    d.inputs[0].items = vec![front(8.0)];
+    assert!(event(&mut app, &mut d, WeldPanelEvent::SketchChain(true)));
+    assert_eq!(d.inputs[0].items.len(), 8, "four straight edges and four arcs");
+    assert_eq!(request(&d).unwrap()["picks"]["line"].as_array().unwrap().len(), 8);
+    // another rim clicked, then taken out again as the last pick
+    d.inputs[0].items.push(front(0.0));
+    d.sync_input_chains(&app.session);
+    assert_eq!(d.inputs[0].items.len(), 16);
+    assert_eq!(take_last_pick(&mut d.inputs[0]), Some(front(0.0)));
+    assert_eq!(d.inputs[0].items.len(), 8);
+    assert!(take_last_pick(&mut d.inputs[0]).is_none(), "the joint itself stays");
+    assert!(event(&mut app, &mut d, WeldPanelEvent::SketchChain(false)));
+    assert_eq!(d.inputs[0].items, vec![front(8.0)]);
+}
+
 #[test]
 fn weld_dialog_left_new_bead_target_saves_and_keeps_the_tool_open() {
     let mut h = crate::scenario::Harness::new();
@@ -592,6 +626,37 @@ fn weld_done_errors_stay_in_the_dialog_and_programmatic_calls_do_not_open_it() {
     // (the picks are the dialog's own selections now, never typed labels: no bad label to refuse)
     app.session.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap();
     assert!(app.dialog.is_none());
+}
+
+/// Done while the weld is still being worked out: it is placed, its bead is built after, and the
+/// user is told of both.
+#[test]
+fn weld_done_before_the_bead_is_ready_places_it_and_finishes_later() {
+    use solidcraft_engine::weld_beads::WeldNews;
+    let mut app = app();
+    app.run("solid.box", json!({"length":60,"width":40,"height":8,"corner":[-30,-20,-8],"operation":"new","body_name":"Base"})).unwrap();
+    app.run("solid.box", json!({"length":8,"width":40,"height":30,"corner":[-4,-20,0],"operation":"new","body_name":"Web"})).unwrap();
+    let world = app.session.world_state().unwrap();
+    let body = &world.body("Web").unwrap().body;
+    let foot = (0..body.edge_count())
+        .find_map(|e| {
+            let curve = body.edge_curve(e)?;
+            let [a, b] = curve.interval();
+            let p = curve.point(0.5 * (a + b))?;
+            ((p.x - 4.0).abs() < 1e-6 && p.y.abs() < 1e-6 && p.z.abs() < 1e-6).then_some((e, p))
+        })
+        .expect("the web's foot");
+    let p = json!({"weld_type":"fillet","size":{"a":3},"picks":{"line":[{"edge":[foot.1.x, foot.1.y, foot.1.z],"body":"Web","index":foot.0}]}});
+    let (settings, world) = app.session.weld_preview_plan(&p).unwrap().unwrap();
+    app.session.keep_weld_draft(settings, &world, Vec::new());
+    app.run("weld.create", p).unwrap();
+    assert_eq!(app.session.doc.welds.len(), 1);
+    let name = app.session.doc.welds[0].name();
+    assert_eq!(app.session.take_weld_news(), [WeldNews::Placed(name.clone())]);
+    // drawing the design builds it
+    let shown = crate::open_meshing::shown_world(&app);
+    assert_eq!(shown.bodies.len(), 3, "{:?}", app.session.weld_problem(app.session.doc.welds[0].id));
+    assert_eq!(app.session.take_weld_news(), [WeldNews::Ready(name)]);
 }
 
 #[test]

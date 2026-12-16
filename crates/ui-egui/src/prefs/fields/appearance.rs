@@ -52,6 +52,9 @@ macro_rules! appearance_preferences {
             /// The colour of weld beads without one of their own (#24180 W68), or `None` (the
             /// default) for weld blue.
             weld_bead_colour: Option<[u8; 3]> = None, PAGE_APPEARANCE;
+            /// Lines across a weld's bead where one section of it ends and the next begins; off, a bead
+            /// shows its outline alone.
+            weld_section_lines: bool = true, PAGE_APPEARANCE;
         }
     };
 }
