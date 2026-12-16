@@ -2080,7 +2080,7 @@ fn assert_bent_pole_patch_meshes(bump: f64, chord: f64, what: &str) -> (f64, f64
     let mut sides: BTreeMap<(u32, u32), u32> = BTreeMap::new();
     for t in &w.triangles {
         assert!(t[0] != t[1] && t[1] != t[2] && t[2] != t[0], "{what}: triangle {t:?} has two corners on one vertex");
-        let (a, b, c) = (xyz(t[0]), xyz(t[1]), xyz(t[2]));
+        let (a, b, c) = (w.positions[t[0] as usize], w.positions[t[1] as usize], w.positions[t[2] as usize]);
         let twice = length(cross(sub(b, a), sub(c, a)));
         assert!(twice > 0.0, "{what}: triangle {t:?} has no area");
         area += 0.5 * twice;
@@ -2153,5 +2153,22 @@ fn a_thin_patch_with_a_pole_and_a_bent_trim_meshes_at_a_fine_chord() {
         let (area, enclosed) = assert_bent_pole_patch_meshes(0.0, chord, &format!("flat, {what}"));
         assert!((area - enclosed).abs() <= 1e-9 * enclosed, "flat, {what}: the mesh's area {area}, its boundary polygon's {enclosed}");
         assert_bent_pole_patch_meshes(0.03, chord, &format!("bent, {what}"));
+    }
+}
+
+#[test]
+fn probe_33765_sweep() {
+    for bump in [0.0, 0.03] {
+        for chord in [0.2, 0.1, 0.06, 0.04, 0.03, 0.025, 0.02, 0.015, 0.012, 0.01, 0.008, 0.005, 0.003, 0.001] {
+            let what = format!("bump {bump} chord {chord}");
+            let r = std::panic::catch_unwind(|| assert_bent_pole_patch_meshes(bump, chord, &what));
+            match r {
+                Ok((a, e)) => eprintln!("SWEEP {what}: ok area {a} enclosed {e}"),
+                Err(p) => {
+                    let m = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string())).unwrap_or_default();
+                    eprintln!("SWEEP {what}: FAIL {}", m.chars().take(260).collect::<String>());
+                }
+            }
+        }
     }
 }
