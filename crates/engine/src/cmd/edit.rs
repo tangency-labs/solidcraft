@@ -5097,6 +5097,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    // A redefine that gives the pick the feature already held (the window sends back what it was
+    // opened with) leaves it as old as it was: a new depth does not make the region a new pick.
+    {
+        let old_profiles = old.kind.profile_sels();
+        for (sketch, sel) in new.kind.profile_sels_mut() {
+            let held: Vec<&solidcraft_doc::ProfileSel> =
+                old_profiles.iter().filter(|(old_sk, _)| *old_sk == sketch).map(|(_, old_sel)| *old_sel).collect();
+            super::features::keep_older_mark(sel, &held);
+        }
+    }
     // A pattern of components redefined by component name (as the Pattern dialog sends it) keeps
     // each old seed whose component stays in the new list.
     if let (FeatureKind::Pattern { seeds, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) = (&old.kind, &mut new.kind)

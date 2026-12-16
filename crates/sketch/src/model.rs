@@ -1461,6 +1461,22 @@ impl Sketch {
         self.points.get(i).map(|p| p.pos)
     }
 
+    /// The lines (curve ids) that point the other way in `after` than they do here: the angle between
+    /// their directions is over 120 degrees. A line that is a point in either sketch, or is not in
+    /// both, is not named. This reads the finished geometry only, whatever held the line's ends.
+    pub fn lines_turned_round(&self, after: &Sketch) -> Vec<String> {
+        let direction = |sketch: &Sketch, id: &str| match sketch.curves.iter().find(|c| c.id == id)?.kind {
+            CurveKind::Line { a, b } => Some((sketch.point(b)? - sketch.point(a)?).normalized()?),
+            _ => None,
+        };
+        self.curves
+            .iter()
+            .filter(|c| matches!(c.kind, CurveKind::Line { .. }))
+            .filter(|c| direction(self, &c.id).zip(direction(after, &c.id)).is_some_and(|(was, now)| was.dot(now) < -0.5))
+            .map(|c| c.id.clone())
+            .collect()
+    }
+
     pub(crate) fn check_pos(p: Vec2) -> Result<Vec2> {
         if in_range(p) { Ok(p) } else { Err(SketchError::Invalid(format!("point {:?}", [p.x, p.y]))) }
     }

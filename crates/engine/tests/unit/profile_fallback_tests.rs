@@ -1425,6 +1425,28 @@ fn a_waist_pulled_apart_builds_the_older_choice_with_its_warning() {
     }
 }
 
+/// A depth given again to an older design's Extrude (`timeline.redefine`) leaves its region as it
+/// was: the pick is the same one, so the region pulled apart by a later size still builds the older
+/// choice with its warning, and is not refused as a new pick is.
+#[test]
+fn an_older_extrude_given_its_depth_again_keeps_the_older_choice_of_its_region() {
+    let points = [[60., 60.], [100., 60.], [85., 80.], [100., 100.], [60., 100.], [75., 80.]];
+    for w in [74.0, 70.0] {
+        let mut s = dimensioned_polygon(&points, ("W", "85 mm"), &[(2, "x", "W")], sided(6));
+        from_an_older_file(&mut s);
+        // The depth is given with the pick as the first profile of the sketch, which is the region
+        // the waist is until a size pulls it apart.
+        let params = json!({"sketch": "S1", "profiles": [0], "distance": 7, "operation": "new", "exact_regions": true});
+        run(&mut s, "timeline.redefine", json!({"feature": "E1", "command": "solid.extrude", "params": params}));
+        run(&mut s, "parameters.change", json!({"name": "W", "expression": format!("{w} mm")}));
+        let (error, warning) = result(&s, "E1");
+        assert_eq!(error, None, "W = {w}: refused");
+        assert!(warning.unwrap_or_default().contains("any more"), "W = {w}: built without the warning");
+        let area = 20.0 * (75.0 - w) * (75.0 - w) / (115.0 - w);
+        assert!((volume(&s) - area * 7.0).abs() < 0.01, "W = {w}: built {}, expected {}", volume(&s), area * 7.0);
+    }
+}
+
 /// The design is saved with the pick it had when it was drawn, not the older choice a size change
 /// made it take: saved and opened again it holds the same pick and builds the same body with the
 /// same warning.
@@ -1722,8 +1744,107 @@ fn a_line_that_turns_with_its_size_and_turns_back_is_followed_by_the_pick() {
     for h in ["18.7", "19", "22", "26", "30", "32"] {
         run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{h} mm")}));
         assert_eq!(result(&s, "Extrude1").0, None, "H {h}: refused");
+        let way_out = result(&s, "Sketch1").1.unwrap_or_default();
+        assert!(way_out.contains("l3 turned round"), "H {h}: the way out does not say the line turned: {way_out:?}");
         run(&mut s, "parameters.change", json!({"name": "H", "expression": "10 mm"}));
         assert_eq!(result(&s, "Extrude1"), (None, None), "back from {h}");
+        assert_eq!(result(&s, "Sketch1"), (None, None), "back from {h}: the sketch is as drawn but says it turned");
         assert!((volume(&s) - drawn).abs() < 1e-6, "back from {h}: {} against {drawn}", volume(&s));
+    }
+}
+
+/// The same disc and chord, with the chord's ends held by sizes along x from the origin: `A` to its
+/// start and `200 mm - A` to its end, which swap places when `A` passes 100 mm. Nothing in it names
+/// a side of the line to the solver, so the solve cannot tell that the line turned round. `tie`
+/// says how the chord is kept level and gets a side: `level` (a level line alone), `fixed` (a fixed
+/// point 5 mm from it) or `free` (a level line and a point 5 mm from it, put 100 mm along). `piece`
+/// is the side of the chord that is picked with the inside of the circle: `right` the large piece,
+/// `left` the cap.
+fn chord_held_by_distances(tie: &str, piece: &str) -> Session {
+    let mut s = crate::session();
+    let k = |name: &str| format!("sketch.constraint.{name}");
+    let level = |s: &mut Session| {
+        run(s, &k("horizontal_vertical"), json!({"line": "l1", "mode": "horizontal"}));
+    };
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "60 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [100, 100], "radius": 30}));
+    run(&mut s, &k("fix"), json!({"entity": "c1", "fixed": true}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 110], [140, 110]]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.start"], "type": "distance_x", "value": "A"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.start"], "type": "distance_y", "value": "110 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.end"], "type": "distance_x", "value": "200 mm - A"}));
+    match tie {
+        "level" => level(&mut s),
+        "fixed" => {
+            run(&mut s, "sketch.point", json!({"point": [100, 115]}));
+            run(&mut s, &k("fix"), json!({"entity": "p1", "fixed": true}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["p1", "l1"], "type": "distance", "value": "5 mm"}));
+        }
+        _ => {
+            level(&mut s);
+            run(&mut s, "sketch.point", json!({"point": [100, 115]}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "distance_x", "value": "100 mm"}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["p1", "l1"], "type": "distance", "value": "5 mm"}));
+        }
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": piece}]]});
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "10 mm", "operation": "new", "name": "E1"}),
+    );
+    s
+}
+
+/// The design written out and opened again, as a person saves and reopens it.
+fn reopened(s: &mut Session) {
+    let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).expect("the design opens again");
+    *s = crate::session_new(opened);
+}
+
+/// A size that turns the chord round while its ends are held by sizes along x: the picked piece
+/// ("right of the line", "left of it") is the other piece once the line points the other way, and no
+/// part of the region shows the turn. The edit is refused and the body stays, whatever way the size
+/// got there: in one step, past the circle's middle, over a size already past it, or after the
+/// design was saved and opened again. A size that leaves the line as drawn is still accepted.
+#[test]
+fn a_size_that_turns_a_chord_held_by_distances_is_refused_when_the_pick_does_not_show_the_turn() {
+    // Each path: sizes in turn, and whether each is taken. A size is refused or the body is as the
+    // size says; `reopen` after the step writes the design out and opens it again.
+    let paths: [&[(&str, bool, bool)]; 5] = [
+        &[("140", false, false)],
+        &[("95", true, false), ("140", false, false)],
+        &[("95", true, false), ("120", false, false), ("140", false, false)],
+        &[("95", true, true), ("120", false, false), ("140", false, false)],
+        &[("70", true, false), ("80", true, true), ("140", false, false)],
+    ];
+    for tie in ["level", "fixed", "free"] {
+        for piece in ["right", "left"] {
+            for path in paths {
+                let mut s = chord_held_by_distances(tie, piece);
+                let mut last = volume(&s);
+                let mut shown = result(&s, "E1");
+                let name = format!("{tie} {piece} {path:?}");
+                for (size, taken, reopen) in path {
+                    let outcome = s.execute("parameters.change", &json!({"name": "A", "expression": format!("{size} mm")}));
+                    if *taken {
+                        outcome.unwrap_or_else(|e| panic!("{name}: {size} was refused: {e}"));
+                        last = volume(&s);
+                        shown = result(&s, "E1");
+                    } else {
+                        let error = outcome.err().map(|e| e.to_string()).unwrap_or_default();
+                        assert!(error.contains("the values were not changed"), "{name}: {size} was accepted: {error:?} (volume {})", volume(&s));
+                        assert!((volume(&s) - last).abs() < 1e-6, "{name}: {size}: the body changed to {}", volume(&s));
+                        assert_eq!(result(&s, "E1"), shown, "{name}: {size}: the feature keeps what it showed");
+                    }
+                    if *reopen {
+                        reopened(&mut s);
+                        assert!((volume(&s) - last).abs() < 1e-6, "{name}: reopened, the body is {}", volume(&s));
+                    }
+                }
+            }
+        }
     }
 }

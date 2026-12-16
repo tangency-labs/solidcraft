@@ -1157,8 +1157,7 @@ fn sided_pieces(ss: &SolvedSketch, want: &std::collections::BTreeMap<&str, Curve
     if want.is_empty() || want.len() > 512 || ss.profiles.len() > 10_000 {
         return None;
     }
-    let drawn = |id: &str| sketch.curves.iter().any(|curve| curve.id == id && !curve.construction && !curve.centerline);
-    if !want.keys().all(|id| drawn(id)) {
+    if !all_drawn(sketch, want) {
         return None;
     }
     let alone = alone_sketch(sketch, |id| want.contains_key(id));
@@ -1204,12 +1203,16 @@ struct Parts {
 
 /// [`Parts`] of the saved curves `want` in `sketch`, when they are all still drawn and the kept
 /// regions and the tails together use every one of them; otherwise the rule does not apply.
+/// Whether every curve of the saved sides `want` is drawn (not construction) in `sketch`.
+fn all_drawn(sketch: &solidcraft_sketch::Sketch, want: &std::collections::BTreeMap<&str, CurveSide>) -> bool {
+    want.keys().all(|id| sketch.curves.iter().any(|curve| curve.id == *id && !curve.construction && !curve.centerline))
+}
+
 fn region_parts(sketch: &solidcraft_sketch::Sketch, want: &std::collections::BTreeMap<&str, CurveSide>) -> Option<Parts> {
     if want.is_empty() || want.len() > 512 {
         return None;
     }
-    let drawn = |id: &str| sketch.curves.iter().any(|curve| curve.id == id && !curve.construction && !curve.centerline);
-    if !want.keys().all(|id| drawn(id)) {
+    if !all_drawn(sketch, want) {
         return None;
     }
     let alone = alone_sketch(sketch, |id| want.contains_key(id));
@@ -1324,6 +1327,20 @@ pub fn pick_shows_turn(
     selection: &ProfileSel,
     turned: &[String],
 ) -> Option<bool> {
+    pick_shows_turn_of(before, after, selection, turned, &[])
+}
+
+/// [`pick_shows_turn`] where the lines in `read_off` are ones only the finished sketches say turned
+/// (the solve named none): one of them counts for a pick whose saved curves are all drawn
+/// before the edit and after it. A pick that lost a curve is left to the rules that decide it
+/// without the turn (a sketch turned over by a negative size), so it is no refusal here.
+pub fn pick_shows_turn_of(
+    before: &solidcraft_sketch::Sketch,
+    after: &solidcraft_sketch::Sketch,
+    selection: &ProfileSel,
+    turned: &[String],
+    read_off: &[String],
+) -> Option<bool> {
     let mut asked: Option<bool> = None;
     let mut ask = |sided: &[SidedCurve]| {
         if !sided.iter().any(|s| turned.contains(&s.curve)) {
@@ -1331,26 +1348,53 @@ pub fn pick_shows_turn(
         }
         let want: std::collections::BTreeMap<&str, CurveSide> = sided.iter().map(|s| (s.curve.as_str(), s.side)).collect();
         // Each line of this loop that turned must show it: past a corner in one state, not both.
-        let shown = sided.iter().filter(|s| turned.contains(&s.curve)).all(|s| has_tail(before, &want, &s.curve) != has_tail(after, &want, &s.curve));
+        let missing = || !all_drawn(before, &want) || !all_drawn(after, &want);
+        let shown = sided
+            .iter()
+            .filter(|s| turned.contains(&s.curve))
+            .all(|s| has_tail(before, &want, &s.curve) != has_tail(after, &want, &s.curve) || (read_off.contains(&s.curve) && missing()));
 
         asked = Some(asked.unwrap_or(true) && shown);
     };
-    fn walk(selection: &ProfileSel, ask: &mut dyn FnMut(&[SidedCurve])) {
-        match selection {
-            ProfileSel::Curves { loops, sides, .. } => {
-                for k in 0..loops.len() {
-                    if let Some(sided) = saved_sides(loops, sides, k) {
-                        ask(sided);
-                    }
+    each_saved_loop(selection, &mut ask);
+    asked
+}
+
+/// For a feature's profile pick, whether the line a size edit turned round has come back: every
+/// loop of the pick that names `line` has it past a corner before the edit and not after it. The
+/// pick saved the line as it was drawn, so a line that is no longer past a corner is as it was
+/// saved and the turn that put it there is undone. `None` when no loop of the pick names `line`.
+pub fn pick_shows_turn_undone(
+    before: &solidcraft_sketch::Sketch,
+    after: &solidcraft_sketch::Sketch,
+    selection: &ProfileSel,
+    line: &str,
+) -> Option<bool> {
+    let mut undone: Option<bool> = None;
+    each_saved_loop(selection, &mut |sided: &[SidedCurve]| {
+        if sided.iter().any(|s| s.curve == line) {
+            let want: std::collections::BTreeMap<&str, CurveSide> = sided.iter().map(|s| (s.curve.as_str(), s.side)).collect();
+            let back = all_drawn(before, &want) && all_drawn(after, &want) && has_tail(before, &want, line) && !has_tail(after, &want, line);
+            undone = Some(undone.unwrap_or(true) && back);
+        }
+    });
+    undone
+}
+
+/// Each loop of a pick that saved the sides of its curves.
+fn each_saved_loop(selection: &ProfileSel, ask: &mut dyn FnMut(&[SidedCurve])) {
+    match selection {
+        ProfileSel::Curves { loops, sides, .. } => {
+            for k in 0..loops.len() {
+                if let Some(sided) = saved_sides(loops, sides, k) {
+                    ask(sided);
                 }
             }
-            ProfileSel::SidedCurves { loops, .. } => loops.iter().for_each(|sided| ask(sided)),
-            ProfileSel::Mixed { picks } => picks.iter().for_each(|pick| walk(pick, ask)),
-            _ => {}
         }
+        ProfileSel::SidedCurves { loops, .. } => loops.iter().for_each(|sided| ask(sided)),
+        ProfileSel::Mixed { picks } => picks.iter().for_each(|pick| each_saved_loop(pick, ask)),
+        _ => {}
     }
-    walk(selection, &mut ask);
-    asked
 }
 
 fn sided_names(want: &std::collections::BTreeMap<&str, CurveSide>) -> String {

@@ -1179,6 +1179,47 @@ pub(super) fn made_now_unless_held(selection: &mut ProfileSel, held: &[&ProfileS
     go(selection, &every);
 }
 
+/// A pick that saves its sides, as the curves of each loop (sorted), for telling whether two picks
+/// are the same one: the mark of an older design's pick does not count, and a pick kept as curves
+/// or as curves with sides is the same pick when they name the same loops.
+fn saved_loops(selection: &ProfileSel) -> Option<Vec<Vec<String>>> {
+    let mut loops: Vec<Vec<String>> = match selection {
+        ProfileSel::Curves { loops, sides, .. } if !sides.is_empty() => loops.clone(),
+        ProfileSel::SidedCurves { loops, .. } => loops.iter().map(|l| l.iter().map(|s| s.curve.clone()).collect()).collect(),
+        _ => return None,
+    };
+    loops.iter_mut().for_each(|l| l.sort());
+    loops.sort();
+    Some(loops)
+}
+
+/// A redefine that gives a pick the feature already held (the same loops of curves, as the window
+/// sends back what it was opened with) leaves it the pick it was: it keeps the mark of an older
+/// design's pick, which a pick made now never has ([`made_now`]).
+pub(super) fn keep_older_mark(selection: &mut ProfileSel, held: &[&ProfileSel]) {
+    fn older(pick: &ProfileSel, mine: &[Vec<String>]) -> bool {
+        match pick {
+            ProfileSel::Mixed { picks } => picks.iter().any(|pick| older(pick, mine)),
+            ProfileSel::Curves { before_two_parts: true, .. } | ProfileSel::SidedCurves { before_two_parts: true, .. } => {
+                saved_loops(pick).is_some_and(|loops| loops == mine)
+            }
+            _ => false,
+        }
+    }
+    match selection {
+        ProfileSel::Mixed { picks } => picks.iter_mut().for_each(|pick| keep_older_mark(pick, held)),
+        ProfileSel::Curves { .. } | ProfileSel::SidedCurves { .. } => {
+            let Some(mine) = saved_loops(&*selection) else { return };
+            if held.iter().any(|pick| older(pick, &mine))
+                && let ProfileSel::Curves { before_two_parts, .. } | ProfileSel::SidedCurves { before_two_parts, .. } = selection
+            {
+                *before_two_parts = true;
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
     let mut selection = profiles_given(p, cmd)?;
     made_now(&mut selection);

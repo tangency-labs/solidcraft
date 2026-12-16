@@ -154,6 +154,11 @@ pub struct SolveReport {
 }
 
 impl SolveReport {
+    /// The warning that names a line the edit turned round, as [`SolveReport::turned`] holds it.
+    pub fn turned_warning(line: &str) -> String {
+        format!("{line} turned round; check the sketch")
+    }
+
     pub fn ok(&self) -> bool {
         self.status == SolveStatus::Solved
     }
@@ -6583,7 +6588,7 @@ fn solve_inner(
             lines.sort_unstable();
             lines.dedup();
             for name in names(lines) {
-                let text = format!("{name} turned round; check the sketch");
+                let text = SolveReport::turned_warning(&name);
                 if !turned.contains(&text) {
                     turned.push(text);
                 }

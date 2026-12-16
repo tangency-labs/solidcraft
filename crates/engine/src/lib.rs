@@ -5420,24 +5420,34 @@ impl Session {
                 let why = report.failure(|f| format!("its constraints would conflict ({f})"));
                 return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
             }
-            // A line turned round that only the walk could follow (the way before it leaves the
-            // edit unsolved or flipped) is kept only where every pick of the sketch that names it
-            // shows the turn: the region has a part folded over past a corner after the edit or
-            // before it, not both. A pick that does not shows nothing of the turn: the edit that
-            // turns a line the region cannot follow is refused, as it was before the walk.
-            if k.report.walk_saved
-                && !keep
-                && let Some(before_sketch) = solved_geometry.get(&r.id)
-            {
-                let picks = self.doc.features.iter().flat_map(|f| f.kind.profile_sels()).filter(|(sketch, _)| *sketch == r.id);
-                let asked: Vec<Option<bool>> =
-                    picks.map(|(_, sel)| solidcraft_doc::pick_shows_turn(before_sketch, &k.sketch, sel, &k.report.turned_lines)).collect();
-                let followed = !k.report.turned_lines.is_empty() && asked.iter().flatten().all(|shown| *shown);
-                if !followed {
-                    return Err(EngineError::Other(format!(
-                        "sketch `{}`: a line would turn round and the region picked from it does not show the turn; the values were not changed",
-                        r.name
-                    )));
+            // A line turned round, which the sides saved with a pick of the sketch cannot tell
+            // from a side that changed: the walk took it round (the way before it leaves the edit
+            // unsolved or flipped), or the finished sketch has it pointing the other way, whatever
+            // held its ends (a size on an axis names no side of a line, so the solve names none).
+            // It is kept only where every pick of the sketch that names it shows the turn: the
+            // region has a part folded over past a corner after the edit or before it, not both.
+            // A pick that does not shows nothing of the turn: the edit that turns a line the region
+            // cannot follow is refused, as it was before the walk.
+            if !keep && let Some(before_sketch) = solved_geometry.get(&r.id) {
+                let mut turned = k.report.turned_lines.clone();
+                let mut read_off = Vec::new();
+                for id in before_sketch.lines_turned_round(&k.sketch) {
+                    if !turned.contains(&id) {
+                        read_off.push(id.clone());
+                        turned.push(id);
+                    }
+                }
+                if k.report.walk_saved || !turned.is_empty() {
+                    let picks = self.doc.features.iter().flat_map(|f| f.kind.profile_sels()).filter(|(sketch, _)| *sketch == r.id);
+                    let asked: Vec<Option<bool>> =
+                        picks.map(|(_, sel)| solidcraft_doc::pick_shows_turn_of(before_sketch, &k.sketch, sel, &turned, &read_off)).collect();
+                    let followed = !turned.is_empty() && asked.iter().flatten().all(|shown| *shown);
+                    if !followed {
+                        return Err(EngineError::Other(format!(
+                            "sketch `{}`: a line would turn round and the region picked from it does not show the turn; the values were not changed",
+                            r.name
+                        )));
+                    }
                 }
             }
             if let Some(w) = k.report.wires.as_ref().filter(|w| !w.ok && wires_held.contains(&r.id)) {
