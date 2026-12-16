@@ -651,7 +651,6 @@ crates/engine/src/cmd/measure_shape.rs:parallel cross=1
 crates/engine/src/cmd/measure_shape.rs:plane_plane components=1,cross=2,dot=4
 crates/engine/src/cmd/measure_shape.rs:slot_from_faces cross=1,dot=5,normalized=1
 crates/engine/src/cmd/measure_shape.rs:slot_outline cross=2,normalized=1
-crates/engine/src/cmd/mesh.rs:facet_inside cross=2,triangles=1
 crates/engine/src/cmd/mesh.rs:facet_normals cross=1,normalized=1,triangles=1
 crates/engine/src/cmd/mesh.rs:nearest_facet triangles=1
 crates/engine/src/cmd/mesh.rs:point_triangle_dist cross=2,dot=2,normalized=1

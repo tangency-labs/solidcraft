@@ -2739,11 +2739,15 @@ impl Body {
 
     /// A point on face `face` of `self` inside its trims, off its boundary: SMLib's internal point
     /// of the face (`CalculateAnInternalPoint`), for a pick that must fall in the face's own region
-    /// (a profile drawn from the face). `Err` for a mesh body, which has no exact faces, and for a
-    /// face the kernel can't place a point in.
+    /// (a profile drawn from the face). A mesh body's face is a facet of its display mesh (the
+    /// mesh [`Body::mesh`] gives, in this body's frame, so a placed copy answers placed): the
+    /// centroid of the facet's largest triangle (`solidcore_tess::mesh::facet_inside`). `Err` for
+    /// a face the kernel can't place a point in, or a facet with no triangle.
     pub fn point_inside_face(&self, face: usize) -> Result<Vec3> {
-        if self.is_mesh() {
-            return Err(KernelError::Invalid("a point inside a face: a mesh body has no exact faces".into()));
+        if let Some(m) = &self.mesh {
+            let facet = u32::try_from(face).map_err(|_| KernelError::Invalid("a point inside a face: no such facet".into()))?;
+            return solidcore_tess::mesh::facet_inside(&m.to_mesh(), facet)
+                .ok_or_else(|| KernelError::Invalid("a point inside a face: the facet has no triangle".into()));
         }
         crate::surface_untrim::face_point(self, face)
     }
