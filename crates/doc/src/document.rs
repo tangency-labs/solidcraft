@@ -6644,7 +6644,12 @@ impl Feature {
             let copies = layout.copies_per_source;
             // A single source has one sequence of names. Keep its temporarily absent tail,
             // as ordinary name pinning does when the quantity is reduced.
-            let per = if sources == 1 { copies.max(self.body_names.len()) } else { copies };
+            // Several sources keep the names stored for a higher count the same way, source by
+            // source (`eval::pattern_name_slot`), so they come back with the count.
+            let stored = self.body_names.len();
+            let stored_per =
+                if !self.pattern_names_in_order && sources > 1 && stored > 0 && stored.is_multiple_of(sources) { stored / sources } else { 0 };
+            let per = if sources == 1 { copies.max(stored) } else { copies.max(stored_per) };
             let mut names: Vec<_> = (0..sources)
                 .flat_map(|source| {
                     (0..per).map(move |copy| {
@@ -6655,10 +6660,13 @@ impl Feature {
                     })
                 })
                 .collect();
-            for (name, &slot) in made.iter().zip(&layout.made_slots) {
+            // The slots are by `copies` to a source: with more places to a source they move.
+            let slots: Vec<usize> =
+                layout.made_slots.iter().map(|&slot| slot.checked_div(copies).map_or(slot, |source| source * per + slot % copies)).collect();
+            for (name, &slot) in made.iter().zip(&slots) {
                 names.get_mut(slot)?.clone_from(name);
             }
-            return Some((names, layout.made_slots.clone()));
+            return Some((names, slots));
         }
         let left: std::collections::BTreeSet<usize> = left_out.iter().copied().filter(|s| *s < sources).collect();
         let copied = sources.checked_sub(left.len()).filter(|c| *c > 0)?;
