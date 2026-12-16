@@ -14300,7 +14300,7 @@ fn plate_with_hole_by_a_flange(s: &mut Session, hole: Value) {
 /// toward the flange, `x` along the bend.
 fn on_the_bend(x: f64, deg: f64, rho: f64) -> solidcraft_kernel::api::Vec3 {
     let phi = deg.to_radians();
-    solidcraft_kernel::api::Vec3::new(x, 4.0 - rho * phi.sin(), -2.0 + rho * phi.cos())
+    solidcraft_kernel::api::Vec3::new(x, 4.0 - rho * phi.det_sin(), -2.0 + rho * phi.det_cos())
 }
 
 /// A slot drawn through the plate where the flange's bend runs (x 50 to 56, from y 10 down to y 1,
@@ -14340,7 +14340,7 @@ fn a_round_hole_drawn_where_a_flanges_bend_runs_is_cut_on_through_the_bend() {
     let body = &s.model.state().bodies[0].body;
     let at = |p: solidcraft_kernel::api::Vec3| body.classify_point(p).unwrap();
     assert_eq!(at(solidcraft_kernel::api::Vec3::new(60.0, 4.5, 1.0)), Outside);
-    let deg = 0.5f64.atan().to_degrees();
+    let deg = 0.5f64.det_atan().to_degrees();
     for rho in [2.1, 3.0, 3.9] {
         assert_eq!(
             (at(on_the_bend(58.3, deg, rho)), at(on_the_bend(61.7, deg, rho)), at(on_the_bend(58.24, deg, rho)), at(on_the_bend(61.76, deg, rho))),
