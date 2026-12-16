@@ -493,37 +493,37 @@ fn end_opening_finds_the_cone_a_threads_end_runs_out_into() {
     let at = |z: f64| Vec3::new(0.0, 0.0, z);
     let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
     let top = block_with_void(&[[0.0, -1.0], [2.5, -1.0], [2.5, 9.5], [5.0, 12.0], [6.0, 13.0], [0.0, 13.0]]);
-    let found = crate::end_opening(&top, at(9.5), Vec3::Z, 2.5, true).unwrap();
+    let found = crate::topo::end_opening(&top, at(9.5), Vec3::Z, 2.5, true).unwrap();
     assert!(near(found.rise, 2.5) && near(found.rim_radius, 5.0) && near(found.slope, 1.0), "{found:?}");
     assert_eq!(found.flat_to, Some(f64::INFINITY));
     // a rim of another radius, or the wrong way out, is none
-    assert!(crate::end_opening(&top, at(9.5), Vec3::Z, 2.6, true).is_none());
-    assert!(crate::end_opening(&top, at(9.5), -Vec3::Z, 2.5, true).is_none());
-    assert!(crate::end_opening(&top, at(9.5), Vec3::Z, 2.5, false).is_none());
+    assert!(crate::topo::end_opening(&top, at(9.5), Vec3::Z, 2.6, true).is_none());
+    assert!(crate::topo::end_opening(&top, at(9.5), -Vec3::Z, 2.5, true).is_none());
+    assert!(crate::topo::end_opening(&top, at(9.5), Vec3::Z, 2.5, false).is_none());
     let bottom = block_with_void(&[[0.0, -1.0], [6.0, -1.0], [2.5, 2.5], [2.5, 13.0], [0.0, 13.0]]);
-    let found = crate::end_opening(&bottom, at(2.5), -Vec3::Z, 2.5, true).unwrap();
+    let found = crate::topo::end_opening(&bottom, at(2.5), -Vec3::Z, 2.5, true).unwrap();
     assert!(near(found.rise, 2.5) && near(found.rim_radius, 5.0), "{found:?}");
     assert_eq!(found.flat_to, Some(f64::INFINITY));
     // no cone: a counterbore
     let counterbore = block_with_void(&[[0.0, -1.0], [2.5, -1.0], [2.5, 10.0], [4.5, 10.0], [4.5, 13.0], [0.0, 13.0]]);
-    assert!(crate::end_opening(&counterbore, at(10.0), Vec3::Z, 2.5, true).is_none());
+    assert!(crate::topo::end_opening(&counterbore, at(10.0), Vec3::Z, 2.5, true).is_none());
     // a cone over half the rim: the other half milled flat down to the cone's lower rim
     let milled = box_solid(Vec3::new(0.0, -10.0, 9.5), Vec3::new(10.0, 10.0, 14.0)).unwrap();
     let half = boolean(&top, &milled, BoolOp::Cut).unwrap().unwrap();
-    assert!(crate::end_opening(&half, at(9.5), Vec3::Z, 2.5, true).is_none());
+    assert!(crate::topo::end_opening(&half, at(9.5), Vec3::Z, 2.5, true).is_none());
     // the bore goes on past the cone's outer rim: a cylinder, a second cone; a shoulder's flat
     let cylinder_on = block_with_void(&[[0.0, -1.0], [2.5, -1.0], [2.5, 9.8], [2.7, 10.0], [2.7, 13.0], [0.0, 13.0]]);
-    assert_eq!(crate::end_opening(&cylinder_on, at(9.8), Vec3::Z, 2.5, true).unwrap().flat_to, None);
+    assert_eq!(crate::topo::end_opening(&cylinder_on, at(9.8), Vec3::Z, 2.5, true).unwrap().flat_to, None);
     let two = block_with_void(&[[0.0, -1.0], [2.5, -1.0], [2.5, 9.5], [3.0, 10.5], [5.0, 12.0], [6.0, 13.0], [0.0, 13.0]]);
-    assert_eq!(crate::end_opening(&two, at(9.5), Vec3::Z, 2.5, true).unwrap().flat_to, None);
+    assert_eq!(crate::topo::end_opening(&two, at(9.5), Vec3::Z, 2.5, true).unwrap().flat_to, None);
     let shoulder = block_with_void(&[[0.0, -1.0], [2.5, -1.0], [2.5, 8.5], [2.8, 8.8], [4.5, 8.8], [4.5, 13.0], [0.0, 13.0]]);
-    let found = crate::end_opening(&shoulder, at(8.5), Vec3::Z, 2.5, true).unwrap();
+    let found = crate::topo::end_opening(&shoulder, at(8.5), Vec3::Z, 2.5, true).unwrap();
     assert!(near(found.rise, 0.3) && near(found.rim_radius, 2.8), "{found:?}");
     assert!(near(found.flat_to.unwrap(), 4.5), "{found:?}");
     // a shaft's chamfer
     let shaft = crate::revolve_about_axis(Vec3::ZERO, -Vec3::Z, &[[0.0, 0.0], [5.0, 0.0], [5.0, 19.8], [4.8, 20.0], [0.0, 20.0]]).pop().unwrap();
-    let found = crate::end_opening(&shaft, at(19.8), Vec3::Z, 5.0, false).unwrap();
+    let found = crate::topo::end_opening(&shaft, at(19.8), Vec3::Z, 5.0, false).unwrap();
     assert!(near(found.rise, 0.2) && near(found.rim_radius, 4.8) && near(found.slope, 1.0), "{found:?}");
     assert_eq!(found.flat_to, Some(f64::INFINITY));
-    assert!(crate::end_opening(&shaft, at(19.8), Vec3::Z, 5.0, true).is_none());
+    assert!(crate::topo::end_opening(&shaft, at(19.8), Vec3::Z, 5.0, true).is_none());
 }
