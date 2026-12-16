@@ -3887,6 +3887,13 @@ fn nested_parameter_groups_and_namespace_renames_handle_cpu_reflection_bindings(
     setups::sync_revision(&mut h.app);
     assert!(image_request(&h.app).is_ok(), "undo + recreate group must not report render.cpu_binding_stale");
 
+    let before_transient = h.app.session.doc.clone();
+    let temp = h.app.run("parameters.group.create", json!({"name":"Transient"})).unwrap()["group"]["id"].as_u64().unwrap();
+    h.app.run("parameters.group.delete", json!({"group":temp})).unwrap();
+    assert!(setups::same_model_source(&h.app, &Arc::downgrade(&before_transient)));
+    setups::sync_revision(&mut h.app);
+    assert!(image_request(&h.app).is_ok());
+
     let before_extra = h.app.session.doc.clone();
     let mut bumped = (*before_extra).clone();
     bumped.next_id += 1;

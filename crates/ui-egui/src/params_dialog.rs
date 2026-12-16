@@ -647,11 +647,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     SIZE.apply(ctx, resize, panel.width, panel.last_body_height(ctx), viewport);
     redesign::confirm_demote(app, ctx, &mut d, &all);
-    if let Some((command, params)) = d.group_action.take()
-        && redesign::finish_view_edit(app, ctx, &mut d, &all)
-    {
-        redesign::run_group_action(app, &mut d, &all, command, params);
-    }
+    finish_group_action(app, ctx, &mut d, &all);
     // Held edits (#9279) and any active uncommitted cell edit (#25551) are committed by OK (and
     // held edits by Apply); Cancel, the close button and Escape drop them. Cancel and Escape also
     // put back what was applied live (#15377); the close button keeps it, as closing the window
@@ -1281,7 +1277,8 @@ fn band_at(
     });
     if out.add_row {
         // A partially entered draft must never silently change its destination.
-        if d.adding && d.new_group != group && has_draft(d) {
+        let missing = d.new_group.is_some_and(|id| app.session.doc.user_parameter_groups.group(id).is_err());
+        if d.adding && d.new_group != group && !missing && has_draft(d) {
             if let Some(mut id) = d.new_group {
                 for _ in 0..16 {
                     d.bands.insert(format!("user-group:{id}"), true);
@@ -1293,8 +1290,11 @@ fn band_at(
                 d.bands.insert("user".to_owned(), true);
             }
             d.filter.clear();
-            refuse_add(app, d, tr!("parameters.grid_new_needs").to_owned());
+            refuse_add(app, d, tr!("parameters.hierarchy.finish_draft").to_owned());
         } else {
+            if missing {
+                d.new_refused = None;
+            }
             d.new_group = group;
             d.adding = true;
         }
@@ -1468,9 +1468,7 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
     };
     match ran {
         Ok(()) => {
-            for (old, new) in renamed {
-                redesign::renamed(app, d, &old, &new);
-            }
+            redesign::renamed_batch(app, d, &renamed);
             d.error = held_error;
             // Listed once, right after the edit, before anything else can change it (#15377).
             let listed = if applied.is_empty() { Vec::new() } else { self::rows(app) };
@@ -1496,6 +1494,22 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
     }
 }
 
+// A submitted worker command still names the old parameters. Finishing an
+// active cell may itself start a worker, so check again before consuming the action.
+fn finish_group_action(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, all: &[Row]) {
+    let busy = |app: &SolveApp, d: &ParamsDialog| !d.applying.is_empty() || app.computing_since().is_some() || !app.deferred_queue.is_empty();
+    if d.group_action.is_none() || busy(app, d) {
+        return;
+    }
+    if !redesign::finish_view_edit(app, ctx, d, all) {
+        d.group_action = None;
+    } else if !busy(app, d)
+        && let Some((command, params)) = d.group_action.take()
+    {
+        redesign::run_group_action(app, d, all, command, params);
+    }
+}
+
 fn change_entries(params: &Value) -> Vec<(String, String)> {
     match (params.get("name").and_then(Value::as_str), params.get("expression").and_then(Value::as_str)) {
         (Some(name), Some(expression)) => vec![(name.to_owned(), expression.to_owned())],
@@ -1514,6 +1528,7 @@ pub(crate) fn deferred_change_finished(app: &mut SolveApp, params: &Value, error
     if let Some(error) = error {
         d.error = Some(error.to_owned());
         d.close_after_apply = false;
+        d.group_action = None;
         for (name, expr) in change_entries(params) {
             d.editing.entry(name.clone()).or_insert(expr);
             d.applying.remove(&name);
@@ -4790,6 +4805,39 @@ mod tests {
     }
 
     #[test]
+    fn namespace_actions_wait_for_changes_and_protect_unfinished_add_rows() {
+        let mut h = redesign_model();
+        let id = h.app.run("parameters.group.create", json!({"name":"servo","namespace":true})).unwrap()["group"]["id"].as_u64().unwrap();
+        let mut d = h.app.params.take().unwrap();
+        let ctx = egui::Context::default();
+        let _ = redesign::listed(&mut h.app, &mut d);
+        let input = &h.app.session.doc.features[0].param_names[0];
+        assert!(redesign::validate_name(&h.app, input, "servo.depth", false).is_err());
+        d.adding = true;
+        d.new_name = "servo.gap".into();
+        d.group_action = Some(("parameters.group.rename", json!({"group":id,"name":"motor"})));
+        d.applying.insert("servo.width".into(), "2 mm".into());
+        finish_group_action(&mut h.app, &ctx, &mut d, &[]);
+        assert!(d.group_action.is_some());
+        assert_eq!(h.app.session.doc.user_parameter_groups.group(id).unwrap().name, "servo");
+        d.applying.clear();
+        finish_group_action(&mut h.app, &ctx, &mut d, &[]);
+        assert_eq!(h.app.session.doc.user_parameter_groups.group(id).unwrap().name, "motor");
+        assert_eq!(d.new_name, "motor.gap");
+        d.new_group = Some(id);
+        d.adding = true;
+        d.new_expr = "motor.width +".into();
+        d.new_comment = "keep".into();
+        redesign::run_group_action(&mut h.app, &mut d, &[], "parameters.group.delete", json!({"group":id}));
+        assert!(h.app.session.doc.user_parameter_groups.group(id).is_ok());
+        assert!(d.new_refused.is_some());
+        h.app.run("parameters.group.delete", json!({"group":id})).unwrap();
+        redesign::listed(&mut h.app, &mut d);
+        assert_eq!(d.new_expr, "motor.width +");
+        assert_eq!(d.new_comment, "keep");
+    }
+
+    #[test]
     fn grouped_text_draft_and_paste_use_their_destination() {
         let mut h = redesign_model();
         let id = h.app.run("parameters.group.create", json!({"name":"Mount"})).unwrap()["group"]["id"].as_u64().unwrap();
@@ -5756,11 +5804,23 @@ mod tests {
         // Also verify in-flight `applying` drafts directly across a batch rename (`b` -> `c`).
         h.app.run("parameters.group.rename", json!({"group": ns, "name": "c"})).unwrap();
         let mut d = h.app.params.take().unwrap();
+        d.adding = true;
+        d.new_group = Some(ns);
+        d.new_expr = "b.n +".into();
+        d.redesign.anchor = Some("b.n".into());
         d.applying.insert("b.tag".into(), "b.n".into());
         d.applying.insert("b.note".into(), "'Val ' + number(b.n, 0)".into());
         d.applying.insert("span".into(), "b.n * 3".into());
         let pairs = vec![("b.n".into(), "c.n".into()), ("b.tag".into(), "c.tag".into()), ("b.note".into(), "c.note".into())];
         redesign::reconcile_renamed_drafts(&h.app, &mut d, &pairs, false);
+        assert_eq!(d.new_expr, "c.n +");
+        assert_eq!(d.redesign.anchor.as_deref(), Some("c.n"));
+        d.new_unit = UNITS.iter().position(|u| *u == "text").unwrap();
+        for (draft, expected) in [("b.n", "b.n"), ("'Label ' + b.n", "'Label ' + c.n")] {
+            d.new_expr = draft.into();
+            redesign::reconcile_renamed_drafts(&h.app, &mut d, &pairs, false);
+            assert_eq!(d.new_expr, expected);
+        }
         assert_eq!(d.applying.get("c.tag").map(String::as_str), Some("b.n"), "literal applying draft must stay unchanged");
         assert_eq!(d.applying.get("c.note").map(String::as_str), Some("'Val ' + number(c.n, 0)"), "built applying draft must rewrite");
         assert_eq!(d.applying.get("span").map(String::as_str), Some("c.n * 3"), "numeric applying draft must rewrite");

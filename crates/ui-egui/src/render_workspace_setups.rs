@@ -465,7 +465,7 @@ fn load_values(view: &mut super::ViewState, setup: RenderSetup) {
 /// Creating or undoing a user parameter group allocates from `Document.next_id` without changing
 /// model geometry or materials. Because undo keeps the engine's issued-ID floor, recreating a
 /// group can skip undone IDs in `start..later.next_id`; require the highest allocated ID to belong
-/// to a newly added live parameter group and every newly added group in the span to be absent in
+/// to a newly allocated parameter group (possibly deleted before refresh) and every newly added group in the span to be absent in
 /// `earlier`, while still rejecting unrelated `next_id` advances.
 fn group_only_next_id_change(source: &solidcraft_engine::doc::Document, current: &solidcraft_engine::doc::Document) -> bool {
     let (earlier, later) = match source.next_id.cmp(&current.next_id) {
@@ -482,7 +482,7 @@ fn group_only_next_id_change(source: &solidcraft_engine::doc::Document, current:
     if last_id < start {
         return false;
     }
-    let added_last = later.user_parameter_groups.group(last_id).is_ok() && earlier.user_parameter_groups.group(last_id).is_err();
+    let added_last = later.user_parameter_groups.allocated_group_id(last_id) && !earlier.user_parameter_groups.allocated_group_id(last_id);
     if !added_last {
         return false;
     }

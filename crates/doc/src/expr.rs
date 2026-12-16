@@ -830,7 +830,12 @@ fn scan_point_members(s: &str) -> Vec<(String, String)> {
 
 /// The expression with every reference to `old` renamed to `new` (text otherwise kept).
 pub fn rename_reference(s: &str, old: &str, new: &str) -> String {
-    rename_where(s, old, new, is_reference)
+    rename_references(s, &|name| (name == old).then_some(new))
+}
+
+/// Substitute original references simultaneously, retaining token boundaries.
+pub fn rename_references<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>) -> String {
+    rename_where(s, lookup, is_reference)
 }
 
 /// Render a diagnostic formula with its parameter names replaced. A definition or point
@@ -862,18 +867,18 @@ pub fn share_formula(s: &str, mut replace: impl FnMut(&str) -> String) -> Option
 /// `old` that isn't called is renamed (`2 g` was 2 × the parameter `g`). It renames an older
 /// design's parameter named after what is now a unit.
 pub fn rename_word(s: &str, old: &str, new: &str) -> String {
-    rename_where(s, old, new, |toks, i, _| !is_call(toks, i))
+    rename_where(s, &|name| (name == old).then_some(new), |toks, i, _| !is_call(toks, i))
 }
 
 /// `s` with each identifier `old` that `rename` (tokens, its index, `old`) picks replaced by `new`.
-fn rename_where(s: &str, old: &str, new: &str, rename: impl Fn(&[Tok], usize, &str) -> bool) -> String {
+fn rename_where<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>, rename: impl Fn(&[Tok], usize, &str) -> bool) -> String {
     let Ok(spans) = lex_spans(s) else { return s.to_string() };
     let toks: Vec<Tok> = spans.iter().map(|(t, _, _)| t.clone()).collect();
     let mut out = String::with_capacity(s.len());
     let mut last = 0;
     for (i, (t, a, b)) in spans.iter().enumerate() {
         if let Tok::Id(id) = t
-            && id == old
+            && let Some(new) = lookup(id)
             && rename(toks.as_slice(), i, id.as_str())
         {
             out.push_str(s.get(last..*a).unwrap_or_default());

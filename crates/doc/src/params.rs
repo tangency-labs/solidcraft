@@ -791,7 +791,7 @@ impl Document {
                 return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
             }
             if let Some(p) = next.text_params.iter_mut().find(|p| p.name == *name) {
-                let built = crate::text_params::is_built(expression);
+                let built = self.builds_text(expression);
                 let text = if built { expression.trim().to_string() } else { crate::text_params::unquote(expression) };
                 if p.text != text || p.built != built {
                     changed.insert(name.clone());
@@ -1267,7 +1267,7 @@ pub struct UserParameterGroup {
 }
 
 /// Document organization for the Named view.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, Serialize, Deserialize)]
 pub struct UserParameterGroups {
     #[serde(default)]
     groups: Vec<UserParameterGroup>,
@@ -1277,6 +1277,19 @@ pub struct UserParameterGroups {
     malformed_groups: usize,
     #[serde(skip)]
     malformed_members: usize,
+    // Allocation provenance for two render snapshots separated by a create
+    // and delete. It is neither persisted nor part of design equality.
+    #[serde(skip)]
+    last_deleted_allocation: Option<u64>,
+}
+
+impl PartialEq for UserParameterGroups {
+    fn eq(&self, other: &Self) -> bool {
+        self.groups == other.groups
+            && self.members == other.members
+            && self.malformed_groups == other.malformed_groups
+            && self.malformed_members == other.malformed_members
+    }
 }
 
 /// Lenient open-gate decoder for `Document.user_parameter_groups`: a single malformed group or
@@ -1330,6 +1343,11 @@ pub(crate) fn deserialize_user_parameter_groups<'de, D: Deserializer<'de>>(d: D)
 }
 
 impl UserParameterGroups {
+    /// Whether this snapshot still knows that a group allocated this ID.
+    pub fn allocated_group_id(&self, id: u64) -> bool {
+        self.last_deleted_allocation == Some(id) || self.groups.iter().any(|group| group.id == id)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.groups.is_empty() && self.members.is_empty()
     }
@@ -1476,8 +1494,8 @@ impl Document {
                 if id == 0 || id > crate::MAX_FEATURE_ID || id.checked_add(2).is_none() {
                     return Err(DocError::Invalid(format!("parameter group id {id} is out of range")));
                 }
-                if self.item_id_used(id) {
-                    return Err(DocError::Invalid(format!("parameter group id {id} is already used")));
+                if id < self.next_id || self.item_id_used(id) {
+                    return Err(DocError::Invalid(format!("parameter group id {id} is already used or retired")));
                 }
                 id
             }
@@ -1547,7 +1565,7 @@ impl Document {
     /// Change the tree and its canonical names as one edit. The caller also
     /// applies the returned renames to session-only pending edits.
     pub fn edit_parameter_group(&mut self, id: u64, name: &str, parent: Option<u64>) -> Result<Vec<(String, String)>> {
-        let preexisting_orphans = self.orphaned_qualified_parameters();
+        let mut preexisting_orphans = self.orphaned_qualified_parameters();
         let mut groups = self.user_parameter_groups.clone();
         let group = groups.groups.iter_mut().find(|g| g.id == id).ok_or_else(|| DocError::Unknown(format!("parameter group {id}")))?;
         group.name = name.trim().to_string();
@@ -1572,8 +1590,23 @@ impl Document {
         }
         let mut next = self.clone();
         next.user_parameter_groups = groups;
-        for (old, new) in &edits {
-            next.rename_param(old, new)?;
+        if let Some((old, new)) = edits.first() {
+            // Every destination is qualified. Validate against the complete original name
+            // set (including orphans) before changing any keys, then visit each formula once.
+            let mut taken: HashSet<_> = self.taken_names().chain(self.driven_names()).collect();
+            let mut names = BTreeMap::new();
+            for (from, to) in &edits {
+                qualified_group(to, &paths)?;
+                if !taken.insert(to.as_str()) {
+                    return Err(DocError::Invalid(format!("there is already a parameter `{to}`")));
+                }
+                names.insert(from.as_str(), to.as_str());
+                if let Some(id) = next.user_parameter_groups.members.remove(from) {
+                    next.user_parameter_groups.bind(to, Some(id));
+                }
+            }
+            let lookup = |key: &str| names.get(key).copied();
+            next.apply_parameter_rename(&ParameterRename { old, new, lookup: &lookup, numeric: &|e| expr::rename_references(e, &lookup) })?;
         }
         // If moving or renaming a namespace restores the path of a pre-existing orphaned
         // qualified parameter, rebind it cleanly now that conflicting member renames have run.
@@ -1584,20 +1617,25 @@ impl Document {
                 next.user_parameter_groups.bind(orphan, Some(gid));
             }
         }
+        // Only user keys participate in rebinding above.
+        preexisting_orphans.extend(self.dotted_model_names().map(str::to_owned));
         next.check_user_parameter_groups_allowing(&preexisting_orphans)?;
         *self = next;
         Ok(edits)
+    }
+
+    /// Model and driven names stay flat and cannot shadow a namespace root.
+    pub fn flat_parameter_name_problem(&self, name: &str) -> Option<String> {
+        Self::param_name_problem(name)
+            .or_else(|| self.user_parameter_groups.roots().any(|root| root == name).then(|| format!("`{name}` names a namespace")))
     }
 
     /// Validate only user keys here. Model names and driven dimensions
     /// continue to use the original single-segment validator.
     pub fn user_parameter_namespace(&self, name: &str) -> Result<Option<u64>> {
         if !name.contains('.') {
-            if let Some(why) = Self::param_name_problem(name) {
+            if let Some(why) = self.flat_parameter_name_problem(name) {
                 return Err(DocError::Invalid(why));
-            }
-            if self.user_parameter_groups.roots().any(|root| root == name) {
-                return Err(DocError::Invalid(format!("`{name}` names a namespace")));
             }
             return Ok(None);
         }
@@ -1609,6 +1647,9 @@ impl Document {
         let current = groups.group(id)?;
         if groups.groups.iter().any(|g| g.parent == Some(id)) || (current.namespace && groups.members.values().any(|member| *member == id)) {
             return Err(DocError::Invalid("move the child groups and qualified parameters first".into()));
+        }
+        if self.next_id.checked_sub(1) == Some(id) {
+            self.user_parameter_groups.last_deleted_allocation = Some(id);
         }
         self.user_parameter_groups.groups.retain(|g| g.id != id);
         let members = &mut self.user_parameter_groups.members;
@@ -1666,6 +1707,11 @@ impl Document {
             }
             if name.contains('.') {
                 if model {
+                    // A group edit never creates or renames model keys. Preserve an
+                    // already-damaged input only when it is still unassigned.
+                    if groups.membership(name).is_none() && preexisting_orphans.contains(name) {
+                        continue;
+                    }
                     return Err(DocError::Invalid(format!("invalid namespace membership for `{name}`")));
                 }
                 match qualified_group(name, &paths) {
@@ -1688,11 +1734,23 @@ impl Document {
         Ok(())
     }
 
+    fn dotted_model_names(&self) -> impl Iterator<Item = &str> {
+        self.params
+            .iter()
+            .filter(|p| p.model)
+            .map(|p| p.name.as_str())
+            .chain(self.features.iter().flat_map(|f| f.param_names.iter().map(String::as_str)))
+            .filter(|name| name.contains('.'))
+    }
+
     /// Repair saved user parameter groups and namespaces on load so invalid, cyclic, over-deep or
     /// duplicate metadata never prevents a design from opening. Invalid groups and descendants are
     /// dropped, surviving groups keep their original creation order, mismatched assignments are
     /// repaired or returned to Ungrouped, and any repair is reported in `load_warnings`.
     pub(crate) fn validate_user_parameter_groups(&mut self) {
+        if self.dotted_model_names().next().is_some() {
+            self.load_warnings.push("Parameters: retained invalid dotted model input names without namespace membership".into());
+        }
         let malformed_groups = std::mem::take(&mut self.user_parameter_groups.malformed_groups);
         let malformed_members = std::mem::take(&mut self.user_parameter_groups.malformed_members);
         let taken_names: HashSet<String> = self
@@ -1700,18 +1758,17 @@ impl Document {
             .iter()
             .map(|p| p.name.clone())
             .chain(self.text_params.iter().map(|p| p.name.clone()))
-            .chain(self.features.iter().flat_map(|f| f.param_names.iter().cloned()))
+            .chain(self.features.iter().flat_map(|f| f.param_names.iter().take(f.kind.inputs().len()).cloned()))
             .chain(self.driven_names().map(str::to_owned))
             .collect();
 
         let original_groups = std::mem::take(&mut self.user_parameter_groups.groups);
         let original_group_count = original_groups.len();
-        let mut seen_ids = HashSet::new();
+        // The group vector is detached, so this contains just the other owners.
+        let mut seen_ids: HashSet<_> = self.item_ids().collect();
         let mut children = BTreeMap::<Option<u64>, Vec<(usize, UserParameterGroup)>>::new();
         for (idx, group) in original_groups.into_iter().enumerate() {
-            // Reject 0 and ids that leave no room for both the counter floor (`id + 1`) and the
-            // next allocation (`(id + 1) + 1`), such as `u64::MAX` and `u64::MAX - 1`.
-            let valid_id = group.id != 0 && group.id.checked_add(2).is_some() && !seen_ids.contains(&group.id);
+            let valid_id = (1..=crate::MAX_FEATURE_ID).contains(&group.id) && !seen_ids.contains(&group.id);
             let valid_name = check_group_label(&group.name).is_ok() && group.name.trim() == group.name;
             let valid_segment = !group.namespace || Self::param_name_problem(&group.name).is_none();
             if valid_id && valid_name && valid_segment {
@@ -1905,11 +1962,22 @@ fn doc_len(units: &str) -> f64 {
 /// [`Document::rename_param`] renames a design's sketches with it, and the model the solved
 /// copies it keeps of them (#611).
 pub(crate) fn rename_param_in_sketch(sketch: &mut solidcraft_sketch::Sketch, old: &str, new: &str) -> usize {
-    rename_param_in_sketch_with(sketch, old, new, expr::rename_reference).unwrap_or(0)
+    rename_param_in_sketch_with(
+        sketch,
+        &ParameterRename { old, new, lookup: &|key| (key == old).then_some(new), numeric: &|e| expr::rename_reference(e, old, new) },
+    )
+    .unwrap_or(0)
 }
 
-/// [`rename_param_in_sketch`] with the given rename for the sketch's formulas (the unit-word
-/// rename passes its own).
+// A namespace edit uses a simultaneous lookup for all its members. A single rename
+// can also supply the numeric lexer of the format a legacy document was saved in.
+struct ParameterRename<'a> {
+    old: &'a str,
+    new: &'a str,
+    lookup: &'a dyn Fn(&str) -> Option<&'a str>,
+    numeric: &'a dyn Fn(&str) -> String,
+}
+
 fn check_rewritten_len(old: &str, new: &str, before: &str, after: &str, what: &str) -> Result<()> {
     if after != before && after.len() > 4096 {
         return Err(DocError::Invalid(format!("renaming `{old}` to `{new}` makes {what} longer than 4096 bytes")));
@@ -1917,28 +1985,24 @@ fn check_rewritten_len(old: &str, new: &str, before: &str, after: &str, what: &s
     Ok(())
 }
 
-fn rename_param_in_sketch_with(
-    sketch: &mut solidcraft_sketch::Sketch,
-    old: &str,
-    new: &str,
-    rename: fn(&str, &str, &str) -> String,
-) -> Result<usize> {
+fn rename_param_in_sketch_with(sketch: &mut solidcraft_sketch::Sketch, plan: &ParameterRename<'_>) -> Result<usize> {
+    let ParameterRename { old, new, lookup, numeric } = *plan;
     let mut n = 0;
     for param in sketch.dimension_params_mut() {
-        if param.as_deref() == Some(old) {
-            *param = Some(new.to_string());
+        if let Some(to) = param.as_deref().and_then(lookup) {
+            *param = Some(to.to_owned());
             n += 1;
         }
     }
     for param in sketch.driven_dimension_params_mut() {
-        if param.as_deref() == Some(old) {
-            *param = Some(new.to_string());
+        if let Some(to) = param.as_deref().and_then(lookup) {
+            *param = Some(to.to_owned());
         }
     }
     for e in
         sketch.patterns.iter_mut().flat_map(|p| p.count_expression.iter_mut().chain(p.expressions.values_mut()).chain(p.kind.row_expressions_mut()))
     {
-        let r = rename(e, old, new);
+        let r = numeric(e);
         check_rewritten_len(old, new, e, &r, "sketch pattern expression")?;
         if r != *e {
             *e = r;
@@ -1946,7 +2010,7 @@ fn rename_param_in_sketch_with(
         }
     }
     for e in sketch.text_exprs_mut() {
-        let r = rename(e, old, new);
+        let r = numeric(e);
         check_rewritten_len(old, new, e, &r, "sketch text expression")?;
         if r != *e {
             *e = r;
@@ -1959,7 +2023,7 @@ fn rename_param_in_sketch_with(
         if variable == old {
             continue;
         }
-        let r = rename(e, old, new);
+        let r = numeric(e);
         check_rewritten_len(old, new, e, &r, "equation curve expression")?;
         if r != *e {
             *e = r;
@@ -1967,7 +2031,7 @@ fn rename_param_in_sketch_with(
         }
     }
     for e in sketch.text_word_exprs_mut() {
-        let r = crate::text_params::rename_reference(e, old, new);
+        let r = crate::text_params::rename_references(e, lookup);
         check_rewritten_len(old, new, e, &r, "sketch text expression")?;
         if r != *e {
             *e = r;
@@ -2230,7 +2294,7 @@ impl Document {
                 // A text column's cell names parameters only when it is built from them.
                 let text = self.text_param(target).is_some();
                 let references = |value: &String| match text {
-                    true if crate::text_params::is_built(value) => crate::text_params::references(value),
+                    true if self.builds_text(value) => crate::text_params::references(value),
                     true => Vec::new(),
                     false => expr::references(value),
                 };
@@ -2428,7 +2492,7 @@ impl Document {
     /// dimension, favourite and comment that refers to it follows. Returns how many
     /// references were updated.
     pub fn rename_param(&mut self, old: &str, new: &str) -> Result<usize> {
-        self.rename_param_with(old, new, expr::rename_reference)
+        self.rename_param_with(old, new, &|e| expr::rename_reference(e, old, new.trim()))
     }
 
     /// Rename the parameters and feature inputs of an older design whose names are now units
@@ -2450,8 +2514,27 @@ impl Document {
             if !expr::is_reserved(old) || !self.has_parameter(old) {
                 continue;
             }
-            let new = self.free_name(&format!("{old}_param"));
-            self.rename_param_with(old, &new, rename)?;
+            let mut new = self.free_name(&format!("{old}_param"));
+            // Only numeric expressions have insignificant runs of whitespace. Never
+            // trim quoted text, join tokens, or relax the limit on interactive edits.
+            let migrate = |doc: &mut Self, to: &str| {
+                doc.rename_param_with(old, to, &|input| {
+                    let rewritten = rename(input, old, to);
+                    if rewritten.len() > 4096 && rewritten != input { rewritten.split_whitespace().collect::<Vec<_>>().join(" ") } else { rewritten }
+                })
+            };
+            if let Err(error) = migrate(self, &new) {
+                // At the byte limit even a quoted label can have no room to grow.
+                // Retry atomically with a free, non-unit, single-byte identifier.
+                let short = ('A'..='Z')
+                    .chain('a'..='z')
+                    .map(|c| c.to_string())
+                    .find(|s| !matches!(s.as_str(), "e" | "E" | "t") && Self::param_name_problem(s).is_none() && !self.name_taken(s));
+                let Some(short) = short else { return Err(error) };
+                migrate(self, &short)?;
+                self.load_warnings.push(format!("Renamed unit parameter `{old}` to `{short}` to fit saved expressions."));
+                new = short;
+            }
             let note = format!("renamed from `{old}`, which is now a unit");
             let had = self.param_comment(&new);
             let comment = if had.is_empty() { note } else { format!("{had} ({note})") };
@@ -2462,7 +2545,7 @@ impl Document {
     }
 
     /// [`Document::rename_param`], renaming the name in expressions with `rename`.
-    fn rename_param_with(&mut self, old: &str, new: &str, rename: fn(&str, &str, &str) -> String) -> Result<usize> {
+    fn rename_param_with(&mut self, old: &str, new: &str, rename: &dyn Fn(&str) -> String) -> Result<usize> {
         let new = new.trim();
         if !self.has_parameter(old) {
             return Err(DocError::Unknown(format!("parameter `{old}`")));
@@ -2518,14 +2601,35 @@ impl Document {
             }
         }
         let mut next = self.clone();
+        let previous = next.user_parameter_groups.members.remove(old);
+        let target = if old.contains('.') || namespace.is_some() { namespace } else { previous };
+        next.user_parameter_groups.bind(new, target);
+        let count = next.apply_parameter_rename(&ParameterRename { old, new, lookup: &|key| (key == old).then_some(new), numeric: rename })?;
+        *self = next;
+        Ok(count)
+    }
+
+    // Only called on a private candidate. A failed preflight discards all changes.
+    fn apply_parameter_rename(&mut self, plan: &ParameterRename<'_>) -> Result<usize> {
+        let ParameterRename { old, new, lookup, numeric } = *plan;
+        let next = self;
         let mut n = 0;
-        let text = next.text_param(old).is_some();
+        // Numeric configuration cells and motion overrides never read a text
+        // parameter, even when an unrelated token has the same spelling.
+        let renamed_texts: HashSet<_> = next.text_params.iter().filter(|p| lookup(&p.name).is_some()).map(|p| p.name.clone()).collect();
+        let numeric_override = |input: &str| {
+            if renamed_texts.is_empty() {
+                numeric(input)
+            } else {
+                expr::rename_references(input, &|name| if renamed_texts.contains(name) { None } else { lookup(name) })
+            }
+        };
         for p in &mut next.text_params {
-            if p.name == old {
-                p.name = new.to_string();
+            if let Some(to) = lookup(&p.name) {
+                p.name = to.to_owned();
             }
             if p.built {
-                let r = crate::text_params::rename_reference(&p.text, old, new);
+                let r = crate::text_params::rename_references(&p.text, lookup);
                 check_rewritten_len(old, new, &p.text, &r, &format!("text parameter `{}`", p.name))?;
                 if r != p.text {
                     p.text = r;
@@ -2534,10 +2638,10 @@ impl Document {
             }
         }
         for p in &mut next.params {
-            if p.name == old {
-                p.name = new.to_string();
+            if let Some(to) = lookup(&p.name) {
+                p.name = to.to_owned();
             }
-            let r = rename(&p.expr, old, new);
+            let r = numeric(&p.expr);
             check_rewritten_len(old, new, &p.expr, &r, &format!("parameter `{}`", p.name))?;
             if r != p.expr {
                 p.expr = r;
@@ -2546,12 +2650,12 @@ impl Document {
         }
         for f in &mut next.features {
             for x in &mut f.param_names {
-                if x == old {
-                    *x = new.to_string();
+                if let Some(to) = lookup(x) {
+                    *x = to.to_owned();
                 }
             }
             for e in f.kind.placement_exprs_mut() {
-                let r = rename(e, old, new);
+                let r = numeric(e);
                 check_rewritten_len(old, new, e, &r, &format!("feature `{}` placement", f.name))?;
                 if r != *e {
                     *e = r.into();
@@ -2559,7 +2663,7 @@ impl Document {
                 }
             }
             for (_, e, _) in f.kind.inputs_mut() {
-                let r = rename(e, old, new);
+                let r = numeric(e);
                 check_rewritten_len(old, new, e, &r, &format!("feature `{}` expression", f.name))?;
                 if r != *e {
                     *e = r.into();
@@ -2567,19 +2671,19 @@ impl Document {
                 }
             }
             if let Some(e) = f.kind.thread_size_mut()
-                && thread_size_references(e).iter().any(|r| r == old)
+                && thread_size_references(e).iter().any(|r| lookup(r).is_some())
             {
-                let r = crate::text_params::rename_reference(e, old, new);
+                let r = crate::text_params::rename_references(e, lookup);
                 check_rewritten_len(old, new, e, &r, &format!("feature `{}` thread size", f.name))?;
                 *e = r;
                 n += 1;
             }
             if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
-                n += rename_param_in_sketch_with(sketch, old, new, rename)?;
+                n += rename_param_in_sketch_with(sketch, plan)?;
             }
             if let FeatureKind::CapturePosition { joints, .. } = &mut f.kind {
                 for e in joints.iter_mut().flat_map(|cj| cj.exprs.iter_mut()).flatten() {
-                    let r = rename(e, old, new);
+                    let r = numeric(e);
                     check_rewritten_len(old, new, e, &r, &format!("feature `{}` joint expression", f.name))?;
                     if r != *e {
                         *e = r;
@@ -2588,20 +2692,17 @@ impl Document {
                 }
             }
         }
-        let previous = next.user_parameter_groups.members.remove(old);
-        let target = if old.contains('.') || namespace.is_some() { namespace } else { previous };
-        next.user_parameter_groups.bind(new, target);
-        if next.favorites.remove(old) {
-            next.favorites.insert(new.to_string());
-        }
+        next.favorites = std::mem::take(&mut next.favorites).into_iter().map(|key| lookup(&key).map_or(key, str::to_owned)).collect();
         for c in &mut next.configs.columns {
-            if *c == crate::config::Column::Param(old.to_string()) {
-                *c = crate::config::Column::Param(new.to_string());
+            if let crate::config::Column::Param(key) = c
+                && let Some(to) = lookup(key)
+            {
+                *key = to.to_owned();
             }
         }
         // Configuration cells and rules refer to parameters too.
         for rule in &mut next.configs.rules {
-            rule.rename_parameter(old, new, rename)?;
+            rule.rename_parameters(lookup, numeric)?;
         }
         // A text parameter's cells are texts, not expressions: only one built from parameters
         // names them, in its own words (`'STRIP-' + number(k, 0)`).
@@ -2615,11 +2716,9 @@ impl Document {
                     if !crate::text_params::is_built(cell) {
                         continue;
                     }
-                    crate::text_params::rename_reference(cell, old, new)
-                } else if text {
-                    continue;
+                    crate::text_params::rename_references(cell, lookup)
                 } else {
-                    rename(cell, old, new)
+                    numeric_override(cell)
                 };
                 check_rewritten_len(old, new, cell, &renamed, &format!("configuration cell for `{c}`"))?;
                 if renamed != *cell {
@@ -2637,7 +2736,7 @@ impl Document {
             }
         }
         for e in next.occurrences.iter_mut().flat_map(|o| &mut o.expressed_moves).flat_map(|m| m.exprs_mut()) {
-            let r = rename(e, old, new);
+            let r = numeric(e);
             check_rewritten_len(old, new, e, &r, "occurrence move expression")?;
             if r != *e {
                 *e = r;
@@ -2645,7 +2744,7 @@ impl Document {
             }
         }
         for e in next.assembly.exprs_mut() {
-            let r = rename(e, old, new);
+            let r = numeric(e);
             check_rewritten_len(old, new, e, &r, "assembly expression")?;
             if r != *e {
                 *e = r;
@@ -2654,7 +2753,7 @@ impl Document {
         }
         if old != "step" && old != "t" {
             for e in next.assembly.study_curve_exprs_mut() {
-                let r = rename(e, old, new);
+                let r = numeric(e);
                 check_rewritten_len(old, new, e, &r, "motion study curve expression")?;
                 if r != *e {
                     *e = r;
@@ -2664,22 +2763,22 @@ impl Document {
         }
         for study in &mut next.assembly.studies {
             for pk in &mut study.params {
-                if pk.name == old {
-                    pk.name = new.to_string();
+                if let Some(to) = lookup(&pk.name) {
+                    pk.name = to.to_owned();
                     n += 1;
                 }
                 let target_is_text = texts.contains(&pk.name);
                 if target_is_text {
                     if crate::text_params::is_built(&pk.value) {
-                        let r = crate::text_params::rename_reference(&pk.value, old, new);
+                        let r = crate::text_params::rename_references(&pk.value, lookup);
                         check_rewritten_len(old, new, &pk.value, &r, &format!("motion study override for `{}`", pk.name))?;
                         if r != pk.value {
                             pk.value = r;
                             n += 1;
                         }
                     }
-                } else if !text {
-                    let r = rename(&pk.value, old, new);
+                } else {
+                    let r = numeric_override(&pk.value);
                     check_rewritten_len(old, new, &pk.value, &r, &format!("motion study override for `{}`", pk.name))?;
                     if r != pk.value {
                         pk.value = r;
@@ -2690,7 +2789,7 @@ impl Document {
         }
         for c in &mut next.components {
             let Some(e) = c.metadata.bom_quantity() else { continue };
-            let r = rename(e, old, new);
+            let r = numeric(e);
             if r != e {
                 c.metadata.set(crate::metadata::Owner::Component, crate::metadata::BOM_QUANTITY, r.into())?;
                 n += 1;
@@ -2701,7 +2800,7 @@ impl Document {
             .chain(next.components.iter_mut().map(|c| (crate::metadata::Owner::Component, &mut c.metadata)));
         for (owner, m) in owners {
             let Some(e) = m.text(crate::metadata::PART_NUMBER_EXPRESSION) else { continue };
-            let r = crate::text_params::rename_reference(e, old, new);
+            let r = crate::text_params::rename_references(e, lookup);
             if r != e {
                 m.set(owner, crate::metadata::PART_NUMBER_EXPRESSION, r.into())?;
                 n += 1;
@@ -2711,7 +2810,7 @@ impl Document {
         let rules = next.sheet.rules.iter_mut().flat_map(|r| r.fields_mut()).chain(next.plastic.rules.iter_mut().flat_map(|r| r.fields_mut()));
         // `Thickness` outside a rule's own thickness is the rule's, not the parameter (#9623).
         for (_, e) in rules.filter(|(field, _)| old != "Thickness" || *field == "thickness") {
-            let r = rename(e, old, new);
+            let r = numeric(e);
             check_rewritten_len(old, new, e, &r, "rule expression")?;
             if r != *e {
                 *e = r;
@@ -2726,7 +2825,7 @@ impl Document {
                 if plane_err.is_some() {
                     return;
                 }
-                let r = rename(e, old, new);
+                let r = numeric(e);
                 if let Err(err) = check_rewritten_len(old, new, e, &r, "plane expression") {
                     plane_err = Some(err);
                     return;
@@ -2740,10 +2839,8 @@ impl Document {
                 return Err(err);
             }
         }
-        if let Some(c) = next.param_comments.remove(old) {
-            next.param_comments.insert(new.to_string(), c);
-        }
-        *self = next;
+        next.param_comments =
+            std::mem::take(&mut next.param_comments).into_iter().map(|(key, comment)| (lookup(&key).map_or(key, str::to_owned), comment)).collect();
         Ok(n)
     }
 
@@ -3730,6 +3827,70 @@ mod user_group_tests {
     use super::*;
 
     #[test]
+    fn namespace_groups_are_part_of_document_equality_even_when_render_is_ignored() {
+        let mut doc = Document::new("groups");
+        let id = doc.create_user_parameter_group("Mount").unwrap().id;
+        let mut other = doc.clone();
+        assert!(doc.same_apart_from(&other, &[]));
+        other.rename_user_parameter_group(id, "Frame").unwrap();
+        // A rename keeps the allocation counter unchanged, isolating the field.
+        assert_eq!(doc.next_id, other.next_id);
+        assert!(!doc.same_apart_from(&other, &[]));
+        assert!(!doc.same_apart_from(&other, &[crate::document::DesignPart::Render]));
+        assert!(other.differs_only_in_user_parameter_groups(&doc));
+    }
+
+    #[test]
+    fn namespace_repairs_preserve_unrelated_edits_and_do_not_reissue_ids() {
+        let mut doc = Document::new("old");
+        let id = doc.create_parameter_group("servo", None, true).unwrap().id;
+        doc.params.push(crate::Param { name: "legacy.d1".into(), expr: "3 mm".into(), unit: "mm".into(), comment: String::new(), model: true });
+        let mut restored = Document::from_json(&doc.to_json()).unwrap();
+        assert!(restored.load_warnings.iter().any(|warning| warning.contains("dotted model")));
+        restored.rename_user_parameter_group(id, "drive").unwrap();
+        assert!(restored.param("legacy.d1").is_some());
+        assert_eq!(restored.user_parameter_groups.membership("legacy.d1"), None);
+        restored.delete_user_parameter_group(id).unwrap();
+        assert!(restored.create_parameter_group_with_id("stale", None, true, Some(id)).is_err());
+    }
+
+    #[test]
+    fn namespace_rename_refuses_to_reuse_a_stale_diagnostic() {
+        let mut doc = Document::new("diagnostic");
+        doc.create_parameter_group("servo", None, true).unwrap();
+        doc.set_param("servo.width", "2 mm", None, None).unwrap();
+        let kind: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type":"box","length":"servo.width","width":"10 mm","height":"10 mm","corner":[0,0,0]
+        }))
+        .unwrap();
+        doc.add_feature(kind, Some("Box")).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let mut updated = doc.clone();
+        updated.rename_param("servo.width", "servo.length").unwrap();
+        model.results[0].warning = Some("Check servo.width.".into());
+        assert!(!model.rename_param(&doc, &updated, "servo.width", "servo.length"));
+    }
+
+    #[test]
+    fn namespace_bulk_rename_is_atomic_across_a_large_dependency_set() {
+        let mut doc = Document::new("bulk");
+        let id = doc.create_parameter_group("ax", None, true).unwrap().id;
+        for index in 0..200 {
+            let expr = if index == 0 { "2 mm".to_owned() } else { format!("ax.v0 + {index} mm") };
+            doc.add_user_param(&format!("ax.v{index}"), &expr, None, None).unwrap();
+        }
+        let before = doc.clone();
+        assert!(doc.edit_parameter_group(id, &"z".repeat(62), None).is_err());
+        assert_eq!(doc, before);
+        assert_eq!(doc.edit_parameter_group(id, "motor", None).unwrap().len(), 200);
+        let (values, errors) = doc.param_values();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(values["motor.v199"].v, 201.0);
+        assert!(doc.params.iter().all(|p| p.name.starts_with("motor.") && doc.user_parameter_groups.membership(&p.name) == Some(id)));
+    }
+
+    #[test]
     fn replayed_namespace_cannot_reuse_a_numbered_folder_id() {
         use crate::ids::ObjectId;
         let mut doc = Document::new("folders");
@@ -3973,6 +4134,19 @@ mod user_group_tests {
         assert!(unnamed_opened.user_parameter_groups.group(d1.id).is_ok());
         assert_eq!(unnamed_opened.user_parameter_groups.membership("d1.width"), Some(d1.id));
         assert!(!unnamed_opened.features[0].param_names.iter().any(|n| n == "d1"), "{:?}", unnamed_opened.features[0].param_names);
+
+        unnamed_raw["features"][0]["param_names"] = serde_json::json!(["a1", "a2", "a3", "d1"]);
+        let groups = unnamed_raw["user_parameter_groups"]["groups"].as_array_mut().unwrap();
+        groups.push(serde_json::json!({"id": ns_doc.features[0].id, "name": "Collision"}));
+        groups.push(serde_json::json!({"id": u64::MAX-2, "name": "Overflow"}));
+        let mut repaired = Document::from_json(&unnamed_raw.to_string()).unwrap();
+        assert_eq!(repaired.user_parameter_groups.groups(), std::slice::from_ref(&d1));
+        assert_eq!(repaired.user_parameter_groups.membership("d1.width"), Some(d1.id));
+        assert!(!repaired.load_warnings.is_empty());
+        assert!(repaired.allocate_id().unwrap() < crate::MAX_FEATURE_ID);
+        let mut feature = ns_doc.features[0].clone();
+        feature.id = d1.id;
+        assert!(ns_doc.insert_feature(feature, vec![]).is_err());
 
         let mut explicit_raw = serde_json::to_value(&ns_doc).unwrap();
         explicit_raw["features"][0]["param_names"] = serde_json::json!(["d1", "d2", "d3"]);

@@ -328,7 +328,7 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
         .map(|suggestion| ui_kit::PopupOption {
             text: &suggestion.text,
             kind: match suggestion.kind.as_str() {
-                "group" => tr!("ui.send_copy_folder"),
+                "group" => tr!("parameters.hierarchy.namespace_kind"),
                 "parameter" => solidcraft_ui_text::tr_label("Parameter"),
                 "function" => tr!("ui.function"),
                 "unit" => solidcraft_ui_text::tr_label("Unit"),
@@ -382,7 +382,7 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
     // suffix. Never consume a decimal operand (such as `.5`), the next
     // operator, unit or expression.
     let mut end = cursor.min(chars.len());
-    if start < end {
+    if start < end && !pick.ends_with('(') {
         while let Some(&c) = chars.get(end) {
             if c.is_alphanumeric() || c == '_' {
                 end += 1;
@@ -1025,6 +1025,20 @@ mod tests {
         assert!(e.leaked.contains(&Key::Tab));
         assert_eq!(e.text, "wi");
         assert!(!e.accepted);
+    }
+
+    #[test]
+    fn namespace_completion_keeps_the_argument_after_a_function() {
+        let mut e = Editor::new("sqwidth * 2");
+        let mut state = egui::TextEdit::load_state(&e.ctx, e.id).unwrap();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(2))));
+        state.store(&e.ctx, e.id);
+        e.frame(Vec::new());
+        e.key(Key::ArrowDown);
+        e.frame(Vec::new());
+        e.key(Key::Enter);
+        assert!(e.accepted);
+        assert_eq!(e.text, "sqrt(width * 2");
     }
 
     #[test]

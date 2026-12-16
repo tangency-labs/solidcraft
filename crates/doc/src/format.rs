@@ -2098,6 +2098,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn namespace_legacy_unit_rename_keeps_limit_sized_expressions_readable() {
+        let mut file: Value = serde_json::from_str(&Document::new("Old").to_json()).unwrap();
+        file["format"] = Value::from("solidcraft/69");
+        file.as_object_mut().unwrap().remove("format_pending");
+        file["params"] = serde_json::json!([
+            {"name":"g","expr":"2","unit":""},
+            {"name":"total","expr":format!("g{} + 1"," ".repeat(4091)), "unit":""}
+        ]);
+        let opened = read(&file.to_string()).unwrap();
+        assert_eq!(opened.param("total").unwrap().expr, "g_param + 1");
+        assert_eq!(opened.param_values().0["total"].v, 3.0);
+        assert_eq!(read(&opened.to_json()).unwrap(), opened);
+    }
+
     /// An older design whose parameters, feature inputs and dimensions are named after what are
     /// now units (#4811) opens with them renamed, and everything that uses them reads them as the
     /// build that saved it did: the same values, nothing failing, comments that say why, and the

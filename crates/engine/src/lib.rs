@@ -61,6 +61,7 @@ pub mod render_screens;
 pub mod report_issue;
 pub mod sample;
 pub mod schema;
+pub mod script_api;
 pub mod selection_context;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod slicer_files;
@@ -1248,6 +1249,9 @@ impl Preview {
     }
 }
 
+/// The world [`Session::drawn_world_state`] drew the beads on, the beads, and the world with them.
+type DrawnWorld = (Arc<solidcraft_doc::ModelState>, Arc<[solidcraft_doc::ModelBody]>, Arc<solidcraft_doc::ModelState>);
+
 /// Prepared world geometry depends on design/model identity and placement context, not
 /// selection or the view revision. Retained Arcs prevent pointer reuse after a design closes.
 #[derive(Clone)]
@@ -1750,6 +1754,9 @@ pub struct Session {
     deferred_edits: Vec<u64>,
     deferred_dirty: bool,
     world_cache: std::sync::Mutex<Option<WorldCache>>,
+    /// The world the beads were last drawn on, the beads, and that world with them
+    /// ([`Session::drawn_world_state`] of a design with occurrences).
+    drawn_cache: std::sync::Mutex<Option<DrawnWorld>>,
     overhang_plate: std::sync::Mutex<Option<view::OverhangPlate>>,
     /// The design the joints were last solved for, as the solve left it, and the model it read
     /// (see [`Session::solve_joints`]).
@@ -2774,6 +2781,7 @@ impl Session {
             drag_preview: None,
             play_preview: None,
             world_cache: Default::default(),
+            drawn_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
             joint_issues: Default::default(),
@@ -3605,6 +3613,40 @@ impl Session {
     /// through its occurrence or folder), in the world's order.
     pub(crate) fn shown_body_names(&self) -> Result<Vec<String>> {
         Ok(self.world_state()?.bodies.iter().filter(|b| self.body_visible(&b.name)).map(|b| b.name.clone()).collect())
+    }
+
+    /// The welds' beads, display only for the Welds folder: not bodies of the model, so they are
+    /// not in [`Session::world_state`], mass properties or exports.
+    pub fn weld_beads(&self) -> Arc<[solidcraft_doc::ModelBody]> {
+        self.model.weld_beads()
+    }
+
+    /// What the viewport draws: [`Session::world_state`] with the welds' beads after its bodies
+    /// ([`solidcraft_doc::Model::drawn_state`]), for drawing only.
+    pub fn drawn_world_state(&self) -> Result<Arc<solidcraft_doc::ModelState>> {
+        if self.doc.occurrences.is_empty() {
+            return Ok(self.model.drawn_state());
+        }
+        let world = self.world_state()?;
+        let beads = self.model.weld_beads();
+        if beads.is_empty() {
+            return Ok(world);
+        }
+        // A weld is no feature of a component, so its beads are the root's, placed where the
+        // root is (the identity), as when they were bodies of the model. Kept while the world and
+        // the beads are the same, so the viewport meshes them once.
+        if let Ok(c) = self.drawn_cache.lock()
+            && let Some((w, b, drawn)) = c.as_ref()
+            && Arc::ptr_eq(w, &world)
+            && Arc::ptr_eq(b, &beads)
+        {
+            return Ok(drawn.clone());
+        }
+        let drawn = Arc::new(world.with_bodies(world.bodies.iter().cloned().chain(beads.iter().cloned()).collect()));
+        if let Ok(mut c) = self.drawn_cache.lock() {
+            *c = Some((world, beads, drawn.clone()));
+        }
+        Ok(drawn)
     }
 
     /// The model placed in the world through component occurrences (and uncaptured moves): what
@@ -6491,6 +6533,7 @@ impl Session {
             drag_preview: None,
             play_preview: None,
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
+            drawn_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: self.joints_settled.clone(),
             joint_issues: self.joint_issues.clone(),
@@ -6738,6 +6781,7 @@ impl Session {
             drag_preview: None,
             play_preview: None,
             world_cache: Default::default(),
+            drawn_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
             joint_issues: Default::default(),

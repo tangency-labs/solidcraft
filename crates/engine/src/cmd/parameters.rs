@@ -279,48 +279,36 @@ fn check_pending_move_delete(s: &Session, name: &str, cmd: &str) -> Result<()> {
     Ok(())
 }
 
-fn rename_pending_joint_bases(s: &mut Session, old: &str, new: &str) -> usize {
+// These edits participate in Session::execute's snapshot alongside the document.
+// Returning an error here restores all pending steps, joint bases and the name tree.
+fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>) -> Result<usize> {
     let mut n = 0;
+    let mut rewrite = |input: &str| -> Result<Option<String>> {
+        let updated = expr::rename_references(input, lookup);
+        if updated == input {
+            return Ok(None);
+        }
+        if updated.len() > 4096 {
+            return Err(EngineError::Other("renaming would make a pending move or joint expression longer than 4096 bytes".into()));
+        }
+        n += 1;
+        Ok(Some(updated))
+    };
     for (_, exprs) in s.pending_joint_bases.values_mut() {
         for slot in exprs.iter_mut().flatten() {
-            let updated = expr::rename_reference(slot, old, new);
-            if updated != *slot {
+            if let Some(updated) = rewrite(slot)? {
                 *slot = updated;
-                n += 1;
             }
         }
     }
-    n
-}
-
-fn rename_pending_move_records(s: &mut Session, old: &str, new: &str) -> usize {
-    let mut n = 0;
     for r in &mut s.pending_move_records {
-        for e in &mut r.step.translate {
-            let updated = expr::rename_reference(e, old, new);
-            if updated != *e {
-                *e = updated.into();
-                n += 1;
-            }
-        }
-        if let Some(origin) = &mut r.step.origin {
-            for e in origin {
-                let updated = expr::rename_reference(e, old, new);
-                if updated != *e {
-                    *e = updated.into();
-                    n += 1;
-                }
-            }
-        }
-        if let Some(angle) = &mut r.step.angle {
-            let updated = expr::rename_reference(angle, old, new);
-            if updated != *angle {
-                *angle = updated.into();
-                n += 1;
+        for slot in r.step.translate.iter_mut().chain(r.step.origin.iter_mut().flatten()).chain(&mut r.step.angle) {
+            if let Some(updated) = rewrite(slot)? {
+                *slot = updated.into();
             }
         }
     }
-    n
+    Ok(n)
 }
 
 fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
@@ -340,8 +328,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let mut changed_through: Option<String> = None;
     if let Some(new) = str_(p, "new_name") {
         let mut n = s.doc_mut().rename_param(&name, new)?;
-        n += rename_pending_move_records(s, &name, new.trim());
-        n += rename_pending_joint_bases(s, &name, new.trim());
+        n += rename_pending(s, &|key| (key == name).then_some(new.trim()))?;
         renamed = Some(ParamRename { from: name, to: new.trim().to_string(), references_updated: n });
         name = new.trim().to_string();
     }
@@ -379,8 +366,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, format!("there is already a parameter `{new}`: type `{new}` to use it, or change it in Parameters")));
             }
             let mut n = s.doc_mut().rename_param(&name, &new)?;
-            n += rename_pending_move_records(s, &name, &new);
-            n += rename_pending_joint_bases(s, &name, &new);
+            n += rename_pending(s, &|key| (key == name).then_some(new.trim()))?;
             renamed = Some(ParamRename { from: name, to: new.clone(), references_updated: n });
             name = new;
         }
@@ -742,9 +728,9 @@ fn rename_group(s: &mut Session, p: &Value) -> Result<Value> {
     let parent = input.parent.unwrap_or(old.parent);
     if old.name != input.name.trim() || old.parent != parent {
         let edits = s.doc_mut().edit_parameter_group(input.group, &input.name, parent)?;
-        for (from, to) in edits {
-            rename_pending_move_records(s, &from, &to);
-            rename_pending_joint_bases(s, &from, &to);
+        if !edits.is_empty() {
+            let mapping: HashMap<_, _> = edits.into_iter().collect();
+            rename_pending(s, &|key| mapping.get(key).map(String::as_str))?;
         }
     }
     let group = ParameterGroup::from(s.doc.user_parameter_groups.group(input.group)?);
@@ -804,8 +790,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     let name = param_name(cmd, p)?.to_string();
     let new = str_(p, "new_name").ok_or_else(|| bad(cmd, "`new_name` is required"))?;
     let mut references_updated = s.doc_mut().rename_param(&name, new)?;
-    references_updated += rename_pending_move_records(s, &name, new.trim());
-    references_updated += rename_pending_joint_bases(s, &name, new.trim());
+    references_updated += rename_pending(s, &|key| (key == name).then_some(new.trim()))?;
     reply(cmd, ParamRenamed { from: name, to: new.trim().to_string(), references_updated, param_warnings: Vec::new() })
 }
 
@@ -1012,7 +997,7 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
     let unit = str_(p, "unit");
     // A text parameter's expression is its text, or a words expression it is built from (#26038).
     if unit.is_some_and(solidcraft_doc::text_params::is_text_unit) {
-        let body = if solidcraft_doc::text_params::is_built(&e) {
+        let body = if s.doc.builds_text(&e) {
             let references = solidcraft_doc::text_params::references(&e);
             let live_driven = s.model.state().driven_params();
             let (vals, _) = s.doc.param_values_with(Some(&live_driven));

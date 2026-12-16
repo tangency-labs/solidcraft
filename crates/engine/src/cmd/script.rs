@@ -450,6 +450,16 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
             gid = parent;
         }
     }
+    timeline_steps(doc, has_body, own, &required_ns, true)
+}
+
+fn timeline_steps(
+    doc: &Document,
+    has_body: &dyn Fn(&str) -> bool,
+    own: Option<&str>,
+    required_ns: &BTreeSet<u64>,
+    allow_aliases: bool,
+) -> Result<(Vec<Value>, Vec<String>)> {
     let mut omitted = Vec::new();
     for (empty, what) in [
         (doc.appearances.is_empty(), "appearances (colours of bodies and faces)"),
@@ -665,6 +675,33 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
         }
     }
 
+    // A late namespace needed by an earlier sketch cannot consume a component's
+    // implicit IDs (especially a part or link which must rebuild at its recorded ID).
+    // Use ordinary parameter renames in this case only. The temporary flat keys let
+    // the constructors run in their original slots, before the late group is emitted.
+    if interleaved && allow_aliases {
+        let mut late = BTreeSet::new();
+        for g in &req_tree {
+            if g.parent.is_some_and(|p| late.contains(&p))
+                || earliest_needed.get(&g.id).and_then(|&idx| events.get(idx)).is_some_and(|(id, _)| *id < g.id)
+            {
+                late.insert(g.id);
+            }
+        }
+        if !late.is_empty() {
+            let mut staged = doc.clone();
+            let mut restore = Vec::new();
+            for p in doc.params.iter().filter(|p| !p.model && doc.user_parameter_groups.membership(&p.name).is_some_and(|id| late.contains(&id))) {
+                let alias = staged.free_param_name(&format!("_p{}", restore.len()));
+                staged.rename_param(&p.name, &alias)?;
+                restore.push(step("parameters.rename", json!({"name":alias,"new_name":p.name})));
+            }
+            let (mut steps, omissions) = timeline_steps(&staged, has_body, own, required_ns, false)?;
+            steps.extend(restore);
+            return Ok((steps, omissions));
+        }
+    }
+
     // User parameters go in as soon as their required namespace and everything they refer to
     // exist, so each step sees the values the design has (parameters are global; the order only
     // has to let each one evaluate).
@@ -706,12 +743,24 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
         }
         let parent = g.parent.and_then(|id| namespace_ids.get(&id).copied());
         let mut params = json!({"name": g.name, "namespace": true, "parent": parent});
-        let replay_id = if !reserved_ids.contains(sim_next) && !used_ns_ids.contains(sim_next) {
+        let replay_id = if interleaved && g.id >= *sim_next {
+            // Preserve gaps and the next implicit constructor's counter position.
+            if g.id != *sim_next {
+                params["id"] = json!(g.id);
+            }
+            *sim_next = g.id.saturating_add(1);
+            g.id
+        } else if !reserved_ids.contains(sim_next) && !used_ns_ids.contains(sim_next) {
             let id = *sim_next;
             *sim_next = sim_next.saturating_add(1);
             id
         } else {
-            let id = if !reserved_ids.contains(&g.id) && !used_ns_ids.contains(&g.id) && g.id > 0 && g.id <= solidcraft_doc::MAX_FEATURE_ID {
+            let id = if !reserved_ids.contains(&g.id)
+                && !used_ns_ids.contains(&g.id)
+                && g.id >= *sim_next
+                && g.id > 0
+                && g.id <= solidcraft_doc::MAX_FEATURE_ID
+            {
                 g.id
             } else {
                 let mut cand = (*sim_next).max(max_reserved.saturating_add(1));

@@ -2609,3 +2609,17 @@ fn parameter_groups_survive_reopening_and_follow_parameter_lifecycle() {
         assert_eq!(s.doc.user_parameter_groups.membership(name), None);
     }
 }
+
+#[test]
+fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_names() {
+    let mut s = Session::default();
+    let group = run(&mut s, "parameters.group.create", json!({"name":"servo","namespace":true}))["group"]["id"].as_u64().unwrap();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    let error = err(&mut s, "sketch.dimension", json!({"entities":["p1","p3"],"driven":true,"name":"servo"}));
+    assert!(error.contains("namespace"), "{error}");
+    run(&mut s, "sketch.dimension", json!({"entities":["l1"],"value":"servo.width = 40 mm"}));
+    assert_eq!(s.doc.user_parameter_groups.membership("servo.width"), Some(group));
+    let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
+}

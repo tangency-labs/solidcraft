@@ -351,18 +351,21 @@ pub fn references(s: &str) -> Vec<String> {
 
 /// The words expression with every reference to `old` renamed to `new` (quoted texts kept).
 pub fn rename_reference(s: &str, old: &str, new: &str) -> String {
+    rename_references(s, &|name| (name == old).then_some(new))
+}
+
+pub(crate) fn rename_references<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>) -> String {
     let Ok(terms) = terms(s) else { return s.to_string() };
     let mut out = String::with_capacity(s.len());
     let mut last = 0;
     for (t, a, b) in terms {
         let (at, renamed) = match &t {
-            Term::Name(n) if n == old => ((a, b), new.to_string()),
-            Term::Number { name, at, .. } if name == old => (*at, new.to_string()),
-            Term::NumberExpr { expr, at, .. } if crate::expr::references(expr).iter().any(|r| r == old) => {
-                (*at, crate::expr::rename_reference(expr, old, new))
-            }
-            _ => continue,
+            Term::Name(n) => ((a, b), lookup(n).map(str::to_owned)),
+            Term::Number { name, at, .. } => (*at, lookup(name).map(str::to_owned)),
+            Term::NumberExpr { expr, at, .. } => (*at, Some(crate::expr::rename_references(expr, lookup))),
+            Term::Text(_) => continue,
         };
+        let Some(renamed) = renamed else { continue };
         out.push_str(s.get(last..at.0).unwrap_or_default());
         out.push_str(&renamed);
         last = at.1;
@@ -394,6 +397,12 @@ pub fn eval_with_numbers(s: &str, lookup: &dyn Fn(&str, Show) -> Result<String>,
 }
 
 impl Document {
+    /// Only opt into dotted words in a namespace that exists in this design.
+    /// Stored parameters retain their explicit built flag across edits and reloads.
+    pub fn builds_text(&self, input: &str) -> bool {
+        is_built(input) && (!input.contains('.') || references(input).iter().all(|n| !n.contains('.') || self.user_parameter_namespace(n).is_ok()))
+    }
+
     pub fn text_param(&self, name: &str) -> Option<&TextParam> {
         #[cfg(test)]
         crate::params::param_rows_tests::count_text_search();
@@ -490,7 +499,7 @@ impl Document {
         if comment.is_some_and(|c| c.len() > 4096) {
             return Err(DocError::Invalid("comment too long".into()));
         }
-        let built = is_built(text);
+        let built = self.builds_text(text);
         let text = if built { text.trim().to_string() } else { unquote(text) };
         if let Some(p) = self.text_params.iter_mut().find(|p| p.name == name) {
             p.text = text;
@@ -621,6 +630,28 @@ mod tests {
         change(&mut doc, &[("k", "12"), ("code", "'S-' + number(k, 0)")]).unwrap();
         let (vals, _) = doc.param_values();
         assert_eq!(doc.text_value("code", &vals).unwrap(), "S-12");
+    }
+
+    #[test]
+    fn dotted_words_need_a_namespace_before_becoming_references() {
+        let mut doc = Document::new("words");
+        let words = "'Drawing ' + part.rev";
+        doc.set_text_param("title", words, None).unwrap();
+        doc.import_params(&format!("name,expression,unit\nimported,{words},text\n")).unwrap();
+        assert!(!doc.text_param("imported").unwrap().built);
+        doc.configs.columns.push(crate::config::Column::Param("title".into()));
+        doc.add_configuration_row("label".to_owned(), vec![words.to_owned()]).unwrap();
+        let mut flat = Document::from_json(&doc.to_json()).unwrap();
+        flat.apply_configuration("label").unwrap();
+        assert!(flat.configuration_matches());
+        assert_eq!(flat.text_value("title", &flat.param_values().0).unwrap(), words);
+        doc.create_parameter_group("part", None, true).unwrap();
+        doc.set_text_param("part.rev", "A", None).unwrap();
+        doc.set_text_param("built", words, None).unwrap();
+        let opened = Document::from_json(&doc.to_json()).unwrap();
+        let vals = opened.param_values().0;
+        assert_eq!(opened.text_value("title", &vals).unwrap(), words);
+        assert_eq!(opened.text_value("built", &vals).unwrap(), "Drawing A");
     }
 
     /// #26038: a text parameter typed as a words expression that reads a parameter is built from

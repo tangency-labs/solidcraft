@@ -483,19 +483,23 @@ impl ConfigRule {
     /// (`expr::rename_reference`, or `expr::rename_word` as an older build read them), and
     /// refusing any rewritten expression that exceeds the 4,096-byte saved-rule limit.
     pub fn rename_parameter(&mut self, old: &str, new: &str, rename: fn(&str, &str, &str) -> String) -> Result<()> {
+        self.rename_parameters(&|name| (name == old).then_some(new), &|text| rename(text, old, new))
+    }
+
+    pub(crate) fn rename_parameters<'a>(&mut self, lookup: &dyn Fn(&str) -> Option<&'a str>, rewrite: &dyn Fn(&str) -> String) -> Result<()> {
         let mut err = None;
         self.visit_parameters(&mut |text, expression| {
             if err.is_some() {
                 return;
             }
             if expression {
-                let rewritten = rename(text, old, new);
+                let rewritten = rewrite(text);
                 if rewritten != *text && rewritten.len() > 4096 {
                     err = Some(invalid("expression is empty or too long"));
                     return;
                 }
                 *text = rewritten;
-            } else if text == old {
+            } else if let Some(new) = lookup(text) {
                 *text = new.to_string();
             }
         });
