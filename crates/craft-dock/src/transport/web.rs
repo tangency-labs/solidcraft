@@ -1,10 +1,10 @@
 //! The web binding (docs/docking-protocol.md, Transport › Web): one port of a `MessageChannel`,
-//! each message one `postMessage` of a JSON value, in order. Messages carry no handles. A port
+//! each message one `postMessage` of an array, in order: the envelope (a JSON value), then the
+//! handles beside it, `ArrayBuffer`s transferred with it (bytes the message names). A port
 //! never says that the page at its other end went away, so this receiver delivers no `Closed`; the
 //! session's liveness tells it.
 
 use std::cell::RefCell;
-use std::convert::Infallible;
 use std::io;
 use std::rc::Rc;
 
@@ -14,7 +14,20 @@ use wasm_bindgen::JsCast as _;
 use wasm_bindgen::closure::Closure;
 use web_sys::{MessageChannel, MessageEvent, MessagePort};
 
-use super::{Binding, MaybeSend, MessageReceiver, MessageSender, Received};
+use super::{Binding, Blob, MaybeSend, MessageReceiver, MessageSender, Received};
+
+/// What travels beside a message: bytes, transferred, never copied through JSON.
+pub type Handle = js_sys::ArrayBuffer;
+
+impl Blob for js_sys::ArrayBuffer {
+    fn of(bytes: &[u8]) -> io::Result<Self> {
+        Ok(js_sys::Uint8Array::from(bytes).buffer())
+    }
+
+    fn read(self, len: u64) -> io::Result<Vec<u8>> {
+        super::whole(js_sys::Uint8Array::new(&self).to_vec(), len)
+    }
+}
 
 /// A browser call that failed, as the transport's error.
 fn js_error(call: &str, e: &wasm_bindgen::JsValue) -> io::Error {
@@ -46,14 +59,20 @@ impl Sender {
 }
 
 impl MessageSender for Sender {
-    type Handle = Infallible;
+    type Handle = Handle;
 
     const BINDING: Binding = Binding::Web;
 
-    fn send<M: Serialize>(&mut self, message: &M, _handles: Vec<Infallible>) -> io::Result<()> {
+    fn send<M: Serialize>(&mut self, message: &M, handles: Vec<Handle>) -> io::Result<()> {
         let text = serde_json::to_string(message).map_err(io::Error::other)?;
         let value = js_sys::JSON::parse(&text).map_err(|e| js_error("JSON.parse", &e))?;
-        self.port.post_message(&value).map_err(|e| js_error("postMessage", &e))
+        let data = js_sys::Array::of1(&value);
+        let transfer = js_sys::Array::new();
+        for handle in handles {
+            data.push(&handle);
+            transfer.push(&handle);
+        }
+        self.port.post_message_with_transferable(&data, &transfer).map_err(|e| js_error("postMessage", &e))
     }
 }
 
@@ -63,21 +82,21 @@ pub struct Receiver {
 }
 
 impl MessageReceiver for Receiver {
-    type Handle = Infallible;
+    type Handle = Handle;
 
     /// Delivers from the port's own message event, so a session answers whether or not the page
     /// draws frames (a hidden `iframe` may get none).
     fn listen<M, F>(self, deliver: F) -> io::Result<()>
     where
         M: DeserializeOwned,
-        F: FnMut(Received<M, Infallible>) + MaybeSend + 'static,
+        F: FnMut(Received<M, Handle>) + MaybeSend + 'static,
     {
         // One delivery for both events; the first malformed message is the last delivered.
         let deliver = Rc::new(RefCell::new(Some(deliver)));
         let on_data = Rc::clone(&deliver);
         let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
             let received = match decode(&event.data()) {
-                Ok(message) => Received::Message(message, Vec::new()),
+                Ok((message, handles)) => Received::Message(message, handles),
                 Err(why) => Received::Malformed(why),
             };
             hand(&on_data, received);
@@ -93,7 +112,7 @@ impl MessageReceiver for Receiver {
 }
 
 /// Hand `received` on, unless a malformed message already ended the delivery.
-fn hand<M, F: FnMut(Received<M, Infallible>)>(deliver: &RefCell<Option<F>>, received: Received<M, Infallible>) {
+fn hand<M, F: FnMut(Received<M, Handle>)>(deliver: &RefCell<Option<F>>, received: Received<M, Handle>) {
     let last = matches!(received, Received::Malformed(_));
     let mut slot = deliver.borrow_mut();
     if let Some(deliver) = slot.as_mut() {
@@ -104,9 +123,15 @@ fn hand<M, F: FnMut(Received<M, Infallible>)>(deliver: &RefCell<Option<F>>, rece
     }
 }
 
-/// A received `data` as the expected JSON: structured clone may carry values JSON has no form for.
-fn decode<M: DeserializeOwned>(data: &wasm_bindgen::JsValue) -> Result<M, String> {
-    let text = js_sys::JSON::stringify(data).map_err(|e| js_error("JSON.stringify", &e).to_string())?;
+/// A received `data`: its envelope as the expected JSON (structured clone may carry values JSON has
+/// no form for), and the `ArrayBuffer`s after it.
+fn decode<M: DeserializeOwned>(data: &wasm_bindgen::JsValue) -> Result<(M, Vec<Handle>), String> {
+    let parts: &js_sys::Array = data.dyn_ref().ok_or_else(|| "a message that is not an array".to_owned())?;
+    let text = js_sys::JSON::stringify(&parts.get(0)).map_err(|e| js_error("JSON.stringify", &e).to_string())?;
     let text = text.as_string().ok_or_else(|| "a message with no JSON form".to_owned())?;
-    serde_json::from_str(&text).map_err(|e| format!("a message that is not an envelope: {e}"))
+    let message = serde_json::from_str(&text).map_err(|e| format!("a message that is not an envelope: {e}"))?;
+    let handles = (1..parts.length())
+        .map(|at| parts.get(at).dyn_into::<Handle>().map_err(|_| "a handle that is not an ArrayBuffer".to_owned()))
+        .collect::<Result<_, _>>()?;
+    Ok((message, handles))
 }

@@ -11,14 +11,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::commands::{self, CommandSpec, Origin, Taken};
-use crate::envelope::{Class, Envelope, Failure, Progress};
+use crate::envelope::{Class, Envelope, Failure};
+use crate::handoff::ForRunner;
 use crate::input::Translator;
 use crate::mcp;
 use crate::protocol::{
-    AdapterId, AnyHostNote, AnyHostRequest, CLIPBOARD, Clipboard, DesignChange, DesignOpen, FRAMES, Format, FrameNext, FrameReady, GuestNote,
-    HelloFields, HostNote, HostRequest, KeysSet, LookSet, POPUPS, Part, PartPlaced, PartRemoved, PopupsShown, Resize, Role, SURFACES, SaveOutcome,
-    Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, ViewSet, WelcomeFields, codes, fields_of, read_fields,
+    AdapterId, AnyHostNote, AnyHostRequest, CLIPBOARD, Clipboard, FRAMES, Format, FrameNext, FrameReady, GuestNote, HelloFields, HostNote, POPUPS,
+    Part, PartPlaced, PartRemoved, PopupsShown, Resize, Role, SURFACES, Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets,
+    WelcomeFields, codes, fields_of, read_fields,
 };
 use crate::session::{self, AppInfo, CORE, Empty, Features, Hello, Inbound, NoteSender, Peer, Reason, Welcome};
 use crate::surface::{self, POOL_SIZE, SharedTexture};
@@ -31,73 +31,39 @@ use crate::{Error, Result};
 #[derive(Debug)]
 pub enum GuestEvent {
     /// The panel changed size, or the part of it the host leaves uncovered (`clear`, in the
-    /// panel's points; `None`: all of it); the texture pool has already been replaced.
-    Resized {
-        clear: Option<[f32; 4]>,
-    },
+    /// panel's points; `None`: all of it, already given to the app); the texture pool has already
+    /// been replaced.
+    Resized { clear: Option<[f32; 4]> },
     Input {
         events: Vec<egui::Event>,
         focused: bool,
         /// The surface the input is for, in its coordinates.
         surface: Surface,
     },
-    ToolSets(Vec<String>),
     /// The host is starting a frame that shows us: draw now (the answer to [`Guest::request_frame`]).
     FrameNext,
     /// The host asked us to close (answer with [`Guest::closed`] once the work is kept), or it is
     /// gone. Either way: save recovery state and exit.
     Close,
-    /// The user saved in the host: save too, and answer with [`Guest::saved`] (feature `document`).
-    Save {
-        req: u64,
-    },
     /// The host now shows part `role` on its own, or changed its size; its textures are ready
     /// (feature `surfaces`).
     PartPlaced(Role),
     /// The host no longer shows part `role` on its own: draw it inside the panel again.
     PartRemoved(Role),
-    /// Run command `command` of the app's catalogue with `params` and answer with [`Guest::ran`]
-    /// (feature `commands`).
-    Run {
-        req: u64,
-        command: String,
-        params: Value,
-        origin: Option<Origin>,
-        /// The folders the caller's files are kept to; `None`: not confined.
-        roots: Option<Vec<String>>,
-    },
-    /// The host named its design as the geometry, or closed it; answer an opened or changed one with
-    /// [`Guest::design_answer`] (feature `design`).
-    Design(crate::design::DesignRequest),
-    /// The host's camera moved (feature `layer3d`); it grants a frame, as `FrameNext` does.
+    /// The host's camera moved (feature `layer3d`), already given to the app; it grants a frame,
+    /// as `FrameNext` does.
     Camera(crate::protocol::Camera),
     /// The host shows the panel, or hides it: a hidden panel is not drawn.
     Shown(bool),
-    /// The host's view (feature `view`): the app's viewport shows it.
-    View(crate::protocol::ViewState),
-    /// A request the app takes through its egui context, request `req`: the host's look (feature
-    /// `look`) or keys (feature `keys`). Handed over with [`crate::handoff::give`]; the app's answer
-    /// goes back with [`Guest::answer_app`].
-    ToApp {
-        req: u64,
-        request: crate::handoff::ToApp,
-    },
-    /// The host no longer wants the answer to request `req`: one not handed to the app yet is
-    /// answered [`Guest::cancelled`].
-    Cancel(u64),
-    /// The same for a run of the app's commands, which the app stops when it has it already.
-    CancelRun(u64),
+    /// Something of a feature's was handed to the app ([`crate::handoff::GuestSide`]): a pass hands
+    /// it over, drawn or not.
+    Handed,
     /// The host moves the guest into a window of its own at `rect` (screen points), request `req`
     /// (feature `undock`); answer with [`Guest::undock_answer`] once the window shows.
-    UndockOut {
-        req: u64,
-        rect: Option<[f32; 4]>,
-    },
+    UndockOut { req: u64, rect: Option<[f32; 4]> },
     /// The host takes the guest back into its surfaces, request `req`; answer with
     /// [`Guest::undock_answer`] once the first frame for them is ready.
-    UndockIn {
-        req: u64,
-    },
+    UndockIn { req: u64 },
     /// Another thread woke the guest ([`Guest::waker`]): the app has work for its window.
     Wake,
 }
@@ -256,10 +222,10 @@ pub struct Guest {
     pub dark_mode: bool,
     /// Who the host is, from its answer to `session.hello`.
     pub host: AppInfo,
+    /// The features the session agreed.
+    agreed: Features,
     /// The serial of the host's newest camera (feature `layer3d`).
     camera: u32,
-    /// The serial of the last host view taken (feature `view`).
-    view: u32,
     /// Whether the host shows the panel.
     panel_shown: bool,
     /// The `session.close` request, once the host sent it.
@@ -270,8 +236,8 @@ pub struct Guest {
     closed: bool,
     /// The host's end of the channel closed (it exited or crashed), as opposed to a `session.close`.
     host_gone: bool,
-    /// The app's side of feature `commands`: its catalogue and the host's runs of it.
-    commands: commands::Side,
+    /// The app's side of every feature it takes through its context, as on the web.
+    side: crate::handoff::GuestSide,
 }
 
 impl Guest {
@@ -322,7 +288,7 @@ impl Guest {
             Ok(Inbox::Host(received)) => Some(received),
             Ok(Inbox::Mcp(_) | Inbox::Wake) | Err(_) => None,
         };
-        let (peer, Welcome { app: host, fields, .. }) = Peer::hello(Arc::new(Mutex::new(tx)), Asked::Hello, &hello, from_host)?;
+        let (peer, Welcome { app: host, features: agreed, fields }) = Peer::hello(Arc::new(Mutex::new(tx)), Asked::Hello, &hello, from_host)?;
         let WelcomeFields { display } = read_fields(&fields).map_err(|e| Error(format!("the host's answer to session.hello: {e}")))?;
         let wanted = display.adapter.ok_or_else(|| Error("the host named no GPU to draw on".into()))?;
 
@@ -348,15 +314,15 @@ impl Guest {
             last_texture: 0,
             dark_mode: display.dark,
             host,
+            agreed,
             camera: 0,
-            view: 0,
             panel_shown: display.shown,
             close_request: None,
             translator: Translator::default(),
             focus: FocusAndKeys::default(),
             closed: false,
             host_gone: false,
-            commands: commands::Side::default(),
+            side: crate::handoff::GuestSide::default(),
         };
         guest.new_pool(Surface::Panel, false)?;
         Ok(guest)
@@ -367,6 +333,11 @@ impl Guest {
     /// loop). Set once.
     pub fn wake_with(&self, wake: impl Fn() + Send + Sync + 'static) -> Result<()> {
         self.inbox.wake.set(Box::new(wake)).map_err(|_| Error("the guest already has a waker".into()))
+    }
+
+    /// The features the session agreed, for the app ([`crate::handoff::welcomed`]).
+    pub fn agreed(&self) -> &Features {
+        &self.agreed
     }
 
     /// Whether the session agreed `feature` at its version or a later one.
@@ -427,8 +398,9 @@ impl Guest {
         Ok(())
     }
 
-    /// Wait up to `timeout` for the host, then return everything it sent.
-    pub fn wait(&mut self, timeout: Duration) -> Vec<GuestEvent> {
+    /// Wait up to `timeout` for the host, then return everything it sent that is the runner's; what
+    /// is a feature's goes to the app drawn in `ctx` ([`GuestEvent::Handed`]).
+    pub fn wait(&mut self, timeout: Duration, ctx: &egui::Context) -> Vec<GuestEvent> {
         let mut events = Vec::new();
         if self.closed {
             events.push(GuestEvent::Close);
@@ -444,7 +416,7 @@ impl Guest {
             match item {
                 Inbox::Host(received) => {
                     if let Some(inbound) = self.peer.receive::<AnyHostRequest, AnyHostNote, Fd>(received) {
-                        self.take(&mut events, inbound);
+                        self.take(&mut events, ctx, inbound);
                     }
                 }
                 Inbox::Mcp(event) => self.mcp_event(&mut events, event),
@@ -462,39 +434,61 @@ impl Guest {
         events
     }
 
-    fn take(&mut self, events: &mut Vec<GuestEvent>, inbound: Inbound<AnyHostRequest, AnyHostNote, Asked, Fd>) {
+    fn take(&mut self, events: &mut Vec<GuestEvent>, ctx: &egui::Context, inbound: Inbound<AnyHostRequest, AnyHostNote, Asked, Fd>) {
         match inbound {
-            Inbound::Request { req, request: AnyHostRequest::Commands(request) } => match self.commands.take(req, request) {
-                Taken::Answer(answer) => {
-                    if let Err(e) = self.answer(req, answer) {
-                        log::info!("the host's {req} was not answered: {e}");
-                    }
+            Inbound::Request { req, request, handles } => match self.side.request(ctx, &mut self.peer, req, request, handles) {
+                Ok(None) => events.push(GuestEvent::Handed),
+                Ok(Some(ForRunner::Request(req, request))) => self.runner_request(events, req, request),
+                Ok(Some(ForRunner::Note(note))) => self.take_note(events, note),
+                Err(e) => {
+                    log::info!("the host stopped listening: {e}");
+                    self.host_gone = true;
+                    self.close(events);
                 }
-                Taken::Run(run) => events.push(GuestEvent::Run { req, command: run.name, params: run.params, origin: run.origin, roots: run.roots }),
             },
-            Inbound::Request { req, request: AnyHostRequest::Undock(undock::HostRequest::Out(undock::Out { rect })) } => {
-                events.push(GuestEvent::UndockOut { req, rect });
+            Inbound::Note(note, _) => match self.side.note(ctx, note) {
+                None => events.push(GuestEvent::Handed),
+                Some(ForRunner::Note(note)) => self.take_note(events, note),
+                Some(ForRunner::Request(req, request)) => self.runner_request(events, req, request),
+            },
+            // The feature that holds the request says what a cancel of it stops.
+            Inbound::Cancel(req) if self.mcp.as_mut().is_some_and(|served| served.cancel(req)) => {}
+            Inbound::Cancel(req) => match self.side.cancel(ctx, &mut self.peer, req) {
+                Ok(true) => events.push(GuestEvent::Handed),
+                // A move is answered once it is done, cancelled or not.
+                Ok(false) => log::debug!("the host cancelled request {req}, which goes on to its answer"),
+                Err(e) => {
+                    log::info!("the host stopped listening: {e}");
+                    self.host_gone = true;
+                    self.close(events);
+                }
+            },
+            Inbound::Response { kind: Asked::Hello, .. } | Inbound::Progress(_) | Inbound::Hello { .. } => {}
+            Inbound::Close { req } => {
+                self.close_request = Some(req);
+                self.close(events);
             }
-            Inbound::Request { req, request: AnyHostRequest::Undock(undock::HostRequest::In(Empty {})) } => events.push(GuestEvent::UndockIn { req }),
-            Inbound::Request { req, request: AnyHostRequest::Base(request) } => events.push(match request {
-                HostRequest::Save(Empty {}) => GuestEvent::Save { req },
-                HostRequest::DesignOpen(DesignOpen { path, name, bodies }) => {
-                    GuestEvent::Design(crate::design::DesignRequest::Opened { req, path, name, bodies })
-                }
-                HostRequest::DesignChange(DesignChange { path, bodies }) => {
-                    GuestEvent::Design(crate::design::DesignRequest::Changed { req, path, bodies })
-                }
-                HostRequest::LookSet(LookSet { look }) => GuestEvent::ToApp { req, request: crate::handoff::ToApp::Look(look) },
-                HostRequest::KeysSet(KeysSet { bindings }) => GuestEvent::ToApp { req, request: crate::handoff::ToApp::Keys(bindings) },
-            }),
-            Inbound::Request { req, request: AnyHostRequest::Mcp(mcp::HostRequest::Tools(Empty {})) } => {
+            Inbound::Ended { reason, .. } => {
+                log::info!("the session ended: {reason}");
+                self.host_gone = true;
+                self.close(events);
+            }
+        }
+    }
+
+    /// A host request the runner serves: a move (feature `undock`), or a tool call (feature `mcp`).
+    fn runner_request(&mut self, events: &mut Vec<GuestEvent>, req: u64, request: AnyHostRequest) {
+        match request {
+            AnyHostRequest::Undock(undock::HostRequest::Out(undock::Out { rect })) => events.push(GuestEvent::UndockOut { req, rect }),
+            AnyHostRequest::Undock(undock::HostRequest::In(Empty {})) => events.push(GuestEvent::UndockIn { req }),
+            AnyHostRequest::Mcp(mcp::HostRequest::Tools(Empty {})) => {
                 let listed = match &self.mcp {
                     Some(served) => Ok(serde_json::json!({"tools": served.list().tools})),
                     None => Err(no_tools()),
                 };
                 self.answer_or_close(events, req, listed);
             }
-            Inbound::Request { req, request: AnyHostRequest::Mcp(mcp::HostRequest::Call(call)) } => {
+            AnyHostRequest::Mcp(mcp::HostRequest::Call(call)) => {
                 let inbox = self.inbox.clone();
                 let events_of_call: Arc<dyn Fn(mcp::Event) + Send + Sync> = Arc::new(move |event| {
                     inbox.send(Inbox::Mcp(event));
@@ -507,24 +501,8 @@ impl Guest {
                     self.answer_or_close(events, req, Err(failure));
                 }
             }
-            Inbound::Note(AnyHostNote::Base(note), _) => self.take_note(events, note),
-            // The guest runs none of the host's commands: a change of the host's catalogue is not
-            // its news.
-            Inbound::Note(AnyHostNote::Commands(commands::Note::Changed(_)), _) => {}
-            // The feature that holds the request says what a cancel of it stops.
-            Inbound::Cancel(req) if self.mcp.as_mut().is_some_and(|served| served.cancel(req)) => {}
-            Inbound::Cancel(req) if self.commands.runs(req) => events.push(GuestEvent::CancelRun(req)),
-            Inbound::Cancel(req) => events.push(GuestEvent::Cancel(req)),
-            Inbound::Response { kind: Asked::Hello, .. } | Inbound::Progress(_) | Inbound::Hello { .. } => {}
-            Inbound::Close { req } => {
-                self.close_request = Some(req);
-                self.close(events);
-            }
-            Inbound::Ended { reason, .. } => {
-                log::info!("the session ended: {reason}");
-                self.host_gone = true;
-                self.close(events);
-            }
+            // The feature side answers every other request itself.
+            other => log::warn!("request {req} ({}) has no runner", crate::session::Message::name(&other)),
         }
     }
 
@@ -608,21 +586,17 @@ impl Guest {
                 self.focus.focused = focus.focused;
                 events.push(GuestEvent::Input { events: Vec::new(), focused: focus.focused, surface: self.focus.keys_to });
             }
-            HostNote::ToolSetsSet(ToolSets { enabled }) => events.push(GuestEvent::ToolSets(enabled)),
             HostNote::FrameNext(FrameNext { .. }) => events.push(GuestEvent::FrameNext),
-            HostNote::DesignClose(Empty {}) => events.push(GuestEvent::Design(crate::design::DesignRequest::Closed)),
             HostNote::Camera(camera) => {
                 self.camera = camera.serial;
                 events.push(GuestEvent::Camera(camera));
-            }
-            HostNote::ViewSet(ViewSet { serial, view }) => {
-                self.view = serial;
-                events.push(GuestEvent::View(view));
             }
             HostNote::Shown(Shown { shown }) => {
                 self.panel_shown = shown;
                 events.push(GuestEvent::Shown(shown));
             }
+            // The feature side keeps these: they never come back.
+            HostNote::ToolSetsSet(_) | HostNote::DesignClose(_) | HostNote::ViewSet(_) => {}
         }
     }
 
@@ -641,7 +615,7 @@ impl Guest {
     /// What one of the guest's tool calls said from its thread (feature `mcp`).
     fn mcp_event(&mut self, events: &mut Vec<GuestEvent>, event: mcp::Event) {
         match event {
-            mcp::Event::Progress(progress) => self.progress(progress),
+            mcp::Event::Progress(progress) => self.peer.progress(progress),
             mcp::Event::Done { req, outcome } => {
                 if let Some(served) = &mut self.mcp {
                     served.finished(req);
@@ -677,11 +651,7 @@ impl Guest {
 
     /// Answer the host's open request `req`; one answered already (cancelled) is not answered again.
     fn answer(&mut self, req: u64, outcome: std::result::Result<Value, Failure>) -> Result<()> {
-        self.commands.answered(req);
-        if !self.peer.answer(req, outcome)? {
-            log::warn!("request {req} is not open: its answer is dropped");
-        }
-        Ok(())
+        self.side.answer(&mut self.peer, req, outcome)
     }
 
     /// Whether the host's end of the channel has closed: there is nobody left to draw for.
@@ -857,66 +827,9 @@ impl Guest {
         self.peer.note(&GuestNote::ToolSetsChanged(ToolSets { enabled }), Vec::new()).map(|_| ())
     }
 
-    /// Answer the host's [`GuestEvent::Save`] request `req`: how the save ended, or why it failed.
-    pub fn saved(&mut self, req: u64, outcome: std::result::Result<SaveOutcome, Failure>) -> Result<()> {
-        let outcome = match outcome {
-            Ok(saved) => Ok(serde_json::to_value(saved).map_err(|e| Error(e.to_string()))?),
-            Err(failure) => Err(failure),
-        };
-        self.answer(req, outcome)
-    }
-
-    /// Answer the host's [`GuestEvent::Run`] request `req` with the command's reply, or its failure.
-    pub fn ran(&mut self, req: u64, result: std::result::Result<Value, Failure>) -> Result<()> {
-        self.answer(req, result)
-    }
-
-    /// Answer the host's design request `req`: `Ok` when the design was opened, or why it could not
-    /// be.
-    pub fn design_answer(&mut self, req: u64, result: std::result::Result<(), Failure>) -> Result<()> {
-        self.answer(req, result.map(|()| serde_json::json!({})))
-    }
-
-    /// Answer a request the app took through its context ([`GuestEvent::ToApp`]), as
-    /// [`crate::handoff`] gives the answer.
-    pub fn answer_app(&mut self, req: u64, outcome: std::result::Result<Value, Failure>) -> Result<()> {
-        self.answer(req, outcome)
-    }
-
-    /// The app's catalogue as it is now: the host is told when it changed (`commands.changed`).
-    pub fn publish_catalogue(&mut self, commands: Vec<CommandSpec>) -> Result<()> {
-        if let Some(changed) = self.commands.publish(commands) {
-            self.peer.note(&changed, Vec::new())?;
-        }
-        Ok(())
-    }
-
-    /// How far the host's open request `progress.req` is (a run of a command, a tool call): the
-    /// newest is sent at the session's pace ([`Guest::flush_progress`]).
-    pub fn progress(&mut self, progress: Progress) {
-        self.peer.progress(progress);
-    }
-
     /// Send the progress that is due; what is not stays for a later call.
     pub fn flush_progress(&mut self) -> Result<()> {
         self.peer.flush_progress()
-    }
-
-    /// Answer request `req` as cancelled: the host withdrew it before the app took it.
-    pub fn cancelled(&mut self, req: u64) -> Result<()> {
-        self.answer(req, Err(Failure::cancelled()))
-    }
-
-    /// The user changed the view in the app's viewport (feature `view`). It answers the last host
-    /// view taken, so a host that sent a newer one since drops it.
-    pub fn view_changed(&mut self, view: crate::protocol::ViewState) -> Result<()> {
-        self.peer.note(&GuestNote::ViewChanged(ViewSet { serial: self.view, view }), Vec::new()).map(|_| ())
-    }
-
-    /// The user asks for the guest to be `docked` in the host, or to have a window of its own
-    /// (feature `undock`); the host decides.
-    pub fn undock_wanted(&mut self, docked: bool) -> Result<()> {
-        self.peer.note(&undock::GuestNote::Wanted(undock::Wanted { docked }), Vec::new()).map(|_| ())
     }
 
     /// The user closed the guest's own window (feature `undock`): it goes back into the host, which
@@ -936,11 +849,19 @@ impl Guest {
         self.peer.note(&GuestNote::Copied(Clipboard { text }), Vec::new()).map(|_| ())
     }
 
-    /// What the app handed out in its pass goes to the host, as a page's session sends it
-    /// ([`crate::handoff::pump`]): its answers to the look, keys and saves, whether it has unsaved
-    /// work, and the keys of the host's actions pressed in it.
-    pub(crate) fn hand_out(&mut self, ctx: &egui::Context) -> Result<()> {
-        crate::handoff::pump(ctx, &mut self.peer)
+    /// A frame of the host's surfaces was presented: the first time, the host hears it
+    /// (`surface.drawn`) after that frame, in the order the GPU finishes them.
+    pub fn drawn(&mut self) -> Result<()> {
+        match self.side.drawn() {
+            Some(note) => self.gpu_waiter.send(Queued::Note(note)).map_err(|_| Error("the GPU waiter thread has stopped".into())),
+            None => Ok(()),
+        }
+    }
+
+    /// What the app handed out in its pass goes to the host ([`crate::handoff::GuestSide::pump`]),
+    /// as a page's session sends it.
+    pub fn hand_out(&mut self, ctx: &egui::Context) -> Result<()> {
+        self.side.pump(ctx, &mut self.peer)
     }
 
     /// Ask the host for one [`GuestEvent::FrameNext`].

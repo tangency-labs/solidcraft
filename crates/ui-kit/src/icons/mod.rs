@@ -12,7 +12,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use egui::{Color32, Painter, Rect, TextureHandle, TextureOptions, pos2};
 
 pub mod glyphs;
+mod picture;
 mod svg;
+
+pub use picture::set_picture;
 
 pub use svg::Doc;
 pub use svg::IconData;
@@ -54,9 +57,12 @@ pub fn installed() -> &'static IconSet {
     INSTALLED.get().copied().unwrap_or(&NO_ICONS)
 }
 
-/// [`IconSet::resolve`] in the installed set.
+/// [`IconSet::resolve`] in the installed set; a picture ([`set_picture`]) by its own name.
 pub fn resolve(name: &str) -> Resolved {
-    installed().resolve(name)
+    match picture::named(name) {
+        Some((kept, _)) => Resolved { master: kept, accent: None, placeholder: false },
+        None => installed().resolve(name),
+    }
 }
 
 /// [`IconSet::doc_for`] in the installed set.
@@ -113,7 +119,8 @@ pub fn clear_texture_cache(ctx: &egui::Context) {
 #[derive(Default)]
 struct CacheEntries {
     palette: Option<Palette>,
-    textures: HashMap<(&'static str, Look, u32, Finish, bool), TextureHandle>,
+    /// By master, look, pixel size, finish, the small window artwork, and a picture's revision.
+    textures: HashMap<(&'static str, Look, u32, Finish, bool, u64), TextureHandle>,
 }
 
 /// Draw palette-owned icon artwork with an explicit opacity (0 to 1).
@@ -258,7 +265,8 @@ fn paint_resolved_in(p: &Painter, r: Rect, resolved: Resolved, look: Look, finis
     }
     let map = &mut entries.textures;
     let window_small = matches!(resolved.master, "window_here" | "window_other") && side <= 12.0;
-    let key = (resolved.master, look, px, finish, window_small);
+    let picture = picture::named(resolved.master);
+    let key = (resolved.master, look, px, finish, window_small, picture.map_or(0, |(_, revision)| revision));
     if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(key) {
         // These two masters use their heavier artwork only in tight logical slots.
         let artwork_size = match resolved.master {
@@ -266,10 +274,15 @@ fn paint_resolved_in(p: &Painter, r: Rect, resolved: Resolved, look: Look, finis
             "window_here" | "window_other" => 25,
             _ => px,
         };
-        let Some(doc) = doc_for(resolved.master, artwork_size) else { return };
-        let pm = if finish == Finish::Danger { render_tinted(doc, look, px) } else { render(doc, look, px) };
-        let Some(pm) = pm else { return };
-        let mut image = egui::ColorImage::from_rgba_premultiplied([px as usize, px as usize], pm.data());
+        let image = match picture {
+            Some(_) => picture::render(resolved.master, px),
+            None => {
+                let Some(doc) = doc_for(resolved.master, artwork_size) else { return };
+                let pm = if finish == Finish::Danger { render_tinted(doc, look, px) } else { render(doc, look, px) };
+                pm.map(|pm| egui::ColorImage::from_rgba_premultiplied([px as usize, px as usize], pm.data()))
+            }
+        };
+        let Some(mut image) = image else { return };
         if matches!(finish, Finish::Accent | Finish::AccentGrey | Finish::Neutral) {
             for pixel in &mut image.pixels {
                 *pixel = split(*pixel, finish);

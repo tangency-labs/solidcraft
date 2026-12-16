@@ -55,8 +55,6 @@ url = "2"
 percent-encoding = "2"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-# FieldCraft docked in the page: its iframe, the bootstrap and the port (src/dock.rs).
-craft-dock = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

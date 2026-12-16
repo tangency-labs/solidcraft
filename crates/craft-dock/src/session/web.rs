@@ -13,6 +13,8 @@ use web_time::Instant;
 #[cfg(target_arch = "wasm32")]
 pub mod bootstrap;
 #[cfg(target_arch = "wasm32")]
+pub mod host;
+#[cfg(target_arch = "wasm32")]
 pub mod moving;
 #[cfg(target_arch = "wasm32")]
 pub mod page;
@@ -322,6 +324,32 @@ impl Default for Ready {
 /// the guest's origin.
 pub fn accept_ready(from_frame: bool, origin: &str, guest: &Origin, data: &Value) -> bool {
     from_frame && origin == guest.as_str() && serde_json::from_value::<Ready>(data.clone()).is_ok_and(|r| r.craft_dock == PROTOCOL)
+}
+
+/// How far a guest page's app has loaded, posted to its parent before it can ask for its
+/// bootstrap: `{ craftDock: 2, loading: { done, total? } }`, in bytes of its app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Loading {
+    #[serde(rename = "craftDock")]
+    pub craft_dock: u32,
+    pub loading: Loaded,
+}
+
+/// The bytes a page has of its app, and the whole when known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Loaded {
+    pub done: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+}
+
+/// The host's reading of a message posted to its page: `data` from the guest's frame (`from_frame`)
+/// at `origin` says how far the guest's page has loaded, when it is the guest's at `guest`.
+pub fn accept_loading(from_frame: bool, origin: &str, guest: &Origin, data: &Value) -> Option<Loaded> {
+    let loading = serde_json::from_value::<Loading>(data.clone()).ok()?;
+    (from_frame && origin == guest.as_str() && loading.craft_dock == PROTOCOL).then_some(loading.loading)
 }
 
 /// Why the guest ignored a message posted to its window.

@@ -7,10 +7,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use craft_dock::AppInfo;
+use craft_dock::HostSession;
 use craft_dock::envelope::{BAD_PARAMS, Class, Failure, Progress};
-use craft_dock::host::Host;
 use craft_dock::mcp::MCP;
 use craft_dock::session::CANCEL_GRACE;
+use craft_dock::transport::MessageSender;
 use serde_json::{Value, json};
 use solidcraft_control::Delegations;
 use solidcraft_control::docked::Ended;
@@ -68,7 +69,7 @@ pub(super) struct Agents {
 
 impl Agents {
     /// The session started: an app that serves tools is asked for them.
-    pub(super) fn connected(&mut self, host: &mut Host, app: AppInfo) {
+    pub(super) fn connected<S: MessageSender>(&mut self, host: &mut HostSession<S>, app: AppInfo) {
         if !host.speaks(MCP) {
             return;
         }
@@ -77,7 +78,7 @@ impl Agents {
     }
 
     /// Ask the app for its tools: at the start, and each time it says they changed.
-    pub(super) fn list(&mut self, host: &mut Host) {
+    pub(super) fn list<S: MessageSender>(&mut self, host: &mut HostSession<S>) {
         if let Err(e) = host.mcp_tools() {
             log::warn!("dock: the docked app's tools were not asked for: {e}");
         }
@@ -111,7 +112,13 @@ impl Agents {
     /// Each frame: the provider joins the registry, which hears of changed tools; the calls the
     /// agents made go to the app, and the cancels they asked for, each with [`CANCEL_GRACE`] to
     /// stop before it is answered as cancelled.
-    pub(super) fn sync(&mut self, host: &mut Host, registry: &mut Registry, delegated: &mut Delegations, ctx: &egui::Context) {
+    pub(super) fn sync<S: MessageSender>(
+        &mut self,
+        host: &mut HostSession<S>,
+        registry: &mut Registry,
+        delegated: &mut Delegations,
+        ctx: &egui::Context,
+    ) {
         if let Some(app) = self.app.clone().filter(|_| !self.registered) {
             registry.register(Box::new(Provider { app, shared: Arc::clone(&self.shared) }));
             self.registered = true;

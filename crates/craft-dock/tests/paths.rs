@@ -54,11 +54,11 @@ use std::time::{Duration, Instant};
 
 use craft_dock::app::{AppEnv, DockableApp};
 use craft_dock::envelope::{Class, Envelope, Failure, Request, Response};
+use craft_dock::panel::GuestPanel;
 use craft_dock::protocol::{
     COMMANDS, DESIGN, DOCUMENT, Grid, GridPlane, LOOK, Part, Role, SURFACES, SaveOutcome, Surface, UpAxis, VIEW, ViewState, VisualStyle,
 };
 use craft_dock::transport::{MessageReceiver, MessageSender, Received};
-use craft_dock::ui::GuestPanel;
 use craft_dock::{Guest, GuestEvent, Host, HostEvent, ToolSet};
 
 use common::*;
@@ -84,7 +84,7 @@ fn raw_frames_cycle_the_pool() {
                 if let Some(index) = guest.acquire() {
                     break index;
                 }
-                if guest.wait(Duration::from_millis(5)).iter().any(|event| matches!(event, GuestEvent::Close)) {
+                if guest.wait(Duration::from_millis(5), &egui::Context::default()).iter().any(|event| matches!(event, GuestEvent::Close)) {
                     return;
                 }
             };
@@ -103,7 +103,7 @@ fn raw_frames_cycle_the_pool() {
             let submission = guest.queue.submit([encoder.finish()]);
             guest.present(index, submission).expect("present");
         }
-        while !guest.wait(Duration::from_secs(1)).iter().any(|event| matches!(event, GuestEvent::Close)) {}
+        while !guest.wait(Duration::from_secs(1), &egui::Context::default()).iter().any(|event| matches!(event, GuestEvent::Close)) {}
         guest.closed();
         return;
     }
@@ -150,16 +150,17 @@ fn save_reaches_the_guest_and_its_answer_the_host() {
     if craft_dock::is_docked() {
         let device = |_: &wgpu::Adapter| wgpu::DeviceDescriptor::default();
         let mut guest = Guest::connect_with(&app("saver"), Vec::new(), &[DOCUMENT], Vec::new(), &device).expect("guest handshake");
+        // The app's side of the save, through its context as an app's.
+        let ctx = egui::Context::default();
         loop {
-            for event in guest.wait(Duration::from_secs(1)) {
-                match event {
-                    GuestEvent::Save { req } => guest.saved(req, Ok(SaveOutcome::Saved { path: saved_path(req) })).expect("answer"),
-                    GuestEvent::Close => {
-                        guest.closed();
-                        return;
-                    }
-                    _ => {}
-                }
+            let events = guest.wait(Duration::from_secs(1), &ctx);
+            if let Some(save) = craft_dock::document::take_save_request(&ctx) {
+                craft_dock::document::answer_save(&ctx, save.req, Ok(SaveOutcome::Saved { path: saved_path(save.req) }));
+                guest.hand_out(&ctx).expect("answer");
+            }
+            if events.iter().any(|event| matches!(event, GuestEvent::Close)) {
+                guest.closed();
+                return;
             }
         }
     }
@@ -169,11 +170,11 @@ fn save_reaches_the_guest_and_its_answer_the_host() {
     let mut seen = Vec::new();
     until("the guest's hello", || {
         poll(&mut host, &mut seen);
-        host.is_connected().then_some(())
+        host.session().is_connected().then_some(())
     });
-    assert!(host.speaks(DOCUMENT));
+    assert!(host.session().speaks(DOCUMENT));
     for _ in 0..2 {
-        let req = host.save().expect("save");
+        let req = host.session().save().expect("save");
         let outcome = until("the guest's answer", || {
             poll(&mut host, &mut seen);
             seen.iter().find_map(|event| match event {
@@ -222,10 +223,10 @@ fn eframe_app_saves_while_hidden() {
     };
     until("the guest's hello", || {
         hidden(&mut host, &mut seen);
-        host.is_connected().then_some(())
+        host.session().is_connected().then_some(())
     });
-    assert!(host.speaks(DOCUMENT));
-    let req = host.save().expect("save");
+    assert!(host.session().speaks(DOCUMENT));
+    let req = host.session().save().expect("save");
     let outcome = until("the app's answer", || {
         hidden(&mut host, &mut seen);
         seen.iter().find_map(|event| match event {
@@ -302,9 +303,9 @@ fn a_placed_part_is_drawn_on_its_own() {
         close_to(pixel(pixels, width, width / 2, 4), bgra(BLUE_SET)) && close_to(pixel(pixels, width, width / 2, height - 4), bgra(BASE))
     };
     until_surface(&gpu, &mut host, Surface::Panel, "the strip inside the panel", strip_in_panel);
-    assert_eq!(host.offered_parts().iter().map(|part| part.role).collect::<Vec<_>>(), vec![Role::Ribbon]);
+    assert_eq!(host.session().offered_parts().iter().map(|part| part.role).collect::<Vec<_>>(), vec![Role::Ribbon]);
 
-    host.place_part(Role::Ribbon, PART.0, PART.1, 1.0);
+    host.place_part(Role::Ribbon, PART.0, PART.1, 1.0, None);
     until_surface(&gpu, &mut host, Surface::Part(Role::Ribbon), "the part on its own", |pixels, width, height| {
         (width, height) == PART && inner_pixels(pixels, width, height).all(|p| close_to(p, bgra(BLUE_SET)))
     });
@@ -369,7 +370,7 @@ fn a_parts_menu_reaches_past_it() {
     let Some(gpu) = host_gpu() else { return };
     let mut host = spawn(&gpu, "a_parts_menu_reaches_past_it", config(SIZE.0, SIZE.1, Vec::new()));
     // The part at the top of a 64 × 64 window, which is its room.
-    host.place_part_in(Role::Ribbon, PART.0, PART.1, 1.0, Some([0.0, 0.0, 64.0, 64.0]));
+    host.place_part(Role::Ribbon, PART.0, PART.1, 1.0, Some([0.0, 0.0, 64.0, 64.0]));
     until_surface(&gpu, &mut host, Surface::Part(Role::Ribbon), "the part on its own", |pixels, width, height| {
         (width, height) == PART && inner_pixels(pixels, width, height).all(|p| close_to(p, bgra(BLUE_SET)))
     });
@@ -461,10 +462,10 @@ fn eframe_app_runs_the_hosts_command() {
     };
     until("the guest's hello", || {
         hidden(&mut host, &mut seen);
-        host.is_connected().then_some(())
+        host.session().is_connected().then_some(())
     });
-    let echo = host.run(run_of("echo", serde_json::json!({"mesh": 3})), None).expect("run");
-    let unknown = host.run(run_of("nothing", serde_json::json!({})), None).expect("run");
+    let echo = host.session().run(run_of("echo", serde_json::json!({"mesh": 3})), None).expect("run");
+    let unknown = host.session().run(run_of("nothing", serde_json::json!({})), None).expect("run");
     let answer = |seen: &[HostEvent], req: u64| {
         seen.iter().find_map(|event| match event {
             HostEvent::Ran { req: answered, result } if *answered == req => Some(result.clone()),
@@ -568,9 +569,9 @@ fn the_host_lists_and_runs_the_apps_commands() {
         poll(&mut host, &mut seen);
         seen.iter().any(|event| matches!(event, HostEvent::CommandsChanged { .. })).then_some(())
     });
-    let listed = host.list_commands(None).expect("list");
-    let echo = host.run(run_of("echo", serde_json::json!({"y": 2})), None).expect("run");
-    let unknown = host.run(run_of("host.nothing", serde_json::json!({})), None).expect("run");
+    let listed = host.session().list_commands(None).expect("list");
+    let echo = host.session().run(run_of("echo", serde_json::json!({"y": 2})), None).expect("run");
+    let unknown = host.session().run(run_of("host.nothing", serde_json::json!({})), None).expect("run");
     let answers = until("the answers", || {
         poll(&mut host, &mut seen);
         let catalogue = seen.iter().find_map(|event| match event {
@@ -607,8 +608,8 @@ fn a_command_an_earlier_run_enabled_runs_straight_after() {
         poll(&mut host, &mut seen);
         seen.iter().any(|event| matches!(event, HostEvent::CommandsChanged { .. })).then_some(())
     });
-    let open = host.run(run_of("open", serde_json::json!({})), None).expect("run");
-    let after = host.run(run_of("opened_only", serde_json::json!({"x": 1})), None).expect("run");
+    let open = host.session().run(run_of("open", serde_json::json!({})), None).expect("run");
+    let after = host.session().run(run_of("opened_only", serde_json::json!({"x": 1})), None).expect("run");
     let (opened, ran) = until("the two answers", || {
         poll(&mut host, &mut seen);
         let ran = |asked: u64| {
@@ -632,7 +633,8 @@ fn a_command_an_earlier_run_enabled_runs_straight_after() {
 fn a_guest_lists_and_runs_the_hosts_commands() {
     if craft_dock::is_docked() {
         let (mut tx, rx) = raw_guest();
-        let hello = serde_json::json!({"protocol": 2, "app": app("raw"), "features": {"core": 2, "frames": 1, "commands": 2}});
+        let hello =
+            serde_json::json!({"protocol": 2, "app": app("raw"), "features": {"core": craft_dock::session::CORE.1, "frames": 1, "commands": 2}});
         tx.send(&request(1, "session.hello", hello), Vec::new()).expect("send session.hello");
         assert!(response(&rx).outcome.is_ok(), "the host welcomes the guest");
         // The host offers its commands once it has; list until they are there.
@@ -659,9 +661,9 @@ fn a_guest_lists_and_runs_the_hosts_commands() {
     let mut seen = Vec::new();
     until("the guest's hello", || {
         poll(&mut host, &mut seen);
-        host.is_connected().then_some(())
+        host.session().is_connected().then_some(())
     });
-    host.set_catalogue(commands_named(&["host.echo", "host.done"]));
+    host.session().set_catalogue(commands_named(&["host.echo", "host.done"]));
     let report = until("the guest's report", || {
         poll(&mut host, &mut seen);
         let mut report = None;
@@ -669,10 +671,10 @@ fn a_guest_lists_and_runs_the_hosts_commands() {
             match event {
                 HostEvent::RunRequested { req, name, params, origin } if name == "host.echo" => {
                     assert_eq!(origin, Some(craft_dock::commands::Origin::Agent));
-                    host.answer_run(req, Ok(params)).expect("answer");
+                    host.session().answer_run(req, Ok(params)).expect("answer");
                 }
                 HostEvent::RunRequested { req, name, params, .. } if name == "host.done" => {
-                    host.answer_run(req, Ok(serde_json::json!({}))).expect("answer");
+                    host.session().answer_run(req, Ok(serde_json::json!({}))).expect("answer");
                     report = Some(params);
                 }
                 other => seen.push(other),
@@ -696,9 +698,10 @@ fn a_long_command_reports_progress_and_stops_on_cancel() {
     let mut seen = Vec::new();
     until("the guest's hello", || {
         pump(&mut host);
-        host.is_connected().then_some(())
+        host.session().is_connected().then_some(())
     });
     let count = host
+        .session()
         .run(craft_dock::commands::Run { origin: Some(craft_dock::commands::Origin::Agent), ..run_of("count", serde_json::json!({})) }, None)
         .expect("run");
     let progress = |seen: &[HostEvent]| {
@@ -718,7 +721,7 @@ fn a_long_command_reports_progress_and_stops_on_cancel() {
     assert!(frames >= 3, "{frames} frames while the run was open");
     let done = progress(&seen);
     assert!(done.windows(2).all(|pair| pair[0] < pair[1]), "the count rises: {done:?}");
-    assert!(host.cancel_within(count, craft_dock::session::CANCEL_GRACE).expect("cancel"));
+    assert!(host.session().cancel_within(count, craft_dock::session::CANCEL_GRACE).expect("cancel"));
     let answer = until("the count's answer", || {
         seen.extend(pump(&mut host));
         seen.iter().find_map(|event| match event {
@@ -745,9 +748,9 @@ fn a_late_answer_after_a_timeout_keeps_the_session() {
     let mut seen = Vec::new();
     until("the guest's hello", || {
         poll(&mut host, &mut seen);
-        host.is_connected().then_some(())
+        host.session().is_connected().then_some(())
     });
-    let slow = host.run(run_of("slow", serde_json::json!({"n": 1})), Some(SLOW / 8)).expect("run");
+    let slow = host.session().run(run_of("slow", serde_json::json!({"n": 1})), Some(SLOW / 8)).expect("run");
     let answers = |seen: &[HostEvent], req: u64| {
         seen.iter()
             .filter_map(|event| match event {
@@ -769,7 +772,7 @@ fn a_late_answer_after_a_timeout_keeps_the_session() {
     let timed_out = answers(&seen, slow);
     assert_eq!(timed_out.len(), 1, "the timed-out request is answered once: {timed_out:?}");
     assert_eq!(timed_out[0].as_ref().map_err(|failure| failure.class), Err(Class::Timeout));
-    let echo = host.run(run_of("echo", serde_json::json!({"after": true})), None).expect("run");
+    let echo = host.session().run(run_of("echo", serde_json::json!({"after": true})), None).expect("run");
     let echoed = until("the next answer", || {
         poll(&mut host, &mut seen);
         answers(&seen, echo).pop()
@@ -858,9 +861,9 @@ fn the_hosts_agents_call_the_guests_tools() {
     };
     until("the guest's hello", || {
         hidden(&mut host, &mut seen);
-        host.is_connected().then_some(())
+        host.session().is_connected().then_some(())
     });
-    let listed = host.mcp_tools().expect("mcp.tools");
+    let listed = host.session().mcp_tools().expect("mcp.tools");
     let tools = until("the tools", || {
         hidden(&mut host, &mut seen);
         seen.iter().find_map(|event| match event {
@@ -877,9 +880,9 @@ fn the_hosts_agents_call_the_guests_tools() {
             _ => None,
         })
     };
-    let echo = host.mcp_call("echo", serde_json::json!({"x": 1}), Some(vec!["/work".into()]), TIMEOUT).expect("mcp.call");
-    let strict = host.mcp_call("strict", serde_json::json!({"x": 1}), None, TIMEOUT).expect("mcp.call");
-    let slow = host.mcp_call("slow", serde_json::json!({}), None, TIMEOUT).expect("mcp.call");
+    let echo = host.session().mcp_call("echo", serde_json::json!({"x": 1}), Some(vec!["/work".into()]), TIMEOUT).expect("mcp.call");
+    let strict = host.session().mcp_call("strict", serde_json::json!({"x": 1}), None, TIMEOUT).expect("mcp.call");
+    let slow = host.session().mcp_call("slow", serde_json::json!({}), None, TIMEOUT).expect("mcp.call");
     let (echoed, refused) = until("the two answers", || {
         hidden(&mut host, &mut seen);
         Some((called(&seen, echo)?, called(&seen, strict)?))
@@ -892,7 +895,7 @@ fn the_hosts_agents_call_the_guests_tools() {
         hidden(&mut host, &mut seen);
         seen.iter().any(|event| matches!(event, HostEvent::Progress(progress) if progress.req == slow)).then_some(())
     });
-    assert!(host.cancel_within(slow, craft_dock::session::CANCEL_GRACE).expect("core.cancel"));
+    assert!(host.session().cancel_within(slow, craft_dock::session::CANCEL_GRACE).expect("core.cancel"));
     let stopped = until("the slow call's answer", || {
         hidden(&mut host, &mut seen);
         called(&seen, slow)
@@ -933,7 +936,7 @@ fn a_tool_call_the_guest_does_not_stop_is_settled() {
     };
     until("the guest's hello", || {
         hidden(&mut host, &mut seen);
-        host.is_connected().then_some(())
+        host.session().is_connected().then_some(())
     });
     let answers = |seen: &[HostEvent], wanted: u64| {
         seen.iter()
@@ -943,9 +946,9 @@ fn a_tool_call_the_guest_does_not_stop_is_settled() {
             })
             .collect::<Vec<_>>()
     };
-    let cancelled = host.mcp_call("stubborn", serde_json::json!({}), None, TIMEOUT).expect("mcp.call");
-    let timed_out = host.mcp_call("stubborn", serde_json::json!({}), None, STUBBORN / 4).expect("mcp.call");
-    assert!(host.cancel_within(cancelled, STUBBORN / 4).expect("core.cancel"));
+    let cancelled = host.session().mcp_call("stubborn", serde_json::json!({}), None, TIMEOUT).expect("mcp.call");
+    let timed_out = host.session().mcp_call("stubborn", serde_json::json!({}), None, STUBBORN / 4).expect("mcp.call");
+    assert!(host.session().cancel_within(cancelled, STUBBORN / 4).expect("core.cancel"));
     until("both settled", || {
         hidden(&mut host, &mut seen);
         (!answers(&seen, cancelled).is_empty() && !answers(&seen, timed_out).is_empty()).then_some(())
@@ -962,7 +965,7 @@ fn a_tool_call_the_guest_does_not_stop_is_settled() {
     let timed_out = answers(&seen, timed_out);
     assert_eq!(timed_out.len(), 1, "answered once: {timed_out:?}");
     assert_eq!(timed_out[0].as_ref().map_err(|failure| failure.class), Err(Class::Timeout));
-    let echo = host.mcp_call("echo", serde_json::json!({"after": true}), None, TIMEOUT).expect("mcp.call");
+    let echo = host.session().mcp_call("echo", serde_json::json!({"after": true}), None, TIMEOUT).expect("mcp.call");
     let echoed = until("the next answer", || {
         hidden(&mut host, &mut seen);
         answers(&seen, echo).pop()
@@ -997,7 +1000,7 @@ fn the_view_travels_both_ways() {
     let mut host = spawn(&gpu, "the_view_travels_both_ways", config(SIZE.0, SIZE.1, Vec::new()));
     until("the guest's hello", || {
         pump(&mut host);
-        host.is_connected().then_some(())
+        host.session().is_connected().then_some(())
     });
     let view = ViewState {
         target: [60.0, 15.0, 0.0],
@@ -1011,7 +1014,7 @@ fn the_view_travels_both_ways() {
         grid: Grid { shown: true, plane: GridPlane::Ground, follows_view: true, bounds: Some([[0.0, 0.0, 0.0], [120.0, 30.0, 10.0]]) },
         unit: 0.001,
     };
-    assert!(host.set_view(view).is_some());
+    assert!(host.session().set_view(view).is_some());
     let turned = until("the guest's view", || {
         pump(&mut host).into_iter().find_map(|event| match event {
             HostEvent::View(view) => Some(view),
@@ -1019,7 +1022,7 @@ fn the_view_travels_both_ways() {
         })
     });
     assert_eq!(turned, ViewState { yaw: 0.5 + std::f64::consts::FRAC_PI_2, ..view });
-    assert_eq!(host.set_view(turned), None, "the guest's own view is not sent back to it");
+    assert_eq!(host.session().set_view(turned), None, "the guest's own view is not sent back to it");
     close(&mut host);
 }
 
@@ -1060,11 +1063,11 @@ fn the_uncovered_part_reaches_the_guest() {
 
     let Some(gpu) = host_gpu() else { return };
     let mut host = spawn(&gpu, "the_uncovered_part_reaches_the_guest", config(SIZE.0, SIZE.1, Vec::new()));
-    host.set_clear(Some(CLEAR));
+    host.session().set_clear(Some(CLEAR));
     until_frame(&gpu, &mut host, SIZE, bgra(BLUE_SET), "the uncovered part, said before the guest's hello");
-    host.set_clear(None);
+    host.session().set_clear(None);
     until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the whole panel uncovered");
-    host.set_clear(Some(CLEAR));
+    host.session().set_clear(Some(CLEAR));
     until_frame(&gpu, &mut host, SIZE, bgra(BLUE_SET), "the uncovered part again");
     close(&mut host);
 }
@@ -1105,7 +1108,7 @@ fn the_hosts_look_becomes_the_apps() {
     let mut host = spawn(&gpu, "the_hosts_look_becomes_the_apps", config(SIZE.0, SIZE.1, Vec::new()));
     until("the guest's hello", || {
         pump(&mut host);
-        host.is_connected().then_some(())
+        host.session().is_connected().then_some(())
     });
     let [r, g, b, _] = BLUE_SET.to_array();
     let look = craft_dock::protocol::Look {
@@ -1113,8 +1116,8 @@ fn the_hosts_look_becomes_the_apps() {
         colors: [("accent".to_owned(), vec![format!("#{r:02x}{g:02x}{b:02x}ff")])].into_iter().collect(),
         ..Default::default()
     };
-    let req = host.set_look(&look).expect("a look sent");
-    assert_eq!(host.set_look(&look), None, "the same look is not sent again");
+    let req = host.session().set_look(&look).expect("a look sent");
+    assert_eq!(host.session().set_look(&look), None, "the same look is not sent again");
     let mut seen = Vec::new();
     let taken = until("the look taken", || {
         poll(&mut host, &mut seen);
@@ -1125,7 +1128,7 @@ fn the_hosts_look_becomes_the_apps() {
     });
     assert_eq!(taken, Ok(()));
     until_frame(&gpu, &mut host, SIZE, bgra(BLUE_SET), "the panel in the host's accent");
-    let refused = host.set_look(&craft_dock::protocol::Look::default()).expect("another look sent");
+    let refused = host.session().set_look(&craft_dock::protocol::Look::default()).expect("another look sent");
     let reason = until("the look refused", || {
         poll(&mut host, &mut seen);
         seen.iter().find_map(|event| match event {
@@ -1143,7 +1146,7 @@ fn the_hosts_look_becomes_the_apps() {
 fn save_is_refused_to_a_guest_that_cannot() {
     if craft_dock::is_docked() {
         let mut guest = Guest::connect(&app("plain"), Vec::new()).expect("guest handshake");
-        while !guest.wait(Duration::from_secs(1)).iter().any(|event| matches!(event, GuestEvent::Close)) {}
+        while !guest.wait(Duration::from_secs(1), &egui::Context::default()).iter().any(|event| matches!(event, GuestEvent::Close)) {}
         guest.closed();
         return;
     }
@@ -1153,10 +1156,10 @@ fn save_is_refused_to_a_guest_that_cannot() {
     let mut seen = Vec::new();
     until("the guest's hello", || {
         poll(&mut host, &mut seen);
-        host.is_connected().then_some(())
+        host.session().is_connected().then_some(())
     });
-    assert!(!host.speaks(DOCUMENT));
-    let refused = host.save().expect_err("a save the guest cannot answer");
+    assert!(!host.session().speaks(DOCUMENT));
+    let refused = host.session().save().expect_err("a save the guest cannot answer");
     assert!(refused.to_string().contains("cannot save"), "{refused}");
     close(&mut host);
 }
@@ -1211,14 +1214,14 @@ fn app_resizes() {
 
     // Inside the textures: the same ones, filled to the new size.
     for size in [(160, 96), (40, 200), (101, 77)] {
-        host.resize(size.0, size.1, 2.0);
+        host.session().resize(size.0, size.1, 2.0);
         until_frame(&gpu, &mut host, size, bgra(BASE), &format!("a frame at {size:?}"));
         assert_eq!(texture_size(&host), first, "a resize to {size:?} inside the textures replaced them");
     }
 
     // Past them: larger textures, and the frame still fills exactly the panel.
     let large = (first.0 + 300, first.1 + 50);
-    host.resize(large.0, large.1, 1.0);
+    host.session().resize(large.0, large.1, 1.0);
     until_frame(&gpu, &mut host, large, bgra(BASE), "a frame past the first textures");
     let grown = texture_size(&host);
     assert!(grown.0 >= large.0 && grown.1 >= large.1, "textures {grown:?} smaller than the panel {large:?}");
@@ -1300,7 +1303,7 @@ fn textures_trim_to_the_panel_once_it_settles() {
     until_frame(&gpu, &mut host, SIZE, bgra(BASE), "a whole frame in the exact textures");
 
     let larger = (SIZE.0 + 50, SIZE.1 + 30);
-    host.resize(larger.0, larger.1, 1.0);
+    host.session().resize(larger.0, larger.1, 1.0);
     until_frame(&gpu, &mut host, larger, bgra(BASE), "a frame after growing past the exact textures");
     exact(&mut host, larger, "textures of exactly the new size once it settled");
     until_frame(&gpu, &mut host, larger, bgra(BASE), "a whole frame in the new exact textures");
@@ -1343,7 +1346,7 @@ fn tool_sets_travel_both_ways() {
     until_frame(&gpu, &mut host, SIZE, bgra(BLUE_SET), "a frame with the blue set chosen before the handshake");
 
     // Changed later by the host.
-    host.set_tool_sets(vec!["base".into()]);
+    host.session().set_tool_sets(vec!["base".into()]);
     until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the frame after the host turned blue off");
 
     // Changed by the guest: a click switches on "clicked" from inside, which the host hears.
@@ -1544,7 +1547,7 @@ impl HostWindow {
             ui.painter().rect_filled(window, 0.0, HOST_BACKGROUND);
             let panel_rect = egui::Rect::from_min_max(egui::pos2(PANEL_LEFT, window.top()), window.max);
             ui.scope_builder(egui::UiBuilder::new().max_rect(panel_rect), |ui| {
-                panel.show(ui, host, &render_state);
+                panel.show(ui, host, &render_state, &[]);
             });
         });
         let mut renderer = self.render_state.renderer.write();
@@ -1683,7 +1686,7 @@ fn a_frame_in_flight_across_a_new_pool_keeps_the_session() {
             if let Some(index) = guest.acquire() {
                 return Some(index);
             }
-            if guest.wait(Duration::from_millis(5)).iter().any(|event| matches!(event, GuestEvent::Close)) {
+            if guest.wait(Duration::from_millis(5), &egui::Context::default()).iter().any(|event| matches!(event, GuestEvent::Close)) {
                 return None;
             }
         };
@@ -1694,10 +1697,10 @@ fn a_frame_in_flight_across_a_new_pool_keeps_the_session() {
         let Some(index) = free(&mut guest) else { return };
         clear(&mut guest, index, SLOW_FRAME_CLEARS);
         // Read at once: the resize replaces the pool while the slow frame is still drawn.
-        let _ = guest.wait(Duration::ZERO);
+        let _ = guest.wait(Duration::ZERO, &egui::Context::default());
         let Some(index) = free(&mut guest) else { return };
         clear(&mut guest, index, 1);
-        while !guest.wait(Duration::from_secs(1)).iter().any(|event| matches!(event, GuestEvent::Close)) {}
+        while !guest.wait(Duration::from_secs(1), &egui::Context::default()).iter().any(|event| matches!(event, GuestEvent::Close)) {}
         guest.closed();
         return;
     }
@@ -1711,7 +1714,7 @@ fn a_frame_in_flight_across_a_new_pool_keeps_the_session() {
     });
     // Past the first textures (1024 is drawn in 1280): a new pool.
     let resized = (1600, 1300);
-    host.resize(resized.0, resized.1, 1.0);
+    host.session().resize(resized.0, resized.1, 1.0);
     until("a frame at the new size", || {
         poll(&mut host, &mut seen);
         host.frame().filter(|frame| (frame.width, frame.height) == resized).map(|_| ())
@@ -1726,8 +1729,10 @@ fn a_request_open_when_the_guest_goes_fails() {
     if craft_dock::is_docked() {
         let device = |_: &wgpu::Adapter| wgpu::DeviceDescriptor::default();
         let mut guest = Guest::connect_with(&app("leaver"), Vec::new(), &[DOCUMENT], Vec::new(), &device).expect("guest handshake");
+        let ctx = egui::Context::default();
         loop {
-            if guest.wait(Duration::from_secs(1)).iter().any(|event| matches!(event, GuestEvent::Save { .. })) {
+            guest.wait(Duration::from_secs(1), &ctx);
+            if craft_dock::document::take_save_request(&ctx).is_some() {
                 std::process::exit(0);
             }
         }
@@ -1736,9 +1741,9 @@ fn a_request_open_when_the_guest_goes_fails() {
     let mut host = spawn(&gpu, "a_request_open_when_the_guest_goes_fails", config(SIZE.0, SIZE.1, Vec::new()));
     until("the guest's hello", || {
         pump(&mut host);
-        host.is_connected().then_some(())
+        host.session().is_connected().then_some(())
     });
-    let req = host.save().expect("save");
+    let req = host.session().save().expect("save");
     let mut events = Vec::new();
     until("Exited", || {
         events.extend(pump(&mut host));
@@ -1788,13 +1793,13 @@ fn fieldcraft_docks() {
     assert_eq!(app.id, "fieldcraft");
     assert!(tool_sets > 0, "FieldCraft offers its tool sets");
     for feature in [DOCUMENT, COMMANDS, DESIGN, VIEW, LOOK, SURFACES] {
-        assert!(host.speaks(feature), "the session agreed {feature:?}");
+        assert!(host.session().speaks(feature), "the session agreed {feature:?}");
     }
     until_within(APP_START, "FieldCraft's first frame", || {
         poll(&mut host, &mut seen);
         host.frame().map(|_| ())
     });
-    let listed = host.list_commands(None).expect("list");
+    let listed = host.session().list_commands(None).expect("list");
     let catalogue = until("FieldCraft's catalogue", || {
         poll(&mut host, &mut seen);
         seen.iter().find_map(|event| match event {
@@ -1805,12 +1810,12 @@ fn fieldcraft_docks() {
     .expect("a catalogue");
     let long: Vec<&str> = catalogue.commands.iter().filter(|command| command.long).map(|command| command.name.as_str()).collect();
     assert!(catalogue.commands.len() > long.len() && !long.is_empty(), "FieldCraft's catalogue has commands and jobs: {long:?}");
-    host.place_part(Role::Ribbon, 1200, 80, 1.0);
+    host.place_part(Role::Ribbon, 1200, 80, 1.0, None);
     until("FieldCraft's ribbon on its own", || {
         poll(&mut host, &mut seen);
         host.frame_of(Surface::Part(Role::Ribbon)).map(|_| ())
     });
-    let asked = host.run(run_of("no.such.method", serde_json::json!({})), None).expect("run");
+    let asked = host.session().run(run_of("no.such.method", serde_json::json!({})), None).expect("run");
     let answer = until("FieldCraft's answer", || {
         poll(&mut host, &mut seen);
         seen.iter().find_map(|event| match event {
@@ -1831,7 +1836,7 @@ fn fieldcraft_docks() {
         roots: Some(vec![inside.to_string_lossy().into_owned()]),
         ..run_of("file.save_as", serde_json::json!({"path": target.to_string_lossy()}))
     };
-    let saved = host.run(save, None).expect("run");
+    let saved = host.session().run(save, None).expect("run");
     let answer = until("FieldCraft's save", || {
         poll(&mut host, &mut seen);
         seen.iter().find_map(|event| match event {
@@ -1845,8 +1850,8 @@ fn fieldcraft_docks() {
     keeps_its_model_across_the_designs_files(&mut host, &mut seen, &base, &inside);
     let _ = std::fs::remove_dir_all(&base);
     // Its MCP tools, for the host's agents: listed, and one called.
-    assert!(host.speaks(craft_dock::mcp::MCP), "the session agreed mcp");
-    let listed = host.mcp_tools().expect("mcp.tools");
+    assert!(host.session().speaks(craft_dock::mcp::MCP), "the session agreed mcp");
+    let listed = host.session().mcp_tools().expect("mcp.tools");
     let tools = until("FieldCraft's tools", || {
         poll(&mut host, &mut seen);
         seen.iter().find_map(|event| match event {
@@ -1856,7 +1861,7 @@ fn fieldcraft_docks() {
     })
     .expect("its tools");
     assert!(tools.iter().any(|tool| tool["name"] == "execute"), "FieldCraft serves execute: {tools:?}");
-    let call = host.mcp_call("execute", serde_json::json!({"command": "model.info"}), None, APP_START).expect("mcp.call");
+    let call = host.session().mcp_call("execute", serde_json::json!({"command": "model.info"}), None, APP_START).expect("mcp.call");
     let called = until("FieldCraft's tool call", || {
         poll(&mut host, &mut seen);
         seen.iter().find_map(|event| match event {
@@ -1884,8 +1889,11 @@ fn keeps_its_model_across_the_designs_files(host: &mut Host, seen: &mut Vec<Host
     }
     let design = craft_dock::DesignId(1);
     let name = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    // The host gives the design's bytes, and where it keeps them when it saved it.
     let give = |host: &mut Host, seen: &mut Vec<HostEvent>, file: &std::path::Path, what: &str| {
-        let req = host.set_design(design, &name(file), "design", Vec::new()).expect("set_design");
+        let bytes = std::fs::read(file).expect("the design's bytes");
+        let kept = (file == saved.as_path()).then(|| name(file));
+        let req = host.session().set_design(design, "design", &bytes, kept, Vec::new()).expect("set_design");
         let taken = until_within(APP_START, what, || {
             poll(host, seen);
             seen.iter().find_map(|event| match event {
@@ -1896,7 +1904,7 @@ fn keeps_its_model_across_the_designs_files(host: &mut Host, seen: &mut Vec<Host
         taken.unwrap_or_else(|failure| panic!("{what}: {failure}"));
     };
     let ran = |host: &mut Host, seen: &mut Vec<HostEvent>, run: craft_dock::commands::Run| {
-        let req = host.run(run, None).expect("run");
+        let req = host.session().run(run, None).expect("run");
         until_within(APP_START, "FieldCraft's answer", || {
             poll(host, seen);
             seen.iter().find_map(|event| match event {
@@ -1906,7 +1914,7 @@ fn keeps_its_model_across_the_designs_files(host: &mut Host, seen: &mut Vec<Host
         })
     };
     let host_save = |host: &mut Host, seen: &mut Vec<HostEvent>| {
-        let req = host.save().expect("save");
+        let req = host.session().save().expect("save");
         until_within(APP_START, "FieldCraft's answer to the host's save", || {
             poll(host, seen);
             seen.iter().find_map(|event| match event {
@@ -1962,7 +1970,7 @@ fn guest_crash_is_reported() {
             _ => None,
         })
     });
-    assert!(host.has_exited());
+    assert!(host.session().has_exited());
     eprintln!("crash reported as: {reason}");
 }
 
@@ -2025,7 +2033,7 @@ fn response(rx: &std::sync::mpsc::Receiver<Received<Envelope, craft_dock::transp
 fn protocol_mismatch_is_refused() {
     if craft_dock::is_docked() {
         let (mut tx, rx) = raw_guest();
-        let hello = serde_json::json!({"protocol": 999, "app": app("future"), "features": {"core": 2, "frames": 1}});
+        let hello = serde_json::json!({"protocol": 999, "app": app("future"), "features": {"core": craft_dock::session::CORE.1, "frames": 1}});
         tx.send(&request(1, "session.hello", hello), Vec::new()).expect("send session.hello");
         let refused = response(&rx);
         let failure = refused.outcome.expect_err("the host refuses a guest of another protocol");
@@ -2050,7 +2058,7 @@ fn protocol_mismatch_is_refused() {
 fn the_host_answers_and_refuses_by_the_envelope() {
     if craft_dock::is_docked() {
         let (mut tx, rx) = raw_guest();
-        let hello = serde_json::json!({"protocol": 2, "app": app("raw"), "features": {"core": 2, "frames": 1}});
+        let hello = serde_json::json!({"protocol": 2, "app": app("raw"), "features": {"core": craft_dock::session::CORE.1, "frames": 1}});
         tx.send(&request(1, "session.hello", hello), Vec::new()).expect("send session.hello");
         assert!(response(&rx).outcome.is_ok(), "the host welcomes the guest");
         tx.send(&request(2, "session.ping", serde_json::json!({})), Vec::new()).expect("send session.ping");
@@ -2086,7 +2094,8 @@ fn the_host_answers_and_refuses_by_the_envelope() {
 fn the_host_follows_its_latest_move() {
     if craft_dock::is_docked() {
         let (mut tx, rx) = raw_guest();
-        let hello = serde_json::json!({"protocol": 2, "app": app("raw"), "features": {"core": 2, "frames": 1, "undock": 1}});
+        let hello =
+            serde_json::json!({"protocol": 2, "app": app("raw"), "features": {"core": craft_dock::session::CORE.1, "frames": 1, "undock": 1}});
         tx.send(&request(1, "session.hello", hello), Vec::new()).expect("send session.hello");
         assert!(response(&rx).outcome.is_ok(), "the host welcomes the guest");
         let mut moves = Vec::new();
@@ -2119,9 +2128,9 @@ fn the_host_follows_its_latest_move() {
     let Some(gpu) = host_gpu() else { return };
     let mut host = spawn(&gpu, "the_host_follows_its_latest_move", config(SIZE.0, SIZE.1, Vec::new()));
     until("Connected", || pump(&mut host).into_iter().any(|event| matches!(event, HostEvent::Connected { .. })).then_some(()));
-    let first = host.undock(None).expect("undock.out");
-    let back = host.dock().expect("undock.in");
-    let last = host.undock(None).expect("undock.out again");
+    let first = host.session().undock(None).expect("undock.out");
+    let back = host.session().dock().expect("undock.in");
+    let last = host.session().undock(None).expect("undock.out again");
     let mut answers = Vec::new();
     until("the three answers", || {
         for event in pump(&mut host) {
@@ -2134,6 +2143,6 @@ fn the_host_follows_its_latest_move() {
         (answers.len() == 3).then_some(())
     });
     assert_eq!(answers, [(back, true), (last, true), (first, false)]);
-    assert!(host.is_undocked(), "the newest move put the guest out");
+    assert!(host.session().is_undocked(), "the newest move put the guest out");
     close(&mut host);
 }

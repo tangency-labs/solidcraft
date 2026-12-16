@@ -12,8 +12,6 @@
 //! pass with the input the host sent for its part ([`begin_pass`]) and keeps the output for the
 //! runner to draw after the app's pass ([`end_pass`]).
 
-use std::cell::RefCell;
-
 use crate::protocol::Role;
 
 /// The egui viewport a part is drawn as.
@@ -98,91 +96,103 @@ pub fn show(ctx: &egui::Context, role: Role, mut add_contents: impl FnMut(&mut e
     true
 }
 
-/// What one part's pass gave: `role` is `None` for a viewport with no part, run so egui gets its
-/// answer and never drawn.
-pub(crate) struct PartOutput {
-    pub(crate) role: Option<Role>,
-    pub(crate) output: egui::FullOutput,
-    /// Where the part's open menus and tooltips are, in its points: what it painted on the
-    /// Foreground and Tooltip layers. `None`: none is open.
-    pub(crate) popups: Option<egui::Rect>,
-}
+/// The desktop's runner draws each placed part offscreen ([`crate::ui`]), on the window thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use offscreen::{begin_pass, end_pass, install};
 
-/// One pass of the app: the input of each placed part, taken by its viewport's pass, and what each
-/// part's pass gave.
-#[derive(Default)]
-struct Pass {
-    inputs: Vec<(Role, egui::RawInput)>,
-    outputs: Vec<PartOutput>,
-}
+#[cfg(not(target_arch = "wasm32"))]
+mod offscreen {
+    use std::cell::RefCell;
 
-thread_local! {
-    static PASS: RefCell<Pass> = RefCell::default();
-}
+    use super::{Placed, placed_id, viewport_id};
+    use crate::protocol::Role;
 
-/// Make egui hand the parts' viewports to [`render`] on this thread.
-pub(crate) fn install() {
-    egui::Context::set_immediate_viewport_renderer(render);
-}
+    /// What one part's pass gave: `role` is `None` for a viewport with no part, run so egui gets its
+    /// answer and never drawn.
+    pub(crate) struct PartOutput {
+        pub(crate) role: Option<Role>,
+        pub(crate) output: egui::FullOutput,
+        /// Where the part's open menus and tooltips are, in its points: what it painted on the
+        /// Foreground and Tooltip layers. `None`: none is open.
+        pub(crate) popups: Option<egui::Rect>,
+    }
 
-/// Before the app's pass: the parts the host shows on their own, each with its size in points and
-/// its input (whose screen is the part's room).
-pub(crate) fn begin_pass(ctx: &egui::Context, parts: Vec<(Role, egui::Vec2, egui::RawInput)>) {
-    let placed = parts.iter().map(|(role, size, _)| (*role, *size)).collect();
-    ctx.data_mut(|data| data.insert_temp(placed_id(), Placed(placed)));
-    let inputs = parts.into_iter().map(|(role, _, input)| (role, input)).collect();
-    PASS.with(|pass| *pass.borrow_mut() = Pass { inputs, outputs: Vec::new() });
-}
+    /// One pass of the app: the input of each placed part, taken by its viewport's pass, and what each
+    /// part's pass gave.
+    #[derive(Default)]
+    struct Pass {
+        inputs: Vec<(Role, egui::RawInput)>,
+        outputs: Vec<PartOutput>,
+    }
 
-/// After the app's pass: what each part's pass gave, to draw into its textures.
-pub(crate) fn end_pass(ctx: &egui::Context) -> Vec<PartOutput> {
-    ctx.data_mut(|data| data.remove::<Placed>(placed_id()));
-    PASS.with(|pass| std::mem::take(&mut *pass.borrow_mut()).outputs)
-}
+    thread_local! {
+        static PASS: RefCell<Pass> = RefCell::default();
+    }
 
-/// egui's immediate viewport renderer: run a part's pass, inside the app's, with its input.
-fn render(ctx: &egui::Context, viewport: egui::ImmediateViewport<'_>) {
-    let egui::ImmediateViewport { ids, mut viewport_ui_cb, .. } = viewport;
-    let taken = PASS.with(|pass| {
-        let mut pass = pass.borrow_mut();
-        let at = pass.inputs.iter().position(|(role, _)| viewport_id(*role) == ids.this)?;
-        Some(pass.inputs.remove(at))
-    });
-    let (role, mut input) = match taken {
-        Some((role, input)) => (Some(role), input),
-        None => {
-            log::warn!("a viewport with no placed part was drawn as one; it is not shown");
-            (None, egui::RawInput::default())
-        }
-    };
-    // egui reads the pass's own viewport from its input.
-    input.viewport_id = ids.this;
-    input.viewports.entry(ids.this).or_default();
-    // Viewports the part itself opens are drawn inside it.
-    ctx.set_embed_viewports(true);
-    let mut popups = None;
-    let output = ctx.run_ui(input, |ui| {
-        viewport_ui_cb(ui);
-        popups = popups_rect(ui.ctx());
-    });
-    ctx.set_embed_viewports(false);
-    PASS.with(|pass| pass.borrow_mut().outputs.push(PartOutput { role, output, popups }));
-}
+    /// Make egui hand the parts' viewports to [`render`] on this thread.
+    pub(crate) fn install() {
+        egui::Context::set_immediate_viewport_renderer(render);
+    }
 
-/// What the viewport being run has painted this pass on the Foreground and Tooltip layers (its
-/// menus, popups and tooltips), seen: `None` when nothing.
-fn popups_rect(ctx: &egui::Context) -> Option<egui::Rect> {
-    let layers = ctx.memory(|memory| memory.areas().visible_layer_ids());
-    ctx.graphics(|graphics| {
-        layers
-            .iter()
-            .filter(|layer| matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip))
-            .filter_map(|layer| graphics.get(*layer))
-            .flat_map(|list| list.all_entries())
-            .map(|clipped| clipped.shape.visual_bounding_rect().intersect(clipped.clip_rect))
-            .filter(|rect| rect.is_positive() && rect.is_finite())
-            .reduce(|a, b| a.union(b))
-    })
+    /// Before the app's pass: the parts the host shows on their own, each with its size in points and
+    /// its input (whose screen is the part's room).
+    pub(crate) fn begin_pass(ctx: &egui::Context, parts: Vec<(Role, egui::Vec2, egui::RawInput)>) {
+        let placed = parts.iter().map(|(role, size, _)| (*role, *size)).collect();
+        ctx.data_mut(|data| data.insert_temp(placed_id(), Placed(placed)));
+        let inputs = parts.into_iter().map(|(role, _, input)| (role, input)).collect();
+        PASS.with(|pass| *pass.borrow_mut() = Pass { inputs, outputs: Vec::new() });
+    }
+
+    /// After the app's pass: what each part's pass gave, to draw into its textures.
+    pub(crate) fn end_pass(ctx: &egui::Context) -> Vec<PartOutput> {
+        ctx.data_mut(|data| data.remove::<Placed>(placed_id()));
+        PASS.with(|pass| std::mem::take(&mut *pass.borrow_mut()).outputs)
+    }
+
+    /// egui's immediate viewport renderer: run a part's pass, inside the app's, with its input.
+    fn render(ctx: &egui::Context, viewport: egui::ImmediateViewport<'_>) {
+        let egui::ImmediateViewport { ids, mut viewport_ui_cb, .. } = viewport;
+        let taken = PASS.with(|pass| {
+            let mut pass = pass.borrow_mut();
+            let at = pass.inputs.iter().position(|(role, _)| viewport_id(*role) == ids.this)?;
+            Some(pass.inputs.remove(at))
+        });
+        let (role, mut input) = match taken {
+            Some((role, input)) => (Some(role), input),
+            None => {
+                log::warn!("a viewport with no placed part was drawn as one; it is not shown");
+                (None, egui::RawInput::default())
+            }
+        };
+        // egui reads the pass's own viewport from its input.
+        input.viewport_id = ids.this;
+        input.viewports.entry(ids.this).or_default();
+        // Viewports the part itself opens are drawn inside it.
+        ctx.set_embed_viewports(true);
+        let mut popups = None;
+        let output = ctx.run_ui(input, |ui| {
+            viewport_ui_cb(ui);
+            popups = popups_rect(ui.ctx());
+        });
+        ctx.set_embed_viewports(false);
+        PASS.with(|pass| pass.borrow_mut().outputs.push(PartOutput { role, output, popups }));
+    }
+
+    /// What the viewport being run has painted this pass on the Foreground and Tooltip layers (its
+    /// menus, popups and tooltips), seen: `None` when nothing.
+    fn popups_rect(ctx: &egui::Context) -> Option<egui::Rect> {
+        let layers = ctx.memory(|memory| memory.areas().visible_layer_ids());
+        ctx.graphics(|graphics| {
+            layers
+                .iter()
+                .filter(|layer| matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip))
+                .filter_map(|layer| graphics.get(*layer))
+                .flat_map(|list| list.all_entries())
+                .map(|clipped| clipped.shape.visual_bounding_rect().intersect(clipped.clip_rect))
+                .filter(|rect| rect.is_positive() && rect.is_finite())
+                .reduce(|a, b| a.union(b))
+        })
+    }
 }
 
 #[cfg(test)]

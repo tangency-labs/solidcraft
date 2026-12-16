@@ -16,8 +16,6 @@ mod compute_worker;
 #[cfg(any(target_arch = "wasm32", test))]
 mod disk;
 #[cfg(target_arch = "wasm32")]
-mod dock;
-#[cfg(target_arch = "wasm32")]
 mod easyprint;
 #[cfg(target_arch = "wasm32")]
 mod files;
@@ -1805,7 +1803,6 @@ mod web {
                             ticket_secrets: Some(std::sync::Arc::new(crate::tickets::BrowserSecrets)),
                             browser_files: Some(Box::new(move || shown.panel.set(true))),
                             install_app: Some(crate::install::service(&cc.egui_ctx)),
-                            web_dock: Some(Box::new(crate::dock::Dock::new(cc.egui_ctx.clone()))),
                             #[cfg(feature = "usage-stats")]
                             usage_http: Some(std::sync::Arc::new(crate::usage::post)),
                             ..Default::default()

@@ -38,6 +38,8 @@ log = { workspace = true }
 web-time = { workspace = true }
 # Rasterises the host's icon SVGs at the size they are drawn.
 tiny-skia = { workspace = true }
+# another app's icon, drawn in its own colours (src/icons/picture.rs)
+resvg = { workspace = true }
 image = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

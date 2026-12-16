@@ -911,11 +911,9 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             // Simulation, when FieldCraft is on this computer: another app, opened inside SolidCraft.
             for (id, label) in crate::dock_workspace::menu_rows(app) {
                 items.push(
-                    act(&format!("ui.workspace.{id}"), &label, crate::dock_workspace::ICON).with(json!({ "workspace": id })).key(if fieldcraft {
-                        "current"
-                    } else {
-                        ""
-                    }),
+                    act(&format!("ui.workspace.{id}"), &label, crate::dock_workspace::icon(app))
+                        .with(json!({ "workspace": id }))
+                        .key(if fieldcraft { "current" } else { "" }),
                 );
             }
             // FieldCraft in a window of its own: docked back, or closed, from here.

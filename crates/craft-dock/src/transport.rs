@@ -69,6 +69,35 @@ pub trait MessageSender {
     fn send<M: Serialize>(&mut self, message: &M, handles: Vec<Self::Handle>) -> io::Result<()>;
 }
 
+/// A handle that carries bytes beside a message (a design's file, `design.open`): an unlinked
+/// file's descriptor on Unix, the bytes themselves after the frame on Windows, a transferred
+/// `ArrayBuffer` in the browser. However they travel, the side that takes them reads the same bytes.
+pub trait Blob: Sized {
+    /// `bytes`, ready to travel beside a message.
+    fn of(bytes: &[u8]) -> io::Result<Self>;
+    /// The bytes it carries, which must be `len` long.
+    fn read(self, len: u64) -> io::Result<Vec<u8>>;
+}
+
+/// A transport with no handles carries no bytes beside its messages.
+impl Blob for std::convert::Infallible {
+    fn of(_: &[u8]) -> io::Result<Self> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "this transport carries no bytes beside a message"))
+    }
+
+    fn read(self, _: u64) -> io::Result<Vec<u8>> {
+        match self {}
+    }
+}
+
+/// The bytes `read` gave, checked to be the `len` the message said.
+pub(crate) fn whole(bytes: Vec<u8>, len: u64) -> io::Result<Vec<u8>> {
+    if bytes.len() as u64 != len {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} bytes came where the message said {len}", bytes.len())));
+    }
+    Ok(bytes)
+}
+
 /// The receiving half.
 pub trait MessageReceiver: Sized {
     type Handle;

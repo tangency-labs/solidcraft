@@ -1,0 +1,182 @@
+"""The docking scenario on the desktop: SolidCraft's app with its control port, docking FieldCraft's
+app, which takes its own control port from the environment SolidCraft starts it with. The host's
+requests go to SolidCraft's port, the guest's to FieldCraft's, wherever FieldCraft shows.
+
+python3 -I desktop.py <solidcraft> <fieldcraft> <out dir> [scenario.json]
+
+Run it on a display of its own (run-desktop.sh starts a headless Weston). The apps keep their
+settings, token and caches under <out dir>/home. Exit status 0 when every test passed.
+"""
+
+import json
+import os
+import secrets
+import socket
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import scenario  # noqa: E402
+
+# Ports of this run's own, away from the apps' defaults and from any preview server's.
+HOST_PORT = 27941
+GUEST_PORT = 27942
+# A request that does not answer within this is the app's fault, reported as its reply.
+REQUEST_WAIT = 300
+# How long SolidCraft may take to open its window and its control port.
+START_WAIT = 300
+
+
+class Channel:
+    """One app's control port: JSON lines, one request at a time, with a token on the first."""
+
+    def __init__(self, port, token):
+        self.port = port
+        self.token = token
+        self.sock = None
+        self.buf = b""
+        self.next_id = 0
+
+    def connect(self):
+        self.sock = socket.create_connection(("127.0.0.1", self.port), timeout=REQUEST_WAIT)
+        self.buf = b""
+
+    def request(self, method, params):
+        if self.sock is None:
+            try:
+                self.connect()
+            except OSError as e:
+                return {"ok": False, "error": f"port {self.port}: {e}"}
+        self.next_id += 1
+        message = {"id": self.next_id, "method": method, "params": params}
+        if self.token is not None:
+            message["token"] = self.token
+        try:
+            self.sock.sendall(json.dumps(message).encode() + b"\n")
+            while True:
+                while b"\n" not in self.buf:
+                    chunk = self.sock.recv(1 << 16)
+                    if not chunk:
+                        raise ConnectionError("closed")
+                    self.buf += chunk
+                line, self.buf = self.buf.split(b"\n", 1)
+                reply = json.loads(line)
+                if reply.get("id") == self.next_id:
+                    return {key: reply[key] for key in ("ok", "result", "error") if key in reply}
+        except (OSError, ConnectionError, ValueError) as e:
+            self.sock = None
+            return {"ok": False, "error": f"port {self.port}: {e}"}
+
+
+class Desktop:
+    """The scenario's driver on the desktop: SolidCraft started by `start`, with its environment."""
+
+    def __init__(self, token, program, env, out):
+        self.host_channel = Channel(HOST_PORT, token)
+        self.guest_channel = Channel(GUEST_PORT, None)
+        self.program = program
+        self.env = env
+        self.out = out
+        self.solidcraft = None
+
+    def start(self):
+        """Start SolidCraft and wait for its control port; whether it opened."""
+        log = open(os.path.join(self.out, "solidcraft.log"), "a")
+        self.solidcraft = subprocess.Popen([self.program, "--control", str(HOST_PORT)], env=self.env, stdout=log, stderr=subprocess.STDOUT)
+        self.host_channel.sock = None
+        self.guest_channel.sock = None
+        end = time.time() + START_WAIT
+        while not self.host("ui.inspect", {}).get("ok"):
+            if time.time() > end or self.solidcraft.poll() is not None:
+                return False
+            time.sleep(1)
+        return True
+
+    def stop(self):
+        if self.solidcraft is None:
+            return
+        self.solidcraft.terminate()
+        try:
+            self.solidcraft.wait(30)
+        except subprocess.TimeoutExpired:
+            self.solidcraft.kill()
+
+    def restart(self):
+        """Quit SolidCraft as its user does (it keeps its preferences), and start it again."""
+        self.host("app.quit", {"ask": False, "force": True})
+        try:
+            self.solidcraft.wait(START_WAIT)
+        except subprocess.TimeoutExpired:
+            return False
+        return self.start()
+
+    def host(self, method, params):
+        return self.host_channel.request(method, params)
+
+    def guest(self, method, params):
+        return self.guest_channel.request(method, params)
+
+    def screenshot(self, name):
+        """The host's window as the user sees it (its control channel's `ui.screenshot`), written
+        to `name` in the run's folder."""
+        path = os.path.join(self.out, name)
+        reply = self.host("ui.screenshot", {"path": path})
+        if not reply.get("ok"):
+            raise RuntimeError(f"ui.screenshot: {reply.get('error')}")
+        with open(path, "rb") as f:
+            return f.read()
+
+    def logged(self):
+        """Every line the apps logged so far: SolidCraft's, and FieldCraft's, which it started."""
+        with open(os.path.join(self.out, "solidcraft.log"), errors="replace") as f:
+            return f.read().splitlines()
+
+    def guest_instance(self):
+        """FieldCraft's process: SolidCraft's child."""
+        children = subprocess.run(["pgrep", "-P", str(self.solidcraft.pid)], capture_output=True, text=True).stdout.split()
+        return f"process {','.join(children) or 'none'}"
+
+
+def main():
+    solidcraft, fieldcraft, out = sys.argv[1], sys.argv[2], os.path.abspath(sys.argv[3])
+    path = sys.argv[4] if len(sys.argv) > 4 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "docking.json")
+    with open(path) as f:
+        steps = json.load(f)
+    home = f"{out}/home"
+    os.makedirs(home, exist_ok=True)
+    token = secrets.token_hex(32)
+    env = dict(os.environ)
+    env.update({
+        "HOME": home,
+        "XDG_CONFIG_HOME": f"{home}/.config",
+        "XDG_DATA_HOME": f"{home}/.local/share",
+        "XDG_CACHE_HOME": f"{home}/.cache",
+        "SOLIDCRAFT_CONTROL_TOKEN": token,
+        # SolidCraft docks this FieldCraft, which inherits its control port from here.
+        "CRAFT_DOCK_FIELDCRAFT": fieldcraft,
+        "FIELDCRAFT_CONTROL_PORT": str(GUEST_PORT),
+        "RUST_LOG": env.get("RUST_LOG", "info"),
+    })
+    log = open(f"{out}/scenario.txt", "w")
+
+    def say(line):
+        print(line, flush=True)
+        log.write(line + "\n")
+        log.flush()
+
+    open(f"{out}/solidcraft.log", "w").close()
+    driver = Desktop(token, solidcraft, env, out)
+    try:
+        if not driver.start():
+            say(f"FAIL SolidCraft did not open its control port (exit {driver.solidcraft.poll()})")
+            return 1
+        run = scenario.Run(driver, "desktop", say)
+        tests = run.run(steps)
+        return 0 if scenario.report(tests, out, "desktop") else 1
+    finally:
+        driver.stop()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

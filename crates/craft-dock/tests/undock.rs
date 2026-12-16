@@ -96,15 +96,15 @@ fn undock_and_dock_keep_the_guests_state() {
     click(&mut host);
     until_frame(&gpu, &mut host, SIZE, bgra(CLICKED), "the frame after the click");
 
-    let out = host.undock(None).expect("undock.out");
-    assert!(host.is_undocked());
+    let out = host.session().undock(None).expect("undock.out");
+    assert!(host.session().is_undocked());
     until_moved(&mut host, out, false).expect("the guest's window shows");
-    host.set_tool_sets(vec!["base".into(), "blue".into()]);
-    let back = host.dock().expect("undock.in");
-    assert!(!host.is_undocked());
+    host.session().set_tool_sets(vec!["base".into(), "blue".into()]);
+    let back = host.session().dock().expect("undock.in");
+    assert!(!host.session().is_undocked());
     until_moved(&mut host, back, true).expect("the guest is back in the panel");
     until_frame(&gpu, &mut host, SIZE, bgra(BLUE_SET), "the tool set chosen while the guest was out");
-    host.set_tool_sets(vec!["base".into()]);
+    host.session().set_tool_sets(vec!["base".into()]);
     until_frame(&gpu, &mut host, SIZE, bgra(CLICKED), "the click taken before the round trip");
     close(&mut host);
 }
@@ -117,11 +117,11 @@ fn undock_is_refused_without_a_display() {
     command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
     let mut host = Host::spawn(command, &gpu.device, &gpu.queue, &gpu.adapter, config(SIZE.0, SIZE.1, Vec::new()), || {}).expect("spawn guest");
     until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the first frame");
-    let out = host.undock(None).expect("undock.out");
+    let out = host.session().undock(None).expect("undock.out");
     let failure = until_moved(&mut host, out, false).expect_err("no window without a display");
     assert_eq!(failure.code, craft_dock::protocol::codes::UNDOCK_REFUSED);
-    assert!(!host.is_undocked());
-    host.set_tool_sets(vec!["blue".into()]);
+    assert!(!host.session().is_undocked());
+    host.session().set_tool_sets(vec!["blue".into()]);
     until_frame(&gpu, &mut host, SIZE, bgra(BLUE_SET), "a frame in the panel after the refusal");
     close(&mut host);
 }
@@ -132,10 +132,10 @@ fn an_undocked_guest_closes_with_its_host() {
     let Some(gpu) = host_gpu() else { return };
     let mut host = spawn(&gpu, "an_undocked_guest_closes_with_its_host", config(SIZE.0, SIZE.1, Vec::new()));
     until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the first frame");
-    let out = host.undock(None).expect("undock.out");
+    let out = host.session().undock(None).expect("undock.out");
     until_moved(&mut host, out, false).expect("the guest's window shows");
     close(&mut host);
-    assert!(!host.is_undocked(), "a guest that has gone is nowhere");
+    assert!(!host.session().is_undocked(), "a guest that has gone is nowhere");
 }
 
 /// How long the host waits for each answer from a guest whose window gets no frames: the guest
@@ -213,12 +213,13 @@ fn a_minimised_window_still_answers_the_host() {
     let mut seen = Vec::new();
     until("the guest's hello", || {
         poll(&mut host, &mut seen);
-        host.is_connected().then_some(())
+        host.session().is_connected().then_some(())
     });
-    let out = host.undock(None).expect("undock.out");
+    let out = host.session().undock(None).expect("undock.out");
     until_moved(&mut host, out, false).expect("the guest's window shows");
 
-    let minimise = host.run(craft_dock::commands::Run { name: "minimise".into(), params: serde_json::json!({}), origin: None, roots: None }, None);
+    let minimise =
+        host.session().run(craft_dock::commands::Run { name: "minimise".into(), params: serde_json::json!({}), origin: None, roots: None }, None);
     until_answered(&mut host, &mut seen, minimise.expect("run"), "the minimise command");
     // Long enough for the compositor to hide the window and for any frame it had granted to pass.
     let settle = std::time::Instant::now() + Duration::from_secs(2);
@@ -232,16 +233,17 @@ fn a_minimised_window_still_answers_the_host() {
         colors: [("accent".to_owned(), vec!["#2050e0ff".to_owned()])].into_iter().collect(),
         ..Default::default()
     };
-    let looked = host.set_look(&look).expect("a look sent");
+    let looked = host.session().set_look(&look).expect("a look sent");
     until_answered(&mut host, &mut seen, looked, "the look, minimised");
-    let echo = host.run(craft_dock::commands::Run { name: "echo".into(), params: serde_json::json!({"n": 1}), origin: None, roots: None }, None);
+    let echo =
+        host.session().run(craft_dock::commands::Run { name: "echo".into(), params: serde_json::json!({"n": 1}), origin: None, roots: None }, None);
     until_answered(&mut host, &mut seen, echo.expect("run"), "a command, minimised");
-    let opened = host.set_design(craft_dock::DesignId(1), "/nowhere/part.sc", "part", Vec::new()).expect("design.open");
+    let opened = host.session().set_design(craft_dock::DesignId(1), "part", b"part", None, Vec::new()).expect("design.open");
     until_answered(&mut host, &mut seen, opened, "design.open, minimised");
-    let changed = host.set_design(craft_dock::DesignId(1), "/nowhere/part.sc", "part", Vec::new()).expect("design.change");
+    let changed = host.session().set_design(craft_dock::DesignId(1), "part", b"part", None, Vec::new()).expect("design.change");
     until_answered(&mut host, &mut seen, changed, "design.change, minimised");
 
-    let back = host.dock().expect("undock.in");
+    let back = host.session().dock().expect("undock.in");
     until_within(ANSWER_LIMIT, "the guest back in the panel", || {
         let events = pump(&mut host);
         events.into_iter().find_map(|event| match event {

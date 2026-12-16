@@ -10,7 +10,9 @@
 //! - Windows: the child's stdin and stdout. A docked guest must therefore never print to
 //!   stdout; logs go to stderr.
 //!
-//! Framing is a 4-byte little-endian length followed by that many bytes of UTF-8 JSON.
+//! Framing is a 4-byte little-endian length followed by that many bytes of UTF-8 JSON. On Windows,
+//! where no descriptor travels, the frame goes on with what travels beside the message: the count
+//! of its handles (4 bytes) and each one's bytes (an 8-byte length, then the bytes).
 
 use std::io::{self, Read, Write};
 use std::process::{Child, Command};
@@ -25,12 +27,54 @@ pub const ENV_CHANNEL: &str = "CRAFT_DOCK_CHANNEL";
 /// Messages larger than this are a protocol error: the channel never carries bulk data.
 const MAX_MESSAGE_BYTES: usize = 4 << 20;
 
-/// A file descriptor travelling beside a message. Only Unix has them.
+/// What travels beside a message: a file descriptor on Unix (texture memory, a file's bytes).
 #[cfg(unix)]
 pub type Fd = std::os::fd::OwnedFd;
-/// A file descriptor travelling beside a message. Only Unix has them, so this is uninhabited.
+/// What travels beside a message where descriptors do not (Windows): bytes, written after the
+/// frame that lists them.
 #[cfg(not(unix))]
-pub type Fd = std::convert::Infallible;
+pub type Fd = Bytes;
+
+/// Bytes that travel after the frame that lists them, on a channel that passes no descriptors.
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub struct Bytes(Vec<u8>);
+
+/// Bytes beside a message on Unix: an unlinked file holding them, whose descriptor travels.
+#[cfg(unix)]
+impl super::Blob for std::os::fd::OwnedFd {
+    fn of(bytes: &[u8]) -> io::Result<Self> {
+        // A file only this descriptor reaches: removed as soon as it is open.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("craft-dock-{}-{n}", std::process::id()));
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+        let removed = std::fs::remove_file(&path);
+        file.write_all(bytes)?;
+        removed?;
+        Ok(file.into())
+    }
+
+    fn read(self, len: u64) -> io::Result<Vec<u8>> {
+        use std::io::Seek as _;
+        let mut file = std::fs::File::from(self);
+        file.seek(io::SeekFrom::Start(0))?;
+        let mut bytes = Vec::new();
+        file.take(len.saturating_add(1)).read_to_end(&mut bytes)?;
+        super::whole(bytes, len)
+    }
+}
+
+#[cfg(not(unix))]
+impl super::Blob for Bytes {
+    fn of(bytes: &[u8]) -> io::Result<Self> {
+        Ok(Bytes(bytes.to_vec()))
+    }
+
+    fn read(self, len: u64) -> io::Result<Vec<u8>> {
+        super::whole(self.0, len)
+    }
+}
 
 /// The sending half. Cheap to move to another thread.
 pub struct Sender {
@@ -348,11 +392,21 @@ mod imp {
         Ok((Sender { stream: Box::new(io::stdout()) }, Receiver { stream: Box::new(io::stdin()) }))
     }
 
+    /// Most handles one frame may carry, and most bytes one may hold: a design file.
+    const MAX_HANDLES: usize = 4;
+    const MAX_HANDLE_BYTES: u64 = 1 << 30;
+
     impl Sender {
-        /// Send one framed body. No descriptors exist on this platform, so `fds` is always empty.
-        pub(super) fn send_frame(&mut self, body: &[u8], _fds: &[Fd]) -> io::Result<()> {
+        /// Send one framed body, then the count of the handles beside it and each one's bytes
+        /// (a 4-byte and an 8-byte little-endian length before them).
+        pub(super) fn send_frame(&mut self, body: &[u8], handles: &[Fd]) -> io::Result<()> {
             self.stream.write_all(&(body.len() as u32).to_le_bytes())?;
             self.stream.write_all(body)?;
+            self.stream.write_all(&(handles.len() as u32).to_le_bytes())?;
+            for Bytes(bytes) in handles {
+                self.stream.write_all(&(bytes.len() as u64).to_le_bytes())?;
+                self.stream.write_all(bytes)?;
+            }
             self.stream.flush()
         }
     }
@@ -368,7 +422,28 @@ mod imp {
             }
             let mut body = vec![0u8; len];
             self.stream.read_exact(&mut body)?;
-            Ok((body, Vec::new()))
+            let mut count = [0u8; 4];
+            self.stream.read_exact(&mut count)?;
+            let count = u32::from_le_bytes(count) as usize;
+            if count > MAX_HANDLES {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("a frame with {count} handles")));
+            }
+            let mut handles = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut size = [0u8; 8];
+                self.stream.read_exact(&mut size)?;
+                let size = u64::from_le_bytes(size);
+                if size > MAX_HANDLE_BYTES {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("a handle of {size} bytes")));
+                }
+                let mut bytes = Vec::new();
+                (&mut self.stream).take(size).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 != size {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                handles.push(Bytes(bytes));
+            }
+            Ok((body, handles))
         }
     }
 }

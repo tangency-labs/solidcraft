@@ -3,14 +3,12 @@
 //! catalogue ([`publish`]) whenever it may have changed, takes the host's runs of it
 //! ([`take_runs`]) and answers each ([`answer`]), in that pass or a later one (a job answers when it
 //! ends), saying how far a long one is ([`progress`]) and stopping one the host cancels
-//! ([`take_cancels`]). The runner carries each to and from the session.
+//! ([`take_cancels`]). [`crate::handoff::GuestSide`] carries each to and from the session.
 
 use serde_json::Value;
 
-use super::{CommandSpec, Origin, Request, Run, Side, Taken};
+use super::{CommandSpec, Origin};
 use crate::envelope::{Failure, Progress};
-use crate::session::Peer;
-use crate::transport::MessageSender;
 
 /// One command the host asked the app to run. Answer it with [`answer`] and its `req`.
 #[derive(Clone, Debug, PartialEq)]
@@ -115,72 +113,6 @@ pub(crate) fn answers(ctx: &egui::Context) -> (Vec<(u64, Result<Value, Failure>)
 /// The runner: the catalogue the app published since the last call.
 pub(crate) fn published(ctx: &egui::Context) -> Option<Vec<CommandSpec>> {
     with(ctx, |state| state.published.take())
-}
-
-/// The runner of a guest whose session is its own (a page in the host's `iframe`): it carries the
-/// host's runs from the session to the app's context, and the app's catalogue, answers and
-/// progress back, as [`crate::eframe_guest::run`] does for the desktop's guest.
-pub struct Runner {
-    side: Side,
-    ctx: egui::Context,
-}
-
-impl Runner {
-    /// The runner of the app drawn in `ctx`, which it wakes when the host asks something.
-    pub fn new(ctx: egui::Context) -> Self {
-        Self { side: Side::default(), ctx }
-    }
-
-    /// The host's request `req` of the feature: answered from the catalogue, or a run handed to the
-    /// app.
-    pub fn take<S: MessageSender, K>(&mut self, peer: &mut Peer<S, K>, req: u64, request: Request) -> crate::Result<()> {
-        match self.side.take(req, request) {
-            Taken::Answer(answer) => self.answer(peer, req, answer),
-            Taken::Run(Run { name, params, origin, roots }) => {
-                give(&self.ctx, vec![RunRequest { req, command: name, params, origin, roots }]);
-                self.ctx.request_repaint();
-                Ok(())
-            }
-        }
-    }
-
-    /// The host cancelled request `req`: whether it was one of the app's runs. One the app had not
-    /// taken is answered as cancelled here; one it took it stops and answers.
-    pub fn cancel<S: MessageSender, K>(&mut self, peer: &mut Peer<S, K>, req: u64) -> crate::Result<bool> {
-        if !self.side.runs(req) {
-            return Ok(false);
-        }
-        if cancel(&self.ctx, req) {
-            self.answer(peer, req, Err(Failure::cancelled()))?;
-        }
-        self.ctx.request_repaint();
-        Ok(true)
-    }
-
-    /// After the app's pass: its catalogue when it changed, its answers, and its progress at the
-    /// session's pace.
-    pub fn pump<S: MessageSender, K>(&mut self, peer: &mut Peer<S, K>) -> crate::Result<()> {
-        if let Some(catalogue) = published(&self.ctx) {
-            let count = catalogue.len();
-            if let Some(changed) = self.side.publish(catalogue) {
-                log::info!("dock: the app's catalogue changed, {count} commands");
-                peer.note(&changed, Vec::new())?;
-            }
-        }
-        let (answers, progress) = answers(&self.ctx);
-        for (req, result) in answers {
-            self.answer(peer, req, result)?;
-        }
-        for progress in progress {
-            peer.progress(progress);
-        }
-        peer.flush_progress()
-    }
-
-    fn answer<S: MessageSender, K>(&mut self, peer: &mut Peer<S, K>, req: u64, result: Result<Value, Failure>) -> crate::Result<()> {
-        self.side.answered(req);
-        peer.answer(req, result).map(|_| ())
-    }
 }
 
 #[cfg(test)]

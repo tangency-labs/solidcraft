@@ -1,7 +1,6 @@
-//! Feature `design` for an app run by [`crate::eframe_guest::run`] with
-//! [`crate::eframe_guest::Options::design`]: the host's open design is the app's geometry. The host
-//! names its file (never its contents); the app opens it as its own Open would, keeps its own model
-//! referring to it, and answers.
+//! Feature `design`: the host's open design is the app's geometry. The host gives its file's bytes
+//! (beside the message, on every platform) and its name; the app opens the design from those bytes
+//! as its own Open would, keeps its own model referring to it, and answers.
 //!
 //! The runner leaves each message in the app's egui context before the pass that follows it; the
 //! app takes them ([`take_requests`]) and answers each opened or changed design ([`answer`]).
@@ -13,19 +12,39 @@ pub fn unreadable(reason: impl Into<String>) -> Failure {
     Failure::refused(crate::protocol::codes::DESIGN_UNREADABLE, reason)
 }
 
+/// A design's file as the host gave it: its bytes, and where the host keeps the file on this
+/// computer (the desktop's saved design), for the app's model to refer to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesignFile {
+    pub bytes: std::sync::Arc<Vec<u8>>,
+    pub path: Option<String>,
+}
+
 /// What the host said about its design.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DesignRequest {
-    /// The design file the app's geometry comes from now, its name, and the bodies the user works
-    /// on (empty: all).
-    Opened { req: u64, path: String, name: String, bodies: Vec<String> },
-    /// The same design changed: take it again.
-    Changed { req: u64, path: String, bodies: Vec<String> },
+    /// The design the app's geometry comes from now: its name (as the host shows it), its file,
+    /// and the bodies the user works on (empty: all).
+    Opened { req: u64, name: String, file: DesignFile, bodies: Vec<String> },
+    /// The same design changed: take it again, as one change of the design the app has.
+    Changed { req: u64, file: DesignFile, bodies: Vec<String> },
     /// The design is gone: keep the model, show the geometry is not live.
     Closed,
 }
 
 impl DesignRequest {
+    /// The host's `design.open`, request `req`, with its file's `bytes`.
+    pub(crate) fn opened(req: u64, open: crate::protocol::DesignOpen, bytes: Vec<u8>) -> Self {
+        let crate::protocol::DesignOpen { name, bodies, path, .. } = open;
+        Self::Opened { req, name, file: DesignFile { bytes: std::sync::Arc::new(bytes), path }, bodies }
+    }
+
+    /// The host's `design.change`, request `req`, with its file's `bytes`.
+    pub(crate) fn changed(req: u64, change: crate::protocol::DesignChange, bytes: Vec<u8>) -> Self {
+        let crate::protocol::DesignChange { bodies, path, .. } = change;
+        Self::Changed { req, file: DesignFile { bytes: std::sync::Arc::new(bytes), path }, bodies }
+    }
+
     /// The host's request, which the answer names; `Closed` asks for none.
     pub fn req(&self) -> Option<u64> {
         match self {
@@ -67,6 +86,17 @@ pub(crate) fn give(ctx: &egui::Context, requests: Vec<DesignRequest>) {
     ctx.data_mut(|data| data.get_temp_mut_or_default::<Requests>(requests_id()).0.extend(requests));
 }
 
+/// The runner: the host withdrew request `req`. Returns whether the app had not taken it yet: it is
+/// then answered as cancelled.
+pub(crate) fn withdraw(ctx: &egui::Context, req: u64) -> bool {
+    ctx.data_mut(|data| {
+        let requests = &mut data.get_temp_mut_or_default::<Requests>(requests_id()).0;
+        let before = requests.len();
+        requests.retain(|request| request.req() != Some(req));
+        requests.len() != before
+    })
+}
+
 /// The runner: the app's answers given since the last call.
 pub(crate) fn answers(ctx: &egui::Context) -> Vec<(u64, Result<(), Failure>)> {
     ctx.data_mut(|data| std::mem::take(&mut data.get_temp_mut_or_default::<Answers>(answers_id()).0))
@@ -79,7 +109,8 @@ mod tests {
     #[test]
     fn messages_reach_the_app_and_answers_the_runner_once() {
         let ctx = egui::Context::default();
-        let opened = DesignRequest::Opened { req: 3, path: "/d/bracket.solidcraft".into(), name: "Bracket".into(), bodies: vec!["Body1".into()] };
+        let file = DesignFile { bytes: std::sync::Arc::new(b"design".to_vec()), path: Some("/d/bracket.solidcraft".into()) };
+        let opened = DesignRequest::Opened { req: 3, name: "Bracket".into(), file, bodies: vec!["Body1".into()] };
         give(&ctx, vec![opened.clone(), DesignRequest::Closed]);
         assert_eq!(take_requests(&ctx), vec![opened, DesignRequest::Closed]);
         assert!(take_requests(&ctx).is_empty());

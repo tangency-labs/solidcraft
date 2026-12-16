@@ -44,7 +44,7 @@ pub use crate::commands::COMMANDS;
 
 /// Feature `design`: the host names its open design's file as the guest's geometry (`design.open`,
 /// `design.change`, `design.close`). The file is named, never sent.
-pub const DESIGN: (&str, u32) = ("design", 2);
+pub const DESIGN: (&str, u32) = ("design", 3);
 
 /// Feature `view`: one view of the design in both apps (`view.set`, `view.changed`).
 pub const VIEW: (&str, u32) = ("view", 1);
@@ -83,6 +83,15 @@ pub const ALL: &[(&str, u32)] = &[
     crate::undock::UNDOCK,
     crate::mcp::MCP,
 ];
+
+/// What a host speaks in the browser: [`ALL`] with the `iframe` presentation for `frames` and
+/// what goes with it (`clipboard`, `fences`, `ime`: the browser does that work), and without
+/// `layer3d`: a page shares no depth with its host (docs/docking-protocol.md, "On the web").
+/// `mcp`, `surfaces` and `popups` are not built on the web yet.
+pub const WEB: &[(&str, u32)] = &[CORE, IFRAME, TOOL_SETS, DOCUMENT, COMMANDS, DESIGN, VIEW, LOOK, KEYS, crate::undock::UNDOCK];
+
+/// What a host in the browser requires of a guest: its own page in the host's `iframe`.
+pub const WEB_PRESENTATION: &[(&str, u32)] = &[IFRAME];
 
 /// What a desktop host requires of a guest: it shows it through shared textures only.
 pub const DESKTOP_PRESENTATION: &[(&str, u32)] = &[FRAMES];
@@ -522,20 +531,27 @@ pub struct Modified {
     pub modified: bool,
 }
 
-/// `design.open`: the design file the guest's geometry comes from now, its name, and the bodies
-/// the user works on (empty: all).
+/// `design.open`: the design the guest's geometry comes from now, by its name, and the bodies the
+/// user works on (empty: all). Its file's `size` bytes travel beside the message, on every
+/// platform; `path` is where the host keeps that file on the same computer (the desktop), for the
+/// guest's model to refer to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesignOpen {
-    pub path: String,
     pub name: String,
     pub bodies: Vec<String>,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
-/// `design.change`: the same design changed; take it again.
+/// `design.change`: the same design changed; take it again (its file beside the message, as with
+/// `design.open`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesignChange {
-    pub path: String,
     pub bodies: Vec<String>,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// `look.set`.
@@ -610,8 +626,9 @@ messages! {
     /// The notes a host sends.
     pub enum HostNote {
         "tool_sets.set" (TOOL_SETS) => ToolSetsSet(ToolSets),
-        "surface.resize" (FRAMES) => Resize(Resize),
-        "surface.shown" (FRAMES) => Shown(Shown),
+        // Every presentation's (`frames` and `iframe` alike), so every session's.
+        "surface.resize" (CORE) => Resize(Resize),
+        "surface.shown" (CORE) => Shown(Shown),
         "texture.released" (FRAMES) => TextureReleased(TextureId),
         "frame.next" (FRAMES) => FrameNext(FrameNext),
         "input.pointer" (FRAMES) => Pointer(PointerInput),
@@ -640,6 +657,9 @@ messages! {
         "document.modified" (DOCUMENT) => Modified(Modified),
         "clipboard.copied" (CLIPBOARD) => Copied(Clipboard),
         "keys.pressed" (KEYS) => KeyPressed(KeyPressed),
+        // Every presentation's: the guest has drawn the host's surfaces once since the session
+        // began (its first frame of them), so the host may show it.
+        "surface.drawn" (CORE) => Drawn(Empty),
     }
 }
 
