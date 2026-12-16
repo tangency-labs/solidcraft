@@ -16,6 +16,7 @@ const NO_WORKSHOP: &str = "not supported yet: this app has no way to reach the W
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("workshop.library.install", "Install Parts Library", crate::checked!("workshop.library.install", install))
         .icon("import").noundo().doc_only()
+        .params("id: the Workshop library to install, consent: true (the user agreed to install it); downloads that library from the signed index, checks it and adds it to the Parts Library → path: the folder it was installed in")
         .contract(&TypedContract::<crate::schema::workshop::LibraryInstallParams>::new())
         .output(output_schema_for::<crate::schema::workshop::LibraryInstallResult>),
     CommandSpec::new("workshop.list", "List Parts Libraries", crate::checked!("workshop.list", list))
