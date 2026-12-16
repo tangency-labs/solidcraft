@@ -1127,9 +1127,13 @@ pub fn face_hits_kept(
         if ray_clear_of_box(face_box, ray, solve_reach) {
             continue;
         }
-        if let Some(crossing) = plane_crossing(b, f, ray, far, solve_reach)? {
-            points.extend(crossing.map(|p| (f, p, true)));
-            continue;
+        match plane_crossing(b, f, ray, far, solve_reach)? {
+            PlaneCrossing::Solve => {}
+            PlaneCrossing::Clear => continue,
+            PlaneCrossing::At(p) => {
+                points.push((f, p, true));
+                continue;
+            }
         }
         // each solve passed over where the segment is clear of a cylinder by its tolerance
         let within = !segment_clear_of_cylinder(b, f, ray.origin, far_end, tolerance)?;
@@ -1282,9 +1286,19 @@ fn face_class(
     Ok(classified.map(|()| pc.point_class()))
 }
 
-/// Where `ray`, over `0..far`, crosses the plane face `f` lies on, in closed form: `Some(None)`
-/// when it does not cross it there, `Some(Some(point))` at the crossing. `None` (the solves
-/// decide) for a face on any other surface, a ray within 1/20 rad-ish of lying along the
+/// What [`plane_crossing`] found.
+enum PlaneCrossing {
+    /// Not answered in closed form: the solves decide.
+    Solve,
+    /// The ray's segment passes the plane farther off than the reach: no point.
+    Clear,
+    /// The segment crosses the plane here.
+    At(Point3),
+}
+
+/// Where `ray`, over `0..far`, crosses the plane face `f` lies on, in closed form:
+/// [`PlaneCrossing::Clear`] when it does not come within `reach` of the plane there,
+/// [`PlaneCrossing::At`] the crossing. [`PlaneCrossing::Solve`] (the solves decide) for a face on any other surface, a ray within 1/20 rad-ish of lying along the
 /// plane (`|n·d| < 0.05`), where the solves find stretches and grazes, and a crossing within
 /// `reach` of either end of the segment. The crossing is the solves' point on the plane; whether
 /// it is on the face is the face's to say ([`face_class`]).
@@ -1292,36 +1306,30 @@ fn face_class(
 /// # Errors
 ///
 /// A cancellation.
-fn plane_crossing(
-    b: &Brep,
-    f: FaceId,
-    ray: Ray,
-    far: f64,
-    reach: f64,
-) -> Result<Option<Option<Point3>>> {
+fn plane_crossing(b: &Brep, f: FaceId, ray: Ray, far: f64, reach: f64) -> Result<PlaneCrossing> {
     let Some(Some(surface)) = qf1::probe(face::p2::surface(b, f))? else {
-        return Ok(None);
+        return Ok(PlaneCrossing::Solve);
     };
     let SurfaceKind::Plane(plane) = surface.kind() else {
-        return Ok(None);
+        return Ok(PlaneCrossing::Solve);
     };
     let (origin, normal, _) = plane.is_planar();
     let across = normal.dot(ray.direction);
-    if !(across.abs() >= 0.05) {
-        return Ok(None);
+    if across.is_nan() || across.abs() < 0.05 {
+        return Ok(PlaneCrossing::Solve);
     }
     let at = normal.dot(origin - ray.origin) / across;
     if !at.is_finite() {
-        return Ok(None);
+        return Ok(PlaneCrossing::Solve);
     }
     // (the plane farther than `reach` from the whole segment: no point within it)
     if at * across.abs() < -reach || (at - far) * across.abs() > reach {
-        return Ok(Some(None));
+        return Ok(PlaneCrossing::Clear);
     }
     if at <= reach || at >= far - reach {
-        return Ok(None);
+        return Ok(PlaneCrossing::Solve);
     }
-    Ok(Some(Some(ray.origin + ray.direction * at)))
+    Ok(PlaneCrossing::At(ray.origin + ray.direction * at))
 }
 
 /// Whether `ray` passes clear of a box that holds face `f`, grown by
@@ -2888,7 +2896,9 @@ mod tests {
                 lo = lo.max(a.min(b));
                 hi = hi.min(a.max(b));
             }
-            (lo < hi && lo > 0.0).then_some((lo, hi))
+            // (a ray touching an edge or corner, entering and leaving at one point, is a hit too:
+            // `lo == hi`; only a ray clear of the box misses it)
+            (lo <= hi + 1e-9).then_some((lo, hi))
         };
         let mut crossed = 0;
         for i in -8..=8 {
