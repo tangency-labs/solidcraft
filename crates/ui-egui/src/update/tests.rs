@@ -2232,11 +2232,13 @@ fn a_confined_session_hears_only_of_its_own_designs() {
     assert!(h.app.session.is_dirty());
     h.call("ui.help", json!({"item": "versions"}));
     h.frames(2);
-    let named =
-        |plan: &Value| -> Vec<String> { plan["designs"].as_array().unwrap().iter().map(|d| d["path"].as_str().unwrap().to_string()).collect() };
-    let open = h.call("app.switch_version", json!({"version": "0.59.0"}))["result"].clone();
+    let named = |reply: &Value| -> Vec<String> {
+        let designs = reply["result"]["designs"].as_array().unwrap_or_else(|| panic!("no plan: {reply}"));
+        designs.iter().filter_map(|d| d["path"].as_str().map(str::to_string)).collect()
+    };
+    let open = h.call("app.switch_version", json!({"version": "0.59.0"}));
     assert!(named(&open).contains(&outside), "unconfined, the open design is named: {open}");
-    let confined = h.call("app.switch_version", json!({"version": "0.59.0", "allow_paths": [inside_dir.to_string_lossy()]}))["result"].clone();
+    let confined = h.call("app.switch_version", json!({"version": "0.59.0", "allow_paths": [inside_dir.to_string_lossy()]}));
     assert_eq!(named(&confined), [inside.to_string_lossy().to_string()], "confined, only the design inside its folder: {confined}");
 }
 
