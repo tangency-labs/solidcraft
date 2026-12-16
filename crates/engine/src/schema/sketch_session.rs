@@ -125,12 +125,16 @@ fn entity_ids<'de, D: Deserializer<'de>>(d: D, key: &str, empty: &str) -> Result
     if list.is_empty() { Err(refuse(empty)) } else { Ok(Some(EntityIds(list))) }
 }
 
+/// What `sketch.construction` needs, in the handler's words. The handler refuses a call whose
+/// `curves` and `points` both list nothing; the schema refuses an empty list with the same words.
+pub(crate) const CONSTRUCTION_IDS_FORM: &str = "`curves` or `points` must list ids";
+
 fn curves<'de, D: Deserializer<'de>>(d: D) -> Result<Option<EntityIds>, D::Error> {
-    entity_ids(d, "curves", "`curves` must list curve ids")
+    entity_ids(d, "curves", CONSTRUCTION_IDS_FORM)
 }
 
 fn construction_points<'de, D: Deserializer<'de>>(d: D) -> Result<Option<EntityIds>, D::Error> {
-    entity_ids(d, "points", "`points` must list point ids")
+    entity_ids(d, "points", CONSTRUCTION_IDS_FORM)
 }
 
 fn entities<'de, D: Deserializer<'de>>(d: D) -> Result<Option<EntityIds>, D::Error> {
