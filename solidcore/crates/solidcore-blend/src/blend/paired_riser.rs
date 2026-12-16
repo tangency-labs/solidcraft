@@ -178,9 +178,7 @@ fn place_oriented(
     let ta = tangent(before, true)?;
     let tb = tangent(after, false)?;
     // Opposite concavity, on the original sides of the riser.
-    if orientation * profile::cross2(ta, y) >= 0.0
-        || orientation * profile::cross2(y, tb) <= 0.0
-    {
+    if orientation * profile::cross2(ta, y) >= 0.0 || orientation * profile::cross2(y, tb) <= 0.0 {
         return None;
     }
     let (c1, c2, p1, p2, t) = match (before, after) {
@@ -656,8 +654,20 @@ mod tests {
                 },
             ),
             (
-                arc(o, 11.0, Point2::new(11.0, 0.0), Point2::new(0.0, 11.0), true),
-                arc(o, 12.5, Point2::new(0.0, 12.5), Point2::new(-12.5, 0.0), true),
+                arc(
+                    o,
+                    11.0,
+                    Point2::new(11.0, 0.0),
+                    Point2::new(0.0, 11.0),
+                    true,
+                ),
+                arc(
+                    o,
+                    12.5,
+                    Point2::new(0.0, 12.5),
+                    Point2::new(-12.5, 0.0),
+                    true,
+                ),
             ),
         ];
         let reflect_point = |p: Point2| Point2::new(p.x, -p.y);
@@ -698,7 +708,11 @@ mod tests {
                 .chain(forward.rounds.iter().zip(backward.rounds.iter().rev()))
             {
                 for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
-                    assert!(left.point_at(u).distance(reflect_point(right.point_at(1.0 - u))) < 1e-12);
+                    assert!(
+                        left.point_at(u)
+                            .distance(reflect_point(right.point_at(1.0 - u)))
+                            < 1e-12
+                    );
                 }
             }
         }
