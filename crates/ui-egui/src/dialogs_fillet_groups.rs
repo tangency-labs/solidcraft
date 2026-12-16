@@ -22,6 +22,7 @@ use crate::tool_form::{Accessory, Field};
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
+use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{Sel, Session};
 use solidcraft_theme::Tokens;
 
@@ -286,7 +287,7 @@ pub(crate) fn apply(d: &Dialog, s: &Session, p: &mut Value, body: Option<&str>) 
     let of = |at: Vec3| {
         items
             .iter()
-            .find(|x| matches!(x, Sel::Edge { body: b, point, .. } if (*point - at).len() < 1e-9 && body.is_none_or(|n| n == b)))
+            .find(|x| matches!(x, Sel::Edge { body: b, point, .. } if point.dist(at) < 1e-9 && body.is_none_or(|n| n == b)))
             .and_then(|x| groups.group_of(x))
             .unwrap_or_else(|| groups.active())
             .min(groups.groups.len() - 1)
