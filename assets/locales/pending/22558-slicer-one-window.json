@@ -1,0 +1,8 @@
+{
+  "en": {
+    "ui.slicer_one_window_off": "{slicer} opened it in a new window. To add parts to the window that is open, turn on “{setting}” in {slicer}'s Preferences"
+  },
+  "pl": {
+    "ui.slicer_one_window_off": "{slicer} otworzył go w nowym oknie. Aby dodawać części do otwartego okna, włącz „{setting}” w Preferencjach programu {slicer}"
+  }
+}

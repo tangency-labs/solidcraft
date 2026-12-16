@@ -15,6 +15,8 @@ use crate::slicer_icon;
 const MAX_ENTRIES: usize = 5_000;
 /// Largest desktop entry read.
 const MAX_DESKTOP_BYTES: u64 = 64 * 1024;
+/// Largest slicer settings file read: OrcaSlicer's and Bambu Studio's are tens of kilobytes.
+const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
 /// The file types (`MimeType=`) that make a desktop entry a program to send a mesh to: 3MF (and
 /// the name Windows software gave it) and STL.
 const MESH_TYPES: &[&str] = &["model/3mf", "application/vnd.ms-3mfdocument", "model/stl", "application/sla"];
@@ -104,6 +106,24 @@ pub struct Target {
     pub on_url_swap_below: Option<u32>,
     /// When it has to be started alone and waited for before it can be sent a file.
     pub ready: Option<WaitRule>,
+    /// Its own setting that makes a launch with a file add it to the window already open, for a
+    /// slicer with no flag that does it.
+    pub one_window: Option<OneWindowSetting>,
+}
+
+/// A slicer's own "one window" setting, kept in its settings file. OrcaSlicer 2.5 and Bambu Studio
+/// 2.9 on Windows start no window and lose the file when given `--single-instance` (#22558), so
+/// they get no flag; with this setting on, the plain launch with a file adds it to the window
+/// already open, and with it off (their default) a new window opens. It is only ever read: the file
+/// ends in the slicer's own checksum, and it is the user's to change in the slicer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OneWindowSetting {
+    /// The slicer's folder in the user's settings folder ([`settings_home`]).
+    pub folder: &'static str,
+    /// Its settings file in that folder.
+    pub file: &'static str,
+    /// The setting's name in the slicer's Preferences, to point the user to it.
+    pub label: &'static str,
 }
 
 impl Target {
@@ -120,6 +140,7 @@ impl Target {
         single_instance: None,
         on_url_swap_below: None,
         ready: None,
+        one_window: None,
     };
 
     /// The formats of a slicer that also reads STEP: PrusaSlicer since 2.4 and the slicers built on
@@ -155,6 +176,7 @@ const TARGETS: &[Target] = &[
         keys: &["bambustudio"],
         exes: &["bambu-studio", "BambuStudio", "bambu-studio.exe"],
         formats: Target::WITH_STEP,
+        one_window: Some(OneWindowSetting { folder: "BambuStudio", file: "BambuStudio.conf", label: "Keep only one Bambu Studio instance" }),
         ..Target::SLICER
     },
     Target {
@@ -163,6 +185,7 @@ const TARGETS: &[Target] = &[
         keys: &["orcaslicer"],
         exes: &["orca-slicer", "OrcaSlicer", "orca-slicer.exe"],
         formats: Target::WITH_STEP,
+        one_window: Some(OneWindowSetting { folder: "OrcaSlicer", file: "OrcaSlicer.conf", label: "Allow only one OrcaSlicer instance" }),
         ..Target::SLICER
     },
     Target {
@@ -1002,6 +1025,28 @@ fn resolve_in(detected: Vec<Slicer>, chosen: &[String], spec: &str) -> Option<Sl
 /// `args` with the file added: at the end, or inside the `@@ … @@` pair of a Flatpak command, which
 /// is how Flatpak lets the application see a file (`@@u` would hand it over as a URI).
 #[cfg(not(target_arch = "wasm32"))]
+/// The user's settings folder, where slicers keep their settings: `%APPDATA%` on Windows,
+/// `~/Library/Application Support` on macOS, `$XDG_CONFIG_HOME` or `~/.config` elsewhere.
+fn settings_home() -> Option<PathBuf> {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(target_os = "windows") {
+        var("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|h| h.join("Library/Application Support"))
+    } else {
+        var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|h| h.join(".config")))
+    }
+}
+
+/// Whether a slicer's settings file says its one-window setting is on: the `single_instance` value
+/// of its `app` section. The file is JSON followed by a checksum line, so it is read up to its
+/// last `}`. `None` when it can't be read that way or the value is not true or false.
+fn one_window_in(text: &str) -> Option<bool> {
+    let end = text.rfind('}')?;
+    let json: serde_json::Value = serde_json::from_str(text.get(..=end)?).ok()?;
+    json.get("app")?.get("single_instance")?.as_bool()
+}
+
 fn with_file(args: &[String], path: &str) -> Vec<String> {
     let mut out: Vec<String> = args.iter().map(|a| if a == "@@u" { "@@".to_string() } else { a.clone() }).collect();
     let marks: Vec<usize> = out.iter().enumerate().filter(|(_, a)| *a == "@@").map(|(i, _)| i).collect();
@@ -1059,6 +1104,23 @@ impl Slicer {
     /// The row of the target table this is, or the slicer defaults for a program that has none.
     pub fn target(&self) -> &'static Target {
         TARGETS.iter().find(|t| t.id == self.kind()).unwrap_or(&Target::SLICER)
+    }
+
+    /// The name of this slicer's own one-window setting when its settings file says it is off, so
+    /// a send opens a new window instead of adding the part to the open one ([`OneWindowSetting`]).
+    /// `None` when the slicer has no such setting, the setting is on, or the file can't be read.
+    pub fn one_window_off(&self) -> Option<&'static str> {
+        self.one_window_off_in(&settings_home()?)
+    }
+
+    fn one_window_off_in(&self, home: &Path) -> Option<&'static str> {
+        let setting = self.target().one_window?;
+        let path = home.join(setting.folder).join(setting.file);
+        if std::fs::metadata(&path).ok()?.len() > MAX_SETTINGS_BYTES {
+            return None;
+        }
+        let text = std::fs::read_to_string(&path).ok()?;
+        (one_window_in(&text) == Some(false)).then_some(setting.label)
     }
 
     /// Which known slicer this is, by identity: its id without the install part, or for a program
@@ -1633,6 +1695,50 @@ mod tests {
         // Flatpak: the flag goes among the application's arguments, before the file markers.
         let flatpak = slicer("prusa", "PrusaSlicer", &["flatpak", "run", "com.prusa3d.PrusaSlicer", "@@u", "@@"]);
         assert_eq!(args(&flatpak, true), ["run", "com.prusa3d.PrusaSlicer", "--single-instance", "@@", "/t/a.3mf", "@@"]);
+    }
+
+    /// OrcaSlicer and Bambu Studio take a file into the open window only with their own one-window
+    /// setting on (#22558: on Windows, `--single-instance` starts no window and loses the file). The
+    /// setting is read from their settings file, JSON followed by a checksum line: off names the
+    /// setting, on or unreadable says nothing, and a slicer without such a setting never reads one.
+    #[test]
+    fn a_slicers_own_one_window_setting_is_read_from_its_settings_file() {
+        let home = std::env::temp_dir().join(format!("solidcraft-one-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let slicer =
+            |id: &str, name: &str| Slicer { id: id.into(), name: name.into(), command: vec!["/x/prog".into()], icon: None, prusa_major: None };
+        let write = |folder: &str, file: &str, text: &str| {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+            std::fs::write(home.join(folder).join(file), text).unwrap();
+        };
+        let conf = |value: &str| {
+            format!(
+                "{{\n\t\"app\": {{\n\t\t\"auto_arrange\": true,\n\t\t\"single_instance\": {value}\n\t}}\n}}\n# MD5 checksum 0172B80440944635CA5FF37377C9DF90\n"
+            )
+        };
+        let (orca, bambu) = (slicer("orca", "OrcaSlicer"), slicer("bambu", "Bambu Studio"));
+        // No settings file yet (the slicer never ran): nothing to say.
+        assert_eq!(orca.one_window_off_in(&home), None);
+        write("OrcaSlicer", "OrcaSlicer.conf", &conf("false"));
+        write("BambuStudio", "BambuStudio.conf", &conf("false"));
+        assert_eq!(orca.one_window_off_in(&home), Some("Allow only one OrcaSlicer instance"));
+        assert_eq!(bambu.one_window_off_in(&home), Some("Keep only one Bambu Studio instance"));
+        // A program the user picked is known by its name, as for its flag.
+        assert_eq!(slicer("custom", "OrcaSlicer").one_window_off_in(&home), Some("Allow only one OrcaSlicer instance"));
+        write("OrcaSlicer", "OrcaSlicer.conf", &conf("true"));
+        assert_eq!(orca.one_window_off_in(&home), None, "on: the part goes to the open window");
+        for unreadable in [conf("\"false\""), "{\"app\": {}}".into(), "not json".into(), String::new()] {
+            write("OrcaSlicer", "OrcaSlicer.conf", &unreadable);
+            assert_eq!(orca.one_window_off_in(&home), None, "{unreadable:?}");
+        }
+        // Slicers with a flag, or nothing known, have no such setting, whatever files lie there.
+        write("PrusaSlicer", "PrusaSlicer.ini", &conf("false"));
+        assert_eq!(slicer("prusa", "PrusaSlicer").one_window_off_in(&home), None);
+        assert_eq!(slicer("custom", "Mycura").one_window_off_in(&home), None);
+        // Neither is given a flag, with the setting off or on.
+        assert_eq!(orca.args("/t/a.3mf", true), ["/t/a.3mf"]);
+        assert_eq!(bambu.args("/t/a.3mf", true), ["/t/a.3mf"]);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[cfg(unix)]
