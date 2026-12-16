@@ -1918,7 +1918,12 @@ fn a_loft_sheet_to_a_turned_square_is_a_band() {
 /// and a square of half side 6 another 6 above, with the first square at `(x0, 0, z0)`.
 fn square_circle_square(x0: f64, z0: f64) -> Vec<Vec<Curve>> {
     let square = |h: f64, z: f64| {
-        polygon(&[[x0 + h, -h, z], [x0 + h, h, z], [x0 - h, h, z], [x0 - h, -h, z]])
+        polygon(&[
+            [x0 + h, -h, z],
+            [x0 + h, h, z],
+            [x0 - h, h, z],
+            [x0 - h, -h, z],
+        ])
     };
     let circle = (0..4)
         .map(|i| Curve::Arc {
@@ -1944,7 +1949,13 @@ fn a_loft_through_sections_of_other_weights_is_the_same_wherever_it_stands() {
     let at_origin = loft(&square_circle_square(0.0, 0.0), 2, true).unwrap();
     assert!(at_origin.check(CheckLevel::All).unwrap().is_valid());
     let v0 = at_origin.volume(1e-9).unwrap();
-    for (x0, z0) in [(0.0, 60.0), (0.0, -8.0), (0.0, -16.0), (0.0, 1000.0), (50.0, 0.0)] {
+    for (x0, z0) in [
+        (0.0, 60.0),
+        (0.0, -8.0),
+        (0.0, -16.0),
+        (0.0, 1000.0),
+        (50.0, 0.0),
+    ] {
         for degree in [2, 3] {
             let moved = loft(&square_circle_square(x0, z0), degree, true).unwrap();
             assert!(moved.check(CheckLevel::All).unwrap().is_valid());
