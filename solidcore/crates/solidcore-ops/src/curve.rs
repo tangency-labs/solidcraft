@@ -1529,7 +1529,6 @@ mod tests {
         let (_, samples) =
             samples_at_fractions(&ellipse, Some([0.0, std::f64::consts::TAU]), &[0.5]).unwrap();
         let point = samples[0].point;
-        println!("ellipse half-length point: {point:?}");
         // Central symmetry halves the perimeter at the point opposite (8, 2, 3).
         for (got, want) in point.into_iter().zip([-6.0, 2.0, 3.0]) {
             assert!((got - want).abs() < 1e-5, "{point:?}");

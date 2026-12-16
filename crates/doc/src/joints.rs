@@ -5462,7 +5462,6 @@ mod tests {
         // Half a full circle's arc length is pi*r: the midpoint is the
         // diametrically opposite endpoint, at z=0. A polyline's half-length
         // point generally lies on an interior chord instead.
-        println!("circle half-length point: {:?}", m[3]);
         assert!((m[3][0] + start.x).abs() < 1e-9);
         assert!((m[3][1] + start.y).abs() < 1e-9);
         assert!(m[3][2].abs() < 1e-9);
