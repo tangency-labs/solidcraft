@@ -446,7 +446,7 @@ pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
         ghost_bounds.add(*p);
     }
     let ghost_bounds = (!ghost_bounds.is_empty())
-        .then(|| [[ghost_bounds.min.x, ghost_bounds.min.y, ghost_bounds.min.z], [ghost_bounds.max.x, ghost_bounds.max.y, ghost_bounds.max.z]]);
+        .then_some([[ghost_bounds.min.x, ghost_bounds.min.y, ghost_bounds.min.z], [ghost_bounds.max.x, ghost_bounds.max.y, ghost_bounds.max.z]]);
     json!({"bodies":app.forms_prototype.context.entries.len(),"ghosts":app.forms_prototype.context.ghosts.len(),"ghost_bounds":ghost_bounds,"busy":busy(app),"ready":complete(app),"error":app.forms_prototype.context.error})
 }
 
