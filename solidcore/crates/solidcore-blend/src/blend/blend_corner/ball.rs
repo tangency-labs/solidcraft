@@ -554,9 +554,14 @@ fn spherical_offsets_meet(
     if !proved {
         return Ok(false);
     }
+    let bounds = ball_root_box(root, half);
     Ok(rest
         .iter()
-        .all(|offset| sphere_offset_contains_root(offset, vertex, root, half, tol)))
+        .all(|offset| sphere_offset_contains_root(offset, vertex, bounds, tol)))
+}
+
+fn ball_root_box(root: [f64; 3], half: f64) -> [Ivl; 3] {
+    root.map(|value| Ivl::from(value) + Ivl::new(-half, half))
 }
 
 /// Bound the gap using the local position of the sphere centre, so translating the part
@@ -564,11 +569,10 @@ fn spherical_offsets_meet(
 fn sphere_offset_contains_root(
     sphere: &BlendQuadric,
     origin: Point3,
-    root: [f64; 3],
-    half: f64,
+    bounds: [Ivl; 3],
     tol: f64,
 ) -> bool {
-    let [x, y, z] = root.map(|value| Ivl::from(value) + Ivl::new(-half, half));
+    let [x, y, z] = bounds;
     let dx = Ivl::from(origin.x) - Ivl::from(sphere.point.x) + x;
     let dy = Ivl::from(origin.y) - Ivl::from(sphere.point.y) + y;
     let dz = Ivl::from(origin.z) - Ivl::from(sphere.point.z) + z;
@@ -909,6 +913,7 @@ fn ball_centre(
     }
     let [f0, f1, f2] = f;
     let mut x = [0.0; 3];
+    let mut certified = None;
     if planes >= 2 {
         // the two offset planes' line, n_0 . x = -c_0 / 2 and n_1 . x = -c_1 / 2 (2 b = n)
         let n0 = Vec3::new(2.0 * f0.b[0], 2.0 * f0.b[1], 2.0 * f0.b[2]);
@@ -1007,6 +1012,7 @@ fn ball_centre(
             ));
         }
         x = root;
+        certified = (n > 3).then(|| ball_root_box(root, half));
     }
     let centre = Point3::new(ball.x + x[0], ball.y + x[1], ball.z + x[2]);
     if centre.distance(ball) > tol {
@@ -1015,7 +1021,16 @@ fn ball_centre(
     // Four or more supports: the other offsets also pass through this centre.
     for o in offsets.iter().skip(3) {
         if o.kind == QuadricKind::Sphere {
-            if o.distance(centre) > tol {
+            let Some([x, y, z]) = certified else {
+                return Err(unbuildable(OP_CENTRE, CornerStep::BallCentreNotProved));
+            };
+            // The coordinates written to the result are also subject to the gap bound.
+            let bounds = [
+                x.hull(Ivl::from(centre.x) - Ivl::from(ball.x)),
+                y.hull(Ivl::from(centre.y) - Ivl::from(ball.y)),
+                z.hull(Ivl::from(centre.z) - Ivl::from(ball.z)),
+            ];
+            if !sphere_offset_contains_root(o, ball, bounds, tol) {
                 return Err(unbuildable(OP_CENTRE, CornerStep::BallContactOffOffset));
             }
             continue;
@@ -1880,15 +1895,13 @@ mod tests {
             assert!(sphere_offset_contains_root(
                 &sphere,
                 origin,
-                [0.25, 0.25, 0.0],
-                1e-10,
+                ball_root_box([0.25, 0.25, 0.0], 1e-10),
                 1e-8,
             ));
             assert!(!sphere_offset_contains_root(
                 &sphere,
                 origin,
-                [0.25, 0.25, f64::NAN],
-                1e-10,
+                ball_root_box([0.25, 0.25, f64::NAN], 1e-10),
                 1e-8,
             ));
         }
