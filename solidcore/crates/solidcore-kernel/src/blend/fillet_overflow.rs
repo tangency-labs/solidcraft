@@ -301,6 +301,77 @@ impl ContinuedWall {
         }
     }
 
+    /// The unit normal facing away from the material at the point of the continued wall
+    /// nearest `point`; `None` on a cone's axis, where it has none.
+    #[must_use]
+    pub fn outward_normal(&self, point: Point3) -> Option<Vec3> {
+        match *self {
+            Self::Plane { outward, .. } => Some(outward),
+            Self::Cone {
+                origin,
+                axis,
+                tan_angle,
+                material_inside,
+                ..
+            } => {
+                let v = point - origin;
+                let radial = (v - axis * v.dot(axis)).unitize().ok()?;
+                let n = (radial - axis * tan_angle).unitize().ok()?;
+                Some(if material_inside { n } else { -n })
+            }
+        }
+    }
+
+    /// Whether `other` is this wall: the same plane with the same outward side, or the same
+    /// cylinder or cone (axes along one line, the same radius where `other`'s origin lies on
+    /// it, the same opening per length along the axis, material on the same side), to `tol` in
+    /// length and `tol` relative in direction and slope.
+    #[must_use]
+    pub fn same_as(&self, other: &Self, tol: f64) -> bool {
+        match (*self, *other) {
+            (
+                Self::Plane { origin, outward },
+                Self::Plane {
+                    origin: o2,
+                    outward: n2,
+                },
+            ) => {
+                outward.dot(n2) > 0.0
+                    && outward.cross(n2).length() <= tol
+                    && (o2 - origin).dot(outward).abs() <= tol
+            }
+            (
+                Self::Cone {
+                    origin,
+                    axis,
+                    radius,
+                    tan_angle,
+                    material_inside,
+                },
+                Self::Cone {
+                    origin: o2,
+                    axis: a2,
+                    radius: r2,
+                    tan_angle: t2,
+                    material_inside: m2,
+                },
+            ) => {
+                if material_inside != m2 || axis.cross(a2).length() > tol {
+                    return false;
+                }
+                // `other`'s slope read along this wall's axis
+                let t2_here = if axis.dot(a2) < 0.0 { -t2 } else { t2 };
+                let v = o2 - origin;
+                let s = v.dot(axis);
+                let off_axis = (v - axis * s).length();
+                off_axis <= tol
+                    && (tan_angle - t2_here).abs() <= tol
+                    && (radius + tan_angle * s - r2).abs() <= tol
+            }
+            _ => false,
+        }
+    }
+
     /// Unsigned distance of `point` from the infinite continued wall surface.
     #[must_use]
     pub fn distance(&self, point: Point3) -> f64 {
