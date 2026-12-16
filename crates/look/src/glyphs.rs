@@ -84,11 +84,17 @@ pub fn badge(p: &egui::Painter, r: Rect, name: &str, c: Color32) {
             p.circle_filled(head, 3.2, c);
             p.line_segment([head, pos2(r.left() + 1.5, r.bottom() - 1.0)], Stroke::new(1.6, c));
         }
-        // Free: an arrow with a dashed tail, for a placement that can still move. Drawn on a
-        // 24-unit grid scaled into `r`; each piece is convex and clockwise like the other glyphs.
+        // Free: an arrow with a dashed tail, for a placement that can still move. Drawn pointing
+        // right on a 24-unit grid, then turned to point up and right along the square's diagonal,
+        // where it has the most room. It is moved 1.75 units towards its head, so the wide tail
+        // and the pointed head stand equally far from the centre, and scaled by 1.2 to fill `r`.
+        // Each piece is convex and clockwise like the other glyphs; the turn keeps that.
         "free" => {
-            let u = r.width().min(r.height()) / 24.0;
-            let at = |x: f32, y: f32| pos2(r.left() + x * u, r.top() + y * u);
+            let u = r.width().min(r.height()) / 24.0 * 1.2 * std::f32::consts::FRAC_1_SQRT_2;
+            let at = |x: f32, y: f32| {
+                let (along, across) = (x - 12.0 + 1.75, y - 12.0);
+                r.center() + vec2(along + across, across - along) * u
+            };
             let fill = |pts: &[(f32, f32)]| {
                 p.add(egui::Shape::convex_polygon(pts.iter().map(|&(x, y)| at(x, y)).collect(), c, Stroke::NONE));
             };
