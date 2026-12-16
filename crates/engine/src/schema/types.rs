@@ -1509,7 +1509,7 @@ impl JsonSchema for ProfilesParam {
                         },
                         {
                             "type": "object", "properties": {"offset_boundaries": associations}, "required": ["offset_boundaries"],
-                            "not": {"properties": {"type": {"enum": ["whole_boundaries"]}}, "required": ["type"]}
+                            "not": {"properties": {"type": {"enum": ["whole_boundaries", "drawn_material"]}}, "required": ["type"]}
                         },
                         {
                             "type": "object", "properties": {"type": {"enum": ["offset_boundaries"]}, "associations": associations},

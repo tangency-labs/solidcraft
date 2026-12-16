@@ -684,6 +684,10 @@ fn selection_indices_in(
                 if matches!(pick, ProfileSel::Mixed { .. }) {
                     return Err(DocError::Invalid("a mixed profile selection cannot hold another".into()));
                 }
+                // Each pick names one profile; the default pick is a rule for the whole sketch.
+                if matches!(pick, ProfileSel::DrawnMaterial) {
+                    return Err(DocError::Invalid("a mixed profile selection cannot hold the default pick (`drawn_material`)".into()));
+                }
                 for index in selection_indices_in(ss, pick, notes.as_deref_mut(), gone)? {
                     // Picks a change of the regions brought into one region name it once.
                     if !indices.contains(&index) {

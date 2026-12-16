@@ -11567,7 +11567,8 @@ fn default_extrude_profiles_leave_the_gap_overlapping_loops_enclose() {
 }
 
 /// The profiles an extrude saves when `profiles` is left out: the feature named `name`'s.
-fn saved_profiles(s: &Session, name: &str) -> ProfileSel {
+fn saved_profiles(s: &Session, name: &str) -> solidcraft_doc::ProfileSel {
+    use solidcraft_doc::FeatureKind;
     match &s.doc.features.iter().find(|f| f.name == name).unwrap().kind {
         FeatureKind::Extrude { profiles, .. } => profiles.clone(),
         other => panic!("{name} is not an extrude: {other:?}"),
@@ -11597,7 +11598,7 @@ fn timeline_errors(s: &Session) -> Vec<String> {
 fn default_extrude_profiles_follow_a_redrawn_outline() {
     let mut s = Session::default();
     let (sk, square) = holed_slab(&mut s);
-    assert_eq!(saved_profiles(&s, "Slab"), ProfileSel::DrawnMaterial);
+    assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterial);
     run(&mut s, "solid.cylinder", json!({"base": [5, 5, -1], "radius": 1, "height": 10, "operation": "cut", "name": "Pin"}));
     let hole = std::f64::consts::PI * 25.0;
     let pin = std::f64::consts::PI * 5.0;
@@ -11617,13 +11618,13 @@ fn default_extrude_profiles_follow_a_redrawn_outline() {
     // Saved and opened, the rule stays a rule.
     let dir = std::env::temp_dir().join(format!("solidcraft-drawn-material-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("slab.sc");
+    let path = dir.join("slab.json");
     run(&mut s, "file.save", json!({"path": path.to_string_lossy()}));
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains(r#""drawn_material""#), "the saved design names the rule");
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
-    assert_eq!(saved_profiles(&opened, "Slab"), ProfileSel::DrawnMaterial);
+    assert_eq!(saved_profiles(&opened, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterial);
     let actual = volume(&mut opened);
     assert!(rel(actual, expected) < 1e-6, "reopened: {actual} vs {expected}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -11664,11 +11665,11 @@ fn default_extrude_profiles_stay_all_without_holes_and_picks_stay_picks() {
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 40], [0, 40]], "closed": true}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "Plain", "distance": 5, "name": "Plain slab"}));
-    assert_eq!(saved_profiles(&s, "Plain slab"), ProfileSel::All);
+    assert_eq!(saved_profiles(&s, "Plain slab"), solidcraft_doc::ProfileSel::All);
     let mut s = Session::default();
     holed_slab(&mut s);
     run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 5, "start_offset": 10, "profiles": [{"point": [2, 2]}], "name": "Picked"}));
-    assert!(matches!(saved_profiles(&s, "Picked"), ProfileSel::Curves { .. }), "{:?}", saved_profiles(&s, "Picked"));
+    assert!(matches!(saved_profiles(&s, "Picked"), solidcraft_doc::ProfileSel::Curves { .. }), "{:?}", saved_profiles(&s, "Picked"));
 }
 
 /// A sketch on a face with a hole in it, nothing drawn: the default takes the face, saved as the
@@ -11688,7 +11689,7 @@ fn default_extrude_profiles_on_a_holed_face_keep_the_face_pick() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "Top", "distance": 5, "operation": "join", "name": "Riser"}));
     let saved = saved_profiles(&s, "Riser");
-    assert!(!matches!(saved, ProfileSel::DrawnMaterial | ProfileSel::Curves { .. }), "{saved:?}");
+    assert!(matches!(saved, solidcraft_doc::ProfileSel::LinkedFaces { .. }), "{saved:?}");
     let expected = (1600.0 - std::f64::consts::PI * 25.0) * 15.0;
     let actual = volume(&mut s);
     assert!(rel(actual, expected) < 1e-6, "{actual} vs {expected}");

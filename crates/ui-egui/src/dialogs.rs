@@ -10052,10 +10052,12 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
                 if original == ProfileSel::All && selected == (0..ss.profiles.len()).collect::<Vec<_>>() && sels(d, 0).len() == selected.len() {
                     params["profiles"] = json!("all");
                 }
-                let mut material = profile_indices(&ss, &original);
-                material.sort_unstable();
-                if original == ProfileSel::DrawnMaterial && selected == material && sels(d, 0).len() == selected.len() {
-                    params["profiles"] = json!({"type": "drawn_material"});
+                if original == ProfileSel::DrawnMaterial && sels(d, 0).len() == selected.len() {
+                    let mut material = profile_indices(&ss, &original);
+                    material.sort_unstable();
+                    if selected == material {
+                        params["profiles"] = json!({"type": "drawn_material"});
+                    }
                 }
             }
             // A Loft section that was every profile of its sketch stays "all" while the picks are
@@ -10076,7 +10078,7 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
                     let same = out.get("profiles").and_then(Value::as_array).is_some_and(|list| list.len() == taken.len())
                         && sent.iter().copied().eq(taken.iter().map(|i| *i as u64));
                     if out.get("sketch").and_then(Value::as_u64) == Some(sec.sketch.0) && same {
-                        out["profiles"] = serde_json::to_value(&sec.profiles).unwrap_or_else(|_| json!("all"));
+                        out["profiles"] = if sec.profiles == ProfileSel::All { json!("all") } else { json!({"type": "drawn_material"}) };
                     }
                 }
             }
