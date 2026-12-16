@@ -59,31 +59,31 @@ mod tolerance;
 mod vec;
 
 pub use curve::curve_points;
-pub use iso::isoparms;
 pub use iso::MAX_ISOPARMS;
-pub use mesh::faceted;
-pub use mesh::subdivide_flat_edges;
+pub use iso::isoparms;
 pub use mesh::Mesh;
 pub use mesh::MeshBufferLimits;
-pub use mesher::guided::mesh_with_guides;
+pub use mesh::faceted;
+pub use mesh::subdivide_flat_edges;
+pub use mesher::MAX_ANGLE_BOUNDARY;
 pub use mesher::guided::DisplayGuide;
 pub use mesher::guided::DisplayGuidePoint;
 pub use mesher::guided::GuidedMesh;
+pub use mesher::guided::mesh_with_guides;
 pub use mesher::plan;
-pub use mesher::MAX_ANGLE_BOUNDARY;
 pub use par::guarded;
 pub use plan::FacePlan;
 pub use plan::TessPlan;
 pub use pole::AveragedPole;
 pub use pole::PoleNode;
 pub use pole::PoleRule;
-pub use spec::mesh;
-pub use spec::mesh_with_planar;
+pub use spec::MAX_MESH_MIN_ANGLE;
+pub use spec::MESH_MIN_ANGLE;
 pub use spec::MeshSpec;
 pub use spec::PlanarFaces;
 pub use spec::WeldedMesh;
-pub use spec::MAX_MESH_MIN_ANGLE;
-pub use spec::MESH_MIN_ANGLE;
+pub use spec::mesh;
+pub use spec::mesh_with_planar;
 pub use spec::{CurvedFaces, FaceModes};
 pub use stats::Cap;
 pub use stats::CappedEdge;
@@ -94,15 +94,15 @@ pub use stats::RefusedEdge;
 pub use stats::RefusedFace;
 pub use stats::ShapeLimit;
 pub use stats::Unshaped;
-pub use tolerance::MeshTolerance;
 pub use tolerance::DISPLAY_ANGLE;
+pub use tolerance::MeshTolerance;
 
-pub use solidcore::eval::plan::nurbs_derivs;
 /// The plan evaluator's curve and surface forms a [`TessPlan`] holds (its `surfaces`), so a
 /// client that builds or reads a plan names them through this crate, not the kernel's.
 pub use solidcore::eval::plan::EvalCurve;
 pub use solidcore::eval::plan::EvalSurface;
 pub use solidcore::eval::plan::SurfaceJet;
+pub use solidcore::eval::plan::nurbs_derivs;
 /// The vector conversions between the record and the evaluator that plan surfaces are built with.
 pub use solidcore_convert::record_vec3;
 pub use solidcore_convert::vec3;
