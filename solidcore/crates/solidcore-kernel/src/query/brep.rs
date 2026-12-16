@@ -906,29 +906,9 @@ impl Default for BrepIdentity<'_> {
     }
 }
 
-/// The ray directions of [`BrepQuery::point_3d_classify`], in firing order: each forward,
-/// then backward when the forward ray fails.
-///
-/// Not upstream: an oblique direction first, then upstream's three axes. Models are drawn on
-/// the axes, so a point's ray along an axis often runs along a plane face or tangent to a
-/// cylinder whose axis is another (a hole's rim vertex at y = 20 and a boss of radius 30
-/// about y = 50, read along x): such a ray is solved as a graze and failed, and the point
-/// took 18 to 43 ms where a ray that crosses every face cleanly takes under 0.2 ms. The
-/// oblique direction is (1, 4/7, 0.46692...) made unit, lying along no axis, no face diagonal
-/// and no body diagonal; a ray along it that fails still falls back to the axes as before.
-const CLASSIFY_RAYS: [(Vec3, Vec3); 4] = [
-    (
-        Vec3::new(
-            0.804_636_464_764_154_7,
-            0.459_792_265_579_516_97,
-            0.375_700_987_601_973_24,
-        ),
-        Vec3::new(
-            -0.804_636_464_764_154_7,
-            -0.459_792_265_579_516_97,
-            -0.375_700_987_601_973_24,
-        ),
-    ),
+/// The ray directions of [`BrepQuery::point_3d_classify`], in firing order: each axis
+/// forward, then backward when the forward ray fails.
+const CLASSIFY_RAYS: [(Vec3, Vec3); 3] = [
     (Vec3::new(1.0, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0)),
     (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, -1.0, 0.0)),
     (Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, -1.0)),
