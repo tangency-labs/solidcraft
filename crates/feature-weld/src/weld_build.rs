@@ -54,7 +54,10 @@ fn fillet_corner(saved: &str) -> OutsideCorner {
 }
 use crate::weld_fillet_apart::fillet_weld_between;
 use crate::weld_flare::{FlareRefusal, rod_on_plate, rounds_side_by_side};
-use crate::weld_float::{FloatSection, edge_section, float_layer, float_tacks, float_weld, groove_sections, path_length};
+use crate::weld_float::{
+    FloatPath, FloatSection, edge_section, exact_path, float_layer, float_region, float_tacks, float_weld_ended, groove_sections, path_course,
+    path_length, station, sub_path, up_at,
+};
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
 use crate::weld_groove::{Backing, GroovePick, GrooveRefusal, MARK_HEIGHT, NoGroove, WeldNote, groove_weld_on_backing, groove_weld_to_part_end};
 use crate::weld_groove_bent::{BentPick, BentRefusal, bent_groove_weld};
@@ -179,6 +182,12 @@ pub enum WeldNotice {
         at: [f64; 3],
         corners: &'static str,
         swaps: bool,
+    },
+    /// The path of a floating weld that turns (arcs, corners), as points along it with how far
+    /// along each is (mm): the Weld panel's From/To arrows slide on it, so it has no text of its
+    /// own. A straight path tells its [`WeldNotice::PathRun`] instead.
+    PathCourse {
+        points: Vec<(f64, [f64; 3])>,
     },
     /// The lengths of an intermittent row in space, with the run they are laid along from the end
     /// they are measured from (6d): the Weld panel shows, picks and drags them, so it has no
@@ -559,9 +568,9 @@ pub fn build_record(record: &mut WeldRecord, parts: &[(&str, &Body)]) -> Result<
     Ok(built)
 }
 
-/// Builds the floating weld `s` describes (T79) along its sketch path, with no part (`path`
-/// chained, `up` the sketch's normal: `solidcraft_doc::weld_path` reads them from the model):
-/// - a fillet ([`float_weld`]): its legs from its size, its first leg in the sketch's plane on
+/// Builds the floating weld `s` describes (T79) along its sketch path, with no part (`path`: what it
+/// follows, which `solidcraft_doc::weld_path` reads from the model):
+/// - a fillet ([`float_weld_ended`]): its legs from its size, its first leg in the sketch's plane on
 ///   the path's left (Q181), on its right for the other side, its second at its `angle` (90° by
 ///   default, Q183) above the sketch, below it with `flip_up`;
 /// - a groove (a butt weld, [`groove_sections`]) in plates `t` thick (`s` deep, partial) whose
@@ -570,8 +579,12 @@ pub fn build_record(record: &mut WeldRecord, parts: &[(&str, &Body)]) -> Result<
 ///   melted [`EDGE_MELT`] into them, its convex face [`proposed_height`] high unless `h` is given;
 /// - a tack weld ([`float_tacks`]): domes laid out as on parts (its length `l`, pitch `e` or
 ///   count `n`), standing on the sketch;
-/// - a surfacing weld ([`float_layer`]): a layer `t` thick for each of its `n` layers on the
-///   closed profile its curves make.
+/// - a surfacing weld ([`float_layer`], [`float_region`]): a layer `t` thick for each of its `n`
+///   layers on the closed profile its curves make, and on each contour picked whole.
+///
+/// Each of its paths (its curves chained, the outline of each contour) is welded on its own. A
+/// fillet, a groove and an edge weld take From/To and intermittent lengths along each, from its
+/// start, a fillet and an edge weld their end shapes, as on parts.
 ///
 /// Spot and seam welds join sheets and plug and stud welds stand on a part: a sketch only guides
 /// them on their parts (Alexander, 14 Dec 2026), so they do not float.
@@ -580,18 +593,13 @@ pub fn build_record(record: &mut WeldRecord, parts: &[(&str, &Body)]) -> Result<
 /// [`WeldBuildRefusal::Picks`] for a spot, seam, plug or stud weld, [`WeldBuildRefusal::NoSize`]
 /// for a size the type needs, [`WeldBuildRefusal::NotBuiltYet`] for tacks at points,
 /// [`WeldBuildRefusal::Float`] and [`WeldBuildRefusal::Tack`] for what the builder refuses.
-pub fn build_floating(s: &WeldSettings, path: Vec<PathSeg>, up: [f64; 3]) -> Result<BuiltWeld> {
+pub fn build_floating(s: &WeldSettings, path: FloatPath) -> Result<BuiltWeld> {
     let _span = solidcraft_profile::span("weld", "build_floating");
+    let FloatPath { paths, regions, up } = path;
     let flip_side = s.side == "other";
     let lift = if s.flip_up { -1.0 } else { 1.0 };
     let standing = up.map(|v| v * lift);
     let mut notices = Vec::new();
-    if s.extent.is_some() {
-        notices.push(WeldNotice::ExtentNotShown);
-    }
-    if s.spans.is_some() {
-        notices.push(WeldNotice::SpansNotShown);
-    }
     let mut options = FillOptions { face: contour(s), second_face: None, depth: None };
     let sections = match s.weld_type.as_str() {
         "fillet" => {
@@ -605,9 +613,9 @@ pub fn build_floating(s: &WeldSettings, path: Vec<PathSeg>, up: [f64; 3]) -> Res
         }
         "butt" => {
             // full penetration: the plates' thickness t; partial: the depth s it reaches
-            let depth = if s.penetration == "partial" { s.size.get("s") } else { s.size.get("t") };
-            let depth = *depth.ok_or(WeldBuildRefusal::NoSize("t (or s, partial): a floating groove has no plates to read its depth from"))?;
-            groove_sections(&s.groove, depth, s.root_gap, s.angle, flip_side, s.flip_up)?
+            let depth =
+                s.float_depth().ok_or(WeldBuildRefusal::NoSize("t (or s, partial): a floating groove has no plates to read its depth from"))?;
+            groove_sections(&s.groove, depth, &s.groove_asked(), flip_side, s.flip_up)?
         }
         "edge" => {
             let w = *s.size.get("w").ok_or(WeldBuildRefusal::NoSize("w: a floating edge weld has no plates to take its width from"))?;
@@ -627,33 +635,122 @@ pub fn build_floating(s: &WeldSettings, path: Vec<PathSeg>, up: [f64; 3]) -> Res
                 "points" => return Err(WeldBuildRefusal::NotBuiltYet("floating tacks at points: lay them by pitch or count")),
                 _ => TackPlacement::Pitch { length, pitch: size(s, "e")? },
             };
-            let (spans, told) = tack_spans(path_length(&path)?, &placement)?;
-            notices.extend(told.into_iter().map(WeldNotice::Tack));
-            let bodies = float_tacks(&path, standing, &spans, crate::weld_tack::RADIUS)?;
+            // the tacks numbered in the order laid, over every path; the ones left out are not built
+            let skipped = left_out(s);
+            let (mut bodies, mut places) = (Vec::new(), Vec::new());
+            for path in &paths {
+                let path = exact_path(path)?;
+                let (spans, told) = tack_spans(path_length(&path)?, &placement)?;
+                notices.extend(told.into_iter().map(WeldNotice::Tack));
+                let mut kept = Vec::new();
+                for &span in &spans {
+                    places.push(span_ends(&path, span)?);
+                    if !skipped.contains(&u32::try_from(places.len()).unwrap_or(u32::MAX)) {
+                        kept.push(span);
+                    }
+                }
+                bodies.extend(float_tacks(&path, standing, &kept, crate::weld_tack::RADIUS)?);
+            }
+            if bodies.is_empty() && !places.is_empty() {
+                return Err(WeldBuildRefusal::Picks("every tack is left out: untick one in Instances to skip"));
+            }
+            notices.extend(instances_told(&places, &skipped));
             return Ok(BuiltWeld { bodies, notices });
         }
         "surfacing" => {
-            let layers = s.size.get("n").copied().unwrap_or(1.0);
             // shortcut: one flat slab of every layer, rows not split; split them as on parts when
             // a floating layer needs its rows
-            let body = float_layer(&path, standing, size(s, "t")? * layers)?;
-            return Ok(BuiltWeld { bodies: vec![body], notices });
+            let thickness = size(s, "t")? * s.size.get("n").copied().unwrap_or(1.0);
+            // the contours' outlines are the last of the paths: what is before them is the curves
+            let chained = paths.len().saturating_sub(regions.len());
+            let mut bodies = Vec::new();
+            for path in paths.iter().take(chained) {
+                bodies.push(float_layer(path, standing, thickness)?);
+            }
+            for (plane, region) in &regions {
+                bodies.push(float_region(plane, region, thickness, s.flip_up)?);
+            }
+            return Ok(BuiltWeld { bodies, notices });
         }
         "spot" | "seam" => {
             return Err(WeldBuildRefusal::Picks("a spot or seam weld joins sheets: pick them (sketch points or curves guide it on them)"));
         }
         _ => return Err(WeldBuildRefusal::Picks("a plug or stud weld stands on a part: pick it")),
     };
+    // (a groove weld's ends are square, as on parts)
+    let shapes = if s.weld_type == "butt" { [End::Square; 2] } else { end_shapes(s) };
     let mut bodies = Vec::new();
-    for (k, section) in sections.iter().enumerate() {
-        let built = float_weld(&path, up, section, &options)?;
-        bodies.extend(built.welds);
-        // a groove prepared from both faces turns the same corners twice: told once
-        if k == 0 {
-            notices.extend(built.notes.into_iter().map(WeldNotice::Float));
+    for (k, path) in paths.iter().enumerate() {
+        let lengths = float_lengths(s, path, up, k == 0, shapes, &mut notices)?;
+        for (j, (part, up, ends)) in lengths.iter().enumerate() {
+            for (i, section) in sections.iter().enumerate() {
+                let built = float_weld_ended(part, *up, section, &options, *ends)?;
+                bodies.extend(built.welds);
+                // a groove prepared from both faces, and each length, turn the same corners: told once
+                if i == 0 && j == 0 {
+                    notices.extend(built.notes.into_iter().map(WeldNotice::Float));
+                }
+            }
         }
     }
     Ok(BuiltWeld { bodies, notices })
+}
+
+/// The lengths of `path` a floating weld is built along (T79), each with the section's up where it
+/// starts (`up` at the path's start) and its end shapes: the whole of it, or its From/To and
+/// intermittent lengths ([`row_of`]) from the path's start, as a weld's on parts are. `tell`: for the
+/// weld's first path, what the Weld panel shows of them.
+// shortcut: a weld round several contours lays the same row along each, and the panel shows and
+// edits the first one's; number them on when someone edits a later one's lengths
+fn float_lengths(
+    s: &WeldSettings,
+    path: &[PathSeg],
+    up: [f64; 3],
+    tell: bool,
+    shapes: [End; 2],
+    notices: &mut Vec<WeldNotice>,
+) -> Result<Vec<(Vec<PathSeg>, [f64; 3], [End; 2])>> {
+    let exact = exact_path(path)?;
+    let length = path_length(&exact)?;
+    if tell {
+        notices.push(WeldNotice::PathLength { length });
+    }
+    let Some(row) = row_of(s, 0.0, false) else { return Ok(vec![(path.to_vec(), up, shapes)]) };
+    let mut told = Vec::new();
+    let laid = crate::weld_fillet::row_spans(&row, length, 1, &mut told)?;
+    let mm = |span: [f64; 2]| span.map(|f| f * length);
+    if tell {
+        let run = span_ends(&exact, [0.0, length])?;
+        // what the panel's From/To arrows stand on
+        if s.extent.is_some() {
+            notices.push(match exact[..] {
+                [PathSeg::Line { .. }] => WeldNotice::PathRun { ends: run },
+                _ => WeldNotice::PathCourse { points: path_course(&exact)? },
+            });
+        }
+        if s.spans.is_some() {
+            let placed = |l: &crate::weld_fillet::Laid| -> Result<crate::weld_fillet::PlacedSection> {
+                let along = mm(l.span);
+                Ok(crate::weld_fillet::PlacedSection { number: l.number, ends: span_ends(&exact, along)?, skip: l.skip, other_side: false, along })
+            };
+            notices.push(sections_told(run, laid.iter().map(placed).collect::<Result<_>>()?, false));
+            notices.extend(told.into_iter().map(WeldNotice::Fillet));
+        } else if !told.is_empty() {
+            notices.push(WeldNotice::ExtentPastEnd { length });
+        }
+    }
+    let shaped = |own: [Option<End>; 2]| [0, 1].map(|k| own[k].filter(|_| s.weld_type != "butt").unwrap_or(shapes[k]));
+    let part = |l: &crate::weld_fillet::Laid| -> Result<(Vec<PathSeg>, [f64; 3], [End; 2])> {
+        let along = mm(l.span);
+        Ok((sub_path(&exact, along)?, up_at(&exact, up, along[0], true)?, shaped(l.ends)))
+    };
+    laid.iter().filter(|l| !l.skip).map(part).collect()
+}
+
+/// The points of `path` (lines and arcs) where `span`, in mm along it, starts and ends.
+fn span_ends(path: &[PathSeg], span: [f64; 2]) -> Result<[[f64; 3]; 2]> {
+    let at = |s: f64| station(path, s).map(|(p, _)| [p.x, p.y, p.z]);
+    Ok([at(span[0])?, at(span[1])?])
 }
 
 /// The lengths a weld lays along its path: its intermittent lengths (T345, 6b) within its
@@ -6457,10 +6554,11 @@ fn groove_read(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])])
 }
 
 /// [`groove_shape_for`] for a butt weld's settings: the shape of the groove its picks name, as
-/// the two plates are cut. `None` for another weld type, or picks that name no pair of plates.
+/// the two plates are cut. `None` for another weld type, or picks that name no pair of plates
+/// (a floating weld's, which has none).
 pub fn groove_shape_of(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Option<&'static str> {
     let _span = solidcraft_profile::span("weld", "groove_shape_of");
-    if settings.weld_type != "butt" {
+    if settings.weld_type != "butt" || settings.path.is_some() {
         return None;
     }
     let groove = picked(settings, "groove", parts).ok()?;

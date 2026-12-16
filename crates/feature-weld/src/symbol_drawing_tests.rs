@@ -4,7 +4,40 @@ use solidcraft_geom::paper::{Group, ObjectKind, Scene};
 use solidcraft_math::prelude::*;
 
 fn fillet(size: f64) -> WeldSide {
-    WeldSide { kind: Kind::Fillet, size: Some(Size::Leg(size)), length_mm: Some(50.0), intermittent: None, contour: None }
+    WeldSide {
+        kind: Kind::Fillet,
+        size: Some(Size::Leg(size)),
+        length_mm: Some(50.0),
+        intermittent: None,
+        contour: None,
+        gap_mm: None,
+        angle_deg: None,
+    }
+}
+
+/// A groove's root gap inside its sign, on one side of the line only, and its included angle
+/// outside it on both (ISO 2553:2019 6.2, 6.3): a double V of 50 and 60 degrees, 2 apart. A
+/// gap of nothing is left off, and neither is taken by a fillet.
+#[test]
+fn a_groove_sign_carries_its_root_gap_and_included_angles() {
+    let v = WeldSide { kind: Kind::SingleVButt, size: None, length_mm: None, ..fillet(5.0) };
+    let mut n = Weld { arrow_side: Some(v.clone()), other_side: Some(v), all_round: false, field: false, tail: None };
+    n.mark_groove(Some(2.04), [Some(50.0), Some(60.0)]);
+    for c in [Convention::Iso2553_2019B, Convention::AwsA2_4_2020] {
+        let d = draw(&n, c);
+        assert_eq!(label(&d, TextRole::Gap(Side::Arrow)).text, "2");
+        assert!(!d.text.iter().any(|t| t.role == TextRole::Gap(Side::Other)), "on one side only");
+        let (arrow, other) = (label(&d, TextRole::Angle(Side::Arrow)), label(&d, TextRole::Angle(Side::Other)));
+        assert_eq!((arrow.text.as_str(), other.text.as_str()), ("50°", "60°"));
+        assert!(arrow.baseline.y < label(&d, TextRole::Gap(Side::Arrow)).baseline.y && other.baseline.y > 0.0, "outside the sign");
+    }
+    assert!(n.text().unwrap().contains("root gap=2 mm, included angle=50 degrees"));
+    n.mark_groove(Some(0.0), [None, None]);
+    assert!(n.arrow_side.as_ref().is_some_and(|s| s.gap_mm.is_none() && s.angle_deg.is_none()));
+    let mut f = Weld { arrow_side: Some(fillet(5.0)), other_side: None, all_round: false, field: false, tail: None };
+    f.mark_groove(Some(2.0), [Some(50.0), None]);
+    assert_eq!(f.arrow_side, Some(fillet(5.0)), "a fillet has no groove");
+    assert!(WeldSide { gap_mm: Some(2.0), ..fillet(5.0) }.validate().is_err());
 }
 
 fn note() -> Weld {
@@ -187,7 +220,7 @@ fn verified_iso_deep_throat_needs_nominal_dimension() {
 fn verified_aws_reference_proportions_are_not_iso_proportions() {
     for (kind, width, height) in [(Kind::Fillet, 5.0, 5.0), (Kind::SquareButt, 3.0, 6.0), (Kind::SingleVButt, 10.0, 5.0)] {
         let n = Weld {
-            arrow_side: Some(WeldSide { kind, size: None, length_mm: None, intermittent: None, contour: None }),
+            arrow_side: Some(WeldSide { kind, size: None, length_mm: None, ..fillet(5.0) }),
             other_side: None,
             all_round: false,
             field: false,
@@ -742,7 +775,7 @@ const EVERY_KIND: [Kind; 21] = [
 /// left. A seam's symbol turns into it, its width replaced by d; a fillet is kept.
 #[test]
 fn a_stake_weld_stands_on_its_point_sized_at_the_faying_surface() {
-    let seam = WeldSide { kind: Kind::Seam, size: Some(Size::Nominal(2.4)), length_mm: None, intermittent: None, contour: None };
+    let seam = WeldSide { kind: Kind::Seam, size: Some(Size::Nominal(2.4)), length_mm: None, ..fillet(5.0) };
     let n = Weld { arrow_side: Some(seam), other_side: Some(fillet(5.0)), all_round: false, field: false, tail: None };
     let bare = n.clone().as_stake(None).arrow_side.unwrap();
     assert_eq!((bare.kind, bare.size), (Kind::Stake, None), "no width yet: no size");
@@ -778,7 +811,7 @@ fn a_stake_weld_stands_on_its_point_sized_at_the_faying_surface() {
 #[test]
 fn every_kind_draws_on_either_side_in_every_convention() {
     for kind in EVERY_KIND {
-        let side = WeldSide { kind, size: None, length_mm: None, intermittent: None, contour: None };
+        let side = WeldSide { kind, size: None, length_mm: None, ..fillet(5.0) };
         for (arrow, other) in [(true, false), (false, true), (true, true)] {
             let n = Weld { arrow_side: arrow.then(|| side.clone()), other_side: other.then(|| side.clone()), all_round: false, field: false, tail: None };
             for c in [a(IdentificationLine::Above), a(IdentificationLine::Below), Convention::Iso2553_2019B, Convention::AwsA2_4_2020] {
@@ -802,7 +835,7 @@ fn every_kind_draws_on_either_side_in_every_convention() {
 #[test]
 fn flare_grooves_are_quarter_rounds_curving_away_from_the_root() {
     for (kind, rounds) in [(Kind::FlareVButt, 2), (Kind::FlareBevelButt, 1)] {
-        let side = WeldSide { kind, size: Some(Size::ButtPenetration(4.0)), length_mm: None, intermittent: None, contour: None };
+        let side = WeldSide { kind, size: Some(Size::ButtPenetration(4.0)), length_mm: None, ..fillet(5.0) };
         let n = Weld { arrow_side: Some(side.clone()), other_side: Some(side), all_round: false, field: false, tail: None };
         for c in [Convention::Iso2553_2019B, Convention::AwsA2_4_2020] {
             let d = draw(&n, c);
@@ -852,7 +885,7 @@ fn flare_grooves_are_quarter_rounds_curving_away_from_the_root() {
 #[test]
 fn a_weld_between_the_sheets_straddles_the_reference_line() {
     for kind in [Kind::ResistanceSpot, Kind::ResistanceSeam] {
-        let side = WeldSide { kind, size: Some(Size::Nominal(6.0)), length_mm: None, intermittent: None, contour: None };
+        let side = WeldSide { kind, size: Some(Size::Nominal(6.0)), length_mm: None, ..fillet(5.0) };
         let n = Weld { arrow_side: Some(side), other_side: None, all_round: false, field: false, tail: None };
         let d = draw(&n, Convention::Iso2553_2019B);
         let circle = d
@@ -882,6 +915,8 @@ fn spots_in_series_are_written_n_e() {
             length_mm: None,
             intermittent: Some(Intermittent { count: Some(5), pitch_mm: 25.0 }),
             contour: None,
+            gap_mm: None,
+            angle_deg: None,
         };
         let n = Weld { arrow_side: Some(side), other_side: None, all_round: false, field: false, tail: None };
         let d = draw(&n, a(IdentificationLine::Below));
@@ -902,9 +937,9 @@ fn unequal_legs_and_plain_sizes_are_written_per_convention() {
     assert!(n.text().unwrap().contains("second leg=8 mm"));
     // a size's meaning stays with its kind
     for kind in EVERY_KIND {
-        let nominal = WeldSide { kind, size: Some(Size::Nominal(5.0)), length_mm: None, intermittent: None, contour: None };
+        let nominal = WeldSide { kind, size: Some(Size::Nominal(5.0)), length_mm: None, ..fillet(5.0) };
         assert_eq!(nominal.validate().is_ok(), kind.takes_nominal(), "{kind:?}");
-        let depth = WeldSide { kind, size: Some(Size::ButtPenetration(5.0)), length_mm: None, intermittent: None, contour: None };
+        let depth = WeldSide { kind, size: Some(Size::ButtPenetration(5.0)), length_mm: None, ..fillet(5.0) };
         assert_eq!(depth.validate().is_ok(), kind.is_butt(), "{kind:?}");
     }
 }

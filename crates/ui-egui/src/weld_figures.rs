@@ -70,8 +70,10 @@ pub(crate) fn from_panel(p: &crate::weld_panel::WeldPanelState) -> FigureState {
     FigureState {
         face: p.face,
         blend_toes: p.blend_toes,
-        side: p.side,
-        both_sides: p.both_sides,
+        // on a sketch a groove's side is the plate prepared, and a groove cut from both faces is
+        // welded from both
+        side: if p.floating && p.weld_type == crate::weld_panel::WeldType::Butt { 0 } else { p.side },
+        both_sides: p.both_sides || (p.floating && matches!(p.groove_name(), "x" | "k" | "uu" | "jj")),
         partial: p.partial_penetration,
         root: p.root,
         groove: p.groove,
@@ -137,6 +139,8 @@ enum Wall {
     Double,
     /// Rounded out from both faces above a root face at mid-thickness (double U and double J).
     DoubleRound,
+    /// A round bar or tube as thick as the plates, nearest the middle at mid-thickness (flares).
+    Flare,
 }
 
 impl Wall {
@@ -157,6 +161,10 @@ impl Wall {
                 // the U above from each face, its root face at mid-thickness
                 let u = ((1.0 - (1.0 - 2.0 * d).abs()) / 0.85).min(1.0);
                 GAP + 10.0 * (1.0 - u * u).max(0.0).sqrt() + 3.0 * (1.0 - u)
+            }
+            Wall::Flare => {
+                let across = 1.0 - 2.0 * d;
+                1.0 + 0.5 * GROOVE_THICKNESS * (1.0 - (1.0 - across * across).max(0.0).sqrt())
             }
         }
     }
@@ -440,6 +448,8 @@ impl Drawing<'_> {
             8 => (Wall::Straight, Wall::Double),
             9 => (Wall::DoubleRound, Wall::DoubleRound),
             10 => (Wall::Straight, Wall::DoubleRound),
+            11 => (Wall::Straight, Wall::Flare),
+            12 => (Wall::Flare, Wall::Flare),
             _ => (Wall::Bevel, Wall::Bevel),
         };
         // the two plates, each from its outer end to its prepared edge
@@ -457,7 +467,8 @@ impl Drawing<'_> {
             self.polyline(&outline, OUTLINE, t.icon);
         }
         // X and K joints have their root at mid-thickness: one run from each face fills them
-        let double = [left, right].iter().any(|w| matches!(w, Wall::Double | Wall::DoubleRound));
+        // (a flare groove's two rounds leave a channel on each face in the same way)
+        let double = [left, right].iter().any(|w| matches!(w, Wall::Double | Wall::DoubleRound | Wall::Flare));
         let both = self.state.both_sides;
         let partial = self.state.partial;
         let depth = match (partial, double || both) {
@@ -498,6 +509,34 @@ impl Drawing<'_> {
             self.dimension("s", pos2(beside, GROOVE_TOP), pos2(beside, reached), false);
             self.label("s", pos2(beside, GROOVE_TOP - 9.0), 0.5);
         }
+        // a floating groove's plates are not drawn: their thickness, and its width and gap below
+        if self.shows("t") {
+            let beside = 164.0;
+            self.leader(pos2(156.0, GROOVE_TOP), pos2(beside + 3.0, GROOVE_TOP));
+            self.leader(pos2(156.0, GROOVE_BOTTOM), pos2(beside + 3.0, GROOVE_BOTTOM));
+            self.dimension("t", pos2(beside, GROOVE_TOP), pos2(beside, GROOVE_BOTTOM), false);
+            self.label("t", pos2(beside, GROOVE_TOP - 9.0), 0.5);
+            let across = |name: &str, d: f32, y: f32| {
+                let (from, to) = (GROOVE_CENTRE - left.half(d), GROOVE_CENTRE + right.half(d));
+                self.leader(pos2(from, level(d)), pos2(from, y + 3.0));
+                self.leader(pos2(to, level(d)), pos2(to, y + 3.0));
+                self.dimension("", pos2(from, y), pos2(to, y), false);
+                self.letter(name, pos2(to + 5.0, y));
+            };
+            across("W", 0.0, GROOVE_BOTTOM + 22.0);
+            across("b", if double { 0.5 } else { 1.0 }, GROOVE_BOTTOM + 11.0);
+        }
+    }
+
+    /// A dimension's letter with no box of its own in the list under the sketch, so no click of it
+    /// asks for one. Starts at `at.x`, centred on `at.y`.
+    fn letter(&self, letter: &str, at: Pos2) {
+        let font_id = FontId::monospace(self.tokens.font_body * self.scale.clamp(1.0, 1.2));
+        let mut job = egui::text::LayoutJob::default();
+        job.append(letter, 0.0, TextFormat { font_id, color: self.tokens.text, italics: true, ..Default::default() });
+        let galley = self.painter.layout_job(job);
+        let origin = self.point(at) - vec2(0.0, galley.size().y / 2.0);
+        self.painter.galley(origin, galley, self.tokens.text);
     }
 
     /// One run of a groove weld, from a face of the plates (`far`: the face away from the arrow

@@ -75,6 +75,7 @@ fn words(weld_type: WeldType, face: Face, letter: &str) -> &'static str {
         (WeldType::Surfacing, "o") => "Bead overlap",
         (_, "o") => "Toe overlap",
         (WeldType::Surfacing, "t") => "Layer height",
+        // (a flare groove's rounds are as far across)
         (WeldType::Butt, "t") => "Plate thickness",
         (_, "t") => "Layer thickness",
         (_, "l") => "Tack length",
@@ -87,7 +88,7 @@ fn words(weld_type: WeldType, face: Face, letter: &str) -> &'static str {
 /// What an empty box stands for: the value the weld is built with when nothing is typed.
 fn placeholder<'a>(weld_type: WeldType, letter: &str, leg: &'a str) -> &'a str {
     match (weld_type, letter) {
-        (WeldType::Fillet, "z1" | "z2") => leg,
+        (WeldType::Fillet, "z1" | "z2") | (WeldType::Butt, "t") => leg,
         (WeldType::Fillet | WeldType::Butt, "h") => "1",
         (WeldType::Butt, "s") => "3",
         (WeldType::Butt, "o") => "2",
@@ -190,13 +191,65 @@ fn penetration(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
 }
 
 /// A surfacing layer is one smooth layer, or rows laid side by side.
-fn surfacing_rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
-    render(sink, [Field::toggle("surfacing_rows", "Separate rows", &mut state.surfacing_rows)]);
+/// Chosen under Builds as.
+fn surfacing_rows(state: &mut WeldPanelState) {
     if !state.surfacing_rows {
         // one smooth layer: no row width and no overlap are kept or sent
         state.size.w.clear();
         state.overlap.clear();
     }
+}
+
+/// A floating groove's own sizes beside its thickness: its width, gap, angle, root face and
+/// radius, each box showing what ISO 9692-1:2004 gives the groove while it is empty. The width and
+/// the angle set each other.
+fn groove_sizes(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    use solidcraft_engine::doc::weld_float::angle_for_width;
+    let dims = state.groove_dims();
+    let shown = |v: Option<f64>| v.map(tidy).unwrap_or_default();
+    // the width follows the other sizes; what is typed in its own box stands until they change
+    let from = format!("{} {:?} {:?}", state.groove, state.float_depth(), state.groove_asked());
+    if state.width_from != from {
+        state.groove_width = shown(dims.map(|d| d.width));
+        state.width_from = from;
+    }
+    // (a square groove is as wide as its gap, a flare groove as its rounds and its gap leave it)
+    let angled = dims.is_none_or(|d| d.angle.is_some());
+    let mut typed = false;
+    if angled {
+        render(sink, [Field::tracked_text("groove_width", "Width at the top W, mm", &mut state.groove_width, "", &mut typed)]);
+    }
+    if typed
+        && let (Some(width), Some(depth)) = (crate::ui_kit::parse_number(&state.groove_width), state.float_depth())
+        && let Ok(angle) = angle_for_width(state.groove_name(), depth, &state.groove_asked(), width)
+    {
+        state.float_angle = tidy(angle);
+        state.width_from = format!("{} {:?} {:?}", state.groove, state.float_depth(), state.groove_asked());
+    }
+    let own = |read: fn(&solidcraft_engine::doc::weld_float::GrooveDims) -> Option<f64>| shown(dims.as_ref().and_then(read));
+    let gap = own(|d| Some(d.gap));
+    render(sink, [Field::text("root_gap", "Root gap b, mm", &mut state.root_gap, &gap)]);
+    if angled {
+        // a V's, Y's or X's opens both plates; the rest is each plate's own
+        let label = if matches!(state.groove_name(), "v" | "y" | "x") { "Opening angle α, °" } else { "Bevel angle β, °" };
+        let (angle, face) = (own(|d| d.angle), own(|d| d.root_face));
+        render(
+            sink,
+            [
+                Field::text("float_angle", label, &mut state.float_angle, &angle),
+                Field::text("root_face", "Root face c, mm", &mut state.root_face, &face),
+            ],
+        );
+    }
+    if matches!(state.groove_name(), "u" | "j" | "uu" | "jj") {
+        let radius = own(|d| d.radius);
+        render(sink, [Field::text("root_radius", "Root radius R, mm", &mut state.root_radius, &radius)]);
+    }
+    let hint = match state.groove_name() {
+        "flare_v" | "flare_bevel" => "The weld lies between rounds t across, flush with their tops. They touch unless a gap is typed.",
+        _ => "An empty box takes its value from ISO 9692-1:2004. The symbol carries the gap and the whole opening angle.",
+    };
+    render(sink, [Field::hint("float_groove", hint)]);
 }
 
 /// The section sketch of a weld type.
@@ -219,14 +272,18 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
         match state.weld_type {
             WeldType::Fillet => fillet_mode(sink, state),
             WeldType::Butt => penetration(sink, state),
-            WeldType::Surfacing => surfacing_rows(sink, state),
+            WeldType::Surfacing => surfacing_rows(state),
             WeldType::Edge | WeldType::Plug | WeldType::Spot | WeldType::Seam | WeldType::Stud | WeldType::Tack => {}
         }
         let figure = figure(state.weld_type);
         // one row for each size the weld takes now, in the order the sketch names them
         let letters = state.size_letters();
         let figure_state = crate::weld_figures::from_panel(state);
-        let leg = kept_leg_text(state);
+        // what an empty leg box, or a floating groove's empty thickness box, stands for
+        let leg = match state.weld_type {
+            WeldType::Butt => tidy(solidcraft_engine::doc::weld_float::basic_depth(state.groove_name())),
+            _ => kept_leg_text(state),
+        };
         let before = (state.weld_type == WeldType::Fillet).then(|| equal_size(state).to_owned());
         {
             let (rows, focus) = size_rows(state, &letters, &leg);
@@ -243,27 +300,20 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
         }
         // a floating weld (T79): its angle and which side of the sketch it stands on
         if state.floating && state.weld_type.floats() {
-            let angle = match state.weld_type {
-                WeldType::Fillet => Some(("Angle between the legs, °", "90")),
-                WeldType::Butt => Some(("Groove angle (α or β), °", "ISO 9692-1")),
-                _ => None,
-            };
-            if let Some((label, placeholder)) = angle {
-                render(sink, [Field::text("float_angle", label, &mut state.float_angle, placeholder)]);
-            }
             let hint = match state.weld_type {
-                WeldType::Fillet | WeldType::Butt => {
-                    "A floating weld runs along the sketch curves picked, left of the path; Other side flips it to the right."
+                WeldType::Fillet => {
+                    render(sink, [Field::text("float_angle", "Angle between the legs, °", &mut state.float_angle, "90")]);
+                    return;
+                }
+                WeldType::Butt => {
+                    groove_sizes(sink, state);
+                    return;
                 }
                 WeldType::Edge => "A cap over plate edges whose tops are the sketch: type its width w.",
-                WeldType::Tack => "Domes laid along the sketch curves picked, by pitch or count.",
-                _ => "A layer on the closed profile the sketch curves picked make.",
+                WeldType::Tack => "Domes laid along the sketch, by pitch or count.",
+                _ => "A layer over each contour picked, its holes left out.",
             };
-            render(sink, [Field::toggle("flip_up", "Below the sketch", &mut state.flip_up), Field::hint("float_hint", hint)]);
-            if state.weld_type == WeldType::Butt {
-                let groove = "Prepared as ISO 9692-1:2004 Table 1 (one side) or 2 (both) gives it; flare grooves between rounds t across.";
-                render(sink, [Field::hint("float_groove", groove)]);
-            }
+            render(sink, [Field::hint("float_hint", hint)]);
             return;
         }
         // what the sketch and the labels cannot say (English for now)

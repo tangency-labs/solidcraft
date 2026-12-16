@@ -1,21 +1,20 @@
 //! Floating welds (T79) on the model: their sketch path read from a state, which the weld crate
-//! does not see, and handed to its builder.
-use solidcraft_kernel::PathSeg;
+//! does not see, and handed to its builder; and Tangent Chain on a sketch's 3D curves, which
+//! follows them as that path does.
+use cad_geom::det::DetMath;
+use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::ModelState;
 use crate::weld::WeldSettings;
 use crate::weld_build::{BuiltWeld, WeldBuildRefusal};
+use crate::weld_float::FloatPath;
 use crate::weld_symbol_place::Tie;
 
-/// A floating weld's path on `state`: its sketch curves chained, and the sketch's normal, the
-/// weld's up (Q19). `None` for a weld picked on parts.
-pub fn float_path(s: &WeldSettings, state: &ModelState) -> Option<Result<(Vec<PathSeg>, [f64; 3]), WeldBuildRefusal>> {
-    let path = s.path.as_ref()?;
-    Some(
-        crate::eval::weld_path(state, path.sketch, &path.curves)
-            .map(|(segs, up)| (segs, [up.x, up.y, up.z]))
-            .map_err(|e| WeldBuildRefusal::Path(e.to_string())),
-    )
+/// What a floating weld follows on `state`: its sketch curves chained and its contours' outlines,
+/// with the sketch's normal, the weld's up (Q19). `None` for a weld picked on parts.
+pub fn float_path(s: &WeldSettings, state: &ModelState) -> Option<Result<FloatPath, WeldBuildRefusal>> {
+    Some(crate::eval::weld_path(state, s.path.as_ref()?).map_err(|e| WeldBuildRefusal::Path(e.to_string())))
 }
 
 /// Whether the floating weld `s` has the same path on `was` as on `now`, so beads built on `was`
@@ -32,13 +31,98 @@ pub fn same_float_path(s: &WeldSettings, was: &ModelState, now: &ModelState) -> 
 /// [`WeldBuildRefusal::Picks`] for a weld with no path, [`WeldBuildRefusal::Path`] for a path not
 /// in the model, and the builder's.
 pub fn build_floating(s: &WeldSettings, state: &ModelState) -> Result<BuiltWeld, WeldBuildRefusal> {
-    let (path, up) = float_path(s, state).ok_or(WeldBuildRefusal::Picks("a floating weld needs a path"))??;
-    crate::weld_build::build_floating(s, path, up)
+    let path = float_path(s, state).ok_or(WeldBuildRefusal::Picks("a floating weld needs a path"))??;
+    crate::weld_build::build_floating(s, path)
 }
 
 /// Where a floating weld's symbol is drawn on `state` ([`crate::weld_symbol_place::float_tie`]).
 /// None for a weld picked on parts, or a path that is not there.
 pub fn float_tie(settings: &WeldSettings, state: &ModelState) -> Option<Tie> {
-    let (path, up) = float_path(settings, state)?.ok()?;
-    crate::weld_symbol_place::float_tie(settings, &path, up)
+    crate::weld_symbol_place::float_tie(settings, &float_path(settings, state)?.ok()?)
+}
+
+/// Tangent Chain on a sketch's 3D curves: curve `start` with every 3D curve that carries it on
+/// smoothly, in both directions, as [`solidcraft_sketch::Sketch::tangent_chain`] follows the flat
+/// ones: each ends where the one before does (to 1e-6), turning no more than `tolerance` radians
+/// there, and the chain stops where two curves both carry it on. `start` comes first; a closed or
+/// unknown curve is a chain of its own.
+pub fn wire_tangent_chain(sketch: &solidcraft_sketch::Sketch, start: &str, tolerance: f64) -> Vec<String> {
+    const MEETS: f64 = 1e-6;
+    /// Where a curve ends, and the way out past it.
+    type WireEnd = (Vec3, Vec3);
+    let ends = |wire: &solidcraft_sketch::Wire| -> Option<[WireEnd; 2]> {
+        let piece = crate::eval::wire_piece(wire).ok()?;
+        let segs = solidcraft_kernel::path_segs(&solidcraft_kernel::PointPath { pieces: vec![piece] }).ok()?;
+        let (first, last) = (segs.first()?, segs.last()?);
+        Some([(first.start(), -first.tangents()?.0), (last.end(), last.tangents()?.1)])
+    };
+    let mut chain = vec![start.to_string()];
+    let Some(wire) = sketch.wires.iter().find(|w| w.id == start) else { return chain };
+    let Some(own) = ends(wire).filter(|[a, b]| a.0.dist(b.0) > MEETS) else { return chain };
+    // (a world curve and one that follows its component do not share coordinates)
+    let others: Vec<(&str, [WireEnd; 2])> =
+        sketch.wires.iter().filter(|w| w.id != start && w.space == wire.space).filter_map(|w| Some((w.id.as_str(), ends(w)?))).collect();
+    // two unit ways out that run on into each other add to no more than this
+    let straight = 2.0 * (tolerance / 2.0).det_sin();
+    for mut end in own {
+        loop {
+            let carries_on = |(id, [a, b]): &(&str, [WireEnd; 2])| {
+                let on = |p: &WireEnd| p.0.dist(end.0) <= MEETS && p.1.dist(-end.1) <= straight;
+                let far = if on(a) { b } else { Some(a).filter(|_| on(b))? };
+                (!chain.iter().any(|c| c == id)).then(|| (id.to_string(), *far))
+            };
+            let next: Vec<(String, WireEnd)> = others.iter().filter_map(carries_on).collect();
+            let [(id, far)] = &next[..] else { break };
+            chain.push(id.clone());
+            end = *far;
+        }
+    }
+    chain
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use solidcraft_kernel::PathSeg;
+
+    /// A sketch's 3D curves, drawn end to end: a line, an arc that leaves it tangent in a plane
+    /// across the sketch's, a spline and a control point spline. A weld's path takes them as the arc
+    /// and the splines they are, not their chords; Tangent Chain from the line or the arc takes both
+    /// and stops at the corner after them.
+    #[test]
+    fn a_sketch_s_3d_curves_are_followed_as_drawn_and_chained() {
+        use solidcraft_sketch::WireSpace::World;
+        let v = Vec3::new;
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        let way = v(0.0, 0.6, 0.8);
+        let side = 50.0 * 0.5f64.sqrt();
+        let start = v(40.0, 0.0, 0.0);
+        // a quarter circle of radius 50 from the line's end along x toward `way`
+        let end = start + v(50.0, 0.0, 0.0) + way * 50.0;
+        let through = start + v(side, 0.0, 0.0) + way * (50.0 - side);
+        let line = sketch.add_drawn_wire_in(&[v(0.0, 0.0, 0.0), start], World).unwrap();
+        let arc = sketch.add_drawn_arc_in(&[end, through, start], World).unwrap();
+        let on = [end, end + v(30.0, 0.0, 0.0), end + v(50.0, 20.0, 10.0), end + v(80.0, 20.0, 30.0)];
+        let spline = sketch.add_drawn_wire_in(&on, World).unwrap();
+        let tolerance = solidcraft_geom::TANGENT_CHAIN;
+        let chain = |id: &str| wire_tangent_chain(&sketch, id, tolerance);
+        assert_eq!(chain(&line), [line.clone(), arc.clone()]);
+        assert_eq!(chain(&arc), [arc.clone(), line.clone()]);
+        assert_eq!(chain(&spline), [spline.clone()], "a corner ends it");
+        assert_eq!(chain("none"), ["none"], "an unknown curve alone");
+
+        let segs = |id: &str| {
+            let wire = sketch.wires.iter().find(|w| w.id == id).unwrap();
+            solidcraft_kernel::path_segs(&solidcraft_kernel::PointPath { pieces: vec![crate::eval::wire_piece(wire).unwrap()] }).unwrap()
+        };
+        assert!(matches!(segs(&line)[..], [PathSeg::Line { .. }]));
+        let [piece @ PathSeg::Arc { a, center, .. }] = segs(&arc)[..] else { panic!("the arc itself") };
+        assert!((a.dist(center) - 50.0).abs() < 1e-9 && (piece.length().unwrap() - 25.0 * std::f64::consts::PI).abs() < 1e-9);
+        assert_eq!(segs(&spline).iter().filter(|s| matches!(s, PathSeg::Bezier(_))).count(), 3, "a span between each two points");
+        let controlled = sketch.add_drawn_control_in(&on, 3, World).unwrap();
+        let wire = sketch.wires.iter().find(|w| w.id == controlled).unwrap();
+        let piece = crate::eval::wire_piece(wire).unwrap();
+        assert!(matches!(&piece, solidcraft_kernel::PathPiece::Spans(segs) if matches!(segs[..], [PathSeg::Bezier(_)])), "{piece:?}");
+    }
 }

@@ -158,7 +158,9 @@ mod tests {
                 "reference_plane",
                 "replace",
                 "root",
+                "root_face",
                 "root_gap",
+                "root_radius",
                 "sections",
                 "sharp_mitre",
                 "sheet_picked",
@@ -644,6 +646,54 @@ mod tests {
             assert_eq!(s.doc, before, "{bad}");
         }
     }
+
+    /// A floating weld laid in lengths and round a contour (T79): From/To 20 long and two lengths
+    /// of 10 of a fillet 18 mm² in section along 40 mm; a contour of 20 by 10 picked whole, filled
+    /// 2 thick by a surfacing weld and welded round inside by a fillet of legs 3 (4.5 mm² × 60,
+    /// less 3³/3 where the corners overlap), saved by the curves round it. A double V's symbol is on
+    /// both sides with its gap and angle. A contour that is not there is refused.
+    #[test]
+    fn weld_floating_in_lengths_and_round_a_contour() {
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let line = s.execute("sketch.line", &json!({"points":[[0, 50], [40, 50]]})).unwrap();
+        s.execute("sketch.line", &json!({"points":[[0, 0], [20, 0], [20, 10], [0, 10], [0, 0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let along = json!({"sketch":sketch,"curves":line["curves"]});
+        let contour = json!({"sketch":sketch,"profiles":[0]});
+        let mut volumes = |weld: serde_json::Value| -> Vec<f64> {
+            let id = s.execute("weld.create", &weld).unwrap_or_else(|e| panic!("{weld}: {e}"))["id"].as_u64().unwrap();
+            let number = s.doc.welds.iter().find(|w| w.id == id).unwrap().number;
+            let shown = s.with_weld_beads(s.world_state().unwrap());
+            let beads = shown.bodies.iter().filter(|b| b.name.starts_with(&format!("W{number} ")));
+            beads.map(|b| b.body.volume_at(1e-9).unwrap()).collect()
+        };
+        let near = |got: &[f64], want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() <= 1e-6 * b);
+        let fillet = |more: serde_json::Value| {
+            let mut weld = json!({"weld_type":"fillet","size":{"z":6},"face":"flat","path":along});
+            weld.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            weld
+        };
+        let got = volumes(fillet(json!({"extent":[5, 20]})));
+        assert!(near(&got, &[360.0]), "From/To: {got:?}");
+        let got = volumes(fillet(json!({"spans":{"count":2,"length_mm":10,"pitch_mm":30}})));
+        assert!(near(&got, &[180.0, 180.0]), "two lengths: {got:?}");
+        let got = volumes(fillet(json!({"ends":"tapered"})));
+        assert!(near(&got, &[720.0 - 2.0 * 18.0 * 8f64.sqrt()]), "tapered ends: {got:?}");
+        let got = volumes(json!({"weld_type":"surfacing","size":{"t":2},"path":contour}));
+        assert!(near(&got, &[400.0]), "the contour filled: {got:?}");
+        let got = volumes(json!({"weld_type":"fillet","size":{"z":3},"face":"flat","path":contour}));
+        assert!(near(&got, &[270.0 - 4.0 * 9.0]), "round the contour: {got:?}");
+        assert_eq!(volumes(json!({"weld_type":"butt","groove":"x","size":{"t":20},"root_gap":3,"path":along})).len(), 2);
+        let saved = s.doc.welds.iter().rev().nth(1).and_then(|w| w.settings.path.clone()).unwrap();
+        assert!(saved.curves.is_empty() && matches!(saved.contours.as_slice(), [one] if one.len() == 4), "{saved:?}");
+        let symbol = s.doc.welds.last().unwrap().symbol.clone().unwrap();
+        assert_eq!(symbol.arrow_side, symbol.other_side, "a double V welded from both faces");
+        assert_eq!(symbol.arrow_side.map(|side| (side.gap_mm, side.angle_deg)), Some((Some(3.0), Some(50.0))));
+        for bad in [json!({"sketch":sketch,"profiles":[7]}), json!({"sketch":sketch}), json!({"sketch":sketch,"contours":[[]]})] {
+            assert!(s.execute("weld.create", &json!({"weld_type":"surfacing","size":{"t":2},"path":bad})).is_err(), "{bad}");
+        }
+    }
 }
 use super::types::{LengthExpr, NumberExpr, Point3};
 use schemars::JsonSchema;
@@ -660,7 +710,8 @@ pub struct WeldCreateParams {
     pub replace: Option<u64>,
     /// Symbol convention: iso2553_2019_a (default), iso2553_2019_b or aws_a2_4_2020.
     pub symbol_standard: Option<String>,
-    /// Butt groove: square, v (default), bevel, u, j, y, hy, x, k, uu (double-U) or jj (double-J).
+    /// Butt groove: square, v (default), bevel, u, j, y, hy, x, k, uu (double-U), jj (double-J),
+    /// flare_bevel or flare_v.
     pub groove: Option<String>,
     /// Butt penetration: full (default, no s) or partial (requires s).
     pub penetration: Option<String>,
@@ -724,6 +775,12 @@ pub struct WeldCreateParams {
     /// 9692-1 Table 1's for a groove.
     #[serde(default)]
     pub angle: Option<f64>,
+    /// With path: a groove's root face c, and the radius R at a U's or J's root (mm). Omitted: ISO
+    /// 9692-1's.
+    #[serde(default)]
+    pub root_face: Option<LengthExpr>,
+    #[serde(default)]
+    pub root_radius: Option<LengthExpr>,
     /// With path: the second leg, or the groove, below the sketch's plane. Default: false.
     #[serde(default)]
     pub flip_up: Option<bool>,
@@ -963,12 +1020,20 @@ pub struct WeldCornerAtParams {
 }
 
 /// A floating weld's path: the sketch (its feature id) and its curves' ids, chained end to end
-/// from the first curve's start; the second leg stands on the sketch's normal side.
+/// from the first curve's start, or closed contours of it, welded round (a surfacing weld fills
+/// them, holes left out); the second leg stands on the sketch's normal side.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WeldPathParams {
     pub sketch: u64,
+    #[serde(default)]
     pub curves: Vec<String>,
+    /// Contours by their index in the sketch's closed profiles.
+    #[serde(default)]
+    pub profiles: Option<Vec<usize>>,
+    /// Contours, each by the ids of the curves round it.
+    #[serde(default)]
+    pub contours: Option<Vec<Vec<String>>>,
 }
 
 /// A fixed point, or an edge/face with a body name and exact topology index.

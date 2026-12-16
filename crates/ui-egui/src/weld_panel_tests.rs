@@ -1159,6 +1159,35 @@ fn weld_fillet_all_around_is_offered_and_keeps_its_side_with_no_ends() {
     state.all_around = true;
     let around = shown(&mut state);
     assert!(has(&around, "side") && !has(&around, "ends") && !has(&around, "last_end") && has(&around, "all_around_hint"), "{around:?}");
+    // on a sketch (T79): its side of the path and of the sketch, no all around and no both sides;
+    // lengths and ends as on parts
+    let mut sketched = WeldPanelState { floating: true, sketch_chain: Some(true), ..WeldPanelState::default() };
+    let ids = shown(&mut sketched);
+    assert!(["side", "flip_up", "float_angle", "extent", "spans", "ends"].iter().all(|id| has(&ids, id)), "{ids:?}");
+    assert!(!has(&ids, "all_around") && !has(&ids, "builds_as"), "{ids:?}");
+    // a groove's own boxes: its shape and sizes, a side only where one plate is prepared
+    sketched.pick_type(WeldType::Butt);
+    let ids = shown(&mut sketched);
+    assert!(["builds_as", "groove_width", "root_gap", "float_angle", "root_face", "flip_up"].iter().all(|id| has(&ids, id)), "{ids:?}");
+    assert!(!has(&ids, "side") && !has(&ids, "root_radius"), "{ids:?}");
+    assert_eq!(sketched.groove_width, "10.394", "a V of 50 degrees in plates 10 thick");
+    for (groove, side, radius, width) in [(2, true, false, true), (4, true, true, true), (9, false, true, true), (11, true, false, false)] {
+        sketched.groove = groove;
+        let ids = shown(&mut sketched);
+        let got = (has(&ids, "side"), has(&ids, "root_radius"), has(&ids, "groove_width"));
+        assert_eq!(got, (side, radius, width), "{}: {ids:?}", sketched.groove_name());
+    }
+    // the list shows every groove once
+    let mut listed = super::sections::symbol_form::GROOVE_ORDER;
+    listed.sort_unstable();
+    assert!(listed.iter().copied().eq(0..solidcraft_engine::doc::weld::ALL_GROOVES.len()), "{listed:?}");
+    // its symbol carries the gap and the angle; one between plates carries neither (15 Dec)
+    sketched.groove = 1;
+    sketched.root_gap = "3".into();
+    let marks = |state: &WeldPanelState| super::symbol::record(state).unwrap().arrow_side.map(|side| (side.gap_mm, side.angle_deg));
+    assert_eq!(marks(&sketched), Some((Some(3.0), Some(50.0))));
+    let on_parts = WeldPanelState { weld_type: WeldType::Butt, groove: 1, groove_read: true, root_gap: "3".into(), ..Default::default() };
+    assert_eq!(marks(&on_parts), Some((None, None)));
     // another weld type has no such mark in the panel
     state.pick_type(WeldType::Butt);
     assert!(!has(&shown(&mut state), "all_around"));

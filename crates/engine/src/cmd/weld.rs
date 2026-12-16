@@ -379,12 +379,15 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
         let value = s.doc.eval(&expr, Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
         raw.insert("overlap".into(), serde_json::json!(value));
     }
-    for key in ["root_gap", "pass_height"] {
+    for key in ["root_gap", "root_face", "root_radius", "pass_height"] {
         if raw.contains_key(key) {
             let expr = req_expr(cmd, p, key)?;
             let value = s.doc.eval(&expr, Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
             raw.insert(key.into(), serde_json::json!(value));
         }
+    }
+    if let Some(path) = raw.get_mut("path").and_then(Value::as_object_mut) {
+        contours_by_curves(s, cmd, path)?;
     }
     let mut settings: WeldSettings = serde_json::from_value(Value::Object(raw)).map_err(|e| bad(cmd, e.to_string()))?;
     settings.validate().map_err(|e| bad(cmd, e))?;
@@ -394,6 +397,23 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     // symbol after evaluation, retaining null for unsupported types and groove shapes.
     let symbol = symbol.or_else(|| settings.symbol().ok());
     Ok((settings, symbol))
+}
+
+/// A floating weld's contours given as profile indices (`path.profiles`, as the view picks them)
+/// named by their outer loop's curves (`path.contours`), which find them again after an edit.
+fn contours_by_curves(s: &Session, cmd: &str, path: &mut serde_json::Map<String, Value>) -> Result<()> {
+    let Some(profiles) = path.remove("profiles").filter(|v| !v.is_null()) else { return Ok(()) };
+    let indices: Vec<usize> = serde_json::from_value(profiles).map_err(|e| bad(cmd, format!("path.profiles: {e}")))?;
+    let sketch = path.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "path needs its sketch"))?;
+    let state = s.model.state();
+    let solved = state.sketch(sketch).ok_or_else(|| bad(cmd, format!("there is no sketch {sketch}")))?;
+    let contours = path.entry("contours").or_insert_with(|| serde_json::json!([]));
+    let list = contours.as_array_mut().ok_or_else(|| bad(cmd, "path.contours must be a list of curve id lists"))?;
+    for index in indices {
+        let profile = solved.profiles.get(index).ok_or_else(|| bad(cmd, format!("there is no profile {index} in {}", solved.name)))?;
+        list.push(serde_json::json!(profile.outer_curves));
+    }
+    Ok(())
 }
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "weld.delete";

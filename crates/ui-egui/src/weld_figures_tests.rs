@@ -67,6 +67,10 @@ fn check(panel: &WeldPanelState) -> Vec<(i32, i32)> {
     let figure = figure_of(panel.weld_type);
     let state = from_panel(panel);
     let mut shown: Vec<String> = state.shown.iter().map(|letter| (*letter).to_owned()).collect();
+    // a floating groove's width and gap have their boxes under its own sizes, not in the list
+    if panel.floating && panel.weld_type == WeldType::Butt {
+        shown.extend(["W".to_owned(), "b".to_owned()]);
+    }
     shown.sort();
     let mut drawn_corners = Vec::new();
     for tokens in [Tokens::light(), Tokens::dark()] {
@@ -157,8 +161,14 @@ fn fillet_sketch_shows_its_face_side_and_depth() {
 
 #[test]
 fn every_groove_shape_has_its_own_sketch() {
-    let grooves = solidcraft_engine::doc::weld::GROOVES;
+    let grooves = solidcraft_engine::doc::weld::ALL_GROOVES;
     let drawn: Vec<_> = (0..grooves.len()).map(|groove| check(&WeldPanelState { groove, ..panel(WeldType::Butt) })).collect();
+    // on a sketch (T79) with its thickness dimensioned
+    for groove in 0..grooves.len() {
+        let floating = WeldPanelState { groove, floating: true, ..panel(WeldType::Butt) };
+        assert!(from_panel(&floating).shown.contains("t"), "{}", grooves[groove]);
+        check(&floating);
+    }
     for (first, a) in drawn.iter().enumerate() {
         for (second, b) in drawn.iter().enumerate().skip(first + 1) {
             assert_ne!(a, b, "{} and {} are drawn alike", grooves[first], grooves[second]);

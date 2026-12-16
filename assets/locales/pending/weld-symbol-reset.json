@@ -1,6 +1,6 @@
 {
   "en": {
-    "ui.weld.symbol_reset": "Reset weld symbol position",
+    "ui.weld.symbol_reset": "Reset position",
     "ui.weld.symbol_reset_tip": "Put the symbol on the model back where it starts"
   },
   "ar": {
