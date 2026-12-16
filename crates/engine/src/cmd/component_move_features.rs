@@ -80,11 +80,15 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             }
             f.kind.transform_geometry(&delta);
         }
+        // A Boundary Fill's cells are in its first tool's frame: they move with the tool, below.
+        if let (FeatureKind::BoundaryFill { cells, .. }, FeatureKind::BoundaryFill { cells: kept, .. }) = (&mut f.kind, &old.kind) {
+            cells.clone_from(kept);
+        }
         if let Some(m) = f.profile_frame
-            && let Some(sketch_id) = f.kind.constructor_profile_sketch()
-            && let Some(old_o) = s.doc.feature(sketch_id).map(|g| g.component)
+            && let Some(read) = solidcraft_doc::frame_source(&s.doc, &s.model.state_before(old.id), old.component, &old.kind)
         {
-            let sketch_moved = moving.contains(&sketch_id);
+            let old_o = read.component;
+            let sketch_moved = read.feature.is_some_and(|id| moving.contains(&id));
             let new_o = if sketch_moved { dest } else { old_o };
             let old_lca = s.doc.common_ancestor(old.component, old_o);
             let new_lca = s.doc.common_ancestor(dest, new_o);
@@ -106,10 +110,10 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         if let Some(m) = f.profile_frame
-            && let Some(sketch_id) = f.kind.constructor_profile_sketch()
-            && moving.contains(&sketch_id)
-            && let Some(old_o) = s.doc.feature(sketch_id).map(|g| g.component)
+            && let Some(read) = solidcraft_doc::frame_source(&s.doc, &s.model.state_before(f.id), f.component, &f.kind)
+            && read.feature.is_some_and(|id| moving.contains(&id))
         {
+            let old_o = read.component;
             let old_lca = s.doc.common_ancestor(f.component, old_o);
             let new_lca = s.doc.common_ancestor(f.component, dest);
             let old_owner_in_lca = s.doc.component_transform_in(old_o, old_lca);
@@ -120,6 +124,18 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 .filter(solidcraft_doc::is_placement)
                 .unwrap_or(m);
             f.profile_frame = if dest == f.component && is_identity(&updated) { None } else { Some(updated) };
+        }
+    }
+    // A Boundary Fill's cells, in its first tool's frame, go where that tool's feature goes.
+    for f in &mut doc.features {
+        if let FeatureKind::BoundaryFill { tools, cells, .. } = &mut f.kind
+            && let Some(tool) = tools.first().and_then(|t| s.model.state_before(f.id).body(t).map(|b| b.feature))
+            && let Some(made) = moved.iter().find(|m| m.id == tool)
+        {
+            let delta = mat_mul(&to_dest, &s.doc.component_transform(made.component));
+            for cell in cells {
+                cell.0 = solidcraft_doc::apply_point(&delta, cell.0);
+            }
         }
     }
     // Attached sketches and embossed faces carry the placement of the body they sit on and of
