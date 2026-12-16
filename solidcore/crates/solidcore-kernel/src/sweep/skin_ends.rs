@@ -87,7 +87,7 @@ use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{CPoint, MatrixType, RealMatrix, MODEL_TOL, NOW};
 use crate::nurbs::srf_adv::p5::{matrix_ends, skin_column, skin_knots};
 use crate::nurbs::srf_basic::{Direction, Surface};
-use crate::nurbs::srf_fit::{euclidean_net, interp_params};
+use crate::nurbs::srf_fit::euclidean_interp_params;
 use crate::nurbs::srf_tool::p4::remove_knots_constrained;
 
 const OP: &str = "sweep::skin_ends::skin_with_end_tangents";
@@ -484,7 +484,7 @@ fn prepared(
         None => {
             // chords between the points where they lie, as the free skin measures them
             let net: Vec<Vec<CPoint>> = cur.iter().map(|c| c.cpts().to_vec()).collect();
-            interp_params(&euclidean_net(&net), ParamMethod::ChordLength, DataDir::U)?
+            euclidean_interp_params(&net, ParamMethod::ChordLength, DataDir::U)?
         }
     };
     if ts.len() != cur.len() {

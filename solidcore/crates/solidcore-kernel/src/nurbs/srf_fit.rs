@@ -11,7 +11,7 @@
 //! |----------------------------|-----------------------------|
 //! | [`param_values`]           | `N_FitCalcSrfParamValues`   |
 //! | [`interp_params`]          | `N_FitSrfInterpParams`      |
-//! | [`euclidean_net`]          | (not upstream)              |
+//! | [`euclidean_interp_params`] | (not upstream)             |
 //! | [`interp_given_knots`]     | `N_FitSrfToPtsKnots`        |
 //! | [`lst_sq_approx`]          | `N_FitSrfLstSqApprox`       |
 //! | [`func_interp`]            | `N_FitSrfFuncInterp`        |
@@ -226,9 +226,8 @@ pub fn interp_params<P: FitPoint>(
     Ok(t)
 }
 
-/// A grid of control points taken to where they lie (not upstream): each homogeneous point
-/// `(w x, w y, w z, w)` as its Euclidean point `(x, y, z)`, for measuring chords across skin
-/// sections.
+/// [`interp_params`] of a net of homogeneous control points measured between the points where
+/// they lie (not upstream): each `(w x, w y, w z, w)` taken to `(x, y, z)` first.
 ///
 /// Upstream measures a rational net's chords between the homogeneous points, so where the
 /// weights along a chord differ (an arc's middle point beside a line's corner), the chord also
@@ -239,11 +238,29 @@ pub fn interp_params<P: FitPoint>(
 /// the same wherever the sections are placed. A net of weight-1 (or non-rational) points
 /// measures exactly as before: dividing by 1 changes no bit, and the weights' difference
 /// upstream adds is 0.
-#[must_use]
-pub fn euclidean_net(a: &[Vec<CPoint>]) -> Vec<Vec<Vec3>> {
-    a.iter()
+///
+/// Where the Euclidean chords give two neighbouring rows no step (rows on the same points that
+/// differ only in their weights), there is no parameter between them to interpolate at; the
+/// homogeneous chords upstream measures separate them, and are taken then.
+///
+/// # Errors
+///
+/// Those of [`interp_params`].
+pub fn euclidean_interp_params(
+    a: &[Vec<CPoint>],
+    par: ParamMethod,
+    dir: DataDir,
+) -> Result<Vec<f64>> {
+    let points: Vec<Vec<Vec3>> = a
+        .iter()
         .map(|row| row.iter().map(|p| p.to_euclid()).collect())
-        .collect()
+        .collect();
+    let t = interp_params(&points, par, dir)?;
+    if t.windows(2).all(|w| w[0] < w[1]) {
+        Ok(t)
+    } else {
+        interp_params(a, par, dir)
+    }
 }
 
 // ---- interpolation ----------------------------------------------------------------
