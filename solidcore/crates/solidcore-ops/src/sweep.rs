@@ -2397,6 +2397,7 @@ fn skinned_loft(
         );
         match skin {
             Ok(r) => finish_closed(k, r.brep, if cap { Expect::SOLID } else { Expect::FACES }),
+            Err(SolidError::InvalidInput { reason, .. }) => Ok(Err(Error::Refused(reason.into()))),
             Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         }
     })
@@ -4347,6 +4348,43 @@ mod tests {
         let body = loft(&[lower, upper], 1, true).expect("loft");
         assert_eq!(body.counts().expect("counts"), [6, 12, 8]);
         assert!((body.volume(1.0e-3).expect("volume") - 96.0).abs() < 1.0e-6);
+    }
+
+    /// The issue's three YZ rectangles, with only their top corners rounded.
+    /// The 50, 2, 2 mm top widths interpolate below zero between sections;
+    /// equal radii keep a positive width and must still build.
+    #[test]
+    fn rounded_rectangle_loft_refuses_walls_crossing_between_sections() {
+        fn section(x: f64, top: f64, r: f64) -> Vec<Curve> {
+            let line = |y0, z0, y1, z1| Curve::Line {
+                start: [x, y0, z0],
+                end: [x, y1, z1],
+            };
+            let arc = |y, start, end| Curve::Arc {
+                center: [x, y, top - r],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 1.0, 0.0],
+                radius: r,
+                start,
+                end,
+            };
+            let half = std::f64::consts::FRAC_PI_2;
+            vec![
+                line(-68.0, -60.0, 68.0, -60.0),
+                line(68.0, -60.0, 68.0, top - r),
+                arc(68.0 - r, 0.0, half),
+                line(68.0 - r, top, -68.0 + r, top),
+                arc(-68.0 + r, half, 2.0 * half),
+                line(-68.0, top - r, -68.0, -60.0),
+            ]
+        }
+        let sections = [section(70.0, 97.6, 43.0), section(120.0, 182.6, 67.0), section(200.0, 357.6, 67.0)];
+        let error = loft(&sections, 2, true).expect_err("the top wall reverses");
+        let message = error.to_string();
+        assert!(message.contains("walls cross"), "{message}");
+        assert!(message.contains("widen"), "{message}");
+        let valid = [section(70.0, 97.6, 43.0), section(120.0, 182.6, 43.0), section(200.0, 357.6, 43.0)];
+        assert!(loft(&valid, 2, true).is_ok());
     }
 
     /// A whole circle touching the revolve axis must not depend on the position of its seam.
