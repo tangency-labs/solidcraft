@@ -19134,3 +19134,151 @@ fn a_thread_beside_a_part_the_joint_moves_matches_a_fresh_evaluation_on_every_dr
         assert_world_bit_exact(&doc, &model, &format!("deg={deg}"));
     }
 }
+
+/// Run by hand (`--ignored --nocapture`): the drives of a design with many modelled threads, as a
+/// production assembly has them. A still part and a turned part each carry plates with screws
+/// standing in them; the root part cuts into the turned part, drills the plates and tapers the
+/// screws' threads, all after the parts they read. Prints, per drive, what was built again.
+#[test]
+#[ignore]
+fn probe_33792_many_screws_in_plates() {
+    let (mut doc, fixed, turned) = grounded_and_turned_parts("many screws");
+    let new_block = |doc: &mut Document, comp: u64, corner: Vec3, size: [f64; 3], name: &str| {
+        let kind = FeatureKind::Box {
+            corner: point_expr(corner),
+            length: size[0].to_string().into(),
+            width: size[1].to_string().into(),
+            height: size[2].to_string().into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        let id = doc.add_feature(kind, Some(name)).unwrap();
+        let f = doc.feature_mut(id).unwrap();
+        f.component = comp;
+        f.body_names = vec![name.into()];
+        id
+    };
+    let new_screw = |doc: &mut Document, comp: u64, base: Vec3, name: &str| {
+        let id = doc
+            .add_feature(
+                FeatureKind::Cylinder {
+                    base: point_expr(base),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "3".into(),
+                    height: "8".into(),
+                    operation: Operation::NewBody,
+                    references: Vec::new(),
+                },
+                Some(name),
+            )
+            .unwrap();
+        let f = doc.feature_mut(id).unwrap();
+        f.component = comp;
+        f.body_names = vec![name.into()];
+    };
+    const SCREWS: usize = 6;
+    let mut plates = Vec::new();
+    let mut screws = Vec::new();
+    for k in 0..SCREWS {
+        let x = k as f64 * 40.0;
+        new_block(&mut doc, fixed, Vec3::new(300.0 + x, -15.0, 0.0), [30.0, 30.0, 2.0], &format!("SPlate{k}"));
+        new_screw(&mut doc, fixed, Vec3::new(315.0 + x, 0.0, 1.5), &format!("SScrew{k}"));
+        plates.push((format!("SPlate{k}"), Vec3::new(315.0 + x, 0.0, 0.0)));
+        screws.push((format!("SScrew{k}"), Vec3::new(318.0 + x, 0.0, 5.0)));
+        let x = k as f64 * 30.0;
+        new_block(&mut doc, turned, Vec3::new(20.0 + x, -88.0, 45.0), [25.0, 25.0, 2.0], &format!("RPlate{k}"));
+        new_screw(&mut doc, turned, Vec3::new(32.5 + x, -75.5, 46.0), &format!("RScrew{k}"));
+        plates.push((format!("RPlate{k}"), Vec3::new(32.5 + x, -75.5, 45.0)));
+        screws.push((format!("RScrew{k}"), Vec3::new(35.5 + x, -75.5, 50.0)));
+    }
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    let arm = seed.state().bodies.iter().find(|b| doc.model_body_component(b) == turned).map(|b| b.name.clone()).unwrap();
+    // Root-authored: the cut into the turned part (where the part is, the cut is) ...
+    let cut = new_block(&mut doc, 0, Vec3::new(50.0, -103.0, 47.0), [4.0, 4.0, 4.0], "Pocket");
+    {
+        let f = doc.feature_mut(cut).unwrap();
+        if let FeatureKind::Box { operation, .. } = &mut f.kind {
+            *operation = Operation::Cut;
+        }
+        f.body_names = Vec::new();
+        f.participants = vec![arm.clone()];
+    }
+    // ... holes through the plates, before the threads ...
+    let hole = |doc: &mut Document, at: Vec3, plate: &str, name: &str| {
+        let id = doc
+            .add_feature(
+                FeatureKind::Cylinder {
+                    base: point_expr(at),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "1.5".into(),
+                    height: "3".into(),
+                    operation: Operation::Cut,
+                    references: Vec::new(),
+                },
+                Some(name),
+            )
+            .unwrap();
+        let f = doc.feature_mut(id).unwrap();
+        f.body_names = Vec::new();
+        f.participants = vec![plate.into()];
+    };
+    for (i, (plate, at)) in plates.iter().enumerate() {
+        hole(&mut doc, Vec3::new(at.x + 9.0, at.y, at.z - 0.5), plate, &format!("Hole{i}"));
+    }
+    // ... a modelled thread on each screw ...
+    let state = {
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        m.state()
+    };
+    for (i, (name, at)) in screws.iter().enumerate() {
+        let mut thread = marking(*at);
+        if let FeatureKind::Thread { modeled, designation, target_bodies, continuous_flanks, .. } = &mut thread {
+            *modeled = true;
+            *designation = Some("M6".into());
+            *target_bodies = vec![name.clone().into()];
+            *continuous_flanks = true;
+        }
+        let names = face_point_names(&doc, &state, &thread, 0).unwrap();
+        assert!(names.iter().all(|n| !n.is_empty()), "{names:?}");
+        let id = doc.add_feature(thread, Some(&format!("Thread{i}"))).unwrap();
+        doc.feature_mut(id).unwrap().face_names = names;
+    }
+    // ... and more holes after the threads.
+    for (i, (plate, at)) in plates.iter().enumerate() {
+        hole(&mut doc, Vec3::new(at.x - 9.0, at.y, at.z - 0.5), plate, &format!("LateHole{i}"));
+    }
+
+    let doc = Arc::new(doc);
+    for run in 0..3 {
+        let mut doc = doc.clone();
+        let mut model = Model::new();
+        let first = counted(|| assert!(model.evaluate_shared(&doc)));
+        let errs = model.results.iter().filter(|r| r.error.is_some()).count();
+        eprintln!("PROBE run {run}: first evaluation: threads cut {}, errors {errs}, features {}", first.thread_cuts, model.results.len());
+        for deg in [20.0, 45.0, 0.0, 20.0, 45.0, 0.0] {
+            let before: Vec<_> = model.results.iter().map(|r| (r.id, Arc::as_ptr(&r.state))).collect();
+            let t = std::time::Instant::now();
+            let work = counted(|| assert!(turn_joint(&mut doc, &mut model, deg)));
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            let (mut changed, mut threads) = (0, 0);
+            for (r, (id, p)) in model.results.iter().zip(&before) {
+                if r.id != *id || Arc::as_ptr(&r.state) != *p {
+                    changed += 1;
+                    if doc.feature(r.id).is_some_and(|f| matches!(f.kind, FeatureKind::Thread { .. })) {
+                        threads += 1;
+                    }
+                }
+            }
+            eprintln!(
+                "PROBE run {run} deg {deg}: {ms:.1} ms, thread cuts {}, states changed {changed} (threads {threads} of {}), recomputed {}, restored {}",
+                work.thread_cuts,
+                screws.len(),
+                model.last_recomputed,
+                model.last_restored
+            );
+        }
+    }
+}
