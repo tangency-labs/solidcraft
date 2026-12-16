@@ -6186,7 +6186,6 @@ dependencies = [
  "cad-mesh",
  "cad-values",
  "solidcore-kernel",
- "solidcore-tess",
  "thiserror 2.0.21",
 ]
 
@@ -7019,7 +7018,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "solidcore-nurbs",
- "solidcore-faceted",
  "solidcore-ops",
  "solidcore-par",
  "solidcore-record",

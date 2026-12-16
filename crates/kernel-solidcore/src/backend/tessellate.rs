@@ -14,7 +14,7 @@ impl Tessellate for Solidcore {
         planar: &dyn Fn(u32) -> Option<bool>,
         accept: &dyn Fn(&solidcraft_kernel_api::Mesh) -> bool,
     ) -> Option<solidcraft_kernel_api::Mesh> {
-        solidcore_faceted::feature_simplify::thin_mesh_to_fit(
+        solidcore_ops::feature_simplify::thin_mesh_to_fit(
             mesh,
             max_triangles,
             fractions,

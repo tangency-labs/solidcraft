@@ -134,6 +134,8 @@ pub mod rational_rim;
 pub use solidcore::eval::ray_spline;
 #[doc(hidden)]
 pub use solidcore::eval::ray_tensor;
+/// A display mesh thinned face by face within a bounded error.
+pub use solidcore::feature_simplify;
 /// The controls of a cage made symmetric, on the record's points.
 pub use solidcore::form_symmetry;
 pub mod record_check;
