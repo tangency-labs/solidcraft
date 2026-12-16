@@ -5626,9 +5626,25 @@ pub fn drawn_joints(app: &SolveApp) -> Vec<(u64, bool)> {
         .collect()
 }
 
+struct ProvisionalOccurrenceSizes {
+    rev: u64,
+    world: std::sync::Weak<solidcraft_engine::doc::ModelState>,
+    cold_indices: Vec<usize>,
+    sizes: std::collections::HashMap<u64, f64>,
+}
+
 thread_local! {
     /// The size (box diagonal) of each occurrence's bodies, for the design revision it was found in.
     static OCCURRENCE_SIZES: std::cell::RefCell<Option<(u64, std::collections::HashMap<u64, f64>)>> = const { std::cell::RefCell::new(None) };
+    /// Provisional outline-backed occurrence sizes for a revision that still has cold bodies,
+    /// reused across frames at the same revision as long as none of those cold bodies became meshed.
+    static PROVISIONAL_OCCURRENCE_SIZES: std::cell::RefCell<Option<ProvisionalOccurrenceSizes>> = const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    static OCCURRENCE_SIZES_COMPUTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn body_is_meshed(b: &solidcraft_engine::doc::ModelBody) -> bool {
+    b.mesh_bounds_made() || b.mesh_in_place_made() || b.cached_mesh().is_some()
 }
 
 /// The size (box diagonal, mm) of each occurrence's bodies, including those of the occurrences
@@ -5639,21 +5655,36 @@ fn occurrence_sizes(s: &Session) -> std::collections::HashMap<u64, f64> {
     if let Some(v) = OCCURRENCE_SIZES.with(|o| o.borrow().as_ref().filter(|(k, _)| *k == rev).map(|(_, v)| v.clone())) {
         return v;
     }
-    let model = s.model.state();
     let Ok(world) = s.world_state() else { return std::collections::HashMap::new() };
-    let bodies = crate::preview::by_name(&world);
+    if let Some(v) = PROVISIONAL_OCCURRENCE_SIZES.with(|p| {
+        let borrow = p.borrow();
+        let cached = borrow.as_ref()?;
+        let same_world = cached.world.upgrade().is_some_and(|w| std::sync::Arc::ptr_eq(&w, &world));
+        if cached.rev == rev && same_world && cached.cold_indices.iter().all(|&idx| world.bodies.get(idx).is_some_and(|b| !body_is_meshed(b))) {
+            Some(cached.sizes.clone())
+        } else {
+            None
+        }
+    }) {
+        return v;
+    }
+    #[cfg(test)]
+    OCCURRENCE_SIZES_COMPUTES.with(|c| c.set(c.get() + 1));
+    let model = s.model.state();
+    let bodies: std::collections::HashMap<&str, (usize, &solidcraft_engine::doc::ModelBody)> =
+        world.bodies.iter().enumerate().rev().map(|(i, b)| (b.name.as_str(), (i, b))).collect();
     let mut boxes: std::collections::HashMap<u64, Aabb3> = std::collections::HashMap::new();
-    let mut all_meshed = true;
+    let mut cold_indices: Vec<usize> = Vec::new();
     for (name, _, path, _) in s.doc.body_frames(&model) {
-        let Some(b) = bodies.get(name.as_str()) else { continue };
+        let Some(&(idx, b)) = bodies.get(name.as_str()) else { continue };
         // The box the body keeps: a placed copy's mesh is its part's every triangle moved, and
         // this runs while a frame is drawn, after each click. Never trigger cold tessellation on
-        // the window thread: fall back to outline bounds until the body is meshed, and cache only
-        // once every body has its mesh bounds ready.
-        let bb = if b.mesh_bounds_made() || b.mesh_in_place_made() || b.cached_mesh().is_some() {
+        // the window thread: fall back to outline bounds until the body is meshed, and keep a
+        // provisional cache keyed by revision + cold body indices until any of them meshes.
+        let bb = if body_is_meshed(b) {
             b.mesh_bounds()
         } else {
-            all_meshed = false;
+            cold_indices.push(idx);
             b.outline_bounds()
         };
         let owners: Vec<u64> = if path.is_empty() { vec![0] } else { path.clone() };
@@ -5662,9 +5693,16 @@ fn occurrence_sizes(s: &Session) -> std::collections::HashMap<u64, f64> {
             *e = e.union(&bb);
         }
     }
+    cold_indices.sort_unstable();
+    cold_indices.dedup();
     let v: std::collections::HashMap<u64, f64> = boxes.into_iter().filter(|(_, b)| !b.is_empty()).map(|(o, b)| (o, b.diagonal())).collect();
-    if all_meshed {
+    if cold_indices.is_empty() {
         OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = Some((rev, v.clone())));
+        PROVISIONAL_OCCURRENCE_SIZES.with(|p| *p.borrow_mut() = None);
+    } else {
+        PROVISIONAL_OCCURRENCE_SIZES.with(|p| {
+            *p.borrow_mut() = Some(ProvisionalOccurrenceSizes { rev, world: std::sync::Arc::downgrade(&world), cold_indices, sizes: v.clone() });
+        });
     }
     v
 }
@@ -5994,3 +6032,46 @@ mod joint_glyph_tests;
 #[cfg(test)]
 #[path = "joint_browser_tests.rs"]
 mod joint_browser_tests;
+
+#[cfg(test)]
+mod provisional_occurrence_tests {
+    use super::*;
+
+    #[test]
+    fn provisional_occurrence_sizes_cached_without_recompute_until_cold_body_meshes() {
+        OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = None);
+        PROVISIONAL_OCCURRENCE_SIZES.with(|p| *p.borrow_mut() = None);
+        let mut s = solidcraft_engine_app::session();
+        s.execute("component.create", &serde_json::json!({"name": "Masked", "grounded": true})).unwrap();
+        s.execute("solid.box", &serde_json::json!({"length": 12.0, "width": 8.0, "height": 6.0})).unwrap();
+        s.execute("component.activate", &serde_json::json!({"component": "root"})).unwrap();
+        s.execute("component.create", &serde_json::json!({"name": "Visible"})).unwrap();
+        s.execute("solid.cylinder", &serde_json::json!({"base": [40.0, 0.0, 0.0], "radius": 5.0, "height": 10.0})).unwrap();
+        s.execute("component.activate", &serde_json::json!({"component": "root"})).unwrap();
+        let doc = (*s.doc).clone();
+        let saved = s.model.saved(&s.doc).unwrap();
+        let cold = Session::opened(doc, Some(&saved));
+        let world = cold.world_state().unwrap();
+        assert_eq!(world.bodies.len(), 2);
+        let _ = world.bodies[1].mesh_bounds();
+        assert!(!body_is_meshed(&world.bodies[0]), "masked body must remain cold");
+
+        OCCURRENCE_SIZES_COMPUTES.with(|c| c.set(0));
+        let first = occurrence_sizes(&cold);
+        for _ in 0..9 {
+            let next = occurrence_sizes(&cold);
+            assert_eq!(next, first);
+        }
+        assert_eq!(OCCURRENCE_SIZES_COMPUTES.with(|c| c.get()), 1, "provisional cache must avoid recomputes while cold body stays unmeshed");
+        assert!(!body_is_meshed(&world.bodies[0]), "occurrence_sizes must never mesh cold bodies");
+
+        // Warming the lone cold body invalidates the provisional entry and promotes to exact OCCURRENCE_SIZES.
+        let _ = world.bodies[0].mesh_bounds();
+        let exact = occurrence_sizes(&cold);
+        assert_eq!(OCCURRENCE_SIZES_COMPUTES.with(|c| c.get()), 2);
+        assert!(OCCURRENCE_SIZES.with(|o| o.borrow().as_ref().is_some_and(|(r, _)| *r == cold.revision)));
+        let exact_cached = occurrence_sizes(&cold);
+        assert_eq!(exact, exact_cached);
+        assert_eq!(OCCURRENCE_SIZES_COMPUTES.with(|c| c.get()), 2);
+    }
+}

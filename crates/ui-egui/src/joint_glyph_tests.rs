@@ -338,7 +338,9 @@ fn occurrence_sizes_uses_outline_bounds_for_cold_bodies_and_refreshes_once_meshe
     assert!(world.bodies.iter().all(|b| !b.mesh_bounds_made()), "occurrence_sizes must not compute mesh_bounds on cold bodies");
     assert_eq!(cold_sizes.len(), 3, "every occurrence gets a provisional outline diagonal: {cold_sizes:?}");
     assert!(cold_sizes.values().all(|d| d.is_finite() && *d > 0.0), "provisional sizes must be positive: {cold_sizes:?}");
-    assert!(super::OCCURRENCE_SIZES.with(|o| o.borrow().is_none()), "provisional outline sizes must not be cached in OCCURRENCE_SIZES");
+    assert!(super::OCCURRENCE_SIZES.with(|o| o.borrow().is_none()), "provisional outline sizes must not populate exact OCCURRENCE_SIZES cache");
+    assert_eq!(super::occurrence_sizes(&app.session), cold_sizes, "repeated provisional call keeps exact same outline sizes");
+    assert!(world.bodies.iter().all(|b| !b.mesh_in_place_made() && !b.mesh_bounds_made()), "repeated provisional call stays cold");
 
     // Start open meshing, verify deferral, then finish background warming at the same revision.
     let rev_before = app.session.revision;
@@ -399,6 +401,38 @@ fn occurrence_sizes_uses_outline_bounds_for_cold_bodies_and_refreshes_once_meshe
     assert_eq!(after_plan, reference_plan, "final joint glyph plan must match fresh meshed computation identically");
 }
 
+#[test]
+fn occurrence_sizes_caches_provisional_sizes_for_cold_masked_body_and_refreshes_once_meshed() {
+    super::OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = None);
+    let app = cold_assembly_app();
+    let world = app.session.world_state().unwrap();
+    assert_eq!(world.bodies.len(), 3);
+
+    // Warm all bodies except body 0 (simulating a hidden/masked cold body while others are meshed).
+    let repeated = crate::open_meshing::repeated_parts(&world);
+    let q = solidcraft_engine::doc::display_quality::DisplayQuality::Normal;
+    for b in &world.bodies[1..] {
+        crate::open_meshing::warm(b, false, false, &repeated, q);
+    }
+    assert!(!world.bodies[0].mesh_in_place_made() && !world.bodies[0].mesh_bounds_made(), "masked body 0 starts cold");
+
+    let rev_before = app.session.revision;
+    let first = super::occurrence_sizes(&app.session);
+    for _ in 0..15 {
+        let again = super::occurrence_sizes(&app.session);
+        assert_eq!(again, first);
+    }
+    assert!(!world.bodies[0].mesh_in_place_made() && !world.bodies[0].mesh_bounds_made(), "occurrence_sizes must leave masked body 0 cold");
+    assert!(super::OCCURRENCE_SIZES.with(|o| o.borrow().is_none()), "exact OCCURRENCE_SIZES must stay empty while a body is cold");
+
+    // Once the masked body finishes meshing at the same revision, exact sizes replace provisional ones.
+    let _ = world.bodies[0].mesh_bounds();
+    let refreshed = super::occurrence_sizes(&app.session);
+    assert_eq!(app.session.revision, rev_before);
+    assert!(super::OCCURRENCE_SIZES.with(|o| o.borrow().as_ref().is_some_and(|(k, _)| *k == rev_before)));
+    assert_eq!(super::occurrence_sizes(&app.session), refreshed);
+}
+
 /// Synthetic benchmark measuring first-frame `joint_glyph_plan` and `occurrence_sizes` cost on a
 /// cold multi-part assembly with visible joints while `open_meshing::active(app)` is true.
 /// Run with:
@@ -434,6 +468,8 @@ fn bench_joint_glyph_plan_during_open_meshing() {
     let mut occ_us = Vec::with_capacity(SAMPLES);
     let mut occ_tess_ms = Vec::with_capacity(SAMPLES);
     let mut occ_meshed_total = 0usize;
+    let mut masked100_us = Vec::with_capacity(SAMPLES);
+    let mut masked100_meshed_total = 0usize;
 
     for _ in 0..SAMPLES {
         super::OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = None);
@@ -465,6 +501,22 @@ fn bench_joint_glyph_plan_during_open_meshing() {
         occ_us.push(dt2_us);
         occ_tess_ms.push(work2.tessellate_ms);
         occ_meshed_total += world2.bodies.iter().filter(|b| b.mesh_in_place_made()).count();
+
+        super::OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = None);
+        let s3 = solidcraft_engine::Session::opened(doc_template.clone(), Some(&saved_model));
+        let world3 = s3.world_state().unwrap();
+        let repeated3 = crate::open_meshing::repeated_parts(&world3);
+        let q3 = solidcraft_engine::doc::display_quality::DisplayQuality::Normal;
+        for b in &world3.bodies[1..] {
+            crate::open_meshing::warm(b, false, false, &repeated3, q3);
+        }
+        assert!(!world3.bodies[0].mesh_in_place_made() && !world3.bodies[0].mesh_bounds_made());
+        let t2 = std::time::Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(super::occurrence_sizes(&s3));
+        }
+        masked100_us.push(t2.elapsed().as_secs_f64() * 1e6);
+        masked100_meshed_total += usize::from(world3.bodies[0].mesh_in_place_made() || world3.bodies[0].mesh_bounds_made());
     }
 
     let stats = |v: &mut Vec<f64>| -> (f64, f64) {
@@ -477,7 +529,8 @@ fn bench_joint_glyph_plan_during_open_meshing() {
     let (plan_tess_med, plan_tess_p95) = stats(&mut plan_tess_ms);
     let (occ_med_us, occ_p95_us) = stats(&mut occ_us);
     let (occ_tess_med, occ_tess_p95) = stats(&mut occ_tess_ms);
+    let (masked100_med_us, masked100_p95_us) = stats(&mut masked100_us);
     println!(
-        "BENCH_OPENREST parts={PARTS} samples={SAMPLES} plan_med_us={plan_med_us:.1} plan_p95_us={plan_p95_us:.1} plan_tess_med_ms={plan_tess_med:.3} plan_tess_p95_ms={plan_tess_p95:.3} plan_meshed={plan_meshed_total} occ_med_us={occ_med_us:.1} occ_p95_us={occ_p95_us:.1} occ_tess_med_ms={occ_tess_med:.3} occ_tess_p95_ms={occ_tess_p95:.3} occ_meshed={occ_meshed_total}"
+        "BENCH_OPENREST parts={PARTS} samples={SAMPLES} plan_med_us={plan_med_us:.1} plan_p95_us={plan_p95_us:.1} plan_tess_med_ms={plan_tess_med:.3} plan_tess_p95_ms={plan_tess_p95:.3} plan_meshed={plan_meshed_total} occ_med_us={occ_med_us:.1} occ_p95_us={occ_p95_us:.1} occ_tess_med_ms={occ_tess_med:.3} occ_tess_p95_ms={occ_tess_p95:.3} occ_meshed={occ_meshed_total} masked100_med_us={masked100_med_us:.1} masked100_p95_us={masked100_p95_us:.1} masked100_meshed={masked100_meshed_total}"
     );
 }
