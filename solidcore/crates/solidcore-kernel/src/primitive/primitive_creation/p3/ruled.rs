@@ -27,6 +27,9 @@
 //! kept, the offset and its generator are ruled as two cubics on one knot vector
 //! ([`shared_rails`]).
 //!
+//! [`ruled_wall_from_offset`] also returns the generator as it came where the wall's rail is
+//! that curve refined ([`RuledWall::rim`], #26829), for the wall's edge on the profile plane.
+//!
 
 use crate::curve::composite_curve::OffsetMapAttribute;
 use crate::curve::curve::Curve;
@@ -40,6 +43,7 @@ use crate::nurbs::b_spline_curve::p1::{BSplineCurve, BSplineCurveForm};
 use crate::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamType};
 use crate::nurbs::crv_basic::Curve as Nurb;
 use crate::nurbs::crv_fit::p3::{interp_knots_and_tangents, EndTangents, VectorKind};
+use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::primitive::primitive_creation::p1::find_pivot_point;
 
 const OP: &str = "primitive::primitive_creation::p3::ruled_surface_from_offset";
@@ -85,6 +89,52 @@ pub fn ruled_surface_from_offset(
     missing_faces: &mut bool,
     options: OffsetRuleOptions,
 ) -> Result<(BSplineSurface, Option<OffsetMapAttribute>)> {
+    ruled_wall_from_offset(
+        k,
+        offset_curve,
+        map,
+        generators,
+        intervals,
+        first_input_rational,
+        unmarried,
+        missing_faces,
+        options,
+    )
+    .map(|wall| (wall.surface, wall.map))
+}
+
+/// A ruled wall of [`ruled_wall_from_offset`].
+pub(crate) struct RuledWall {
+    /// The ruled surface, the offset at its minimum `u`, the generator at its maximum.
+    pub surface: BSplineSurface,
+    /// The offset map, for the surface intersection method.
+    pub map: Option<OffsetMapAttribute>,
+    /// The generator as it came, where the surface's rail at its maximum `u` is that curve
+    /// only refined (knots inserted, degree raised) onto the offset's knots
+    /// ([`is_refinement`]): the same curve at the same parameters, with the profile's own
+    /// spans (SolidCraft change, #26829).
+    pub rim: Option<BSplineCurve>,
+}
+
+/// [`ruled_surface_from_offset`], also returning the generator's own curve for the wall's
+/// edge on the profile plane ([`RuledWall::rim`]). A ruled surface needs its two rails on one
+/// knot vector, so the generator's rail takes the offset's knots: a conic quarter of an
+/// ellipse drafted by 5 degrees comes out as 120 rational cubic spans (#26829). As the wall's
+/// edge, that rail is what the profile plane's cap and a sketch on it get, and every later
+/// operation on the edge works through its spans; the generator is the same curve with its
+/// own spans. Where the rails were refitted ([`shared_rails`]) the rail is not the generator,
+/// and none is returned.
+pub(crate) fn ruled_wall_from_offset(
+    k: &Kernel,
+    offset_curve: &mut BSplineCurve,
+    map: Option<OffsetMapAttribute>,
+    generators: &mut [BSplineCurve],
+    intervals: [crate::geom::extent1d::Extent1d; 2],
+    first_input_rational: bool,
+    unmarried: &mut [bool],
+    missing_faces: &mut bool,
+    options: OffsetRuleOptions,
+) -> Result<RuledWall> {
     // fork c8f6a31 (WR-662): the statuses below are passed on (`SER`).
     let refused = reduce_keeping_tangents(offset_curve, options.tolerance)?;
     let map = map.ok_or_else(|| SolidError::primitive(OP, PrimitiveFailure::OffsetMapMissing))?;
@@ -155,12 +205,14 @@ pub fn ruled_surface_from_offset(
     }
     // SolidCraft change (#25333): an offset whose reduction is not kept is ruled with its
     // generator as two cubics on one knot vector
+    let mut rim = second_is_generator.then(|| second.clone());
     if refused && first_is_offset && second_is_generator {
         if let Some((rail, generator)) =
             shared_rails(&first, &second, RAIL_TOLERANCE * options.tolerance)?
         {
             first = rail;
             second = generator;
+            rim = None;
         }
     }
     // Transform precedes the missing-face early return upstream.
@@ -216,8 +268,94 @@ pub fn ruled_surface_from_offset(
     if first_is_offset {
         *offset_curve = first.clone();
     }
+    // SolidCraft change (#26829): the generator kept for the wall's edge only where its rail is
+    // that curve refined
+    // (a check that fails to run keeps the rail, as before)
+    let rim = rim.filter(|rim| {
+        matches!(
+            is_refinement(rim, second, RAIL_TOLERANCE * options.tolerance),
+            Ok(true)
+        )
+    });
     let surface = BSplineSurface::create_ruled_surface(first, second, SurfParamType::U)?;
-    Ok((surface, options.surface_intersection.then_some(map)))
+    Ok(RuledWall {
+        surface,
+        map: options.surface_intersection.then_some(map),
+        rim,
+    })
+}
+
+/// Whether `rail` is `curve` refined (`MakeCurvesCompatible` raised its degree and inserted
+/// the offset's knots) and nothing else, so the same curve at the same parameters: `curve` is
+/// raised to `rail`'s degree and refined onto `rail`'s knot vector here, and the two control
+/// nets, now on one basis, bound the distance between the curves ([`net_distance`]) within
+/// `tolerance`. A rail whose knots compatibility moved (merged, or reparameterized to a
+/// common interval) fails the knot or interval comparison or the bound.
+///
+/// # Errors
+///
+/// Those of the knot queries, the degree elevation and the knot insertion.
+fn is_refinement(curve: &BSplineCurve, rail: &BSplineCurve, tolerance: f64) -> Result<bool> {
+    let degree = rail.degree()?;
+    if curve.natural_interval() != rail.natural_interval() || curve.degree()? > degree {
+        return Ok(false);
+    }
+    let mut refined = curve.clone();
+    refined.degree_elevate(degree)?;
+    let (have, have_multiplicity) = refined.knots(None)?;
+    let (want, want_multiplicity) = rail.knots(None)?;
+    if have.iter().any(|t| !want.contains(t)) {
+        return Ok(false);
+    }
+    let mut insert = Vec::new();
+    for (t, &wanted) in want.iter().zip(&want_multiplicity) {
+        let had = have
+            .iter()
+            .zip(&have_multiplicity)
+            .find_map(|(h, &m)| (h == t).then_some(m))
+            .unwrap_or(0);
+        let Some(more) = wanted.checked_sub(had) else {
+            return Ok(false);
+        };
+        insert.extend(core::iter::repeat_n(*t, more));
+    }
+    refined.insert_knots(&insert)?;
+    Ok(
+        net_distance(refined.control_points()?, rail.control_points()?)
+            .is_some_and(|d| d <= tolerance),
+    )
+}
+
+/// A bound on the distance between two curves on one B-spline basis with the homogeneous
+/// control nets `a` and `b`; `None` when the nets differ in length or a weight is not
+/// positive. With `C = A / W` and `D = B / V` (homogeneous sums over basis functions that are
+/// non-negative and sum to one), `C - D = (A - B) / W + D (V - W) / W`, so
+/// `|C - D| <= (max |a_i - b_i| + max |d_j| max |w_i - v_i|) / min w_i`, `d_j` the Euclidean
+/// points of `b`. Both nets are taken relative to `b`'s first point, so the bound does not
+/// grow with the distance from the origin.
+fn net_distance(a: &[CPoint], b: &[CPoint]) -> Option<f64> {
+    if a.len() != b.len() {
+        return None;
+    }
+    // a homogeneous point and its weight (a non-rational point has weight 1)
+    let split = |p: &CPoint| {
+        let z = if p.z == NOZ { 0.0 } else { p.z };
+        let w = if p.w == NOW { 1.0 } else { p.w };
+        (w > 0.0).then(|| (Vec3::new(p.x, p.y, z), w))
+    };
+    let (first, w0) = split(b.first()?)?;
+    let origin = first / w0;
+    let (mut points, mut weights, mut reach, mut least) = (0.0_f64, 0.0_f64, 0.0_f64, f64::MAX);
+    for (p, q) in a.iter().zip(b) {
+        let (p, w) = split(p)?;
+        let (q, v) = split(q)?;
+        let (p, q) = (p - origin * w, q - origin * v);
+        points = points.max((p - q).length());
+        weights = weights.max((w - v).abs());
+        reach = reach.max((q / v).length());
+        least = least.min(w);
+    }
+    Some((points + reach * weights) / least)
 }
 
 /// The largest sine of the angle a degree reduction may add to the turn of the offset's
@@ -507,7 +645,6 @@ mod tests {
     fn a_drafted_ellipse_is_ruled_from_smooth_shared_rails() -> Result<()> {
         use crate::curve::curve::ApproximateCurveOptions;
         use crate::curve::offset_curve::OffsetCurve;
-        use crate::nurbs::math::CPoint;
         let r = core::f64::consts::FRAC_1_SQRT_2;
         let (a, b) = (30.0, 20.0);
         let corners = [
@@ -712,6 +849,48 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        Ok(())
+    }
+
+    /// #26829: a quarter of an ellipse (one rational quadratic span) raised to cubic and
+    /// refined onto other knots is recognized as that quarter refined, so the wall keeps the
+    /// quarter as its edge; the same net with one control point moved by ten times the bound,
+    /// or the quarter on another parameter interval, is not.
+    #[test]
+    fn a_rail_is_its_generator_only_when_refined() -> Result<()> {
+        let r = core::f64::consts::FRAC_1_SQRT_2;
+        let quarter = |scale: f64| -> Result<BSplineCurve> {
+            let points = [(4.875, 0.0, 1.0), (4.875, 18.0, r), (0.0, 18.0, 1.0)]
+                .iter()
+                .map(|&(x, y, w)| CPoint::new((85.5 + x) * w, y * w, 0.0, w))
+                .collect();
+            let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0].map(|t| t * scale).to_vec();
+            Ok(BSplineCurve::from_gw_nurb(3, &Nurb::new(points, 2, knots)?))
+        };
+        let generator = quarter(1.0)?;
+        let mut rail = generator.clone();
+        rail.degree_elevate(3)?;
+        rail.insert_knots(&[0.125, 0.25, 0.25, 0.5, 0.7])?;
+        let tolerance = RAIL_TOLERANCE * 1e-6;
+        assert!(is_refinement(&generator, &rail, tolerance)?);
+
+        let mut points = rail.control_points()?.to_vec();
+        let moved = points
+            .get_mut(3)
+            .ok_or_else(|| SolidError::sm_err("no point"))?;
+        moved.y += 10.0 * tolerance * moved.w;
+        let (knots, multiplicities) = rail.knots(None)?;
+        let full = knots
+            .iter()
+            .zip(&multiplicities)
+            .flat_map(|(&t, &m)| core::iter::repeat_n(t, m))
+            .collect();
+        let off = BSplineCurve::from_gw_nurb(3, &Nurb::new(points, 3, full)?);
+        assert!(!is_refinement(&generator, &off, tolerance)?);
+
+        let mut stretched = quarter(2.0)?;
+        stretched.degree_elevate(3)?;
+        assert!(!is_refinement(&generator, &stretched, tolerance)?);
         Ok(())
     }
 }

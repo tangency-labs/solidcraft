@@ -70,8 +70,8 @@ fn stroke_colours(shapes: &[egui::epaint::ClippedShape]) -> std::collections::BT
 /// navigator's triad, 3D sketch triads and joint origins draw them.
 #[test]
 fn every_axis_is_drawn_in_one_set_of_colours() {
+    use cad_values::Vec3;
     use egui::{Pos2, Rect, vec2};
-    use solidcore_record::Vec3;
     use solidcraft_theme::{ColorVision, set_dark, set_vision};
     let ctx = crate::fonts::test_context();
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
@@ -127,11 +127,12 @@ fn analysis_colours_reach_the_shader_in_its_order() {
     assert_eq!([at(0), at(1), at(2)], a.draft);
     assert_eq!([at(3), at(4)], a.access);
     assert_eq!([at(5), at(6), at(7)], a.curvature);
-    assert!((0..8).all(|i| v[4 * i + 3] == 1.0));
-    assert_eq!(v[32], 0.0, "no stripes without a colour vision mode");
+    assert_eq!([at(8), at(9)], a.thickness_clip);
+    assert!((0..10).all(|i| v[4 * i + 3] == 1.0));
+    assert_eq!(v[40], 0.0, "no stripes without a colour vision mode");
     let mut striped = a;
     striped.hatch = true;
-    assert_eq!(crate::gpu::analysis_colors(&striped)[32], 1.0);
+    assert_eq!(crate::gpu::analysis_colors(&striped)[40], 1.0);
 }
 
 // Icons no longer take their colours from the caller or from `IconColors`: the SVG masters name
@@ -150,7 +151,11 @@ const ALLOWED_LITERALS: &[(&str, usize, &str)] = &[
     ("plugin_shaders.rs", 1, "the white tint that shows a plugin's background as its shader drew it"),
     ("plugin_tint.rs", 1, "the white tint that shows a plugin's panel tint as its shader answered it"),
     ("navigation.rs", 1, "the navigator's face shading, made from a token"),
-    ("drawing_sheet_page.rs", 2, "the drawing sheet moves toward white, else black, to stand off the backdrop"),
+    (
+        "drawing_sheet_page.rs",
+        3,
+        "the drawing sheet moves toward white, else black, to stand off the backdrop; the dragged ink's picture: pixels blended as egui's renderer blends the marks, image data",
+    ),
     ("canvas.rs", 3, "white rings around manipulator handles"),
     (
         "body_gizmo.rs",
@@ -162,6 +167,7 @@ const ALLOWED_LITERALS: &[(&str, usize, &str)] = &[
     ("tool_form/catalog.rs", 1, "a library appearance swatch: RGB is authored catalog data"),
     ("render_ui/scene.rs", 2, "Browser appearance swatches: the colours are document data"),
     ("browser.rs", 1, "a component identification swatch in the Browser: the colour is document data (#16677)"),
+    ("sketch_state.rs", 1, "a sketch icon in the sketch's own colour: the colour is document data (#18115)"),
     ("render_workspace_library.rs", 1, "a catalog appearance preview: the colour is authored data"),
     ("render_workspace_materials.rs", 1, "an authored material swatch: the displayed colour is the material data"),
     ("render_workspace_quality.rs", 1, "the denoise guide legend reproduces categorical mask pixels; colour is exported image data"),
@@ -413,7 +419,7 @@ fn analysis_shader_colours_come_from_the_uniform() {
         ],
         "a new colour in the analysis shader must come from `ana_c` (solidcraft_color::AnalysisColors)"
     );
-    assert_eq!(body.matches("u.ana_c[").count(), 9, "every analysis colour reads `ana_c`");
+    assert_eq!(body.matches("u.ana_c[").count(), 13, "every analysis colour reads `ana_c`");
 }
 
 /// Every colour the engine tags a scene line with is mapped to a token by the viewport, or carries

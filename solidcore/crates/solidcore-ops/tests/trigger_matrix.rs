@@ -402,6 +402,7 @@ fn wrong(why: String) -> Outcome {
 }
 
 /// `refused:<variant>` for a typed error, `status` for a bare kernel status.
+#[allow(deprecated)] // a bare kernel status is its own outcome
 fn refused(e: &Error) -> Outcome {
     if let Error::Status(code) = e {
         return Outcome::Cell("status".to_owned(), format!("status {code}"));

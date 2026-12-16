@@ -1,0 +1,24 @@
+{
+ "sources": [
+  "tangency-labs/solidcraft#18476"
+ ],
+ "what": "6 bosses 20 mm apart on an 80 mm path: the sixth runs straight past the end, off the plate",
+ "source": "analytic",
+ "method": "the boss sits at the path's start (10, 10), so the copies are measured from there: stations 0, 20 ... 100. Five are on the path, at x = 10, 30 ... 90; the sixth carries on straight 20 mm past the end, to x = 110: r 3, so x 107 to 113, clear of the plate (x 0 to 100). A joined copy that touches nothing stays in the body as its own shell, as any join apart does: 2 shells. Plate 100x20x5 = 10000 plus 6 bosses r3 h5: 6 pi 9 5; faces: plate 6 + 2 for each boss on it (side, top) + 3 for the one apart (side, top, bottom) = 19; bbox to x 113",
+ "body_count": 1,
+ "shells": 2,
+ "faces": 19,
+ "volume_mm3": 10848.230016469246,
+ "bbox": {
+  "min": [
+   0,
+   0,
+   0
+  ],
+  "max": [
+   113,
+   20,
+   10
+  ]
+ }
+}

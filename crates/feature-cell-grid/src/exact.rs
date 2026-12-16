@@ -14,6 +14,7 @@
 //! whose chords cannot be cut to [`CHORD`] is refused ([`Edge::of`] is `None`). Lines and arcs
 //! are measured in closed form, from the nearer end of a segment so that large coordinates keep
 //! their clearance.
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use cad_values::Seg2;
@@ -33,6 +34,24 @@ const GRAZE: f64 = 1e-9;
 
 /// The most buckets along each side of the grid that holds the edges near each cell.
 const MAX_BUCKETS: f64 = 256.0;
+
+/// The most edge entries the buckets hold in all (an edge counts once in each bucket it is in).
+const MAX_ENTRIES: usize = 4_000_000;
+
+/// The bucket `(column, row)` of the point `(x, y)` in a grid from `lo` of `size`-wide buckets,
+/// clamped to the `(nx, ny)` buckets there are.
+fn bucket_of(x: f64, y: f64, lo: Vec2, size: f64, (nx, ny): (usize, usize)) -> (usize, usize) {
+    let clamp = |v: f64, n: usize| (v.floor().max(0.0) as usize).min(n.saturating_sub(1));
+    (clamp((x - lo.x) / size, nx), clamp((y - lo.y) / size, ny))
+}
+
+/// How many entries edges of `boxes` take in that grid: each the buckets its box covers.
+fn entries(boxes: &[[f64; 4]], lo: Vec2, size: f64, dims: (usize, usize)) -> usize {
+    boxes.iter().fold(0usize, |sum, b| {
+        let ((i0, j0), (i1, j1)) = (bucket_of(b[0], b[1], lo, size, dims), bucket_of(b[2], b[3], lo, size, dims));
+        sum.saturating_add((i1.saturating_sub(i0) + 1).saturating_mul(j1.saturating_sub(j0) + 1))
+    })
+}
 
 /// A piece of the field's boundary: a line, an arc of a circle, or any other curve (a conic or a
 /// Bézier), each measured on itself.
@@ -56,7 +75,7 @@ pub(crate) enum Edge {
 /// The segment `seg` moved as the planner moves the field into the lattice frame: turned by
 /// `turn` about the origin, then shifted.
 pub(crate) fn moved_seg(seg: &Seg2, turn: f64, shift: Vec2) -> Seg2 {
-    let (s, c) = turn.sin_cos();
+    let (s, c) = turn.det_sin_cos();
     let f = |p: Vec2| Vec2::new(c * p.x - s * p.y, s * p.x + c * p.y) + shift;
     match *seg {
         Seg2::Line { a, b } => Seg2::Line { a: f(a), b: f(b) },
@@ -74,7 +93,7 @@ pub(crate) fn moved_seg(seg: &Seg2, turn: f64, shift: Vec2) -> Seg2 {
 }
 
 fn unit(a: f64) -> Vec2 {
-    Vec2::new(a.cos(), a.sin())
+    Vec2::new(a.det_cos(), a.det_sin())
 }
 
 fn perp(v: Vec2) -> Vec2 {
@@ -197,7 +216,7 @@ impl Edge {
             Edge::Line(a, b) => !(to_segment(p, a, b) > limit),
             Edge::Arc { center, radius, start, sweep } => {
                 let v = p - center;
-                let d = if sweeps(start, sweep, v.y.atan2(v.x)) {
+                let d = if sweeps(start, sweep, v.y.det_atan2(v.x)) {
                     (v.length() - radius).abs()
                 } else {
                     p.distance(self.start()).min(p.distance(self.end()))
@@ -253,14 +272,14 @@ impl Edge {
             for place in [foot_at - half, foot_at + half] {
                 if place >= -tol_t && place <= len + tol_t {
                     let q = foot + u * (place - foot_at);
-                    if sweeps(start, sweep, q.y.atan2(q.x)) {
+                    if sweeps(start, sweep, q.y.det_atan2(q.x)) {
                         return 0.0;
                     }
                 }
             }
         }
         // Nearest where the segment comes nearest the circle's centre.
-        if h > 1e-300 && foot_at > 0.0 && foot_at < len && sweeps(start, sweep, foot.y.atan2(foot.x)) {
+        if h > 1e-300 && foot_at > 0.0 && foot_at < len && sweeps(start, sweep, foot.y.det_atan2(foot.x)) {
             m = m.min((h - radius).abs());
         }
         m
@@ -273,7 +292,7 @@ impl Edge {
             return f64::NAN;
         };
         let v = p - center;
-        if sweeps(start, sweep, v.y.atan2(v.x)) { (v.length() - radius).abs() } else { p.distance(self.start()).min(p.distance(self.end())) }
+        if sweeps(start, sweep, v.y.det_atan2(v.x)) { (v.length() - radius).abs() } else { p.distance(self.start()).min(p.distance(self.end())) }
     }
 }
 
@@ -309,8 +328,17 @@ impl ExactField {
         if !(lo.x.is_finite() && lo.y.is_finite() && hi.x.is_finite() && hi.y.is_finite()) {
             return ExactField { edges: Vec::new(), boxes: Vec::new(), lo: Vec2::ZERO, size: 1.0, nx: 1, ny: 1, buckets: vec![Vec::new()] };
         }
-        let size = (2.0 * pitch).max((hi.x - lo.x) / MAX_BUCKETS).max((hi.y - lo.y) / MAX_BUCKETS).max(1e-6);
-        let (nx, ny) = (((hi.x - lo.x) / size) as usize + 1, ((hi.y - lo.y) / size) as usize + 1);
+        let dims = |size: f64| (((hi.x - lo.x) / size) as usize + 1, ((hi.y - lo.y) / size) as usize + 1);
+        let mut size = (2.0 * pitch).max((hi.x - lo.x) / MAX_BUCKETS).max((hi.y - lo.y) / MAX_BUCKETS).max(1e-6);
+        let (mut nx, mut ny) = dims(size);
+        // An edge is listed in every bucket its box covers, so edges whose boxes reach across much
+        // of the field (the spikes of a star) would take edges times buckets entries: gigabytes for
+        // a field of many such edges. The buckets widen until the entries fit [`MAX_ENTRIES`]; they
+        // only choose which edges a cell is measured against, so the answers stay the same.
+        while (nx > 1 || ny > 1) && entries(&boxes, lo, size, (nx, ny)) > MAX_ENTRIES {
+            size *= 2.0;
+            (nx, ny) = dims(size);
+        }
         let mut field = ExactField { edges, boxes, lo, size, nx, ny, buckets: vec![Vec::new(); nx * ny] };
         for k in 0..field.edges.len() {
             let Some(&b) = field.boxes.get(k) else {
@@ -329,8 +357,13 @@ impl ExactField {
     }
 
     fn index(&self, x: f64, y: f64) -> (usize, usize) {
-        let clamp = |v: f64, n: usize| (v.floor().max(0.0) as usize).min(n.saturating_sub(1));
-        (clamp((x - self.lo.x) / self.size, self.nx), clamp((y - self.lo.y) / self.size, self.ny))
+        bucket_of(x, y, self.lo, self.size, (self.nx, self.ny))
+    }
+
+    /// The edge entries the buckets hold in all.
+    #[cfg(test)]
+    pub fn entries(&self) -> usize {
+        self.buckets.iter().map(Vec::len).sum()
     }
 
     /// The indices of the edges in the buckets that the box `(x0, y0, x1, y1)` grown by `reach`

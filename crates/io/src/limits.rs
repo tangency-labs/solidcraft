@@ -7,6 +7,10 @@
 //!
 //! A point cloud file ([`Kind::PointCloud`]) follows the limit for import files and is never read
 //! under the 1 GiB it has always had: the preference raises that limit, never lowers it.
+//!
+//! A DXF or SVG drawing inserted into a sketch has a fixed limit, [`crate::MAX_DRAWING_BYTES`],
+//! which neither the preference nor the flag raises: [`read_drawing`] refuses a larger file with
+//! its size and that limit (#26631).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -309,6 +313,43 @@ pub fn explain(kind: Kind, error: std::io::Error) -> std::io::Error {
     } else {
         error
     }
+}
+
+/// What a refusal of a DXF or SVG drawing adds after the limit: neither the preference nor
+/// `--max-file-size` raises [`crate::MAX_DRAWING_BYTES`], so the message says so instead of how to
+/// raise it (#26631).
+fn drawing_limit_note() -> &'static str {
+    if ADJUSTABLE { " Largest file to open and --max-file-size don't change it." } else { "" }
+}
+
+/// The message refusing a `size`-byte DXF or SVG drawing: over [`crate::MAX_DRAWING_BYTES`], a
+/// fixed limit, as the DXF and SVG readers size their own budgets from it.
+pub fn drawing_too_large(size: u64) -> String {
+    format!(
+        "file too large ({}; the limit for DXF and SVG drawings is {}).{}",
+        describe(size),
+        describe(crate::MAX_DRAWING_BYTES as u64),
+        drawing_limit_note()
+    )
+}
+
+/// [`crate::vfs::read`] of a DXF or SVG drawing. A file over [`crate::MAX_DRAWING_BYTES`] is
+/// refused before it is read, with [`drawing_too_large`]'s message.
+pub fn read_drawing(path: &str) -> std::io::Result<Vec<u8>> {
+    let limit = crate::MAX_DRAWING_BYTES;
+    if let Ok(size) = crate::vfs::len(path)
+        && size > limit as u64
+    {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, drawing_too_large(size)));
+    }
+    crate::vfs::read(path, limit).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData && error.to_string() == "file too large" {
+            let message = format!("file too large (over the {} limit for DXF and SVG drawings).{}", describe(limit as u64), drawing_limit_note());
+            std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+        } else {
+            error
+        }
+    })
 }
 
 /// A size as people write it: whole gigabytes as `2 GB`, anything else in megabytes.

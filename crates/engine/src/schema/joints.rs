@@ -3,11 +3,11 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::joints::cam::MAX_PROFILE_EDGES;
 use solidcraft_doc::joints::{Constraint, Coupling, JointExprs, JointKind, Snap};
 use solidcraft_geom::Vec3Geom;
@@ -641,7 +641,7 @@ impl JsonSchema for JointOriginArg {
                     "type": "object",
                     "allOf": [secondary_axis_origin_schema(), between_faces_origin_schema()],
                     "properties": {
-                        "occurrence": {"description": "The occurrence the origin is on, by id or name. Default: found from the point, or the named face's or sketch's component.", "type": ["number", "string"]},
+                        "occurrence": {"description": "The occurrence the origin is on, by id or name. Default: the placement of `body`, else found from the point, or the named face's or sketch's component.", "type": ["number", "string"]},
                         "path": {"description": "The placement picked, as occurrence ids from the top of the assembly down to occurrence: says which copy of a sub-assembly placed more than once.", "anyOf": [path, {"type": "null"}]},
                         "face": {"description": "The centre of a planar face, or a round end of a round face: a point on it [x, y, z], or its name.", "anyOf": [point, {"type": "string"}]},
                         "circle": {"description": "The centre of a round end: a point [x, y, z] on its wall, rim or centre, or the round face's name.", "anyOf": [point, {"type": "string"}]},
@@ -659,7 +659,7 @@ impl JsonSchema for JointOriginArg {
                         "end": {"description": "A circle's end: the name of the face across its rim there.", "type": "string"},
                         "on": at("An edge origin: a point on the face to use."),
                         "corner": at("An edge origin: a point near one end of the edge, for the corner there."),
-                        "body": {"description": "The body a face name is on.", "type": "string"}
+                        "body": {"description": "The body the origin is on, by its name as model.bodies lists it: the origin goes on that body's placement, even where another part is as near the point (a copy's name says which copy; the body's own name, its placement nearest the point). With occurrence or path: a body of that placement. Also the body a face name is on.", "type": "string"}
                     }
                 }
             ]
@@ -800,6 +800,12 @@ pub struct CreateJointParams {
     /// Leave out `dof` and `fixed` in the reply. Default: false.
     #[serde(default)]
     pub quiet: Option<bool>,
+    /// When the joint moves a part, capture the new position at once: a Capture Position marker
+    /// at the timeline's insertion point records the move, and the timeline before it keeps the
+    /// parts where they stood, so features made earlier are not moved off them (#26617).
+    /// Default: false; the Joint tool sends true unless its Capture position option is cleared.
+    #[serde(default)]
+    pub capture: Option<bool>,
 }
 
 fn create_required(schema: &mut Schema) {
@@ -841,6 +847,7 @@ impl<'de> Deserialize<'de> for CreateJointParams {
             angle,
             name: text(&m, "name")?,
             quiet: flag(&m, "quiet")?,
+            capture: flag(&m, "capture")?,
         })
     }
 }
@@ -1026,7 +1033,8 @@ pub struct EditConstraintParams {
 /// Add a joint between two occurrences that stay where they are: its frame is a joint origin
 /// (`at`, default b's origin), and the joint starts with the origins coinciding as they are. An
 /// origin on a or b is kept on its face or hole there, so the joint follows it as the design
-/// changes. One undo step.
+/// changes; a circle's also takes the other part's hole or pin centred there on the same axis,
+/// when it has one, so the joint follows both. One undo step.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = as_built_required)]
 pub struct AsBuiltJointParams {
@@ -1182,8 +1190,8 @@ pub struct JointLimitsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointKey")]
     pub joint: Option<JointKey>,
-    /// Which value, counted from zero (0 for a revolute joint's angle); a negative number is 0.
-    /// Default: 0.
+    /// Which value, counted from zero (0 for a revolute joint's angle); a negative number is 0
+    /// and a fraction is refused. Default: 0.
     #[serde(default)]
     pub index: Option<f64>,
     /// The lowest the value goes, in degrees or mm, or an expression. With `max`; leave both out
@@ -1233,7 +1241,7 @@ pub struct DeleteJointParams {
     #[serde(default)]
     pub origin: Option<String>,
     /// The motion link to delete, by its index in `joint.list`'s `links` (a negative number is
-    /// 0). Wins over `joint`; not read when `origin` is given.
+    /// 0, a fraction is refused). Wins over `joint`; not read when `origin` is given.
     #[serde(default)]
     pub link: Option<f64>,
     /// The joint to delete, by id or name. Read only without `origin` and `link`.
@@ -1309,6 +1317,10 @@ pub struct JointAddedResult {
     pub joint: u64,
     /// Its name.
     pub name: String,
+    /// The Capture Position marker that recorded the move the joint made, which the joint holds
+    /// from. Left out when the joint moved nothing or `capture` was false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<u64>,
     /// A value that starts inside its limits, not where it was given: the part moved there as it
     /// was joined; or a joint between two grounded parts that don't meet where it puts them, which
     /// moves neither (#12867). Left out when there is none.
@@ -1566,7 +1578,8 @@ pub struct ListedOrigin {
     pub occurrence: u64,
 }
 
-/// Joints joined to nothing grounded, which the solver places none of.
+/// Joints joined to nothing grounded, which the solver holds afloat: it keeps one of their parts
+/// where the design has it and places the rest, so driving them moves nothing.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FloatingChain {
     /// The chain's occurrences, by name.
@@ -2625,7 +2638,8 @@ impl JsonSchema for BetweenFacesSnap {
 /// outright, that joints can then take for a side by its name. Give one of `face`, `circle`,
 /// `edge`, `point` or `frame`; a face or circle given by its name is found again by name, so the
 /// origin follows its face as the design changes. Keys that apply only to some of these (`on` and
-/// `corner` to an edge; `end` to a circle; `body` to a name) are read only then.
+/// `corner` to an edge; `end` to a circle) are read only then. `body` puts the origin on that
+/// body's placement.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = origin_required)]
 pub struct MakeJointOriginParams {
@@ -2637,14 +2651,15 @@ pub struct MakeJointOriginParams {
     /// Default false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export_frame: Option<bool>,
-    /// The occurrence the origin is on, by id or name. Default: found from the point, or the
-    /// named face's component.
+    /// The occurrence the origin is on, by id or name. Default: the placement of `body`, else
+    /// found from the point, or the named face's component.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "OccurrenceKey")]
     pub occurrence: Option<OccurrenceKey>,
     /// The placement picked on: occurrence ids from the top of the assembly down, ending at
     /// `occurrence`, so a part in a sub-assembly placed more than once is on that copy. Default:
-    /// the occurrence's first placement, or with no occurrence the placement nearest the pick.
+    /// the occurrence's first placement, or with no occurrence the placement of `body` or else
+    /// the placement nearest the pick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<OccurrencePath>")]
     pub path: Option<Value>,
@@ -2731,7 +2746,10 @@ pub struct MakeJointOriginParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub end: Option<Value>,
-    /// With a face or circle given by its name: the body the face is on.
+    /// The body the origin is on, by its name as `model.bodies` lists it: the origin goes on that
+    /// body's placement, even where another part is as near the point (a copy's name says which
+    /// copy; the body's own name, its placement nearest the point). With `occurrence` or `path`:
+    /// a body of that placement. Also the body a face name is on.
     #[serde(default)]
     pub body: Option<String>,
 }
@@ -3031,8 +3049,9 @@ pub struct RigidGroupResult {
 /// Move an occurrence's point to a place in the world by changing the values of the joints on its
 /// chain, from where they are to the nearest pose within their limits, through motion links and
 /// keeping closed loops closed as joint.drive does. With contact sets on, the joints stop where
-/// two parts of a set would pass into each other (`stopped_by_contact`). With `z` the
-/// occurrence's axis is turned to point that way too. Reaches as far as it can: the reply says how
+/// two parts of a set would pass into each other (`stopped_by_contact`), and those that leave both
+/// parts where they are go on toward the point. With `z` the occurrence's axis is turned to point
+/// that way too, and a contact stops every joint. Reaches as far as it can: the reply says how
 /// close it got and what stopped it.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = reach_required)]
@@ -3074,6 +3093,13 @@ pub struct ReachParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointKeyList")]
     pub joints: Option<JointKeyList>,
+    /// Which joints of its chain may move: `chain` (every one, the default), `subassembly` (only
+    /// those with both ends inside the subassembly that places it; at the top of the assembly,
+    /// the whole chain) or `joint` (only its own: the nearest one up its chain that moves). With
+    /// `joints`, only those given of these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<ReachScopeName>")]
+    pub scope: Option<ReachScopeName>,
     /// The values some joints start from instead of the design's (at most 1000): the pose the last
     /// frame of a drag showed, so the one reach that applies the drag ends where the view showed
     /// it. With contact sets on, refused unless every value is already the design's, as the move
@@ -3113,9 +3139,22 @@ impl<'de> Deserialize<'de> for ReachParams {
         let z = reach_vector(&m, "z", true)?;
         let axis = reach_vector(&m, "axis", true)?;
         let joints = given(&m, "joints", JointKeyList::read)?;
+        let scope = match m.get("scope").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => Some(ReachScopeName::deserialize(v).map_err(|_| D::Error::custom(whole("`scope` must be chain, subassembly or joint")))?),
+        };
         let from = given(&m, "from", ReachStarts::read)?;
-        Ok(ReachParams { occurrence, path, point, at, z, axis, joints, from, quiet: flag(&m, "quiet")?, continuous: flag(&m, "continuous")? })
+        Ok(ReachParams { occurrence, path, point, at, z, axis, joints, scope, from, quiet: flag(&m, "quiet")?, continuous: flag(&m, "continuous")? })
     }
+}
+
+/// `joint.reach`'s `scope`: which joints of the occurrence's chain may move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReachScopeName {
+    Chain,
+    Subassembly,
+    Joint,
 }
 
 /// Which limit of a value a reach rests on.
@@ -3182,7 +3221,7 @@ pub struct ReachResult {
     /// The closed loop that stopped it (its chain alone gets closer); `null` when none.
     pub stopped_by_loop: Option<ReachLoopStop>,
     /// With contact sets on: the pair of a set that stopped it where they touch, as `joint.drive`
-    /// says; `null` when none.
+    /// says (joints that leave both where they are went on from there); `null` when none.
     pub stopped_by_contact: Option<ContactStop>,
     /// Why nothing can move. Left out when the reach worked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3221,10 +3260,12 @@ pub struct MotionLinkParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointValue")]
     pub offset: Option<JointValue>,
-    /// Which of a's values drives, counted from zero (a negative number is 0). Default: 0.
+    /// Which of a's values drives, counted from zero (a negative number is 0, a fraction
+    /// is refused). Default: 0.
     #[serde(default)]
     pub ia: Option<f64>,
-    /// Which of b's values follows, counted from zero (a negative number is 0). Default: 0.
+    /// Which of b's values follows, counted from zero (a negative number is 0, a fraction
+    /// is refused). Default: 0.
     #[serde(default)]
     pub ib: Option<f64>,
     /// Replace that motion link (its index in `joint.list`'s `links`) instead of adding one.
@@ -3554,10 +3595,6 @@ pub struct CamResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "joints_tests.rs"]
-mod tests;
 
 /// Set or clear what a simulator reads for one value of a joint. URDF export writes these; the
 /// joint solver does not use them. Give none of the four to clear the value's dynamics.

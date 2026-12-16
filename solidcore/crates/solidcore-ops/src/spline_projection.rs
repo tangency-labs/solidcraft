@@ -221,6 +221,30 @@ pub fn cylinder_edge_projection(
     found.map(record_pieces)
 }
 
+/// A planar edge held as a spline, read in `plane` as the arc of the circle its ends and the
+/// directions it leaves them in give, every span certified within `tol` of it
+/// ([`kernel::end_tangent_circle_projection`]): the end of a variable round, whose radius there is
+/// that circle's. An analytic curve keeps the general path's own reading. The caller checks that
+/// the edge lies in a plane parallel to `plane` ([`has_parallel_projection`]).
+pub fn end_tangent_circle_projection(
+    body: &solidcore_record::brep::Brep,
+    plane: &Plane,
+    index: usize,
+    tol: f64,
+) -> Option<Vec<PlanarPiece>> {
+    let edge = body.edges.get(index)?;
+    if matches!(
+        &edge.curve,
+        Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. } | Curve::Polyline { .. }
+    ) {
+        return None;
+    }
+    let curve = convert::curve(edge.parameters()).ok()?;
+    let ends = edge_ends(body, edge, &curve, tol)?;
+    kernel::end_tangent_circle_projection(&curve, edge.interval, ends, &convert::plane(plane), tol)
+        .map(record_pieces)
+}
+
 /// Project the requested native record edges without building or changing their body.
 /// Indices or curves that cannot be read exactly have `None` as their result.
 pub fn project_edges(

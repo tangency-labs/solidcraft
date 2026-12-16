@@ -91,8 +91,10 @@ impl AppearanceHost for SolveApp {
             self.prefs_window.theme_picker_night = night;
         }
     }
+    /// The theme's options, then the plugin effects that are on, each with an Off switch.
     fn theme_rows(&mut self, ui: &mut egui::Ui) {
         theme_options_row(self, ui);
+        crate::plugins::effects_on(self, ui);
     }
     /// The theme options row edits a theme's options, so the browser badges the themes with some.
     // Nearly every theme has options now (the accent), so the browser no longer badges the ones that do.
@@ -127,7 +129,8 @@ impl AppearanceHost for SolveApp {
 }
 
 /// The 3D view's rows of the Appearance page, above the accent: the view in the theme's colours,
-/// or the Light or Dark theme's (#4146), its background, a picture behind the model and the logo.
+/// or the Light or Dark theme's (#4146), its background, a picture behind the model, the logo and
+/// the width of the edge under the pointer.
 fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     // The view's background: the theme's gradient, one colour of the user's (#7688), or a
@@ -253,6 +256,8 @@ fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.preferences.logo_accent = selected == 1;
         }
     });
+    // The width of the edge under the pointer (#22042): 2 pt as before, up to 6 for a thicker hover.
+    setting::hover_edge_width(app, ui);
 }
 
 /// Renders the Layout & Panels preferences page, configuring interface density, window layout, dock placement, and timeline display style.
@@ -735,7 +740,7 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui_kit::settings_section(ui, "toolbar_tabs", tr!(app, "prefs.toolbar_tabs"), |ui| {
             ui.horizontal_wrapped(|ui| {
                 for tab in crate::workspace::choosable_tabs() {
-                    let label = crate::toolbar::ribbon_label(app, tab);
+                    let label = crate::toolbar::tab_title(app, tab);
                     let on = crate::workspace::tab_turned_on(app, tab);
                     if ui_kit::settings_tab_chip(ui, tab, &label, crate::workspace::tab_icon(tab), on) {
                         crate::workspace::set_tab_shown(app, tab, !on);
