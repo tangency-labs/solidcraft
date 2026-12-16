@@ -3355,7 +3355,7 @@ fn each_slot_reaches_its_own_reference() {
     let mut kinds = [
         (DimensionKind::Linear { a: point("a"), b: point("b"), direction, reading }, vec![(a, "corner a"), (b, "corner b")]),
         (DimensionKind::Length { edge: edge("e"), direction, reading }, vec![(SlotParam::Edge, "edge e")]),
-        (DimensionKind::Angle { a: edge("a"), b: edge("b"), reading, other_side: false }, vec![(a, "edge a"), (b, "edge b")]),
+        (DimensionKind::Angle { a: edge("a").into(), b: edge("b").into(), reading, other_side: false }, vec![(a, "edge a"), (b, "edge b")]),
         (DimensionKind::Radial { edge: edge("e"), diameter: false }, vec![(SlotParam::Edge, "edge e")]),
         (
             DimensionKind::Chain { points: vec![point("0"), point("1")], direction },
@@ -3374,6 +3374,7 @@ fn each_slot_reaches_its_own_reference() {
                 Ok(Slot::Edge(e)) => Some(e.name.clone()),
                 Ok(Slot::Point(ModelPoint::Body(p))) => Some(p.edges.concat()),
                 Ok(Slot::Point(ModelPoint::Intersection(_))) => Some("intersection".into()),
+                Ok(Slot::Point(ModelPoint::Outline(_)) | Slot::Outline(_)) => Some("outline".into()),
                 Ok(Slot::Face(f)) => Some(f.name.clone()),
                 Err(e) => {
                     assert!(e.to_string().contains("this dimension's slots are"), "{e}");

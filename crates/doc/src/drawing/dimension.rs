@@ -10,7 +10,8 @@
 //!   the view.
 //! - **Length**: a straight edge's ends ([`ModelEdge`]).
 //! - **Angle**: between two straight edges, the smaller angle between their lines, or on its other
-//!   side π minus it, whichever way the kernel runs the edges.
+//!   side π minus it, whichever way the kernel runs the edges. Either line may be an outline line
+//!   of a cylinder or a cone ([`ModelOutline`]), as may either end of a linear dimension.
 //! - **Radial** (W20a): a circle's or an arc's radius, or its diameter, on a view that sees it face
 //!   on, read exactly from the body. An edge held as a spline that keeps to the circle its ends and
 //!   end directions give, such as a variable fillet's end (#26625), reads that circle's: the
@@ -103,7 +104,8 @@ use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_s
 
 use crate::appearance::{face_index_at, pick_tolerance};
 pub use crate::model_ref::{
-    BodyPoint, Candidate, EdgeEnd, IntersectionPoint, LineIntersection, ModelEdge, ModelFace, ModelLine, ModelPoint, Reference, Status,
+    AngleLine, BodyPoint, Candidate, EdgeEnd, IntersectionPoint, LineIntersection, ModelEdge, ModelFace, ModelLine, ModelOutline, ModelPoint, OutlineRef,
+    Reference, Status,
 };
 use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
 use crate::naming::{face_name_exact, face_names};
@@ -374,11 +376,11 @@ pub enum DimensionKind {
     /// A straight edge's length: the distance between its ends. A round edge the view sees
     /// edge-on is drawn as a line, and its length is that line's.
     Length { edge: ModelEdge, direction: LinearDirection, reading: Reading },
-    /// The angle between two edges' lines (straight edges, or round edges the view sees edge-on):
+    /// The angle between two lines (straight edges, round edges the view sees edge-on, or outline lines):
     /// the smaller one, or with `other_side` π minus it.
     Angle {
-        a: ModelEdge,
-        b: ModelEdge,
+        a: AngleLine,
+        b: AngleLine,
         reading: Reading,
         #[serde(default, skip_serializing_if = "is_false")]
         other_side: bool,
@@ -424,7 +426,7 @@ impl DimensionKind {
         match self {
             DimensionKind::Linear { a, b, .. } => a.references().into_iter().chain(b.references()).collect(),
             DimensionKind::Length { edge, .. } | DimensionKind::Radial { edge, .. } => vec![Reference::Edge(edge)],
-            DimensionKind::Angle { a, b, .. } => vec![Reference::Edge(a), Reference::Edge(b)],
+            DimensionKind::Angle { a, b, .. } => vec![a.reference(), b.reference()],
             DimensionKind::Chain { points, .. } => points.iter().flat_map(ModelPoint::references).collect(),
             DimensionKind::Baseline { origin, targets, .. } | DimensionKind::Ordinate { origin, targets, .. } => {
                 std::iter::once(origin).chain(targets).flat_map(ModelPoint::references).collect()
@@ -524,8 +526,8 @@ impl Drawing {
                 check_direction(*direction, *reading)?;
             }
             DimensionKind::Angle { a, b, .. } => {
-                check_edge(a)?;
-                check_edge(b)?;
+                check_angle_line(a)?;
+                check_angle_line(b)?;
             }
             DimensionKind::Radial { edge, .. } => check_edge(edge)?,
             DimensionKind::Chain { points, direction } => {
@@ -639,6 +641,24 @@ pub(crate) fn check_face(face: &ModelFace) -> Result<()> {
     check_reference_name(&face.name)
 }
 
+/// An outline line's rules: its face's, and a direction it faces that is not zero and not larger
+/// than a drawing's numbers are.
+fn check_outline(outline: &ModelOutline) -> Result<()> {
+    check_face(&outline.face)?;
+    let [x, y, z] = outline.toward;
+    let size = x.abs().max(y.abs()).max(z.abs());
+    require(size.is_finite() && size > 0.0 && size <= MAX_REAL, || {
+        format!("an outline's `toward` is a direction, three finite numbers that are not all zero, at most {MAX_REAL} each")
+    })
+}
+
+fn check_angle_line(line: &AngleLine) -> Result<()> {
+    match line {
+        AngleLine::Edge(edge) => check_edge(edge),
+        AngleLine::Outline(line) => check_outline(&line.outline),
+    }
+}
+
 fn check_line(line: &ModelLine) -> Result<()> {
     match line {
         ModelLine::Edge(edge) => check_edge(edge),
@@ -670,6 +690,7 @@ pub(super) fn check_point(point: &ModelPoint) -> Result<()> {
             check_line(&point.intersection.a)?;
             check_line(&point.intersection.b)
         }
+        ModelPoint::Outline(line) => check_outline(&line.outline),
     }
 }
 
@@ -839,6 +860,48 @@ impl Document {
         let name = face_names(b).get(face).filter(|n| !n.is_empty()).cloned();
         let name = name.ok_or_else(|| DocError::Invalid(format!("face {face} of `{}` has no name", b.name)))?;
         Ok(ModelFace { body: b.name.clone(), origin_feature: b.feature, name, path: path.to_vec() })
+    }
+
+    /// The outline line of the cylinder or cone `pick` names, as a dimension saves it: the face, and
+    /// the way the line faces on the body (a unit vector in the body's own frame). `facing` says which
+    /// of the face's two lines on the view through `basis`: a plain side is turned into that way, a
+    /// way is kept (made a unit vector). A face on no cylinder or cone, or a way that is zero or not
+    /// finite, is refused.
+    pub fn outline_reference(&self, model: &Model, pick: &EdgePick, path: &[u64], facing: &OutlineFacing, basis: &Plane) -> Result<ModelOutline> {
+        let face = self.face_reference(model, pick, path)?;
+        if !matches!(self.face_round(model, &face), Some(RoundFace::Cylinder | RoundFace::Cone)) {
+            return Err(DocError::Invalid(format!(
+                "face `{}` of `{}` isn't on a cylinder or a cone: only their outlines are lines",
+                face.name, face.body
+            )));
+        }
+        let toward = match facing {
+            OutlineFacing::Toward(way) => way.normalized().filter(|w| [w.x, w.y, w.z].iter().all(|c| c.is_finite())).ok_or_else(|| {
+                DocError::Invalid("an outline's `toward` is a direction, three finite numbers that are not all zero".into())
+            })?,
+            OutlineFacing::Left | OutlineFacing::Right => {
+                let mut lookup = Lookup::new(self, model);
+                let sides = lookup.outline_sides(&face, basis).map_err(|status| DocError::Invalid(status_text(&status)))?;
+                // The line's direction on the view, as a pair of lines, read toward +x (or +y when upright);
+                // its left is a quarter turn counter-clockwise from that.
+                let axis = match &sides.surface {
+                    OutlineSurface::Cylinder(on) => on.cylinder.axis,
+                    OutlineSurface::Cone { on, cone, .. } => apply_vector(&on.frame, cone.axis),
+                };
+                let (mut x, mut y) = (axis.dot(basis.x), axis.dot(basis.y));
+                if x < -1e-9 || (x.abs() <= 1e-9 && y < 0.0) {
+                    (x, y) = (-x, -y);
+                }
+                let left = basis.x * -y + basis.y * x;
+                let left = if matches!(facing, OutlineFacing::Left) { left } else { -left };
+                let i = usize::from(sides.ways[1].dot(left) > sides.ways[0].dot(left));
+                let to_body = mat_inverse(&sides.frame).ok_or_else(|| DocError::Invalid("its occurrence flattens it".into()))?;
+                apply_vector(&to_body, sides.ways[i])
+                    .normalized()
+                    .ok_or_else(|| DocError::Invalid("the outline's direction is not a direction".into()))?
+            }
+        };
+        Ok(ModelOutline { face, toward: [toward.x, toward.y, toward.z] })
     }
 
     /// The straight edge `pick` names, found as [`Document::edge_reference`] finds it: its two ends in
@@ -1197,7 +1260,7 @@ impl Document {
         let mut lookup = Lookup::new(self, model);
         let mut at = |p: &ModelPoint| match p {
             ModelPoint::Body(point) => lookup.corner(point).ok().map(|(q, _)| q),
-            ModelPoint::Intersection(_) => None,
+            ModelPoint::Intersection(_) | ModelPoint::Outline(_) => None,
         };
         let (from, to) = (at(&a)?, at(&b)?);
         let measured = measure::linear(basis, from, to, direction, Reading::Projected).ok()?;
@@ -1642,6 +1705,40 @@ impl OnCylinder {
     }
 }
 
+/// How near to equal the two outline lines' leans toward a picked direction are told apart: at or under
+/// this, which was picked can't be told.
+const OUTLINE_TIE: f64 = 1e-6;
+
+/// The surface two outline lines are on ([`Lookup::outline_sides`]).
+enum OutlineSurface {
+    Cylinder(OnCylinder),
+    /// A cone, with its two sides' rays from the apex, in the body's own frame.
+    Cone { on: OnSurface, cone: Cone, rays: [Vec3; 2] },
+}
+
+/// The two outline lines of a cylinder or a cone on a view.
+struct OutlineSides {
+    /// The way each line faces: outward from the axis and square to it, in the design's frame.
+    ways: [Vec3; 2],
+    /// The body's frame (its geometry to the design's).
+    frame: Mat,
+    exact: bool,
+    surface: OutlineSurface,
+}
+
+/// Which of a cylinder's or a cone's two outline lines a command picks, when it picks by the
+/// line's place on paper (a plain side) or by the way the line faces on the model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OutlineFacing {
+    /// The line on the left, travelling along the pair of lines toward the view's right (or up, for
+    /// an upright one).
+    Left,
+    /// The other, on the right.
+    Right,
+    /// The way it faces, a direction in the body's own frame (not yet a unit vector).
+    Toward(Vec3),
+}
+
 /// A flat face as the model has it now ([`Lookup::on_plane`]), in the design's frame: a point on it,
 /// and its normal. Its boundary is read on the body.
 struct OnPlane {
@@ -1936,8 +2033,8 @@ impl<'a> Lookup<'a> {
                 Ok(Found::new(measured, vec![a, b], found.exact))
             }
             DimensionKind::Angle { a, b, reading, other_side } => {
-                let (a, exact_a) = self.line(a, basis)?;
-                let (b, exact_b) = self.line(b, basis)?;
+                let (a, exact_a) = self.angle_line(a, basis)?;
+                let (b, exact_b) = self.angle_line(b, basis)?;
                 let between = measure::angle(basis, (a[0], a[1]), AngleFrom::Edge(b[0], b[1]), *reading).map_err(unmeasurable)?;
                 let value = between_lines(between.value, *other_side);
                 let points = vec![a[0], a[1], b[0], b[1]];
@@ -2248,6 +2345,11 @@ impl<'a> Lookup<'a> {
         match point {
             ModelPoint::Body(body_point) => self.corner(body_point).map(|(at, exact)| ResolvedPoint { at, exact, in_3d: true }),
             ModelPoint::Intersection(int) => self.intersection(&int.intersection, basis),
+            ModelPoint::Outline(line) => {
+                let basis = basis.ok_or_else(|| Status::Unmeasurable("an outline line is of one view: it can't be measured without it".into()))?;
+                let ([from, to], exact) = self.outline_ends(&line.outline, basis)?;
+                Ok(ResolvedPoint { at: (from + to) * 0.5, exact, in_3d: true })
+            }
         }
     }
 
@@ -2551,6 +2653,91 @@ impl<'a> Lookup<'a> {
         let measured = Measured { value: 2.0 * on.cylinder.radius, foreshortened: false };
         let span = on.axial_span(b)?;
         Ok(Found::new(measured, [on.ends(side, span), on.ends(-side, span)].concat(), on.exact))
+    }
+
+    /// The two outline lines of the cylinder or cone `face` lies on, as the view through `basis`
+    /// draws them: the way each faces from the axis (outward, square to the axis, in the design's
+    /// frame), and the surface they are on.
+    fn outline_sides(&mut self, face: &ModelFace, basis: &Plane) -> std::result::Result<OutlineSides, Status> {
+        match self.on_cylinder(face) {
+            Ok(on) => {
+                let way = measure::silhouette_side(basis, on.cylinder.axis).map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
+                Ok(OutlineSides { ways: [way, -way], frame: on.frame, exact: on.exact, surface: OutlineSurface::Cylinder(on) })
+            }
+            Err(Status::Unmeasurable(_)) => {
+                let (on, cone) = self.on_surface(face, "cone", |c| if let Curved::Cone(c) = c { Some(*c) } else { None }).map_err(|why| match why {
+                    Status::Unmeasurable(_) => {
+                        Status::Unmeasurable(format!("face `{}` isn't on a cylinder or a cone: only their outlines are lines", face.name))
+                    }
+                    other => other,
+                })?;
+                let flattens = || Status::lost("its occurrence flattens it");
+                let to_body = mat_inverse(&on.frame).ok_or_else(flattens)?;
+                let seen = Plane::new(cone.apex, apply_vector(&to_body, basis.x), apply_vector(&to_body, basis.y)).ok_or_else(flattens)?;
+                let (rays, _) = cone.silhouettes(&seen).map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
+                let axis = cone.axis.normalized().ok_or_else(|| Status::Unmeasurable("the cone's axis is zero".into()))?;
+                let outward = |ray: Vec3| (ray - axis * ray.dot(axis)).normalized().and_then(|r| apply_vector(&on.frame, r).normalized());
+                let (Some(first), Some(second)) = (outward(rays[0]), outward(rays[1])) else {
+                    return Err(Status::Unmeasurable("the cone's outline runs along its axis".into()));
+                };
+                Ok(OutlineSides { ways: [first, second], frame: on.frame, exact: on.exact, surface: OutlineSurface::Cone { on, cone, rays } })
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Which of the two outline lines `sides` the outline `toward` (a direction in the body's frame)
+    /// means: the one facing nearer it. Two facing as near are not told apart ("unmeasurable").
+    fn nearest_outline(sides: &OutlineSides, toward: [f64; 3]) -> std::result::Result<usize, Status> {
+        let toward = apply_vector(&sides.frame, Vec3::from(toward)).normalized().ok_or_else(|| Status::lost("its occurrence flattens it"))?;
+        let lean = sides.ways[0].dot(toward) - sides.ways[1].dot(toward);
+        if lean.abs() <= OUTLINE_TIE {
+            return Err(Status::Unmeasurable(
+                "which of this outline's two lines was picked can't be told: the view has turned about a quarter turn from it".into(),
+            ));
+        }
+        Ok(usize::from(lean < 0.0))
+    }
+
+    /// The ends of outline line `i` of `sides`, in the design's frame: along a cylinder's faces, or the
+    /// longest piece of a cone's side on them.
+    fn outline_line(&mut self, sides: &OutlineSides, i: usize, face: &ModelFace) -> std::result::Result<[Vec3; 2], Status> {
+        let state = Arc::clone(&self.state);
+        let gone = || Status::lost("its body no longer exists");
+        match &sides.surface {
+            OutlineSurface::Cylinder(on) => {
+                let b = state.bodies.get(on.body).ok_or_else(gone)?;
+                if !on.sees(b, sides.ways[i])? {
+                    return Err(Status::Unmeasurable(format!("face `{}`'s outline line in this view isn't on it", face.name)));
+                }
+                Ok(on.ends(sides.ways[i], on.axial_span(b)?))
+            }
+            OutlineSurface::Cone { on, cone, rays } => {
+                let b = state.bodies.get(on.body).ok_or_else(gone)?;
+                let bounds = b.body.exact_bounds().map_err(|e| Status::Unmeasurable(e.to_string()))?;
+                let reach = cone.apex.dist(bounds.center()) + bounds.size().len() / 2.0;
+                let edges = rim(b, &on.faces);
+                let (near, far) = ray_on(b, cone.apex, cone.axis, rays[i], reach, &on.faces, &edges)?
+                    .ok_or_else(|| Status::Unmeasurable(format!("face `{}`'s outline line in this view isn't on it", face.name)))?;
+                Ok([near, far].map(|t| apply_point(&on.frame, cone.apex + rays[i] * t)))
+            }
+        }
+    }
+
+    /// The outline line `outline` names, from end to end in the design's frame, on the view through
+    /// `basis`: of its two lines the one facing nearer its `toward`.
+    fn outline_ends(&mut self, outline: &ModelOutline, basis: &Plane) -> std::result::Result<([Vec3; 2], bool), Status> {
+        let sides = self.outline_sides(&outline.face, basis)?;
+        let i = Self::nearest_outline(&sides, outline.toward)?;
+        Ok((self.outline_line(&sides, i, &outline.face)?, sides.exact))
+    }
+
+    /// One line of an angle: an edge's, or an outline's.
+    fn angle_line(&mut self, line: &AngleLine, basis: &Plane) -> std::result::Result<([Vec3; 2], bool), Status> {
+        match line {
+            AngleLine::Edge(edge) => self.line(edge, basis),
+            AngleLine::Outline(line) => self.outline_ends(&line.outline, basis),
+        }
     }
 
     /// The distance between silhouettes `a` and `b` on the view through `basis`, each on its
@@ -2867,6 +3054,14 @@ fn ray_on(
         pieces.push((start, length, class == PointClass::OnBoundary));
     }
     Ok(longest_run(&pieces, false).map(|(start, length)| (start, start + length)))
+}
+
+/// A status's reason in words, for a command that refuses with it.
+fn status_text(status: &Status) -> String {
+    match status {
+        Status::Unmeasurable(why) | Status::Failed(why) | Status::Lost(why, _) => why.clone(),
+        other => format!("{other:?}"),
+    }
 }
 
 /// What a dimension of `kind` reads, where the kind says: `None` for a chain, which shows its

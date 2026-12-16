@@ -412,7 +412,7 @@ fn sketch_measure(s: &Session, ss: &SolvedSketch, c: &Constraint, basis: &Plane)
             let between = value.abs().rem_euclid(PI);
             let other_side = between > FRAC_PI_2;
             let (a, b) = (edge(middle(line(*a)?))?, edge(middle(line(*b)?))?);
-            Ok(Measure { angle: true, ..Measure::new(DimensionKind::Angle { a, b, reading: Reading::Projected, other_side }, between) })
+            Ok(Measure { angle: true, ..Measure::new(DimensionKind::Angle { a: a.into(), b: b.into(), reading: Reading::Projected, other_side }, between) })
         }
         _ => Err(not_supported()),
     }

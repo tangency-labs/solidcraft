@@ -12,7 +12,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
-use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick, LinePick, MAX_CHAIN_POINTS, MAX_SET_TARGETS, TextPlace};
+use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick, LinePick, MAX_CHAIN_POINTS, MAX_SET_TARGETS, OutlineFacing, TextPlace};
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
 
 use super::Point2;
@@ -29,6 +29,8 @@ const INTERSECTION: &str = "an intersection is {a: line, b: line}, each line {ed
 const CORNER: &str =
     "a corner is a point [x, y, z], or {point}, {edges: [edges]}, {centre: a circle or an arc} or {intersection: {a, b}}, with path?";
 const PICK: &str = "a pick is {edge: an edge}, {corner: a corner} or {face: a face}; a candidate of the slot's kind passes as it stands";
+const OUTLINE: &str =
+    "an outline is {outline: {face: a cylinder's or a cone's face, and side: left or right, or toward: [x, y, z]}}, with path? in the face";
 const SLOT: &str = "a slot is `a`, `b`, `edge`, `face`, `origin`, or a chain's point or a set's target by its number from 0";
 /// The most numbered slots a dimension has: a chain's points or a set's targets.
 const NUMBERED_SLOTS: usize = if MAX_CHAIN_POINTS > MAX_SET_TARGETS { MAX_CHAIN_POINTS } else { MAX_SET_TARGETS };
@@ -52,6 +54,28 @@ pub struct CornerParam {
 pub struct FaceParam {
     pub pick: EdgePick,
     pub path: Vec<u64>,
+}
+
+/// An outline line of a cylinder or a cone, which a view draws as a line: its face, and which of
+/// the face's two lines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutlineParam {
+    pub face: FaceParam,
+    pub facing: OutlineFacing,
+}
+
+/// An end of a linear dimension: a corner, or an outline line.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LinearEndParam {
+    Corner(CornerParam),
+    Outline(OutlineParam),
+}
+
+/// One of the lines of an angle: an edge, or an outline line.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AngleLineParam {
+    Edge(EdgeParam),
+    Outline(OutlineParam),
 }
 
 /// What a repair puts into a reference, by the reference's kind: as `drawing.dimension.add` picks
@@ -189,6 +213,33 @@ fn corner_param_inner(v: &Value, for_repair: bool) -> Result<CornerParam, String
     Ok(CornerParam { pick, path })
 }
 
+/// An outline, `{outline: {face, side}}` or `{outline: {face, toward}}`.
+fn outline_param(v: &Value) -> Result<OutlineParam, String> {
+    let inner = keys(v, &["outline"], OUTLINE)?.get("outline").ok_or_else(|| OUTLINE.to_string())?;
+    let o = keys(inner, &["face", "side", "toward"], OUTLINE)?;
+    let face = o.get("face").ok_or_else(|| OUTLINE.to_string())?;
+    let face = FaceParam { pick: pick(face, "a face", FACE)?, path: path(face.get("path"))? };
+    let facing = match (o.get("side"), o.get("toward")) {
+        (Some(side), None) => match side.as_str() {
+            Some("left") => OutlineFacing::Left,
+            Some("right") => OutlineFacing::Right,
+            _ => return Err("an outline's `side` is left or right".into()),
+        },
+        (None, Some(toward)) => {
+            let shape = "an outline's `toward` is [x, y, z], three finite numbers that are not all zero";
+            let way = params::vec3(toward).filter(|w| w.x != 0.0 || w.y != 0.0 || w.z != 0.0).ok_or(shape)?;
+            OutlineFacing::Toward(way)
+        }
+        _ => return Err("an outline takes `side` or `toward`: give one".into()),
+    };
+    Ok(OutlineParam { face, facing })
+}
+
+/// Whether `v` names an outline rather than a corner or an edge.
+fn is_outline(v: &Value) -> bool {
+    v.get("outline").is_some()
+}
+
 fn corner_param(v: &Value) -> Result<CornerParam, String> {
     corner_param_inner(v, false)
 }
@@ -246,6 +297,26 @@ impl<'de> Deserialize<'de> for CornerParam {
     }
 }
 
+impl<'de> Deserialize<'de> for LinearEndParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        if is_outline(&v) {
+            return outline_param(&v).map(LinearEndParam::Outline).map_err(D::Error::custom);
+        }
+        corner_param(&v).map(LinearEndParam::Corner).map_err(D::Error::custom)
+    }
+}
+
+impl<'de> Deserialize<'de> for AngleLineParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        if is_outline(&v) {
+            return outline_param(&v).map(AngleLineParam::Outline).map_err(D::Error::custom);
+        }
+        edge_param(&v).map(AngleLineParam::Edge).map_err(D::Error::custom)
+    }
+}
+
 impl<'de> Deserialize<'de> for FaceParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
@@ -285,6 +356,30 @@ impl JsonSchema for CornerParam {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
             "description": "A corner: a point [x, y, z] in the design's frame, or {point}, {edges: [2 to 16 edges that meet there, or one edge: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc} for its centre (a hole's), or {intersection: {a, b}} for the virtual sharp where two lines meet (each line {edge: an edge} or {axis: a cylinder or cone face}, with its own path?), with path? as an edge's.",
+            "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, {"type": "object"}]
+        })
+    }
+}
+
+impl JsonSchema for LinearEndParam {
+    fn schema_name() -> Cow<'static, str> {
+        "DrawingDimensionLinearEnd".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "An end of a linear dimension: a corner as a chain's points are, or {outline: {face, side}} or {outline: {face, toward}} for one outline line of a cylinder's or a cone's face (side: left or right of the line read toward the view's right, or up for an upright one; or toward: the way the line faces on the model, a direction [x, y, z] in the body's own frame). Its distance is the distance across, to a line parallel to it.",
+            "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, {"type": "object"}]
+        })
+    }
+}
+
+impl JsonSchema for AngleLineParam {
+    fn schema_name() -> Cow<'static, str> {
+        "DrawingDimensionAngleLine".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "A line of an angle: an edge (straight, or round and seen edge-on), or {outline: {face, side}} or {outline: {face, toward}} for one outline line of a cylinder's or a cone's face (side: left or right of the line read toward the view's right, or up for an upright one; or toward: the way the line faces on the model, a direction [x, y, z] in the body's own frame).",
             "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, {"type": "object"}]
         })
     }
@@ -356,8 +451,8 @@ fn deserialize_path<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Erro
 pub enum KindParam {
     /// The distance between two corners.
     Linear {
-        a: CornerParam,
-        b: CornerParam,
+        a: LinearEndParam,
+        b: LinearEndParam,
         /// `aligned` (the default), `horizontal`, `vertical` or `{along: [x, y]}` on the view.
         // `skip_serializing_if` keeps schemars from writing `default: null`, which these fields' types refuse.
         #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
@@ -378,10 +473,10 @@ pub enum KindParam {
         #[schemars(with = "String")]
         reading: Option<Reading>,
     },
-    /// The angle between two edges' lines (straight edges, or round edges the view sees edge-on).
+    /// The angle between two lines: straight edges, round edges the view sees edge-on, or outline lines of cylinders and cones.
     Angle {
-        a: EdgeParam,
-        b: EdgeParam,
+        a: AngleLineParam,
+        b: AngleLineParam,
         #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
         #[schemars(with = "String")]
         reading: Option<Reading>,

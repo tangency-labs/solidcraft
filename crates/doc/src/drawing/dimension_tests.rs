@@ -71,7 +71,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             reading: Reading::Projected,
         },
         DimensionKind::Length { edge: edge("F1:front|F1:top"), direction: LinearDirection::Aligned, reading: Reading::True },
-        DimensionKind::Angle { a: edge("F1:front|F1:top"), b: edge("F2:chamfer|F1:front"), reading: Reading::Projected, other_side: true },
+        DimensionKind::Angle { a: edge("F1:front|F1:top").into(), b: edge("F2:chamfer|F1:front").into(), reading: Reading::Projected, other_side: true },
     ];
     let texts = [TextPlace::Centred, TextPlace::At([0.0, -20.0]), TextPlace::At([12.5, 30.0])];
     let mut added = [0; 3];

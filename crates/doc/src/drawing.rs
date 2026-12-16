@@ -1552,6 +1552,7 @@ impl Drawing {
                         }
                     }
                 }
+                ModelPoint::Outline(p) => name(&mut p.outline.face.body, old, new),
             }
         }
         fn anchor(a: &mut Anchor, old: &str, new: &str) {
@@ -1584,8 +1585,12 @@ impl Drawing {
                 }
                 K::Length { edge, .. } | K::Radial { edge, .. } => name(&mut edge.body, old, new),
                 K::Angle { a, b, .. } => {
-                    name(&mut a.body, old, new);
-                    name(&mut b.body, old, new);
+                    for line in [a, b] {
+                        match line {
+                            dimension::AngleLine::Edge(e) => name(&mut e.body, old, new),
+                            dimension::AngleLine::Outline(o) => name(&mut o.outline.face.body, old, new),
+                        }
+                    }
                 }
                 K::Chain { points, .. } => {
                     for p in points {

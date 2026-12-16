@@ -12,8 +12,8 @@ use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::dimension::{
-    Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, LinePick, ModelEdge, ModelFace, ModelPoint,
-    Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length, check_set_targets,
+    AngleLine, Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, LinePick, ModelEdge, ModelFace,
+    ModelOutline, ModelPoint, OutlineRef, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length, check_set_targets,
 };
 use solidcraft_doc::drawing::length_format::LengthFormat;
 use solidcraft_doc::drawing::line_maths::LineCoords;
@@ -33,8 +33,9 @@ use crate::drawing_scene::{NO_PLACE, moved};
 use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_dimension::{
-    AddParams, ArrowResult, CandidateResult, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet, EdgeParam, EditParams, EditResult,
-    FaceParam, InspectParams, KindParam, MemberResult, OverallAxis, PickParam, RepairParams, SilhouetteParam, SlotParam, ToleranceParam,
+    AddParams, AngleLineParam, ArrowResult, CandidateResult, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet, EdgeParam, EditParams,
+    EditResult, FaceParam, InspectParams, KindParam, LinearEndParam, MemberResult, OutlineParam, OverallAxis, PickParam, RepairParams,
+    SilhouetteParam, SlotParam, ToleranceParam,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -174,11 +175,24 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
             .map_err(|why| bad(ADD, why.to_string()))
     };
     let face = |f: &FaceParam| doc.face_reference(model, &f.pick, &f.path).map_err(|why| bad(ADD, why.to_string()));
+    // An outline line is one of its face's two on this view: which, is saved as the way it faces.
+    let outline = |o: &OutlineParam| {
+        let basis = record.resolve_view(view).map_err(|why| bad(ADD, why.to_string()))?.basis;
+        doc.outline_reference(model, &o.face.pick, &o.face.path, &o.facing, &basis).map_err(|why| bad(ADD, why.to_string()))
+    };
+    let end = |e: &LinearEndParam| match e {
+        LinearEndParam::Corner(c) => corner(c),
+        LinearEndParam::Outline(o) => outline(o).map(|outline| ModelPoint::Outline(OutlineRef { outline })),
+    };
+    let line = |l: &AngleLineParam| match l {
+        AngleLineParam::Edge(e) => edge(e).map(AngleLine::Edge),
+        AngleLineParam::Outline(o) => outline(o).map(|outline| AngleLine::Outline(OutlineRef { outline })),
+    };
     let choose_diameter = matches!(request.kind, KindParam::Radial { diameter: None, .. });
     let kind = match request.kind {
         KindParam::Linear { a, b, direction, reading } => DimensionKind::Linear {
-            a: corner(&a)?,
-            b: corner(&b)?,
+            a: end(&a)?,
+            b: end(&b)?,
             direction: direction.unwrap_or(LinearDirection::Aligned),
             reading: reading.unwrap_or(Reading::Projected),
         },
@@ -188,7 +202,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
             reading: reading.unwrap_or(Reading::Projected),
         },
         KindParam::Angle { a, b, reading, other_side } => {
-            DimensionKind::Angle { a: edge(&a)?, b: edge(&b)?, reading: reading.unwrap_or(Reading::Projected), other_side }
+            DimensionKind::Angle { a: line(&a)?, b: line(&b)?, reading: reading.unwrap_or(Reading::Projected), other_side }
         }
         KindParam::Radial { edge: e, diameter } => DimensionKind::Radial { edge: edge(&e)?, diameter: diameter.unwrap_or(false) },
         KindParam::Cylinder { face: f } => DimensionKind::Cylinder { face: face(&f)? },
@@ -498,6 +512,8 @@ pub(super) enum Slot<'a> {
     Edge(&'a mut ModelEdge),
     Point(&'a mut ModelPoint),
     Face(&'a mut ModelFace),
+    /// An outline line: its face is repaired, the way it faces is kept.
+    Outline(&'a mut ModelOutline),
 }
 
 impl Slot<'_> {
@@ -511,6 +527,7 @@ impl Slot<'_> {
             Slot::Edge(edge) => doc.finds_one(model, Reference::Edge(edge)),
             Slot::Point(point) => doc.finds_one_point(model, point),
             Slot::Face(face) => doc.finds_one(model, Reference::Face(face)),
+            Slot::Outline(outline) => doc.finds_one(model, Reference::Face(&outline.face)),
         };
         if finds_one {
             return Err(bad(cmd, "this reference still finds what it names: only a lost or ambiguous one is repaired"));
@@ -523,6 +540,7 @@ impl Slot<'_> {
                     let (path_a, path_b) = match &*point {
                         ModelPoint::Intersection(old) => (old.intersection.a.path().to_vec(), old.intersection.b.path().to_vec()),
                         ModelPoint::Body(old) => (old.path.clone(), old.path.clone()),
+                        ModelPoint::Outline(old) => (old.outline.face.path.clone(), old.outline.face.path.clone()),
                     };
                     let with_path = |line: &LinePick, path: Vec<u64>| match line {
                         LinePick::Edge { pick, .. } => LinePick::Edge { pick: pick.clone(), path },
@@ -533,6 +551,7 @@ impl Slot<'_> {
                 } else {
                     let path = match &*point {
                         ModelPoint::Body(old) => old.path.clone(),
+                        ModelPoint::Outline(old) => old.outline.face.path.clone(),
                         ModelPoint::Intersection(old) if old.intersection.a.path() == old.intersection.b.path() => old.intersection.a.path().to_vec(),
                         ModelPoint::Intersection(_) => {
                             return Err(bad(
@@ -545,6 +564,8 @@ impl Slot<'_> {
                 }
             }
             (Slot::Face(face), PickParam::Face(p)) => *face = doc.face_reference(model, p, &face.path).map_err(named)?,
+            (Slot::Outline(outline), PickParam::Face(p)) => outline.face = doc.face_reference(model, p, &outline.face.path).map_err(named)?,
+            (Slot::Outline(_), _) => return Err(bad(cmd, "this reference is an outline line: give {face: …} of a cylinder or a cone")),
             (Slot::Edge(_), _) => return Err(bad(cmd, "this reference is an edge: give {edge: …}")),
             (Slot::Point(_), _) => return Err(bad(cmd, "this reference is a corner: give {corner: …}")),
             (Slot::Face(_), _) => return Err(bad(cmd, "this reference is a face: give {face: …}")),
@@ -578,16 +599,19 @@ pub(super) fn repair_reference(s: &mut Session, cmd: &str, now: Status, put: imp
 fn slot(kind: &mut DimensionKind, slot: SlotParam) -> Result<Slot<'_>> {
     let fits = slots(kind);
     let found = match kind {
-        DimensionKind::Linear { a, b, .. } => a_or_b(slot, a, b).map(Slot::Point),
+        DimensionKind::Linear { a, b, .. } => a_or_b(slot, a, b).map(point_slot),
         DimensionKind::Length { edge, .. } | DimensionKind::Radial { edge, .. } => (slot == SlotParam::Edge).then_some(Slot::Edge(edge)),
-        DimensionKind::Angle { a, b, .. } => a_or_b(slot, a, b).map(Slot::Edge),
+        DimensionKind::Angle { a, b, .. } => a_or_b(slot, a, b).map(|line| match line {
+            AngleLine::Edge(edge) => Slot::Edge(edge),
+            AngleLine::Outline(line) => Slot::Outline(&mut line.outline),
+        }),
         DimensionKind::Chain { points, .. } => match slot {
-            SlotParam::Point(k) => points.get_mut(k).map(Slot::Point),
+            SlotParam::Point(k) => points.get_mut(k).map(point_slot),
             _ => None,
         },
         DimensionKind::Baseline { origin, targets, .. } | DimensionKind::Ordinate { origin, targets, .. } => match slot {
-            SlotParam::Origin => Some(Slot::Point(origin)),
-            SlotParam::Point(k) => targets.get_mut(k).map(Slot::Point),
+            SlotParam::Origin => Some(point_slot(origin)),
+            SlotParam::Point(k) => targets.get_mut(k).map(point_slot),
             _ => None,
         },
         DimensionKind::Cylinder { face } | DimensionKind::Sphere { face } | DimensionKind::Cone { face } | DimensionKind::Torus { face } => {
@@ -597,6 +621,14 @@ fn slot(kind: &mut DimensionKind, slot: SlotParam) -> Result<Slot<'_>> {
         DimensionKind::Faces { a, b, .. } => a_or_b(slot, a, b).map(Slot::Face),
     };
     found.ok_or_else(|| bad(REPAIR, format!("this dimension's slots are {fits}")))
+}
+
+/// The slot a point is: an outline line's face, or a corner.
+fn point_slot(point: &mut ModelPoint) -> Slot<'_> {
+    match point {
+        ModelPoint::Outline(line) => Slot::Outline(&mut line.outline),
+        other => Slot::Point(other),
+    }
 }
 
 /// `a` for slot `a`, `b` for slot `b`, and nothing for any other.
@@ -611,9 +643,9 @@ fn a_or_b<'a, T>(slot: SlotParam, a: &'a mut T, b: &'a mut T) -> Option<&'a mut 
 /// The slots a dimension of `kind` has, for a message.
 fn slots(kind: &DimensionKind) -> String {
     match kind {
-        DimensionKind::Linear { .. } => "`a` and `b`, its corners".into(),
+        DimensionKind::Linear { .. } => "`a` and `b`, its corners (or outline lines)".into(),
         DimensionKind::Length { .. } | DimensionKind::Radial { .. } => "`edge`".into(),
-        DimensionKind::Angle { .. } => "`a` and `b`, its edges".into(),
+        DimensionKind::Angle { .. } => "`a` and `b`, its edges (or outline lines)".into(),
         DimensionKind::Chain { points, .. } => format!("its points, 0 to {}", points.len().saturating_sub(1)),
         DimensionKind::Baseline { targets, .. } | DimensionKind::Ordinate { targets, .. } => {
             format!("`origin`, and its targets, 0 to {}", targets.len().saturating_sub(1))

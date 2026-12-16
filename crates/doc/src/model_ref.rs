@@ -5,7 +5,8 @@
 //! the one drawings have always written.
 
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// An edge of a body, by its persistent name.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -94,6 +95,80 @@ impl ModelLine {
     }
 }
 
+/// One outline (silhouette) line of a cylinder or a cone, as a view draws it: the face it is of, by
+/// name, and which of its two lines it is, by the way that line faces on the body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelOutline {
+    pub face: ModelFace,
+    /// The way the line faces, a vector in the body's own frame (the frame its faces' surfaces are
+    /// read in, before the placement of the occurrences it is in): the surface's outward normal
+    /// square to its axis where the line was picked. Of the two lines the view shows, the one
+    /// facing nearer this is meant, so the choice follows the part when it is moved or turned and
+    /// the view when it is turned about; and when both face equally near, none is chosen.
+    #[serde(deserialize_with = "toward")]
+    pub toward: [f64; 3],
+}
+
+/// An outline `toward` as the file has it: three numbers.
+fn toward<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<[f64; 3], D::Error> {
+    let shape = || D::Error::custom("an outline's `toward` is [x, y, z], three finite numbers");
+    let v = serde_json::Value::deserialize(d)?;
+    let list = v.as_array().filter(|list| list.len() == 3).ok_or_else(shape)?;
+    let mut out = [0.0; 3];
+    for (slot, n) in out.iter_mut().zip(list) {
+        *slot = n.as_f64().filter(|n| n.is_finite()).ok_or_else(shape)?;
+    }
+    Ok(out)
+}
+
+/// An outline as saved where a line or a point is named: `{"outline": {face, toward}}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutlineRef {
+    pub outline: ModelOutline,
+}
+
+/// One of the two lines an angle is between: a straight edge (or a round edge seen edge-on), saved
+/// bare as an angle's edges always were, or an outline line.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum AngleLine {
+    Edge(ModelEdge),
+    Outline(OutlineRef),
+}
+
+impl<'de> Deserialize<'de> for AngleLine {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        if v.get("outline").is_some() {
+            return OutlineRef::deserialize(v).map(AngleLine::Outline).map_err(D::Error::custom);
+        }
+        ModelEdge::deserialize(v).map(AngleLine::Edge).map_err(D::Error::custom)
+    }
+}
+
+impl From<ModelEdge> for AngleLine {
+    fn from(edge: ModelEdge) -> AngleLine {
+        AngleLine::Edge(edge)
+    }
+}
+
+impl AngleLine {
+    /// The underlying edge or face reference.
+    pub fn reference(&self) -> Reference<'_> {
+        match self {
+            AngleLine::Edge(edge) => Reference::Edge(edge),
+            AngleLine::Outline(line) => Reference::Face(&line.outline.face),
+        }
+    }
+
+    /// Its body's name, as its definition names it.
+    pub fn body(&self) -> &str {
+        self.reference().body()
+    }
+}
+
 /// A point of one body: a corner, the end its named edges share, or with `centre` the centre of
 /// the circle or arc its one named edge is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -133,13 +208,34 @@ pub struct IntersectionPoint {
     pub intersection: LineIntersection,
 }
 
-/// A named point: a corner or circle/arc centre on one body ([`BodyPoint`]), or the virtual sharp
-/// where two named lines intersect ([`IntersectionPoint`]).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// A named point: a corner or circle/arc centre on one body ([`BodyPoint`]), the virtual sharp
+/// where two named lines intersect ([`IntersectionPoint`]), or an outline line ([`OutlineRef`]),
+/// which stands for a point on it so that a distance to it is the distance across.
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum ModelPoint {
     Body(BodyPoint),
     Intersection(IntersectionPoint),
+    Outline(OutlineRef),
+}
+
+impl<'de> Deserialize<'de> for ModelPoint {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        if v.get("outline").is_some() {
+            return OutlineRef::deserialize(v).map(ModelPoint::Outline).map_err(D::Error::custom);
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Saved {
+            Body(BodyPoint),
+            Intersection(IntersectionPoint),
+        }
+        Ok(match Saved::deserialize(v).map_err(D::Error::custom)? {
+            Saved::Body(point) => ModelPoint::Body(point),
+            Saved::Intersection(point) => ModelPoint::Intersection(point),
+        })
+    }
 }
 
 impl ModelPoint {
@@ -159,6 +255,7 @@ impl ModelPoint {
         match self {
             ModelPoint::Body(point) => vec![Reference::Point(point)],
             ModelPoint::Intersection(point) => vec![point.intersection.a.reference(), point.intersection.b.reference()],
+            ModelPoint::Outline(line) => vec![Reference::Face(&line.outline.face)],
         }
     }
 }
