@@ -811,14 +811,16 @@ fn three_tangent_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = slot_center_required)]
 pub struct SlotCenterPointParams {
-    /// The slot's centre, [x, y] in mm.
+    /// The slot's centre, [x, y] in mm. A coordinate typed as an expression over the design's
+    /// parameters fixes the centre where they put it, so the slot follows them.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "PointXY")]
-    pub center: Option<PointXY>,
-    /// The centre of one end arc, [x, y] in mm; the other end is its mirror image through `center`.
+    #[schemars(with = "CornerPoint")]
+    pub center: Option<CornerPoint>,
+    /// The centre of one end arc, [x, y] in mm, given as `center` is; the other end is its mirror
+    /// image through `center`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "PointXY")]
-    pub end: Option<PointXY>,
+    #[schemars(with = "CornerPoint")]
+    pub end: Option<CornerPoint>,
     /// The slot's width, in mm: a number, or an expression over the design's parameters, which
     /// makes the width a dimension driven by them. Positive.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -1533,6 +1535,7 @@ fn text_height<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Erro
             return refuse("`height` must be a length in mm, or an expression");
         }
         match v.as_f64() {
+            Some(h) if h >= 1e5 => refuse("`height` must be less than 100000 mm"),
             Some(h) if !(h > 1e-6 && h < 1e5) => refuse("`height` must be positive"),
             _ => Ok(v),
         }
@@ -1938,6 +1941,9 @@ pub struct TextResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// Warnings about the text, such as characters the chosen font lacks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// What `sketch.edit_text` returns for `edits`.
@@ -1951,6 +1957,9 @@ pub struct TextEditsResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// Warnings about the edited texts, such as characters a chosen font lacks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// What `sketch.edit_text` returns: one text's result, or each edit's.

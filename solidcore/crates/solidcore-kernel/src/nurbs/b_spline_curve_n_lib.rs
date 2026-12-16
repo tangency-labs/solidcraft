@@ -164,7 +164,7 @@ use crate::nurbs::crv_geom::ToleranceKind;
 use crate::nurbs::crv_tool::p2::{make_compatible_adj_knots, make_compatible_knot_tol};
 use crate::nurbs::geom::{normalize, PI};
 use crate::nurbs::knots::{Side, MAX_DEGREE};
-use crate::nurbs::math::{translate_sum2_pts, CPoint, NOW, NOZ};
+use crate::nurbs::math::{translate_sum2_pts, CPoint, MODEL_TOL, NOW, NOZ};
 use crate::nurbs::nurbs_crv::{copy_nurb_curve, crv_trim, is_ncrv_degenerate, to_euclid};
 use crate::nurbs::spiral::{approx_spiral, Hand, SpiralSpec};
 use crate::surface::surface::p2::{drop_vectors, SurfaceEvaluate};
@@ -178,6 +178,12 @@ const OP_ARC_FIT: &str = "nurbs::b_spline_curve_n_lib::approx_circ_arc";
 const OP_ARC: &str = "nurbs::b_spline_curve_n_lib::BSplineCurve::approximate_arc";
 const OP_RAT: &str = "nurbs::b_spline_curve_n_lib::BSplineCurve::approximate_rational_curve";
 const OP_HELIX: &str = "nurbs::b_spline_curve_n_lib::BSplineCurve::create_helix_segment";
+
+/// Most spans [`BSplineCurve::create_helix_segment`] refines a helix to once the fit
+/// stops at its `NL_CCPLIM - 6` cap: enough for 1e-6 at radius 5 over 124.25 turns
+/// (10,451 spans; the deviation grows with the radius and with the fourth power
+/// of the turns per span).
+const HELIX_SPAN_LIMIT: usize = 1 << 16;
 const OP_EXT: &str = "nurbs::b_spline_curve_n_lib::BSplineCurve::create_extended_curve";
 const OP_CONTINUE: &str = "nurbs::b_spline_curve_n_lib::BSplineCurve::create_continued_curve";
 const OP_EXT_DIST: &str =
@@ -847,7 +853,9 @@ impl BSplineCurve {
     }
 
     /// Cubic B-spline approximation of a helix (`CreateHelixSegment`, through
-    /// `N_CrvApproxSpiral`), placed by `spec.frame`; its form is `HelicalArc`.
+    /// `N_CrvApproxSpiral`), placed by `spec.frame`; its form is `HelicalArc`. Where
+    /// the fit stops at its span cap out of tolerance, the helix is interpolated at
+    /// more equal-angle spans, up to `HELIX_SPAN_LIMIT` (65,536).
     ///
     /// # Errors
     ///
@@ -868,7 +876,7 @@ impl BSplineCurve {
         check(spec.num_turns >= EFF_ZERO)?;
 
         // Build the helical approximation
-        let res = approx_spiral(&SpiralSpec {
+        let spiral = SpiralSpec {
             height: spec.height,
             rad0: spec.radius_start,
             rad1: spec.radius_end,
@@ -876,8 +884,32 @@ impl BSplineCurve {
             hand: Hand::from_flag(i64::from(spec.right_handed)),
             num_points: 0,
             tol: spec.approx_tol,
-        })
-        .map_err(SolidError::nurbs_routine(OP_HELIX))?;
+        };
+        let mut res = approx_spiral(&spiral).map_err(SolidError::nurbs_routine(OP_HELIX))?;
+
+        // The fit stops at `NL_CCPLIM - 6` spans whatever its tolerance asks, so a long
+        // helix came back out of tolerance (#30906). Past that cap, interpolate at more
+        // equal-angle spans: the cubic's deviation falls as `spans^-4`, so the count is
+        // scaled by the fourth root of twice the deviation over the tolerance (half the
+        // tolerance as the target, since the fit checks the radius at span midpoints
+        // only), up to `HELIX_SPAN_LIMIT`.
+        let tol = spec.approx_tol.max(10.0 * MODEL_TOL); // the fitter's own floor
+        loop {
+            let spans = res.curve.knots().len().saturating_sub(7); // clamped cubic
+            if res.tol.is_nan() || res.tol < tol || spans >= HELIX_SPAN_LIMIT {
+                break;
+            }
+            let scale = (2.0 * res.tol / tol).sqrt().sqrt();
+            // `as usize` saturates; the minimum makes every pass add spans.
+            let next = ((spans as f64 * scale).ceil() as usize)
+                .max(spans + 1)
+                .min(HELIX_SPAN_LIMIT);
+            res = approx_spiral(&SpiralSpec {
+                num_points: i64::try_from(next + 1).unwrap_or(i64::MAX),
+                ..spiral
+            })
+            .map_err(SolidError::nurbs_routine(OP_HELIX))?;
+        }
 
         // Build SMLib Curve from NLib Curve
         let mut new_curve = Self::from_gw_nurb(3, &res.curve);
@@ -2730,6 +2762,25 @@ impl BSplineCurve {
         let scaled_zero_max = 100.0 * d_max.scaled_zero();
         let zone_tol_1d_min = self.map_tol_to_1d(zone_tol_3d, d_min);
         let zone_tol_1d_max = self.map_tol_to_1d(zone_tol_3d, d_max);
+        // On a 3D curve with large speed (e.g. a scale-1000 circle parameterised on [0, 1]),
+        // `100 * scaled_zero` in parameter space can exceed `zone_tol_3d` in 3D and silently
+        // pull an interior split back onto an end knot. Cap knot snapping so it never shifts
+        // a 3D endpoint beyond a small fraction of `zone_tol_3d`, while staying at or above
+        // `BSplineCurve::copy`'s `scaled_zero2(nat_min, nat_max)` knot-merge threshold so a
+        // subsequent copy never merges a retained short span without moving control points.
+        let copy_floor = crate::geom::tol::scaled_zero2(&nat_ivl.min(), &nat_ivl.max());
+        let knot_snap_tol = |d: f64, legacy: f64, zone_tol_1d: f64| -> f64 {
+            if self.dim == 3 && zone_tol_1d.is_finite() && zone_tol_1d > 0.0 {
+                legacy
+                    .min(zone_tol_1d / 100.0)
+                    .max(d.scaled_zero())
+                    .max(copy_floor)
+            } else {
+                legacy
+            }
+        };
+        let snap_tol_min = knot_snap_tol(d_min, scaled_zero_min, zone_tol_1d_min);
+        let snap_tol_max = knot_snap_tol(d_max, scaled_zero_max, zone_tol_1d_max);
         let degree = self.degree().map_err(SolidError::nurbs_routine(OP))?;
 
         // when MinParam is not contained - snap within tight tolerance or quit
@@ -2768,23 +2819,23 @@ impl BSplineCurve {
         let (knots, _) = self.knots(None).map_err(SolidError::nurbs_routine(OP))?;
         for &knot in &knots {
             // snap minParam to knots within tight tolerance
-            if (knot - d_min).abs() < scaled_zero_min {
+            if (knot - d_min).abs() < snap_tol_min {
                 d_min = knot;
             }
 
             // snap maxParam to knots within tight tolerance
-            if (knot - d_max).abs() < scaled_zero_max {
+            if (knot - d_max).abs() < snap_tol_max {
                 d_max = knot;
                 break;
             }
 
-            if knot > d_max + scaled_zero_max {
+            if knot > d_max + snap_tol_max {
                 break;
             }
         }
 
         // avoid making a degenerate interval due to snapping
-        if (d_min - d_max).abs() < scaled_zero_min + scaled_zero_max {
+        if (d_min - d_max).abs() < snap_tol_min + snap_tol_max {
             // Just have to default back to original trim interval
             d_min = trim_interval.min();
             d_max = trim_interval.max();
@@ -2818,7 +2869,7 @@ impl BSplineCurve {
                 degree,
             )?;
             // unless nothing is left between them: the end span is then not kept below
-            if at_max - at_min > scaled_zero_min + scaled_zero_max {
+            if at_max - at_min > snap_tol_min + snap_tol_max {
                 d_min = at_min;
                 d_max = at_max;
             }
@@ -2830,9 +2881,7 @@ impl BSplineCurve {
             .last()
             .copied()
             .ok_or_else(|| invalid(OP, "no knots"))?;
-        if (d_min - first_knot).abs() < scaled_zero_min
-            && (d_max - last_knot).abs() < scaled_zero_max
-        {
+        if (d_min - first_knot).abs() < snap_tol_min && (d_max - last_knot).abs() < snap_tol_max {
             if mode != TrimMode::IntervalOnly && collect_source {
                 outcome = TrimSourceOutcome::Retained(nat_ivl);
             }
@@ -4368,5 +4417,125 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, TrimSourceOutcome::Retained(natural));
         assert!(observed.same_definition(&original));
+    }
+
+    #[test]
+    fn trim_3d_knot_snap_respects_zone_tolerance_at_large_scale() {
+        use crate::curve::ellipse::p2::{Ellipse, EllipseOptions};
+
+        let k = Kernel::default();
+        let zone = zone_tol_3d(&k, SmallTopoType::NormalSize);
+        let full = Extent1d::from_min_max(0.0, 360.0);
+
+        // Scale-1000 circle (R = 38000, circumference ~ 238761 on [0, 1]):
+        // an offset of 2e-5 (2 * zone_tol_3d) lies at dt ~ 8.38e-11, inside the legacy
+        // 100 * EFF_ZERO (1e-10 / 2e-10) band. Both complementary trims at `t = dt` and
+        // `t = 1 - dt` must preserve the split parameter instead of snapping to 0 or 1.
+        let big_r = 38_000.0_f64;
+        let big = Ellipse::new_circle(
+            &k,
+            Point3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            full,
+            big_r,
+            &EllipseOptions::default(),
+        )
+        .unwrap();
+        let dt = 2.0e-5 / (2.0 * core::f64::consts::PI * big_r);
+        for split_t in [dt, 1.0 - dt] {
+            let mut lo = big.base.clone();
+            let mut lo_ivl = Extent1d::from_min_max(0.0, split_t);
+            lo.trim_with_zone_tol(&mut lo_ivl, TrimMode::Silent, zone)
+                .unwrap();
+
+            let mut hi = big.base.clone();
+            let mut hi_ivl = Extent1d::from_min_max(split_t, 1.0);
+            hi.trim_with_zone_tol(&mut hi_ivl, TrimMode::Silent, zone)
+                .unwrap();
+
+            assert!(
+                (lo_ivl.max() - split_t).abs() < 1e-15,
+                "lower piece snapped: {lo_ivl:?} vs {split_t}",
+            );
+            assert!(
+                (hi_ivl.min() - split_t).abs() < 1e-15,
+                "upper piece snapped: {hi_ivl:?} vs {split_t}",
+            );
+            let p_orig = big.base.evaluate_point(split_t).unwrap();
+            let p_lo = lo.evaluate_point(lo_ivl.max()).unwrap();
+            let p_hi = hi.evaluate_point(hi_ivl.min()).unwrap();
+            assert!(
+                p_lo.distance(p_hi) < 1e-10,
+                "split ends diverged: {p_lo:?} vs {p_hi:?}"
+            );
+            assert!(
+                p_lo.distance(p_orig) < 1e-10,
+                "split end moved off original curve: {p_lo:?} vs {p_orig:?}"
+            );
+            // At t = 0 on a 4-quadrant rational circle (w = 1/sqrt(2) on [0, 1/4]),
+            // |C'(0)| = 4*sqrt(2)*R, so arc length at dt is 4*sqrt(2)*R*dt > zone.
+            assert!(
+                p_lo.distance(Point3::new(big_r, 0.0, 0.0)) > zone,
+                "split point collapsed onto seam vertex: {p_lo:?}"
+            );
+        }
+
+        // Scale-1 control (R = 38): dt = 5e-11 is only ~1.2e-8 in 3D (<< zone_tol_3d / 100),
+        // so the legacy 100 * EFF_ZERO knot snap still pulls [5e-11, 1] cleanly onto 0.0.
+        let small = Ellipse::new_circle(
+            &k,
+            Point3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            full,
+            38.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap();
+        let mut small_hi = small.base.clone();
+        let mut small_ivl = Extent1d::from_min_max(5e-11, 1.0);
+        small_hi
+            .trim_with_zone_tol(&mut small_ivl, TrimMode::Silent, zone)
+            .unwrap();
+        assert_eq!(small_hi.natural_interval().min(), 0.0);
+    }
+
+    #[test]
+    fn trim_3d_knot_snap_floor_matches_copy_merge_threshold() {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+
+        let k = Kernel::default();
+        let zone = zone_tol_3d(&k, SmallTopoType::NormalSize);
+        let nl = NlCurve::new(
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, 1.0),
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+                CPoint::new(2.0, 0.0, 0.0, 1.0),
+                CPoint::new(10.0, 0.0, 0.0, 1.0),
+            ],
+            1,
+            vec![0.0, 0.0, 0.5 - 1e-8, 0.5, 1.0, 1.0],
+        )
+        .unwrap();
+        let mut trimmed = BSplineCurve::from_nurb(nl, 3, false);
+        let mut ivl = Extent1d::from_min_max(0.5 - 1.75e-12, 1.0);
+        trimmed
+            .trim_with_zone_tol(&mut ivl, TrimMode::Silent, zone)
+            .unwrap();
+
+        let copied = trimmed.copy();
+        let nat = trimmed.natural_interval();
+        assert_eq!(copied.natural_interval(), nat);
+        for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let t = nat.evaluate(frac);
+            let p_trim = trimmed.evaluate_point(t).unwrap();
+            let p_copy = copied.evaluate_point(t).unwrap();
+            assert!(
+                p_trim.distance(p_copy) < zone,
+                "copy drifted from trim at frac={frac} (t={t}): {p_trim:?} vs {p_copy:?}"
+            );
+        }
     }
 }

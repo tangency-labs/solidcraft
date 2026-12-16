@@ -712,7 +712,7 @@ impl<'de> Visitor<'de> for AppearanceFacesSeed<'_> {
             }
             if raw.get().contains("certificate") || raw.get().contains("\\u") {
                 let val = from_str_bounded(raw.get(), MAX_SMALL_VALUE_BYTES)
-                    .map_err(|_| fail::<A::Error>(self.error, DocError::Invalid("invalid certified face appearance".into())))?;
+                    .map_err(|e| fail::<A::Error>(self.error, DocError::Invalid(format!("unreadable face appearance: {e}"))))?;
                 if let Err(err) = crate::config::validate_face_appearance_value(&val) {
                     return Err(fail(self.error, err));
                 }
@@ -3933,6 +3933,9 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 link_threads: w.link_threads,
                 touching: w.touching,
                 keep_removed: false,
+                kept_names: Vec::new(),
+                requested_kept_names: Vec::new(),
+                split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 kind: crate::FeatureKind::Sketch { plane: w.plane, sketch: w.sketch },
             }
@@ -4023,6 +4026,9 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 link_threads: w.link_threads,
                 touching: w.touching,
                 keep_removed: false,
+                kept_names: Vec::new(),
+                requested_kept_names: Vec::new(),
+                split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 kind: crate::FeatureKind::Import {
                     file: w.file,
@@ -4112,6 +4118,9 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 link_threads: w.link_threads,
                 touching: w.touching,
                 keep_removed: false,
+                kept_names: Vec::new(),
+                requested_kept_names: Vec::new(),
+                split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 kind: crate::FeatureKind::MeshImport { file: w.file, meshes: w.meshes },
             }

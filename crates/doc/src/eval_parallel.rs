@@ -23,8 +23,8 @@ use solidcraft_kernel as kernel;
 use super::{
     CachedEval, Change, ComponentDigests, Document, EvalCache, EvalKey, EvalValidationGuard, Feature, FeatureKind, FeatureResult, FrameBodies,
     IMPORT_HEALS, ImportDigests, ModelState, Primed, ReplayHistory, SourceStates, Value, absorb_sheet_cuts, append_warning, check_kept,
-    copy_instances, depth_digest, eval_feature, fingerprint, naming_feature, note_cut_cavity, note_join_apart, now, overlap, own_copies, own_inputs,
-    param_names, track_altered_sheets, with_named_face_points,
+    copy_instances, depth_digest, eval_feature, fingerprint, naming_feature, note_cut_cavity, note_cut_removed, note_join_apart, now, overlap,
+    own_copies, own_inputs, param_names, track_altered_sheets, with_named_face_points,
 };
 
 #[cfg(test)]
@@ -271,7 +271,7 @@ pub(super) fn prefetch_imports(
                 if kernel::watch::cancelled() {
                     return None;
                 }
-                let digest = records.digest().ok()?.sha256.clone();
+                let digest = solidcraft_kernel::records_digest(records).ok()?.sha256.clone();
                 Some((imp, digest))
             }
         }
@@ -289,6 +289,11 @@ pub(super) fn prefetch_imports(
 /// Whether `kind` is one of the feature kinds that [`Feature::reads`] can isolate for relative
 /// replay (or [`FeatureKind::Import`], which can seed a component's isolated chain).
 fn relative_chain_candidate(kind: &FeatureKind) -> bool {
+    // A through-all extrude with no targets reads every body of the design, which a chain of one
+    // component's does not hold: the timeline would not take its change.
+    if matches!(kind, FeatureKind::Extrude { extent, targets, .. } if targets.is_empty() && (extent.through_all || extent.through_all2)) {
+        return false;
+    }
     matches!(
         kind,
         FeatureKind::Import { .. }
@@ -562,6 +567,7 @@ fn eval_component_chain(
         let mut next = (*state).clone();
         next.reserved_body_names.clone_from(&step.reserved);
         next.frame_bodies = Arc::downgrade(frame_bodies);
+        next.fingerprint_texts = Arc::downgrade(&import_digests.texts);
         for b in &mut next.bodies {
             b.made = crate::lineage::Made::Before;
         }
@@ -606,18 +612,20 @@ fn eval_component_chain(
                 let thin = matches!(&f.kind, FeatureKind::Extrude { thin: Some(_), .. });
                 for (sketch, sel) in f.kind.profile_sels() {
                     if let (false, Some(ss)) = (thin, state.sketch(sketch)) {
-                        for note in crate::profile_fallback_notes(ss, sel) {
+                        for note in crate::profile_fallback_notes(ss, sel).into_iter().chain(crate::crossing_loop_notes(ss, sel, f)) {
                             append_warning(&mut warning, note);
                         }
                     }
                 }
                 track_altered_sheets(&state, &mut next, f, &mut warning);
                 note_join_apart(doc, &state, &next, f, &mut warning);
-                note_cut_cavity(&state, &next, f, &mut warning);
+                note_cut_cavity(doc, &state, &next, f, &mut warning);
             }
             r.and_then(|()| {
                 absorb_sheet_cuts(doc, &state, &mut next, f, validation, &mut warning).map_err(|e| kernel::KernelError::Failed(e.to_string()))
             })
+            // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
+            .map(|()| note_cut_removed(doc, &state, &next, f, &mut warning))
         };
         #[cfg(test)]
         let (r, counts) = cost_tests::measure(run_step);
@@ -740,7 +748,7 @@ mod tests {
     }
 
     fn records_box(origin: Vec3, size: Vec3, name: &str) -> kernel::SharedRecords {
-        let brep = kernel::box_solid(origin, origin + size).unwrap().record().clone();
+        let brep = kernel::box_solid(origin, origin + size).unwrap().try_record().unwrap().clone();
         let face_origin = (0..brep.faces.len() as u64).collect();
         kernel::SharedRecords::new(kernel::ImportRecords::new(
             vec![kernel::RecordBody {
@@ -760,6 +768,7 @@ mod tests {
             }],
             vec![kernel::StepNode {
                 name: name.into(),
+                occurrence: None,
                 transform: crate::IDENTITY,
                 metadata: Default::default(),
                 bodies: vec![0],

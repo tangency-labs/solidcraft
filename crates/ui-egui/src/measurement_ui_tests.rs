@@ -459,7 +459,7 @@ fn hovering_an_offset_row_draws_only_that_offset() {
         h.frames(4);
         let drawn = || ["x", "y", "z"].map(|axis| crate::scenario::rect_of(&format!("measure:label:{axis}")).is_some());
         assert_eq!(drawn(), [true; 3]);
-        let row = if dual { "dialog:report:measure_value_ΔY" } else { "dialog:report:ΔY" };
+        let row = "dialog:report:ΔY";
         let at = crate::scenario::rect_of(row).unwrap().center();
         h.call("ui.move", json!({"x": at.x, "y": at.y}));
         h.frames(3);
@@ -670,12 +670,18 @@ fn dual_measure_toggle_updates_panel_and_viewport_and_can_be_turned_off() {
     h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
     h.frames(3);
     let text = painted_text(&mut h);
-    assert!(text.iter().filter(|s| s.contains("13.00 mm [0.5118 in]")).count() >= 2, "panel and viewport: {text:?}");
+    assert!(text.iter().any(|s| s.contains("13.00 mm [0.5118 in]")), "viewport: {text:?}");
+    assert!(text.iter().any(|s| s == "13.00 mm"), "panel primary column: {text:?}");
+    assert!(text.iter().any(|s| s == "0.5118 in"), "panel secondary column: {text:?}");
+    let value_col = crate::scenario::rect_of("dialog:column:measure_results:Value").expect("Value column");
+    let dual_col = crate::scenario::rect_of("dialog:column:measure_results:in").expect("secondary unit column");
+    assert!(dual_col.left() >= value_col.right(), "secondary column sits right of Value");
     assert_eq!(h.app.session.doc.units, units);
     assert_eq!(*result(&h), before);
     h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
     h.frames(3);
-    assert!(!painted_text(&mut h).iter().any(|s| s.contains("[0.5118 in]")));
+    assert!(crate::scenario::rect_of("dialog:column:measure_results:in").is_none());
+    assert!(!painted_text(&mut h).iter().any(|s| s.contains("0.5118 in")));
     h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
     h.frames(3);
     dual_measure_evidence(&mut h, "dual-measure-distance.png");
@@ -721,6 +727,32 @@ fn dual_measure_shows_a_selected_edges_length_in_both_units() {
     let text = painted_text(&mut h);
     assert!(text.iter().any(|s| s.contains("Length  6.50 mm [0.2559 in]")), "{text:?}");
     dual_measure_evidence(&mut h, "dual-measure-edge.png");
+}
+
+/// The design changes under an open Measure (a parameter edited in its window, by a script or an
+/// agent): the same picks are measured again, as the quick readout does, not shown as they were.
+#[test]
+fn measure_follows_a_design_change_under_the_same_picks() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name":"len","expression":"30 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length":"len","width":10,"height":5,"body_name":"Box"})).unwrap();
+    let point = cad_values::Vec3::new(15., 0., 0.);
+    let index = {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let mesh = st.body("Box").unwrap().mesh();
+        mesh.edges.iter().position(|e| e.windows(2).any(|w| point.dist_to_segment(w[0], w[1]) < 1e-6)).unwrap()
+    };
+    h.app.session.selection = vec![Sel::Edge { body: "Box".into(), index, point }];
+    h.app.start("inspect.measure");
+    h.frames(2);
+    let length = |h: &Harness| result(h)["items"][0]["length_mm"].as_f64();
+    assert!(length(&h).is_some_and(|l| (l - 30.0).abs() < 1e-9), "{}", result(&h));
+    h.app.run("parameters.change", json!({"name":"len","expression":"50 mm"})).unwrap();
+    h.frames(2);
+    let picks = h.app.dialog.as_ref().expect("Measure stays open").inputs[0].items.clone();
+    assert_eq!(*result(&h), h.app.session.measure_items(&picks), "the design as it is now");
+    assert!(length(&h).is_some_and(|l| (l - 50.0).abs() < 1e-9), "{}", result(&h));
 }
 
 /// A 400 × 40 × 5 panel with 3 mm holes at x = 22.5, 111.25, 200 and 377.5 on y = 20: three at

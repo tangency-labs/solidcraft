@@ -130,6 +130,8 @@ fn failed(reason: &'static str) -> SolidError {
 pub struct RailSpans {
     spans: Vec<([f64; 2], [Bernstein2; 4])>,
     err: f64,
+    err_xyz: f64,
+    err_w: f64,
 }
 
 /// One end of a span: the rail's parameter there and the surface's parameters.
@@ -158,18 +160,23 @@ impl RailSpans {
         if !nurb.knots().iter().all(|u| u.is_finite()) {
             return Err(failed("a rail's knot that is not finite"));
         }
-        let mut net_size = 0.0_f64;
+        let mut net_xyz = 0.0_f64;
         let mut max_w = 0.0_f64;
+        let mut rational = false;
         for c in nurb.cpts() {
-            if ![c.x, c.y, c.z, w(c)].iter().all(|v| v.is_finite()) {
+            let wc = w(c);
+            if ![c.x, c.y, c.z, wc].iter().all(|v| v.is_finite()) {
                 return Err(failed("a rail's control point that is not finite"));
             }
-            net_size = net_size
-                .max(c.x.abs())
-                .max(c.y.abs())
-                .max(c.z.abs())
-                .max(w(c).abs());
-            max_w = max_w.max(w(c).abs());
+            #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+            if !(wc > 0.0) {
+                return Err(failed("a rail's weight that is not positive"));
+            }
+            if c.w != NOW {
+                rational = true;
+            }
+            net_xyz = net_xyz.max(c.x.abs()).max(c.y.abs()).max(c.z.abs());
+            max_w = max_w.max(wc.abs());
         }
         // an interior knot below full multiplicity is where the extraction inserts
         let knots = nurb.knots();
@@ -188,14 +195,27 @@ impl RailSpans {
             }
             i += m;
         }
-        let mut err = if inserts {
-            gamma(16 * r) * net_size
-        } else {
-            0.0
-        };
+        // Translate the homogeneous control points about `p` before Bézier extraction:
+        // knot insertion is linear in `(x, y, z, w)`, so translating first keeps extraction
+        // rounding at the shifted curve's own scale rather than the world distance `far`,
+        // and leaves the weights `w` untouched by the translation.
         let far = p.x.abs().max(p.y.abs()).max(p.z.abs());
+        let mut shifted_xyz = 0.0_f64;
+        let mut shifted_cpts = Vec::new();
+        for c in nurb.cpts() {
+            let wc = w(c);
+            let sx = c.x - p.x * wc;
+            let sy = c.y - p.y * wc;
+            let sz = c.z - p.z * wc;
+            if ![sx, sy, sz].iter().all(|v| v.is_finite()) {
+                return Err(failed("a rail's coefficients are not finite"));
+            }
+            shifted_xyz = shifted_xyz.max(sx.abs()).max(sy.abs()).max(sz.abs());
+            shifted_cpts.push(CPoint::new(sx, sy, sz, c.w));
+        }
+        let shifted = NurbCurve::new(shifted_cpts, r, knots.to_vec())?;
         let mut spans = Vec::new();
-        for span in nurb.decompose_bez()? {
+        for span in shifted.decompose_bez()? {
             let (Some(&a), Some(&b)) = (span.knots().first(), span.knots().last()) else {
                 return Err(failed("a rail span without its knots"));
             };
@@ -207,9 +227,9 @@ impl RailSpans {
                     return Err(failed("a rail's weight that is not positive"));
                 }
                 let [hx, hy, hz, hw] = &mut h;
-                hx.push(c.x - p.x * wc);
-                hy.push(c.y - p.y * wc);
-                hz.push(c.z - p.z * wc);
+                hx.push(c.x);
+                hy.push(c.y);
+                hz.push(c.z);
                 hw.push(wc);
             }
             let d = span.degree();
@@ -224,15 +244,32 @@ impl RailSpans {
                 ],
             ));
         }
-        // the translation: c - p w, a product and a difference, of magnitude at most
-        // |c| + far w (a length: `far` times a weight, not times a coordinate). The spans'
-        // coefficients are convex combinations of the net's (positive weights), so the net's
-        // largest coordinate and weight bound theirs.
-        err += gamma(2) * (net_size + far * max_w) + err * (1.0 + far);
+        // Translation `c - p w` rounds by at most `gamma_2 * (|c| + far * w)` on the
+        // coordinates and 0 on the weights. Knot insertion takes convex combinations of the
+        // shifted control points, so it passes `e_shift` through without amplification and
+        // adds `gamma_(16 r)` of the shifted coordinate size to `err_xyz` and of `max_w` to
+        // `err_w` (0 for a non-rational curve whose weights are identically 1).
+        let e_shift = gamma(2) * (net_xyz + far * max_w);
+        let err_xyz = if inserts {
+            e_shift + gamma(16 * r) * (shifted_xyz + e_shift)
+        } else {
+            e_shift
+        };
+        let err_w = if inserts && rational {
+            gamma(16 * r) * max_w
+        } else {
+            0.0
+        };
+        let err = err_xyz.max(err_w);
         if !err.is_finite() {
             return Err(failed("a rail's coefficients are not finite"));
         }
-        Ok(Self { spans, err })
+        Ok(Self {
+            spans,
+            err,
+            err_xyz,
+            err_w,
+        })
     }
 
     fn knots(&self) -> Vec<f64> {
@@ -247,6 +284,12 @@ fn largest(h: &[Bernstein2; 4]) -> f64 {
     h.iter()
         .map(Bernstein2::max_abs_coefficient)
         .fold(0.0_f64, f64::max)
+}
+
+fn largest_xyz(h: &[Bernstein2; 4]) -> f64 {
+    h[0].max_abs_coefficient()
+        .max(h[1].max_abs_coefficient())
+        .max(h[2].max_abs_coefficient())
 }
 
 /// `a`'s restriction to `[lo, hi]` of its first variable (and `[vlo, vhi]` of its second),
@@ -858,7 +901,7 @@ pub const MAX_CIRCLE_HALVINGS: usize = 40;
 
 /// One piece of [`on_circle`]'s work list: its span, its range in the span's `[0, 1]`, its
 /// homogeneous coefficients about the centre, their error and its halving depth.
-type CirclePiece = (usize, [f64; 2], [Bernstein2; 4], f64, usize);
+type CirclePiece = (usize, [f64; 2], [Bernstein2; 4], f64, f64, usize);
 
 /// What [`on_circle`] proves of a curve and a circle.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -947,23 +990,23 @@ pub fn on_circle(
         .iter()
         .enumerate()
         .rev()
-        .map(|(i, (_, h))| (i, [0.0, 1.0], h.clone(), spans.err, 0))
+        .map(|(i, (_, h))| (i, [0.0, 1.0], h.clone(), spans.err_xyz, spans.err_w, 0))
         .collect();
     let mut pieces = 0_usize;
-    while let Some((i, [u0, u1], h, e, depth)) = work.pop() {
+    while let Some((i, [u0, u1], h, e_xyz, e_w, depth)) = work.pop() {
         k.check_cancelled(OP)?;
         pieces += 1;
         if pieces > MAX_CIRCLE_PIECES {
             return Ok(OnCircle::Unproved);
         }
-        if circle_piece_within(&h, e, normal, normal_len, radius, tol, &bi)? {
+        if circle_piece_within(&h, e_xyz, e_w, normal, normal_len, radius, tol, &bi)? {
             continue;
         }
         let Some(([a, b], _)) = spans.spans.get(i) else {
             return Err(failed("a span of the curve"));
         };
         for s in [0.0, 0.5, 1.0] {
-            if circle_point_outside(&h, e, s, normal, normal_len, radius, tol) {
+            if circle_point_outside(&h, e_xyz, e_w, s, normal, normal_len, radius, tol) {
                 return Ok(OnCircle::Outside(a + (u0 + s * (u1 - u0)) * (b - a)));
             }
         }
@@ -971,22 +1014,26 @@ pub fn on_circle(
             return Ok(OnCircle::Unproved);
         }
         let d = h[3].degrees().0;
-        let e = e + gamma(2 * d + 4) * (largest(&h) + e);
+        let e_xyz = e_xyz + gamma(2 * d + 4) * (largest_xyz(&h) + e_xyz);
+        let e_w = e_w + gamma(2 * d + 4) * (h[3].max_abs_coefficient() + e_w);
         let halves = h.clone().map(|c| c.split_u(0.5));
         let left = halves.clone().map(|(l, _)| l);
         let right = halves.map(|(_, r)| r);
         let m = 0.5 * (u0 + u1);
-        work.push((i, [m, u1], right, e, depth + 1));
-        work.push((i, [u0, m], left, e, depth + 1));
+        work.push((i, [m, u1], right, e_xyz, e_w, depth + 1));
+        work.push((i, [u0, m], left, e_xyz, e_w, depth + 1));
     }
     Ok(OnCircle::Within)
 }
 
-/// Whether the piece `h` (homogeneous about the centre, within `e`) is proved within `tol`
-/// of the circle's radius and plane ([`on_circle`]).
+/// Whether the piece `h` (homogeneous about the centre, coordinates within `e_xyz` and
+/// weights within `e_w`) is proved within `tol` of the circle's radius and plane
+/// ([`on_circle`]).
+#[allow(clippy::too_many_arguments)]
 fn circle_piece_within(
     h: &[Bernstein2; 4],
-    e: f64,
+    e_xyz: f64,
+    e_w: f64,
     normal: Vec3,
     normal_len: f64,
     radius: f64,
@@ -994,15 +1041,15 @@ fn circle_piece_within(
     bi: &Binomials,
 ) -> Result<bool> {
     let [hx, hy, hz, hw] = h;
-    let w_lo = hw.min_coefficient() - e;
+    let w_lo = hw.min_coefficient() - e_w;
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
     if !(w_lo > 0.0) {
         return Ok(false);
     }
-    let (xx, exx) = product(hx, e, hx, e, bi)?;
-    let (yy, eyy) = product(hy, e, hy, e, bi)?;
-    let (zz, ezz) = product(hz, e, hz, e, bi)?;
-    let (ww, eww) = product(hw, e, hw, e, bi)?;
+    let (xx, exx) = product(hx, e_xyz, hx, e_xyz, bi)?;
+    let (yy, eyy) = product(hy, e_xyz, hy, e_xyz, bi)?;
+    let (zz, ezz) = product(hz, e_xyz, hz, e_xyz, bi)?;
+    let (ww, eww) = product(hw, e_w, hw, e_w, bi)?;
     let r2 = radius * radius;
     let f = xx.add(&yy, bi)?.add(&zz, bi)?.sub(&ww.scale(r2), bi)?;
     let size = xx.max_abs_coefficient()
@@ -1015,7 +1062,7 @@ fn circle_piece_within(
         .add(&hy.scale(normal.y), bi)?
         .add(&hz.scale(normal.z), bi)?;
     let n1 = normal.x.abs() + normal.y.abs() + normal.z.abs();
-    let eg = n1 * e
+    let eg = n1 * e_xyz
         + gamma(4)
             * (normal.x.abs() * hx.max_abs_coefficient()
                 + normal.y.abs() * hy.max_abs_coefficient()
@@ -1029,12 +1076,14 @@ fn circle_piece_within(
     Ok(radial <= tol && plane <= tol)
 }
 
-/// Whether the point of the piece `h` (homogeneous about the centre, within `e`) at `s` of
-/// it lies farther than `tol` from the circle's radius or plane by more than its
-/// evaluation's rounding ([`on_circle`]'s witness).
+/// Whether the point of the piece `h` (homogeneous about the centre, coordinates within
+/// `e_xyz` and weights within `e_w`) at `s` of it lies farther than `tol` from the circle's
+/// radius or plane by more than its evaluation's rounding ([`on_circle`]'s witness).
+#[allow(clippy::too_many_arguments)]
 fn circle_point_outside(
     h: &[Bernstein2; 4],
-    e: f64,
+    e_xyz: f64,
+    e_w: f64,
     s: f64,
     normal: Vec3,
     normal_len: f64,
@@ -1044,17 +1093,18 @@ fn circle_point_outside(
     let [hx, hy, hz, hw] = h;
     let d = hw.degrees().0;
     // de Casteljau rounds once per level: within gamma_(2d) of the largest coefficient
-    let eh = e + gamma(2 * d + 4) * (largest(h) + e);
+    let eh_xyz = e_xyz + gamma(2 * d + 4) * (largest_xyz(h) + e_xyz);
+    let eh_w = e_w + gamma(2 * d + 4) * (hw.max_abs_coefficient() + e_w);
     let w = hw.eval(s, 0.0);
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN is no witness
-    if !(w - eh > 0.0) {
+    if !(w - eh_w > 0.0) {
         return false;
     }
     let x = Vec3::new(hx.eval(s, 0.0), hy.eval(s, 0.0), hz.eval(s, 0.0)) / w;
     let dist = x.length();
-    // |x| moves by at most (sqrt(3) eh + |x| eh) / (w - eh) for the numerators' and the
-    // weight's errors, doubled with the norms' and the products' own rounding
-    let slack = 2.0 * (2.0 * eh + dist * eh) / (w - eh) + gamma(8) * (dist + radius);
+    // |x| moves by at most (sqrt(3) eh_xyz + |x| eh_w) / (w - eh_w) for the numerators'
+    // and the weight's errors, doubled with the norms' and the products' own rounding
+    let slack = 2.0 * (2.0 * eh_xyz + dist * eh_w) / (w - eh_w) + gamma(8) * (dist + radius);
     let radial = (dist - radius).abs() - slack;
     let plane = normal.dot(x).abs() / normal_len - slack;
     radial > tol || plane > tol
@@ -1914,6 +1964,57 @@ mod circle_tests {
             on_circle(&kernel(), &moved, C + far, Z, 2.0, 1e-9).unwrap(),
             OnCircle::Within
         );
+    }
+
+    /// solidcraft#32354: a large-radius arc (`r = 12000`) far from the origin
+    /// `(100000, -200000, 50000)`, both as a single rational Bézier span and with an
+    /// interior knot requiring Bézier extraction, is proved on its circle at `tol = 1e-6`,
+    /// while a real radial bulge (`1e-4`) is still refuted as `OnCircle::Outside`.
+    #[test]
+    fn issue_32354_large_arc_far_from_origin_is_proved_and_bulge_refuted() {
+        let far = Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let r = 12_000.0_f64;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let make_arc = |bulge: f64| -> NurbCurve {
+            let pts = vec![
+                CPoint::new(far.x + r, far.y, far.z, 1.0),
+                CPoint::new(
+                    (far.x + r + bulge) * w,
+                    (far.y + r + bulge) * w,
+                    far.z * w,
+                    w,
+                ),
+                CPoint::new(far.x, far.y + r, far.z, 1.0),
+            ];
+            NurbCurve::new(pts, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap()
+        };
+
+        // Single-span large arc far from origin: proved within 1e-6.
+        let single = make_arc(0.0);
+        assert_eq!(
+            on_circle(&kernel(), &single, far, Z, r, 1e-6).unwrap(),
+            OnCircle::Within
+        );
+
+        // Multi-span (interior knot of multiplicity 1 < degree 2) large arc far from origin:
+        // knot insertion on the translated curve keeps the bound tight instead of O(gamma*far^2).
+        let refined = single.insert_knot(0.5, 1).unwrap();
+        assert_eq!(
+            on_circle(&kernel(), &refined, far, Z, r, 1e-6).unwrap(),
+            OnCircle::Within
+        );
+
+        // Negative controls: real radial bulges (both single-span and refined) are refuted.
+        let bulged = make_arc(1e-3);
+        assert!(matches!(
+            on_circle(&kernel(), &bulged, far, Z, r, 1e-5).unwrap(),
+            OnCircle::Outside(_)
+        ));
+        let bulged_refined = bulged.insert_knot(0.5, 1).unwrap();
+        assert!(matches!(
+            on_circle(&kernel(), &bulged_refined, far, Z, r, 1e-5).unwrap(),
+            OnCircle::Outside(_)
+        ));
     }
 
     /// Non-finite or degenerate circles and tolerances are refused, not answered.

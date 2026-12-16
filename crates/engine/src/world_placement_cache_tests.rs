@@ -604,6 +604,7 @@ fn in_place_features_referencing_moving_part_faces_recompute_zero_features_on_jo
     }
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn world_cache_releases_superseded_placed_kernel_forms_and_preserves_active_bodies() {
     let mut session = Session::default();
@@ -654,7 +655,8 @@ fn world_cache_releases_superseded_placed_kernel_forms_and_preserves_active_bodi
     let active_b = world3.bodies.iter().find(|b| b.source_name.as_deref() == Some("BoxB")).unwrap().clone();
     assert!(active_b.body.smlib_refusal().is_none());
     assert!(active_b.body.holds_kernel_form());
-    session.release_background_forms();
+    let forms = session.release_background_forms();
+    assert!(!forms.is_empty(), "the caller gets the forms, to free where it likes");
     assert!(!active_b.body.holds_kernel_form(), "background release must drop active WorldCache kernel forms");
     assert!(Arc::ptr_eq(&world3, &session.world_state().unwrap()), "background release must preserve the cached world state");
     assert!(active_b.measure().unwrap().volume > 0.0, "kernel forms must rebuild transparently on next use");

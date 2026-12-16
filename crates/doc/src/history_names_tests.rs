@@ -754,3 +754,240 @@ fn profile_and_cap_origins_count_as_unnamed_new_faces_when_base_face_survives() 
     assert!(!built_by_unnamed_tool(&kept, &empty));
     assert!(!built_by_unnamed_tool(&mixed, &empty));
 }
+
+/// A lineage composed in one pass over its faces and edges is what one `History::substitute` per
+/// operand made of it (#28865).
+mod one_pass_lineage {
+    use std::sync::Arc;
+
+    use cad_values::Vec3;
+    use solidcraft_kernel::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
+    use solidcraft_kernel::{self as kernel, Body, BoolOp};
+
+    use crate::lineage::{COMPOSED, Lineage, Operand};
+
+    /// The composition before #28865, kept as the reference: one `History::substitute` per
+    /// operand, last first.
+    fn per_operand(mut history: History, inputs: &[&Lineage]) -> Option<History> {
+        if history.operands != inputs.len() {
+            return None;
+        }
+        for (k, input) in inputs.iter().enumerate().rev() {
+            history.substitute(k, &input.history).ok()?;
+        }
+        Some(history)
+    }
+
+    /// `history` composed with `inputs` by `Lineage::from_history`, checked against the reference.
+    fn same(history: &History, inputs: &[&Lineage]) -> Option<History> {
+        let one = Lineage::from_history(history.clone(), inputs).map(|lineage| lineage.history);
+        let inners: Vec<&History> = inputs.iter().map(|input| &input.history).collect();
+        assert_eq!(one, per_operand(history.clone(), inputs), "{history:?} over {inners:?}");
+        one
+    }
+
+    /// A lineage over bodies of the model whose history is `history`.
+    fn over_bodies(history: History) -> Lineage {
+        let operands = (0..history.operands).map(|i| Arc::new(Operand::Body(format!("B{i}")))).collect();
+        Lineage { history, operands, cap_pieces: Vec::new(), pieces: None }
+    }
+
+    fn of(body: &Body, name: &str) -> Lineage {
+        Lineage::of(body, Operand::Body(name.into()))
+    }
+
+    fn cube(x: f64, y: f64, z: f64, size: f64) -> Body {
+        kernel::box_solid(Vec3::new(x, y, z), Vec3::new(x + size, y + size, z + size)).unwrap()
+    }
+
+    /// A plate and `n` × `n` pins 5 mm square at height `z` over its top (0: standing on it), with
+    /// their lineages: the plate first.
+    fn plate_and_pins(n: usize, z: f64) -> (Vec<Body>, Vec<Lineage>) {
+        let side = 10.0 * n as f64;
+        let plate = kernel::box_solid(Vec3::new(-5.0, -5.0, -2.0), Vec3::new(side, side, 0.0)).unwrap();
+        let pins = (0..n * n).map(|i| cube(10.0 * (i % n) as f64, 10.0 * (i / n) as f64, z, 5.0));
+        let bodies: Vec<Body> = std::iter::once(plate).chain(pins).collect();
+        let lineages = bodies.iter().enumerate().map(|(i, body)| of(body, &format!("P{i}"))).collect();
+        (bodies, lineages)
+    }
+
+    #[test]
+    fn kernel_histories_compose_as_one_step_per_operand_does() {
+        // A box with a corner cut away, two boxes joined, a box: each the lineage of steps of its
+        // own. All three overlap, so their union splits and merges faces of several of them.
+        let (a, notch) = (cube(0.0, 0.0, 0.0, 10.0), cube(6.0, 6.0, 6.0, 10.0));
+        let notched = kernel::boolean(&a, &notch, BoolOp::Cut).unwrap().unwrap();
+        let notched = (notched.clone(), Lineage::step(&notched, &[&of(&a, "A"), &Lineage::unnamed(&notch)]).unwrap());
+        let (b, c) = (cube(8.0, 0.0, 0.0, 10.0), cube(12.0, 0.0, 0.0, 10.0));
+        let joined = kernel::union_all(&[&b, &c]).unwrap();
+        let joined = (joined.clone(), Lineage::step(&joined, &[&of(&b, "B"), &of(&c, "C")]).unwrap());
+        let d = cube(4.0, 4.0, -5.0, 4.0);
+        let all = kernel::union_all(&[&notched.0, &joined.0, &d]).unwrap();
+        let inputs = [&notched.1, &joined.1, &of(&d, "D")];
+        let composed = same(all.history().unwrap(), &inputs).unwrap();
+        assert!(composed.faces.iter().any(|f| f.change != Change::Kept), "{composed:?}");
+        // A pocket cut into that union: the union's lineage is itself one over five bodies.
+        let united = Lineage::step(&all, &inputs).unwrap();
+        let pocket = cube(14.0, 2.0, 8.0, 4.0);
+        let cut = kernel::boolean(&all, &pocket, BoolOp::Cut).unwrap().unwrap();
+        same(cut.history().unwrap(), &[&united, &Lineage::unnamed(&pocket)]).unwrap();
+        // Pins apart from a plate, joined without intersection work (the join of #28865), and
+        // pins standing on it, joined by the kernel's union.
+        for z in [3.0, 0.0] {
+            let (bodies, lineages) = plate_and_pins(4, z);
+            let joined =
+                if z > 0.0 { kernel::union_apart(&bodies).unwrap().unwrap() } else { kernel::union_all(&bodies.iter().collect::<Vec<_>>()).unwrap() };
+            same(joined.history().unwrap(), &lineages.iter().collect::<Vec<_>>()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_join_of_bodies_apart_composes_each_entry_once() {
+        let (bodies, lineages) = plate_and_pins(10, 3.0);
+        let joined = kernel::union_apart(&bodies).unwrap().unwrap();
+        let history = joined.history().unwrap();
+        let inputs: Vec<&Lineage> = lineages.iter().collect();
+        COMPOSED.with(|c| c.set(0));
+        let lineage = Lineage::from_history(history.clone(), &inputs).unwrap();
+        let composed = COMPOSED.with(|c| c.get());
+        // One `History::substitute` per operand rebuilt every face and edge entry each time.
+        let entries = history.faces.len() + history.edges.len();
+        eprintln!("101 bodies apart: {composed} entries composed, {} one operand at a time", entries * inputs.len());
+        assert_eq!(composed, entries);
+        assert_eq!(Some(lineage.history), per_operand(history.clone(), &inputs));
+    }
+
+    /// A small xorshift: the same histories on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n.max(1) as u64) as usize
+        }
+
+        /// An operand of `count`, now and then one past them.
+        fn operand(&mut self, count: usize) -> usize {
+            if count == 0 || self.below(20) == 0 { count + self.below(2) } else { self.below(count) }
+        }
+    }
+
+    /// A face origin on operands with `counts` (faces, edges), now and then past its operand's.
+    fn origin(rng: &mut Rng, counts: &[(usize, usize)]) -> FaceOrigin {
+        let k = rng.operand(counts.len());
+        let (faces, edges) = counts.get(k).copied().unwrap_or((2, 2));
+        let past = rng.below(20) == 0;
+        let (kind, r) = (rng.below(10), rng.below(1 << 20));
+        let at = |n: usize| if past { n } else { r % n.max(1) };
+        match kind {
+            0 => FaceOrigin::Profile { segment: r % 3 },
+            1 => FaceOrigin::Cap { end: r % 2 == 1 },
+            2 => FaceOrigin::Edge { operand: k, edge: at(edges) },
+            3 => FaceOrigin::Offset { operand: k, face: at(faces) },
+            _ => FaceOrigin::Face { operand: k, face: at(faces) },
+        }
+    }
+
+    /// A history of `faces` faces and `edges` edges over operands with `counts`: any changes,
+    /// repeated origins, meetings in any order.
+    fn random(rng: &mut Rng, counts: &[(usize, usize)], faces: usize, edges: usize) -> History {
+        const CHANGES: [Change; 5] = [Change::Kept, Change::Modified, Change::Split, Change::Merged, Change::Generated];
+        let faces: Vec<FaceProv> = (0..faces)
+            .map(|_| {
+                let origins = (0..rng.below(4)).map(|_| origin(rng, counts)).collect();
+                FaceProv { origins, change: CHANGES[rng.below(5)] }
+            })
+            .collect();
+        let side = |rng: &mut Rng| Side::new((0..1 + rng.below(2)).map(|_| origin(rng, counts)).collect::<Vec<_>>()).unwrap();
+        let edges = (0..edges)
+            .map(|_| {
+                let origins = (0..rng.below(3))
+                    .map(|_| {
+                        if rng.below(2) == 0 {
+                            let operand = rng.operand(counts.len());
+                            EdgeOrigin::Edge { operand, edge: rng.below(counts.get(operand).map_or(2, |c| c.1)) }
+                        } else {
+                            EdgeOrigin::Meet { a: side(rng), b: side(rng) }
+                        }
+                    })
+                    .collect();
+                EdgeProv { faces: vec![rng.below(faces.len()), rng.below(faces.len())], origins }
+            })
+            .collect();
+        History { operands: counts.len(), faces, edges }
+    }
+
+    #[test]
+    fn random_histories_compose_as_one_step_per_operand_does() {
+        let mut rng = Rng(0x2886_5000_0001);
+        let (mut composed, mut failed) = (0, 0);
+        let mut changes = [false; 5];
+        for _ in 0..20_000 {
+            let inners: Vec<History> = (0..rng.below(5))
+                .map(|_| {
+                    let counts: Vec<(usize, usize)> = (0..rng.below(3)).map(|_| (1 + rng.below(4), 1 + rng.below(4))).collect();
+                    let (faces, edges) = (rng.below(5), rng.below(5));
+                    random(&mut rng, &counts, faces, edges)
+                })
+                .collect();
+            let counts: Vec<(usize, usize)> = inners.iter().map(|h| (h.faces.len(), h.edges.len())).collect();
+            let (faces, edges) = (rng.below(7), rng.below(5));
+            let outer = random(&mut rng, &counts, faces, edges);
+            let inputs: Vec<Lineage> = inners.into_iter().map(over_bodies).collect();
+            match same(&outer, &inputs.iter().collect::<Vec<_>>()) {
+                Some(history) => {
+                    composed += 1;
+                    for f in &history.faces {
+                        changes[f.change as usize] = true;
+                    }
+                }
+                None => failed += 1,
+            }
+        }
+        assert!(composed > 2_000 && failed > 2_000 && changes == [true; 5], "{composed} composed, {failed} failed, {changes:?}");
+    }
+
+    #[test]
+    fn edge_cases_compose_as_one_step_per_operand_does() {
+        let face = |operand, face| FaceOrigin::Face { operand, face };
+        let prov = |origins: Vec<FaceOrigin>, change| FaceProv { origins, change };
+        let history = |operands, faces, edges| History { operands, faces, edges };
+        let identity = over_bodies(history(1, vec![prov(vec![face(0, 0)], Change::Kept)], Vec::new()));
+        let nothing = over_bodies(history(0, vec![prov(Vec::new(), Change::Kept)], Vec::new()));
+        // A Kept face from two faces of operand 1 that its operation kept from one face: one origin
+        // again, still Kept (settling the change before mapping them would say Modified).
+        let twice = over_bodies(history(1, vec![prov(vec![face(0, 0)], Change::Kept); 2], Vec::new()));
+        let outer = history(2, vec![prov(vec![face(1, 0), face(1, 1)], Change::Kept), prov(vec![face(0, 0)], Change::Kept)], Vec::new());
+        assert_eq!(same(&outer, &[&identity, &twice]).unwrap().faces[0], prov(vec![face(1, 0)], Change::Kept));
+        // A face another shares an origin with on a step before the last: Split at the end.
+        let outer = history(2, vec![prov(vec![face(0, 0)], Change::Kept), prov(vec![face(0, 0), face(1, 0)], Change::Modified)], Vec::new());
+        assert_eq!(same(&outer, &[&identity, &identity]).unwrap().faces[0], prov(vec![face(0, 0)], Change::Split));
+        // A face from one its operation made from nothing: Generated, with no origins.
+        let outer = history(2, vec![prov(vec![face(1, 0)], Change::Kept)], Vec::new());
+        assert_eq!(same(&outer, &[&identity, &nothing]).unwrap().faces[0], prov(Vec::new(), Change::Generated));
+        // Origins on an operand past the last move past the composed operands; a meeting's sides
+        // out of order are put in order.
+        let pair = over_bodies(history(2, vec![prov(vec![face(0, 0)], Change::Kept), prov(vec![face(1, 0)], Change::Kept)], Vec::new()));
+        let meet = EdgeOrigin::Meet { a: Side::from(face(2, 0)), b: Side::from(face(0, 0)) };
+        let edge = EdgeProv { faces: vec![0], origins: vec![meet, EdgeOrigin::Edge { operand: 2, edge: 5 }] };
+        let outer = history(1, vec![prov(vec![face(3, 1), face(0, 0)], Change::Merged)], vec![edge]);
+        let composed = same(&outer, &[&pair]).unwrap();
+        assert_eq!(composed.faces[0].origins, vec![face(0, 0), face(4, 1)]);
+        assert_eq!(composed.edges[0].origins, vec![EdgeOrigin::Edge { operand: 3, edge: 5 }, EdgeOrigin::meet(face(0, 0), face(3, 0))]);
+        // Nothing to compose: the history as it is, its changes not worked out again.
+        let alone = history(0, vec![prov(vec![FaceOrigin::Cap { end: true }; 2], Change::Kept)], Vec::new());
+        assert_eq!(same(&alone, &[]), Some(alone.clone()));
+        // Failures: an offset of a face made from nothing, a blend of an edge where two faces
+        // meet, a meeting with a face made from nothing, a face past the inner result.
+        let offset = history(1, vec![prov(vec![FaceOrigin::Offset { operand: 0, face: 0 }], Change::Generated)], Vec::new());
+        assert_eq!(same(&offset, &[&nothing]), None);
+        let met = over_bodies(history(1, Vec::new(), vec![EdgeProv { faces: Vec::new(), origins: vec![EdgeOrigin::meet(face(0, 0), face(0, 1))] }]));
+        let blend = history(1, vec![prov(vec![FaceOrigin::Edge { operand: 0, edge: 0 }], Change::Generated)], Vec::new());
+        assert_eq!(same(&blend, &[&met]), None);
+        let meeting = history(1, Vec::new(), vec![EdgeProv { faces: Vec::new(), origins: vec![EdgeOrigin::meet(face(0, 0), face(0, 0))] }]);
+        assert_eq!(same(&meeting, &[&nothing]), None);
+        assert_eq!(same(&history(1, vec![prov(vec![face(0, 3)], Change::Kept)], Vec::new()), &[&identity]), None);
+    }
+}
