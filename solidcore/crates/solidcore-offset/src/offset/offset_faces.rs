@@ -1336,14 +1336,17 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
 /// and the face beside it has no image (the moved surface and its wall share no point there),
 /// which the local operation refuses (`OffsetFailure::SideMissesFace`). Faces of a surface the
 /// proof does not cover (a net, a torus), or a feature only partly past the surface, are not
-/// taken.
+/// taken. Nor is a feature that meets the moved face along a concave edge (solidcraft#33729): it
+/// stands out from the face (a boss on a drafted side), material the move does not take away,
+/// which stays and runs on to the face's new surface. A passed feature is cut into the
+/// material: it meets the moved face only along convex edges.
 ///
 /// # Errors
 ///
 /// Those of the topology walk, the boxes, the normals and the proof.
 fn passed_features(
     k: &Kernel,
-    b: &Brep,
+    b: &mut Brep,
     faces: &[FaceId],
     surfaces: &[Surface],
     excluded: &[FaceId],
@@ -1384,10 +1387,56 @@ fn passed_features(
                     }
                 }
             }
-            found.push(feature);
+            if cut_into(k, b, moved, &feature)? {
+                found.push(feature);
+            }
         }
     }
     Ok(found)
+}
+
+/// (not in the fork, solidcraft#33729) Whether every edge between the moved face `moved` and
+/// the faces of `feature` is convex on `moved`'s side ([`is_convex_radial_sector`] at five
+/// points, within [`TANGENCY_TOL_DEG`]): the feature is cut into the material (a notch), not
+/// standing out from the face (a boss). A feature with no such edge, or an edge `moved` has
+/// no use of, is not shown cut in.
+///
+/// [`is_convex_radial_sector`]: crate::topology::edgeuse::p2::is_convex_radial_sector
+///
+/// # Errors
+///
+/// Those of the topology walk and the sector test.
+fn cut_into(k: &Kernel, b: &mut Brep, moved: FaceId, feature: &[FaceId]) -> Result<bool> {
+    let Some(own) = crate::topology::face::p2::outer_faceuse(b, moved)? else {
+        return Ok(false);
+    };
+    let mut met = false;
+    for e in crate::topology::face::p4::edges(b, moved, None, false, None)? {
+        if !edge::faces(b, e, None)?.iter().any(|g| feature.contains(g)) {
+            continue;
+        }
+        let mut used = None;
+        for u in edge::edgeuses(b, e, None, None)? {
+            if crate::topology::edgeuse::p1::faceuse(b, u)? == Some(own) {
+                used = Some(u);
+            }
+        }
+        let Some(used) = used else {
+            return Ok(false);
+        };
+        if !crate::topology::edgeuse::p2::is_convex_radial_sector(
+            k,
+            b,
+            used,
+            5,
+            false,
+            TANGENCY_TOL_DEG,
+        )? {
+            return Ok(false);
+        }
+        met = true;
+    }
+    Ok(met)
 }
 
 // One boundary can have two shells: each owns one use of every face.
