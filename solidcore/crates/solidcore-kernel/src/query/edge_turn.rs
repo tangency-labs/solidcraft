@@ -602,9 +602,7 @@ pub fn turn_to_parallel(axis: Vec3, normal: Vec3, line: Vec3) -> Result<SquareTu
 /// `|a·b| >= min_cos` when `unsigned` is true).
 #[must_use]
 pub fn directions_aligned(a: Vec3, b: Vec3, min_cos: f64, unsigned: bool) -> bool {
-    let d = a.dot(b);
-    let score = if unsigned { d.abs() } else { d };
-    score >= min_cos
+    cad_geom::vector::directions_aligned(a.to_array(), b.to_array(), min_cos, unsigned)
 }
 
 /// How far a frame's origin and Z axis moved between two column-major 4×4 transforms:
