@@ -2232,7 +2232,7 @@ impl SolveApp {
         // Before a file given at start is read: whether its parts are healed (#17689).
         prefs::apply_tolerance_heal(&self.preferences);
         // Saved before the theme was a preference: the Dark/Light flag says which.
-        if v.get("preferences").and_then(|p| p.get("theme")).is_none() {
+        if v.get("preferences").and_then(|p| p.get("theme")).is_none() && v.get("theme_default").and_then(Value::as_bool) != Some(true) {
             self.preferences.theme = if self.ui.dark { "dark" } else { "light" }.into();
         }
         if let Some(g) = flag("ground_shadow") {
