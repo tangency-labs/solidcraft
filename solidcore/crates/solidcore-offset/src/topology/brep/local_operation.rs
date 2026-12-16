@@ -7679,6 +7679,9 @@ mod tests {
         }
     }
 
+    /// solidcraft#13721 (partial round, also #13718): both R = 2.3 and R = 2.05 go
+    /// through `local_operation` via `refused_unchanged_or_returned`, with the default
+    /// and all fix sets. This is the seam-free counterpart of the full-turn regression.
     /// The 10 mm cube's round r 2 about (8, 8) given a wider coaxial cylinder `R`. The sides
     /// x = 10 and y = 10 cut it at 8 ± w, w = √(R² − 4); only 8 + w is on the corner's side
     /// (the corner square [8, 10]²). The tangent edges are met there, at (10, 8 + w) and
