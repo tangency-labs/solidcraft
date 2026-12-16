@@ -54,8 +54,10 @@ body is its mesh alone, the pictures shown on the model go into a `.usdz` packag
 the whole design turned to stand in it under one prim. A body with no colour gets a grey material, the
 app's own default body colour, as a viewer may show a body without one in a look of its own. Use it for a
 `.usdz` to send to an iPhone or iPad, whose AR Quick Look shows the part at true size. On the command line
-it is `solidcraft-cli run --in part.sc --out part.usdz --purpose distribution`. File → Export OpenUSD writes the file for CAD. An export with
-`physics` keeps Z up whatever its purpose.
+it is `solidcraft-cli run --in part.sc --out part.usdz --purpose distribution`. File → Export OpenUSD writes the file for CAD. An export that
+writes physics keeps Z up whatever its purpose. An export that asks for `physics` but cannot write it
+(it names `bodies`, or the design has no components placed rigidly) writes no physics, says so in a warning
+and follows its purpose.
 With `physics: true`, an export of the whole design also writes OpenUSD physics for a simulator: its
 rigid, revolute, slider, cylindrical, planar and ball joints (revolute and slider joints keep their limits;
 the others are written without them, with a warning), each grounded placement fixed to the world, each
