@@ -999,7 +999,7 @@ fn still_pairs_are_measured_once_over_a_drive() {
         let old = hit_bits(uncached(&g, |fresh| fresh.hits(&s, &mut old_work, usize::MAX, true)));
         same(&new, &old, &format!("step {k}"));
         assert_eq!(new_work, old_work);
-        assert_eq!(new.map(|h| h.len()).ok(), Some(2), "step {k}: the post and the stop in the plate");
+        assert_eq!(new.map(|(hits, _)| hits.len()).ok(), Some(2), "step {k}: the post and the stop in the plate");
     }
     assert_eq!(ref_measured(), 2 * steps as usize);
     assert_eq!(measured(), 2);
