@@ -713,12 +713,9 @@ fn set2(m: &mut [[Ivl; 3]; 3], i: usize, j: usize, x: Ivl) {
 /// decides; [`VolumeSign::Undecided`] only when the enclosure still holds 0 when
 /// refinement ends ([`VolumeSign::Undecided`] says when).
 ///
-/// The sign is read on the faces' nets first, as stored: a body whose nets decide it costs
-/// what it did before rounds were read by their definitions. Only where the nets leave it
-/// undecided and a face is a round of one radius between NURBS faces
-/// ([`section_enclosable`]) is it read again with the rounds on their definitions
-/// ([`by_definitions`]), which may decide it; where that reading is refused, the nets'
-/// answer stands.
+/// The first pass reads the faces' stored nets for the sign. An undecided body with
+/// an eligible round ([`section_enclosable`]) gets a pass on the rounds' definitions
+/// ([`by_definitions`]). If that pass is refused, the sign remains undecided.
 ///
 /// # Errors
 ///
@@ -752,9 +749,9 @@ fn volume_sign_within(k: &Kernel, b: &mut Brep, budget: usize) -> Result<VolumeS
     sign_of(k, b, usize::MAX, Some(budget))
 }
 
-/// [`volume_sign`] within `cap` cells and, where given, `budget` refinement cells: on the
-/// nets, then, where they leave it undecided and a face is a round of one radius between
-/// NURBS faces, by the rounds' definitions.
+/// [`volume_sign`] within `cap` cells and, where given, `budget` refinement cells.
+/// An undecided sign on the nets can take another pass with eligible rounds read by
+/// their definitions.
 fn sign_of(k: &Kernel, b: &mut Brep, cap: usize, budget: Option<usize>) -> Result<VolumeSign> {
     let sign = |w: &mut Work<'_>| {
         if let Some(budget) = budget {

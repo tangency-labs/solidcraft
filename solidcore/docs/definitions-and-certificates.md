@@ -610,8 +610,10 @@ A reviewer checks each of these on a change that touches a definition, a net or 
    grading read S, or B only inside a `NetScope` that asks for at least ε.
    The volume enclosure reads round definitions between NURBS faces
    (`definition_box::section_enclosable`). It uses the arc rows for a circular section with a
-   constant radius or one linear radius span. For a constant-radius Gⁿ section with a fixed
-   thumbweight, one rational form in t takes the feet's jets to the section. The net's
+   constant radius or one linear radius span. The linear law requires an exact NURBS form for
+   both supports and proof on the support pieces its feet reach. The law defines the span
+   outside its ends only when continuation is enabled. For a constant-radius Gⁿ section with a
+   fixed thumbweight, one rational form in t takes the feet's jets to the section. The net's
    longitudinal domain must map onto the leader, and the feet and trims must stay in the
    supported domains. A round whose definition cannot be enclosed at a point or along a trim
    is read on B. The sign of a body's volume (the solid test and
