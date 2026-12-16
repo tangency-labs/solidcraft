@@ -436,7 +436,7 @@ fn occurrence_sizes_caches_provisional_sizes_for_cold_masked_body_and_refreshes_
 /// Synthetic benchmark measuring first-frame `joint_glyph_plan` and `occurrence_sizes` cost on a
 /// cold multi-part assembly with visible joints while `open_meshing::active(app)` is true.
 /// Run with:
-/// `cargo test --release -p solidcraft-ui-egui --lib -- joint_glyph_tests::bench_joint_glyph_plan_during_open_meshing --ignored --nocapture --exact`
+/// `cargo test --release -p solidcraft-ui-egui --lib -- dialogs_assembly::joint_glyph_tests::bench_joint_glyph_plan_during_open_meshing --ignored --nocapture --exact`
 #[test]
 #[ignore = "manual open-meshing joint glyph benchmark"]
 fn bench_joint_glyph_plan_during_open_meshing() {
