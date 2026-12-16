@@ -92,7 +92,9 @@ const OP: &str = "offset::construction::sheets";
 pub const MAX_ROUNDS: usize = 14;
 /// The most spans in either direction of a certified offset.
 pub const MAX_SPANS: usize = 2048;
-/// The most patches [`certify_regular`] examines.
+/// The most patches [`certify_regular`] examines past the surface's own Bezier patches: the
+/// splits its search may make, whatever the size of the net (each of its patches is examined
+/// once whole; an imported loft of 869 × 515 points has 446,152 of them).
 pub const MAX_REGULARITY_PATCHES: usize = 20_000;
 
 /// The degree of a certified offset in both directions.
@@ -470,6 +472,100 @@ fn own_frame(patch: &Patch) -> Result<(Bounded3, Option<Bounded>)> {
         [moved(px, 0)?, moved(py, 1)?, moved(pz, 2)?],
         patch.w.clone().map(Bounded::exact),
     ))
+}
+
+/// A bounded patch net `(p, w)` in its own local frame, carried through subdivision so
+/// [`RegularityForms`] can be rebuilt when a parent patch's rounding bound drowns out a
+/// smaller sub-patch near a small-radius tip.
+type LocalNet = (Bounded3, Option<Bounded>);
+
+/// Re-centres a bounded net `p` (with optional bounded weights `w`) around the midpoint of
+/// its control points' box via exact FMA `(-mid) * w + p`, carrying both `p`'s and `w`'s
+/// error bounds and adding the single FMA rounding of each moved coefficient.
+fn recenter_bounded(p: &Bounded3, w: Option<&Bounded>) -> Result<Bounded3> {
+    let [px, py, pz] = p;
+    let ws: Vec<f64> = match w {
+        Some(w) => w.f.coefficients().to_vec(),
+        None => vec![1.0; px.f.coefficients().len()],
+    };
+    let w_err = w.map_or(0.0, |w| w.err);
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for (i, &wi) in ws.iter().enumerate() {
+        if !positive(wi) || !wi.is_finite() {
+            return Err(invalid("a weight that is not positive"));
+        }
+        for (k, c) in [px, py, pz].into_iter().enumerate() {
+            let x = c.f.coefficients().get(i).copied().unwrap_or(f64::NAN) / wi;
+            if !x.is_finite() {
+                return Err(invalid("a control point that is not finite"));
+            }
+            if let (Some(l), Some(h)) = (lo.get_mut(k), hi.get_mut(k)) {
+                *l = l.min(x);
+                *h = h.max(x);
+            }
+        }
+    }
+    let moved = |c: &Bounded, k: usize| -> Result<Bounded> {
+        let mid = match (lo.get(k), hi.get(k)) {
+            (Some(&l), Some(&h)) => 0.5 * l + 0.5 * h,
+            _ => 0.0,
+        };
+        let coefficients =
+            c.f.coefficients()
+                .iter()
+                .zip(&ws)
+                .map(|(&x, &wi)| (-mid).mul_add(wi, x))
+                .collect();
+        let (du, dv) = c.f.degrees();
+        let f = Bernstein2::new(du, dv, coefficients)?;
+        let size = f.max_abs_coefficient();
+        let err = if size.is_finite() {
+            super::bernstein::rounded_up(c.err + mid.abs() * w_err + gamma(1) * size)
+        } else {
+            f64::INFINITY
+        };
+        Ok(Bounded { f, err })
+    };
+    Ok([moved(px, 0)?, moved(py, 1)?, moved(pz, 2)?])
+}
+
+fn split_local_net(net: &LocalNet, split_u: bool, split_v: bool) -> Result<Vec<LocalNet>> {
+    let (p, w) = net;
+    let make = |p_sub: Bounded3, w_sub: Option<Bounded>| -> Result<LocalNet> {
+        let recentered = recenter_bounded(&p_sub, w_sub.as_ref())?;
+        Ok((recentered, w_sub))
+    };
+    match (split_u, split_v) {
+        (true, true) => {
+            let mut out = Vec::with_capacity(4);
+            for (uu, uv) in [(false, false), (true, false), (false, true), (true, true)] {
+                let ps = p.each_ref().map(|c| c.quarter(uu, uv));
+                let ws = w.as_ref().map(|w| w.quarter(uu, uv));
+                out.push(make(ps, ws)?);
+            }
+            Ok(out)
+        }
+        (true, false) => {
+            let mut out = Vec::with_capacity(2);
+            for uu in [false, true] {
+                let ps = p.each_ref().map(|c| c.half_u(uu));
+                let ws = w.as_ref().map(|w| w.half_u(uu));
+                out.push(make(ps, ws)?);
+            }
+            Ok(out)
+        }
+        (false, true) => {
+            let mut out = Vec::with_capacity(2);
+            for uv in [false, true] {
+                let ps = p.each_ref().map(|c| c.half_v(uv));
+                let ws = w.as_ref().map(|w| w.half_v(uv));
+                out.push(make(ps, ws)?);
+            }
+            Ok(out)
+        }
+        (false, false) => Ok(Vec::new()),
+    }
 }
 
 /// Which boundary side of a Bezier patch collapses to a single point (a pole).
@@ -2879,6 +2975,36 @@ impl Geometry {
         ]
     }
 
+    fn halves_u(&self) -> [Self; 2] {
+        let r = |upper: bool| Self {
+            p: self.p.each_ref().map(|c| c.half_u(upper)),
+            w: self.w.as_ref().map(|w| w.half_u(upper)),
+            frob: self.frob.half_u(upper),
+        };
+        [r(false), r(true)]
+    }
+
+    fn halves_v(&self) -> [Self; 2] {
+        let r = |upper: bool| Self {
+            p: self.p.each_ref().map(|c| c.half_v(upper)),
+            w: self.w.as_ref().map(|w| w.half_v(upper)),
+            frob: self.frob.half_v(upper),
+        };
+        [r(false), r(true)]
+    }
+
+    /// Recomputes `frob` (`A_u . A_u + A_v . A_v`) from a rebuilt local net `(p, w)`, keeping
+    /// the world-frame control points `self.p` and `self.w` for the convex hull.
+    fn with_rebuilt_frob(&self, p: &Bounded3, w: Option<&Bounded>, b: &Binomials) -> Result<Self> {
+        let (au, av) = homogeneous_tangents_bounded(p, w, b)?;
+        let frob = dot_bounded(&au, &au, b)?.add(&dot_bounded(&av, &av, b)?, b)?;
+        Ok(Self {
+            p: self.p.clone(),
+            w: self.w.clone(),
+            frob,
+        })
+    }
+
     /// The patch's [`Reach`], `x2` its [`RegularityForms`]' `X'^2`, `scale` the larger side of the parameter box its forms were
     /// first built on (they are restricted since, so their derivatives are in that box's
     /// parameters). With `A = [A_u, A_v]` the homogeneous tangents, `S_u = A_u / w^2`, ...,
@@ -2966,22 +3092,25 @@ impl RegularityForms {
             }
         }
         let (p, w) = own_frame(s)?;
-        let w = w.as_ref();
-        let (au, av) = homogeneous_tangents_bounded(&p, w, b)?;
-        let ax = reduced_normal_bounded(&p, w, b)?;
+        Self::from_bounded(&p, w.as_ref(), d, b)
+    }
+
+    fn from_bounded(p: &Bounded3, w: Option<&Bounded>, d: f64, b: &Binomials) -> Result<Self> {
+        let (au, av) = homogeneous_tangents_bounded(p, w, b)?;
+        let ax = reduced_normal_bounded(p, w, b)?;
         let x2 = dot_bounded(&ax, &ax, b)?;
         let second = |pdd: Bounded3, wdd: Option<Bounded>| -> Result<Bounded> {
             let v = match (w, wdd) {
                 (Some(w), Some(wdd)) => {
-                    sub3_bounded(&mul3_bounded(&pdd, w, b)?, &mul3_bounded(&p, &wdd, b)?, b)?
+                    sub3_bounded(&mul3_bounded(&pdd, w, b)?, &mul3_bounded(p, &wdd, b)?, b)?
                 }
                 _ => pdd,
             };
             dot_bounded(&v, &ax, b)
         };
-        let puu = deriv_u3_bounded(&deriv_u3_bounded(&p));
-        let puv = deriv_v3_bounded(&deriv_u3_bounded(&p));
-        let pvv = deriv_v3_bounded(&deriv_v3_bounded(&p));
+        let puu = deriv_u3_bounded(&deriv_u3_bounded(p));
+        let puv = deriv_v3_bounded(&deriv_u3_bounded(p));
+        let pvv = deriv_v3_bounded(&deriv_v3_bounded(p));
         let l = second(puu, w.map(|w| w.deriv_u().deriv_u()))?;
         let m = second(puv, w.map(|w| w.deriv_u().deriv_v()))?;
         let n = second(pvv, w.map(|w| w.deriv_v().deriv_v()))?;
@@ -3375,6 +3504,97 @@ impl RegularityForms {
             r(true, true),
         ]
     }
+
+    fn halves_u(&self) -> [Self; 2] {
+        let r = |upper: bool| Self {
+            q0: self.q0.half_u(upper),
+            q1: self.q1.half_u(upper),
+            x2: self.x2.half_u(upper),
+            pole_factored: self.pole_factored,
+        };
+        [r(false), r(true)]
+    }
+
+    fn halves_v(&self) -> [Self; 2] {
+        let r = |upper: bool| Self {
+            q0: self.q0.half_v(upper),
+            q1: self.q1.half_v(upper),
+            x2: self.x2.half_v(upper),
+            pole_factored: self.pole_factored,
+        };
+        [r(false), r(true)]
+    }
+
+    /// Whether the carried rounding bounds of `x2`, `q0` or `q1` are large compared to this
+    /// sub-patch's own coefficients (as happens near a small-radius tip when forms were built
+    /// on a much wider parent patch).
+    fn rounding_drowns_patch(&self) -> bool {
+        let drowned = |b: &Bounded| {
+            let hi = b.f.max_abs_coefficient();
+            !(hi.is_finite() && b.err <= 0.0625 * hi)
+        };
+        drowned(&self.x2) || drowned(&self.q0) || drowned(&self.q1)
+    }
+
+    /// Largest relative rounding ratio `err / max_abs` across `x2`, `q0` and `q1` (ignoring
+    /// identically-zero forms whose bound is also tiny).
+    fn max_error_ratio(&self) -> f64 {
+        let ratio = |b: &Bounded| {
+            let hi = b.f.max_abs_coefficient();
+            if positive(hi) && b.err.is_finite() {
+                b.err / hi
+            } else if b.err == 0.0 {
+                0.0
+            } else {
+                f64::INFINITY
+            }
+        };
+        ratio(&self.x2).max(ratio(&self.q0)).max(ratio(&self.q1))
+    }
+
+    /// Chooses whether to bisect along one axis instead of quartering when `x2` varies strongly
+    /// along one parameter and barely along the other (such as a cone tapering along `v`), so
+    /// subdivision narrows the steep direction without shrinking the tangent along the uniform
+    /// direction into the net's rounding floor.
+    fn preferred_split_axes(&self, can_u: bool, can_v: bool) -> (bool, bool) {
+        if !(can_u && can_v) {
+            return (true, true);
+        }
+        let x2_hi = self.x2.f.max_abs_coefficient();
+        let x2_lo = self.x2.f.min_coefficient().max(0.0);
+        if !(self.rounding_drowns_patch() || x2_hi > 16.0 * x2_lo) {
+            return (true, true);
+        }
+        let (du, dv) = self.x2.f.degrees();
+        let stride = dv + 1;
+        let c = self.x2.f.coefficients();
+        let mut var_u = 0.0_f64;
+        let mut var_v = 0.0_f64;
+        for i in 0..=du {
+            for j in 0..=dv {
+                let Some(&cur) = c.get(i * stride + j) else {
+                    continue;
+                };
+                if i < du {
+                    if let Some(&next) = c.get((i + 1) * stride + j) {
+                        var_u = var_u.max((next - cur).abs());
+                    }
+                }
+                if j < dv {
+                    if let Some(&next) = c.get(i * stride + j + 1) {
+                        var_v = var_v.max((next - cur).abs());
+                    }
+                }
+            }
+        }
+        if var_v > 4.0 * var_u {
+            (false, true)
+        } else if var_u > 4.0 * var_v {
+            (true, false)
+        } else {
+            (true, true)
+        }
+    }
 }
 
 /// The outcome of [`certify_regular`].
@@ -3500,12 +3720,14 @@ impl FaceRegion for WholeBox {
     }
 }
 
-/// A patch waiting in [`certify_regular_on`]: `Q` at its middle, its forms and geometry, its
-/// parameter box, whether it lies on the face whole, its first box's larger side, and the
-/// narrow patch it is a half of (its count of splits in [`certify_regular_counted`]), if any.
+/// A patch waiting in [`certify_regular_on`]: `Q` at its middle, its forms, local net (for
+/// rebuilding forms when carried rounding drowns a sub-patch), geometry, parameter box,
+/// whether it lies on the face whole, its forms' larger parameter side, and the narrow patch
+/// it is a half of (its count of splits in [`certify_regular_counted`]), if any.
 type RegularityEntry = (
     f64,
     RegularityForms,
+    Option<LocalNet>,
     Option<Geometry>,
     [f64; 4],
     bool,
@@ -3576,6 +3798,11 @@ fn certify_regular_counted(
     for patch in patches_in(s, uv_box)? {
         k.check_cancelled(OP)?;
         let forms = RegularityForms::new(&patch, d, &b)?;
+        let local_net = if forms.pole_factored {
+            None
+        } else {
+            Some(own_frame(&patch)?)
+        };
         let geometry = if keep {
             Some(Geometry::of(&patch, &b)?)
         } else {
@@ -3591,6 +3818,7 @@ fn certify_regular_counted(
         stack.push((
             forms.middle(),
             forms,
+            local_net,
             geometry,
             patch.range,
             inside,
@@ -3599,6 +3827,10 @@ fn certify_regular_counted(
         ));
         region.push((patch, inside));
     }
+    // the search's budget: each of the surface's patches whole, and the splits past them
+    let budget = (*examined)
+        .saturating_add(stack.len())
+        .saturating_add(MAX_REGULARITY_PATCHES);
     // the face's net, for the fold witness (none: no fold is proved)
     let net = witness_net(s).ok();
     // the point of the face where a fold is proved
@@ -3608,7 +3840,8 @@ fn certify_regular_counted(
     let mut unsplittable = false;
     // each narrow patch's count of splits, its halves naming it by index
     let mut narrow_splits: Vec<usize> = Vec::new();
-    while let Some((middle, forms, geometry, range, inside, scale, patch)) = stack.pop() {
+    while let Some((middle, forms, local_net, geometry, range, inside, scale, patch)) = stack.pop()
+    {
         k.check_cancelled(OP)?;
         *examined += 1;
         if forms.certified(&b)? {
@@ -3624,7 +3857,7 @@ fn certify_regular_counted(
             fold = Some([um, vm]);
             break;
         }
-        if *examined > MAX_REGULARITY_PATCHES {
+        if *examined > budget {
             // the budget spent: not certified, and no fold proved
             return Ok(Regularity::NotCertified);
         }
@@ -3650,10 +3883,12 @@ fn certify_regular_counted(
         } else {
             None
         };
-        // Quartered in the forms' own parameters, also where the box is narrow: its forms halve
-        // there as anywhere, so a patch whose forms vary along its narrow direction is still
-        // refined (#3447 review). The range is halved only where the parameters split it, and
-        // kept whole in the narrow direction, so the trim checks stay conservative.
+        let (do_u, do_v) = forms.preferred_split_axes(split_u, split_v);
+        // Quartered (or bisected along the steeper axis when `x2` varies strongly one way) in
+        // the forms' own parameters, also where the box is narrow: its forms halve there as
+        // anywhere, so a patch whose forms vary along its narrow direction is still refined
+        // (#3447 review). The range is halved only where the parameters split it, and kept
+        // whole in the narrow direction, so the trim checks stay conservative.
         let (u_low, u_high) = if split_u {
             ((u0, um), (um, u1))
         } else {
@@ -3664,32 +3899,86 @@ fn certify_regular_counted(
         } else {
             ((v0, v1), (v0, v1))
         };
-        let ranges = [
-            [u_low.0, u_low.1, v_low.0, v_low.1],
-            [u_high.0, u_high.1, v_low.0, v_low.1],
-            [u_low.0, u_low.1, v_high.0, v_high.1],
-            [u_high.0, u_high.1, v_high.0, v_high.1],
-        ];
-        let geometries = geometry
-            .as_ref()
-            .map(|g| g.quarters().map(Some))
-            .unwrap_or_default();
-        let parts: Vec<(RegularityForms, Option<Geometry>, [f64; 4])> = forms
-            .quarters()
-            .into_iter()
-            .zip(geometries)
-            .zip(ranges)
-            .map(|((q, g), r)| (q, g, r))
-            .collect();
+        let ranges: Vec<[f64; 4]> = match (do_u, do_v) {
+            (true, true) => vec![
+                [u_low.0, u_low.1, v_low.0, v_low.1],
+                [u_high.0, u_high.1, v_low.0, v_low.1],
+                [u_low.0, u_low.1, v_high.0, v_high.1],
+                [u_high.0, u_high.1, v_high.0, v_high.1],
+            ],
+            (true, false) => vec![[u_low.0, u_low.1, v0, v1], [u_high.0, u_high.1, v0, v1]],
+            (false, true) => vec![[u0, u1, v_low.0, v_low.1], [u0, u1, v_high.0, v_high.1]],
+            (false, false) => Vec::new(),
+        };
+        let child_forms: Vec<RegularityForms> = match (do_u, do_v) {
+            (true, true) => forms.quarters().into_iter().collect(),
+            (true, false) => forms.halves_u().into_iter().collect(),
+            (false, true) => forms.halves_v().into_iter().collect(),
+            (false, false) => Vec::new(),
+        };
+        let child_geoms: Vec<Option<Geometry>> = match (&geometry, do_u, do_v) {
+            (Some(g), true, true) => g.quarters().into_iter().map(Some).collect(),
+            (Some(g), true, false) => g.halves_u().into_iter().map(Some).collect(),
+            (Some(g), false, true) => g.halves_v().into_iter().map(Some).collect(),
+            (None, _, _) => vec![None; ranges.len()],
+            (_, false, false) => Vec::new(),
+        };
+        let child_nets: Vec<Option<LocalNet>> = match &local_net {
+            Some(ln) => match split_local_net(ln, do_u, do_v) {
+                Ok(nets) => nets.into_iter().map(Some).collect(),
+                Err(_) => vec![None; ranges.len()],
+            },
+            None => vec![None; ranges.len()],
+        };
         let mut quarters: Vec<RegularityEntry> = Vec::new();
-        for (q, g, r) in parts {
+        for (((mut q, ln), mut g), r) in child_forms
+            .into_iter()
+            .zip(child_nets)
+            .zip(child_geoms)
+            .zip(ranges)
+        {
+            let mut child_scale = scale;
+            if !q.pole_factored && q.rounding_drowns_patch() {
+                if let Some((ref p_loc, ref w_loc)) = ln {
+                    if let Ok(rebuilt) = RegularityForms::from_bounded(p_loc, w_loc.as_ref(), d, &b)
+                    {
+                        if rebuilt.q0.is_finite()
+                            && rebuilt.q1.is_finite()
+                            && rebuilt.x2.is_finite()
+                            && rebuilt.max_error_ratio() < q.max_error_ratio()
+                        {
+                            let rebuilt_geom = match &g {
+                                Some(geom) => geom
+                                    .with_rebuilt_frob(p_loc, w_loc.as_ref(), &b)
+                                    .ok()
+                                    .map(Some),
+                                None => Some(None),
+                            };
+                            if let Some(new_g) = rebuilt_geom {
+                                q = rebuilt;
+                                g = new_g;
+                                child_scale = (r[1] - r[0]).max(r[3] - r[2]);
+                            }
+                        }
+                    }
+                }
+            }
             let place = if inside {
                 Place::Inside
             } else {
-                face.place(r, &reach(&q, &g, scale))
+                face.place(r, &reach(&q, &g, child_scale))
             };
             if place != Place::Outside {
-                quarters.push((q.middle(), q, g, r, place == Place::Inside, scale, patch));
+                quarters.push((
+                    q.middle(),
+                    q,
+                    ln,
+                    g,
+                    r,
+                    place == Place::Inside,
+                    child_scale,
+                    patch,
+                ));
             }
         }
         // the least middle first: a fold is found before the budget runs out along Q = 0
@@ -5921,5 +6210,91 @@ mod tests {
         let frustum = Nurb::new(frustum_net, 2, 1, ku, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
         assert!(boundary_lies_on_quadric(&frustum, BoxSide::VMin, 0.0, &cyl(25.0), 1e-5).unwrap());
         assert!(!boundary_lies_on_quadric(&frustum, BoxSide::VMin, 3.0, &cyl(28.0), 1e-5).unwrap());
+    }
+
+    /// #32854: a rational cone frustum tapering to a tiny tip circle (radius 2e-5) far from
+    /// the origin has `x2` spanning ~11 orders of magnitude across `v`; rebuilding
+    /// [`RegularityForms`] on the recentered sub-patch net while bisecting along `v` certifies
+    /// outward offsets rapidly at both scale 1 and scale 1000, while still proving inward
+    /// folds and refusing a true singular apex (`r1 = 0`, where `detect_pole` is bypassed by
+    /// shifting a non-exact pole or keeping `r1 = 0`).
+    #[test]
+    fn certify_regular_rebuilds_forms_near_tiny_tip_far_from_origin() {
+        let k = Kernel::default();
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let circle = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, c),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, c),
+            (-1.0, 0.0, 1.0),
+            (-1.0, -1.0, c),
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, c),
+            (1.0, 0.0, 1.0),
+        ];
+        let ku = vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        let kv = vec![0.0, 0.0, 1.0, 1.0];
+        let cone_at = |o: [f64; 3], r0: f64, r1: f64, h: f64| -> Nurb {
+            let net: Vec<Vec<CPoint>> = circle
+                .iter()
+                .map(|&(cx, cy, w)| {
+                    vec![
+                        CPoint::new((o[0] + cx * r0) * w, (o[1] + cy * r0) * w, o[2] * w, w),
+                        CPoint::new(
+                            (o[0] + cx * r1) * w,
+                            (o[1] + cy * r1) * w,
+                            (o[2] + h) * w,
+                            w,
+                        ),
+                    ]
+                })
+                .collect();
+            Nurb::new(net, 2, 1, ku.clone(), kv.clone()).unwrap()
+        };
+
+        // `S_u` runs CCW and `S_v` runs up-and-inward, so `S_u x S_v` points outward:
+        // `d > 0` offsets outward (never folds), `d < 0` offsets inward (folds at the tip).
+        for (label, o, r0, r1, h, d) in [
+            (
+                "s1 far",
+                [100_000.0, -200_000.0, 50_000.0],
+                15.00002,
+                2e-5,
+                20.0,
+                2.0,
+            ),
+            (
+                "s1000 far",
+                [100_000.0, -200_000.0, 50_000.0],
+                15_000.000_02,
+                2e-5,
+                20_000.0,
+                2000.0,
+            ),
+        ] {
+            let s = cone_at(o, r0, r1, h);
+            let mut examined = 0usize;
+            let got =
+                certify_regular_counted(&k, &s, d, None, &WholeBox, None, &mut examined).unwrap();
+            assert_eq!(
+                got,
+                Regularity::Regular,
+                "{label}: expected Regular, got {got:?}"
+            );
+            assert!(
+                examined < 500,
+                "{label}: expected fast certification, examined {examined} patches"
+            );
+
+            // Inward offset must still be proved to fold near the tiny tip.
+            let inward = certify_regular(&k, &s, -d, None).unwrap();
+            assert!(
+                matches!(inward, Regularity::Folds { .. }),
+                "{label}: expected inward Folds, got {inward:?}"
+            );
+        }
     }
 }

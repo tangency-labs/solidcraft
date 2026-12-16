@@ -370,22 +370,45 @@ pub(super) fn show_with_entities(ui: &mut egui::Ui, slot: usize, src: &str, sele
                 ui.add_space(4.0);
                 selectable(ui, egui::Label::new(RichText::new(markdown::plain(s)).size(size).semibold().color(t.text)).wrap(), selected);
             }
-            Block::Code { text, .. } => {
-                crate::ui_kit::Container::show_backing(
+            Block::Code { lang, text } => {
+                let bar_h = ui.spacing().interact_size.y.max(t.font_small + 8.0);
+                let block_resp = crate::ui_kit::Container::show_backing(
                     ui,
                     egui::Frame::NONE.fill(t.field).corner_radius(t.radius_sm).inner_margin(Margin::same(6)),
                     |ui| {
                         ui.set_width(ui.available_width());
+                        // Reserve a header strip for the language tag and top-right Copy button so
+                        // the button never covers the first line of code when scrolled to the top.
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(bar_h);
+                            if !lang.is_empty() {
+                                ui.label(RichText::new(lang).size(t.font_small).color(t.text_dim));
+                            }
+                        });
                         selectable(
                             ui,
                             egui::Label::new(RichText::new(text).monospace().size(size - (t.font_button - t.font_body)).color(t.text)).wrap(),
                             selected,
                         );
-                        if crate::ui_kit::button(ui, tr!("ui.agent_chat_copy"), crate::ui_kit::Button::Small).clicked() {
-                            ui.ctx().copy_text(text.clone());
-                        }
                     },
                 );
+                let inner = block_resp.response.rect.shrink(6.0);
+                let clip = ui.clip_rect();
+                let min_y = inner.min.y;
+                let max_y = (inner.max.y - bar_h).max(min_y);
+                let sticky_y = (clip.min.y + 4.0).max(min_y).min(max_y);
+                let btn_bottom = (sticky_y + bar_h).min(inner.max.y);
+                let btn_rect = egui::Rect::from_min_max(egui::pos2(inner.min.x, sticky_y), egui::pos2(inner.max.x, btn_bottom));
+                let mut copy_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(("agent_chat_code_copy", slot, n))
+                        .max_rect(btn_rect)
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                );
+                copy_ui.set_clip_rect(clip.intersect(block_resp.response.rect));
+                if crate::ui_kit::button(&mut copy_ui, tr!("ui.agent_chat_copy"), crate::ui_kit::Button::Small).clicked() {
+                    ui.ctx().copy_text(text.clone());
+                }
             }
             Block::List { ordered, start, items } => {
                 for (i, item) in items.iter().enumerate() {

@@ -2,6 +2,7 @@
 
 use cad_values::Vec2;
 use serde_json::{Value, json};
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{
     Sel,
@@ -302,7 +303,7 @@ fn copied_sketch_survives_source_close_and_pastes_from_a_sketch_group_menu() {
     crate::documents::close(&mut h.app, 0, true);
     assert!(super::can_paste(&h.app) && super::pasting_features(&h.app));
     assert!(!super::pasting_bodies(&h.app) && !super::pasting_components(&h.app));
-    let group = h.app.run("browser.group", json!({"folder":"sketches","name":"Copied"})).unwrap()["group"].as_u64().unwrap();
+    let group = ObjectId::from_json(&h.app.run("browser.group", json!({"folder":"sketches","name":"Copied"})).unwrap()["group"]).unwrap();
     let item = items(&h.app, &Target::Group { id: group, scope: "c0".into() }).into_iter().find(|i| i.id == "ui.paste").unwrap();
     assert!(item.enabled);
     run_item(&mut h.app, &item, egui::Pos2::ZERO);
@@ -953,14 +954,14 @@ fn pasting_on_a_group_puts_the_copy_in_it() {
     app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
     app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
     app.run("sketch.finish", json!({})).unwrap();
-    let bodies = app.run("browser.group", json!({"folder": "bodies", "name": "Kept"})).unwrap()["group"].as_u64().unwrap();
-    let sketches = app.run("browser.group", json!({"folder": "sketches", "name": "Drawn"})).unwrap()["group"].as_u64().unwrap();
-    let paste_on = |app: &mut crate::SolveApp, group: u64| {
+    let bodies = ObjectId::from_json(&app.run("browser.group", json!({"folder": "bodies", "name": "Kept"})).unwrap()["group"]).unwrap();
+    let sketches = ObjectId::from_json(&app.run("browser.group", json!({"folder": "sketches", "name": "Drawn"})).unwrap()["group"]).unwrap();
+    let paste_on = |app: &mut crate::SolveApp, group: ObjectId| {
         let item = items(app, &Target::Group { id: group, scope: "c0".into() }).into_iter().find(|i| i.id == "ui.paste").unwrap();
         assert!(item.enabled);
         run_item(app, &item, egui::Pos2::ZERO);
     };
-    let holds = |app: &crate::SolveApp, group: u64, key: &str| app.session.doc.browser_groups.iter().any(|g| g.id == group && g.has_item(key));
+    let holds = |app: &crate::SolveApp, group: ObjectId, key: &str| app.session.doc.browser_groups.iter().any(|g| g.id == group && g.has_item(key));
     select(&mut app, json!({"type": "body", "name": "Cube"}));
     assert!(super::copy(&mut app));
     paste_on(&mut app, bodies);

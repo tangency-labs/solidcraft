@@ -1260,7 +1260,7 @@ pub enum ParamUser {
     /// A sheet metal or plastic rule's value (`kind` says which, `field` which value).
     Rule { kind: String, name: String, field: String },
     /// The plane a canvas lies on (`input` is its label, e.g. `Offset`).
-    Canvas { canvas: u64, name: String, input: String },
+    Canvas { canvas: crate::ids::ObjectId, name: String, input: String },
     /// The plane a mirrored occurrence is placed across (`input` is its label, e.g. `Offset`).
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
@@ -2008,7 +2008,7 @@ impl Document {
             }
         }
         for e in self.occurrences.iter_mut().flat_map(|o| &mut o.expressed_moves).flat_map(|m| m.exprs_mut()) {
-            let r = expr::rename_reference(e, old, new);
+            let r = rename(e, old, new);
             if r != *e {
                 *e = r;
                 n += 1;
@@ -2048,7 +2048,7 @@ impl Document {
         }
         for c in &mut self.components {
             let Some(e) = c.metadata.bom_quantity() else { continue };
-            let r = expr::rename_reference(e, old, new);
+            let r = rename(e, old, new);
             if r != e && c.metadata.set(crate::metadata::Owner::Component, crate::metadata::BOM_QUANTITY, r.into()).is_ok() {
                 n += 1;
             }
