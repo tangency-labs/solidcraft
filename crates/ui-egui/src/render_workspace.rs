@@ -4021,7 +4021,7 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             sky: [0.0; 4],
             eye: [eye.x as f32, eye.y as f32, eye.z as f32, if camera.fov > 0.0 { 1.0 } else { 0.0 }],
             ssaa: if width < full.0 { width as f32 / full.0 as f32 } else { 1.0 },
-            hover_tint: if app.preferences.hover_face_outline_only { [0.0; 3] } else { [f32::from(Tokens::get().hover_face_lift) / 255.0; 3] },
+            hover_tint: [f32::from(Tokens::get().hover_face_lift) / 255.0; 3],
             selection_tint: {
                 let c = Tokens::get().body_selected;
                 [f32::from(c.r()) / 255.0, f32::from(c.g()) / 255.0, f32::from(c.b()) / 255.0]
