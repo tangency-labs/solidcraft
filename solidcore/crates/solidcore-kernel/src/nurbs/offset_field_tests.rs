@@ -50,8 +50,11 @@ fn bump(s: &Surface, locks: Locks) -> Vec<((usize, usize), Vec3)> {
     for i in 0..rows {
         for j in 0..cols {
             if !locks.holds((i, j), (rows, cols)) {
-                let k = (i * 7 + j * 3) % 5;
-                moves.push(((i, j), Vec3::new(0.4 * k as f64, -0.3, 6.0 - k as f64)));
+                let k = [0.0, 1.0, 2.0, 3.0, 4.0]
+                    .get((i * 7 + j * 3) % 5)
+                    .copied()
+                    .unwrap_or(0.0);
+                moves.push(((i, j), Vec3::new(0.4 * k, -0.3, 6.0 - k)));
             }
         }
     }
@@ -72,7 +75,7 @@ fn a_field_made_on_a_surface_gives_back_its_moved_net_exactly() {
         (s.n(), s.m(), s.p(), s.q()),
         "no knot or degree is added"
     );
-    assert_eq!(out.u_knots()[..=out.r()], s.u_knots()[..=s.r()]);
+    assert_eq!(out.u_knots().get(..=out.r()), s.u_knots().get(..=s.r()));
     for i in 0..=s.n() {
         for j in 0..=s.m() {
             let (a, b) = (s.cpt(i, j).unwrap(), out.cpt(i, j).unwrap());

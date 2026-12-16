@@ -182,6 +182,18 @@ fn missing(a: &[f64], b: &[f64], tol: f64) -> Vec<f64> {
     out
 }
 
+/// The knots `sur` uses in `dir`.
+fn knots_of(sur: &Surface, dir: Direction) -> Result<Vec<f64>> {
+    let knots = if dir == Direction::U {
+        sur.u_knots().get(..=sur.r())
+    } else {
+        sur.v_knots().get(..=sur.s())
+    };
+    knots
+        .map(<[f64]>::to_vec)
+        .ok_or_else(|| invalid(OP_APPLY, "a knot vector is shorter than its index"))
+}
+
 /// `sur` refined in `dir` with `knots`, unchanged when there are none.
 fn refined(sur: Surface, knots: &[f64], dir: Direction) -> Result<Surface> {
     if knots.is_empty() {
@@ -328,34 +340,14 @@ impl OffsetField {
         let tol_u = KNOT_TOL * (u1 - u0).abs().max(1.0);
         let tol_v = KNOT_TOL * (v1 - v0).abs().max(1.0);
         for (dir, tol) in [(Direction::U, tol_u), (Direction::V, tol_v)] {
-            let (ka, kb) = if dir == Direction::U {
-                (
-                    a.u_knots()[..=a.r()].to_vec(),
-                    b.u_knots()[..=b.r()].to_vec(),
-                )
-            } else {
-                (
-                    a.v_knots()[..=a.s()].to_vec(),
-                    b.v_knots()[..=b.s()].to_vec(),
-                )
-            };
+            let (ka, kb) = (knots_of(&a, dir)?, knots_of(&b, dir)?);
             let into_a = missing(&ka, &kb, tol);
             // The field takes the surface's own values for knots they share, so both end on one
             // knot vector, bit for bit.
             let into_b = missing(&kb, &ka, tol);
             a = refined(a, &into_a, dir)?;
             b = refined(b, &into_b, dir)?;
-            let (ka, kb) = if dir == Direction::U {
-                (
-                    a.u_knots()[..=a.r()].to_vec(),
-                    b.u_knots()[..=b.r()].to_vec(),
-                )
-            } else {
-                (
-                    a.v_knots()[..=a.s()].to_vec(),
-                    b.v_knots()[..=b.s()].to_vec(),
-                )
-            };
+            let (ka, kb) = (knots_of(&a, dir)?, knots_of(&b, dir)?);
             if ka.len() != kb.len() || ka.iter().zip(&kb).any(|(x, y)| (x - y).abs() > tol) {
                 return Err(invalid(
                     OP_APPLY,
@@ -380,8 +372,8 @@ impl OffsetField {
             net,
             a.p(),
             a.q(),
-            a.u_knots()[..=a.r()].to_vec(),
-            a.v_knots()[..=a.s()].to_vec(),
+            knots_of(&a, Direction::U)?,
+            knots_of(&a, Direction::V)?,
         )
     }
 }
