@@ -6686,6 +6686,7 @@ impl Session {
             feature_edit_sketch: None,
             selection: Vec::new(),
             selection_all_bodies: false,
+            archive_staging: self.archive_staging.clone(),
             path: self.path.clone(),
             source_path: self.path.clone().or_else(|| self.source_path.clone()),
             ids: self.ids.clone(),
