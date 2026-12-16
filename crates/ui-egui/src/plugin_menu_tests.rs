@@ -1856,6 +1856,78 @@ fn hook_dialog_harness() -> crate::scenario::Harness {
     h
 }
 
+#[test]
+fn restore_entry_defaults_clears_edits_and_refreshes_the_hook_once() {
+    let mut h = hook_dialog_harness();
+    let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+    let update = computed_hook_reply(dialog);
+    assert!(apply_hook_reply(dialog, 0, update));
+    set_input(dialog.fields.as_mut().unwrap(), "width", Input::Number(42.0));
+    set_input(dialog.fields.as_mut().unwrap(), "size", Input::Choice(Some(0)));
+    restore_defaults(dialog);
+    assert_eq!(params(dialog.fields.as_ref().unwrap()).unwrap(), json!({"width":1.0,"size":"large"}));
+    assert!(dialog.fields.as_ref().unwrap().iter().all(|(field, _)| !field.edited));
+    let generation = dialog.hook.as_ref().unwrap().generation;
+    assert_eq!(generation, 1, "restore requests exactly one new hook generation");
+    let stale = computed_hook_reply(dialog);
+    assert!(!apply_hook_reply(dialog, 0, stale), "pre-reset suggestions cannot return");
+    let update = computed_hook_reply(dialog);
+    let (send, receive) = std::sync::mpsc::channel();
+    let hook = dialog.hook.as_mut().unwrap();
+    hook.pending = Some((generation, receive));
+    hook.submitted = Some(generation);
+    send.send(Ok(update)).unwrap();
+    poll_hooks(&mut h.app, &h.ctx);
+    poll_hooks(&mut h.app, &h.ctx);
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    assert_eq!(params(dialog.fields.as_ref().unwrap()).unwrap(), json!({"width":24.0,"size":"large"}));
+    let hook = dialog.hook.as_ref().unwrap();
+    assert_eq!(hook.generation, generation);
+    assert_eq!(hook.submitted, Some(generation));
+    assert!(hook.pending.is_none(), "the suggestion does not schedule another hook");
+    assert!(dialog.running.is_none(), "restore never runs the entry");
+}
+
+#[test]
+fn restore_entry_defaults_preserves_declared_field_order() {
+    let command: solidcraft_engine::plugin::Entry = serde_json::from_str(
+        r#"{"name":"make","input_schema":{
+            "type":"object","x-solidcraft-field-order":"declared","properties":{
+            "zeta":{"type":"number","default":1},
+            "alpha":{"type":"number","default":2}
+        }}}"#,
+    )
+    .unwrap();
+    let mut h = crate::scenario::Harness::new();
+    h.app.plugin_menu.listed = vec![listed("ordered", vec![command])];
+    h.app.plugin_menu.loaded = true;
+    open_entry(&mut h.app, 0, 0);
+    let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+    set_input(dialog.fields.as_mut().unwrap(), "zeta", Input::Number(42.0));
+    restore_defaults(dialog);
+    let fields = dialog.fields.as_ref().unwrap();
+    let keys: Vec<&str> = fields.iter().map(|(field, _)| field.key.as_str()).collect();
+    assert_eq!(keys, ["zeta", "alpha"], "restoring values must not reorder the dialog");
+    assert_eq!(params(fields).unwrap(), json!({"zeta":1.0,"alpha":2.0}));
+    assert!(fields.iter().all(|(field, _)| !field.edited));
+}
+
+#[test]
+fn restore_entry_defaults_is_available_even_without_changes() {
+    let mut h = hook_dialog_harness();
+    // No hook work is needed to exercise the unchanged form's button.
+    h.app.plugin_menu.dialogs.last_mut().unwrap().hook = None;
+    // The floating window first measures its contents; exercise its first visible frame,
+    // as the importer defaults test does, without editing any input in between.
+    h.frames(2);
+    assert!(crate::scenario::handle_at("plugin_dialog:defaults").is_some(), "the unchanged form exposes Restore defaults before any click");
+    h.step(&json!({"click":{"handle":"plugin_dialog:defaults"}})).unwrap();
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    assert_eq!(params(dialog.fields.as_ref().unwrap()).unwrap(), json!({"width":1.0,"size":"large"}));
+    assert!(dialog.fields.as_ref().unwrap().iter().all(|(field, _)| !field.edited));
+    assert!(dialog.running.is_none());
+}
+
 fn computed_hook_reply(dialog: &EntryDialog) -> solidcraft_engine::plugin::dialog::Update {
     let hook = dialog.hook.as_ref().unwrap();
     solidcraft_engine::plugin::dialog::apply(

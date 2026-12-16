@@ -5,12 +5,12 @@ description: Use when authoring, packaging or testing a SolidCraft command plugi
 
 # Author a SolidCraft plugin
 
-Read [Writing a plugin](../../docs/book/src/dev/plugins.md) for the tested Rust walkthrough,
+Read [Writing a plugin](../../docs/book/src/dev/plugins.md) for Rust instructions,
 [Plugins](../../docs/plugins.md) for packaging and importers, and
 [the runtime reference](../../docs/plugin-runtime.md) for approval, permissions and limits.
-Use the current [WIT](../../crates/craft-plugin/wit/plugin.wit) and generated command schemas
-from `solidcraft-cli commands` or `engine.describe`. Keep plugin algorithms and packages outside
-the SolidCraft host repository. More: `reference/`.
+Use [WIT](../../crates/craft-plugin/wit/plugin.wit) and generated command schemas
+from `solidcraft-cli commands` or `engine.describe`.
+Keep plugin algorithms and packages outside this repository. More: `reference/`.
 
 ## Language quickstarts
 
@@ -40,9 +40,10 @@ and component packaging without WASI imports.
 For Rust bindings or TypeScript component packaging, read
 [the language quickstarts](references/quickstarts.md).
 
+
 ## Manifest, budgets and consent
 
-The package folder matches its `id` and holds `plugin.json` plus the named component.
+The package folder matches its `id`, holding `plugin.json` and the named component.
 Declare `commands@0.2`, exact command ids, entry schemas and only required permissions.
 Folder names and command groups request access; only the user's grants authorize it.
 
@@ -57,14 +58,18 @@ One successful run is one undo step; any refusal discards the transaction, even 
 
 Run `solidcraft-cli plugin check <package>` before execution. Put synthetic JSON cases in
 the package's tests folder, then run `solidcraft-cli plugin test <package> --json --require-cases`.
-Assert model measurements and failures, including default-ceiling refusal and an approved
-raised ceiling for larger requests. An `over_ceiling` names host policy; `exhausted` names
+Assert model measurements and failures, including default-ceiling refusal and approved
+raised ceilings. An `over_ceiling` names host policy; `exhausted` names
 the manifest budget. Follow each error's named limit instead of raising unrelated budgets.
 Ship a zip containing the manifest and component, without source or tests. Review its
 dry-run installation result before authorized installation or execution.
 
+Entry dialogs with supported fields offer **Restore defaults** to reset entry values and edits
+without running the entry. If the entry declares a dialog hook, it refreshes hook suggestions
+once before updating live preview. Without a hook, live preview updates directly.
+
 Entry-dialog number sliders: opt in on a `number` property with
 `"x-solidcraft-widget": "slider"` and finite `minimum` and `maximum` in ascending
-order. The adjacent value can still be typed. Live preview commits on slider
-release, not during dragging. Missing or invalid bounds keep the number box and
+order. The adjacent value can still be typed. Live preview updates while the
+slider is dragged. Missing or invalid bounds keep the number box and
 produce a manifest-check warning naming the field. Unannotated fields are unchanged.
