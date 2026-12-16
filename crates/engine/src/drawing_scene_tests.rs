@@ -12875,3 +12875,30 @@ fn hole_grid_lines_follow_the_drawing_and_leave_a_square_to_its_bolt_circle() {
     assert_eq!(drawn(&[[20.0, 30.0], [50.0, 30.0], [80.0, 30.0], [35.0, 70.0], [65.0, 70.0]], on()), (5, 0, 0), "a stagger");
     assert_eq!(drawn(&[[20.0, 30.0], [50.0, 30.0], [80.0, 30.0], [20.0, 70.0], [50.0, 70.0]], on()), (5, 0, 0), "a place missing");
 }
+
+/// A pitch circle's radial pieces each name the hole whose ray they lie on, by the ways its radial
+/// lines had before gaps were cut: when a gap takes all of the first hole's line, the second hole's
+/// pieces still name the second hole, not the first (#32487).
+#[test]
+fn a_radial_piece_keeps_its_hole_when_a_gap_takes_another_holes_line() {
+    let centre = Vec2::new(100.0, 100.0);
+    let line = |a: Vec2, b: Vec2| Item::Stroke { path: vec![Seg2::Line { a, b }], closed: false, width_mm: 0.25, pattern: None };
+    let half = |start: f64| Item::Stroke {
+        path: vec![Seg2::Arc { center: centre, radius: 30.0, start, sweep: std::f64::consts::PI }],
+        closed: false,
+        width_mm: 0.25,
+        pattern: None,
+    };
+    let round = |item: &Item| matches!(item, Item::Stroke { path, .. } if path.iter().all(|seg| matches!(seg, Seg2::Arc { .. })));
+    let ways = [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(-1.0, 0.0)];
+    // Hole 0's line (+x) is gone; hole 1's (+y) is in two pieces; hole 2's (-x) is whole.
+    let items = [
+        half(0.0),
+        half(std::f64::consts::PI),
+        line(Vec2::new(100.0, 125.0), Vec2::new(100.0, 128.0)),
+        line(Vec2::new(100.0, 131.0), Vec2::new(100.0, 135.0)),
+        line(Vec2::new(75.0, 100.0), Vec2::new(65.0, 100.0)),
+    ];
+    assert_eq!(radial_rays(&items, centre, round, &ways), [None, None, Some(1), Some(1), Some(2)]);
+    assert_eq!(radial_rays(&items, centre, round, &[]), [None; 5], "with no rays known, no hole is named");
+}
