@@ -74,7 +74,7 @@ negates it (`OffsetGeometryCreation::faceuse_offset_with_backend`, `offset/offse
 | kind | what the code builds | class | file |
 |---|---|---|---|
 | plane | the plane moved by d along its normal | exact | `surface/plane/p2.rs` |
-| cylinder, cone | radii changed by d cos(semi-angle), origin moved by −d sin(semi-angle) along the axis, each net row moved by its generator's offset; a cone whose one radius passes zero is cut at its new apex; both radii below the tolerance: no surface | exact | `surface/cone/p2.rs` |
+| cylinder, cone | radii changed by d cos(semi-angle), origin moved by −d sin(semi-angle) along the axis, each net row moved by its generator's offset; a cone whose one radius passes zero is cut at its new apex, over its own sweep (a face that is part of a turn takes its own cone moved along the axis instead, which holds the edge past the apex, where its neighbours' offsets cut it at every arc, and is refused where an arc past the apex borders a face that does not: `part_cone_past_its_apex`, `offset/offset_executive/p2.rs`; between two plane faces it is tangent to, where its new apex does not reach the floor's offset, it ends there and the two planes meet in a straight mitre below: `cone_mitre`, `offset/offset_executive/step_gaps.rs`); both radii below the tolerance: no surface | exact | `surface/cone/p2.rs` |
 | sphere | radius r ± d, the net scaled about the centre; below the tolerance: no surface | exact | `surface/sphere.rs` |
 | torus | minor radius ± d, the net scaled and moved back to keep the major radius; below the tolerance: no surface | exact | `surface/torus.rs` |
 | ball patch | the net scaled about the sphere's centre | exact | `surface/ball_patch.rs` |
@@ -278,13 +278,15 @@ passes the kernel's status. That mapping is open.
 
 ### 4.3 Room for an inward wall
 
-Before an inward shell or faces moved inward, ops asks `shell_wall_room` (`offset/wall_room.rs`)
-for a witness: a point inside the solid certified farther than the wall plus 5 tol from every
-offset face, so a cavity at least 10 tol (1e-4 mm) across, whatever the part's size or the wall
-(solidcraft#27213; the margin was max(10 tol, 1e-3 wall), which refused a 0.02 mm cavity under a
-12.49 mm wall). The search starts from 5 × 5 samples per face: a direct step of the wall plus
-10 tol inward, then a climb away from the nearest offset face that halves a step that would not
-go deeper, so it closes in on the middle of a slab or the centre of a ball. A witness is
+Before an inward shell or faces moved inward, ops asks `offset/wall_room.rs` for a witness:
+a point inside the solid certified farther from every offset face than the wall plus half the
+required cavity width. For a sealed shell the width is the body's zone tolerance, the separation
+used for distinct vertices. The meeting-wall check uses the same width for a closed shell.
+The constructed cavity is still checked by the shell operation.
+An open shell, face offset, or inward thickening of a closed sheet uses ten zone tolerances.
+The search starts from 5 × 5 samples per face. It first steps inward by the wall plus the
+required width. Then it climbs away from the nearest offset face, halving a step that fails to
+gain depth, so it closes in on the middle of a slab or the centre of a ball. A witness is
 certified by lower bounds on the face distances: the exact distance from the whole plane or
 sphere for a face on one (`plane_distance_lower_bound`, `sphere_distance_lower_bound`), else
 the NURBS patches' (`face_distance_lower_bound`), which closes in on a cylinder, cone or torus
@@ -300,7 +302,14 @@ isoparameter lines across the certified trim box on a copy. A split can leave a 
 a plane with a much larger UV domain. Line intervals can also reach the narrow arms of a cap.
 The first ball of the climb can also be halved down to the room test's resolution. A plate
 can be too thin for the usual ball across its thickness and still have room along its length.
-Every witness still has to pass the same clearance certificate.
+In a curved wall, such as a cut across an annulus, the inward normal can lead out through
+the bore. The climb uses the closest boundary point and direction away from it to estimate
+where a straight move would meet the boundary. If the estimate falls short of the target,
+the climb can follow the bisector of the inward normal and the direction away from that
+point. In exact arithmetic, the bisector has a positive component along both directions
+when their angle is below 180°. Rounding can erase the depth gain near 180°.
+The search estimates clearance for its trial steps. Certification checks the segments
+between ball centres and the requested inward depth at the last centre.
 
 ## 5. The construction
 
@@ -383,8 +392,8 @@ neighbours' offsets meet directly where the lens was, the edges between them at 
 vertices running on into each other along one curve.
 
 The second shape is a plane strip between two plane faces, a chamfer
-(`offset_executive/eliminated_strip.rs`): a plane face of one loop of four edges, two opposite
-edges of it (its rails) convex and on two plane faces N1 and N2 that both move and are not
+(`offset_executive/eliminated_strip.rs`): a plane face of one loop with two edges (its rails)
+convex and on two plane faces N1 and N2 that both move and are not
 parallel, the three planes parallel to one direction. Its inset is the part of its plane between
 the lines its neighbours' insets cut on it, which move towards each other at a constant rate:
 the edge event of a straight skeleton's wavefront [14]. With unit outward normals
@@ -403,6 +412,15 @@ the edge they would have had without the chamfer
 (`a_shell_thicker_than_a_chamfer_drops_the_chamfer_from_its_cavity`,
 `solidcore-ops/src/offset/tests.rs`). Between parallel faces (a rib's top) there is no such
 edge, and that event is the walls meeting across the rib.
+
+A four-edge strip has opposite rails. A strip with a clipped end can have more edges. For a merged
+inset of a solid, a single pair of straight rail edges must enclose all its trimmed boundary
+segments. An interval bound on the normal component along the ridge proves that the inset wedge
+stays inside the strip's inset over the body's box. Where a surviving planar face ends against
+one or more eliminated strips, its end run can still have length. Its endpoints must lie apart on
+the inset of a common surviving rail face, with the provisional trims and intermediate vertices on
+or outside that plane. The merge clips the run to the intersection line of the surviving faces,
+leaving their new edge (`a_shell_drops_chamfer_strips_where_their_ends_meet_another_bevel`).
 
 The third shape is a band a local operation closes, a face between two faces whose three
 surfaces are planes, cylinders and cones about one axis (a ring between a countersink's cone and
@@ -595,7 +613,15 @@ radii, the centre on the axis line, the axis of unit length exactly) meet, once 
 moved apart with the sphere's the larger, on two circles square to the axis, one on each side of
 the old one (`quadric::Radical::planes`), crossing at an angle; the reach bounds both, and the
 cut is on the sphere's side, where the cylinder runs on along its rulings past its edge, as a
-plane does. A sphere moved inside the cylinder, or a pair not proved coaxial, stays refused. An edge mated next to such a tangent edge, once that one is
+plane does. A sphere moved inside the cylinder, or a pair not proved coaxial, stays refused.
+Two cylinders on parallel axes tangent along a ruling (two rounds meeting across an S-bend), one
+of them moved so that they cross, meet on two rulings, where their radical plane cuts the
+section. Where the old pair is proved to touch within tolerance of the edge's middle and the new
+rulings are proved one on each side of the old one by more than the larger of the edge's and
+the body's tolerance (`reach::cylinders_cross_apart`, both axes of unit length exactly, as a
+cardinal axis is), the cut is on the kept face's side: the kept round is not continued past
+its old edge, and the moved one runs on to meet it. Any other pair of curved faces, or a step
+of the proof that fails, stays refused (`OffsetFailure::TangentBranchUncertified`). An edge mated next to such a tangent edge, once that one is
 mated, ends at its new vertex (a lamina edge still ends at its vertex's image); where that vertex
 is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
 
@@ -626,6 +652,21 @@ crosses the meeting inside the other wall, the cut in that wall runs to a vertex
 joint and on from it. Walls tangent to each other through the vertex (a cylinder touching a block's side along a
 line) keep the one vertex: their offsets meet in one point.
 
+**A wall moved through a side.** A bore's wall moved sideways until it breaks through a side of
+the block leaves a slot. On the top and on the bottom the moved rim crosses the side's edge twice,
+but the two walls do not meet in a curve from one crossing of the top to the other: they meet
+along two lines that run from the top's crossings down to the bottom's. The walk along the
+meeting (`cut_passing_walls`) then leaves both walls at a crossing of the other face, and the
+meeting from the top's second crossing leaves them at that face's other crossing. Each wall is cut
+along both lines and its part between them beyond the other wall goes, as for a lens; the lens on
+the other face, whose crossings are the two far ends, finds its walls cut already and is only
+rebuilt, whichever of the two faces is resolved first.
+A rim that only just breaks through crosses the side's edge at a small angle (3.6° for a rim 0.01
+past the side), where the crossing found in UV space within the UV tolerance lies up to 1.5e-5
+along the edge from the meeting's end. In a local operation each crossing of two loops is
+therefore polished to the two edge curves' intersection near it, so that the walk starts within
+the body's tolerance.
+
 **A wall the moved face passes** (solidcraft#18252). A notch through a side's rim, the side
 drafted: leaning in, the drafted side passes inside the notch's wall near the top (a cone or
 cylinder inside its 8.8 from the axis there), leaning out it passes outside it; the vertex where
@@ -645,7 +686,34 @@ comparing the two normals. Upstream reads the new normal at the middle of the ne
 domain; for a full cylinder given to a round that point is across the axis, where the normal
 opposes the old round's though both face out, and the round came back inside out. The new normal
 is read where the new surface passes nearest the old face's middle (the domain middle when that
-drop fails or there is no normal at the nearest point, as at a cone's apex).
+drop fails or there is no normal at the nearest point, as at a cone's apex). An old and a new
+cylinder (analytic, or a cone of semi-angle 0) are compared without a shared point, by whether each
+normal points away from its own axis: once a bore moves sideways toward the old face's middle by
+more than its radius, that middle lies across the new axis and the normal at the nearest point
+opposes the old one though both face their axes. Where that sign is not clear (its product with the
+radial offset under half the radius) or a point does not evaluate, the nearest-point rule decides.
+
+**A full turn given a coaxial cone or cylinder** (solidcraft#13721). A moved face's UV loops are
+copied onto the surface it takes, so they keep the old surface's parameters. A cylinder's sweep
+parameter is its arc length, of period `2π r`: a side of radius 1 copied onto a coaxial cylinder
+of radius 1.5 runs two thirds of the way round, and its seam's two lines lift to two rulings, so
+the seam has no edge (`keeps_seams` refuses it as `OffsetFailure::SeamOpened`). A face that meets
+itself across its seam, on a bare cone or cylinder, given a bare coaxial one of its semi-angle
+(another radius), takes its own surface offset onto the given one instead
+(`coaxial_cone_on_own_parameters`): `Cone::create_offset_surface` keeps the net's knots and
+weights, so each parameter lands at its own angle and the loops and the seam lift whole. The
+offset is taken only where its net, cut to the face's domain, is proved within the body's
+tolerance of the given cone's equation (`implicit::off_surface_bound`), and for a cone on its own
+nappe (`implicit::cone_radius_floor`). A cone of another semi-angle is no offset of the face's
+surface and stays refused. A face that does not meet itself keeps its given surface: its edges
+are made again by the mitre, which gives them UV curves from their mates.
+
+The partial-round case of solidcraft#13721 (also #13718) is covered by
+`tangent_edges_a_round_given_a_wider_coaxial_cylinder_meets_its_sides_on_the_corner_side`
+in `solidcore-offset`'s `topology/brep/local_operation.rs` tests. It gives a 10 mm cube's
+r 2 round coaxial cylinders of r 2.3 and r 2.05 through `local_operation`, with both
+default and all fix sets, and checks a manifold solid against the closed-form volume
+`10 (96 + A)`, where `A` is the area of the corner square inside the new circle.
 
 **Moving faces** (`offset/offset_faces.rs`, `OffsetFacesExecutive`): the tangent blends on the
 named faces are taken off, the faces moved by a local operation onto their offset surfaces, and the
@@ -752,6 +820,26 @@ resolve (`LoopCrossing::Unmerged`, `offset_executive/crossing_loops.rs`). Only t
 point (`local_operation_simple`) takes this path; a partial wall, a plane, or a draft that moves a
 wall outward still goes through the local operation.
 
+**A face the drafted faces close off** (#32349). A shelled box's outer sides drafted to lean in as
+far as its inner walls at the top: the top of the walls, trimmed by the drafted planes, shrinks
+until its outer loop meets its inner loop (the local operation refuses the walls as touching,
+`OffsetFailure::WallsTouch`) and, past the inner walls, crosses to the inside of it (the face comes
+out inside out, the check's loop nesting test). The right body has no top there: the walls end
+where the drafted sides cut them, below it, a change of topology the local operation, which only
+extends and trims the faces around the drafted ones, does not make. The part as modelled, drafted
+before the cavity was cut, is built instead: the pocket filled (its faces taken off and the face
+it opens on run on across its mouth), the faces drafted, and the pocket cut again by the prism of
+its floor's loop along the face's normal, from the floor up past the face's plane
+(`offset_faces/pockets.rs`). With O the filled body, P the pocket and W what the draft takes away
+or adds (bounded by the drafted faces and their neighbours, which B and O share but for the face
+P opens on, whose plane is the same), (O − W) − P = B − W, and (O ∪ W) − P = B ∪ W since W lies
+outside O. Only a plain pocket (walls that are planes or cylinders along the face's normal to the
+tolerance over the depth, one flat floor parallel to the face, the pocket touching no other face,
+not even at a vertex, and no face of the body over its mouth within the prism's reach), and only
+after the draft as it stands refuses; the cut must take material and no more than the pocket
+holds. That failing too, the first refusal stands. A wall left within twice the tolerance of the
+drafted side at the top is still refused: the cut's merge fails there.
+
 **A draft into another shell.** A cone or cylinder drafted about the pull sweeps, at each height h
 above its hinge circle, the points whose ψ = atan t − atan((ρ − r0) / h) lies between 0 and the
 lean (`largest_clear_angle`, `offset/draft.rs`). A cavity's wall (or another lump) bounded by cones,
@@ -781,6 +869,15 @@ stitch:
 5. **A solid** goes to `shell_difference`: an inset is the input minus the offset, an outset the
    offset minus the input, by the manifold boolean configured with the input's tolerance and 20°
    (`configure_operands`).
+
+When a sealed planar inset has a short edge within the combined tolerances of the edge and its
+ends, the piecewise merge can identify two corners on opposite sides of the cavity.
+`piecewise_merge` stitches the inset directly if it has one planar patch per original face. It
+builds any missing UV trims on a private copy of the inset. Lifting the straight UV trims onto
+each plane gives a boundary hull.
+Each pair is disjoint at the body's tolerance or has one matching mated edge on the intersection
+to rounding, with the rest of each loop clear of it. The stitch uses the certified copy and keeps
+the established edge ends when their separation exceeds its stitch tolerance.
 
 **An opening the body passes through** (`offset_executive/past_opening.rs`). The open faces
 lie on one plane P, the body reaches past P only in faces that pass through it (or lie on the
@@ -835,8 +932,14 @@ notch edge whose angles span half a turn or more about the face's axis (a frustu
 a notch's wall round 187° of it) is enclosed piece by piece. Before those turns, two faces on one cone that its seam splits apart (a
 notch's wall crossing its own seam) are joined into one face on the surface turned clear of both:
 one of them can be a sliver whose offset is empty. A joined face the shell keeps is split at its
-seam again. The second shell is the same solid as the first would be, and the first refusal stands
-where the second is refused too. A face that is not such a band is left, and the reason is kept as
+seam again. Last, a sphere whose rims do not run round its axis (a ball halved by a block's side
+that its axis runs along, both poles on the rim) is placed about the axis through its centre along
+the face's area vector, which puts a plane rim on a parallel: the offset's rim no longer meets a
+pole. This is done on a fresh copy, because a turn can run the sphere's seam across its face, pole to
+pole, and split it in two. That sphere is not put back, and that shell is kept only where it passes
+the full check. A shell made with the seam turned so keeps the poles on its rim, and stands only
+where the one with the sphere placed is refused. The second shell is the same solid as the first would be, and the first refusal stands where the
+second is refused too. A face that is not such a band is left, and the reason is kept as
 a value (`Leave`), not as an error. A turn that is tried and fails is a failure: the face keeps
 the seam it had, and the turn's typed cause goes into the shell's `SeamReport`
 (`shell_brep_simple_reporting`). It does not refuse the shell, because a seam turn moves no point

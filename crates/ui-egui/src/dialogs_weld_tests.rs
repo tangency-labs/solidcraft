@@ -434,3 +434,65 @@ fn the_weld_just_applied_tells_all_its_notices() {
     let status = app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
     assert!(status.contains("2 stretches") && status.contains("Base"), "{status}");
 }
+
+/// #24180 W21: the panel words a concave face that takes the throat below the size as a warning:
+/// legs 4.5, concave 0.5, the throat 2.7 under 3.2, with the band's source; after the real apply
+/// it shows in the panel kept open and on the status line.
+#[test]
+fn a_concave_face_short_of_the_throat_is_worded_for_the_panel() {
+    let mut app = app();
+    let s = &mut app.session;
+    s.execute("solid.box", &json!({"length":60,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+    s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,-20,8],"operation":"new","body_name":"Web"})).unwrap();
+    let state = s.model.state();
+    let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+    let side = web.face_hits_by_ray([20.0, -15.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+    let top = base.face_hits_by_ray([18.0, -15.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+    let weld = json!({"weld_type":"fillet","size":{"z":4.5,"h":0.5},"face":"concave","picks":{"line":[
+        {"face":side.point,"body":"Web","index":side.face},
+        {"face":top.point,"body":"Base","index":top.face}
+    ]}});
+    let id = app.run("weld.create", weld).unwrap()["id"].as_u64();
+    let told = built_notices(&app, id);
+    let [notice] = told.as_slice() else { panic!("{told:?}") };
+    assert_eq!((notice.kind, notice.message), (NoticeKind::Warn, "ui.weld.notice.concavity_past_standard"));
+    let text = notice.text.as_deref().unwrap_or_default();
+    assert!(text.contains("2.7") && text.contains("3.2") && text.contains("ISO 5817"), "{text}");
+    // after the real apply (the host's `applied`): in the panel kept open, on the status line
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    applied(&mut app, &mut d, true);
+    let Kind::Weld(state) = &d.kind else { panic!("not the weld dialog") };
+    let shown: Vec<&str> = state.panel.notices.iter().map(|n| n.message).collect();
+    assert_eq!(shown, ["ui.weld.notice.concavity_past_standard"]);
+    applied(&mut app, &mut d, false);
+    let status = app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
+    assert!(status.contains("ISO 5817"), "{status}");
+}
+
+#[test]
+fn a_built_weld_s_bead_is_drawn_in_the_viewport_but_is_not_a_body() {
+    // #24180 W77: a weld's bead is display only. The viewport draws it after the bodies, while
+    // the session's bodies (Bodies list, measure, exports) stay the parts; undo and weld.delete
+    // take it out of the picture again
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":100,"width":100,"height":10,"corner":[0,0,0],"body_name":"Base"})).unwrap();
+    h.app.run("solid.box", json!({"length":100,"width":10,"height":60,"corner":[0,45,10],"operation":"new","body_name":"Stem"})).unwrap();
+    let drawn = |h: &crate::scenario::Harness| crate::viewport::build_scene(&h.app).merged().tris.len();
+    let parts = drawn(&h);
+    assert!(parts > 0);
+    let picks = json!({"line":[{"face":[50,30,10],"body":"Base","index":0},{"face":[50,45,40],"body":"Stem","index":3}]});
+    let id = h.app.run("weld.create", json!({"weld_type":"fillet","size":{"a":"4 mm"},"face":"flat","picks":picks})).unwrap()["id"].as_u64().unwrap();
+    let names = |st: &solidcraft_engine::doc::ModelState| st.bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&crate::open_meshing::session_world(&h.app.session)), ["Base", "Stem"], "the bead is not a body");
+    assert_eq!(names(&crate::open_meshing::drawn_world(&h.app.session)), ["Base", "Stem", "W1 bead"], "the viewport draws the bead");
+    let welded = drawn(&h);
+    assert!(welded > parts, "the bead's triangles are drawn: {welded} vs {parts}");
+    // the same picture state at every frame: the bead is meshed once, not again per frame
+    assert!(std::sync::Arc::ptr_eq(&crate::open_meshing::drawn_world(&h.app.session), &crate::open_meshing::drawn_world(&h.app.session)));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(drawn(&h), parts, "undo takes the bead out of the picture");
+    h.app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(drawn(&h), welded);
+    h.app.run("weld.delete", json!({"id": id})).unwrap();
+    assert_eq!(drawn(&h), parts, "weld.delete takes it out too");
+}

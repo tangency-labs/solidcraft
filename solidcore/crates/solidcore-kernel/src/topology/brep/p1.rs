@@ -2843,10 +2843,13 @@ pub fn make_vertex_split_uv_trim_curve(
                 edge_split_parameter,
             )?;
 
-            // If we have a solution and it is central to the interval, use this trim curve
+            // If we have a solution and it is central to the interval (outside `BSplineCurve::trim`'s
+            // `100 * scaled_zero` end-knot snap band), reuse and trim this UV curve
+            let uv_trim_floor =
+                scaled_zero.max(100.0 * EFF_ZERO * (1.0 + edge_split_parameter_uv.abs()));
             if found
-                && edge_split_parameter_uv > ivl1.min() + scaled_zero
-                && edge_split_parameter_uv < ivl1.max() - scaled_zero
+                && edge_split_parameter_uv > ivl1.min() + uv_trim_floor
+                && edge_split_parameter_uv < ivl1.max() - uv_trim_floor
             {
                 edge_split_parameter_uv = sol.start.param(0)?;
                 reuse_trim_curve = true;
