@@ -21,8 +21,8 @@ use crate::error::Result;
 use crate::geom::certified::{distance, UNDERFLOW_ROOT};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{
-    coincidence_reach_3d, coincidence_tol_3d, size_estimate_to_zone_tol_3d, USE_DEFAULT,
-    ZONE_TOL_3D,
+    coincidence_reach_3d, coincidence_tol_3d, size_estimate_to_zone_tol_3d, zone_reach_3d,
+    USE_DEFAULT, ZONE_TOL_3D,
 };
 use crate::kernel::Kernel;
 use crate::math::Point3;
@@ -188,7 +188,7 @@ fn circular_rims(k: &Kernel, body: &Brep) -> Result<CircularRims> {
 }
 
 /// Two concentric rims in one plane are separated everywhere by their radius difference.
-/// Where that gap fits inside the coincidence band, the imprint can put the outer rim on
+/// Where that gap fits inside the imprint's search band, the imprint can put the outer rim on
 /// the inner rim's disc and discard the material between them. Lower the working zone only
 /// for a positive gap proved after rounding, keeping exact coincidences as contacts.
 fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
@@ -211,7 +211,11 @@ fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
                 let Some((separation, size)) = rim.concentric_separation(other) else {
                     continue;
                 };
-                if separation <= coincidence_reach_3d(k, tol, other_tol, size) {
+                // The imprint can find an end vertex within the sum of its tolerance and
+                // the source zone, even when the rims themselves are already distinct.
+                let reach = coincidence_reach_3d(k, tol, other_tol, size)
+                    .max(zone_reach_3d(tol + other_tol, size));
+                if separation <= reach {
                     smallest = smallest.min(separation);
                 }
             }
