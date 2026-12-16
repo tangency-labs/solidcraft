@@ -1108,8 +1108,8 @@ pub fn face_hits_kept(
     let far = 2.0 * reach;
     let segment: Curve = create_line_segment(ray.origin, ray.origin + ray.direction * far)?.into();
     let along_ray = |p: Point3| (p - ray.origin).dot(ray.direction);
-    // each point a solve found, with the face it was solved on
-    let mut points: Vec<(FaceId, Point3)> = Vec::new();
+    // each point found, with the face it was found on and whether in closed form (a plane's)
+    let mut points: Vec<(FaceId, Point3, bool)> = Vec::new();
     // each stretch the ray lies along a face: the face and its range along the ray
     let mut stretches: Vec<(FaceId, f64, f64)> = Vec::new();
     let mut ends: Vec<(FaceId, Point3)> = Vec::new();
@@ -1125,6 +1125,10 @@ pub fn face_hits_kept(
             face_box
         };
         if ray_clear_of_box(face_box, ray, solve_reach) {
+            continue;
+        }
+        if let Some(crossing) = plane_crossing(b, f, ray, far, solve_reach)? {
+            points.extend(crossing.map(|p| (f, p, true)));
             continue;
         }
         // each solve passed over where the segment is clear of a cylinder by its tolerance
@@ -1151,7 +1155,7 @@ pub fn face_hits_kept(
                     }
                 }
             }
-            points.extend(found.points.into_iter().map(|p| (f, p)));
+            points.extend(found.points.into_iter().map(|p| (f, p, false)));
         }
         // the 0.001 solve finds the shallow crossings the zone-tolerance one misses; its
         // points off the body fail the boundary check below
@@ -1160,7 +1164,7 @@ pub fn face_hits_kept(
             let second =
                 intersect_curve_face_keeping(k, &segment, b, f, CURVE_TOLERANCE, &mut caches);
             if let Some(found) = solved(second)? {
-                points.extend(found.points.into_iter().map(|p| (f, p)));
+                points.extend(found.points.into_iter().map(|p| (f, p, false)));
             }
         }
     }
@@ -1207,12 +1211,14 @@ pub fn face_hits_kept(
             add_hit(&mut hits, &faces, f, end, at, tolerance);
         }
     }
-    for (solved_on, point) in points {
+    for (found_on, point, closed_form) in points {
         let distance = hit_distance(along_ray(point))?;
-        let entity = if inside_face(k, b, solved_on, point, tolerance)? {
-            Some(EntityRef::Face(solved_on))
-        } else {
-            query.entity_at(k, b, point, tolerance)?
+        let entity = match face_class(k, b, found_on, point, tolerance)? {
+            Some(PointClassType::Face) => Some(EntityRef::Face(found_on)),
+            // a plane's crossing off its face, by more than the tolerance from its boundary:
+            // no hit of that face's, and any other face there is crossed by its own
+            Some(PointClassType::Unknown) if closed_form => continue,
+            _ => query.entity_at(k, b, point, tolerance)?,
         };
         let faces_there = match entity {
             Some(EntityRef::Vertex(v)) => vertex::faces(b, v)?,
@@ -1230,33 +1236,40 @@ pub fn face_hits_kept(
     Ok(hits.into_iter().map(|(_, h)| h).collect())
 }
 
-/// Whether `point`, which a solve found on face `f`, lies inside `f` away from its boundary by
-/// the face's own classifier (`SmFace::PointClassify` at `tolerance`, on the parameters of the
-/// surface point nearest it, which must lie within `tolerance`). Such a point is the face's,
-/// as the B-rep's boundary solve ([`BrepQuery::entity_at`]) would place it, at a fraction of
-/// its cost: one face's loops, not the whole B-rep's trees. `false` (the boundary solve
-/// decides) for a point on or near the face's edges or vertices, off the face, or one the
-/// classifier cannot place.
+/// The class of `point`, found on face `f`, by the face's own classifier (`SmFace::PointClassify`
+/// at `tolerance`, on the parameters of the surface point nearest it, which must lie within
+/// `tolerance`): [`PointClassType::Face`] inside it, away from its boundary, a point the B-rep's
+/// boundary solve ([`BrepQuery::entity_at`]) would place on the face too, at a fraction of its
+/// cost (one face's loops, not the whole B-rep's trees); [`PointClassType::Edge`] /
+/// [`PointClassType::Vertex`] on its boundary within `tolerance`; [`PointClassType::Unknown`]
+/// off it. `None` when the classifier cannot say (no surface point within `tolerance` of
+/// `point`, a refusal).
 ///
 /// # Errors
 ///
-/// A cancellation; the classifier's other failures answer `false`.
-fn inside_face(k: &Kernel, b: &mut Brep, f: FaceId, point: Point3, tolerance: f64) -> Result<bool> {
+/// A cancellation.
+fn face_class(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<Option<PointClassType>> {
     let Some(Some(surface)) = qf1::probe(face::p2::surface(b, f))? else {
-        return Ok(false);
+        return Ok(None);
     };
     let Ok(nearest) = surface_closest_point(k, surface, point) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(&uv) = nearest.uvs.first() else {
-        return Ok(false);
+        return Ok(None);
     };
     let on_surface = qf1::probe(surface.evaluate_point(k, uv))?;
     if !on_surface.is_some_and(|p| p.distance(point) <= tolerance) {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(source) = qf1::probe(b.face(f).map(|face| face.tolerance))? else {
-        return Ok(false);
+        return Ok(None);
     };
     let mut pc = PointClassification::new(tolerance);
     let options = crate::query::face::p2::PointClassifyOptions {
@@ -1266,7 +1279,49 @@ fn inside_face(k: &Kernel, b: &mut Brep, f: FaceId, point: Point3, tolerance: f6
     let classified = qf1::probe(crate::query::face::p2::point_classify(
         k, b, f, uv, &mut pc, options,
     ))?;
-    Ok(classified.is_some() && pc.point_class() == PointClassType::Face)
+    Ok(classified.map(|()| pc.point_class()))
+}
+
+/// Where `ray`, over `0..far`, crosses the plane face `f` lies on, in closed form: `Some(None)`
+/// when it does not cross it there, `Some(Some(point))` at the crossing. `None` (the solves
+/// decide) for a face on any other surface, a ray within 1/20 rad-ish of lying along the
+/// plane (`|n·d| < 0.05`), where the solves find stretches and grazes, and a crossing within
+/// `reach` of either end of the segment. The crossing is the solves' point on the plane; whether
+/// it is on the face is the face's to say ([`face_class`]).
+///
+/// # Errors
+///
+/// A cancellation.
+fn plane_crossing(
+    b: &Brep,
+    f: FaceId,
+    ray: Ray,
+    far: f64,
+    reach: f64,
+) -> Result<Option<Option<Point3>>> {
+    let Some(Some(surface)) = qf1::probe(face::p2::surface(b, f))? else {
+        return Ok(None);
+    };
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Ok(None);
+    };
+    let (origin, normal, _) = plane.is_planar();
+    let across = normal.dot(ray.direction);
+    if !(across.abs() >= 0.05) {
+        return Ok(None);
+    }
+    let at = normal.dot(origin - ray.origin) / across;
+    if !at.is_finite() {
+        return Ok(None);
+    }
+    // (the plane farther than `reach` from the whole segment: no point within it)
+    if at * across.abs() < -reach || (at - far) * across.abs() > reach {
+        return Ok(Some(None));
+    }
+    if at <= reach || at >= far - reach {
+        return Ok(None);
+    }
+    Ok(Some(Some(ray.origin + ray.direction * at)))
 }
 
 /// Whether `ray` passes clear of a box that holds face `f`, grown by
@@ -2805,7 +2860,69 @@ mod tests {
         }
     }
 
-    /// A hit placed inside its face by the face's own classifier ([`inside_face`]) is one the
+    /// A box's faces are crossed in closed form ([`plane_crossing`]): rays at slants through
+    /// the cube [-5, 5]^3 enter and leave it where the slab method says, to 1e-9 along the
+    /// ray, rays that miss it meet nothing, and rays through its edges and corners still meet
+    /// each face there once (the boundary solve decides those).
+    #[test]
+    fn slanted_rays_cross_a_box_where_the_slabs_say() {
+        let mut k = Kernel::default();
+        let mut cube = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(-5.0, -5.0, -5.0),
+            10.0,
+            10.0,
+            10.0,
+        )
+        .unwrap();
+        let slabs = |o: Point3, d: Vec3| -> Option<(f64, f64)> {
+            let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+            for (oc, dc) in [(o.x, d.x), (o.y, d.y), (o.z, d.z)] {
+                if dc.abs() < 1e-12 {
+                    if oc.abs() > 5.0 {
+                        return None;
+                    }
+                    continue;
+                }
+                let (a, b) = ((-5.0 - oc) / dc, (5.0 - oc) / dc);
+                lo = lo.max(a.min(b));
+                hi = hi.min(a.max(b));
+            }
+            (lo < hi && lo > 0.0).then_some((lo, hi))
+        };
+        let mut crossed = 0;
+        for i in -8..=8 {
+            for j in -8..=8 {
+                let (a, c) = (f64::from(i) * 0.9, f64::from(j) * 0.7);
+                for (o, d) in [
+                    (Point3::new(-30.0, a, c), Vec3::new(1.0, 0.2, 0.1)),
+                    (Point3::new(a, -30.0, c), Vec3::new(-0.3, 1.0, 0.25)),
+                    (Point3::new(a, c, 30.0), Vec3::new(0.15, -0.2, -1.0)),
+                ] {
+                    let d = d * (1.0 / d.length());
+                    let hits = face_hits(&k, &mut cube, Ray::new(o, d).unwrap()).unwrap();
+                    match slabs(o, d) {
+                        // (a ray through an edge or corner meets each face there: 2 or 3 at a point)
+                        Some((enter, leave)) if leave - enter > 1e-6 => {
+                            let first = hits.first().unwrap().distance;
+                            let last = hits.last().unwrap().distance;
+                            assert!(
+                                (first - enter).abs() < 1e-9,
+                                "{o:?} {d:?}: {hits:?} {enter}"
+                            );
+                            assert!((last - leave).abs() < 1e-9, "{o:?} {d:?}: {hits:?} {leave}");
+                            crossed += 1;
+                        }
+                        Some(_) => {}
+                        None => assert!(hits.is_empty(), "{o:?} {d:?}: {hits:?}"),
+                    }
+                }
+            }
+        }
+        assert!(crossed > 300, "{crossed}");
+    }
+
+    /// A hit placed inside its face by the face's own classifier ([`face_class`]) is one the
     /// B-rep's boundary solve places there too: for every hit of 676 rays each over a cylinder
     /// and over a box with a sphere on top (along and across the axes, through edges, seams
     /// and poles), [`BrepQuery::entity_at`] at the hit's point is its face, or an edge or a
