@@ -5248,7 +5248,7 @@ fn path_identity_key(path: &str, context: Option<&str>) -> std::path::PathBuf {
 }
 
 struct PathIdentityCache {
-    keys: HashMap<String, std::path::PathBuf>,
+    keys: HashMap<(String, Option<String>), std::path::PathBuf>,
 }
 
 impl PathIdentityCache {
@@ -5257,11 +5257,11 @@ impl PathIdentityCache {
     }
 
     fn key(&mut self, path: &str, context: Option<&str>) -> std::path::PathBuf {
-        if let Some(existing) = self.keys.get(path) {
+        if let Some(existing) = self.keys.get(&(path.to_owned(), context.map(str::to_owned))) {
             return existing.clone();
         }
         let resolved = path_identity_key(path, context);
-        self.keys.insert(path.to_owned(), resolved.clone());
+        self.keys.insert((path.to_owned(), context.map(str::to_owned)), resolved.clone());
         resolved
     }
 }

@@ -14360,3 +14360,173 @@ fn background_lock_info_uses_cached_keys_for_locked_and_shared_paths() {
     assert!(check_background_slot_lock(&info, shared_slot, false).is_some_and(|e| e.contains("shared ownership")));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A Dedicated background edit admitted BEFORE a sketch opens on MasterAsm must still be refused
+/// when its worker finishes and tries to apply while the sketch is active (#4851549751).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_background_worker_rechecks_linked_reservation_before_apply() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-bg-recheck-26674-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sub_path = dir.join("sub_asm.solidcraft");
+
+    let mut sub = solidcraft_engine::Session::default();
+    sub.doc_mut().name = "SubAsm".into();
+    sub.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    sub.execute("file.save_as", &json!({"path": sub_path})).unwrap();
+
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.home.open = false;
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.agent_off_thread = true;
+    app.preferences.update_changed_links = true;
+    app.run("component.insert_design", json!({"path": sub_path})).unwrap();
+    app.session.doc_mut().name = "MasterAsm".into();
+
+    crate::documents::open_tab(&mut app, sub).unwrap();
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    let (ded_tx, ded_rx) = channel();
+    app.agent_chat.tools_rx = Some(ded_rx);
+    send(&mut app, &ctx, "add box on subassembly".into());
+    crate::documents::switch(&mut app, 0);
+
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate_rx)));
+    let sub_features_before = app.docs.slot(1).unwrap().session.doc.features.len();
+    let racing_reply = ask(&ded_tx, "engine.execute", boxed(180.0));
+    frame(&mut app);
+    assert!(app.docs.slot(1).unwrap().jobs.chat_jobs.job.is_some(), "child job should be admitted on worker");
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let _ = gate_tx.send(());
+    app.apply_gate = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let race_res = loop {
+        poll(&mut app, &ctx);
+        app.drain_control(&ctx);
+        app.poll_control_jobs(&ctx);
+        if let Ok(reply) = racing_reply.try_recv() {
+            break reply;
+        }
+        assert!(std::time::Instant::now() < deadline, "racing background job did not reply");
+        std::thread::yield_now();
+    };
+    assert_eq!(race_res["ok"], false, "worker result must not apply after parent opens a sketch: {race_res}");
+    assert!(race_res["error"].as_str().unwrap_or_default().contains("active sketch"), "{race_res}");
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), sub_features_before);
+    app.run("sketch.finish", json!({})).unwrap();
+
+    ended(&ded_script, "");
+    poll(&mut app, &ctx);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn two_owners_isolate_relative_links_and_network_path_alias_in_shared_cache() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-cache-two-owners-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir_a = dir.join("owner_a");
+    let dir_b = dir.join("owner_b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    for folder in [&dir_a, &dir_b] {
+        let mut part = solidcraft_engine::Session::default();
+        part.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+        part.execute("file.save_as", &json!({"path": folder.join("part.solidcraft")})).unwrap();
+    }
+
+    let asm_a_path = dir_a.join("asm.solidcraft").to_string_lossy().into_owned();
+    let asm_b_path = dir_b.join("asm.solidcraft").to_string_lossy().into_owned();
+    let part_a_resolved = resolve_link_path(Some(&asm_a_path), "part.solidcraft");
+    let part_b_resolved = resolve_link_path(Some(&asm_b_path), "part.solidcraft");
+    assert_ne!(part_a_resolved, part_b_resolved);
+
+    let open_tabs = vec![
+        OpenTabRef {
+            tab: 10,
+            document_id: "asm-a".into(),
+            path: Some(asm_a_path),
+            name: "AsmA".into(),
+            has_dedicated: true,
+            links: vec![(1, part_a_resolved.clone())],
+        },
+        OpenTabRef {
+            tab: 11,
+            document_id: "asm-b".into(),
+            path: Some(asm_b_path),
+            name: "AsmB".into(),
+            has_dedicated: true,
+            links: vec![(1, part_b_resolved.clone())],
+        },
+        OpenTabRef { tab: 12, document_id: "part-a".into(), path: Some(part_a_resolved), name: "PartA".into(), has_dedicated: false, links: Vec::new() },
+        OpenTabRef { tab: 13, document_id: "part-b".into(), path: Some(part_b_resolved), name: "PartB".into(), has_dedicated: false, links: Vec::new() },
+    ];
+    let subtrees = build_dedicated_subtrees(&open_tabs);
+    let sub_a = subtrees.iter().find(|s| s.owner_tab == 10).unwrap();
+    let sub_b = subtrees.iter().find(|s| s.owner_tab == 11).unwrap();
+    assert!(sub_a.member_tabs.contains(&12) && !sub_a.member_tabs.contains(&13), "owner A isolates relative link");
+    assert!(sub_b.member_tabs.contains(&13) && !sub_b.member_tabs.contains(&12), "owner B isolates relative link");
+
+    #[cfg(unix)]
+    {
+        let target_file = dir.join("target_real.solidcraft");
+        let mut s = solidcraft_engine::Session::default();
+        s.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+        s.execute("file.save_as", &json!({"path": &target_file})).unwrap();
+        let alias_file = dir.join("alias_link.solidcraft");
+        std::os::unix::fs::symlink(&target_file, &alias_file).unwrap();
+
+        let alias_str = alias_file.to_string_lossy().into_owned();
+        assert!(alias_str.starts_with('/'), "temp dir must be rooted at /: {alias_str}");
+        let network_alias = format!("/{alias_str}");
+        let dir_str = dir.to_string_lossy().into_owned();
+        let owner_on_host_path = format!("/{dir_str}/owner_host.solidcraft");
+        let local_owner_path = dir.join("owner_local.solidcraft").to_string_lossy().into_owned();
+
+        let mut cache = PathIdentityCache::new();
+        let refused_key = cache.key(&network_alias, Some(&local_owner_path));
+        let host_key = cache.key(&network_alias, Some(&owner_on_host_path));
+        assert_ne!(refused_key, host_key, "PathIdentityCache must isolate keys by (path, context)");
+
+        let host_tabs = vec![
+            OpenTabRef {
+                tab: 20,
+                document_id: "owner-local".into(),
+                path: Some(local_owner_path),
+                name: "LocalOwner".into(),
+                has_dedicated: true,
+                links: vec![(1, network_alias.clone())],
+            },
+            OpenTabRef {
+                tab: 21,
+                document_id: "owner-host".into(),
+                path: Some(owner_on_host_path),
+                name: "HostOwner".into(),
+                has_dedicated: true,
+                links: vec![(1, network_alias)],
+            },
+            OpenTabRef {
+                tab: 22,
+                document_id: "real-target".into(),
+                path: Some(target_file.to_string_lossy().into_owned()),
+                name: "RealTarget".into(),
+                has_dedicated: false,
+                links: Vec::new(),
+            },
+        ];
+        let host_subtrees = build_dedicated_subtrees(&host_tabs);
+        let local_sub = host_subtrees.iter().find(|s| s.owner_tab == 20).unwrap();
+        let host_sub = host_subtrees.iter().find(|s| s.owner_tab == 21).unwrap();
+        assert!(!local_sub.member_tabs.contains(&22), "local owner cannot follow unallowed network alias");
+        assert!(host_sub.member_tabs.contains(&22), "same-host owner must resolve network alias after local owner");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
