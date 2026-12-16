@@ -9,6 +9,12 @@ use crate::*;
 #[cfg(test)]
 mod weld_tests {
     use super::*;
+    /// solidcraft-feature-weld checks saved welds against its own copies of these two limits.
+    #[test]
+    fn weld_limits_match_the_documents() {
+        assert_eq!(crate::weld::MAX_FEATURE_ID, crate::MAX_FEATURE_ID);
+        assert_eq!(crate::weld::MAX_NAME_LEN, crate::persistent_name::MAX_NAME_LEN);
+    }
     fn record() -> crate::weld::WeldRecord {
         crate::weld::WeldRecord {
             id: 42,
@@ -69,6 +75,17 @@ mod weld_tests {
         doc.welds[0].symbol_deleted = true;
         let back = crate::format::read(&serde_json::to_string(&doc).unwrap()).unwrap();
         assert!(back.welds[0].suppressed && back.welds[0].symbol_deleted);
+    }
+    /// W79: the design's own look of the weld symbols is saved, and dropped when out of range.
+    #[test]
+    fn weld_symbol_look_round_trips_on_the_design() {
+        use crate::weld_symbol_place::Look;
+        let mut doc = crate::Document::new("Looked");
+        assert!(!serde_json::to_string(&doc).unwrap().contains("weld_symbol_look"), "the view's own look saves nothing");
+        doc.weld_symbol_look = Some(Look { font_size: Some(18.0), ..Default::default() });
+        let text = serde_json::to_string(&doc).unwrap();
+        assert_eq!(crate::format::read(&text).unwrap().weld_symbol_look, doc.weld_symbol_look);
+        assert_eq!(crate::format::read(&text.replace(r#""font_size":18.0"#, r#""font_size":-3.0"#)).unwrap().weld_symbol_look, None);
     }
     /// W41: groups of the Welds folder and of the weld symbols are saved and read back, keeping
     /// the welds that exist and dropping the ones that are gone (a design is pruned as it opens).

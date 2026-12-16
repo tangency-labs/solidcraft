@@ -604,7 +604,7 @@ mod tests {
         let volume = beads[0].body.volume_at(1e-9).unwrap();
         assert!((volume - 720.0).abs() <= 1e-6 * 720.0, "volume {volume}");
         // its 3D symbol stands on the line, its leader from above the sketch
-        let tie = solidcraft_doc::weld_symbol_place::float_tie(&s.doc.welds[0].settings, &s.world_state().unwrap()).unwrap();
+        let tie = solidcraft_doc::weld_path::float_tie(&s.doc.welds[0].settings, &s.world_state().unwrap()).unwrap();
         let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-9);
         assert!(near(tie.run[0], [0.0; 3]) && near(tie.run[1], [40.0, 0.0, 0.0]) && near(tie.side, [0.0, 0.0, 1.0]), "{:?}", tie.run);
         // legs 6 at 60° below the sketch: ½ · 6 · 6 · sin 60° × 40; a V groove (ISO 9692-1 Table

@@ -1,5 +1,5 @@
-//! Welds: saved and undoable, with no timeline feature or body; the view draws their beads
-//! ([`crate::weld_beads`]). (main's beads as model bodies are off in the playground.)
+//! Welds: saved and undoable, with no timeline feature. Each weld that builds has its beads drawn,
+//! display only ([`crate::weld_beads`]): they are not bodies.
 use super::CommandSpec;
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{

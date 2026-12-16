@@ -61,7 +61,7 @@ fn untouched(built: &Built, now: &Arc<ModelState>) -> bool {
     if Arc::ptr_eq(&built.model, now) {
         return true;
     }
-    if !solidcraft_doc::weld_build::same_float_path(&built.settings, &built.model, now) {
+    if !solidcraft_doc::weld_path::same_float_path(&built.settings, &built.model, now) {
         return false;
     }
     let changed = changed(&built.model, now);
@@ -222,7 +222,7 @@ pub(crate) fn build(settings: &WeldSettings, world: &ModelState) -> Result<Vec<B
 /// (T79), any other among its bodies.
 fn built(settings: &WeldSettings, world: &ModelState) -> Result<BuiltWeld, WeldBuildRefusal> {
     if settings.path.is_some() {
-        return solidcraft_doc::weld_build::build_floating(settings, world);
+        return solidcraft_doc::weld_path::build_floating(settings, world);
     }
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     solidcraft_doc::weld_build::build_weld(settings, &parts)
@@ -367,7 +367,7 @@ pub(crate) fn build_saving_start(settings: &mut WeldSettings, world: &ModelState
 /// [`built`], saving in `settings` the start it chose afresh; a floating weld has none to choose.
 fn built_saving_start(settings: &mut WeldSettings, world: &ModelState) -> Result<BuiltWeld, WeldBuildRefusal> {
     if settings.path.is_some() {
-        return solidcraft_doc::weld_build::build_floating(settings, world);
+        return solidcraft_doc::weld_path::build_floating(settings, world);
     }
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     solidcraft_doc::weld_build::build_saving_start(settings, &parts)

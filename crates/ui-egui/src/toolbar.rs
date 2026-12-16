@@ -3918,6 +3918,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     // A weld selected by its bead or its row in the Welds folder lets go too.
                     app.tree.selected_weld = None;
                     app.viewport.edit_dimensions = None;
+                    app.viewport.edit_feature = None;
                     let _ = app.run("select.clear", json!({}));
                 }
                 // A single Esc with nothing left to cancel keeps the sketch open (#1804); a quick

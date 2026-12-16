@@ -320,6 +320,13 @@ pub(crate) fn session_world(s: &solidcraft_engine::Session) -> Arc<ModelState> {
     s.world_state().unwrap_or_default()
 }
 
+/// [`session_world`] with the welds' beads after its bodies, display only
+/// ([`solidcraft_engine::Session::drawn_world_state`]), as [`shown_world`] adds them in tests.
+#[cfg(test)]
+pub(crate) fn drawn_world(s: &solidcraft_engine::Session) -> Arc<ModelState> {
+    s.drawn_world_state().unwrap_or_default()
+}
+
 /// Why the session's model cannot be placed, if it cannot.
 pub(crate) fn placement_error(s: &solidcraft_engine::Session) -> Option<String> {
     s.world_state().err().map(|e| e.to_string())
