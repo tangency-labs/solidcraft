@@ -309,7 +309,7 @@ fn a_failed_pattern_of_components_keeps_its_copies_and_the_others_are_placed() {
     };
     let again = copier(&doc, vec![FeatureId(first)], Vec::new());
     doc.add_feature(again, Some("Again")).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(place(&mut doc), []);
+    assert!(place(&mut doc).is_empty());
     // The component and its two copies, and two copies of each of those three.
     assert_eq!(doc.occurrences.len(), 3 + 3 * 2);
 
