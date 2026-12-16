@@ -665,32 +665,41 @@ pub fn axial_lines(
         let d = p - on_axis;
         d - along * d.dot(along)
     };
-    // Every end of a line piece: a cut within `gap` of an end belongs to it only if no end of any
-    // piece (a short piece's other end, or a longer piece's) is nearer to the cut.
-    let all_ends: Vec<Point3> = pieces
+    // Every end of a line piece, two to a piece in the order given (none for another kind). A cut
+    // within `gap` of an end belongs to it only if no end of any piece is nearer to the cut. An
+    // end equally near goes shares it only where the two ends are one point (within `gap` of each
+    // other, welded as one vertex): ends that stay apart give it to the earlier one.
+    let all_ends: Vec<Option<Point3>> = pieces
         .iter()
-        .filter_map(|piece| match *piece {
-            AxialPiece::Line { start, end } => Some([start, end]),
-            _ => None,
+        .flat_map(|piece| match *piece {
+            AxialPiece::Line { start, end } => [Some(start), Some(end)],
+            _ => [None, None],
         })
-        .flatten()
         .collect();
-    let at = |end: Point3| {
+    let at = |index: usize| {
+        let Some(Some(end)) = all_ends.get(index) else {
+            return Vec::new();
+        };
         cuts.iter()
             .enumerate()
             .filter(|(_, cut)| {
-                let here = (**cut - end).length();
+                let here = (**cut - *end).length();
                 here <= gap
-                    && all_ends
-                        .iter()
-                        .all(|other| here <= (**cut - *other).length())
+                    && all_ends.iter().enumerate().all(|(k, other)| {
+                        let Some(other) = other else { return true };
+                        let there = (**cut - *other).length();
+                        here < there
+                            || (here == there && (k >= index || (*end - *other).length() <= gap))
+                            || k == index
+                    })
             })
             .map(|(i, _)| i)
             .collect::<Vec<_>>()
     };
     pieces
         .iter()
-        .map(|piece| {
+        .enumerate()
+        .map(|(number, piece)| {
             let AxialPiece::Line { start, end } = *piece else {
                 return None;
             };
@@ -704,16 +713,16 @@ pub fn axial_lines(
             if past.partial_cmp(&0.0).is_none() || past == 0.0 {
                 return None;
             }
-            let ends = if past > 0.0 {
-                [start, end]
+            let (ends, kept) = if past > 0.0 {
+                ([start, end], [2 * number, 2 * number + 1])
             } else {
-                [end, start]
+                ([end, start], [2 * number + 1, 2 * number])
             };
             let outward = from_axis(ends[1]).unitize().ok()?;
             Some(AxialLine {
                 ends,
                 outward,
-                cuts: [at(ends[0]), at(ends[1])],
+                cuts: [at(kept[0]), at(kept[1])],
                 on_cylinder,
             })
         })

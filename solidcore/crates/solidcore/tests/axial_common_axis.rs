@@ -473,3 +473,45 @@ fn a_cut_goes_to_the_nearest_end_of_any_piece() {
     assert_eq!(lines[0].cuts, [vec![0], vec![1]]);
     assert_eq!(lines[1].cuts, [vec![2], vec![3]]);
 }
+
+/// A cut equally near two ends is shared only where the two ends are one point (within the weld
+/// gap of each other): ends that stay apart do not both take it.
+#[test]
+fn a_cut_equally_near_two_ends_that_stay_apart_goes_to_one() {
+    let cylinder = Revolved::Cylinder {
+        origin: v(0.0, 0.0, 0.0),
+        axis: v(0.0, 0.0, 1.0),
+        radius: 2.0,
+    };
+    let normal = v(1.0, 0.0, 0.0);
+    let gap = 16.0 * 2e-5;
+    let h = 1.0 / 4096.0; // 2^-12
+    let at = |z: f64| v(0.0, 2.0, z);
+    let span = |a: f64, b: f64| AxialPiece::Line {
+        start: at(a),
+        end: at(b),
+    };
+    // The face touches the plane at z = 1: only the two outer spans are kept, 2h = 0.000488 apart.
+    let cuts = [at(0.0), at(1.0 - h), at(1.0), at(1.0 + h), at(2.0)];
+    let lines = axial_lines(
+        &cylinder,
+        normal,
+        &[span(0.0, 1.0 - h), span(1.0 + h, 2.0)],
+        &cuts,
+        gap,
+    )
+    .unwrap();
+    assert_eq!(lines[0].cuts, [vec![0], vec![1, 2]]);
+    assert_eq!(lines[1].cuts, [vec![3], vec![4]]);
+    // Ends that are one point share the cut they both lie on.
+    let lines = axial_lines(
+        &cylinder,
+        normal,
+        &[span(0.0, 1.0), span(1.0, 2.0)],
+        &[at(0.0), at(1.0), at(2.0)],
+        gap,
+    )
+    .unwrap();
+    assert_eq!(lines[0].cuts, [vec![0], vec![1]]);
+    assert_eq!(lines[1].cuts, [vec![1], vec![2]]);
+}
