@@ -630,7 +630,7 @@
         <text id="LogFolder" valueName="LogFolder" maxLength="4096" required="true" expandable="true" />
       </elements>
     </policy>
-    <policy name="RecommendedDefaultUnits" class="Both" displayName="$(string.DefaultUnits)" explainText="$(string.DefaultUnits_Explain)" presentation="$(presentation.DefaultUnits)" key="Software\Policies\SolidCraft\Recommended">
+    <policy name="RecommendedDefaultUnits" class="Both" displayName="$(string.DefaultUnits)" explainText="$(string.RecommendedDefaultUnits_Explain)" presentation="$(presentation.DefaultUnits)" key="Software\Policies\SolidCraft\Recommended">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_46" />
       <elements>
@@ -663,14 +663,14 @@
         </enum>
       </elements>
     </policy>
-    <policy name="RecommendedLanguage" class="Both" displayName="$(string.Language)" explainText="$(string.Language_Explain)" presentation="$(presentation.Language)" key="Software\Policies\SolidCraft\Recommended">
+    <policy name="RecommendedLanguage" class="Both" displayName="$(string.Language)" explainText="$(string.RecommendedLanguage_Explain)" presentation="$(presentation.Language)" key="Software\Policies\SolidCraft\Recommended">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_46" />
       <elements>
         <text id="Language" valueName="Language" maxLength="16" required="true" />
       </elements>
     </policy>
-    <policy name="RecommendedReopenDesigns" class="Both" displayName="$(string.ReopenDesigns)" explainText="$(string.ReopenDesigns_Explain)" presentation="$(presentation.ReopenDesigns)" key="Software\Policies\SolidCraft\Recommended" valueName="ReopenDesigns">
+    <policy name="RecommendedReopenDesigns" class="Both" displayName="$(string.ReopenDesigns)" explainText="$(string.RecommendedReopenDesigns_Explain)" presentation="$(presentation.ReopenDesigns)" key="Software\Policies\SolidCraft\Recommended" valueName="ReopenDesigns">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_46" />
       <enabledValue>
@@ -680,7 +680,7 @@
         <decimal value="0" />
       </disabledValue>
     </policy>
-    <policy name="RecommendedShowDiscordButton" class="Both" displayName="$(string.ShowDiscordButton)" explainText="$(string.ShowDiscordButton_Explain)" presentation="$(presentation.ShowDiscordButton)" key="Software\Policies\SolidCraft\Recommended" valueName="ShowDiscordButton">
+    <policy name="RecommendedShowDiscordButton" class="Both" displayName="$(string.ShowDiscordButton)" explainText="$(string.RecommendedShowDiscordButton_Explain)" presentation="$(presentation.ShowDiscordButton)" key="Software\Policies\SolidCraft\Recommended" valueName="ShowDiscordButton">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_46" />
       <enabledValue>
@@ -690,7 +690,7 @@
         <decimal value="0" />
       </disabledValue>
     </policy>
-    <policy name="RecommendedShowDonateButton" class="Both" displayName="$(string.ShowDonateButton)" explainText="$(string.ShowDonateButton_Explain)" presentation="$(presentation.ShowDonateButton)" key="Software\Policies\SolidCraft\Recommended" valueName="ShowDonateButton">
+    <policy name="RecommendedShowDonateButton" class="Both" displayName="$(string.ShowDonateButton)" explainText="$(string.RecommendedShowDonateButton_Explain)" presentation="$(presentation.ShowDonateButton)" key="Software\Policies\SolidCraft\Recommended" valueName="ShowDonateButton">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_46" />
       <enabledValue>
@@ -700,14 +700,14 @@
         <decimal value="0" />
       </disabledValue>
     </policy>
-    <policy name="RecommendedThemeFile" class="Both" displayName="$(string.ThemeFile)" explainText="$(string.ThemeFile_Explain)" presentation="$(presentation.ThemeFile)" key="Software\Policies\SolidCraft\Recommended">
+    <policy name="RecommendedThemeFile" class="Both" displayName="$(string.ThemeFile)" explainText="$(string.RecommendedThemeFile_Explain)" presentation="$(presentation.ThemeFile)" key="Software\Policies\SolidCraft\Recommended">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_51" />
       <elements>
         <text id="ThemeFile" valueName="ThemeFile" maxLength="4096" required="true" />
       </elements>
     </policy>
-    <policy name="RecommendedDxfDashedHiddenLines" class="Both" displayName="$(string.DxfDashedHiddenLines)" explainText="$(string.DxfDashedHiddenLines_Explain)" presentation="$(presentation.DxfDashedHiddenLines)" key="Software\Policies\SolidCraft\Recommended" valueName="DxfDashedHiddenLines">
+    <policy name="RecommendedDxfDashedHiddenLines" class="Both" displayName="$(string.DxfDashedHiddenLines)" explainText="$(string.RecommendedDxfDashedHiddenLines_Explain)" presentation="$(presentation.DxfDashedHiddenLines)" key="Software\Policies\SolidCraft\Recommended" valueName="DxfDashedHiddenLines">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_51" />
       <enabledValue>
@@ -717,7 +717,7 @@
         <decimal value="0" />
       </disabledValue>
     </policy>
-    <policy name="RecommendedRibbonLabels" class="Both" displayName="$(string.RibbonLabels)" explainText="$(string.RibbonLabels_Explain)" presentation="$(presentation.RibbonLabels)" key="Software\Policies\SolidCraft\Recommended" valueName="RibbonLabels">
+    <policy name="RecommendedRibbonLabels" class="Both" displayName="$(string.RibbonLabels)" explainText="$(string.RecommendedRibbonLabels_Explain)" presentation="$(presentation.RibbonLabels)" key="Software\Policies\SolidCraft\Recommended" valueName="RibbonLabels">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_51" />
       <enabledValue>
@@ -727,7 +727,7 @@
         <decimal value="0" />
       </disabledValue>
     </policy>
-    <policy name="RecommendedStatusBar" class="Both" displayName="$(string.StatusBar)" explainText="$(string.StatusBar_Explain)" presentation="$(presentation.StatusBar)" key="Software\Policies\SolidCraft\Recommended" valueName="StatusBar">
+    <policy name="RecommendedStatusBar" class="Both" displayName="$(string.StatusBar)" explainText="$(string.RecommendedStatusBar_Explain)" presentation="$(presentation.StatusBar)" key="Software\Policies\SolidCraft\Recommended" valueName="StatusBar">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_51" />
       <enabledValue>
@@ -737,7 +737,7 @@
         <decimal value="0" />
       </disabledValue>
     </policy>
-    <policy name="RecommendedMeshExportFormat" class="Both" displayName="$(string.MeshExportFormat)" explainText="$(string.MeshExportFormat_Explain)" presentation="$(presentation.MeshExportFormat)" key="Software\Policies\SolidCraft\Recommended">
+    <policy name="RecommendedMeshExportFormat" class="Both" displayName="$(string.MeshExportFormat)" explainText="$(string.RecommendedMeshExportFormat_Explain)" presentation="$(presentation.MeshExportFormat)" key="Software\Policies\SolidCraft\Recommended">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_51" />
       <elements>
@@ -760,7 +760,7 @@
         </enum>
       </elements>
     </policy>
-    <policy name="RecommendedMeshExportQuality" class="Both" displayName="$(string.MeshExportQuality)" explainText="$(string.MeshExportQuality_Explain)" presentation="$(presentation.MeshExportQuality)" key="Software\Policies\SolidCraft\Recommended">
+    <policy name="RecommendedMeshExportQuality" class="Both" displayName="$(string.MeshExportQuality)" explainText="$(string.RecommendedMeshExportQuality_Explain)" presentation="$(presentation.MeshExportQuality)" key="Software\Policies\SolidCraft\Recommended">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_51" />
       <elements>
@@ -783,7 +783,7 @@
         </enum>
       </elements>
     </policy>
-    <policy name="RecommendedSavedModelCompression" class="Both" displayName="$(string.SavedModelCompression)" explainText="$(string.SavedModelCompression_Explain)" presentation="$(presentation.SavedModelCompression)" key="Software\Policies\SolidCraft\Recommended">
+    <policy name="RecommendedSavedModelCompression" class="Both" displayName="$(string.SavedModelCompression)" explainText="$(string.RecommendedSavedModelCompression_Explain)" presentation="$(presentation.SavedModelCompression)" key="Software\Policies\SolidCraft\Recommended">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_54" />
       <elements>
@@ -806,7 +806,7 @@
         </enum>
       </elements>
     </policy>
-    <policy name="RecommendedDxfOrigin" class="Both" displayName="$(string.DxfOrigin)" explainText="$(string.DxfOrigin_Explain)" presentation="$(presentation.DxfOrigin)" key="Software\Policies\SolidCraft\Recommended">
+    <policy name="RecommendedDxfOrigin" class="Both" displayName="$(string.DxfOrigin)" explainText="$(string.RecommendedDxfOrigin_Explain)" presentation="$(presentation.DxfOrigin)" key="Software\Policies\SolidCraft\Recommended">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_51" />
       <elements>
@@ -824,7 +824,7 @@
         </enum>
       </elements>
     </policy>
-    <policy name="RecommendedLayout" class="Both" displayName="$(string.Layout)" explainText="$(string.Layout_Explain)" presentation="$(presentation.Layout)" key="Software\Policies\SolidCraft\Recommended">
+    <policy name="RecommendedLayout" class="Both" displayName="$(string.Layout)" explainText="$(string.RecommendedLayout_Explain)" presentation="$(presentation.Layout)" key="Software\Policies\SolidCraft\Recommended">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_51" />
       <elements>
@@ -842,7 +842,7 @@
         </enum>
       </elements>
     </policy>
-    <policy name="RecommendedSlicer" class="Both" displayName="$(string.Slicer)" explainText="$(string.Slicer_Explain)" presentation="$(presentation.Slicer)" key="Software\Policies\SolidCraft\Recommended">
+    <policy name="RecommendedSlicer" class="Both" displayName="$(string.Slicer)" explainText="$(string.RecommendedSlicer_Explain)" presentation="$(presentation.Slicer)" key="Software\Policies\SolidCraft\Recommended">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_51" />
       <elements>
@@ -925,7 +925,7 @@
         </enum>
       </elements>
     </policy>
-    <policy name="RecommendedTheme" class="Both" displayName="$(string.Theme)" explainText="$(string.Theme_Explain)" presentation="$(presentation.Theme)" key="Software\Policies\SolidCraft\Recommended">
+    <policy name="RecommendedTheme" class="Both" displayName="$(string.Theme)" explainText="$(string.RecommendedTheme_Explain)" presentation="$(presentation.Theme)" key="Software\Policies\SolidCraft\Recommended">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_51" />
       <elements>
@@ -1068,14 +1068,14 @@
         </enum>
       </elements>
     </policy>
-    <policy name="RecommendedInterfaceFont" class="Both" displayName="$(string.InterfaceFont)" explainText="$(string.InterfaceFont_Explain)" presentation="$(presentation.InterfaceFont)" key="Software\Policies\SolidCraft\Recommended">
+    <policy name="RecommendedInterfaceFont" class="Both" displayName="$(string.InterfaceFont)" explainText="$(string.RecommendedInterfaceFont_Explain)" presentation="$(presentation.InterfaceFont)" key="Software\Policies\SolidCraft\Recommended">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_51" />
       <elements>
         <text id="InterfaceFont" valueName="InterfaceFont" maxLength="64" required="true" />
       </elements>
     </policy>
-    <policy name="RecommendedDxfTolerance" class="Both" displayName="$(string.DxfTolerance)" explainText="$(string.DxfTolerance_Explain)" presentation="$(presentation.DxfTolerance)" key="Software\Policies\SolidCraft\Recommended">
+    <policy name="RecommendedDxfTolerance" class="Both" displayName="$(string.DxfTolerance)" explainText="$(string.RecommendedDxfTolerance_Explain)" presentation="$(presentation.DxfTolerance)" key="Software\Policies\SolidCraft\Recommended">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_51" />
       <elements>
