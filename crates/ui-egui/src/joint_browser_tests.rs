@@ -629,7 +629,7 @@ fn a_nested_subassembly_lists_its_joints_in_its_own_row_only() {
 
     // Editing A2 in place, or a part inside it, the top Joints row lists A2's joints instead.
     for (component, path) in [("A2", vec![a1, a2]), ("X", vec![a1, a2, x])] {
-        h.app.run("component.activate", json!({"component": component, "path": path})).unwrap();
+        h.app.run("component.activate", json!({"component": component, "occurrence": path.last(), "path": path})).unwrap();
         h.frames(3);
         assert_eq!((rows("Hinge"), rows("XY")), (0, 1), "editing {component} in place");
     }
