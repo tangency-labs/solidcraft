@@ -426,8 +426,10 @@ solidcraft-cli mcp --all-tools
   `execute`: the same folders, the same in-app permission prompts. With `id: "render.status"`,
   `wait_s` (seconds, at most 300) makes the server ask again every half second until the job's
   phase is `completed`, `cancelled` or `failed` (with no `job`: until the queue has nothing
-  running or waiting), the time is up or the call is cancelled, reporting progress meanwhile; the
-  reply is then the status as without `wait_s`. Any other command with `wait_s` is refused.
+  running, waiting or `preparing`) or the time is up, reporting progress meanwhile; the reply is
+  then the status as without `wait_s`. A call cancelled while it waits is answered as any
+  cancelled call. Any other command with `wait_s` is refused, and so is `wait_s` in a `batch` step
+  (a batch runs its steps back to back): send the waiting `call_command` on its own.
 
 ### Step mode
 

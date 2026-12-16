@@ -185,7 +185,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "delta": delta_schema(opts.step_mode),
                     "wait_s": {"type": "number", "minimum": 0, "description": "Only with render.status: wait up to this many seconds \
                         (at most 300) for the render to end (the job's phase completed, cancelled or failed; with no job, an empty \
-                        queue) before replying, instead of asking again and again"},
+                        queue) before replying, instead of asking again and again; not in a batch step"},
                 }),
                 &["id"],
             ),
@@ -1278,7 +1278,11 @@ fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx:
     }
     match a.get("wait_s").filter(|v| !v.is_null()).map(|v| v.as_f64().filter(|w| w.is_finite() && *w >= 0.0)) {
         None => {}
-        Some(Some(wait)) if id == "render.status" => wait_for_render(b, &params, wait.min(RENDER_WAIT_MAX_S), ctx),
+        Some(Some(wait)) if id == "render.status" => {
+            if wait_for_render(b, &params, wait.min(RENDER_WAIT_MAX_S), ctx) {
+                return text_result(&Value::String("cancelled: `call_command` was cancelled by client".into()), true, opts);
+            }
+        }
         Some(Some(_)) => {
             let id: String = id.chars().take(64).collect();
             return text_result(&Value::String(format!("`wait_s` waits for a render: it goes with render.status, not {id}")), true, opts);
@@ -1303,11 +1307,15 @@ const RENDER_WAIT_MAX_S: f64 = 300.0;
 const RENDER_WAIT_POLL: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(1) } else { std::time::Duration::from_millis(500) };
 
 /// A `render.status` reply shows nothing left to wait for: the job it names has ended (completed,
-/// cancelled or failed), or, asked with no job, the queue has nothing running or waiting.
+/// cancelled or failed), or, asked with no job, the queue has nothing running or waiting and no
+/// shot being prepared (`preparing`, present only while true: the claimed shot is in neither count).
 fn render_settled(status: &Value) -> bool {
     match status.pointer("/progress/phase").and_then(Value::as_str) {
         Some(phase) => matches!(phase, "completed" | "cancelled" | "failed"),
-        None => ["/queue/running", "/queue/waiting"].iter().all(|k| status.pointer(k).and_then(Value::as_u64) == Some(0)),
+        None => {
+            ["/queue/running", "/queue/waiting"].iter().all(|k| status.pointer(k).and_then(Value::as_u64) == Some(0))
+                && status.pointer("/queue/preparing").and_then(Value::as_bool) != Some(true)
+        }
     }
 }
 
@@ -1315,18 +1323,19 @@ fn render_settled(status: &Value) -> bool {
 /// so the server asks again every [`RENDER_WAIT_POLL`] until the render has ended, `wait_s` has
 /// passed, the client cancels or a status fails, reporting progress as it goes (seconds waited of
 /// `wait_s`, the phase and its count as the message). The caller then sends the status once more as
-/// a plain call does, so the reply, an error included, is the one `render.status` gives.
-fn wait_for_render(b: &mut dyn Backend, params: &Value, wait_s: f64, ctx: &CallContext) {
+/// a plain call does, so the reply, an error included, is the one `render.status` gives. `true` when
+/// the client cancelled: the caller answers as every cancelled tool call is answered.
+fn wait_for_render(b: &mut dyn Backend, params: &Value, wait_s: f64, ctx: &CallContext) -> bool {
     let start = std::time::Instant::now();
     let end = start + std::time::Duration::from_secs_f64(wait_s);
     while !ctx.is_cancelled() {
-        let Ok(status) = exec(b, "render.status", params.clone()) else { return };
+        let Ok(status) = exec(b, "render.status", params.clone()) else { return false };
         if render_settled(&status) {
-            return;
+            return false;
         }
         let now = std::time::Instant::now();
         if now >= end {
-            return;
+            return false;
         }
         let phase = match status.get("progress") {
             Some(p) => format!(
@@ -1344,6 +1353,7 @@ fn wait_for_render(b: &mut dyn Backend, params: &Value, wait_s: f64, ctx: &CallC
         ctx.report_progress((now - start).as_secs_f64(), Some(wait_s), Some(&phase));
         std::thread::sleep(RENDER_WAIT_POLL.min(end - now));
     }
+    true
 }
 
 /// What `execute` or `batch` was told the design would measure once the call went through
@@ -2192,6 +2202,11 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
             let inner = str_arg(a, "id").ok_or("a `call_command` step needs params {id, params}")?;
             if !inner.contains('.') && TOOL_STEPS.contains(&inner) {
                 return Err(format!("a `call_command` step runs an engine command, not the `{inner}` tool"));
+            }
+            // A batch runs its steps back to back with the design held; a wait there would hold
+            // every later step, so `wait_s` is refused rather than dropped.
+            if a.get("wait_s").is_some_and(|v| !v.is_null()) {
+                return Err("`wait_s` is not read in a batch step: send `call_command {id: \"render.status\", wait_s}` on its own".into());
             }
             mapped(inner, a.get("params").cloned().filter(Value::is_object).unwrap_or(json!({})))
         }

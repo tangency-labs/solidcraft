@@ -1829,6 +1829,74 @@ fn call_command_waits_for_a_render_with_wait_s() {
     }
     let def = tool_definitions().into_iter().find(|d| d["name"] == "call_command").unwrap();
     assert_eq!(def["inputSchema"]["properties"]["wait_s"]["type"], "number", "{def}");
+
+    // With no job, a queue preparing its next shot (in neither count) is not empty yet.
+    let queues = [json!({"running": 0, "waiting": 0, "preparing": true}), json!({"running": 1, "waiting": 0}), json!({"running": 0, "waiting": 0})];
+    let n = Rc::new(Cell::new(0usize));
+    let seen = n.clone();
+    let mut b = Answers {
+        calls: Vec::new(),
+        answer: Box::new(move |_, _| {
+            let i = n.get();
+            n.set(i + 1);
+            Ok(json!({"queue": queues[i.min(2)].clone()}))
+        }),
+    };
+    let r = crate::tools::call_tool(&mut b, "call_command", &json!({"id": "render.status", "wait_s": 60}));
+    assert_eq!(body(&r)["queue"]["running"], 0, "{r}");
+    assert_eq!(body(&r)["queue"].get("preparing"), None, "{r}");
+    assert_eq!(seen.get(), 4, "preparing, running, empty, then the reply");
+}
+
+/// A client cancelling `call_command {id: "render.status", wait_s}` mid-wait gets the answer every
+/// cancelled tool call gets, and no further `render.status` runs.
+#[test]
+fn a_cancelled_render_wait_answers_as_cancelled() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    solidcraft_engine_app::install();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let mut b = Answers {
+        calls: Vec::new(),
+        answer: Box::new(move |_, _| {
+            flag.store(true, Ordering::SeqCst);
+            Ok(json!({"progress": {"phase": "running", "done": 1, "total": 256}, "queue": {"running": 1, "waiting": 0}}))
+        }),
+    };
+    let ctx = crate::tools::CallContext { cancel: Some(cancel), ..Default::default() };
+    let job = json!({"session": 1, "serial": 2, "generation": 3});
+    let r = crate::tools::call_tool_with_context(
+        &mut b,
+        "call_command",
+        &json!({"id": "render.status", "params": {"job": job}, "wait_s": 60}),
+        crate::Options::default(),
+        &ctx,
+    );
+    assert_eq!(r["isError"], json!(true), "{r}");
+    assert_eq!(r["content"][0]["text"], "cancelled: `call_command` was cancelled by client", "{r}");
+    assert_eq!(b.calls.len(), 1, "the status that saw the cancel, no reply status after it: {:?}", b.calls);
+}
+
+/// A batch runs its steps back to back, so a `call_command` step's `wait_s` is refused before
+/// anything runs rather than dropped; the same step without it runs.
+#[test]
+fn a_batch_step_refuses_wait_s() {
+    solidcraft_engine_app::install();
+    let mut b = Answers { calls: Vec::new(), answer: Box::new(|_, _| Ok(json!({"queue": {"running": 0, "waiting": 0}}))) };
+    let step = |extra: Value| {
+        let mut p = json!({"id": "render.status"});
+        if !extra.is_null() {
+            p["wait_s"] = extra;
+        }
+        json!({"commands": [{"command": "call_command", "params": p}]})
+    };
+    let r = crate::tools::call_tool(&mut b, "batch", &step(json!(30)));
+    assert_eq!(r["isError"], json!(true), "{r}");
+    assert!(r["content"][0]["text"].as_str().unwrap().contains("`wait_s` is not read in a batch step"), "{r}");
+    assert!(b.calls.iter().all(|(_, p)| p["command"] != "render.status"), "{:?}", b.calls);
+    let r = crate::tools::call_tool(&mut b, "batch", &step(Value::Null));
+    assert_ne!(r["isError"], json!(true), "{r}");
 }
 
 /// Design properties (#1015) are set through `execute` and come back in `inspect_design`.
