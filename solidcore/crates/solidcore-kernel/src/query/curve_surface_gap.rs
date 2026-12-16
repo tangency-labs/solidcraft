@@ -7575,6 +7575,42 @@ impl TrimPair {
     }
 }
 
+/// The surface and curve of a pair moved onto the grid ([`TrimPair::on_grid`]): its net and
+/// its curve data as a B-spline surface and curve, for the correspondence a fitted pair's
+/// bisection takes ([`reparametrisation`]); `None` where the data make none.
+fn grid_geometry(pair: &TrimPair) -> Option<(Surface, Curve)> {
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::crv_basic::Curve as NurbCurve;
+    use crate::nurbs::math::CPoint;
+    use crate::nurbs::srf_basic::Surface as NurbSurface;
+    let point = |q: &[f64]| match *q {
+        [x, y, z, w] => Some(CPoint::new(x, y, z, w)),
+        _ => None,
+    };
+    let net = &pair.net.net;
+    let mut rows = Vec::new();
+    for i in 0..net.nu {
+        let mut row = Vec::new();
+        for j in 0..net.nv {
+            let at = i.checked_mul(net.nv)?.checked_add(j)?.checked_mul(4)?;
+            row.push(point(net.pw.get(at..at.checked_add(4)?)?)?);
+        }
+        rows.push(row);
+    }
+    let surface = NurbSurface::new(rows, net.p, net.q, net.u.clone(), net.v.clone()).ok()?;
+    let cn = &pair.cn;
+    let points = cn
+        .pw
+        .chunks_exact(4)
+        .map(point)
+        .collect::<Option<Vec<_>>>()?;
+    let curve = NurbCurve::new(points, cn.p, cn.u.clone()).ok()?;
+    Some((
+        Surface::from(BSplineSurface::from_nurb(surface, false)),
+        Curve::from(BSplineCurve::from_nurb(curve, 3, false)),
+    ))
+}
+
 /// Not upstream (#29348): the grid step [`TrimPair::on_grid`] rounds a pair onto for a bound
 /// asked within `enough`: the largest power of two at most `enough / 2^14`, so the moved
 /// pair's slack `2 g` is at most `enough / 8192`; `None` for an `enough` that is not a positive
@@ -8526,7 +8562,17 @@ fn bound_trim_pair(
     }
     let psi = if fitted {
         let knots: Vec<f64> = cn.u.iter().chain(wn.u.iter()).copied().collect();
-        let Some(psi) = reparametrisation(k, surface, curve, uv, range, &knots, floor)? else {
+        // (a pair moved onto the grid fits its correspondence on its own data, so the bound
+        // depends on the moved pair alone, as its memo key does: each translated copy then has
+        // the bound the first copy proved, kept or not)
+        let found = match pair.grid_residual.map(|_| grid_geometry(pair)) {
+            Some(Some((moved_surface, moved_curve))) => {
+                reparametrisation(k, &moved_surface, &moved_curve, uv, range, &knots, floor)?
+            }
+            Some(None) => None,
+            None => reparametrisation(k, surface, curve, uv, range, &knots, floor)?,
+        };
+        let Some(psi) = found else {
             return finish(memo_key, TrimBoundOutcome::Unproved);
         };
         psi
