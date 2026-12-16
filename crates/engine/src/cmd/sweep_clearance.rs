@@ -240,6 +240,45 @@ fn world_box(b: &solidcraft_doc::ModelBody) -> Aabb3 {
     b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds())
 }
 
+/// The culling boxes of `bodies`, in order: rotated lazily placed bodies transform their
+/// template's cached exact box ([`solidcraft_kernel::Body::conservative_bounds`]) instead of
+/// converting every moving body to an exact SMLib B-rep at every sweep position (#32748). Cold
+/// bounds cells are measured in parallel across distinct templates first, and any transient
+/// kernel forms created solely for boxing are released immediately afterwards.
+fn sweep_boxes(bodies: &[&solidcraft_doc::ModelBody]) -> Vec<Aabb3> {
+    if bodies.is_empty() {
+        return Vec::new();
+    }
+    let one = |b: &solidcraft_doc::ModelBody| -> Aabb3 {
+        let before = b.body.kernel_forms_snapshot();
+        let bx = b.body.conservative_bounds().map(|(bb, _)| bb).unwrap_or_else(|_| b.outline_bounds());
+        b.body.release_kernel_forms_since(before);
+        bx
+    };
+    let mut seen = HashSet::new();
+    let mut first = Vec::new();
+    let mut rest = Vec::new();
+    for (i, b) in bodies.iter().enumerate() {
+        match b.body.cold_bounds_key() {
+            Some(cell) if seen.insert(cell) => first.push(i),
+            _ => rest.push(i),
+        }
+    }
+    if first.len() < 2 {
+        return bodies.iter().map(|b| one(b)).collect();
+    }
+    let mut order = first;
+    order.extend(rest);
+    let measured = solidcraft_kernel::map_on_threads(&order, 16, |&i| bodies.get(i).map(|b| one(b)));
+    let mut out = vec![Aabb3::EMPTY; bodies.len()];
+    for (idx, bx) in order.into_iter().zip(measured) {
+        if let (Some(slot), Some(Some(bb))) = (out.get_mut(idx), bx) {
+            *slot = bb;
+        }
+    }
+    out
+}
+
 /// The design's solid bodies in world placement, and the occurrences each sits in: what a sweep
 /// moves and what it checks against.
 struct Scene {
@@ -404,8 +443,12 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     match &motion {
         Motion::Slide { direction, .. } => {
             let (lowest, highest) = positions.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| (lo.min(x), hi.max(x)));
-            for b in scene.solid().filter(|b| relevant.contains(b.name.as_str())) {
-                let bx = world_box(b);
+            let bodies: Vec<&solidcraft_doc::ModelBody> = scene.solid().filter(|b| relevant.contains(b.name.as_str())).collect();
+            let boxes = sweep_boxes(&bodies);
+            if cancelled() {
+                return Err(bad(CMD, "cancelled"));
+            }
+            for (b, bx) in bodies.into_iter().zip(boxes) {
                 let reach = if moving_set.contains(b.name.as_str()) {
                     shifted(&bx, *direction * lowest).union(&shifted(&bx, *direction * highest))
                 } else {
@@ -422,8 +465,13 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 let t = pose(s, &motion, x, &cache)?;
                 let at = t.world_state()?;
-                for b in at.bodies.iter().filter(|b| !b.body.is_mesh() && relevant.contains(b.name.as_str())) {
-                    let bx = world_box(b);
+                let bodies: Vec<&solidcraft_doc::ModelBody> =
+                    at.bodies.iter().filter(|b| !b.body.is_mesh() && relevant.contains(b.name.as_str())).collect();
+                let boxes = sweep_boxes(&bodies);
+                if cancelled() {
+                    return Err(bad(CMD, "cancelled"));
+                }
+                for (b, bx) in bodies.into_iter().zip(boxes) {
                     let entry = swept.entry(b.name.clone()).or_insert(Aabb3::EMPTY);
                     *entry = entry.union(&bx);
                 }

@@ -414,6 +414,189 @@ fn bench_sweep_clearance_poses() {
     }
 }
 
+/// Restores profiler state when a profiling test finishes or unwinds.
+struct ProfileGuard;
+
+impl ProfileGuard {
+    fn start() -> Self {
+        solidcraft_profile::set_enabled(true);
+        Self
+    }
+}
+
+impl Drop for ProfileGuard {
+    fn drop(&mut self) {
+        solidcraft_profile::set_enabled(false);
+    }
+}
+
+/// A grounded block `BA` (`x = 0..10, z = 0..10`), a moving component `B` holding `count` stacked
+/// 10 mm cubes `BB0..BB{count-1}` (`x = 20..30, z = 15*k..15*k+10`) on revolute joint `Hinge`
+/// about `[15, 5, 0]`, and a far block `BC` (`x = -80..-70`).
+fn multi_body_hinge(count: usize, cylinders: bool) -> Session {
+    let mut s = Session::default();
+    block(&mut s, "A", "BA", 0.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "B"}));
+    for k in 0..count {
+        let z = (k as f64) * 15.0;
+        let name = format!("BB{k}");
+        if cylinders {
+            run(&mut s, "solid.cylinder", json!({"base": [25.0, 5.0, z], "radius": 4.0, "height": 8.0, "body_name": name}));
+        } else {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20.0, 0.0, z], "body_name": name}));
+        }
+    }
+    block(&mut s, "C", "BC", -80.0);
+    let a = occurrence(&s, "A");
+    let b = occurrence(&s, "B");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    let at = |o: u64| json!({"occurrence": o, "point": [15, 5, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "name": "Hinge"}));
+    s
+}
+
+fn release_all_forms(s: &Session) {
+    for body in &s.model.state().bodies {
+        body.body.release_kernel_form();
+    }
+    if let Ok(world) = s.world_state() {
+        for body in &world.bodies {
+            body.body.release_kernel_form();
+        }
+    }
+}
+
+fn span_count(report: &solidcraft_profile::Report, name: &str) -> u64 {
+    report.rows.iter().filter(|row| row.name == name).map(|row| row.count).sum()
+}
+
+/// #32748: a revolute sweep over non-axis-aligned positions must box moving bodies from their
+/// template's cached exact bounds rather than converting every body to an SMLib B-rep at every
+/// position.
+#[test]
+fn a_hinge_sweep_avoids_repeated_exact_brep_conversions_across_positions() {
+    let _serial = crate::schema::diagnostics::PROFILE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut s = multi_body_hinge(6, false);
+    let b = occurrence(&s, "B");
+    release_all_forms(&s);
+
+    let _guard = ProfileGuard::start();
+
+    // Cold sweep across 10 non-axis-aligned positions (5°..50°): at most 1 template conversion per
+    // body (never 6 * 10 = 60).
+    let mark1 = solidcraft_profile::mark();
+    let r1 = run(&mut s, SWEEP, json!({"occurrence": b, "joint": "Hinge", "from": 5, "to": 50, "step": 5, "against": ["BC"]}));
+    let rep1 = mark1.report();
+    assert_eq!((r1["steps"].as_u64(), r1["pairs_tested"].as_u64(), r1["pairs_culled"].as_u64()), (Some(10), Some(0), Some(6)), "{r1}");
+    let breps1 = span_count(&rep1, "BrepFromFlat");
+    let exacts1 = span_count(&rep1, "exact_bounds");
+    assert!(breps1 <= 7, "expected at most 7 template BrepFromFlat conversions across 6 bodies x 10 poses, got {breps1}");
+    assert!(exacts1 <= 1, "expected at most 1 exact_bounds call (non-lazy fixed body), got {exacts1}");
+
+    // Second sweep at 10 brand-new non-axis-aligned angles (7.5°..52.5°): template bounds are
+    // already cached, so zero additional exact conversions or exact_bounds calls occur.
+    let mark2 = solidcraft_profile::mark();
+    let r2 = run(&mut s, SWEEP, json!({"occurrence": b, "joint": "Hinge", "from": 7.5, "to": 52.5, "step": 5, "against": ["BC"]}));
+    let rep2 = mark2.report();
+    assert_eq!((r2["steps"].as_u64(), r2["pairs_tested"].as_u64(), r2["pairs_culled"].as_u64()), (Some(10), Some(0), Some(6)), "{r2}");
+    let breps2 = span_count(&rep2, "BrepFromFlat");
+    let exacts2 = span_count(&rep2, "exact_bounds");
+    assert_eq!(breps2, 0, "expected 0 BrepFromFlat conversions on warm templates across 10 new angles, got {breps2}");
+    assert_eq!(exacts2, 0, "expected 0 exact_bounds calls on warm templates across 10 new angles, got {exacts2}");
+}
+
+/// #32748: multi-body hinge sweeps with overlaps, near-clearance gaps, culled bodies and contact
+/// refinement produce the exact same numerical results as the reference implementation.
+#[test]
+fn multi_body_hinge_sweep_matches_reference_numerically() {
+    let mut s = multi_body_hinge(6, false);
+    let b = occurrence(&s, "B");
+    for p in [
+        json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 180, "step": 15, "contact_tolerance": 0.5}),
+        json!({"occurrence": b, "joint": "Hinge", "from": 10, "to": 170, "step": 20, "clearance": 6.0}),
+    ] {
+        let (o, _, _) = parity(&mut s, &p, true);
+        assert!(pairs_tested(&o) >= 1, "{p}: {o:?}");
+    }
+}
+
+/// #32748: an elongated bar that only touches a fixed obstacle at non-axis-aligned angles is never
+/// falsely culled by conservative bounds and matches the reference contact to the bit.
+#[test]
+fn rotated_bar_grazing_obstacle_is_never_falsely_culled() {
+    let mut s = Session::default();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 10, "corner": [12, 22, 0], "body_name": "BA"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "B"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 4, "height": 10, "corner": [20, 3, 0], "body_name": "Bar"}));
+    let a = occurrence(&s, "A");
+    let b = occurrence(&s, "B");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    let at = |o: u64| json!({"occurrence": o, "point": [15, 5, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "name": "Hinge"}));
+
+    for p in [
+        json!({"occurrence": b, "joint": "Hinge", "from": 15, "to": 165, "step": 15, "contact_tolerance": 0.5}),
+        json!({"occurrence": b, "joint": "Hinge", "from": 10, "to": 85, "step": 15}),
+    ] {
+        let (o, _, _) = parity(&mut s, &p, true);
+        let reply = o.as_ref().expect("sweep succeeds");
+        assert_eq!(reply["pairs_tested"], 1, "{reply}");
+        assert_eq!(reply["pairs"][0]["min_clearance"].as_f64(), Some(0.0), "{reply}");
+        assert!(reply["pairs"][0]["first_contact"].as_f64().is_some(), "{reply}");
+    }
+}
+
+/// #32748 A/B benchmark: 60 moving cylinders across 13 positions 0.25° apart against a fixed body.
+/// Run with `cargo test -p solidcraft-engine --release --lib hinge_sweep_exact_bounds_bench -- --ignored --nocapture`.
+#[test]
+#[ignore = "bench: A/B timing and BrepFromFlat counts for #32748"]
+fn hinge_sweep_exact_bounds_bench() {
+    let _serial = crate::schema::diagnostics::PROFILE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = ProfileGuard::start();
+
+    let mut s_before = multi_body_hinge(60, true);
+    let b_before = occurrence(&s_before, "B");
+    release_all_forms(&s_before);
+    let p_before = json!({"occurrence": b_before, "joint": "Hinge", "from": 0, "to": 3, "step": 0.25, "against": ["BC"]});
+    let mark_before = solidcraft_profile::mark();
+    let t0 = std::time::Instant::now();
+    let out_before = outcome(old_sweep_clearance(&mut s_before, &p_before));
+    let ms_before = t0.elapsed().as_secs_f64() * 1000.0;
+    let rep_before = mark_before.report();
+
+    let mut s_after = multi_body_hinge(60, true);
+    let b_after = occurrence(&s_after, "B");
+    release_all_forms(&s_after);
+    let p_after = json!({"occurrence": b_after, "joint": "Hinge", "from": 0, "to": 3, "step": 0.25, "against": ["BC"]});
+    let mark_after = solidcraft_profile::mark();
+    let t1 = std::time::Instant::now();
+    let out_after = outcome(super::sweep_clearance(&mut s_after, &p_after));
+    let ms_after = t1.elapsed().as_secs_f64() * 1000.0;
+    let rep_after = mark_after.report();
+
+    // Warm-template second sweep (brand-new angles 0.125°..3.125°).
+    let p_warm = json!({"occurrence": b_after, "joint": "Hinge", "from": 0.125, "to": 3.125, "step": 0.25, "against": ["BC"]});
+    let mark_warm = solidcraft_profile::mark();
+    let t2 = std::time::Instant::now();
+    let out_warm = outcome(super::sweep_clearance(&mut s_after, &p_warm));
+    let ms_warm = t2.elapsed().as_secs_f64() * 1000.0;
+    let rep_warm = mark_warm.report();
+
+    assert_eq!(written(&out_after), written(&out_before));
+    assert!(out_warm.is_ok(), "{out_warm:?}");
+    let (bb, eb) = (span_count(&rep_before, "BrepFromFlat"), span_count(&rep_before, "exact_bounds"));
+    let (ba, ea) = (span_count(&rep_after, "BrepFromFlat"), span_count(&rep_after, "exact_bounds"));
+    let (bw, ew) = (span_count(&rep_warm, "BrepFromFlat"), span_count(&rep_warm, "exact_bounds"));
+    println!("SWEEP_BENCH_BEFORE bodies=60 steps=13 brep_from_flat={bb} exact_bounds={eb} ms={ms_before:.1}");
+    println!("SWEEP_BENCH_AFTER_COLD bodies=60 steps=13 brep_from_flat={ba} exact_bounds={ea} ms={ms_after:.1}");
+    println!("SWEEP_BENCH_AFTER_WARM bodies=60 steps=13 brep_from_flat={bw} exact_bounds={ew} ms={ms_warm:.1}");
+    assert!(ba < bb, "expected fewer BrepFromFlat conversions after fix: before={bb} after={ba}");
+}
+
 /// `inspect.sweep_clearance` as it was before #28216, unchanged but for the paths of its
 /// sibling modules: the reference the command is checked against.
 fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
