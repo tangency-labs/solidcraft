@@ -3542,6 +3542,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
     remember_views(app, i);
     if let Some(uid) = closing_uid {
         crate::render_workspace::prepare::document_closing(app, uid);
+        crate::plugin_menu::document_closing(&mut app.plugin_menu, uid);
         app.viewport.ink_selected_paths.retain(|(session, _, _), _| *session != uid);
     }
     if n <= 1 {
