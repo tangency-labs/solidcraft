@@ -1,5 +1,0 @@
-{
-  "issue": "tangency-labs/solidcraft#23885",
-  "reason": "the free circular seam is rephased (#23886) without changing the disc's locus: the swept disc's and the groove's walls remain nets about 4e-5 off their exact screw surfaces, which touch exactly here. Face construction now finds no radial sector for the new edge use (NoSectorForNewEdgeuse caused by NoRadialSectorBetween), which ops maps to status 1001. Building the cut, V = 479 pi / 24, remains the filed follow-up #23885 (nets at 2e-6 build it: the -tight-nets case)",
-  "fails": "call 4 (boolean) refused: solidcore failed (status 1001)"
-}
