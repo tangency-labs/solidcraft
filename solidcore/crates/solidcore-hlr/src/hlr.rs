@@ -4270,20 +4270,44 @@ fn needed_tracks(
 fn contact_splits(tracks: &mut [Track], ctx: &Ctx, needed: &[bool]) {
     let tol = 1e-7 + 1e-9 * ctx.scale;
     let mut found: Vec<(usize, f64)> = Vec::new();
+    // the edges each placement draws, so a silhouette looks at its own placement's alone
+    let mut edges_of: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (ei, edge) in tracks.iter().enumerate() {
+        if matches!(edge.source, Source::Edge { .. }) && needed.get(ei) != Some(&false) {
+            edges_of.entry(edge.placement).or_default().push(ei);
+        }
+    }
     for sil in tracks.iter() {
         if !matches!(sil.source, Source::Silhouette { .. }) {
             continue;
         }
         let ends = [sil.c3().at(sil.range[0]), sil.c3().at(sil.range[1])];
-        for (ei, edge) in tracks.iter().enumerate() {
-            if !matches!(edge.source, Source::Edge { .. })
-                || needed.get(ei) == Some(&false)
-                || edge.placement != sil.placement
-                || !edge.own.iter().any(|f| sil.own.contains(f))
-            {
+        let Some(place) = ctx.scene.get(sil.placement) else {
+            continue;
+        };
+        let on_screen = ends.map(|p| ctx.view.screen(place.apply(p)));
+        for &ei in edges_of.get(&sil.placement).into_iter().flatten() {
+            let Some(edge) = tracks.get(ei) else {
+                continue;
+            };
+            if !edge.own.iter().any(|f| sil.own.contains(f)) {
                 continue;
             }
-            for &p in &ends {
+            // the edge's screen box, grown by its chords' sag and the tolerance: an end outside
+            // it is not on the edge, and no search is made for it
+            let sag = edge.sags.iter().fold(0., |m: f64, v| m.max(*v)) + tol;
+            let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+            for (_, [x, y]) in &edge.samples {
+                lo = [lo[0].min(*x), lo[1].min(*y)];
+                hi = [hi[0].max(*x), hi[1].max(*y)];
+            }
+            for (&p, [x, y]) in ends.iter().zip(on_screen) {
+                let inside =
+                    x >= lo[0] - sag && x <= hi[0] + sag && y >= lo[1] - sag && y <= hi[1] + sag;
+                if !inside {
+                    continue;
+                }
                 if let Some(t) = nearest_param(edge.c3(), edge.range, p, tol) {
                     found.push((ei, t));
                 }
