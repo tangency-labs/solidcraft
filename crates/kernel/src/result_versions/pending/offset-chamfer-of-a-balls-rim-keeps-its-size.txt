@@ -1,1 +1,0 @@
-offset: Move Face and Offset Face put a chamfer back through the fillet session, so one of a ball's rim keeps the size asked there too, or is refused where it is wider than the ball's radius (#32168)

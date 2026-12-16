@@ -2479,7 +2479,7 @@ impl Dialog {
         // Quantity and Extent works out the spacing, so the canvas value is the extent (#8523).
         let pattern_extent = pattern_distance(&self.extra, 0) == PatternDistance::CountExtent;
         // A spacing list is no single length to drag or type on the canvas.
-        let pattern_list = pattern_distance(&self.extra, 0) == PatternDistance::CountList;
+        let pattern_list = matches!(pattern_distance(&self.extra, 0), PatternDistance::CountList | PatternDistance::CountTotal);
         Some(match &mut self.kind {
             Kind::Extrude { to_offset, .. } if to_object_on(&self.inputs) => ("To Offset", ValueKind::Length, to_offset),
             Kind::Extrude { distance, .. } => ("Distance", ValueKind::Length, distance),
@@ -2858,7 +2858,16 @@ impl Dialog {
         if let Some(faces) = self.shell_faces(s) {
             return faces.to_vec();
         }
-        let mut items = self.items();
+        // A tool feature's Target Bodies are lit only while that input is the one being picked:
+        // lit the rest of the time, the whole target drew blue over the sketch being extruded
+        // (owner, 0.67). The preview tints only the material the feature adds.
+        let mut items: Vec<Sel> = self
+            .inputs
+            .iter()
+            .enumerate()
+            .filter(|(n, i)| i.label != targets::TARGETS || *n == self.active)
+            .flat_map(|(_, i)| i.items.iter().cloned())
+            .collect();
         if let Some(edges) = self.path_chain_edges(s) {
             items.extend(edges.iter().cloned());
         }
@@ -4617,7 +4626,7 @@ fn face_plane(b: &solidcraft_engine::doc::ModelBody, face: usize) -> Option<(Vec
     if let Some(plane) = b.body.planar_face(face) {
         return Some((plane.origin, plane.normal()));
     }
-    let surface = if b.body.is_mesh() { None } else { b.body.record().faces.get(face).map(|f| &f.surface) };
+    let surface = if b.body.is_mesh() { None } else { b.body.try_record().ok().and_then(|r| r.faces.get(face)).map(|f| &f.surface) };
     match surface {
         // Exact: a plane the kernel turned down is degenerate, and a B-spline face is flat
         // only when the kernel finds it so.
@@ -6221,6 +6230,9 @@ pub(crate) const PATTERN_DISTANCES: [(PatternDistance, &str); 4] = [
     (PatternDistance::SpacingExtent, "ui.pattern_spacing_extent"),
     (PatternDistance::CountList, "ui.pattern_count_list"),
 ];
+
+pub(crate) const SOLID_PATTERN_DISTANCES: [(PatternDistance, &str); 5] =
+    [PATTERN_DISTANCES[0], PATTERN_DISTANCES[1], (PatternDistance::CountTotal, "ui.pattern_count_total"), PATTERN_DISTANCES[2], PATTERN_DISTANCES[3]];
 
 /// A rectangular pattern direction's distance type (`index` 0 or 1), from the dialog's extra
 /// parameters (#8523); count and spacing until one is chosen.
