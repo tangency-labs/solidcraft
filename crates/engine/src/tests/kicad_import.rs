@@ -604,7 +604,7 @@ fn exact_step_components_and_update_links_keep_two_occurrences_and_colours() {
         let component = s.doc.components.iter().find(|c| c.name == "part").unwrap().id;
         assert_eq!(s.doc.occurrences.iter().filter(|o| o.component == component).count(), 2);
         let state = s.model.state();
-        let bodies: Vec<_> = state.bodies.iter().filter(|b| s.doc.body_components.get(&b.name) == Some(&component)).collect();
+        let bodies: Vec<_> = state.bodies.iter().filter(|b| s.doc.body_component(&b.name, b.feature) == component).collect();
         assert_eq!(bodies.len(), 1);
         let body = &bodies[0].body;
         assert!(!body.is_mesh());
@@ -633,7 +633,7 @@ fn exact_step_components_and_update_links_keep_two_occurrences_and_colours() {
     let model_components: Vec<_> = s.doc.components.iter().filter(|c| c.id != component && c.parent == component).map(|c| c.id).collect();
     assert!(!model_components.is_empty());
     let state = s.model.state();
-    let meshes: Vec<_> = state.bodies.iter().filter(|b| s.doc.body_components.get(&b.name).is_some_and(|c| model_components.contains(c))).collect();
+    let meshes: Vec<_> = state.bodies.iter().filter(|b| model_components.contains(&s.doc.body_component(&b.name, b.feature))).collect();
     assert!(!meshes.is_empty());
     assert!(meshes.iter().all(|b| b.body.is_mesh()));
 }
