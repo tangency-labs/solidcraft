@@ -666,6 +666,23 @@ impl Body {
         refused("outline cuts")
     }
 
+    /// Two extreme points of the exact trim curves of the selected faces.
+    pub fn face_boundary_ends(&self, _faces: &[usize], _axis: Vec3) -> Result<Option<[Vec3; 2]>> {
+        refused("face boundary ends")
+    }
+
+    /// Whether a cylinder generator reaches the selected trims.
+    pub fn cylinder_generator_meets_faces(
+        &self,
+        _faces: &[usize],
+        _through: Vec3,
+        _axis: Vec3,
+        _plane_normal: Vec3,
+        _tolerance: f64,
+    ) -> Result<bool> {
+        refused("line on faces")
+    }
+
     /// The same body: the stub keeps no extrude cap certificates.
     ///
     /// # Errors
