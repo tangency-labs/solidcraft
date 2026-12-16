@@ -19337,7 +19337,7 @@ fn probe_33792_neighbour_cost() {
         {
             let (st, thread, targets) = (st.clone(), thread.clone(), target_bodies.clone());
             time("thread_neighbours", 200, Box::new(move || {
-                std::hint::black_box(thread_neighbours(&st, &thread, &targets));
+                std::hint::black_box(crate::eval::thread_neighbours(&st, &thread, &targets));
             }));
         }
         {

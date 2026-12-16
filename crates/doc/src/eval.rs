@@ -7998,7 +7998,7 @@ fn with_overlapping_bodies(
 
 /// The names of the bodies other than a thread's `targets` that stand in the box its face naming
 /// looks at (see [`with_overlapping_bodies`]); `None` when a target is missing or a box can't be told.
-fn thread_neighbours(st: &ModelState, f: &Feature, targets: &[crate::names::BodyName]) -> Option<Vec<String>> {
+pub(crate) fn thread_neighbours(st: &ModelState, f: &Feature, targets: &[crate::names::BodyName]) -> Option<Vec<String>> {
     let read: Vec<usize> = targets.iter().map(|n| st.bodies.iter().position(|b| b.name == n.as_ref())).collect::<Option<_>>()?;
     let all = with_overlapping_bodies(st, read.clone(), |prev| thread_naming_box(f, prev))?;
     Some(all.into_iter().filter(|j| !read.contains(j)).filter_map(|j| st.bodies.get(j).map(|b| b.name.clone())).collect())
