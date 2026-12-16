@@ -67,6 +67,37 @@ fn need<T>(value: Option<T>, reason: &'static str) -> Result<T> {
     value.ok_or_else(|| invalid(reason))
 }
 
+/// A cylindrical wall keeps its circular sections when an end cap extends it.
+/// Recognise rational cylinders too, but certify the entire net before choosing
+/// natural continuation. Keep the original parametrisation for the cap's trims.
+fn cylindrical_end_wall(k: &Kernel, surface: &Surface) -> Result<bool> {
+    match surface.kind() {
+        SurfaceKind::Cone(cone) => Ok(cone.is_cylinder()),
+        SurfaceKind::BSpline(net) => {
+            let Some(analytic) = net.recognised_analytic(k)? else {
+                return Ok(false);
+            };
+            let SurfaceKind::Cone(cone) = analytic.kind() else {
+                return Ok(false);
+            };
+            if !cone.is_cylinder() {
+                return Ok(false);
+            }
+            let frame = cone.rev().position();
+            lies_on(
+                net,
+                &Implicit::Cone {
+                    origin: frame.origin(),
+                    axis: frame.z_axis(),
+                    radius: cone.radius(0.0),
+                    tan_angle: 0.0,
+                },
+            )
+        }
+        _ => Ok(false),
+    }
+}
+
 /// A tangent end's rail can cross a natural boundary beyond the seam's trim.
 /// Continue parallel to that boundary, on which the rib starts.
 fn tangent_end_extension_sides(
@@ -1747,16 +1778,14 @@ impl FilletCorner {
             // there depends on how its curvature differs from the rail's face across the
             // seam, which a linear (G1) extension would not keep (tangency-labs/smlib@856b54e).
             let tangent_end = mixed && (tangent_side[0] || tangent_side[1]);
-            // An analytic end wall is trimmed, not reshaped. Mirroring its circular
-            // boundary span would replace the wall by a different spline surface.
-            // Continue its definition exactly wherever that continuation exists.
+            // A cylindrical end wall is trimmed, not reshaped. This includes an
+            // unlabelled rational cylinder: mirroring its circular boundary span
+            // would move the neighbouring wall off its original cylinder.
             let end_surface = need(
                 target.face(face)?.surface.as_ref(),
                 "end face without surface",
             )?;
-            let extension = if tangent_end
-                || crate::surface::offset_surface::OffsetSurface::continues_as_itself(end_surface)
-            {
+            let extension = if tangent_end || cylindrical_end_wall(k, end_surface)? {
                 crate::surface::extend::Continuity::Natural
             } else {
                 crate::surface::extend::Continuity::Tangent
