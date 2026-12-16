@@ -4010,7 +4010,7 @@ impl FeatureResult {
         if self.skipped || self.error.is_some() {
             return None;
         }
-        self.state.cut_splits.get(&self.id).map(CutSplit::note)
+        self.state.cut_splits.get(&self.id).map(|split| split.note(&self.state))
     }
 
     /// What the command that made or edited a Cell Grid says of its size: a grid of more than
@@ -32482,59 +32482,46 @@ fn cut_split_note(before: &[String], st: &ModelState) -> Option<CutSplit> {
         return None;
     }
     let added: Vec<&ModelBody> = st.bodies.iter().filter(|b| !before.contains(&b.name)).collect();
-    let splits: Vec<(String, Vec<(String, kernel::Body)>)> = before
+    let splits: Vec<(String, Vec<String>)> = before
         .iter()
         .filter_map(|base| {
             let prefix = format!("{base} (");
-            let pieces: Vec<(String, kernel::Body)> = st
-                .body(base)
-                .into_iter()
-                .chain(added.iter().copied().filter(|b| b.name.starts_with(&prefix)))
-                .map(|b| (b.name.clone(), b.body.clone()))
-                .collect();
+            let pieces: Vec<String> =
+                st.body(base).into_iter().chain(added.iter().copied().filter(|b| b.name.starts_with(&prefix))).map(|b| b.name.clone()).collect();
             (pieces.len() > 1).then(|| (base.clone(), pieces))
         })
         .collect();
     (!splits.is_empty()).then(|| CutSplit(Arc::new(splits)))
 }
 
-/// The pieces a cut split each body into (#29302): each body's name with its pieces, the one that
-/// kept the name first, as [`cut_split_note`] found them. Worded only when read
-/// ([`CutSplit::note`]): each piece's volume is an exact integration of its mass properties, a
-/// fifth of the time of a spline cut through two rounds (161 ms of 861), which every evaluation
-/// of the cut paid for a note only `timeline.inspect` and `inspect.timeline` read. The bodies are
-/// the state's own (shared), so a piece measured for the note is measured for the others asking.
-#[derive(Clone, Debug)]
-pub(crate) struct CutSplit(Arc<Vec<(String, Vec<(String, kernel::Body)>)>>);
+/// The pieces a cut split each body into (#29302): each body's name with its pieces' names, the
+/// one that kept the name first, as [`cut_split_note`] found them. Worded only when read
+/// ([`CutSplit::note`]), from the bodies of the cut's own result: each piece's volume is an exact
+/// integration of its mass properties, a fifth of the time of a spline cut through two rounds
+/// (161 ms of 861), which every evaluation of the cut paid for a note only `timeline.inspect` and
+/// `inspect.timeline` read. Names alone, so the note keeps no body alive past the states that
+/// hold it; a piece measured for the note is measured for the others asking (its measure is
+/// kept with the body).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CutSplit(Arc<Vec<(String, Vec<String>)>>);
 
 impl CutSplit {
     /// What the cut says: the piece that kept the body's name and the ones named `<name> (n)`,
     /// with their volumes.
-    fn note(&self) -> String {
-        let volume = |b: &kernel::Body| {
+    fn note(&self, cut: &ModelState) -> String {
+        let volume = |name: &str| {
             #[cfg(test)]
             cost_tests::count(|c| c.measures += 1);
-            b.volume_at(0.0).map_or_else(|| "?".to_string(), |v| format!("{} mm³", v.round()))
+            cut.body(name).and_then(|b| b.body.volume_at(0.0)).map_or_else(|| "?".to_string(), |v| format!("{} mm³", v.round()))
         };
         self.0
             .iter()
             .map(|(base, pieces)| {
-                let each = pieces.iter().map(|(name, body)| format!("`{name}` ({})", volume(body))).collect::<Vec<_>>().join(", ");
+                let each = pieces.iter().map(|name| format!("`{name}` ({})", volume(name))).collect::<Vec<_>>().join(", ");
                 format!("the cut split `{base}` into {} bodies: {each}", pieces.len())
             })
             .collect::<Vec<_>>()
             .join("; ")
-    }
-}
-
-/// The same pieces of the same bodies, by name and shape.
-impl PartialEq for CutSplit {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-            || (self.0.len() == other.0.len()
-                && self.0.iter().zip(other.0.iter()).all(|((a, pa), (b, pb))| {
-                    a == b && pa.len() == pb.len() && pa.iter().zip(pb).all(|((na, ba), (nb, bb))| na == nb && ba.same_shape(bb))
-                }))
     }
 }
 
