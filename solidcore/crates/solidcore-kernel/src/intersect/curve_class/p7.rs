@@ -1880,6 +1880,7 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
         // reversed traversal starts at the other curve's upper end and ends at
         // its lower end. Choosing the opposite representative trims the
         // complementary arc even though both endpoints still agree.
+        // A perpendicular tie follows the non-positive reversal convention below; it does not prove opposite traversal.
         let start_guess = if start_start_close && start_end_close {
             Some(if this_start[1].dot(other_start[1]) <= 0.0 {
                 other_end_guess
