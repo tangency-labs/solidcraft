@@ -3820,6 +3820,32 @@ pub fn face_section(
     plane_normal: [f64; 3],
     tolerance: f64,
 ) -> Result<Vec<(Curve, [f64; 2])>> {
+    // Validate the selected face even when the plane misses the whole body.
+    order::face(order, face)?;
+    let out: Vec<_> = body_sections(body, order, plane_point, plane_normal, tolerance)?
+        .into_iter()
+        .filter(|(index, _, _)| *index == face)
+        .map(|(_, curve, interval)| (curve, interval))
+        .collect();
+    if out.is_empty() {
+        Err(Error::Empty)
+    } else {
+        Ok(out)
+    }
+}
+
+/// Exact plane sections grouped by record face index. Shared boundary curves occur for
+/// each incident face, so selecting either face retains its boundary.
+///
+/// # Errors
+/// The same argument, conversion and section errors as [`face_section`].
+pub fn body_sections(
+    body: &Body,
+    order: &Order,
+    plane_point: [f64; 3],
+    plane_normal: [f64; 3],
+    tolerance: f64,
+) -> Result<Vec<(usize, Curve, [f64; 2])>> {
     if !plane_point
         .iter()
         .chain(&plane_normal)
@@ -3828,8 +3854,10 @@ pub fn face_section(
     {
         return Err(Error::Argument);
     }
-    with_body("face_section", body, |k, b| {
-        let face = parsed!(face_of(b, order, face));
+    with_body("body_sections", body, |k, b| {
+        for index in 0..order.faces.len() {
+            parsed!(face_of(b, order, index));
+        }
         // UV curves are asked for, so the classify is forced: an analytic face's intersector
         // makes none, and without it the trim drops the whole section (solidcore#1769).
         let opts = PlanarSectionOptions {
@@ -3856,9 +3884,9 @@ pub fn face_section(
         }
         let mut out = Vec::new();
         for (c, &f) in curves.iter().zip(&faces) {
-            if f == face {
+            if let Some(index) = order.faces.iter().position(|id| *id == f) {
                 match put_curve(c)? {
-                    Ok(x) => out.push(x),
+                    Ok((curve, interval)) => out.push((index, curve, interval)),
                     Err(e) => return Ok(Err(e)),
                 }
             }

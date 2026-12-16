@@ -329,7 +329,7 @@ pub struct SectionOutputs {
     pub curves_3d: bool,
     /// `pOptUVSectionCurves`.
     pub uv_curves: bool,
-    /// `pOptFacesOfUVCurves`.
+    /// `pOptFacesOfUVCurves`. Retains shared boundary curves separately for each face.
     pub faces: bool,
 }
 
@@ -497,7 +497,9 @@ pub fn create_planar_section_curves(
 
             // for all accumulated 3dSection curves - check for coincidence
             let mut coin_with_section = false;
-            for other in &section_3d {
+            // Face-labelled output retains each face's own boundary. Culling a shared
+            // curve here would erase the later face's ownership before trimming it.
+            for other in section_3d.iter().filter(|_| !opts.outputs.faces) {
                 if is_full_coincidence(other, &other.natural_interval())? {
                     coin_with_section = true;
                     break;

@@ -5355,6 +5355,14 @@ fn exact_face_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Resu
         return Ok(Some(axial));
     }
     let curves = body.body.face_plane_section(face as usize, plane)?;
+    Ok(Some(section_curve_links(body, plane, curves)?))
+}
+
+fn section_curve_links(
+    body: &crate::ModelBody,
+    plane: &Plane,
+    curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>,
+) -> Result<Vec<LinkGeom>> {
     let mut out = Vec::new();
     for (curve, interval) in curves {
         let eval = solidcraft_kernel::record_eval().curve(&curve).map_err(|e| DocError::Invalid(e.to_string()))?;
@@ -5375,7 +5383,7 @@ fn exact_face_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Resu
     }
     // The kernel cuts a closed section where its curve closes and at the surface's seam.
     let joined = solidcraft_kernel::projection::round_conics(out.into_iter().map(outline_piece).collect());
-    Ok(Some(joined.into_iter().map(link_of_piece).collect()))
+    Ok(joined.into_iter().map(link_of_piece).collect())
 }
 
 /// Section of a whole body by `plane` (#29763), face by face from its exact geometry: the faces
@@ -5386,11 +5394,26 @@ fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> s
         return Ok(section(plane, &mesh(), None, shaded_flat(body)));
     }
     let (mut revolved, mut others) = (Vec::new(), Vec::new());
+    let mut remaining = Vec::new();
     for index in 0..body.body.face_count() {
         let face = u32::try_from(index).map_err(|_| DocError::Invalid("face index exceeds format bounds".into()))?;
         match revolved_section(body, plane, face)? {
             Some(pieces) => revolved.extend(pieces),
-            None => others.extend(exact_face_section(body, plane, face)?.unwrap_or_default()),
+            None => match axial_section(body, plane, face)? {
+                Some(pieces) => others.extend(pieces),
+                None => remaining.push(index),
+            },
+        }
+    }
+    if !remaining.is_empty() {
+        let mut by_face = BTreeMap::<_, Vec<_>>::new();
+        for (face, curve, interval) in body.body.plane_sections(plane)? {
+            if remaining.contains(&face) {
+                by_face.entry(face).or_default().push((curve, interval));
+            }
+        }
+        for curves in by_face.into_values() {
+            others.extend(section_curve_links(body, plane, curves)?);
         }
     }
     // The ends two faces' pieces share, found from each face's own edge, as one point.

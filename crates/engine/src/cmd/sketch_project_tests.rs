@@ -3790,9 +3790,39 @@ fn intersect_keeps_its_exact_cuts() {
     let curves = intersect_curves(&tilted, json!({"plane": "XY", "offset": 10})).unwrap();
     assert!(!curves.is_empty(), "{curves:?}");
     assert!(curves.iter().all(|c| matches!(c["type"].as_str(), Some("spline" | "ellipse" | "conic"))), "{curves:?}");
-    for end in curves.iter().flat_map(|c| [&c["start_at"], &c["end_at"]]).filter_map(Value::as_array) {
-        let (x, y) = (end[0].as_f64().unwrap(), end[1].as_f64().unwrap());
-        assert!(((x - 10.0) * (x - 10.0) / 2.0 + y * y - 25.0).abs() < 1e-3, "off the ellipse: {end:?}");
+    // r = 5 and a = pi/4: semi-axes r and r/cos(a) = 5 and 5 sqrt(2).
+    let on_ellipse = |point: &Value| {
+        let point = point.as_array().unwrap();
+        let (x, y) = (point[0].as_f64().unwrap(), point[1].as_f64().unwrap());
+        assert!(((x - 10.0) * (x - 10.0) / 2.0 + y * y - 25.0).abs() < 1e-3, "off the ellipse: {point:?}");
+    };
+    for curve in &curves {
+        match curve["type"].as_str().unwrap() {
+            "ellipse" => {
+                let center = curve["center_at"].as_array().unwrap();
+                assert!((center[0].as_f64().unwrap() - 10.0).abs() < 1e-4);
+                assert!(center[1].as_f64().unwrap().abs() < 1e-4);
+                assert!((curve["minor_radius"].as_f64().unwrap() - 5.0).abs() < 1e-4);
+                let major = curve["major_at"].as_array().unwrap();
+                let dx = major[0].as_f64().unwrap() - 10.0;
+                let dy = major[1].as_f64().unwrap();
+                assert!((dx.hypot(dy) - 5.0 * 2f64.sqrt()).abs() < 1e-4);
+                on_ellipse(&curve["major_at"]);
+            }
+            "spline" => {
+                assert_eq!(curve["control"], false, "expected fit points: {curve:?}");
+                let points = curve["points_at"].as_array().unwrap();
+                assert!(!points.is_empty(), "{curve:?}");
+                for point in points {
+                    on_ellipse(point);
+                }
+            }
+            "conic" => {
+                on_ellipse(&curve["start_at"]);
+                on_ellipse(&curve["end_at"]);
+            }
+            kind => panic!("unexpected section type {kind}"),
+        }
     }
 }
 
