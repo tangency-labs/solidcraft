@@ -1982,7 +1982,7 @@ fn move_sheet_items(app: &mut SolveApp, drag: &mut Drag, to: Vec2, report: bool)
                 moved &= run(app, "drawing.balloon.edit", json!({"balloon": encode(*id), "set": {"tip": [at.x, at.y]}}));
             }
             // Never shown as a preview: they move as the pointer goes ([`drag_to`]).
-            Dragged::Sketch(_) | Dragged::Plane { .. } | Dragged::Annotation { .. } => {}
+            Dragged::Sketch(_) | Dragged::Plane { .. } | Dragged::Annotation { .. } | Dragged::Weld { .. } | Dragged::WeldArrow { .. } => {}
         }
     }
     let step = to - drag.applied;
