@@ -241,6 +241,9 @@ pub enum Numeric<'a> {
     BoundedLength(&'a str, &'a mut f64, &'a str, u8, RangeInclusive<f64>, f64),
     Continuous(&'a str, &'a mut f64, RangeInclusive<f64>),
     Number(&'a str, &'a mut f64, RangeInclusive<f64>, f64, &'a str),
+    /// [`Self::Number`] with a small button beside it that asks for the usual value again; the
+    /// last two: whether the value is the user's own, and the button clicked.
+    Resettable(&'a str, &'a mut f64, RangeInclusive<f64>, f64, &'a str, bool, &'a mut bool),
     Integer(&'a str, &'a mut i64, RangeInclusive<i64>, &'a str),
     Unsigned(&'a str, &'a mut u32, RangeInclusive<u32>, f64, &'a str),
 }
@@ -446,6 +449,14 @@ pub enum Accessory<'a> {
         items: Vec<Swatch>,
         chosen: &'a mut Option<String>,
         dragged: &'a mut Option<String>,
+    },
+    /// Samples in the middle of the panel, the last one a picker of a colour of the user's own.
+    ColourGrid {
+        items: Vec<Swatch>,
+        chosen: &'a mut Option<String>,
+        own: &'a mut [u8; 3],
+        own_selected: bool,
+        own_tip: &'a str,
     },
     ColorWheel {
         label: &'a str,

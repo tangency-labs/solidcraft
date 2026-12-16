@@ -2,6 +2,7 @@
   "en": {
     "prefs.process_textures": "Show process texture on weld beads",
     "prefs.process_textures_help": "Ripples and colours of each weld's process, drawn on its bead. The shape stays the same.",
+    "prefs.weld_bead_colour": "Standard weld bead colour",
     "ui.weld.process.114": "114 · Self-shielded flux-cored",
     "ui.weld.process.24": "24 · Flash",
     "ui.weld.process.25": "25 · Resistance butt",
@@ -15,6 +16,7 @@
   "ar": {
     "prefs.process_textures": "إظهار نسيج عملية اللحام على الدرزات",
     "prefs.process_textures_help": "تموجات وألوان عملية كل لحام مرسومة على درزته. يبقى الشكل كما هو.",
+    "prefs.weld_bead_colour": "لون درزة اللحام القياسي",
     "ui.weld.process.114": "114 · سلك محشو بالصهارة ذاتي الحماية",
     "ui.weld.process.24": "24 · وميضي",
     "ui.weld.process.25": "25 · تناكبي بالمقاومة",
@@ -28,6 +30,7 @@
   "de": {
     "prefs.process_textures": "Prozesstextur auf Schweißnähten anzeigen",
     "prefs.process_textures_help": "Schuppung und Farben des jeweiligen Schweißprozesses auf der Naht. Die Form bleibt gleich.",
+    "prefs.weld_bead_colour": "Standardfarbe der Schweißnaht",
     "ui.weld.process.114": "114 · Selbstschützender Fülldraht",
     "ui.weld.process.24": "24 · Abbrennstumpfschweißen",
     "ui.weld.process.25": "25 · Pressstumpfschweißen",
@@ -41,6 +44,7 @@
   "he": {
     "prefs.process_textures": "הצגת מרקם התהליך על תפרי הריתוך",
     "prefs.process_textures_help": "הגלים והצבעים של תהליך הריתוך, מצוירים על התפר. הצורה אינה משתנה.",
+    "prefs.weld_bead_colour": "צבע ברירת מחדל של תפר הריתוך",
     "ui.weld.process.114": "114 · תיל ממולא בעל הגנה עצמית",
     "ui.weld.process.24": "24 · הבזק",
     "ui.weld.process.25": "25 · השקה בהתנגדות",
@@ -54,6 +58,7 @@
   "ja": {
     "prefs.process_textures": "溶接ビードに溶接法の模様を表示",
     "prefs.process_textures_help": "各溶接法の波目と色をビードに描画します。形状は変わりません。",
+    "prefs.weld_bead_colour": "溶接ビードの標準色",
     "ui.weld.process.114": "114 · セルフシールドアーク溶接",
     "ui.weld.process.24": "24 · フラッシュ溶接",
     "ui.weld.process.25": "25 · アプセット溶接",
@@ -67,6 +72,7 @@
   "vi": {
     "prefs.process_textures": "Hiện vân quá trình hàn trên mối hàn",
     "prefs.process_textures_help": "Vảy hàn và màu của từng quá trình hàn, vẽ trên mối hàn. Hình dạng không đổi.",
+    "prefs.weld_bead_colour": "Màu mối hàn mặc định",
     "ui.weld.process.114": "114 · Dây lõi thuốc tự bảo vệ",
     "ui.weld.process.24": "24 · Hàn chớp",
     "ui.weld.process.25": "25 · Hàn điện trở giáp mối",
@@ -80,6 +86,7 @@
   "zh": {
     "prefs.process_textures": "在焊缝上显示工艺纹理",
     "prefs.process_textures_help": "在焊缝上绘制各焊接工艺的鱼鳞纹和颜色，形状不变。",
+    "prefs.weld_bead_colour": "焊缝默认颜色",
     "ui.weld.process.114": "114 · 自保护药芯焊丝电弧焊",
     "ui.weld.process.24": "24 · 闪光焊",
     "ui.weld.process.25": "25 · 电阻对焊",

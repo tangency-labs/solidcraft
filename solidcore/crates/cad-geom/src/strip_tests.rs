@@ -65,10 +65,33 @@ fn bar(long: f64) -> Mesh {
 }
 
 #[test]
-fn a_straight_bar_s_places_run_along_it_and_its_ends_are_no_strips() {
+fn a_straight_bar_s_places_run_along_it_and_on_down_its_ends() {
     let mesh = bar(100.);
     let found = strips(&mesh);
-    assert!(!found.widths.contains_key(&0) && !found.widths.contains_key(&1));
+    // an end goes on from the crown: as wide, its root as far on as it lies below the crown's edge
+    assert_eq!(
+        (found.widths[&0], found.widths[&1]),
+        (found.widths[&4], found.widths[&4])
+    );
+    for f in [0, 1] {
+        let end = places(&mesh, &found, f);
+        let of = |y: f64, z: f64| end.iter().find(|(p, ..)| p.y == y && p.z == z).unwrap();
+        let (root, toes) = (of(0., 0.), [of(6., 0.), of(0., 6.)]);
+        assert!(
+            (root.1 - toes[0].1 - 18f64.sqrt()).abs() < 1e-3 && root.2.abs() < 1e-6,
+            "{end:?}"
+        );
+        assert!((toes[0].1 - toes[1].1).abs() < 1e-3 && (toes[0].2 + toes[1].2).abs() < 1e-6);
+        let crown = places(&mesh, &found, 4);
+        let same = crown
+            .iter()
+            .find(|(p, ..)| p.dist(toes[0].0) < 1e-9)
+            .unwrap();
+        assert!(
+            (same.1 - toes[0].1).abs() < 1e-3 && (same.2 - toes[0].2).abs() < 1e-6,
+            "no step at the edge"
+        );
+    }
     assert!((found.widths[&4] - 72f64.sqrt()).abs() < 1e-9);
     let face = places(&mesh, &found, 4);
     // the way along may be either; across is -1 on one side and 1 on the other
@@ -83,7 +106,7 @@ fn a_straight_bar_s_places_run_along_it_and_its_ends_are_no_strips() {
 }
 
 #[test]
-fn a_square_bar_s_end_caps_are_no_strips() {
+fn a_square_bar_s_end_caps_go_on_from_a_side() {
     let (w, l) = (5., 40.);
     let c = [
         v(0., 0., 0.),
@@ -109,7 +132,7 @@ fn a_square_bar_s_end_caps_are_no_strips() {
     let found = strips(&mesh);
     assert_eq!(
         found.widths.keys().copied().collect::<Vec<_>>(),
-        [2, 3, 4, 5]
+        [0, 1, 2, 3, 4, 5]
     );
 }
 
@@ -233,8 +256,8 @@ fn a_rounded_end_goes_on_from_the_crown_to_its_tip() {
     let found = strips(&mesh);
     assert_eq!(
         found.widths.keys().copied().collect::<Vec<_>>(),
-        [0, 1, 2, 4],
-        "all but the square start"
+        [0, 1, 2, 3, 4],
+        "the square start too"
     );
     let width = 72f64.sqrt();
     assert!(
@@ -264,7 +287,7 @@ fn a_rounded_end_goes_on_from_the_crown_to_its_tip() {
 }
 
 #[test]
-fn a_ramped_end_is_a_strip_and_a_square_one_is_not() {
+fn a_ramped_end_and_a_square_one_are_laid_out() {
     // the bar's end at x = 60 ramped down to (66, 0, 0) in place of a square cap
     let mut mesh = bar(60.);
     let tip = v(66., 0., 0.);
@@ -281,8 +304,8 @@ fn a_ramped_end_is_a_strip_and_a_square_one_is_not() {
     let found = strips(&mesh);
     assert_eq!(
         found.widths.keys().copied().collect::<Vec<_>>(),
-        [1, 2, 3, 4],
-        "all but the square start"
+        [0, 1, 2, 3, 4],
+        "the square start too"
     );
     assert!((found.widths[&1] - 72f64.sqrt()).abs() < 1e-6);
 }
@@ -331,7 +354,8 @@ fn a_hole_in_a_face_leaves_its_long_sides() {
     mesh.edges.push(ring);
     mesh.edge_faces.push(vec![2]);
     let found = strips(&mesh);
-    assert_eq!(found.widths.keys().copied().collect::<Vec<_>>(), [2, 3, 4]);
+    let placed: Vec<_> = found.widths.keys().copied().collect();
+    assert_eq!(placed, [0, 1, 2, 3, 4]);
 }
 
 #[test]
@@ -500,4 +524,94 @@ fn a_mesh_with_no_edges_has_no_strips() {
     mesh.edge_faces.clear();
     let found = strips(&mesh);
     assert!(found.widths.is_empty() && found.corners.iter().all(Option::is_none));
+}
+
+/// A seam's end and the next length of it are bodies of their own: placed along the seam's path,
+/// both count on from one start and share its middle and its width.
+#[test]
+fn pieces_of_a_sweep_count_on_along_its_path() {
+    let flat = |from: f64, to: f64| {
+        let corners = [
+            v(from, -2., 0.),
+            v(to, -2., 0.),
+            v(to, 2., 0.),
+            v(from, 2., 0.),
+        ];
+        quads(&corners, &[&[0, 1, 2, 3]])
+    };
+    let course = Course {
+        path: vec![v(0., 0., 0.), v(10., 0., 0.), v(10., 20., 0.)],
+        up: v(0., 0., 1.),
+        half: 2.,
+    };
+    let at = |mesh: &Mesh, p: Vec3| {
+        let all = places(mesh, &along(mesh, &course), 0);
+        all.into_iter()
+            .find(|(q, ..)| q.dist(p) < 1e-9)
+            .map(|(_, s, x)| (s, x))
+            .unwrap()
+    };
+    let (end, next) = (flat(-2., 0.), flat(0., 5.));
+    // the end lies before the path's start, 8 being the room left there
+    assert_eq!(at(&end, v(-2., 2., 0.)), (6., -1.));
+    assert_eq!(at(&end, v(0., 2., 0.)), at(&next, v(0., 2., 0.)));
+    assert_eq!(at(&next, v(5., -2., 0.)), (13., 1.));
+    assert_eq!(along(&next, &course).widths[&0], 4.);
+    // no path, no places
+    let none = Course {
+        path: vec![v(0., 0., 0.)],
+        ..course.clone()
+    };
+    assert!(along(&next, &none).corners.is_empty());
+}
+
+/// A tack's dome has no long sides: its curved face is laid out along its longest extent.
+#[test]
+fn a_dome_is_laid_out_from_over_its_middle() {
+    // a ridge: a low vault 12 long and 6 wide, its four faces one
+    let mut dome = quads(
+        &[
+            v(0., 0., 0.),
+            v(12., 0., 0.),
+            v(12., 6., 0.),
+            v(0., 6., 0.),
+            v(4., 3., 2.),
+            v(8., 3., 2.),
+        ],
+        &[
+            &[0, 1, 5, 4],
+            &[1, 2, 5],
+            &[2, 3, 4, 5],
+            &[3, 0, 4],
+            &[0, 3, 2, 1],
+        ],
+    );
+    for f in &mut dome.tri_face {
+        *f = u32::from(*f == 4);
+    }
+    dome.edges.clear();
+    dome.edge_faces.clear();
+    let found = strips(&dome);
+    assert_eq!(
+        found.widths.keys().copied().collect::<Vec<_>>(),
+        [0],
+        "the flat bottom has none"
+    );
+    assert!((found.widths[&0] - 6.).abs() < 1e-6, "{:?}", found.widths);
+    assert!(
+        found.length.is_some_and(|l| (l - 12.).abs() < 1e-6),
+        "{:?}",
+        found.length
+    );
+    let at = places(&dome, &found, 0);
+    let (lo, hi) = at.iter().fold((f64::INFINITY, 0_f64), |(lo, hi), p| {
+        (lo.min(p.1), hi.max(p.1))
+    });
+    assert!(lo.abs() < 1e-5 && (hi - 12.).abs() < 1e-5, "{lo} {hi}");
+    for (p, _, across) in at.iter().filter(|(p, ..)| p.z > 1.) {
+        assert!(
+            across.abs() < 1e-5,
+            "the ridge is the middle: {p:?} {across}"
+        );
+    }
 }

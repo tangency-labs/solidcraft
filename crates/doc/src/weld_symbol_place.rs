@@ -16,7 +16,10 @@
 //! - Fillet, butt, edge and tack welds on a joint picked as two faces: the joint found again
 //!   between the two parts ([`joint_of`]), cut to the weld's stretch. None when it is no longer
 //!   found, or a part its picks name is gone.
-//! - Anything else (spot, seam, plug, stud, surfacing, a joint picked another way): the point the
+//! - Seam welds: their path on the sheet they are picked on, its middle piece where it turns
+//!   ([`seam_run`]), leader out of that sheet. A stake weld's path lies over its web's middle, not
+//!   where the sheet was clicked.
+//! - Anything else (spot, plug, stud, surfacing, a joint picked another way): the point the
 //!   weld's point pick saved (a spot's `point`, not the sheet its `area` pick names), else the
 //!   first other pick's, leader from above.
 
@@ -25,6 +28,7 @@ use solidcraft_feature_weld::symbol_place as place;
 use solidcraft_kernel::{Body, Result};
 
 use crate::weld::{WeldPick, WeldSettings};
+use crate::weld_build::seam_run;
 use crate::weld_joints::{DEFAULT_REACH_MM, joint_group, joint_of};
 
 /// The farthest an elbow may sit from its arrow, mm.
@@ -75,19 +79,24 @@ pub const FONT_SIZES: std::ops::RangeInclusive<f64> = 4.0..=72.0;
 /// The thinnest and thickest line a symbol's look takes, screen points.
 pub const LINE_WIDTHS: std::ops::RangeInclusive<f64> = 0.1..=10.0;
 
-/// The lettering of a weld symbol in the 3D view: the view's proportional font or its monospace one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The longest font name a look saves, bytes.
+const FONT_NAME: usize = 200;
+
+/// The lettering of a weld symbol in the 3D view: the view's proportional font, its monospace one,
+/// or an installed font by its family name (the proportional one where that is not installed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Font {
     Proportional,
     Monospace,
+    Named(String),
 }
 
 /// How a weld symbol looks in the 3D view (W79), saved on the weld (`WeldSettings::symbol_look`)
 /// and as the design's default (`Document::weld_symbol_look`). A part left unset takes the
 /// design's default, then the view's own: the theme's text colour and body font, lines a tenth of
 /// the lettering height (ISO 3098-2 lettering B, as ISO 2553:2019 4.1 asks).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Look {
     /// sRGB.
@@ -109,13 +118,19 @@ impl Look {
         *self == Self::default()
     }
 
-    /// Refuses a font size outside [`FONT_SIZES`] and a line width outside [`LINE_WIDTHS`].
+    /// Refuses a font size outside [`FONT_SIZES`], a line width outside [`LINE_WIDTHS`] and a font
+    /// name that is empty, too long or has control characters.
     pub fn validate(&self) -> std::result::Result<(), String> {
         if self.font_size.is_some_and(|h| !FONT_SIZES.contains(&h)) {
             return Err(format!("a symbol's font size is {} to {} points", FONT_SIZES.start(), FONT_SIZES.end()));
         }
         if self.line_width.is_some_and(|d| !LINE_WIDTHS.contains(&d)) {
             return Err(format!("a symbol's line width is {} to {} points", LINE_WIDTHS.start(), LINE_WIDTHS.end()));
+        }
+        if let Some(Font::Named(name)) = &self.font
+            && (name.trim().is_empty() || name.len() > FONT_NAME || name.chars().any(char::is_control))
+        {
+            return Err(format!("a symbol's font is an installed font's name, at most {FONT_NAME} bytes"));
         }
         Ok(())
     }
@@ -188,6 +203,17 @@ impl Tie {
     }
 }
 
+/// The piece of `path` that half its length lies on; None for a path of one point.
+fn middle_piece(path: &[[f64; 3]]) -> Option<[[f64; 3]; 2]> {
+    let pieces = || path.windows(2).filter_map(|w| <[[f64; 3]; 2]>::try_from(w).ok());
+    let long = |[a, b]: [[f64; 3]; 2]| place::length([0, 1, 2].map(|k| b[k] - a[k]));
+    let mut left = pieces().map(long).sum::<f64>() / 2.0;
+    pieces().find(|piece| {
+        left -= long(*piece);
+        left <= 0.0
+    })
+}
+
 /// [`weld_tie`] without the prepared member.
 fn joint_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<Tie>> {
     let saved = || {
@@ -195,6 +221,12 @@ fn joint_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<
         let other = || settings.picks.iter().filter(|(group, _)| group.as_str() != POINT_GROUP).flat_map(|(_, p)| p).find_map(saved_point);
         point.or_else(other).and_then(|p| Tie::new([p, p], UP))
     };
+    if settings.weld_type == "seam"
+        && let Some((path, up)) = seam_run(settings, parts)
+        && let Some(run) = middle_piece(&path)
+    {
+        return Ok(Tie::new(run, up));
+    }
     let Some((group, _)) = joint_group(&settings.weld_type) else {
         return Ok(saved());
     };
@@ -280,12 +312,18 @@ pub fn float_tie(settings: &WeldSettings, state: &crate::ModelState) -> Option<T
 }
 
 /// Where each spot of a spot weld is, in pick order: a tie at each saved point, leader from
-/// above, for a symbol per spot. Empty for another weld type.
+/// above, for a symbol per spot. Empty for another weld type. The spots are the ones built: the
+/// fixed points picked, else the clicks on the first part clicked; a click on another sheet names
+/// that sheet and is no spot.
 pub fn spot_ties(settings: &WeldSettings) -> Vec<Tie> {
     if settings.weld_type != "spot" {
         return Vec::new();
     }
-    settings.picks.get(POINT_GROUP).into_iter().flatten().filter_map(saved_point).filter_map(|p| Tie::new([p, p], UP)).collect()
+    let picks = settings.picks.get(POINT_GROUP).map_or(&[][..], Vec::as_slice);
+    let fixed = picks.iter().any(|p| p.point.is_some());
+    let top = picks.first().and_then(|p| p.body.as_deref());
+    let spots = picks.iter().filter(|p| if fixed { p.point.is_some() } else { p.body.as_deref() == top });
+    spots.filter_map(saved_point).filter_map(|p| Tie::new([p, p], UP)).collect()
 }
 
 /// The point a pick saved: a fixed point, or where an edge or face was picked.

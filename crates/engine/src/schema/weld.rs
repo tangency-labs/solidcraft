@@ -799,6 +799,8 @@ pub struct SymbolLookSchema {
 pub enum SymbolFont {
     Proportional,
     Monospace,
+    /// An installed font by its family name; a computer without it draws the proportional one.
+    Named(String),
 }
 
 /// Non-destructive testing of one weld.

@@ -309,6 +309,11 @@ pub struct WeldPanelState {
     pub symbol_look: solidcraft_engine::doc::weld_symbol_place::Look,
     /// The 3D symbol's own colour as typed, #RRGGBB; empty: the design's.
     pub symbol_colour: String,
+    /// What is typed to find a font for the 3D symbol.
+    pub symbol_font_search: String,
+    /// The colour of beads without one of their own, from the settings; none: weld blue. Not the
+    /// weld's: nothing of it is saved.
+    pub standard_bead: Option<[u8; 3]>,
     /// The beads' own colour as typed, #RRGGBB (W68); empty: weld blue.
     pub bead_colour: String,
     /// The beads without their process's texture (W73).
@@ -401,7 +406,8 @@ impl Default for WeldPanelState {
             span_pitch: "40".into(),
             span_length: "10".into(),
             span_gap: "30".into(),
-            span_by_gap: 0,
+            // as ISO 2553:2019 writes them, n × l (e): the space between two lengths
+            span_by_gap: 1,
             spans: false,
             extent: false,
             extent_start: "0".into(),
@@ -432,6 +438,8 @@ impl Default for WeldPanelState {
             spot_points: Vec::new(),
             symbol_look: Default::default(),
             symbol_colour: String::new(),
+            symbol_font_search: String::new(),
+            standard_bead: None,
             bead_colour: String::new(),
             plain_texture: false,
             passes_shown: false,
@@ -583,6 +591,63 @@ impl WeldPanelState {
         self.spans && self.both_sides && self.weld_type == WeldType::Fillet && self.extent_built()
     }
 
+    /// Where From/To starts on the path, mm; 0 with no From/To, or while its box holds no number.
+    fn extent_from(&self) -> f64 {
+        if self.extent { crate::ui_kit::parse_number(&self.extent_start).filter(|v| *v > 0.0).unwrap_or(0.0) } else { 0.0 }
+    }
+
+    /// How much of its path, `path` mm long, the weld covers: all of it, or its From/To.
+    pub fn covered_length(&self, path: f64) -> f64 {
+        let length = crate::ui_kit::parse_number(&self.extent_length).filter(|v| self.extent && *v > 0.0);
+        length.map_or(path, |l| l.min(path - self.extent_from()).max(path.min(0.1)))
+    }
+
+    /// Cover `length` mm of the path, `path` mm long, from where the weld starts now: the From/To
+    /// moves toward the path's start where it would run past its end, and the whole path is none.
+    pub fn cover_length(&mut self, path: f64, length: f64) {
+        let from = self.extent_from().min((path - length).max(0.0));
+        // (an open From/To stays open at the whole path: its boxes do not come and go)
+        self.extent |= length < path - 1e-9;
+        if self.extent {
+            let text = |v: f64| format!("{}", (v * 1e6).round() / 1e6);
+            (self.extent_start, self.extent_length) = (text(from), text(length));
+        }
+    }
+
+    /// The spacing chosen the other way (pitch or gap): the same lengths, its box filled in to say
+    /// so, as far as the boxes hold numbers.
+    pub fn respaced(&mut self) {
+        let number = crate::ui_kit::parse_number;
+        let text = |v: f64| format!("{}", (v * 1e6).round() / 1e6);
+        let Some(length) = number(&self.span_length) else { return };
+        if self.span_by_gap == 1 {
+            if let Some(gap) = number(&self.span_pitch).map(|pitch| pitch - length).filter(|gap| *gap > 0.0) {
+                self.span_gap = text(gap);
+            }
+        } else if let Some(gap) = number(&self.span_gap) {
+            self.span_pitch = text(length + gap);
+        }
+    }
+
+    /// Why the intermittent lengths typed leave no gap between them, in words; none where they do,
+    /// or a box holds no number.
+    pub fn spans_problem(&self) -> Option<String> {
+        if !(self.spans && self.extent_built()) || self.span_count.trim() == "1" {
+            return None;
+        }
+        let length = crate::ui_kit::parse_number(&self.span_length)?;
+        if self.span_pitch_value()? > length {
+            return None;
+        }
+        Some(if self.span_by_gap == 1 {
+            "The gap between two lengths must be more than 0.".to_owned()
+        } else {
+            format!(
+                "A pitch is from centre to centre: make it more than the weld length ({length} mm), or choose Gap and type the space between them."
+            )
+        })
+    }
+
     /// The intermittent lengths' pitch as saved (an expression): typed, or the length plus the
     /// gap (6b).
     pub fn span_pitch_text(&self) -> String {
@@ -595,6 +660,57 @@ impl WeldPanelState {
         if self.span_by_gap == 1 { Some(number(&self.span_length)? + number(&self.span_gap)?) } else { number(&self.span_pitch) }
     }
 
+    /// How much of the path the intermittent lengths have: all of it, or its From/To.
+    fn spans_room(&self) -> Option<f64> {
+        let number = crate::ui_kit::parse_number;
+        let path = self.path_length?;
+        if !self.extent {
+            return Some(path);
+        }
+        let start = if self.extent_start.trim().is_empty() { 0.0 } else { number(&self.extent_start)? };
+        Some(number(&self.extent_length)?.min(path - start))
+    }
+
+    /// The count typed, two or more, with the length of each and the pitches its row takes: one
+    /// fewer than the count, and half of one more where the other side is staggered.
+    fn spans_counted(&self) -> Option<(u32, f64, f64)> {
+        let count: u32 = self.span_count.trim().parse().ok().filter(|n| *n >= 2)?;
+        let length = crate::ui_kit::parse_number(&self.span_length).filter(|l| *l > 0.0)?;
+        let half = if self.staggered && self.staggered_shown() { 0.5 } else { 0.0 };
+        Some((count, length, f64::from(count - 1) + half))
+    }
+
+    /// Make the gap between the intermittent lengths small enough for the count typed, where it is
+    /// too wide for the path: as many are built as are asked for.
+    pub fn fit_spans(&mut self) {
+        let (Some((_, length, pitches)), Some(room), Some(pitch)) = (self.spans_counted(), self.spans_room(), self.span_pitch_value()) else {
+            return;
+        };
+        // (down to a micrometre, so the last one never runs past the end)
+        let widest = ((room - length) / pitches * 1e3).floor() / 1e3;
+        if pitch <= widest || widest <= length {
+            return;
+        }
+        let text = |v: f64| format!("{}", (v * 1e6).round() / 1e6);
+        (self.span_pitch, self.span_gap) = (text(widest), text(widest - length));
+    }
+
+    /// That fewer intermittent lengths are built than the count typed, in words, and what would
+    /// build them all; none where they all fit.
+    pub fn spans_short(&self) -> Option<String> {
+        let ((count, length, pitches), room, pitch) = (self.spans_counted()?, self.spans_room()?, self.span_pitch_value()?);
+        if !self.spans || pitch <= length || pitches * pitch + length <= room + 1e-6 {
+            return None;
+        }
+        let widest = (room - length) / pitches - length;
+        Some(if widest > 0.0 {
+            let (what, most) = if self.span_by_gap == 1 { ("gap", widest) } else { ("pitch", widest + length) };
+            format!("{count} do not fit in {room:.1} mm: the {what} can be at most {most:.1} mm.")
+        } else {
+            format!("{count} lengths of {length} mm do not fit in {room:.1} mm.")
+        })
+    }
+
     /// How many intermittent lengths: the count typed, else as many whole ones as fit along the
     /// path (within From/To), as long as the preview has told the path's length (6b).
     pub fn span_count_value(&self) -> Option<u32> {
@@ -602,13 +718,7 @@ impl WeldPanelState {
             return self.span_count.trim().parse().ok();
         }
         let number = crate::ui_kit::parse_number;
-        let (length, pitch, path) = (number(&self.span_length)?, self.span_pitch_value()?, self.path_length?);
-        let room = if self.extent {
-            let start = if self.extent_start.trim().is_empty() { 0.0 } else { number(&self.extent_start)? };
-            number(&self.extent_length)?.min(path - start)
-        } else {
-            path
-        };
+        let (length, pitch, room) = (number(&self.span_length)?, self.span_pitch_value()?, self.spans_room()?);
         if !(length > 0.0 && pitch > 0.0 && room.is_finite()) {
             return None;
         }
@@ -815,8 +925,6 @@ pub enum WeldPanelEvent {
     SizeUpTo,
     /// A weld of the "Welds made" list (its id) opened in the panel to be edited.
     EditMade(u64),
-    /// The panel's symbol look made the design's default (W79).
-    SymbolLookDefault,
     /// The weld's 3D symbol back to its default place, as dragging left it (W17).
     SymbolPlaceReset,
 }

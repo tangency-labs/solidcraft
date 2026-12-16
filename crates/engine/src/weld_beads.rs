@@ -11,12 +11,20 @@ use solidcraft_kernel::api::record::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 
-pub use cad_geom::strip::{Strips, strips};
+pub use cad_geom::strip::{Course, Strips, along, dome, strips};
 
 /// The colour the beads of `settings` are shown in ([`solidcraft_doc::weld_process::bead_colour`]):
-/// the weld's own (W68), else weld blue.
-fn shown_colour(settings: &WeldSettings) -> Option<[f32; 3]> {
-    Some(solidcraft_doc::weld_process::bead_colour(settings).map(|c| f32::from(c) / 255.0))
+/// the weld's own (W68), else the `standard` one, weld blue where none is set.
+fn shown_colour(settings: &WeldSettings, standard: Option<[u8; 3]>) -> Option<[f32; 3]> {
+    Some(solidcraft_doc::weld_process::bead_colour(settings, standard).map(|c| f32::from(c) / 255.0))
+}
+
+/// Give `beads` the colour a weld of `settings` is shown in.
+fn paint(beads: &mut Result<Vec<ModelBody>, String>, settings: &WeldSettings, standard: Option<[u8; 3]>) {
+    let colour = shown_colour(settings, standard);
+    for bead in beads.iter_mut().flatten() {
+        bead.body = bead.body.clone().with_color(colour);
+    }
 }
 
 /// `settings` without what only changes how the beads look (their colour, their texture on or
@@ -32,6 +40,8 @@ pub struct WeldBeads {
     hidden: BTreeSet<u64>,
     /// The Welds folder's eye is closed: no bead is drawn.
     folder_hidden: bool,
+    /// The colour of beads without one of their own ([`Session::set_standard_bead_colour`]).
+    standard: Option<[u8; 3]>,
     /// Per weld: what its beads were built from, and the beads or why there are none.
     built: BTreeMap<u64, Built>,
     /// The last world shown with beads: the world, the welds drawn, and the result (the same Arc
@@ -50,6 +60,8 @@ struct Built {
     settings: WeldSettings,
     name: String,
     beads: Result<Vec<ModelBody>, String>,
+    /// The path its beads' texture runs along ([`course`]).
+    course: Option<Arc<Course>>,
     /// The boxes of the weld's parts, its fixed points and its beads on `model` ([`region`]),
     /// measured as the beads are kept, off the window thread when they were built there; `None`:
     /// any change builds the weld again.
@@ -99,7 +111,7 @@ fn clear(body: &Body, region: &[Aabb3]) -> bool {
 /// moved by one rigid motion ([`solidcraft_doc::weld_beads::carried_motion`]) and every other part
 /// that changed stands clear of the weld both where it stood and where it goes, its beads moved
 /// by that motion, with no build. `None`: build it.
-fn carry(built: &Built, now: &Arc<ModelState>) -> Option<Built> {
+fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Option<Built> {
     let m = solidcraft_doc::weld_beads::carried_motion(&built.settings, &built.model, now)?;
     let (Some(was), Ok(beads)) = (&built.region, &built.beads) else { return None };
     let region: Vec<Aabb3> = was.iter().map(|r| moved_box(r, &m)).collect();
@@ -109,10 +121,28 @@ fn carry(built: &Built, now: &Arc<ModelState>) -> Option<Built> {
         return None;
     }
     let moved = |b: &ModelBody| {
-        solidcraft_kernel::place_matrix(&b.body, m).ok().map(|body| ModelBody::new(b.name.clone(), body.with_color(shown_colour(&built.settings)), 0))
+        solidcraft_kernel::place_matrix(&b.body, m)
+            .ok()
+            .map(|body| ModelBody::new(b.name.clone(), body.with_color(shown_colour(&built.settings, standard)), 0))
     };
     let beads = beads.iter().map(moved).collect::<Option<Vec<_>>>()?;
-    Some(Built { model: now.clone(), settings: built.settings.clone(), name: built.name.clone(), beads: Ok(beads), region: Some(region) })
+    let course = built.course.as_ref().map(|c| {
+        let up = apply_point(&m, c.up) - apply_point(&m, Vec3::ZERO);
+        Arc::new(Course { path: c.path.iter().map(|p| apply_point(&m, *p)).collect(), up, half: c.half })
+    });
+    Some(Built { model: now.clone(), settings: built.settings.clone(), name: built.name.clone(), beads: Ok(beads), course, region: Some(region) })
+}
+
+/// The path a weld's texture runs along, for a weld whose bead is several bodies and lengths of one
+/// run: a seam's. None for the others, whose beads tell it themselves ([`strips`]).
+fn course(settings: &WeldSettings, model: &ModelState) -> Option<Arc<Course>> {
+    if settings.weld_type != "seam" {
+        return None;
+    }
+    let parts: Vec<(&str, &Body)> = model.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    let (path, up) = solidcraft_doc::weld_build::seam_run(settings, &parts)?;
+    let half = settings.size.get("w")? / 2.0;
+    Some(Arc::new(Course { path: path.into_iter().map(Vec3::from).collect(), up: up.into(), half }))
 }
 
 /// The box round box `b` moved by `m`.
@@ -257,6 +287,8 @@ pub fn build_weld_preview_noted(settings: &WeldSettings, world: &ModelState) -> 
 #[derive(Default)]
 pub struct WeldPreview {
     pub beads: Vec<Body>,
+    /// The path their texture runs along, for a weld of several bodies ([`Session::weld_course`]).
+    pub course: Option<Arc<Course>>,
     /// The builder's notices, as text.
     pub notes: Vec<String>,
     /// The length of the weld's path where its builder tells it (6a, the panel's Length section).
@@ -279,6 +311,7 @@ pub fn build_weld_preview_saving(settings: &mut WeldSettings, world: &ModelState
     use solidcraft_doc::weld_build::WeldNotice;
     built_saving_start(settings, world)
         .map(|built| WeldPreview {
+            course: course(settings, world),
             notes: built.notices.iter().filter_map(WeldNotice::text).collect(),
             path_length: built.notices.iter().find_map(|n| match n {
                 WeldNotice::PathLength { length } => Some(*length),
@@ -341,7 +374,8 @@ pub fn weld_runs_closed(settings: &WeldSettings, world: &ModelState) -> bool {
 
 /// `beads` as the view's bodies of the weld named `name`, in its colour: "W1 fillet 1".
 fn named(name: &str, settings: &WeldSettings, beads: Vec<Body>) -> Vec<ModelBody> {
-    let (kind, colour) = (&settings.weld_type, shown_colour(settings));
+    // (the standard colour is given as they are kept, [`paint`])
+    let (kind, colour) = (&settings.weld_type, shown_colour(settings, None));
     beads.into_iter().enumerate().map(|(k, bead)| ModelBody::new(format!("{name} {kind} {}", k + 1), bead.with_color(colour), 0)).collect()
 }
 
@@ -365,8 +399,12 @@ fn keep_rebuilt(held: &mut WeldBeads, weld: Stale, beads: Result<Vec<ModelBody>,
     {
         beads = kept.beads;
     }
+    if held.standard.is_some() {
+        paint(&mut beads, &weld.settings, held.standard);
+    }
     let region = region(&weld.settings, model, &beads);
-    held.built.insert(weld.id, Built { model: model.clone(), settings: weld.settings, name: weld.name, beads, region });
+    let course = course(&weld.settings, model);
+    held.built.insert(weld.id, Built { model: model.clone(), settings: weld.settings, name: weld.name, beads, course, region });
 }
 
 /// Says the build off the window thread is over when its thread ends, however it ends.
@@ -413,11 +451,15 @@ impl Session {
     pub(crate) fn keep_weld_beads(&self, id: u64, world: &Arc<ModelState>, beads: Vec<Body>) {
         let Some(weld) = self.doc.welds.iter().find(|w| w.id == id) else { return };
         let name = weld.name();
-        let beads = Ok(named(&name, &weld.settings, beads));
+        let mut beads = Ok(named(&name, &weld.settings, beads));
         let model = world.clone();
         let region = region(&weld.settings, &model, &beads);
+        let course = course(&weld.settings, &model);
         if let Ok(mut held) = self.weld_beads.lock() {
-            held.built.insert(id, Built { model, settings: weld.settings.clone(), name, beads, region });
+            if held.standard.is_some() {
+                paint(&mut beads, &weld.settings, held.standard);
+            }
+            held.built.insert(id, Built { model, settings: weld.settings.clone(), name, beads, course, region });
             held.shown = None;
         }
     }
@@ -497,6 +539,7 @@ impl Session {
         }
         let Ok(mut held) = self.weld_beads.lock() else { return world };
         let held = &mut *held;
+        let standard = held.standard;
         held.built.retain(|id, _| self.doc.welds.iter().any(|w| w.id == *id));
         // beads are current while the world they were built on is unchanged where they are (the
         // view may draw a copy of it, an opened design's picture: no reason to build them again);
@@ -519,14 +562,14 @@ impl Session {
                 {
                     b.settings = weld.settings.clone();
                     for bead in b.beads.iter_mut().flatten() {
-                        bead.body = bead.body.clone().with_color(shown_colour(&weld.settings));
+                        bead.body = bead.body.clone().with_color(shown_colour(&weld.settings, standard));
                     }
                     rebuilt = true;
                 }
                 let kept = held.built.get(&weld.id).filter(|b| b.settings == weld.settings && b.name == name);
                 let current = kept.is_some_and(|b| untouched(b, &model));
                 // a weldment moved as one carries its beads, built again only when a part changed
-                if !current && let Some(carried) = kept.and_then(|b| carry(b, &model)) {
+                if !current && let Some(carried) = kept.and_then(|b| carry(b, &model, standard)) {
                     held.built.insert(weld.id, carried);
                     rebuilt = true;
                     return None;
@@ -642,19 +685,28 @@ impl Session {
         held.built.iter().find(|(_, b)| b.beads.as_ref().is_ok_and(|v| v.iter().any(|bead| bead.name == name))).map(|(id, _)| *id)
     }
 
-    /// The process look of each bead the view draws (W73), by its body's name, with whether its
-    /// weld has a colour of its own; none for a weld whose texture is off or whose process has no
+    /// The process look of each bead the view draws (W73), by its body's name, with the colour of
+    /// its own its weld has; none for a weld whose texture is off or whose process has no
     /// look.
-    pub fn weld_bead_looks(&self) -> std::collections::HashMap<String, (solidcraft_doc::weld_process::Look, bool)> {
+    pub fn weld_bead_looks(&self) -> std::collections::HashMap<String, (solidcraft_doc::weld_process::Look, Option<[u8; 3]>)> {
         if self.doc.welds.is_empty() {
             return Default::default();
         }
         let Ok(held) = self.weld_beads.lock() else { return Default::default() };
         held.built
             .values()
-            .filter_map(|b| Some((solidcraft_doc::weld_process::look_of(&b.settings)?, b.settings.bead_colour.is_some(), b.beads.as_ref().ok()?)))
+            .filter_map(|b| {
+                Some((solidcraft_doc::weld_process::look_of(&b.settings)?, b.settings.bead_colour.or(held.standard), b.beads.as_ref().ok()?))
+            })
             .flat_map(|(look, own, beads)| beads.iter().map(move |bead| (bead.name.clone(), (look, own))))
             .collect()
+    }
+
+    /// The path the texture of the bead drawn as body `name` runs along, where its weld is several
+    /// bodies and lengths of one run (a seam); none for any other bead.
+    pub fn weld_course(&self, name: &str) -> Option<Arc<Course>> {
+        let held = self.weld_beads.lock().ok()?;
+        held.built.values().find(|b| b.beads.as_ref().is_ok_and(|v| v.iter().any(|bead| bead.name == name)))?.course.clone()
     }
 
     /// The names of the beads the view draws for welds `ids` (W87: a lit weld's beads).
@@ -665,6 +717,21 @@ impl Session {
             .filter_map(|b| b.beads.as_ref().ok())
             .flat_map(|beads| beads.iter().map(|bead| bead.name.clone()))
             .collect()
+    }
+
+    /// The colour of the beads of welds without one of their own (the app's Settings): `None` for
+    /// weld blue. The beads already built are recoloured, not built again.
+    pub fn set_standard_bead_colour(&self, colour: Option<[u8; 3]>) {
+        let Ok(mut held) = self.weld_beads.lock() else { return };
+        let held = &mut *held;
+        if held.standard == colour {
+            return;
+        }
+        held.standard = colour;
+        for built in held.built.values_mut() {
+            paint(&mut built.beads, &built.settings, colour);
+        }
+        held.shown = None;
     }
 
     /// Whether weld `id`'s beads are hidden (its own eye).

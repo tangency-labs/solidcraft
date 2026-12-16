@@ -3624,6 +3624,12 @@ pub(crate) fn pick_weld_row(app: &mut SolveApp, id: u64, how: Option<&How>, key:
     }
 }
 
+/// No weld is selected any more: the beads and rows that were lit are not.
+pub(crate) fn let_go_of_welds(app: &mut SolveApp) {
+    app.tree.selected_weld = None;
+    app.tree.picked_welds.clear();
+}
+
 /// Pick `picked` (the welds the clicks chose), `last` the selected one when among them.
 fn set_picked_welds(app: &mut SolveApp, picked: Vec<u64>, last: u64) {
     let Some(&end) = picked.last() else {

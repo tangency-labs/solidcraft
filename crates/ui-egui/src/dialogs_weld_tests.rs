@@ -289,9 +289,9 @@ fn weld_new_bead_preserves_settings_and_cancel_does_not_run() {
 }
 
 /// W79: the panel's symbol look is saved with the weld (a colour that is not #RRGGBB refused),
-/// opens again with it, and "Make this the design's default" sets the design's look, one undo step.
+/// and opens again with it.
 #[test]
-fn weld_panel_saves_the_symbol_look_and_makes_it_the_designs_default() {
+fn weld_panel_saves_the_symbol_look() {
     use solidcraft_engine::doc::weld_symbol_place::{Font, Look};
     let mut app = app();
     let mut d = Dialog::for_command(&app, "weld.create").unwrap();
@@ -304,15 +304,11 @@ fn weld_panel_saves_the_symbol_look_and_makes_it_the_designs_default() {
     state.panel.symbol_colour = "#12ab34".into();
     assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
     let saved = Look { colour: Some([0x12, 0xab, 0x34]), font: Some(Font::Monospace), font_size: Some(20.0), line_width: None };
-    assert_eq!(app.session.doc.welds[0].settings.symbol_look, Some(saved));
+    assert_eq!(app.session.doc.welds[0].settings.symbol_look, Some(saved.clone()));
     let id = app.session.doc.welds[0].id;
     assert!(event(&mut app, &mut d, WeldPanelEvent::EditMade(id)));
     let Kind::Weld(state) = &d.kind else { panic!() };
-    assert_eq!((state.panel.symbol_colour.as_str(), state.panel.symbol_look), ("#12AB34", Look { colour: None, ..saved }));
-    assert!(event(&mut app, &mut d, WeldPanelEvent::SymbolLookDefault));
-    assert_eq!(app.session.doc.weld_symbol_look, Some(saved));
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(app.session.doc.weld_symbol_look, None, "one undo step");
+    assert_eq!((state.panel.symbol_colour.as_str(), state.panel.symbol_look.clone()), ("#12AB34", Look { colour: None, ..saved }));
 }
 
 /// W68, W73: the panel's bead colour and texture switch are saved with the weld (a colour that is
@@ -531,7 +527,7 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
     dialog.panel.size.z2.clear();
     dialog.panel.span_count = "3".into();
     dialog.panel.span_length = "10".into();
-    dialog.panel.span_pitch = "40".into();
+    (dialog.panel.span_by_gap, dialog.panel.span_pitch) = (0, "40".into());
     dialog.panel.density = "7850".into();
     dialog.panel.overlap = "2".into();
     let p = params(&dialog).unwrap();

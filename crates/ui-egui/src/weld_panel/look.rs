@@ -1,6 +1,6 @@
 //! Process textures and the six spot appearance specimens.
 use super::*;
-use crate::tool_form::{Accessory, Content, Control, Field, Report, Swatch};
+use crate::tool_form::{Accessory, Content, Control, Field, Numeric, Report, Swatch};
 use crate::weld_panel::symbol::{bead_colour, hex, look as symbol_look};
 
 /// The colours a click picks, after the usual one.
@@ -42,20 +42,10 @@ fn take_colour(text: &mut String, id: &str, chosen: Option<&str>, before: [u8; 3
     }
 }
 
-// Name, stable ISO 4063 number, process family. Checked-only proposals are excluded.
+// Name, stable ISO 4063 number, process family, by number: the order the picker lists them in.
+// Checked-only proposals are excluded.
 const PROCESSES: &[(&str, &str, &str)] = &[
-    ("ui.weld.process.stick", "111", "ui.weld.process.group.arc"),
-    ("ui.weld.process.114", "114", "ui.weld.process.group.arc"),
-    ("ui.weld.process.saw", "121", "ui.weld.process.group.arc"),
-    ("ui.weld.process.131", "131", "ui.weld.process.group.arc"),
-    ("ui.weld.process.135", "135", "ui.weld.process.group.arc"),
-    ("ui.weld.process.136", "136", "ui.weld.process.group.arc"),
-    ("ui.weld.process.138", "138", "ui.weld.process.group.arc"),
-    ("ui.weld.process.tig", "141", "ui.weld.process.group.arc"),
     ("ui.weld.process.15", "15", "ui.weld.process.group.arc"),
-    ("ui.weld.process.185", "185", "ui.weld.process.group.arc"),
-    ("ui.weld.process.51", "51", "ui.weld.process.group.beam"),
-    ("ui.weld.process.laser", "52", "ui.weld.process.group.beam"),
     ("ui.weld.process.21", "21", "ui.weld.process.group.resistance"),
     ("ui.weld.process.22", "22", "ui.weld.process.group.resistance"),
     ("ui.weld.process.23", "23", "ui.weld.process.group.resistance"),
@@ -64,14 +54,25 @@ const PROCESSES: &[(&str, &str, &str)] = &[
     ("ui.weld.process.41", "41", "ui.weld.process.group.solid"),
     ("ui.weld.process.42", "42", "ui.weld.process.group.solid"),
     ("ui.weld.process.fsw", "43", "ui.weld.process.group.solid"),
-    ("ui.weld.process.441", "441", "ui.weld.process.group.solid"),
     ("ui.weld.process.45", "45", "ui.weld.process.group.solid"),
     ("ui.weld.process.47", "47", "ui.weld.process.group.solid"),
     ("ui.weld.process.48", "48", "ui.weld.process.group.solid"),
+    ("ui.weld.process.51", "51", "ui.weld.process.group.beam"),
+    ("ui.weld.process.laser", "52", "ui.weld.process.group.beam"),
     ("ui.weld.process.71", "71", "ui.weld.process.group.other"),
     ("ui.weld.process.72", "72", "ui.weld.process.group.other"),
     ("ui.weld.process.78", "78", "ui.weld.process.group.stud"),
+    ("ui.weld.process.stick", "111", "ui.weld.process.group.arc"),
+    ("ui.weld.process.114", "114", "ui.weld.process.group.arc"),
+    ("ui.weld.process.saw", "121", "ui.weld.process.group.arc"),
+    ("ui.weld.process.131", "131", "ui.weld.process.group.arc"),
+    ("ui.weld.process.135", "135", "ui.weld.process.group.arc"),
+    ("ui.weld.process.136", "136", "ui.weld.process.group.arc"),
+    ("ui.weld.process.138", "138", "ui.weld.process.group.arc"),
+    ("ui.weld.process.tig", "141", "ui.weld.process.group.arc"),
+    ("ui.weld.process.185", "185", "ui.weld.process.group.arc"),
     ("ui.weld.process.311", "311", "ui.weld.process.group.gas"),
+    ("ui.weld.process.441", "441", "ui.weld.process.group.solid"),
 ];
 
 pub(in crate::weld_panel) fn numbers(kind: WeldType) -> &'static [&'static str] {
@@ -84,7 +85,7 @@ pub(in crate::weld_panel) fn numbers(kind: WeldType) -> &'static [&'static str] 
         WeldType::Edge => &["141", "131", "135", "311", "15", "52"],
         WeldType::Plug | WeldType::Tack => &["111", "131", "135", "141"],
         WeldType::Spot => &["21", "23", "52", "51", "41", "135", "141"],
-        WeldType::Seam => &["22", "23", "52", "51", "41", "43", "135", "141"],
+        WeldType::Seam => &["22", "52", "51", "41", "43", "135", "141"],
         WeldType::Stud => &["78"],
         WeldType::Surfacing => &["111", "114", "121", "131", "135", "136", "138", "141", "15", "52", "441"],
     }
@@ -135,9 +136,9 @@ pub(super) fn process(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     });
 }
 
-/// What a spot or seam builds as for its ISO 4063 process (T293's dispatch): 23 projection;
-/// 1x arc, 51 electron beam and 52 laser a fusion weld (a fusion seam over a web: stake);
-/// 2x resistance.
+/// What a spot or seam builds as for its ISO 4063 process (T293's dispatch): 23 projection
+/// (spots only); 1x arc, 51 electron beam and 52 laser a fusion weld (a fusion seam over a web:
+/// stake), as a friction stir seam (43) does; 2x resistance, as 41 ultrasonic does.
 fn builds_as(kind: WeldType, process: &str) -> Option<&'static str> {
     if !matches!(kind, WeldType::Spot | WeldType::Seam) {
         return None;
@@ -145,10 +146,10 @@ fn builds_as(kind: WeldType, process: &str) -> Option<&'static str> {
     let seam = kind == WeldType::Seam;
     let group = process.split(['+', '-']).next().unwrap_or("").trim();
     Some(if group == "23" {
-        "ui.weld.builds_as.projection"
-    } else if group.starts_with('1') || group.starts_with("51") || group.starts_with("52") {
+        if seam { "ui.weld.builds_as.none" } else { "ui.weld.builds_as.projection" }
+    } else if group.starts_with('1') || group.starts_with("51") || group.starts_with("52") || (seam && group.starts_with("43")) {
         if seam { "ui.weld.builds_as.fusion_seam" } else { "ui.weld.builds_as.fusion" }
-    } else if group.is_empty() || group.starts_with('2') {
+    } else if group.is_empty() || group.starts_with('2') || group.starts_with("41") {
         "ui.weld.builds_as.resistance"
     } else {
         "ui.weld.builds_as.none"
@@ -233,18 +234,16 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
 /// now, as the rest of the panel's new rows.
 pub(super) fn bead(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     const ID: &str = "weld:bead_colour";
-    let usual = solidcraft_engine::doc::weld_process::BLUE;
+    let usual = state.standard_bead.unwrap_or(solidcraft_engine::doc::weld_process::BLUE);
+    let name = if state.standard_bead.is_some() { "Standard" } else { "Weld blue" };
     let current = bead_colour(state).ok().flatten();
     let before = current.unwrap_or(usual);
     let mut rgb = before;
-    let caption = current.map_or_else(|| "Weld blue".to_owned(), hex);
-    let (mut texture, mut chosen, mut dragged) = (!state.plain_texture, None, None);
+    let items = swatches(ID, current, (name, usual));
+    let own_selected = !items.iter().any(|swatch| swatch.selected);
+    let (mut texture, mut chosen) = (!state.plain_texture, None);
     let rows = vec![
-        Field::accessory(
-            "bead_swatches",
-            Accessory::Swatches { items: swatches(ID, current, ("Weld blue", usual)), chosen: &mut chosen, dragged: &mut dragged },
-        ),
-        Field::accessory("bead_colour", Accessory::Paint { rgb: &mut rgb, alpha: None, label: "Other colour", caption: &caption }),
+        Field::accessory("bead_swatches", Accessory::ColourGrid { items, chosen: &mut chosen, own: &mut rgb, own_selected, own_tip: "Other colour" }),
         Field::toggle("bead_texture", "Process texture", &mut texture),
     ];
     host.show([Field::section("bead_look", "Bead look", true, rows)]);
@@ -252,70 +251,84 @@ pub(super) fn bead(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     take_colour(&mut state.bead_colour, ID, chosen.as_deref(), before, rgb);
 }
 
-/// The 3D symbol's look sizes the panel offers, screen points (any size in range comes by
-/// `weld.symbol.look`).
-const FONT_SIZES: [f64; 8] = [10.0, 12.0, 14.0, 16.0, 20.0, 24.0, 32.0, 48.0];
-const FONT_SIZE_LABELS: [&str; 9] = ["Default", "10 pt", "12 pt", "14 pt", "16 pt", "20 pt", "24 pt", "32 pt", "48 pt"];
-const LINE_WIDTHS: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 3.0, 4.0];
-const LINE_WIDTH_LABELS: [&str; 7] = ["Default", "0.5 pt", "1 pt", "1.5 pt", "2 pt", "3 pt", "4 pt"];
-const FONT_LABELS: [&str; 3] = ["Default", "Proportional", "Monospace"];
-
-/// The choice standing for `value` among `values`, after "Default": the nearest.
-fn nearest(values: &[f64], value: Option<f64>) -> usize {
-    value.map_or(0, |v| 1 + (0..values.len()).min_by(|&a, &b| (values[a] - v).abs().total_cmp(&(values[b] - v).abs())).unwrap_or(0))
-}
-
-/// The 3D symbol's look (W79): colour, font, font size (which scales the whole symbol) and line
-/// width; "Default" takes the design's default look. English for now, as the rest of the panel's
+/// The 3D symbol's look (W79): colour, font (any installed one), font size (which scales the whole symbol) and line
+/// width, typed; what is not set takes the design's default look. English for now, as the rest of the panel's
 /// new rows.
-pub(super) fn symbol(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldPanelEvent) {
-    use solidcraft_engine::doc::weld_symbol_place::Font;
+pub(super) fn symbol(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    use solidcraft_engine::doc::weld_symbol_place::{FONT_SIZES, Font, LINE_WIDTHS};
+    const PROPORTIONAL: &str = "Proportional";
+    const MONOSPACE: &str = "Monospace";
     const ID: &str = "weld:symbol_colour";
     let ink = solidcraft_theme::Tokens::get().text;
     let usual = [ink.r(), ink.g(), ink.b()];
     let current = symbol_look(state).ok().and_then(|look| look.colour);
     let before = current.unwrap_or(usual);
     let mut rgb = before;
-    let caption = current.map_or_else(|| "Default".to_owned(), hex);
-    let (mut chosen, mut dragged) = (None, None);
+    let items = swatches(ID, current, ("Default", usual));
+    let own_selected = !items.iter().any(|swatch| swatch.selected);
+    let mut chosen = None;
+    let families = host.font_families();
     let look = &mut state.symbol_look;
-    let mut font = match look.font {
-        None => 0,
-        Some(Font::Proportional) => 1,
-        Some(Font::Monospace) => 2,
+    let font = match &look.font {
+        None => "Default",
+        Some(Font::Proportional) => PROPORTIONAL,
+        Some(Font::Monospace) => MONOSPACE,
+        Some(Font::Named(name)) => name.as_str(),
     };
-    let (mut size, mut line) = (nearest(&FONT_SIZES, look.font_size), nearest(&LINE_WIDTHS, look.line_width));
-    let shown = (font, size, line);
-    let (mut reset, mut make_default) = (false, false);
+    // the view's own two first, then every font installed
+    let mut fonts = vec![("", "Default", None), (PROPORTIONAL, PROPORTIONAL, None), (MONOSPACE, MONOSPACE, None)];
+    fonts.extend(families.iter().flat_map(|list| list.iter()).map(|name| (name.as_str(), name.as_str(), None)));
+    let mut chosen_font = None;
+    // what the view draws where the look sets none
+    let body = f64::from(solidcraft_theme::Tokens::get().font_body);
+    let mut size = look.font_size.unwrap_or(body);
+    let mut line = look.line_width.unwrap_or(size / 10.0);
+    let shown = (size, line);
+    let (own_size, own_line) = (look.font_size.is_some(), look.line_width.is_some());
+    let (mut reset_size, mut reset_line) = (false, false);
     let rows = vec![
         Field::accessory(
             "symbol_swatches",
-            Accessory::Swatches { items: swatches(ID, current, ("Default", usual)), chosen: &mut chosen, dragged: &mut dragged },
+            Accessory::ColourGrid { items, chosen: &mut chosen, own: &mut rgb, own_selected, own_tip: "Other colour" },
         ),
-        Field::accessory("symbol_colour", Accessory::Paint { rgb: &mut rgb, alpha: None, label: "Other colour", caption: &caption }),
-        Field::choice("symbol_font", "Font", &mut font, &FONT_LABELS),
-        Field::choice("symbol_font_size", "Font size", &mut size, &FONT_SIZE_LABELS),
-        Field::choice("symbol_line_width", "Line width", &mut line, &LINE_WIDTH_LABELS),
-        Field::action("symbol_look_reset", "Use the design's default", true, &mut reset),
-        Field::action("symbol_look_default", "Make this the design's default", true, &mut make_default),
+        Field::control(
+            "symbol_font",
+            Control::Search {
+                id: "weld_symbol_font",
+                label: "Font",
+                current: font,
+                filter: &mut state.symbol_font_search,
+                options: fonts,
+                custom: None,
+                pending: families.is_none().then(|| tr!("sketch_text.loading_fonts")),
+                chosen: &mut chosen_font,
+            },
+        ),
+        Field::numeric("symbol_font_size", Numeric::Resettable("Font size", &mut size, FONT_SIZES, 1.0, "pt", own_size, &mut reset_size)),
+        Field::numeric("symbol_line_width", Numeric::Resettable("Line width", &mut line, LINE_WIDTHS, 0.1, "pt", own_line, &mut reset_line)),
     ];
     host.show([Field::section("symbol_look", "Symbol look", false, rows)]);
     take_colour(&mut state.symbol_colour, ID, chosen.as_deref(), before, rgb);
-    // only what was changed is written back: a size set by command stays as it is
-    if font != shown.0 {
-        look.font = [None, Some(Font::Proportional), Some(Font::Monospace)].get(font).copied().flatten();
+    // only what was changed is written back: the rest stays the design's default
+    if let Some(name) = chosen_font {
+        look.font = match name.as_str() {
+            "" => None,
+            PROPORTIONAL => Some(Font::Proportional),
+            MONOSPACE => Some(Font::Monospace),
+            _ => Some(Font::Named(name)),
+        };
+        state.symbol_font_search.clear();
     }
-    if size != shown.1 {
-        look.font_size = size.checked_sub(1).and_then(|i| FONT_SIZES.get(i)).copied();
+    if size != shown.0 {
+        look.font_size = Some(size);
     }
-    if line != shown.2 {
-        look.line_width = line.checked_sub(1).and_then(|i| LINE_WIDTHS.get(i)).copied();
+    if line != shown.1 {
+        look.line_width = Some(line);
     }
-    if reset {
-        *look = Default::default();
-        state.symbol_colour.clear();
+    if reset_size {
+        look.font_size = None;
     }
-    if make_default {
-        *event = WeldPanelEvent::SymbolLookDefault;
+    if reset_line {
+        look.line_width = None;
     }
 }

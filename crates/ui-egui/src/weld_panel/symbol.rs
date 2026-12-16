@@ -280,7 +280,7 @@ pub(super) fn paint(ui: &Ui, rect: Rect, state: &WeldPanelState, t: &Tokens) -> 
 /// The 3D symbol look the panel stands for (W79): its font, size and line width, and the colour
 /// typed, #RRGGBB (empty: the design's).
 pub(crate) fn look(state: &WeldPanelState) -> Result<solidcraft_engine::doc::weld_symbol_place::Look, String> {
-    Ok(solidcraft_engine::doc::weld_symbol_place::Look { colour: colour("symbol", &state.symbol_colour)?, ..state.symbol_look })
+    Ok(solidcraft_engine::doc::weld_symbol_place::Look { colour: colour("symbol", &state.symbol_colour)?, ..state.symbol_look.clone() })
 }
 
 /// The beads' own colour as the panel has it (W68), #RRGGBB (empty: weld blue).

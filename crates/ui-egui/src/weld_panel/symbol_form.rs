@@ -161,9 +161,8 @@ pub(in crate::weld_panel) const GROOVE_NAMES: [&str; 13] = [
     "Flare-V (two rounds)",
 ];
 
-/// The order the lists show [`GROOVE_NAMES`] in: the grooves cut from one face, each broad root
-/// face after its own shape; the same cut from both faces; the flares.
-pub(in crate::weld_panel) const GROOVE_ORDER: [usize; 13] = [0, 1, 5, 2, 6, 3, 4, 7, 8, 9, 10, 12, 11];
+/// The order the lists show [`GROOVE_NAMES`] in: by name.
+pub(in crate::weld_panel) const GROOVE_ORDER: [usize; 13] = [2, 6, 8, 10, 9, 7, 11, 12, 4, 0, 3, 1, 5];
 
 /// The list of the groove shapes, in [`GROOVE_ORDER`].
 pub(in crate::weld_panel) fn groove_choice(sink: &mut FieldsSink<'_>, id: &'static str, label: &'static str, groove: &mut usize) {

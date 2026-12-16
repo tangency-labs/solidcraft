@@ -679,7 +679,7 @@ fn weld_panel_type_defaults_and_filtered_process_tables() {
         (WeldType::Edge, Face::Flat, "141", vec!["141", "131", "135", "311", "15", "52"]),
         (WeldType::Plug, Face::Standard, "135", vec!["111", "131", "135", "141"]),
         (WeldType::Spot, Face::Standard, "21", vec!["21", "23", "52", "51", "41", "135", "141"]),
-        (WeldType::Seam, Face::Standard, "22", vec!["22", "23", "52", "51", "41", "43", "135", "141"]),
+        (WeldType::Seam, Face::Standard, "22", vec!["22", "52", "51", "41", "43", "135", "141"]),
         (WeldType::Stud, Face::Standard, "78", vec!["78"]),
         (WeldType::Surfacing, Face::Standard, "135", vec!["111", "114", "121", "131", "135", "136", "138", "141", "15", "52", "441"]),
         (WeldType::Tack, Face::Standard, "135", vec!["111", "131", "135", "141"]),
@@ -737,7 +737,14 @@ fn weld_symbol_full_penetration_keeps_contour_side_and_tail() {
 
 #[test]
 fn weld_symbol_spans_use_length_count_and_centre_pitch_only_when_supported() {
-    let mut state = WeldPanelState { spans: true, span_count: "3".into(), span_length: "10".into(), span_pitch: "40".into(), ..Default::default() };
+    let mut state = WeldPanelState {
+        spans: true,
+        span_count: "3".into(),
+        span_length: "10".into(),
+        span_by_gap: 0,
+        span_pitch: "40".into(),
+        ..Default::default()
+    };
     let record = symbol::record(&state).unwrap();
     let side = record.arrow_side.unwrap();
     assert_eq!(side.length_mm, Some(10.));
@@ -759,7 +766,7 @@ fn weld_symbol_spans_use_length_count_and_centre_pitch_only_when_supported() {
 /// by the preview (within From/To); spaced by a gap, the pitch saved is the length plus the gap.
 #[test]
 fn weld_intermittent_count_fits_the_path_and_a_gap_gives_the_pitch() {
-    let mut state = WeldPanelState { spans: true, span_length: "10".into(), span_pitch: "40".into(), ..Default::default() };
+    let mut state = WeldPanelState { spans: true, span_length: "10".into(), span_by_gap: 0, span_pitch: "40".into(), ..Default::default() };
     assert_eq!(state.span_count_value(), None, "no path length told yet");
     state.path_length = Some(130.0);
     assert_eq!(state.span_count_value(), Some(4), "10 at 40 along 130: 0, 40, 80, 120");
@@ -772,6 +779,26 @@ fn weld_intermittent_count_fits_the_path_and_a_gap_gives_the_pitch() {
     (state.span_by_gap, state.span_gap) = (1, "5".into());
     assert_eq!((state.span_pitch_text().as_str(), state.span_pitch_value()), ("(10) + (5)", Some(15.0)));
     assert!(!state.staggered_shown(), "one side");
+    // a pitch no longer than the weld leaves no gap: said in words; as a gap any space will do
+    (state.span_by_gap, state.span_length, state.span_pitch) = (0, "2".into(), "1".into());
+    assert!(state.spans_problem().is_some_and(|why| why.contains("2 mm")));
+    (state.span_by_gap, state.span_gap) = (1, "1".into());
+    assert_eq!((state.spans_problem(), state.span_pitch_value()), (None, Some(3.0)));
+    state.span_by_gap = 0;
+    state.respaced();
+    assert_eq!(state.span_pitch, "3", "the same lengths, told by their pitch");
+    // four of 10 with gaps of 30 need 130: on a path of 100 a count of 4 takes gaps of 20
+    let mut four = WeldPanelState { spans: true, span_count: "4".into(), path_length: Some(100.0), ..Default::default() };
+    assert_eq!((four.span_length.as_str(), four.span_gap.as_str()), ("10", "30"));
+    assert!(four.spans_short().is_some_and(|why| why.contains("at most 20.0 mm")), "{:?}", four.spans_short());
+    four.fit_spans();
+    assert_eq!((four.span_gap.as_str(), four.span_pitch.as_str(), four.spans_short()), ("20", "30", None));
+    // staggered, the other side starts half a pitch on and has to fit too
+    (four.both_sides, four.staggered, four.span_gap) = (true, true, "30".into());
+    four.fit_spans();
+    assert_eq!((four.span_gap.as_str(), four.spans_short()), ("15.714", None));
+    four.span_length = "40".into();
+    assert!(four.spans_short().is_some_and(|why| why.contains("do not fit")));
     state.both_sides = true;
     assert!(state.staggered_shown());
 }
@@ -1210,37 +1237,46 @@ fn weld_fillet_all_around_is_offered_and_a_closed_run_has_no_side_or_ends() {
     }
 }
 
-/// 6a: the Length section shows the path's length its preview told, with or without From/To, and
-/// nothing before a preview has told one.
+/// 6a: the Length section has a box with the path's length its preview told, and nothing before a
+/// preview has told one; a shorter one typed there is a From/To, the whole path again is none.
 #[test]
-fn weld_length_section_shows_the_path_length() {
+fn weld_length_section_edits_the_path_length() {
     use crate::dialogs::tool_body::{Picks, ToolBody};
-    use crate::tool_form::{Element, Field};
+    use crate::tool_form::{Element, Field, Numeric};
 
+    /// The length shown, and the one typed over it.
     #[derive(Default)]
-    struct Host(Vec<(String, String)>);
+    struct Host(Option<f64>, Option<f64>);
     impl ToolBody for Host {
         fn picks(&mut self, _: Picks<'_>) {}
         fn fields(&mut self, fields: Vec<Field<'_>>) {
-            self.0.extend(fields.iter().filter_map(|field| match field.element {
-                Element::Value(_, text) => Some((field.id.to_string(), text.to_string())),
-                _ => None,
-            }));
+            for field in fields.into_iter().filter(|field| field.id == "path_length") {
+                let Element::Numeric(Numeric::Number(_, value, ..)) = field.element else { panic!("a box to type in") };
+                self.0 = Some(*value);
+                *value = self.1.unwrap_or(*value);
+            }
         }
     }
 
     crate::i18n::install();
-    let shown = |state: &mut WeldPanelState| {
-        let mut host = Host::default();
+    let typed = |state: &mut WeldPanelState, length: Option<f64>| {
+        let mut host = Host(None, length);
         let _event = show_body(&mut host, state);
-        host.0.into_iter().find(|(id, _)| id == "path_length").map(|(_, text)| text)
+        host.0
     };
     let mut state = WeldPanelState { weld_type: WeldType::Butt, ..Default::default() };
-    assert_eq!(shown(&mut state), None);
+    assert_eq!(typed(&mut state, None), None);
     state.path_length = Some(120.0);
-    assert_eq!(shown(&mut state).as_deref(), Some("120.0 mm"));
-    state.extent = true;
-    assert_eq!(shown(&mut state).as_deref(), Some("120.0 mm"));
+    assert_eq!(typed(&mut state, Some(50.0)), Some(120.0));
+    assert!(state.extent);
+    assert_eq!((state.extent_start.as_str(), state.extent_length.as_str()), ("0", "50"));
+    // from its own start, moved back where the length would run past the path's end
+    state.extent_start = "40".into();
+    assert_eq!(typed(&mut state, Some(100.0)), Some(50.0));
+    assert_eq!((state.extent_start.as_str(), state.extent_length.as_str()), ("20", "100"));
+    assert_eq!(typed(&mut state, Some(120.0)), Some(100.0));
+    assert!(state.extent, "its boxes stay");
+    assert_eq!((state.extent_start.as_str(), state.extent_length.as_str()), ("0", "120"));
 }
 
 /// 6d: a length picked in the view gets its box in the Length section: ‹ › step to the one after
