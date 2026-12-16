@@ -30,10 +30,36 @@ const FINEST_DRAG_RUNG_MM: f64 = 1e-4;
 
 /// Sideways step ladder in the design's units. Each rung is a nested-grid minor step
 /// (successive rungs are one radix apart). Nothing finer than [`FINEST_DRAG_RUNG_MM`] is a rung.
-fn grid_step_ladder(ladder: GridLadder, scale: f64) -> Vec<f64> {
+/// The window is levels −4..=6, extended down to the finest allowed rung and up through
+/// `drawn_mm`, the step of the lines on screen.
+fn grid_step_ladder(ladder: GridLadder, scale: f64, drawn_mm: f64) -> Vec<f64> {
     let n = f64::from(ladder.uniform_factor().max(2));
+    let mut lo = -4i32;
+    for _ in 0..64 {
+        let next = lo - 1;
+        let geometric = ladder.base_unit * n.powi(next);
+        let fine = geometric / n;
+        if !(geometric.is_finite() && geometric > 0.0 && fine >= FINEST_DRAG_RUNG_MM) {
+            break;
+        }
+        lo = next;
+    }
+    let mut hi = 6i32;
+    if drawn_mm.is_finite() && drawn_mm > 0.0 {
+        for _ in 0..64 {
+            let geometric = ladder.base_unit * n.powi(hi);
+            if !(geometric.is_finite() && geometric > 0.0) || geometric * (1.0 + 1e-9) >= drawn_mm {
+                break;
+            }
+            let next = ladder.base_unit * n.powi(hi + 1);
+            if !(next.is_finite() && next > 0.0) {
+                break;
+            }
+            hi += 1;
+        }
+    }
     let mut out: Vec<f64> = Vec::new();
-    for k in -4..=6 {
+    for k in lo..=hi {
         let minor = ladder.minor_at_level(k);
         let fine = minor / n;
         for mm in [fine, minor] {
@@ -142,11 +168,11 @@ pub fn press(app: &mut SolveApp, proj: &Proj, at: Pos2) {
     let Some(grab) = crate::canvas::along(proj, at, base, normal) else { return };
     let ladder = crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units);
     let scale = step_scale(&app.session.doc);
-    let steps = grid_step_ladder(ladder, scale);
     let viewport_px = f64::from(proj.rect.height().max(1.0)) * f64::from(app.viewport.pixels_per_point());
     let grid_ctx = GridDrawContext { ladder, viewport_height_px: viewport_px };
     // The rung the pull starts on is the step of the lines on screen.
     let snap_mm = manipulator_snap_step(app.cam.half_height(), grid_ctx);
+    let steps = grid_step_ladder(ladder, scale, snap_mm);
     app.viewport.drag_extrude.gesture = Some(Gesture {
         press: at,
         sel,
@@ -288,7 +314,7 @@ mod tests {
             let mut session = solidcraft_engine::Session::default();
             session.doc_mut().units = unit.to_string();
             let scale = step_scale(&session.doc);
-            let steps = grid_step_ladder(ladder, scale);
+            let steps = grid_step_ladder(ladder, scale, 1.0);
             let mm: Vec<f64> = steps.iter().map(|u| u * scale).collect();
             assert!((mm[0] - FINEST_DRAG_RUNG_MM).abs() < 1e-12, "{unit}: finest rung is {mm:?}, want {FINEST_DRAG_RUNG_MM} mm");
             assert!(mm.iter().all(|s| *s + 1e-12 >= FINEST_DRAG_RUNG_MM), "{unit}: a rung is finer than 0.1 µm");
@@ -310,7 +336,7 @@ mod tests {
             }
         }
 
-        let steps = grid_step_ladder(ladder, 1.0);
+        let steps = grid_step_ladder(ladder, 1.0, 1.0);
         let zoom = 0.1;
         let coarser = 10.0;
         assert!(steps.iter().any(|s| (*s - zoom).abs() < 1e-9), "the zoom rung survives the clamp");
@@ -323,7 +349,7 @@ mod tests {
     #[test]
     fn grid_ladder_sidesteps_use_nested_spacing_not_one_two_five() {
         let ladder = GridLadder::DEFAULT;
-        let steps = grid_step_ladder(ladder, 1.0);
+        let steps = grid_step_ladder(ladder, 1.0, 1.0);
         assert!(steps.windows(2).all(|w| {
             let ratio = w[1] / w[0];
             (ratio - 10.0).abs() < 1e-9
@@ -335,12 +361,23 @@ mod tests {
     #[test]
     fn sideways_moves_walk_the_step_ladder() {
         let ladder = GridLadder::DEFAULT;
-        let steps = grid_step_ladder(ladder, 1.0);
+        let steps = grid_step_ladder(ladder, 1.0, 1.0);
         let one = nearest_step(&steps, 1.0);
         assert!((steps[one] - 1.0).abs() < 1e-9);
         let next = step_index(&steps, one, PX_PER_STEP);
         assert!(steps[next] > steps[one]);
         assert_eq!(step_index(&steps, one, -1e6), 0);
         assert_eq!(step_index(&steps, one, 1e6), steps.len() - 1);
+    }
+
+    /// A factor of 2 on a metre starts too coarse for a close view, and the old top rung
+    /// (64 mm) misses a 128 mm drawn step. Both ends of that drawn step are on the ladder.
+    #[test]
+    fn a_drawn_step_outside_the_default_window_is_still_a_rung() {
+        let fine = grid_step_ladder(GridLadder::sanitized(1000.0, 2), 1.0, 3.9);
+        assert!(fine.iter().all(|s| *s + 1e-12 >= FINEST_DRAG_RUNG_MM), "{fine:?}");
+        assert!(fine.iter().any(|s| *s <= 3.9), "no rung at or under the 3.9 mm drawn step: {fine:?}");
+        let coarse = grid_step_ladder(GridLadder::sanitized(1.0, 2), 1.0, 128.0);
+        assert!(coarse.iter().any(|s| *s + 1e-9 >= 128.0), "no rung at the 128 mm drawn step: {coarse:?}");
     }
 }
