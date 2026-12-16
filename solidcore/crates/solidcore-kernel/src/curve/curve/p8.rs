@@ -4522,6 +4522,22 @@ mod tests {
             [0.0, 2.0, 0.0],
         ]);
         let b = polyline(&[[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]);
+        let near = |x: f64, y: f64| (x - y).abs() < 1e-6;
+        // the coincidence checker gives the range the trim reads: inside `a`, at `b`'s end
+        let checked = a
+            .global_coincidence_checker(&k, &unit(), &b, &unit(), 1e-6, false, opts().handles)
+            .unwrap();
+        assert!(
+            checked
+                .solutions
+                .iter()
+                .any(|s| s.solution_type == SolutionType::RangeOfValues
+                    && near(s.start.parameters[1].max(s.end.parameters[1]), 1.0)
+                    && (s.start.parameters[1].min(s.end.parameters[1]) - 0.5).abs() < 1e-4
+                    && s.start.parameters[0].min(s.end.parameters[0]) > 0.1),
+            "{:?}",
+            checked.solutions
+        );
         let sols = a
             .global_curve_intersect(&k, &unit(), &b, &unit(), 1e-6, &opts())
             .unwrap();
@@ -4537,7 +4553,6 @@ mod tests {
                 )
             })
             .collect();
-        let near = |x: f64, y: f64| (x - y).abs() < 1e-6;
         assert!(
             found.iter().any(|f| f.0 == SolutionType::SingleValue
                 && near(f.1, 5.0 / 6.0)
