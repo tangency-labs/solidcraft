@@ -2222,9 +2222,10 @@ fn ink_mark(
             }
         }
         Mark::Dashed { stroke, width_mm, bounds } => {
-            let scaled_width = (*width_mm * at.scale) as f32;
-            let width = scaled_width.max(hair);
-            let cap_width = if scaled_width < hair { f64::from(hair) / at.scale } else { *width_mm };
+            // The same pen as a plain line: the dash pattern stays in paper millimetres, but the
+            // width it is stroked at follows the sheet's line-width mode.
+            let width = stroke_width_points(*width_mm, at.scale, hair);
+            let cap_width = f64::from(width) / at.scale;
             if !bounds.inflated(cap_width).meets(&visible) {
                 return;
             }
