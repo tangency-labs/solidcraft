@@ -41,6 +41,7 @@ pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f6
 mod tests {
     use super::*;
     use crate::{box_solid, cylinder, measure, sphere};
+    use cad_geom::det::DetMath;
     use solidcore_record::Vec3;
     use solidcraft_geom::prelude::*;
 
@@ -133,7 +134,7 @@ mod tests {
         let rim = [Vec3::new(14.0, 0.0, z(14.0)), Vec3::new(0.0, 14.0, z(0.0)), Vec3::new(-14.0, 0.0, z(-14.0)), Vec3::new(0.0, -14.0, z(0.0))];
         let cover = crate::patch_edges(&cup, &rim).unwrap();
         let record = cover.record();
-        let s = solidcraft_kernel_services::brep::eval::SurfaceEval::new(&record.faces[0].surface).unwrap();
+        let s = solidcore_ops::eval_surface::ExactSurface::new(&record.faces[0].surface).unwrap();
         let out = offset_surface(&cover, &[0], 1.5, 0.01).unwrap();
         let mesh = out.mesh(&crate::MeshTolerance::chord(0.05)).unwrap();
         for p in mesh.positions.iter().step_by(7) {
@@ -148,18 +149,18 @@ mod tests {
     /// face closed on its seam, not a loop with a gap where the path's ends meet (#18117).
     #[test]
     fn a_wall_swept_round_a_closed_spline_keeps_its_seam() {
-        use crate::{PathPiece, PointPath, SweepControl};
+        use crate::{PointPath, PointPiece, SweepOptions};
         use solidcore_record::{Plane, Seg2, Vec2};
         let fit: Vec<Vec3> = (0..=8)
             .map(|i| {
                 let t = std::f64::consts::TAU * (i % 8) as f64 / 8.0;
-                Vec3::new(25.0 * t.cos(), 25.0 * t.sin(), if i % 2 == 0 { 10.0 } else { 6.0 })
+                Vec3::new(25.0 * t.det_cos(), 25.0 * t.det_sin(), if i % 2 == 0 { 10.0 } else { 6.0 })
             })
             .collect();
-        let path = PointPath { pieces: vec![PathPiece::Spline { fit, reversed: false }] };
+        let path = PointPath { pieces: vec![PointPiece::Spline { fit, reversed: false }] };
         let plane = Plane { origin: Vec3::new(0.0, 0.0, 10.0), x: Vec3::X, y: Vec3::Y };
         let line = vec![Seg2::Line { a: Vec2::new(25.0, 0.0), b: Vec2::new(31.0, 0.0) }];
-        let wall = crate::surfaces::sweep_sheet_point_path_with(&plane, &[line], &path, &SweepControl::default()).unwrap();
+        let wall = crate::surfaces::sweep_sheet_point_path_with(&plane, &[line], &path, &SweepOptions::default()).unwrap();
         assert!(wall.face_count() == 1 && edges(&wall) == 3, "{} faces, {} edges", wall.face_count(), edges(&wall));
         let out = offset_surface(&wall, &[0], 1.0, 0.01).unwrap();
         assert!(out.is_surface() && out.face_count() == 1, "{} faces", out.face_count());

@@ -3,7 +3,7 @@
 # when a file its tests/kernel-cases/<area>/PATHS lists changes, or one of its cases; every area
 # runs when the shared core in tests/kernel-cases/PATHS-ALL changes, including the vendored
 # SolidCore source in solidcore; the ladder runs whenever any
-# area does. One job then builds solidcraft-cli once (release), checks that every
+# area does. One job then builds solidcraft-cli once (the profiling profile: release without LTO), checks that every
 # registry command has a case or an exemption (tests/kernel-cases/EXEMPT), and hands the CLI to a
 # matrix of shards as an artifact, one per selected area plus the ladder, in parallel, so the
 # wall time is the build plus the slowest shard. See tests/kernel-cases/README.md.
@@ -13,21 +13,25 @@
 #   request, so the list only shrinks).
 # - The ladder fails on any case whose status or counts differ from
 #   tests/kernel-cases/ladder/golden.json; a right change is re-recorded (`--record "why"`).
-# - On pull requests, merge groups and batch branches, the speed and quality gate (#26304,
-#   xtask/src/kernel_perf.rs) compares every case with what main recorded for it on its own rig run
-#   (the results.json each main run keeps): no second build. A case this change makes more than 2x
-#   and 0.25 s slower (confirmed by more runs of this build), or worse (an open or twice as dense
-#   mesh, twice the faces, twice the kernel calls with a slower case), fails it, unless the change
-#   accepts it in tests/kernel-cases/SLOWDOWNS_ACCEPTED. The comparison is in each shard's job summary.
+# - On pull requests, merge groups and batch branches, the result-number check (#28683,
+#   xtask/src/kernel_perf.rs, --versions-only) compares every case's features with what main
+#   recorded for it on its own rig run (the results.json each main run keeps): a feature whose
+#   bodies changed with the same inputs and result numbers fails. No time is compared and nothing
+#   runs twice. Speed is compared nightly on main (kernel-speed-nightly.yml) and locally with
+#   `cargo xtask perf`, never per pull request: the per-PR timing cost a second build and repeated
+#   runs. The check is in each shard's job summary.
 #
 # Pull requests and merge groups run the rig inside CI: ci.yml calls this workflow (workflow_call)
 # for them, and its required `ci` check fails when the rig does. A called workflow sees the
 # caller's event, so the plan below still diffs the pull request or the merge group. A change
 # that reaches no area costs the plan job and the summary, both on the smallest runner, and never
 # blocks. A merge group is diffed from main's tip, not from the queue entry ahead of it, so the
-# rig runs for every group whose batch since main holds a kernel change. Pushes to main and develop on the paths below, the release gate
-# (release-gate.yml, workflow_call) and a run by hand run every area; those pushes also commit
-# the compiler cache (a Blacksmith sticky disk) that every other run mounts read-only.
+# rig runs for every group whose batch since main holds a kernel change. A batch branch (Tickets'
+# merge batches) that changes any of the paths below runs every area: it is main's record of the
+# commit it lands, so a push to main that a batch run tested only builds (the build commits the
+# compiler cache and target/ disk that every other run mounts read-only) and runs no shard. Other
+# pushes to main and develop on the paths below, the release gate (release-gate.yml, workflow_call)
+# and a run by hand run every area.
 name: Kernel rig
 
 on:
@@ -79,7 +83,7 @@ env:
   CARGO_TERM_COLOR: always
   # The build job keeps target/ on a Blacksmith sticky disk that main's pushes write, as ci.yml's
   # build jobs do (WARM_TARGET there); change it to start the disk afresh.
-  WARM_TARGET: target-v1
+  WARM_TARGET: target-v2
   SCCACHE_IDLE_TIMEOUT: "0"
 
 jobs:
@@ -90,6 +94,10 @@ jobs:
     runs-on: blacksmith-2vcpu-ubuntu-2404
     # The checkout fetches history without file contents (below), so this takes well under a minute.
     timeout-minutes: 10
+    # actions: read lets a push to main see whether a batch run already tested its commit.
+    permissions:
+      contents: read
+      actions: read
     outputs:
       # The areas selected and the ladder (JSON list; [] when nothing is selected).
       shards: ${{ steps.plan.outputs.shards }}
@@ -116,6 +124,7 @@ jobs:
           GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}
           BATCH_BASE: ${{ inputs.batch_base }}
           PUSH_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           # Pull requests and merge groups run the areas their diff reaches (a change that touches no
           # kernel path runs none); pushes to main, the release gate and a run by hand run every area.
@@ -127,12 +136,36 @@ jobs:
             BASE_SHA=$(git merge-base refs/remotes/origin/rig-base "$HEAD_SHA")
             echo "Merge group: diffing $BASE_SHA ($GROUP_BASE_REF tip) ... $HEAD_SHA"
           fi
-          # A batch branch (ci.yml passes its base): the batch's diff from main, as for a merge group.
+          # The paths whose change makes main run the rig: this workflow's own push filter.
+          mapfile -t paths < <(sed -n '/^  push:/,/^  workflow_call:/p' .github/workflows/kernel-rig.yml | sed -n 's/^      - "\(.*\)"$/:(glob)\1/p')
+          # A batch branch (ci.yml passes its base): the batch's diff from main. A batch that changes
+          # any of the push paths runs every area, as main's push did: when it lands, its run is main's
+          # recorded run of that commit (the result-number check's base, below), and main's push
+          # does not run the rig again. A batch that changes none of them runs as a merge group would.
           if [ -n "$BATCH_BASE" ]; then
-            EVENT_NAME=merge_group
-            BASE_SHA=$BATCH_BASE
-            HEAD_SHA=$PUSH_SHA
-            echo "Batch branch: diffing $BASE_SHA ... $HEAD_SHA"
+            echo "Batch branch: diffing $BATCH_BASE ... $PUSH_SHA"
+            if [ "${#paths[@]}" -gt 0 ] && git diff --quiet "$BATCH_BASE" "$PUSH_SHA" -- "${paths[@]}"; then
+              EVENT_NAME=merge_group
+              BASE_SHA=$BATCH_BASE
+              HEAD_SHA=$PUSH_SHA
+            else
+              echo "The batch changes what the rig grades: every area, as main's push ran them."
+              EVENT_NAME=batch_all
+            fi
+          fi
+          # A push to main that a batch already tested (Tickets' batches land the very commit their
+          # batch/** run tested, and that run ran every area): only the build, which keeps the
+          # compiler cache and target/ disk warm for every other run; the batch's results stand as
+          # main's. Anything else (a push the batcher did not make, the API cannot answer) runs every area.
+          if [ "$EVENT_NAME" = push ] && [ "$GITHUB_REF_NAME" = main ]; then
+            # (still finishing counts: the batcher moves main only after that run's `ci` passed)
+            tested=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&head_sha=$PUSH_SHA&per_page=20" \
+              --jq '[.workflow_runs[] | select((.head_branch | startswith("batch/")) and (.conclusion == "success" or .status != "completed"))] | length' || echo 0)
+            if [ "${tested:-0}" -gt 0 ]; then
+              echo "Batch run(s) on batch/** already tested $PUSH_SHA with every area: build only (warm caches), no shards."
+              { echo 'shards=[]'; echo 'build=true'; } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
           if [ "$EVENT_NAME" = pull_request ] || [ "$EVENT_NAME" = merge_group ]; then
             git diff --no-renames --name-only -z "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/rig-paths"
@@ -166,7 +199,7 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 60
-    # actions: read lets the speed and quality gate download main's recorded results (another run's
+    # actions: read lets the result-number check download main's recorded results (another run's
     # artifacts); nothing else here uses it.
     permissions:
       contents: read
@@ -233,17 +266,28 @@ jobs:
       - name: Build without the compiler cache if it could not be set up
         if: steps.sccache.outcome == 'failure'
         run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
-      # The speed and quality gate's base: what main recorded for the cases on its own rig run of the
-      # main commit this change is merged onto (a pull request's merge HEAD~1, a merge group's base,
-      # a batch's base). Nothing is built for it: each main run keeps its results.json (90 days). If
-      # main has no finished run of that commit (a newer push cancelled it, or it is still running), a
-      # main run counts when nothing that makes main run the rig (this workflow's push paths) changed
-      # between its commit and the base, so its results are what the base's would be. Failing that,
-      # main's last finished run before the base is compared in report-only mode (the shards get
-      # KERNEL_PERF_GATE=older): kernel code changed on main since, so a finding may be main's own and
-      # is shown, not failed. Without any run, the gate is left out with a warning; the change is
-      # never failed or slowed down for it.
-      - name: Fetch main's recorded results, for the speed and quality gate
+      # The profiling profile is the release profile without LTO: the same opt-level 3 code, and
+      # the thin-LTO link alone took about 11 minutes and 10.8 GB (#25070). On all 1044 cases the
+      # results were the same as the release build's, with 2 percent more instructions.
+      - name: "Build the CLI (profiling: release without LTO) and the rig's runner"
+        run: |
+          cargo build --profile profiling --locked -p solidcraft-cli
+          cargo build --locked -p xtask
+      # The result-number check's base: what main recorded for the cases on the rig run of the main
+      # commit this change is merged onto (a pull request's merge HEAD~1, a merge group's base, a
+      # batch's base). Main's commits are Tickets' batch tips, and a batch that changes what the rig
+      # grades runs every area on its batch/** push (CI's run of it, which keeps the results), so that
+      # run is main's record of the commit; main's own push no longer runs the rig (plan, above).
+      # Main's older kernel-rig.yml push runs still count, after the batch runs. Nothing is built
+      # for it: each run keeps its results.json (90 days). A run counts when nothing that makes the
+      # rig run (this workflow's push paths) changed between its commit and the base, so its results
+      # are what the base's would be; a run without results (its batch changed none of those paths)
+      # is passed over. Only batch runs whose commit main landed count. Failing that, main's last
+      # run before the base is compared (the shards get KERNEL_PERF_GATE=older, which only adds a
+      # note): main's changes since passed this check in their batch, so a finding is the change's,
+      # and failing it here keeps it out of a batch it would fail. Without any run, the check is
+      # left out with a warning; the change is never failed or slowed down for it.
+      - name: Fetch main's recorded results, for the result-number check
         id: base_results
         if: needs.plan.outputs.shards != '[]' && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || inputs.batch_base != '')
         continue-on-error: true
@@ -252,76 +296,102 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event_name == 'pull_request' && steps.merged.outputs.main_sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || inputs.batch_base }}
         run: |
-          warn() { echo "::warning::The speed and quality gate is left out of this run: $1 The cases still run and are graded as usual."; exit 0; }
+          warn() { echo "::warning::The result-number check is left out of this run: $1 The cases still run and are graded as usual."; exit 0; }
           [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || warn "no main commit to compare with ('$BASE_SHA')."
           out="$RUNNER_TEMP/bin/base"
           git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch -q --no-tags --depth=1 origin "$BASE_SHA" || warn "main's commit $BASE_SHA could not be fetched."
           # The paths whose change makes main run the rig: this workflow's own push filter.
           mapfile -t paths < <(sed -n '/^  push:/,/^  workflow_call:/p' .github/workflows/kernel-rig.yml | sed -n 's/^      - "\(.*\)"$/:(glob)\1/p')
           [ "${#paths[@]}" -gt 0 ] || warn "this workflow's push paths could not be read."
-          # Main's finished rig runs, from pushes to this repository's main: the base's own first, then
-          # the last ones started before the base was committed (a commit that touches none of the
-          # paths, as most do, has no run of its own: the run before it holds its results), then the
-          # most recent.
-          api="repos/$GITHUB_REPOSITORY/actions/workflows/kernel-rig.yml/runs"
-          pick='.workflow_runs[] | select(.head_repository.full_name == "'"$GITHUB_REPOSITORY"'") | "\(.id) \(.head_sha)"'
           when=$(TZ=UTC git show -s --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd "$BASE_SHA")
-          runs=$(gh api "$api?head_sha=$BASE_SHA&event=push&branch=main&status=success&per_page=5" --jq "$pick" &&
-                 gh api "$api?event=push&branch=main&status=success&created=<=$when&per_page=20" --jq "$pick" &&
-                 gh api "$api?event=push&branch=main&status=success&per_page=20" --jq "$pick") || warn "main's rig runs could not be listed."
-          found='' older=''
+          # The runs that recorded main, newest first: the base's own (CI's batch/** push run of it, then
+          # main's own kernel-rig.yml push run, before 2026-12-12), then the last ones started before
+          # the base was committed, then the most recent. A batch run counts once main landed its commit.
+          ci="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs"
+          rig="repos/$GITHUB_REPOSITORY/actions/workflows/kernel-rig.yml/runs"
+          mine='select(.head_repository.full_name == "'"$GITHUB_REPOSITORY"'")'
+          landed=$(gh api "$ci?event=push&branch=main&per_page=100" --jq ".workflow_runs[] | $mine | .head_sha") || landed=
+          batch='.workflow_runs[] | '"$mine"' | select(.head_branch | startswith("batch/")) | "\(.id) \(.head_sha)"'
+          pick='.workflow_runs[] | '"$mine"' | "\(.id) \(.head_sha)"'
+          onmain() { while read -r id sha; do if [ "$sha" = "$BASE_SHA" ] || grep -qx "$sha" <<< "$landed"; then echo "$id $sha"; fi; done; }
+          runs=$(gh api "$ci?head_sha=$BASE_SHA&event=push&status=success&per_page=20" --jq "$batch" &&
+                 gh api "$rig?head_sha=$BASE_SHA&event=push&branch=main&status=success&per_page=5" --jq "$pick" &&
+                 gh api "$ci?event=push&status=success&created=<=$when&per_page=40" --jq "$batch" | onmain &&
+                 gh api "$rig?event=push&branch=main&status=success&created=<=$when&per_page=10" --jq "$pick" &&
+                 gh api "$ci?event=push&status=success&per_page=20" --jq "$batch" | onmain &&
+                 gh api "$rig?event=push&branch=main&status=success&per_page=10" --jq "$pick") || warn "main's rig runs could not be listed."
+          # Every area and the ladder: the base is complete once each has a results.json.
+          want=$(python3 -I scripts/ci/kernel_rig_plan.py --all | sed -n 's/^shards=//p' | jq -r '.[]')
+          missing() { for a in $want; do [ -f "$out/results/$a/results.json" ] || return 0; done; return 1; }
+          # Add a run's results to $out/results (one folder per area, as the shards name them:
+          # results/<area>/results.json), keeping an area already there (from a newer run); false when
+          # it added none (its batch ran no area, or only areas a newer run had).
+          mkdir -p "$out/results"
+          fetch() {
+            rm -rf "$out/download" && mkdir -p "$out/download"
+            gh run download "$1" -R "$GITHUB_REPOSITORY" -p 'kernel-rig-results-*' -D "$out/download" 2>/dev/null || return 1
+            added=1
+            for f in "$out"/download/*/*/results.json; do
+              [ -f "$f" ] || continue
+              area=$(basename "$(dirname "$f")")
+              [ -f "$out/results/$area/results.json" ] && continue
+              mkdir -p "$out/results/$area" && cp "$f" "$out/results/$area/results.json" && added=0
+            done
+            rm -rf "$out/download"
+            return $added
+          }
+          # A batch that changed some areas' paths ran every area (since 2026-12-12); earlier batch runs
+          # ran only the areas their diff reached. Each area's results stand for any commit whose rig
+          # paths match the base's, so the base takes each area from the newest such run that has it.
+          found='' older=() used=0
           while read -r id sha; do
             [ -n "$id" ] || continue
             if [ "$sha" != "$BASE_SHA" ]; then
               git cat-file -e "$sha^{commit}" 2>/dev/null || git fetch -q --no-tags --depth=1 origin "$sha" || continue
               if ! git diff --quiet "$sha" "$BASE_SHA" -- "${paths[@]}"; then
-                # The first one listed before the base's time: main's last finished run before it.
-                [ -n "$older" ] || older="$id $sha"
+                # Listed before the base's time first: main's last runs before it.
+                older+=("$id $sha")
                 continue
               fi
             fi
-            found="$id $sha"
-            break
-          done < <(head -n 25 <<< "$runs")
-          if [ -z "$found" ] && [ -n "$older" ]; then
-            found=$older
-            mkdir -p "$out" && echo "$older" > "$out/OLDER"
-          fi
-          [ -n "$found" ] || warn "main has no finished rig run of $BASE_SHA or of a commit before it."
-          read -r id sha <<< "$found"
-          mkdir -p "$out/download" "$out/results"
-          gh run download "$id" -R "$GITHUB_REPOSITORY" -p 'kernel-rig-results-*' -D "$out/download" || warn "main's results (run $id) could not be downloaded."
-          # One folder per area, as the shards name them: results/<area>/results.json.
-          for f in "$out"/download/*/*/results.json; do
-            [ -f "$f" ] || continue
-            area=$(basename "$(dirname "$f")")
-            mkdir -p "$out/results/$area" && cp "$f" "$out/results/$area/results.json"
+            [ "$used" -lt 8 ] || break
+            used=$((used + 1))
+            if fetch "$id"; then
+              [ -n "$found" ] || found="$id $sha"
+              missing || break
+            fi
+          done < <(awk '!seen[$1]++' <<< "$runs" | head -n 60)
+          # Nothing for the base itself: main's last run before it that kept results.
+          for o in "${older[@]:0:5}"; do
+            [ -z "$found" ] || break
+            read -r id sha <<< "$o"
+            if fetch "$id"; then
+              found=$o
+              echo "$o" > "$out/OLDER"
+            fi
           done
-          rm -rf "$out/download"
-          compgen -G "$out/results/*" > /dev/null || warn "main's run $id kept no results."
-          # The base's accepted slowdowns: history, not this change's acceptances.
-          git show "$BASE_SHA:tests/kernel-cases/SLOWDOWNS_ACCEPTED" > "$out/SLOWDOWNS_ACCEPTED" 2>/dev/null || : > "$out/SLOWDOWNS_ACCEPTED"
+          if [ -n "$found" ] && missing; then
+            echo "::notice::Main's recorded runs for $BASE_SHA kept no results for:$(for a in $want; do [ -f "$out/results/$a/results.json" ] || printf ' %s' "$a"; done); those areas are graded without the result-number check."
+          fi
+          [ -n "$found" ] || { rm -rf "$out"; warn "main has no recorded rig results for $BASE_SHA or a commit before it."; }
+          read -r id sha <<< "$found"
           if [ -f "$out/OLDER" ]; then
-            echo "::notice::Speed and quality gate, report only: main's last finished rig run before $BASE_SHA is run $id (commit $sha), and kernel code changed on main since, so what it finds is shown and does not fail this change."
+            echo "::notice::Result-number check against an older run: main's last recorded rig run before $BASE_SHA is run $id (commit $sha), and kernel code changed on main since; main's changes passed this check in their batch, so what it finds fails this change as it would fail its batch."
           else
-            echo "::notice::Speed and quality gate: comparing with main's recorded run $id (commit $sha) for main at $BASE_SHA."
+            echo "::notice::Result-number check: comparing with main's recorded run $id (commit $sha) for main at $BASE_SHA."
           fi
       # A fetch stopped by its time limit says nothing itself.
-      - name: Say that the speed and quality gate is left out
+      - name: Say that the result-number check is left out
         if: steps.base_results.outcome == 'failure'
         run: |
           rm -rf "$RUNNER_TEMP/bin/base"
-          echo "::warning::The speed and quality gate is left out of this run: main's recorded results could not be fetched (see the step above). The cases still run and are graded as usual."
-      - name: Build the CLI (release) and the rig's runner
-        run: |
-          cargo build --release --locked -p solidcraft-cli
-          cargo build --locked -p xtask
+          echo "::warning::The result-number check is left out of this run: main's recorded results could not be fetched (see the step above). The cases still run and are graded as usual."
       # A tar keeps the executable bits, which an artifact drops. xtask finds the repository from
       # the path it was built in (CARGO_MANIFEST_DIR), which is the same checkout path in every
       # job of this workflow.
       # Every registry command is used by a case or listed in tests/kernel-cases/EXEMPT.
       - name: Every command has a case
-        run: target/debug/xtask kernel-cases --coverage --cli target/release/solidcraft-cli
+        run: target/debug/xtask kernel-cases --coverage --cli target/profiling/solidcraft-cli
       - name: Seal the build directory
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: python3 -I scripts/ci/warm_target.py seal --target target
@@ -329,8 +399,8 @@ jobs:
       - name: Pack the binaries
         if: needs.plan.outputs.shards != '[]'
         run: |
-          tar -cf "$RUNNER_TEMP/kernel-rig-bin.tar" -C target release/solidcraft-cli debug/xtask
-          # Main's recorded results for the speed and quality gate, when fetched: target/base/.
+          tar -cf "$RUNNER_TEMP/kernel-rig-bin.tar" -C target profiling/solidcraft-cli debug/xtask
+          # Main's recorded results for the result-number check, when fetched: target/base/.
           if [ -d "$RUNNER_TEMP/bin/base" ]; then tar -rf "$RUNNER_TEMP/kernel-rig-bin.tar" -C "$RUNNER_TEMP/bin" base; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: needs.plan.outputs.shards != '[]'
@@ -381,18 +451,19 @@ jobs:
       - name: Run the cases against the known-failing list (the ladder against its golden)
         env:
           AREAS: ${{ matrix.group.areas }}
-          # `warn` (a repository variable) reports the speed and quality gate without failing, for
-          # a rollout that watches before it blocks; unset, the gate fails what it finds.
+          # `warn` (a repository variable) reports the result-number check without failing, for
+          # a rollout that watches before it blocks; unset, the check fails what it finds.
           KERNEL_PERF_GATE: ${{ vars.KERNEL_PERF_GATE }}
         run: |
           failed=
           for area in $AREAS; do
             echo "::group::$area"
-            # The speed and quality gate, when the build job fetched main's results for this area.
+            # The result-number check, when the build job fetched main's results for this area. Only
+            # that: no time is compared here and no case runs twice (speed is nightly and local).
             perf=()
             if [ -f "target/base/results/$area/results.json" ]; then
-              perf=(--base-results "target/base/results/$area/results.json" --accepted-base target/base/SLOWDOWNS_ACCEPTED)
-              # An older main run (kernel code changed since): report only, unless already warn.
+              perf=(--base-results "target/base/results/$area/results.json" --versions-only)
+              # An older main run (kernel code changed since): it still fails, with a note saying so.
               if [ -f target/base/OLDER ] && [ "${KERNEL_PERF_GATE:-}" != warn ]; then export KERNEL_PERF_GATE=older; fi
             fi
             if [ "$area" = ladder ]; then
@@ -400,7 +471,7 @@ jobs:
             else
               set -- --area "$area" --known-failing "tests/kernel-cases/$area/KNOWN_FAILING"
             fi
-            target/debug/xtask kernel-cases "$@" --cli target/release/solidcraft-cli "${perf[@]}" --out "$RUNNER_TEMP/kernel-rig/$area" \
+            target/debug/xtask kernel-cases "$@" --cli target/profiling/solidcraft-cli "${perf[@]}" --out "$RUNNER_TEMP/kernel-rig/$area" \
               || failed="$failed $area"
             echo "::endgroup::"
           done

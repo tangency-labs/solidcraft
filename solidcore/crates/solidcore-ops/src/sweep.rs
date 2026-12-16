@@ -53,7 +53,7 @@ use solidcore::sweep::api_brep::{
     CornerRefusal as KRefusal, OffsetCornerType, TaperExtrude,
 };
 use solidcore::sweep::api_surfaces::{
-    create_skin_primitive, create_skin_primitive_with_ends,
+    create_skin_primitive, create_skin_primitive_with_ends, create_skin_primitive_with_sources,
     create_skin_primitive_with_sources_and_ends, SkinSources,
 };
 use solidcore::sweep::directed;
@@ -65,6 +65,7 @@ use solidcore::sweep::segments::{
     sweep_round_closed_segments, turn_placements,
 };
 use solidcore::sweep::skin_ends::SkinEnd;
+use solidcore::sweep::skin_round_walls::{arc_round_wall, walls_as_cylinders, RoundWall};
 use solidcore::topology::brep::p1::ParallelProjectionOptions;
 use solidcore::topology::brep::p3::new_brep;
 use solidcore::topology::brep::p4::stitch_faces;
@@ -86,6 +87,12 @@ pub use solidcore::geom::certified::Verdict;
 /// Why [`DraftCorner::Curvature`] could not close a corner ([`Error::DraftCornerRefused`]): the
 /// kernel's own reasons.
 pub use solidcore::sweep::api_brep::TaperCornerRefusal as CornerRefusal;
+/// A station map of [`skin_with_round_walls`]: a point `p` goes to `columns[0] p.x +
+/// columns[1] p.y + columns[2] p.z + translation`.
+pub use solidcore::sweep::skin_round_walls::StationMap;
+
+/// A profile arc of [`skin_with_round_walls`]: its centre, its axis and its radius.
+pub type ProfileArc = ([f64; 3], [f64; 3], f64);
 
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Outward};
 use crate::error::status;
@@ -1241,12 +1248,20 @@ pub fn sweep_round_closed_path(
         Some(r) => r?,
     };
     let mut tubes = tubes.into_iter();
-    let Some((first, placed)) = tubes.next() else {
+    let Some((first, proof, placed)) = tubes.next() else {
         return Err(Error::Argument);
     };
-    let mut whole = Body::new(first);
-    for (hole, _) in tubes {
-        whole = match crate::boolean::boolean(whole, Body::new(hole), crate::BooleanOp::Subtract)? {
+    // the first loop's tube keeps the proof its result test made, as `sweep_placed`'s other
+    // routes do, and each hole's tube is taken away under a proved contract, so the holed solid
+    // is proved too (the curve sweep's holed solid is)
+    let mut whole = Body::held(first, proof);
+    for (hole, hole_proof, _) in tubes {
+        whole = match crate::boolean::boolean_with(
+            whole,
+            Body::held(hole, hole_proof),
+            crate::BooleanOp::Subtract,
+            Contract::Proved,
+        )? {
             Some(b) => b,
             None => return Err(Error::Empty),
         };
@@ -1275,19 +1290,23 @@ fn loops_of(k: &Kernel, curves: &[KCurve]) -> solidcore::Result<Vec<std::ops::Ra
     Ok(out)
 }
 
+/// One loop's tube round a closed path: its walls, the proof its result test made and the
+/// motions that placed the profile.
+type Tube = (Brep, Option<Outward>, [Affine; 3]);
+
 /// The profile's `curves` swept round the closed `segments` ([`sweep_round_closed_segments`]),
-/// finished as a solid with `cap` (else a sheet), with its motions.
+/// finished as a solid with `cap` (else a sheet), with the proof its result test made and its
+/// motions.
 fn round_closed_segments(
     k: &mut Kernel,
     curves: &[KCurve],
     segs: &[path::Segment],
     cap: bool,
-) -> solidcore::Result<Out<(Brep, [Affine; 3])>> {
+) -> solidcore::Result<Out<Tube>> {
     let expect = if cap { Expect::SOLID } else { Expect::FACES };
     match sweep_round_closed_segments(k, curves, segs, cap, &PATH) {
-        Ok((b, motions)) => {
-            Ok(finish_proved(k, b, expect)?.map(|(b, _)| (b, motions.map(|t| Affine::of(&t)))))
-        }
+        Ok((b, motions)) => Ok(finish_proved(k, b, expect)?
+            .map(|(b, proof)| (b, proof, motions.map(|t| Affine::of(&t))))),
         Err(e) => Ok(Err(status(e))),
     }
 }
@@ -1296,8 +1315,9 @@ fn round_closed_segments(
 /// and the end, and the route taken ([`SweepRoute`]). Along a path proved straight the sweep
 /// is the linear sweep; with [`SweepFrame::Follow`], along arcs proved about one axis the
 /// rotational sweep, and along lines and arcs proved end to end the exact sweep piece by
-/// piece. Any other path takes the kernel's curve sweep, once every join of the path is proved
-/// to meet (to the path gap).
+/// piece, open or round one closed loop ([`sweep_round_closed_path`]; where that refuses round
+/// a closed loop, the curve sweep is tried). Any other path takes the kernel's curve sweep,
+/// once every join of the path is proved to meet (to the path gap).
 ///
 /// With [`SweepFrame::Upright`] a straight path is the linear sweep as with any frame, and any
 /// other path the kernel's curve sweep kept upright.
@@ -1307,8 +1327,8 @@ fn round_closed_segments(
 /// places, to a tolerance its own sampling can widen, and returns no bound (the kernel's curve
 /// sweep, filed as a solidcore issue). So with `Follow` a path the kernel leaves undecided for
 /// every exact shape it is tried as is refused ([`Error::PathUndecided`]) rather than fitted;
-/// a path of other curves, or of lines and arcs proved to be none of those shapes (a corner, a
-/// closed path), keeps the curve sweep until that issue is fixed.
+/// a path of other curves, or of lines and arcs proved to be none of those shapes (a corner),
+/// keeps the curve sweep until that issue is fixed.
 ///
 /// # Errors
 /// [`Error::Argument`] for a curve list refused or an up direction not finite;
@@ -1330,6 +1350,19 @@ pub fn sweep_placed(
         if !u.iter().all(|x| x.is_finite()) {
             return Err(Error::Argument);
         }
+    }
+    // Round a closed loop of lines and arcs, turning with it, the walls are built exactly piece
+    // by piece, planes along lines and cylinders, cones or tori round arcs, where the curve sweep
+    // fits B-spline walls (tangency-labs/solidcraft#11224). Where the exact sweep refuses, the
+    // curve sweep below is tried; where that refuses too, the exact sweep's refusal is the one
+    // returned, as smlib's sweep returns it.
+    let exact = if frame == SweepFrame::Follow {
+        sweep_round_closed_path(profile, path, cap)
+    } else {
+        Ok(None)
+    };
+    if let Ok(Some((b, placed))) = exact {
+        return Ok((b, placed, SweepRoute::Segments));
     }
     let mut placed = unplaced();
     let mut route = SweepRoute::Curve(frame);
@@ -1465,20 +1498,11 @@ pub fn sweep_placed(
             },
         )
     });
-    let body = match body {
-        Ok(b) => b,
-        // Round a closed path of lines and arcs the curve sweep cannot close (a wall shrinking
-        // to an edge): the same exact pieces, the walls closing on each other. Where the curve
-        // sweep builds, its result stays.
-        Err(e) if frame == SweepFrame::Follow => {
-            match sweep_round_closed_path(profile, path, cap) {
-                Ok(Some((b, placed))) => return Ok((b, placed, SweepRoute::Segments)),
-                Ok(None) | Err(_) => return Err(e),
-            }
-        }
-        Err(e) => return Err(e),
-    };
-    Ok((body, placed, route))
+    match (body, exact) {
+        (Ok(body), _) => Ok((body, placed, route)),
+        (Err(_), Err(refused)) => Err(refused),
+        (Err(e), Ok(_)) => Err(e),
+    }
 }
 
 /// The kernel's curve sweep of the profile `curves` along `path` (one curve), with the
@@ -2383,10 +2407,13 @@ fn skinned_loft(
 /// between their ends) is flat: the sides as planar faces on their lines and, with `cap`, the
 /// sections as the caps, stitched and oriented. A side between parallel lines of different
 /// lengths (a tapered duct) is a planar trapezoid, which the skin would make a bilinear
-/// B-spline surface. `None` for any other loft, or where the kernel does not prove a section
-/// closed, a side's lines apart (more than 1e-9) or its fourth corner on the plane of the other
-/// three (the kernel's [`path::point_off_plane_of`] at 1e-9 of its size), or where the planar
-/// faces do not build or stitch: the skin takes it.
+/// B-spline surface. Where the sections share a corner on their planes' common line (within
+/// 1e-9) the side there is a triangle, and where they share a whole edge on it there is no side:
+/// the caps meet along it (two equal rectangles on planes at an angle, sharing an edge on their
+/// common line, loft to a wedge). `None` for any other loft, or where the kernel does not prove
+/// a section closed, a quadrilateral side's fourth corner on the plane of the other three (the
+/// kernel's [`path::point_off_plane_of`] at 1e-9 of its size), every side collapsed, or where
+/// the planar faces do not build or stitch: the skin takes it.
 fn planar_sides(
     k: &mut Kernel,
     counts: &[usize],
@@ -2418,28 +2445,70 @@ fn planar_sides(
         top.push(c.ends(k)?.start);
     }
     let corner = |pts: &[Point3], i: usize| pts.get(i % n0).copied();
-    for i in 0..n0 {
-        let (Some(a0), Some(a1), Some(b0), Some(b1)) = (
-            corner(&bottom, i),
-            corner(&bottom, i + 1),
-            corner(&top, i),
-            corner(&top, i + 1),
-        ) else {
-            return Ok(None);
-        };
-        // each side's lines apart, and its fourth corner on the plane of the other three
-        let (Ok(s0), Ok(s1), Ok(s2), Ok(_)) = (
-            directed::segment_apart(a0, a1, 1e-9),
-            directed::segment_apart(a1, b1, 1e-9),
-            directed::segment_apart(b1, a0, 1e-9),
-            directed::segment_apart(b1, b0, 1e-9),
-        ) else {
-            return Ok(None);
-        };
-        let triangle = [KCurve::from(s0), KCurve::from(s1), KCurve::from(s2)];
-        if path::point_off_plane_of(k, &triangle, b0, 1e-9).ok() != Some(Verdict::No) {
-            return Ok(None);
+    // each side's corners, a corner the two sections share (within 1e-9) taken once: four for a
+    // quadrilateral, three for a triangle (the sections meet at a point of their planes'
+    // common line), two where the side's lines are one line (the sections share an edge on
+    // that line): no side there, the caps meet along it
+    let side = |i: usize| -> Option<Vec<Point3>> {
+        let (a0, a1, b0, b1) = (
+            corner(&bottom, i)?,
+            corner(&top, i)?,
+            corner(&bottom, i + 1)?,
+            corner(&top, i + 1)?,
+        );
+        // in order round the side: a0, the next bottom corner, its top partner, a0's partner
+        let ring = [a0, b0, b1, a1];
+        let mut pts: Vec<Point3> = Vec::new();
+        for p in ring {
+            let same = |q: &Point3| directed::segment_apart(*q, p, 1e-9).is_err();
+            if !pts.last().is_some_and(same) {
+                pts.push(p);
+            }
         }
+        if pts.len() > 1
+            && pts
+                .first()
+                .zip(pts.last())
+                .is_some_and(|(f, l)| directed::segment_apart(*f, *l, 1e-9).is_err())
+        {
+            pts.pop();
+        }
+        Some(pts)
+    };
+    let mut sides: Vec<Vec<Point3>> = Vec::new();
+    for i in 0..n0 {
+        let Some(pts) = side(i) else {
+            return Ok(None);
+        };
+        match pts.len() {
+            // the sections share this edge: no side
+            0..=2 => {}
+            3 => sides.push(pts),
+            _ => {
+                // its fourth corner on the plane of the other three
+                let (Some(&p0), Some(&p1), Some(&p2), Some(&p3)) =
+                    (pts.first(), pts.get(1), pts.get(2), pts.get(3))
+                else {
+                    return Ok(None);
+                };
+                let (Ok(s0), Ok(s1), Ok(s2)) = (
+                    directed::segment_apart(p0, p1, 1e-9),
+                    directed::segment_apart(p1, p2, 1e-9),
+                    directed::segment_apart(p2, p0, 1e-9),
+                ) else {
+                    return Ok(None);
+                };
+                let triangle = [KCurve::from(s0), KCurve::from(s1), KCurve::from(s2)];
+                if path::point_off_plane_of(k, &triangle, p3, 1e-9).ok() != Some(Verdict::No) {
+                    return Ok(None);
+                }
+                sides.push(pts);
+            }
+        }
+    }
+    // a loft whose sides all collapse (the sections one loop) is no solid: the skin takes it
+    if sides.is_empty() {
+        return Ok(None);
     }
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     let region = b.infinite_region();
@@ -2462,16 +2531,8 @@ fn planar_sides(
             face(b, fenv, &bottom)?;
             face(b, fenv, &top)?;
         }
-        for i in 0..n0 {
-            let (Some(a0), Some(a1), Some(b0), Some(b1)) = (
-                corner(&bottom, i),
-                corner(&bottom, i + 1),
-                corner(&top, i),
-                corner(&top, i + 1),
-            ) else {
-                return Err(Error::Argument);
-            };
-            face(b, fenv, &[a0, a1, b1, b0])?;
+        for pts in &sides {
+            face(b, fenv, pts)?;
         }
         Ok(())
     });
@@ -3383,6 +3444,69 @@ pub fn sweep_stations(profile: &[Curve], stations: &[Affine], end: Ends) -> Resu
     })
 }
 
+/// The skin through `curves` (`counts[i]` curves a section, interpolated across the sections at
+/// `degree`, the ends capped when `cap`: `SmApiCreateSkinPrimitive`), the sections the profile
+/// placed by each of `stations`, each side wall swept from profile arcs that every station
+/// carries onto one cylinder made that cylinder where it is proved to lie on it. `arcs` names,
+/// per profile curve (a section's curves in order), the arc it is (`(centre, axis, radius)`),
+/// `None` for any other curve; which arcs the stations carry onto a cylinder is the kernel's
+/// test (`arc_round_wall`), and a wall that is not proved on its cylinder, or whose replacement
+/// fails, stays the skin's B-spline (`solidcore::sweep::skin_round_walls`). With no such arc,
+/// the plain skin.
+///
+/// # Errors
+/// The skin's; a wall's rollback snapshot.
+#[allow(clippy::too_many_arguments)] // the skin's arguments, the arcs and the stations
+pub fn skin_with_round_walls(
+    k: &mut Kernel,
+    counts: &[usize],
+    curves: &[Option<&KCurve>],
+    degree: usize,
+    cap: bool,
+    arcs: &[Option<ProfileArc>],
+    stations: &[StationMap],
+) -> std::result::Result<Brep, SolidError> {
+    let round: Vec<Option<RoundWall>> = arcs
+        .iter()
+        .map(|arc| arc.and_then(|(c, a, r)| arc_round_wall(c, a, r, stations)))
+        .collect();
+    if !round.iter().any(Option::is_some) {
+        return create_skin_primitive(k, counts, curves, degree, cap).map(|r| r.brep);
+    }
+    let (skin, sources) = create_skin_primitive_with_sources(k, counts, curves, degree, cap)?;
+    let mut brep = skin.brep;
+    if let SkinSources::Traced(faces) = sources {
+        let walls = round_walls(&faces, &round);
+        if !walls.is_empty() {
+            walls_as_cylinders(k, &mut brep, &walls)?;
+        }
+    }
+    Ok(brep)
+}
+
+/// The side faces of a traced skin swept from curves of one cylinder only (`round`, per profile
+/// curve; a face's curves are indices into every section's curves, `round.len()` a section), each
+/// with that cylinder.
+fn round_walls(
+    faces: &[(FaceId, Vec<usize>)],
+    round: &[Option<RoundWall>],
+) -> Vec<(FaceId, RoundWall)> {
+    let n = round.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    faces
+        .iter()
+        .filter_map(|(f, curves)| {
+            let wall = (*round.get(curves.first()? % n)?)?;
+            curves
+                .iter()
+                .all(|&i| round.get(i % n).copied().flatten() == Some(wall))
+                .then_some((*f, wall))
+        })
+        .collect()
+}
+
 /// The screw sweep of `profile` about the axis through `origin` along `axis`: `turns` turns
 /// rising `pitch` each, the walls within `tolerance` of their screw surfaces, capped; with a
 /// `law`, the section moved off the axis by the piecewise linear offset of its (turn, offset)
@@ -3474,7 +3598,8 @@ pub fn screw_sweep_with(
     turns: f64,
     options: &ScrewSweepOptions<'_>,
 ) -> Result<Body> {
-    screw_sweep_faces_with(profile, origin, axis, pitch, turns, options).map(|(body, _)| body)
+    // the walls' profile curves are not asked for: the body is not read back for them
+    screw_swept(profile, origin, axis, pitch, turns, options).map(|(body, _)| body)
 }
 
 /// [`screw_sweep_with`] with the profile curve each face comes from: entry `i` is the index
@@ -3492,6 +3617,32 @@ pub fn screw_sweep_faces_with(
     turns: f64,
     options: &ScrewSweepOptions<'_>,
 ) -> Result<(Body, Vec<Option<usize>>)> {
+    let (body, walls) = screw_swept(profile, origin, axis, pitch, turns, options)?;
+    // The faces in the order the record lists them, which is the order a body's record reads.
+    let curves = body.with_record(screw_call(options), |_, _, order| {
+        Ok(wall_curves(&order.faces, &walls))
+    })??;
+    Ok((body, curves))
+}
+
+/// The call's name: the radial sweep's with a law, the screw sweep's without.
+fn screw_call(options: &ScrewSweepOptions<'_>) -> &'static str {
+    if options.law.is_some() {
+        "screw_sweep_radial"
+    } else {
+        "screw_sweep"
+    }
+}
+
+/// [`screw_sweep_with`]'s body and its walls' faces, each with its profile curve's index.
+fn screw_swept(
+    profile: &[Curve],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    pitch: f64,
+    turns: f64,
+    options: &ScrewSweepOptions<'_>,
+) -> Result<(Body, Vec<(FaceId, usize)>)> {
     let ScrewSweepOptions {
         law,
         tolerance,
@@ -3522,11 +3673,7 @@ pub fn screw_sweep_faces_with(
             }
         }
     }
-    let call = if law.is_some() {
-        "screw_sweep_radial"
-    } else {
-        "screw_sweep"
-    };
+    let call = screw_call(options);
     let walls = match walls {
         ScrewWalls::Pieces => screw::Walls::Pieces,
         ScrewWalls::Joined => screw::Walls::Joined,
@@ -3550,10 +3697,7 @@ pub fn screw_sweep_faces_with(
         }
     })?;
     let (brep, walls) = built?;
-    let body = Body::new(brep);
-    // The faces in the order the record lists them, which is the order a body's record reads.
-    let curves = body.with_record(call, |_, _, order| Ok(wall_curves(&order.faces, &walls)))??;
-    Ok((body, curves))
+    Ok((Body::new(brep), walls))
 }
 
 /// Whether the section's curves lie in one half-plane through the axis (through `origin` along
@@ -3964,12 +4108,12 @@ mod tests {
             .collect()
     }
 
-    /// A 4 x 3 rectangle with a 2 x 1 hole swept round a closed path, which takes the curve
-    /// sweep: each loop is swept on its own and the hole's tube taken from the outer one's, so
-    /// the solid is the area between them times the path's length (Pappus: both loops are
-    /// centred on the path). Until each loop was swept on its own, every loop's tube bounded a
-    /// solid of its own and the hole's added its volume; `curve_sweep` takes the holes the same
-    /// way.
+    /// A 4 x 3 rectangle with a 2 x 1 hole swept round a closed path of lines and arcs, which
+    /// takes the exact sweep piece by piece: each loop is swept on its own and the hole's tube
+    /// taken from the outer one's, so the solid is the area between them times the path's length
+    /// (Pappus: both loops are centred on the path). Until each loop was swept on its own, every
+    /// loop's tube bounded a solid of its own and the hole's added its volume; `curve_sweep`
+    /// takes the holes the same way.
     #[test]
     fn a_profile_s_holes_are_taken_away_round_a_closed_path() {
         let (path, length) = rounded_rectangle();
@@ -3977,7 +4121,7 @@ mod tests {
         for backwards in [false, true] {
             let profile = [rectangle(4.0, 3.0, false), rectangle(2.0, 1.0, backwards)].concat();
             let (body, _, route) = sweep_placed(&profile, &path, SweepFrame::Follow, true).unwrap();
-            assert_eq!(route, SweepRoute::Curve(SweepFrame::Follow));
+            assert_eq!(route, SweepRoute::Segments);
             let v = body.volume(1e-8).unwrap();
             assert!(
                 (v - expected).abs() < 1e-4 * expected,
@@ -4007,6 +4151,11 @@ mod tests {
         let profile = rectangle(4.0, 3.0, false);
         let (body, ..) = sweep_placed(&profile, &path, SweepFrame::Follow, true).unwrap();
         assert!(body.holds_proof(), "sweep_placed");
+        // and with a hole, whose tube is taken from the outer loop's (the #30761 review)
+        let holed = [rectangle(4.0, 3.0, false), rectangle(2.0, 1.0, false)].concat();
+        let (body, _, route) = sweep_placed(&holed, &path, SweepFrame::Follow, true).unwrap();
+        assert_eq!(route, SweepRoute::Segments);
+        assert!(body.holds_proof(), "sweep_placed, holed");
         let (body, _) =
             curve_sweep(&profile, &path, SweepFrame::Follow, true, Contract::Proved).unwrap();
         assert!(body.holds_proof(), "curve_sweep, proved");

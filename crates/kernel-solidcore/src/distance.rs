@@ -6,7 +6,7 @@
 //! points, each body offers the face there and the edges of that face that pass close by; the
 //! points are moved in turn to the nearest point of one feature from the other (alternating
 //! projection) until they settle, on analytic surfaces in closed form, on other surfaces through
-//! the record's point inversion ([`SurfaceEval::project`]) and on curves by a bracketed search of
+//! the record's point inversion ([`ExactSurface::project`]) and on curves by a bracketed search of
 //! the record curve's own points. A point that settles off its face (past the
 //! face's boundary) is dropped: the face's edges, offered too, then carry the minimum.
 
@@ -14,28 +14,18 @@ use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Curve;
 use solidcraft_geom::mesh_distance::{MeshClosest, TriangleSet};
 use solidcraft_geom::{Aabb3, Mesh};
-use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use crate::body::{Body, PointClass};
 use crate::surface_kind::{FaceSurface, surface_of};
 use crate::{KernelError, Result, guard};
 
-/// The minimum distance between two bodies and the points where it is reached.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BodyDistance {
-    pub distance: f64,
-    /// On the first body.
-    pub from: Vec3,
-    /// On the second body.
-    pub to: Vec3,
-    /// Measured on the exact faces and edges (false: on the meshes, for a mesh body or where the
-    /// exact geometry gave no answer).
-    pub exact: bool,
-}
+pub use solidcraft_kernel_api::body_values::BodyDistance;
 
 /// A body made ready for distance queries: its mesh's triangles under a hierarchy, and its faces
 /// and edges initialized lazily as individual exact queries need them. Share one between the
@@ -48,8 +38,8 @@ pub struct DistanceShape<'a> {
     mesh_transform: Option<[[f64; 4]; 4]>,
     set: TriangleSet,
     chord: f64,
-    faces: OnceLock<Vec<OnceLock<Option<SurfaceEval>>>>,
-    edges: OnceLock<Vec<OnceLock<Option<(CurveEval, [f64; 2])>>>>,
+    faces: OnceLock<Vec<OnceLock<Option<ExactSurface>>>>,
+    edges: OnceLock<Vec<OnceLock<Option<(ExactCurve, [f64; 2])>>>>,
     surfaces: OnceLock<Vec<OnceLock<Option<FaceSurface>>>>,
 }
 
@@ -99,8 +89,8 @@ impl<'a> DistanceShape<'a> {
 
     /// Rough heap footprint of this shape's triangle hierarchy and lazy evaluator tables in bytes.
     pub fn estimated_bytes(&self) -> usize {
-        let face_slots = self.faces.get().map_or(0, |v| v.capacity().saturating_mul(std::mem::size_of::<OnceLock<Option<SurfaceEval>>>()));
-        let edge_slots = self.edges.get().map_or(0, |v| v.capacity().saturating_mul(std::mem::size_of::<OnceLock<Option<(CurveEval, [f64; 2])>>>()));
+        let face_slots = self.faces.get().map_or(0, |v| v.capacity().saturating_mul(std::mem::size_of::<OnceLock<Option<ExactSurface>>>()));
+        let edge_slots = self.edges.get().map_or(0, |v| v.capacity().saturating_mul(std::mem::size_of::<OnceLock<Option<(ExactCurve, [f64; 2])>>>()));
         let surf_slots = self.surfaces.get().map_or(0, |v| v.capacity().saturating_mul(std::mem::size_of::<OnceLock<Option<FaceSurface>>>()));
         self.set.estimated_bytes().saturating_add(face_slots).saturating_add(edge_slots).saturating_add(surf_slots)
     }
@@ -115,16 +105,16 @@ impl<'a> DistanceShape<'a> {
         self.set.closest(&other.set, limit)
     }
 
-    fn face_eval(&self, face: usize) -> Option<&SurfaceEval> {
+    fn face_eval(&self, face: usize) -> Option<&ExactSurface> {
         let slots = self.faces.get_or_init(|| (0..self.body.face_count()).map(|_| OnceLock::new()).collect());
-        slots.get(face)?.get_or_init(|| self.body.record().faces.get(face).and_then(|f| SurfaceEval::new(f.parameters()).ok())).as_ref()
+        slots.get(face)?.get_or_init(|| self.body.record().faces.get(face).and_then(|f| ExactSurface::new(f.parameters()).ok())).as_ref()
     }
 
-    fn edge_eval(&self, edge: usize) -> Option<&(CurveEval, [f64; 2])> {
+    fn edge_eval(&self, edge: usize) -> Option<&(ExactCurve, [f64; 2])> {
         let slots = self.edges.get_or_init(|| (0..self.body.edge_count()).map(|_| OnceLock::new()).collect());
         slots
             .get(edge)?
-            .get_or_init(|| self.body.record().edges.get(edge).and_then(|e| CurveEval::new(e.parameters()).ok().map(|c| (c, e.interval))))
+            .get_or_init(|| self.body.record().edges.get(edge).and_then(|e| ExactCurve::read(e.parameters()).ok().map(|c| (c, e.interval))))
             .as_ref()
     }
 
@@ -258,9 +248,17 @@ fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Ve
 pub fn body_distance(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result<Option<BodyDistance>> {
     let slack = 2.0 * (a.chord + b.chord);
     let Some(m) = a.mesh_closest(b, if limit.is_finite() { limit + slack } else { f64::INFINITY }) else { return Ok(None) };
+    body_distance_from_mesh(a, b, m).map(Some)
+}
+
+/// [`body_distance`] once its mesh query has found `m`, for a caller that already holds it: `m`
+/// is what `a.mesh_closest(b, limit + 2 * (a.chord() + b.chord()))` returned (`f64::INFINITY`
+/// for any limit), so the meshes are not walked again for the nearest pair.
+pub fn body_distance_from_mesh(a: &DistanceShape, b: &DistanceShape, m: MeshClosest) -> Result<BodyDistance> {
+    let slack = 2.0 * (a.chord + b.chord);
     let mesh = BodyDistance { distance: m.distance, from: m.a, to: m.b, exact: false };
     if a.body.is_mesh() || b.body.is_mesh() {
-        return Ok(Some(mesh));
+        return Ok(mesh);
     }
     // The face pairs near the nearest mesh points, each with its nearest triangle pair.
     let mut seeds: HashMap<(u32, u32), MeshClosest> = HashMap::new();
@@ -302,10 +300,10 @@ pub fn body_distance(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result
     })?;
     // The exact minimum lies within the chords of the mesh's; an answer outside that went astray.
     let chords = a.chord + b.chord + 1e-9 * a.body.size().max(b.body.size()).max(1.0);
-    Ok(Some(match best {
+    Ok(match best {
         Some(e) if e.distance <= m.distance + chords && e.distance >= m.distance - chords => e,
         _ => mesh,
-    }))
+    })
 }
 
 /// Exact point witness proving two closed solids share interior volume, for catching a boolean
@@ -505,13 +503,7 @@ fn interior_candidates(a: &DistanceShape, b: &DistanceShape, region: &Aabb3, cap
     out
 }
 
-/// Faces or edges of a body, by their index in the body's face or edge order: what one item of a
-/// measurement is on the body's exact B-rep ([`edges_closest`], [`point_closest`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Members<'a> {
-    Faces(&'a [usize]),
-    Edges(&'a [usize]),
-}
+pub use solidcraft_kernel_api::body_values::Members;
 
 /// The closest points of edges `edges` of `a` (over each edge's own interval) and the faces (as
 /// they are trimmed) or edges `to` of `b`, on the exact curves and surfaces: the kernel's
@@ -564,6 +556,12 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
 /// [`KernelError::Failed`] for a B-rep body the kernel can't take, and when the kernel finds no
 /// closest point or refuses the solve.
 pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistance>> {
+    // A body another kernel holds: its kernel's nearest point, when it gives one, so no record
+    // is made.
+    if let Some(given) = b.held_closest_to_point(p, to) {
+        let found = given?.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest point".into()))?;
+        return Ok(Some(BodyDistance { distance: found.1, from: p, to: found.0, exact: true }));
+    }
     let Some(form_b) = exact_body(b)? else { return Ok(None) };
     let (ops_b, order_b) = &*form_b;
     let (faces, edges) = members(to);
@@ -594,6 +592,17 @@ pub fn segment_closest(start: Vec3, end: Vec3, body: &Body, to: Members) -> Resu
 /// `Some(false)` when real interior overlap is proved, and `None` for mesh bodies, conversion
 /// errors, or undecided geometry.
 pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
+    // Two bodies one other kernel holds: its answer, when it gives one, so no record is made.
+    if let (Some(ha), Some(hb)) = (a.held_body(), b.held_body())
+        && ha.backend() == hb.backend()
+        && let Some(given) = crate::guard("interiors disjoint", || ha.interiors_disjoint(hb).transpose().map_err(crate::KernelError::from))
+            .unwrap_or_else(|e| {
+                log::warn!("the bodies {} holds give no interference answer ({e}); their records answer", ha.backend());
+                None
+            })
+    {
+        return given;
+    }
     let (Some(form_a), Some(form_b)) = (exact_body(a).ok()?, exact_body(b).ok()?) else {
         return None;
     };

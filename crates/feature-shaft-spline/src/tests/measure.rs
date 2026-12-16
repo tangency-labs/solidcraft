@@ -1,6 +1,7 @@
 //! The measurement itself, checked against the slow way: every point of each part against every
 //! chord of the other. Parts with long straight pieces among short ones are the case the cells of
 //! the search must not get wrong.
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use super::common::Dice;
@@ -11,7 +12,7 @@ use crate::mesh::{Body, Material, gap};
 fn to_chord(p: Point, a: Point, b: Point) -> f64 {
     let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
     let t = (((p[0] - a[0]) * ex + (p[1] - a[1]) * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
-    (p[0] - a[0] - t * ex).hypot(p[1] - a[1] - t * ey)
+    (p[0] - a[0] - t * ex).det_hypot(p[1] - a[1] - t * ey)
 }
 
 /// The smallest distance between two closed chains that do not overlap, the slow way.
@@ -32,7 +33,7 @@ fn star(dice: &mut Dice, centre: Point, corners: usize, low: f64, high: f64) -> 
             let uneven = 0.4 * (dice.roll() % 1000) as f64 / 1000.0;
             let angle = TAU * (k as f64 + uneven) / corners as f64;
             let radius = low + (high - low) * (dice.roll() % 1000) as f64 / 1000.0;
-            [centre[0] + radius * angle.cos(), centre[1] + radius * angle.sin()]
+            [centre[0] + radius * angle.det_cos(), centre[1] + radius * angle.det_sin()]
         })
         .collect()
 }
@@ -47,7 +48,7 @@ fn the_gap_is_the_gap_found_the_slow_way() -> crate::Result<()> {
         let a = star(&mut dice, [0.0, 0.0], corners[round % 6], 6.0, 10.0);
         let apart = 20.05 + (dice.roll() % 3000) as f64 / 1000.0;
         let direction = (dice.roll() % 628) as f64 / 100.0;
-        let b = star(&mut dice, [apart * direction.cos(), apart * direction.sin()], corners[(round / 6) % 6], 6.0, 10.0);
+        let b = star(&mut dice, [apart * direction.det_cos(), apart * direction.det_sin()], corners[(round / 6) % 6], 6.0, 10.0);
         let (body_a, body_b) = (Body::new(a.clone(), Material::Inside)?, Body::new(b.clone(), Material::Inside)?);
         let expected = slowly(&a, &b);
         for reach in [expected * 1.0001, expected + 0.5, 50.0] {
@@ -76,7 +77,7 @@ fn a_corner_at_a_repeated_point_is_judged_by_the_chords_on_either_side() -> crat
     let triangle = Body::new(vec![[-1.0, -0.01], [0.0, 0.0], [0.0, 0.0], [-1.0, 0.01]], Material::Inside)?;
     let square = Body::new(vec![[0.009, 0.099], [0.011, 0.099], [0.011, 0.101], [0.009, 0.101]], Material::Inside)?;
     // The parts do not overlap: the square's nearest corner is this far from the tip.
-    let expected = 0.009_f64.hypot(0.099);
+    let expected = 0.009_f64.det_hypot(0.099);
     for (a, b) in [(&triangle, &square), (&square, &triangle)] {
         let found = gap(a, b, 0.2)?.expect("within reach");
         assert!(found.distance > 0.0 && (found.distance - expected).abs() < 1e-12, "{} for {expected}", found.distance);
@@ -88,7 +89,7 @@ fn a_corner_at_a_repeated_point_is_judged_by_the_chords_on_either_side() -> crat
 fn a_long_bar_beside_a_fine_wheel_is_measured_rightly() -> crate::Result<()> {
     // A bar of four chords, one of them 400 mm long, 0.25 mm from a circle of 20,000 chords.
     let bar = Body::new(vec![[10.25, -200.0], [12.0, -200.0], [12.0, 200.0], [10.25, 200.0]], Material::Inside)?;
-    let wheel: Vec<Point> = (0..20_000).map(|i| TAU * f64::from(i) / 20_000.0).map(|a| [10.0 * a.cos(), 10.0 * a.sin()]).collect();
+    let wheel: Vec<Point> = (0..20_000).map(|i| TAU * f64::from(i) / 20_000.0).map(|a| [10.0 * a.det_cos(), 10.0 * a.det_sin()]).collect();
     let wheel = Body::new(wheel, Material::Inside)?;
     for step in 0..200 {
         // The wheel's nearest corner is at most half a chord off the line of centres: 1.3e-7 mm

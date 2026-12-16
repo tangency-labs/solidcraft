@@ -669,6 +669,7 @@ fn count(n: usize) -> Result<i64, HarnessError> {
 /// `faces edges vertices regions manifold_solid` of a B-rep, then per region
 /// `is_void is_infinite shells` and per shell `faceuses mate_region` (the shim's `put_brep`).
 fn put_brep(o: &mut Vec<i64>, b: &Brep) -> Result<(), Stop> {
+    crate::soundness::measure_copy(b);
     let regions = brep_p1::regions(b, None).map_err(|e| stop("GetRegions", &e))?;
     let manifold = brep_p2::is_manifold_solid(b).map_err(|e| stop("IsManifoldSolid", &e))?;
     o.push(count(b.face_list().len())?);

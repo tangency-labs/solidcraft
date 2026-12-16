@@ -54,7 +54,7 @@ fn corpus_designs_replay_from_their_scripts() {
     let mut replayed = 0;
     for p in corpus() {
         let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("doc.open", &json!({"path": p.to_string_lossy()})).unwrap();
         let r = match s.execute("timeline.export_script", &json!({})) {
             Ok(r) => r,
@@ -62,7 +62,7 @@ fn corpus_designs_replay_from_their_scripts() {
         };
         // Through text, as a script file would carry it.
         let script: Value = serde_json::from_str(&r["script"].to_string()).unwrap();
-        let mut t = Session::default();
+        let mut t = solidcraft_engine_app::session();
         t.run_script(&script).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(t.doc.features, s.doc.features, "{name}: timeline");
         assert_eq!(params(&t), params(&s), "{name}: parameters");
@@ -136,7 +136,7 @@ fn script_export_warns_about_omitted_print_faces_on_stderr() {
     std::fs::create_dir_all(&dir).unwrap();
     let saved = dir.join("block.sc");
     let exported = dir.join("block.json");
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "body_name": "Block"})).unwrap();
     s.execute("body.print_face", &json!({"body": "Block", "point": [10, 5, 0]})).unwrap();
     s.execute("file.save", &json!({"path": saved})).unwrap();
@@ -159,7 +159,7 @@ fn script_export_warns_about_omitted_print_faces_on_stderr() {
             out.stdout
         };
         let script: Value = serde_json::from_slice(&script).unwrap();
-        let mut replayed = Session::default();
+        let mut replayed = solidcraft_engine_app::session();
         replayed.run_script(&script).unwrap();
         assert!(replayed.doc.print_faces.is_empty());
         assert_eq!(replayed.doc.features, s.doc.features);
@@ -175,7 +175,7 @@ fn script_refuses_a_second_file_and_options_it_does_not_take() {
     let dir = std::env::temp_dir().join(format!("solidcraft-script-arguments-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let saved = dir.join("block.sc");
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5})).unwrap();
     s.execute("file.save", &json!({"path": saved})).unwrap();
     let written = dir.join("block.json");
@@ -232,7 +232,7 @@ fn a_design_with_an_imported_step_part_replays_from_its_script() {
     cli(&["script".as_ref(), imported.as_ref(), "--out".as_ref(), exported.as_ref()]);
     let replay: Value = serde_json::from_str(&std::fs::read_to_string(&exported).unwrap()).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.run_script(&replay).unwrap_or_else(|e| panic!("{e}: {replay:#}"));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", errors(&s));
     let world = s.world_state().unwrap();

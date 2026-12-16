@@ -216,3 +216,14 @@ fn check_blob_named_validates_entry_and_budget_without_inflating_payload() {
     let mut full = Reader::new(Cursor::new(&bytes), LIMITS).unwrap();
     assert!(full.blob_named(&name, "bin").is_err(), "external full read still inflates and rejects corrupt stream");
 }
+
+#[test]
+fn a_container_over_the_expanded_limit_reports_the_whole_total() {
+    let mut writer = Writer::new(LIMITS);
+    writer.part("a.json", b"123456", false).unwrap();
+    writer.part("b.json", b"123", false).unwrap();
+    writer.part("c.json", b"12", false).unwrap();
+    let bytes = writer.finish().unwrap();
+    let limits = Limits { max_expanded: || 8, ..LIMITS };
+    assert_eq!(Reader::new(Cursor::new(bytes), limits).err(), Some(FormatError::TooLarge { size: 11, limit: 8 }));
+}
