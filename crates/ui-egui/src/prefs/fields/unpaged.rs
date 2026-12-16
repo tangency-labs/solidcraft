@@ -125,6 +125,10 @@ macro_rules! unpaged_preferences {
             /// the next, across restarts too. Set by the report's own check box; no Preferences page shows
             /// or resets it. Off until the person first ticks it.
             report_include_design: bool = false;
+            /// A problem report's kernel case box ("Include the failing operation's geometry"): ticked or not
+            /// the last time a report offered it, kept for the next. Set by the box only; no Preferences
+            /// page shows or resets it. Off until the person first ticks it.
+            report_kernel_case: bool = false;
             /// Save as mesh: the last format (`stl` or `3mf`). Older versions also kept a "send to slicer"
             /// choice here (`save_mesh_send`, `save_mesh_slicer`); a settings file that still has them loads,
             /// and they are ignored.
