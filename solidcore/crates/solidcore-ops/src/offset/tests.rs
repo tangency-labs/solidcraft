@@ -10962,6 +10962,71 @@ mod drafts {
         assert_eq!(report.failures, 0, "{}", report.text);
     }
 
+    /// The volume of the 60 x 60 x 5 plate cut by two Ø6 through-holes whose centres are `d`
+    /// apart, the second drafted by `t` (tan of the angle) about the plate's foot, derived apart
+    /// from the kernel: at height z the holes are discs of radius r = 3 and R = 3 + z t, and the
+    /// two overlap in I = R^2 acos(a) + r^2 acos(b) - sqrt(D) / 2 with a = (d^2 + R^2 - r^2) /
+    /// (2 d R), b = (d^2 + r^2 - R^2) / (2 d r) and D = (-d + R + r)(d + R - r)(d - R + r)
+    /// (d + R + r), so V = 18000 - the integral of pi (R^2 + r^2) - I over z in 0..5 (composite
+    /// Simpson, the integrand smooth, so far inside the test's 1e-6).
+    fn plate_with_a_drafted_overlapping_hole_volume(d: f64, t: f64) -> f64 {
+        let r = 3.0_f64;
+        let removed = |z: f64| {
+            let big = r + z * t;
+            let a = (d * d + big * big - r * r) / (2.0 * d * big);
+            let b = (d * d + r * r - big * big) / (2.0 * d * r);
+            let disc = (-d + big + r) * (d + big - r) * (d - big + r) * (d + big + r);
+            let both = big * big * a.acos() + r * r * b.acos() - disc.sqrt() / 2.0;
+            PI * (big * big + r * r) - both
+        };
+        let n = 200;
+        let h = 5.0 / f64::from(n);
+        let mut sum = removed(0.0) + removed(5.0);
+        for i in 1..n {
+            sum += removed(f64::from(i) * h) * if i % 2 == 1 { 4.0 } else { 2.0 };
+        }
+        18000.0 - sum * h / 3.0
+    }
+
+    /// Draft is refused on a valid wall: the second of two Ø6 through-holes 3 apart in a
+    /// 60 x 60 x 5 plate (so the holes overlap) drafted 3 degrees, hinge on the plate's foot,
+    /// refused "how far its neighbours extend to meet it has no certified bound". The wall is
+    /// an ordinary bounded solid (the circles cross at two points throughout the 5): the body
+    /// built is the plate less the holes, the second hole widening with height.
+    #[test]
+    fn a_hole_wall_overlapped_by_another_hole_drafts_to_its_closed_form() {
+        all_fixes();
+        let mut b = make_box([0.0; 3], [60.0, 60.0, 5.0]).unwrap();
+        for x in [15.0, 18.0] {
+            let hole = make_cylinder([x, 30.0, -1.0], 3.0, 7.0).unwrap();
+            b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        let o = order(&b);
+        let wall = face(&b, &o, |bx| {
+            bx.min().x > 15.0 && bx.max().x > 20.0 && bx.max().x < 22.0 && bx.max().z > bx.min().z
+        });
+        draft(&b, &o, &[wall], [0.0; 3], Z, Z, THREE).unwrap();
+        assert!(b.is_manifold_solid().unwrap());
+        b.check_solid().unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{}", report.text);
+        let wanted = plate_with_a_drafted_overlapping_hole_volume(3.0, TAN_THREE);
+        assert!(rel(volume(&b), wanted) < 1e-6, "{} vs {wanted}", volume(&b));
+        // at z = 2.5 the drafted hole's radius is R = 3 + 2.5 tan 3 degrees = 3.1310, the
+        // fixed one's 3: along y = 30 each hole is void out to its far side and material past it
+        let big = 3.0 + 2.5 * TAN_THREE;
+        for (point, wanted) in [
+            ([18.0 + big - 0.05, 30.0, 2.5], crate::PointClass::Outside),
+            ([18.0 + big + 0.05, 30.0, 2.5], crate::PointClass::Inside),
+            ([15.0 - 3.0 + 0.05, 30.0, 2.5], crate::PointClass::Outside),
+            ([15.0 - 3.0 - 0.05, 30.0, 2.5], crate::PointClass::Inside),
+        ] {
+            assert_eq!(b.classify_point(point).unwrap(), wanted, "{point:?}");
+        }
+    }
+
     /// S8075 of the public stress corpus: drafting the outer wall opens the three
     /// blind holes through the side. Their walls must be trimmed against the cone.
     #[test]
