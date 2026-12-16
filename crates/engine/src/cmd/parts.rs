@@ -3446,7 +3446,7 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         .ok()
         .map(|old| classed(identity(&part.family, &part.size, &old, ThreadMode::of(&part)), class.as_deref()));
     set_identity(s, comp, classed(identity(&part.family, &size, &sh, mode), class.as_deref()), was);
-    let warnings = if size != part.size || shape_len(&sh) != part.length { drop_catalog_number(s, comp) } else { Vec::new() };
+    let warnings = if !same_size || shape_len(&sh) != part.length { drop_catalog_number(s, comp) } else { Vec::new() };
     s.doc_mut()
         .parts
         .insert(comp, solidcraft_doc::StandardPart { family: part.family.clone(), size: size.clone(), length: shape_len(&sh), thread: mode.saved() });

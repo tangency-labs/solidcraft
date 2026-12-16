@@ -618,7 +618,7 @@ fn study_steps<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error>
 fn above_zero<'de, D: Deserializer<'de>>(d: D, key: &str) -> Result<Option<f64>, D::Error> {
     Value::deserialize(d)?
         .as_f64()
-        .filter(|n| n.is_finite() && *n > 0.0 && *n < 1e9)
+        .filter(|n| n.is_finite() && *n > 0.0 && *n < 1e9 && (1.0 / *n).is_finite())
         .map(Some)
         .ok_or_else(|| D::Error::custom(whole(format!("`{key}` must be a number above 0"))))
 }

@@ -11,6 +11,8 @@
 //! `parts.fastener` adds the same checks to its reply on request and never refuses a placement
 //! because of them.
 
+use std::collections::{HashMap, HashSet};
+
 use serde_json::Value;
 
 use super::CommandSpec;
@@ -204,7 +206,7 @@ struct Ctx<'a> {
     world: &'a solidcraft_doc::ModelState,
     frames: &'a [Frame],
     /// Each placed standard part's occurrence, seat and axis.
-    parts: &'a [(u64, Vec3, Vec3)],
+    parts: HashMap<u64, (Vec3, Vec3)>,
     opts: &'a Options,
     cmd: &'a str,
 }
@@ -222,18 +224,10 @@ pub(crate) fn check(s: &Session, only: Option<&[u64]>, opts: &Options, cmd: &str
     let st = s.model.state();
     let placed = s.placed_document();
     let frames = placed.body_frames_with_source(&st);
-    // The standard parts' frames, once.
-    let parts: Vec<(u64, Vec3, Vec3)> = s
-        .doc
-        .occurrences
-        .iter()
-        .filter(|o| s.doc.parts.contains_key(&o.component))
-        .map(|o| {
-            let (position, axis) = frame_of(&placed, o.id);
-            (o.id, position, axis)
-        })
-        .collect();
-    let ctx = Ctx { s, placed: &placed, world: &world, frames: &frames, parts: &parts, opts, cmd };
+    // The standard parts' frames, once, indexed by occurrence id.
+    let parts: HashMap<u64, (Vec3, Vec3)> =
+        s.doc.occurrences.iter().filter(|o| s.doc.parts.contains_key(&o.component)).map(|o| (o.id, frame_of(&placed, o.id))).collect();
+    let ctx = Ctx { s, placed: &placed, world: &world, frames: &frames, parts, opts, cmd };
     let mut out = Vec::new();
     for occ in &s.doc.occurrences {
         if s.doc.parts.contains_key(&occ.component) && only.is_none_or(|ids| ids.contains(&occ.id)) {
@@ -272,10 +266,7 @@ impl Ctx<'_> {
     /// Where an occurrence's part is seated (the origin of its frame) and the unit direction of its
     /// +z, in the world.
     fn frame(&self, occ: u64) -> (Vec3, Vec3) {
-        match self.parts.iter().find(|p| p.0 == occ) {
-            Some((_, position, axis)) => (*position, *axis),
-            None => frame_of(self.placed, occ),
-        }
+        self.parts.get(&occ).copied().unwrap_or_else(|| frame_of(self.placed, occ))
     }
 
     /// Whether the occurrence's part lies on the line through `position` along `axis`: its axis
@@ -302,7 +293,7 @@ impl Ctx<'_> {
 
     /// Whether the occurrence is a placed standard part.
     fn is_part(&self, occ: u64) -> bool {
-        self.parts.iter().any(|p| p.0 == occ)
+        self.parts.contains_key(&occ)
     }
 
     /// The widest bore about its axis that counts as the hole an occurrence's part sits in: the
@@ -422,7 +413,7 @@ impl Ctx<'_> {
         let space = Space { origin, direction: axis, body };
         // The part itself, the standard parts it is joined to and every standard part on its axis
         // (the bolt through a nut, whose tip is in the socket) are not in the way.
-        let mut mine = vec![occ.id];
+        let mut mine = HashSet::from([occ.id]);
         for j in &self.s.doc.assembly.joints {
             let other = if j.b.occurrence == occ.id {
                 j.a.occurrence
@@ -433,25 +424,33 @@ impl Ctx<'_> {
             };
             // A part joined in front of the tool (a jam nut placed on this nut) is in its way.
             if self.is_part(other) && self.joined_behind(other, position, axis) {
-                mine.push(other);
+                mine.insert(other);
             }
         }
         for o in &self.s.doc.occurrences {
             if o.id != occ.id && self.is_part(o.id) && self.behind(o.id, position, axis) {
-                mine.push(o.id);
+                mine.insert(o.id);
             }
         }
         let ignore: Vec<String> = self.frames.iter().filter(|f| mine.contains(&f.3.last().copied().unwrap_or(0))).map(|f| f.0.clone()).collect();
         match blockers(self.world, &space, length, &ignore, self.cmd) {
             Ok((blocked, unchecked)) => {
-                let reason = if blocked.is_empty() {
+                let clear = match (blocked.is_empty(), unchecked.is_empty()) {
+                    (true, true) => Some(true),
+                    (true, false) => None,
+                    (false, _) => Some(false),
+                };
+                let reason = if clear == Some(true) {
                     format!("nothing is in the {diameter:.1} mm {tool}'s way along the axis, over {length:.1} mm")
+                } else if blocked.is_empty() {
+                    let names: Vec<String> = unchecked.iter().map(|u| format!("{} ({})", u.body, u.reason)).collect();
+                    format!("the {diameter:.1} mm {tool}'s way could not be fully checked: {}", names.join(", "))
                 } else {
                     let names: Vec<String> =
                         blocked.iter().map(|b| format!("{} ({:.2} mm³, from {:.2} mm along the axis)", b.body, b.volume_mm3, b.from_mm)).collect();
                     format!("the {diameter:.1} mm {tool} is blocked by {}", names.join(", "))
                 };
-                let mut out = answer(tool, diameter, length, origin, Some(blocked.is_empty()), reason);
+                let mut out = answer(tool, diameter, length, origin, clear, reason);
                 out.blocked = blocked;
                 out.unchecked = unchecked;
                 out

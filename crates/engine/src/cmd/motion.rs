@@ -20,8 +20,8 @@ use crate::schema::motion::{
     ContactSetCreated, ContactSetEdited, ContactSetInfo, ContactSets, ContactSwitch, ContactUnchecked, ExplodeCreateParams, ExplodeCreated,
     ExplodeDeleteParams, ExplodeDeleted, ExplodeListParams, ExplodeMoveInfo, ExplodeShowParams, ExplodeShown, ExplodeViews, ExplodedViewInfo,
     FindLimitsParams, FindLimitsResult, MotionListParams, MotionStudies, MotionStudyDeleteParams, MotionStudyDeleted, MotionStudyInfo,
-    MotionStudyKeyInfo, MotionStudyParams, MotionStudySaved, PointAt, StudyConfigKeyInfo, StudyParamKeyInfo, parse_study_configs,
-    parse_study_params, parse_study_segments, study_point,
+    MotionStudyKeyInfo, MotionStudyParams, MotionStudySaved, PointAt, StudyConfigKeyInfo, StudyParamKeyInfo, parse_study_configs, parse_study_params,
+    parse_study_segments, study_point,
 };
 use crate::schema::motion_animation::{AnimationExported, ExportAnimationParams};
 use crate::schema::motion_play::{
@@ -1539,7 +1539,7 @@ fn positive(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
         None => Ok(None),
         Some(v) => v
             .as_f64()
-            .filter(|x| x.is_finite() && *x > 0.0 && *x < 1e9)
+            .filter(|x| x.is_finite() && *x > 0.0 && *x < 1e9 && (1.0 / *x).is_finite())
             .map(Some)
             .ok_or_else(|| bad(cmd, format!("`{key}` must be a number above 0"))),
     }
@@ -1573,17 +1573,23 @@ fn study_timing(s: &Session, p: &Value, cmd: &str, existing: Option<usize>, step
     };
     let (duration_s, timed_steps) = match (duration_in, steps) {
         (Some(d), Some(n)) => {
-            // `motion.list` says all three: they agree when `steps` is the rounded product.
-            let agreed = timed(d, rate_hz)?;
-            // A resampled import has the steps its duration reaches, rounded up.
-            let rounded_up = trajectory::time_to_step(d, rate_hz.unwrap_or_default()).ceil();
-            if agreed != n && f64::from(n) != rounded_up {
-                return Err(bad(
-                    cmd,
-                    format!("give `steps`, or `duration_s` with `sample_rate_hz`, not both (`duration_s` × `sample_rate_hz` is {agreed} steps)"),
-                ));
+            let rate = rate_hz.ok_or_else(|| bad(cmd, "`duration_s` needs `sample_rate_hz`, the steps per second"))?;
+            // A resampled import can have steps rounded up (so both rounded and ceiling agree).
+            let rounded_up = trajectory::time_to_step(d, rate).ceil();
+            let valid_up = rounded_up.is_finite() && (1.0..=100_000.0).contains(&rounded_up);
+            if valid_up && f64::from(n) == rounded_up {
+                (Some(d), Some(n))
+            } else {
+                // `motion.list` says all three: they agree when `steps` is the rounded product.
+                let agreed = timed(d, rate_hz)?;
+                if agreed != n {
+                    return Err(bad(
+                        cmd,
+                        format!("give `steps`, or `duration_s` with `sample_rate_hz`, not both (`duration_s` × `sample_rate_hz` is {agreed} steps)"),
+                    ));
+                }
+                (Some(d), Some(n))
             }
-            (Some(d), Some(n))
         }
         (Some(d), None) => (Some(d), Some(timed(d, rate_hz)?)),
         (None, Some(_)) => (None, None),

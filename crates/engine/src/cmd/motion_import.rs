@@ -154,14 +154,57 @@ fn csv_fields(text: &str, line: usize) -> std::result::Result<Vec<String>, Strin
     }
 }
 
+/// Split CSV text into non-blank records, preserving newlines inside quoted fields.
+fn csv_records(text: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let (mut line, mut rec_line, mut start) = (1usize, 1usize, 0usize);
+    let (mut in_quotes, mut prev_cr) = (false, false);
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            in_quotes = !in_quotes;
+            prev_cr = false;
+        } else if (b == b'\r' || b == b'\n') && !in_quotes {
+            let rec = &text[start..i];
+            if !rec.trim().is_empty() {
+                out.push((rec_line, rec));
+            }
+            if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                i += 1;
+            }
+            line += 1;
+            start = i + 1;
+            rec_line = line;
+            prev_cr = false;
+        } else if b == b'\n' || b == b'\r' {
+            if !(b == b'\n' && prev_cr) {
+                line += 1;
+            }
+            prev_cr = b == b'\r';
+        } else {
+            prev_cr = false;
+        }
+        i += 1;
+    }
+    if start < text.len() {
+        let rec = &text[start..];
+        if !rec.trim().is_empty() {
+            out.push((rec_line, rec));
+        }
+    }
+    out
+}
+
 /// A CSV file: a header row naming the columns, then one row per sample; blank lines are skipped.
 fn csv_table(text: &str) -> std::result::Result<Table, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut lines = text.lines().enumerate().filter(|(_, line)| !line.trim().is_empty());
-    let (at, header) = lines.next().ok_or("the file is empty")?;
-    let names = csv_fields(header, at + 1)?;
+    let mut lines = csv_records(text).into_iter();
+    let (line_no, header) = lines.next().ok_or("the file is empty")?;
+    let names = csv_fields(header, line_no)?;
     if names.iter().any(String::is_empty) {
-        return Err(format!("line {}: a column has no name", at + 1));
+        return Err(format!("line {line_no}: a column has no name"));
     }
     if names.len() > MAX_COLUMNS {
         return Err(format!("more than {MAX_COLUMNS} columns"));
@@ -171,13 +214,13 @@ fn csv_table(text: &str) -> std::result::Result<Table, String> {
         return Err(format!("the column `{name}` is named twice"));
     }
     let mut columns: Vec<(String, Vec<Cell>)> = names.into_iter().map(|name| (name, Vec::new())).collect();
-    for (at, line) in lines {
+    for (line_no, line) in lines {
         if columns.first().is_some_and(|(_, cells)| cells.len() >= MAX_ROWS) {
             return Err(format!("more than {MAX_ROWS} rows"));
         }
-        let fields = csv_fields(line, at + 1)?;
+        let fields = csv_fields(line, line_no)?;
         if fields.len() != columns.len() {
-            return Err(format!("line {}: {} fields, the header has {}", at + 1, fields.len(), columns.len()));
+            return Err(format!("line {line_no}: {} fields, the header has {}", fields.len(), columns.len()));
         }
         for ((_, cells), field) in columns.iter_mut().zip(fields) {
             cells.push(field.parse::<f64>().map_or(Cell::Text, Cell::Number));
@@ -299,8 +342,8 @@ pub(super) fn read(s: &Session, p: &Value, cmd: &str, resample_hz: Option<f64>) 
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(cmd, "`zero_offset` must be true or false")),
     };
-    // (column, joint, factor to the joint's unit)
-    let mut driven: Vec<(&str, u64, f64)> = Vec::new();
+    // (column, joint, factor to the joint's unit, is_angle)
+    let mut driven: Vec<(&str, u64, f64, bool)> = Vec::new();
     for (column, target) in columns {
         if column == time_column {
             return Err(bad(cmd, format!("the time column `{column}` cannot drive a joint")));
@@ -311,11 +354,12 @@ pub(super) fn read(s: &Session, p: &Value, cmd: &str, resample_hz: Option<f64>) 
         if kind.dofs().is_empty() {
             return Err(bad(cmd, format!("joint `{name}` has no moving value for column `{column}`")));
         }
-        if driven.iter().any(|(_, j, _)| *j == joint) {
+        if driven.iter().any(|(_, j, _, _)| *j == joint) {
             return Err(bad(cmd, format!("joint `{name}` is driven by two columns")));
         }
-        let factor = unit_factor(units.get(column.as_str()).copied(), kind.is_angle(0)).map_err(|e| bad(cmd, format!("column `{column}`: {e}")))?;
-        driven.push((column.as_str(), joint, factor));
+        let is_angle = kind.is_angle(0);
+        let factor = unit_factor(units.get(column.as_str()).copied(), is_angle).map_err(|e| bad(cmd, format!("column `{column}`: {e}")))?;
+        driven.push((column.as_str(), joint, factor, is_angle));
     }
     let extension = std::path::Path::new(file).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     let format = match p.get("format") {
@@ -351,7 +395,7 @@ pub(super) fn read(s: &Session, p: &Value, cmd: &str, resample_hz: Option<f64>) 
         Some(rate) => rate,
         None => (rows - 1) as f64 / duration,
     };
-    if !(rate.is_finite() && rate > 0.0) {
+    if !(rate.is_finite() && rate > 0.0 && (1.0 / rate).is_finite()) {
         return Err(bad(cmd, "`sample_rate_hz` must be above 0"));
     }
     if rate >= MAX_VALUE {
@@ -365,11 +409,11 @@ pub(super) fn read(s: &Session, p: &Value, cmd: &str, resample_hz: Option<f64>) 
         ));
     }
     let mut keys = Vec::with_capacity(driven.len());
-    for (column, joint, factor) in driven {
+    for (column, joint, factor, is_angle) in driven {
         let raw = table.numbers(column).map_err(|e| bad(cmd, e))?;
         let offset = if zero_offset { raw.first().copied().unwrap_or(0.0) } else { 0.0 };
         let values: Vec<f64> = raw.iter().map(|v| (v - offset) * factor).collect();
-        if values.iter().any(|v| v.abs() >= MAX_VALUE) {
+        if values.iter().any(|v| v.abs() >= MAX_VALUE || (is_angle && v.to_degrees().abs() >= MAX_VALUE)) {
             return Err(bad(cmd, format!("column `{column}`: values must be within ±1e9")));
         }
         let points: Vec<(f64, f64)> = if resample_hz.is_some() {

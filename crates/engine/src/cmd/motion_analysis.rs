@@ -255,6 +255,9 @@ pub(super) fn plot(s: &mut Session, p: &Value) -> Result<Value> {
     // Sample spacing in steps, or in seconds when the plot is given a duration, or the study a rate.
     let seconds_per_step = duration.map(|d| d / f64::from(m.steps)).or(m.sample_rate_hz.map(|rate| 1.0 / rate));
     let h = f64::from(m.steps) / (n - 1) as f64 * seconds_per_step.unwrap_or(1.0);
+    if seconds_per_step.is_some_and(|sps| !sps.is_finite() || sps <= 0.0) || !h.is_finite() {
+        return Err(bad(cmd, "study step duration is outside the finite range"));
+    }
     let per = if seconds_per_step.is_some() { "s" } else { "step" };
     let step: Vec<f64> = (0..taken).map(|k| step_of(&m, k, n)).collect();
     let time = seconds_per_step.map(|sps| step.iter().map(|st| st * sps).collect());

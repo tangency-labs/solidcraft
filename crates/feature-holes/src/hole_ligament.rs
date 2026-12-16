@@ -17,15 +17,18 @@
 //! along a circle (a dome, an external cone, a torus on the axis).
 //!
 //! A nearest pair is a wall only with material between its ends. The face's outward normal at
-//! the far point must face away from the hole, and the point a little past it (1e-3 mm, at least
-//! 1e-4 of the body's size, on from the hole) must be outside the body. A wall rising beside the
+//! the far point must face away from the hole, and the point a little past it (a twentieth of the
+//! wall on from the hole, 1e-4 to 1e-2 mm, and past the body's own tolerance) must be outside the
+//! body. A wall rising beside the
 //! hole, a rib, a boss, the concave foot where one meets the plate (the plate runs on under it:
 //! that point is on the boundary) cross open air, so that face is dropped and the wall measured
 //! again, unless the distance is 0. A pair that cannot be told stands.
 //!
 //! Tolerances: a hole's axis is the fastener's when its direction agrees within 1e-6 (unit
 //! vectors, about 1e-6 rad) and it lies within 1e-5 of the body's size (at least 1e-5 mm) of the
-//! fastener's line; pieces of a hole join when they meet within 1e-4 of the body's size.
+//! fastener's line; pieces of a hole join when they meet within 1e-4 of the body's size; the far
+//! point is named to a face within 1e-7 of the body's size when more than [`MAX_NAMED`] faces are
+//! searched.
 //!
 //! SolidCraft's fastener checks (#24216).
 
@@ -53,10 +56,11 @@ const SQUARE: f64 = 1e-4;
 const ON_FACE: f64 = 1e-7;
 /// A wall nearer than this fraction of the body's size is a touch, never dropped.
 const TOUCH: f64 = 1e-6;
-/// How far past the far point the open-air probe goes, at least, in mm.
-const PAST_MIN: f64 = 1e-3;
-/// How far past the far point the open-air probe goes, at least, as a fraction of the body's size.
-const PAST_FRACTION: f64 = 1e-4;
+/// Minimum local step past `near.to` for the material probe, in mm.
+const PAST_MIN: f64 = 1e-4;
+/// Maximum local step past `near.to` for the material probe, in mm (independent of body size so a
+/// large part's global extent cannot step across a narrow neighbouring hole).
+const PAST_MAX: f64 = 1e-2;
 
 fn v3(a: [f64; 3]) -> Vec3 {
     Vec3::from(a)
@@ -316,7 +320,8 @@ pub fn hole_ligament<B: HoleBody>(
         let Some(near) = body.closest(&faces, &others)? else {
             return Ok(Some(none(dropped)));
         };
-        // The face the wall ends on: the one the far point lies on.
+        // The face the wall ends on: the nearest candidate to the far point. Past MAX_NAMED the
+        // nearest face looked at may not be the one the far point is on.
         let mut face = None;
         let mut best = f64::INFINITY;
         for &other in others.iter().take(MAX_NAMED) {
@@ -326,10 +331,13 @@ pub fn hole_ligament<B: HoleBody>(
             if distance < best {
                 best = distance;
                 face = Some(other);
+                if distance <= ON_FACE * scale {
+                    break;
+                }
             }
-            if best <= ON_FACE * scale {
-                break;
-            }
+        }
+        if others.len() > MAX_NAMED && best > ON_FACE * scale {
+            face = None;
         }
         // Material lies between the hole and the far point when the face looks away from the hole
         // and the point just past it is outside the body: otherwise (a wall rising beside the
@@ -340,7 +348,9 @@ pub fn hole_ligament<B: HoleBody>(
         let faces_away = across.is_none_or(|d| d > 0.0);
         let past_is_outside = || {
             let step = (to - from) * (1.0 / near.distance);
-            let past = to + step * PAST_MIN.max(PAST_FRACTION * scale);
+            // Past the band about a face in which the body says a point is on it.
+            let offset = (0.05 * near.distance).clamp(PAST_MIN, PAST_MAX).max(4.0 * body.tolerance());
+            let past = to + step * offset;
             body.is_outside([past.x, past.y, past.z])
         };
         match face {
