@@ -38,11 +38,12 @@
 //! each point counted by its winding number: for a closed body whose faces meet, the body's
 //! volume. A face is integrated on its surface as stored: a definition's net, which a
 //! certified face holds within its bound of the definition (that bound is not added here),
-//! except a round of one radius between NURBS faces ([`definition_enclosable`]) whose map
+//! except a round of constant radius between NURBS faces, its section the ball's circle or a G^n
+//! section of a fixed thumbweight ([`section_enclosable`]), whose map
 //! takes its net onto its leader's knots ([`on_the_leader`]), whose feet stay on its supports'
 //! domains ([`feet_on_supports`]) and whose trims lie on its net's domain along s
 //! ([`FaceGeo::trims_on_domain`]), which is integrated on its
-//! definition, read by the rows of its arc ([`rows_partials`]), so its
+//! definition, read by the rows of its arc or the jets of its form ([`rows_partials`]), so its
 //! enclosure holds the defined body whatever its net's control points (its knots at the
 //! round's stations, the station invariant the rows' held pieces take). Such a round whose
 //! definition is not enclosed where a point or a trim must be proved is read on its net, as
@@ -97,7 +98,7 @@ use crate::blend::fillet_section::certificate::{
 use crate::blend::fillet_section::definition_box::rows::{
     feet_on_supports, leader_cuts, on_the_leader, rows_partials, RowFace,
 };
-use crate::blend::fillet_section::definition_box::{definition_enclosable, gn_def_face_of};
+use crate::blend::fillet_section::definition_box::{gn_section_face_of, section_enclosable};
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::{v_hull, MAX_S, V3, VZ};
 use crate::blend::fillet_section::station::{
@@ -720,7 +721,7 @@ fn set2(m: &mut [[Ivl; 3]; 3], i: usize, j: usize, x: Ivl) {
 /// The sign is read on the faces' nets first, as stored: a body whose nets decide it costs
 /// what it did before rounds were read by their definitions. Only where the nets leave it
 /// undecided and a face is a round of one radius between NURBS faces
-/// ([`definition_enclosable`]) is it read again with the rounds on their definitions
+/// ([`section_enclosable`]) is it read again with the rounds on their definitions
 /// ([`by_definitions`]), which may decide it; where that reading is refused, the nets'
 /// answer stands.
 ///
@@ -3509,12 +3510,12 @@ pub struct Work<'a> {
     /// The faces' surfaces and trim levels.
     pub faces: Vec<FaceGeo>,
     /// By face, the definition it is read by where its net stands for one the enclosure
-    /// encloses (a round of one radius between NURBS faces, [`definition_enclosable`], whose
+    /// encloses (a round of constant radius between NURBS faces, [`section_enclosable`], whose
     /// map takes its net onto its leader's knots, [`on_the_leader`]): the
     /// cells, strips and gaps then take their partials from it, not from the net.
     defs: Vec<Option<core::cell::RefCell<RowFace<'a>>>>,
     /// Whether a face is a round of one radius between NURBS faces
-    /// ([`definition_enclosable`]), which a reading by definitions may read on its definition.
+    /// ([`section_enclosable`]), which a reading by definitions may read on its definition.
     enclosable: bool,
     /// Where a face read by its definition is refused (not enclosed over a point's or a
     /// trim's box), the face, for [`by_definitions`] to read it on its net.
@@ -3916,8 +3917,8 @@ impl<'a> Work<'a> {
             .faces
             .iter()
             .map(|fg| match face2::surface(b, fg.id)? {
-                Some(s) if nets.by_definition(fg.id) && definition_enclosable(s) => {
-                    let d = gn_def_face_of(k, s)?;
+                Some(s) if nets.by_definition(fg.id) && section_enclosable(s) => {
+                    let d = gn_section_face_of(k, s)?;
                     let [on_u, on_v] = fg.trims_on_domain;
                     let along_s = if d.swapped { on_v } else { on_u };
                     let read = along_s && on_the_leader(&d, &fg.cn) && feet_on_supports(&d);
@@ -4025,10 +4026,10 @@ impl<'a> Work<'a> {
             }
         };
         // (only on a round read by its rows, [`on_the_leader`])
-        let enclosable = definition_enclosable(surface);
+        let enclosable = section_enclosable(surface);
         self.enclosable |= enclosable;
         let def = if by_definition && enclosable {
-            Some(gn_def_face_of(k, surface)?)
+            Some(gn_section_face_of(k, surface)?)
         } else {
             None
         };
