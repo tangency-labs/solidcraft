@@ -12,13 +12,17 @@
 //! corner whose tolerance covers its gap) may hold a whole edge of the other operand, which is
 //! then one point in the result, and is squeezed before the boolean (`squeezed_into_balls`).
 
+use std::collections::BTreeMap;
+
 use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::ellipse::Ellipse;
 use crate::curve::from_parameters::zone_tolerance;
 use crate::error::Result;
 use crate::geom::certified::{distance, UNDERFLOW_ROOT};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{
-    coincidence_tol_3d, size_estimate_to_zone_tol_3d, USE_DEFAULT, ZONE_TOL_3D,
+    coincidence_reach_3d, coincidence_tol_3d, size_estimate_to_zone_tol_3d, USE_DEFAULT,
+    ZONE_TOL_3D,
 };
 use crate::kernel::Kernel;
 use crate::math::Point3;
@@ -143,13 +147,79 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
     Ok(smallest)
 }
 
+type CircularRims<'a> = BTreeMap<[u64; 3], Vec<(&'a Ellipse, f64)>>;
+const OP_DISTINCT_RIMS: &str = "boolean::operand_tolerances::distinct_circular_rims";
+
+/// Closed circular edges grouped by their exact centre. Open arcs may cross or meet
+/// a trim without producing a full band between the two rims.
+fn circular_rims<'a>(k: &Kernel, body: &'a Brep) -> Result<CircularRims<'a>> {
+    let mut rims = CircularRims::new();
+    for id in body.edges().ids() {
+        k.check_cancelled(OP_DISTINCT_RIMS)?;
+        let edge = body.edge(id)?;
+        let Some(CurveKind::Ellipse(circle)) = edge.curve.as_ref().map(Curve::kind) else {
+            continue;
+        };
+        let radius = circle.radius();
+        if !(circle.is_circle_class() && circle.radius_y == radius && radius > 0.0) {
+            continue;
+        }
+        let (start, end) = edge::start_end_vertices(body, id)?;
+        if start.is_none() || start != end {
+            continue;
+        }
+        let center = circle.position.origin();
+        let key = [center.x, center.y, center.z].map(|x| (x + 0.0).to_bits());
+        rims.entry(key).or_default().push((circle, edge.tolerance));
+    }
+    Ok(rims)
+}
+
+/// Two concentric rims in one plane are separated everywhere by their radius difference.
+/// Where that gap fits inside the coincidence band, the imprint can put the outer rim on
+/// the inner rim's disc and discard the material between them. Lower the working zone only
+/// for a positive gap proved after rounding, keeping exact coincidences as contacts.
+fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
+    let mut smallest = f64::INFINITY;
+    let b_rims = circular_rims(k, b)?;
+    if b_rims.is_empty() {
+        return Ok(smallest);
+    }
+    for (center, rims) in circular_rims(k, a)? {
+        let Some(other_rims) = b_rims.get(&center) else {
+            continue;
+        };
+        for (rim, tol) in rims {
+            let normal = rim.position.z_axis();
+            for &(other, other_tol) in other_rims {
+                k.check_cancelled(OP_DISTINCT_RIMS)?;
+                let other_normal = other.position.z_axis();
+                if normal != other_normal && normal != -other_normal {
+                    continue;
+                }
+                let r = rim.radius();
+                let s = other.radius();
+                let separation = (r - s).abs() - gamma(2) * (r + s);
+                // Use the radii as the scale of the copies' rounding. The common centre
+                // cancels out of the distance, including far from the origin.
+                let reach = coincidence_reach_3d(k, tol, other_tol, r.max(s));
+                if separation > 0.0 && separation <= reach {
+                    smallest = smallest.min(separation);
+                }
+            }
+        }
+    }
+    Ok(smallest)
+}
+
 /// Both operands must represent their own geometry at the finer resolution. Each
 /// keeps any larger tolerance its actual edge and vertex gaps require.
-fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+fn resolve_distinct_imprints(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     let zone = a.tolerance().min(b.tolerance());
     let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
     let second = distinct_corner_feet(k, b, &Balls::of(a)?, zone)?;
-    let need = zone_tolerance(FEATURE_MARGIN * first.min(second));
+    let rims = distinct_circular_rims(k, a, b)?;
+    let need = zone_tolerance(FEATURE_MARGIN * first.min(second).min(rims));
     if need < zone && valid_at_zone(k, a, need)? && valid_at_zone(k, b, need)? {
         tightened(k, a, need)?;
         tightened(k, b, need)?;
@@ -192,14 +262,15 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 }
 
 /// `a` and `b`, the operands of a boolean, made to agree on what each one's tolerance resolves:
-/// on the whole body's tolerance where the two are far apart ([`tightened_to_finer`]), then at
-/// a vertex of one whose tolerance holds a whole edge of the other ([`squeezed_into_balls`]).
+/// on the whole body's tolerance where the two are far apart ([`tightened_to_finer`]), where
+/// distinct boundaries require a finer imprint ([`resolve_distinct_imprints`]), then at a vertex
+/// whose tolerance holds a whole edge of the other body ([`squeezed_into_balls`]).
 ///
 /// # Errors
-/// Those of [`tightened_to_finer`] and [`squeezed_into_balls`].
+/// Those of the topology walks, tolerance checks and squeezes.
 pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     tightened_to_finer(k, a, b)?;
-    resolve_distinct_corner_feet(k, a, b)?;
+    resolve_distinct_imprints(k, a, b)?;
     squeezed_into_balls(k, b, a)?;
     squeezed_into_balls(k, a, b)
 }
