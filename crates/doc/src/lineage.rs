@@ -1624,10 +1624,9 @@ fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: 
 /// a body it made itself, orders its pieces by their least face name alone, as builds before
 /// then did.
 ///
-/// A cut made since #29302 (`Feature::name_kept_by`) puts first, among pieces that each hold
-/// faces of the body and faces it cut, the largest piece the first time it splits the body, and
-/// from then on the piece its record names, so the body's name stays on the main part whatever
-/// the sizes become. Returns the keys of those pieces, for the session to store in the record.
+/// A cut made since #29302 (`Feature::name_kept_by`) puts first the largest piece the first time
+/// it splits a body, then the piece its record names, so the name stays on the main part.
+/// Returns the keys of those pieces, for the session to store in the record.
 /// `origin` is the feature that made them, for naming their faces.
 pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::naming::NamingOrigin>) -> Vec<String> {
     let mut kept_by = Vec::new();
@@ -1709,9 +1708,8 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
     kept_by
 }
 
-/// How much smaller than the largest piece a piece may be and still count as the largest
-/// ([`largest_piece`]): equal pieces' volumes, integrated one by one, differ in their last digits,
-/// and the first of them in face order then keeps the name, whichever rounds larger.
+/// How much smaller than the largest piece a piece may be and still count as it ([`largest_piece`]):
+/// equal pieces' volumes differ in their last digits, and the first in face order should keep the name.
 const SAME_SIZE: f64 = 1e-6;
 
 /// The place in `keys` (pieces of one body in face order) of the first of the largest pieces, by
@@ -1741,13 +1739,11 @@ impl Prepared {
     }
 }
 
-/// The place in each family's `keys` of the piece a cut's `record` names, `None` for a family
-/// whose piece it does not name (then the face order stands). A family's piece is the one whose
-/// key the record holds. Of the recorded keys no piece holds (an upstream edit changed the faces
-/// that tell the pieces of a face apart, the `#[…]` of its name), a stem (`naming::strip_piece`)
-/// names the piece of a family without an exact match when that piece is the only one of all the
-/// families with a face the cut made on a face of that stem; the other bodies the cut split have
-/// pieces of the same tool face, which says nothing of which piece this body's record meant.
+/// The place in each family's `keys` of the piece a cut's `record` names: the piece whose key the
+/// record holds, `None` where it names none (then the face order stands). A recorded key no piece
+/// holds (an upstream edit changed the `#[…]` of a face name) falls back to its stem
+/// (`naming::strip_piece`): it names a family's piece only if that is the one piece, of all the
+/// families, with a face the cut made on a face of that stem.
 fn recorded_pieces(
     bodies: &[crate::ModelBody],
     families: &[Prepared],

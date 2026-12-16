@@ -32496,9 +32496,6 @@ fn eval_feature(
 /// the ones named `<name> (n)`, with their volumes. A script that targets the body by name then
 /// notices which piece it works on. None when no body of `before` was split.
 fn cut_split_note(before: &[String], st: &ModelState) -> Option<String> {
-    if st.bodies.len() <= before.len() {
-        return None;
-    }
     let added: Vec<&ModelBody> = st.bodies.iter().filter(|b| !before.contains(&b.name)).collect();
     let volume = |b: &ModelBody| b.body.volume_at(0.0).map_or_else(|| "?".to_string(), |v| format!("{} mm³", v.round()));
     let notes: Vec<String> = before
