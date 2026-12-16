@@ -62,7 +62,7 @@ fn net(shape: NetShape) -> RebuiltNet {
 /// curved face lies off that face's display triangles, so another body's mesh can be nearer it.
 /// The meshes only narrow the bodies looked at, to those within twice their pick tolerance (more
 /// than any mesh lies off its faces).
-fn face_near<'a>(bodies: impl Iterator<Item = &'a solidcraft_doc::ModelBody>, at: Vec3) -> Option<&'a solidcraft_doc::ModelBody> {
+pub(crate) fn face_near<'a>(bodies: impl Iterator<Item = &'a solidcraft_doc::ModelBody>, at: Vec3) -> Option<&'a solidcraft_doc::ModelBody> {
     use solidcraft_doc::appearance::{faces_within, nearest_face, pick_tolerance};
     let near: Vec<(f64, &solidcraft_doc::ModelBody)> = bodies
         .filter_map(|b| {

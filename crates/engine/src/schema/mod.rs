@@ -106,6 +106,7 @@ pub mod drawing_table;
 pub mod drawing_template_import;
 pub mod drawing_view;
 pub mod edit;
+pub mod edit_face;
 pub mod end_cap;
 pub mod end_plate;
 pub mod export_stamp;

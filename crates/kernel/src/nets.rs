@@ -6,8 +6,9 @@
 use solidcraft_kernel_api::{ControlNets, OpKind};
 
 pub use solidcraft_kernel_api::nets::{
-    Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceNet, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip,
-    MAX_NET_POINTS, NearPair, NetCheck, NetDirection, NetEdit, NetEditRefused, NetEdited, NetRefused, NetShape, RemovedKnot, RunGap,
+    Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, FaceNet, FieldLock, FieldLocks, GapLaw, GapOutlier,
+    GapTrend, KnotCheck, KnotSkip, MAX_NET_POINTS, NearPair, NetCheck, NetDirection, NetEdit, NetEditRefused, NetEdited, NetRefused, NetShape,
+    PointMove, RemovedKnot, RunGap,
 };
 
 use crate::{Which, which};
@@ -50,5 +51,27 @@ pub fn edit_nets(body: &crate::Body, edits: &[FaceEdit], limits: &EditLimits) ->
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     match which(OpKind::ControlNets) {
         Which::Solidcore => Solidcore.edit_nets(body, edits, limits),
+    }
+}
+
+/// `body` with face `face` displaced in place by the offset field `field` (Edit Face): the same
+/// faces, edges and vertices, as [`solidcraft_kernel_api::ControlNets::field_face`] makes it.
+///
+/// # Errors
+/// As [`solidcraft_kernel_api::ControlNets::field_face`].
+pub fn field_face(body: &crate::Body, face: usize, field: &FaceField) -> Result<crate::Body, NetEditRefused> {
+    match which(OpKind::ControlNets) {
+        Which::Solidcore => Solidcore.field_face(body, face, field),
+    }
+}
+
+/// The offset field of face `face` of `body` with the control points `moves` names moved (Edit
+/// Face), as [`solidcraft_kernel_api::ControlNets::face_field`] makes it.
+///
+/// # Errors
+/// As [`solidcraft_kernel_api::ControlNets::face_field`].
+pub fn face_field(body: &crate::Body, face: usize, moves: &[PointMove], locks: FieldLocks) -> Result<FaceField, NetEditRefused> {
+    match which(OpKind::ControlNets) {
+        Which::Solidcore => Solidcore.face_field(body, face, moves, locks),
     }
 }
