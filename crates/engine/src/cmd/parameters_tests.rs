@@ -2507,7 +2507,7 @@ fn conflicting_parameter_change_refuses_before_rebuilding_downstream_3d_features
     let vol_before = volume(&mut s);
 
     // Single parameter change.
-    let (res, work) = crate::kernel::profile::capture(|| s.execute("parameters.change", json!({"name": "w", "expression": "60 mm"})));
+    let (res, work) = crate::kernel::profile::capture(|| s.execute("parameters.change", &json!({"name": "w", "expression": "60 mm"})));
     let e = res.unwrap_err().to_string();
     assert!(e.contains("sketch `Base`:") && e.contains("its constraints would conflict") && e.contains("the values were not changed"), "{e}");
     assert_eq!(s.doc.as_ref(), doc_before.as_ref());
@@ -2519,7 +2519,7 @@ fn conflicting_parameter_change_refuses_before_rebuilding_downstream_3d_features
     assert!(rel(volume(&mut s), vol_before) < 1e-9);
 
     // Batch parameter change.
-    let (res, work) = crate::kernel::profile::capture(|| s.execute("parameters.change", json!({"changes": {"w": "60 mm"}})));
+    let (res, work) = crate::kernel::profile::capture(|| s.execute("parameters.change", &json!({"changes": {"w": "60 mm"}})));
     let e = res.unwrap_err().to_string();
     assert!(e.contains("sketch `Base`:") && e.contains("its constraints would conflict") && e.contains("the values were not changed"), "{e}");
     assert_eq!(s.model.last_recomputed, 0);
@@ -2586,8 +2586,10 @@ fn conflicting_parameter_precheck_preserves_valid_edits_preexisting_conflicts_an
     run(&mut face, "sketch.dimension", json!({"entities": ["l2"], "value": 20}));
     run(&mut face, "sketch.finish", json!({}));
     run(&mut face, "solid.extrude", json!({"distance": 10, "body_name": "Block"}));
-    run(&mut face, "sketch.create", json!({"plane": {"face": [20, 10, 10]}, "name": "Top"}));
-    run(&mut face, "sketch.project", json!({"refs": [{"sketch": "Base", "curve": "l1"}]}));
+    let top_id = run(&mut face, "sketch.create", json!({"plane": {"face": [20, 10, 10]}, "name": "Top"}))["sketch"].as_u64().unwrap();
+    let has_projected_links =
+        matches!(face.doc.feature(top_id).map(|f| &f.kind), Some(solidcraft_doc::FeatureKind::Sketch { sketch, .. }) if !sketch.links.is_empty());
+    assert!(has_projected_links, "sketch `Top` on extruded face must auto-project upstream face edges");
     run(&mut face, "sketch.line", json!({"points": [[4, 4], [20, 4]], "ids": ["span"], "connect": false}));
     run(&mut face, "sketch.line", json!({"points": [[4, 4], [12, 10]], "ids": ["a"], "construction": true, "connect": false}));
     run(&mut face, "sketch.line", json!({"points": [[12, 10], [20, 4]], "ids": ["b"], "construction": true, "connect": false}));
@@ -2601,4 +2603,88 @@ fn conflicting_parameter_precheck_preserves_valid_edits_preexisting_conflicts_an
     run(&mut face, "parameters.change", json!({"name": "w", "expression": "46 mm"}));
     let e = err(&mut face, "parameters.change", json!({"name": "slot", "expression": "30 mm"}));
     assert!(e.contains("sketch `Top`:") && e.contains("its constraints would conflict") && e.contains("the values were not changed"), "{e}");
+}
+
+/// #gel-paramconflict A/B benchmark (`--release --ignored --nocapture`):
+/// 1. Refused conflicting edit (`w = 60 mm`) with 30 and 100 downstream 3D features (holes, fillets, pattern).
+/// 2. Accepted edit (`w = 45 mm`) on those same 30/100-feature parts, plus a 20-sketch part where
+///    all 20 self-contained sketches depend on `w`.
+#[test]
+#[ignore = "bench: refused vs accepted parameter edits with 30/100 features and 20 sketches"]
+fn bench_param_conflict_precheck() {
+    let build_part = |hole_cols: usize, hole_rows: usize| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "40 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 80]}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "w"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 80}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 15]], "ids": ["leg_a"], "construction": true, "connect": false}));
+        run(&mut s, "sketch.line", json!({"points": [[20, 15], [40, 0]], "ids": ["leg_b"], "construction": true, "connect": false}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "leg_a.start", "b": "l1.start"}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "leg_a.end", "b": "leg_b.start"}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "leg_b.end", "b": "l1.end"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["leg_a"], "value": 25}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["leg_b"], "value": 25}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Block"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 0.5, "body": "Block"}));
+        for r in 0..hole_rows {
+            for c in 0..hole_cols {
+                let x = 4.0 + (c as f64) * (32.0 / (hole_cols.max(2) - 1) as f64);
+                let y = 6.0 + (r as f64) * (66.0 / (hole_rows.max(2) - 1) as f64);
+                run(&mut s, "solid.hole", json!({"position": [x, y, 10], "diameter": 1.0, "depth": 10}));
+            }
+        }
+        // Extra boss + rectangular pattern so holes, fillets, and pattern are all represented.
+        run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 4, "corner": [2, 74, 10], "operation": "new_body", "body_name": "Boss"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": ["Boss"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 6, "dir2": [0, 1, 0], "count2": 1, "spacing2": 1}),
+        );
+        s
+    };
+
+    let build_20_sketches = || {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "40 mm"}));
+        for k in 0..20 {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": format!("S{k:02}")}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+            run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "w"}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 20}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "solid.box", json!({"length": "w", "width": 10, "height": 10}));
+        s
+    };
+
+    let measure_edit = |label: &str, mut s: Session, expr: &str, expect_ok: bool| {
+        let features = s.doc.features.len();
+        s.model.last_recomputed = 0;
+        let evals_before = s.evaluation_count();
+        let t0 = std::time::Instant::now();
+        let res = s.execute("parameters.change", &json!({"name": "w", "expression": expr}));
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(res.is_ok(), expect_ok, "{label}: {res:?}");
+        let recomputed = s.model.last_recomputed;
+        let evals = s.evaluation_count() - evals_before;
+        println!("PARAMCONFLICT_BENCH case={label} features={features} ok={expect_ok} recomputed={recomputed} evals={evals} ms={ms:.2}");
+    };
+
+    let p30_ref = build_part(5, 5);
+    assert!(p30_ref.doc.features.len() >= 30, "expected >= 30 features, got {}", p30_ref.doc.features.len());
+    measure_edit("refused_30", p30_ref, "60 mm", false);
+    measure_edit("accepted_30", build_part(5, 5), "45 mm", true);
+
+    let p100_ref = build_part(8, 12);
+    assert!(p100_ref.doc.features.len() >= 100, "expected >= 100 features, got {}", p100_ref.doc.features.len());
+    measure_edit("refused_100", p100_ref, "60 mm", false);
+    measure_edit("accepted_100", build_part(8, 12), "45 mm", true);
+
+    let p20sk = build_20_sketches();
+    measure_edit("accepted_20sketches", p20sk, "45 mm", true);
 }
