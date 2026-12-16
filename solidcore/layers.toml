@@ -19,6 +19,7 @@
 "cad-geom" = 2
 "solidcore-nurbs" = 4
 "cad-refusals" = 0
+"solidcore-weld-values" = 0
 "solidcore-failure" = 0
 "solidcore-kernel" = 8
 "solidcore-sweep" = 9
