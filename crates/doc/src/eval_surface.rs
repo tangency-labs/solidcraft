@@ -754,9 +754,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let base_body = in_dest(&base_mb)?;
             let control_body = in_dest(&control_mb)?;
 
-            let opts = kernel::services::morph::MorphOptions {
+            let opts = kernel::MorphOptions {
                 projection: match *projection {
-                    crate::MorphProjection::Normal => kernel::services::morph::MorphProjection::Normal,
+                    crate::MorphProjection::Normal => kernel::MorphProjection::Normal,
                     crate::MorphProjection::Direction { dir } => {
                         // Stored in the feature's frame; the bodies are in the destination's.
                         let from = doc.component_transform(f.component);
@@ -765,12 +765,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         } else {
                             crate::apply_vector(&crate::mat_mul(&inv_dest, &from), cad_values::Vec3::new(dir.x, dir.y, dir.z))
                         };
-                        kernel::services::morph::MorphProjection::Direction([dir.x, dir.y, dir.z])
+                        kernel::MorphProjection::Direction([dir.x, dir.y, dir.z])
                     }
                 },
                 map_mode: match *map_mode {
-                    crate::MorphMapMode::NormalToNormal => kernel::services::morph::MorphMapMode::NormalToNormal,
-                    crate::MorphMapMode::Translate => kernel::services::morph::MorphMapMode::Translate,
+                    crate::MorphMapMode::NormalToNormal => kernel::MorphMapMode::NormalToNormal,
+                    crate::MorphMapMode::Translate => kernel::MorphMapMode::Translate,
                 },
                 scale: scale_val,
                 flip_u: *flip_u,
@@ -1365,7 +1365,7 @@ fn sheet_swept(
     ss: &SolvedSketch,
     chains: &[Vec<Seg2>],
     path: &[kernel::PathSeg],
-    ctl: &kernel::SweepControl,
+    ctl: &kernel::SweepOptions,
     whole_curves: bool,
 ) -> Result<kernel::Body> {
     if !whole_curves {

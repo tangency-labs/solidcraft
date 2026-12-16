@@ -1139,7 +1139,8 @@ pub(super) fn face_rows(b: &solidcraft_doc::ModelBody) -> Result<Vec<ModelFace>>
                 Some(x) => x.surface,
                 None => solidcraft_kernel::face_surface(&b.body, f.index),
             };
-            let SurfaceFields { surface_type, cylinder, cone, sphere, torus } = surface_fields(FaceSurfaceKind::of_found(&b.body, f.index, found));
+            let SurfaceFields { surface_type, cylinder, cone, sphere, torus } =
+                surface_fields(solidcraft_kernel::face_surface_kind_of_found(&b.body, f.index, found));
             ModelFace {
                 index: f.index,
                 name: names.get(f.index).cloned(),
@@ -1933,7 +1934,7 @@ fn face_kernel_info(s: &mut Session, p: &Value) -> Result<Value> {
         .ok_or_else(|| bad(CMD, format!("`{}` has {} faces; there is no face {face}", b.name, b.body.face_count())))?;
     let name = solidcraft_doc::naming::face_names(b).get(face).cloned().filter(|n| !n.is_empty());
     let found = if b.body.is_mesh() { None } else { solidcraft_kernel::face_surface(&b.body, face) };
-    let SurfaceFields { cylinder, cone, sphere, torus, .. } = surface_fields(FaceSurfaceKind::of_found(&b.body, face, found));
+    let SurfaceFields { cylinder, cone, sphere, torus, .. } = surface_fields(solidcraft_kernel::face_surface_kind_of_found(&b.body, face, found));
     let feature_time = |id: u64| {
         let name = s.doc.feature(id)?.name.clone();
         Some(KernelFeatureTime { id, name, ms: s.model.result(id).map(|r| r.ms) })
