@@ -1939,6 +1939,13 @@ fn qualified_round_wall_edge_reopens_when_the_wall_is_whole() {
     let supported = solidcraft_doc::naming::locate_edge(body, "F1:bottom|F1:side#[F1:top]", Vec3::new(5., 0., 5.)).unwrap();
     assert_eq!(original.edge, supported.edge);
     assert!(!supported.on_point);
+    // The bottom qualifier survives while the blend does not: context must take
+    // priority over whole-round recovery. The bottom rim is at z = 0, so the
+    // saved pick at z = 5 is off that edge on this radius-5, height-10 cylinder.
+    let partial = "F1:bottom|F1:side#[F1:bottom,F2:blend(F1:side|F1:top)]";
+    let supported = solidcraft_doc::naming::locate_edge(body, partial, Vec3::new(5., 0., 5.)).unwrap();
+    assert_eq!(original.edge, supported.edge);
+    assert!(!supported.on_point);
     // With the qualifying blend gone, the saved point must lie on the exact curve.
     assert!(solidcraft_doc::naming::locate_edge(body, saved, Vec3::new(5., 0., 5.)).is_err());
     assert!(solidcraft_doc::naming::locate_edge(body, "F1:bottom|F1:side#[F2:blend(F1:side|F1:top)]@F9.1", Vec3::new(5., 0., 0.)).is_err());

@@ -1439,7 +1439,7 @@ fn resuffixed_edge(b: &ModelBody, m: &Mesh, faces: &Names, wanted: &str, near: V
             )
             .then_some((true, false))
         };
-        whole_round().or_else(|| whole_edge_context(status.as_ref()?, x, other_face).map(|supported| (true, supported)))
+        status.as_ref().and_then(|s| whole_edge_context(s, x, other_face)).map(|supported| (true, supported)).or_else(whole_round)
     };
     let mut cands: Vec<(usize, bool)> = Vec::new();
     for (i, fs) in m.edge_faces.iter().enumerate() {
