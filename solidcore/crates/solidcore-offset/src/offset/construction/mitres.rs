@@ -67,7 +67,7 @@ use self::edges::{
     build_step_wall_surface, classify_edge_pair, edgeuse_vertices, expected_edge_midpoint,
     expected_edge_point, is_lamina_edge, offset_edge_curve, orient_trimmed_curve,
     select_curve_for_endpoints, sharp_edge_tangent_line, sharp_mitre_curves,
-    trim_curve_between_points,
+    trim_curve_between_points, StepWallSurface,
 };
 use self::sheets::{build_offset_sheets, PreparedSheet, SheetPlan};
 use self::vertices::solve_vertex_mitre;
@@ -2036,8 +2036,12 @@ pub(crate) fn assemble_raw_offset_surface(
 
         // A thicken's plane or cone wall runs past its rails by the boundary margin, so each
         // rail and end ruling lies inside its domain for the incidence proof (#32027), on the
-        // same exact surface; a ruled B-spline wall is left as it is built.
-        let wall_surf = build_step_wall_surface(k, &ra_c, ra_ivl, &rb_c, rb_ivl, tol)?;
+        // same exact surface, so it keeps the wall's recorded tolerance; a ruled B-spline wall
+        // is left as it is built.
+        let StepWallSurface {
+            surface: wall_surf,
+            tolerance: wall_tol,
+        } = build_step_wall_surface(k, &ra_c, ra_ivl, &rb_c, rb_ivl, tol)?;
         let wall_surf = if plan.is_thicken
             && matches!(
                 wall_surf.kind(),
@@ -2051,14 +2055,6 @@ pub(crate) fn assemble_raw_offset_surface(
         let outward_reversed = step_wall_outward_reversed(
             k, &wall_surf, &wall_dom, &ra_c, ra_ivl, &rb_c, rb_ivl, tol,
         )?;
-        let wall_tol = if matches!(
-            wall_surf.kind(),
-            SurfaceKind::Plane(_) | SurfaceKind::Cone(_)
-        ) {
-            0.0
-        } else {
-            tol
-        };
         let wall_id = SheetId(next_sheet_idx);
 
         built_step_sheets.push(TrimmedSheet {
