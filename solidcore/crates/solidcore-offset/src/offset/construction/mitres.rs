@@ -1186,6 +1186,7 @@ pub fn build_raw_offset_surface(
                 | MitreKind::Seam
                 | MitreKind::StepWall
                 | MitreKind::VertexGraph
+                | MitreKind::CornerStep
                 | MitreKind::ApexCap => None,
             };
             let (candidates, edge_tol) = match kind {
