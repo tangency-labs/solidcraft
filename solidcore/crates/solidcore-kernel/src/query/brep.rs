@@ -1048,6 +1048,7 @@ pub struct KeptRays {
 impl core::fmt::Debug for KeptRays {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("KeptRays")
+            .field("body", &self.body.is_some())
             .field("faces", &self.faces.len())
             .field("query", &self.query.is_some())
             .finish()
