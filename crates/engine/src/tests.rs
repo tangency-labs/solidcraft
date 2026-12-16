@@ -252,6 +252,8 @@ mod weld_tests {
         assert!(!bead.body.holds_kernel_form(), "the bead's kernel form is let go with the tab's");
         assert!(!s.weld_beads()[0].body.holds_kernel_form());
         // built again on use, the same bead
+        assert!(s.weld_beads()[0].body.ops_body().is_some());
+        assert!(s.weld_beads()[0].body.holds_kernel_form(), "using the bead builds its kernel form again");
         assert!((s.weld_beads()[0].body.volume_at(1e-6).unwrap() - volume).abs() < 1e-9 * volume);
     }
     #[test]

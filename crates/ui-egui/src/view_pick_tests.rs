@@ -1024,4 +1024,8 @@ fn a_ray_through_a_weld_bead_picks_the_part_behind_it() {
     let hit = &r["hits"][0];
     assert_eq!(hit["body"], "Stem", "{hit}");
     assert!((hit["point"][1].as_f64().unwrap() - 45.0).abs() < 1e-6, "{hit}");
+    // a hand-edited design whose weld shares the stem's feature id: the stem stays pickable
+    let stem = drawn.body("Stem").unwrap().clone();
+    std::sync::Arc::make_mut(&mut h.app.session.doc).welds[0].id = stem.feature;
+    assert!(!crate::viewport::weld_bead(&h.app, &stem));
 }

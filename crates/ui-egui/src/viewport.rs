@@ -2018,9 +2018,11 @@ pub(crate) fn frame_ghosted(app: &SolveApp, body: &solidcraft_engine::doc::Model
 /// A weld's bead: drawn after the bodies but not one of them (`Session::drawn_world_state`), so a
 /// click on it is not a pick of a body no command knows; it goes through to what is behind.
 /// Welds and features take their ids from one counter, so a bead's `feature` (its weld's id)
-/// is never a feature's.
+/// is no feature's; a hand-edited design where a weld shares a feature's id keeps that feature's
+/// bodies pickable.
 pub(crate) fn weld_bead(app: &SolveApp, body: &solidcraft_engine::doc::ModelBody) -> bool {
-    app.session.doc.welds.iter().any(|w| w.id == body.feature)
+    let doc = &app.session.doc;
+    doc.welds.iter().any(|w| w.id == body.feature) && doc.feature(body.feature).is_none()
 }
 
 /// A body of the part being dragged or turned in Assemble mode: drawn see-through, as Ghost Frame
