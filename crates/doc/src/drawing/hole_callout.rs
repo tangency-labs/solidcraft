@@ -457,7 +457,7 @@ fn other_item(doc: &Document, id: u64) -> Option<&'static str> {
         ("an occurrence", doc.occurrences.iter().any(|o| o.id == id)),
         ("a browser folder", doc.browser_groups.iter().any(|g| g.id == object)),
         ("a timeline folder", doc.timeline_groups.iter().any(|g| g.id == object)),
-        ("a canvas", doc.canvases.iter().any(|c| c.id == id)),
+        ("a canvas", doc.canvases.iter().any(|c| c.id == object)),
         ("a point cloud", doc.point_clouds.iter().any(|c| c.id == id)),
         ("a note", doc.notes.iter().any(|n| n.id == id)),
         ("a joint", a.joints.iter().any(|j| j.id == id)),

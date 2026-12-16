@@ -334,7 +334,8 @@ fn nurbs(u_knots: &[f64], v_knots: &[f64], rows: &[Vec<[f64; 4]>]) -> Result<Eva
     if u_knots.len().max(v_knots.len()) > MAX_EVAL_KNOTS || nu.saturating_mul(nv) > MAX_EVAL_POINTS {
         return Err(Error::TooLarge(format!("a spline surface of {nu} × {nv} points")));
     }
-    let mut ctrl = Vec::with_capacity(nu * nv);
+    let mut ctrl = Vec::new();
+    ctrl.try_reserve_exact(nu * nv).map_err(|_| Error::TooLarge(format!("a spline surface of {nu} × {nv} points: no memory for its net")))?;
     for j in 0..nv {
         for row in rows {
             ctrl.push(*row.get(j).ok_or_else(|| Error::Invalid("ragged surface".into()))?);
