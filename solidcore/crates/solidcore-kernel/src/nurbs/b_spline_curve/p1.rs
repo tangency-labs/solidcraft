@@ -1277,8 +1277,11 @@ impl BSplineCurve {
     /// (`from_left`) or right at a knot. Outside the natural interval `t` is clamped
     /// unless out-of-bounds evaluation is enabled. With `non_zero_tangents` (default
     /// `FALSE` in `SmBSplineCurve.h`, `TRUE` in `SmCurve.h`) a first derivative shorter than `1.1 * SM_EFF_ZERO * (1 +
-    /// max|P|)` is replaced by the second derivative scaled to that length (negated
-    /// past the middle of the interval).
+    /// max|P|)` is replaced by the second derivative scaled to that length, pointing
+    /// the way the curve moves on the span evaluated. At an interior knot `from_left`
+    /// picks NLib's `NL_LEFT` span, `[U[i], U[i+1])` starting at `t` (the curve
+    /// leaves `t` along the 2nd derivative), else the span ending at `t` (it arrives
+    /// against it); at the start of the domain it leaves, at the end it arrives.
     ///
     /// # Errors
     ///
@@ -1309,8 +1312,7 @@ impl BSplineCurve {
     }
 
     /// [`BSplineCurve::evaluate`] into the caller's slice: `out[k]` is derivative `k`,
-    /// `num_derivs = out.len() - 1` (up to `GW_MAX_DERIV`), without a heap allocation
-    /// (except for the rare zero-tangent re-evaluation).
+    /// `num_derivs = out.len() - 1` (up to `GW_MAX_DERIV`), without a heap allocation.
     ///
     /// # Errors
     ///
@@ -1357,29 +1359,38 @@ impl BSplineCurve {
 
             let d1 = out.get(1).copied().unwrap_or(Vec3::UNDEF);
             if num_derivs >= 1 && d1.length_squared() < new_len * new_len {
-                if num_derivs < 2 {
-                    // recurse so the next section sets the 1st derivative; the call
-                    // takes the `SmBSplineCurve.h` default `bNonZeroTangents = FALSE`,
-                    // so it returns the exact (zero) first derivative
-                    let vals = self
-                        .evaluate(t, 2, from_left, false)
-                        .unwrap_or_else(|_| vec![Vec3::UNDEF; 3]);
-                    if let (Some(slot), Some(&v)) = (out.get_mut(1), vals.get(1)) {
-                        *slot = v;
-                    }
+                // the 2nd derivative on the same side: the caller's, or one more
+                // evaluation when only the 1st was asked for
+                let d2 = if num_derivs < 2 {
+                    let mut pv = [Vec3::ZERO; 3];
+                    crv_derivs_into(cur, t, side, &mut pv)
+                        .map_err(SolidError::nurbs_routine(OP_EVAL))?;
+                    let [_, _, d2] = pv;
+                    d2
                 } else {
-                    let d2 = out.get(2).copied().unwrap_or(Vec3::UNDEF);
-                    let len = d2.length();
-                    if len > new_len {
-                        let mut d1 = (new_len / len) * d2;
-                        // at the 'top' of the domain the degenerate derivative is
-                        // shrinking, so it points against the 2nd derivative
-                        if t > self.natural_interval().mid() {
-                            d1 *= -1.0;
-                        }
-                        if let Some(slot) = out.get_mut(1) {
-                            *slot = d1;
-                        }
+                    out.get(2).copied().unwrap_or(Vec3::UNDEF)
+                };
+                let len = d2.length();
+                if len > new_len {
+                    let mut d1 = (new_len / len) * d2;
+                    // Near a zero first derivative C'(t+h) ~ h C''(t): the curve
+                    // arrives against the 2nd derivative and leaves along it. The
+                    // derivatives are those of the span evaluated: `Side::Left`
+                    // (NL_LEFT) is the span starting at `t`, which the curve leaves
+                    // along, `Side::Right` the span ending at `t`, which it arrives
+                    // by; the domain's ends have only one span.
+                    let arriving = if t <= u0 {
+                        false
+                    } else if t >= um {
+                        true
+                    } else {
+                        side == Side::Right
+                    };
+                    if arriving {
+                        d1 *= -1.0;
+                    }
+                    if let Some(slot) = out.get_mut(1) {
+                        *slot = d1;
                     }
                 }
             }
@@ -2405,6 +2416,67 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_tangent_points_the_way_the_curve_moves_on_each_side() {
+        let unit = |v: Vec3| v / v.length();
+        let close = |a: Vec3, b: Vec3| (a - b).length() < 1e-12;
+        // A cubic with a double knot at `a` and P2 = P3: the derivative curve is a
+        // quadratic through 0 at `a`, so just before `a` C' is (a - t) times a
+        // positive multiple of P2 - P1, and just after (t - a) times one of P4 - P3.
+        // The curve arrives at the cusp along (1, -1) and leaves along (1, 1),
+        // wherever the cusp lies in the domain. `from_left` is NL_LEFT, the span
+        // starting at `a` (leaving); otherwise the span ending there (arriving).
+        let p = [
+            (0.0, 0.0),
+            (1.0, 1.0),
+            (2.0, 0.0),
+            (2.0, 0.0),
+            (3.0, 1.0),
+            (4.0, 0.0),
+        ];
+        let arrive = unit(Vec3::new(1.0, -1.0, 0.0));
+        let leave = unit(Vec3::new(1.0, 1.0, 0.0));
+        for a in [0.25, 0.75] {
+            let pw = p
+                .iter()
+                .map(|&(x, y)| CPoint::new(x, y, 0.0, NOW))
+                .collect();
+            let u = vec![0.0, 0.0, 0.0, 0.0, a, a, 1.0, 1.0, 1.0, 1.0];
+            let c = BSplineCurve::from_nurb(Curve::new(pw, 3, u).unwrap(), 3, false);
+            let new_len = 1.1 * EFF_ZERO * (1.0 + 2.0);
+            for num_derivs in [1, 2] {
+                for (from_left, want) in [(true, leave), (false, arrive)] {
+                    let d = c.evaluate(a, num_derivs, from_left, true).unwrap();
+                    assert!(
+                        close(unit(d[1]), want),
+                        "a {a} left {from_left}: {:?}",
+                        d[1]
+                    );
+                    assert!((d[1].length() - new_len).abs() < 1e-15);
+                }
+            }
+        }
+        // A cubic Bezier with P0 = P1 and P2 = P3 starts along P2 - P0 and ends
+        // arriving along P3 - P1, whichever side is asked for.
+        let pw = [(0.0, 0.0), (0.0, 0.0), (3.0, 1.0), (3.0, 1.0)]
+            .iter()
+            .map(|&(x, y)| CPoint::new(x, y, 0.0, NOW))
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let c = BSplineCurve::from_nurb(Curve::new(pw, 3, u).unwrap(), 3, false);
+        let along = unit(Vec3::new(3.0, 1.0, 0.0));
+        for from_left in [true, false] {
+            for (t, want) in [(0.0, along), (1.0, along)] {
+                let d = c.evaluate(t, 1, from_left, true).unwrap();
+                assert!(
+                    close(unit(d[1]), want),
+                    "t {t} left {from_left}: {:?}",
+                    d[1]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn unclamped_curve_evaluates_both_inner_domain_ends() {
         let knots = vec![0.0, 0.1, 0.2, 0.5, 0.8, 0.9, 1.0];
         let controls = [(0.1, 0.2), (0.5, 0.9), (0.9, 0.3), (0.6, 0.1)];
@@ -2529,11 +2601,20 @@ mod tests {
         );
         let exact = c.evaluate(0.0, 1, false, false).unwrap();
         assert_eq!(exact[1], Vec3::ZERO);
-        // One derivative: the recursion binds bNonZeroTangents = FALSE (as upstream).
-        let one = c.evaluate(0.0, 1, false, true).unwrap();
-        assert_eq!(one[1], Vec3::ZERO);
-        let fixed = c.evaluate(0.0, 2, false, true).unwrap();
-        assert!(fixed[1].length() > 0.0);
+        // Replaced with one derivative or two: the curve leaves P0 = P1 towards P2,
+        // C(t) = t^2 (1, 1, 0), so along (1, 1, 0) at length 1.1 * EFF_ZERO (|P0| = 0).
+        // (Upstream's one-derivative recursion asked for bNonZeroTangents = FALSE and
+        // so returned the zero derivative.)
+        let len = 1.1 * EFF_ZERO;
+        let want = Vec3::new(len, len, 0.0) / 2.0_f64.sqrt();
+        for nd in [1, 2] {
+            let fixed = c.evaluate(0.0, nd, false, true).unwrap();
+            assert!(
+                (fixed[1] - want).length() < 1e-12 * len,
+                "{nd}: {:?}",
+                fixed[1]
+            );
+        }
     }
 
     #[test]
