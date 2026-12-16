@@ -410,12 +410,168 @@ fn matched_bodies(stored: &[StepNode], imp: &StepImport, stored_names: &[String]
 /// name goes to no other body and comes back with the solid when a reader reads it again.
 /// Returns whether anything changed; the feature is left as it is when the trees can't be
 /// matched.
+/// Matches a stored `FeatureKind::Import::components` tree against `target`
+/// (`records.component_tree()`, whose `bodies` are record indices `0..record_count`), returning
+/// `old_for_record[k]` = the stored slot index in `f` that belonged to record `k` (`None` when
+/// record `k` was omitted in a legacy dense-indexed file). Returns `None` if the trees cannot be
+/// matched unambiguously (different product structure, out-of-range or duplicate indices, or
+/// disagreeing items).
+fn match_stored_to_records(stored: &[StepNode], target: &[StepNode], record_count: usize) -> Option<Vec<Option<usize>>> {
+    let mut old_for_record = vec![None; record_count];
+    let mut seen_records = vec![false; record_count];
+    let mut taken_old = std::collections::HashSet::new();
+    let mut pending: Vec<(&[StepNode], &[StepNode])> = vec![(stored, target)];
+    while let Some((was, tgt)) = pending.pop() {
+        if was.len() != tgt.len() {
+            return None;
+        }
+        for (a, t) in was.iter().zip(tgt) {
+            if a.name != t.name {
+                return None;
+            }
+            let has_items = !a.items.is_empty();
+            if has_items && a.items.len() != a.bodies.len() {
+                return None;
+            }
+            // Positions already left out in `records.tree` itself (not in `t.bodies`).
+            let base_left: std::collections::HashSet<usize> = t.left_out.iter().map(|l| l.at).collect();
+            // Extra `left_out` entries added by `records_import`'s `renumbered` when records failed.
+            let mut extra_left: HashMap<usize, u64> = HashMap::new();
+            for l in &a.left_out {
+                if base_left.contains(&l.at) {
+                    continue;
+                }
+                if extra_left.insert(l.at, l.item).is_some() {
+                    return None;
+                }
+            }
+            let mut stored_iter = a.bodies.iter().copied().enumerate();
+            let mut omitted_records: Vec<(usize, u64)> = Vec::new();
+            let mut at = 0usize;
+            for (&rec_idx, &expected_item) in t.bodies.iter().zip(&t.items) {
+                while base_left.contains(&at) {
+                    at = at.saturating_add(1);
+                }
+                if rec_idx >= record_count || seen_records[rec_idx] {
+                    return None;
+                }
+                seen_records[rec_idx] = true;
+                if let Some(left_item) = extra_left.remove(&at) {
+                    if left_item != rec_idx as u64 {
+                        return None;
+                    }
+                    omitted_records.push((rec_idx, expected_item));
+                } else {
+                    let (j, old) = stored_iter.next()?;
+                    if has_items && a.items.get(j).copied() != Some(expected_item) {
+                        return None;
+                    }
+                    if !taken_old.insert(old) {
+                        return None;
+                    }
+                    old_for_record[rec_idx] = Some(old);
+                }
+                at = at.saturating_add(1);
+            }
+            if !extra_left.is_empty() {
+                return None;
+            }
+            // Any remaining entries in `a.bodies` were appended by an earlier `#16857` realignment
+            // for left-out solids (keeping their names past `imp.bodies.len()`). Match them back
+            // to the omitted records by item when unambiguous.
+            let remaining: Vec<(usize, usize)> = stored_iter.collect();
+            if !remaining.is_empty() {
+                if !has_items {
+                    return None;
+                }
+                let mut used_rem = vec![false; remaining.len()];
+                for &(rec_idx, expected_item) in &omitted_records {
+                    let mut matches =
+                        remaining.iter().enumerate().filter(|(ri, (j, _))| !used_rem[*ri] && a.items.get(*j).copied() == Some(expected_item));
+                    let (Some((ri, &(_, old))), None) = (matches.next(), matches.next()) else {
+                        continue;
+                    };
+                    if !taken_old.insert(old) {
+                        return None;
+                    }
+                    used_rem[ri] = true;
+                    old_for_record[rec_idx] = Some(old);
+                }
+                if !used_rem.iter().all(|u| *u) {
+                    return None;
+                }
+            }
+            pending.push((&a.children, &t.children));
+        }
+    }
+    if !seen_records.iter().all(|s| *s) {
+        return None;
+    }
+    Some(old_for_record)
+}
+
+/// Realigns a records-backed `Import` feature to canonical record indices (`0..records.bodies.len()`):
+/// - no-op when `components` already matches `records.component_tree()`,
+/// - reorders complete trees saved by an older reader with reversed/permuted body indices, and
+/// - migrates legacy dense-indexed files saved when a record failed at insert time (or previously
+///   rotated by `#16857` realignment) without guessing when trees cannot be matched unambiguously.
+fn realign_records_import(f: &mut solidcraft_doc::Feature, records: &solidcraft_doc::kernel::ImportRecords, imp: &StepImport) -> bool {
+    let FeatureKind::Import { components, skip, body_index, .. } = &f.kind else { return false };
+    let target = records.component_tree();
+    if components.is_empty() || target.is_empty() || *components == target {
+        return false;
+    }
+    let Some(old_for_record) = match_stored_to_records(components, &target, records.bodies.len()) else {
+        return false;
+    };
+    let old_skip: std::collections::HashSet<u64> = skip.iter().copied().collect();
+    let mut new_skip: std::collections::HashSet<u64> = Plan::of(imp, body_index.is_some()).skip.into_iter().collect();
+    let flat = new_skip.iter().any(|k| {
+        usize::try_from(*k).ok().and_then(|k| old_for_record.get(k).copied().flatten()).is_some_and(|old| !old_skip.contains(&(old as u64)))
+    });
+    if flat {
+        new_skip.clear();
+    }
+    let skip: Vec<u64> = (0..records.bodies.len())
+        .filter(|&k| match old_for_record.get(k).copied().flatten() {
+            Some(old) => old_skip.contains(&(old as u64)),
+            None => new_skip.contains(&(k as u64)),
+        })
+        .map(|k| k as u64)
+        .collect();
+    let names = (!f.body_names.is_empty()).then(|| by_new_index(&old_for_record, &f.body_names));
+    let links = (!f.link_faces.is_empty()).then(|| by_new_index(&old_for_record, &f.link_faces));
+    let threads = (!f.link_threads.is_empty()).then(|| by_new_index(&old_for_record, &f.link_threads));
+    let unchanged = names.as_ref().is_none_or(|n| *n == f.body_names)
+        && links.as_ref().is_none_or(|l| *l == f.link_faces)
+        && threads.as_ref().is_none_or(|t| *t == f.link_threads)
+        && matches!(&f.kind, FeatureKind::Import { components, skip: stored, .. } if *components == target && *stored == skip);
+    if unchanged {
+        return false;
+    }
+    if let Some(names) = names {
+        f.body_names = names;
+    }
+    if let Some(links) = links {
+        f.link_faces = links;
+    }
+    if let Some(threads) = threads {
+        f.link_threads = threads;
+    }
+    if let FeatureKind::Import { components, skip: stored, .. } = &mut f.kind {
+        *components = target;
+        *stored = skip;
+    }
+    true
+}
+
 pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) -> bool {
-    let FeatureKind::Import { components, skip, records, .. } = &f.kind else { return false };
-    // Records imports address names, carried faces, threads and skips by fixed record index
-    // (`ImportedBody::record_index`), so an unbuilt record leaves its slot empty without moving
-    // later slots.
-    if records.is_some() || components.is_empty() || *components == imp.tree {
+    if let FeatureKind::Import { records: Some(records), .. } = &f.kind {
+        let records = records.clone();
+        return realign_records_import(f, &records, imp);
+    }
+    let FeatureKind::Import { components, skip, .. } = &f.kind else { return false };
+    if components.is_empty() || *components == imp.tree {
         return false;
     }
     let count = imp.bodies.len();

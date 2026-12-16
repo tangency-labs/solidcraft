@@ -1014,7 +1014,8 @@ fn surfaced_bodies(import: &solidcraft_kernel::StepImport, names: &[String]) -> 
         .enumerate()
         .filter_map(|(i, b)| {
             let why = b.refused.as_ref()?;
-            Some(SurfaceBody { name: names.get(i).cloned().unwrap_or_else(|| b.name.clone()), reason: Some(why.clone()) })
+            let slot = b.record_index.unwrap_or(i);
+            Some(SurfaceBody { name: names.get(slot).cloned().unwrap_or_else(|| b.name.clone()), reason: Some(why.clone()) })
         })
         .collect()
 }

@@ -554,26 +554,36 @@ fn placeholder_name(n: &str) -> bool {
 pub fn flat_body_names(imp: &solidcraft_kernel::StepImport, chosen: &[String]) -> Vec<String> {
     // One root product is the import itself (its component); several are parts of it.
     let below_root = usize::from(imp.report.single_root);
-    imp.bodies
-        .iter()
-        .enumerate()
-        .map(|(k, b)| {
-            let named = |n: &&String| !placeholder_name(n);
-            let own = chosen
-                .get(k)
-                .filter(named)
-                .or_else(|| b.path.iter().rev().find(named))
-                .or_else(|| b.instance.as_ref().filter(named))
-                .or_else(|| chosen.get(k).filter(|n| !n.trim().is_empty()))
-                .unwrap_or(&b.name)
-                .trim();
-            match b.path.iter().skip(below_root).find(named).map(|top| top.trim()) {
-                Some(top) if top != own && !placeholder_name(own) => format!("{top}: {own}"),
-                Some(top) => top.to_string(),
-                None => own.to_string(),
-            }
-        })
-        .collect()
+    let record_indexed = imp.bodies.iter().any(|b| b.record_index.is_some());
+    let flat_for = |k: usize, b: &solidcraft_kernel::ImportedBody| -> String {
+        let slot = b.record_index.unwrap_or(k);
+        let named = |n: &&String| !placeholder_name(n);
+        let own = chosen
+            .get(slot)
+            .filter(named)
+            .or_else(|| b.path.iter().rev().find(named))
+            .or_else(|| b.instance.as_ref().filter(named))
+            .or_else(|| chosen.get(slot).filter(|n| !n.trim().is_empty()))
+            .unwrap_or(&b.name)
+            .trim();
+        match b.path.iter().skip(below_root).find(named).map(|top| top.trim()) {
+            Some(top) if top != own && !placeholder_name(own) => format!("{top}: {own}"),
+            Some(top) => top.to_string(),
+            None => own.to_string(),
+        }
+    };
+    if !record_indexed {
+        return imp.bodies.iter().enumerate().map(|(k, b)| flat_for(k, b)).collect();
+    }
+    let mut out = chosen.to_vec();
+    for (k, b) in imp.bodies.iter().enumerate() {
+        let slot = b.record_index.unwrap_or(k);
+        if slot >= out.len() {
+            out.resize(slot + 1, String::new());
+        }
+        out[slot] = flat_for(k, b);
+    }
+    out
 }
 
 /// A STEP file read as an import feature.
@@ -932,6 +942,7 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
         _ => stem,
     };
     let file_name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
+    let components = records.component_tree();
     Ok(StepFeature {
         name,
         body_names,
@@ -939,7 +950,7 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
         kind: solidcraft_doc::FeatureKind::Import {
             file: file_name,
             step: "".into(),
-            components: imp.tree.clone(),
+            components,
             skip,
             records: Some(solidcraft_kernel::SharedRecords::new(records)),
             body_index: None,

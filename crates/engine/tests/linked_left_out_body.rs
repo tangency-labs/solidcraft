@@ -241,3 +241,193 @@ fn left_out_linked_body_structured_preserves_slots_and_warns() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn legacy_dense_records_import_realigns_to_record_slots_on_cold_open_and_recovery() {
+    let dir = temp_dir("legacy-dense");
+    let (src_path, all_expected) = build_source(&dir);
+
+    // Case 1: Legacy dense file where middle record (slot 1: PartMid) was already unreadable at insert time.
+    {
+        let mut s = crate::session();
+        let ins = run(&mut s, "component.insert_design", json!({"path": src_path, "structure": false}));
+        let occ = ins["occurrence"].as_u64().unwrap();
+        let comp = ins["component"].as_u64().unwrap();
+        let fid = s.doc.links.get(&comp).unwrap().feature;
+        let faces_b_before = face_names_of(&mut s, "PartB");
+        let faces_c_before = face_names_of(&mut s, "PartC");
+        let faces_sub_before = face_names_of(&mut s, "SubPart");
+
+        let orig_records = break_record(&mut s, comp, "PartMid");
+        let broken_records = match &s.doc.feature(fid).unwrap().kind {
+            solidcraft_doc::FeatureKind::Import { records: Some(r), .. } => r.clone(),
+            _ => panic!("expected records"),
+        };
+        let imp = solidcraft_kernel::records_import_shared(&broken_records).unwrap();
+        assert_eq!(imp.bodies.len(), 4);
+
+        // Rewrite feature into the exact legacy dense layout main produced when slot 1 failed at insert.
+        let mut legacy_doc = (*s.doc).clone();
+        let f = legacy_doc.feature_mut(fid).unwrap();
+        f.body_names.remove(1);
+        assert_eq!(f.body_names, ["PartA", "PartB", "PartC", "SubPart"]);
+        if f.link_faces.len() == 5 {
+            f.link_faces.remove(1);
+        }
+        if f.link_threads.len() == 5 {
+            f.link_threads.remove(1);
+        }
+        if let solidcraft_doc::FeatureKind::Import { components, .. } = &mut f.kind {
+            *components = imp.tree.clone();
+            assert_eq!(components[0].bodies, [0, 1, 2, 3]);
+            assert_eq!(components[0].left_out.len(), 1);
+            assert_eq!(components[0].left_out[0].at, 1);
+        }
+
+        let mut cold = crate::session_opened_at(legacy_doc, None, None);
+        let surviving: Vec<ExpectedBody> = all_expected.iter().filter(|e| e.name != "PartMid").cloned().collect();
+        assert_properties_match(&mut cold, occ, &surviving, &["PartMid"], "legacy-dense-middle-cold");
+        assert_eq!(face_names_of(&mut cold, "PartB"), faces_b_before, "legacy-dense PartB faces");
+        assert_eq!(face_names_of(&mut cold, "PartC"), faces_c_before, "legacy-dense PartC faces");
+        assert_eq!(face_names_of(&mut cold, "SubPart"), faces_sub_before, "legacy-dense SubPart faces");
+        assert_eq!(cold.doc.feature(fid).unwrap().body_names, ["PartA", "", "PartB", "PartC", "SubPart"]);
+
+        // Now PartMid becomes readable again: cold open restores all 5 bodies cleanly.
+        let mut recovered_doc = (*cold.doc).clone();
+        if let solidcraft_doc::FeatureKind::Import { records, .. } = &mut recovered_doc.feature_mut(fid).unwrap().kind {
+            *records = Some(orig_records);
+        }
+        let mut recovered = crate::session_opened_at(recovered_doc, None, None);
+        assert_properties_match(&mut recovered, occ, &all_expected, &[], "legacy-dense-middle-recovered");
+    }
+
+    // Case 2: Legacy dense file where trailing record (slot 4: SubPart) was unreadable at insert time.
+    {
+        let mut s = crate::session();
+        let ins = run(&mut s, "component.insert_design", json!({"path": src_path, "structure": false}));
+        let occ = ins["occurrence"].as_u64().unwrap();
+        let comp = ins["component"].as_u64().unwrap();
+        let fid = s.doc.links.get(&comp).unwrap().feature;
+
+        let orig_records = break_record(&mut s, comp, "SubPart");
+        let broken_records = match &s.doc.feature(fid).unwrap().kind {
+            solidcraft_doc::FeatureKind::Import { records: Some(r), .. } => r.clone(),
+            _ => panic!("expected records"),
+        };
+        let imp = solidcraft_kernel::records_import_shared(&broken_records).unwrap();
+        assert_eq!(imp.bodies.len(), 4);
+
+        let mut legacy_doc = (*s.doc).clone();
+        let f = legacy_doc.feature_mut(fid).unwrap();
+        f.body_names.pop();
+        if f.link_faces.len() == 5 {
+            f.link_faces.pop();
+        }
+        if let solidcraft_doc::FeatureKind::Import { components, .. } = &mut f.kind {
+            *components = imp.tree.clone();
+            assert_eq!(components[0].left_out.len(), 1);
+            assert_eq!(components[0].left_out[0].at, 4);
+        }
+
+        let mut cold = crate::session_opened_at(legacy_doc, None, None);
+        let surviving: Vec<ExpectedBody> = all_expected.iter().filter(|e| e.name != "SubPart").cloned().collect();
+        assert_properties_match(&mut cold, occ, &surviving, &["SubPart"], "legacy-dense-trailing-cold");
+
+        let mut recovered_doc = (*cold.doc).clone();
+        if let solidcraft_doc::FeatureKind::Import { records, .. } = &mut recovered_doc.feature_mut(fid).unwrap().kind {
+            *records = Some(orig_records);
+        }
+        let mut recovered = crate::session_opened_at(recovered_doc, None, None);
+        assert_properties_match(&mut recovered, occ, &all_expected, &[], "legacy-dense-trailing-recovered");
+    }
+
+    // Case 3: Pre-rotated #16857 file where realign_import previously moved PartMid to trailing slot 4.
+    {
+        let mut s = crate::session();
+        let ins = run(&mut s, "component.insert_design", json!({"path": src_path, "structure": false}));
+        let occ = ins["occurrence"].as_u64().unwrap();
+        let comp = ins["component"].as_u64().unwrap();
+        let fid = s.doc.links.get(&comp).unwrap().feature;
+
+        let orig_records = break_record(&mut s, comp, "PartMid");
+        let broken_records = match &s.doc.feature(fid).unwrap().kind {
+            solidcraft_doc::FeatureKind::Import { records: Some(r), .. } => r.clone(),
+            _ => panic!("expected records"),
+        };
+        let imp = solidcraft_kernel::records_import_shared(&broken_records).unwrap();
+
+        let mut rotated_doc = (*s.doc).clone();
+        let f = rotated_doc.feature_mut(fid).unwrap();
+        let mid_name = f.body_names.remove(1);
+        f.body_names.push(mid_name);
+        if f.link_faces.len() == 5 {
+            let mid_faces = f.link_faces.remove(1);
+            f.link_faces.push(mid_faces);
+        }
+        if let solidcraft_doc::FeatureKind::Import { components, .. } = &mut f.kind {
+            let mut tree = imp.tree.clone();
+            tree[0].bodies.push(4);
+            tree[0].items.push(1);
+            *components = tree;
+        }
+
+        let mut cold = crate::session_opened_at(rotated_doc, None, None);
+        let surviving: Vec<ExpectedBody> = all_expected.iter().filter(|e| e.name != "PartMid").cloned().collect();
+        assert_properties_match(&mut cold, occ, &surviving, &["PartMid"], "legacy-rotated-cold");
+        assert_eq!(cold.doc.feature(fid).unwrap().body_names, ["PartA", "PartMid", "PartB", "PartC", "SubPart"]);
+
+        let mut recovered_doc = (*cold.doc).clone();
+        if let solidcraft_doc::FeatureKind::Import { records, .. } = &mut recovered_doc.feature_mut(fid).unwrap().kind {
+            *records = Some(orig_records);
+        }
+        let mut recovered = crate::session_opened_at(recovered_doc, None, None);
+        assert_properties_match(&mut recovered, occ, &all_expected, &[], "legacy-rotated-recovered");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn initial_insert_with_unreadable_record_keeps_record_slots_through_open_and_recovery() {
+    let dir = temp_dir("initial-unreadable");
+    let (src_path, all_expected) = build_source(&dir);
+
+    // Prepare a fresh records-indexed feature whose middle record (PartMid) is already unreadable
+    // from the start, with canonical record-indexed components and body_names.
+    let mut s = crate::session();
+    let ins = run(&mut s, "component.insert_design", json!({"path": src_path, "structure": false}));
+    let occ = ins["occurrence"].as_u64().unwrap();
+    let comp = ins["component"].as_u64().unwrap();
+    let fid = s.doc.links.get(&comp).unwrap().feature;
+    let faces_b_before = face_names_of(&mut s, "PartB");
+    let orig_records = break_record(&mut s, comp, "PartMid");
+    let initial_doc = (*s.doc).clone();
+
+    // First evaluation on a brand-new session with no saved model (initial cold evaluation).
+    let mut first = crate::session_opened_at(initial_doc, None, None);
+    let surviving: Vec<ExpectedBody> = all_expected.iter().filter(|e| e.name != "PartMid").cloned().collect();
+    assert_properties_match(&mut first, occ, &surviving, &["PartMid"], "initial-unreadable-first");
+    assert_eq!(face_names_of(&mut first, "PartB"), faces_b_before, "initial-unreadable PartB faces");
+    assert_eq!(first.doc.feature(fid).unwrap().body_names, ["PartA", "PartMid", "PartB", "PartC", "SubPart"]);
+
+    // Save, reopen cached, and reopen cold without cache.
+    let asm_path = dir.join("initial-unreadable.sc");
+    run(&mut first, "file.save", json!({"path": asm_path}));
+    let mut reopened = crate::session();
+    run(&mut reopened, "doc.open", json!({"path": asm_path}));
+    assert_properties_match(&mut reopened, occ, &surviving, &["PartMid"], "initial-unreadable-reopened");
+
+    let mut cold = crate::session_opened_at((*reopened.doc).clone(), None, None);
+    assert_properties_match(&mut cold, occ, &surviving, &["PartMid"], "initial-unreadable-cold");
+    assert_eq!(cold.doc.feature(fid).unwrap().body_names, ["PartA", "PartMid", "PartB", "PartC", "SubPart"]);
+
+    // Restore the record and verify cold open recovers PartMid in slot 1 with Brass and zero warnings.
+    let mut recovered_doc = (*cold.doc).clone();
+    if let solidcraft_doc::FeatureKind::Import { records, .. } = &mut recovered_doc.feature_mut(fid).unwrap().kind {
+        *records = Some(orig_records);
+    }
+    let mut recovered = crate::session_opened_at(recovered_doc, None, None);
+    assert_properties_match(&mut recovered, occ, &all_expected, &[], "initial-unreadable-recovered");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
