@@ -163,7 +163,10 @@ fn edit_reopens_the_helix_and_ok_changes_it_in_place() {
     let mut h = bar();
     let r = h
         .app
-        .run("sketch.helix", json!({"face": [10, 0, 20], "input": "pitch", "pitch": 8, "start": {"angle": 33.3}, "end": {"angle": 90}}))
+        .run(
+            "sketch.helix",
+            json!({"face": [10, 0, 20], "input": "pitch", "pitch": 8, "start": {"angle": 33.3000000001}, "end": {"angle": 90.00000000000001}}),
+        )
         .unwrap();
     let link = r["link"].as_str().unwrap().to_string();
     h.settle();
@@ -171,7 +174,7 @@ fn edit_reopens_the_helix_and_ok_changes_it_in_place() {
     h.settle();
     assert_eq!(opts(&h).link.as_deref(), Some(link.as_str()));
     assert_eq!(opts(&h).input, 1);
-    assert_eq!(opts(&h).end_angle, "90 deg");
+    assert_eq!(opts(&h).end_angle, "90.00000000000001 deg");
     opts_mut(&mut h).pitch = "4 mm".into();
     h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
     h.settle();
@@ -182,8 +185,9 @@ fn edit_reopens_the_helix_and_ok_changes_it_in_place() {
     let LinkSource::Helix { helix, .. } = &made[0].1 else { panic!("a helix") };
     assert_eq!(helix.input, HelixInput::Pitch);
     assert_eq!(helix.pitch, 4.0);
-    assert_eq!(helix.end, HelixEnd::Angle(90.0));
-    assert_eq!(helix.start, HelixEnd::Angle(33.3), "a stored angle comes back unchanged");
+    // Stored angles with more digits than any rounding would keep come back unchanged.
+    assert_eq!(helix.start, HelixEnd::Angle(33.3000000001));
+    assert_eq!(helix.end, HelixEnd::Angle(90.00000000000001));
 }
 
 #[test]
@@ -222,4 +226,15 @@ fn angles_go_to_the_command_in_degrees() {
     let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(cmds[0].1["start"], json!({"angle": 30.0}));
     assert_eq!(cmds[0].1["end"], json!({"angle": 12.345}));
+    // An expression goes as the shortest number of degrees with its radians: no conversion
+    // noise (29.999999999999996) and no digits cut off.
+    for (text, deg) in [("20 deg + 10 deg", Some(30.0)), ("33.3000000001 deg * 1", Some(33.3000000001)), ("0.5 rad", None)] {
+        opts_mut(&mut h).end_angle = text.into();
+        let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let got = cmds[0].1["end"]["angle"].as_f64().unwrap();
+        match deg {
+            Some(d) => assert_eq!(got, d, "{text}"),
+            None => assert_eq!(got.to_radians(), 0.5, "{text}: {got}"),
+        }
+    }
 }

@@ -150,18 +150,26 @@ fn value(app: &SolveApp, label: &str, text: &str, kind: ValueKind) -> Result<f64
     crate::length_input::eval(&app.session.doc, text.trim(), kind).map_err(|e| format!("{}: {e}", solidcraft_ui_text::tr_label(label)))
 }
 
-/// Radians as the degrees `sketch.helix` takes, to a billionth of a degree: a stored angle the
-/// dialog shows as `{a} deg` comes back as the same number, not one a rounding off it.
-fn degrees(radians: f64) -> f64 {
+/// The degrees `sketch.helix` takes for the angle field `text`, which evaluated to `radians`. A
+/// plain number of degrees (`33.3000000001 deg`, as the dialog shows a stored angle) is sent as
+/// typed, every digit kept. Any other expression is sent as the shortest decimal whose radians
+/// are the ones it evaluated to: `30 deg + 0 deg` gives 30, not 29.999999999999996.
+fn degrees(text: &str, radians: f64) -> f64 {
+    let typed = text.trim().strip_suffix("deg").or_else(|| text.trim().strip_suffix('°')).and_then(|n| n.trim().parse::<f64>().ok());
+    if let Some(d) = typed.filter(|d| d.is_finite() && d.to_radians() == radians) {
+        return d;
+    }
     let d = radians.to_degrees();
-    let rounded = (d * 1e9).round() / 1e9;
-    if rounded.is_finite() { rounded } else { d }
+    if !d.is_finite() {
+        return d;
+    }
+    (0..17).filter_map(|digits| format!("{d:.digits$e}").parse::<f64>().ok()).find(|c| c.to_radians() == radians).unwrap_or(d)
 }
 
 /// A start or end condition: the angle typed, or the point picked in the input `pick`.
 fn condition(app: &SolveApp, which: usize, label: &str, angle: &str, inputs: &[SelInput], pick: &str) -> Result<Value, String> {
     if which == 0 {
-        return Ok(json!({"angle": degrees(value(app, label, angle, ValueKind::Angle)?)}));
+        return Ok(json!({"angle": degrees(angle, value(app, label, angle, ValueKind::Angle)?)}));
     }
     match picked(inputs, pick).first() {
         Some(Sel::Face { point, .. }) => Ok(json!({"point": [point.x, point.y, point.z]})),
