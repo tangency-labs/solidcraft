@@ -92,12 +92,14 @@ impl FilletLaw {
     /// agrees where two edges meet. Within an edge the position runs with its curve's
     /// parameter, as it does for a law along one edge. The laws come in the order of `edges`.
     ///
-    /// `None` when `edges` are not one open chain (each edge's two vertices distinct, the
-    /// edges joined end to end, no vertex on more than two of them, two ends) or an edge is
+    /// Closed chains start at the vertex nearest `start` and require identical endpoint
+    /// radii so the law meets itself there. `None` when `edges` are not one chain (the
+    /// edges joined end to end, no vertex on more than two of them, zero or two ends), or an edge is
     /// no longer than the zone tolerance or stops at an end.
     ///
     /// # Errors
-    /// Those of [`FilletLaw::of_radii`], of the edges' vertices and curves, and of the
+    /// [`SolidError::InvalidInput`] when a closed chain's endpoint radii differ;
+    /// those of [`FilletLaw::of_radii`], of the edges' vertices and curves, and of the
     /// curves' lengths and derivatives.
     pub fn chain_of_radii(
         k: &Kernel,
@@ -111,6 +113,22 @@ impl FilletLaw {
         let Some(path) = chain_path(b, edges, start)? else {
             return Ok(None);
         };
+        let mut counts = Vec::new();
+        for &e in edges {
+            let (Some(a), Some(z)) = topo_edge::start_end_vertices(b, e)? else {
+                return Ok(None);
+            };
+            counts.extend([a, z]);
+        }
+        let closed = counts
+            .iter()
+            .all(|v| counts.iter().filter(|w| *w == v).count() == 2);
+        if closed && radii.first() != radii.last() {
+            return Err(SolidError::invalid_input(
+                OP_CHAIN,
+                "a closed tangent chain requires matching start and end radii",
+            ));
+        }
         // each edge's share of the chain, in the chain's order: its parameter interval as the
         // smooth sequence joins it (`CreateSmoothEdgeSequence`), stretched so the joined
         // curve's speed agrees where two edges meet, so the law is one function of the
@@ -196,9 +214,9 @@ fn chain_law_map(from: f64, to: f64, reversed: bool) -> Result<Extent1d> {
     Ok(Extent1d::from_min_max(lo, hi))
 }
 
-/// The edges of `edges` (of `b`) as one open chain from its end nearest `start`: each edge's
+/// The edges of `edges` (of `b`) as one chain from its end (or closed chain vertex) nearest `start`: each edge's
 /// index in `edges` and whether its curve runs back along the chain (from its end vertex).
-/// `None` for edges that are not one open chain.
+/// `None` for edges that are not one connected, unbranched chain.
 fn chain_path(b: &Brep, edges: &[EdgeId], start: Vec3) -> Result<Option<Vec<(usize, bool)>>> {
     let mut ends = Vec::new();
     for (n, &e) in edges.iter().enumerate() {
@@ -208,9 +226,6 @@ fn chain_path(b: &Brep, edges: &[EdgeId], start: Vec3) -> Result<Option<Vec<(usi
         let (Some(s), Some(t)) = topo_edge::start_end_vertices(b, e)? else {
             return Ok(None);
         };
-        if s == t {
-            return Ok(None);
-        }
         ends.push([s, t]);
     }
     // each vertex with the number of the edges' ends on it
@@ -229,11 +244,25 @@ fn chain_path(b: &Brep, edges: &[EdgeId], start: Vec3) -> Result<Option<Vec<(usi
         .filter(|&&(_, c)| c == 1)
         .map(|&(v, _)| v)
         .collect();
-    let [a, z] = open[..] else {
+    let closed = open.is_empty();
+    let candidates: Vec<VertexId> = if closed {
+        counts.iter().map(|&(v, _)| v).collect()
+    } else {
+        open.clone()
+    };
+    if !closed && open.len() != 2 {
+        return Ok(None);
+    }
+    let Some(&first) = candidates.first() else {
         return Ok(None);
     };
     let near = |v: VertexId| -> Result<f64> { Ok(topo_vertex::point(b, v)?.distance(start)) };
-    let mut at = if near(z)? < near(a)? { z } else { a };
+    let mut at = first;
+    for &v in &candidates {
+        if near(v)? < near(at)? {
+            at = v;
+        }
+    }
     let mut used = vec![false; edges.len()];
     let mut path = Vec::new();
     while path.len() < edges.len() {

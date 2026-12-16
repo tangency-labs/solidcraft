@@ -7639,7 +7639,7 @@ fn law_pinches(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
     false
 }
 
-/// The edge of `body` at native edge-list index `edge` rounded with the radius law of `degree`, `knots`
+/// The edge of `body` at native edge-list index `edge` and its tangent continuations rounded with the radius law of `degree`, `knots`
 /// and control radii `radii` (a clamped B-spline from 0 to 1), running from the edge's end at
 /// its vertex of native vertex-list index `start`. A closed manifold body gives one. A law with a corner gives the
 /// union of its balls, the round's faces split there (the kernel's law corners).
@@ -7809,8 +7809,10 @@ pub fn fillet_variable_from_with(
 /// # Errors
 /// [`Error::Argument`] for a law as [`fillet_variable`] refuses it, no edges, an index past
 /// the list, an edge given twice or a start point that is not finite; [`Error::Unsupported`]
-/// for a law whose radius is zero inside the chain, and for edges that are not one open
-/// chain (a closed loop, a branch, edges apart, an edge no longer than the zone tolerance);
+/// for a law whose radius is zero inside the chain, and for edges that are not one
+/// chain (a branch, edges apart, an edge no longer than the zone tolerance).
+/// A closed chain requires matching start and end radii; its law starts at the vertex
+/// nearest `start`. The kernel refuses mismatched endpoint radii with that reason;
 /// the refusals of [`blend`]; those of the result contract ([`Contract::Closed`]).
 pub fn fillet_variable_chain_from(
     body: &Body,
@@ -7937,6 +7939,8 @@ fn fillet_variable_impl(
                 point_distance(hi, point)?.value < point_distance(lo, point)?.value
             }
         };
+        let picked =
+            solidcore::blend::blend_refusal::tangent_chain(k, b, &[e], BAND_CHAIN_TANGENCY)?;
         // a law wider than its band's room is no refusal of its own: the round overflows
         // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
         // checks refuse what does not build (§3.3 to §3.5)
@@ -7967,15 +7971,38 @@ fn fillet_variable_impl(
             radii.first().copied().unwrap_or(0.0),
             radii.last().copied().unwrap_or(0.0),
         );
+        let laws = if picked.len() == 1 {
+            vec![law]
+        } else {
+            let at = b.edge(e)?;
+            let Some(curve) = at.curve.as_ref() else {
+                return Ok(Err(Error::Argument));
+            };
+            let start = curve.evaluate_point(
+                k,
+                if reversed {
+                    at.interval.max()
+                } else {
+                    at.interval.min()
+                },
+            )?;
+            let Some(laws) = FilletLaw::chain_of_radii(k, b, &picked, start, degree, knots, radii)?
+            else {
+                return Ok(Err(Error::Unsupported(
+                    "a radius law requires one tangent chain",
+                )));
+            };
+            laws
+        };
         let p = Pass {
-            edges: &[e],
+            edges: &picked,
             section: Section::Variable(if r0 > r1 { r0 } else { r1 }),
-            laws: vec![law],
+            laws,
             setbacks: &[],
             earlier: &[],
             patches: false,
             overflow: None,
-            // one edge: no two rounds meet to turn
+            // tangent continuations share the law; no sharp turn between rounds
             turn: Turn::Mitre,
             edge_turns: &[],
             chamfer_corner: ChamferCorner::Mitre,
