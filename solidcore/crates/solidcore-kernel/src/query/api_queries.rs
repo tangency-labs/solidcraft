@@ -2206,11 +2206,8 @@ pub fn tangent_contact_circle_circle_2d(
 ///
 /// [`SolidError::InvalidInput`] for a non-finite coordinate.
 pub fn box_max_distance_to_point(a: Point3, b: Point3, point: Point3) -> Result<f64> {
-    let finite = |p: Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
-    if !finite(a) || !finite(b) || !finite(point) {
-        return Err(SolidError::invalid_input(OP, "non-finite point"));
-    }
-    Ok(Extent3d::from_points(a, b).max_distance_to_point(point))
+    cad_geom::vector::box_max_distance_to_point(a.to_array(), b.to_array(), point.to_array())
+        .ok_or_else(|| SolidError::invalid_input(OP, "non-finite point"))
 }
 
 /// The distance from vertex `id`'s point to `point`, as [`point_distance`] (not
