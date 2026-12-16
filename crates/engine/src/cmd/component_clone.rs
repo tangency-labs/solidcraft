@@ -2224,12 +2224,14 @@ fn copy_user_parameters(
 ) -> Result<()> {
     let user: BTreeMap<&str, &solidcraft_doc::Param> = source.params.iter().filter(|p| !p.model).map(|p| (p.name.as_str(), p)).collect();
     let mut pending: Vec<String> = feats.iter().flat_map(|f| f.kind.expressions()).map(str::to_string).collect();
-    // The expressions placing 3D sketch points (#10608), which `remap_clone` renames with the rest.
+    // The expressions a sketch keeps outside its dimensions: those placing its points (#33452), in
+    // 3D too (#10608), and its texts' and equation curves', which `remap_clone` renames with the
+    // rest.
     pending.extend(
         feats
             .iter()
             .filter_map(|f| match &f.kind {
-                FeatureKind::Sketch { sketch, .. } => Some(sketch.wire_point_exprs().into_iter().map(|(_, e)| e.clone()).collect::<Vec<_>>()),
+                FeatureKind::Sketch { sketch, .. } => Some(sketch.text_exprs().into_iter().map(|(_, e)| e.clone()).collect::<Vec<_>>()),
                 _ => None,
             })
             .flatten(),
