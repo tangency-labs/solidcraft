@@ -115,6 +115,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Dogbone(_) => Some("solid.dogbone"),
         Kind::TabSlot(_) => Some("solid.tab_slot"),
         Kind::CellGrid(_) => Some("solid.cell_grid"),
+        Kind::LivingHinge(_) => Some("solid.living_hinge"),
         Kind::Weld(_) => Some("weld.create"),
         Kind::RotateMember(_) => Some("frame.rotate_member"),
         Kind::FrameTrim(_) => Some("frame.trim"),
@@ -455,15 +456,19 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
         let distance = pattern_distance(&d.extra, index);
         let references = !d.pattern_uses_components();
         let had_reference = d.pattern_reference_input(index).is_some();
-        let reference_choice = PATTERN_DISTANCES.len();
+        let reference_choice = SOLID_PATTERN_DISTANCES.len();
         let mut chosen = if references && had_reference {
             reference_choice
         } else {
-            PATTERN_DISTANCES.iter().position(|(kind, _)| *kind == distance).unwrap_or(0)
+            SOLID_PATTERN_DISTANCES.iter().position(|(kind, _)| *kind == distance).unwrap_or(0)
         };
-        let [first, second, third, fourth] = PATTERN_DISTANCES.map(|(_, label)| label);
-        let labels = [first, second, third, fourth, "ui.pattern_up_to_reference"];
-        let options = if references { &labels[..] } else { &labels[..reference_choice] };
+        let [first, second, total, third, fourth] = SOLID_PATTERN_DISTANCES.map(|(_, label)| label);
+        let labels = [first, second, total, third, fourth, "ui.pattern_up_to_reference"];
+        let component_labels = [first, second, third, fourth];
+        if !references && chosen >= 2 {
+            chosen = chosen.saturating_sub(1);
+        }
+        let options = if references { &labels[..] } else { &component_labels[..] };
         render(host, [Field::choice(type_key, type_label, &mut chosen, options).reveals(&[reference_label])]);
         let to_reference = chosen == reference_choice;
         if had_reference != to_reference {
@@ -489,7 +494,8 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
             d.extra.insert(key.into(), json!(offset));
             return enter;
         }
-        let distance = PATTERN_DISTANCES.get(chosen).map(|(kind, _)| *kind).unwrap_or_default();
+        let chosen = if !references && chosen >= 2 { chosen + 1 } else { chosen };
+        let distance = SOLID_PATTERN_DISTANCES.get(chosen).map(|(kind, _)| *kind).unwrap_or_default();
         if distance.is_default() {
             d.extra.remove(type_key);
         } else {
@@ -510,7 +516,15 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 enter |= render(host, [field]);
             }
             if distance.uses_extent() {
-                enter |= render(host, [Field::positive(extent_label, extent_label, extent, "")]);
+                let label = if distance == PatternDistance::CountTotal { "ui.pattern_total_length" } else { extent_label };
+                let field = Field::positive(if index == 0 { "extent1" } else { "extent2" }, label, extent, "");
+                // Both total-length rows share a label; publish separate automation targets.
+                let field = if distance == PatternDistance::CountTotal {
+                    field.target(if index == 0 { "dialog:extent1" } else { "dialog:extent2" })
+                } else {
+                    field
+                };
+                enter |= render(host, [field]);
             }
             if distance.uses_list() {
                 enter |=
@@ -1520,7 +1534,8 @@ pub(crate) fn name_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<Str
     enter
 }
 
-/// The windows besides Extrude whose Name row is shown while the feature is made (#18668).
+/// The windows besides Extrude whose Name row is shown while the feature is made (#18668),
+/// those of construction geometry among them (#32836).
 /// Hole is left out: its window is already as tall as it can be without pushing its refusals out of
 /// view.
 pub(super) fn names_when_new(d: &Dialog) -> bool {
@@ -1531,7 +1546,21 @@ pub(super) fn names_when_new(d: &Dialog) -> bool {
     if matches!(d.kind, Kind::Mirror) && d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
         return false;
     }
-    matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. } | Kind::Rib { .. })
+    matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. } | Kind::Rib { .. }) || names_construction(d)
+}
+
+/// The construction plane, axis and point windows (#32836): what they make is found again by
+/// its name in the browser and in other tools' pickers, so it can be given as it is made.
+fn names_construction(d: &Dialog) -> bool {
+    matches!(
+        d.kind,
+        Kind::OffsetPlane { .. }
+            | Kind::AnglePlane { .. }
+            | Kind::TangentPlane { .. }
+            | Kind::PathPlane { .. }
+            | Kind::Midplane
+            | Kind::Construct { .. }
+    )
 }
 
 /// The Body Name row of a feature that makes a body of its own (New Body, or a Cut that keeps
@@ -2040,6 +2069,22 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::PathPattern { count, spacing, start, start_fraction, fraction } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
+            // What the length below is (#32876): the gap from one copy to the next, or the way
+            // from the first copy to the last, which the command takes as `distance` and
+            // divides by the quantity. The value typed stays as it is when the type changes.
+            let extent = d.extra.contains_key("distance");
+            let mut distance_type = usize::from(extent);
+            render(
+                host,
+                [Field::segments("pp_distance_type", "ui.pattern_distance_type", &mut distance_type, &["ui.spacing", "ui.pattern_extent"], &[])],
+            );
+            if (distance_type == 1) != extent {
+                if extent {
+                    d.extra.remove("distance");
+                } else {
+                    d.extra.insert("distance".into(), json!(spacing));
+                }
+            }
             enter |= render(host, [Field::expr("spacing", if d.extra.contains_key("distance") { "Distance" } else { "Spacing" }, spacing, "")]);
             // Along the path, or in a straight line from one copy's start on the path to the next
             // one's: links of a chain on their pins, which stay a pitch apart round a bend.
@@ -2333,6 +2378,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::ModelGdt(k) => enter |= crate::model_gdt::rows(app, host, k, &d.inputs),
         Kind::TabSlot(k) => enter |= crate::dialogs_tab_slot::rows(app, host, k, &mut d.inputs),
         Kind::CellGrid(k) => enter |= crate::dialogs_cell_grid::rows(app, host, k, &d.inputs),
+        Kind::LivingHinge(k) => enter |= crate::dialogs_living_hinge::rows(app, host, k, &mut d.inputs),
         Kind::RotateMember(k) => enter |= crate::dialogs_rotate_member::rows(app, host, k, &mut d.inputs),
         Kind::FrameTrim(k) => enter |= crate::dialogs_frame::trim_rows(host, k),
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
@@ -2488,6 +2534,7 @@ fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBo
         });
     }
     if let Some((cmd, params)) = act {
+        let deleted = (cmd == "inspect.section.delete").then(|| params.get("section").and_then(Value::as_str).map(str::to_string)).flatten();
         match app.run(cmd, params) {
             Ok(_) => {
                 draft.error.clear();
@@ -2497,6 +2544,20 @@ fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBo
                 } else {
                     draft.name.clear();
                     draft.renaming = None;
+                }
+                // The deleted section's planes left the section with it (#32599). A dialog that
+                // was editing one of them, or the section itself, goes on as a new plane: Done
+                // would otherwise replace a plane that is gone, and save the deleted name back.
+                if let Some(name) = deleted {
+                    if d.extra.get("saved").and_then(Value::as_str) == Some(name.as_str()) {
+                        d.extra.remove("saved");
+                    }
+                    let here = |id: u64| app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == id);
+                    if let crate::dialogs::Kind::Section { edit, .. } = &mut d.kind
+                        && edit.is_some_and(|id| !here(id))
+                    {
+                        *edit = None;
+                    }
                 }
             }
             Err(e) => draft.error = e,
@@ -2592,7 +2653,9 @@ fn measure_rows(
         measure_spacing_rows(app, host, sp, *dual);
         return;
     }
-    let mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_measure(app, value, 1, *dual)).unwrap_or_default();
+    let primary_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_mm(app, value, 1)).unwrap_or_default();
+    let secondary_mm = |value: &Value| (*dual).then(|| value.as_f64().map(|value| crate::prefs::show_measure_secondary(app, value, 1))).flatten();
+    let copy_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_measure(app, value, 1, *dual)).unwrap_or_default();
     let mut rows = Vec::new();
     let mut measurements = Vec::new();
     for (i, item) in r["items"].as_array().into_iter().flatten().enumerate() {
@@ -2619,43 +2682,53 @@ fn measure_rows(
                 (Shown::Max, tr("Max"), "max"),
             ] {
                 if let Some(value) = r.get(key).filter(|value| value.is_number()) {
-                    rows.push((key.to_owned(), label.to_owned(), mm(value), Some(which), false));
+                    rows.push((key.to_owned(), label.to_owned(), primary_mm(value), secondary_mm(value), copy_mm(value), Some(which), false));
                 }
             }
         } else {
             rows.push((
                 "distance".to_owned(),
                 solidcraft_ui_text::tr_label("Distance").to_owned(),
+                crate::prefs::show_mm(app, distance, 1),
+                (*dual).then(|| crate::prefs::show_measure_secondary(app, distance, 1)),
                 crate::prefs::show_measure(app, distance, 1, *dual),
                 None,
                 true,
             ));
         }
         for (label, value) in AXIS_OFFSETS.into_iter().zip(axis_offsets(a, b)) {
-            rows.push((label.to_owned(), label.to_owned(), crate::prefs::show_measure(app, value, 1, *dual), None, true));
+            rows.push((
+                label.to_owned(),
+                label.to_owned(),
+                crate::prefs::show_mm(app, value, 1),
+                (*dual).then(|| crate::prefs::show_measure_secondary(app, value, 1)),
+                crate::prefs::show_measure(app, value, 1, *dual),
+                None,
+                true,
+            ));
         }
     }
     if let Some(angle) = r["angle_deg"].as_f64().filter(|_| r["items"].as_array().is_some_and(|items| items.len() == 2)) {
-        rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), format!("{angle:.3}°"), None, true));
+        let formatted = format!("{angle:.3}°");
+        rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), formatted.clone(), None, formatted, None, true));
     }
     if rows.is_empty() {
         return;
     }
+    let secondary_label = (*dual && rows.iter().any(|row| row.3.is_some())).then(|| match crate::prefs::dual_measure_unit(app) {
+        "mm" => tr!("unit.mm.short"),
+        _ => tr!("unit.inch.short"),
+    });
     let readouts = rows
         .iter()
-        .map(|(key, name, value, choice, copy)| solidcraft_ui_intent::form::Readout {
+        .map(|(key, name, value, secondary, copy_text, choice, copy)| solidcraft_ui_intent::form::Readout {
             key: key.clone(),
             name: name.clone(),
             value: value.clone(),
+            secondary: secondary.clone(),
+            copy_text: copy_text.clone(),
             selected: choice.map(|candidate| Some(candidate) == current),
             copy: *copy,
-            report: if choice.is_some() {
-                format!("measure_distance_{key}")
-            } else if key == "distance" {
-                "measure_distance".into()
-            } else {
-                format!("measure_value_{name}")
-            },
         })
         .collect();
     let (mut chosen, mut hovered) = (None, None);
@@ -2665,14 +2738,14 @@ fn measure_rows(
             "measure_results",
             crate::tool_form::Accessory::Readouts {
                 namespace: "measure",
-                wrapped: *dual,
+                secondary_label,
                 rows: readouts,
                 chosen: &mut chosen,
                 hovered: &mut hovered,
             },
         )],
     );
-    if let Some((_, _, _, Some(selection), _)) = chosen.and_then(|i| rows.get(i)) {
+    if let Some((_, _, _, _, _, Some(selection), _)) = chosen.and_then(|i| rows.get(i)) {
         *show = Some(*selection);
     }
     *hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
@@ -2727,10 +2800,11 @@ mod tests {
     }
 
     #[test]
-    fn dual_measure_values_wrap_at_high_precision_in_a_narrow_panel() {
+    fn dual_measure_keeps_table_with_unelided_columns_at_high_precision() {
         let mut h = Harness::new();
+        let _language = solidcraft_ui_text::scope("en");
         h.app.preferences.length_decimals = 8;
-        for width in [200.0, 264.0] {
+        for width in [200.0, 264.0, 344.0, 420.0] {
             for round_pair in [false, true] {
                 let mut r = json!({"items":[],"distance_mm":13.0,"from":[0,0,0],"to":[3,4,12]});
                 if round_pair {
@@ -2744,24 +2818,34 @@ mod tests {
                 let ctx = egui::Context::default();
                 crate::fonts::setup_bundled_fonts(&ctx);
                 for frame in 0..3 {
+                    solidcraft_ui_registry::clear_handles();
                     let mut output = ctx.run_ui(
                         egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 700.0))),
                             time: Some(frame as f64 / 60.0),
                             ..Default::default()
                         },
-                        |ui| measure_rows(&h.app, ui, Some(&r), &mut None, &mut true, &mut false, &mut None),
+                        |ui| crate::ui_kit::scope(ui, |ui| measure_rows(&h.app, ui, Some(&r), &mut None, &mut true, &mut false, &mut None)),
                     );
                     // Nothing is painted: drop the frame's texture changes.
                     output.textures_delta.clear();
                     if frame != 2 {
                         continue;
                     }
+                    if width >= 344.0 {
+                        let value_col = scenario::rect_of("dialog:column:measure_results:Value").expect("Value column");
+                        let dual_col = scenario::rect_of("dialog:column:measure_results:in").expect("secondary unit column");
+                        assert!(dual_col.left() >= value_col.right(), "{width}: {dual_col:?} should sit right of {value_col:?}");
+                    }
                     for text in [
-                        "13.00000000 mm [0.51181102 in]",
-                        "3.00000000 mm [0.11811024 in]",
-                        "4.00000000 mm [0.15748031 in]",
-                        "12.00000000 mm [0.47244094 in]",
+                        "13.00000000 mm",
+                        "0.51181102 in",
+                        "3.00000000 mm",
+                        "0.11811024 in",
+                        "4.00000000 mm",
+                        "0.15748031 in",
+                        "12.00000000 mm",
+                        "0.47244094 in",
                     ] {
                         let values: Vec<_> = output
                             .shapes
@@ -2784,7 +2868,7 @@ mod tests {
 
     #[test]
     fn measure_table_keeps_distance_selection_and_copy() {
-        let h = Harness::new();
+        let mut h = Harness::new();
         let _language = solidcraft_ui_text::scope("en");
         let undo = h.app.session.undo.len();
         for dual in [false, true] {
@@ -2793,11 +2877,12 @@ mod tests {
             "distance_mm":4,"from":[0,0,0],"to":[4,0,0],
             "center_distance":10,"center_from":[0,0,0],"center_to":[10,0,0],
             "max":16,"max_from":[0,0,0],"max_to":[16,0,0]});
-            let draw = |shown: &mut Option<Shown>, result: &Value, events| {
+            let ctx = h.ctx.clone();
+            let draw = |app: &SolveApp, shown: &mut Option<Shown>, result: &Value, events| {
                 let mut dual = dual;
                 solidcraft_ui_registry::clear_handles();
                 solidcraft_ui_kit::test_support::raw_frame(
-                    &h.ctx,
+                    &ctx,
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 720.0))),
                         events,
@@ -2806,50 +2891,66 @@ mod tests {
                     },
                     |ui| {
                         ui.set_width(520.0);
-                        crate::ui_kit::scope(ui, |ui| measure_rows(&h.app, ui, Some(result), shown, &mut dual, &mut false, &mut None));
+                        crate::ui_kit::scope(ui, |ui| measure_rows(app, ui, Some(result), shown, &mut dual, &mut false, &mut None));
                     },
                 )
             };
             for _ in 0..3 {
-                draw(&mut shown, &result, vec![]);
+                draw(&h.app, &mut shown, &result, vec![]);
             }
-            assert_eq!(scenario::rect_of("dialog:column:measure_results:Value").is_some(), !dual);
+            let value_col = scenario::rect_of("dialog:column:measure_results:Value").expect("Value column");
+            assert_eq!(scenario::rect_of("dialog:column:measure_results:in").is_some(), dual);
             assert!(scenario::rect_of("dialog:report:measure_item_0_0").is_some());
             if dual {
+                let dual_col = scenario::rect_of("dialog:column:measure_results:in").unwrap();
+                assert!(dual_col.left() >= value_col.right(), "secondary column sits to the right of Value");
                 for label in ["ΔX", "ΔY", "ΔZ"] {
-                    assert!(scenario::rect_of(&format!("dialog:report:measure_value_{label}")).is_some());
+                    let pri = scenario::rect_of(&format!("dialog:report:{label}")).expect("primary cell");
+                    let sec = scenario::rect_of(&format!("dialog:report:{label}:secondary")).expect("secondary cell");
+                    assert!(sec.left() >= pri.right(), "{label}: secondary cell should sit right of primary cell");
                 }
             }
             let pos = scenario::handle_at("dialog:list:max").unwrap();
             for pressed in [true, false] {
-                draw(&mut shown, &result, solidcraft_ui_kit::test_support::pointer(pos, pressed));
+                draw(&h.app, &mut shown, &result, solidcraft_ui_kit::test_support::pointer(pos, pressed));
             }
             assert!(shown == Some(Shown::Max));
             let plain = json!({"items":[], "distance_mm":4,"from":[0,0,0],"to":[4,0,0]});
             shown = None;
             for _ in 0..3 {
-                draw(&mut shown, &plain, vec![]);
+                draw(&h.app, &mut shown, &plain, vec![]);
             }
             let pos = scenario::handle_at("measure:copy:distance").unwrap();
-            draw(&mut shown, &plain, solidcraft_ui_kit::test_support::pointer(pos, true));
-            let output = draw(&mut shown, &plain, solidcraft_ui_kit::test_support::pointer(pos, false));
+            draw(&h.app, &mut shown, &plain, solidcraft_ui_kit::test_support::pointer(pos, true));
+            let output = draw(&h.app, &mut shown, &plain, solidcraft_ui_kit::test_support::pointer(pos, false));
             assert!(
                 output.platform_output.commands.iter().any(
                     |command| matches!(command, egui::OutputCommand::CopyText(text) if text == &crate::prefs::show_measure(&h.app, 4.0, 1, dual))
                 )
             );
-            // The offsets and the angle copy their own values.
+            // The offsets and the angle copy their own values; angle leaves the second length unit column blank.
             let angled = json!({"items":[{"type":"edge"},{"type":"edge"}], "distance_mm":13,"from":[0,0,0],"to":[3,4,12],"angle_deg":30.0});
             for _ in 0..3 {
-                draw(&mut shown, &angled, vec![]);
+                draw(&h.app, &mut shown, &angled, vec![]);
             }
+            assert!(scenario::rect_of("dialog:report:angle:secondary").is_none());
             let length = |value| crate::prefs::show_measure(&h.app, value, 1, dual);
             for (key, value) in [("ΔX", length(3.0)), ("ΔY", length(4.0)), ("ΔZ", length(12.0)), ("angle", "30.000°".to_owned())] {
                 let pos = scenario::handle_at(&format!("measure:copy:{key}")).unwrap();
-                draw(&mut shown, &angled, solidcraft_ui_kit::test_support::pointer(pos, true));
-                let output = draw(&mut shown, &angled, solidcraft_ui_kit::test_support::pointer(pos, false));
+                draw(&h.app, &mut shown, &angled, solidcraft_ui_kit::test_support::pointer(pos, true));
+                let output = draw(&h.app, &mut shown, &angled, solidcraft_ui_kit::test_support::pointer(pos, false));
                 let copied = |command: &egui::OutputCommand| matches!(command, egui::OutputCommand::CopyText(text) if *text == value);
                 assert!(output.platform_output.commands.iter().any(copied), "{key}: {:?}", output.platform_output.commands);
+            }
+            if dual {
+                std::sync::Arc::make_mut(&mut h.app.session.doc).units = "in".into();
+                for _ in 0..3 {
+                    draw(&h.app, &mut shown, &plain, vec![]);
+                }
+                let value_col = scenario::rect_of("dialog:column:measure_results:Value").expect("Value column");
+                let mm_col = scenario::rect_of("dialog:column:measure_results:mm").expect("mm column for inch doc");
+                assert!(mm_col.left() >= value_col.right());
+                std::sync::Arc::make_mut(&mut h.app.session.doc).units = "mm".into();
             }
         }
         assert_eq!(h.app.session.undo.len(), undo, "report interactions do not edit the design");
