@@ -1,0 +1,251 @@
+"""The docking scenario's steps, run against one platform's driver.
+
+The scenario (docking.json) says what the user and an agent do and what each app must then show,
+in the apps' own control requests: SolidCraft's (the host) and FieldCraft's (the guest). A driver
+says how a request reaches each app on its platform (desktop.py: their control ports; web.py:
+`window.solidcraft` and `window.fieldcraft` in the browser) and which instance of the guest runs.
+Everything else is here, so both platforms run the same checks.
+
+A step is a list, its kind first:
+
+  ["test", name]                        the checks until the next "test" are this test's
+  ["host", method, params]              send a request to the host; its reply is the last reply
+  ["guest", method, params]             the same to the guest, wherever it is now
+  ["until", app, method, params, text, seconds]
+                                        send it every second until the reply holds `text`
+  ["until_changed", app, method, params, path, name, seconds]
+                                        ... until the value at `path` differs from the one kept as `name`
+  ["until_equal", app, method, params, path, name, seconds]
+                                        ... until the value at `path` equals the one kept as `name`
+  ["keep", path, name]                  keep the value at `path` of the last reply as `name`
+  ["count", path, item, n]              the list at `path` of the last reply holds `item` n times
+  ["expect", text]                      the last reply holds `text`
+  ["expect_not", text]                  the last reply does not hold `text`
+  ["guest_is", name]                    the guest is the instance kept as `name` (none kept: keep it)
+  ["drawn", path]                       the host's window, as the user sees it, is drawn in the rect at
+                                        `path` of the host's ui.inspect (`dock.panel`, `dock.ribbon`)
+  ["log_clean", text]                   no line either app logged holds `text` (`graphics device error`)
+  ["sleep", seconds]
+
+A reply is `{"ok": true, "result": ...}` or `{"ok": false, "error": "..."}`; "holds" means its JSON
+text contains `text`. `path` is a dotted path into the result (`dock.camera`). A step whose last
+element is an object `{"on": "desktop"}` (or "web") runs only on that platform: the spec's own
+exceptions, never a way around a failure.
+"""
+
+import json
+import struct
+import time
+import zlib
+
+# A drawn part of an interface holds text, edges and shading; a part left cleared holds one colour,
+# a gradient or a frame of a few. More distinct colours than this is drawn.
+DRAWN_COLOURS = 24
+
+
+def png_pixels(data):
+    """An 8-bit RGB or RGBA PNG as (width, height, channels, rows of bytes)."""
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    at, idat, header = 8, b"", None
+    while at < len(data):
+        length, kind = struct.unpack(">I4s", data[at:at + 8])
+        body = data[at + 8:at + 8 + length]
+        if kind == b"IHDR":
+            header = struct.unpack(">IIBBBBB", body)
+        elif kind == b"IDAT":
+            idat += body
+        at += 12 + length
+    width, height, depth, colour, _, _, interlace = header
+    if depth != 8 or colour not in (2, 6) or interlace:
+        raise ValueError(f"a PNG of depth {depth}, colour type {colour}, interlace {interlace}")
+    channels = 3 if colour == 2 else 4
+    raw, stride, rows, prev = zlib.decompress(idat), width * channels, [], bytearray(width * channels)
+    for y in range(height):
+        kind, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for i in range(stride):
+            left = line[i - channels] if i >= channels else 0
+            up, up_left = prev[i], prev[i - channels] if i >= channels else 0
+            if kind == 1:
+                line[i] = (line[i] + left) & 255
+            elif kind == 2:
+                line[i] = (line[i] + up) & 255
+            elif kind == 3:
+                line[i] = (line[i] + (left + up) // 2) & 255
+            elif kind == 4:
+                p = left + up - up_left
+                pa, pb, pc = abs(p - left), abs(p - up), abs(p - up_left)
+                line[i] = (line[i] + (left if pa <= pb and pa <= pc else up if pb <= pc else up_left)) & 255
+        rows.append(bytes(line))
+        prev = line
+    return width, height, channels, rows
+
+
+def colours_in(png, rect, scale):
+    """The distinct colours of `png` inside `rect` ([x, y, w, h] in points, `scale` pixels each)."""
+    width, height, channels, rows = png_pixels(png)
+    x0, y0 = max(0, int(rect[0] * scale)), max(0, int(rect[1] * scale))
+    x1, y1 = min(width, int((rect[0] + rect[2]) * scale)), min(height, int((rect[1] + rect[3]) * scale))
+    seen = set()
+    for y in range(y0, y1):
+        row = rows[y]
+        for x in range(x0, x1):
+            seen.add(row[x * channels:x * channels + 3])
+    return len(seen)
+
+
+def at(value, path):
+    """The value at dotted `path` in `value`, None when it is not there."""
+    for key in path.split(".") if path else []:
+        if isinstance(value, dict):
+            value = value.get(key)
+        elif isinstance(value, list) and key.isdigit() and int(key) < len(value):
+            value = value[int(key)]
+        else:
+            return None
+    return value
+
+
+class Run:
+    """One run of the scenario through `driver` on `platform`, its lines going to `log`."""
+
+    def __init__(self, driver, platform, log):
+        self.driver = driver
+        self.platform = platform
+        self.log = log
+        self.last = None
+        self.kept = {}
+        self.tests = []
+        self.t0 = time.time()
+
+    def say(self, line):
+        self.log(f"{time.time() - self.t0:8.2f}s {line}")
+
+    def check(self, ok, what):
+        self.say(f"  {'ok  ' if ok else 'FAIL'} {what}")
+        if self.tests:
+            self.tests[-1]["checks"] += 1
+            if not ok:
+                self.tests[-1]["failed"].append(what)
+        return ok
+
+    def request(self, app, method, params):
+        reply = self.driver.host(method, params) if app == "host" else self.driver.guest(method, params)
+        self.last = reply
+        return reply
+
+    def text(self):
+        return json.dumps(self.last, sort_keys=True)
+
+    def step(self, step):
+        if step and isinstance(step[-1], dict) and "on" in step[-1]:
+            if step[-1]["on"] != self.platform:
+                return
+            step = step[:-1]
+        kind, args = step[0], step[1:]
+        if kind == "test":
+            self.close_test()
+            self.tests.append({"name": args[0], "start": time.time(), "checks": 0, "failed": []})
+            self.say(f"TEST {args[0]}")
+        elif kind in ("host", "guest"):
+            reply = self.request(kind, args[0], args[1])
+            self.say(f"  {kind} {args[0]} {json.dumps(args[1])[:200]} -> {json.dumps(reply)[:400]}")
+        elif kind == "until":
+            app, method, params, text, seconds = args
+            end = time.time() + seconds
+            while True:
+                self.request(app, method, params)
+                if text in self.text() or time.time() > end:
+                    break
+                time.sleep(1)
+            self.check(text in self.text(), f"{app} {method} holds {text!r} within {seconds} s: {self.text()[:400]}")
+        elif kind == "until_changed":
+            app, method, params, path, name, seconds = args
+            before = self.kept.get(name)
+            end = time.time() + seconds
+            while True:
+                self.request(app, method, params)
+                now = at((self.last or {}).get("result"), path)
+                if (now is not None and now != before) or time.time() > end:
+                    break
+                time.sleep(1)
+            self.check(now is not None and now != before, f"{app} {method} {path} changed from {json.dumps(before)[:200]} to {json.dumps(now)[:200]}")
+        elif kind == "until_equal":
+            app, method, params, path, name, seconds = args
+            want = self.kept.get(name)
+            end = time.time() + seconds
+            while True:
+                self.request(app, method, params)
+                now = at((self.last or {}).get("result"), path)
+                if (now is not None and now == want) or time.time() > end:
+                    break
+                time.sleep(1)
+            self.check(now is not None and now == want, f"{app} {method} {path} is {json.dumps(want)[:200]} (now {json.dumps(now)[:200]})")
+        elif kind == "count":
+            path, item, n = args
+            items = at((self.last or {}).get("result"), path)
+            found = items.count(item) if isinstance(items, list) else None
+            self.check(found == n, f"{path} holds {item!r} {n} times (found {found}: {json.dumps(items)[:300]})")
+        elif kind == "keep":
+            path, name = args
+            self.kept[name] = at((self.last or {}).get("result"), path)
+            self.say(f"  keep {path} as {name}: {json.dumps(self.kept[name])[:200]}")
+        elif kind == "expect":
+            self.check(args[0] in self.text(), f"holds {args[0]!r}")
+        elif kind == "expect_not":
+            self.check(args[0] not in self.text(), f"does not hold {args[0]!r}")
+        elif kind == "guest_is":
+            now = self.driver.guest_instance()
+            if args[0] not in self.kept:
+                self.kept[args[0]] = now
+                self.say(f"  the guest is {now!r}, kept as {args[0]}")
+            else:
+                self.check(now == self.kept[args[0]], f"the guest is still {self.kept[args[0]]!r} (now {now!r})")
+        elif kind == "drawn":
+            path = args[0]
+            inspect = self.request("host", "ui.inspect", {})
+            rect = at(inspect.get("result"), path)
+            scale = at(inspect.get("result"), "dock.pixels_per_point") or 1.0
+            if not isinstance(rect, list):
+                self.check(False, f"the host shows no {path}: {json.dumps(at(inspect.get('result'), 'dock'))}")
+                return
+            png = self.driver.screenshot(f"{path.replace('.', '-')}.png")
+            colours = colours_in(png, rect, scale)
+            self.check(colours > DRAWN_COLOURS, f"{path} {rect} is drawn: {colours} colours (more than {DRAWN_COLOURS})")
+        elif kind == "log_clean":
+            found = [line for line in self.driver.logged() if args[0] in line]
+            self.check(not found, f"the apps logged no {args[0]!r} ({len(found)} lines){': ' + found[0][:300] if found else ''}")
+        elif kind == "restart":
+            # The host app closed as its user closes it, and started again on what it kept.
+            self.check(self.driver.restart(), "the host started again")
+        elif kind == "sleep":
+            time.sleep(args[0])
+        else:
+            raise ValueError(f"unknown step {kind!r}")
+
+    def close_test(self):
+        if self.tests and "seconds" not in self.tests[-1]:
+            test = self.tests[-1]
+            test["seconds"] = round(time.time() - test.pop("start"), 2)
+            test["passed"] = not test["failed"]
+            self.say(f"{'PASS' if test['passed'] else 'FAIL'} {test['name']} ({test['seconds']} s)")
+
+    def run(self, steps):
+        """Run every step; a step that raises fails its test and the run goes on."""
+        for step in steps:
+            try:
+                self.step(step)
+            except Exception as e:  # noqa: BLE001 - one step's fault fails its test, not the run
+                self.check(False, f"{step[0]} raised {type(e).__name__}: {e}")
+        self.close_test()
+        return self.tests
+
+
+def report(tests, out_dir, platform):
+    """Write results.json and timing.txt beside the run's logs; return whether every test passed."""
+    with open(f"{out_dir}/results.json", "w") as f:
+        json.dump({"platform": platform, "tests": tests}, f, indent=1)
+    with open(f"{out_dir}/timing.txt", "w") as f:
+        for test in tests:
+            f.write(f"{test['seconds']:8.2f} s {'PASS' if test['passed'] else 'FAIL'} {test['name']}\n")
+    return all(test["passed"] for test in tests)

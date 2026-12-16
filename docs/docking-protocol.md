@@ -144,8 +144,9 @@ when the other is gone. It does nothing else: it does not look inside a message.
   guest. A guest on Windows never writes to standard output: logs go to standard error.
 - A message is a 4-byte little-endian length followed by that many bytes of UTF-8 JSON, one
   [envelope](#envelope). A message longer than 4 MiB is a protocol error.
-- Handles (texture memory, fences) are not bytes in the message. They travel beside it, in the
-  platform's own way ([Handles](#handles)), in the order the message lists them.
+- Handles (texture memory, fences, a file's bytes) are not in the message's JSON. They travel
+  beside it, in the platform's own way ([Handles](#handles)), in the order the message lists them;
+  on Windows a frame goes on with them after its JSON.
 - Either side closing the channel, including by crashing, is end of stream for the other: for the
   host the guest is gone, for the guest it means the same as `session.close`.
 - No other process can reach the channel, so the desktop transport needs no token
@@ -164,6 +165,10 @@ The host page shows the guest page in an `iframe` and gives it one port of a `Me
    opened ([Undocking](#undocking)) asks its `window.opener` the same way. A wasm page listens long after its `iframe`
    fires `load` (FieldCraft: `load` at 0.3 s, the app running at 12.6 s), so a bootstrap posted at
    `load` would be lost.
+   While its app loads, before it can ask, a page may say how far it is:
+   `window.parent.postMessage({ craftDock: 2, loading: { done, total? } }, "*")`, the bytes of its
+   app it has and the whole when known. It carries nothing but those two numbers, so it needs no
+   origin; the host takes it only from its `iframe`'s window and the guest's origin, as an ask.
 3. The host answers an ask whose `event.source` is the `iframe`'s window and whose
    `event.origin` is the guest's with one bootstrap and a fresh random token of 32 bytes:
    `iframe.contentWindow.postMessage({ craftDock: 2, token }, guestOrigin, [port2])`, the exact
@@ -175,10 +180,11 @@ The host page shows the guest page in an `iframe` and gives it one port of a `Me
    exactly one port beside it (two when it resumes a session, [Undocking](#undocking)), and takes
    the port. It ignores every other message posted to its window but the host's offer of a move's
    port.
-5. From then on every message is one `port.postMessage(envelope)`, a JSON value; nothing goes
-   through `window.postMessage` again.
+5. From then on every message is one `port.postMessage([envelope, ...handles])`: the envelope, a
+   JSON value, then the handles beside it, `ArrayBuffer`s transferred with it (a design's file);
+   nothing goes through `window.postMessage` again.
 
-- Handles do not exist on the web: no message may name one.
+- The only handles on the web are bytes (`ArrayBuffer`): no texture or fence handle exists there.
 - A browser does not tell a port that the other side is gone, so liveness is the session's
   ([Liveness](#liveness)). A guest page that is being unloaded sends `session.goodbye` from its
   `pagehide` handler, as far as the browser lets it.
@@ -282,9 +288,13 @@ host   response                { app: AppInfo, features: {String: u32}, display:
 host   error                   Failure            (the host refuses the guest)
 ```
 
-- `AppInfo` is `{ id, name, version }`: `id` the app's lowercase identifier, which also prefixes
-  its tools ([Agents](#agents)) (`"fieldcraft"`, `"solidcraft"`), `name` the name a person reads,
-  `version` its release (`"0.10.1"`).
+- `AppInfo` is `{ id, name, version, icon? }`: `id` the app's lowercase identifier, which also
+  prefixes its tools ([Agents](#agents)) (`"fieldcraft"`, `"solidcraft"`), `name` the name a person
+  reads, `version` its release (`"0.10.1"`), and `icon` its app icon as an asset, `{ media_type,
+  text }` (`media_type` `"image/svg+xml"`, `text` the SVG), taken from the app's own master icon.
+  The other side shows it for the app (SolidCraft: on the workspace card and the Workspace menu's
+  row) and keeps the last one it got, so it shows it before the app runs next time; a later hello's
+  icon replaces it.
 - `features` maps each feature a side speaks to the highest version of it it speaks
   ([Features](#features)). The host answers with the agreed ones: each feature both list, at the
   lower of the two versions.
@@ -451,10 +461,10 @@ guest  note     undock.closed  {}
 
 | Feature | Version | Required | Layer | Messages |
 |---|---|---|---|---|
-| `core` | 2 | yes | session, envelope | `session.*`, `core.cancel`, `core.progress` |
+| `core` | 3 | yes | session, envelope | `session.*`, `core.cancel`, `core.progress`, `surface.resize`, `surface.shown`, `surface.drawn` (version 3; version 2 had no `surface.drawn`, and its `surface.resize` and `surface.shown` were `frames`'s) |
 | `undock` | 1 | no | session | `undock.*` |
-| `frames` | 1 | desktop | presentation | `texture.*`, `frame.*`, `display.changed`, `surface.resize`, `surface.shown`, `input.*` |
-| `iframe` | 1 | web | presentation | `display.changed`, `surface.resize`, `surface.shown` |
+| `frames` | 1 | desktop | presentation | `texture.*`, `frame.*`, `input.*`; with `core`'s `surface.resize`, `surface.shown`, `display.changed` |
+| `iframe` | 1 | web | presentation | `core`'s `surface.resize`, `surface.shown`, `display.changed` |
 | `popups` | 1 | no | presentation, desktop | `part.placed`'s room, `popups.shown` |
 | `ime` | 1 | no | presentation, desktop | `input.ime`, `input.caret` |
 | `fences` | 1 | no | presentation, desktop | `fence.*`, `ready_at`, `free_at` |
@@ -498,7 +508,15 @@ Both bindings. Wayland: `xdg_surface.configure` and `ack_configure`.
 host  note  surface.resize   { serial: u32, size: Size, scale: f32, clear?: Rect }
 host  note  surface.shown    { shown: bool }
 host  note  display.changed  { scale: f32, dark: bool }
+guest note  surface.drawn    {}
 ```
+
+- `surface.drawn` says the guest has drawn the host's surfaces once since the session began: the
+  panel and every part the host placed. The guest sends it once, after that first frame. A host
+  does not show a guest it is starting before it: until then it stays where the user was and says
+  how far the guest is (SolidCraft: "Loading FieldCraft… 42%" in the status line, the percentage
+  from the page's load on the web, [Transport › Web](#web); none on the desktop, "Starting
+  FieldCraft…"), so its user never sees an empty panel or ribbon.
 
 - The host sends `surface.resize` as soon as the panel's size changes, with a serial one higher
   than the last. While a splitter is dragged this is once per host frame.
@@ -684,6 +702,11 @@ the guest's. Neither side waits on its CPU.
 | Windows (Direct3D 12) | `Dx12Resource { handle: u64 }` | `Dx12Fence { handle: u64 }` | the NT handle's value in the guest; the host duplicates it out of the guest process, which it started |
 | macOS (Metal) | `IoSurface { port: u32 }` | `MetalSharedEvent { port: u32 }` | a Mach port; `port` is its index in the ports sent beside the message |
 
+Bytes beside a message (a design's file, [Design](#design)) travel as a handle too: on Linux and
+macOS an unlinked file's descriptor, by `SCM_RIGHTS`; on Windows, whose channel passes no handle,
+the bytes themselves after the frame (a 4-byte count of the handles, then each one's 8-byte length
+and bytes); on the web a transferred `ArrayBuffer`. The message says how many bytes to expect.
+
 On Vulkan the host imports a texture with exactly the creation parameters the guest exported it
 with. Each texture's ownership is transferred between the two processes' queues with
 `VK_QUEUE_FAMILY_EXTERNAL` barriers, so its contents are never discarded by a layout change.
@@ -719,11 +742,11 @@ composites it and gives it its input.
 - The host's controls that float over the panel are elements of the host's page above the
   `iframe` (`z-index`), and `clear` tells the guest to keep its overlays out from under them. A
   host that draws its whole interface in one canvas (SolidCraft, egui) has no element to put
-  above the `iframe`. It places the `iframe` only over the part of the panel its persistent
-  controls (cards, panels, bars) leave free, and clips it around its own overlays there (its
-  menus, dialogs, tooltips, the pop-out ribbon): the `iframe`'s `clip-path` is its rectangle with
-  a hole for each overlay (`evenodd`), so the host's canvas shows through. It changes the clip
-  only when the overlays change. While the host shows a modal dialog, the `iframe` takes no
+  above the `iframe`. It places the `iframe` over the whole panel, as the desktop's panel takes
+  the whole view area, and clips it around its own controls over the panel (cards, panels, bars)
+  and its overlays there (menus, dialogs, tooltips, the pop-out ribbon): the `iframe`'s
+  `clip-path` is its rectangle with a hole for each (`evenodd`), so the host's canvas shows
+  through. It changes the clip only when they change. While the host shows a modal dialog, the `iframe` takes no
   pointer (`pointer-events: none`).
 - A hidden `iframe` may get no animation frames, so each side answers `session.ping` from the
   port's own message event, never from its drawing.
@@ -844,8 +867,12 @@ What the web's presentation cannot do, by the browser's own limits, and what a h
 | results on the host's view, tested against its depth (`layer3d`) | not offered in version 2; a transparent `iframe` over the host's view would show them in front of everything, never behind the design | two pages share no depth buffer |
 | input forwarded by the host | the browser gives the `iframe` its input | the browser owns input |
 
-The guest lists only `iframe` (and none of `surfaces`, `popups`, `layer3d`, `fences`, `ime`) when it
-runs on the web, so the host never asks for the others there.
+Every feature is the same on both platforms: each side lists the same features, except the
+presentation's own. On the web the guest lists `iframe` for `frames`, and none of what goes with
+`frames`: `clipboard`, `ime` and `fences` (the browser gives the page its input and its clipboard,
+and draws it itself), and not `layer3d` (two pages share no depth). `surfaces`, `popups` and `mcp` are
+not built on the web yet. `surface.resize` and `surface.shown` belong to every presentation, so to
+`core`.
 
 ## Document
 
@@ -882,22 +909,28 @@ guest's own file (rule 4).
 Feature `design`. No Wayland equivalent.
 
 ```
-host   request  design.open    { path: String, name: String, bodies: [String] }  → {}
-host   request  design.change  { path: String, bodies: [String] }                → {}
+host   request  design.open    { name: String, bodies: [String], size: u64, path?: String }  → {}   + the file's bytes beside it
+host   request  design.change  { bodies: [String], size: u64, path?: String }                → {}   + the file's bytes beside it
 host   note     design.close   {}
 ```
 
 One design open in both apps: the host's open design is the guest's geometry (SolidCraft's design
-is what FieldCraft meshes and simulates). The file is named, never sent (rule 4).
+is what FieldCraft meshes and simulates). The design's file travels with the request, the same on
+every platform: its `size` bytes beside the message as one handle ([Handles](#handles): an unlinked
+file's descriptor on Linux and macOS, the bytes after the frame on Windows, a transferred
+`ArrayBuffer` on the web), never inside the JSON. The guest opens the design from those bytes,
+through one loader on every platform. `path`, on the desktop, is where the host keeps that file (the
+saved design; absent for unsaved changes): the guest's model refers to it, so the model opens again
+from the same file on its own.
 
-- `design.open` names another design than the last (or the first): its file, the saved file, or,
-  while the design has never been saved or has unsaved changes, a copy the host writes for the
-  guest in a folder of its own (`name` is the design's name, for the guest's interface). The guest
-  opens it as its geometry, the way its own Open would, keeping its model (mesh, loads, steps,
-  results) in its own file that refers to the design. The answer says it took it; a `Failure`
-  (`Refused`, `design.unreadable`) says why it could not, and the host shows that.
-- `design.change` names the same design again after it changed, in whatever file holds it now:
-  after every host save, and, for a copy, after an edit settles. An edit that moves a saved design
+- `design.open` gives another design than the last (or the first), with `name`, the design's name
+  as the host shows it, which the guest shows for it. The guest opens it as its geometry, the way
+  its own Open would, keeping its model (mesh, loads, steps, results) in its own file that refers to
+  the design. The answer says it took it; a `Failure` (`Refused`, `design.unreadable`) says why it
+  could not, and the host shows that.
+- `design.change` gives the same design again after it changed: after every host save, and after an
+  edit settles. The guest takes it as one change of the design it has, never as another opening:
+  its history shows one entry for a run of changes. An edit that moves a saved design
   to its copy, and the save that moves it back, are changes of the same design, never another
   `design.open`: the host tells its designs apart by its own identity of each, not by their files.
   The host sends it while the guest runs, its panel shown or hidden: an edit made in another
@@ -916,9 +949,7 @@ is what FieldCraft meshes and simulates). The file is named, never sent (rule 4)
 - With a design given, the guest leaves its own ways of bringing geometry or another model in (New,
   Open, Open design, Import mesh, Read deck, samples) out of its interface: the geometry comes from
   the host. Likewise, with `document` agreed, its own Save and Save As.
-- On the web `path` names a file in the storage both pages can read (the host's origin hands the
-  guest's origin a copy through the session, as a `Blob` in `design.open`'s `file` field); the
-  protocol for that is open ([Open questions](#open-questions)).
+- Version 2 named the file (`path`) and sent no bytes, which no page could read.
 
 ## Commands
 
@@ -1320,9 +1351,6 @@ one leaves out on purpose:
 
 - **macOS channel.** The Mach channel ([Handles](#handles)), and with it the session secret for a
   named endpoint.
-- **The design on the web.** How the host's design reaches the guest's page: a `Blob` copy per
-  change, or a file in storage both origins can reach. Rule 4 still holds: the guest gets a file,
-  not a stream of geometry.
 - **Results on the host's view on the web.** A transparent `iframe` has no depth test. Doing it
   would need the guest to send its layer as an image the host draws with its own depth
   (`OffscreenCanvas` transfer), or the host to draw it from data, which rule 4 excludes.
@@ -1424,13 +1452,13 @@ The agents' messages join it when they are built.
 
 <!-- wire-examples -->
 ```
-guest {"req":1,"method":"session.hello","params":{"protocol":2,"app":{"id":"fieldcraft","name":"FieldCraft","version":"0.10.1"},"features":{"core":2,"frames":1,"tool_sets":1,"clipboard":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":2,"view":1,"look":1,"keys":1,"undock":1,"mcp":1},"tool_sets":[{"id":"mesh","name":"Mesh","description":"Mesh the geometry"},{"id":"model","name":"Model","description":"Materials, loads, steps"},{"id":"results","name":"Results","description":"Solve and see the results"}],"parts":[{"role":"Ribbon","name":"The tools of the workspace shown: its tabs and buttons"},{"role":"Layer3d","name":"The results, drawn over the host's view of the design"}]}}
-host  {"res":1,"result":{"app":{"id":"solidcraft","name":"SolidCraft","version":"0.64.0"},"features":{"core":2,"frames":1,"tool_sets":1,"clipboard":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":2,"view":1,"look":1,"keys":1,"undock":1,"mcp":1},"display":{"size":{"width":3200,"height":1840},"scale":2.0,"dark":true,"shown":true,"adapter":{"backend":"Vulkan","vendor":4318,"device":8708,"name":"the host's GPU"}}}}
+guest {"req":1,"method":"session.hello","params":{"protocol":2,"app":{"id":"fieldcraft","name":"FieldCraft","version":"0.10.1"},"features":{"core":3,"frames":1,"tool_sets":1,"clipboard":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":3,"commands":2,"view":1,"look":1,"keys":1,"undock":1,"mcp":1},"tool_sets":[{"id":"mesh","name":"Mesh","description":"Mesh the geometry"},{"id":"model","name":"Model","description":"Materials, loads, steps"},{"id":"results","name":"Results","description":"Solve and see the results"}],"parts":[{"role":"Ribbon","name":"The tools of the workspace shown: its tabs and buttons"},{"role":"Layer3d","name":"The results, drawn over the host's view of the design"}]}}
+host  {"res":1,"result":{"app":{"id":"solidcraft","name":"SolidCraft","version":"0.64.0"},"features":{"core":3,"frames":1,"tool_sets":1,"clipboard":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":3,"commands":2,"view":1,"look":1,"keys":1,"undock":1,"mcp":1},"display":{"size":{"width":3200,"height":1840},"scale":2.0,"dark":true,"shown":true,"adapter":{"backend":"Vulkan","vendor":4318,"device":8708,"name":"the host's GPU"}}}}
 host  {"note":"tool_sets.set","params":{"enabled":["mesh","model","results"]}}
 host  {"note":"part.placed","params":{"role":"Ribbon","serial":1,"size":{"width":2780,"height":176},"scale":2.0,"room":{"x":-52.0,"y":-30.0,"width":1600.0,"height":1000.0}}}
 host  {"note":"surface.resize","params":{"serial":1,"size":{"width":3200,"height":1840},"scale":2.0,"clear":{"x":0.0,"y":96.0,"width":1600.0,"height":824.0}}}
 guest {"note":"texture.added","params":{"id":1,"size":{"width":4096,"height":2304},"format":"Bgra8Unorm","handle":{"VulkanMemory":{"allocation_size":37748736,"memory_type_index":1}}}}
-host  {"req":1,"method":"design.open","params":{"path":"/home/me/bracket.solidcraft","name":"bracket","bodies":[]}}
+host  {"req":1,"method":"design.open","params":{"name":"bracket","bodies":[],"size":48213,"path":"/home/me/bracket.solidcraft"}}
 guest {"res":1,"result":{}}
 host  {"note":"view.set","params":{"serial":1,"view":{"target":[60.0,15.0,5.0],"yaw":0.75,"pitch":0.5,"roll":0.0,"distance":230.0,"fov":0.5,"up":"Z","style":"ShadedWithEdges","grid":{"shown":true,"plane":"Ground","follows_view":false,"bounds":[[0.0,0.0,0.0],[120.0,30.0,10.0]]},"unit":0.001}}}
 guest {"note":"frame.request","params":{}}

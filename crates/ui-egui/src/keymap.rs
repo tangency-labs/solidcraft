@@ -524,12 +524,10 @@ const OWNED_WHILE_DOCKED: &[&str] = {
 
 /// SolidCraft's window keys ([`RESERVED`]), its own whatever has the keyboard: close the document,
 /// open Preferences.
-#[cfg(not(target_arch = "wasm32"))]
 const WINDOW_KEYS: &[&str] = &["Ctrl+W", "Ctrl+Comma"];
 
 /// The keys SolidCraft keeps for itself while an app docked in it has the keyboard: its window's,
 /// and those of the commands it owns. The rest go to the app.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn kept_while_docked(app: &SolveApp) -> Vec<egui::KeyboardShortcut> {
     let owned = action_keys(app).filter(|(action, _)| OWNED_WHILE_DOCKED.contains(action)).flat_map(|(_, keys)| keys);
     owned.chain(WINDOW_KEYS.iter().map(|key| (*key).to_owned())).filter_map(|key| shortcut(&key)).collect()

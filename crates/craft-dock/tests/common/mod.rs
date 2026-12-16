@@ -228,7 +228,7 @@ pub fn until_frame(gpu: &Gpu, host: &mut Host, size: (u32, u32), want: [u8; 4], 
 
 /// Ask the guest to close and wait until the host reports that it has.
 pub fn close(host: &mut Host) {
-    host.close();
+    host.session().close().expect("session.close sent");
     until("the guest to leave after session.close", || {
         let exited = pump(host).into_iter().any(|event| matches!(event, HostEvent::Exited(_)));
         exited.then_some(())

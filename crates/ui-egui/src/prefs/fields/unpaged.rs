@@ -47,6 +47,9 @@ macro_rules! unpaged_preferences {
             /// the bar. Set by dropping a dialog by its title next to the bar, removed by dragging it
             /// away; no Preferences page shows or resets it, like a panel's place.
             dialog_dock: std::collections::BTreeMap<String, String> = Default::default();
+            /// The icons of the apps docked in SolidCraft, by app name: each app's SVG as its last
+            /// session gave it, shown for it before it runs again.
+            dock_icons: std::collections::BTreeMap<String, String> = Default::default();
             /// The user has agreed to Open with EasyPrint uploading a model to Printables' servers.
             easyprint_consent: bool = false;
             /// Read with double Esc no longer finishing a sketch by default. Missing (false) only in

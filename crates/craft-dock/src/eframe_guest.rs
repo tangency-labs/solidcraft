@@ -114,6 +114,7 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
     };
     let mut offscreen = OffscreenUi::with_options(&guest, own_window, options.renderer);
     offscreen.ctx.set_embed_viewports(true);
+    crate::handoff::welcomed(&offscreen.ctx, guest.agreed());
     let render_state = offscreen.render_state(&guest);
     // The app's other threads ask for a pass with it ([`waker`]): a tool call that waits for the window.
     offscreen.ctx.data_mut(|data| data.insert_temp(waker_id(), guest.waker()));
@@ -134,12 +135,6 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
     frame.wgpu_render_state = Some(render_state);
     let result = pace(&mut guest, &mut offscreen, |guest, offscreen, target, step| {
         let close = step.closing;
-        crate::document::give(&offscreen.ctx, step.saves);
-        crate::commands::context::give(&offscreen.ctx, step.runs);
-        crate::design::give(&offscreen.ctx, step.designs);
-        if let Some(enabled) = step.tool_sets {
-            crate::tool_sets::give(&offscreen.ctx, enabled);
-        }
         let clear = app.clear_color(&offscreen.ctx.global_style().visuals);
         let output = offscreen.frame_with(guest, target, clear, |ctx, mut input| {
             if close {
@@ -155,24 +150,6 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
             guest.mcp_tools_changed()?;
         }
         guest.hand_out(&offscreen.ctx)?;
-        // The catalogue first: a run that comes after this pass is checked against it.
-        if let Some(catalogue) = crate::commands::context::published(&offscreen.ctx) {
-            guest.publish_catalogue(catalogue)?;
-        }
-        let (answers, progress) = crate::commands::context::answers(&offscreen.ctx);
-        for (req, result) in answers {
-            guest.ran(req, result)?;
-        }
-        for progress in progress {
-            guest.progress(progress);
-        }
-        guest.flush_progress()?;
-        for (req, result) in crate::design::answers(&offscreen.ctx) {
-            guest.design_answer(req, result)?;
-        }
-        if let Some(view) = crate::view::reported(&offscreen.ctx) {
-            guest.view_changed(view)?;
-        }
         if let Some(text) = output.copied {
             guest.copied(text)?;
         }
@@ -196,18 +173,11 @@ pub fn waker(ctx: &egui::Context) -> Option<crate::guest::Waker> {
     ctx.data(|data| data.get_temp::<crate::guest::Waker>(waker_id()))
 }
 
-/// What the host asked for since the last frame, handed to the frame that answers it.
+/// What a pass is for. The host's requests of the features are in the app's context already
+/// ([`crate::handoff::GuestSide`]).
 pub(crate) struct Step {
     /// The host asked the app to close: this is its last pass, in which it sees a close request.
     pub closing: bool,
-    /// The host's new choice of tool sets, when it changed.
-    pub tool_sets: Option<Vec<String>>,
-    /// The saves the host asked for (feature `document`), by request.
-    pub saves: Vec<u64>,
-    /// The commands the host asked the app to run (feature `commands`).
-    pub runs: Vec<crate::commands::RunRequest>,
-    /// What the host said about its design (feature `design`).
-    pub designs: Vec<crate::design::DesignRequest>,
 }
 
 /// What one drawn frame asked for.
@@ -238,7 +208,8 @@ const IDLE: Duration = Duration::from_millis(250);
 /// again. Undocked, the guest draws into its own window when something changed, paced by the
 /// window's display; the host's messages and the window's events end the same wait.
 ///
-/// `draw` runs a pass into `target` with what the host asked for since the last one ([`Step`]).
+/// `draw` runs a pass into `target` ([`Step`]); what the host asked of the app's features is in its
+/// context by then.
 /// The placed parts are drawn in every pass but the closing one, also while the host hides the
 /// panel ([`Target::Parts`]: a 3D layer over the host's own view). When the host closes (or is
 /// gone), `draw` runs once more into [`Target::Nothing`] with `Step::closing`: the app sees the
@@ -249,11 +220,9 @@ pub(crate) fn pace(
     offscreen: &mut OffscreenUi,
     mut draw: impl FnMut(&mut Guest, &mut OffscreenUi, Target, Step) -> Result<Pass>,
 ) -> Result<()> {
-    let mut tool_sets = None;
-    let mut saves = Vec::new();
-    let mut runs = Vec::new();
-    let mut designs = Vec::new();
     let mut changed = true;
+    // A feature's request was handed to the app: a pass hands it over, drawn or not.
+    let mut handed = false;
     // Another thread asked for a pass: it runs even when no frame can be drawn.
     let mut woken = false;
     // A frame may be drawn: the host granted one (`frame.next`), or, undocked, the window system.
@@ -286,9 +255,6 @@ pub(crate) fn pace(
         if std::mem::take(&mut window_closed) {
             guest.undock_closed()?;
         }
-        if let Some(docked) = crate::undock::take_ask(&offscreen.ctx) {
-            guest.undock_wanted(docked)?;
-        }
         // Ask before waiting: the answer is what ends the wait.
         if changed && !may_draw && requested.is_none() {
             ask_frame(guest, offscreen, undocked)?;
@@ -319,14 +285,11 @@ pub(crate) fn pace(
             }
             None => timeout,
         };
-        let events = if std::mem::take(&mut first) { Vec::new() } else { guest.wait(host_timeout) };
+        let events = if std::mem::take(&mut first) { Vec::new() } else { guest.wait(host_timeout, &offscreen.ctx) };
         for event in events {
             match event {
                 GuestEvent::Close => closing = true,
-                GuestEvent::Resized { clear } => {
-                    crate::surfaces::give_clear(&offscreen.ctx, clear);
-                    changed = true;
-                }
+                GuestEvent::Resized { .. } => changed = true,
                 GuestEvent::Input { events, focused, surface } => {
                     offscreen.push_input_on(surface, events, focused);
                     changed = true;
@@ -339,53 +302,19 @@ pub(crate) fn pace(
                     offscreen.forget_input(Surface::Popups(role));
                     changed = true;
                 }
-                GuestEvent::ToolSets(enabled) => {
-                    tool_sets = Some(enabled);
-                    changed = true;
-                }
                 GuestEvent::FrameNext => {
                     may_draw = true;
                     requested = None;
                 }
-                GuestEvent::Save { req } => {
-                    saves.push(req);
-                    changed = true;
-                }
-                GuestEvent::Run { req, command, params, origin, roots } => {
-                    runs.push(crate::commands::RunRequest { req, command, params, origin, roots });
-                    changed = true;
-                }
-                // Not taken yet (still queued here, or in the app's context): answered here; the app
-                // stops one it has and answers it.
-                GuestEvent::CancelRun(req) => {
-                    let queued = runs.len();
-                    runs.retain(|run: &crate::commands::RunRequest| run.req != req);
-                    if runs.len() != queued || crate::commands::context::cancel(&offscreen.ctx, req) {
-                        guest.cancelled(req)?;
-                    }
-                    changed = true;
-                }
-                GuestEvent::Design(request) => {
-                    designs.push(request);
-                    changed = true;
-                }
                 // A new camera grants a frame, as `frame.next` does: the layer for it is drawn at once.
-                GuestEvent::Camera(camera) => {
-                    crate::surfaces::give_camera(&offscreen.ctx, camera);
+                GuestEvent::Camera(_) => {
                     changed = true;
                     may_draw = true;
                     requested = None;
                 }
                 GuestEvent::Shown(_) => changed = true,
-                GuestEvent::View(view) => {
-                    crate::view::give(&offscreen.ctx, view);
-                    changed = true;
-                }
-                GuestEvent::ToApp { req, request } => {
-                    // One the app had not taken yet is replaced: the newer one is taken.
-                    if let Some((replaced, failure)) = crate::handoff::give(&offscreen.ctx, req, request) {
-                        guest.answer_app(replaced, Err(failure))?;
-                    }
+                GuestEvent::Handed => {
+                    handed = true;
                     changed = true;
                 }
                 GuestEvent::UndockOut { req, rect } => {
@@ -414,16 +343,6 @@ pub(crate) fn pace(
                     may_draw = true;
                     requested = None;
                 }
-                // Withdrawn before the app took it: answered here. One the app has is its to answer.
-                GuestEvent::Cancel(req) => {
-                    let before = saves.len() + designs.len();
-                    saves.retain(|save| *save != req);
-                    designs.retain(|design: &crate::design::DesignRequest| design.req() != Some(req));
-                    let queued = saves.len() + designs.len() != before;
-                    if queued || crate::handoff::withdraw(&offscreen.ctx, req) {
-                        guest.cancelled(req)?;
-                    }
-                }
                 GuestEvent::Wake => {
                     woken = true;
                     changed = true;
@@ -431,14 +350,7 @@ pub(crate) fn pace(
             }
         }
         if closing {
-            let step = Step {
-                closing: true,
-                tool_sets: tool_sets.take(),
-                saves: std::mem::take(&mut saves),
-                runs: std::mem::take(&mut runs),
-                designs: std::mem::take(&mut designs),
-            };
-            draw(guest, offscreen, Target::Nothing, step)?;
+            draw(guest, offscreen, Target::Nothing, Step { closing: true })?;
             guest.closed();
             return Ok(());
         }
@@ -449,19 +361,13 @@ pub(crate) fn pace(
         // at most every IDLE.
         let woke = std::mem::take(&mut woken);
         let window_unshown = undocked && changed && requested.is_some_and(|at| at.elapsed() >= IDLE);
-        let due = woke || !saves.is_empty() || !runs.is_empty() || !designs.is_empty() || window_unshown;
+        let due = woke || handed || window_unshown;
         if due && !(changed && may_draw && drawable(guest, undocked)) {
             if window_unshown {
                 requested = Some(Instant::now());
             }
-            let step = Step {
-                closing: false,
-                tool_sets: tool_sets.take(),
-                saves: std::mem::take(&mut saves),
-                runs: std::mem::take(&mut runs),
-                designs: std::mem::take(&mut designs),
-            };
-            let pass = draw(guest, offscreen, Target::Nothing, step)?;
+            handed = false;
+            let pass = draw(guest, offscreen, Target::Nothing, Step { closing: false })?;
             // Undocked, the app's own Close takes it back into the host, not away.
             if pass.close && undocked {
                 window_closed = true;
@@ -495,14 +401,13 @@ pub(crate) fn pace(
         };
 
         let started = Instant::now();
-        let step = Step {
-            closing: false,
-            tool_sets: tool_sets.take(),
-            saves: std::mem::take(&mut saves),
-            runs: std::mem::take(&mut runs),
-            designs: std::mem::take(&mut designs),
-        };
-        let pass = draw(guest, offscreen, target, step)?;
+        handed = false;
+        let panel = matches!(target, Target::Panel(_));
+        let pass = draw(guest, offscreen, target, Step { closing: false })?;
+        // The host's surfaces drawn (the panel, with the placed parts): the host may show the app.
+        if panel {
+            guest.drawn()?;
+        }
         moving = match (moving, &pass.window) {
             // In its own window once a frame shows there; a window that failed refuses the move, and
             // the guest is back in the host's surfaces as the host thinks it is.

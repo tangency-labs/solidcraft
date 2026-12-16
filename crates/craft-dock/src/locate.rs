@@ -1,4 +1,5 @@
-//! Finding another Craft app's program, to start it as a guest.
+//! Finding another Craft app, to start it as a guest: its program on the desktop, its page in the
+//! browser ([`Known::page`]).
 //!
 //! The first place that holds the program wins:
 //!
@@ -11,7 +12,9 @@
 //! this crate has not been built yet), and Flatpak installs, whose sandbox has not been shown to
 //! keep the inherited channel and texture handles.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::ffi::OsString;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
 /// A Craft app another can open inside it.
@@ -27,6 +30,9 @@ pub struct Known {
     pub bundle_id: &'static str,
     /// The program inside its macOS bundle (`Contents/MacOS/`).
     pub mac_executable: &'static str,
+    /// Its web app's page, which a host page docks in an `iframe`. Fixed by the host's build, never
+    /// by its page's address, so no link can make the host hand its port to another site.
+    pub page: &'static str,
 }
 
 /// SolidCraft, as its packages install it (packaging/ in SolidCraft's repository).
@@ -36,6 +42,7 @@ pub const SOLIDCRAFT: Known = Known {
     binary: "solidcraft",
     bundle_id: "io.tangencylabs.solidcraft",
     mac_executable: "SolidCraft",
+    page: "https://app.solidcraft.io/",
 };
 
 /// FieldCraft, as its packages install it (packaging/ in FieldCraft's repository).
@@ -45,9 +52,15 @@ pub const FIELDCRAFT: Known = Known {
     binary: "fieldcraft",
     bundle_id: "io.github.tangencylabs.fieldcraft",
     mac_executable: "FieldCraft",
+    // A SolidCraft web build for a local pair of servers names another page.
+    page: match option_env!("SOLIDCRAFT_WEB_FIELDCRAFT_URL") {
+        Some(url) => url,
+        None => "https://tangency-labs.github.io/fieldcraft/app/",
+    },
 };
 
 /// The program of `app` on this computer, if it can be found.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn locate(app: &Known) -> Option<PathBuf> {
     let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
     find(app, std::env::var_os(app.env), beside.as_deref(), || installed(app), std::env::var_os("PATH"))
@@ -55,6 +68,7 @@ pub fn locate(app: &Known) -> Option<PathBuf> {
 
 /// [`locate`] on given inputs: the environment variable's value, the running program's folder,
 /// the platform's install lookup and `PATH`.
+#[cfg(not(target_arch = "wasm32"))]
 fn find(
     app: &Known,
     env_value: Option<OsString>,
@@ -72,6 +86,7 @@ fn find(
 }
 
 /// A file this process could start: a regular file, and on Unix one with an execute bit.
+#[cfg(not(target_arch = "wasm32"))]
 fn is_program(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else { return false };
     #[cfg(unix)]
@@ -98,7 +113,7 @@ fn installed(app: &Known) -> Option<PathBuf> {
     Some(bundle.join("Contents").join("MacOS").join(app.mac_executable))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 fn installed(_app: &Known) -> Option<PathBuf> {
     None
 }
@@ -107,7 +122,14 @@ fn installed(_app: &Known) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    const APP: Known = Known { label: "Test", env: "CRAFT_DOCK_TEST", binary: "testcraft", bundle_id: "test.craft", mac_executable: "Test" };
+    const APP: Known = Known {
+        label: "Test",
+        env: "CRAFT_DOCK_TEST",
+        binary: "testcraft",
+        bundle_id: "test.craft",
+        mac_executable: "Test",
+        page: "https://test.example/",
+    };
 
     /// A fresh folder for one test.
     fn folder(name: &str) -> PathBuf {

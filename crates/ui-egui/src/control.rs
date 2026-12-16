@@ -1818,6 +1818,7 @@ fn ui_inspect(app: &SolveApp) -> Outcome {
         "display_lod": app.viewport.lod.lock().map(|l| serde_json::to_value(&l.stats).unwrap_or_default()).unwrap_or_default(),
         "preview": {"active": app.preview.active, "busy": app.preview.busy, "error": app.preview.error, "ms": app.preview.ms, "replaced": app.preview.replaced},
         "home": app.home.open,
+        "dock": crate::dock_workspace::inspect(app),
         "recent_thumbnails_ready": app.home.ready_recents(),
         "sample_thumbnails_ready": app.home.ready_samples(),
         "documents": app.docs.count(),

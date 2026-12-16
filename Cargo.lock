@@ -7661,6 +7661,7 @@ dependencies = [
  "image",
  "log",
  "muda",
+ "resvg",
  "serde",
  "serde_json",
  "solidcraft-color",
@@ -7762,7 +7763,6 @@ dependencies = [
 name = "solidcraft-web"
 version = "0.67.1"
 dependencies = [
- "craft-dock",
  "eframe",
  "egui",
  "js-sys",

@@ -37,7 +37,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod app;
 pub mod commands;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod design;
 pub mod document;
 #[cfg(not(target_arch = "wasm32"))]
@@ -48,29 +47,30 @@ pub mod guest;
 pub mod handoff;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host;
+pub mod host_session;
 #[cfg(any(target_arch = "wasm32", test))]
 pub mod iframe;
 pub mod input;
 pub mod keys;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod locate;
 pub mod look;
 pub mod mcp;
+/// The guest's surfaces in the host's interface: shared textures on the desktop, the guest's page
+/// placed and clipped in the browser.
+#[cfg_attr(target_arch = "wasm32", path = "panel_web.rs")]
+pub mod panel;
 pub mod protocol;
 pub mod session;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod stats;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod surface;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod surfaces;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod tool_sets;
 pub mod transport;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ui;
 pub mod undock;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod view;
 #[cfg(not(target_arch = "wasm32"))]
 mod window;
@@ -118,8 +118,17 @@ pub(crate) fn js_failure(call: &str, e: &wasm_bindgen::JsValue) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub use guest::{Guest, GuestEvent};
 #[cfg(not(target_arch = "wasm32"))]
-pub use host::{DesignId, Host, HostConfig, HostEvent};
+pub use host::Host;
+pub use host_session::{DesignId, HostConfig, HostEvent, HostSession};
 pub use protocol::ToolSet;
 pub use session::AppInfo;
+#[cfg(target_arch = "wasm32")]
+pub use session::web::host::Host;
+/// What the platform's host speaks over: a socket (or standard input and output) on the desktop, a
+/// `MessagePort` in the browser.
+#[cfg(not(target_arch = "wasm32"))]
+pub use transport::desktop::Sender as HostSender;
 #[cfg(not(target_arch = "wasm32"))]
 pub use transport::desktop::is_docked;
+#[cfg(target_arch = "wasm32")]
+pub use transport::web::Sender as HostSender;

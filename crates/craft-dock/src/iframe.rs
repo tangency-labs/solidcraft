@@ -111,6 +111,9 @@ mod page {
         /// The host's overlays the page is clipped around, and whether it takes the pointer.
         holes: Vec<PageRect>,
         interactive: bool,
+        /// Placed and drawing, but not shown yet: transparent and taking no pointer. A browser
+        /// keeps drawing a transparent page, where a hidden one stops.
+        veiled: bool,
     }
 
     impl GuestFrame {
@@ -134,7 +137,7 @@ mod page {
             }
             iframe.set_src(url);
             parent.append_child(&iframe).map_err(|e| js_error("appendChild", e))?;
-            Ok(GuestFrame { iframe, url: url.to_owned(), origin, shown: false, rect: None, holes: Vec::new(), interactive: true })
+            Ok(GuestFrame { iframe, url: url.to_owned(), origin, shown: false, rect: None, holes: Vec::new(), interactive: true, veiled: false })
         }
 
         /// Load the guest's page again, a fresh page in the same `iframe`.
@@ -162,13 +165,28 @@ mod page {
         pub fn clip(&mut self, holes: &[PageRect], interactive: bool) -> Result<()> {
             if interactive != self.interactive {
                 self.interactive = interactive;
-                set(&HtmlElement::style(&self.iframe), "pointer-events", if interactive { "auto" } else { "none" })?;
+                self.update_pointer()?;
             }
             if holes != self.holes.as_slice() {
                 self.holes = holes.to_vec();
                 self.update_clip()?;
             }
             Ok(())
+        }
+
+        /// Veil or unveil the page: veiled, it is placed and draws, but shows nothing and takes
+        /// no pointer (a host waiting for its first frame before it shows it).
+        pub fn veil(&mut self, veiled: bool) -> Result<()> {
+            if veiled != self.veiled {
+                self.veiled = veiled;
+                set(&HtmlElement::style(&self.iframe), "opacity", if veiled { "0" } else { "1" })?;
+                self.update_pointer()?;
+            }
+            Ok(())
+        }
+
+        fn update_pointer(&self) -> Result<()> {
+            set(&HtmlElement::style(&self.iframe), "pointer-events", if self.interactive && !self.veiled { "auto" } else { "none" })
         }
 
         fn update_clip(&self) -> Result<()> {

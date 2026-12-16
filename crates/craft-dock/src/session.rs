@@ -55,23 +55,40 @@ pub const ENDED: &str = "session.ended";
 pub type Features = BTreeMap<String, u32>;
 
 /// Feature `core`: the envelope and the session. Required on both sides, at the same version.
-pub const CORE: (&str, u32) = ("core", 2);
+pub const CORE: (&str, u32) = ("core", 3);
 
 /// Who an app is: `id` its lowercase identifier (which prefixes its tools), `name` what a person
-/// reads, `version` its release.
+/// reads, `version` its release, and `icon`, its app icon, which the other side may show for it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppInfo {
     pub id: String,
     pub name: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<Asset>,
 }
+
+/// A file an app gives the other, by its media type: an SVG icon (`image/svg+xml`) as its text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Asset {
+    pub media_type: String,
+    pub text: String,
+}
+
+/// The media type of an SVG asset.
+pub const SVG: &str = "image/svg+xml";
 
 impl AppInfo {
     /// The app called `name` at release `version`; its id is the name's letters and digits in
     /// lower case (`"FieldCraft"`: `"fieldcraft"`).
     pub fn new(name: &str, version: &str) -> Self {
         let id = name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
-        Self { id, name: name.to_owned(), version: version.to_owned() }
+        Self { id, name: name.to_owned(), version: version.to_owned(), icon: None }
+    }
+
+    /// The same app with its icon, an SVG's text: what the other side shows for it.
+    pub fn with_icon(self, svg: &str) -> Self {
+        Self { icon: Some(Asset { media_type: SVG.to_owned(), text: svg.to_owned() }), ..self }
     }
 }
 
@@ -242,8 +259,9 @@ pub enum Inbound<R, N, K, H> {
     /// The guest's `session.hello` (a host before the session): answer it with [`Peer::agree`] or
     /// [`Peer::refuse`].
     Hello { req: u64, hello: Hello },
-    /// A request of an agreed feature, to answer once with [`Peer::answer`].
-    Request { req: u64, request: R },
+    /// A request of an agreed feature, to answer once with [`Peer::answer`], and the handles that
+    /// came beside it.
+    Request { req: u64, request: R, handles: Vec<H> },
     /// The answer to a request this side sent. `cancelled`: this side had cancelled it.
     Response { req: u64, kind: K, cancelled: bool, outcome: std::result::Result<Value, Failure> },
     /// A note of an agreed feature, and the handles that came beside it.
@@ -452,7 +470,7 @@ impl<S: MessageSender, K> Peer<S, K> {
                             let (feature, _) = request.requires();
                             self.answer_or_end(req, Err(Failure::not_agreed(&method, feature)))
                         }
-                        Ok(request) => Some(Inbound::Request { req, request }),
+                        Ok(request) => Some(Inbound::Request { req, request, handles }),
                         Err(Decode::Unknown) => self.answer_or_end(req, Err(Failure::unknown_method(&method))),
                         Err(Decode::BadParams(e)) => self.answer_or_end(req, Err(Failure::bad_params(&method, e))),
                     },
@@ -678,22 +696,31 @@ impl<S: MessageSender, K> Peer<S, K> {
         if !self.speaks((feature, version)) {
             return Err(Error(format!("{}: feature `{feature}` {version} was not agreed", request.name())));
         }
-        self.request_raw(kind, request.name(), request.params()?, timeout)
+        self.request_raw(kind, request.name(), request.params()?, timeout, Vec::new())
+    }
+
+    /// [`Peer::request`] with `handles` beside the request (a design's file).
+    pub fn request_with<R: Message>(&mut self, kind: K, request: &R, timeout: Option<Duration>, handles: Vec<S::Handle>) -> Result<u64> {
+        let (feature, version) = request.requires();
+        if !self.speaks((feature, version)) {
+            return Err(Error(format!("{}: feature `{feature}` {version} was not agreed", request.name())));
+        }
+        self.request_raw(kind, request.name(), request.params()?, timeout, handles)
     }
 
     /// Send the session's own `session.close` or `session.ping`.
     pub fn session_request(&mut self, kind: K, method: &str, timeout: Option<Duration>) -> Result<u64> {
-        self.request_raw(kind, method, serde_json::json!({}), timeout)
+        self.request_raw(kind, method, serde_json::json!({}), timeout, Vec::new())
     }
 
-    fn request_raw(&mut self, kind: K, method: &str, params: Value, timeout: Option<Duration>) -> Result<u64> {
+    fn request_raw(&mut self, kind: K, method: &str, params: Value, timeout: Option<Duration>, handles: Vec<S::Handle>) -> Result<u64> {
         if !self.is_running() {
             return Err(Error("the session is not running".into()));
         }
         let request = self.outgoing.request(kind, method, params, timeout);
         let req = request.req;
         // A request that did not go is not open: nothing will answer it, so nothing fails it later.
-        if let Err(e) = self.tx.send(&Envelope::Request(request), Vec::new()) {
+        if let Err(e) = self.tx.send(&Envelope::Request(request), handles) {
             self.outgoing.answered(req);
             return Err(e.into());
         }
@@ -953,7 +980,7 @@ mod tests {
     }
 
     fn hello(protocol: u32, list: &[(&str, u32)]) -> Hello {
-        let app = AppInfo { id: "fieldcraft".into(), name: "FieldCraft".into(), version: "0.10.1".into() };
+        let app = AppInfo { id: "fieldcraft".into(), name: "FieldCraft".into(), version: "0.10.1".into(), icon: None };
         Hello { protocol, app, features: features(list), token: None, resume: None, fields: Map::new() }
     }
 

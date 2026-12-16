@@ -1461,8 +1461,6 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         })),
         open_path: Some(Box::new(open_with::open_with_default_app)),
         open_bytes: None,
-        // The desktop docks apps as processes (dock_workspace's desktop half).
-        web_dock: None,
         workshop_get: Some(std::sync::Arc::new(workshop_get)),
     }
 }

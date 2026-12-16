@@ -1,9 +1,9 @@
-//! A session running in a page: the [`Peer`] is fed by the port's message event and by a timer
-//! set for [`Peer::next_beat`], never by the page's frames, so a hidden `iframe` (which may draw
-//! none) still answers `session.ping` and still pings.
+//! Sessions running in a page, fed by the port's message event and by a timer set for their next
+//! beat, never by the page's frames, so a hidden `iframe` (which may draw none) still answers
+//! `session.ping` and still pings: a guest page's [`PageSession`], and anything [`Driven`] (the
+//! host's [`crate::host_session::HostSession`]).
 
 use std::cell::RefCell;
-use std::convert::Infallible;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use web_time::Instant;
 use crate::envelope::{Envelope, Expired};
 use crate::session::web::{RENEW_ANSWER_WITHIN, Token};
 use crate::session::{Hello, Inbound, Message, Peer, Welcome};
-use crate::transport::web::{Receiver, Sender};
+use crate::transport::web::{Handle, Receiver, Sender};
 use crate::transport::{MessageReceiver as _, Received};
 use crate::{Error, Result};
 
@@ -28,7 +28,7 @@ pub enum Event<R, N, K> {
     /// The guest's hello was answered: the session runs.
     Welcome(Welcome),
     /// What the peer hands on.
-    Inbound(Inbound<R, N, K, Infallible>),
+    Inbound(Inbound<R, N, K, Handle>),
     /// A request this side sent went unanswered past its timeout.
     Expired(Expired<K>),
 }
@@ -68,12 +68,6 @@ pub struct PageSession<R, N, K> {
 }
 
 impl<R: Message + 'static, N: Message + 'static, K: Clone + 'static> PageSession<R, N, K> {
-    /// The host's side: run `peer` (waiting for the guest's hello) over `rx`. Everything the peer
-    /// hands on goes to `on`, with the peer to answer through.
-    pub fn host(peer: Peer<Sender, K>, rx: Receiver, on: impl FnMut(&mut Peer<Sender, K>, Event<R, N, K>) + 'static) -> Result<Self> {
-        Self::start(Stage::Running(peer), rx, Box::new(on), None)
-    }
-
     /// The guest's side: say `hello` (remembered as `kind`) over `tx` with the bootstrap's
     /// `token`, and once the host answers run the session over `rx`, handing `on` the [`Event::Welcome`] and then what the peer
     /// hands on. `failed` hears why if the host refuses, answers with what is not a welcome, or
@@ -96,7 +90,7 @@ impl<R: Message + 'static, N: Message + 'static, K: Clone + 'static> PageSession
     fn start(stage: Stage<K>, rx: Receiver, on: Handler<R, N, K>, failed: Option<Failed>) -> Result<Self> {
         let running = Rc::new(RefCell::new(Running { stage, on, failed, timer: None }));
         let fed = Rc::downgrade(&running);
-        rx.listen(move |received: Received<Envelope, Infallible>| {
+        rx.listen(move |received: Received<Envelope, Handle>| {
             if let Some(running) = fed.upgrade() {
                 arrived(&running, received);
             }
@@ -134,7 +128,7 @@ impl<R, N, K> Drop for PageSession<R, N, K> {
 /// A message from the port: the answer to the guest's hello, or one for the running peer.
 fn arrived<R: Message + 'static, N: Message + 'static, K: Clone + 'static>(
     running: &Rc<RefCell<Running<R, N, K>>>,
-    received: Received<Envelope, Infallible>,
+    received: Received<Envelope, Handle>,
 ) {
     {
         let Ok(mut guard) = running.try_borrow_mut() else { return };
@@ -214,6 +208,83 @@ fn arm<R: Message + 'static, N: Message + 'static, K: Clone + 'static>(running: 
     let millis = i32::try_from(wait.as_millis()).unwrap_or(i32::MAX);
     match window.set_timeout_with_callback_and_timeout_and_arguments_0(callback.as_ref().unchecked_ref(), millis) {
         Ok(id) => guard.timer = Some((id, callback)),
+        Err(e) => log::warn!("dock: the session's beat could not be set: {}", crate::js_failure("setTimeout", &e)),
+    }
+}
+
+/// Something a page's port and clock drive: what arrives, and its beat at the times it asks for
+/// ([`crate::host_session::HostSession`] in a host's page).
+pub trait Driven: 'static {
+    /// A message from the port, as it arrived.
+    fn receive(&mut self, received: Received<Envelope, Handle>);
+    /// The beat at `now`: liveness and deadlines.
+    fn beat(&mut self, now: Instant);
+    /// When the next beat is due; `None`: none.
+    fn next_beat(&self) -> Option<Instant>;
+}
+
+/// `D` driven by a port's message event and by a timer set for its next beat, never by the page's
+/// frames, so a hidden page still answers pings. Dropping it stops the beat.
+pub struct Driver<D: Driven> {
+    driven: Rc<RefCell<D>>,
+    timer: Rc<RefCell<Option<(i32, Closure<dyn FnMut()>)>>>,
+}
+
+impl<D: Driven> Driver<D> {
+    /// Drive `driven` by `rx` and its beat.
+    pub fn start(driven: D, rx: Receiver) -> Result<Self> {
+        let driver = Driver { driven: Rc::new(RefCell::new(driven)), timer: Rc::new(RefCell::new(None)) };
+        let (fed, timer) = (Rc::downgrade(&driver.driven), Rc::downgrade(&driver.timer));
+        rx.listen(move |received: Received<Envelope, Handle>| {
+            if let (Some(driven), Some(timer)) = (fed.upgrade(), timer.upgrade()) {
+                if let Ok(mut driven) = driven.try_borrow_mut() {
+                    driven.receive(received);
+                }
+                set_beat(&driven, &timer);
+            }
+        })?;
+        set_beat(&driver.driven, &driver.timer);
+        Ok(driver)
+    }
+
+    /// Act on what is driven, then set the beat again. `None` from inside its own handling.
+    pub fn with<T>(&self, act: impl FnOnce(&mut D) -> T) -> Option<T> {
+        let result = self.driven.try_borrow_mut().ok().map(|mut driven| act(&mut driven));
+        set_beat(&self.driven, &self.timer);
+        result
+    }
+}
+
+impl<D: Driven> Drop for Driver<D> {
+    fn drop(&mut self) {
+        let timer = self.timer.try_borrow_mut().ok().and_then(|mut timer| timer.take());
+        if let (Some(window), Some((id, _))) = (web_sys::window(), timer) {
+            window.clear_timeout_with_handle(id);
+        }
+    }
+}
+
+/// Set the timer for `driven`'s next beat, replacing the one set before.
+fn set_beat<D: Driven>(driven: &Rc<RefCell<D>>, timer: &Rc<RefCell<Option<(i32, Closure<dyn FnMut()>)>>>) {
+    let Some(window) = web_sys::window() else { return };
+    let Ok(mut slot) = timer.try_borrow_mut() else { return };
+    if let Some((id, _)) = slot.take() {
+        window.clear_timeout_with_handle(id);
+    }
+    let Some(at) = driven.try_borrow().ok().and_then(|driven| driven.next_beat()) else { return };
+    let wait = at.saturating_duration_since(Instant::now());
+    let (weak, weak_timer) = (Rc::downgrade(driven), Rc::downgrade(timer));
+    let callback = Closure::<dyn FnMut()>::new(move || {
+        if let (Some(driven), Some(timer)) = (weak.upgrade(), weak_timer.upgrade()) {
+            if let Ok(mut driven) = driven.try_borrow_mut() {
+                driven.beat(Instant::now());
+            }
+            set_beat(&driven, &timer);
+        }
+    });
+    let millis = i32::try_from(wait.as_millis()).unwrap_or(i32::MAX);
+    match window.set_timeout_with_callback_and_timeout_and_arguments_0(callback.as_ref().unchecked_ref(), millis) {
+        Ok(id) => *slot = Some((id, callback)),
         Err(e) => log::warn!("dock: the session's beat could not be set: {}", crate::js_failure("setTimeout", &e)),
     }
 }

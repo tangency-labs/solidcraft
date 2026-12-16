@@ -14,9 +14,10 @@ use std::process::Command;
 
 use crate::guest::Guest;
 use crate::host::{Host, HostConfig, HostEvent};
+use crate::panel::GuestPanel;
 use crate::protocol::ToolSet;
 use crate::session::AppInfo;
-use crate::ui::{GuestPanel, OffscreenUi};
+use crate::ui::OffscreenUi;
 use crate::{Error, Result};
 
 /// What an app tells its interface code about the mode it is running in.
@@ -101,10 +102,11 @@ fn run_docked(mut app: impl DockableApp) -> Result<()> {
     let mut guest = Guest::connect_with(&shell_app(&app), app.tool_sets(), &[crate::undock::UNDOCK], Vec::new(), &crate::guest::default_device)?;
     let mut offscreen = OffscreenUi::new(&guest, egui::ViewportBuilder::default().with_title(app.name()));
     let mut env = AppEnv { docked: true, enabled_tool_sets: app.docked_default(), changed: false };
+    crate::handoff::welcomed(&offscreen.ctx, guest.agreed());
 
-    crate::eframe_guest::pace(&mut guest, &mut offscreen, |guest, offscreen, target, step| {
+    crate::eframe_guest::pace(&mut guest, &mut offscreen, |guest, offscreen, target, _step| {
         // The host's choice; an empty one is the app's own docked default.
-        if let Some(enabled) = step.tool_sets {
+        if let Some(enabled) = crate::tool_sets::take_requested(&offscreen.ctx) {
             env.enabled_tool_sets = if enabled.is_empty() { app.docked_default() } else { enabled };
         }
         let output = offscreen.frame(guest, target, |ui| {
@@ -114,6 +116,8 @@ fn run_docked(mut app: impl DockableApp) -> Result<()> {
         if std::mem::take(&mut env.changed) {
             guest.tool_sets_changed(env.enabled_tool_sets.clone())?;
         }
+        // The user's ask to move goes to the host.
+        guest.hand_out(&offscreen.ctx)?;
         Ok(crate::eframe_guest::Pass { repaint_delay: output.repaint_delay, close: false, window: output.window })
     })
 }
@@ -163,8 +167,11 @@ struct Hosted {
 impl Hosted {
     /// Move the partner into a window of its own, where its panel was, or back into the panel.
     fn place(&mut self, docked: bool) -> std::result::Result<(), String> {
-        let moved =
-            if docked { self.host.dock() } else { self.host.undock(self.panel_at.map(|rect| [rect.min.x, rect.min.y, rect.width(), rect.height()])) };
+        let moved = if docked {
+            self.host.session().dock()
+        } else {
+            self.host.session().undock(self.panel_at.map(|rect| [rect.min.x, rect.min.y, rect.width(), rect.height()]))
+        };
         moved.map(|_| ()).map_err(|e| e.to_string())
     }
 }
@@ -219,7 +226,8 @@ impl<A: DockableApp> Shell<A> {
                     self.status = format!("{} is running inside {}", app.name, self.app.name());
                     hosted.offered = tool_sets;
                 }
-                HostEvent::Frame => {}
+                // This shell shows its partner from the start, drawn or not.
+                HostEvent::Frame | HostEvent::Drawn => {}
                 HostEvent::ToolSetsChanged(enabled) => hosted.enabled = enabled,
                 HostEvent::Warning(message) => log::warn!("{message}"),
                 HostEvent::Exited(reason) => self.status = format!("The docked app stopped: {reason}"),
@@ -304,10 +312,10 @@ impl<A: DockableApp> Shell<A> {
     /// own (feature `undock`): the host decides where the partner shows.
     fn partner_place(&mut self, ui: &mut egui::Ui, label: &str) {
         let Some(hosted) = &mut self.hosted else { return };
-        if !hosted.host.is_connected() || !hosted.host.speaks(crate::undock::UNDOCK) {
+        if !hosted.host.session_ref().is_connected() || !hosted.host.session_ref().speaks(crate::undock::UNDOCK) {
             return;
         }
-        let undocked = hosted.host.is_undocked();
+        let undocked = hosted.host.session_ref().is_undocked();
         let text = if undocked { format!("Dock {label}") } else { "Open in own window".to_owned() };
         if ui.button(text).clicked()
             && let Err(e) = hosted.place(undocked)
@@ -337,7 +345,7 @@ impl<A: DockableApp> Shell<A> {
             }
         }
         if changed {
-            hosted.host.set_tool_sets(hosted.enabled.clone());
+            hosted.host.session().set_tool_sets(hosted.enabled.clone());
         }
     }
 }
@@ -362,9 +370,9 @@ impl<A: DockableApp> eframe::App for Shell<A> {
         if let (Some(hosted), Some(render_state)) = (&mut self.hosted, render_state.as_ref()) {
             let width = ui.available_width() * 0.6;
             egui::Panel::right("craft-dock guest panel").default_size(width).min_size(200.0).show(ui, |ui| {
-                if hosted.host.has_exited() {
+                if hosted.host.session_ref().has_exited() {
                     ui.centered_and_justified(|ui| ui.label("The docked app has stopped. Close it and open it again to restart."));
-                } else if hosted.host.is_undocked() {
+                } else if hosted.host.session_ref().is_undocked() {
                     // None of the guest's surfaces is shown while it has a window of its own.
                     ui.centered_and_justified(|ui| ui.label("The app is in a window of its own."));
                 } else {
@@ -375,7 +383,7 @@ impl<A: DockableApp> eframe::App for Shell<A> {
                         let at = ui.max_rect().translate(window.min.to_vec2());
                         egui::Rect::from_min_max((at.min.to_vec2() * zoom).to_pos2(), (at.max.to_vec2() * zoom).to_pos2())
                     });
-                    hosted.panel.show(ui, &mut hosted.host, render_state);
+                    hosted.panel.show(ui, &mut hosted.host, render_state, &[]);
                 }
             });
         }

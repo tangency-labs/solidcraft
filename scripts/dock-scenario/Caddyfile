@@ -1,0 +1,30 @@
+# The two sites the web run serves, as a release serves them (hashed files immutable, zstd and
+# gzip), on this run's own ports: SolidCraft's page on $DOCK_HOST_PORT, FieldCraft's on
+# $DOCK_GUEST_PORT, framed only by SolidCraft's.
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+(site) {
+	file_server {
+		precompressed zstd gzip
+	}
+	encode zstd gzip
+	@hashed path_regexp \-[0-9a-f]{16}(_bg)?\.(wasm|js|css)$
+	header @hashed Cache-Control "public, max-age=31536000, immutable"
+	@fresh not path_regexp \-[0-9a-f]{16}(_bg)?\.(wasm|js|css)$
+	header @fresh Cache-Control "no-cache"
+}
+
+http://127.0.0.1:{$DOCK_HOST_PORT} {
+	root * {$DOCK_HOST_SITE}
+	import site
+}
+
+http://127.0.0.1:{$DOCK_GUEST_PORT} {
+	root * {$DOCK_GUEST_SITE}
+	header Content-Security-Policy "frame-ancestors http://127.0.0.1:{$DOCK_HOST_PORT}"
+	import site
+}

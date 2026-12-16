@@ -2249,7 +2249,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             icon: if let Some((_, icon)) = plugin_workspace.as_ref() {
                 icon
             } else if fieldcraft {
-                crate::dock_workspace::ICON
+                crate::dock_workspace::icon(app)
             } else if render {
                 "ws_render"
             } else if drawing {
@@ -2276,6 +2276,9 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             crate::context_menu::open_for(app, at, crate::context_menu::Target::WorkspaceOptions);
         }
         crate::scenario::publish_rect("toolbar", r);
+        if !fieldcraft {
+            crate::dock_workspace::place_entering(app, ui, Some(Rect::from_min_max(pos2(ribbon_left, r.top()), r.max)));
+        }
         if fieldcraft {
             crate::dock_workspace::ribbon(app, ui, Rect::from_min_max(pos2(ribbon_left, r.top()), r.max));
             return None;

@@ -41,11 +41,11 @@ pub(crate) fn reported(ctx: &egui::Context) -> Option<ViewState> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::protocol::{Grid, GridPlane, UpAxis, VisualStyle};
 
-    fn view(yaw: f64) -> ViewState {
+    pub(crate) fn view(yaw: f64) -> ViewState {
         ViewState {
             target: [60.0, 15.0, 0.0],
             yaw,

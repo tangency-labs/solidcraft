@@ -14,7 +14,9 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
 use web_sys::{MessageEvent, MessagePort, Window};
 
-use super::{Accepted, Bootstrap, Move, Origin, Posted, Ready, TOKEN_BYTES, Token, accept_bootstrap, accept_move, accept_ready};
+use super::{
+    Accepted, Bootstrap, Loaded, Move, Origin, Posted, Ready, TOKEN_BYTES, Token, accept_bootstrap, accept_loading, accept_move, accept_ready,
+};
 use crate::transport::web::{Receiver, Sender, channel, halves};
 use crate::{Error, Result};
 
@@ -78,9 +80,15 @@ impl HostBootstrap {
     /// and channel, the far port posted to `guest` only, giving this side's transport halves and
     /// the token to `docked`. A page asks once each time it loads, so an ask after the first is
     /// the page loaded again; one past `asks` gets nothing.
-    pub fn listen(guest_window: Window, guest: Origin, asks: usize, mut docked: impl FnMut(Halves, Token) + 'static) -> Result<HostBootstrap> {
+    pub fn listen(
+        guest_window: Window,
+        guest: Origin,
+        asks: usize,
+        mut docked: impl FnMut(Halves, Token) + 'static,
+        loading: impl FnMut(Loaded) + 'static,
+    ) -> Result<HostBootstrap> {
         let mut left = asks;
-        Self::answer(guest_window.clone(), guest.clone(), move || {
+        Self::answer(guest_window.clone(), guest.clone(), loading, move || {
             if left == 0 {
                 return None;
             }
@@ -107,19 +115,30 @@ impl HostBootstrap {
         docked: impl FnOnce(Halves, Token) + 'static,
     ) -> Result<HostBootstrap> {
         let mut once = Some((session, moving, docked));
-        Self::answer(guest_window.clone(), guest.clone(), move || {
-            let (session, moving, docked) = once.take()?;
-            match offer(&guest_window, &guest, |token| Bootstrap::resuming(token, session), Some(&moving)) {
-                Ok((halves, token)) => docked(halves, token),
-                Err(e) => log::warn!("dock: could not hand the port to {guest}: {e}"),
-            }
-            Some(())
-        })
+        // A page the session moves to loads in a window of its own, which shows its own progress.
+        Self::answer(
+            guest_window.clone(),
+            guest.clone(),
+            |_| {},
+            move || {
+                let (session, moving, docked) = once.take()?;
+                match offer(&guest_window, &guest, |token| Bootstrap::resuming(token, session), Some(&moving)) {
+                    Ok((halves, token)) => docked(halves, token),
+                    Err(e) => log::warn!("dock: could not hand the port to {guest}: {e}"),
+                }
+                Some(())
+            },
+        )
     }
 
     /// Call `answer` at each [`Ready`] from `guest_window` at `guest`, until it says it is done
-    /// (`None`).
-    fn answer(guest_window: Window, guest: Origin, mut answer: impl FnMut() -> Option<()> + 'static) -> Result<HostBootstrap> {
+    /// (`None`), and `loading` at each of its page's [`Loading`]s before.
+    fn answer(
+        guest_window: Window,
+        guest: Origin,
+        mut loading: impl FnMut(Loaded) + 'static,
+        mut answer: impl FnMut() -> Option<()> + 'static,
+    ) -> Result<HostBootstrap> {
         let window = web_sys::window().ok_or_else(|| Error("no window".to_owned()))?;
         let mut done = false;
         let listener = Listener::add(&window, move |event: MessageEvent| {
@@ -127,7 +146,10 @@ impl HostBootstrap {
                 return;
             }
             let from_guest = event.source().is_some_and(|source| js_sys::Object::is(&source, &guest_window));
-            if data_json(&event).is_some_and(|data| accept_ready(from_guest, &event.origin(), &guest, &data)) {
+            let Some(data) = data_json(&event) else { return };
+            if let Some(loaded) = accept_loading(from_guest, &event.origin(), &guest, &data) {
+                loading(loaded);
+            } else if accept_ready(from_guest, &event.origin(), &guest, &data) {
                 done = answer().is_none();
             }
         })?;
