@@ -508,6 +508,108 @@ fn an_entry_can_leave_the_preview_box_out_of_its_dialog() {
     }
 }
 
+/// #27019: a command with no settings whose schema says `"x-solidcraft-dialog": false` runs when
+/// its button is pressed, and no dialog saying "This entry has no settings." is drawn. Its reply is
+/// taken as a panel action's is. Without the key, with fields, or as a form the plugin asks for,
+/// the dialog opens as before.
+#[test]
+fn a_command_with_no_settings_can_run_without_its_dialog() {
+    let mut h = crate::scenario::Harness::new();
+    let no_dialog = json!({"type":"object","properties":{},"x-solidcraft-dialog":false});
+    let mut toolpaths = entry("toolpaths", "read", json!([]));
+    toolpaths.input_schema = no_dialog.clone();
+    let mut setup = entry("setup", "edit", json!([]));
+    setup.input_schema = no_dialog;
+    let mut plain = entry("plain", "edit", json!([]));
+    plain.input_schema = json!({"type":"object","properties":{}});
+    let mut sized = entry("sized", "edit", json!([]));
+    sized.input_schema =
+        json!({"type":"object","properties":{"diameter":{"type":"number","title":"Diameter","default":6}},"x-solidcraft-dialog":false});
+    h.app.plugin_menu.listed = vec![listed("carve", vec![toolpaths, setup, plain, sized])];
+    h.app.plugin_menu.loaded = true;
+    let no_settings = tr!("ui.plugin_dialog_no_inputs").to_owned();
+    let drawn = |h: &mut crate::scenario::Harness| -> Vec<String> {
+        let output = form_frame(&h.ctx.clone(), |ui| show(&mut h.app, ui.ctx()));
+        crate::test_support::text_shapes(&output).map(|t| t.galley.text().to_owned()).collect()
+    };
+    // Each press queues one run of the entry, at once; a second press while it runs adds none.
+    let press = |h: &mut crate::scenario::Harness, e: usize| {
+        let queued = h.app.control_held.len();
+        open_entry(&mut h.app, 0, e);
+        open_entry(&mut h.app, 0, e);
+        assert_eq!(h.app.control_held.len(), queued + 1, "entry {e}");
+        let request = h.app.control_held.pop_back().unwrap();
+        assert_eq!((request.params["command"].as_str(), request.params["params"]["params"].clone()), (Some("plugin.run"), json!({})));
+        check_dispatch(&mut h.app, &request).unwrap();
+        let dialog = h.app.plugin_menu.dialog().unwrap();
+        assert!(dialog.quiet && dialog.running.is_some() && !dialog.preview, "entry {e}");
+        request
+    };
+
+    // The read: nothing is drawn while it runs, and its result shows no dialog either.
+    let request = press(&mut h, 0);
+    assert_eq!(request.params["params"]["entry"], "toolpaths");
+    drawn(&mut h);
+    let texts = drawn(&mut h);
+    assert!(!texts.contains(&no_settings), "{texts:?}");
+    assert_eq!(h.app.plugin_menu.dialogs.len(), 1, "the unseen dialog carries the run");
+    request.reply.send(json!({"ok":true,"result":{"result":{"rows":3}}})).unwrap();
+    let texts = drawn(&mut h);
+    assert!(h.app.plugin_menu.dialogs.is_empty() && !texts.iter().any(|t| t.contains("rows")), "{texts:?}");
+    // Its design was closed before the reply came: nothing is held for it.
+    let request = press(&mut h, 0);
+    h.app.plugin_menu.dialogs.last_mut().unwrap().session = u64::MAX;
+    request.reply.send(json!({"ok":true,"result":{}})).unwrap();
+    poll(&mut h.app);
+    assert!(h.app.plugin_menu.dialogs.is_empty());
+
+    // The edit: done in the status bar; a refusal is said plainly, a failure as an error.
+    let request = press(&mut h, 1);
+    request.reply.send(json!({"ok":true,"result":{}})).unwrap();
+    poll(&mut h.app);
+    assert!(h.app.plugin_menu.dialogs.is_empty());
+    assert!(h.app.status.clone().is_some_and(|(_, _, is_error)| !is_error));
+    let refusal =
+        json!({"ok":false,"error":"set the stock first","plugin_error":{"kind":"invalid_input","field":"stock","reason":"set the stock first"}});
+    for (reply, said, is_error) in [
+        (refusal, "set the stock first".to_owned(), false),
+        (json!({"ok":false,"error":"plugin: trapped"}), tr!("ui.plugin_dialog_failed", error = "trapped"), true),
+    ] {
+        h.app.status = None;
+        press(&mut h, 1).reply.send(reply).unwrap();
+        poll(&mut h.app);
+        assert!(h.app.plugin_menu.dialogs.is_empty());
+        let (message, _, error) = h.app.status.clone().unwrap();
+        assert_eq!((message, error), (said, is_error));
+    }
+
+    // Without the key, or with a field, the button opens the dialog and runs nothing.
+    for (e, note) in [(2, true), (3, false)] {
+        h.app.plugin_menu.dialogs.clear();
+        open_entry(&mut h.app, 0, e);
+        let dialog = h.app.plugin_menu.dialog().unwrap();
+        assert!(!dialog.quiet && dialog.running.is_none(), "entry {e}");
+        assert!(h.app.control_held.is_empty(), "entry {e}");
+        // A new window's first frame only measures it.
+        drawn(&mut h);
+        let texts = drawn(&mut h);
+        assert_eq!(texts.contains(&no_settings), note, "entry {e}: {texts:?}");
+        assert_eq!(texts.iter().any(|t| t == "Diameter"), !note, "entry {e}: {texts:?}");
+    }
+    // An unseen run leaves the preview with the form on screen.
+    let sized = h.app.plugin_menu.dialog().unwrap().id;
+    assert_eq!(preview_commands(&h.app).map(|(id, ..)| id), Some(sized));
+    let _running = press(&mut h, 1);
+    assert_eq!(preview_commands(&h.app).map(|(id, ..)| id), Some(sized));
+
+    // A form the plugin asks for opens even for an entry that skips its dialog.
+    h.app.plugin_menu.dialogs.clear();
+    open_form(&mut h.app, "carve", "setup", &json!({})).unwrap();
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    assert!(!dialog.quiet && dialog.running.is_none());
+    assert!(h.app.control_held.is_empty());
+}
+
 #[test]
 fn invalid_prefilled_values_and_conditional_choices_are_not_replaced_on_draw() {
     let mut h = crate::scenario::Harness::new();
@@ -624,7 +726,7 @@ fn edit_form_renders_prefilled_values_and_missing_pick_error() {
 #[test]
 fn plugin_schema_edits_through_a_headless_host_preserve_bounds_and_choice_values() {
     use crate::dialogs::tool_body::{Picks, ToolBody};
-    use solidcraft_panel_layout::form::{Element, Field as ToolField, Numeric};
+    use solidcraft_ui_intent::form::{Element, Field as ToolField, Numeric};
 
     /// Edits the fields as a headless host would; holds the design's units.
     struct GearEditor(String);
@@ -681,7 +783,7 @@ fn plugin_schema_edits_through_a_headless_host_preserve_bounds_and_choice_values
 #[test]
 fn a_millimetre_field_is_a_length_in_the_designs_units() {
     use crate::dialogs::tool_body::{Picks, ToolBody};
-    use solidcraft_panel_layout::form::{Element, Field as ToolField, Numeric};
+    use solidcraft_ui_intent::form::{Element, Field as ToolField, Numeric};
 
     /// Records each number field's control and units, and sets each length field to `.1` mm.
     struct Lengths(Vec<(String, Option<String>)>, f64);
@@ -1067,6 +1169,62 @@ fn layout_annotations_draw_headings_fold_sections_follow_units_and_link_help() {
         commands.extend(h.output.commands.clone());
     }
     assert!(commands.iter().any(|c| matches!(c, egui::OutputCommand::OpenUrl(open) if open.url == "https://example.com/width")));
+}
+
+#[test]
+fn collapsible_section_can_start_folded_keep_values_and_show_errors() {
+    let schema = json!({"type":"object","x-solidcraft-sections":"collapsible","properties":{
+        "a_depth":{"type":"number","title":"Depth","default":10,"x-solidcraft-section":"Depths"},
+        "b_ramp":{"type":"number","title":"Ramp angle","default":15,"x-solidcraft-section":"Ramping","x-solidcraft-section-open":false},
+        "c_lead":{"type":"number","title":"Lead-in","default":3},
+        "d_tabs":{"type":"array","title":"Tab edges","x-solidcraft-selection":{"version":1,"accept":["edge"]},"x-solidcraft-section":"Tabs","x-solidcraft-section-open":false},
+        "e_notes":{"type":"boolean","title":"Keep notes","default":true,"x-solidcraft-section":""}
+    }});
+    let fields = form(&schema).expect("x-solidcraft-section-open keeps scalar and selection fields drawable");
+    assert_eq!((fields[0].0.layout.collapsible, fields[0].0.layout.section_folded), (true, false), "sections default to open");
+    assert_eq!((fields[1].0.layout.collapsible, fields[1].0.layout.section_folded), (true, true));
+    assert_eq!((fields[3].0.layout.collapsible, fields[3].0.layout.section_folded), (true, true), "selection fields also honor section-open");
+
+    let mut h = crate::scenario::Harness::new();
+    let mut command = entry("pocket", "edit", json!([]));
+    command.input_schema = schema;
+    h.app.plugin_menu.listed = vec![listed("carvepath", vec![command])];
+    h.app.plugin_menu.loaded = true;
+    h.app.home.open = false;
+    open_entry(&mut h.app, 0, 0);
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
+    h.frames(4);
+
+    // Depths starts open; Ramping and Tabs start folded; the divider ends the folded section.
+    assert!(crate::scenario::handle_at("plugin_dialog:field:a_depth").is_some(), "default-open section starts expanded");
+    assert!(crate::scenario::rect_of("dialog:section:Ramping").is_some(), "folded section heading is still drawn");
+    assert!(crate::scenario::handle_at("plugin_dialog:field:b_ramp").is_none(), "section with section-open: false starts folded");
+    assert!(crate::scenario::handle_at("plugin_dialog:field:c_lead").is_none(), "subsequent fields in the folded section stay hidden");
+    assert!(crate::scenario::rect_of("dialog:section:Tabs").is_some(), "folded selection section heading is drawn");
+    assert!(crate::scenario::handle_at("plugin_dialog:field:e_notes").is_some(), "divider ends the folded section");
+
+    // Folded fields keep their values and are still sent when Run executes.
+    let sent = params(h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap()).unwrap();
+    assert_eq!(sent["a_depth"], 10.0);
+    assert_eq!(sent["b_ramp"], 15.0);
+    assert_eq!(sent["c_lead"], 3.0);
+
+    // A folded field with an error is still drawn so its problem is never hidden.
+    let set_ramp = |h: &mut crate::scenario::Harness, value: Input| {
+        let fields = h.app.plugin_menu.dialogs.last_mut().unwrap().fields.as_mut().unwrap();
+        fields.iter_mut().find(|(f, _)| f.key == "b_ramp").unwrap().1 = value;
+        h.frames(2);
+    };
+    set_ramp(&mut h, Input::Typed("steep".into()));
+    assert!(crate::scenario::handle_at("plugin_dialog:field:b_ramp").is_some(), "a folded field Run refuses is still drawn");
+    set_ramp(&mut h, Input::Number(15.0));
+    assert!(crate::scenario::handle_at("plugin_dialog:field:b_ramp").is_none(), "fixing the error hides it again while folded");
+
+    // Clicking the folded section's heading expands it and reveals all of its fields.
+    h.step(&json!({"click":{"handle":"dialog:section:Ramping"}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("plugin_dialog:field:b_ramp").is_some(), "clicking heading expands folded section");
+    assert!(crate::scenario::handle_at("plugin_dialog:field:c_lead").is_some());
 }
 
 #[test]
@@ -2659,6 +2817,39 @@ fn plugins_menu_nests_each_ribbon_group_in_the_plugins_submenu_and_keeps_ungroup
     assert!(app.plugin_menu.dialogs.is_empty(), "listing the menu runs and opens nothing");
 }
 
+/// #29501: a `-` among a group's entries is a line between their rows, in the ribbon button's
+/// menu and in the Plugins menu's nested group.
+#[test]
+fn ribbon_group_separator_draws_a_line_between_its_neighbours_in_both_menus() {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let mut plugin = grouped_gears();
+    plugin.ribbon_groups = serde_json::from_value(json!([{"label":"Gears","entries":["bevel","-","spur","-","inspect"]}])).unwrap();
+    app.plugin_menu.listed = vec![plugin];
+    let ids = |items: &[crate::ui_kit::Item]| items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&ribbon_group_rows(&app, "plugin_group:gears:0")), ["entry:0:1", "-", "entry:0:0", "-", "entry:0:2"]);
+    let menu = rows(&app);
+    // every entry is in the group, so the plugin's submenu holds the one nested group
+    assert_eq!(ids(&menu[3].children[0].children), ["entry:0:1", "-", "entry:0:0", "-", "entry:0:2"]);
+    assert_eq!(ribbon_buttons(&app).iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), ["plugin_group:gears:0"], "a separator is not a button");
+}
+
+/// A separator whose neighbour is left out of the menu does not end up first, last or doubled.
+#[test]
+fn ribbon_group_separators_collapse_around_entries_left_out() {
+    let group: solidcraft_engine::plugin::RibbonGroup =
+        serde_json::from_value(json!({"label":"Gears","entries":["a","-","b","-","c","-","d"]})).unwrap();
+    let shown = |keep: &[&str]| {
+        let rows = group_rows(&group, |name| keep.contains(&name.as_str()).then(|| crate::ui_kit::Item::action(name, name, "")));
+        rows.iter().map(|i| i.id.clone()).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(shown(&["a", "b", "c", "d"]), "a - b - c - d");
+    assert_eq!(shown(&["b", "c", "d"]), "b - c - d", "none first");
+    assert_eq!(shown(&["a", "b", "c"]), "a - b - c", "none last");
+    assert_eq!(shown(&["a", "d"]), "a - d", "one line, not three");
+    assert_eq!(shown(&["c"]), "c");
+    assert_eq!(shown(&[]), "");
+}
+
 #[test]
 fn plugins_menu_without_ribbon_groups_is_unchanged() {
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
@@ -3209,6 +3400,104 @@ fn plugin_dialog_opens_docked_like_a_built_in_tool() {
     assert_eq!(h.ctx.memory(|m| m.area_rect(first)).map(|r| r.min), Some(card.min), "the first one stays docked");
 }
 
+/// #30979: a docked plugin dialog's card widens so a dropdown shows its longest choice in full,
+/// and a dialog with short choices keeps a card's width.
+#[test]
+fn a_docked_plugin_dialog_widens_for_its_longest_choice() {
+    let long = "Carve into the face of the body";
+    let schema =
+        |choices: [&str; 2]| json!({"type":"object","properties":{"mode":{"type":"string","title":"Mode","enum":choices,"default":choices[0]}}});
+    let with = |name: &str, choices: [&str; 2]| -> solidcraft_engine::plugin::Entry {
+        serde_json::from_value(json!({"name":name,"effect":"edit","input_schema":schema(choices),"slots":[]})).unwrap()
+    };
+    let card = solidcraft_theme::Tokens::get().form_card_width;
+    for (index, choices, wide) in [(0, ["In", "Out"], false), (1, [long, "Raise"], true)] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.plugin_menu.listed = vec![listed("curves", vec![with("short", ["In", "Out"]), with("long", [long, "Raise"])])];
+        h.app.plugin_menu.loaded = true;
+        open_entry(&mut h.app, 0, index);
+        h.frames(6);
+        let window = dialog_window_id(&h.app.plugin_menu.dialogs[0], false);
+        let drawn = h.ctx.memory(|m| m.area_rect(window)).expect("the dialog is drawn");
+        let field = crate::scenario::rect_of("plugin_dialog:field:mode").expect("the dropdown is drawn");
+        let needed = h.ctx.fonts_mut(|f| {
+            f.layout_no_wrap(choices[0].to_owned(), egui::FontId::proportional(solidcraft_theme::Tokens::get().font_label), egui::Color32::WHITE)
+                .size()
+                .x
+        });
+        if wide {
+            assert!(
+                drawn.width() > card + 20.0 && drawn.width() <= card * 2.0 + 40.0,
+                "the card widened within its limit: {drawn:?}, a card is {card}"
+            );
+            assert!(field.width() > needed, "the dropdown ({}) has room for its longest choice ({needed})", field.width());
+        } else {
+            assert!(drawn.width() <= card + 40.0, "short choices keep a card's width: {drawn:?}, a card is {card}");
+        }
+    }
+}
+
+/// #32575: the card widens for its longest choice also when a long field label widens the label
+/// column. The width settles, stays within its limit and the window, and needs no more frames at
+/// rest than a form without the label; a form with a short label keeps the width it has without it.
+#[test]
+fn a_docked_plugin_dialog_widens_for_its_longest_choice_beside_a_long_label() {
+    let place = ["centred on the drawing", "corner at the sketch origin"];
+    let long = ["Carve into the face of the body, all the way to the far side of it", "Raise"];
+    let t = solidcraft_theme::Tokens::get();
+    // The settled card, its dropdown's width and the frames drawn in a second at rest.
+    let drawn = |size: [f32; 2], label: Option<&str>, choices: [&str; 2]| {
+        let mut properties = json!({"place":{"type":"string","title":"Stock position","enum":choices,"default":choices[0]}});
+        if let Some(label) = label {
+            properties["safe_z"] = json!({"type":"number","title":label,"default":10,"unit":"mm"});
+        }
+        let mut form = entry("pocket", "edit", json!([]));
+        form.input_schema = json!({"type":"object","properties":properties});
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":size[0],"height":size[1]}));
+        h.app.plugin_menu.listed = vec![listed("cam", vec![form])];
+        h.app.plugin_menu.loaded = true;
+        open_entry(&mut h.app, 0, 0);
+        h.frames(6);
+        let window = dialog_window_id(&h.app.plugin_menu.dialogs[0], false);
+        let card = |h: &crate::scenario::Harness| h.ctx.memory(|m| m.area_rect(window)).expect("the dialog is drawn");
+        let field = || crate::scenario::rect_of("plugin_dialog:field:place").expect("the dropdown is drawn").width();
+        let settled = (card(&h), field());
+        for _ in 0..8 {
+            h.frame();
+            let now = (card(&h), field());
+            assert!(
+                (now.0.width() - settled.0.width()).abs() < 0.5 && (now.1 - settled.1).abs() < 0.5,
+                "{size:?} {label:?}: the width settles: {settled:?}, then {now:?}"
+            );
+        }
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
+        assert!(settled.0.left() >= window.left() && settled.0.right() <= window.right(), "{size:?} {label:?}: within the window: {settled:?}");
+        (settled.0.width(), settled.1, h.frames_at_rest(1.0, 0.016))
+    };
+    for size in [[1600.0, 1000.0], [1280.0, 720.0], [640.0, 480.0], [420.0, 700.0]] {
+        let (card, full, rest) = drawn(size, None, place);
+        let (short_card, short_field, _) = drawn(size, Some("Safe height"), place);
+        assert!((short_card - card).abs() < 0.5 && (short_field - full).abs() < 0.5, "{size:?}: a short label changes nothing: {short_card}, {card}");
+        for label in ["Safe height above stock", "Safe height above the raw stock"] {
+            let (wide, field, frames) = drawn(size, Some(label), place);
+            // In the narrowest window the card already fills the window beside its margins.
+            let fills = wide > size[0] - t.space_24 - 4.0;
+            assert!(field > full - 0.5 || fills, "{size:?} {label}: the dropdown ({field}) has the room it has without the label ({full}): {wide}");
+            assert!(wide > card, "{size:?} {label}: the card also has room for the label: {wide}, {card} without it");
+            assert!(frames <= rest + 2, "{size:?} {label}: no endless redraw: {frames} frames at rest, {rest} without the label");
+            let (widest, cut, _) = drawn(size, Some(label), long);
+            assert!(widest <= t.form_card_width * 2.0 + t.form_label_width, "{size:?} {label}: within the limit: {widest}");
+            assert!(cut > field - 0.5, "{size:?} {label}: a longer choice gets at least as much room: {cut}, {field}");
+        }
+        // A long label and a short choice: the label's growth alone, and no endless redraw.
+        for label in ["Safe height above stock", "Safe height above the top of the raw"] {
+            let (_, _, frames) = drawn(size, Some(label), ["In", "Out"]);
+            assert!(frames <= rest + 2, "{size:?} {label}: {frames} frames at rest, {rest} without the label");
+        }
+    }
+}
+
 /// While Redefine Sketch Plane's card holds the docked place, a plugin dialog floats beside it
 /// rather than over it.
 #[test]
@@ -3270,17 +3559,21 @@ fn plugin_dialog_reopen_remembers_dragged_window_position() {
 /// A 20 x 20 x 10 box in the home view, with a plugin whose one command has [`pick_schema`].
 fn box_and_pick_plugin() -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
-    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
-    h.app.run("select.clear", json!({})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
-    h.settle();
+    box_in_home_view(&mut h);
     let mut seats = entry("seats", "edit", json!([]));
     seats.input_schema = pick_schema();
     h.app.plugin_menu.listed = vec![listed("inserts", vec![seats])];
     // The test's own list: the installed plugins are not read over it.
     h.app.plugin_menu.loaded = true;
     h
+}
+
+fn box_in_home_view(h: &mut Harness) {
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
 }
 
 /// Open the plugin's dialog. Its window is in the middle of the view: the picks below are made
@@ -3357,6 +3650,106 @@ fn the_selection_fills_only_the_first_field_and_a_design_change_clears_the_picks
     h.settle();
     assert_eq!(picks(&h)[0].len(), 1, "the camera is not the design");
     assert!(!h.app.plugin_menu.dialog().unwrap().picks_cleared);
+}
+
+fn sketch_with_plugin_face(h: &mut Harness) -> Vec<Vec<Sel>> {
+    h.app.plugin_menu.listed[0].entries[0].input_schema = json!({
+        "type":"object","required":["face"],"properties":{
+            "face":{"type":"array","title":"Face","minItems":1,"maxItems":1,
+                "x-solidcraft-selection":{"version":1,"accept":["face"]}}
+        }
+    });
+    open_dialog(h);
+    h.step(&json!({"click":{"world":[20,10,5]}})).unwrap();
+    h.frames(2);
+    let before = picks(h);
+    assert!(matches!(&before[0][..], [Sel::Face { .. }]), "{before:?}");
+    h.app.run("sketch.create", json!({"plane":{"face":[20,10,5]},"project_edges":false})).unwrap();
+    h.frames(2);
+    assert!(picking(&h.app).is_none());
+    assert!(crate::scenario::handle_at("plugin_dialog:field:face").is_none());
+    assert!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).is_err());
+    before
+}
+
+#[test]
+fn plugin_face_pick_checks_pending_position_after_sketch_cancel() {
+    let mut h = box_and_pick_plugin();
+    h.app.run("component.from_bodies", json!({"bodies":["Body1"]})).unwrap();
+    let occurrence = h.app.session.doc.occurrences[0].id;
+    h.app.run("select.clear", json!({})).unwrap();
+    h.settle();
+    sketch_with_plugin_face(&mut h);
+    h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[10,0,0],"move_grounded":true,"capture":false})).unwrap();
+    h.app.run("sketch.cancel", json!({})).unwrap();
+    h.settle();
+    assert!(h.app.session.pending_moves.contains_key(&occurrence));
+    assert!(picks(&h)[0].is_empty());
+    assert!(h.app.plugin_menu.dialog().unwrap().picks_cleared);
+}
+
+#[test]
+fn closing_a_design_drops_its_paused_plugin_dialog_but_switching_keeps_it() {
+    let mut h = box_and_pick_plugin();
+    sketch_with_plugin_face(&mut h);
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+    h.frames(2);
+    assert!(h.app.plugin_menu.dialog().unwrap().sketch_faces.is_some());
+    box_in_home_view(&mut h);
+    sketch_with_plugin_face(&mut h);
+    assert_eq!(h.app.plugin_menu.dialogs.len(), 2);
+    crate::documents::close(&mut h.app, 0, true);
+    assert_eq!(h.app.plugin_menu.dialogs.len(), 1);
+    assert_eq!(h.app.plugin_menu.dialog().unwrap().session, h.app.session.uid);
+    crate::documents::close(&mut h.app, 0, true);
+    assert!(h.app.plugin_menu.dialogs.is_empty());
+}
+
+#[test]
+fn closing_a_design_leaves_a_running_plugin_dialog_to_finish() {
+    let mut h = box_and_pick_plugin();
+    h.app.plugin_menu.listed[0].entries[0].input_schema = json!({"type":"object","properties":{}});
+    open_entry(&mut h.app, 0, 0);
+    run(&mut h.app).unwrap();
+    let request = h.app.control_held.pop_front().unwrap();
+    check_dispatch(&mut h.app, &request).unwrap();
+    request.ticket.computing(false);
+
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+    let other = h.app.session.doc.clone();
+    crate::documents::close(&mut h.app, 0, true);
+    assert!(request.ticket.back(), "closing the original tab must not stop the worker");
+    request.reply.send(json!({"ok":true,"result":{}})).unwrap();
+    poll(&mut h.app);
+    assert_eq!(h.app.session.doc, other, "the reply must not change the other design");
+}
+
+/// #29075: drawing a sketch on the selected face should not cost the plugin
+/// its selection. A different body under the same name must still lose it.
+#[test]
+fn plugin_face_pick_waits_for_a_sketch_and_checks_the_body_before_returning() {
+    for move_body in [false, true] {
+        let mut h = box_and_pick_plugin();
+        let before = sketch_with_plugin_face(&mut h);
+        let [Sel::Face { body, .. }] = &before[0][..] else { panic!("{before:?}") };
+        h.app.run("sketch.circle.center", json!({"center":[3,3],"radius":1})).unwrap();
+        h.frames(2);
+        h.app.run("sketch.finish", json!({})).unwrap();
+        if move_body {
+            h.app.run("solid.move", json!({"bodies":[body],"axis":[0,1,0],"angle":"30 deg"})).unwrap();
+        }
+        h.settle();
+        let dialog = h.app.plugin_menu.dialog().unwrap();
+        assert!(crate::scenario::handle_at("plugin_dialog:field:face").is_some());
+        assert_eq!(dialog.picks_cleared, move_body);
+        if move_body {
+            assert!(picks(&h)[0].is_empty());
+            assert!(dialog.ready(&h.app).is_err());
+        } else {
+            assert_eq!(picks(&h), before);
+            assert_eq!(dialog.ready(&h.app).unwrap()["face"][0]["type"], "face");
+        }
+    }
 }
 
 #[test]

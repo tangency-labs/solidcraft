@@ -196,6 +196,11 @@ pub struct CameraAnim {
     pub duration: f64,
     screen_up_turn: Option<f64>,
     pivot: Option<Vec3>,
+    /// A pan made while the move was under way ([`CameraAnim::carry`]): where the target the
+    /// move gives lies from the panned one, along the view's own right, up and back axes.
+    carried: Vec3,
+    /// The factor a zoom made while the move was under way scaled the distance by.
+    zoom: f64,
 }
 
 impl CameraAnim {
@@ -212,7 +217,7 @@ impl CameraAnim {
             2.0 * from.orientation().dot(to.orientation()).abs().clamp(0.0, 1.0).acos()
         };
         let k = if turn.is_finite() { (turn / std::f64::consts::FRAC_PI_2).clamp(1.0, 2.0) } else { 1.0 };
-        CameraAnim { from, to, start: now, duration: CameraAnim::DURATION * k, screen_up_turn: None, pivot: None }
+        CameraAnim { from, to, start: now, duration: CameraAnim::DURATION * k, screen_up_turn: None, pivot: None, carried: Vec3::ZERO, zoom: 1.0 }
     }
     /// Animate a signed turn about screen up, as measured by the caller's kernel service.
     /// `None` retains ordinary interpolation. A duration multiplier already applied by the
@@ -240,8 +245,48 @@ impl CameraAnim {
     pub fn is_screen_up_turn(&self) -> bool {
         self.screen_up_turn.is_some()
     }
+    /// Keep a pan or zoom the user made while the move was under way: `shown` is the camera the
+    /// move gave, `moved` the same camera after the pan or zoom. The rest of the move carries it,
+    /// the target offset along the view's own right, up and back axes and the distance scaled, so
+    /// the turn still ends exactly on `to`'s direction (a sketch's view lands square on with the
+    /// pan kept, owner 2026-12-11). When `moved` looks another way (an orbit), the user took the
+    /// direction over: nothing is carried and this returns false, for the caller to stop the move.
+    pub fn carry(&mut self, shown: &Camera, moved: &Camera) -> bool {
+        let direction = |c: &Camera| (c.yaw, c.pitch, c.roll, c.up, c.frame);
+        if direction(shown) != direction(moved) || !shown.is_valid() || !moved.is_valid() {
+            return false;
+        }
+        // `moved` looks the same way as `shown`: its frame is the frame of the move's camera.
+        let carried = self.carried + moved.frame_coords(shown.target);
+        let zoom = self.zoom * (moved.distance / shown.distance);
+        if !carried.is_finite() || !(zoom.is_finite() && zoom > 0.0) {
+            return false;
+        }
+        (self.carried, self.zoom) = (carried, zoom);
+        true
+    }
+    /// Where the move ends: `to`, with any pan and zoom carried ([`CameraAnim::carry`]).
+    pub fn end(&self) -> Camera {
+        self.with_carried(self.to)
+    }
+    /// `camera` with the carried pan and zoom applied in its own frame. Its direction is untouched.
+    fn with_carried(&self, mut camera: Camera) -> Camera {
+        if self.carried == Vec3::ZERO && self.zoom == 1.0 {
+            return camera;
+        }
+        // The move's target goes where `carried` places it from the panned target.
+        let target = camera.target;
+        camera.place(target, self.carried);
+        camera.distance *= self.zoom;
+        camera
+    }
     /// The camera at time `now`, and whether the move has finished.
     pub fn sample(&self, now: f64) -> (Camera, bool) {
+        let (camera, done) = self.sample_move(now);
+        (self.with_carried(camera), done)
+    }
+    /// [`CameraAnim::sample`] before any carried pan and zoom.
+    fn sample_move(&self, now: f64) -> (Camera, bool) {
         let t = if self.duration > 0.0 { (now - self.start) / self.duration } else { 1.0 };
         if !(t < 1.0) {
             return (self.to, true);
@@ -1587,6 +1632,60 @@ mod tests {
         old.remove("roll");
         let restored: Camera = serde_json::from_value(serde_json::Value::Object(old)).unwrap();
         assert_eq!(restored.roll, 0.0);
+    }
+
+    /// A pan or zoom while a view glides (a sketch turning to face the user, owner 2026-12-11)
+    /// no longer stops the turn half way: it lands exactly on the end's direction with the pan
+    /// and zoom kept. An orbit is not carried: the caller stops the glide.
+    #[test]
+    fn a_pan_or_zoom_during_a_view_change_keeps_its_end_direction() {
+        let a = Camera { target: Vec3::new(1.0, 2.0, 3.0), distance: 80.0, ..Default::default() };
+        // Facing a tilted plane, rolled to square its axes: a rolled glide, the sketch case.
+        let mut b = Camera { target: Vec3::new(-5.0, 0.0, 10.0), distance: 120.0, ..Default::default() }.looking_from(Vec3::new(0.3, -0.5, 0.8));
+        b.roll = 0.4;
+        for perspective in [false, true] {
+            let (a, b) = if perspective { (Camera { fov: 0.6, ..a }, Camera { fov: 0.6, ..b }) } else { (a, b) };
+            let mut anim = CameraAnim::new(a, b, 10.0);
+            let duration = anim.duration;
+            let frame = |i: u32| 10.0 + duration * f64::from(i) / 60.0;
+            // Ten frames of panning and zooming from a third of the way in, each on the camera
+            // the glide drew that frame.
+            for i in 20..30 {
+                let (shown, done) = anim.sample(frame(i));
+                assert!(!done);
+                let mut moved = shown;
+                moved.pan(12.0, -5.0, 800.0);
+                moved.zoom_at(0.97, Some(shown.target + shown.basis().0 * 7.0));
+                assert!(anim.carry(&shown, &moved));
+                // The glide goes on from the moved camera: no jump back.
+                let (again, _) = anim.sample(frame(i));
+                assert!(again.target.dist(moved.target) < 1e-9 && (again.distance / moved.distance - 1.0).abs() < 1e-12, "frame {i}");
+            }
+            let (end, done) = anim.sample(frame(61));
+            assert!(done);
+            assert_eq!(end, anim.end());
+            assert_eq!(
+                (end.yaw, end.pitch, end.roll, end.fov, end.up, end.frame),
+                (b.yaw, b.pitch, b.roll, b.fov, b.up, b.frame),
+                "the end's direction, bit for bit"
+            );
+            assert!(end.back().dist(Vec3::new(0.3, -0.5, 0.8).normalized().unwrap()) < 1e-12);
+            // The pan stays: the target moved in the view's own plane (and along it, by the
+            // anchored zoom), and the zoom kept.
+            let offset = b.frame_coords(end.target);
+            assert!(offset.x.hypot(offset.y) > 1.0, "{offset:?}");
+            assert!(end.distance < b.distance * 0.8 && end.distance > b.distance * 0.7, "{}", end.distance);
+            // An orbit is the user turning the view: not carried.
+            let (shown, _) = anim.sample(frame(40));
+            let mut turned = shown;
+            turned.orbit(5.0, 0.0);
+            let before = anim;
+            assert!(!anim.carry(&shown, &turned));
+            assert_eq!(anim, before);
+        }
+        // Untouched, the end is `to` exactly.
+        let anim = CameraAnim::new(a, b, 0.0);
+        assert_eq!((anim.sample(anim.duration).0, anim.end()), (b, b));
     }
 
     #[test]

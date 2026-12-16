@@ -2,9 +2,9 @@
 //! the partners are recorded so that later edits keep both sides alike ([`Symmetry::constrain`]).
 use super::symmetry::Symmetry;
 use super::{Cage, EdgeCrease, Result, SubdivisionError, VertexCrease, bad, key};
+use cad_geom::cage_symmetry::{self as kernel, Symmetric, Unsymmetric};
+pub use cad_geom::cage_symmetry::{MirrorKeep, Report};
 use cad_geom::symmetry::MirrorPlane;
-use solidcraft_geom::form_services::form_symmetry::{self as kernel, Symmetric, Unsymmetric};
-pub use solidcraft_geom::form_services::form_symmetry::{MirrorKeep, Report};
 use std::collections::BTreeMap;
 
 /// A cage made symmetric.
