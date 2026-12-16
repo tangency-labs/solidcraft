@@ -1150,11 +1150,34 @@ pub(super) fn exact_regions(p: &Value) -> bool {
     bool_(p, "exact_regions").unwrap_or(false)
 }
 
-/// The commands that save [`ProfileSel::DrawnMaterial`] when `profiles` is left out
-/// ([`default_extrude_profiles`]), and so take it back as Timeline Edit sends it (#33362).
-/// `Extrude` is the extrude preview's own name for the command.
-const DRAWN_MATERIAL_COMMANDS: &[&str] =
-    &["solid.extrude", "Extrude", "solid.revolve", "solid.sweep", "solid.loft", "solid.cell_grid", "solid.living_hinge", "sheet.flange"];
+/// A feature holds the default pick ([`ProfileSel::DrawnMaterial`], #33362) only where it is
+/// the default, saved when `profiles` is left out ([`default_extrude_profiles`]): a solid extrude,
+/// a revolve, a sweep, a loft's sections, a cell grid, a living hinge or a base flange. Their
+/// editors keep it while the picks are unchanged; another feature's editor (a patch, a frame
+/// member) would save the profiles it has. A thin extrude names its wall's sides by the
+/// outline's curves as they are when it is made, so it cannot follow an outline drawn again.
+/// Checked where a feature is made or redefined and on Timeline Edit.
+pub(super) fn check_drawn_material(kind: &FeatureKind, cmd: &str) -> Result<()> {
+    // A thin extrude's profiles are not among `profile_sels` (the walker leaves thin walls out).
+    let holds = matches!(kind, FeatureKind::Extrude { profiles: ProfileSel::DrawnMaterial, .. })
+        || kind.profile_sels().iter().any(|(_, sel)| **sel == ProfileSel::DrawnMaterial);
+    if !holds {
+        return Ok(());
+    }
+    match kind {
+        FeatureKind::Extrude { thin: Some(_), .. } => {
+            Err(bad(cmd, r#"a thin extrude takes picked `profiles`, not `{"type": "drawn_material"}` (the default of a solid one)"#))
+        }
+        FeatureKind::Extrude { .. }
+        | FeatureKind::Revolve { .. }
+        | FeatureKind::Sweep { .. }
+        | FeatureKind::Loft { .. }
+        | FeatureKind::CellGrid { .. }
+        | FeatureKind::LivingHinge { .. }
+        | FeatureKind::SheetBase { .. } => Ok(()),
+        _ => Err(bad(cmd, r#"`{"type": "drawn_material"}` is the default of a solid feature's profiles; pick the profiles"#)),
+    }
+}
 
 pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
     let Some(v) = p.get("profiles") else { return Ok(ProfileSel::All) };
@@ -1178,11 +1201,7 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
                 if fields.len() != 1 {
                     return Err(bad(cmd, r#"`{"type": "drawn_material"}` takes no other fields"#));
                 }
-                // Only the features whose default it is: their editors keep it while the picks
-                // are unchanged. Another (a patch, a frame member) would save the profiles it has.
-                if !DRAWN_MATERIAL_COMMANDS.contains(&cmd) {
-                    return Err(bad(cmd, r#"`{"type": "drawn_material"}` is the default of a solid feature's profiles; pick the profiles"#));
-                }
+                // Which features may hold it is checked on the feature ([`check_drawn_material`]).
                 return Ok(ProfileSel::DrawnMaterial);
             }
             if !fields.contains_key("offset_boundaries") && fields.get("type").and_then(Value::as_str) != Some("offset_boundaries") {
@@ -1405,6 +1424,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     in_design_units(s, &mut kind);
     // Profiles picked by index are kept by the curves around them: a recompute can renumber a
     // sketch's profiles (a face sketch's projected outline rebuilt), never the curves.
+    check_drawn_material(&kind, "profiles")?;
     stable_profiles(s, &mut kind, exact_regions(p))?;
     // Blends remember where their edges sat, to find them again after upstream edits.
     let (refs, names) = match &kind {
@@ -2538,13 +2558,7 @@ fn thin_outline(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<Option
     if p.get("curves").is_some_and(|v| !v.is_null()) {
         return Err(bad(cmd, "a thin extrude follows `curves` or the outline of `profiles`, not both"));
     }
-    let outline = sketch_profiles(s, p, sketch, cmd)?;
-    // The wall is named by the outline's curves as they are when it is made (`ThinWall::curves`),
-    // so it cannot follow an outline drawn again: it takes the profiles picked (#33362).
-    if outline == ProfileSel::DrawnMaterial {
-        return Err(bad(cmd, "a thin extrude along an outline takes picked `profiles`, not `drawn_material`"));
-    }
-    Ok(Some(outline))
+    sketch_profiles(s, p, sketch, cmd).map(Some)
 }
 
 /// A thin extrude's wall from its parameters: along `curves`, or with `outline` (its picked

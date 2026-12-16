@@ -11672,23 +11672,33 @@ fn default_extrude_profiles_stay_all_without_holes_and_picks_stay_picks() {
     assert!(matches!(saved_profiles(&s, "Picked"), solidcraft_doc::ProfileSel::Curves { .. }), "{:?}", saved_profiles(&s, "Picked"));
 }
 
-/// `{"type": "drawn_material"}` is taken back only by the features whose default it is, and not
-/// for a thin wall along an outline, whose sides are named by the outline's curves as they are
-/// made: there, and in a patch, whose editor would save the profiles it has, it is refused
-/// (#33362).
+/// `{"type": "drawn_material"}` is held only by the features whose default it is, and not by a
+/// thin extrude, whose wall's sides are named by the outline's curves as they are made: given to
+/// a patch, or to a thin extrude, or brought to them by Timeline Edit, it is refused. With the
+/// parameters checked strictly, an extrude and a redefinition take it (#33362).
 #[test]
 fn drawn_material_is_taken_only_where_it_is_the_default() {
     let mut s = Session::default();
+    s.param_check = crate::schema::ParamCheck::Strict;
     holed_slab(&mut s);
     let given = json!({"type": "drawn_material"});
+    let refused = |r: crate::Result<Value>| r.is_err_and(|e| e.to_string().contains("drawn_material"));
     let thin = s.execute("solid.extrude", &json!({"sketch": "Plate", "distance": 5, "thin": true, "thickness": 1, "profiles": given}));
-    assert!(thin.is_err_and(|e| e.to_string().contains("drawn_material")));
-    let patch = s.execute("surface.patch", &json!({"sketch": "Plate", "profiles": given}));
-    assert!(patch.is_err_and(|e| e.to_string().contains("drawn_material")));
+    assert!(refused(thin));
+    assert!(refused(s.execute("surface.patch", &json!({"sketch": "Plate", "profiles": given}))));
     let extra = s.execute("solid.extrude", &json!({"sketch": "Plate", "distance": 5, "profiles": {"type": "drawn_material", "loops": []}}));
     assert!(extra.is_err());
     run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 5, "start_offset": 10, "profiles": given, "name": "Again"}));
     assert_eq!(saved_profiles(&s, "Again"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    let redefined = json!({"sketch": "Plate", "distance": 6, "start_offset": 10, "profiles": given});
+    run(&mut s, "timeline.redefine", json!({"feature": "Again", "command": "solid.extrude", "params": redefined}));
+    assert_eq!(saved_profiles(&s, "Again"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    // Timeline Edit can't bring it to a patch, or make an extrude that holds it thin.
+    run(&mut s, "surface.patch", json!({"sketch": "Plate", "profiles": [{"point": [2, 2]}], "name": "Skin"}));
+    assert!(refused(s.execute("timeline.edit", &json!({"feature": "Skin", "set": {"profiles": given}}))));
+    let wall = json!({"curves": ["l1"], "thickness": "1", "outline": true});
+    assert!(refused(s.execute("timeline.edit", &json!({"feature": "Slab", "set": {"thin": wall}}))));
+    assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterial);
 }
 
 /// A sketch on a face with a hole in it, nothing drawn: the default takes the face, saved as the
