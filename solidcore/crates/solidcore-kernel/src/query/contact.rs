@@ -452,8 +452,10 @@ fn closest_on(
     x: Point3,
     allow_edges: bool,
 ) -> Result<Option<(Point3, Point2)>> {
-    let Ok(c) = surface_closest_point(k, &fp.surface, x) else {
-        return Ok(None);
+    let c = match surface_closest_point(k, &fp.surface, x) {
+        Ok(c) => c,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
     };
     let Some(&uv) = c.uvs.first() else {
         return Ok(None);
@@ -979,6 +981,10 @@ fn signed_depth_at(
     let mut upper = f64::INFINITY;
     for face in &prepared.faces {
         k.check_cancelled("query::contact::penetration")?;
+        if *tested >= MAX_PAIRS {
+            break;
+        }
+        *tested += 1;
         if let Some((near, _)) = closest_on(k, target, face, point, false)? {
             upper = upper.min(depth_distance_up(point, near));
         }
