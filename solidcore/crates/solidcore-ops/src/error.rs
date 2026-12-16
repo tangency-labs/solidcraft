@@ -565,6 +565,14 @@ pub enum Error {
         /// The edge's record index.
         edge: usize,
     },
+    /// A blend of several edges at once where a larger blend, overflowing its faces and built
+    /// first, takes asked edge `edge` (its record index) off whole: that edge's blend, which
+    /// takes off material the larger one leaves, is not built with it yet (#33640). Refused
+    /// rather than built without it.
+    BlendTakenWhole {
+        /// The asked edge's record index.
+        edge: usize,
+    },
     /// A corner's setback too short for the corner: it stops short of where the rails of the
     /// rounds beside an edge cross it, or its fill is not certified at it (the kernel's
     /// `BlendRefusal::SetbackTooShort`, whose `why` says which).
@@ -771,6 +779,7 @@ impl Error {
             Error::RoundTooSmall { .. } => "RoundTooSmall",
             Error::SeamMismatch { .. } => "SeamMismatch",
             Error::EdgeLeftBehind { .. } => "EdgeLeftBehind",
+            Error::BlendTakenWhole { .. } => "BlendTakenWhole",
             Error::SetbackTooShort { .. } => "SetbackTooShort",
             Error::SetbackTooLong { .. } => "SetbackTooLong",
             Error::ChamferAngleTooLarge { .. } => "ChamferAngleTooLarge",
@@ -989,6 +998,7 @@ impl Error {
             | Error::EdgeNotBlendable { .. }
             | Error::SeamMismatch { .. }
             | Error::EdgeLeftBehind { .. }
+            | Error::BlendTakenWhole { .. }
             | Error::Datum(..)
             | Error::Develop(..) => None,
         }
@@ -1986,6 +1996,11 @@ impl std::fmt::Display for Error {
             Error::EdgeLeftBehind { edge } => write!(
                 f,
                 "edge {edge} cannot follow its moved end: it is not a line between planar faces"
+            ),
+            Error::BlendTakenWhole { edge } => write!(
+                f,
+                "the blend of edge {edge} is not built: a larger blend of the same call overflows its \
+                 faces, goes first and takes the whole edge off, and the two are not built together yet"
             ),
             Error::SetbackTooShort {
                 vertex: Some(vertex),
@@ -3351,6 +3366,7 @@ mod remedy_tests {
                 None,
             ),
             (Error::EdgeLeftBehind { edge: 3 }, None),
+            (Error::BlendTakenWhole { edge: 3 }, None),
             (
                 Error::SetbackTooShort {
                     vertex: Some(1),
@@ -3548,7 +3564,7 @@ mod remedy_tests {
         }
     }
 
-    /// Each variant's remedy, as its doc comment says; the rows name all 75 variants.
+    /// Each variant's remedy, as its doc comment says; the rows name all 76 variants.
     #[test]
     fn every_variant_says_what_to_do_about_it() {
         let rows = rows();
@@ -3559,7 +3575,7 @@ mod remedy_tests {
             .iter()
             .map(|(e, _)| std::mem::discriminant(e))
             .collect();
-        assert_eq!(variants.len(), 75);
+        assert_eq!(variants.len(), 76);
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.

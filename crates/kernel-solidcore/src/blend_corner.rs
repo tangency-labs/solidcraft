@@ -754,14 +754,13 @@ mod tests {
         // Not a size: errors, no panic. Large but fitting is fine.
         assert!(fillet_radii(&bx, &[(a, 15.0), (b, 2.0)]).is_ok_and(|r| r.unmeshed_faces() == 0));
         // R25 on a overflows both its faces and goes first: its circle about (x, z) = (-5, -5)
-        // takes all of the top, and with it b, which is gone. What is left is R25's alone: the
-        // square [0, 20]² inside that circle, with t = x + 5, ∫₅^√600 √(625 − t²) dt − 5 (√600 − 5),
-        // along 20.
-        let g = |t: f64| 0.5 * (t * (625.0 - t * t).sqrt() + 625.0 * (t / 25.0).det_asin());
-        let w = 600f64.sqrt();
-        let want = 20.0 * (g(w) - g(5.0) - 5.0 * (w - 5.0));
-        let r = fillet_radii(&bx, &[(a, 25.0), (b, 2.0)]).unwrap();
-        assert!((vol(&r) - want).abs() < 1e-9 * want, "{} vs {want}", vol(&r));
+        // takes all of the top, and with it b. b's R2 still takes off material R25 leaves (at
+        // x = 0 the point (y, z) = (0.1, 19) is inside R25's circle, (0 + 5)^2 + (19 + 5)^2 = 601
+        // < 625, but outside b's tube about (y, z) = (2, 18), 1.9^2 + 1 > 4), so the body with
+        // R25's round alone is not the rounds asked: refused naming b (tangency-labs/solidcraft
+        // #33640), where it was built without b's round.
+        let refused = fillet_radii(&bx, &[(a, 25.0), (b, 2.0)]).unwrap_err().to_string();
+        assert!(refused.contains("takes the whole edge off"), "{refused}");
         assert!(fillet_radii(&bx, &[(a, f64::NAN)]).is_err());
         assert!(fillet_radii(&bx, &[(a, 0.0)]).is_err());
         assert!(fillet_radii(&bx, &[]).is_err());

@@ -1,0 +1,1 @@
+blend: a blend of several edges where a larger overflowing blend takes another asked edge off whole is refused naming that edge, instead of built without its blend (tangency-labs/solidcraft#33640)

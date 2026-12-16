@@ -9445,8 +9445,12 @@ fn a_half_torus_s_flat_rim_notched_beside_its_seam_rounds_at_every_gap() {
 ///
 /// Taking the overflowing rounds first counted `dropped` by the picks' places, which the join
 /// shifts by one: it flagged the R21 edge and the y edge, [F, F, F, T, T, F], on a valid body.
-/// The flags are now mapped back to the asked edges: exactly the y and z edges, and the 0.1
-/// piece joined into the rest of the rim reports `false`.
+/// The flags were then mapped back to the asked edges: exactly the y and z edges. Since
+/// tangency-labs/solidcraft#33640 that drop is refused ([`Error::BlendTakenWhole`], naming one
+/// of the two, the body untouched): the R5 rounds take off material the R21 leaves (inside its
+/// circle, 54.40666 of it: each R5 alone on the cube is 8000 - 20 (1 - pi/4) 25, and the cube
+/// rounded by all three is 6053.12271, the R21 alone 6107.52937), so the body without them was
+/// not the rounds asked.
 #[test]
 fn a_seam_piece_joined_beside_an_overflowing_corner_drops_the_asked_edges() {
     use solidcore_ops::boolean::boolean;
@@ -9487,13 +9491,14 @@ fn a_seam_piece_joined_beside_an_overflowing_corner_drops_the_asked_edges() {
     at.extend([[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]]);
     let edges: Vec<usize> = at.iter().map(|&p| nearest_edge(&body, p)).collect();
     let sizes = [r, r, r, 21.0, 5.0, 5.0];
-    let made = blend(&body, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
-    assert_eq!(made.dropped, [false, false, false, false, true, true]);
-    let report = body.check(CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "{}", report.text);
-    assert_eq!(body.solid_count().unwrap(), 1);
-    let v = volume(&body);
-    assert!(rel(v, expected) < 1e-9, "{v} vs {expected}");
+    let before = volume(&body);
+    let refused = blend(&body, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap_err();
+    let Error::BlendTakenWhole { edge } = refused else {
+        panic!("{refused:?}")
+    };
+    assert!(edge == edges[4] || edge == edges[5], "{edge} of {edges:?}");
+    assert_eq!(volume(&body).to_bits(), before.to_bits());
+    let _ = expected;
 }
 
 /// A revolved r8 corner, clipped on x = +/-10. Its torus support must survive the
@@ -27054,4 +27059,131 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// tangency-labs/solidcraft#33640: a 10 x 10 x 3 block's top front edge and front-left upright
+/// rounded together at a radius past the block's height. The top edge's round overflows the
+/// 3-high front face, goes first, and takes the upright off whole. The upright's round, which
+/// takes off material the top's leaves, was dropped without a word (`dropped` [false, true]):
+/// at r 3.5 the body was 273.770982 where both rounds leave 269.975402. That is now refused
+/// naming the upright ([`Error::BlendTakenWhole`]), the body untouched; at r 2, where nothing
+/// is taken whole, both rounds build as before (289.6076672: the block less both rounds'
+/// regions, which meet on the plane x + z = 3).
+#[test]
+fn an_edge_a_larger_overflowing_round_takes_off_whole_is_refused_naming_it() {
+    all_fixes();
+    for r in [3.5_f64, 4.0, 5.0] {
+        let b = make_box([0.0; 3], [10.0, 10.0, 3.0]).unwrap();
+        let edges = [
+            nearest_edge(&b, [5.0, 0.0, 3.0]),
+            nearest_edge(&b, [0.0, 0.0, 1.5]),
+        ];
+        let refused = blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled).unwrap_err();
+        let Error::BlendTakenWhole { edge } = refused else {
+            panic!("r {r}: {refused:?}")
+        };
+        assert_eq!(edge, edges[1], "r {r}");
+        assert!(rel(volume(&b), 300.0) < 1e-12, "r {r}");
+    }
+    let b = make_box([0.0; 3], [10.0, 10.0, 3.0]).unwrap();
+    let edges = [
+        nearest_edge(&b, [5.0, 0.0, 3.0]),
+        nearest_edge(&b, [0.0, 0.0, 1.5]),
+    ];
+    let made = blend(&b, Blend::Round, &edges, &[2.0, 2.0], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, [false, false]);
+    assert!(rel(volume(&b), 289.607_667_2) < 1e-8, "{}", volume(&b));
+}
+
+/// tangency-labs/solidcraft#33725 (the truth catalogue's `pin-mitre-drops-a-round`): the cube
+/// [-20, 20]^3 cut by itself turned Ry(23.72 deg) then Rx(25.13 deg); the rounds of the edge
+/// between +x and +y and of the edge between +x and the turned +x, R2 each (or R2 and R1.5).
+/// The second edge's faces meet at a shallow angle, so its round overflows, goes first and takes
+/// the first edge off whole: the first round was dropped without a word (13 faces, the volume
+/// taken off the second round's alone, 0.481272881) where both rounds take off more. Since
+/// #33640 that is refused naming the first edge ([`Error::BlendTakenWhole`]); building both is
+/// #33887.
+#[test]
+fn two_rounds_where_one_overflows_and_takes_the_other_whole_are_refused_naming_it() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let (a, b) = (25.13_f64.to_radians(), 23.72_f64.to_radians());
+    let (ca, sa, cb, sb) = (a.cos(), a.sin(), b.cos(), b.sin());
+    let t = [
+        [cb, sb * sa, sb * ca],
+        [0.0, ca, -sa],
+        [-sb, cb * sa, cb * ca],
+    ];
+    // row j the image of axis j (`Body::transform`): the transpose of `t`
+    let m = [
+        [t[0][0], t[1][0], t[2][0], 0.0],
+        [t[0][1], t[1][1], t[2][1], 0.0],
+        [t[0][2], t[1][2], t[2][2], 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let body = || {
+        let c1 = make_box([-20.0; 3], [40.0; 3]).unwrap();
+        let c2 = make_box([-20.0; 3], [40.0; 3]).unwrap();
+        c2.transform(&m).unwrap();
+        boolean(c1, c2, BooleanOp::Intersect).unwrap().unwrap()
+    };
+    let mut ps = vec![];
+    for mm in [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], t] {
+        let [r0, r1, r2] = mm;
+        for (x, (y, z)) in r0.into_iter().zip(r1.into_iter().zip(r2)) {
+            let n = [x, y, z];
+            ps.push(n);
+            ps.push(n.map(|x: f64| -x));
+        }
+    }
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let middle = |i: usize, j: usize| {
+        let (n1, n2) = (ps[i], ps[j]);
+        let d = cross(n1, n2);
+        let l = dot(d, d);
+        let a1 = cross(n2, d);
+        let a2 = cross(d, n1);
+        let p0 = [0, 1, 2].map(|k| (a1[k] + a2[k]) * 20.0 / l);
+        let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+        for (k, &n) in ps.iter().enumerate() {
+            let a = dot(n, d);
+            if k == i || k == j || a.abs() < 1e-12 {
+                continue;
+            }
+            let t = (20.0 - dot(n, p0)) / a;
+            if a > 0.0 {
+                hi = hi.min(t);
+            } else {
+                lo = lo.max(t);
+            }
+        }
+        let t = 0.5 * (lo + hi);
+        [p0[0] + d[0] * t, p0[1] + d[1] * t, p0[2] + d[2] * t]
+    };
+    let (p1, p2) = (middle(0, 2), middle(0, 6));
+    for sizes in [[2.0, 2.0], [2.0, 1.5]] {
+        // each round alone builds
+        for (p, r) in [(p1, sizes[0]), (p2, sizes[1])] {
+            let one = body();
+            let e = nearest_edge(&one, p);
+            let made = blend(&one, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+            assert_eq!(made.dropped, [false], "{sizes:?}");
+        }
+        // together, the shallow (+x, turned +x) round overflows, goes first and takes the
+        // (+x, +y) edge off whole: refused naming it, the body untouched
+        let both = body();
+        let v0 = volume(&both);
+        let es = [nearest_edge(&both, p1), nearest_edge(&both, p2)];
+        let refused = blend(&both, Blend::Round, &es, &sizes, &[], Corners::Filled).unwrap_err();
+        assert_eq!(refused, Error::BlendTakenWhole { edge: es[0] }, "{sizes:?}");
+        assert_eq!(volume(&both).to_bits(), v0.to_bits());
+    }
 }

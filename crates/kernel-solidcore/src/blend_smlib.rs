@@ -773,6 +773,11 @@ mod imp {
                     "the edge at {} is smooth: its faces meet tangentially, so there is nothing to round",
                     edge_at(body, order.as_ref(), edge)
                 )),
+                SmError::Refused(solidcore_ops::Error::BlendTakenWhole { edge }) => KernelError::Invalid(format!(
+                    "the {what} on the edge at {} is not built: a larger {what} picked with it overflows its faces and takes that whole edge off, \
+                     and the two are not built together yet; {what} that edge in a separate feature, or make the larger one smaller",
+                    edge_at(body, order.as_ref(), edge)
+                )),
                 SmError::Refused(solidcore_ops::Error::ContinuesInto { edge, continues_into }) => KernelError::Invalid(format!(
                     "the {what} cannot end on the edge at {}: it continues tangentially into the edge at {}, which is not blended with it (with \
                      tangent propagation on, tangent_chain: true, its tangent chain is blended as one)",

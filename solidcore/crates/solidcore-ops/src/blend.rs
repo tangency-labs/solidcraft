@@ -5393,6 +5393,16 @@ fn blend_on_body_inner(
             trim,
         )? {
             Ok(made) => {
+                // (tangency-labs/solidcraft#33640) an asked edge the overflowing blend took off
+                // whole: its blend takes off material the larger one leaves, and is not built
+                // with it, so the blend is refused naming it rather than built without it
+                let mut taken = vec![false; dropped.len()];
+                spread_dropped(&first_picks, &places, &mut taken);
+                if let Some(place) = taken.iter().position(|&t| t) {
+                    if let Some(&edge) = edges.get(place) {
+                        return Ok(Err(Error::BlendTakenWhole { edge }));
+                    }
+                }
                 *b = made;
                 spread_dropped(&first_picks, &places, &mut dropped);
                 Ok(done(k, b, expect, contract)?.map(|()| Blended {
