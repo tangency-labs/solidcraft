@@ -730,7 +730,9 @@ fn spots_in_a_row_along_an_edge_by_count_or_pitch() {
 
 /// #24180 W48 review: a row round a hole's rim (radius 5 through the upper sheet) lays each spot
 /// 2 mm in on the face, the far side of the hole too, where the line to the click points into
-/// the hole (radius 7 every time); by a pitch of a quarter of the rim, 4 spots, the start once.
+/// the hole (radius 7 every time); by a pitch of a quarter of the radius 7 row line, 4 spots, the
+/// start once. The pitch is measured on that line, where the spots are (review on #32481): a
+/// quarter of the radius 5 rim itself lays 5.
 #[test]
 fn a_row_round_a_hole_s_rim_stays_on_the_face_and_comes_round_once() {
     let [lower, plain] = sheets(false);
@@ -741,8 +743,11 @@ fn a_row_round_a_hole_s_rim_stays_on_the_face_and_comes_round_once() {
     let rim = (0..upper.edge_count())
         .find(|&e| solidcraft_kernel::picks::edge_distance(&upper, e, [5.0, 0.0, 2.5].into()).unwrap().is_some_and(|d| d < 1e-9))
         .expect("the hole's top rim");
-    let quarter = std::f64::consts::TAU * 5.0 / 4.0;
-    for size in [[("d", 2.0), ("o", 2.0), ("n", 4.0)], [("d", 2.0), ("o", 2.0), ("e", quarter)]] {
+    let quarter = std::f64::consts::TAU * 7.0 / 4.0;
+    let rim_quarter = std::f64::consts::TAU * 5.0 / 4.0;
+    for (size, count) in
+        [([("d", 2.0), ("o", 2.0), ("n", 4.0)], 4), ([("d", 2.0), ("o", 2.0), ("e", quarter)], 4), ([("d", 2.0), ("o", 2.0), ("e", rim_quarter)], 5)]
+    {
         let line = WeldPick { edge: Some([5.0, 0.0, 2.5]), face: None, ..face("upper", rim, [5.0, 0.0, 2.5]) };
         let s = saved("spot", &size, vec![("line", vec![line]), ("point", vec![face("upper", top, [10.0, 0.0, 2.5])])], |_| {});
         let built = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{size:?}: {e}"));
@@ -754,7 +759,7 @@ fn a_row_round_a_hole_s_rim_stays_on_the_face_and_comes_round_once() {
             .collect();
         middles.sort_unstable();
         middles.dedup();
-        assert_eq!(middles.len(), 4, "{size:?}: {middles:?}");
+        assert_eq!(middles.len(), count, "{size:?}: {middles:?}");
         for [x, y] in &middles {
             let r = ((x * x + y * y) as f64).sqrt() / 10.0;
             assert!((r - 7.0).abs() < 0.15, "{size:?}: a spot at radius {r}, {middles:?}");

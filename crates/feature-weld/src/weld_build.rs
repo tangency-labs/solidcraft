@@ -1166,12 +1166,12 @@ const ISO_14373: &str = "ISO 14373, clauses 7 and 11";
 /// How far (mm) a row's line may stray from the exact offset of its edge.
 const OFFSET_TOLERANCE: f64 = 1e-4;
 
-/// The spots of a row (#24180 W48): along the edge of the top sheet `body` picked in `line`, `o`
-/// mm in from it on the face clicked beside it in `point`, square to the edge. With `n` the edge
-/// is shared out evenly, a spot in the middle of each share; with `e` one every `e` mm, the row
-/// centred on an open edge, from the edge's start round a closed one (a hole's rim), so no place
-/// comes twice. Each spot goes in towards the click, or the other way where that is off the face
-/// (round a hole's rim, the far side): each place is on the face, by its exact surface.
+/// The spots of a row (#24180 W48): along the edge of the top sheet `body` picked in `line`, on its
+/// row line `o` mm in from it on the face clicked beside it in `point` (the kernel's offset of the
+/// edge along the face). The row is measured on that line, where the spots are: with `n` it is
+/// shared out evenly, a spot in the middle of each share; with `e` one every `e` mm, the row
+/// centred on an open edge, from the line's start round a closed one (a hole's rim), so no place
+/// comes twice. Each place is on the face, by its exact surface.
 fn spot_row(s: &WeldSettings, line: &[Picked], points: &[Picked], top: usize, body: &Body) -> Result<(Vec<(usize, [f64; 3])>, RowLayout)> {
     let [edge] = line else {
         return Err(WeldBuildRefusal::Picks("a row of spots is laid along one edge in `line`"));
@@ -1184,12 +1184,28 @@ fn spot_row(s: &WeldSettings, line: &[Picked], points: &[Picked], top: usize, bo
         .find(|p| p.part == top && !p.edge)
         .ok_or(WeldBuildRefusal::Picks("a row of spots needs a click in `point` on the top sheet's face beside its edge"))?;
     let beside = at(face)?;
-    let exact = body.edge_exact(edge.index).ok_or(WeldBuildRefusal::Picks("the row's edge is not in the top sheet"))?;
-    let length = solidcraft_kernel::curves::arc_length(exact.parameters(), Some(exact.interval))
-        .ok()
-        .filter(|l| l.is_finite() && *l > 0.0)
-        .ok_or(WeldBuildRefusal::Picks("the row's edge has no length"))?;
+    if body.edge_exact(edge.index).is_none() {
+        return Err(WeldBuildRefusal::Picks("the row's edge is not in the top sheet"));
+    }
     let inset = size(s, "o")?;
+    // the row's line: the edge offset `o` into the clicked face along it, by the kernel (into the
+    // face on each side of the edge's own, a hole's rim included); cut short, it would bunch the
+    // spots, so it is refused
+    let (middle, _) = solidcraft_kernel::datum::point_along_edge(body, edge.index, 0.5)?;
+    let line =
+        solidcraft_kernel::offset_on_face(body, face.index, solidcraft_kernel::OffsetFrom::Edge(middle), inset, beside.into(), OFFSET_TOLERANCE)
+            .ok()
+            .filter(|o| !o.clipped && !o.curves.is_empty())
+            .ok_or(WeldBuildRefusal::Picks("the row's spots, `o` in from its edge, fall off the face beside it: give a smaller `o`"))?;
+    // measured where the spots lie: on the line, longer than the edge round a hole's rim, shorter
+    // in from a disc's rim
+    let mut length = 0.0;
+    for (curve, range) in &line.curves {
+        length += solidcraft_kernel::curves::arc_length(curve, Some(*range)).unwrap_or(f64::NAN);
+    }
+    if !(length.is_finite() && length > 0.0) {
+        return Err(WeldBuildRefusal::Picks("the row's line has no length"));
+    }
     // closed (a hole's rim) where the edge ends where it starts
     let mut ends = solidcraft_geom::Aabb3::EMPTY;
     for fraction in [0.0, 1.0] {
@@ -1224,15 +1240,6 @@ fn spot_row(s: &WeldSettings, line: &[Picked], points: &[Picked], top: usize, bo
         (None, None) => return Err(WeldBuildRefusal::NoSize("e")),
     };
     let layout = RowLayout { end_gap, spacing: (fractions.len() > 1).then_some(spacing), inset };
-    // the row's line: the edge offset `o` into the clicked face along it, by the kernel (into the
-    // face on each side of the edge's own, a hole's rim included); cut short, it would bunch the
-    // spots, so it is refused
-    let (middle, _) = solidcraft_kernel::datum::point_along_edge(body, edge.index, 0.5)?;
-    let line =
-        solidcraft_kernel::offset_on_face(body, face.index, solidcraft_kernel::OffsetFrom::Edge(middle), inset, beside.into(), OFFSET_TOLERANCE)
-            .ok()
-            .filter(|o| !o.clipped && !o.curves.is_empty())
-            .ok_or(WeldBuildRefusal::Picks("the row's spots, `o` in from its edge, fall off the face beside it: give a smaller `o`"))?;
     let places = fractions
         .into_iter()
         .map(|fraction| {
