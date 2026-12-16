@@ -120,15 +120,11 @@ fn ghosts(session: &Session) -> Result<Vec<Arc<Mesh>>, String> {
                 occurrence.transform = *transform;
             }
         }
-        let made: std::collections::BTreeSet<String> = doc::world_state(&document, &result.state)
-            .map_err(|e| e.to_string())?
-            .bodies
-            .iter()
-            .filter(|b| b.feature == edited)
-            .map(|b| b.name.clone())
-            .collect();
+        // Every finished body holding a face the Form made, found by where its faces came from
+        // (the trace a face's double-click follows), not by name: a Form joined as a tool into
+        // another body, or split in two, is still ghosted whole.
         let finished = doc::world_state(&document, &session.model.state()).map_err(|e| e.to_string())?;
-        for body in finished.bodies.iter().filter(|b| made.contains(&b.name) && session.body_visible(&b.name)) {
+        for body in finished.bodies.iter().filter(|b| super::made_by(b, edited) && session.body_visible(&b.name)) {
             ghosts.push(context_mesh(body)?);
         }
     }
@@ -445,7 +441,13 @@ pub(super) fn append(app: &SolveApp, scene: &mut GpuScene) {
     }
 }
 pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
-    json!({"bodies":app.forms_prototype.context.entries.len(),"ghosts":app.forms_prototype.context.ghosts.len(),"busy":busy(app),"ready":complete(app),"error":app.forms_prototype.context.error})
+    let mut ghost_bounds = solidcraft_engine::geom::Aabb3::EMPTY;
+    for p in app.forms_prototype.context.ghosts.iter().flat_map(|mesh| mesh.positions.iter()) {
+        ghost_bounds.add(*p);
+    }
+    let ghost_bounds = (!ghost_bounds.is_empty())
+        .then(|| [[ghost_bounds.min.x, ghost_bounds.min.y, ghost_bounds.min.z], [ghost_bounds.max.x, ghost_bounds.max.y, ghost_bounds.max.z]]);
+    json!({"bodies":app.forms_prototype.context.entries.len(),"ghosts":app.forms_prototype.context.ghosts.len(),"ghost_bounds":ghost_bounds,"busy":busy(app),"ready":complete(app),"error":app.forms_prototype.context.error})
 }
 
 #[cfg(test)]
