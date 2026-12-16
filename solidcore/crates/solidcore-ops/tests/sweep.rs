@@ -5718,41 +5718,58 @@ fn planar_faces_single_loop_off_origin_sliver_with_sub_tolerance_gap() {
 /// along `u = 0.5`) and must be refused rather than returning an invalid zero-area face (#33629).
 #[test]
 fn issue_33629_loft_sheet_refuses_self_crossing_bowtie() {
+    let assert_fold_refused = |label: &str, sections: &[Vec<Curve>], degree: u32| {
+        let err = loft_sheet(sections, degree)
+            .expect_err(&format!("{label}: folded loft_sheet must be refused"));
+        assert!(
+            matches!(
+                err,
+                Error::Refused {
+                    operation: "loft",
+                    reason: "the loft's walls fold",
+                }
+            ),
+            "{label}: expected loft fold refusal, got {err:?}"
+        );
+    };
+
     let a = vec![line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0])];
     let b_opposite = vec![line([10.0, 0.0, 5.0], [0.0, 0.0, 5.0])];
-    assert!(
-        loft_sheet(&[a.clone(), b_opposite], 1).is_err(),
-        "degree-1 loft_sheet between opposite coplanar lines must be refused"
-    );
+    assert_fold_refused("opposite coplanar lines", &[a.clone(), b_opposite], 1);
 
     // Parallel opposite lines shifted out of plane still pinch along u = 0.5.
     let b_shifted_opposite = vec![line([10.0, 1.0, 5.0], [0.0, 1.0, 5.0])];
-    assert!(
-        loft_sheet(&[a.clone(), b_shifted_opposite], 1).is_err(),
-        "opposite parallel lines shifted in Y still pinch and must be refused"
+    assert_fold_refused(
+        "opposite parallel lines shifted in Y",
+        &[a.clone(), b_shifted_opposite],
+        1,
     );
 
     // Angled coplanar crossing lines fold along 80u + 20v = 50 inside (0,1)^2.
     let b_angled_crossing = vec![line([10.0, 0.0, 5.0], [0.0, 0.0, 3.0])];
-    assert!(
-        loft_sheet(&[a.clone(), b_angled_crossing], 1).is_err(),
-        "angled coplanar crossing lines fold inside the patch and must be refused"
+    assert_fold_refused(
+        "angled coplanar crossing lines",
+        &[a.clone(), b_angled_crossing],
+        1,
     );
 
-    // Extreme asymmetric opposite lines whose pinch lies at u = 1e-9 (inside the boundary strip).
-    let a_tiny = vec![line([0.0, 0.0, 0.0], [1e-8, 0.0, 0.0])];
-    let b_wide_opposite = vec![line([10.0, 0.0, 5.0], [0.0, 0.0, 5.0])];
-    assert!(
-        loft_sheet(&[a_tiny, b_wide_opposite], 1).is_err(),
-        "asymmetric opposite lines folding near the boundary must be refused"
+    // Asymmetric opposite lines where both profiles exceed body tolerance (~1e-5) while
+    // the pinch lies very near the u = 0 boundary (u = 1e-3 / (1e-3 + 1e3) ~= 1e-6).
+    let a_short = vec![line([0.0, 0.0, 0.0], [1e-3, 0.0, 0.0])];
+    let b_wide_opposite = vec![line([1000.0, 0.0, 5.0], [0.0, 0.0, 5.0])];
+    assert_fold_refused(
+        "asymmetric opposite lines folding near u=0",
+        &[a_short, b_wide_opposite],
+        1,
     );
 
     // 3-section degree-2 loft folding across opposite middle section.
     let c_same = vec![line([0.0, 0.0, 10.0], [10.0, 0.0, 10.0])];
     let b_mid_opposite = vec![line([10.0, 0.0, 5.0], [0.0, 0.0, 5.0])];
-    assert!(
-        loft_sheet(&[a.clone(), b_mid_opposite, c_same], 2).is_err(),
-        "degree-2 loft_sheet folding through an opposite middle section must be refused"
+    assert_fold_refused(
+        "degree-2 loft folding through opposite middle section",
+        &[a.clone(), b_mid_opposite, c_same],
+        2,
     );
 
     // Positive control 1: parallel same-direction lines build a valid 10 x 5 = 50 rectangle.

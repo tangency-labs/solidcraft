@@ -32,7 +32,6 @@ use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::math::{max2, min2, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
-use crate::nurbs::knots::Side;
 use crate::nurbs::math::{NOW, NOZ};
 use crate::offset::construction::sheets::{certify_regular, Regularity};
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
@@ -634,17 +633,13 @@ fn skin_with_scratch(
     a.stitch_faces_on_shared_curves(brep, approx_tol)
 }
 
-/// Verifies that a skinned face does not fold or cross itself in its interior.
+/// Verifies that a skinned face is proved regular over its parameter box.
 ///
-/// Regular patches (including smooth polar caps and exact bilinear triangles) pass on the
-/// first [`certify_regular`] call over the face's UV box. When a face has a legitimate
-/// boundary-only degeneracy (such as a curved wedge or pinched corner), its interior box
-/// shrunk by `INTERIOR_MARGIN` still certifies regular and no boundary normal opposes the
-/// adjacent interior normal. A self-crossing bowtie, interior fold, or zero-area surface
-/// fails the interior regularity proof or reverses its normal across the boundary strip and
-/// is refused with [`SweepFailure::LoftWallsFold`].
+/// Uses the exact Bernstein regularity proof [`certify_regular`] at distance 0 (which also
+/// factors smooth polar caps and exact bilinear triangles). Any surviving side face whose
+/// reduced normal vanishes or cannot be proved non-vanishing (such as a self-crossing
+/// bowtie or folded loft wall) is refused with [`SweepFailure::LoftWallsFold`].
 fn check_skin_face_regular(k: &crate::kernel::Kernel, b: &Brep, face: FaceId) -> Result<()> {
-    const INTERIOR_MARGIN: f64 = 1e-6;
     let Some(surface) = b.face(face)?.surface.as_ref() else {
         return Ok(());
     };
@@ -660,54 +655,11 @@ fn check_skin_face_regular(k: &crate::kernel::Kernel, b: &Brep, face: FaceId) ->
     if !(du.is_finite() && dv.is_finite() && du > 0.0 && dv > 0.0) {
         return Ok(());
     }
-    let uv_box = [u0, u1, v0, v1];
-    if certify_regular(k, nurb, 0.0, Some(uv_box))? == Regularity::Regular {
-        return Ok(());
-    }
-    let [iu0, iu1, iv0, iv1] = [
-        u0 + INTERIOR_MARGIN * du,
-        u1 - INTERIOR_MARGIN * du,
-        v0 + INTERIOR_MARGIN * dv,
-        v1 - INTERIOR_MARGIN * dv,
-    ];
-    if !(iu0 < iu1 && iv0 < iv1)
-        || certify_regular(k, nurb, 0.0, Some([iu0, iu1, iv0, iv1]))? != Regularity::Regular
-    {
+    if certify_regular(k, nurb, 0.0, Some([u0, u1, v0, v1]))? != Regularity::Regular {
         return Err(SolidError::sweep(
             OP,
             SweepFailure::LoftWallsFold { section: 0 },
         ));
-    }
-    let normal_at = |u: f64, v: f64| -> Option<Vec3> {
-        let su = if u <= u0 { Side::Right } else { Side::Left };
-        let sv = if v <= v0 { Side::Right } else { Side::Left };
-        let d = nurb.derivs(u, v, su, sv, true, 1, 1).ok()?;
-        let du_v = *d.get(1)?.first()?;
-        let dv_v = *d.first()?.get(1)?;
-        Some(du_v.cross(dv_v))
-    };
-    let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
-    let pairs = [
-        ((u0, v0), (iu0, iv0)),
-        ((u0, vm), (iu0, vm)),
-        ((u0, v1), (iu0, iv1)),
-        ((u1, v0), (iu1, iv0)),
-        ((u1, vm), (iu1, vm)),
-        ((u1, v1), (iu1, iv1)),
-        ((um, v0), (um, iv0)),
-        ((um, v1), (um, iv1)),
-    ];
-    for ((bu, bv), (iu, iv)) in pairs {
-        if let (Some(nb), Some(ni)) = (normal_at(bu, bv), normal_at(iu, iv)) {
-            let lb = nb.length();
-            let li = ni.length();
-            if lb > 0.0 && li > 0.0 && nb.dot(ni) < -0.5 * lb * li {
-                return Err(SolidError::sweep(
-                    OP,
-                    SweepFailure::LoftWallsFold { section: 0 },
-                ));
-            }
-        }
     }
     Ok(())
 }
