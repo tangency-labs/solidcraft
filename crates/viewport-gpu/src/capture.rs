@@ -108,15 +108,13 @@ impl Capturer {
         // A device can list a count for the picture's formats and still refuse a pipeline at it
         // (an AMD Radeon iGPU on Vulkan refuses 8x): then the next count down, as the viewport
         // falls back, down to 4x and then none.
+        let mut tried = samples;
         let mut result = Self::with_samples(adapter, device.clone(), queue.clone(), depth, samples);
-        for fallback in [SAMPLES, 1] {
-            match result {
-                Err(GpuError::Pipeline(ref e)) if fallback < samples => {
-                    log::info!("pictures are drawn at {fallback}x: the device refused {samples}x ({e})");
-                    result = Self::with_samples(adapter, device.clone(), queue.clone(), depth, fallback);
-                }
-                _ => break,
-            }
+        for fallback in [SAMPLES, 1].into_iter().filter(|&n| n < samples) {
+            let Err(GpuError::Pipeline(e)) = &result else { break };
+            log::info!("pictures are drawn at {fallback}x: the device refused {tried}x ({e})");
+            tried = fallback;
+            result = Self::with_samples(adapter, device.clone(), queue.clone(), depth, fallback);
         }
         result
     }
@@ -1151,9 +1149,10 @@ mod tests {
     /// its edges blended.
     #[test]
     fn a_scene_chooses_its_supersampling_and_the_adapter_the_default() {
-        let Ok(capturer) = Capturer::headless(crate::test_env::policy()) else {
-            eprintln!("skipping: no GPU adapter");
-            return;
+        let capturer = match Capturer::headless(crate::test_env::policy()) {
+            Ok(capturer) => capturer,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
         };
         let start = if capturer.renderer() == "gpu-software" { 1 } else { SUPERSAMPLE };
         assert_eq!(capturer.supersample(), start);
@@ -1734,8 +1733,9 @@ mod tests {
         let shift = Vec3::new(0.6, 0.0, 0.3);
         let shifted = Arc::new(Mesh { positions: wide.positions.iter().map(|p| *p + shift).collect(), ..(*wide).clone() });
         let cam = Camera { distance: 6.0, ..Camera::default() };
-        let expected =
-            capturer.rgba(&Scene { meshes: vec![SceneMesh::solid(shifted, Rgb(200, 30, 30))], ..Default::default() }, &cam, 64, 64).unwrap();
+        // At 1x supersampling, as sequence frames are drawn (a still is supersampled on hardware).
+        let still = Scene { meshes: vec![SceneMesh::solid(shifted, Rgb(200, 30, 30))], supersample: Some(1), ..Default::default() };
+        let expected = capturer.rgba(&still, &cam, 64, 64).unwrap();
         let mut base_mesh = SceneMesh::solid(wide, Rgb(200, 30, 30));
         base_mesh.motion_slot = 1;
         let base_scene = Scene { meshes: vec![base_mesh], ..Default::default() };
