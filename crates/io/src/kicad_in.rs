@@ -2089,9 +2089,8 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
                 }
                 let key = (model.path.clone(), model_transform_key(model, back));
                 if let Some(slot) = slots.get(&key).copied() {
-                    let local = component_steps
-                        .contains_key(&slot)
-                        .then(|| model_local_matrix(&KicadModel { scale: [1.0; 3], ..model.clone() }, back));
+                    let local =
+                        component_steps.contains_key(&slot).then(|| model_local_matrix(&KicadModel { scale: [1.0; 3], ..model.clone() }, back));
                     place_model(&mut plan, &mut placed_here, slot, footprint, back, thickness, local);
                     continue;
                 }
@@ -2113,9 +2112,8 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
                 let file_key = (file_id(&model_path), key.1);
                 if let Some(slot) = files.get(&file_key).copied() {
                     slots.insert(key, slot);
-                    let local = component_steps
-                        .contains_key(&slot)
-                        .then(|| model_local_matrix(&KicadModel { scale: [1.0; 3], ..model.clone() }, back));
+                    let local =
+                        component_steps.contains_key(&slot).then(|| model_local_matrix(&KicadModel { scale: [1.0; 3], ..model.clone() }, back));
                     place_model(&mut plan, &mut placed_here, slot, footprint, back, thickness, local);
                     continue;
                 }
@@ -2167,17 +2165,7 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
                         Ok((meshes, notes)) => {
                             if options.component_bodies == KicadComponentBodies::Solid && !meshes.is_empty() {
                                 match component_solid_step(&text, model.scale) {
-                                    Ok((step, missing, total)) => {
-                                        exact_step = Some(step);
-                                        if missing > 0 {
-                                            warnings.push(model_loss_warning(
-                                                model_label(&model_path),
-                                                missing,
-                                                total,
-                                                "not an exact closed solid",
-                                            ));
-                                        }
-                                    }
+                                    Ok(step) => exact_step = Some(step),
                                     Err(reason) => {
                                         if fallback_warned.insert(file_id(&model_path)) {
                                             warnings.push(format!("{}: using mesh ({reason})", model_label(&model_path)));
@@ -2553,8 +2541,10 @@ fn short_reason(reason: &str) -> String {
     if out.is_empty() { "unsupported".to_string() } else { out }
 }
 
-/// Keep whole bodies and their face paint; only scale is baked into the model definition.
-fn component_solid_step(text: &str, scale: [f64; 3]) -> std::result::Result<(String, usize, usize), String> {
+/// The model as exact solids, whole bodies with their face paint; only scale is baked into the
+/// definition. `Err` says why the model has to stay a mesh: one body that is not an exact closed
+/// solid is enough, so that no body is lost.
+fn component_solid_step(text: &str, scale: [f64; 3]) -> std::result::Result<String, String> {
     let [x, y, z] = scale;
     if x != y || x != z {
         return Err("non-uniform scale cannot be applied exactly".into());
@@ -2565,8 +2555,11 @@ fn component_solid_step(text: &str, scale: [f64; 3]) -> std::result::Result<(Str
     if exact.is_empty() {
         return Err("no exact solids".into());
     }
-    if x == 1.0 && missing == 0 {
-        return Ok((text.to_string(), 0, imported.bodies.len()));
+    if missing > 0 {
+        return Err(format!("{missing} of {} bodies are not exact closed solids", imported.bodies.len()));
+    }
+    if x == 1.0 {
+        return Ok(text.to_string());
     }
     let matrix = solidcraft_kernel::affine::scaling([0.0; 3], x).map_err(|e| e.to_string())?;
     let bodies = exact
@@ -2582,7 +2575,7 @@ fn component_solid_step(text: &str, scale: [f64; 3]) -> std::result::Result<(Str
     if step.len() > crate::MAX_STEP_BYTES {
         return Err("scaled STEP exceeds the size limit".into());
     }
-    Ok((step, missing, imported.bodies.len()))
+    Ok(step)
 }
 
 /// A STEP model as meshes: the solids that built, and a warning saying how many solids stayed
