@@ -11410,6 +11410,101 @@ fn a_bored_balls_rim_chamfer_is_the_size_asked_where_its_offsets_change_sign() {
     }
 }
 
+/// As [`a_bored_balls_rim_chamfer_is_the_size_asked_where_its_offsets_change_sign`], with the
+/// bore's seam turned 35.1 degrees from the ball's, as the app's bore is: the rim is two edges,
+/// split at both seams, a piece 1.226 long between them. Picked together (the rim's tangent chain,
+/// which the app's chamfer takes by default), 1 on the ball and 2 down the bore was refused: the
+/// piece is shorter than the chamfer reaches, so the bore's seam was turned off the chain, and
+/// the ball's face was then read with the pieces the turn had just joined, an edge gone
+/// ("edge not found"). Either edge alone built the whole rim. Every pick now builds the closed
+/// form, to 1e-9.
+#[test]
+fn a_bored_balls_rim_split_at_both_seams_chamfers_as_one_chain() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+
+    all_fixes();
+    let root21 = 21f64.sqrt();
+    let bored = || {
+        let ball = make_sphere([0.0; 3], 5.0).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();
+        bore.transform(&turn_about(2, 35.1)).unwrap();
+        boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    // the rim's two edges, by their samples on z = sqrt 21
+    let rim = |body: &Body| -> Vec<usize> {
+        let order = body.own_order();
+        let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+        (0..samples.len())
+            .filter(|&i| samples[i].iter().all(|p| (p[2] - root21).abs() < 1e-6))
+            .collect()
+    };
+    assert_eq!(rim(&bored()).len(), 2, "the rim is split at both seams");
+    for (on_ball, down_bore) in [(1.0, 2.0), (2.0, 1.0), (1.0, 3.0), (1.0, 1.0)] {
+        for picks in [vec![0], vec![1], vec![0, 1]] {
+            let case = format!("{on_ball} on the ball, {down_bore} down the bore, picks {picks:?}");
+            let body = bored();
+            let edges: Vec<usize> = picks.iter().map(|&i| rim(&body)[i]).collect();
+            chamfer_sides_facing(
+                &body,
+                &edges,
+                on_ball,
+                ChamferSecond::Distance(down_bore),
+                [0.0, 0.0, 1.0],
+            )
+            .unwrap_or_else(|e| panic!("{case}: the chamfer does not build: {e:?}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            let (volume, area) = bored_ball_rim_chamfer(on_ball, down_bore);
+            let (v, a) = (body.volume(1e-12).unwrap(), body.area(1e-12).unwrap());
+            assert!(rel(v, volume) <= 1e-9, "{case}: volume {v}, not {volume}");
+            assert!(rel(a, area) <= 1e-9, "{case}: area {a}, not {area}");
+        }
+    }
+}
+
+/// The holed cube of solidcraft-doc's `the_round_of_every_edge_of_a_cube_holed_along_each_axis_builds`
+/// (#4282 at a third of its size): a 10 mm cube with a hole of radius 5/3 through its centre
+/// along each axis, each hole's cylinder made with its seam 35.1 degrees round (as the app makes
+/// a cylinder), and a round of 2/3 of every edge. The round's chains run across the holes'
+/// seams, which `chain_off_short_seam_pieces` turns off them one face after another; a face's
+/// gap is read from the chain as the turns before left it, and a turn that took none of the
+/// chain's edges out must leave that read as it was. The round builds one valid body and takes
+/// off 19.73339 (the doc test's derivation) to within its 0.02.
+#[test]
+fn a_cube_holed_along_each_axis_takes_a_round_of_every_edge() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let mut body = make_box([-5.0, -5.0, -5.0], [10.0, 10.0, 10.0]).unwrap();
+    for turn in [None, Some((1, 90.0)), Some((0, 90.0))] {
+        let hole = make_cylinder([0.0, 0.0, -5.0], 5.0 / 3.0, 10.0).unwrap();
+        hole.transform(&turn_about(2, 35.1)).unwrap();
+        if let Some((axis, degrees)) = turn {
+            hole.transform(&turn_about(axis, degrees)).unwrap();
+        }
+        body = boolean(body, hole, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    let before = volume(&body);
+    // every edge but the holes' seams (between a face and itself)
+    let (_, brep) = kernel_copy(&body);
+    let edges: Vec<usize> = brep
+        .edge_list()
+        .iter()
+        .enumerate()
+        .filter(|(_, &e)| edge::faces(&brep, e, None).unwrap().len() == 2)
+        .map(|(i, _)| i)
+        .collect();
+    let radii = vec![2.0 / 3.0; edges.len()];
+    blend(&body, Blend::Round, &edges, &radii, &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("the round of every edge: {e:?}"));
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let removed = before - volume(&body);
+    assert!((removed - 19.73339).abs() < 0.02, "{removed}");
+}
+
 /// #32168 on balls of other sizes, as pockets and standing on the plate (the same section the
 /// other way up), their centre on the plate's face: a chamfer of the rim is refused at every
 /// size past the ball's radius `r`, where its line touches the ball at its foot there. Past it
