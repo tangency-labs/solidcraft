@@ -1207,12 +1207,14 @@ mod tests {
     fn periodic_containment_preserves_trim_endpoints_and_boundary_distances() {
         let full = Extent1d::from_min_max(0.0, 360.0);
         assert_eq!(
-            full.contains_periodic_value(-5e-13, 360.0, -1.0).periodic_value,
+            full.contains_periodic_value(-5e-13, 360.0, -1.0)
+                .periodic_value,
             -5e-13
         );
         for endpoint in [0.0, 360.0] {
             assert_eq!(
-                full.contains_periodic_value(endpoint, 360.0, -1.0).periodic_value,
+                full.contains_periodic_value(endpoint, 360.0, -1.0)
+                    .periodic_value,
                 endpoint
             );
         }
@@ -1221,7 +1223,9 @@ mod tests {
         let shifted = Extent1d::from_min_max(90.0, 450.0);
         let start = 90.0 - 1e-9;
         assert_eq!(
-            shifted.contains_periodic_value(start, 360.0, -1.0).periodic_value,
+            shifted
+                .contains_periodic_value(start, 360.0, -1.0)
+                .periodic_value,
             start
         );
         let long = Extent1d::from_min_max(0.0, 400.0);

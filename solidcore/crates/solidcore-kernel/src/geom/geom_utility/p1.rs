@@ -2654,8 +2654,8 @@ mod tests {
         let sweep = Extent1d::from_min_max(90.0, 450.0);
         // (epsilon, 1, 0) is just clockwise from 90 degrees, so its
         // representative in [90, 450] is just below 450 degrees.
-        let r = transform_point_to_start_plane(v(1e-8, 1., 0.), &a2p, &sweep, 1e-12, false)
-            .unwrap();
+        let r =
+            transform_point_to_start_plane(v(1e-8, 1., 0.), &a2p, &sweep, 1e-12, false).unwrap();
         assert!(r.inside);
         assert_eq!(r.angles_deg.len(), 1);
         assert!(r.angles_deg[0] > 449.9999 && r.angles_deg[0] < 450.0);
