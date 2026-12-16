@@ -1380,6 +1380,17 @@ fn tracks_profile_selection(kind: &Kind) -> bool {
     matches!(kind, Kind::Extrude { .. } | Kind::Revolve { .. } | Kind::Emboss { .. } | Kind::Primitive { cmd: "solid.coil", .. })
 }
 
+/// Whether a pick of profiles in `d`'s form is the user's own choice, which an edit saves as
+/// picked: in the forms that keep a whole-sketch selection ([`tracks_profile_selection`]), and in
+/// the editor of any feature that holds the default pick (`drawn_material`, #33362), so picking
+/// the same regions again stops it following the sketch.
+fn tracks_profile_picks(d: &Dialog, s: &Session) -> bool {
+    tracks_profile_selection(&d.kind)
+        || d.editing
+            .and_then(|(id, _)| s.doc.feature(id))
+            .is_some_and(|f| f.kind.profile_sels().iter().any(|(_, sel)| **sel == ProfileSel::DrawnMaterial))
+}
+
 impl Dialog {
     /// The command this dialog runs, whose icon and label its header shows.
     /// An Edit Feature form with a method chosen in its Type row (#30164): its rows take the
@@ -3258,7 +3269,7 @@ impl Dialog {
         // The field the user clicked into has its pick, as after a pick in the view.
         self.awaiting_pick = false;
         self.pick_refused = None;
-        self.profile_selection_changed = tracks_profile_selection(&self.kind);
+        self.profile_selection_changed = tracks_profile_picks(self, s);
         self.focus = true;
         self.error = None;
         self.sync_thread(s);
@@ -3394,7 +3405,7 @@ impl Dialog {
             *sketch = None;
             self.extra.remove("path");
         }
-        if self.active == 0 && tracks_profile_selection(&self.kind) {
+        if self.active == 0 && tracks_profile_picks(self, s) {
             self.profile_selection_changed = true;
         }
         let measure = matches!(self.kind, Kind::Measure { .. });
@@ -3530,7 +3541,7 @@ impl Dialog {
             *sketch = None;
             self.extra.remove("path");
         }
-        if self.active == 0 && tracks_profile_selection(&self.kind) {
+        if self.active == 0 && tracks_profile_picks(self, s) {
             self.profile_selection_changed = true;
         }
         let measure = matches!(self.kind, Kind::Measure { .. });
@@ -3811,7 +3822,7 @@ impl Dialog {
         if empty && self.listed == Some(i) {
             self.listed = None;
         }
-        if i == 0 && tracks_profile_selection(&self.kind) {
+        if i == 0 && tracks_profile_picks(self, s) {
             self.profile_selection_changed = true;
         }
         self.list_hover = None;

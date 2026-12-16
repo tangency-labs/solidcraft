@@ -129,7 +129,8 @@ pub struct ExtrudeParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
-    /// Which of the sketch's profiles to extrude. Default: all of them.
+    /// Which of the sketch's profiles to extrude. Default: every drawn profile, a loop inside
+    /// another its hole, worked out again from the sketch on every rebuild.
     /// Must be omitted when `face` is given. With `thin`, the wall follows their outline (not
     /// with `curves`).
     #[serde(default, deserialize_with = "present")]
@@ -361,8 +362,9 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
-    /// Which of the sketch's profiles to revolve. Default: all of them. Ignored when `face` is
-    /// given.
+    /// Which of the sketch's profiles to revolve. Default: every drawn profile, a loop inside
+    /// another its hole, worked out again from the sketch on every rebuild. Ignored when `face`
+    /// is given.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
@@ -768,7 +770,8 @@ pub struct SweepParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
-    /// Which of the sketch's profiles to sweep. Default: all of them.
+    /// Which of the sketch's profiles to sweep. Default: every drawn profile, a loop inside
+    /// another its hole, worked out again from the sketch on every rebuild.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
