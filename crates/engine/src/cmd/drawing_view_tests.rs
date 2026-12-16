@@ -869,6 +869,61 @@ fn a_base_view_fits_its_sheet_and_saves_the_scale() {
     assert_box(&placeholder, [200.0, 138.5], [220.0, 158.5]);
 }
 
+/// On a sheet with a scale, a base view given none follows it, saved without one of its own, and
+/// changes with it; a scale of its own holds until it is taken away again, which a sheet with no
+/// scale refuses.
+#[test]
+fn a_base_view_follows_its_sheets_scale() {
+    let mut s = block_drawing();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let (made, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1"}));
+    assert_eq!((made["scale"]["text"].as_str(), made["scale"]["fitted"].as_bool()), (Some("1:2"), Some(false)));
+    assert_box(&made, [185.0, 143.5], [235.0, 153.5]);
+    assert_eq!(saved(&s, front).settings, ViewOverrides::default());
+    assert_eq!(inspect_view(&mut s, front)["settings"]["scale"], json!({"value": "1:2", "from": "sheet", "set": null}));
+    let scale = |s: &mut Session| inspect_view(s, front)["settings"]["scale"]["value"].as_str().unwrap().to_string();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    assert_eq!(scale(&mut s), "1:1");
+    edit_view(&mut s, front, json!({"scale": "1:5"}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "2:1"}));
+    assert_eq!(scale(&mut s), "1:5", "its own holds");
+    edit_view(&mut s, front, json!({"scale": null}));
+    assert_eq!(scale(&mut s), "2:1", "it follows again");
+    // Saved and opened again, it still follows.
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    let dir = std::env::temp_dir().join(format!("solidcraft-sheet-scale-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("part.{}", solidcraft_io::DESIGN_EXT));
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    run(&mut opened, "drawing.open", drawing);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(inspect_view(&mut opened, front)["settings"]["scale"], json!({"value": "2:1", "from": "sheet", "set": null}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": null}));
+    assert_eq!(inspect_view(&mut s, front)["settings"]["scale"], json!({"value": "2:1", "from": "this", "set": "2:1"}));
+    let why = edit_refused(&mut s, front, json!({"scale": null}));
+    assert!(why.contains("its sheet has no scale: it keeps a scale"), "{why}");
+}
+
+/// A view at its sheet's scale keeps its size on another sheet, moved or copied there, and follows
+/// on in a copy on its own sheet.
+#[test]
+fn a_view_at_its_sheets_scale_keeps_its_size_on_another_sheet() {
+    let mut s = block_drawing();
+    let second = second_sheet(&mut s);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "scale": "1:10"}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1"}));
+    let own = |s: &Session, id: u64| saved(s, id).settings.scale.map(|scale| scale.to_string());
+    let beside = listed(&to_sheet(&mut s, COPY, json!({"view": ids::encode(front), "sheet": "Sheet 1"})))[0];
+    assert_eq!(own(&s, beside), None);
+    let copied = listed(&to_sheet(&mut s, COPY, json!({"view": ids::encode(front), "sheet": ids::encode(second)})))[0];
+    assert_eq!((own(&s, copied).as_deref(), own(&s, front)), (Some("1:2"), None));
+    to_sheet(&mut s, MOVE, json!({"view": ids::encode(front), "sheet": ids::encode(second)}));
+    assert_eq!((own(&s, front).as_deref(), saved(&s, front).sheet), (Some("1:2"), second));
+}
+
 /// A projected view is lined up with its parent, its boundary 20 mm past the parent's on its side,
 /// and follows its parent's scale and settings: right of the 50 x 10 front view at 1:2 (185..235 x
 /// 143.5..153.5) the 25 x 10 right view goes to 255..280, left of it to 140..165, the 50 x 25 views
@@ -1602,8 +1657,7 @@ fn a_cylinder_in_iso_has_bounded_rims_and_exact_sides() {
 /// tangent point in one view or another: each side ends where a visible piece of its bottom rim ends
 /// (to 1e-6), and both its ends lie on a rim (within `chord_mm`). With hidden lines, the bottom rim's
 /// hidden half starts at a side's end too. Every view is checked before the test fails, so its
-/// message lists each side that misses. Listed in tests/KNOWN_FAILING_TESTS until `hlr` splits a rim
-/// where a side line touches it (#2455).
+/// message lists each side that misses. `hlr` cuts a rim where a side line touches it (#2455).
 #[test]
 fn a_cylinders_sides_meet_its_rims_from_every_corner() {
     let mut s = Session::default();
@@ -1745,6 +1799,60 @@ fn a_mirrored_body_is_drawn_exact() {
         (centres[0] + centres[1] - 2.0 * point(&v["boundary_mm"]["min"]).x.midpoint(point(&v["boundary_mm"]["max"]).x)).abs() < 1e-9,
         "{centres:?}: {v}"
     );
+}
+
+/// A quarter bend (a circle of diameter 24 whose centre is 40 from the Z axis, revolved a quarter
+/// turn about it) and its mirror image in the plane x = -30 are both drawn by exact hidden lines:
+/// the copy's tube is a torus as the bend's is, not a face only the mesh can draw (#26246). Asked
+/// to certify, the view draws nothing from the mesh.
+#[test]
+fn a_mirrored_bend_is_drawn_exact() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Tube"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 12}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Tube", "axis": "Z", "angle": "90 deg", "operation": "new", "body_name": "Bend"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Bend"], "plane": {"origin": [-30, 0, 0], "normal": [1, 0, 0]}, "combine": false}));
+    let v = snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden"}));
+    assert_eq!(v["source"]["bodies"], 2, "{v}");
+    assert_eq!((&v["status"]["lines"], &v["status"]["provenance"]), (&json!("exact"), &json!("hidden_lines")), "{v}");
+    snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden", "max_error_mm": 1e-7}));
+}
+
+/// `mirrored-bend-0.64.0.sc` was saved by the released SolidCraft 0.64.0 (`solidcraft-cli run`,
+/// headless) from the design of the test above: the bend's mirror was then a surface of
+/// revolution, not a torus, and the file keeps that result (0.64.0 itself draws it approximate).
+/// Opened now, it is evaluated again and the view is drawn exact (#26246). This does not need the
+/// Mirror's torus salt: the model cache of a build with another evaluation source (any change
+/// under `solidcore/` or the evaluation crates) is `CacheStanding::Stale`, never adopted as the
+/// model, so the whole design is evaluated; `native_cache.rs` `standing`.
+#[test]
+fn a_mirrored_bend_saved_by_0_64_0_is_drawn_exact_once_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirrored-bend-0.64.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.model.state().bodies.len(), 2);
+    let v = snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden"}));
+    assert_eq!(v["source"]["bodies"], 2, "{v}");
+    assert_eq!((&v["status"]["lines"], &v["status"]["provenance"]), (&json!("exact"), &json!("hidden_lines")), "{v}");
+    snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden", "max_error_mm": 1e-7}));
+}
+
+/// `bent-arms-hidden-lines-26246.sc` is the design #26246 was reported on (a swept pipe along a
+/// line and an arc, mirrored and joined, then shelled; saved by 0.54.1): its front and top views
+/// with hidden lines are drawn by hidden lines alone, none from the mesh projection that printed
+/// the hidden edges along the bends solid. The lines are still `approximate` (the shell's
+/// extents come from the display mesh, and some pieces are sampled), so only the provenance is
+/// asserted.
+#[test]
+fn the_reported_bent_arms_draw_no_hidden_edge_from_the_mesh() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bent-arms-hidden-lines-26246.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    for view in ["front", "top"] {
+        let v = snap(&mut s, json!({"view": view, "scale": "1:1", "visual_style": "visible_hidden"}));
+        assert_eq!(v["status"]["provenance"], "hidden_lines", "{view}: {}", v["status"]);
+    }
 }
 
 /// A cylinder split round its middle keeps its exact lines and draws only the split from the mesh,
@@ -7716,4 +7824,20 @@ fn the_assembly_sheets_views_keep_what_they_show_through_the_model() {
     let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "assembly.solidcraft");
     assert_eq!(opened.drawing("test").unwrap().to_json().unwrap(), authored, "opened again");
     expect(&mut opened, "opened again", as_made);
+}
+
+/// #32894: `place.aligned` is a place on the sheet; a view it puts on the wrong side says so.
+#[test]
+fn a_projected_view_placed_on_the_wrong_side_of_its_parent_warns() {
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1"}));
+    let parent = ids::encode(front);
+    for (side, along, warns) in
+        [("right", 30.0, true), ("right", 380.0, false), ("left", 380.0, true), ("above", 260.0, false), ("below", 260.0, true)]
+    {
+        let (made, _) = create(&mut s, "drawing.view.projected", json!({"parent": parent, "side": side, "place": {"aligned": along}}));
+        assert_eq!(made.get("warnings").is_some(), warns, "{side} {along}: {made}");
+    }
+    let (made, _) = create(&mut s, "drawing.view.projected", json!({"parent": parent, "side": "above"}));
+    assert!(made.get("warnings").is_none() && made["boundary_mm"]["min"][1].as_f64().unwrap() > 148.5, "{made}");
 }

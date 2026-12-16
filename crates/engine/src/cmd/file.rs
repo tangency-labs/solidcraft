@@ -102,7 +102,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "linked_bodies?: all|folder (a design saved without the bodies of its linked designs and STEP files, file.save's `linked_bodies: false`: which linked files are read for them as it opens; default all; folder: only files in the design's own folder or below it, and the other links have no bodies until component.update_links reads them; warnings name each link not read); ",
             "verify?: bool (default false: a design's signature is checked and reported, `signature`) → open_elsewhere: {host, user, app, opened} when another SolidCraft has the design open (its lock file is fresh); ",
             "newer_file: {format, reads_up_to, unknown_changes, not_understood, notice} and warnings when a newer SolidCraft saved it: it opens all the same, and what this version can't read is named there and kept by saving; ",
-            "print_faces_left_out: the bodies the opened design shows, by their shown names, whose print faces (body.print_face) the file held and the design opened without, because they are not kept (the app's Keep print faces preference, off by default); empty otherwise",
+            "print_faces_left_out: the bodies the opened design shows, by their shown names, whose print faces (body.print_face) the file held and the design opened without, because they are not kept (the app's Keep print faces preference, off by default); empty otherwise. ",
+            "When the desktop window reuses a tab it returns already_open: true, reloaded: false and dirty (whether the tab has unsaved changes). The counts describe the open design, which may differ from the file on disk.",
         )),
     CommandSpec::new("file.revert_saved", "Revert to Saved", crate::checked!("file.revert_saved", revert_saved))
         .any_part()
@@ -2679,6 +2680,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // Nor with a model saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
     linked.extend(solidcraft_doc::occurrence_mirror::moving_after_open(&opened.doc, Some(&opened.model.state())));
     let reply = opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref().filter(|m| compare && !m.is_unchecked()))?;
+    super::component_link::settle_old_links(s);
     if let Some(keep) = keep {
         keep.write(s);
     }
@@ -2806,6 +2808,15 @@ fn open_drawing_file(s: &mut Session, p: &Value, path: &str) -> Result<Value> {
     let design = super::drawing_file::drawn_design(&drawing, path)
         .filter(|design| solidcraft_io::is_design_path(design))
         .ok_or_else(|| bad(cmd, format!("{path}: the drawing names no design file to draw")))?;
+    // The design path is stored in the file, so it is judged like a linked design's before it is
+    // opened: as stored and as resolved against the drawing file, from its text, before any disk
+    // or network call. A network location not allowed or a device is refused.
+    let stored = drawing.sources.iter().find_map(|source| source.path.as_deref()).unwrap_or_default();
+    for named in [stored, design.as_str()] {
+        if solidcraft_io::vfs::design_path_refusal(named, Some(path)).is_some() {
+            solidcraft_io::vfs::check_design_path(named, Some(path)).map_err(|e| bad(cmd, format!("{path}: the design it draws: {e}")))?;
+        }
+    }
     let mut again = p.clone();
     if let Some(params) = again.as_object_mut() {
         params.insert("path".into(), json!(design));
@@ -4175,6 +4186,11 @@ impl Session {
         design
     }
 
+    /// Why plain JSON cannot carry the design this save would write.
+    pub fn json_save_refusal(&self, path: &str) -> Option<String> {
+        solidcraft_io::json_refusal(&self.design_saved(Some(path)))
+    }
+
     /// [`Self::design_at`] as `file.save` and `file.save_as` write it: without the bodies of
     /// linked designs when the design is saved without them ([`Session::linked_bodies`]). Only
     /// the file's copy: the session, its history and its recovery copies keep the bodies.
@@ -4251,6 +4267,10 @@ impl Session {
     /// it so the tab title matches the file list (#11375). A name the user chose is kept, as on
     /// Save As.
     pub fn follow_file_rename(&mut self, old_path: &str, new_path: &str) {
+        // A drawing kept in the renamed file is saved to its new name.
+        for file in self.drawing_files.values_mut().filter(|file| *file == old_path) {
+            new_path.clone_into(file);
+        }
         if self.path.as_deref() != Some(old_path) || old_path == new_path {
             return;
         }
@@ -6681,6 +6701,35 @@ pub(crate) fn assert_a_shown_view_saves_the_assembled_cache(s: &mut Session, nam
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    #[test]
+    fn plain_json_decal_reports_error_without_losing_image() {
+        use image::ImageEncoder;
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = temporary.path();
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png).write_image(&[200u8; 32], 4, 2, image::ExtendedColorType::Rgba8).unwrap();
+        let image = dir.join("decal.png");
+        std::fs::write(&image, &png).unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":40,"width":30,"height":10,"corner":[0,0,0]})).unwrap();
+        s.execute("canvas.decal", &json!({"path":image,"face":[20,15,10],"width":8})).unwrap();
+        for command in ["file.save_as", "file.export"] {
+            let path = dir.join(format!("{command}.json"));
+            let _ = std::fs::remove_file(&path);
+            let before = s.doc.clone();
+            let error = s.execute(command, &json!({"path":path,"format":"json"})).unwrap_err().to_string();
+            assert!(error.contains("images") && error.contains(solidcraft_io::JSON_CANT_CARRY) && error.contains(".sc"), "{error}");
+            assert!(!path.exists(), "a refused save must not write incomplete JSON");
+            assert_eq!(s.doc, before, "a refused save must keep the design");
+        }
+        let path = dir.join("decal.sc");
+        s.execute("file.save_as", &json!({"path":path,"format":"container"})).unwrap();
+        assert!(path.is_file());
+        let reopened = solidcraft_io::read_design(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(reopened.canvases[0].bytes(), png.as_slice());
+        assert!(reopened.canvases[0].on_face());
+    }
 
     /// #9449: a 3MF export carries a picture of the part as its package thumbnail.
     #[test]

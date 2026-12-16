@@ -88,6 +88,26 @@ fn mcp_rejects_unknown_flags_and_missing_values() {
     assert!(structured.status.success(), "{}", String::from_utf8_lossy(&structured.stderr));
 }
 
+/// `exec` and a script step take their parameters as an object: text or a list is refused, not
+/// run as no parameters.
+#[test]
+fn parameters_that_are_not_an_object_are_refused_by_exec_and_run() {
+    let dir = Scratch::new("params-not-object");
+    let saved = dir.0.join("sketch.sc");
+    let output = cli().args(["exec", "sketch.create", r#""{\"plane\": \"XZ\"}""#, "--save"]).arg(&saved).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("params must be a JSON object"), "{stderr}");
+    assert!(!saved.exists());
+    let script = dir.0.join("listed.json");
+    std::fs::write(&script, json!([{"command": "sketch.create", "params": [{"plane": "XZ"}]}]).to_string()).unwrap();
+    let output = cli().arg("run").arg(&script).arg("--save").arg(&saved).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("step 1 (sketch.create): `params` must be an object"), "{stderr}");
+    assert!(!saved.exists());
+}
+
 /// An option that names one file or one value is refused when given twice: all but the first
 /// were left out without a word.
 #[test]

@@ -2604,6 +2604,175 @@ fn reorder_refusal_after_a_feature_that_removes_its_body_does_not_blame_the_orde
     assert!(e.contains("breaks Round") && e.contains("changes what it works on") && !e.contains("earlier first"), "{e}");
 }
 
+/// #9622: a pattern or mirror moved above the feature it copies, or that feature moved below it,
+/// is refused, naming both, though the evaluation alone found nothing broken (a pattern replays
+/// its seed wherever the seed stands, so it still copied a boss that came after it). The check
+/// reads the references every feature holds, so it is the same for each kind that names another.
+#[test]
+fn reorder_refuses_to_put_a_copy_ahead_of_the_feature_it_copies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "center": [0, 0, 5], "name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 5, "base": [-10, 0, 10], "operation": "join", "name": "Boss"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Boss"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10, "name": "Pat"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Boss"], "plane": "YZ", "name": "Mir"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "operation": "new_body", "name": "Block"}));
+    let names = |s: &Session| s.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    let volume = |s: &Session| s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum::<f64>();
+    // The box, three bosses (π·3²·5 each: the seed, its pattern copy and its mirror) and the block.
+    let built = 8000.0 + 3.0 * std::f64::consts::PI * 45.0 + 125.0;
+    assert!((volume(&s) - built).abs() < 0.05, "{}", volume(&s));
+    let before = (s.doc.to_json(), s.undo.len());
+    // Each move puts a copy ahead of Boss: refused, naming the copy and Boss, and nothing changes.
+    for (cmd, params, ahead) in [
+        ("timeline.reorder", json!({"feature": "Pat", "position": 1}), &["Pat"][..]),
+        ("timeline.reorder", json!({"feature": "Mir", "position": 1}), &["Mir"][..]),
+        ("timeline.reorder", json!({"feature": "Boss", "position": 2}), &["Pat"][..]),
+        ("timeline.reorder", json!({"feature": "Boss", "position": 4}), &["Pat", "Mir"][..]),
+        ("timeline.reorder_many", json!({"features": ["Pat", "Mir"], "position": 1}), &["Pat", "Mir"][..]),
+        ("timeline.reorder_many", json!({"features": ["Boss"], "position": 5}), &["Pat", "Mir"][..]),
+    ] {
+        let e = s.execute(cmd, &params).unwrap_err().to_string();
+        for copy in ahead {
+            assert!(e.contains(&format!("{copy} uses Boss")), "{cmd} {params}: {e}");
+        }
+        assert_eq!((s.doc.to_json(), s.undo.len()), before, "{cmd} {params}: a refused move changes nothing");
+    }
+    assert_eq!(names(&s), ["Box", "Boss", "Pat", "Mir", "Block"]);
+    // With `allow_errors` the move is made, and the reply says which feature now comes too early.
+    let moved = run(&mut s, "timeline.reorder", json!({"feature": "Pat", "position": 1, "allow_errors": true}));
+    assert_eq!(moved["broken"][0]["feature"], "Pat", "{moved}");
+    assert!(moved["broken"][0]["error"].as_str().is_some_and(|e| e.contains("Boss")), "{moved}");
+    assert_eq!(names(&s), ["Box", "Pat", "Boss", "Mir", "Block"]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(names(&s), ["Box", "Boss", "Pat", "Mir", "Block"]);
+    // Moves that keep each copy after Boss are made as before.
+    run(&mut s, "timeline.reorder", json!({"feature": "Block", "position": 0}));
+    run(&mut s, "timeline.reorder", json!({"feature": "Pat", "position": 4}));
+    run(&mut s, "timeline.reorder_many", json!({"features": ["Mir"], "position": 5}));
+    assert_eq!(names(&s), ["Block", "Box", "Boss", "Pat", "Mir"]);
+    assert!((volume(&s) - built).abs() < 0.05, "{}", volume(&s));
+}
+
+/// #9622: a move the build check already refuses keeps its message, word for word, when it also
+/// puts a feature ahead of one it uses. Peg (a new body) moved to the end breaks Clip, which moves
+/// the body Peg, and puts Pat, its pattern, ahead of it. The refusal names Clip only, as before the
+/// check; with `allow_errors` the reply lists both.
+#[test]
+fn reorder_refused_by_the_build_check_keeps_its_message_when_it_also_puts_a_copy_ahead() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "center": [0, 0, 5], "name": "Box"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 3, "height": 5, "base": [-10, 0, 10], "operation": "new_body", "body_name": "Peg", "name": "Peg"}),
+    );
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Peg"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10, "name": "Pat"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Peg"], "translate": [0, 0, 20], "name": "Clip"}));
+    let names = |s: &Session| s.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    let before = (s.doc.to_json(), s.undo.len());
+    let moves =
+        [("timeline.reorder", json!({"feature": "Peg", "position": 3})), ("timeline.reorder_many", json!({"features": ["Peg"], "position": 4}))];
+    let refusals: Vec<String> = moves.iter().map(|(cmd, params)| s.execute(cmd, params).unwrap_err().to_string()).collect();
+    assert_eq!(
+        refusals,
+        [
+            "invalid parameters for `timeline.reorder`: moving Peg there breaks Clip (unknown body `Peg`)",
+            "invalid parameters for `timeline.reorder_many`: moving the selected features there breaks Clip (unknown body `Peg`)",
+        ]
+    );
+    assert_eq!((s.doc.to_json(), s.undo.len()), before, "a refused move changes nothing");
+    for (cmd, params) in moves {
+        let mut anyway = params.clone();
+        anyway["allow_errors"] = json!(true);
+        let moved = run(&mut s, cmd, anyway);
+        assert_eq!(names(&s), ["Box", "Pat", "Clip", "Peg"], "{cmd}");
+        let broken: Vec<&str> = moved["broken"].as_array().unwrap().iter().filter_map(|b| b["feature"].as_str()).collect();
+        assert_eq!(broken, ["Clip", "Pat"], "{cmd}: {moved}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(names(&s), ["Box", "Peg", "Pat", "Clip"], "{cmd}");
+    }
+}
+
+/// #9622, on purpose: a construction a Move carries (`carry`) or leaves behind (`leave`) is one of
+/// that Move's inputs. Moved after the Move, it was built after it, so the Move no longer carried it
+/// (the pole stayed at x = 0 instead of following the plate to x = 10) and nothing said so. Such a
+/// move is refused now, naming both, and nothing changes; taking the construction out of the Move's
+/// list first still gives that order.
+#[test]
+fn reorder_refuses_to_put_a_construction_a_move_carries_or_leaves_after_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Plate", "name": "Box"}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 0, 10]}, "name": "Pole"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [10, 0, 0], "carry": ["Pole"], "name": "Shift"}));
+    let before = (s.doc.to_json(), s.undo.len());
+    let e = s.execute("timeline.reorder", &json!({"feature": "Pole", "position": 2})).unwrap_err().to_string();
+    assert!(e.contains("Shift uses Pole, so it must come after it"), "{e}");
+    assert_eq!((s.doc.to_json(), s.undo.len()), before, "a refused move changes nothing");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Plate", "name": "Box"}));
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [5, 5, 10]}, "offset": 2, "name": "Above"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [0, 0, 5], "leave": ["Above"], "name": "Lift"}));
+    let before = (s.doc.to_json(), s.undo.len());
+    let e = s.execute("timeline.reorder", &json!({"feature": "Above", "position": 2})).unwrap_err().to_string();
+    assert!(e.contains("Lift uses Above, so it must come after it"), "{e}");
+    assert_eq!((s.doc.to_json(), s.undo.len()), before, "a refused move changes nothing");
+}
+
+/// #9622, on purpose: a pattern is not moved above its seed while the seed is suppressed either.
+/// The suppressed seed builds nothing, so the move would break nothing that shows, but turning the
+/// seed back on would leave the pattern copying a feature that comes after it, and turning it on
+/// runs no reorder check.
+#[test]
+fn reorder_refuses_to_put_a_pattern_above_its_suppressed_seed() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "center": [0, 0, 5], "name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 5, "base": [-10, 0, 10], "operation": "join", "name": "Boss"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Boss"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10, "name": "Pat"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Boss", "suppressed": true}));
+    let before = (s.doc.to_json(), s.undo.len());
+    let e = s.execute("timeline.reorder", &json!({"feature": "Pat", "position": 1})).unwrap_err().to_string();
+    assert!(e.contains("Pat uses Boss, so it must come after it"), "{e}");
+    assert_eq!((s.doc.to_json(), s.undo.len()), before, "a refused move changes nothing");
+    run(&mut s, "timeline.suppress", json!({"feature": "Boss", "suppressed": false}));
+    let names = s.doc.features.iter().map(|f| f.name.as_str()).collect::<Vec<_>>();
+    assert_eq!(names, ["Box", "Boss", "Pat"]);
+}
+
+/// #9622 with #9748: a feature named in another feature (a frame corner member) is found as
+/// commands find names, an exact name before the id the text reads as. A frame called by the id
+/// of the box before it (say "1") keeps its own name on a corner member, as a saved design may.
+/// That name is the frame itself, not the box, so moving the frame and its sketch above the box
+/// puts nothing ahead of what it uses.
+#[test]
+fn reorder_reads_a_named_member_that_looks_like_an_id_as_the_name() {
+    let mut s = Session::default();
+    let block = run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [500, 0, 0], "name": "Block"}))["feature"]
+        .as_u64()
+        .unwrap();
+    let name = block.to_string();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [300, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 200]], "ids": ["l2"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    let frame = run(&mut s, "frame.member", json!({"sketch": "L", "profile": tube, "corner": "butt", "name": name}))["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.feature(frame).unwrap().name, name);
+    run(&mut s, "timeline.edit", json!({"feature": frame, "set": {"corners": [{"members": ["l2", "l1"], "kind": "butt"}]}}));
+    // A saved design may keep the frame's own name on its member; `timeline.edit` drops it.
+    let saved = s.doc.to_json();
+    let edited = saved.replacen(r#""line": "l2""#, &format!(r#""feature": "{name}", "line": "l2""#), 1);
+    assert_ne!(edited, saved);
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&edited).unwrap());
+    assert_eq!(s.doc.feature(frame).unwrap().kind.referenced_feature_names(), [name.as_str()], "the frame's corner names it");
+    assert_eq!(s.model.result(frame).and_then(|r| r.error.clone()), None, "a member named by its own frame builds");
+    let sketch = s.doc.features.iter().find(|f| f.name == "L").unwrap().id;
+    let moved = s.execute("timeline.reorder_many", &json!({"features": [sketch, frame], "position": 0}));
+    assert!(moved.is_ok(), "{moved:?}");
+    let order = s.doc.features.iter().map(|f| f.id).collect::<Vec<_>>();
+    assert_eq!(order, [sketch, frame, block]);
+}
+
 /// A model parameter named on a segment's height stays on that stretch when the feature is
 /// redefined with a stretch inserted before it (#5927, #5928): each segment input is keyed by its
 /// edge and segment, so the name cannot land on another stretch that shares the "Segment height"
@@ -5528,6 +5697,38 @@ fn redo_brings_an_undone_feature_back_with_its_id() {
     assert!(b > a, "ids {a}, {b}");
 }
 
+/// #5228: old shell picks numbered the cylindrical wall inside the inner-face name.
+/// Today that wall is whole; rolling must not lose the round saved on its foot.
+#[test]
+fn roll_forward_recovers_a_numbered_inner_wall_fillet() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-25, -25], "p1": [25, 25]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2.5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 8, "direction": "negative", "operation": "cut"}));
+    run(&mut s, "solid.shell", json!({"faces": [[15, 15, 10]], "thickness": 0.5}));
+    let edges = run(&mut s, "model.edges", json!({"body": "Body1"}));
+    assert!(edges["edges"].as_array().unwrap().iter().any(|e| e["name"] == "F5:inner(F4:bottom)|F5:inner(F4:side:c1)"), "{edges}");
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 3, 1.5]], "radius": 0.2, "name": "Round"}));
+    let before = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    // Emulate the old naming shape, without keeping any reporter document bytes.
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    saved["features"].as_array_mut().unwrap().last_mut().unwrap()["edge_names"] = json!(["F5:inner:F4:bottom|F5:inner:F4:side:c1#2"]);
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    for position in [5, 0, 5] {
+        run(&mut s, "timeline.roll_to", json!({"position": position}));
+        run(&mut s, "timeline.roll_to_end", json!({}));
+        let round = s.doc.find_feature("Round").unwrap();
+        assert_eq!(s.model.result(round.id).unwrap().error, None);
+        let after = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((after - before).abs() < 1e-6, "{after} != {before}");
+    }
+}
+
 /// Going back to a checkpoint puts back the design as it was, but not its id counter: a feature
 /// or component made after it takes an id nothing in the session had before (#28014).
 #[test]
@@ -5995,4 +6196,43 @@ fn a_new_body_takes_nothing_recorded_for_a_deleted_body() {
         }
         assert_eq!(records(&s), before, "{command}: undo gives the deleted body its records back");
     }
+}
+
+/// A comment and a favourite belong to the parameter, not to its name: they go when the feature
+/// or sketch that had it is deleted, so the next `d1` starts plain. Undo brings them back.
+#[test]
+fn a_new_parameter_takes_no_comment_or_favorite_from_a_deleted_one() {
+    let first = |s: &mut Session| run(s, "parameters.list", json!({}))["parameters"][0].clone();
+    let marks = |p: &Value| (p["name"].as_str().unwrap().to_string(), p["comment"].as_str().unwrap().to_string(), p["favorite"] == true);
+    for command in ["timeline.delete", "component.delete"] {
+        let mut s = Session::default();
+        let component = run(&mut s, "component.create", json!({"name": "K"}))["component"].clone();
+        run(&mut s, "solid.box", json!({"name": "Old", "length": 5, "width": 5, "height": 5}));
+        run(&mut s, "parameters.comment", json!({"name": "d1", "comment": "lid wall"}));
+        run(&mut s, "parameters.favorite", json!({"name": "d1", "favorite": true}));
+        match command {
+            "timeline.delete" => run(&mut s, command, json!({"features": ["Old"]})),
+            _ => run(&mut s, command, json!({"component": component})),
+        };
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "solid.box", json!({"name": "New", "length": 3, "width": 3, "height": 3}));
+        assert_eq!(marks(&first(&mut s)), ("d1".into(), String::new(), false), "{command}");
+        while s.doc.features.iter().all(|f| f.name != "Old") {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert_eq!(marks(&first(&mut s)), ("d1".into(), "lid wall".into(), true), "{command}: undo");
+    }
+    // The same for a sketch dimension, whose parameter is dropped with its sketch.
+    let mut s = Session::default();
+    let dimensioned = |s: &mut Session, name: &str| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+        let line = run(s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}))["curves"][0].clone();
+        run(s, "sketch.dimension", json!({"entities": [line], "value": "10 mm"}));
+        run(s, "sketch.finish", json!({}));
+    };
+    dimensioned(&mut s, "Old");
+    run(&mut s, "parameters.favorite", json!({"name": "d1", "favorite": true}));
+    run(&mut s, "timeline.delete", json!({"features": ["Old"]}));
+    dimensioned(&mut s, "New");
+    assert_eq!(marks(&first(&mut s)), ("d1".into(), String::new(), false), "sketch dimension");
 }

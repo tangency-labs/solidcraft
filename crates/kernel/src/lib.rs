@@ -238,6 +238,15 @@ pub type FilletOverflowScope = solidcraft_kernel_solidcore::OverflowScopeHandle;
 #[derive(Debug)]
 pub struct FilletOverflowScope;
 
+#[cfg(not(feature = "solidcore"))]
+impl FilletOverflowScope {
+    /// Whether a fillet made meanwhile kept edges: always, as far as this build tells.
+    #[must_use]
+    pub fn kept_edges(&self) -> bool {
+        true
+    }
+}
+
 /// Every fillet this thread makes takes `overflow` until the returned scope is dropped: what a
 /// lone constant round bigger than a face beside its edge does at that face's far edge (#30466).
 /// With none held a fillet rolls past it ([`FilletOverflow::RollPast`]), as before the choice.
@@ -256,6 +265,9 @@ pub fn fillet_overflow_scope(overflow: FilletOverflow) -> FilletOverflowScope {
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
 /// What splits faces or bodies (a plane, a face, a body, curves swept), over this build's body.
 pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;
+/// Where lines meet: two lines' closest points, a line's plane crossing, by the kernel that runs
+/// the call.
+pub mod lines;
 /// Meshes fitted as solids and repaired, by the kernel that runs the call.
 pub mod mesh_fit;
 /// The midsurface feature's geometry, answered by the kernel that runs the call.
@@ -324,8 +336,8 @@ pub use measure::{
 };
 pub use picks::{
     CylinderFace, EdgeCircle, FieldKind, PieceSides, comb_edge_near, cone_face, cylinder_between_rims, cylinder_end_at, cylinder_face,
-    cylinder_face_at, edge_circle, edge_closest_point, edge_distance, edge_middle, edge_middle_offset, face_edge_indices, material_in_ring,
-    split_piece_sides,
+    cylinder_face_at, edge_circle, edge_closest_point, edge_distance, edge_middle, edge_middle_offset, exact_cylinder_face, face_edge_indices,
+    material_in_ring, split_piece_sides,
 };
 pub use projection::{PlanarPiece, PlanarSpline};
 pub use rigor::with_rigor;
