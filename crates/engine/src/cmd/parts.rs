@@ -50,7 +50,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("fastener")
         .contract(&INSERT_CONTRACT)
         .output(output_schema_for::<InsertedPart>)
-        .params("the Insert Part dialog's command (same as parts.insert): family, size? (default with at or picks: the size the first hole was made for), length?, at?|picks?|point?+direction? (from the shank's tip toward the head), flip?, name?, material?, \
+        .params("the Insert Part dialog's command (same as parts.insert): family, size? (default with at or picks: the size the first hole was made for), length?, at?|picks?|point?+direction? (from the shank's tip toward the head)|placements? (many free poses, no joints), parent?, flip?, name?, material?, \
                  auto_length? (length from the hole's stack), min_engagement_d?, washer_thickness_mm?, through_bolt?"),
     CommandSpec::new("parts.insert", "Insert Part", crate::checked!("parts.insert", insert_atomic)).begins_edit()
         .icon("fastener")
@@ -66,8 +66,12 @@ pub static COMMANDS: &[CommandSpec] = &[
          seats on the hole's axis with its head in the countersink) or on a flat face (seated at that point, head out of the face), or a list of \
          them (one component, placed and seated once per pick) | point?: [x,y,z] with direction?: [x,y,z] (no joint: the part's seating plane, under a head or \
          the bottom of a nut, washer or bearing, the top of a set screw, pin or countersunk head, goes to point, and direction is its +z, from the shank's tip toward the head; default [0,0,1], \
-         head up, shank down -z); flip?: bool (default false: turned over, head into the material with at, +z against direction \
-         with point); material?: physical material (default \"Steel\"); hardness_class?: \"200 HV\" | \"300 HV\" | \"380 HV\" (washer, washer_narrow: saved as a part property; a washer under 300 HV under a property class 10.9 or 12.9 screw adds a warning); property_class?: \"4.6\" … \"12.9\" (ISO 898-1, metric only) (screws and bolts: saved as a part property); grade?: the material it is made in, one of the family\'s own (parts.library: materials): \"8.8\" (the default when the dialog inserts), \"10.9\", \"12.9\", \"A2\", \"A4\" or \"Aluminium\" for a screw, bolt, nut or washer, \"Steel\", \"A1\" or \"A4\" for a pin, none for a bearing (saved as a part property, and added to the name the insert gives it); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
+         head up, shank down -z) | placements?: up to 1000 free poses, each {point: [x,y,z], direction?: [x,y,z] (as point's), x_axis?: [x,y,z] \
+         (the part's +x, setting its turn about direction; default: the shortest turn from +z)} or {matrix: a rigid row-major 3x4 or 4x4, as \
+         occurrence.move's to_matrix} (one component placed once per pose, no joints: many copies in one undo step and one evaluation); \
+         parent?: component id|name the new part goes inside (default: the active component; point and placements are in its frame); \
+         flip?: bool (default false: turned over, head into the material with at, +z against direction \
+         with point and placements, a matrix turned about its x axis); material?: physical material (default \"Steel\"); hardness_class?: \"200 HV\" | \"300 HV\" | \"380 HV\" (washer, washer_narrow: saved as a part property; a washer under 300 HV under a property class 10.9 or 12.9 screw adds a warning); property_class?: \"4.6\" … \"12.9\" (ISO 898-1, metric only) (screws and bolts: saved as a part property); grade?: the material it is made in, one of the family\'s own (parts.library: materials): \"8.8\" (the default when the dialog inserts), \"10.9\", \"12.9\", \"A2\", \"A4\" or \"Aluminium\" for a screw, bolt, nut or washer, \"Steel\", \"A1\" or \"A4\" for a pin, none for a bearing (saved as a part property, and added to the name the insert gives it); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
          modeled (cut into the body over the standard's thread length from the tip, the start chamfered; slower, and refused past 80 \
          turns); auto_length?: bool (default false; with at, and no length: measure the stack of coaxial holes under each picked rim and \
          take the shortest standard length that engages the tapped layer min_engagement_d? nominal diameters (default 1.5; capped at the \
@@ -75,7 +79,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          tapped hole's floor less two thread pitches (bottoming clearance), or, with no thread, with through_bolt?: bool, clears a nut and two pitches; washer_thickness_mm? (default 0) is the thickness of a washer not placed in the model, added under the head (ignored, with a warning, when the pick is on a placed washer); \
          when nothing fits the default length stays and warnings says why) → component, occurrence, thread? (how the thread was made, for a part with a metric thread), \
          joint?, directions (each placement's head direction in the world, the one \
-         chosen), and with at: occurrences, joints (one per pick, in pick order); hardness_class?, property_class?, grade?, length_mm?, warnings? (non-blocking)",
+         chosen), and with at: occurrences, joints (one per pick, in pick order), with placements: occurrences (one per pose, in order); hardness_class?, property_class?, grade?, length_mm?, warnings? (non-blocking)",
         ),
     CommandSpec::new("parts.seats", "Resolve Fastener Seats", crate::checked!("parts.seats", resolve_seats))
         .icon("fastener")
@@ -1734,6 +1738,8 @@ fn build(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name:
 /// joint's solve moves them at once, and what they read of the evaluated model, where the picked
 /// holes are, no new copy changes.
 const SEATING: &[&str] = &["occurrence.copy", "joint.create"];
+/// What `placements` runs for each further pose, left to one evaluation at the end.
+const PLACING: &[&str] = &["occurrence.copy"];
 
 /// Run `f` with `commands` leaving the evaluation of their change to the next command that reads
 /// the model.
@@ -2377,7 +2383,8 @@ fn insert_atomic(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `parts.insert`: build the part as its own component, then seat it with a rigid joint at each
-/// hole picked in `at`, or place it at `point`, or leave it at the origin.
+/// hole picked in `at`, or place it at `point`, or once at each free pose in `placements`, or leave
+/// it at the origin; inside `parent` when one is given.
 fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parts.insert (Insert Fastener)";
     let family = canonical_family(str_(p, "family").ok_or_else(|| bad(cmd, "`family` is required (parts.library)"))?);
@@ -2405,6 +2412,12 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     if has_at && has_picks {
         return Err(bad(cmd, "pass `picks` or `at`, not both"));
     }
+    // `placements` is read whole before anything is made: a bad pose fails the insert first.
+    let poses = placement_poses(p, flip, cmd)?;
+    let parent = match p.get("parent") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(super::component::component(s, p, "parent", cmd)?),
+    };
     let mut seats = Vec::new();
     if has_picks {
         let picks = structured_picks(p, cmd)?;
@@ -2462,7 +2475,11 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let active = s.active_component;
     // Hardware is fitted to other parts: it starts free even as the design's first part (#2804).
-    let c = run(s, "component.create", json!({"name": name, "grounded": false}))?;
+    let create = match parent {
+        Some(parent) => json!({"name": name, "grounded": false, "parent": parent}),
+        None => json!({"name": name, "grounded": false}),
+    };
+    let c = run(s, "component.create", create)?;
     let (comp, occ) = (c["component"].as_u64().unwrap_or(0), c["occurrence"].as_u64().unwrap_or(0));
     build(s, &family, &sh, mode, None)?;
     let material_name = str_(p, "material").unwrap_or("Steel");
@@ -2545,21 +2562,34 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         out.directions = occurrences.iter().map(|o| head_direction(s, *o)).collect();
         out.occurrences = Some(occurrences);
         out.joints = Some(joints);
+    } else if let Some(poses) = poses {
+        // The first pose has the placement the component came with; each further one places the
+        // same part again, as `at` does, but free: no joint holds any of them.
+        let occurrences = leaving_evaluation(s, PLACING, |s| {
+            let mut occurrences = vec![occ];
+            for _ in 1..poses.len() {
+                occurrences.push(
+                    run(s, "occurrence.copy", json!({"component": comp}))?["occurrence"]
+                        .as_u64()
+                        .ok_or_else(|| bad(cmd, "the copy has no occurrence"))?,
+                );
+            }
+            Ok(occurrences)
+        })?;
+        for (o, m) in occurrences.iter().zip(poses) {
+            if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|x| x.id == *o) {
+                o.transform = m;
+            }
+        }
+        s.refresh();
+        out.directions = occurrences.iter().map(|o| head_direction(s, *o)).collect();
+        out.occurrences = Some(occurrences);
     } else if let Some(pt) = p.get("point").and_then(vec3) {
         // Placed at a point, its +z along `direction`.
         let dir = p.get("direction").and_then(direction3).and_then(|d| d.normalized()).unwrap_or(Vec3::Z);
         let dir = if flip { dir * -1.0 } else { dir };
-        let m = solidcraft_doc::rigid(
-            Vec3::ZERO,
-            Vec3::ZERO,
-            Vec3::Z.cross(dir).normalized().unwrap_or(Vec3::X),
-            Vec3::Z.dot(dir).clamp(-1.0, 1.0).det_acos(),
-        );
-        let mut m = m;
-        m[3] = [pt.x, pt.y, pt.z, 1.0];
-        if !solidcraft_doc::is_placement(&m) {
-            return Err(bad(cmd, "`point` must be within 1e9 mm and `direction` finite"));
-        }
+        let m = pose_at(pt, dir, None).filter(solidcraft_doc::is_placement);
+        let m = m.ok_or_else(|| bad(cmd, "`point` must be within 1e9 mm and `direction` finite"))?;
         if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == occ) {
             o.transform = m;
         }
@@ -2743,8 +2773,111 @@ fn outward_normal(s: &Session, path: &[u64], a: Vec3) -> Option<Vec3> {
     solidcraft_doc::apply_vector(&t, n).normalized()
 }
 
-/// The most holes one insert seats a part in.
+/// The most holes one insert seats a part in, and the most free poses it places one at.
 const MAX_HOLES: usize = 1000;
+
+/// A part's pose with its origin at `pt` and its +z along `dir` (a unit vector): turned about
+/// `dir` so its +x is `x_axis`'s part across `dir`, or, with none, by the shortest turn from +z.
+/// `None` when `x_axis` has no part across `dir`.
+fn pose_at(pt: Vec3, dir: Vec3, x_axis: Option<Vec3>) -> Option<solidcraft_doc::Mat> {
+    let mut m = match x_axis {
+        None => solidcraft_doc::rigid(
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::Z.cross(dir).normalized().unwrap_or(Vec3::X),
+            Vec3::Z.dot(dir).clamp(-1.0, 1.0).det_acos(),
+        ),
+        Some(x) => {
+            // Its part across `dir`, which must be more than rounding (within 1e-6 rad of `dir`).
+            let across = x - dir * x.dot(dir);
+            let x = Some(across).filter(|a| a.dot(*a) > 1e-12 * x.dot(x)).and_then(|a| a.normalized())?;
+            let y = dir.cross(x);
+            let mut m = solidcraft_doc::IDENTITY;
+            for (column, v) in m.iter_mut().zip([x, y, dir]) {
+                *column = [v.x, v.y, v.z, 0.0];
+            }
+            m
+        }
+    };
+    m[3] = [pt.x, pt.y, pt.z, 1.0];
+    Some(m)
+}
+
+/// `placements`: each item's pose in the parent component's frame, `flip` turning each part over
+/// (its +z the other way, its +x kept), or `None` without the key. Refused, naming the item, for
+/// a missing point, an unknown key, a zero direction, an x axis along the direction, a matrix that
+/// is not a rigid placement, more than [`MAX_HOLES`] items, or together with `at`, `picks`,
+/// `point` or `direction`.
+fn placement_poses(p: &Value, flip: bool, cmd: &str) -> Result<Option<Vec<solidcraft_doc::Mat>>> {
+    let items = match p.get("placements") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err(bad(cmd, "`placements` must be a list of {point, direction?, x_axis?} or {matrix}")),
+    };
+    if let Some(k) = ["at", "picks", "point", "direction"].into_iter().find(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+        let why = if k == "direction" { " (each placement takes its own direction)" } else { "" };
+        return Err(bad(cmd, format!("pass `placements` or `{k}`, not both{why}")));
+    }
+    if items.is_empty() {
+        return Err(bad(cmd, "`placements` is empty: give at least one pose"));
+    }
+    if items.len() > MAX_HOLES {
+        return Err(bad(cmd, format!("`placements` takes at most {MAX_HOLES} poses, not {}", items.len())));
+    }
+    let given = |item: &Value, k: &str| item.get(k).filter(|v| !v.is_null()).cloned();
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let at = |msg: String| bad(cmd, format!("placements[{i}]: {msg}"));
+            let fields = item.as_object().ok_or_else(|| at("must be {point, direction?, x_axis?} or {matrix}".into()))?;
+            if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "point" | "direction" | "x_axis" | "matrix")) {
+                return Err(at(format!("unknown key `{k}` (point, direction, x_axis, matrix)")));
+            }
+            let m = if let Some(matrix) = given(item, "matrix") {
+                if let Some(k) = ["point", "direction", "x_axis"].into_iter().find(|k| given(item, k).is_some()) {
+                    return Err(at(format!("give either `matrix` or `{k}`, not both")));
+                }
+                let mut m = super::component::matrix::rigid(&matrix, super::component::matrix::TOLERANCE, cmd).map_err(|e| match e {
+                    EngineError::BadParams { msg, .. } => at(msg),
+                    other => other,
+                })?;
+                if flip {
+                    // Turned over about its own x axis: +z and +y the other way.
+                    for column in &mut m[1..3] {
+                        for v in &mut column[..3] {
+                            *v = -*v;
+                        }
+                    }
+                }
+                m
+            } else {
+                let pt = given(item, "point").as_ref().and_then(vec3).ok_or_else(|| at("needs a `point` [x, y, z] or a `matrix`".into()))?;
+                let dir = match given(item, "direction") {
+                    None => Vec3::Z,
+                    Some(d) => {
+                        direction3(&d).and_then(|d| d.normalized()).ok_or_else(|| at("`direction` must be a finite, non-zero [x, y, z]".into()))?
+                    }
+                };
+                let x_axis = match given(item, "x_axis") {
+                    None => None,
+                    Some(x) => Some(
+                        direction3(&x)
+                            .filter(|x| x.normalized().is_some())
+                            .ok_or_else(|| at("`x_axis` must be a finite, non-zero [x, y, z]".into()))?,
+                    ),
+                };
+                let dir = if flip { dir * -1.0 } else { dir };
+                pose_at(pt, dir, x_axis).ok_or_else(|| at("`x_axis` lies along `direction`: give one across it".into()))?
+            };
+            if !solidcraft_doc::is_placement(&m) {
+                return Err(at("the pose must be within 1e9 mm".into()));
+            }
+            Ok(m)
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
 
 /// The hole picks in `at`: one point, or a list of them.
 fn hole_picks(p: &Value, cmd: &str) -> Result<Vec<Vec3>> {
@@ -4506,6 +4639,93 @@ mod tests {
             // The 6 mm head on one side of z = 10, the 20 mm shank on the other.
             let (head, shank) = if head_up { (hi.z - 10.0, 10.0 - lo.z) } else { (10.0 - lo.z, hi.z - 10.0) };
             assert!((head - 6.0).abs() < 1e-6 && (shank - 20.0).abs() < 1e-6, "{direction:?}: {lo:?} {hi:?}");
+        }
+    }
+
+    /// `placements`: one component placed at many free poses in one call (a point and direction,
+    /// a turn about it from `x_axis`, or a matrix), each in the frame of the `parent` it goes
+    /// inside, with no joints, as one undo step, and counted once per pose in the parts list.
+    #[test]
+    fn placements_put_one_part_at_each_pose_inside_the_parent() {
+        let mut s = Session::default();
+        let frame = run(&mut s, "component.create", json!({"name": "Frame", "parent": "root", "activate": false}));
+        let frame_id = frame["component"].as_u64().unwrap();
+        run(&mut s, "occurrence.move", json!({"occurrence": frame["occurrence"], "translate": [100, 0, 0]}));
+        let (undo, before, joints) = (s.undo.len(), s.doc.clone(), s.doc.assembly.joints.len());
+        let out = run(
+            &mut s,
+            "parts.insert",
+            json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "parent": "Frame", "placements": [
+                {"point": [0, 0, 10]},
+                {"point": [10, 0, 0], "direction": [2, 0, 0], "x_axis": [0, 1, 0.5]},
+                {"matrix": [[0, -1, 0, 5], [1, 0, 0, 6], [0, 0, 1, 7]]},
+            ]}),
+        );
+        let occurrences: Vec<u64> = out["occurrences"].as_array().unwrap().iter().map(|o| o.as_u64().unwrap()).collect();
+        assert_eq!(occurrences.len(), 3, "{out}");
+        assert_eq!(occurrences[0], out["occurrence"].as_u64().unwrap());
+        assert_eq!(s.doc.components.iter().filter(|c| c.name.starts_with("SHCS")).count(), 1, "one component");
+        let comp = out["component"].as_u64().unwrap();
+        assert_eq!(s.doc.components.iter().find(|c| c.id == comp).map(|c| c.parent), Some(frame_id));
+        assert_eq!((s.active_component, s.doc.assembly.joints.len(), out.get("joints")), (0, joints, None), "{out}");
+        // World poses: (x, y, z columns, origin), the frame's 100 mm move included.
+        let expected = [
+            ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [100.0, 0.0, 10.0]),
+            ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [110.0, 0.0, 0.0]),
+            ([0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [105.0, 6.0, 7.0]),
+        ];
+        for (o, (x, y, z, at)) in occurrences.iter().zip(expected) {
+            let placement = s.doc.occurrences.iter().find(|p| p.id == *o).unwrap();
+            assert_eq!((placement.component, placement.parent), (comp, frame_id));
+            let m = solidcraft_doc::joints::occurrence_world(&s.doc, *o);
+            for (column, want) in m.iter().zip([x, y, z, at]) {
+                assert!(column[..3].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{o}: {m:?}");
+            }
+        }
+        assert_eq!(out["directions"], json!([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]));
+        let bom = run(&mut s, "assembly.bom", json!({}));
+        assert!(bom["rows"].as_array().unwrap().iter().any(|r| r["count"] == 3 && r.to_string().contains("M6")), "{bom}");
+        // A single part at a point goes inside the parent too.
+        let washer = run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6", "parent": frame_id, "point": [0, 0, 0]}));
+        let washer_occ = s.doc.occurrences.iter().find(|o| Some(o.id) == washer["occurrence"].as_u64()).unwrap();
+        assert_eq!(washer_occ.parent, frame_id);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.undo.len(), undo + 1, "the placements are one undo step");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before);
+    }
+
+    /// `placements` refuses, before anything is made, a call that mixes it with another way of
+    /// placing the part and any pose it cannot place, naming the pose.
+    #[test]
+    fn placements_refuse_mixed_or_bad_poses() {
+        let screw = |extra: Value| {
+            let mut p = json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20});
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            p
+        };
+        let many: Vec<Value> = (0..1001).map(|i| json!({"point": [i, 0, 0]})).collect();
+        let cases = [
+            (json!({"placements": [{"point": [0, 0, 0]}], "at": [0, 0, 0]}), "not both"),
+            (json!({"placements": [{"point": [0, 0, 0]}], "point": [0, 0, 0]}), "not both"),
+            (json!({"placements": [{"point": [0, 0, 0]}], "direction": [1, 0, 0]}), "its own direction"),
+            (json!({"placements": []}), "placements"),
+            (json!({"placements": many}), "1000"),
+            (json!({"placements": [{"point": [0, 0, 0]}, {"direction": [0, 0, 1]}]}), "placements[1]"),
+            (json!({"placements": [{"point": [0, 0, 0], "roll": 1}]}), "roll"),
+            (json!({"placements": [{"point": [0, 0, 0], "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]}]}), "matrix"),
+            (json!({"placements": [{"point": [0, 0, 0], "direction": [0, 0, 0]}]}), "direction"),
+            (json!({"placements": [{"point": [0, 0, 0], "direction": [0, 0, 1], "x_axis": [0, 0, -3]}]}), "x_axis"),
+            (json!({"placements": [{"matrix": [2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]}]}), "placements[0]"),
+            (json!({"placements": [{"point": [0, 0, 0]}], "parent": "Nowhere"}), "Nowhere"),
+        ];
+        for (extra, says) in cases {
+            let mut s = Session::default();
+            let before = s.doc.clone();
+            let p = screw(extra);
+            let err = s.execute("parts.insert", &p).unwrap_err().to_string();
+            assert!(err.contains(says), "{p}: {err}");
+            assert_eq!(s.doc, before, "{p}");
         }
     }
 
