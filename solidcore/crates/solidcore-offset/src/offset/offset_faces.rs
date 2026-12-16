@@ -2044,6 +2044,134 @@ fn outward_normal(
     Ok(Some((at, if same { normal } else { normal * -1.0 })))
 }
 
+/// On the private source of an open shell, take off a convex round whose two walls
+/// move inward together and leave a positive radius too small for a fillet (#30027).
+/// The walls then meet on their sharp edge. The outer operand keeps the entire round.
+/// Zero and negative radii belong to the offset's own collapse test.
+pub(super) fn sharpen_inside_rounds(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    if open.is_empty() {
+        return Ok(false);
+    }
+    let mut rounds = Vec::new();
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        if !open.contains(&f) && small_inside_round(k, b, f, open, wall)? {
+            rounds.push(f);
+        }
+    }
+    if rounds.is_empty() {
+        return Ok(false);
+    }
+    // Only the faces bordering the whole selection need to grow. A section at
+    // the end of another section goes away with it.
+    for &f in &rounds {
+        for e in face_edges(b, f)? {
+            let Some(other) = face_across(b, e, f)? else {
+                continue; // the round's own seam
+            };
+            if !rounds.contains(&other) {
+                let Some(s) = crate::topology::face::p2::surface(b, other)? else {
+                    return Ok(false);
+                };
+                if !grows_exactly(s)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    // At a smooth corner all four edges of a section can be tangent. Remove
+    // adjoining sections together so the chain identifies each section's ends.
+    let editing = b.editing_enabled();
+    b.set_editing_enabled(true);
+    let result = crate::blend::fillet_removal::delete_fillet_faces(k, b, &rounds, None);
+    b.set_editing_enabled(editing);
+    result?;
+    // A cap at a round's end may disappear if no area remains. Each selected
+    // opening must still be a face of the cavity source.
+    let remaining = crate::topology::brep::p1::faces(b, None)?;
+    if let Some(index) = open.iter().position(|f| !remaining.contains(f)) {
+        return Err(failed(OffsetFailure::ShellFaceNotOfBody { index }));
+    }
+    Ok(true)
+}
+
+/// Read the radius from the cylinder or the exact rolling-ball definition. The
+/// radius alone cannot distinguish a fillet from a boss, a hole or a half round.
+fn small_inside_round(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    use crate::surface::procedural_blend::{exact::ExactClass, BlendRef};
+
+    let Some(s) = crate::topology::face::p2::surface(b, f)? else {
+        return Ok(false);
+    };
+    let radius = match (s.procedural_blend(), s.kind()) {
+        (Some(BlendRef::Exact { round, .. }), _)
+            if round.order() == 1
+                && matches!(round.class(), ExactClass::Line | ExactClass::Circle) =>
+        {
+            round.radius()
+        }
+        (None, SurfaceKind::Cone(c)) if c.is_cylinder() => c.base_radius(),
+        _ => return Ok(false),
+    };
+    let tol = b.tolerance();
+    if radius <= wall || is_radius_supported(radius - wall, tol) {
+        return Ok(false);
+    }
+    let id = identify_fillet(
+        k,
+        b,
+        f,
+        &IdentifyFilletOptions {
+            tol_3d: tol,
+            tangency_tol_deg: TANGENCY_TOL_DEG,
+            require_tangent: true,
+            require_manifold: true,
+            want_min_max_radii: false,
+        },
+    )?;
+    if !id.is_fillet {
+        return Ok(false);
+    }
+    let Recognised::Blend(round, bulge) = OffsetFacesExecutive::recognised(k, b, f, &id, tol)?
+    else {
+        return Ok(false);
+    };
+    let Some(outer) = crate::topology::face::p2::outer_faceuse(b, f)? else {
+        return Ok(false);
+    };
+    let with_surface = b.faceuse(outer)?.orientation == OrientType::Same;
+    if (bulge > 0.0) != with_surface || round.solver != FilletSolverType::ConstRadius {
+        return Ok(false);
+    }
+    // For a turn a, |bulge| = chord² / r = 2 r (1 - cos a). Limit the turn
+    // to a right angle (within the body's tolerance): the sharp corner is
+    // then at most one residual radius along either wall from its contact.
+    // In a narrow wedge that distance, (r - wall) tan(a / 2), can be large.
+    if bulge.abs() > 2.0 * radius + tol || (round.size - radius).abs() > tol {
+        return Ok(false);
+    }
+    for &rail in round.rails.iter().flatten().chain(&round.rail_pieces) {
+        let Some(wall_face) = face_across(b, rail, f)? else {
+            return Ok(false);
+        };
+        if open.contains(&wall_face) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The faces marked [`MARK_MOVED`].
 fn marked_moved(b: &Brep) -> Result<Vec<FaceId>> {
     Ok(crate::topology::brep::p1::faces(b, None)?
