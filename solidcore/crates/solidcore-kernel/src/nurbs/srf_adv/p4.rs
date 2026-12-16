@@ -1426,7 +1426,7 @@ pub fn create_cross_boundary_deriv_crv(
 /// invariant under rigid motions, uniform scaling, and per-section uniform weight rescaling,
 /// while distinguishing sections with identical Euclidean control polygons and differing
 /// relative weights.
-pub(super) fn skin_sample_grid(cur: &[Curve]) -> Result<Option<Vec<Vec<Vec3>>>> {
+pub(crate) fn skin_sample_grid(cur: &[Curve]) -> Result<Option<Vec<Vec<Vec3>>>> {
     let Some(first) = cur.first() else {
         return Ok(None);
     };

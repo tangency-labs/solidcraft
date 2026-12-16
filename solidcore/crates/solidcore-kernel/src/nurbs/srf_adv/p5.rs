@@ -1264,7 +1264,12 @@ fn skin_boundary_fit(
     // Get parameters.
     let mut tl = vec![0.0; k + 1];
     if !has_rail && ts.is_none() {
-        if let Some(pts) = skin_sample_grid(cur)? {
+        let sampled = if input == SkinInput::Sections {
+            skin_sample_grid(cur)?
+        } else {
+            None
+        };
+        if let Some(pts) = sampled {
             tl = interp_params(&pts, ParamMethod::ChordLength, DataDir::U)?;
         } else {
             let mut rw: Net = net(k, nc);
