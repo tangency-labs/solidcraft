@@ -33,6 +33,86 @@ fn slider() -> Session {
     run(&mut s, "contact.create", json!({"occurrences": ["A", "B"]}));
     s
 }
+#[test]
+fn contact_depth_reads_the_solids_instead_of_their_meshes() {
+    let s = slider();
+    let mut geometry = ContactGeometry::new(&s).unwrap();
+    let moving = occurrence(&s, "B");
+    assert_eq!(geometry.bodies.len(), 2);
+    // The depth search refines to one eighth of the contact tolerance.
+    let precision = geometry.bodies.iter().map(|body| body.size).fold(1.0, f64::max) * 1e-4 / 8.0;
+    for cached in &mut geometry.bodies {
+        assert_eq!(cached.body.face_count(), 6);
+        assert_eq!(cached.body.edge_count(), 12);
+        assert_eq!(cached.body.vertex_count(), 8);
+        assert_eq!(cached.body.shell_count(), 1);
+        cached.mesh = std::sync::Arc::new(Mesh::default());
+    }
+
+    // Two 10 mm cubes. The 2 mm offsets across the slide leave room for a point on the
+    // advancing face to lie 2 mm inside the other cube when the planes are 2 mm apart.
+    // The rotation takes the same pair out of alignment with the world axes.
+    for (origin, (sin, cos)) in [(0.0, (0.0, 1.0)), (0.0, 0.6_f64.det_sin_cos()), (1e12, (0.0, 1.0))] {
+        let a = [[cos, sin, 0.0, 0.0], [-sin, cos, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [origin, origin, origin, 1.0]];
+        for (x, expected) in [(11.0, None), (10.0, None), (8.0, Some(2.0))] {
+            let mut b = a;
+            let shift = apply_point(&a, Vec3::new(x - 20.0, 2.0, 2.0));
+            b[3] = [shift.x, shift.y, shift.z, 1.0];
+            let frames = geometry.bodies.iter().map(|body| if body.path == [moving] { b } else { a }).collect();
+            let placed = Placed::new(&geometry.bodies, frames);
+            let depth = geometry.depth(0, &placed, &mut 0, usize::MAX).unwrap_or_else(|error| panic!("{origin}, {sin}, {x}: {error}"));
+            if let Some(expected) = expected {
+                assert!(depth.is_some_and(|d| d >= expected - precision && d <= expected + 1e-8), "{origin}, {sin}, {x}: {depth:?}");
+            } else {
+                assert_eq!(depth, None, "{x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn contact_depth_of_contained_spheres_uses_their_radii() {
+    let s = slider();
+    let mut geometry = ContactGeometry::new(&s).unwrap();
+    for (cached, radius) in geometry.bodies.iter_mut().zip([10.0, 9.0]) {
+        cached.body = solidcraft_kernel::sphere(Vec3::ZERO, radius).unwrap();
+        cached.exact_box = cached.body.exact_bounds().unwrap();
+        cached.size = cached.body.size();
+        cached.mesh = std::sync::Arc::new(Mesh::default());
+        assert_eq!(cached.body.face_count(), 1);
+        assert_eq!(cached.body.edge_count(), 1);
+        assert_eq!(cached.body.vertex_count(), 2);
+        assert_eq!(cached.body.shell_count(), 1);
+    }
+    // Along the line of centres the inner sphere is 8.5 mm from the outer
+    // centre at its nearest point, hence 1.5 mm inside. Concentric spheres
+    // reach 1 mm everywhere on the inner sphere.
+    for (offset, expected) in [(0.0, Some(1.0)), (0.5, Some(1.5)), (19.0, None)] {
+        let a = solidcraft_doc::IDENTITY;
+        let mut b = a;
+        b[3][0] = offset;
+        let placed = Placed::new(&geometry.bodies, vec![a, b]);
+        let depth = geometry.depth(0, &placed, &mut 0, usize::MAX).unwrap();
+        if let Some(expected) = expected {
+            assert!(depth.is_some_and(|d| (d - expected).abs() < 1e-8), "{offset}: {depth:?}");
+        } else {
+            assert_eq!(depth, None, "{offset}");
+        }
+    }
+}
+
+#[test]
+fn contact_depth_refuses_an_overflowing_placement() {
+    let s = slider();
+    let geometry = ContactGeometry::new(&s).unwrap();
+    let a = solidcraft_doc::IDENTITY;
+    let mut b = a;
+    b[0][0] = f64::MAX;
+    let placed = Placed::new(&geometry.bodies, vec![a, b]);
+    let error = geometry.depth(0, &placed, &mut 0, usize::MAX).unwrap_err();
+    assert_eq!(error.to_string(), "the operation failed: measure: invalid argument");
+}
+
 fn rail_value(s: &Session) -> f64 {
     s.doc.assembly.joints.iter().find(|j| j.name == "Rail").unwrap().values[0]
 }
