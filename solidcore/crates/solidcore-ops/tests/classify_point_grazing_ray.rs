@@ -1,7 +1,7 @@
 //! A point just inside a solid cylinder, near the top of its circle, classifies as inside.
-//! The classification fired a ray along +x first (now an oblique ray, then the axes); from such
-//! a point the ray leaves through the side face at a shallow angle (a few degrees), and that
-//! crossing must be found.
+//! The classification fires a ray along +x first (another axis first where the x line grazes
+//! a cylinder); from such a point the ray leaves through the side face at a shallow angle (a
+//! few degrees), and that crossing must be found.
 //! SolidCraft #12539: an R1 fillet beside a 1 mm chamfer round an R30.475 outline was refused
 //! as cutting the part, because the middle of the round's section, 0.08 mm inside the wall,
 //! classified as outside.
@@ -88,7 +88,7 @@ fn points_beside_a_cylinder_wall_classify_by_their_distance_to_its_axis() {
 /// through its axis: beside the wall on the lines y = ±R through its tangent points (the +x ray
 /// grazes it), at the height of its top face (the x and y rays run in that plane), and on the
 /// axis's own lines. Each classifies by its distance to the axis and its height, as any point
-/// does; the axis-aligned rays only cost more there (#33385's witnesses: 18 to 43 ms a point).
+/// does; a ray along a grazing axis only costs more there (16 to 43 ms a point).
 #[test]
 fn points_whose_axis_rays_graze_a_cylinder_classify_by_where_they_are() {
     let cyl = built(|k| create_cylinder(k, Point3::new(AXIS[0], AXIS[1], 0.0), R, 45.0));

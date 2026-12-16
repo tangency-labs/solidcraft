@@ -914,6 +914,55 @@ const CLASSIFY_RAYS: [(Vec3, Vec3); 3] = [
     (Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, -1.0)),
 ];
 
+/// [`CLASSIFY_RAYS`] in the order [`BrepQuery::point_3d_classify`] fires them from `point`
+/// (not upstream): upstream's order, but an axis whose line through `point` runs tangent to
+/// one of `b`'s cylinders, or along its wall, within ten times `tol` goes after the others.
+/// Models are drawn on the axes, so such a line is common (a hole's rim vertex at y = 20 and a
+/// boss of radius 30 about y = 50, read along x); the ray along it is solved, and right, but
+/// its graze costs 16 to 43 ms where a clean crossing costs under 0.2 ms. A point whose first
+/// axis grazes nothing fires exactly upstream's rays; where every axis grazes, the order is
+/// upstream's.
+///
+/// # Errors
+///
+/// Those of reading `b`'s faces.
+fn classify_rays(b: &Brep, point: Point3, tol: f64) -> Result<Vec<(Vec3, Vec3)>> {
+    let mut cylinders = Vec::new();
+    for f in bp1::faces(b, None)? {
+        let Some(SurfaceKind::Cone(cone)) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
+            continue;
+        };
+        if !cone.is_cylinder() {
+            continue;
+        }
+        let position = *cone.rev().position();
+        let radius = cone.radius(0.0);
+        if radius.is_finite() && radius > 0.0 {
+            cylinders.push((position.origin(), position.z_axis(), radius));
+        }
+    }
+    let band = 10.0 * tol;
+    let grazes = |d: Vec3| {
+        cylinders.iter().any(|&(origin, axis, radius)| {
+            let w = point - origin;
+            let n = d.cross(axis);
+            let length = n.length();
+            let distance = if length > 1e-9 {
+                // the distance between the ray's line and the axis
+                (w.dot(n) / length).abs()
+            } else {
+                // along the axis: the line's distance from it
+                (w - axis * w.dot(axis)).length()
+            };
+            (distance - radius).abs() <= band
+        })
+    };
+    let (clean, grazing): (Vec<_>, Vec<_>) = CLASSIFY_RAYS
+        .into_iter()
+        .partition(|&(forward, _)| !grazes(forward));
+    Ok(clean.into_iter().chain(grazing).collect())
+}
+
 /// A ray (not upstream): a finite origin and a unit direction, so a distance along it is its
 /// parameter. Made only by [`Ray::new`], which refuses what is no ray.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1812,7 +1861,7 @@ impl<'a> BrepQuery<'a> {
             Ok(native_failure(fired)?.map(|r| r.region))
         };
         let mut region = None;
-        for (forward, backward) in CLASSIFY_RAYS {
+        for (forward, backward) in classify_rays(target.shared(), point, point_zone_tol_3d)? {
             region = match fire(forward)? {
                 Some(r) => r,
                 None => fire(backward)?.flatten(),
