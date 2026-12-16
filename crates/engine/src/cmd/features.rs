@@ -1150,6 +1150,12 @@ pub(super) fn exact_regions(p: &Value) -> bool {
     bool_(p, "exact_regions").unwrap_or(false)
 }
 
+/// The commands that save [`ProfileSel::DrawnMaterial`] when `profiles` is left out
+/// ([`default_extrude_profiles`]), and so take it back as Timeline Edit sends it (#33362).
+/// `Extrude` is the extrude preview's own name for the command.
+const DRAWN_MATERIAL_COMMANDS: &[&str] =
+    &["solid.extrude", "Extrude", "solid.revolve", "solid.sweep", "solid.loft", "solid.cell_grid", "solid.living_hinge", "sheet.flange"];
+
 pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
     let Some(v) = p.get("profiles") else { return Ok(ProfileSel::All) };
     match v {
@@ -1171,6 +1177,11 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
             if fields.get("type").and_then(Value::as_str) == Some("drawn_material") {
                 if fields.len() != 1 {
                     return Err(bad(cmd, r#"`{"type": "drawn_material"}` takes no other fields"#));
+                }
+                // Only the features whose default it is: their editors keep it while the picks
+                // are unchanged. Another (a patch, a frame member) would save the profiles it has.
+                if !DRAWN_MATERIAL_COMMANDS.contains(&cmd) {
+                    return Err(bad(cmd, r#"`{"type": "drawn_material"}` is the default of a solid feature's profiles; pick the profiles"#));
                 }
                 return Ok(ProfileSel::DrawnMaterial);
             }
@@ -2527,7 +2538,13 @@ fn thin_outline(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<Option
     if p.get("curves").is_some_and(|v| !v.is_null()) {
         return Err(bad(cmd, "a thin extrude follows `curves` or the outline of `profiles`, not both"));
     }
-    sketch_profiles(s, p, sketch, cmd).map(Some)
+    let outline = sketch_profiles(s, p, sketch, cmd)?;
+    // The wall is named by the outline's curves as they are when it is made (`ThinWall::curves`),
+    // so it cannot follow an outline drawn again: it takes the profiles picked (#33362).
+    if outline == ProfileSel::DrawnMaterial {
+        return Err(bad(cmd, "a thin extrude along an outline takes picked `profiles`, not `drawn_material`"));
+    }
+    Ok(Some(outline))
 }
 
 /// A thin extrude's wall from its parameters: along `curves`, or with `outline` (its picked

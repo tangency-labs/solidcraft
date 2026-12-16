@@ -11672,6 +11672,25 @@ fn default_extrude_profiles_stay_all_without_holes_and_picks_stay_picks() {
     assert!(matches!(saved_profiles(&s, "Picked"), solidcraft_doc::ProfileSel::Curves { .. }), "{:?}", saved_profiles(&s, "Picked"));
 }
 
+/// `{"type": "drawn_material"}` is taken back only by the features whose default it is, and not
+/// for a thin wall along an outline, whose sides are named by the outline's curves as they are
+/// made: there, and in a patch, whose editor would save the profiles it has, it is refused
+/// (#33362).
+#[test]
+fn drawn_material_is_taken_only_where_it_is_the_default() {
+    let mut s = Session::default();
+    holed_slab(&mut s);
+    let given = json!({"type": "drawn_material"});
+    let thin = s.execute("solid.extrude", &json!({"sketch": "Plate", "distance": 5, "thin": true, "thickness": 1, "profiles": given}));
+    assert!(thin.is_err_and(|e| e.to_string().contains("drawn_material")));
+    let patch = s.execute("surface.patch", &json!({"sketch": "Plate", "profiles": given}));
+    assert!(patch.is_err_and(|e| e.to_string().contains("drawn_material")));
+    let extra = s.execute("solid.extrude", &json!({"sketch": "Plate", "distance": 5, "profiles": {"type": "drawn_material", "loops": []}}));
+    assert!(extra.is_err());
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 5, "start_offset": 10, "profiles": given, "name": "Again"}));
+    assert_eq!(saved_profiles(&s, "Again"), solidcraft_doc::ProfileSel::DrawnMaterial);
+}
+
 /// A sketch on a face with a hole in it, nothing drawn: the default takes the face, saved as the
 /// face it projects (`linked_faces`), which keeps the face's name on the join, and is left as it
 /// was (#33362).

@@ -10050,7 +10050,10 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
                 if original == ProfileSel::All && selected == (0..ss.profiles.len()).collect::<Vec<_>>() && sels(d, 0).len() == selected.len() {
                     params["profiles"] = json!("all");
                 }
-                if original == ProfileSel::DrawnMaterial && sels(d, 0).len() == selected.len() {
+                // A thin wall along the outline names its sides by the outline's curves as they are
+                // now, so it takes the profiles picked: the engine refuses the default there.
+                let thin = params.get("thin").and_then(Value::as_bool).unwrap_or(false);
+                if original == ProfileSel::DrawnMaterial && !thin && sels(d, 0).len() == selected.len() {
                     let mut material = profile_indices(&ss, &original);
                     material.sort_unstable();
                     if selected == material {
