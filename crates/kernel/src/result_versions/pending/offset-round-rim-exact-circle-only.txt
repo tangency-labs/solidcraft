@@ -1,0 +1,1 @@
+offset: the round rim's exact fold distance is taken only on an exact circle; a rim fitted by a B-spline is decided by the interval check as before
