@@ -604,10 +604,10 @@ fn replace_closed(
 /// [`Error::Argument`] for a thickness not finite, zero or past 1e6, an index past the faces,
 /// repeated or naming a face the body does not have, or a closed manifold body that is not a
 /// valid solid facing out (facing in, or invalid); [`Error::WallLeavesNoRoom`] for an inward
-/// wall of a solid the kernel's room test shows no cavity for (a cavity at least the kernel's
-/// resolution across, ten times its tolerance, is kept whatever the part's size, where the
-/// test's search reaches it; it is not a proof that there is none); the
-/// kernel's refusals; those of [`finish`].
+/// wall of a solid the kernel's room test shows no cavity for. The room test asks for a cavity
+/// wider than the body's zone tolerance in a closed shell, or ten times that in an open shell.
+/// Its search can miss a cavity that exists. The kernel's refusals and those of [`finish`]
+/// also apply.
 pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Result<()> {
     shell_with(body, order, open, thickness, Contract::Proved)
 }

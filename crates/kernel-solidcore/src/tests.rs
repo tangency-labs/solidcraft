@@ -883,11 +883,36 @@ fn polyhedra_shell_and_draft() {
     assert!(rel(measure(&cup).unwrap().volume, PI * (25.0 * 5.0 - 16.0 * 4.0)) < 1e-4, "cup");
 }
 
+#[test]
+fn an_extruded_box_shelled_closed_keeps_a_cavity_two_tolerances_thick() {
+    let b = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 25.0)).unwrap();
+    let shelled = shell(&b, &[], 12.49999).unwrap_or_else(|e| panic!("{e}"));
+    let record = shelled.record();
+    assert_eq!(record.shells.len(), 2);
+    assert_eq!(record.faces.len(), 12);
+    assert_eq!(record.edges.len(), 24);
+    assert_eq!(record.vertices.len(), 16);
+    assert!(record.faces.iter().all(|face| matches!(face.surface, solidcore_record::brep::Surface::Plane { .. })));
+    for x in [12.49999, 47.50001] {
+        for y in [12.49999, 27.50001] {
+            for z in [12.49999, 12.50001] {
+                let present =
+                    record.vertices.iter().any(|vertex| vertex.point.into_iter().zip([x, y, z]).all(|(got, want)| (got - want).abs() < 1e-6));
+                assert!(present, "missing inset corner [{x}, {y}, {z}]");
+            }
+        }
+    }
+    assert!(shelled.validity().is_empty(), "{:?}", shelled.validity());
+    let volume = measure(&shelled).unwrap().volume;
+    let expected = 60_000.0 - 35.00002 * 15.00002 * 0.00002;
+    assert!((volume - expected).abs() < 1e-6, "{volume} vs {expected}");
+}
+
 /// #27213: a 60 x 40 x 25 block shelled closed with a wall of 12.49 keeps a sealed cavity
 /// 35.02 x 15.02 x 0.02 (it was refused as leaving no room): 60000 - 35.02 * 15.02 * 0.02 =
 /// 59989.479992, the cavity a void shell of its own. A wall of 12.5, half the height, closes the
 /// cavity: refused, saying how far in a point has to be shown to be (the wall and half the
-/// kernel's resolution, 12.50005 mm) and how far in the search found one (the middle, 12.5 mm).
+/// body's zone tolerance, 12.500005 mm) and how far in the search found one (the middle, 12.5 mm).
 #[test]
 fn a_block_shelled_closed_keeps_a_cavity_of_two_hundredths() {
     let b = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 25.0)).unwrap();
@@ -898,7 +923,7 @@ fn a_block_shelled_closed_keeps_a_cavity_of_two_hundredths() {
     let e = shell(&b, &[], 12.5).unwrap_err().to_string();
     for words in [
         "shell: the wall may be too thick: no room for a cavity could be shown inside the body: ",
-        "a wall of 12.5 mm needs a point more than 12.50005 mm in",
+        "a wall of 12.5 mm needs a point more than 12.500005 mm in",
     ] {
         assert!(e.contains(words), "{e}");
     }
@@ -914,7 +939,7 @@ fn a_block_shelled_closed_keeps_a_cavity_of_two_hundredths() {
     let full = |found: &str| {
         format!(
             "invalid input: shell: the wall may be too thick: no room for a cavity could be shown inside the body: a wall of 2 mm needs a point more than \
-             2.00005 mm in from the faces the wall follows (the wall and half the kernel's resolution); {found}; try a thinner wall"
+             2.00005 mm in from the faces the wall follows; {found}; try a thinner wall"
         )
     };
     assert_eq!(words(Some(1.5), false), full("the deepest point the search found is 1.5 mm in"));
