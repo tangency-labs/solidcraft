@@ -2390,7 +2390,7 @@ fn an_in_context_sketch_follows_only_the_parts_it_reads() {
 fn check_contact_measures_overlapping_coaxial_cylinders() {
     let a = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
     let b = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 3.0, 20.0).unwrap();
-    let (pairs, unchecked) = super::collide_set(&[(1, &a), (2, &b)]);
+    let (pairs, unchecked) = super::collide_set(&[(1, &a), (2, &b)]).unwrap();
     assert!(unchecked.is_empty(), "{unchecked:?}");
     let &[(1, 2, depth)] = pairs.as_slice() else { panic!("{pairs:?}") };
     assert!((depth - 2.0).abs() <= 1e-4 * a.size(), "{depth}");

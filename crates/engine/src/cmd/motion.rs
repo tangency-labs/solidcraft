@@ -12,7 +12,7 @@ use solidcraft_doc::{IDENTITY, Mat};
 use solidcraft_doc::joints::{self, JointKind};
 use solidcraft_doc::motion::{ContactSet, ExplodedView, MotionStudy, StudyKey};
 use solidcraft_geom::Aabb3;
-use solidcraft_kernel::Body;
+use solidcraft_kernel::{Body, KernelError};
 use solidcraft_kernel::api::body_values::Penetration;
 
 use super::CommandSpec;
@@ -429,10 +429,10 @@ pub struct Unchecked {
 
 /// Pairs of bodies in one active contact set that pass through each other: (occurrence names),
 /// and the bodies of the sets that could not be checked.
-pub fn collisions(s: &Session) -> (Vec<(String, String, f64)>, Vec<Unchecked>) {
+fn collisions(s: &Session) -> Result<(Vec<(String, String, f64)>, Vec<Unchecked>)> {
     let a = &s.doc.assembly;
     if !a.contact_enabled {
-        return (Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let sets: Vec<Vec<u64>> = if a.contact_all {
         vec![s.doc.occurrences.iter().map(|o| o.id).collect()]
@@ -472,7 +472,7 @@ pub fn collisions(s: &Session) -> (Vec<(String, String, f64)>, Vec<Unchecked>) {
                 Err(why) => skip(o, body_name, *why),
             }
         }
-        let (pairs, unchecked_here) = collide_set(&tagged);
+        let (pairs, unchecked_here) = collide_set(&tagged)?;
         for (a, b, v) in pairs {
             out.push((name(a), name(b), v));
         }
@@ -482,18 +482,21 @@ pub fn collisions(s: &Session) -> (Vec<(String, String, f64)>, Vec<Unchecked>) {
             }
         }
     }
-    (out, unchecked)
+    Ok((out, unchecked))
 }
 
 /// The confirmed collisions of one contact set, in pair order, and the indices of bodies
 /// in pairs without a complete measurement. Cache each exact box to skip distant pairs.
-fn collide_set(tagged: &[(u64, &Body)]) -> (Vec<(u64, u64, f64)>, Vec<(usize, NotChecked)>) {
+fn collide_set(tagged: &[(u64, &Body)]) -> Result<(Vec<(u64, u64, f64)>, Vec<(usize, NotChecked)>)> {
     let boxes: Vec<OnceCell<Option<Aabb3>>> = tagged.iter().map(|_| OnceCell::new()).collect();
     let exact = |i: usize| *boxes[i].get_or_init(|| tagged[i].1.exact_bounds().ok());
     let mut out = Vec::new();
     let mut unchecked = BTreeSet::new();
     for (i, (oa, ba)) in tagged.iter().enumerate() {
         for (j, (ob, bb)) in tagged.iter().enumerate().skip(i + 1) {
+            if solidcraft_doc::progress::cancelled() {
+                return Err(crate::EngineError::Cancelled("contact.check".into()));
+            }
             if oa == ob {
                 continue;
             }
@@ -511,6 +514,7 @@ fn collide_set(tagged: &[(u64, &Body)]) -> (Vec<(u64, u64, f64)>, Vec<(usize, No
                     upper - lower <= tol
                 }
                 Ok(Penetration::Bracket([_, upper])) => upper <= tol,
+                Err(KernelError::Stopped(_)) => return Err(crate::EngineError::Cancelled("contact.check".into())),
                 _ => false,
             };
             if !measured {
@@ -519,7 +523,7 @@ fn collide_set(tagged: &[(u64, &Body)]) -> (Vec<(u64, u64, f64)>, Vec<(usize, No
             }
         }
     }
-    (out, unchecked.into_iter().collect())
+    Ok((out, unchecked.into_iter().collect()))
 }
 
 /// Grow the exact boxes by the rounding margin before testing for possible penetration.
@@ -958,7 +962,7 @@ fn list_sets(s: &mut Session, _p: &Value) -> Result<Value> {
 }
 
 fn check(s: &mut Session, _p: &Value) -> Result<Value> {
-    let (found, unchecked) = collisions(s);
+    let (found, unchecked) = collisions(s)?;
     let collisions = found.into_iter().map(|(a, b, depth_mm)| ContactCollision { a, b, depth_mm }).collect();
     let unchecked = unchecked
         .into_iter()

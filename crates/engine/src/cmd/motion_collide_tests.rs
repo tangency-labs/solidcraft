@@ -12,7 +12,7 @@ fn contact_set_preserves_pair_order_and_skips_bodies_of_the_same_member() {
     let a = cube(0.0, 0.0, 0.0, 10.0);
     let b = cube(8.0, 0.0, 0.0, 10.0);
     let c = cube(3.0, 0.0, 0.0, 10.0);
-    let (pairs, unchecked) = collide_set(&[(7, &a), (9, &b), (7, &c)]);
+    let (pairs, unchecked) = collide_set(&[(7, &a), (9, &b), (7, &c)]).unwrap();
     assert!(unchecked.is_empty(), "{unchecked:?}");
     let &[(7, 9, first), (9, 7, second)] = pairs.as_slice() else { panic!("{pairs:?}") };
     let tol = 1e-4 * a.size();
@@ -21,7 +21,7 @@ fn contact_set_preserves_pair_order_and_skips_bodies_of_the_same_member() {
     assert!((first - 2.0).abs() <= tol, "{first}");
     assert!((second - 5.0).abs() <= tol, "{second}");
     for tagged in [&[][..], &[(7, &a)][..], &[(7, &a), (7, &b)][..]] {
-        assert_eq!(collide_set(tagged), (Vec::new(), Vec::new()));
+        assert_eq!(collide_set(tagged).unwrap(), (Vec::new(), Vec::new()));
     }
 }
 
@@ -31,7 +31,7 @@ fn contact_set_uses_the_contact_tolerance() {
     let tol = 1e-4 * a.size();
     for depth in [-1.0, 0.0, tol * 0.5, tol * 1.001, 1.0, 5.0] {
         let b = cube(10.0 - depth, 0.0, 0.0, 10.0);
-        let (pairs, unchecked) = collide_set(&[(1, &a), (2, &b)]);
+        let (pairs, unchecked) = collide_set(&[(1, &a), (2, &b)]).unwrap();
         assert!(unchecked.is_empty(), "{depth}: {unchecked:?}");
         if depth <= tol {
             assert!(pairs.is_empty(), "{depth}: {pairs:?}");
@@ -45,11 +45,11 @@ fn contact_set_uses_the_contact_tolerance() {
     // Measuring from x = 0 makes the overlap exactly that tolerance in the stored coordinates.
     let a_small = cube(-0.25, 0.0, 0.0, 0.25);
     let b_small = cube(-1e-4, 0.0, 0.0, 0.25);
-    let (pairs, _) = collide_set(&[(1, &a_small), (2, &b_small)]);
+    let (pairs, _) = collide_set(&[(1, &a_small), (2, &b_small)]).unwrap();
     assert!(pairs.is_empty(), "contact tolerance itself: {pairs:?}");
 
     // Coincident boundaries have no point strictly inside either body.
-    assert_eq!(collide_set(&[(1, &a), (2, &a)]), (Vec::new(), Vec::new()));
+    assert_eq!(collide_set(&[(1, &a), (2, &a)]).unwrap(), (Vec::new(), Vec::new()));
 }
 
 #[test]
@@ -57,7 +57,7 @@ fn a_pair_with_unavailable_geometry_is_reported_as_unchecked() {
     let a = cube(0.0, 0.0, 0.0, 10.0);
     // A mesh has no B-rep for the depth query. A failed query must not certify the pair clear.
     let b = solidcraft_kernel::mesh_body(&[Vec3::new(1.0, 1.0, 1.0), Vec3::new(9.0, 2.0, 3.0), Vec3::new(2.0, 9.0, 9.0)], &[[0, 1, 2]]).unwrap();
-    let (pairs, unchecked) = collide_set(&[(1, &a), (2, &b)]);
+    let (pairs, unchecked) = collide_set(&[(1, &a), (2, &b)]).unwrap();
     assert!(pairs.is_empty(), "{pairs:?}");
     assert_eq!(unchecked, [(0, NotChecked::Overlap), (1, NotChecked::Overlap)]);
 }
@@ -98,7 +98,7 @@ mod exact_boxes_first {
             for body in [&outer, &inner] {
                 assert_eq!((body.face_count(), body.edge_count()), (6, 12));
             }
-            let (pairs, unchecked) = collide_set(&[(7, &outer), (9, &inner)]);
+            let (pairs, unchecked) = collide_set(&[(7, &outer), (9, &inner)]).unwrap();
             assert!(unchecked.is_empty(), "turned={turned}: {unchecked:?}");
             let &[(a, b, depth)] = pairs.as_slice() else {
                 panic!("turned={turned}: expected one collision, got {pairs:?}");
@@ -157,13 +157,19 @@ mod exact_boxes_first {
         bodies.push(box_solid(Vec3::new(295.0, -5.0, -10.0), Vec3::new(315.0, 15.0, 0.0)).unwrap());
         let tagged: Vec<_> = (0..).zip(&bodies).collect();
         DEPTH_QUERIES.with(|count| count.set(0));
-        assert_eq!(collide_set(&tagged), (Vec::new(), Vec::new()));
+        assert_eq!(collide_set(&tagged).unwrap(), (Vec::new(), Vec::new()));
         assert_eq!(DEPTH_QUERIES.with(Cell::get), 0);
 
         // A second tilted cylinder through the first must pass the same filter.
         bodies.push(solidcraft_kernel::transform_matrix(&shapes[0], placement([1.0, 0.0, 0.0], false)).unwrap());
         let tagged: Vec<_> = (0..).zip(&bodies).collect();
-        collide_set(&tagged);
+        collide_set(&tagged).unwrap();
+        assert_eq!(DEPTH_QUERIES.with(Cell::get), 1);
+
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        progress.cancel();
+        let cancelled = solidcraft_doc::progress::watch(progress, || collide_set(&tagged));
+        assert!(matches!(cancelled, Err(crate::EngineError::Cancelled(cmd)) if cmd == "contact.check"));
         assert_eq!(DEPTH_QUERIES.with(Cell::get), 1);
     }
 }
