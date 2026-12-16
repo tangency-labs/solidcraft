@@ -4,6 +4,7 @@
 //! side a fold's `stays` keeps put, and corner reliefs left out with a note. Each expected number
 //! is worked by hand beside its assert.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
 use serde_json::Value;
@@ -149,7 +150,7 @@ fn a_chamfers_edges_picked_as_bends_are_four_45_degree_bends() {
     // down, as the flat is read from the sheet's surface.
     let rows = bend_rows(&mut s);
     assert!(rows.len() == 4 && rows.iter().all(|row| row.0 == 45 && row.1 == "down" && (row.2 - 100.0).abs() < 1e-6), "{rows:?}");
-    let s0 = (r + t) * (PI / 8.0).tan();
+    let s0 = (r + t) * (PI / 8.0).det_tan();
     assert!((s0 - 5.0 * (SQRT_2 - 1.0)).abs() < 1e-12);
     let ba = PI / 4.0 * (r + k * t);
     let strips = 2.0 * (26.0 - s0) + 2.0 * (4.0 * SQRT_2 - 2.0 * s0) + (32.0 - 2.0 * s0);
@@ -431,7 +432,7 @@ fn alu_tray(s: &mut Session, deg: f64, rule: Value) {
 /// here: see the report of #9245's parity review.)
 #[test]
 fn a_corner_relief_that_does_not_fit_or_is_too_small_is_left_out_with_a_note() {
-    let s0 = 3.0 * 36f64.to_radians().tan();
+    let s0 = 3.0 * 36f64.to_radians().det_tan();
     assert!((90.0 - 2.0 * s0 - 85.640745).abs() < 1e-6 && 200.0 / 2.0 > 90.0 - 2.0 * s0);
     let mut notched = crate::session();
     alu_tray(&mut notched, 72.0, json!({}));

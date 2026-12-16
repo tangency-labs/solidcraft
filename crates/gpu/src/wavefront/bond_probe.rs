@@ -169,6 +169,7 @@ pub fn probe_bonded_native_hits(glass: &[[V3; 3]], carrier: &[[V3; 3]], cancel: 
         finite_slab: false,
         authored_large: false,
         extended_placement: true,
+        tiled_placement: false,
     };
     let c = solidcraft_viewport::Camera { fov: 0.6, ..Default::default() };
     let request = ImageRequest {

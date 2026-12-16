@@ -77,6 +77,7 @@ Keys handled by the window itself:
 | F6 | fit the view to the selection, or to everything shown when nothing is selected; with a drawing open, fit the sheet (as End does) |
 | ← → ↑ ↓ | turn the view 15° (with Shift, a quarter turn); while the Browser has the keyboard (after a click on one of its rows, until a click elsewhere), ↑ ↓ move the selection through its rows and ← → fold or unfold a row, and the view stays still (Preferences › Navigation › *Arrow keys move through the Browser while it has focus*) |
 | Ctrl+← → ↑ ↓ | pan the view |
+| Alt+← → | roll the view 15° about the line of sight (with Shift, a quarter turn) |
 | PageUp / PageDown | zoom in / out |
 | + / − | zoom in / out |
 | Ctrl+8 | look straight at the selected face, plane or sketch |

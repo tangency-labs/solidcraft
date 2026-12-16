@@ -168,6 +168,30 @@ fn a_gltf_node_tree_comes_in_as_components_with_instances() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The same file inserted twice: the second copy's bodies are renamed (`Block (2)`, `Peg (2)`)
+/// and go into its own components, and the first copy's bodies stay in theirs, live and once
+/// the design is saved and opened again.
+#[test]
+fn a_gltf_inserted_twice_keeps_the_first_copys_bodies_in_their_components() {
+    let dir = temp_dir("twice");
+    let (mut s, _, path) = robot(&dir, Some("z"));
+    let first = s.doc.body_components.clone();
+    let once = shown_boxes(&s);
+    run(&mut s, "file.insert_mesh", json!({"path": path, "up": "z"}));
+    for (body, component) in &first {
+        assert_eq!(s.doc.body_components.get(body), Some(component), "{body} stays in its component: {:?}", s.doc.body_components);
+    }
+    let mut twice: Vec<[i64; 6]> = once.iter().chain(&once).copied().collect();
+    twice.sort();
+    assert_eq!(shown_boxes(&s), twice);
+    let design = dir.join("twice.solidcraft").to_string_lossy().to_string();
+    run(&mut s, "file.save_as", json!({"path": design}));
+    let mut again = Session::default();
+    run(&mut again, "doc.open", json!({"path": design}));
+    assert_eq!(shown_boxes(&again), twice, "opened again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn gltf_y_up_stands_up_by_default() {
     let dir = temp_dir("up");

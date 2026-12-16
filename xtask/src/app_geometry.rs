@@ -18,7 +18,7 @@
 //!   sides both read a coordinate, a field named `x`, `y` or `z` (`a.x - b.x`, `u.y * v.z`);
 //! - a transcendental or root on coordinates, by its name: `sqrt`, `cbrt`, `sin`, `cos`, `tan`,
 //!   `sin_cos`, `asin`, `acos`, `atan`, `exp`, `ln`, `powi`, `powf`, as a method or a path call
-//!   (`f64::sqrt`, `det::sin`), when its receiver or an argument reads a coordinate or a vector op;
+//!   (`f64::sqrt`, `det::sin`), or the kernel's `DetMath` method of that name (`t.det_sin()`), when its receiver or an argument reads a coordinate or a vector op;
 //! - solves: `.solve(..)`;
 //! - mesh queries: `.raycast(..)`, `.tangent_chain(..)`, the `.triangles` field and
 //!   `closest_on_triangle(..)`.
@@ -455,9 +455,11 @@ impl<'ast> Visit<'ast> for Finder {
 
     fn visit_expr_method_call(&mut self, e: &'ast syn::ExprMethodCall) {
         let name = e.method.to_string();
+        // `a.det_sin()` (the kernel's `DetMath`) is `a.sin()` with the same bits everywhere.
+        let std_name = name.strip_prefix("det_").unwrap_or(&name);
         if let Some(what) = vector_method(&name, e.args.len()) {
             self.note(what);
-        } else if let Some(what) = ON_COORDINATES.iter().find(|n| **n == name)
+        } else if let Some(what) = ON_COORDINATES.iter().find(|n| **n == std_name)
             && (reads_coordinates(&e.receiver) || e.args.iter().any(reads_coordinates))
         {
             self.note(what);
@@ -552,9 +554,53 @@ fn per_crate(listed: &[Line<'_>], dirs: &[&str]) -> BTreeMap<String, (usize, usi
     n
 }
 
+/// A site's name without its directories: its file and function (`weld_groove.rs:lerp`).
+fn site_name(site: &str) -> &str {
+    site.rsplit_once('/').map_or(site, |(_, name)| name)
+}
+
+/// Per crate: the lines of `listed` that moved in with their file from another crate. Each is a
+/// line `before` lacks whose site name ([`site_name`]) a line of `before` in another crate has, that
+/// line gone from `listed`; each line of `before` moves once. Also a failure for each moved line
+/// that counts an operation more often than its line at the base.
+fn moved_in(listed: &[Line<'_>], before: &[Line<'_>], dirs: &[&str]) -> (BTreeMap<String, (usize, usize)>, Vec<String>) {
+    let mut taken = BTreeSet::new();
+    let mut n: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut raised = Vec::new();
+    for (site, ops) in listed {
+        if before.iter().any(|(b, _)| b == site) {
+            continue;
+        }
+        let krate = crate_of(site, dirs);
+        // A line still listed where it was has not moved: its copy is a new line.
+        let from = before.iter().find(|(b, _)| {
+            site_name(b) == site_name(site) && crate_of(b, dirs) != krate && !taken.contains(b) && !listed.iter().any(|(l, _)| l == b)
+        });
+        if let Some((b, was)) = from {
+            taken.insert(*b);
+            let e = n.entry(krate.to_owned()).or_default();
+            e.0 += 1;
+            e.1 += ops.values().sum::<usize>();
+            let gained: Vec<String> = ops
+                .iter()
+                .filter_map(|(op, k)| {
+                    let had = was.get(op).copied().unwrap_or(0);
+                    (*k > had).then(|| format!("{op} {k} (was {had})"))
+                })
+                .collect();
+            if !gained.is_empty() {
+                raised.push(format!("GREW: {site} moved in from {b} with more operations: {}", gained.join(", ")));
+            }
+        }
+    }
+    (n, raised)
+}
+
 /// The gate. A site in `found` that the base lacks and `list` does not name fails: this change
 /// added it. A listed site that uses an operation more than its line says fails. A crate whose
-/// lines or operations in `list` outnumber those in the base's ledger fails. A site the base
+/// lines or operations in `list` outnumber those in the base's ledger fails, unless the extra lines
+/// moved in with their files, site names unchanged ([`moved_in`]); then the lines and operations of
+/// all crates together must not outnumber the base's. A site the base
 /// already had that `list` does not name is reported, and a listed site that is not found or does
 /// less than its line says is a warning; neither fails. Without a base, the list is the base.
 fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str]) -> Result<String, String> {
@@ -600,14 +646,24 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
     let now = per_crate(&listed, dirs);
     // A base ledger in the format before counts (`dot,cross`) gives no crate totals to hold to.
     if let Some(before) = base.list.and_then(|b| parse_list(b).ok()) {
+        let (moved, raised) = moved_in(&listed, &before, dirs);
+        failures.extend(raised);
         let before = per_crate(&before, dirs);
         for (krate, (lines, ops)) in &now {
             let (was_lines, was_ops) = before.get(krate).copied().unwrap_or_default();
-            if *lines > was_lines || *ops > was_ops {
+            let (in_lines, in_ops) = moved.get(krate).copied().unwrap_or_default();
+            if *lines > was_lines + in_lines || *ops > was_ops + in_ops {
                 failures.push(format!(
-                    "GREW: {krate}'s lines in {LIST} went from {was_lines} lines and {was_ops} operations to {lines} and {ops}: a line may not move to another crate or be added"
+                    "GREW: {krate}'s lines in {LIST} went from {was_lines} lines and {was_ops} operations to {lines} and {ops}: a line may not move to another crate (unless with its file, its site name unchanged) or be added"
                 ));
             }
+        }
+        let total = |n: &BTreeMap<String, (usize, usize)>| n.values().fold((0, 0), |(l, o), (a, b)| (l + a, o + b));
+        let ((lines, ops), (was_lines, was_ops)) = (total(&now), total(&before));
+        if lines > was_lines || ops > was_ops {
+            failures.push(format!(
+                "GREW: all crates' lines in {LIST} went from {was_lines} lines and {was_ops} operations to {lines} and {ops}: a line that moves with its file leaves its old crate"
+            ));
         }
     }
     let by_crate = now.iter().map(|(c, (l, _))| format!("{} {l}", c.trim_start_matches("crates/"))).collect::<Vec<_>>().join(", ");
@@ -666,6 +722,10 @@ mod tests {
             fn layout(r: R) -> f64 { r.x + 4.0 * r.w }
             fn grow(a: &mut P, b: P) { a.x += b.x; }
             fn scalar(a: f64) -> f64 { a.sqrt() * a.cos() }
+            fn det_turn(p: P, t: f64) -> f64 { t.det_cos() * p.x + p.y.det_sin() + (p.x - t).det_powi(2) }
+            fn det_scalar(a: f64) -> f64 { a.sqrt() * a.det_cos() }
+            fn det_angle(u: P) -> f64 { u.y.det_atan2(u.x) }
+            fn det_len(v: P) -> f64 { v.x.det_hypot(v.y) }
             "#,
         )
         .unwrap();
@@ -675,6 +735,12 @@ mod tests {
         assert_eq!(s["grow"], ops(&[("components", 1)]));
         assert!(!s.contains_key("layout"), "one side without a coordinate is layout, not geometry");
         assert!(!s.contains_key("scalar"));
+        assert_eq!(s["det_turn"], ops(&[("components", 2), ("powi", 1), ("sin", 1)]), "DetMath methods count as the std method they replace");
+        assert!(!s.contains_key("det_scalar"), "det_cos of a plain angle is not on coordinates");
+        assert!(
+            !s.contains_key("det_angle") && !s.contains_key("det_len"),
+            "det_atan2 and det_hypot are not graded, as `det::atan2` and `f64::hypot` were not"
+        );
     }
 
     const DIRS: [&str; 4] = ["crates/doc", "crates/kernel", "crates/kernel/services", "crates/ui-egui"];
@@ -746,6 +812,34 @@ mod tests {
             grade(moved, &found(&["crates/ui-egui/src/b.rs:near", "crates/ui-egui/src/b.rs:tilt"]), at(&base(&BOTH), Some("a.rs:x dot\n")), &DIRS)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn a_line_that_moves_with_its_file_keeps_it() {
+        // a.rs moved from doc to ui-egui, its function's name and line unchanged
+        let moved = "crates/ui-egui/src/a.rs:tilt dot=1\ncrates/ui-egui/src/b.rs:near dot=1\n";
+        let now = found(&["crates/ui-egui/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near"]);
+        let ok = grade(moved, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap();
+        assert!(ok.contains("ui-egui 2"), "{ok}");
+        // a new site in the crate it moved to still fails
+        let added = "crates/ui-egui/src/a.rs:tilt dot=1\ncrates/ui-egui/src/b.rs:near dot=1\ncrates/ui-egui/src/c.rs:pick dot=1\n";
+        let now = found(&["crates/ui-egui/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near", "crates/ui-egui/src/c.rs:pick"]);
+        let e = grade(added, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
+        assert!(e.contains("GREW: crates/ui-egui's lines") && e.contains("GREW: all crates'"), "{e}");
+        // so does a copy whose line also stays where it was, even when another line goes to pay for it
+        let kept = "crates/doc/src/a.rs:tilt dot=1\ncrates/ui-egui/src/a.rs:tilt dot=1\ncrates/ui-egui/src/b.rs:near dot=1\n";
+        let now = found(&["crates/doc/src/a.rs:tilt", "crates/ui-egui/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near"]);
+        let e = grade(kept, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
+        assert!(e.contains("GREW: all crates'"), "{e}");
+        let three = "crates/doc/src/a.rs:tilt dot=1\ncrates/doc/src/c.rs:pick dot=1\ncrates/ui-egui/src/b.rs:near dot=1\n";
+        let at_base = base(&["crates/doc/src/a.rs:tilt", "crates/doc/src/c.rs:pick", "crates/ui-egui/src/b.rs:near"]);
+        let e = grade(kept, &now, at(&at_base, Some(three)), &DIRS).unwrap_err();
+        assert!(e.contains("GREW: crates/ui-egui's lines"), "{e}");
+        // and a moved line with more operations, even when another line in its new crate goes
+        let raised = "crates/ui-egui/src/a.rs:tilt dot=2\n";
+        let now: BTreeMap<String, Ops> = [("crates/ui-egui/src/a.rs:tilt".to_string(), ops(&[("dot", 2)]))].into();
+        let e = grade(raised, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
+        assert!(e.contains("GREW: crates/ui-egui/src/a.rs:tilt moved in from crates/doc/src/a.rs:tilt") && e.contains("dot 2 (was 1)"), "{e}");
     }
 
     #[test]

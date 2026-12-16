@@ -14,8 +14,8 @@ use solidcore_ops::boolean::boolean;
 use solidcore_ops::history::{recorded, Change, FaceOrigin, History, Made};
 use solidcore_ops::sweep::{planar_faces, Curve};
 use solidcore_ops::{
-    make_box, make_cylinder, offset_faces, offset_sheet, session, shell, thicken, Body, BooleanOp,
-    Order,
+    make_box, make_cylinder, make_sphere, offset_faces, offset_sheet, session, shell, thicken,
+    Body, BooleanOp, Order,
 };
 
 fn all_fixes() {
@@ -177,4 +177,115 @@ fn face_at_z(b: &Body, o: &Order, z: f64) -> usize {
                 && (b.face_centroid(o, f, 1e-8).unwrap().centroid[2] - z).abs() < 1e-9
         })
         .unwrap()
+}
+
+/// #30905: a second `offset::shell` on a body must clear the `OFFSET_ROLE` marks left by the
+/// first shell from the notification store so only the faces made by the second shell carry
+/// `OFFSET_ROLE` (11 of 22 faces, matching the result when the first shell's marks are cleared
+/// before the second shell).
+#[test]
+fn a_second_shell_clears_earlier_offset_role_marks() {
+    use solidcore::error::EntityRef;
+    use solidcore::geom::attribute::ids;
+
+    let count_roles = |b: &Body| -> (usize, usize) {
+        let brep = b.lock();
+        let faces = brep.face_list();
+        let marked = faces
+            .iter()
+            .filter(|&&f| {
+                brep.entity_attributes(EntityRef::Face(f))
+                    .into_iter()
+                    .any(|(_, a)| a.attribute_id() == ids::OFFSET_ROLE)
+            })
+            .count();
+        (marked, faces.len())
+    };
+
+    let face_in_x_plane = |b: &Body, o: &Order, x: f64| -> usize {
+        (0..o.faces.len())
+            .find(|&f| {
+                b.face_plane_normal(o, f)
+                    .unwrap()
+                    .is_some_and(|n| n.value[0].abs() > 0.5)
+                    && (b.face_centroid(o, f, 1e-8).unwrap().centroid[0] - x).abs() < 1e-9
+            })
+            .unwrap()
+    };
+
+    // Test both outward (+2, +1 opening x = 0: #30905's exact 6/11 -> 11/22 case) and inward
+    // (-2, -0.5 opening x = 0) double shells against a fresh record-round-tripped baseline.
+    for (first_t, second_t, want_first) in
+        [(2.0_f64, 1.0_f64, (6, 11)), (-2.0_f64, -0.5_f64, (5, 11))]
+    {
+        let b = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]).unwrap();
+        let order = b.own_order();
+        let top = face_at_z(&b, &order, 20.0);
+        shell(&b, &order, &[top], first_t).unwrap();
+        assert_eq!(count_roles(&b), want_first, "first_t={first_t}");
+
+        // Baseline: stripping attributes via record round-trip before the second shell.
+        let (rec, _) = b.to_record().unwrap();
+        let (fresh, fresh_order) = Body::from_record(&rec, true).unwrap();
+        let fresh_side = face_in_x_plane(&fresh, &fresh_order, 0.0);
+        shell(&fresh, &fresh_order, &[fresh_side], second_t).unwrap();
+        let baseline = count_roles(&fresh);
+        if first_t > 0.0 {
+            assert_eq!(baseline, (11, 22));
+        }
+
+        // Second shell directly on `b` (carrying first shell's OFFSET_ROLE marks): must match.
+        let order = b.own_order();
+        let side = face_in_x_plane(&b, &order, 0.0);
+        shell(&b, &order, &[side], second_t).unwrap();
+        assert_eq!(count_roles(&b), baseline, "first_t={first_t}");
+
+        // Every face carrying OFFSET_ROLE must carry at most one OFFSET_ROLE attribute.
+        let brep = b.lock();
+        for &f in brep.face_list() {
+            let count = brep
+                .entity_attributes(EntityRef::Face(f))
+                .into_iter()
+                .filter(|(_, a)| a.attribute_id() == ids::OFFSET_ROLE)
+                .count();
+            assert!(
+                count <= 1,
+                "first_t={first_t}: face {f:?} carried {count} OFFSET_ROLE marks"
+            );
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#31454: a 60 × 40 × 30 block with a radius 5 ball cut from a side
+/// face (the ball's centre on the face) is hollowed with walls `t` thick, closed. The dimple's
+/// half sphere is bounded by two meridians from pole to pole, and was refused at every wall
+/// (`LoopGapUncertified`) unless its seam already ran across it (the -X side). The cavity is the
+/// block shrunk by `t`, less the cap of the ball grown to 5 + t that reaches past the cavity's
+/// wall, a cap of height 5: π·25·(3(5 + t) − 5)/3.
+#[test]
+fn a_block_with_a_half_ball_dimple_in_a_side_shells_closed() {
+    all_fixes();
+    let ball = (2.0 / 3.0) * PI * 125.0;
+    let sides = [
+        ([5.0, -20.0, 15.0], 1.0),
+        ([5.0, -20.0, 15.0], 0.2),
+        ([5.0, 20.0, 15.0], 1.0),
+        ([30.0, 5.0, 15.0], 1.0),
+        ([-30.0, 5.0, 15.0], 1.0),
+    ];
+    for (centre, t) in sides {
+        let b = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 30.0]).unwrap();
+        let dimple = make_sphere(centre, 5.0).unwrap();
+        let b = boolean(b, dimple, BooleanOp::Subtract).unwrap().unwrap();
+        let order = b.own_order();
+        shell(&b, &order, &[], -t).unwrap_or_else(|e| panic!("{centre:?}, wall {t}: {e:?}"));
+        let cavity = (60.0 - 2.0 * t) * (40.0 - 2.0 * t) * (30.0 - 2.0 * t)
+            - PI * 25.0 * (3.0 * (5.0 + t) - 5.0) / 3.0;
+        let want = 60.0 * 40.0 * 30.0 - ball - cavity;
+        let got = b.volume(1e-9).unwrap();
+        assert!(
+            near(got, want, 1e-6),
+            "{centre:?}, wall {t}: volume {got} vs {want}"
+        );
+    }
 }
