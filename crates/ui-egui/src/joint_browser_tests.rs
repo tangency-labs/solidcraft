@@ -534,9 +534,9 @@ fn each_placement_lists_the_joints_that_attach_it() {
 }
 
 /// A subassembly lists the joints between its own parts in a Joints row of its own, and the
-/// design's Joints row lists only the design's: a joint from the design to a part inside the
-/// subassembly is the design's, and the part lists it in "Joints in <design>". The subassembly's
-/// own joints are listed in its Joints row only, not again on its parts.
+/// design's Joints row lists only the design's. Each placement lists the joints of the assembly
+/// it is placed in, one level up: a joint from the design to a part inside the subassembly is the
+/// design's and attaches the subassembly's placement, not the part; the part lists S's joint.
 #[test]
 fn a_subassembly_lists_its_own_joints_apart_from_the_designs() {
     let mut h = harness();
@@ -567,14 +567,17 @@ fn a_subassembly_lists_its_own_joints_apart_from_the_designs() {
         assert!(crate::dialogs_assembly::design_owns_joint(&doc, id(&h, joint)), "{joint} is the design's");
     }
     assert!(!crate::dialogs_assembly::design_owns_joint(&doc, id(&h, "Slide")), "Slide is S's");
-    let owned: Vec<String> = crate::dialogs_assembly::owned_joints(&doc, &[s_occurrence], s_component).into_iter().map(|j| j.name).collect();
-    assert_eq!(owned, ["Slide"]);
-    let at_p: Vec<String> = crate::dialogs_assembly::placement_joints(&doc, &[s_occurrence, p]).iter().map(|j| j.name.clone()).collect();
-    assert_eq!(at_p, ["Bolt"], "P's folder lists the design's joint that attaches it; Slide is S's alone");
-    // P has "Joints in" the open design, and no "Joints in S".
+    let named = |list: Vec<crate::dialogs_assembly::PlacementJoint>| list.into_iter().map(|j| (j.name, j.other)).collect::<Vec<_>>();
+    let pair = |name: &str, other: &str| (name.to_string(), other.to_string());
+    // S's own row names both parts each joint joins.
+    assert_eq!(named(crate::dialogs_assembly::owned_joints(&doc, &[s_occurrence], s_component)), [pair("Slide", "P:1 – Q:1")]);
+    // P lists S's joint, one level up; the design's Bolt attaches S, two levels up from P.
+    assert_eq!(named(crate::dialogs_assembly::placement_joints(&doc, &[s_occurrence, p]).to_vec()), [pair("Slide", "Q:1")]);
+    assert_eq!(named(crate::dialogs_assembly::placement_joints(&doc, &[s_occurrence]).to_vec()), [pair("Bolt", "C:1")]);
+    assert_eq!(crate::dialogs_assembly::joined_names(&doc, id(&h, "Bolt")), "C:1 – S:1", "the design's row names Bolt's placements");
     let labels: Vec<String> = crate::browser::drawn_rows().into_iter().map(|r| r.0).collect();
     let design = format!("Joints in {}", crate::documents::tab_name(&h.app, &h.app.session));
-    assert!(!labels.iter().any(|l| l == "Joints in S") && labels.contains(&design), "{labels:?}");
+    assert!(labels.iter().any(|l| l == "Joints in S") && labels.contains(&design), "{labels:?}");
 
     // The design's row lists Bolt but not Slide; S's own row, opened, lists Slide above its Origin.
     let rows = |label: &str| crate::browser::drawn_rows().into_iter().filter(|r| r.0 == label).count();
@@ -592,10 +595,11 @@ fn a_subassembly_lists_its_own_joints_apart_from_the_designs() {
     assert_eq!((order[slide - 1].as_str(), order[slide + 1].as_str()), ("Joints", "Origin"), "{order:?}");
 }
 
-/// An assembly in an assembly: a joint between two parts of the inner one, A2 inside A1, is
-/// listed in A2's own Joints row, and neither part lists it again.
+/// An assembly in an assembly: each placement lists only the joints of the assembly it is placed
+/// in, one level up. XY, between X and Y inside A2 (inside A1), is A2's: X and Y list it. Bolt,
+/// from the design's C to X, is the design's: it attaches A1, and neither A2 nor X lists it.
 #[test]
-fn a_nested_subassembly_lists_its_joints_in_its_own_row_only() {
+fn a_nested_subassembly_lists_joints_one_level_deep() {
     let mut h = harness();
     let mut run = |id: &str, p: serde_json::Value| h.app.run(id, p).unwrap();
     run("component.activate", json!({"component": "root"}));
@@ -612,17 +616,24 @@ fn a_nested_subassembly_lists_its_joints_in_its_own_row_only() {
         "joint.create",
         json!({"type": "rigid", "name": "XY", "a": {"occurrence": "X:1", "face": [105, 5, 10]}, "b": {"occurrence": "Y:1", "face": [105, 5, 10]}}),
     );
+    run(
+        "joint.create",
+        json!({"type": "rigid", "name": "Bolt", "a": {"occurrence": "C:1", "face": [70, 20, 5]}, "b": {"occurrence": "X:1", "face": [105, 5, 0]}}),
+    );
     h.frames(3);
 
     let doc = h.app.session.doc.clone();
     let (a1, a2, x, y) = (occurrence(&h, "A1:1"), occurrence(&h, "A2:1"), occurrence(&h, "X:1"), occurrence(&h, "Y:1"));
+    let names =
+        |path: &[u64]| crate::dialogs_assembly::placement_joints(&doc, path).iter().map(|j| (j.name.clone(), j.other.clone())).collect::<Vec<_>>();
+    let pair = |name: &str, other: &str| (name.to_string(), other.to_string());
     let owned: Vec<String> = crate::dialogs_assembly::owned_joints(&doc, &[a1, a2], a2_component).into_iter().map(|j| j.name).collect();
     assert_eq!(owned, ["XY"], "A2 owns XY");
-    for part in [x, y] {
-        assert!(crate::dialogs_assembly::placement_joints(&doc, &[a1, a2, part]).is_empty(), "no part lists XY again");
-    }
-    let labels: Vec<String> = crate::browser::drawn_rows().into_iter().map(|r| r.0).collect();
-    assert!(!labels.iter().any(|l| l == "Joints in A2"), "{labels:?}");
+    assert_eq!(names(&[a1]), [pair("Bolt", "C:1")], "the design's Bolt attaches A1, placed in the design");
+    assert!(names(&[a1, a2]).is_empty(), "A2 is placed in A1, which owns no joint");
+    assert_eq!(names(&[a1, a2, x]), [pair("XY", "Y:1")], "X lists A2's joint, not the design's Bolt");
+    assert_eq!(names(&[a1, a2, y]), [pair("XY", "X:1")]);
+    assert_eq!(crate::dialogs_assembly::joined_names(&doc, id(&h, "Bolt")), "C:1 – A1:1");
     // The top Joints row lists the design's own joints (A2's own row starts closed).
     let rows = |label: &str| crate::browser::drawn_rows().into_iter().filter(|r| r.0 == label).count();
     assert_eq!((rows("Hinge"), rows("XY")), (1, 0));

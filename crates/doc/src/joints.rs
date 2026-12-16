@@ -1029,18 +1029,25 @@ impl Joint {
 
     /// The placement path down to [`Joint::owner`]: empty for a joint of the design itself.
     pub fn owner_path(&self, doc: &Document) -> Vec<u64> {
-        let way = |side: &JointOrigin| -> Vec<u64> {
-            let mut path = doc.occurrences.iter().find(|o| o.id == side.occurrence).map(|o| doc.first_path(o.parent)).unwrap_or_default();
-            path.extend(side.occurrences().filter(|o| *o != 0));
-            path
-        };
-        let (mut a, b) = (way(&self.a), way(&self.b));
+        let (mut a, b) = self.side_paths(doc);
         let mut shared = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
         if shared == a.len() && shared == b.len() {
             shared = shared.saturating_sub(1);
         }
         a.truncate(shared);
         a
+    }
+
+    /// Each side's way down from the design, as [`Joint::owner_path`] reads it: its occurrence's
+    /// parent placements (each through its component's first placement), then the occurrences
+    /// the side names. Empty for a side on the design's own bodies.
+    pub fn side_paths(&self, doc: &Document) -> (Vec<u64>, Vec<u64>) {
+        let way = |side: &JointOrigin| -> Vec<u64> {
+            let mut path = doc.occurrences.iter().find(|o| o.id == side.occurrence).map(|o| doc.first_path(o.parent)).unwrap_or_default();
+            path.extend(side.occurrences().filter(|o| *o != 0));
+            path
+        };
+        (way(&self.a), way(&self.b))
     }
 
     /// Whether either side of the joint refers to one of these occurrences.
