@@ -2157,7 +2157,7 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
         }
         "ui.moveOccurrence" => {
             item.params = Some(json!({"occurrence": placement.occurrence, "path": path}));
-            item.enabled = movable;
+            item.enabled = movable || selected_paths.len() > 1;
         }
         "ui.properties" => item.params = Some(json!({"occurrence": placement.occurrence, "path": path})),
         "ui.turnUpAxis" => item.enabled = movable,
