@@ -450,6 +450,44 @@ fn public_drawing_close_takes_its_sheet_views_and_leaves_the_models_undo_alone()
     assert_eq!(h.app.run("drawing.close", json!({})).unwrap()["closed"], Value::Null);
 }
 
+/// #31733: New drawing… on a drawing, then that drawing opened again by the `drawing.open`
+/// command and closed: the close takes its Sheet views, as any close does, and the model's undo
+/// runs. New drawing…'s mark of the drawing it left went with the open.
+#[test]
+fn a_drawing_opened_by_command_after_new_drawing_closes_fully() {
+    use solidcraft_engine::doc::ids;
+    use solidcraft_views::ViewKind;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":5})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.frames(3);
+    let drawing_id = h.app.session.drawing("drawing.inspect").unwrap().id;
+    let sheet_id = h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id;
+    let subject = crate::sheet_views::subject(drawing_id, sheet_id);
+
+    crate::drawing_workspace::new_drawing(&mut h.app);
+    h.frames(2);
+    assert_eq!(h.app.session.open_drawing, None, "New drawing… closes the drawing for its setup page");
+    assert_eq!(h.app.drawing_workspace.return_to, Some(drawing_id));
+
+    h.app.run("drawing.open", json!({"drawing": ids::encode(drawing_id)})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.open_drawing, Some(drawing_id));
+    assert_eq!(h.app.drawing_workspace.return_to, None, "the open ends the setup page's way back");
+
+    h.app.run("drawing.close", json!({})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.open_drawing, None, "the drawing is closed");
+    assert!(
+        !h.app.docs.views.views().iter().any(|view| view.kind == ViewKind::Sheet && view.subject.as_deref() == Some(subject.as_str())),
+        "the closed drawing's Sheet view is gone"
+    );
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap_or_else(|error| panic!("the model's undo must run after the close: {error}"));
+    assert_eq!(h.app.run("drawing.close", json!({})).unwrap()["closed"], Value::Null, "a second close has nothing to close");
+}
+
 #[test]
 fn narrow_sheet_detail_keeps_view_outlines_but_omits_hatch_groups() {
     let stroke = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(20.0, 10.0) }], closed: false, width_mm: 0.25, pattern: None };

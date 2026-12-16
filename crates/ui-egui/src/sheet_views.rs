@@ -206,6 +206,11 @@ fn owned_by(session: &solidcraft_engine::Session, view: &DesignView, drawing: u6
 
 /// Window effects of public drawing commands. Headless Session execution has no UI effects.
 pub(crate) fn command_opened(app: &mut SolveApp, id: &str, reply: &serde_json::Value) {
+    // A drawing opened or made by any path ends New drawing…'s setup page: the drawing it left is
+    // no longer the one to go back to, and a later close must take the views (#31733).
+    if matches!(id, "drawing.open" | "drawing.create") {
+        app.drawing_workspace.return_to = None;
+    }
     if !app.preferences.design_sub_tab_sheets || !matches!(id, "drawing.open" | "drawing.create" | "drawing.sheet.add") {
         return;
     }
