@@ -274,6 +274,9 @@ pub(super) struct ContactDepth {
     tolerance: f64,
 }
 
+/// Proven member hits and whether every tested member pair was decided.
+pub(super) type ContactHits = (Vec<(Member, Member, f64)>, bool);
+
 /// The bodies of a geometry where one placement puts them. A body's mesh is placed the first time
 /// a pair asks for it: most pairs are apart by their boxes alone, and their meshes are not placed.
 struct Placed<'g> {
@@ -883,10 +886,11 @@ impl ContactGeometry {
     /// The pairs of set members whose bodies pass through each other in `s`, with how deep the
     /// first two bodies found go (every pair, or the first found when `all` is false). `work`
     /// adds up the cost, refused past `budget`.
-    pub(super) fn hits(&self, s: &Session, work: &mut usize, budget: usize, all: bool) -> Result<Vec<(Member, Member, f64)>> {
+    pub(super) fn hits(&self, s: &Session, work: &mut usize, budget: usize, all: bool) -> Result<ContactHits> {
         let mut out: Vec<(Member, Member, f64)> = Vec::new();
         // The member pairs found so far (ordered key first).
         let mut found: BTreeSet<(MemberKey, MemberKey)> = BTreeSet::new();
+        let mut undecided = BTreeSet::new();
         let placed = self.place(s)?;
         for (i, (_, _, oa, ob)) in self.pairs.iter().enumerate() {
             // Members already found colliding need no more of their bodies tested.
@@ -896,16 +900,17 @@ impl ContactGeometry {
             }
             let depth = self.depth(i, &placed, work, budget, None)?;
             if depth.lower > depth.tolerance {
+                undecided.remove(&key);
                 found.insert(key);
                 out.push((oa.clone(), ob.clone(), depth.lower));
                 if !all {
                     break;
                 }
             } else if depth.upper > depth.tolerance {
-                return Err(limit("the contact depth bounds straddle the hit tolerance"));
+                undecided.insert(key);
             }
         }
-        Ok(out)
+        Ok((out, undecided.is_empty()))
     }
 
     /// Enclose each pair's starting depth, in pair order, at the sweep's resolution.

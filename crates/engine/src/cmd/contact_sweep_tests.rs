@@ -8,7 +8,9 @@ use solidcraft_doc::{Mat, apply_point};
 use solidcraft_geom::{Aabb3, Bvh, Mesh, MeshGeom};
 use solidcraft_kernel::api::record::Vec3;
 
-use super::{CachedBody, ContactDepth, ContactGeometry, Gap, MEASURED, Member, MemberKey, Outlines, PLACED, Placed, member_pair, reach_box};
+use super::{
+    CachedBody, ContactDepth, ContactGeometry, ContactHits, Gap, MEASURED, Member, MemberKey, Outlines, PLACED, Placed, member_pair, reach_box,
+};
 use crate::{Result, Session};
 
 fn run(s: &mut Session, command: &str, p: Value) -> Value {
@@ -126,7 +128,8 @@ fn contact_depth_at_the_threshold_leaves_a_partial_check() {
         cached.exact_box = cached.body.exact_bounds().unwrap();
         cached.size = 1250.0;
     }
-    assert!(geometry.hits(&s, &mut 0, usize::MAX, true).is_ok());
+    let (hits, complete) = geometry.hits(&s, &mut 0, usize::MAX, true).unwrap();
+    assert!(hits.is_empty() && !complete);
 }
 
 fn rail_value(s: &Session) -> f64 {
@@ -805,8 +808,8 @@ fn same<T: PartialEq + std::fmt::Debug>(new: &Result<T>, old: &Result<T>, what: 
 /// A hit with its depth as bits, so that the comparison is to the bit.
 type Hit = (Member, Member, u64);
 
-fn hit_bits(r: Result<Vec<(Member, Member, f64)>>) -> Result<Vec<Hit>> {
-    r.map(|hits| hits.into_iter().map(|(a, b, d)| (a, b, d.to_bits())).collect())
+fn hit_bits(r: Result<ContactHits>) -> Result<(Vec<Hit>, bool)> {
+    r.map(|(hits, complete)| (hits.into_iter().map(|(a, b, d)| (a, b, d.to_bits())).collect(), complete))
 }
 
 fn bracket_bits(d: ContactDepth) -> [u64; 2] {
@@ -867,7 +870,7 @@ fn checks_on_random_drives_match_fresh_measurements() {
         same(&new, &old, &format!("hits at step {step}, {value}, budget {budget}"));
         assert_eq!(new_work, old_work, "hits work at step {step}");
         errors += usize::from(new.is_err());
-        hits_found += new.as_ref().map_or(0, Vec::len);
+        hits_found += new.as_ref().map_or(0, |(hits, _)| hits.len());
         let (mut new_work, mut old_work) = (start, start);
         let new = depth_bits(g.depths(&s, &mut new_work, budget, None));
         let old = depth_bits(uncached(&g, |fresh| fresh.depths(&s, &mut old_work, budget, None)));
@@ -1080,7 +1083,8 @@ fn only_pairs_near_each_other_have_their_meshes_placed() {
     let g = ContactGeometry::new(&s).unwrap();
     let before = meshes_placed();
     assert!(g.gaps(&s, 1e-3, &mut 0, usize::MAX).unwrap().is_empty());
-    assert!(g.hits(&s, &mut 0, usize::MAX, true).unwrap().is_empty());
+    let (hits, complete) = g.hits(&s, &mut 0, usize::MAX, true).unwrap();
+    assert!(hits.is_empty() && complete);
     let depths = g.depths(&s, &mut 0, usize::MAX, None).unwrap();
     assert_eq!(depths.len(), 1);
     assert!(depths.iter().all(|d| d.upper <= d.tolerance));
@@ -1096,7 +1100,9 @@ fn only_pairs_near_each_other_have_their_meshes_placed() {
     let first = meshes_placed();
     for k in 0..10_u32 {
         drive(&mut s, json!(f64::from(k)));
-        assert_eq!(g.hits(&s, &mut 0, usize::MAX, true).unwrap().len(), 2);
+        let (hits, complete) = g.hits(&s, &mut 0, usize::MAX, true).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(complete);
     }
     assert_eq!(meshes_placed(), first, "still pairs: answered without placing a mesh");
 }

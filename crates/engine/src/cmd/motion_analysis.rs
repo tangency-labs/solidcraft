@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use solidcraft_doc::motion::MotionStudy;
 use solidcraft_doc::{Document, FeatureKind, apply_point};
 
-use super::contact_sweep::{ContactGeometry, Member, MemberKey};
+use super::contact_sweep::{ContactGeometry, MemberKey};
 use super::{drive_with_contact, joint_id, keyed, occurrences_with_root, path_world, study_index, traced_point, values_at};
 use crate::cmd::joints::{active_joint_values, occurrence_id};
 use crate::params::{bad, bool_, num};
@@ -509,7 +509,7 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
             truncated = true;
             return Ok(false);
         }
-        let hits: Vec<(Member, Member, f64)> = match geometry.hits(t, &mut work, budget, true) {
+        let (hits, complete) = match geometry.hits(t, &mut work, budget, true) {
             Ok(h) => h,
             Err(_) if work > budget => {
                 truncated = true;
@@ -518,6 +518,9 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
             Err(e) => return Err(e),
         };
         checked = k + 1;
+        if !complete {
+            unchecked.insert(k);
+        }
         for ((a, an), (b, bn), depth) in hits {
             // Each pair once, ordered by member key.
             let ((a, an), (b, bn)) = if a <= b { ((a, an), (b, bn)) } else { ((b, bn), (a, an)) };
@@ -580,7 +583,7 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
         })
         .collect();
     // A check cut short says nothing about the steps it did not reach, so it is not clear (#7855).
-    let clear = collisions.is_empty() && !truncated && unbuilt.is_empty();
+    let clear = collisions.is_empty() && !truncated && unchecked.is_empty();
     let unbuilt: Vec<UnbuiltCable> = unbuilt
         .into_values()
         .map(|(cable, samples, reason)| UnbuiltCable { cable, first_step: step_of(&m, samples[0], n), steps: ranges(&m, &samples, n), reason })
