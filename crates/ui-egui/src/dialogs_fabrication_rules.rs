@@ -409,7 +409,7 @@ pub(crate) fn show(ctx: &egui::Context, app: &mut SolveApp) -> (bool, Option<(Co
     let window = ui_kit::Window::new(id(), "settings", tr!("ui.joint_rules.title"));
     // While a prompt is open Enter is the prompt's: the window, drawn first, leaves it alone.
     let window = if modal { window } else { window.fields() };
-    let (closed, action) = window.cards(4.5).actions("", tr!("ui.close"), None).show(ctx, true, |ui| {
+    let (closed, action) = window.cards(3.0).actions("", tr!("ui.close"), None).show(ctx, true, |ui| {
         ui.add_enabled_ui(!modal, |ui| desktop_fields(ui, |host| body(host, &mut m, library)));
     });
     if !modal && (closed || action == ui_kit::Action::Cancel) {
