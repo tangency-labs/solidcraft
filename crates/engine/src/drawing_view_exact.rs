@@ -141,11 +141,14 @@ impl KeptKind {
 /// Which hidden-line drawing a view asks `hlr` for: the scene's bodies in its order (each by its
 /// index among the state's bodies, the index of the body its geometry is prepared from, and where
 /// it is from that one, in bits), prepared with their tangent edges left out or not, seen along the
-/// view's axes (their bits), with `hlr`'s options (as they print). Neither the view's scale nor
+/// view's axes (their bits), with `hlr`'s options (as they print), drawing the lines of the bodies
+/// `lines_of` marks (a body drawn from the mesh only hides the others). Neither the view's scale nor
 /// what it shows of the lines comes into it.
 #[derive(Clone, PartialEq, Eq)]
 struct FoundOf {
     bodies: Vec<(usize, usize, Vec<u64>)>,
+    /// Per body of `bodies`, whether its lines were drawn: the others only hide what is behind them.
+    lines_of: Vec<bool>,
     hides: bool,
     axes: [u64; 6],
     opts: String,
@@ -342,9 +345,24 @@ impl PreparedBodies {
 }
 
 /// What a view asks of `hlr`: every edge it can draw (the view's rule picks which are kept), no
-/// freeform faces (their bodies fall back), on the meshes' own worker cap, within `hlr`'s budgets.
+/// freeform faces (their bodies fall back), on [`hlr_workers`], within `hlr`'s budgets.
 pub(super) fn options() -> hlr::Options {
-    hlr::Options { tangent_edges: true, freeform: false, threads: mesh_lines::WORKERS, ..hlr::Options::default() }
+    hlr::Options { tangent_edges: true, freeform: false, threads: hlr_workers(), ..hlr::Options::default() }
+}
+
+/// The threads hidden lines and preparing bodies for them run on: every core the process may use
+/// (at most `hlr`'s own cap). Their work is curves, rays and trims, with no mesh of its own, so
+/// unlike meshing ([`mesh_lines::WORKERS`]) it needs no cap for memory; the drawing is the same on
+/// any number of threads. The browser build keeps the meshes' count.
+fn hlr_workers() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::available_parallelism().map_or(1, usize::from).clamp(1, hlr::MAX_THREADS)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        mesh_lines::WORKERS
+    }
 }
 
 /// The exact lines of the bodies `placed` holds, one per shown body of `shown` and in its order, in
@@ -548,8 +566,11 @@ impl Calls<'_> {
             refuse(exact, |i| keep.get(i) == Some(&true));
             return Ok(());
         };
+        // Only the lines kept are drawn: the other bodies are in the scene to hide what is behind them.
+        let lines_of: Vec<bool> = shown_at.iter().map(|i| keep.get(*i) == Some(&true)).collect();
         let of = FoundOf {
             bodies,
+            lines_of: lines_of.clone(),
             hides: !self.request.tangent_edges,
             axes: [self.view.x, self.view.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits)).concat().try_into().unwrap_or_default(),
             opts: format!("{:?}", self.opts),
@@ -569,7 +590,7 @@ impl Calls<'_> {
                     refuse(exact, |i| keep.get(i) == Some(&true));
                     return Ok(());
                 };
-                let found = match hlr::hidden_lines(defs, &scene, &self.view, self.opts, cancel) {
+                let found = match hlr::hidden_lines_of(defs, &scene, &lines_of, &self.view, self.opts, cancel) {
                     Ok(found) => Arc::new(found),
                     Err(HlrError::Cancelled) => return Err(DrawError::Cancelled),
                     Err(_) => {
@@ -822,7 +843,7 @@ fn prepare(
             Some(((!item.body.body.is_mesh()).then_some(&item.body.body), omit, left_out))
         })
         .collect();
-    let mut made = solidcraft_kernel::map_on_threads(&wanted, mesh_lines::WORKERS, |(body, omit, left_out)| {
+    let mut made = solidcraft_kernel::map_on_threads(&wanted, hlr_workers(), |(body, omit, left_out)| {
         // A body not started by the time of a cancel is not prepared at all: the workers take
         // every queued body, and preparing one reads and copies it before the kernel looks.
         if cancel() {
