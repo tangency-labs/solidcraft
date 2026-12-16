@@ -141,6 +141,16 @@ struct Pull {
     tip: Pos2,
     /// It drags one of the sketch's dimensions (a side face): a click on it opens no box.
     sketch: bool,
+    /// It stands off the face and points onto it, its tip at `at` (a fillet's round, whose arrow
+    /// points in); else it stands on the face and points out from it.
+    onto: bool,
+}
+
+impl Pull {
+    /// The arrow's tail and tip in the model, `len` long.
+    fn ends(&self, len: f64) -> (Vec3, Vec3) {
+        if self.onto { (self.at - self.dir * len, self.at) } else { (self.at, self.at + self.dir * len) }
+    }
 }
 
 /// A value as drawn this frame.
@@ -518,14 +528,25 @@ fn chamfer_marks(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> (Vec
         st.bodies.iter().filter(|b| !b.body.is_mesh()).find_map(|b| {
             (0..b.body.face_count())
                 .find(|f| crate::context_menu::face_feature(app, b, *f) == Some(id) && b.body.planar_face(*f).is_some())
-                .and_then(|f| b.body.planar_face(f).map(|pl| (b.name.clone(), f, pl.origin)))
+                .map(|f| (b.name.clone(), f, None))
         })
     };
-    let Some((body, face, at)) = picked.or_else(first) else { return none };
+    let Some((body, face, at)) = picked.map(|(b, f, p)| (b, f, Some(p))).or_else(first) else { return none };
     let Some(b) = st.body(&body) else { return none };
     let Some(chamfer) = b.body.planar_face(face) else { return none };
-    // The flat faces beside the chamfer face, each once.
     let q = solidcraft_engine::kernel::query::Query::of(&b.body);
+    // Where the section runs: the picked point, else the middle of the chamfer face (the mean of
+    // its edges' middles), so the dimensions stand at the chamfer and not off past its end.
+    let middles: Vec<Vec3> = solidcraft_engine::kernel::face_edge_indices(&b.body, face)
+        .into_iter()
+        .filter_map(|e| {
+            let [t0, t1] = q.edge_interval(e)?;
+            q.edge_at(e, (t0 + t1) * 0.5).map(|(p, _)| p)
+        })
+        .collect();
+    let middle = (!middles.is_empty()).then(|| middles.iter().fold(Vec3::ZERO, |a, p| a + *p) / middles.len() as f64);
+    let Some(at) = at.or(middle) else { return none };
+    // The flat faces beside the chamfer face, each once.
     let mut beside: Vec<(usize, Vec3, Vec3)> = Vec::new();
     for e in solidcraft_engine::kernel::face_edge_indices(&b.body, face) {
         for g in q.edge_faces(e) {
@@ -639,11 +660,14 @@ fn pulls(app: &SolveApp, proj: &Proj, id: u64, values: &[Input], lines: &[(&'sta
         // A hole's bottom is its depth along the axis; an end face moves on with the drag.
         let at = if hole { at + dir * v.value } else { at + dir * ((v.value - m.value) / per) };
         let Some(px) = mm_per_px(proj, at, dir) else { continue };
-        let (Some(foot), Some(tip)) = (proj.to_screen(at), proj.to_screen(at + dir * ((SHAFT_PX + HEAD_PX) * px))) else { continue };
         if out.iter().any(|p: &Pull| p.input.name == v.name) {
             continue;
         }
-        out.push(Pull { input: v.clone(), at, dir, per, foot, tip, sketch: false });
+        let mut pull = Pull { input: v.clone(), at, dir, per, foot: Pos2::ZERO, tip: Pos2::ZERO, sketch: false, onto: fillet };
+        let (tail, head) = pull.ends((SHAFT_PX + HEAD_PX) * px);
+        let (Some(foot), Some(tip)) = (proj.to_screen(tail), proj.to_screen(head)) else { continue };
+        (pull.foot, pull.tip) = (foot, tip);
+        out.push(pull);
     }
     if !hole && !fillet {
         out.extend(side_pulls(app, proj, id, &out));
@@ -772,7 +796,7 @@ fn side_pulls(app: &SolveApp, proj: &Proj, id: u64, taken: &[Pull]) -> Vec<Pull>
         let Some(px) = mm_per_px(proj, at, dir) else { continue };
         let (Some(foot), Some(tip)) = (proj.to_screen(at), proj.to_screen(at + dir * ((SHAFT_PX + HEAD_PX) * px))) else { continue };
         let input = Input { name: g.name.clone(), label: "", expression: g.expression.clone(), value: g.value, kind: g.kind };
-        out.push(Pull { input, at, dir, per, foot, tip, sketch: true });
+        out.push(Pull { input, at, dir, per, foot, tip, sketch: true, onto: false });
     }
     out
 }
@@ -1300,10 +1324,10 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
 /// how squarely they face the viewer, its hidden sides left out.
 fn pull_arrow(painter: &Painter, proj: &Proj, p: &Pull, colour: Color32) {
     let Some(px) = mm_per_px(proj, p.at, p.dir) else { return };
-    let tip = p.at + p.dir * ((SHAFT_PX + HEAD_PX) * px);
+    let (tail, tip) = p.ends((SHAFT_PX + HEAD_PX) * px);
     let Some((base, ring)) = cad_geom::dimension::cone(arr(tip), arr(p.dir), HEAD_PX * px, HEAD_RADIUS_PX * px, HEAD_SIDES) else { return };
     let base = Vec3::new(base[0], base[1], base[2]);
-    if let (Some(a), Some(b)) = (proj.to_screen(p.at), proj.to_screen(base)) {
+    if let (Some(a), Some(b)) = (proj.to_screen(tail), proj.to_screen(base)) {
         painter.line_segment([a, b], Stroke::new(2.5, colour));
     }
     let view = proj.ray(p.tip).1;

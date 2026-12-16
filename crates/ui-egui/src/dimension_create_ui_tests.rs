@@ -3438,6 +3438,24 @@ fn a_chamfers_distances_show_on_the_model_and_drag() {
     assert_eq!(feature_value(&h, chamfer, "Distance 2").value, 4.0, "Distance 2 stays");
 }
 
+/// A chamfer picked whole (its Browser or History row, no face picked) shows its dimensions at
+/// the middle of the chamfer, not off past the end of the part where its face's plane happens to
+/// start.
+#[test]
+fn a_chamfer_picked_whole_shows_its_dimensions_at_the_chamfer() {
+    let (mut h, chamfer) = treated_block("solid.chamfer", json!({"distance": 2, "distance2": 4}), [19.0, 10.0, 18.0]);
+    h.app.session.selection.clear();
+    crate::feature_dims::clicked(&mut h.app, Some(&solidcraft_engine::Sel::Feature { id: chamfer }), None);
+    h.settle();
+    let name = feature_value(&h, chamfer, "Distance").name;
+    let grip = crate::scenario::handle_at(&format!("feature_value:{name}")).expect("the Distance shows");
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    // The middle of the chamfer: halfway along the 20 mm edge, at the corner it cut.
+    let middle = proj.to_screen(cad_values::Vec3::new(20.0, 10.0, 20.0)).unwrap();
+    let away = (grip - middle).length();
+    assert!(away < 120.0, "the dimension stands by the chamfer: {away} points away");
+}
+
 /// A chamfer set by a distance and an angle shows the angle as an arc with an arrowhead to drag.
 #[test]
 fn a_chamfers_angle_shows_as_an_arc_to_drag() {
