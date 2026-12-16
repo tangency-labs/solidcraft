@@ -924,9 +924,29 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
             return Ok((0.0, ceiling));
         }
     }
-    let a_depth = directed_penetration(k, &mut a, &pa, &mut b, &pb, &normals, tol, ceiling, 0.0)?;
+    let (mut cylinders_a, mut cylinders_b) = (Vec::new(), Vec::new());
+    if let Some(scale) = box_union_scale(body_box(k, &a)?, body_box(k, &b)?) {
+        for cyl in candidate_separating_cylinders(k, &a, &b, scale)? {
+            let overlap = cad_geom::interval::round_up(2.0 * cyl.eps);
+            if body_inside_cylinder(k, &a, &pa, &cyl)? {
+                if overlap <= tol && body_outside_cylinder(k, &mut b, &pb, &cyl)? {
+                    return Ok((0.0, overlap));
+                }
+                cylinders_a.push(cyl);
+            }
+            if body_inside_cylinder(k, &b, &pb, &cyl)? {
+                if overlap <= tol && body_outside_cylinder(k, &mut a, &pa, &cyl)? {
+                    return Ok((0.0, overlap));
+                }
+                cylinders_b.push(cyl);
+            }
+        }
+    }
+    let a_depth = directed_penetration(
+        k, &mut a, &pa, &mut b, &pb, &normals, &cylinders_b, tol, ceiling, 0.0,
+    )?;
     let b_depth = directed_penetration(
-        k, &mut b, &pb, &mut a, &pa, &normals, tol, ceiling, a_depth.0,
+        k, &mut b, &pb, &mut a, &pa, &normals, &cylinders_a, tol, ceiling, a_depth.0,
     )?;
     Ok((b_depth.0, a_depth.1.max(b_depth.1)))
 }
@@ -989,6 +1009,34 @@ fn slab_depth(face: &FacePieces, piece: &Piece, slabs: &[(Vec3, f64, f64)]) -> R
         upper = upper.min((hi - p0).min(p1 - lo).min((hi - lo) * 0.5) + face.slack + round);
     }
     Ok(upper.max(0.0))
+}
+
+/// Clearance to a cylinder enclosing the target. For a parallel cylindrical
+/// source face, its radius minus the axis offset bounds its distance from the
+/// enclosing axis. This holds over the whole face, including a coaxial side
+/// whose clearance is constant over a region.
+fn cylindrical_depth(face: &FacePieces, cylinders: &[CylSpec]) -> f64 {
+    let SurfaceKind::Cone(cone) = face.surface.kind() else {
+        return f64::INFINITY;
+    };
+    if !cone.is_cylinder() {
+        return f64::INFINITY;
+    }
+    let can = cone.canonical();
+    let Ok(axis) = can.origin.z_axis().unitize() else {
+        return f64::INFINITY;
+    };
+    let origin = can.origin.origin();
+    let radius = can.radius.abs();
+    let mut upper = f64::INFINITY;
+    for cyl in cylinders {
+        if axis == cyl.axis || axis == -cyl.axis {
+            let offset = cyl.radial_dist(origin);
+            let round = gamma(16) * (radius + cyl.radius + (origin - cyl.origin).length());
+            upper = upper.min(cyl.radius + cyl.eps - radius + offset + round + face.slack);
+        }
+    }
+    upper.max(0.0)
 }
 
 /// The distance of two points rounded up, including error in their coordinates.
@@ -1085,6 +1133,7 @@ fn directed_penetration(
     target: &mut Brep,
     to: &Prepared,
     normals: &[Vec3],
+    cylinders: &[CylSpec],
     tol: f64,
     ceiling: f64,
     mut best: f64,
@@ -1103,9 +1152,10 @@ fn directed_penetration(
     }
     let mut heap = BinaryHeap::new();
     for (face, fp) in from.faces.iter().enumerate() {
+        let cylinder = cylindrical_depth(fp, cylinders);
         for piece in &fp.pieces {
             k.check_cancelled("query::contact::penetration")?;
-            let upper = ceiling.min(slab_depth(fp, piece, &slabs)?);
+            let upper = ceiling.min(cylinder).min(slab_depth(fp, piece, &slabs)?);
             heap.push(DepthPiece {
                 face,
                 piece: piece.clone(),
@@ -1739,6 +1789,7 @@ fn analytic_separating_plane_certifies_disjoint(
 
 /// Candidate separating cylinder `(origin, unit_axis, radius)` with an orthonormal cross-section
 /// basis `(u, v)` and rounding tolerance `eps`.
+#[derive(Clone, Copy)]
 struct CylSpec {
     origin: Point3,
     axis: Vec3,
@@ -1850,6 +1901,7 @@ fn candidate_separating_cylinders(
     let mut cyls: Vec<CylSpec> = Vec::new();
     for brep in [a, b] {
         for &f in brep.face_list() {
+            k.check_cancelled(OP)?;
             if cyls.len() >= MAX_SEPARATING_CYLINDERS {
                 return Ok(cyls);
             }
