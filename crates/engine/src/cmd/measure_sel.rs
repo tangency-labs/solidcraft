@@ -592,7 +592,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
             let mut body_count = 0usize;
             let mut all_closed = true;
             let mut volume = 0.0;
-            let mut has_volume = false;
+            let mut all_measured = true;
             for name in names {
                 if !s.body_visible(&name) {
                     continue;
@@ -603,11 +603,11 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
                 tris.extend(body_tris);
                 if !body_closed {
                     all_closed = false;
+                    all_measured = false;
                 } else if let Some(v) = body_vol {
-                    // A perforated sheet the kernel cannot measure adds no volume; the rest of
-                    // the placement is still measured.
                     volume += v;
-                    has_volume = true;
+                } else {
+                    all_measured = false;
                 }
             }
             if body_count == 0 || tris.is_empty() {
@@ -621,7 +621,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
                     "name": label,
                     "closed": all_closed,
                     "body_count": body_count,
-                    "volume_mm3": has_volume.then_some(volume),
+                    "volume_mm3": all_measured.then_some(volume),
                 }),
                 shape: Shape::Other,
                 slot: None,

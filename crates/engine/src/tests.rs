@@ -3997,6 +3997,27 @@ fn measure_items_takes_the_design_as_one_item() {
     assert!((shown["items"][0]["volume_mm3"].as_f64().unwrap() - 3000.0).abs() < 1e-6, "{shown}");
 }
 
+#[test]
+fn measure_occurrence_with_open_surface_omits_volume() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Box"}));
+    let design = json!({"type": "occurrence", "path": []});
+    let closed_only = run(&mut s, "inspect.measure", json!({"items": [design]}));
+    assert_eq!(closed_only["items"][0]["body_count"], 1, "{closed_only}");
+    assert_eq!(closed_only["items"][0]["closed"], true, "{closed_only}");
+    assert!((closed_only["items"][0]["volume_mm3"].as_f64().unwrap() - 1000.0).abs() < 1e-6, "{closed_only}");
+
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[20, -5], [20, 25]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "Sheet"}));
+
+    let mixed = run(&mut s, "inspect.measure", json!({"items": [design]}));
+    assert_eq!(mixed["items"][0]["body_count"], 2, "{mixed}");
+    assert_eq!(mixed["items"][0]["closed"], false, "{mixed}");
+    assert!(mixed["items"][0].get("volume_mm3").is_none_or(Value::is_null), "mixed occurrence must omit partial volume: {mixed}");
+}
+
 /// The one plane of the session's section (origin, normal).
 fn only_cut(s: &Session) -> (Vec3, Vec3) {
     let [c] = s.section[..] else { panic!("one section plane: {:?}", s.section) };

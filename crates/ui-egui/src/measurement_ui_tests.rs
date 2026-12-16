@@ -980,6 +980,30 @@ fn measure_takes_a_preselected_component_as_one_item_whatever_its_body_count() {
 }
 
 #[test]
+fn measure_panel_omits_volume_when_component_has_open_surface() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.language = "en".into();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[20, -5], [20, 25]], "ids": ["l1"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "Sheet"})).unwrap();
+    h.frames(2);
+
+    h.app.tree.picked_components = vec![0];
+    h.call("ui.key", json!({"key": "I"}));
+    let r = result(&h);
+    assert_eq!(r["items"][0]["body_count"], 2, "{r}");
+    assert_eq!(r["items"][0]["closed"], false, "{r}");
+    assert!(r["items"][0].get("volume_mm3").is_none_or(Value::is_null), "{r}");
+    let lines = crate::quick_measure::item_lines(&h.app, &r["items"][0]);
+    assert!(lines.iter().any(|l| l.contains("2")), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("Volume")), "{lines:?}");
+}
+
+#[test]
 fn measure_takes_the_design_row_clicked_in_the_browser_as_one_item() {
     let mut h = Harness::new();
     h.app.home.open = false;
