@@ -907,6 +907,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 let needs_local = match (pc1.point_class(), pc1.object()) {
                     (PointClassType::Vertex | PointClassType::Edge, Some(obj)) => {
                         !super::p1::proto::are_connected(&*geometry, Some(src), Some(obj))?
+                            && geometry.entity_borders_back_to_back_face(k, obj)?
                     }
                     (PointClassType::Face, Some(obj)) => {
                         geometry.are_back_to_back_faces(k, src, obj)?
@@ -926,6 +927,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 let needs_local = match (pc2.point_class(), pc2.object()) {
                     (PointClassType::Vertex | PointClassType::Edge, Some(obj)) => {
                         !super::p1::proto::are_connected(&*geometry, Some(src), Some(obj))?
+                            && geometry.entity_borders_back_to_back_face(k, obj)?
                     }
                     (PointClassType::Face, Some(obj)) => {
                         geometry.are_back_to_back_faces(k, src, obj)?

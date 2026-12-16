@@ -1147,6 +1147,22 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         )
     }
 
+    fn entity_borders_back_to_back_face(&self, k: &Kernel, obj: H) -> crate::Result<bool> {
+        let b = self.brep_r(obj)?;
+        let incident = match obj.kind {
+            K_FACE => vec![fid(obj)],
+            K_EDGE => ed::faces(b, eid(obj), None)?,
+            K_VERTEX => vx::faces(b, vid(obj))?,
+            _ => return Ok(false),
+        };
+        for f in incident {
+            if crate::boolean::merge::coincident_edges::face_has_back_to_back_sibling(k, b, f)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn face_curve_on_classify(
         &self,
         k: &Kernel,

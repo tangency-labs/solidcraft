@@ -45,7 +45,7 @@ use crate::math::Point3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
 use crate::query::same_surface::{same_surface, Analytic};
-use crate::surface::surface::SurfaceKind;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2::{face_side_regions, faceuses};
 use crate::topology::topology_traverser::face_edges;
@@ -152,6 +152,32 @@ pub(crate) fn faces_back_to_back_coincident(
             _ => false,
         },
     )
+}
+
+/// Whether `face` in `b` has a distinct back-to-back coincident planar sibling face in `b`.
+pub(crate) fn face_has_back_to_back_sibling(
+    k: &crate::Kernel,
+    b: &Brep,
+    face: FaceId,
+) -> Result<bool> {
+    if !matches!(
+        b.face(face)?.surface.as_ref().map(Surface::kind),
+        Some(SurfaceKind::Plane(_))
+    ) {
+        return Ok(false);
+    }
+    for &other in b.face_list() {
+        if other != face
+            && matches!(
+                b.face(other)?.surface.as_ref().map(Surface::kind),
+                Some(SurfaceKind::Plane(_))
+            )
+            && faces_back_to_back_coincident(k, b, face, other)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The two end vertices of an edge, `None` for an edge without both or a closed edge.
