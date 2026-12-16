@@ -367,7 +367,7 @@ pub struct PositionFromPcs {
 /// # Errors
 ///
 /// Those of [`vertex::seam_edge`], [`vertex::is_seam_edge`] and [`edge::curve`].
-fn seam_curve<'g, O: ClassObject>(
+pub(in super::super) fn seam_curve<'g, O: ClassObject>(
     geometry: &'g impl ClassGeometry<O>,
     pc: &PointClassification<O>,
 ) -> Result<Option<&'g Curve>> {
@@ -4541,6 +4541,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// (`self.declared_contacts`), so [`ProtoTopologyManager::find_proto_vertex_within`] /
     /// [`ProtoTopologyManager::combine_proto_vertices_not_proved_apart`] did not prove them
     /// apart even though their point distance exceeds `VD_TOL_FACTOR * (t1 + t2)`.
+    ///
+    /// # Errors
+    /// The kernel's cancellation.
     pub(crate) fn points_not_proved_apart_at(
         &self,
         k: &Kernel,
@@ -4549,30 +4552,32 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         t1: f64,
         p2: Point3,
         t2: f64,
-    ) -> bool {
-        if self
-            .declared_contacts
-            .iter()
-            .any(|c| c.holds(p1) && c.holds(p2))
-        {
-            return true;
+    ) -> Result<bool> {
+        for contact in &self.declared_contacts {
+            k.check_cancelled(OP)?;
+            if contact.holds(p1) && contact.holds(p2) {
+                return Ok(true);
+            }
         }
-        let regs: Vec<DeclaredContact> = self
-            .regions
-            .iter()
-            .filter_map(|&(of, r)| (of == pv).then_some(r))
-            .collect();
+        let mut regs = Vec::new();
+        for &(of, region) in &self.regions {
+            k.check_cancelled(OP)?;
+            if of == pv {
+                regs.push(region);
+            }
+        }
         if regs.is_empty() {
-            return false;
+            return Ok(false);
         }
         let b1 = DeclaredContact::of_point(p1, t1);
         let b2 = DeclaredContact::of_point(p2, t2);
         let mut visited = vec![false; regs.len()];
         let mut stack = Vec::new();
         for (i, r) in regs.iter().enumerate() {
+            k.check_cancelled(OP)?;
             if r.overlaps(k, &b1) {
                 if r.overlaps(k, &b2) {
-                    return true;
+                    return Ok(true);
                 }
                 if let Some(slot) = visited.get_mut(i) {
                     *slot = true;
@@ -4582,12 +4587,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         }
         while let Some(cur) = stack.pop() {
             for (i, r) in regs.iter().enumerate() {
+                k.check_cancelled(OP)?;
                 if visited.get(i).copied().unwrap_or(true) {
                     continue;
                 }
                 if cur.overlaps(k, r) {
                     if r.overlaps(k, &b2) {
-                        return true;
+                        return Ok(true);
                     }
                     if let Some(slot) = visited.get_mut(i) {
                         *slot = true;
@@ -4596,7 +4602,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     /// Not upstream: a listed proto vertex other than `of` that `region` is not proved
