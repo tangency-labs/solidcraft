@@ -190,6 +190,8 @@ pub struct ModelBody {
     /// For a piece a cut or intersect split off a body (past its first, which keeps the body's
     /// name): that body's name, so the piece can take its material and look.
     pub split_from: Option<String>,
+    /// Parent body and join that separated this piece through separate touching.
+    pub(crate) separated_from: Option<(String, u64)>,
     /// Material a cut that keeps what it removes took from a body (`Feature::keep_removed`,
     /// #29393): its name is stored in its feature's `kept_names`, not in its `body_names`.
     pub kept_removed: bool,
@@ -516,6 +518,7 @@ impl ModelBody {
             component: 0,
             transferred: false,
             split_from: None,
+            separated_from: None,
             kept_removed: false,
             imported: None,
             envelope: false,
@@ -4227,7 +4230,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // The evaluator now finds unrecorded contacts on exact faces, including a spoke's
         // line tangency to a hub. Rebuild saved joins that used the mesh candidate search;
         // the kernel operations themselves have not changed.
-        "separate-touching-exact-faces".hash(&mut h);
+        "separate-touching-exact-faces-and-origin".hash(&mut h);
+    }
+    if matches!(&f.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty()) {
+        "join-copies-follow-split-targets".hash(&mut h);
     }
     // An import read, and a Repair evaluated, with the tolerance heal off are other results.
     if steps.heal_off && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::Repair { .. }) {
@@ -7249,7 +7255,7 @@ impl Feature {
                     }
                     match &src.kind {
                         k if numeric_tool(k) && hole_references(src).is_empty() && by_name(src) => {
-                            let (op, targets, scope) = copy_targets(st, self, src);
+                            let (op, targets, scope) = copy_targets(doc, st, self, src);
                             // An earlier copy can remove the pattern component's last body. Replay then
                             // chooses another component for this source, using the state after that copy.
                             if features.len() > 1 && copies_may_use_source_component(self, src, op, &targets) {
@@ -7268,7 +7274,7 @@ impl Feature {
                                 && !extent.to_next
                                 && doc.feature(s.0).is_some_and(|x| x.component == self.component) =>
                         {
-                            let (op, targets, scope) = copy_targets(st, self, src);
+                            let (op, targets, scope) = copy_targets(doc, st, self, src);
                             read.bodies.extend(operated(&scope, (op, targets))?);
                             if extent.through_all || extent.through_all2 {
                                 read.bodies.extend(through_all_bodies(src_targets)?);
@@ -7279,7 +7285,7 @@ impl Feature {
                             if src.component == self.component && by_name(src) && doc.feature(s.0).is_some_and(|x| x.component == self.component) =>
                         {
                             revolve_axis_reads(axis, &mut read)?;
-                            let (op, targets, scope) = copy_targets(st, self, src);
+                            let (op, targets, scope) = copy_targets(doc, st, self, src);
                             read.bodies.extend(operated(&scope, (op, targets))?);
                             read.sketches.push(s.0);
                         }
@@ -9374,7 +9380,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 let mut each = PlacementReads::default();
                 match (st, crate::mat_inverse(&frame)) {
                     (Some(st), Some(inverse)) => {
-                        let (_, targets, scope) = copy_targets(st, f, src);
+                        let (_, targets, scope) = copy_targets(doc, st, f, src);
                         each.targets(st, &scope, &targets);
                         hash_placed_bodies(doc, Some(st), &each.bodies, &inverse, components, &mut h);
                         copied |= !each.bodies.is_empty();
@@ -14855,7 +14861,7 @@ fn apply_traced_with(
                 names.sort_by_key(|n| state.bodies.iter().position(|b| b.name == *n));
                 let (mut extra, mut split) = (0usize, Vec::new());
                 for name in names {
-                    kept = kept.max(separate_touching(state, &name, &f.split_names, &mut extra, &mut split)?);
+                    kept = kept.max(separate_touching(state, f.id, &name, &f.split_names, &mut extra, &mut split)?);
                 }
                 if !split.is_empty() {
                     state.split_off.insert(f.id, split);
@@ -15370,6 +15376,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
 /// feature, so one with no stored name follows a rename of the body.
 fn separate_touching(
     state: &mut ModelState,
+    joining_feature: u64,
     name: &str,
     stored: &[String],
     extra: &mut usize,
@@ -15459,7 +15466,10 @@ fn separate_touching(
     let parts: Vec<Vec<usize>> = std::iter::once(kept).chain(groups.into_iter().zip(&stays).filter(|(_, s)| !**s).map(|(g, _)| g)).collect();
     let pieces = mb.body.parts(&parts)?;
     let mut taken: std::collections::BTreeSet<String> = state.bodies.iter().map(|b| b.name.clone()).collect();
-    let named = named_pieces_of(mb, pieces, &mut taken, mb.feature, stored, extra);
+    let mut named = named_pieces_of(mb, pieces, &mut taken, mb.feature, stored, extra);
+    for piece in named.iter_mut().skip(1) {
+        piece.separated_from = Some((mb.name.clone(), joining_feature));
+    }
     split.extend(named.iter().skip(1).map(|b| b.name.clone()));
     state.bodies.splice(i..=i, named);
     Ok(Some(most))
@@ -15597,6 +15607,9 @@ fn named_pieces_of(
         // piece's body a later piece's name and mark, so the first carries the frame too.
         piece.source_transform = mb.source_transform.clone();
         piece.support_frame = mb.support_frame.clone();
+        if k == 0 {
+            piece.separated_from = mb.separated_from.clone();
+        }
         if k > 0 {
             piece.split_from = Some(mb.name.clone());
             // A piece stays with the body, in its component and its frame, as Split Body's pieces
@@ -28361,7 +28374,7 @@ fn copied_scope(doc: &Document, st: &ModelState, src: &Feature, depth: usize) ->
     for g in ids.iter().filter_map(|id| doc.feature(id.0)).filter(|g| !g.suppressed) {
         let inner = if depth < 8 { copied_scope(doc, st, g, depth + 1) } else { Vec::new() };
         let names = if inner.is_empty() {
-            let (op, targets, scope) = copy_targets(st, src, g);
+            let (op, targets, scope) = copy_targets(doc, st, src, g);
             if op == Operation::NewBody {
                 continue;
             }
@@ -28393,7 +28406,7 @@ fn copy_part_scope(doc: &Document, st: &ModelState, copier: &Feature, g: &Featur
     if !inner.is_empty() {
         return inner;
     }
-    let (op, targets, scope) = copy_targets(st, copier, g);
+    let (op, targets, scope) = copy_targets(doc, st, copier, g);
     if op == Operation::NewBody {
         return st.bodies.iter().filter(|b| !b.envelope && b.feature == copier.id).map(|b| b.name.clone()).collect();
     }
@@ -28890,7 +28903,7 @@ fn replay_planned(
         f: &'a Feature,
         src: &Feature,
     ) -> (Operation, Vec<String>, std::borrow::Cow<'a, Feature>) {
-        let (op, targets, scoped) = copy_targets(st, f, src);
+        let (op, targets, scoped) = copy_targets(doc, st, f, src);
         // A mirrored hole carried into another component by a body transfer cuts that body.
         if let Some(body) = transferred_mirror_hole(doc, st, f, src) {
             return (op, vec![body.name.clone()], scoped);
@@ -29124,7 +29137,7 @@ fn replay_planned(
     // new body is kept as built while a cut follows it; at the cut, the part of the cut inside the
     // new bodies it was made in is cut from the pattern's other new bodies, as for a join above.
     let last_cut = if matches!(f.kind, FeatureKind::Pattern { join: true, .. }) {
-        plan.iter().rposition(|(src, _, _)| copy_targets(st, f, src).0 == Operation::Cut)
+        plan.iter().rposition(|(src, _, _)| copy_targets(doc, st, f, src).0 == Operation::Cut)
     } else {
         None
     };
@@ -29135,7 +29148,7 @@ fn replay_planned(
         Some(last) => plan
             .iter()
             .take(last + 1)
-            .map(|(src, _, _)| if copy_targets(st, f, src).0 == Operation::Cut { bodies_cut_by(st, src) } else { Vec::new() })
+            .map(|(src, _, _)| if copy_targets(doc, st, f, src).0 == Operation::Cut { bodies_cut_by(st, src) } else { Vec::new() })
             .collect(),
         None => Vec::new(),
     };
@@ -29827,7 +29840,7 @@ fn replay_planned(
             new_bodies.extend(own_tools.into_iter().map(|tool| NewBodyTool { feature: src.id, instance: None, tool }));
             // The copies are read only by a later cut that names its bodies (below).
             let named_cut_follows = plan.get(index + 1..).into_iter().flatten().any(|(later, _, _)| {
-                let (op, targets, _) = copy_targets(st, f, later);
+                let (op, targets, _) = copy_targets(doc, st, f, later);
                 op == Operation::Cut && !targets.is_empty()
             });
             if named_cut_follows {
@@ -30034,7 +30047,7 @@ fn transferred_mirror_hole<'a>(doc: &Document, st: &'a ModelState, f: &Feature, 
 /// none. That is `f`, or `f` in `src`'s component for an untargeted join, cut or intersect where
 /// `f`'s component has no body for it (#12996), those `f`'s earlier copies made aside: a join's
 /// copies join that component's bodies, as the join did, not new bodies of `f` (#19451).
-fn copy_targets<'a>(st: &ModelState, f: &'a Feature, src: &Feature) -> (Operation, Vec<String>, std::borrow::Cow<'a, Feature>) {
+fn copy_targets<'a>(doc: &Document, st: &ModelState, f: &'a Feature, src: &Feature) -> (Operation, Vec<String>, std::borrow::Cow<'a, Feature>) {
     let (op, targets) = match &src.kind {
         // A Combine's copies change its target as the Combine did; a new body joins, as there.
         FeatureKind::Combine { target, operation, .. } => {
@@ -30044,6 +30057,35 @@ fn copy_targets<'a>(st: &ModelState, f: &'a Feature, src: &Feature) -> (Operatio
     };
     // A part-scoped source's copies take part in the part's bodies, as the source does.
     let targets = if targets.is_empty() { effective_participants(st, src).into_owned() } else { targets };
+    // Only separate-touching splits by this join or subsequent joins extend its targets.
+    // Deliberate splits and pieces already separate before the source remain independent.
+    let targets = if op == Operation::Join && !targets.is_empty() {
+        let mut descendants = targets.clone();
+        loop {
+            let before = descendants.len();
+            for body in &st.bodies {
+                if body.separated_from.as_ref().is_some_and(|(parent, join)| {
+                    descendants.contains(parent) && (*join == src.id || feature_precedes(doc, src.id, *join)) && feature_precedes(doc, *join, f.id)
+                }) && !descendants.contains(&body.name)
+                {
+                    descendants.push(body.name.clone());
+                }
+            }
+            if descendants.len() == before {
+                break;
+            }
+        }
+        let mut ordered: Vec<String> = st.bodies.iter().filter(|b| descendants.contains(&b.name)).map(|b| b.name.clone()).collect();
+        // Preserve missing explicit targets so normal target validation still reports them.
+        for name in targets {
+            if !ordered.contains(&name) {
+                ordered.push(name);
+            }
+        }
+        ordered
+    } else {
+        targets
+    };
     let own = copies_may_use_source_component(f, src, op, &targets) && !st.bodies.iter().any(|b| b.in_default_scope(f) && b.feature != f.id);
     let scope = if own { std::borrow::Cow::Owned(Feature { component: src.component, ..f.clone() }) } else { std::borrow::Cow::Borrowed(f) };
     (op, targets, scope)
