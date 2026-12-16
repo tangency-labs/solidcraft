@@ -1259,6 +1259,9 @@ fn feet(
             return Ok(Some(e));
         }
     }
+    if d.law.is_some() {
+        return Ok(None);
+    }
     held(k, d, net, kk, piece, at, lk)
 }
 
@@ -1323,7 +1326,7 @@ fn held(
         d.side,
         d.n,
         lk,
-        d.law.as_ref(),
+        None,
         None,
         d.ends,
         lk,

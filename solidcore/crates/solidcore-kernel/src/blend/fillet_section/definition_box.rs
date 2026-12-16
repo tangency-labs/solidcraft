@@ -1227,6 +1227,11 @@ fn on_the_held_pieces(
     at: &SpanAt,
     lk: usize,
 ) -> Result<Option<(Enclosure, [bool; 2])>> {
+    // A law round's net may have been refitted across a support knot. Its net
+    // stations cannot certify which support piece contains the feet.
+    if d.law.is_some() {
+        return Ok(None);
+    }
     let knots = if d.swapped { &net.v } else { &net.u };
     let (Some(&k0), Some(&k1)) = (knots.get(kk), knots.get(kk + 1)) else {
         return Ok(None);
@@ -1250,7 +1255,6 @@ fn on_the_held_pieces(
         d.side,
         d.n,
         lk,
-        d.law.as_ref(),
         d.ends,
         [[u0, v0], [u1, v1]],
     )

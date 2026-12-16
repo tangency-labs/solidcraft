@@ -1151,7 +1151,6 @@ pub(crate) fn gn_enclose_on_held_pieces(
     side: [f64; 2],
     n: usize,
     order_s: usize,
-    law: Option<&GnLaw<'_>>,
     ends: [EndContinuation; 2],
     held: [[f64; 2]; 2],
 ) -> Result<Option<(Enclosure, [bool; 2])>> {
@@ -1172,7 +1171,7 @@ pub(crate) fn gn_enclose_on_held_pieces(
     let [l0, l1] = low;
     let cells = [cell(n0, l0, u0, v0), cell(n1, l1, u1, v1)];
     match enclose_over_cells(
-        k, faces_n, leader_n, at, r, side, n, order_s, law, None, ends, cells, None, false,
+        k, faces_n, leader_n, at, r, side, n, order_s, None, None, ends, cells, None, false,
     )? {
         Inner::Proved(e) => {
             let (enc, b) = *e;
@@ -7757,7 +7756,6 @@ mod tests {
                 side,
                 0,
                 2,
-                None,
                 ends,
                 [[x(0.5), r], [u, 0.0]],
             )
@@ -7795,7 +7793,6 @@ mod tests {
             side,
             0,
             2,
-            None,
             ends,
             [[x(0.1), r], [x(0.1), 0.0]],
         );
@@ -7884,7 +7881,6 @@ mod tests {
             [-1.0, 1.0],
             0,
             2,
-            None,
             [EndContinuation::default(); 2],
             [[x(0.5), r], [x(0.5), 0.0]],
         )
