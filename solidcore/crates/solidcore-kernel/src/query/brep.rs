@@ -1130,8 +1130,8 @@ pub fn face_hits_kept(
         match plane_crossing(b, f, ray, far, solve_reach)? {
             PlaneCrossing::Solve => {}
             PlaneCrossing::Clear => continue,
-            PlaneCrossing::At(p) => {
-                points.push((f, p, true));
+            PlaneCrossing::At(at) => {
+                points.extend(at.into_iter().map(|p| (f, p, true)));
                 continue;
             }
         }
@@ -1292,16 +1292,19 @@ enum PlaneCrossing {
     Solve,
     /// The ray's segment passes the plane farther off than the reach: no point.
     Clear,
-    /// The segment crosses the plane here.
-    At(Point3),
+    /// The segment crosses the surface at these points (a plane once, a cylinder's side at
+    /// most twice), none of them within the reach of the segment's ends.
+    At(Vec<Point3>),
 }
 
-/// Where `ray`, over `0..far`, crosses the plane face `f` lies on, in closed form:
-/// [`PlaneCrossing::Clear`] when it does not come within `reach` of the plane there,
-/// [`PlaneCrossing::At`] the crossing. [`PlaneCrossing::Solve`] (the solves decide) for a face on any other surface, a ray within 1/20 rad-ish of lying along the
-/// plane (`|n·d| < 0.05`), where the solves find stretches and grazes, and a crossing within
-/// `reach` of either end of the segment. The crossing is the solves' point on the plane; whether
-/// it is on the face is the face's to say ([`face_class`]).
+/// Where `ray`, over `0..far`, crosses the surface face `f` lies on, in closed form, for a
+/// plane or a cylinder: [`PlaneCrossing::Clear`] when it does not come within `reach` of it
+/// there, [`PlaneCrossing::At`] the crossings. [`PlaneCrossing::Solve`] (the solves decide) for a
+/// face on any other surface; a ray lying within about 3° of a plane (`|n·d| < 0.05`) or of a
+/// cylinder's axis, or passing within `reach` of a cylinder's side without crossing it clearly,
+/// where the solves find stretches and grazes ([`crate::surface::cone::Cone::line_crossings`]);
+/// and a crossing within `reach` of either end of the segment. Whether a crossing is on the face
+/// is the face's to say ([`face_class`]).
 ///
 /// # Errors
 ///
@@ -1310,8 +1313,32 @@ fn plane_crossing(b: &Brep, f: FaceId, ray: Ray, far: f64, reach: f64) -> Result
     let Some(Some(surface)) = qf1::probe(face::p2::surface(b, f))? else {
         return Ok(PlaneCrossing::Solve);
     };
-    let SurfaceKind::Plane(plane) = surface.kind() else {
-        return Ok(PlaneCrossing::Solve);
+    let plane = match surface.kind() {
+        SurfaceKind::Plane(plane) => plane,
+        SurfaceKind::Cone(cone) => {
+            let Some(at) = cone.line_crossings(ray.origin, ray.direction, reach) else {
+                return Ok(PlaneCrossing::Solve);
+            };
+            // a crossing within the reach of either end is the solves' to judge; one past the
+            // segment by more is none of the segment's
+            if at
+                .iter()
+                .any(|&t| (t.abs() <= reach) || ((t - far).abs() <= reach))
+            {
+                return Ok(PlaneCrossing::Solve);
+            }
+            let on: Vec<Point3> = at
+                .into_iter()
+                .filter(|&t| t > 0.0 && t < far)
+                .map(|t| ray.origin + ray.direction * t)
+                .collect();
+            return Ok(if on.is_empty() {
+                PlaneCrossing::Clear
+            } else {
+                PlaneCrossing::At(on)
+            });
+        }
+        _ => return Ok(PlaneCrossing::Solve),
     };
     let (origin, normal, _) = plane.is_planar();
     let across = normal.dot(ray.direction);
@@ -1329,7 +1356,7 @@ fn plane_crossing(b: &Brep, f: FaceId, ray: Ray, far: f64, reach: f64) -> Result
     if at <= reach || at >= far - reach {
         return Ok(PlaneCrossing::Solve);
     }
-    Ok(PlaneCrossing::At(ray.origin + ray.direction * at))
+    Ok(PlaneCrossing::At(vec![ray.origin + ray.direction * at]))
 }
 
 /// Whether `ray` passes clear of a box that holds face `f`, grown by
@@ -2930,6 +2957,59 @@ mod tests {
             }
         }
         assert!(crossed > 200, "{crossed}");
+    }
+
+    /// A cylinder's side is crossed in closed form (`Cone::line_crossings`): slanted rays across
+    /// the radius-5 cylinder about z (0 <= z <= 20) enter and leave its side where the circle
+    /// says, to 1e-9; rays clear of it meet nothing; rays grazing it are left to the solves.
+    #[test]
+    fn slanted_rays_cross_a_cylinders_side_where_the_circle_says() {
+        let mut k = Kernel::default();
+        let mut tube =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 5.0, 20.0)
+                .unwrap();
+        let mut crossed = 0;
+        for i in -70..=70 {
+            let y = f64::from(i) * 0.1;
+            for (o, d) in [
+                (Point3::new(-30.0, y, 10.0), Vec3::new(1.0, 0.1, 0.05)),
+                (Point3::new(y, -30.0, 4.0), Vec3::new(-0.2, 1.0, 0.1)),
+            ] {
+                let d = d * (1.0 / d.length());
+                let hits = face_hits(&k, &mut tube, Ray::new(o, d).unwrap()).unwrap();
+                // in the xy plane: |o + t d|^2 = 25
+                let (a, b, c) = (
+                    d.x * d.x + d.y * d.y,
+                    2.0 * (o.x * d.x + o.y * d.y),
+                    o.x * o.x + o.y * o.y - 25.0,
+                );
+                let disc = b * b - 4.0 * a * c;
+                let nearest = (c + 25.0 - b * b / (4.0 * a)).max(0.0).sqrt();
+                if (nearest - 5.0).abs() < 1e-3 {
+                    continue;
+                }
+                if disc < 0.0 {
+                    assert!(hits.is_empty(), "{o:?} {d:?}: {hits:?}");
+                    continue;
+                }
+                let (t0, t1) = (
+                    (-b - disc.sqrt()) / (2.0 * a),
+                    (-b + disc.sqrt()) / (2.0 * a),
+                );
+                let inside = |t: f64| (0.0..=20.0).contains(&(o.z + t * d.z));
+                assert!(
+                    inside(t0) && inside(t1),
+                    "the rays stay on the side: {o:?} {d:?}"
+                );
+                assert_eq!(hits.len(), 2, "{o:?} {d:?}: {hits:?}");
+                assert!(
+                    (hits[0].distance - t0).abs() < 1e-9 && (hits[1].distance - t1).abs() < 1e-9,
+                    "{o:?} {d:?}: {hits:?} {t0} {t1}"
+                );
+                crossed += 1;
+            }
+        }
+        assert!(crossed > 150, "{crossed}");
     }
 
     /// A hit placed inside its face by the face's own classifier ([`face_class`]) is one the
