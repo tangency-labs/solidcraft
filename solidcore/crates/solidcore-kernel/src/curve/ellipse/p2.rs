@@ -1567,6 +1567,18 @@ impl Ellipse {
         classify: bool,
         zone_tol: f64,
     ) -> (f64, Option<CurveLocationType>) {
+        self.step_inversion_with_seam_snap(k, point, classify, zone_tol, true)
+    }
+
+    /// Parameter conversion must retain interior angles even near a closed seam.
+    pub(super) fn step_inversion_with_seam_snap(
+        &self,
+        k: &Kernel,
+        point: Point3,
+        classify: bool,
+        zone_tol: f64,
+        snap_to_seam: bool,
+    ) -> (f64, Option<CurveLocationType>) {
         let center = self.position.origin();
         let x_axis = self.position.x_axis();
         let y_axis = self.position.y_axis();
@@ -1625,7 +1637,8 @@ impl Ellipse {
         // wider than scaled zero, #30054)
         let scale =
             self.position.origin().max_dimension() + max2(self.radius_x.abs(), self.radius_y.abs());
-        if is_zero_to_tol(end.distance(point), approx_tol)
+        if snap_to_seam
+            && is_zero_to_tol(end.distance(point), approx_tol)
             && are_same_to_tol(self.anal_domain.max(), angular_param, EFF_ZERO_DEG)
             && same_point_angles(self, self.anal_domain.length(), 360.0, scale)
         {

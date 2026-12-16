@@ -83,6 +83,8 @@
 //!   (status ignored); the other operations only drop caches the ellipse does not
 //!   own here, and `SM_NO_UNKNOWN` only logs. `SmCurve::Notify`'s cache bookkeeping
 //!   belongs to the [`crate::curve::curve::Curve`] wrapper.
+//! - **Interior polar parameters.** Conversion preserves interior angles near a seam,
+//!   without endpoint tolerance snapping, so analytic surface evaluation retains its tangent.
 //! - **Polar converter.** As in `p2`, the converter's curve is always the owning
 //!   ellipse (borrowed). `SmPolarConversion::ReadFromDB` of a converter that owns a
 //!   copy of its curve (`bHasCurve`, never written for an ellipse's own converter)
@@ -254,7 +256,7 @@ fn extract(s: &mut InputStream, slot: &mut f64) {
 impl PolarConversion {
     /// The STEP angle in degrees of the NURB parameter `nurbs_param` of `curve` (the
     /// ellipse owning this table) and whether the conversion is exact (always, when it
-    /// succeeds) (`ConvertToPolarParameter`). The NURB ends (within `SM_EFF_ZERO`) map
+    /// succeeds) (`ConvertToPolarParameter`). The exact NURB ends map
     /// to the STEP domain ends (swapped for an inside-out ellipse); other parameters
     /// are evaluated and inverted (`STEPInversion`). On a closed curve the seam
     /// parameter returns the angle of its own end of the domain (`-/+ 360`).
@@ -280,7 +282,10 @@ impl PolarConversion {
         // avoid roundoff errors at boundaries
         let anal_ivl = curve.step_interval();
         let nurb_ivl = curve.base.natural_interval();
-        let point_type = nurb_ivl.classify_point(nurbs_param, EFF_ZERO);
+        // Only actual endpoints map to endpoint angles. Snapping an interior
+        // parameter flattens the polar map near a seam: surface Newton iterations
+        // then see a constant point despite a nonzero tangent.
+        let point_type = nurb_ivl.classify_point(nurbs_param, 0.0);
 
         // switch on ePointType - map boundary values and invert internal values
         let mut polar_deg = match point_type {
@@ -304,7 +309,9 @@ impl PolarConversion {
             | ExtentPointType::Inside => {
                 // use a conversion based arcTan2 (EvaluatePoint status ignored)
                 let point = ignored(curve.base.evaluate_point(nurbs_param))?.unwrap_or(Vec3::UNDEF);
-                curve.step_inversion(k, point, false, 0.0).0
+                curve
+                    .step_inversion_with_seam_snap(k, point, false, 0.0, false)
+                    .0
             }
         };
 
