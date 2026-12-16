@@ -387,7 +387,7 @@ pub enum NotChecked {
     Mesh,
     /// The kernel refused its placement.
     Placement,
-    /// The kernel could not resolve the overlap of a pair involving this body.
+    /// The kernel could not measure a pair involving this body to the contact tolerance.
     Overlap,
     /// It is in no component, under Enable All Contact, which checks the bodies of components.
     NotInComponent,
@@ -409,7 +409,7 @@ impl NotChecked {
         match self {
             NotChecked::Mesh => "a mesh body is not checked for contact",
             NotChecked::Placement => "its placement could not be applied",
-            NotChecked::Overlap => "the overlap with another body could not be verified",
+            NotChecked::Overlap => "contact with another body could not be measured to the contact tolerance",
             NotChecked::NotInComponent => "it is in no component; Enable All Contact checks the bodies of components",
         }
     }
@@ -485,8 +485,8 @@ pub fn collisions(s: &Session) -> (Vec<(String, String, f64)>, Vec<Unchecked>) {
     (out, unchecked)
 }
 
-/// The colliding pairs of one contact set, in pair order, and the indices of bodies in pairs
-/// the kernel could not resolve. Cache each exact box so distant pairs need no depth query.
+/// The confirmed collisions of one contact set, in pair order, and the indices of bodies
+/// in pairs without a complete measurement. Cache each exact box to skip distant pairs.
 fn collide_set(tagged: &[(u64, &Body)]) -> (Vec<(u64, u64, f64)>, Vec<(usize, NotChecked)>) {
     let boxes: Vec<OnceCell<Option<Aabb3>>> = tagged.iter().map(|_| OnceCell::new()).collect();
     let exact = |i: usize| *boxes[i].get_or_init(|| tagged[i].1.exact_bounds().ok());
@@ -504,13 +504,18 @@ fn collide_set(tagged: &[(u64, &Body)]) -> (Vec<(u64, u64, f64)>, Vec<(usize, No
             #[cfg(test)]
             DEPTH_QUERIES.with(|count| count.set(count.get() + 1));
             let mut work_left = usize::MAX;
-            match solidcraft_kernel::penetration_at(ba, &IDENTITY, bb, &IDENTITY, tol, &mut work_left) {
-                Ok(Penetration::Bracket([_, upper])) if upper <= tol => (),
-                Ok(Penetration::Bracket([lower, upper])) if lower > tol && upper - lower <= tol => out.push((*oa, *ob, lower)),
-                _ => {
-                    unchecked.insert((i, NotChecked::Overlap));
-                    unchecked.insert((j, NotChecked::Overlap));
+            let measured = match solidcraft_kernel::penetration_at(ba, &IDENTITY, bb, &IDENTITY, tol, &mut work_left) {
+                Ok(Penetration::Bracket([lower, upper])) if lower > tol => {
+                    // A witness proves the collision even if its maximum depth remains open.
+                    out.push((*oa, *ob, lower));
+                    upper - lower <= tol
                 }
+                Ok(Penetration::Bracket([_, upper])) => upper <= tol,
+                _ => false,
+            };
+            if !measured {
+                unchecked.insert((i, NotChecked::Overlap));
+                unchecked.insert((j, NotChecked::Overlap));
             }
         }
     }

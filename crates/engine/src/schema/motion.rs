@@ -445,9 +445,9 @@ pub struct ContactCheck {
     /// The pairs of occurrences in one contact set whose bodies pass through each other now;
     /// none while contact is off.
     pub collisions: Vec<ContactCollision>,
-    /// Bodies of an active contact set that could not be checked. These include mesh bodies,
-    /// bodies whose placement failed, and bodies in pairs whose overlap could not be verified.
-    /// Enable All Contact also lists bodies in no component. Absent when every body was checked.
+    /// Bodies of an active contact set without a complete measurement. These include mesh bodies,
+    /// bodies whose placement failed, and bodies in pairs the kernel could not measure to the
+    /// contact tolerance. Enable All Contact also lists bodies in no component.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unchecked: Vec<ContactUnchecked>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -463,7 +463,7 @@ pub struct ContactUnchecked {
     /// The body's name.
     pub body: String,
     /// Why, as a stable code: `mesh` (a mesh body), `placement` (its placement could not be
-    /// applied), `overlap` (the kernel could not verify its overlap with another body), or
+    /// applied), `overlap` (the kernel could not measure the pair to the contact tolerance), or
     /// `not_in_component` (Enable All Contact checks the bodies of components; this one is in none).
     pub code: String,
     /// Why it was not checked, in English.
@@ -476,7 +476,8 @@ pub struct ContactCollision {
     /// The occurrences' names.
     pub a: String,
     pub b: String,
-    /// How deep (mm).
+    /// The witnessed depth in millimetres. If the maximum could not be bounded to the contact
+    /// tolerance, the bodies also appear in `unchecked` and this depth is a lower bound.
     pub depth_mm: f64,
 }
 
