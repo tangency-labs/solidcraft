@@ -509,7 +509,7 @@ impl Guest {
     fn take_note(&mut self, events: &mut Vec<GuestEvent>, note: HostNote) {
         let max = self.device.limits().max_texture_dimension_2d;
         match note {
-            HostNote::Resize(Resize { serial, size, scale, clear }) => {
+            HostNote::Resize(Resize { serial, size, scale, clear, at: _ }) => {
                 self.panel.size_for = serial;
                 if self.panel.resize(size.width, size.height, scale, max)
                     && let Err(e) = self.new_pool(Surface::Panel, false)
@@ -519,7 +519,7 @@ impl Guest {
                 }
                 events.push(GuestEvent::Resized { clear });
             }
-            HostNote::PartPlaced(PartPlaced { role, serial, size, scale, room }) => {
+            HostNote::PartPlaced(PartPlaced { role, serial, size, scale, room, at: _ }) => {
                 let surface = Surface::Part(role);
                 let replace = match self.pool_mut(surface) {
                     Some(pool) => {

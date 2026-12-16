@@ -8,9 +8,11 @@
 //! Otherwise `show` draws nothing and returns false, and the app draws the part in its window as
 //! usual. One egui context draws every surface, so the app's state stays in one place.
 //!
-//! The runner side: [`install`] makes egui hand such viewports to [`render`], which runs each one's
-//! pass with the input the host sent for its part ([`begin_pass`]) and keeps the output for the
-//! runner to draw after the app's pass ([`end_pass`]).
+//! The runner side on the desktop: [`install`] makes egui hand such viewports to [`render`], which
+//! runs each one's pass with the input the host sent for its part ([`begin_pass`]) and keeps the
+//! output for the runner to draw after the app's pass ([`end_pass`]). In the browser the app's one
+//! page holds every surface ([`page`]): `show` draws a placed part in an area of the page where the
+//! host shows it.
 
 use crate::protocol::Role;
 
@@ -58,9 +60,10 @@ pub(crate) fn give_clear(ctx: &egui::Context, clear: Option<[f32; 4]>) {
     ctx.data_mut(|data| data.insert_temp(clear_id(), PanelClear(rect)));
 }
 
-/// The parts the host shows on their own in this pass, with their sizes in points.
+/// The parts the host shows on their own in this pass, with their sizes in points and, in a page
+/// that holds every surface, where each lies in it.
 #[derive(Clone, Default)]
-struct Placed(Vec<(Role, egui::Vec2)>);
+struct Placed(Vec<(Role, egui::Vec2, Option<egui::Pos2>)>);
 
 fn placed_id() -> egui::Id {
     egui::Id::unique("craft_dock::surfaces::placed")
@@ -69,7 +72,14 @@ fn placed_id() -> egui::Id {
 /// The size in points the host shows part `role` at, while it shows it on its own.
 pub fn placed(ctx: &egui::Context, role: Role) -> Option<egui::Vec2> {
     ctx.data(|data| data.get_temp::<Placed>(placed_id()))
-        .and_then(|placed| placed.0.iter().find(|(placed, _)| *placed == role).map(|(_, size)| *size))
+        .and_then(|placed| placed.0.iter().find(|(placed, _, _)| *placed == role).map(|(_, size, _)| *size))
+}
+
+/// Where part `role` lies in the app's page, while the host shows it on its own there.
+fn placed_at(ctx: &egui::Context, role: Role) -> Option<egui::Rect> {
+    ctx.data(|data| data.get_temp::<Placed>(placed_id())).and_then(|placed| {
+        placed.0.iter().find(|(placed, _, _)| *placed == role).and_then(|(_, size, at)| at.map(|at| egui::Rect::from_min_size(at, *size)))
+    })
 }
 
 /// Draw part `role` with `add_contents` when the host shows it on its own, and return true: the app
@@ -82,6 +92,16 @@ pub fn show(ctx: &egui::Context, role: Role, mut add_contents: impl FnMut(&mut e
     let Some(size) = placed(ctx, role) else {
         return false;
     };
+    // In a page that holds every surface: in an area of the page where the host shows the part.
+    if let Some(rect) = placed_at(ctx, role) {
+        egui::Area::new(viewport_id(role).0.with("part")).order(egui::Order::Middle).fixed_pos(rect.min).constrain(false).show(ctx, |ui| {
+            let mut part = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            part.set_clip_rect(rect);
+            add_contents(&mut part);
+            ui.allocate_rect(rect, egui::Sense::hover());
+        });
+        return true;
+    }
     // The runner draws every other viewport (a pop-out window) inside the panel; this one goes to
     // `render`.
     let embedded = ctx.embed_viewports();
@@ -137,7 +157,7 @@ mod offscreen {
     /// Before the app's pass: the parts the host shows on their own, each with its size in points and
     /// its input (whose screen is the part's room).
     pub(crate) fn begin_pass(ctx: &egui::Context, parts: Vec<(Role, egui::Vec2, egui::RawInput)>) {
-        let placed = parts.iter().map(|(role, size, _)| (*role, *size)).collect();
+        let placed = parts.iter().map(|(role, size, _)| (*role, *size, None)).collect();
         ctx.data_mut(|data| data.insert_temp(placed_id(), Placed(placed)));
         let inputs = parts.into_iter().map(|(role, _, input)| (role, input)).collect();
         PASS.with(|pass| *pass.borrow_mut() = Pass { inputs, outputs: Vec::new() });
@@ -178,20 +198,131 @@ mod offscreen {
         PASS.with(|pass| pass.borrow_mut().outputs.push(PartOutput { role, output, popups }));
     }
 
-    /// What the viewport being run has painted this pass on the Foreground and Tooltip layers (its
-    /// menus, popups and tooltips), seen: `None` when nothing.
-    fn popups_rect(ctx: &egui::Context) -> Option<egui::Rect> {
-        let layers = ctx.memory(|memory| memory.areas().visible_layer_ids());
-        ctx.graphics(|graphics| {
-            layers
-                .iter()
-                .filter(|layer| matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip))
-                .filter_map(|layer| graphics.get(*layer))
-                .flat_map(|list| list.all_entries())
-                .map(|clipped| clipped.shape.visual_bounding_rect().intersect(clipped.clip_rect))
-                .filter(|rect| rect.is_positive() && rect.is_finite())
-                .reduce(|a, b| a.union(b))
-        })
+    use super::popups_rect;
+}
+
+/// What the viewport being run has painted this pass on the Foreground and Tooltip layers (its
+/// menus, popups and tooltips), seen: `None` when nothing.
+fn popups_rect(ctx: &egui::Context) -> Option<egui::Rect> {
+    let layers = ctx.memory(|memory| memory.areas().visible_layer_ids());
+    ctx.graphics(|graphics| {
+        layers
+            .iter()
+            .filter(|layer| matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip))
+            .filter_map(|layer| graphics.get(*layer))
+            .flat_map(|list| list.all_entries())
+            .map(|clipped| clipped.shape.visual_bounding_rect().intersect(clipped.clip_rect))
+            .filter(|rect| rect.is_positive() && rect.is_finite())
+            .reduce(|a, b| a.union(b))
+    })
+}
+
+/// The runner of an app whose one page holds every surface (the `iframe` presentation): where the
+/// host shows the panel and each part in the page, from its notes, and where the placed part's
+/// popups are, for the host to let them through its clip.
+pub mod page {
+    use super::{PanelClear, Placed, clear_id, placed_id, popups_rect};
+    use crate::protocol::{GuestNote, HostNote, PartPlaced, PartRemoved, PopupsShown, Resize, Role};
+
+    /// The panel's rectangle in the page, in the app's points.
+    #[derive(Clone, Copy, Default)]
+    struct Panel(Option<egui::Rect>);
+
+    /// The popups last said to the host, by part.
+    #[derive(Clone, Default)]
+    struct Said(Vec<(Role, Option<[f32; 4]>)>);
+
+    /// The pixels in a point of each placed part's messages.
+    #[derive(Clone, Default)]
+    struct Scales(Vec<(Role, f32)>);
+
+    fn scales_id() -> egui::Id {
+        egui::Id::unique("craft_dock::surfaces::page::scales")
+    }
+
+    fn panel_id() -> egui::Id {
+        egui::Id::unique("craft_dock::surfaces::page::panel")
+    }
+
+    fn said_id() -> egui::Id {
+        egui::Id::unique("craft_dock::surfaces::page::said")
+    }
+
+    /// A length of a host's message (in its points, `scale` pixels each) in the app's points.
+    fn points(ctx: &egui::Context, value: f32, scale: f32) -> f32 {
+        value * scale / ctx.pixels_per_point()
+    }
+
+    /// Take a note of the presentation's: a resize says where the panel lies in the page and what
+    /// of it the host leaves uncovered (given to the app in the page's points, over the panel's
+    /// that [`crate::handoff::GuestSide::note`] gave), a part placed or removed where the host
+    /// shows it. Other notes are the browser's: it sizes and shows the page.
+    pub fn note(ctx: &egui::Context, note: &HostNote) {
+        match *note {
+            HostNote::Resize(Resize { size, scale, clear, at, .. }) => {
+                let at = at.map_or(egui::Pos2::ZERO, |[x, y]| egui::pos2(points(ctx, x, scale), points(ctx, y, scale)));
+                let size = egui::vec2(size.width as f32 / ctx.pixels_per_point(), size.height as f32 / ctx.pixels_per_point());
+                let clear = clear.map(|[x, y, w, h]| {
+                    egui::Rect::from_min_size(
+                        at + egui::vec2(points(ctx, x, scale), points(ctx, y, scale)),
+                        egui::vec2(points(ctx, w, scale), points(ctx, h, scale)),
+                    )
+                });
+                ctx.data_mut(|data| {
+                    data.insert_temp(panel_id(), Panel(Some(egui::Rect::from_min_size(at, size))));
+                    data.insert_temp(clear_id(), PanelClear(clear));
+                });
+            }
+            HostNote::PartPlaced(PartPlaced { role, size, scale, at, .. }) => {
+                let size = egui::vec2(size.width as f32 / ctx.pixels_per_point(), size.height as f32 / ctx.pixels_per_point());
+                let at = at.map(|[x, y]| egui::pos2(points(ctx, x, scale), points(ctx, y, scale)));
+                ctx.data_mut(|data| {
+                    let placed = data.get_temp_mut_or_default::<Placed>(placed_id());
+                    placed.0.retain(|(placed, _, _)| *placed != role);
+                    placed.0.push((role, size, at));
+                    let scales = data.get_temp_mut_or_default::<Scales>(scales_id());
+                    scales.0.retain(|(placed, _)| *placed != role);
+                    scales.0.push((role, scale));
+                });
+            }
+            HostNote::PartRemoved(PartRemoved { role }) => ctx.data_mut(|data| {
+                data.get_temp_mut_or_default::<Placed>(placed_id()).0.retain(|(placed, _, _)| *placed != role);
+                data.get_temp_mut_or_default::<Scales>(scales_id()).0.retain(|(placed, _)| *placed != role);
+            }),
+            _ => return,
+        }
+        ctx.request_repaint();
+    }
+
+    /// The panel's rectangle in the page, in the app's points, once the host has placed it: the
+    /// app draws its window's interface there.
+    pub fn panel(ctx: &egui::Context) -> Option<egui::Rect> {
+        ctx.data(|data| data.get_temp::<Panel>(panel_id())).and_then(|panel| panel.0)
+    }
+
+    /// After the app's pass: for each placed part whose popups moved, the note that tells the
+    /// host where they are now (`popups.shown`), in the part's points. The page's popups are one
+    /// set: they go with each part, whose room is the whole page.
+    pub fn popups(ctx: &egui::Context) -> Vec<GuestNote> {
+        let (placed, scales) =
+            ctx.data(|data| (data.get_temp::<Placed>(placed_id()).unwrap_or_default(), data.get_temp::<Scales>(scales_id()).unwrap_or_default()));
+        let shown = popups_rect(ctx);
+        let mut said = ctx.data(|data| data.get_temp::<Said>(said_id())).unwrap_or_default();
+        let mut notes = Vec::new();
+        for (role, _, at) in placed.0 {
+            let (Some(at), Some(scale)) = (at, scales.0.iter().find(|(placed, _)| *placed == role).map(|(_, scale)| *scale)) else { continue };
+            // From the app's points to the part's message points.
+            let to_part = ctx.pixels_per_point() / scale;
+            let rect = shown.map(|r| [(r.min.x - at.x) * to_part, (r.min.y - at.y) * to_part, r.width() * to_part, r.height() * to_part]);
+            if said.0.iter().any(|(was, before)| *was == role && *before == rect) {
+                continue;
+            }
+            said.0.retain(|(was, _)| *was != role);
+            said.0.push((role, rect));
+            notes.push(GuestNote::PopupsShown(PopupsShown { role, rect }));
+        }
+        ctx.data_mut(|data| data.insert_temp(said_id(), said));
+        notes
     }
 }
 

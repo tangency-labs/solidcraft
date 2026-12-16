@@ -22,8 +22,9 @@ A step is a list, its kind first:
   ["expect", text]                      the last reply holds `text`
   ["expect_not", text]                  the last reply does not hold `text`
   ["guest_is", name]                    the guest is the instance kept as `name` (none kept: keep it)
-  ["drawn", path]                       the host's window, as the user sees it, is drawn in the rect at
-                                        `path` of the host's ui.inspect (`dock.panel`, `dock.ribbon`)
+  ["drawn", path]                       the guest's drawing shows in the host's window, as the user sees
+                                        it, across the rect at `path` of the host's ui.inspect
+                                        (`dock.panel`, `dock.ribbon`): ink in most of its columns
   ["log_clean", text]                   no line either app logged holds `text` (`graphics device error`)
   ["sleep", seconds]
 
@@ -33,14 +34,18 @@ element is an object `{"on": "desktop"}` (or "web") runs only on that platform: 
 exceptions, never a way around a failure.
 """
 
+import collections
 import json
 import struct
 import time
 import zlib
 
-# A drawn part of an interface holds text, edges and shading; a part left cleared holds one colour,
-# a gradient or a frame of a few. More distinct colours than this is drawn.
-DRAWN_COLOURS = 24
+# A pixel this many levels from the rect's own colour (its most common) on some channel is ink: text,
+# an icon, an edge. Less is the card's shading and anti-aliasing at its rim.
+INK_LEVELS = 24
+# The guest's ribbon or view, drawn, puts ink across most of its rect's width (its tabs and buttons
+# run along it); the host's card left empty shows ink only under its own few controls.
+DRAWN_SPAN = 0.5
 
 
 def png_pixels(data):
@@ -81,17 +86,19 @@ def png_pixels(data):
     return width, height, channels, rows
 
 
-def colours_in(png, rect, scale):
-    """The distinct colours of `png` inside `rect` ([x, y, w, h] in points, `scale` pixels each)."""
+def ink_span(png, rect, scale):
+    """The share of the columns of `png` inside `rect` ([x, y, w, h] in points, `scale` pixels each)
+    that hold ink: a pixel INK_LEVELS from the rect's most common colour."""
     width, height, channels, rows = png_pixels(png)
     x0, y0 = max(0, int(rect[0] * scale)), max(0, int(rect[1] * scale))
     x1, y1 = min(width, int((rect[0] + rect[2]) * scale)), min(height, int((rect[1] + rect[3]) * scale))
-    seen = set()
-    for y in range(y0, y1):
-        row = rows[y]
-        for x in range(x0, x1):
-            seen.add(row[x * channels:x * channels + 3])
-    return len(seen)
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    pixel = lambda x, y: rows[y][x * channels:x * channels + 3]
+    ground = collections.Counter(pixel(x, y) for y in range(y0, y1) for x in range(x0, x1)).most_common(1)[0][0]
+    ink = lambda p: max(abs(a - b) for a, b in zip(p, ground)) >= INK_LEVELS
+    inked = sum(any(ink(pixel(x, y)) for y in range(y0, y1)) for x in range(x0, x1))
+    return inked / (x1 - x0)
 
 
 def at(value, path):
@@ -210,8 +217,8 @@ class Run:
                 self.check(False, f"the host shows no {path}: {json.dumps(at(inspect.get('result'), 'dock'))}")
                 return
             png = self.driver.screenshot(f"{path.replace('.', '-')}.png")
-            colours = colours_in(png, rect, scale)
-            self.check(colours > DRAWN_COLOURS, f"{path} {rect} is drawn: {colours} colours (more than {DRAWN_COLOURS})")
+            span = ink_span(png, rect, scale)
+            self.check(span > DRAWN_SPAN, f"{path} {rect} is drawn: ink in {span:.0%} of its columns (more than {DRAWN_SPAN:.0%})")
         elif kind == "log_clean":
             found = [line for line in self.driver.logged() if args[0] in line]
             self.check(not found, f"the apps logged no {args[0]!r} ({len(found)} lines){': ' + found[0][:300] if found else ''}")

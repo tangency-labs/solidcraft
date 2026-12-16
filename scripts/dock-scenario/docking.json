@@ -38,6 +38,8 @@
   ["expect", "\"document\": 2"],
   ["expect", "\"keys\": 1"],
   ["expect", "\"look\": 1"],
+  ["expect", "\"popups\": 1"],
+  ["expect", "\"surfaces\": 1"],
   ["expect", "\"tool_sets\": 1"],
   ["expect", "\"undock\": 1"],
   ["expect", "\"view\": 1"],
