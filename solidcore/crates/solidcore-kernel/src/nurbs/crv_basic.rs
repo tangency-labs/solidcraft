@@ -1560,7 +1560,14 @@ pub fn cross_bound_deriv_crv_non_rat_srf(
 /// degree and the knots, the storage beyond the indices in use too.
 impl crate::geom::content::Content for Curve {
     fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
-        let Self { pw, n, p, u, m, digest } = self;
+        let Self {
+            pw,
+            n,
+            p,
+            u,
+            m,
+            digest,
+        } = self;
         let own = digest.0.get_or_init(|| {
             let mut own = crate::geom::content::Digest::new();
             own.tag(0xC0);
@@ -1606,14 +1613,20 @@ mod tests {
     #[test]
     fn a_written_curve_is_digested_anew_and_its_clone_keeps_its_digest() {
         use crate::geom::content::content_id;
-        let fresh = |c: &Curve| content_id(&Curve::new(c.cpts().to_vec(), c.degree(), c.knots().to_vec()).unwrap());
+        let fresh = |c: &Curve| {
+            content_id(&Curve::new(c.cpts().to_vec(), c.degree(), c.knots().to_vec()).unwrap())
+        };
         let a = arc();
         let before = content_id(&a).unwrap();
         assert_eq!(content_id(&a), Some(before), "the kept digest");
         let mut b = a.clone();
         assert_eq!(content_id(&b), Some(before));
         b.cpts_mut()[1].z = 0.5;
-        assert_ne!(content_id(&b), Some(before), "a written curve kept its old digest");
+        assert_ne!(
+            content_id(&b),
+            Some(before),
+            "a written curve kept its old digest"
+        );
         assert_eq!(content_id(&b), fresh(&b));
         assert_eq!(content_id(&a), Some(before), "the clone lost its digest");
         let mut c = a.clone();
@@ -1628,7 +1641,11 @@ mod tests {
         e.rat_to_non_rat();
         assert_ne!(content_id(&e), Some(before));
         assert_eq!(content_id(&e), fresh(&e));
-        assert_eq!(content_id(&arc()), Some(before), "equal content, equal digest");
+        assert_eq!(
+            content_id(&arc()),
+            Some(before),
+            "equal content, equal digest"
+        );
     }
 
     fn line2() -> Curve {
