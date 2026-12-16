@@ -1614,6 +1614,7 @@ fn candidate_separating_planes(
 
 /// Certified NURBS upper bound of `(x - p0) · n` over face `fp`.
 fn face_nurbs_max_along(
+    k: &Kernel,
     prepared_origin: Point3,
     fp: &FacePieces,
     p0: Point3,
@@ -1626,6 +1627,7 @@ fn face_nurbs_max_along(
     }
     let mut hi = f64::NEG_INFINITY;
     for piece in &fp.pieces {
+        k.check_cancelled(OP)?;
         let (_, p1) = piece.extent_along(u)?;
         let bound = p1 + fp.slack + shift + gamma(2) * (p1.abs() + fp.slack.abs() + shift.abs());
         hi = hi.max(bound);
@@ -1714,7 +1716,7 @@ fn face_on_plane_side(
     n: Vec3,
     plane_eps: f64,
 ) -> Result<bool> {
-    if face_nurbs_max_along(prepared_origin, fp, p0, n)?.is_some_and(|hi| hi <= plane_eps) {
+    if face_nurbs_max_along(k, prepared_origin, fp, p0, n)?.is_some_and(|hi| hi <= plane_eps) {
         return Ok(true);
     }
     match fp.surface.kind() {
@@ -1943,6 +1945,7 @@ fn aabb_radial_bounds(lo: Point3, hi: Point3, pad: f64, cyl: &CylSpec) -> Option
 
 /// Certified NURBS radial bounds `(min_r, max_r)` of face `fp` around `cyl`.
 fn face_nurbs_radial_bounds(
+    k: &Kernel,
     prepared_origin: Point3,
     fp: &FacePieces,
     cyl: &CylSpec,
@@ -1951,6 +1954,7 @@ fn face_nurbs_radial_bounds(
     let mut r_max = 0.0_f64;
     let mut any = false;
     for piece in &fp.pieces {
+        k.check_cancelled(OP)?;
         let (lo, hi) = piece.widened_box()?;
         let lo_w = Point3::new(
             lo[0] + prepared_origin.x,
@@ -2066,13 +2070,13 @@ fn body_inside_cylinder(
     let limit = cyl.radius + cyl.eps;
     for fp in &prepared.faces {
         k.check_cancelled(OP)?;
-        if face_nurbs_radial_bounds(prepared.origin, fp, cyl)?
+        if face_nurbs_radial_bounds(k, prepared.origin, fp, cyl)?
             .is_some_and(|(_, r_max)| r_max <= limit)
         {
             continue;
         }
         if let Some((origin, axis, eps)) = half_space {
-            if face_nurbs_max_along(prepared.origin, fp, origin, axis)?
+            if face_nurbs_max_along(k, prepared.origin, fp, origin, axis)?
                 .is_some_and(|upper| upper <= eps)
             {
                 continue;
@@ -2108,6 +2112,7 @@ fn body_inside_cylinder(
                 let mut edge_count = 0_usize;
                 for lu in eu1::faceuse_loopuses(brep, fu, false, None)? {
                     for eu in loopuse::edgeuses(brep, lu, None, None)? {
+                        k.check_cancelled(OP)?;
                         let Some(e_id) = brep.edgeuse(eu)?.edge else {
                             return Ok(false);
                         };
@@ -2235,7 +2240,7 @@ fn body_outside_cylinder(
     let limit = cyl.radius - cyl.eps;
     for fp in &prepared.faces {
         k.check_cancelled(OP)?;
-        if face_nurbs_radial_bounds(prepared.origin, fp, cyl)?
+        if face_nurbs_radial_bounds(k, prepared.origin, fp, cyl)?
             .is_some_and(|(r_min, _)| r_min >= limit)
         {
             continue;
@@ -2324,6 +2329,7 @@ fn body_outside_cylinder(
                 let mut edge_count = 0_usize;
                 for lu in eu1::faceuse_loopuses(brep, fu, false, None)? {
                     for eu in loopuse::edgeuses(brep, lu, None, None)? {
+                        k.check_cancelled(OP)?;
                         let Some(e_id) = brep.edgeuse(eu)?.edge else {
                             return Ok(false);
                         };
