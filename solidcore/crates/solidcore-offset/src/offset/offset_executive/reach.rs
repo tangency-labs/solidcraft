@@ -2875,10 +2875,10 @@ fn net_pair_piece(
     let found =
         net::section_nets_meet(first, second, &moving_of(over), &moving_of(mid), dt, guess)?;
     Ok(match found {
-        Some((upper, lower)) => PieceBound::Value {
+        Some((upper, lower, crosses)) => PieceBound::Value {
             upper,
             lower,
-            crosses: false,
+            crosses,
         },
         None => PieceBound::Unknown,
     })
@@ -3454,7 +3454,9 @@ fn spans(cn: &NurbsCurve, interval: crate::geom::extent1d::Extent1d) -> Vec<(f64
 /// for the same quantity `of` where everything it is a function of has the same bits
 /// ([`bound_inputs`]: the curve, interval, tolerance, and `surfaces`, the bits of the
 /// surfaces `f` is of). With no `surfaces` the edge is bounded and nothing recorded.
+#[allow(clippy::too_many_arguments)] // kernel, edge, certificate and cache
 fn edge_interval_maximum(
+    k: &Kernel,
     b: &Brep,
     e: crate::topology::EdgeId,
     f: &dyn Fn((Dv, Dv), (Dv, Dv), Ivl) -> Result<PieceBound>,
@@ -3463,7 +3465,7 @@ fn edge_interval_maximum(
     of: EdgeQuantity,
     surfaces: Option<&[u64]>,
 ) -> Result<Option<(f64, bool, bool)>> {
-    edge_interval_maximum_to(b, e, f, tolerance, Slack::Tolerance, bounds, of, surfaces)
+    edge_interval_maximum_to(k, b, e, f, tolerance, Slack::Tolerance, bounds, of, surfaces)
 }
 
 /// How near the largest bound found must come to the largest value attained before the
@@ -3494,6 +3496,7 @@ enum Slack {
 /// [`edge_interval_maximum`] halving to `slack`.
 #[allow(clippy::too_many_arguments)] // the edge, the bound, its slack and its record
 fn edge_interval_maximum_to(
+    k: &Kernel,
     b: &Brep,
     e: crate::topology::EdgeId,
     f: &dyn Fn((Dv, Dv), (Dv, Dv), Ivl) -> Result<PieceBound>,
@@ -3508,7 +3511,7 @@ fn edge_interval_maximum_to(
     };
     let interval = edge::interval(b, e)?;
     let Some(surfaces) = surfaces else {
-        return interval_maximum(&cn, interval, f, tolerance, slack);
+        return interval_maximum(k, &cn, interval, f, tolerance, slack);
     };
     let mut on = bound_inputs(&cn, interval, tolerance, surfaces);
     on.push(match slack {
@@ -3521,13 +3524,14 @@ fn edge_interval_maximum_to(
             return Ok(found.bound);
         }
     }
-    let bound = interval_maximum(&cn, interval, f, tolerance, slack)?;
+    let bound = interval_maximum(k, &cn, interval, f, tolerance, slack)?;
     bounds.held.insert((e, of), EdgeBound { on, bound });
     Ok(bound)
 }
 
 /// [`edge_interval_maximum`]'s bound over `interval` of the curve `cn`.
 fn interval_maximum(
+    k: &Kernel,
     cn: &NurbsCurve,
     interval: crate::geom::extent1d::Extent1d,
     f: &dyn Fn((Dv, Dv), (Dv, Dv), Ivl) -> Result<PieceBound>,
@@ -3537,6 +3541,7 @@ fn interval_maximum(
     let mut undecided = spans(cn, interval);
     // the bound on a piece; a bound that is not finite bounds nothing
     let bound_of = |t0: f64, t1: f64| -> Result<PieceBound> {
+        k.check_cancelled(LOCAL_OP)?;
         let tm = 0.5 * (t0 + t1);
         let over = point_and_tangent(cn, Ivl::new(t0, t1))?;
         let mid = point_and_tangent(cn, Ivl::from(tm))?;
@@ -4391,7 +4396,7 @@ pub fn local_extension_reach_across(
                              surfaces: Option<&[u64]>|
              -> Result<(f64, bool, bool)> {
                 let found =
-                    edge_interval_maximum_to(b, e, f, tolerance, slack, bounds, of, surfaces)?;
+                    edge_interval_maximum_to(k, b, e, f, tolerance, slack, bounds, of, surfaces)?;
                 k.check_cancelled(LOCAL_OP)?;
                 found.ok_or_else(uncertified)
             };
@@ -4400,7 +4405,7 @@ pub fn local_extension_reach_across(
                           of: EdgeQuantity,
                           surfaces: Option<&[u64]>|
              -> Result<(f64, bool, bool)> {
-                let found = edge_interval_maximum(b, e, f, tolerance, bounds, of, surfaces)?;
+                let found = edge_interval_maximum(k, b, e, f, tolerance, bounds, of, surfaces)?;
                 k.check_cancelled(LOCAL_OP)?;
                 found.ok_or_else(uncertified)
             };
@@ -6493,6 +6498,7 @@ mod tests {
             Ok(quadric_distance_piece(over.0, mid.0, dt, &q))
         };
         let (at_seam, apart, _) = edge_interval_maximum(
+            &Kernel::default(),
             &b,
             seam,
             &piece,
@@ -6532,7 +6538,7 @@ mod tests {
         };
         let search = |e: EdgeId, f: &dyn Fn((Dv, Dv), (Dv, Dv), Ivl) -> Result<PieceBound>| {
             let of = EdgeQuantity::Shift(None);
-            edge_interval_maximum(&b, e, f, tol, &mut EdgeBounds::default(), of, None).unwrap()
+            edge_interval_maximum(&Kernel::default(), &b, e, f, tol, &mut EdgeBounds::default(), of, None).unwrap()
         };
         for cap in caps {
             let e = edge_between(&b, side, cap);
@@ -6655,7 +6661,7 @@ mod tests {
         };
         let ask = |bounds: &mut EdgeBounds, tol: f64, of: EdgeQuantity, on: Option<&[u64]>| {
             let before = calls.get();
-            let found = edge_interval_maximum(&b, seam, &piece, tol, bounds, of, on)
+            let found = edge_interval_maximum(&Kernel::default(), &b, seam, &piece, tol, bounds, of, on)
                 .unwrap()
                 .unwrap();
             (found.0.to_bits(), found.1, calls.get() - before)
@@ -7092,6 +7098,7 @@ mod tests {
             Ok(plane_net_piece(over, mid, dt, into, &net, &guess))
         };
         let (reach, apart, _) = edge_interval_maximum(
+            &Kernel::default(),
             &b,
             tangent,
             &piece,
@@ -7178,6 +7185,7 @@ mod tests {
             Ok(plane_net_piece(over, mid, dt, tilted, &net, &guess))
         };
         let (reach, apart, _) = edge_interval_maximum(
+            &Kernel::default(),
             &b,
             arc,
             &piece,
@@ -7943,7 +7951,7 @@ mod tests {
         let ask = |slack: Slack, held: &mut EdgeBounds| {
             let before = calls.get();
             let (reach, apart, _) =
-                edge_interval_maximum_to(&b, rim, &piece, tol, slack, held, pair, Some(&surfaces))
+                edge_interval_maximum_to(&Kernel::default(), &b, rim, &piece, tol, slack, held, pair, Some(&surfaces))
                     .unwrap()
                     .unwrap();
             assert!(!apart);
@@ -8090,7 +8098,7 @@ mod tests {
                 quadric_pair_piece(&k, over, mid, dt, a, c)
             };
             let err =
-                edge_interval_maximum(&b, e, &piece, b.tolerance(), &mut held, of, Some(&surfaces))
+                edge_interval_maximum(&Kernel::default(), &b, e, &piece, b.tolerance(), &mut held, of, Some(&surfaces))
                     .unwrap_err();
             assert!(matches!(err, SolidError::Cancelled { .. }), "{err:?}");
         }
@@ -8103,13 +8111,13 @@ mod tests {
             quadric_pair_piece(&k, over, mid, dt, a, c)
         };
         let first =
-            edge_interval_maximum(&b, e, &piece, b.tolerance(), &mut held, of, Some(&surfaces))
+            edge_interval_maximum(&Kernel::default(), &b, e, &piece, b.tolerance(), &mut held, of, Some(&surfaces))
                 .unwrap();
         assert!(first.is_some());
         assert!(calls.get() > 1, "cleared cancellation must solve afresh");
         let solved = calls.get();
         assert_eq!(
-            edge_interval_maximum(&b, e, &piece, b.tolerance(), &mut held, of, Some(&surfaces))
+            edge_interval_maximum(&Kernel::default(), &b, e, &piece, b.tolerance(), &mut held, of, Some(&surfaces))
                 .unwrap(),
             first
         );
@@ -9056,7 +9064,7 @@ mod tests {
         let pair = EdgeQuantity::Meeting(Some(cbottom.min(side)), Some(cbottom.max(side)));
         let mut cache = EdgeBounds::default();
         let (reach, apart, _) =
-            edge_interval_maximum(&cb, arc, &piece, 1e-3, &mut cache, pair, Some(&surfaces))
+            edge_interval_maximum(&Kernel::default(), &cb, arc, &piece, 1e-3, &mut cache, pair, Some(&surfaces))
                 .unwrap()
                 .unwrap();
         let first_calls = calls.get();
@@ -9071,7 +9079,7 @@ mod tests {
             "linear-predictor plane_net_piece should converge in < 2048 pieces on a full 360° edge at 1e-3 tol, took {first_calls}"
         );
         let (cached_reach, _, _) =
-            edge_interval_maximum(&cb, arc, &piece, 1e-3, &mut cache, pair, Some(&surfaces))
+            edge_interval_maximum(&Kernel::default(), &cb, arc, &piece, 1e-3, &mut cache, pair, Some(&surfaces))
                 .unwrap()
                 .unwrap();
         assert_eq!(cached_reach.to_bits(), reach.to_bits());

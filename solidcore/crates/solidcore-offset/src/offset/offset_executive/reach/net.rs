@@ -2672,16 +2672,9 @@ impl Net {
         (!points.is_empty()).then_some((degree, knots, points))
     }
 
-    /// The sides (`BoxSide::ALL` order) of this net whose boundary row is one curve with a
-    /// boundary row of `other` within `tolerance`: the same degree and count, the same knots
-    /// on the row's parameter (either way round), the same weight ratios, and every control
-    /// point within `tolerance` of its mate's. A B-spline curve, and a rational one on
-    /// positive weights, stays within the hull of its control points, and two with the same
-    /// basis differ at a parameter by at most the largest distance of a pair of mates, so
-    /// the rows lie within `tolerance` of each other everywhere. Two tangent faces' new
-    /// surfaces meet along such a row: the wall of one drafted extrusion ends on the wall of
-    /// the next in the same ruling. Two walls closing an outline between them share two.
-    /// None for an offset ([`Net::offset`]), whose rows are not the net's control rows.
+    /// Boundary rows with identical rational definitions, including their continuation.
+    /// Identity proves zero spatial gap on both surfaces even beyond the stored interval.
+    /// None for offsets, whose boundary is not the stored control row.
     pub(super) fn shared_rows(&self, other: &Self, tolerance: f64) -> Vec<usize> {
         if self.offset.is_some()
             || other.offset.is_some()
@@ -2717,61 +2710,36 @@ impl Net {
 
 /// Whether the rows `(knots, homogeneous points)` are one curve within `tolerance`, the
 /// second taken `reversed` or not ([`Net::shared_rows`]).
+// Identity is required here, including on the polynomial continuation beyond the
+// stored knot interval. A tolerance-sized gap on that interval need not stay small
+// at a cap crossing. Identical homogeneous coefficients prove zero spatial gap
+// without subtracting or rounding Euclidean points.
+#[allow(clippy::float_cmp)] // equality of the stored definition, not proximity
 fn same_row(
     (ka, pa): (&[f64], &[[f64; 4]]),
     (kb, pb): (&[f64], &[[f64; 4]]),
     reversed: bool,
-    tolerance: f64,
+    _tolerance: f64,
 ) -> bool {
-    let n = ka.len();
-    let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) =
-        (ka.first(), ka.last(), kb.first(), kb.last())
-    else {
+    if ka.len() != kb.len() || pa.len() != pb.len() || pa.is_empty() {
         return false;
+    }
+    let knots_match = if reversed {
+        // Reversal on [0, 1]. For binary floats in that interval, x + y = 1
+        // is exact only when the subtraction below is exact (Sterbenz).
+        ka.iter().zip(kb.iter().rev()).all(|(&x, &y)| {
+            x.is_finite() && y.is_finite()
+                && (0.0..=1.0).contains(&x)
+                && (0.0..=1.0).contains(&y)
+                && ((x >= 0.5 && 1.0 - x == y) || (y >= 0.5 && 1.0 - y == x))
+        })
+    } else {
+        ka == kb && ka.iter().all(|x| x.is_finite())
     };
-    let (sa, sb) = (a1 - a0, b1 - b0);
-    if !(sa.is_finite() && sb.is_finite() && sa > 0.0 && sb > 0.0) {
-        return false;
-    }
-    // the knots on the unit interval
-    for i in 0..n {
-        let (Some(&x), Some(&y)) = (ka.get(i), kb.get(if reversed { n - 1 - i } else { i })) else {
-            return false;
-        };
-        let (ta, tb) = ((x - a0) / sa, (y - b0) / sb);
-        let tb = if reversed { 1.0 - tb } else { tb };
-        let close = (ta - tb).abs() <= 1e-9;
-        if !close {
-            return false;
-        }
-    }
-    let m = pa.len();
-    let mate = |i: usize| pb.get(if reversed { m - 1 - i } else { i });
-    let (Some(first_a), Some(first_b)) = (pa.first(), mate(0)) else {
-        return false;
-    };
-    for (i, a) in pa.iter().enumerate() {
-        let Some(b) = mate(i) else {
-            return false;
-        };
-        let (wa, wb) = (a[3], b[3]);
-        if !(wa.is_finite() && wb.is_finite() && wa > 0.0 && wb > 0.0) {
-            return false;
-        }
-        // the same weight ratios: the same rational curve on the same basis
-        let same_ratio = (wa / first_a[3] - wb / first_b[3]).abs() <= 1e-9;
-        if !same_ratio {
-            return false;
-        }
-        let xa = Vec3::new(a[0] / wa, a[1] / wa, a[2] / wa);
-        let xb = Vec3::new(b[0] / wb, b[1] / wb, b[2] / wb);
-        let d = xa - xb;
-        let near = sqrt(d.dot(d)) <= tolerance;
-        if !near {
-            return false;
-        }
-    }
-    true
+    knots_match && pa.iter().enumerate().all(|(i, a)| {
+        let b = if reversed { pb.get(pb.len() - 1 - i) } else { pb.get(i) };
+        a[3] > 0.0 && a.iter().all(|x| x.is_finite()) && b == Some(a)
+    })
 }
 
 /// Where the net's boundary row `side` meets the normal sections of a piece of an edge: the
@@ -2902,14 +2870,6 @@ fn section_row_meets(
     Ok(upper.is_finite().then_some((upper, lower)))
 }
 
-/// The nearer of two certified `(upper, lower)` meetings.
-fn nearer(a: Option<(f64, f64)>, b: Option<(f64, f64)>) -> Option<(f64, f64)> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
-        (a, b) => a.or(b),
-    }
-}
-
 /// Where the nets `a` and `b` meet in the normal sections of a piece of an edge
 /// ([`section_quadric_meets`]'s set-up): certified upper and lower bounds on the distance
 /// from the edge point of the nearest meeting proved in every section of the piece, or
@@ -2931,10 +2891,15 @@ pub(super) fn section_nets_meet(
     mid: &Moving,
     h: Ivl,
     guess: &Cell<Option<[f64; 2]>>,
-) -> Result<Option<(f64, f64)>> {
-    let mut best = section_nets_cross(a, b, over, mid, h, guess)?;
+) -> Result<Option<(f64, f64, bool)>> {
+    let mut best = section_nets_cross(a, b, over, mid, h, guess)?
+        .map(|(upper, lower)| (upper, lower, true));
     for side in a.shared_rows(b, a.tolerance.max(b.tolerance)) {
-        best = nearer(best, section_row_meets(a, side, over, mid, h)?);
+        if let Some((upper, lower)) = section_row_meets(a, side, over, mid, h)? {
+            if best.is_none_or(|b| upper < b.0) {
+                best = Some((upper, lower, false));
+            }
+        }
     }
     Ok(best)
 }
@@ -3073,6 +3038,53 @@ fn section_nets_cross(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_rows_reject_weight_changes_at_large_model_scale() {
+        let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let a = [[-1e6, 0.0, 0.0, 1.0], [0.0, 1e6, 0.0, 1.0], [1e6, 0.0, 0.0, 1.0]];
+        let mut b = a;
+        let w = 1.0 + 2.0_f64.powi(-30);
+        b[1] = [0.0, 1e6 * w, 0.0, w];
+        assert!(!same_row((&knots, &a), (&knots, &b), false, 1e-6));
+        assert!(same_row((&knots, &a), (&knots, &a), false, 1e-6));
+    }
+
+    #[test]
+    fn shared_rows_reject_rulings_that_diverge_at_an_extended_cap() {
+        let knots = [0.0, 0.0, 1.0, 1.0];
+        let a = [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]];
+        let b = [[0.0, 0.0, 0.0, 1.0], [0.0, 0.75e-6, 1.0, 1.0]];
+        assert!(!same_row((&knots, &a), (&knots, &b), false, 1e-6));
+        let reversed = [a[1], a[0]];
+        assert!(same_row((&knots, &a), (&knots, &reversed), true, 1e-6));
+    }
+
+    #[test]
+    // The plane x=2 is tangent to the cylindrical spline wall; moving it to x=1
+    // makes the new wall cross it, so the executive must mate rather than extend.
+    fn transverse_net_meeting_marks_the_edge_for_mating() {
+        let k = Kernel::default();
+        let a = net(&k, &quarter_cylinder());
+        let b = net(&k, &plane_net_at_x(1.0));
+        let p = [1.0, 1.5, 1.5].map(Ivl::from);
+        let section = Moving {
+            p,
+            p_rate: [Ivl::from(0.0); 3],
+            t: [0.0, 0.0, 1.0].map(Ivl::from),
+            t_rate: [Ivl::from(0.0); 3],
+        };
+        let hit = section_nets_meet(&a, &b, &section, &section, Ivl::from(0.0), &Cell::new(None))
+            .unwrap().unwrap();
+        assert!(hit.2, "a transverse intersection must select mating");
+        assert!(hit.0 >= 3.0_f64.sqrt() - 1.5);
+        use super::super::{net_pair_piece, Dv, PieceBound};
+        let edge = (Dv::constant(Vec3::new(1.0, 1.5, 1.5)), Dv::constant(Vec3::Z));
+        let piece = net_pair_piece(edge, edge, Ivl::from(0.0), &a, &b, &Cell::new(None))
+            .unwrap();
+        assert!(matches!(piece, PieceBound::Value { crosses: true, .. }));
+
+    }
 
     /// A bilinear net over three rows in u and two in v whose middle row is at height
     /// `middle`: a plane at 0, a crease in u at its knot otherwise (degree 1: the knot of
