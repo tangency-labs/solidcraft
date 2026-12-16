@@ -259,13 +259,15 @@ fn edit_gear_names_a_hole_it_cannot_keep_and_changes_nothing() {
     }
 }
 
-/// A sketch elsewhere that projects the tooth outline holds a curve of the profile by its id, or
-/// a tooth's edge by a name made of that id. With a hole kept, the outline is redrawn under the
-/// same ids: `l60`, the root that closes 30 teeth, is then the root after the 30th of 32 teeth.
-/// The edit is refused with the sketch named, in place of moving its projection there.
+/// A feature elsewhere can stand on the tooth outline without being built from it: a sketch that
+/// projects a curve of the profile or a tooth's edge or holds a 3D point to a tooth's face, a
+/// construction axis along such a curve or edge, a construction point on a point of the profile.
+/// Each holds the curve's or point's id, or a name made of it. With a hole kept, the outline is
+/// redrawn under the same ids: `l60`, the root that closes 30 teeth, is then the root after the
+/// 30th of 32 teeth. The edit is refused with the feature named, in place of moving it there.
 #[test]
-fn edit_gear_refuses_to_keep_a_hole_under_a_sketch_that_projects_the_tooth_outline() {
-    for edge in [false, true] {
+fn edit_gear_refuses_to_keep_a_hole_under_a_reference_to_the_tooth_outline() {
+    for what in ["projected curve", "projected edge", "point held to a face", "axis on a curve", "axis on an edge", "point on a point"] {
         let mut s = crate::session();
         let gear = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 30, "face_width": 20}));
         let comp = gear["component"].as_u64().unwrap();
@@ -275,22 +277,60 @@ fn edit_gear_refuses_to_keep_a_hole_under_a_sketch_that_projects_the_tooth_outli
         let ends = outline.polyline(root);
         let (a, b) = (ends[0], ends[1]);
         // The same root, as the profile's curve or as the edge the extrusion made of it at z = 0.
-        let source = if edge {
-            json!({"edge": [(a.x + b.x) / 2.0, (a.y + b.y) / 2.0, 0]})
-        } else {
-            json!({"sketch": profile, "curve": outline.curves[root].id})
-        };
-        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Trace"}));
-        run(&mut s, "sketch.project", json!({"refs": [source], "projection_link": true}));
-        run(&mut s, "sketch.finish", json!({}));
+        let curve = json!({"sketch": profile, "curve": outline.curves[root].id});
+        let edge = json!({"edge": [(a.x + b.x) / 2.0, (a.y + b.y) / 2.0, 0]});
+        // The flat face that root makes, at half the gear's width.
+        let on_face = json!([(a.x + b.x) / 2.0, (a.y + b.y) / 2.0, 10]);
+        let point = json!({"sketch": profile, "point": outline.points.last().unwrap().id});
+        match what {
+            "projected curve" | "projected edge" => {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Trace"}));
+                let source = if what == "projected curve" { curve } else { edge };
+                run(&mut s, "sketch.project", json!({"refs": [source], "projection_link": true}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            "point held to a face" => {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Trace"}));
+                run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+                let held = run(&mut s, "sketch.point3d", json!({"point": on_face}))["point"].clone();
+                run(&mut s, "sketch.constraint.on_plane", json!({"point": held, "plane": {"face": on_face}}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            "axis on a curve" => drop(run(&mut s, "construct.axis.edge", json!({"edge": curve, "name": "Trace"}))),
+            "axis on an edge" => drop(run(&mut s, "construct.axis.edge", json!({"edge": edge, "name": "Trace"}))),
+            _ => drop(run(&mut s, "construct.point.vertex", json!({"point": point, "name": "Trace"}))),
+        }
         run(&mut s, "component.activate", json!({"component": comp}));
         run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": "10 mm", "name": "Axle"}));
         let (doc, undo, revision) = (s.doc.clone(), s.undo.len(), s.revision);
-        let why = s.execute("gear.edit", &json!({"component": comp, "teeth": 32})).unwrap_err().to_string();
-        assert!(why.contains("Trace"), "{why}");
-        assert_eq!(s.doc, doc);
-        assert_eq!((s.undo.len(), s.revision), (undo, revision));
+        let why = match s.execute("gear.edit", &json!({"component": comp, "teeth": 32})) {
+            Ok(done) => panic!("{what}: the edit went through: {done}"),
+            Err(e) => e.to_string(),
+        };
+        assert!(why.contains("Trace"), "{what}: {why}");
+        assert_eq!(s.doc, doc, "{what}");
+        assert_eq!((s.undo.len(), s.revision), (undo, revision), "{what}");
     }
+}
+
+/// A pick of the gear's flat end names no tooth, so it does not stand in the way: a plane 5 mm
+/// off the top of a 20 mm wide gear stays at z = 25, facing up, through the change of teeth.
+#[test]
+fn edit_gear_keeps_a_hole_under_a_plane_picked_on_the_flat_end() {
+    let mut s = crate::session();
+    let gear = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 30, "face_width": 20}));
+    let comp = gear["component"].as_u64().unwrap();
+    let lid = run(&mut s, "construct.plane.offset", json!({"base": {"face": [5, 0, 20]}, "offset": 5, "name": "Lid"}))["feature"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": comp}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": "10 mm", "name": "Axle"}));
+    let edited = run(&mut s, "gear.edit", json!({"component": comp, "teeth": 32}));
+    assert_eq!(edited["pitch_diameter"], 64.0);
+    let state = s.model.state();
+    let plane = state.construct.iter().find(|c| c.feature == lid).map(|c| c.geom.clone());
+    let Some(solidcraft_doc::construct::ConstructGeom::Plane(plane)) = plane else { panic!("{plane:?}") };
+    // Its x along +X and its y along +Y: the normal is +Z.
+    assert!((plane.origin.z - 25.0).abs() < 1e-9 && (plane.x.x - 1.0).abs() < 1e-9 && (plane.y.y - 1.0).abs() < 1e-9, "{plane:?}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
 }
 
 #[test]
