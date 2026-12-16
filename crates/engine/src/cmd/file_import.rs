@@ -397,19 +397,6 @@ fn matched_bodies(stored: &[StepNode], imp: &StepImport, stored_names: &[String]
     Some(m)
 }
 
-/// An Import feature written against `imp`'s numbering of the file's bodies (#13382). The
-/// feature keeps its body names, skipped bodies and linked face names by body index, as the
-/// STEP reader that inserted the file numbered them. A later reader can number the same file's
-/// bodies differently, for example when it reads a body an earlier one left out, or leaves out
-/// one an earlier one read (#16857). Each name then went to the wrong body, which its name put
-/// in another component: bodies opened moved and with another body's shape, and features
-/// after the import worked on the wrong body. The stored tree says which body each index was,
-/// so each stored value moves to the index `imp` gives that body. A body only `imp` has gets
-/// the reader's name, and is skipped when a new insert would skip it. A stored body `imp`
-/// doesn't have keeps its name in a slot after `imp`'s bodies, which nothing builds, so its
-/// name goes to no other body and comes back with the solid when a reader reads it again.
-/// Returns whether anything changed; the feature is left as it is when the trees can't be
-/// matched.
 /// Matches a stored `FeatureKind::Import::components` tree against `target`
 /// (`records.component_tree()`, whose `bodies` are record indices `0..record_count`), returning
 /// `old_for_record[k]` = the stored slot index in `f` that belonged to record `k` (`None` when
@@ -565,6 +552,19 @@ fn realign_records_import(f: &mut solidcraft_doc::Feature, records: &solidcraft_
     true
 }
 
+/// An Import feature written against `imp`'s numbering of the file's bodies (#13382). The
+/// feature keeps its body names, skipped bodies and linked face names by body index, as the
+/// STEP reader that inserted the file numbered them. A later reader can number the same file's
+/// bodies differently, for example when it reads a body an earlier one left out, or leaves out
+/// one an earlier one read (#16857). Each name then went to the wrong body, which its name put
+/// in another component: bodies opened moved and with another body's shape, and features
+/// after the import worked on the wrong body. The stored tree says which body each index was,
+/// so each stored value moves to the index `imp` gives that body. A body only `imp` has gets
+/// the reader's name, and is skipped when a new insert would skip it. A stored body `imp`
+/// doesn't have keeps its name in a slot after `imp`'s bodies, which nothing builds, so its
+/// name goes to no other body and comes back with the solid when a reader reads it again.
+/// Returns whether anything changed; the feature is left as it is when the trees can't be
+/// matched.
 pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) -> bool {
     if let FeatureKind::Import { records: Some(records), .. } = &f.kind {
         let records = records.clone();
