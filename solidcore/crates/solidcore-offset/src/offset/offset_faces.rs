@@ -3617,7 +3617,16 @@ impl OffsetFacesExecutive {
                 Some(crate::surface::procedural_blend::BlendRef::Draft { draft, .. }) => {
                     match crate::offset::draft::draft_surface(k, b, f, draft.draft())? {
                         Ok(redrafted) => redrafted,
-                        Err(_) => surface,
+                        Err(why) => {
+                            FollowedBlendMark::remove_from_topology(b)?;
+                            b.refresh_cached_topology();
+                            return Err(self.refuse_after(
+                                OffsetFacesRefusal::Unsupported,
+                                "a drafted face's surface could not be rebuilt after taking off a passed feature",
+                                Some(&format!("{why:?}")),
+                                None,
+                            ));
+                        }
                     }
                 }
                 _ => surface,
