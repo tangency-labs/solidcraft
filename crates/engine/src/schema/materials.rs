@@ -130,7 +130,7 @@ fn pbr_or_scalar<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<PbrPar
 fn pbr_schema(generator: &mut SchemaGenerator) -> Schema {
     let pbr = generator.subschema_for::<PbrParam>();
     json_schema!({
-        "description": "The look's opaque PBR response; it needs `appearance` or `color`, and an opaque look. `null` selects scalar shading. Left out, a library appearance keeps its own response.",
+        "description": "The look's opaque PBR response; it needs `appearance` or `color` (in an edit, or a material that has a look), and an opaque look. `null` selects scalar shading. Left out, a library appearance keeps its own response.",
         "anyOf": [pbr, {"type": "null"}]
     })
 }
@@ -197,7 +197,8 @@ pub struct MaterialEditParams {
     #[serde(default, deserialize_with = "color_or_clear")]
     #[schemars(schema_with = "color_schema")]
     pub color: Option<Option<ColorParam>>,
-    /// The new look's opacity: needs `appearance` or `color`.
+    /// The new look's opacity. Without `appearance` or `color` it changes the material's current
+    /// look: a material without one needs `color`, and a PBR look needs `pbr: null` too.
     #[serde(default, deserialize_with = "some_opacity")]
     #[schemars(with = "Opacity")]
     pub opacity: Option<Opacity>,
