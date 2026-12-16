@@ -179,8 +179,8 @@ pub fn outward_plane(k: &Kernel, body: &Brep, f: FaceId) -> Result<(Point3, Vec3
     ))
 }
 
-/// The exact analytic surface of a wall continued past a rim (a plane or a cylinder), with its
-/// outward side facing the exterior of the body.
+/// The exact analytic surface of a wall continued past a rim (a plane, or a cylinder or
+/// cone), with its outward side facing the exterior of the body.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ContinuedWall {
     /// A planar wall through `origin` with unit outward normal `outward`.
@@ -190,24 +190,27 @@ pub enum ContinuedWall {
         /// The unit normal facing away from the material.
         outward: Vec3,
     },
-    /// A cylindrical wall about `(origin, axis)` of `radius`; `material_inside` is true when
-    /// the body's material lies inside the cylinder (an outer rim) and false when outside (a bore).
-    Cylinder {
-        /// A point on the cylinder axis.
+    /// A conical wall (a cylinder for `tan_angle = 0`, as [`Implicit::Cone`]) about
+    /// `(origin, axis)`; `material_inside` is true when the body's material lies inside the
+    /// cone (an outer rim) and false when outside (a bore).
+    Cone {
+        /// The point of the axis where the radius is `radius`.
         origin: Point3,
-        /// The unit cylinder axis.
+        /// The unit axis.
         axis: Vec3,
-        /// The positive cylinder radius.
+        /// The radius at `origin`.
         radius: f64,
-        /// Whether the body's material lies inside the cylinder.
+        /// The radius gained per length along `axis` (the tangent of the semi-angle).
+        tan_angle: f64,
+        /// Whether the body's material lies inside the cone.
         material_inside: bool,
     },
 }
 
 impl ContinuedWall {
-    /// Reads a planar or analytic cylindrical wall of `body` with its outward orientation.
-    /// Returns `Ok(None)` for faces that are neither planar nor an analytic cylinder that
-    /// continues as itself.
+    /// Reads a planar or analytic cylindrical or conical wall of `body` with its outward
+    /// orientation. Returns `Ok(None)` for faces that are neither planar nor an analytic
+    /// cylinder or cone that continues as itself.
     ///
     /// # Errors
     /// Propagates surface, orientation, and evaluation errors.
@@ -242,9 +245,6 @@ impl ContinuedWall {
         else {
             return Ok(None);
         };
-        if tan_angle != 0.0 || !(radius.is_finite() && radius > 0.0) {
-            return Ok(None);
-        }
         let Ok(axis) = axis.unitize() else {
             return Ok(None);
         };
@@ -258,15 +258,19 @@ impl ContinuedWall {
             -n_raw
         };
         let v = p - origin;
-        let radial = v - axis * v.dot(axis);
+        let s = v.dot(axis);
+        let radial = v - axis * s;
         let dot = radial.dot(outward);
-        if dot.abs() <= EFF_ZERO {
+        // (the face is on the cone's side of positive radius)
+        let here = radius + tan_angle * s;
+        if !(here.is_finite() && here > 0.0) || dot.abs() <= EFF_ZERO {
             return Ok(None);
         }
-        Ok(Some(Self::Cylinder {
+        Ok(Some(Self::Cone {
             origin,
             axis,
             radius,
+            tan_angle,
             material_inside: dot > 0.0,
         }))
     }
@@ -277,20 +281,94 @@ impl ContinuedWall {
     pub fn signed_outward_distance(&self, point: Point3) -> f64 {
         match *self {
             Self::Plane { origin, outward } => (point - origin).dot(outward),
-            Self::Cylinder {
+            Self::Cone {
                 origin,
                 axis,
                 radius,
+                tan_angle,
                 material_inside,
             } => {
                 let v = point - origin;
-                let r = (v - axis * v.dot(axis)).length();
+                let s = v.dot(axis);
+                let r = (v - axis * s).length();
+                let out = (r - (radius + tan_angle * s)) / (1.0 + tan_angle * tan_angle).sqrt();
                 if material_inside {
-                    r - radius
+                    out
                 } else {
-                    radius - r
+                    -out
                 }
             }
+        }
+    }
+
+    /// The unit normal facing away from the material at the point of the continued wall
+    /// nearest `point`; `None` on a cone's axis, where it has none.
+    #[must_use]
+    pub fn outward_normal(&self, point: Point3) -> Option<Vec3> {
+        match *self {
+            Self::Plane { outward, .. } => Some(outward),
+            Self::Cone {
+                origin,
+                axis,
+                tan_angle,
+                material_inside,
+                ..
+            } => {
+                let v = point - origin;
+                let radial = (v - axis * v.dot(axis)).unitize().ok()?;
+                let n = (radial - axis * tan_angle).unitize().ok()?;
+                Some(if material_inside { n } else { -n })
+            }
+        }
+    }
+
+    /// Whether `other` is this wall: the same plane with the same outward side, or the same
+    /// cylinder or cone (axes along one line, the same radius where `other`'s origin lies on
+    /// it, the same opening per length along the axis, material on the same side), to `tol` in
+    /// length and `tol` relative in direction and slope.
+    #[must_use]
+    pub fn same_as(&self, other: &Self, tol: f64) -> bool {
+        match (*self, *other) {
+            (
+                Self::Plane { origin, outward },
+                Self::Plane {
+                    origin: o2,
+                    outward: n2,
+                },
+            ) => {
+                outward.dot(n2) > 0.0
+                    && outward.cross(n2).length() <= tol
+                    && (o2 - origin).dot(outward).abs() <= tol
+            }
+            (
+                Self::Cone {
+                    origin,
+                    axis,
+                    radius,
+                    tan_angle,
+                    material_inside,
+                },
+                Self::Cone {
+                    origin: o2,
+                    axis: a2,
+                    radius: r2,
+                    tan_angle: t2,
+                    material_inside: m2,
+                },
+            ) => {
+                if material_inside != m2 || axis.cross(a2).length() > tol {
+                    return false;
+                }
+                // `other`'s slope read along this wall's axis
+                let t2_here = if axis.dot(a2) < 0.0 { -t2 } else { t2 };
+                let v = o2 - origin;
+                let s = v.dot(axis);
+                let off_axis = (v - axis * s).length();
+                off_axis <= tol
+                    && (tan_angle - t2_here).abs() <= tol
+                    && (radius + tan_angle * s - r2).abs() <= tol
+            }
+            _ => false,
         }
     }
 
@@ -325,18 +403,20 @@ pub fn edge_on_continued_wall(
     Ok(on)
 }
 
-/// Continues a cylindrical wall face `f` of `body` along its axis so its analytic surface
-/// domain covers all `points` (plus a small axial margin) as well as the face itself.
+/// Continues a cylindrical or conical wall face `f` of `body` ([`ContinuedWall::Cone`]) along
+/// its axis so its analytic surface domain covers all `points` (plus a small axial margin) as
+/// well as the face itself.
 ///
 /// # Errors
 /// Propagates surface continuation and evaluation errors.
-pub fn continued_cylinder_covering(
+pub fn continued_cone_covering(
     k: &Kernel,
     body: &Brep,
     f: FaceId,
     origin: Point3,
     axis: Vec3,
     radius: f64,
+    tan_angle: f64,
     points: &[Point3],
     tol: f64,
 ) -> Result<Surface> {
@@ -354,16 +434,14 @@ pub fn continued_cylinder_covering(
         s_max = smos_max(s_max, s);
     }
     let margin = 0.05 * smos_max(s_max - s_min, 1.0) + 10.0 * tol;
-    let targets = [
-        origin + axis * (s_min - margin) + radial * radius,
-        origin + axis * (s_max + margin) + radial * radius,
-    ];
+    let at = |s: f64| origin + axis * s + radial * (radius + tan_angle * s);
+    let targets = [at(s_min - margin), at(s_max + margin)];
     let continued =
         crate::blend::fillet_cliff_overflow::continued_surface(k, body, f, &targets, tol)?;
     if !continued.gap.is_finite() || continued.gap > 10.0 * tol {
         return Err(SolidError::blend(
             OP,
-            BlendFailure::OverflowPointDoesNotDrop(OverflowDrop::ContinuedCylinderExtent),
+            BlendFailure::OverflowPointDoesNotDrop(OverflowDrop::ContinuedConeExtent),
         ));
     }
     Ok(continued.surface)
@@ -1367,10 +1445,11 @@ pub fn extend(
         }
         None if allow_curved => {
             let cloned = if fills_void {
-                if let Some(ContinuedWall::Cylinder {
+                if let Some(ContinuedWall::Cone {
                     origin,
                     axis,
                     radius,
+                    tan_angle,
                     ..
                 }) = ContinuedWall::of(k, target, f)?
                 {
@@ -1381,7 +1460,9 @@ pub fn extend(
                         let ivl = r.curve.natural_interval();
                         pts.push(r.curve.evaluate_point(k, ivl.evaluate(0.5))?);
                     }
-                    continued_cylinder_covering(k, target, f, origin, axis, radius, &pts, tol)?
+                    continued_cone_covering(
+                        k, target, f, origin, axis, radius, tan_angle, &pts, tol,
+                    )?
                 } else {
                     surface.clone_for_evaluation()?
                 }
@@ -2179,7 +2260,7 @@ mod tests {
             match ContinuedWall::of(&kernel, &sector, f)? {
                 Some(ContinuedWall::Plane { .. }) => planes += 1,
                 Some(
-                    wall @ ContinuedWall::Cylinder {
+                    wall @ ContinuedWall::Cone {
                         radius,
                         material_inside,
                         ..
