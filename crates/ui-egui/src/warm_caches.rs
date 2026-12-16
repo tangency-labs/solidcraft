@@ -15,7 +15,6 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use serde_json::Value;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::progress::Progress;
-use solidcraft_engine::io::design_lock::FileStamp;
 use solidcraft_engine::io::vfs::PathScope;
 #[cfg(not(target_arch = "wasm32"))]
 use solidcraft_engine::warm_linked_caches_silently;
@@ -26,7 +25,6 @@ struct BackgroundJob {
     session: u64,
     progress: Arc<Progress>,
     include_active: Arc<AtomicBool>,
-    pre_disks: Vec<(u64, String, Option<FileStamp>)>,
     rx: Receiver<Vec<String>>,
 }
 
@@ -101,7 +99,6 @@ pub(crate) fn start_for(app: &mut SolveApp, session: u64, scratch: Session, scop
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut exclude = HashSet::new();
-        let mut pre_disks = Vec::new();
         for open in crate::documents::open_sessions(app) {
             let Some(p) = open.path.as_deref() else { continue };
             if solidcraft_engine::io::vfs::remote(p).is_some() {
@@ -109,8 +106,6 @@ pub(crate) fn start_for(app: &mut SolveApp, session: u64, scratch: Session, scop
             }
             if open.is_dirty() {
                 exclude.insert(canonical_path(p));
-            } else {
-                pre_disks.push((open.uid, p.to_string(), open.disk));
             }
         }
 
@@ -135,13 +130,13 @@ pub(crate) fn start_for(app: &mut SolveApp, session: u64, scratch: Session, scop
         });
         if spawned.is_ok() {
             app.warm_caches.started.push(session);
-            app.warm_caches.jobs.push(BackgroundJob { session, progress, include_active, pre_disks, rx });
+            app.warm_caches.jobs.push(BackgroundJob { session, progress, include_active, rx });
         }
     }
 }
 
-/// Poll in-flight silent background warming jobs, cancel jobs for closed tabs, and quietly refresh
-/// disk stamps for clean open tabs whose files were warmed. Never draws UI or shows notifications.
+/// Poll in-flight silent background warming jobs and cancel jobs for closed tabs.
+/// Never draws UI, mutates open session disk stamps, or shows notifications.
 pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     if app.warm_caches.jobs.is_empty() && app.warm_caches.started.is_empty() {
         return;
@@ -151,7 +146,6 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         crate::documents::open_sessions(app).into_iter().map(|s| (s.uid, s.is_dirty() || s.active_sketch.is_some())).collect();
     app.warm_caches.started.retain(|uid| open_state.iter().any(|(open_uid, _)| open_uid == uid));
 
-    let mut completed = Vec::new();
     let mut i = 0;
     while i < app.warm_caches.jobs.len() {
         let uid = app.warm_caches.jobs[i].session;
@@ -169,35 +163,13 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         }
 
         match app.warm_caches.jobs[i].rx.try_recv() {
-            Ok(cached_paths) => {
-                let mut job = app.warm_caches.jobs.remove(i);
-                if !cached_paths.is_empty() {
-                    completed.push((std::mem::take(&mut job.pre_disks), cached_paths));
-                }
+            Ok(_) | Err(TryRecvError::Disconnected) => {
+                app.warm_caches.jobs.remove(i);
             }
             Err(TryRecvError::Empty) => {
                 i += 1;
             }
-            Err(TryRecvError::Disconnected) => {
-                app.warm_caches.jobs.remove(i);
-            }
         }
-    }
-
-    for (pre_disks, cached_paths) in completed {
-        let warmed: HashSet<PathBuf> = cached_paths.iter().map(|p| canonical_path(p)).collect();
-        crate::documents::for_each_session_mut(app, |_, _, s| {
-            if s.is_dirty() {
-                return;
-            }
-            let Some(path) = s.path.as_deref() else { return };
-            if !warmed.contains(&canonical_path(path)) {
-                return;
-            }
-            if pre_disks.iter().any(|(uid, p, pre_disk)| *uid == s.uid && p == path && s.disk == *pre_disk) {
-                s.disk = solidcraft_engine::io::design_lock::stamp(path);
-            }
-        });
     }
 
     if !app.warm_caches.jobs.is_empty() {
@@ -222,10 +194,14 @@ pub(crate) fn completion_status(language: &str, result: &Result<Value, String>) 
         Ok(value) => {
             let cached = value["cached_count"].as_u64().unwrap_or(0);
             let errors = value["error_count"].as_u64().unwrap_or(0);
+            let skipped = value["skipped_count"].as_u64().unwrap_or(0);
+            let has_warnings = value["warnings"].as_array().is_some_and(|w| !w.is_empty());
             if errors > 0 {
                 let c = cached.to_string();
                 let e = errors.to_string();
                 tr!("warm_caches.done_warnings", cached = &c, errors = &e)
+            } else if skipped > 0 || has_warnings {
+                tr!("warm_caches.done_incomplete").to_string()
             } else if cached == 0 {
                 tr!("warm_caches.done_none").to_string()
             } else {

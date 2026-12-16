@@ -1111,7 +1111,12 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
             }
             Kind::UpdateLinks | Kind::WarmCaches | Kind::ReloadCloud | Kind::ChangeConfiguration => {
                 let (command, params) = request.command();
-                let result = solidcraft_engine::io::vfs::allowing_hosts(&request.allow_hosts, || app.run(command, params));
+                let run_scoped = || solidcraft_engine::io::vfs::allowing_hosts(&request.allow_hosts, || app.run(command, params));
+                let result = if request.kind == Kind::WarmCaches {
+                    solidcraft_engine::io::vfs::scoped(request.scope.clone(), run_scoped)
+                } else {
+                    run_scoped()
+                };
                 if request.kind == Kind::ChangeConfiguration
                     && let Ok(result) = &result
                 {
@@ -2802,6 +2807,20 @@ fn mark_opened_behind(result: &mut Value) {
     }
 }
 
+fn background_warm_scratch(app: &SolveApp, request: &Request, session: &Session) -> Option<(u64, Session)> {
+    let should_warm = request.kind == Kind::Open
+        && !app.docs.quiet_open
+        && request.reply.is_none()
+        && request.chat_turn.is_none()
+        && solidcraft_engine::io::is_design_path(&request.path)
+        && !session.doc.links.is_empty();
+    should_warm.then(|| {
+        let mut scratch = session.scratch();
+        scratch.path.clone_from(&session.path);
+        (session.uid, scratch)
+    })
+}
+
 /// A design opened while the person is busy goes in a new tab behind the one shown.
 fn behind(app: &mut SolveApp, mut running: Running) {
     if running.cancelled() {
@@ -2812,17 +2831,7 @@ fn behind(app: &mut SolveApp, mut running: Running) {
     let request = &running.request;
     let key = format!("file:{}", request.serial);
     let uid = made.session.uid;
-    let should_warm = request.kind == Kind::Open
-        && !app.docs.quiet_open
-        && request.reply.is_none()
-        && request.chat_turn.is_none()
-        && solidcraft_engine::io::is_design_path(&request.path)
-        && !made.session.doc.links.is_empty();
-    let warm_scratch = should_warm.then(|| {
-        let mut scratch = made.session.scratch();
-        scratch.path.clone_from(&made.session.path);
-        scratch
-    });
+    let warm_scratch = background_warm_scratch(app, request, &made.session);
     // The design keeps the folders its caller may use, as one shown at once does (`land_now`).
     app.docs.opening_scope = request.link_scope();
     let opened = match request.new_tab_at {
@@ -2843,7 +2852,7 @@ fn behind(app: &mut SolveApp, mut running: Running) {
                 app.home.add_recent(&request.path);
                 crate::documents::opened_behind(app, uid);
                 crate::documents::design_opened(app, &request.path);
-                if let Some(scratch) = warm_scratch {
+                if let Some((_, scratch)) = warm_scratch {
                     crate::warm_caches::start_for(app, uid, scratch, request.link_scope().or_else(|| request.scope.clone()));
                 }
             }
@@ -2919,8 +2928,13 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
         && let Some(Ok(made)) = running.ready.take()
     {
         let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&made.session.doc.name);
+        let warm = background_warm_scratch(app, &running.request, &made.session);
+        let warm_scope = running.request.link_scope().or_else(|| running.request.scope.clone());
         if crate::documents::replace_provisional_behind(app, tab, made.session) {
             app.set_localized_status(tr!("file_load.provisional_done", name = &name), false);
+            if let Some((uid, scratch)) = warm {
+                crate::warm_caches::start_for(app, uid, scratch, warm_scope);
+            }
             running.request.answer(Ok(made.result));
             crate::operations::ended(app, &format!("file:{}", running.request.serial), Outcome::Done);
         } else {
@@ -2998,9 +3012,6 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 }
                 Ok(made) if request.kind == Kind::WarmCaches => {
                     let (id, _) = request.command();
-                    if running.matches(&app.session) && !app.session.is_dirty() && app.session.path == made.session.path {
-                        app.session.disk = made.session.disk;
-                    }
                     let r = Ok(made.result);
                     app.finish_command(id, &r);
                     let has_errors = r.as_ref().ok().and_then(|v| v["error_count"].as_u64()).unwrap_or(0) > 0;
@@ -6015,6 +6026,8 @@ M30
         src.execute("file.save_as", &json!({"path": path})).unwrap();
 
         let mut app = SolveApp::new(Session::default(), Default::default());
+        // Not blank: the opened design gets a tab of its own.
+        app.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
         let ctx = crate::fonts::test_context();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();

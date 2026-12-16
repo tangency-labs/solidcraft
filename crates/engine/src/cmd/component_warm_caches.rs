@@ -254,6 +254,12 @@ fn evaluate_saved_model(
     Err((true, "model cache is not eligible for the saved document".into()))
 }
 
+enum WriteStop {
+    Skip(String),
+    Error(String),
+    Cancelled,
+}
+
 fn write_updated_caches(
     shown: &str,
     abs: &Path,
@@ -261,21 +267,54 @@ fn write_updated_caches(
     preview: Option<&solidcraft_io::DesignPreview>,
     saved: &solidcraft_doc::SavedModel,
     generate_preview: bool,
-) -> std::result::Result<bool, (bool, String)> {
+    current: bool,
+) -> std::result::Result<bool, WriteStop> {
     solidcraft_io::take_last_cache_refusal();
     let updated = match solidcraft_io::update_design_container_caches(bytes, preview, Some(saved), generate_preview) {
         Ok(Some(updated)) => updated,
         Ok(None) => {
             let reason = solidcraft_io::take_last_cache_refusal().unwrap_or_else(|| "model cache exceeded container budget".into());
-            return Err((true, reason));
+            return Err(WriteStop::Skip(reason));
         }
-        Err(e) => return Err((false, e.to_string())),
+        Err(_) if is_cancelled() => return Err(WriteStop::Cancelled),
+        Err(e) => return Err(WriteStop::Error(e.to_string())),
     };
-    solidcraft_io::vfs::check(shown).map_err(|e| (false, e.to_string()))?;
-    solidcraft_io::write_atomic(abs, &updated, false).map_err(|e| {
-        let denied = e.kind() == std::io::ErrorKind::PermissionDenied || solidcraft_io::safe_write::is_write_denied(&e);
-        (denied, if denied { "read-only file".into() } else { e.to_string() })
+    // Only a stored preview was missing, and none fits: the file would gain nothing.
+    if current && !DesignContainerReader::from_written_bytes(&updated).is_ok_and(|mut r| r.stored_preview().is_some()) {
+        return Ok(false);
+    }
+    solidcraft_io::vfs::check(shown).map_err(|e| WriteStop::Error(e.to_string()))?;
+    let still = || -> std::io::Result<()> {
+        if is_cancelled() {
+            return Err(solidcraft_io::safe_write::cancelled_error());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let stop = |why: &str| Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, why.to_owned()));
+            if solidcraft_io::design_lock::held_elsewhere(abs, solidcraft_io::design_lock::now_secs()).is_some() {
+                return stop("locked by another SolidCraft process");
+            }
+            // A file that cannot be read now (gone, or held by a program writing it) is not the one read.
+            if !std::fs::read(abs).is_ok_and(|disk| disk == bytes) {
+                return stop("file changed on disk while warming");
+            }
+        }
+        Ok(())
+    };
+    let stamp = solidcraft_io::safe_write::rewrite_design_if(abs, &updated, still).map_err(|e| {
+        if is_cancelled() {
+            WriteStop::Cancelled
+        } else if e.kind() == std::io::ErrorKind::WouldBlock {
+            WriteStop::Skip(e.to_string())
+        } else if e.kind() == std::io::ErrorKind::PermissionDenied || solidcraft_io::safe_write::is_write_denied(&e) {
+            WriteStop::Skip("read-only file".into())
+        } else {
+            WriteStop::Error(e.to_string())
+        }
     })?;
+    if let Some(after) = stamp {
+        solidcraft_io::design_lock::note_cache_rewrite(bytes, after);
+    }
     Ok(true)
 }
 
@@ -299,7 +338,12 @@ fn push_outcome(path: String, skip: bool, message: String, state: &mut WarmState
     }
 }
 
-fn warm_dependency_one(entry: &DiscoveredDesign, validation: solidcraft_kernel::Validation, generate_preview: bool) -> WarmOutcome {
+fn warm_dependency_one(
+    entry: &DiscoveredDesign,
+    validation: solidcraft_kernel::Validation,
+    generate_preview: bool,
+    complete_preview: bool,
+) -> WarmOutcome {
     if is_cancelled() {
         return WarmOutcome::Cancelled;
     }
@@ -326,7 +370,8 @@ fn warm_dependency_one(entry: &DiscoveredDesign, validation: solidcraft_kernel::
     if reader.has_provenance() {
         return WarmOutcome::Skipped(WarmCacheSkipped { path: shown, reason: "signed container".into() });
     }
-    if reader.cache_standing() == Some(CacheStanding::Current) {
+    let current = reader.cache_standing() == Some(CacheStanding::Current);
+    if current && (!complete_preview || reader.stored_preview().is_some()) {
         return WarmOutcome::AlreadyCurrent(shown);
     }
     if let Err((skip, msg)) = check_writable_target(&shown, &entry.abs) {
@@ -349,13 +394,22 @@ fn warm_dependency_one(entry: &DiscoveredDesign, validation: solidcraft_kernel::
     if is_cancelled() {
         return WarmOutcome::Cancelled;
     }
-    if let Err((skip, msg)) = write_updated_caches(&shown, &entry.abs, &bytes, None, &saved, generate_preview) {
-        return outcome_for(shown, skip, msg);
+    match write_updated_caches(&shown, &entry.abs, &bytes, None, &saved, generate_preview, current) {
+        Ok(true) => WarmOutcome::Cached(shown),
+        Ok(false) => WarmOutcome::AlreadyCurrent(shown),
+        Err(WriteStop::Skip(msg)) => outcome_for(shown, true, msg),
+        Err(WriteStop::Error(msg)) => outcome_for(shown, false, msg),
+        Err(WriteStop::Cancelled) => WarmOutcome::Cancelled,
     }
-    WarmOutcome::Cached(shown)
 }
 
-fn warm_active_design(s: &mut Session, validation: solidcraft_kernel::Validation, generate_preview: bool, state: &mut WarmState) {
+fn warm_active_design(
+    s: &mut Session,
+    validation: solidcraft_kernel::Validation,
+    generate_preview: bool,
+    complete_preview: bool,
+    state: &mut WarmState,
+) {
     let Some(active_raw) = s.path.clone() else {
         return;
     };
@@ -409,7 +463,8 @@ fn warm_active_design(s: &mut Session, validation: solidcraft_kernel::Validation
         state.skipped.push(WarmCacheSkipped { path: shown, reason: "signed container".into() });
         return;
     }
-    if reader.cache_standing() == Some(CacheStanding::Current) {
+    let current = reader.cache_standing() == Some(CacheStanding::Current);
+    if current && (!complete_preview || reader.stored_preview().is_some()) {
         state.already_current.push(shown);
         return;
     }
@@ -451,6 +506,9 @@ fn warm_active_design(s: &mut Session, validation: solidcraft_kernel::Validation
     };
     let doc_for_cache = prepare_doc_for_cache(disk_doc.clone(), &shown);
     let (saved, preview) = if let Some(saved) = s.model.saved(&doc_for_cache) {
+        if is_cancelled() {
+            return;
+        }
         let preview = if generate_preview { saved_preview(s) } else { None };
         (saved, preview)
     } else {
@@ -467,13 +525,16 @@ fn warm_active_design(s: &mut Session, validation: solidcraft_kernel::Validation
     if is_cancelled() {
         return;
     }
-    if let Err((skip, msg)) = write_updated_caches(&shown, &abs, &bytes, preview.as_ref(), &saved, generate_preview) {
-        push_outcome(shown, skip, msg, state);
-        return;
+    match write_updated_caches(&shown, &abs, &bytes, preview.as_ref(), &saved, generate_preview, current) {
+        Ok(true) => {
+            forget_file_digests(None);
+            state.cached.push(shown);
+        }
+        Ok(false) => state.already_current.push(shown),
+        Err(WriteStop::Skip(msg)) => push_outcome(shown, true, msg, state),
+        Err(WriteStop::Error(msg)) => push_outcome(shown, false, msg, state),
+        Err(WriteStop::Cancelled) => {}
     }
-    forget_file_digests(None);
-    s.disk = solidcraft_io::design_lock::stamp(&active_raw);
-    state.cached.push(shown);
 }
 
 /// Summary of reachable linked `.sc` dependencies' container cache status.
@@ -569,6 +630,7 @@ fn warm_waves(
     discovered: Vec<DiscoveredDesign>,
     validation: solidcraft_kernel::Validation,
     generate_preview: bool,
+    complete_preview: bool,
     exclude: &HashSet<PathBuf>,
     state: &mut WarmState,
 ) -> bool {
@@ -613,7 +675,7 @@ fn warm_waves(
                 let item_name = entry.abs.file_name().map_or_else(|| entry.shown.clone(), |n| n.to_string_lossy().into_owned());
                 let idx = done.fetch_add(1, Ordering::Relaxed).min(total_deps.saturating_sub(1));
                 solidcraft_doc::progress::item(Some((&item_name, idx, total_deps)));
-                let outcome = warm_dependency_one(entry, validation, generate_preview);
+                let outcome = warm_dependency_one(entry, validation, generate_preview, complete_preview);
                 if matches!(outcome, WarmOutcome::Cancelled) {
                     cancelled_any.store(true, Ordering::Relaxed);
                 }
@@ -629,7 +691,7 @@ fn warm_waves(
             })
         });
         let mut wave_cached = false;
-        for outcome in outcomes {
+        for (entry, outcome) in wave.iter().zip(outcomes) {
             match outcome {
                 Some(WarmOutcome::Cached(path)) => {
                     wave_cached = true;
@@ -638,7 +700,14 @@ fn warm_waves(
                 Some(WarmOutcome::AlreadyCurrent(path)) => state.already_current.push(path),
                 Some(WarmOutcome::Skipped(skip)) => state.skipped.push(skip),
                 Some(WarmOutcome::Error(err)) => state.errors.push(err),
-                Some(WarmOutcome::Cancelled) | None => cancelled_any.store(true, Ordering::Relaxed),
+                Some(WarmOutcome::Cancelled) => cancelled_any.store(true, Ordering::Relaxed),
+                None => {
+                    if is_cancelled() {
+                        cancelled_any.store(true, Ordering::Relaxed);
+                    } else {
+                        state.errors.push(WarmCacheError { path: entry.shown.clone(), error: "cache warming worker panicked".into() });
+                    }
+                }
             }
         }
         if wave_cached {
@@ -701,9 +770,9 @@ pub fn warm_linked_caches_silently(s: &mut Session, include_active: &AtomicBool,
     }
 
     let validation = s.validation();
-    let cancelled = any_dep_needs && warm_waves(discovered, validation, true, exclude, &mut state);
+    let cancelled = any_dep_needs && warm_waves(discovered, validation, true, false, exclude, &mut state);
     if !cancelled && !is_cancelled() && include_active.load(Ordering::Relaxed) && active_needs {
-        warm_active_design(s, validation, true, &mut state);
+        warm_active_design(s, validation, true, false, &mut state);
     }
     state.cached
 }
@@ -719,13 +788,13 @@ pub(super) fn warm_caches(s: &mut Session, p: &Value) -> Result<Value> {
     let mut state = WarmState::default();
     let discovered = collect_discovered_designs(s.path.as_deref(), &s.doc.links, &mut state);
     let empty_exclude = HashSet::new();
-    let cancelled = warm_waves(discovered, validation, generate_preview, &empty_exclude, &mut state);
+    let cancelled = warm_waves(discovered, validation, generate_preview, generate_preview, &empty_exclude, &mut state);
     if cancelled {
         state.warnings.push("cache warming cancelled".into());
     }
 
     if include_active && !cancelled && !is_cancelled() {
-        warm_active_design(s, validation, generate_preview, &mut state);
+        warm_active_design(s, validation, generate_preview, generate_preview, &mut state);
     }
 
     let cached_count = state.cached.len();
