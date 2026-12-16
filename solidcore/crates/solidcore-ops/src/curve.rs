@@ -3241,13 +3241,9 @@ pub fn closed_runs_forward(a: &Curve, ar: [f64; 2], b: &Curve, br: [f64; 2]) -> 
     let (Some(first), Some(last), Some(candidate)) = (ap.first(), ap.last(), bp.first()) else {
         return Err(Error::Argument);
     };
-    let distance = |p: [f64; 3]| {
-        p.iter()
-            .zip(candidate.point)
-            .map(|(x, y)| (x - y) * (x - y))
-            .sum::<f64>()
-    };
-    Ok(distance(first.point) < distance(last.point))
+    let first_distance = crate::measure::point_distance(first.point, candidate.point)?;
+    let last_distance = crate::measure::point_distance(last.point, candidate.point)?;
+    Ok(first_distance.value < last_distance.value)
 }
 
 /// Samples only the portion between an edge's vertices, in vertex order.

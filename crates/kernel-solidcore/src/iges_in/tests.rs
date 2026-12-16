@@ -1173,7 +1173,9 @@ fn open_edge_diagnostics_bound_work_and_describe_invalid_uses() {
 
 #[test]
 fn trim_gap_closed_by_later_unions_is_not_reported_open() {
-    let text = iges_file(&[]);
+    // Parsing requires at least one entity. This line only supplies a valid file;
+    // the drafts below define all geometry used by the sewing assertion.
+    let text = iges_file(&[(110, 0, "0.,0.,0.,0.,0.,1.".into())]);
     let f = parse(text.as_bytes(), &|bytes| String::from_utf8_lossy(bytes).into_owned()).unwrap();
     let mut t = Tr {
         f: &f,
