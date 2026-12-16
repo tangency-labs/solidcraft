@@ -2652,7 +2652,7 @@ mod tests {
         let plain = csk().bodies[0].body.clone();
         let cosmetic = threaded_block(csk(), ThreadTip::Both, false);
         for depth in [0.5, 1.0, 2.0, 2.4, 2.55, 2.8, 3.1, 4.0, 6.0] {
-            let want = (5.0 - depth).max(2.5);
+            let want = (5.0_f64 - depth).max(2.5);
             for angle in ANGLES {
                 let got = void_radius(&cosmetic, 12.0 - depth, angle);
                 assert!((got - want).abs() < 2e-3, "cosmetic, depth {depth}: radius {got}, the countersink alone {want}");
