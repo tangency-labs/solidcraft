@@ -2007,6 +2007,58 @@ fn a_diameter_swung_round_the_middle_by_an_angle_size_takes_its_half_with_it() {
     }
 }
 
+/// The same diameter swung round the circle's middle with no angle and no level line: its ends are
+/// held by four sizes along the axes, `(A, 100 - H)` and `(200 - A, 100 + H)` with `H` the
+/// distance that keeps the length 80, so `A` from 60.1 to 139.9 turns the line a half turn about
+/// the middle without its length ever changing. The half it picks turns with it, in one step or over
+/// sizes already taken; nothing is refused.
+#[test]
+fn a_diameter_swung_round_the_middle_by_coordinates_takes_its_half_with_it() {
+    let paths: [&[&str]; 4] = [&["139.9"], &["80", "139.9"], &["100", "139.9"], &["120", "100", "70", "139.9"]];
+    for piece in ["right", "left"] {
+        for path in paths {
+            let mut s = crate::session();
+            run(&mut s, "parameters.add", json!({"name": "A", "expression": "60.1 mm"}));
+            run(&mut s, "parameters.add", json!({"name": "H", "expression": "sqrt((40 mm)^2 - (A - 100 mm)^2)"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [100, 100], "radius": 30}));
+            run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
+            run(&mut s, "sketch.line", json!({"points": [[60.1, 97.2], [139.9, 102.8]]}));
+            for (point, kind, value) in [
+                ("l1.start", "distance_x", "A"),
+                ("l1.start", "distance_y", "100 mm - H"),
+                ("l1.end", "distance_x", "200 mm - A"),
+                ("l1.end", "distance_y", "100 mm + H"),
+            ] {
+                run(&mut s, "sketch.dimension", json!({"entities": ["origin", point], "type": kind, "value": value}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": piece}]]});
+            run(
+                &mut s,
+                "solid.extrude",
+                json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "10 mm", "operation": "new", "name": "E1"}),
+            );
+            let half = volume(&s);
+            assert!((half - 4500.0 * std::f64::consts::PI).abs() < 1.0, "{piece} {path:?}: the half is {half}");
+            for size in path {
+                let outcome = s.execute("parameters.change", &json!({"name": "A", "expression": format!("{size} mm")}));
+                outcome.unwrap_or_else(|e| panic!("{piece} {path:?}: {size} was refused: {e}"));
+                assert!((volume(&s) - half).abs() < 1e-3, "{piece} {path:?}: {size}: the body is {}", volume(&s));
+                assert_eq!(result(&s, "E1"), (None, None), "{piece} {path:?}: {size}: the feature says nothing");
+                // The half lies on its side of the line, from the start (A, 100 - H) to the end
+                // (200 - A, 100 + H): the right-hand normal for `right`, the other for `left`.
+                let a: f64 = size.parse().expect("a number");
+                let h = (1600.0 - (a - 100.0) * (a - 100.0)).sqrt();
+                let toward = if piece == "right" { 1.0 } else { -1.0 } * 40.0 / std::f64::consts::PI / 80.0;
+                let (x, y) = (100.0 + toward * 2.0 * h, 100.0 - toward * (200.0 - 2.0 * a));
+                let now = middle(&s);
+                assert!((now.0 - x).abs() < 1e-2 && (now.1 - y).abs() < 1e-2, "{piece} {path:?}: {size}: the half is at {now:?}, not ({x}, {y})");
+            }
+        }
+    }
+}
+
 /// The design written out with the length parameter `name` set to `mm` millimetres and opened
 /// again, as an older release left it: the sizes were taken before this build's rules, which
 /// refuse a size that turns the line round.

@@ -1514,18 +1514,6 @@ impl Sketch {
         seen.then_some(false)
     }
 
-    /// Whether a size sets which way the line `line` points: an angle from the sketch's +X or from
-    /// another line. Such a line turns by being swung round, not by its ends passing through each
-    /// other.
-    pub fn line_sense_set_by_angle(&self, line: &str) -> bool {
-        let Some(l) = self.curves.iter().position(|c| c.id == line) else { return false };
-        self.constraints.iter().filter(|c| !c.driven).any(|c| match c.kind {
-            ConstraintKind::LineAngle { l: m, .. } => m == l,
-            ConstraintKind::Angle { a, b, .. } => a == l || b == l,
-            _ => false,
-        })
-    }
-
     pub(crate) fn check_pos(p: Vec2) -> Result<Vec2> {
         if in_range(p) { Ok(p) } else { Err(SketchError::Invalid(format!("point {:?}", [p.x, p.y]))) }
     }
