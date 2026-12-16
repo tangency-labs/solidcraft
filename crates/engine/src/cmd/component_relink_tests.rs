@@ -4719,6 +4719,7 @@ fn update_links_split_face_follows_each_stored_pick() {
             assert!(pieces.iter().any(|&i| body.body.point_lies_on_face(i, crate::Vec3::new(x, 15., 10.), 1e-6).unwrap().is_some()));
         }
     }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
