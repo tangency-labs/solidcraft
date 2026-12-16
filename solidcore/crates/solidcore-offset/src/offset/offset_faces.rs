@@ -133,7 +133,7 @@ use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use crate::blend::identify_fillet::{identify_fillet, IdentifyFilletOptions};
 use crate::boolean::api_brep::boolean_union;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
-use crate::curve::curve::CurveKind;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::offset::OffsetFailure;
 use crate::error::{
     EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER,
@@ -2142,8 +2142,12 @@ fn small_inside_round(
     };
     let tol = b.tolerance();
     let residual = Ivl::from(radius) - Ivl::from(wall);
-    if !(tol.is_finite() && tol > 0.0 && wall >= 2.0 * tol && residual.is_positive())
-        || !residual.is_finite()
+    let resolved = tol.is_finite()
+        && tol > 0.0
+        && wall >= 2.0 * tol
+        && residual.is_positive()
+        && residual.is_finite();
+    if !resolved
         || is_radius_supported(residual.hi, tol)
         || !inside_round_turn_fits(k, s, radius, tol)?
     {
@@ -2254,7 +2258,7 @@ fn round_generator_cosine(
     use crate::blend::fillet_section::interval::Ivl;
     use crate::nurbs::math::NOW;
 
-    let Some(CurveKind::BSpline(arc)) = rev.gen_curve().map(|curve| curve.kind()) else {
+    let Some(CurveKind::BSpline(arc)) = rev.gen_curve().map(Curve::kind) else {
         return Ok(None);
     };
     let (_, multiplicities) = arc.knots(None)?;
