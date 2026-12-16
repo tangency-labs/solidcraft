@@ -239,6 +239,72 @@ mod tests {
         assert!(none.is_none());
     }
 
+    /// Two rail knots close together (#32511, from review): the cylinder's line at u = 0 as a
+    /// quadratic spline whose speed changes at knots 0.5 and 0.5 + `gap`, a gap a rounding
+    /// wide (inside `CLOSE_CUTS`) and one a little wider. The crossings near each other are cut
+    /// as a group, so either the pcurve is refused or every point of it, in the sliver between
+    /// the knots as elsewhere, is within the tolerance of the rail at the same parameter. The
+    /// rounding-wide gap is refused (its nodes would be closer than `CLOSE_CUTS`); the wider one
+    /// must be proved.
+    #[test]
+    fn a_rail_with_two_knots_close_together_gets_a_pcurve_bounded_on_every_span() {
+        use crate::geom::vector2d::Point2;
+        let tol = 1e-6;
+        let domain = [[0.0, 1.0], [0.0, 1.0]];
+        for gap in [2e-11, 3e-10] {
+            let k = Kernel::default();
+            let (a, b) = (0.5, 0.5 + gap);
+            let rail = RecordCurve::Spline {
+                knots: vec![0.0, 0.0, 0.0, a, b, 1.0, 1.0, 1.0],
+                points: [0.0, 3.0, 5.0, 6.0, 10.0]
+                    .iter()
+                    .map(|&z| [5.0, 0.0, z])
+                    .collect(),
+            };
+            let Some((knots, points)) =
+                proved_pcurve(&k, &quarter_cylinder(), domain, &rail, [0.0, 1.0], tol).unwrap()
+            else {
+                // nodes closer than `CLOSE_CUTS` in t are refused; a wider gap is proved
+                assert!(gap < 1e-10, "refused with knots {gap} apart");
+                continue;
+            };
+            assert_eq!(knots.len(), points.len() + 2, "{gap}");
+            assert!(knots.windows(2).all(|w| w[0] <= w[1]), "{gap} {knots:?}");
+            let (surf, _) =
+                crate::surface::from_parameters::from_parameters(&k, &quarter_cylinder(), domain)
+                    .unwrap();
+            let edge =
+                crate::curve::from_parameters::from_parameters(&k, &rail, [0.0, 1.0]).unwrap();
+            // node i sits at knots[i + 1]; the pcurve is the straight line between nodes
+            let ts = &knots[1..knots.len() - 1];
+            let pcurve_at = |t: f64| -> [f64; 2] {
+                let i = ts
+                    .iter()
+                    .rposition(|&s| s <= t)
+                    .unwrap_or(0)
+                    .min(ts.len() - 2);
+                let (s0, s1) = (ts[i], ts[i + 1]);
+                let f = if s1 > s0 {
+                    ((t - s0) / (s1 - s0)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let (p, q) = (points[i], points[i + 1]);
+                [p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1])]
+            };
+            let mut at: Vec<f64> = (0..=400).map(|i| f64::from(i) / 400.0).collect();
+            at.extend((0..=8).map(|i| a + gap * f64::from(i) / 8.0));
+            at.extend(ts.iter().copied());
+            for t in at {
+                let [u, v] = pcurve_at(t);
+                let on = surf.evaluate_point(&k, Point2::new(u, v)).unwrap();
+                let want = edge.curve.evaluate_point(&k, t).unwrap();
+                let off = on.distance(want);
+                assert!(off <= tol, "{gap}: {off} at t = {t}");
+            }
+        }
+    }
+
     /// A full-turn cone about z (radius 5 at z = 0 to 3 at z = 10, u round the axis in four
     /// quarter arcs, v along it) closes across u = 0 and 1, and its rim at z = 0 is one closed
     /// circle edge, its parameter the cone's u: both its ends lie at (5, 0, 0), one point on the
