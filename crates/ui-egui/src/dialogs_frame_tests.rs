@@ -4191,6 +4191,40 @@ fn builds(app: &SolveApp, commands: Vec<(String, Value)>) {
     }
 }
 
+/// Each listed joint has a card: its tick box shows its members' own reaches, the × takes it off
+/// the list, and Add Joint lists the picked members.
+#[test]
+fn joint_plate_cards_tick_and_remove_their_joints() {
+    let (app, m) = joint_plate_k();
+    let mut h = tall_harness();
+    *h.app = app;
+    let face = chord_top(&h.app, &m[0]);
+    let mut d = joint_plate_dialog(&mut h.app, face);
+    let titles: Vec<String> = joint_plate(&mut d).joints.iter().map(|j| j.members.join(", ")).collect();
+    h.app.dialog = Some(d);
+    h.frames(3);
+    let on = |h: &mut crate::scenario::Harness| joint_plate(h.app.dialog.as_mut().unwrap()).joints.iter().map(|j| j.on).collect::<Vec<_>>();
+    assert_eq!(on(&mut h), [true, false, false]);
+    let card = |i: usize, part: &str| format!("dialog:reference:joint_plate_joint:{i}/{part}");
+    assert!(crate::scenario::rect_of(&card(0, "reach")).is_some() && crate::scenario::rect_of(&card(1, "reach")).is_none());
+    let click = |h: &mut crate::scenario::Harness, handle: &str| {
+        h.step(&json!({"click": {"handle": handle}})).unwrap_or_else(|e| panic!("{handle}: {e}"));
+        h.frames(2);
+    };
+    click(&mut h, &card(0, "on"));
+    assert_eq!(on(&mut h), [false; 3]);
+    assert!(crate::scenario::rect_of(&card(0, "reach")).is_none());
+    click(&mut h, &card(0, "on"));
+    assert_eq!(on(&mut h), [true, false, false]);
+    click(&mut h, &format!("dialog:button:{}:×", titles[1]));
+    let left: Vec<String> = joint_plate(h.app.dialog.as_mut().unwrap()).joints.iter().map(|j| j.members.join(", ")).collect();
+    assert_eq!(left, [titles[0].clone(), titles[2].clone()]);
+    h.app.dialog.as_mut().unwrap().inputs[1].items = [&m[1], &m[2]].map(|name| Sel::Body { name: name.clone() }).to_vec();
+    h.frames(2);
+    click(&mut h, "dialog:action:joint_plate_add");
+    assert_eq!(on(&mut h), [true, false, true]);
+}
+
 /// A row the dialog hides is sent as its default, so a draft left in it neither refuses the plate
 /// nor is saved; fitting needs hole lines, and its count is a whole number however it is written.
 #[test]
