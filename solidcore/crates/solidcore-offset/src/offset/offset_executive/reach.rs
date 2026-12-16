@@ -1671,7 +1671,7 @@ fn line_of(
 }
 
 /// `F(x0 + τ u) = A τ² + B τ + C` for the quadric's implicit function `F` (a cone's
-/// `|P v|² − (r + t z)²`, `v = x − origin`, `z = v·a`, `P` the projection off the axis; a
+/// `v.v − z² − (r + t z)²`, `v = x − origin`, `z = v·a`; a
 /// sphere's `|v|² − r²`), with the cone's radius `r0 + rd τ` along the line (a sphere has
 /// no nappe: `cone` false) and the discriminant `B² − 4 A C`; `None` for any other kind.
 #[derive(Debug, Clone, Copy)]
@@ -1739,20 +1739,31 @@ fn along_line(q: &Implicit, line: &Trace) -> Option<AlongLine> {
             radius,
             tan_angle,
         } => {
+            let defect = quadric::norm_defect(axis)?;
             let axis = Dv::constant(axis);
             let v = line.x0.sub(Dv::constant(origin));
             let (z0, zd) = (v.dot(axis), line.u.dot(axis));
             let (p0, pd) = (v.sub(axis.scale(z0)), line.u.sub(axis.scale(zd)));
             let t = Di::constant(tan_angle);
             let (r0, rd) = (Di::constant(radius) + t * z0, t * zd);
-            Some(AlongLine::new(
+            let (mut a, mut b, mut c) = (
                 pd.dot(pd) - rd * rd,
                 two * (p0.dot(pd) - r0 * rd),
                 p0.dot(p0) - r0 * r0,
-                r0,
-                rd,
-                true,
-            ))
+            );
+            // Match quadric::evaluate: |v - axis*z|² needs (1 - axis.axis)*z²
+            // to equal v.v - z². Expand z = z0 + s*zd, preserving the previous
+            // operations bit for bit when the axis is exactly unit.
+            if defect.lo != 0.0 || defect.hi != 0.0 {
+                let defect = Di {
+                    v: defect,
+                    d: Ivl::from(0.0),
+                };
+                a = a + defect * zd * zd;
+                b = b + two * defect * z0 * zd;
+                c = c + defect * z0 * z0;
+            }
+            Some(AlongLine::new(a, b, c, r0, rd, true))
         }
         Implicit::Sphere { centre, radius } => {
             let v = line.x0.sub(Dv::constant(centre));
@@ -8303,6 +8314,41 @@ mod tests {
             radius: 4.0,
             tan_angle: -0.25,
         };
+        // On x(s)=(1+s, 2+2s, 3-s), z_a=3+s and z_b=2+s.
+        // Substitution into v.v-z²-(r+t*z)² gives the dyadic coefficients
+        // below, independently of the projected form used by along_line.
+        let line = Trace {
+            x0: Dv::constant(Vec3::new(1.0, 2.0, 3.0)),
+            u: Dv::constant(Vec3::new(1.0, 2.0, -1.0)),
+            foot2: Di::constant(0.0),
+        };
+        for (cone, expected_b, expected_c) in [(&a, -3.875, -9.0625), (&b, -2.25, -2.25)] {
+            let polynomial = along_line(cone, &line).unwrap();
+            for (actual, expected) in [
+                (polynomial.a.v, 4.9375),
+                (polynomial.b.v, expected_b),
+                (polynomial.c.v, expected_c),
+            ] {
+                assert!(actual.lo <= expected && expected <= actual.hi, "{actual:?}");
+                assert!(actual.hi - actual.lo < 1e-12, "{actual:?}");
+            }
+            for s in [-2.0, -0.5, 0.0, 1.0, 3.0] {
+                let parameter = Di::constant(s);
+                let actual = ((polynomial.a * parameter + polynomial.b) * parameter
+                    + polynomial.c)
+                    .v;
+                let point = [1.0 + s, 2.0 + 2.0 * s, 3.0 - s].map(Ivl::from);
+                let (evaluated, _) = quadric::value_and_gradient(cone, point).unwrap();
+                let expected = (4.9375 * s + expected_b) * s + expected_c;
+                for enclosure in [actual, evaluated] {
+                    assert!(
+                        enclosure.lo <= expected && expected <= enclosure.hi,
+                        "s={s}: {enclosure:?} versus {expected}"
+                    );
+                    assert!(enclosure.hi - enclosure.lo < 1e-10, "{enclosure:?}");
+                }
+            }
+        }
         let radical = quadric::Radical::of(&a, &b).unwrap();
         let (normal, height) = radical.over(Dv::constant(Vec3::ZERO));
         for (actual, expected) in [
