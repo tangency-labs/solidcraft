@@ -2276,6 +2276,151 @@ fn a_rim_round_runs_through_a_near_tangent_corner() {
     }
 }
 
+/// A slab whose end wall at x = 4 leans 2 degrees off upright, with a tunnel along x through
+/// it and its floor: straight sides 4.9 apart up to z 2.05, then a half-round arch. Returns it
+/// and a point on the arch's edge on the leaning wall.
+fn arch_into_a_leaning_wall() -> (Body, [f64; 3]) {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let (length, height, lean) = (4.0, 8.0, 2.0_f64.to_radians().tan());
+    let (w, s, x) = (2.45, 2.05, -1.0);
+    let corners = [
+        [0.0, -6.0, 0.0],
+        [length, -6.0, 0.0],
+        [length + height * lean, -6.0, height],
+        [0.0, -6.0, height],
+    ];
+    let slab_profile: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 4],
+        })
+        .collect();
+    let slab = extrude(
+        &slab_profile,
+        [0.0, 1.0, 0.0],
+        12.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let tunnel_profile = [
+        Curve::Line {
+            start: [x, w, -1.0],
+            end: [x, w, s],
+        },
+        Curve::Arc {
+            center: [x, 0.0, s],
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 1.0, 0.0],
+            radius: w,
+            start: 0.0,
+            end: PI,
+        },
+        Curve::Line {
+            start: [x, -w, s],
+            end: [x, -w, -1.0],
+        },
+        Curve::Line {
+            start: [x, -w, -1.0],
+            end: [x, w, -1.0],
+        },
+    ];
+    let tunnel = extrude(
+        &tunnel_profile,
+        [1.0, 0.0, 0.0],
+        length + 3.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let body = boolean(slab, tunnel, BooleanOp::Subtract).unwrap().unwrap();
+    let top = s + w;
+    (body, [length + top * lean, 0.0, top])
+}
+
+/// A tunnel whose arch runs down, tangent, into its straight sides, cut through a wall leaning
+/// 2 degrees (shaped after a part from the app). The arch and the two side edges meeting it are
+/// one tangent chain, rounded r 0.1 to 0.3 as one face, and the result is a true round. Where a
+/// round's rails turn at a station of its net (on the app's part, whose lofted tunnel meets its
+/// arch at a degree or two), its face is split there
+/// ([`solidcore::surface::procedural_blend::ProceduralBlend::rail_creases`], tested on a net
+/// bent by hand in its module); this part's rails run on smoothly, so this checks that a round
+/// over such a chain stays whole and exact.
+#[test]
+fn a_round_of_an_arch_running_into_a_leaning_wall_is_a_true_round() {
+    use solidcore_ops::face_surface::FaceSurface;
+    all_fixes();
+    for r in [0.1, 0.2, 0.3] {
+        let (b, on_arch) = arch_into_a_leaning_wall();
+        let arch = solidcore_ops::pick::edges(&b, &[on_arch], 0.01)
+            .unwrap()
+            .unwrap()[0];
+        let chain = tangent_chain(&b, None, &[arch], &[], 2.0_f64.to_radians()).unwrap();
+        assert_eq!(chain.members.len(), 3, "r {r}: {chain:?}");
+        let before = volume(&b);
+        let made = blend(&b, Blend::Round, &chain.members, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+        assert!(volume(&b) < before, "r {r}: nothing taken off");
+        // It is a round of radius r: across each face it made the surface bends at 1/r, and the
+        // ball's centre, r in from the surface, is r from the part as it was (it touches the
+        // faces it rolls on and cuts into none).
+        let part = arch_into_a_leaning_wall().0;
+        let (part_record, part_order) = part.to_record().unwrap();
+        let part_faces: Vec<usize> = (0..part_record.faces.len()).collect();
+        let (record, _) = b.to_record().unwrap();
+        assert!(!made.made.is_empty(), "r {r}");
+        let mut worst: (f64, f64) = (0.0, 0.0);
+        for &f in &made.made {
+            let round = FaceSurface::of(&record, f).unwrap();
+            let [du, dv] = round.domain();
+            for i in 1..=5 {
+                for j in 1..=5 {
+                    let at = |d: [f64; 2], k: i32| d[0] + (d[1] - d[0]) * f64::from(k) / 6.0;
+                    let uv = [at(du, i), at(dv, j)];
+                    let k = round.principal_curvatures(uv).unwrap();
+                    let bend = k
+                        .iter()
+                        .map(|k| (k.abs() - 1.0 / r).abs())
+                        .fold(f64::INFINITY, f64::min);
+                    let (p, n) = (round.point(uv).unwrap(), round.normal(uv).unwrap());
+                    let off = [-1.0, 1.0]
+                        .iter()
+                        .map(|s| {
+                            let c = [
+                                p[0] + s * r * n[0],
+                                p[1] + s * r * n[1],
+                                p[2] + s * r * n[2],
+                            ];
+                            let d = part
+                                .closest_to_point(&part_order, &part_faces, &[], c)
+                                .unwrap()
+                                .unwrap()
+                                .distance;
+                            (d - r).abs()
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                    worst = (worst.0.max(bend * r), worst.1.max(off));
+                }
+            }
+        }
+        // (measured: 3e-14 and 2e-15 at most; rounding, with room to spare)
+        assert!(
+            worst.0 < 1e-9,
+            "r {r}: a face bends {:e} of 1/r off the round's",
+            worst.0
+        );
+        assert!(
+            worst.1 < 1e-9,
+            "r {r}: a ball centre is {:e} mm off r from the part",
+            worst.1
+        );
+    }
+}
+
 /// The plate of [`a_window_rim_round_runs_through_its_near_tangent_joins`]: 240 x 10 x 160
 /// (y 0..10), a window cut through it along y whose outline, in (x, z), is two cubic splines
 /// of nine control points each on clamped uniform knots, meeting at x = 0 at z = 60 and
