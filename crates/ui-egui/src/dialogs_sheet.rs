@@ -1175,10 +1175,10 @@ impl StretchFields {
         }
     }
 
-    fn field<'a>(&'a mut self, row: &'a mut SegmentRow) -> Field<'a> {
+    fn field<'a>(&'a mut self, row: &'a mut SegmentRow, has_junction: bool) -> Field<'a> {
         let [heading, range, angle, height, way, relief, relief_width, relief_depth] = &self.ids;
         let [delete, from_name, to_name, angle_name, height_name] = &self.handles;
-        let has_relief = self.relief.0 != 0;
+        let has_relief = has_junction && self.relief.0 != 0;
         let has_width = has_relief && self.relief.0 != 4;
         let mut fields = vec![
             Field::control(
@@ -1194,8 +1194,10 @@ impl StretchFields {
             Field::expr(angle, "Angle", &mut row.angle, "").with_quantity(Quantity::Angle).target(angle_name),
             Field::expr(height, "Height", &mut row.height, "").with_quantity(Quantity::Length).target(height_name),
             Field::choice(way, "sheet.flange.turn_direction", &mut self.way, &BEND_WAY_LABELS),
-            Field::choice(relief, "Relief", &mut self.relief.0, &SEGMENT_RELIEF_LABELS),
         ];
+        if has_junction {
+            fields.push(Field::choice(relief, "Relief", &mut self.relief.0, &SEGMENT_RELIEF_LABELS));
+        }
         if has_width {
             fields.push(
                 Field::expr(relief_width, "Relief Width", &mut self.relief.1, solidcraft_ui_text::tr_label("from the rule"))
@@ -1248,7 +1250,8 @@ impl EdgeRow<'_> {
             Field::labeled_action("split", "Segments", "Split Edge", self.list.len() < 64, &mut self.split)
                 .with_help(solidcraft_ui_text::tr_label("One more stretch of the picked edge, each with its own angle, height and turns")),
         ];
-        children.extend(self.stretches.iter_mut().zip(&mut self.list).map(|(fields, row)| fields.field(row)));
+        let count = self.list.len();
+        children.extend(self.stretches.iter_mut().zip(&mut self.list).enumerate().map(|(i, (fields, row))| fields.field(row, i + 1 < count)));
         Field::reference(self.key, &self.label, children)
             .with_reference_icon("flange")
             .with_reference_attention(customized)
@@ -1258,6 +1261,7 @@ impl EdgeRow<'_> {
 
     fn finish(&mut self, flip: bool) {
         let mut remove = None;
+        let count = self.list.len();
         for (i, (fields, row)) in self.stretches.iter().zip(&mut self.list).enumerate() {
             row.equal &= row.from == fields.from && row.to == fields.to;
             if fields.way == 1 {
@@ -1265,7 +1269,7 @@ impl EdgeRow<'_> {
             } else if row.flip == Some(!flip) {
                 row.flip = None;
             }
-            row.relief = (fields.relief.0 != 0).then(|| {
+            row.relief = (i + 1 < count && fields.relief.0 != 0).then(|| {
                 let (shape, width, depth) = fields.relief.clone();
                 (shape + 1, width, depth)
             });

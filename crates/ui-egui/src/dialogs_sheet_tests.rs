@@ -4149,3 +4149,22 @@ fn segment_relief_choices_offer_only_cuts_and_none() {
     let row = SegmentRow { relief: Some((1, String::new(), String::new())), ..Default::default() };
     assert_eq!(StretchFields::new(0, &row, false).relief.0, 0);
 }
+
+#[test]
+fn the_last_stretch_cannot_save_a_junction_relief() {
+    let picks = [Sel::Edge { body: "Sheet".into(), index: 0, point: Vec3::ZERO }];
+    let keys = ["edge".to_string()];
+    let mut own = Vec::new();
+    let mut segments = Vec::new();
+    let mut rows = edge_rows(&picks, &keys, &mut own, &mut segments, false);
+    let edge = &mut rows[0];
+    add_segment(&mut edge.list);
+    add_segment(&mut edge.list);
+    for row in &mut edge.list {
+        row.relief = Some((2, "2 mm".into(), "1 mm".into()));
+    }
+    edge.stretches = edge.list.iter().enumerate().map(|(i, row)| StretchFields::new(i, row, false)).collect();
+    edge.finish(false);
+    assert!(edge.list[0].relief.is_some());
+    assert!(edge.list.last().unwrap().relief.is_none());
+}

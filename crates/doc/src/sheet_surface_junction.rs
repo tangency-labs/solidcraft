@@ -17,7 +17,7 @@
 //!
 //! A relief that cannot be cut refuses, naming the segment the caller wrote; nothing is clamped.
 
-use cad_geom::junction::{flange_reach, junction_axis, junction_line, notch, room_behind, slit_strip};
+use cad_geom::junction::{flange_reach, junction_axis, junction_line, junction_slit, notch, point_along, room_behind, slit_strip};
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_feature_sheet_metal::{Anchor, Cut, Development, Joint, JointKind, Sheet};
 use solidcraft_geom::prelude::*;
@@ -71,7 +71,7 @@ pub(crate) fn junction_of(sheet: &Sheet, dev: &Development, [ends, starts]: [usi
     // How far out along that line a flange reaches: its panel's farthest corner on it.
     let reach = |an: &Anchor, at: f64| -> Option<f64> {
         let place = dev.placements.get(an.panel).copied().flatten()?;
-        let corner = an.origin + an.dir * at;
+        let corner = point_along(an.origin, an.dir, at);
         let region = &sheet.panels.get(an.panel)?.region;
         flange_reach(region.outer.segs.iter().map(Seg2::start), corner, an.dir, |v| place.point(v), n)
     };
@@ -94,7 +94,7 @@ pub(crate) fn junction_slits(sheet: &Sheet, dev: &Development, junctions: &[[usi
         }
         if j.reach > 1e-9 {
             let back = tear.unwrap_or(0.0);
-            out.push([j.origin - j.n * back, j.origin + j.n * j.reach]);
+            out.push(junction_slit(j.origin, j.n, j.reach, back));
         }
     }
     out
@@ -134,7 +134,7 @@ impl SurfaceSheet {
         // cutting short.
         let mut work = FlatWork::new();
         let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut work).map_err(|e| refuse(e.to_string()))?.geometry;
-        let holds_line = |r: &Region2| crate::sheet_surface_cuts::holds(&r.outer, at.origin - at.n * 1e-4);
+        let holds_line = |r: &Region2| crate::sheet_surface_cuts::holds(&r.outer, point_along(at.origin, at.n, -1e-4));
         let of_parent = |(piece, _): &&(Piece, Region2)| *piece == Piece::Panel(at.parent);
         let mine: Vec<&(Piece, Region2)> = pieces.iter().filter(of_parent).collect();
         let panel = mine.iter().find(|(_, r)| holds_line(r)).or_else(|| mine.first());

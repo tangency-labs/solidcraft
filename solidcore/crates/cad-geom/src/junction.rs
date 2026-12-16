@@ -4,7 +4,22 @@
 use crate::profile::Loop2Geom as _;
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 
-use crate::vec_geom::{EPS, Vec2Geom as _};
+use crate::vec_geom::{Vec2Geom as _, EPS};
+
+/// A point a signed distance along a unit direction from an origin.
+#[must_use]
+pub fn point_along(origin: Vec2, axis: Vec2, distance: f64) -> Vec2 {
+    origin + axis * distance
+}
+
+/// The endpoints of a junction slit, extended inboard by `depth`.
+#[must_use]
+pub fn junction_slit(origin: Vec2, axis: Vec2, reach: f64, depth: f64) -> [Vec2; 2] {
+    [
+        point_along(origin, axis, -depth),
+        point_along(origin, axis, reach),
+    ]
+}
 
 /// The unit direction of a junction line, from `near` (on a bend's tangent line, beside the
 /// panel the bends stand on) toward `far` (beside the flange). `None` where the two coincide.
@@ -158,5 +173,14 @@ mod tests {
             ]
         );
         assert_eq!(slit_strip(Vec2::ZERO, Vec2::ZERO, 0.5), None);
+    }
+
+    #[test]
+    fn junction_slit_extends_in_both_directions() {
+        // Along +Y from (2, 3), depth 2 ends at y=1 and reach 4 ends at y=7.
+        assert_eq!(
+            junction_slit(Vec2::new(2.0, 3.0), Vec2::new(0.0, 1.0), 4.0, 2.0),
+            [Vec2::new(2.0, 1.0), Vec2::new(2.0, 7.0)]
+        );
     }
 }
