@@ -36,7 +36,7 @@ use crate::Result;
 
 use super::p2::{offset_brep_simple, OffsetOptions, ShellOptions};
 use crate::offset::thin_features::shell_brep;
-use crate::offset::wall_room::{shell_wall_room, WallRoom};
+use crate::offset::wall_room::{shell_wall_room_of_proved, WallRoom};
 
 /// The bounded regions of `b` that are empty space.
 fn void_regions(b: &Brep) -> Result<Vec<RegionId>> {
@@ -238,26 +238,30 @@ pub fn shell_by_shell(
                 Ok(!borders(c, f, voids.get(i..=i).unwrap_or_default())?)
             })?;
             // A wall grown outward from the solid's cavity faces grows inward into the cavity
-            // solid: if the cavity has room for an inward shell of thickness `wall`, hollow it;
-            // otherwise the walls meet across the cavity and fill it solid.
-            let piece = match shell_wall_room(k, &mut cavity, &[], wall)? {
-                WallRoom::NotShown {
-                    unproved: false, ..
-                } => cavity,
-                WallRoom::Room { .. }
-                | WallRoom::NoWalls
-                | WallRoom::NotShown { unproved: true, .. }
-                | WallRoom::Unmeasurable { .. } => match shell_brep(k, &cavity, inward, &[]) {
-                    Ok(hollow) => hollow,
-                    Err(e)
-                        if matches!(
-                            e.failure().map(|f| &f.reason),
-                            Some(Reason::Offset(OffsetFailure::ShellLeavesNoCavity { .. }))
-                        ) =>
-                    {
-                        cavity
-                    }
-                    Err(e) => return Err(e),
+            // solid: try the inward shell first so a narrow valid void (down to the kernel's
+            // zone tolerance) is never skipped by the room search. Fill the cavity solid only
+            // when the inward shell proves no cavity (`ShellLeavesNoCavity`), or when it fails
+            // because the inset walls crossed past each other and the zone-tolerance sealed
+            // room check (`shell_wall_room_of_proved`, margin = zone tolerance) finds no witness.
+            let piece = match shell_brep(k, &cavity, inward, &[]) {
+                Ok(hollow) => hollow,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(e)
+                    if matches!(
+                        e.failure().map(|f| &f.reason),
+                        Some(Reason::Offset(OffsetFailure::ShellLeavesNoCavity { .. }))
+                    ) =>
+                {
+                    cavity
+                }
+                Err(e) => match shell_wall_room_of_proved(k, &mut cavity, &[], wall)? {
+                    WallRoom::NotShown {
+                        unproved: false, ..
+                    } => cavity,
+                    WallRoom::Room { .. }
+                    | WallRoom::NoWalls
+                    | WallRoom::NotShown { unproved: true, .. }
+                    | WallRoom::Unmeasurable { .. } => return Err(e),
                 },
             };
             if !faces(&piece, None)?.is_empty() {
