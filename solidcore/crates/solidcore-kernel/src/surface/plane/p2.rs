@@ -1126,6 +1126,8 @@ impl Plane {
         let mut proper_crossings = true;
         // init output
         let mut curves_3d = Vec::new();
+        // Not upstream (#33610): the curve parameters of the skipped grazing solutions
+        let mut grazes: Vec<f64> = Vec::new();
 
         // locals
         let ivl = curve.natural_interval();
@@ -1241,6 +1243,7 @@ impl Plane {
                     )?
                 {
                     proper_crossings = false;
+                    grazes.push(solution.start.param(0)?);
                     continue;
                 }
 
@@ -1391,6 +1394,7 @@ impl Plane {
 
         // build an output curve for every keeper interval
         let mut prev_keep: Option<u8> = None;
+        let mut touches: Vec<Point3> = Vec::new();
         for ((&s_param, &e_param), &keep) in starts.iter().zip(&ends).zip(&keeps) {
             // degenerate curves for tangency intersections
             if keep == 0 && prev_keep == Some(0) {
@@ -1398,11 +1402,32 @@ impl Plane {
                 let point = curve.evaluate_point(k, s_param)?;
                 let bsp = BSplineCurve::create_degenerate_curve(3, point)?;
                 curves_3d.push(Curve::from(bsp));
+                touches.push(point);
             }
             prev_keep = Some(keep);
 
             // skip intervals outside the square
             if keep == 0 {
+                // Not upstream (#33610): a grazing solution skipped above, in a stretch
+                // outside the domain, is where the curve touches a side from outside: the
+                // stretch's only point in the domain, a touch. Upstream drops it, so a
+                // circle tangent to a side of a bounded plane from outside (a sphere's section
+                // through the plane, grazing the face's side) left no intersection at all.
+                // A section leaves such a pair to the surface intersector (`proper_crossings`).
+                if purpose != ClipPurpose::Section {
+                    for &t in &grazes {
+                        if t < s_param || t > e_param {
+                            continue;
+                        }
+                        let point = curve.evaluate_point(k, t)?;
+                        if touches.iter().any(|q| q.distance(point) <= tol_3d) {
+                            continue;
+                        }
+                        let bsp = BSplineCurve::create_degenerate_curve(3, point)?;
+                        curves_3d.push(Curve::from(bsp));
+                        touches.push(point);
+                    }
+                }
                 continue;
             }
 
@@ -2858,6 +2883,61 @@ mod tests {
                 assert!(p.y.abs() <= 3.0 + 1e-9, "piece leaves the domain at {p:?}");
             }
         }
+    }
+
+    /// #33610: a circle tangent to a side of the domain from outside meets the domain in its
+    /// tangent point only, a touch; one tangent from inside stays whole, and one clear of the
+    /// domain gives nothing.
+    #[test]
+    fn a_circle_grazing_a_side_from_outside_is_a_touch() {
+        let k = Kernel::default();
+        let circle = |centre: Vec3, radius: f64| {
+            Curve::from(
+                Ellipse::new_circle(
+                    &k,
+                    centre,
+                    Vec3::X,
+                    Vec3::Y,
+                    Extent1d::from_min_max(0.0, 360.0),
+                    radius,
+                    &EllipseOptions::default(),
+                )
+                .unwrap(),
+            )
+        };
+        let tolerance = 1e-6;
+        for (centre, touch) in [
+            (Vec3::new(6.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0)),
+            (Vec3::new(-6.0, 1.0, 0.0), Vec3::new(-5.0, 1.0, 0.0)),
+            (Vec3::new(2.0, 4.0, 0.0), Vec3::new(2.0, 3.0, 0.0)),
+            (Vec3::new(-1.0, -4.0, 0.0), Vec3::new(-1.0, -3.0, 0.0)),
+        ] {
+            let pieces = rect()
+                .trim_curve_to_plane_domain(&k, &dom(), &circle(centre, 1.0), tolerance)
+                .unwrap();
+            assert_eq!(pieces.len(), 1, "{centre:?}");
+            let ivl = pieces[0].natural_interval();
+            for t in [ivl.min(), ivl.mid(), ivl.max()] {
+                let p = pieces[0].evaluate_point(&k, t).unwrap();
+                assert!(p.distance(touch) < tolerance, "{centre:?}: {p:?}");
+            }
+        }
+        // tangent to both long sides from inside: the whole circle
+        let inside = rect()
+            .trim_curve_to_plane_domain(&k, &dom(), &circle(Vec3::ZERO, 3.0), tolerance)
+            .unwrap();
+        assert_eq!(inside.len(), 1);
+        assert!(!inside[0].is_degenerate(&k, tolerance, None).unwrap());
+        // clear of the domain: nothing
+        let clear = rect()
+            .trim_curve_to_plane_domain(
+                &k,
+                &dom(),
+                &circle(Vec3::new(7.0, 0.0, 0.0), 1.0),
+                tolerance,
+            )
+            .unwrap();
+        assert!(clear.is_empty());
     }
 
     #[test]
