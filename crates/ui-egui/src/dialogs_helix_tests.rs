@@ -18,7 +18,7 @@ use crate::scenario::Harness;
 fn bar() -> Harness {
     let mut h = Harness::new();
     let run = |h: &mut Harness, c: &str, p: Value| h.app.run(c, p).unwrap_or_else(|e| panic!("{c}: {e}"));
-    run(&mut h, "solid.cylinder", json!({"radius": 10, "height": 40, "name": "Bar"}));
+    run(&mut h, "solid.cylinder", json!({"radius": 10, "height": 40, "body_name": "Bar"}));
     run(&mut h, "sketch.create", json!({"plane": "XY", "name": "Path"}));
     h.settle();
     h
@@ -42,8 +42,18 @@ fn face(h: &Harness, p: Vec3) -> Sel {
     crate::dialogs::face_sel_on(&h.app.session, Some("Bar"), p).unwrap()
 }
 
-fn set_pick(h: &mut Harness, input: usize, sel: Sel) {
-    h.app.dialog.as_mut().unwrap().inputs[input].items = vec![sel];
+/// The dialog's pick inputs, by label.
+fn labels(h: &Harness) -> Vec<&'static str> {
+    h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect()
+}
+
+fn input_mut<'a>(h: &'a mut Harness, label: &str) -> &'a mut crate::selection::SelInput {
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs.iter_mut().find(|i| i.label == label).unwrap_or_else(|| panic!("no {label} input"))
+}
+
+fn set_pick(h: &mut Harness, label: &str, sel: Sel) {
+    input_mut(h, label).items = vec![sel];
 }
 
 /// The links of the sketch being edited, as stored.
@@ -59,15 +69,13 @@ fn the_dialog_makes_the_link_the_command_makes() {
     h.app.start("sketch.helix");
     h.settle();
     assert_eq!(opts(&h).link, None);
-    assert_eq!(
-        h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect::<Vec<_>>(),
-        ["ui.helix_face", "ui.helix_start_point", "ui.helix_end_point"]
-    );
+    // Both conditions are angles: only the face is picked.
+    assert_eq!(labels(&h), [FACE]);
     // Nothing picked: no parameters, and the reason says what to pick.
     let e = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
     assert_eq!(e, tr!("ui.helix_pick_face"));
     let f = face(&h, Vec3::new(10.0, 0.0, 20.0));
-    set_pick(&mut h, 0, f);
+    set_pick(&mut h, FACE, f);
     opts_mut(&mut h).turns = "4".into();
     opts_mut(&mut h).direction = 1;
     let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
@@ -103,9 +111,7 @@ fn point_conditions_send_the_picked_points_and_turns_and_pitch_end_at_an_angle()
     h.app.start("sketch.helix");
     h.settle();
     let (f, a, b) = (face(&h, Vec3::new(10.0, 0.0, 20.0)), face(&h, Vec3::new(0.0, 10.0, 5.0)), face(&h, Vec3::new(0.0, -10.0, 25.0)));
-    set_pick(&mut h, 0, f);
-    set_pick(&mut h, 1, a);
-    set_pick(&mut h, 2, b);
+    set_pick(&mut h, FACE, f);
     {
         let o = opts_mut(&mut h);
         o.input = 1;
@@ -113,6 +119,11 @@ fn point_conditions_send_the_picked_points_and_turns_and_pitch_end_at_an_angle()
         o.start = 1;
         o.end = 1;
     }
+    // Point conditions show their point picks.
+    h.settle();
+    assert_eq!(labels(&h), [FACE, START_POINT, END_POINT]);
+    set_pick(&mut h, START_POINT, a);
+    set_pick(&mut h, END_POINT, b);
     let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     let p = &cmds[0].1;
     assert_eq!(p["input"], json!("pitch"));
@@ -129,7 +140,7 @@ fn point_conditions_send_the_picked_points_and_turns_and_pitch_end_at_an_angle()
     assert!(p["end"].get("angle").is_some(), "{p}");
     // A point condition with no point picked says what to pick.
     opts_mut(&mut h).input = 0;
-    h.app.dialog.as_mut().unwrap().inputs[1].items.clear();
+    input_mut(&mut h, START_POINT).items.clear();
     let e = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
     assert_eq!(e, tr!("ui.helix_pick_point"));
 }
@@ -140,7 +151,7 @@ fn a_flat_face_is_refused_and_the_design_is_unchanged() {
     h.app.start("sketch.helix");
     h.settle();
     let top = face(&h, Vec3::new(3.0, 0.0, 40.0));
-    set_pick(&mut h, 0, top);
+    set_pick(&mut h, FACE, top);
     h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
     h.settle();
     assert!(h.app.dialog.is_some(), "the refusal keeps the dialog open");
@@ -150,7 +161,10 @@ fn a_flat_face_is_refused_and_the_design_is_unchanged() {
 #[test]
 fn edit_reopens_the_helix_and_ok_changes_it_in_place() {
     let mut h = bar();
-    let r = h.app.run("sketch.helix", json!({"face": [10, 0, 20], "input": "pitch", "pitch": 8, "end": {"angle": 90}})).unwrap();
+    let r = h
+        .app
+        .run("sketch.helix", json!({"face": [10, 0, 20], "input": "pitch", "pitch": 8, "start": {"angle": 33.3}, "end": {"angle": 90}}))
+        .unwrap();
     let link = r["link"].as_str().unwrap().to_string();
     h.settle();
     assert!(edit(&mut h.app, &link));
@@ -169,4 +183,43 @@ fn edit_reopens_the_helix_and_ok_changes_it_in_place() {
     assert_eq!(helix.input, HelixInput::Pitch);
     assert_eq!(helix.pitch, 4.0);
     assert_eq!(helix.end, HelixEnd::Angle(90.0));
+    assert_eq!(helix.start, HelixEnd::Angle(33.3), "a stored angle comes back unchanged");
+}
+
+#[test]
+fn a_point_pick_hides_while_its_condition_is_an_angle_and_keeps_its_point() {
+    let mut h = bar();
+    h.app.start("sketch.helix");
+    h.settle();
+    let a = face(&h, Vec3::new(0.0, 10.0, 5.0));
+    opts_mut(&mut h).start = 1;
+    h.settle();
+    assert_eq!(labels(&h), [FACE, START_POINT]);
+    set_pick(&mut h, START_POINT, a.clone());
+    // Back to an angle: the pick hides, and is not sent.
+    opts_mut(&mut h).start = 0;
+    h.settle();
+    assert_eq!(labels(&h), [FACE]);
+    // A point again: the same point is back.
+    opts_mut(&mut h).start = 1;
+    h.settle();
+    assert_eq!(labels(&h), [FACE, START_POINT]);
+    assert_eq!(input_mut(&mut h, START_POINT).items, vec![a]);
+}
+
+#[test]
+fn angles_go_to_the_command_in_degrees() {
+    let mut h = bar();
+    h.app.start("sketch.helix");
+    h.settle();
+    let f = face(&h, Vec3::new(10.0, 0.0, 20.0));
+    set_pick(&mut h, FACE, f);
+    {
+        let o = opts_mut(&mut h);
+        o.start_angle = "30 deg".into();
+        o.end_angle = "12.345 deg".into();
+    }
+    let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].1["start"], json!({"angle": 30.0}));
+    assert_eq!(cmds[0].1["end"], json!({"angle": 12.345}));
 }

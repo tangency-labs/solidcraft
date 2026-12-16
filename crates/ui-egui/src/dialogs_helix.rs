@@ -19,7 +19,7 @@ use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{Dialog, Kind};
 use crate::dialogs_surface::Surf;
-use crate::selection::{FACES, SelInput, items};
+use crate::selection::{FACES, SelInput};
 use crate::tool_form::Field;
 
 /// The command the dialog runs.
@@ -79,17 +79,44 @@ impl HelixOpts {
     }
 }
 
-/// The picks: the face, then the start and end points on it.
+/// The face pick.
+const FACE: &str = "ui.helix_face";
+/// The start point pick, shown while the start is at a point.
+const START_POINT: &str = "ui.helix_start_point";
+/// The end point pick, shown while the end is at a point.
+const END_POINT: &str = "ui.helix_end_point";
+
+/// The picks a new helix starts with: the face. A start or end point pick shows under its
+/// condition while that condition is a point ([`rows`]).
 pub fn inputs() -> Vec<SelInput> {
-    vec![
-        SelInput::new("ui.helix_face", FACES, false).tip("ui.helix_face_tip"),
-        SelInput::new("ui.helix_start_point", FACES, false).places().tip("ui.helix_point_tip"),
-        SelInput::new("ui.helix_end_point", FACES, false).places().tip("ui.helix_point_tip"),
-    ]
+    vec![SelInput::new(FACE, FACES, false).tip("ui.helix_face_tip")]
 }
 
-/// The rows after the picks. True when Enter was pressed in a field.
-pub(crate) fn rows(host: &mut impl ToolBody, o: &mut HelixOpts) -> bool {
+/// A start or end point pick, drawn under its condition.
+fn point_input(label: &'static str) -> SelInput {
+    SelInput::new(label, FACES, false).places().tip("ui.helix_point_tip").follows_control()
+}
+
+/// Show the point pick `label` while `on`, else hide it; a hidden pick is kept as a draft and
+/// comes back with its point when the condition is a point again.
+fn show_point(inputs: &mut Vec<SelInput>, active: &mut usize, drafts: &mut crate::dialogs::ModeDrafts, label: &'static str, on: bool) {
+    drafts.pick_as(inputs, active, label, || point_input(label), on);
+}
+
+/// The picked items of the input `label`, none when it is hidden.
+fn picked<'a>(inputs: &'a [SelInput], label: &str) -> &'a [Sel] {
+    inputs.iter().find(|i| i.label == label).map_or(&[], |i| i.items.as_slice())
+}
+
+/// The rows after the face pick, with the point picks under their conditions. True when Enter
+/// was pressed in a field.
+pub(crate) fn rows(
+    host: &mut impl ToolBody,
+    o: &mut HelixOpts,
+    inputs: &mut Vec<SelInput>,
+    active: &mut usize,
+    drafts: &mut crate::dialogs::ModeDrafts,
+) -> bool {
     // Turns and pitch fix the height: the end can only be an angle.
     if o.input == 2 {
         o.end = 0;
@@ -102,12 +129,14 @@ pub(crate) fn rows(host: &mut impl ToolBody, o: &mut HelixOpts) -> bool {
     if o.uses_pitch() {
         enter |= render(host, [Field::expr("pitch", "ui.helix_pitch", &mut o.pitch, "")]);
     }
-    render(host, [Field::choice("helix_start", "ui.helix_start", &mut o.start, &CONDITIONS)]);
+    render(host, [Field::choice("helix_start", "ui.helix_start", &mut o.start, &CONDITIONS).reveals(&[START_POINT])]);
+    show_point(inputs, active, drafts, START_POINT, o.start == 1);
     if o.start == 0 {
         enter |= render(host, [Field::expr("start_angle", "ui.helix_start_angle", &mut o.start_angle, "")]);
     }
-    let end = Field::choice("helix_end", "ui.helix_end", &mut o.end, &CONDITIONS).enabled(o.input != 2);
+    let end = Field::choice("helix_end", "ui.helix_end", &mut o.end, &CONDITIONS).enabled(o.input != 2).reveals(&[END_POINT]);
     render(host, [end]);
+    show_point(inputs, active, drafts, END_POINT, o.end == 1);
     if o.end == 0 {
         enter |= render(host, [Field::expr("end_angle", "ui.helix_end_angle", &mut o.end_angle, "")]);
     }
@@ -121,12 +150,20 @@ fn value(app: &SolveApp, label: &str, text: &str, kind: ValueKind) -> Result<f64
     crate::length_input::eval(&app.session.doc, text.trim(), kind).map_err(|e| format!("{}: {e}", solidcraft_ui_text::tr_label(label)))
 }
 
-/// A start or end condition: the angle typed, or the point picked in `input`.
-fn condition(app: &SolveApp, which: usize, label: &str, angle: &str, inputs: &[SelInput], input: usize) -> Result<Value, String> {
+/// Radians as the degrees `sketch.helix` takes, to a billionth of a degree: a stored angle the
+/// dialog shows as `{a} deg` comes back as the same number, not one a rounding off it.
+fn degrees(radians: f64) -> f64 {
+    let d = radians.to_degrees();
+    let rounded = (d * 1e9).round() / 1e9;
+    if rounded.is_finite() { rounded } else { d }
+}
+
+/// A start or end condition: the angle typed, or the point picked in the input `pick`.
+fn condition(app: &SolveApp, which: usize, label: &str, angle: &str, inputs: &[SelInput], pick: &str) -> Result<Value, String> {
     if which == 0 {
-        return Ok(json!({"angle": value(app, label, angle, ValueKind::Angle)?}));
+        return Ok(json!({"angle": degrees(value(app, label, angle, ValueKind::Angle)?)}));
     }
-    match items(inputs, input).first() {
+    match picked(inputs, pick).first() {
         Some(Sel::Face { point, .. }) => Ok(json!({"point": [point.x, point.y, point.z]})),
         _ => Err(tr!("ui.helix_pick_point").to_string()),
     }
@@ -134,7 +171,7 @@ fn condition(app: &SolveApp, which: usize, label: &str, angle: &str, inputs: &[S
 
 /// `sketch.helix`'s parameters from the dialog.
 pub fn command(app: &SolveApp, o: &HelixOpts, inputs: &[SelInput]) -> Result<(&'static str, Value), String> {
-    let Some(Sel::Face { body, point, .. }) = items(inputs, 0).first() else {
+    let Some(Sel::Face { body, point, .. }) = picked(inputs, FACE).first() else {
         return Err(tr!("ui.helix_pick_face").to_string());
     };
     let input = ["turns", "pitch", "turns_and_pitch"].get(o.input).copied().unwrap_or("turns");
@@ -145,8 +182,8 @@ pub fn command(app: &SolveApp, o: &HelixOpts, inputs: &[SelInput]) -> Result<(&'
     if o.uses_pitch() {
         p["pitch"] = json!(value(app, "ui.helix_pitch", &o.pitch, ValueKind::Length)?);
     }
-    p["start"] = condition(app, o.start, "ui.helix_start_angle", &o.start_angle, inputs, 1)?;
-    p["end"] = condition(app, if o.input == 2 { 0 } else { o.end }, "ui.helix_end_angle", &o.end_angle, inputs, 2)?;
+    p["start"] = condition(app, o.start, "ui.helix_start_angle", &o.start_angle, inputs, START_POINT)?;
+    p["end"] = condition(app, if o.input == 2 { 0 } else { o.end }, "ui.helix_end_angle", &o.end_angle, inputs, END_POINT)?;
     p["direction"] = json!(if o.direction == 1 { "counterclockwise" } else { "clockwise" });
     if let Some(link) = &o.link {
         p["link"] = json!(link);
@@ -180,8 +217,16 @@ pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(Heli
         link: Some(link.to_string()),
     };
     let mut ins = inputs();
-    for (input, pick) in ins.iter_mut().zip([face, start_pick, end_pick]) {
-        input.items = pick.into_iter().collect();
+    if let Some(face_input) = ins.first_mut() {
+        face_input.items = face.into_iter().collect();
+    }
+    // The point picks of point conditions, under their conditions.
+    for (on, label, pick) in [(o.start == 1, START_POINT, start_pick), (o.end == 1, END_POINT, end_pick)] {
+        if on {
+            let mut input = point_input(label);
+            input.items = pick.into_iter().collect();
+            ins.push(input);
+        }
     }
     Some((o, ins))
 }

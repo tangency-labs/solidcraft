@@ -868,7 +868,7 @@ pub(crate) fn rows(
         }
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
         Surf::OffsetCurve(o) => enter |= crate::dialogs_offset_curve::rows(host, o),
-        Surf::Helix(o) => enter |= crate::dialogs_helix::rows(host, o),
+        Surf::Helix(o) => enter |= crate::dialogs_helix::rows(host, o, inputs, active, drafts),
         Surf::Loft { rail_fit, continuity } => {
             crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit);
             loft_continuity_rows(host, "sl", continuity);

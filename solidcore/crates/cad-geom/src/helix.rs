@@ -159,6 +159,9 @@ pub enum HelixRefusal {
     NoHeight,
     /// The helix would reach or pass a cone's apex.
     Apex,
+    /// Given the pitch and ending at an angle, even the fewest turns that end there rise past
+    /// the face's end.
+    PitchPastFace,
 }
 
 impl std::fmt::Display for HelixRefusal {
@@ -172,6 +175,7 @@ impl std::fmt::Display for HelixRefusal {
             HelixRefusal::EndPointWithTurnsAndPitch => "turns and pitch fix where the helix ends: end it at an angle, or give only the turns or only the pitch",
             HelixRefusal::NoHeight => "the helix would have no height: its start and end are level along the face's axis",
             HelixRefusal::Apex => "the helix would reach the cone's apex: start or end it further from the apex",
+            HelixRefusal::PitchPastFace => "at this pitch the helix would run past the face's end before it reaches the end angle: give a shorter pitch, or end it at a point",
         })
     }
 }
@@ -248,13 +252,14 @@ fn turns_ending_at(target: f64, part: f64, at_most: bool) -> f64 {
 /// - With [`HelixInput::Turns`] the turns are the nearest to those asked that end at the end
 ///   angle, over the face's height (or to the end point); with [`HelixInput::Pitch`] to the end
 ///   point, the turns nearest the height over the pitch, and to an angle, the most turns of that
-///   pitch that stay on the face (at least the part of a turn to the end angle); with
+///   pitch that stay on the face (refused when not even the part of a turn to the end angle,
+///   or a whole turn back to it, does); with
 ///   [`HelixInput::TurnsAndPitch`] the turns nearest those asked, the height their product.
 ///
 /// # Errors
 /// [`HelixRefusal`] for a surface or number that is not finite or not in range, a point on the
-/// axis, turns and pitch with an end point, a helix of no height or one that reaches a cone's
-/// apex.
+/// axis, turns and pitch with an end point, a helix of no height, one that reaches a cone's
+/// apex, or a pitch to an end angle that runs past the face.
 pub fn place_helix(ask: &HelixAsk) -> Result<HelixPlacement, HelixRefusal> {
     let surface = &ask.surface;
     let finite = |v: [f64; 3]| v.iter().all(|x| x.is_finite());
@@ -352,7 +357,13 @@ pub fn place_helix(ask: &HelixAsk) -> Result<HelixPlacement, HelixRefusal> {
         }
         (HelixInput::Pitch, None) => {
             let t = turns_ending_at(face_height / ask.pitch, part, true);
-            (t, t * ask.pitch)
+            let h = t * ask.pitch;
+            // The fewest turns (the part of a turn to the end angle, or one turn) may still
+            // rise past the face.
+            if h > face_height + size * 1e-9 {
+                return Err(HelixRefusal::PitchPastFace);
+            }
+            (t, h)
         }
         (HelixInput::TurnsAndPitch, _) => {
             let t = turns_ending_at(ask.turns, part, false);
@@ -497,6 +508,13 @@ mod tests {
         ask.pitch = 7.0;
         let h = place_helix(&ask).unwrap();
         assert!(near(h.turns, 4.0) && near(h.height, 28.0) && near(h.pitch, 7.0));
+        // A pitch longer than the face: even one whole turn back to 0 deg rises past it.
+        ask.pitch = 40.0;
+        assert_eq!(place_helix(&ask), Err(HelixRefusal::PitchPastFace));
+        // A half turn to 180 deg at pitch 40 rises 20 mm and still fits.
+        ask.end = HelixEnd::Angle(180.0);
+        let h = place_helix(&ask).unwrap();
+        assert!(near(h.turns, 0.5) && near(h.height, 20.0));
     }
 
     #[test]

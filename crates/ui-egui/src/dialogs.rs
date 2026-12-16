@@ -8558,6 +8558,27 @@ impl ModeDrafts {
         }
     }
 
+    /// As [`ModeDrafts::pick`], but an input shown with no draft is `fresh()` (its tip, its
+    /// places), not a plain one.
+    pub(crate) fn pick_as(
+        &mut self,
+        inputs: &mut Vec<SelInput>,
+        active: &mut usize,
+        label: &'static str,
+        fresh: impl FnOnce() -> SelInput,
+        on: bool,
+    ) {
+        if on && !object_on(inputs, label) && !self.picks.contains_key(label) {
+            let input = fresh();
+            let accept = input.accept;
+            self.picks.insert(label, input);
+            self.pick(inputs, active, label, accept, on);
+        } else {
+            let accept = inputs.iter().find(|i| i.label == label).map_or(FACES, |i| i.accept);
+            self.pick(inputs, active, label, accept, on);
+        }
+    }
+
     pub(crate) fn object(&mut self, inputs: &mut Vec<SelInput>, active: &mut usize, label: &'static str, on: bool) {
         self.pick(inputs, active, label, FACES | selection::VERTICES | selection::SNAP_POINTS, on);
     }

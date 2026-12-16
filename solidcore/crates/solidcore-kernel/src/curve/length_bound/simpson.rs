@@ -89,7 +89,7 @@ impl Bernstein {
     /// TERMS)` of them.
     fn coefficients(&self) -> Vec<Ivl> {
         let m = self.degree();
-        let mut out = Vec::with_capacity(TERMS);
+        let mut out = Vec::new();
         let mut differences = self.0.clone();
         for k in 0..TERMS {
             let Some((&first, rest)) = differences.split_first() else {
@@ -153,7 +153,7 @@ pub(super) fn length(points: &[H], point_error: f64, weight_error: f64) -> Optio
     // factor over C(2p - 2, k) (by the quotient itself where that is an integer, so exact)
     let m = 2 * p - 2;
     let numerator = |a: &[Ivl]| -> Option<Bernstein> {
-        let mut coefficients = Vec::with_capacity(m + 1);
+        let mut coefficients = Vec::new();
         for k in 0..=m {
             let norm = binomial(m, k);
             let terms = (0..=p).filter_map(|i| {
@@ -211,7 +211,7 @@ pub(super) fn length(points: &[H], point_error: f64, weight_error: f64) -> Optio
 
     // u W = a: u_k = (a_k - Σ_(1 <= i <= k) w_i u_(k-i)) / w_0
     let divide_by_weight = |a: &[Ivl]| -> Vec<Ivl> {
-        let mut u: Vec<Ivl> = Vec::with_capacity(TERMS);
+        let mut u: Vec<Ivl> = Vec::new();
         for (k, &ak) in a.iter().enumerate() {
             let mut numerator = ak;
             for i in 1..=k {

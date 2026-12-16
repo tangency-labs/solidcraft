@@ -3,6 +3,11 @@
 //! lies is solved by `cad_geom::helix::place_helix` and the curve is the kernel's
 //! (`solidcraft_kernel::helix_curve`), both reached through the link's resolution in the document
 //! (`solidcraft_doc::project::helix_on_face`).
+//!
+//! The helix winds on the face's whole cylinder or cone, not on the face as trimmed: its extent
+//! along the axis is the face's (where the face's generator through the pick meets its edges),
+//! but about the axis it is not limited. On a face that covers only part of a turn, the helix
+//! runs on past the face's side edges, on the same surface.
 
 use serde_json::Value;
 use solidcraft_sketch::{HelixDirection, HelixEnd, HelixInput, HelixSpec, LinkKind, LinkSource};
@@ -23,7 +28,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("sketch.helix", "Helix"
     .contract(&HELIX_CONTRACT)
     .output(output_schema_for::<HelixResult>)
     .params(concat!(
-        "face: [x,y,z] (a point on a cylindrical or conical face), body? (default: the body nearest the point); input?: turns|pitch|turns_and_pitch (default turns); turns?: number (> 0, at most 124; with turns and turns_and_pitch); pitch?: mm per turn (> 0; with pitch and turns_and_pitch); start?: {angle: degrees} | {point: [x,y,z]} (default {angle: 0}; angles are about the face's axis from the world axis X, Y or Z least aligned with it; a start at an angle is on the face's end along the axis); end?: {angle} | {point} (default {angle: 0}; turns_and_pitch needs an angle); direction?: clockwise|counterclockwise (default clockwise, seen from the start looking along the axis toward the end: a right-hand helix); link?: id (a helix's link in the active sketch: change it to these values, keeping its ids). The turns are a target: the helix makes the nearest number of turns that ends at the end angle. With turns the helix runs the face's height (or to the end point); with pitch, to the end point, or the most turns of that pitch that stay on the face. Needs an active sketch: a linked 3D curve that follows the face; the reply gives the turns, pitch, height, start and end made",
+        "face: [x,y,z] (a point on a cylindrical or conical face), body? (default: the body nearest the point); input?: turns|pitch|turns_and_pitch (default turns); turns?: number (> 0, at most 124; with turns and turns_and_pitch); pitch?: mm per turn (> 0; with pitch and turns_and_pitch); start?: {angle: degrees} | {point: [x,y,z]} (default {angle: 0}; angles are about the face's axis from the world axis X, Y or Z least aligned with it; a start at an angle is on the face's end along the axis); end?: {angle} | {point} (default {angle: 0}; turns_and_pitch needs an angle); direction?: clockwise|counterclockwise (default clockwise, seen from the start looking along the axis toward the end: a right-hand helix); link?: id (a helix's link in the active sketch: change it to these values, keeping its ids). The turns are a target: the helix makes the nearest number of turns that ends at the end angle. With turns the helix runs the face's height (or to the end point); with pitch, to the end point, or the most turns of that pitch that stay on the face (refused when not even the fewest that end at the end angle do). Needs an active sketch: a linked 3D curve that follows the face; the reply gives the turns, pitch, height, start and end made",
         created_doc!()
     ))];
 
