@@ -237,6 +237,46 @@ fn dimensions_save_what_they_measure_and_read_back_as_saved() {
     assert!(Drawing::from_json(&older.to_string()).unwrap().dimensions.is_empty());
 }
 
+/// An outline line, one of a cylinder's or a cone's, is saved as its face by name and the direction
+/// it faces on the body, a vector in the body's own frame: as a line of an angle (an edge there is
+/// saved bare, as ever) and as an end of a linear dimension. It reads back as saved, the same bytes
+/// again. A file whose direction is zero, short, long, not numbers or missing is refused saying
+/// `toward`, as is a key it has no use for.
+#[test]
+fn an_outline_is_saved_as_a_face_and_a_direction_and_a_damaged_one_is_refused() {
+    let (d, added) = measured();
+    let [linear_id, _, angle_id] = added.map(ids::encode);
+    let face = json!({"body": "Box", "origin_feature": 7, "name": "F1:side"});
+    let outline = |toward: Value| json!({"outline": {"face": face, "toward": toward}});
+    let mut v = file(&d);
+    dim(&mut v, &angle_id)["kind"]["angle"]["a"] = outline(json!([0.0, 0.0, 1.0]));
+    dim(&mut v, &linear_id)["kind"]["linear"]["b"] = outline(json!([0.0, -1.0, 0.0]));
+    let read = Drawing::from_json(&v.to_string()).unwrap();
+    assert_eq!(file(&read), v, "read back as saved");
+    assert_eq!(read.to_json().unwrap(), Drawing::from_json(&read.to_json().unwrap()).unwrap().to_json().unwrap());
+    let top_edge = json!({"body": "Box", "origin_feature": 7, "name": "F2:chamfer|F1:front"});
+    assert_eq!(file(&read)["dimensions"].as_array().unwrap().iter().find(|x| x["id"] == angle_id).unwrap()["kind"]["angle"]["b"], top_edge);
+    let hostile = [
+        json!([0.0, 0.0, 0.0]),
+        json!([0.0, 1.0]),
+        json!([0.0, 0.0, 1.0, 0.0]),
+        json!(["up", 0.0, 1.0]),
+        json!([null, 0.0, 1.0]),
+        json!(1.0),
+        Value::Null,
+    ];
+    for toward in hostile {
+        for (id, key, end) in [(&angle_id, "angle", "a"), (&linear_id, "linear", "b")] {
+            let why = refused(&d, |v| dim(v, id)["kind"][key][end] = outline(toward.clone()));
+            assert!(why.contains("`toward`"), "{key} {toward}: {why}");
+        }
+    }
+    let why = refused(&d, |v| dim(v, &angle_id)["kind"]["angle"]["a"] = json!({"outline": {"face": face, "toward": [0.0, 0.0, 1.0], "side": "left"}}));
+    assert_ne!(why, "read", "an outline has no `side` in a file");
+    let why = refused(&d, |v| dim(v, &angle_id)["kind"]["angle"]["a"] = json!({"outline": {"toward": [0.0, 0.0, 1.0]}}));
+    assert_ne!(why, "read", "an outline names its face");
+}
+
 /// What reading refuses, each rule by name, on both sides of every cap: the view a dimension is
 /// on, the names, the feature and the path of its references, a corner's edges, its direction and
 /// reading, its offset and text place, its decimals and its text, its id, how many there are, and
