@@ -1,0 +1,1 @@
+blend: a blend of several edges where a larger overflowing blend took another asked edge off whole now builds that edge's blend too (intersected, or joined for a concave edge), instead of dropping it (tangency-labs/solidcraft#33640)

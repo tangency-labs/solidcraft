@@ -9440,13 +9440,21 @@ fn a_half_torus_s_flat_rim_notched_beside_its_seam_rounds_at_every_gap() {
 ///   lies inside that circle (its farthest point, (y, z) = (8, 23), is 13.2 from the centre),
 ///   so its rounds are untouched by the corner's.
 /// - Volume: the corner's 20 (integral from 1 to sqrt(440) of (sqrt(441 - u^2) - 1) du) =
-///   6107.529370, plus what the boss adds with its own rounds, the same boss blended on the
-///   plain cube less the cube's 8000 (the two blends are disjoint).
+///   6107.529370 left of the cube, plus what the boss adds with its own rounds, the same boss
+///   blended on the plain cube less the cube's 8000 (the two blends are disjoint).
 ///
 /// Taking the overflowing rounds first counted `dropped` by the picks' places, which the join
 /// shifts by one: it flagged the R21 edge and the y edge, [F, F, F, T, T, F], on a valid body.
-/// The flags are now mapped back to the asked edges: exactly the y and z edges, and the 0.1
-/// piece joined into the rest of the rim reports `false`.
+/// The flags were then mapped back to the asked edges, the y and z edges. Since
+/// tangency-labs/solidcraft#33640 those two are not dropped either: each is rounded alone on
+/// the body as asked and the results intersected, so every flag is `false` and the body is the
+/// cube less the union of the three rounds' regions. Inside the R21's circle the y edge's round
+/// takes `x < w(z)` and the z edge's `x < w(y)`, with `w(t) = 5 - sqrt(25 - (5 - t)^2)` for
+/// `t < 5` (0 past it), so together `x < max(w(y), w(z))`. Over y, from the circle's lower bound
+/// `zc = 21 - sqrt(441 - (21 - y)^2)` to 20, that is
+/// `W(max(zc, y)) - W(zc) + w(y) max(0, 20 - max(zc, y))` for `y < 5` and
+/// `W(5) - W(min(zc, 5))` past it, `W` the integral of `w` from 0; integrated over y in
+/// [0, 20] (midpoint, 200000 points), it is taken off the corner's (54.40666).
 #[test]
 fn a_seam_piece_joined_beside_an_overflowing_corner_drops_the_asked_edges() {
     use solidcore_ops::boolean::boolean;
@@ -9488,12 +9496,39 @@ fn a_seam_piece_joined_beside_an_overflowing_corner_drops_the_asked_edges() {
     let edges: Vec<usize> = at.iter().map(|&p| nearest_edge(&body, p)).collect();
     let sizes = [r, r, r, 21.0, 5.0, 5.0];
     let made = blend(&body, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
-    assert_eq!(made.dropped, [false, false, false, false, true, true]);
+    assert_eq!(made.dropped, [false; 6]);
     let report = body.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
     assert_eq!(body.solid_count().unwrap(), 1);
+    let w = |t: f64| {
+        if t < 5.0 {
+            5.0 - (25.0 - (5.0 - t) * (5.0 - t)).max(0.0).sqrt()
+        } else {
+            0.0
+        }
+    };
+    let big_w = |t: f64| {
+        let at = |t: f64| {
+            let u = 5.0 - t.min(5.0);
+            5.0 * t.min(5.0) + 0.5 * u * (25.0 - u * u).max(0.0).sqrt() + 12.5 * det::asin(u / 5.0)
+        };
+        at(t) - at(0.0)
+    };
+    let n = 200_000_u32;
+    let mut both = 0.0;
+    for i in 0..n {
+        let y = 20.0 * (f64::from(i) + 0.5) / f64::from(n);
+        let z_c = 21.0 - (441.0 - (21.0 - y) * (21.0 - y)).max(0.0).sqrt();
+        both += if y < 5.0 {
+            let m = z_c.max(y);
+            big_w(m) - big_w(z_c) + w(y) * (20.0 - m).max(0.0)
+        } else {
+            big_w(5.0) - big_w(z_c.min(5.0))
+        };
+    }
+    both *= 20.0 / f64::from(n);
     let v = volume(&body);
-    assert!(rel(v, expected) < 1e-9, "{v} vs {expected}");
+    assert!(rel(v, expected - both) < 1e-8, "{v} vs {}", expected - both);
 }
 
 /// A revolved r8 corner, clipped on x = +/-10. Its torus support must survive the
@@ -27054,4 +27089,72 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// tangency-labs/solidcraft#33640: a 10 x 10 x 3 block's top front edge and front-left upright
+/// rounded together at a radius past the block's height. The top edge's round overflows the
+/// 3-high front face, went first, and took the upright off whole: the upright's round was
+/// dropped (`dropped` [false, true], no error) and the body kept the material it takes. Both
+/// rounds are now built: the body is the block less both rounds' regions, which meet where
+/// their surfaces cross (the plane x + z = 3).
+///
+/// The volume: with g(t) = r - sqrt(r^2 - (r - t)^2) for t < r (0 past it) the round's width at
+/// the depth t into the corner, and G its integral from 0 (r t + (u/2) sqrt(r^2 - u^2) +
+/// (r^2/2) asin(u / r), u = r - t, less its value at 0), the top round takes 10 G(min(3, r)),
+/// the upright's 3 G(r), and their common part, at each x the integral over the front's height
+/// of min(g(x), g(t)), is g(x) min(t*, 3) + G(min(3, r)) - G(t*) where t* = g(g(x)) (g is its own
+/// inverse), integrated over x in [0, r] (midpoint, 200000 points). This is SolidCraft's truth
+/// catalogue's 269.975402 at r 3.5, 261.772018 at 4 and 243.881313 at 5. At r = 2 nothing is
+/// dropped, and the same holds.
+#[test]
+fn a_round_a_larger_overflowing_round_takes_off_whole_is_built_too() {
+    all_fixes();
+    let g = |t: f64, r: f64| {
+        if (0.0..r).contains(&t) {
+            r - (r * r - (r - t) * (r - t)).max(0.0).sqrt()
+        } else {
+            0.0
+        }
+    };
+    let big_g = |t: f64, r: f64| {
+        let t = t.clamp(0.0, r);
+        let u = r - t;
+        let at = |u: f64| {
+            r * (r - u) + 0.5 * u * (r * r - u * u).max(0.0).sqrt() + 0.5 * r * r * (u / r).asin()
+        };
+        at(u) - at(r)
+    };
+    for r in [2.0_f64, 3.5, 4.0, 5.0] {
+        let b = make_box([0.0; 3], [10.0, 10.0, 3.0]).unwrap();
+        let edges = [
+            nearest_edge(&b, [5.0, 0.0, 3.0]),
+            nearest_edge(&b, [0.0, 0.0, 1.5]),
+        ];
+        let made = blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert_eq!(made.dropped, [false, false], "r {r}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        assert_eq!(b.solid_count().unwrap(), 1, "r {r}");
+        let (h, span) = (r.min(3.0), r.min(10.0));
+        let top = 10.0 * big_g(h, r);
+        let upright = 3.0 * big_g(span, r);
+        let n = 200_000_u32;
+        let mut both = 0.0;
+        for i in 0..n {
+            let x = span * (f64::from(i) + 0.5) / f64::from(n);
+            let a = g(x, r);
+            let t_star = g(a, r);
+            both += a * t_star.min(3.0);
+            if t_star < h {
+                both += big_g(h, r) - big_g(t_star, r);
+            }
+        }
+        both *= span / f64::from(n);
+        let expected = 300.0 - top - upright + both;
+        let v = volume(&b);
+        assert!(
+            (v - expected).abs() < 1e-7 * expected,
+            "r {r}: {v}, expected {expected}"
+        );
+    }
 }
