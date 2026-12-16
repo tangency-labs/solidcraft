@@ -1664,6 +1664,46 @@ fn centre_exact_definitions<O: ClassObject>(
     Ok(moved)
 }
 
+/// Not upstream: each vertex [`centre_exact_definitions`] moved, as a growth at its new point:
+/// its final tolerance (the largest of its stored one and any growth or edge growth
+/// `certified` gives it) and its reach from there ([`merged_reach`], with the vertices it
+/// becomes one with), for [`first_reaching`] to judge whether or not it grows.
+///
+/// # Errors
+///
+/// Those of [`merged_reach`].
+fn moved_growths<O: ClassObject + Ord>(
+    brep: &impl IntersectorBrep<O>,
+    moved: &[Moved<O>],
+    merged_with: &BTreeMap<O, Vec<O>>,
+    certified: &Certified<O>,
+) -> Result<Vec<Growth<O>>> {
+    let mut out = Vec::new();
+    for m in moved {
+        let v = m.vertex;
+        let mates: Vec<O> = merged_with
+            .get(&v)
+            .map(|group| group.iter().copied().filter(|&o| o != v).collect())
+            .unwrap_or_default();
+        let Some((reach, stored)) = merged_reach(brep, v, &mates)? else {
+            continue;
+        };
+        let mut tolerance = stored;
+        for g in certified.growths.iter().filter(|g| g.vertex == v) {
+            tolerance = max2(tolerance, g.tolerance);
+        }
+        for &(_, t) in certified.grow.iter().filter(|(o, _)| *o == v) {
+            tolerance = max2(tolerance, t);
+        }
+        out.push(Growth {
+            vertex: v,
+            tolerance,
+            reach,
+        });
+    }
+    Ok(out)
+}
+
 /// Not upstream: puts back what [`centre_exact_definitions`] moved.
 ///
 /// # Errors
@@ -3066,7 +3106,19 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             if !moved.is_empty() {
                 let again = certify_definitions(k, &*brep, &definitions, &merged_with);
                 match again {
-                    Ok(again) if again.reaching.is_none() => certified = again,
+                    Ok(mut again) if again.reaching.is_none() => {
+                        // every moved vertex is judged at its new point, with its final
+                        // tolerance, whether or not it grows: a ball that stays its size but
+                        // moved can reach a far vertex it cleared before
+                        let checked = moved_growths(&*brep, &moved, &merged_with, &again)?;
+                        again.growths.extend(checked);
+                        again.reaching = first_reaching(&again.growths);
+                        if again.reaching.is_none() {
+                            certified = again;
+                        } else {
+                            restore_moved(k, brep, &moved)?;
+                        }
+                    }
                     again => {
                         restore_moved(k, brep, &moved)?;
                         again?;
