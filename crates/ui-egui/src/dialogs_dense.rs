@@ -2373,9 +2373,14 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
         Kind::Measure { result, show, dual_units, spacing, labels, .. } => {
             let drawn = labels.hovered_axis;
+            let dual_was = *dual_units;
             measure_rows(app, host, result.as_ref(), show, dual_units, spacing, &mut labels.hovered_axis);
-            // Dual units is remembered between uses (#23600).
-            app.preferences.measure_dual_units = *dual_units;
+            // Dual units is remembered between uses (#23600): when it is changed here, so that an
+            // open Measure does not write its own choice back over a preference set meanwhile
+            // (Preferences > Tools > Defaults).
+            if *dual_units != dual_was {
+                app.preferences.measure_dual_units = *dual_units;
+            }
             // The view was painted before these rows: paint it again for the new hover.
             if labels.hovered_axis != drawn {
                 host.request_repaint();
