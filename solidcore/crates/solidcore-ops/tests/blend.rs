@@ -11551,6 +11551,19 @@ fn a_bored_balls_rim_takes_a_two_distance_round_to_its_closed_form() {
         );
         assert!(rel(v, want) <= 1e-9, "{case}: volume {v}, not {want}");
     }
+    // 3 on the ball and 0.1 down the bore: its offsets put a setback on the straight section
+    // behind the edge, so no chamfer definition holds them (`chamfer_section::offsets`), and
+    // the straight section's sizes were taken instead: a valid body 3% off the closed form,
+    // its conic out of the ball by 0.087. Refused, the body unchanged
+    let ball = make_sphere([0.0; 3], 5.0).unwrap();
+    let bore = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();
+    let body = boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap();
+    let rim = edge_at(&body, [0.0, 2.0, root21]);
+    match fillet_two_distances(&body, &[rim], [3.0, 0.1], false) {
+        Err(Error::NoRoom | Error::TooLarge { .. } | Error::BlendFailed { .. }) => {}
+        other => panic!("3 on the ball, 0.1 down the bore: not refused: {other:?}"),
+    }
+    assert!(rel(body.volume(1e-12).unwrap(), whole) <= 1e-9);
     let rod = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();
     let ball = make_sphere([0.0; 3], 5.0).unwrap();
     let rod = boolean(rod, ball, BooleanOp::Intersect).unwrap().unwrap();

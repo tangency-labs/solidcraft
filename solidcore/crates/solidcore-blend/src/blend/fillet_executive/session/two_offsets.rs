@@ -1312,6 +1312,14 @@ impl FilletSession<'_> {
                                 })?;
                                 Some((c, along_first))
                             }
+                            chamfer_section::Section::NoChamfer(_) if conic => {
+                                // a two-distance round's conic stands on the same section: with
+                                // no chamfer of these sizes there, the straight section's would
+                                // be another round, built without a word (3 on a bored ball and
+                                // 0.1 down its bore came out 3% off, its conic out of the ball).
+                                // Refused.
+                                return Err(size_invalid(id));
+                            }
                             chamfer_section::Section::NoChamfer(_) => {
                                 let landing = chamfer_section::blocked_by(wedge, bends, size)
                                     .zip(asked.offsets().ok())
