@@ -1333,7 +1333,8 @@ fn slit_end_dangles(rec: &Brep, e: u32) -> bool {
 /// steps over `[input]`. `None` where the merge fails or leaves a slit: a body the next delete
 /// beside it would open is no result. A stop is passed on.
 fn without_slits(input: &Body, healed: Body) -> Result<Option<Body>> {
-    if !has_slit(&crate::native::shared_brep_record(&healed)?) {
+    let record = crate::native::shared_brep_record(&healed)?;
+    if !has_slit(&record) {
         return Ok(Some(healed));
     }
     slit_merged(input, &healed, crate::heal::heal(&healed, input.split_keep()))
@@ -1350,7 +1351,8 @@ fn slit_merged(input: &Body, healed: &Body, merged: Result<Body>) -> Result<Opti
             return Ok(None);
         }
     };
-    if has_slit(&crate::native::shared_brep_record(&merged)?) {
+    let record = crate::native::shared_brep_record(&merged)?;
+    if has_slit(&record) {
         return Ok(None);
     }
     let history = crate::boolean_record::through(&merged, 0, healed.history());
