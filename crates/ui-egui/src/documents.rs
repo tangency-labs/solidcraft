@@ -2831,35 +2831,27 @@ pub(crate) fn linked_hierarchy_reserved(
             app.docs.slot(i).and_then(|s| s.edit_in_place.as_ref())
         }
     };
-    // Follow directed parent -> child links separately downward (descendants) and upward
-    // (ancestors) so sibling assemblies that merely share a common linked part or parent
-    // assembly do not falsely reserve one another.
-    let mut descendants = vec![false; sessions.len()];
+    // Walk the full undirected linked-design component so interactive holds (sketch, Edit in Place,
+    // modal/dialog) and external or per-tab reservations still cover sibling assemblies that share
+    // an open linked part.
+    let mut linked = vec![false; sessions.len()];
     let mut queue = std::collections::VecDeque::new();
-    descendants[target_idx] = true;
+    linked[target_idx] = true;
     queue.push_back(target_idx);
     while let Some(cur) = queue.pop_front() {
         for next in 0..sessions.len() {
-            if !descendants[next] && tab_uses_tab(sessions[cur], eip_of(cur), sessions[next], eip_of(next)) {
-                descendants[next] = true;
-                queue.push_back(next);
-            }
-        }
-    }
-    let mut ancestors = vec![false; sessions.len()];
-    ancestors[target_idx] = true;
-    queue.push_back(target_idx);
-    while let Some(cur) = queue.pop_front() {
-        for next in 0..sessions.len() {
-            if !ancestors[next] && tab_uses_tab(sessions[next], eip_of(next), sessions[cur], eip_of(cur)) {
-                ancestors[next] = true;
+            if !linked[next]
+                && (tab_uses_tab(sessions[cur], eip_of(cur), sessions[next], eip_of(next))
+                    || tab_uses_tab(sessions[next], eip_of(next), sessions[cur], eip_of(cur)))
+            {
+                linked[next] = true;
                 queue.push_back(next);
             }
         }
     }
     let active_turn = app.agent_chat.active_turn();
     for idx in 0..sessions.len() {
-        if idx == target_idx || (!descendants[idx] && !ancestors[idx]) {
+        if idx == target_idx || !linked[idx] {
             continue;
         }
         let name = tab_name(app, sessions[idx]);
@@ -2889,7 +2881,17 @@ pub(crate) fn linked_hierarchy_reserved(
                     || (s.agent_chat.has_active_turn()
                         && !matches!((req_turn, s.agent_chat.active_turn().as_ref()), (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b)))
             });
-        if peer_turn_holds || slot_turn_holds {
+        // In shared-session mode (#26674), a Dedicated assistant enforces exclusive subtree
+        // write-locking (`check_main_write_lock` / `check_background_slot_lock`) and strict
+        // subtree confinement (`check_dedicated_confinement`), so Main and locked Dedicated turns
+        // operate on enforced disjoint write sets and may compute in parallel across CPU cores.
+        // Per-tab mode (`!agent_shared_session`) has no subtree write lock, so it keeps the
+        // linked-hierarchy reservation, as do external MCP requests (`req_turn.is_none()`) and
+        // all interactive/modal checks above.
+        let peer_is_dedicated = (idx == app.docs.active && app.docs.active_dedicated_chat) || app.docs.slot(idx).is_some_and(|s| s.dedicated_chat);
+        let isolated_assistant_pair =
+            req_turn.is_some() && app.preferences.agent_shared_session && (crate::agent_chat::turn_is_dedicated(app, req_turn) || peer_is_dedicated);
+        if (peer_turn_holds || slot_turn_holds) && !isolated_assistant_pair {
             return Some(format!(
                 "Linked design \"{name}\" is reserved by an active Assistant turn; wait for it to finish before modifying linked designs."
             ));

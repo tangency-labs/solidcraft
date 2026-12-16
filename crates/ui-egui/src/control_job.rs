@@ -1654,6 +1654,12 @@ impl SolveApp {
                 let _ = job.req.reply.send(stopped_reply(&job.label, true));
                 return;
             }
+            if !is_read_only_call(&job.req.method, &job.req.params)
+                && let Some(reason) = crate::documents::linked_hierarchy_reserved(self, self.docs.current_tab(), job.req.chat_turn.as_ref())
+            {
+                let _ = job.req.reply.send(json!({"ok": false, "error": reason}));
+                return;
+            }
             let mut stale_revision = None;
             let mut plugin_refusal = None;
             let result = if self.file_load_holds()
@@ -1784,6 +1790,12 @@ impl SolveApp {
                 return;
             }
         }
+        if !is_read_only_call(&job.req.method, &job.req.params)
+            && let Some(reason) = crate::documents::linked_hierarchy_reserved(self, self.docs.current_tab(), job.req.chat_turn.as_ref())
+        {
+            let _ = job.req.reply.send(json!({"ok": false, "error": reason}));
+            return;
+        }
         self.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
         // Its reply goes to the agent as ever, seen on the way for the operations panel.
         let mut req = job.req;
@@ -1870,6 +1882,22 @@ impl SolveApp {
         let mut need_repaint = false;
         let mut need_poll_repaint = false;
         let lock_info = crate::agent_chat::background_lock_info(self);
+        // Recheck linked-hierarchy reservations immediately before applying any finished
+        // background worker result so an interactive hold (e.g. a parent sketch) opened after
+        // admission prevents the worker result from committing.
+        let mut reserved_before_apply: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
+        for idx in 0..self.docs.count() {
+            if idx == self.docs.active {
+                continue;
+            }
+            let Some(slot) = self.docs.slot(idx) else { continue };
+            let Some(job) = slot.jobs.chat_jobs.job.as_ref() else { continue };
+            if !is_read_only_call(&job.req.method, &job.req.params)
+                && let Some(reason) = crate::documents::linked_hierarchy_reserved(self, slot.tab, job.req.chat_turn.as_ref())
+            {
+                reserved_before_apply.insert(slot.tab, reason);
+            }
+        }
         let mut check_idle_release = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
@@ -1957,6 +1985,12 @@ impl SolveApp {
                 if let Work::Plugin { prepared, disabled, grants, limits, level, .. } = &job.work {
                     if !job.req.ticket.back() {
                         let _ = job.req.reply.send(stopped_reply(&job.label, true));
+                        continue;
+                    }
+                    if !is_read_only_call(&job.req.method, &job.req.params)
+                        && let Some(reason) = reserved_before_apply.get(&slot.tab)
+                    {
+                        let _ = job.req.reply.send(json!({"ok": false, "error": reason}));
                         continue;
                     }
                     // A Dedicated assistant may have locked this tab while the plugin ran: its
@@ -2062,11 +2096,15 @@ impl SolveApp {
                     need_poll_repaint = true;
                     continue;
                 }
-                if !is_read_only_call(&job.req.method, &job.req.params)
-                    && let Some(error) = crate::agent_chat::check_background_slot_lock(&bg.lock_info, slot, from_main)
-                {
-                    let _ = job.req.reply.send(json!({"ok": false, "error": error}));
-                    continue;
+                if !is_read_only_call(&job.req.method, &job.req.params) {
+                    if let Some(reason) = reserved_before_apply.get(&slot.tab) {
+                        let _ = job.req.reply.send(json!({"ok": false, "error": reason}));
+                        continue;
+                    }
+                    if let Some(error) = crate::agent_chat::check_background_slot_lock(&bg.lock_info, slot, from_main) {
+                        let _ = job.req.reply.send(json!({"ok": false, "error": error}));
+                        continue;
+                    }
                 }
                 slot.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
                 slot.session.model.keep(Some(kept));

@@ -2397,7 +2397,8 @@ pub(crate) fn with_tool_request<T>(
             let doc = app.session.doc.clone();
             let document_id = app.session.document_id.clone();
             with_owner_chat(app, owner, |chat| {
-                let before = chat.turn.as_ref().filter(|_| own).map(|t| (doc, document_id, t.start.clone(), t.start_undo.clone()));
+                let target_tab = chat.target_tab();
+                let before = chat.turn.as_ref().filter(|_| own).map(|t| (doc, document_id, target_tab, t.start.clone(), t.start_undo.clone()));
                 let previous = std::mem::replace(&mut chat.following_document, own);
                 (before, previous)
             })
@@ -2417,9 +2418,10 @@ pub(crate) fn with_tool_request<T>(
         let doc_id_now = app.session.document_id.clone();
         with_owner_chat(app, owner, |chat| {
             chat.following_document = previous;
-            if let Some((doc, document, start, start_undo)) = before
+            if let Some((doc, document, target_before, start, start_undo)) = before
                 && let Some(turn) = chat.turn.as_mut()
                 && active.is_some_and(|active| Arc::ptr_eq(active, &turn.active))
+                && turn.target_tab == target_before
             {
                 if Arc::ptr_eq(&doc, &doc_now) {
                     turn.start = start;
@@ -5115,9 +5117,9 @@ pub(crate) fn dedicated_shared_write_refusal(part_name: Option<&str>, owners: &[
 
 #[derive(Default)]
 pub(crate) struct BackgroundLockInfo {
-    pub(crate) locked_tabs: Vec<(u64, String)>,
-    pub(crate) locked_paths: Vec<(String, String)>,
-    pub(crate) shared_paths: Vec<(String, Vec<String>)>,
+    pub(crate) locked_tabs: HashMap<u64, String>,
+    pub(crate) locked_keys: HashMap<std::path::PathBuf, String>,
+    pub(crate) shared_keys: HashMap<std::path::PathBuf, Vec<String>>,
 }
 
 pub(crate) fn background_lock_info(app: &SolveApp) -> BackgroundLockInfo {
@@ -5127,29 +5129,19 @@ pub(crate) fn background_lock_info(app: &SolveApp) -> BackgroundLockInfo {
     let active_tab = app.docs.current_tab();
     let ctx = LockContext::from_app(app, active_tab, &app.session, None);
     let mut info = BackgroundLockInfo::default();
-    let mut all_paths: Vec<String> = Vec::new();
+    let mut owners_by_key: HashMap<std::path::PathBuf, Vec<String>> = HashMap::new();
     for sub in ctx.subtrees() {
         for &tab in &sub.member_tabs {
-            if !info.locked_tabs.iter().any(|(t, _)| *t == tab) {
-                info.locked_tabs.push((tab, sub.owner_name.clone()));
-            }
+            info.locked_tabs.entry(tab).or_insert_with(|| sub.owner_name.clone());
         }
-        if let Some(p) = &sub.owner_path {
-            info.locked_paths.push((p.clone(), sub.owner_name.clone()));
-            if !all_paths.iter().any(|existing| crate::documents::same_path(existing, p)) {
-                all_paths.push(p.clone());
-            }
-        }
-        for p in &sub.descendant_paths {
-            info.locked_paths.push((p.clone(), sub.owner_name.clone()));
-            if !all_paths.iter().any(|existing| crate::documents::same_path(existing, p)) {
-                all_paths.push(p.clone());
-            }
+        for key in sub.owner_key.iter().chain(sub.descendant_keys.iter()) {
+            info.locked_keys.entry(key.clone()).or_insert_with(|| sub.owner_name.clone());
+            owners_by_key.entry(key.clone()).or_default().push(sub.owner_name.clone());
         }
     }
-    for p in all_paths {
-        if let Some(owners) = ctx.shared_owners_for_path(&p) {
-            info.shared_paths.push((p, owners));
+    for (key, owners) in owners_by_key {
+        if owners.len() >= 2 {
+            info.shared_keys.insert(key, owners);
         }
     }
     info
@@ -5160,16 +5152,16 @@ pub(crate) fn check_background_slot_lock(info: &BackgroundLockInfo, slot: &crate
         if slot.dedicated_chat {
             return Some(dedicated_write_lock_refusal(Some(&slot.session.doc.name)));
         }
-        if let Some((_, owner)) = info.locked_tabs.iter().find(|(t, _)| *t == slot.tab) {
+        if let Some(owner) = info.locked_tabs.get(&slot.tab) {
             return Some(dedicated_write_lock_refusal(Some(owner)));
         }
         if let Some(path) = slot.session.path.as_deref()
-            && let Some((_, owner)) = info.locked_paths.iter().find(|(p, _)| crate::documents::same_path(p, path))
+            && let Some(owner) = info.locked_keys.get(&path_identity_key(path, Some(path)))
         {
             return Some(dedicated_write_lock_refusal(Some(owner)));
         }
     } else if let Some(path) = slot.session.path.as_deref()
-        && let Some((_, owners)) = info.shared_paths.iter().find(|(p, _)| crate::documents::same_path(p, path))
+        && let Some(owners) = info.shared_keys.get(&path_identity_key(path, Some(path)))
     {
         return Some(dedicated_shared_write_refusal(Some(&slot.session.doc.name), owners));
     }

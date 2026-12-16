@@ -13753,3 +13753,242 @@ fn format_usage_reflects_claude_auto_compact_window_and_keeps_model_window_in_to
     assert_eq!(short, "100k / 200k (50%)");
     assert!(tip.contains("Context window: 200000"), "{tip}");
 }
+
+/// Going through `document.activate` or `doc.open` while the shown tab stays behind moves the
+/// turn's `target_tab` and rebases `turn.start` / `turn.start_undo` for both dedicated and shared
+/// assistants without absorbing prior manual edits (#4851549705).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_or_shared_turn_moved_by_a_request_keeps_the_rebased_undo_boundary() {
+    for (dedicated, by_open) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("dedicated {dedicated}, doc.open {by_open}");
+        let (mut app, main_script, ctx) = app_with_script();
+        app.preferences.agent_shared_session = true;
+        app.preferences.agent_follow_opened_tabs = false;
+        app.preferences.ai_permissions = agents::Mode::All;
+        let owner_tab = app.docs.active_tab();
+        let (dir, parts) = linked_parts(&mut app, &format!("request-undo-{dedicated}-{by_open}"), 1, true);
+        let (part_tab, part_id, _) = parts[0].clone();
+        // The owner starts with no history: its empty mark would match every step of the part.
+        app.session.undo.clear();
+        let manual = {
+            let slot = app.docs.slot_for_tab_mut(part_tab).unwrap();
+            slot.session.execute("solid.box", &boxed(20.0)["params"]).unwrap();
+            slot.session.undo.len()
+        };
+        let script = if dedicated {
+            open_dedicated_chat(&mut app, None);
+            let script = Script::default();
+            app.agent_chat.backend = Some(Box::new(script.clone()));
+            app.agent_chat.state = Some(State::Ready);
+            script
+        } else {
+            main_script
+        };
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        send(&mut app, &ctx, "work on the part".into());
+        let request = if by_open {
+            json!({"command": "doc.open", "params": {"path": dir.join("part_0.solidcraft")}, "allow_paths": [&dir]})
+        } else {
+            json!({"command": "document.activate", "params": {"document_id": part_id}, "allow_paths": [&dir]})
+        };
+        let moved = pump_and_drain_reply(&mut app, &ctx, &ask(&tx, "engine.execute", request));
+        assert_eq!(moved["ok"], true, "{case}: {moved}");
+        assert_eq!(app.docs.current_tab(), owner_tab, "{case}: the shown tab stays");
+        assert_eq!(app.agent_chat.target_tab(), Some(part_tab), "{case}");
+        for x in [40.0, 80.0] {
+            let edited = pump_and_drain_reply(&mut app, &ctx, &ask(&tx, "engine.execute", boxed(x)));
+            assert_eq!(edited["ok"], true, "{case}: {edited}");
+        }
+        ended(&script, "");
+        poll(&mut app, &ctx);
+        let undo = app.docs.slot_for_tab(part_tab).unwrap().session.undo.len();
+        assert_eq!(undo, manual + 1, "{case}: the turn is one step after the manual edits");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Two open assemblies A and B that both link one open part P stay in the same linked reach for
+/// interactive and external reservations (#18699545f4 / #4851549756).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn shared_part_sibling_assemblies_keep_interactive_reservation() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-sibling-shared-part-26674-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part_path = dir.join("shared_part.solidcraft");
+
+    let mut part = solidcraft_engine::Session::default();
+    part.doc_mut().name = "SharedPart".into();
+    part.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    part.execute("file.save_as", &json!({"path": part_path})).unwrap();
+
+    let (mut app, _script, _ctx) = app_with_script();
+    app.preferences.update_changed_links = true;
+    app.session.doc_mut().name = "AsmA".into();
+    app.run("component.insert_design", json!({"path": part_path})).unwrap();
+
+    crate::documents::open_tab(&mut app, part).unwrap();
+
+    let mut asm_b = solidcraft_engine::Session::default();
+    asm_b.doc_mut().name = "AsmB".into();
+    asm_b.execute("component.insert_design", &json!({"path": part_path})).unwrap();
+    crate::documents::open_tab(&mut app, asm_b).unwrap();
+    let tab_a = app.docs.slot(0).unwrap().tab;
+    assert_ne!(tab_a, 0);
+
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let reason = crate::documents::linked_hierarchy_reserved(&app, tab_a, None);
+    assert!(
+        reason.as_deref().is_some_and(|r| r.contains("AsmB") && r.contains("active sketch")),
+        "expected AsmB sketch to reserve AsmA via SharedPart, got {reason:?}"
+    );
+    app.run("sketch.finish", json!({})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A foreground `plugin.run` worker finishing after a linked background tab opens a sketch must be
+/// refused by `poll_foreground_job` before applying any commands (#4851549751).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn foreground_plugin_run_respects_linked_hierarchy_reservation_before_apply() {
+    let (mut app, _script, ctx) = app_with_script();
+    app.session.doc_mut().name = "OwnerAsm".into();
+    let (dir, parts) = linked_parts(&mut app, "fg-plugin-reserved", 1, true);
+    let (part_tab, _, _) = parts[0].clone();
+
+    let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "plugin.run", "params": {}}));
+    app.chat_jobs.job = Some(crate::control_job::ControlJob::plugin_without_result(req, &app.preferences));
+
+    // Open an active sketch in the linked background child while the foreground plugin job is in flight.
+    app.docs.slot_for_tab_mut(part_tab).unwrap().session.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    app.poll_control_jobs(&ctx);
+
+    let reply = reply.try_recv().expect("foreground plugin job should answer");
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().is_some_and(|e| e.contains("active sketch")), "{reply}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `background_lock_info` indexes owner/descendant keys directly from `DedicatedSubtree` without
+/// pairwise path canonicalization and detects shared paths across Dedicated owners (#4851549720).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn background_lock_info_uses_cached_keys_for_locked_and_shared_paths() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-bg-lock-keys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shared_path = dir.join("shared.solidcraft");
+    let exclusive_path = dir.join("exclusive.solidcraft");
+
+    for (name, path) in [("SharedPart", &shared_path), ("ExclusivePart", &exclusive_path)] {
+        let mut s = solidcraft_engine::Session::default();
+        s.doc_mut().name = name.into();
+        s.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+    }
+
+    let (mut app, _script, _ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "MainTab".into();
+
+    // SharedPart & ExclusivePart in background tabs.
+    let mut shared_sess = solidcraft_engine::Session::default();
+    shared_sess.execute("doc.open", &json!({"path": shared_path})).unwrap();
+    crate::documents::open_tab(&mut app, shared_sess).unwrap();
+    let shared_tab = app.docs.active_tab();
+
+    let mut excl_sess = solidcraft_engine::Session::default();
+    excl_sess.execute("doc.open", &json!({"path": exclusive_path})).unwrap();
+    crate::documents::open_tab(&mut app, excl_sess).unwrap();
+    let excl_tab = app.docs.active_tab();
+
+    // Two Dedicated assemblies with the same name ("Asm1") both link SharedPart; the first also links ExclusivePart.
+    let mut asm1 = solidcraft_engine::Session::default();
+    asm1.doc_mut().name = "Asm1".into();
+    asm1.execute("component.insert_design", &json!({"path": shared_path})).unwrap();
+    asm1.execute("component.insert_design", &json!({"path": exclusive_path})).unwrap();
+    crate::documents::open_tab(&mut app, asm1).unwrap();
+    open_dedicated_chat(&mut app, None);
+
+    let mut asm2 = solidcraft_engine::Session::default();
+    asm2.doc_mut().name = "Asm1".into();
+    asm2.execute("component.insert_design", &json!({"path": shared_path})).unwrap();
+    crate::documents::open_tab(&mut app, asm2).unwrap();
+    open_dedicated_chat(&mut app, None);
+
+    crate::documents::switch(&mut app, 0);
+    let info = background_lock_info(&app);
+    let excl_slot = app.docs.slot_for_tab(excl_tab).unwrap();
+    let shared_slot = app.docs.slot_for_tab(shared_tab).unwrap();
+    assert!(check_background_slot_lock(&info, excl_slot, true).is_some_and(|e| e.contains("Asm1")));
+    assert!(check_background_slot_lock(&info, excl_slot, false).is_none());
+    assert!(check_background_slot_lock(&info, shared_slot, false).is_some_and(|e| e.contains("shared ownership")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Dedicated background edit admitted BEFORE a sketch opens on MasterAsm must still be refused
+/// when its worker finishes and tries to apply while the sketch is active (#4851549751).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_background_worker_rechecks_linked_reservation_before_apply() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-bg-recheck-26674-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sub_path = dir.join("sub_asm.solidcraft");
+
+    let mut sub = solidcraft_engine::Session::default();
+    sub.doc_mut().name = "SubAsm".into();
+    sub.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    sub.execute("file.save_as", &json!({"path": sub_path})).unwrap();
+
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.home.open = false;
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.agent_off_thread = true;
+    app.preferences.update_changed_links = true;
+    app.run("component.insert_design", json!({"path": sub_path})).unwrap();
+    app.session.doc_mut().name = "MasterAsm".into();
+
+    crate::documents::open_tab(&mut app, sub).unwrap();
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    let (ded_tx, ded_rx) = channel();
+    app.agent_chat.tools_rx = Some(ded_rx);
+    send(&mut app, &ctx, "add box on subassembly".into());
+    crate::documents::switch(&mut app, 0);
+
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate_rx)));
+    let sub_features_before = app.docs.slot(1).unwrap().session.doc.features.len();
+    let racing_reply = ask(&ded_tx, "engine.execute", boxed(180.0));
+    frame(&mut app);
+    assert!(app.docs.slot(1).unwrap().jobs.chat_jobs.job.is_some(), "child job should be admitted on worker");
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let _ = gate_tx.send(());
+    app.apply_gate = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let race_res = loop {
+        poll(&mut app, &ctx);
+        app.drain_control(&ctx);
+        app.poll_control_jobs(&ctx);
+        if let Ok(reply) = racing_reply.try_recv() {
+            break reply;
+        }
+        assert!(std::time::Instant::now() < deadline, "racing background job did not reply");
+        std::thread::yield_now();
+    };
+    assert_eq!(race_res["ok"], false, "worker result must not apply after parent opens a sketch: {race_res}");
+    assert!(race_res["error"].as_str().unwrap_or_default().contains("active sketch"), "{race_res}");
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), sub_features_before);
+    app.run("sketch.finish", json!({})).unwrap();
+
+    ended(&ded_script, "");
+    poll(&mut app, &ctx);
+    let _ = std::fs::remove_dir_all(&dir);
+}
