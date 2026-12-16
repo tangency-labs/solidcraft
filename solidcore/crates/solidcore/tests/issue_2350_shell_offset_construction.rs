@@ -2837,7 +2837,8 @@ fn s2b_unified_step_walls_preserve_exact_conics_and_analytic_recognition() {
         c1.natural_interval(),
         1e-6,
     )
-    .unwrap();
+    .unwrap()
+    .surface;
     let SurfaceKind::Cone(cyl) = wall.kind() else {
         panic!("step wall between coaxial circles must recognize an exact cylinder");
     };
@@ -2902,7 +2903,8 @@ fn s2b_unified_step_walls_preserve_exact_conics_and_analytic_recognition() {
         a1.natural_interval(),
         1e-6,
     )
-    .unwrap();
+    .unwrap()
+    .surface;
     let arc_wall_nurb = Surface::from(
         solidcore::topology::brep::p3::with_nurb(&k, &arc_wall)
             .unwrap()
@@ -2978,7 +2980,8 @@ fn s2b_unified_step_walls_preserve_exact_conics_and_analytic_recognition() {
         r_rev.interval,
         tol,
     )
-    .unwrap();
+    .unwrap()
+    .surface;
     // Verify the parabolic thicken end step wall lies identically in the plane z = 0 and
     // proves both certified offset rails via `curve_on_surfaces`.
     let p_dom = p_wall.natural_uv_domain_with_nurb(&k).unwrap();
@@ -3022,7 +3025,8 @@ fn s2b_unified_step_walls_preserve_exact_conics_and_analytic_recognition() {
         c1_rot.natural_interval(),
         1e-6,
     )
-    .unwrap();
+    .unwrap()
+    .surface;
     let SurfaceKind::Cone(aligned_cyl) = aligned_wall.kind() else {
         panic!("rotated-seam circular rails must align and recognize an exact cylinder");
     };
@@ -3095,7 +3099,8 @@ fn s2b_unified_step_walls_preserve_exact_conics_and_analytic_recognition() {
         flat_rail.natural_interval(),
         1e-5,
     )
-    .unwrap();
+    .unwrap()
+    .surface;
     assert!(
         !matches!(bump_wall.kind(), SurfaceKind::Plane(_)),
         "localized out-of-plane bump on rail must not collapse to a flat Plane"
@@ -3139,7 +3144,8 @@ fn s2b_unified_step_walls_preserve_exact_conics_and_analytic_recognition() {
         c1_rot_rev.natural_interval(),
         1e-6,
     )
-    .unwrap();
+    .unwrap()
+    .surface;
     let SurfaceKind::Cone(rev_cyl) = rev_wall.kind() else {
         panic!("opposite-winding rotated-seam circles must align and recognize an exact cylinder");
     };
@@ -5549,8 +5555,11 @@ fn s2c_corner_step_from_a_straight_segment_to_an_apex_is_a_plane() {
 
 /// A step wall whose rails' nets lie in one plane is that plane though not a rectangle (a
 /// slanted lamina corner's trapezoid, tangency-labs/solidcraft#32027), and one whose nets
-/// twist is not, near the origin or far from it: flatness is judged in the net's own frame, to
-/// rounding, as a step wall records 0 for a plane.
+/// twist is not, near the origin or far from it. Flatness is judged in the net's own frame and
+/// the wall records the bound it proved (the distance plus its rounding, `64 ε` times the net's
+/// extent), so a net so long that the rounding alone passes `tol` gets no plane: a wall 1e9
+/// long warped by 1e-5 out of its plane (10 `tol`) stays ruled (CodeRabbit on #32958; the
+/// exact branch accepted it to `64 ε` times the length, 1.4e-5, and the wall recorded 0).
 #[test]
 fn s2c_a_flat_trapezoid_step_wall_is_a_plane_and_a_twisted_one_is_not() {
     use solidcore::curve::curve::Curve;
@@ -5583,10 +5592,28 @@ fn s2c_a_flat_trapezoid_step_wall_is_a_plane_and_a_twisted_one_is_not() {
         p(-2.0, 50.0, 10.0),
     );
     assert!(
-        matches!(trapezoid.kind(), SurfaceKind::Plane(_)),
+        matches!(trapezoid.surface.kind(), SurfaceKind::Plane(_)),
         "{:?}",
-        trapezoid.kind()
+        trapezoid.surface.kind()
     );
+    // Its bound: the rounding of a net about 52 long, well inside `tol`.
+    assert!(
+        (0.0..=1e-12).contains(&trapezoid.tolerance),
+        "{}",
+        trapezoid.tolerance
+    );
+    let warped_long = wall(
+        p(0.0, 0.0, 0.0),
+        p(1e9, 0.0, 0.0),
+        p(0.0, 4.0, 0.0),
+        p(8e8, 4.0, 1e-5),
+    );
+    assert!(
+        !matches!(warped_long.surface.kind(), SurfaceKind::Plane(_)),
+        "a wall 1e-5 out of its plane must not be a plane recorded within {}",
+        warped_long.tolerance
+    );
+    assert_eq!(warped_long.tolerance, tol);
     for x in [0.0, 1e12] {
         let twisted = wall(
             p(x, 0.0, 0.0),
@@ -5595,7 +5622,7 @@ fn s2c_a_flat_trapezoid_step_wall_is_a_plane_and_a_twisted_one_is_not() {
             p(x + 10.0, 4.0, 0.001),
         );
         assert!(
-            !matches!(twisted.kind(), SurfaceKind::Plane(_)),
+            !matches!(twisted.surface.kind(), SurfaceKind::Plane(_)),
             "at x = {x}"
         );
     }

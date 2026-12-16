@@ -62,7 +62,7 @@ use self::edges::{
     build_step_wall_surface, classify_edge_pair, edgeuse_vertices, expected_edge_midpoint,
     expected_edge_point, is_lamina_edge, offset_edge_curve, orient_trimmed_curve,
     select_curve_for_endpoints, sharp_edge_tangent_line, sharp_mitre_curves,
-    trim_curve_between_points,
+    trim_curve_between_points, StepWallSurface,
 };
 use self::sheets::{build_offset_sheets, PreparedSheet, SheetPlan};
 use self::vertices::solve_vertex_mitre;
@@ -1863,19 +1863,14 @@ pub fn build_raw_offset_surface(
             },
         );
 
-        let wall_surf = build_step_wall_surface(k, &ra_c, ra_ivl, &rb_c, rb_ivl, tol)?;
+        let StepWallSurface {
+            surface: wall_surf,
+            tolerance: wall_tol,
+        } = build_step_wall_surface(k, &ra_c, ra_ivl, &rb_c, rb_ivl, tol)?;
         let wall_dom = wall_surf.natural_uv_domain_with_nurb(k)?;
         let outward_reversed = step_wall_outward_reversed(
             k, &wall_surf, &wall_dom, &ra_c, ra_ivl, &rb_c, rb_ivl, tol,
         )?;
-        let wall_tol = if matches!(
-            wall_surf.kind(),
-            SurfaceKind::Plane(_) | SurfaceKind::Cone(_)
-        ) {
-            0.0
-        } else {
-            tol
-        };
         let wall_id = SheetId(next_sheet_idx);
 
         built_step_sheets.push(TrimmedSheet {

@@ -2037,7 +2037,8 @@ fn curve_to_bspline_rail(k: &Kernel, curve: &Curve, ivl: Extent1d) -> Result<BSp
 /// into chords), aligns closed-rail seams before ruling so rotated circle frames never twist
 /// or collapse, and only adopts an analytic recognition (`Plane`/`Cone`) when
 /// [`curve_on_surfaces`] proves both boundary rails lie on the analytic replacement within
-/// `tol`.
+/// `tol`, or the plane its rails' control net lies in ([`plane_of_ruled_net`]) with the bound
+/// on the net's distance from it, which the wall records ([`StepWallSurface::tolerance`]).
 ///
 /// # Errors
 ///
@@ -2049,7 +2050,7 @@ pub fn build_step_wall_surface(
     rail_to: &Curve,
     ivl_to: Extent1d,
     tol: f64,
-) -> Result<Surface> {
+) -> Result<StepWallSurface> {
     // Align closed-rail seams before converting to NURBS so two coaxial circles with rotated
     // basis frames pair corresponding azimuths instead of twisting or collapsing the wall.
     let seam_tol = tol * 10.0;
@@ -2095,7 +2096,24 @@ pub fn build_step_wall_surface(
         r2.reverse_parameterization(&i2)?;
     }
 
-    ruled_with_proved_analytic(k, r1, r2, None, true, tol)
+    let (surface, net_bound) = ruled_with_proved_analytic(k, r1, r2, None, true, tol)?;
+    let tolerance = match (net_bound, surface.kind()) {
+        (Some(bound), _) => bound,
+        (None, SurfaceKind::Plane(_) | SurfaceKind::Cone(_)) => 0.0,
+        (None, _) => tol,
+    };
+    Ok(StepWallSurface { surface, tolerance })
+}
+
+/// A step wall's surface ([`build_step_wall_surface`]) and the tolerance its sheet records.
+#[derive(Debug, Clone)]
+pub struct StepWallSurface {
+    /// The ruled surface between the rails, or the analytic surface or plane adopted for it.
+    pub surface: Surface,
+    /// How far the wall may lie from `surface`: `tol` for the ruled surface, 0 for a `Plane`
+    /// or `Cone` the recogniser gave and the incidence proof confirmed, and for the plane of
+    /// the rails' net the proved bound on the net's distance from it (at most `tol`).
+    pub tolerance: f64,
 }
 
 /// The ruled surface between the rails `r1` and `r2` (`u` linear), adopting an analytic
@@ -2104,6 +2122,9 @@ pub fn build_step_wall_surface(
 /// corner steps alike. Where
 /// `r2` is collapsed onto `apex` (a corner step's cone), the apex's distance from the
 /// surface stands for `r2`'s proof, which a curve of one point cannot give.
+///
+/// Returns the surface and, where it is the plane of the rails' net ([`plane_of_ruled_net`]),
+/// the proved bound on the net's distance from it, which the caller records.
 ///
 /// # Errors
 ///
@@ -2116,11 +2137,10 @@ fn ruled_with_proved_analytic(
     apex: Option<Point3>,
     cone: bool,
     tol: f64,
-) -> Result<Surface> {
+) -> Result<(Surface, Option<f64>)> {
     // Where the recogniser proves no plane, the plane the rails' nets lie in (a step wall's
-    // trapezoid, a triangle to an apex): a step wall records 0 for a plane, so its net must be
-    // flat to rounding; a corner step (no cone) records `tol`, so within `tol` is enough. Only
-    // nets of positive weights (whose curves lie in their hulls) are read.
+    // trapezoid, a triangle to an apex), within `tol` with its bound. Only nets of positive
+    // weights (whose curves lie in their hulls) are read.
     let net = match (rail_net_points(&r1)?, rail_net_points(&r2)?) {
         (Some(mut a), Some(b)) => {
             a.extend(b);
@@ -2128,11 +2148,13 @@ fn ruled_with_proved_analytic(
         }
         _ => None,
     };
-    let exact = cone;
-    let flat = |surf: Surface| -> Result<Surface> {
+    let flat = |surf: Surface| -> Result<(Surface, Option<f64>)> {
         Ok(match net.as_deref() {
-            Some(points) => plane_of_ruled_net(points, exact, tol)?.unwrap_or(surf),
-            None => surf,
+            Some(points) => match plane_of_ruled_net(points, tol)? {
+                Some((plane, bound)) => (plane, Some(bound)),
+                None => (surf, None),
+            },
+            None => (surf, None),
         })
     };
     let ruled = BSplineSurface::create_ruled_surface(&r1, &r2, SurfParamType::U)?;
@@ -2188,7 +2210,7 @@ fn ruled_with_proved_analytic(
                 None => false,
             };
             if proved {
-                Ok(analytic)
+                Ok((analytic, None))
             } else {
                 flat(surf)
             }
@@ -2221,20 +2243,24 @@ fn rail_net_points(rail: &BSplineCurve) -> Result<Option<Vec<Point3>>> {
 }
 
 /// The plane through the control points `net` of a ruled surface's two rails (weights
-/// positive), when every one is on it: to the rounding of the deviation in the net's own frame
-/// (`64 ε` times its extent from its first point) where `exact`, else within `tol` less that
-/// rounding; else `None` (also for a net with no two directions). A ruled surface of positive
-/// weights lies in the convex hull of its control points, so it lies as near the plane: the plane is made from the points rather than recognised from
-/// the net, whose recogniser needs square corners (a trapezoid or a rail collapsed onto an
-/// apex has none) and which the kernel's face caches would otherwise subdivide. Its frame is the
-/// first point, the direction to the point furthest from it and the square direction towards
-/// the point furthest off that line; its domain is the points' box in that frame widened by
-/// `tol`, so it covers every trim; it carries its NURB (the bilinear net over the domain).
+/// positive), with the bound on their distance from it, when that bound is within `tol`; else
+/// `None` (also for a net with no two directions). The bound is the largest distance measured
+/// in the net's own frame plus its rounding (`64 ε` times the net's extent from its first
+/// point), so it encloses the true distance even where the measured one is 0, and a net too
+/// long for that rounding to stay within `tol` gets no plane. A ruled surface of positive
+/// weights lies in the convex hull of its control points, so it lies within the bound of the
+/// plane, which the caller records as the face's tolerance. The plane is made from the points
+/// rather than recognised from the net, whose recogniser needs square corners (a trapezoid or a
+/// rail collapsed onto an apex has none) and which the kernel's face caches would otherwise
+/// subdivide. Its frame is the first point, the direction to the point furthest from it and the
+/// square direction towards the point furthest off that line; its domain is the points' box in
+/// that frame widened by `tol`, so it covers every trim; it carries its NURB (the bilinear net
+/// over the domain).
 ///
 /// # Errors
 ///
 /// Propagates the plane's NURB construction errors.
-fn plane_of_ruled_net(net: &[Point3], exact: bool, tol: f64) -> Result<Option<Surface>> {
+fn plane_of_ruled_net(net: &[Point3], tol: f64) -> Result<Option<(Surface, f64)>> {
     let Some(&origin) = net.first() else {
         return Ok(None);
     };
@@ -2269,23 +2295,22 @@ fn plane_of_ruled_net(net: &[Point3], exact: bool, tol: f64) -> Result<Option<Su
     let y = side * (1.0 / h);
     let n = x.cross(y);
     let rounding = 64.0 * f64::EPSILON * len;
-    let flat_within = if exact { rounding } else { tol - rounding };
-    if flat_within <= 0.0 {
-        return Ok(None);
-    }
+    let mut bound = rounding;
     let (mut u0, mut v0, mut u1, mut v1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     for &p in net {
         let d = p - origin;
-        if d.dot(n).abs() > flat_within {
+        let off_plane = d.dot(n).abs() + rounding;
+        if !off_plane.is_finite() || off_plane > tol {
             return Ok(None);
         }
+        bound = bound.max(off_plane);
         let (u, v) = (d.dot(x), d.dot(y));
         (u0, v0, u1, v1) = (u0.min(u), v0.min(v), u1.max(u), v1.max(v));
     }
     let domain = Extent2d::from_bounds(u0 - tol, v0 - tol, u1 + tol, v1 + tol);
     let mut plane = Plane::new(origin, x, y, Vec2::new(1.0, 1.0), &domain);
     plane.make_nurb()?;
-    Ok(Some(Surface::from(plane)))
+    Ok(Some((Surface::from(plane), bound)))
 }
 
 /// One side of a lamina corner step (#32027): the free mitre segment between the two walls'
@@ -2338,7 +2363,7 @@ pub fn build_corner_step_surface(
         | (CornerStepRail::Apex(apex), CornerStepRail::Segment { curve, interval }) => {
             let rail = curve_to_bspline_rail(k, curve, *interval)?;
             let collapsed = collapsed_rail(&rail, *apex)?;
-            return ruled_with_proved_analytic(k, rail, collapsed, Some(*apex), false, tol);
+            return Ok(ruled_with_proved_analytic(k, rail, collapsed, Some(*apex), false, tol)?.0);
         }
         (CornerStepRail::Apex(_), CornerStepRail::Apex(_)) => {
             return Err(failed(OffsetFailure::Defect {
@@ -2346,7 +2371,7 @@ pub fn build_corner_step_surface(
             }));
         }
     };
-    ruled_with_proved_analytic(k, r1, r2, None, false, tol)
+    Ok(ruled_with_proved_analytic(k, r1, r2, None, false, tol)?.0)
 }
 
 /// `rail` collapsed onto `apex`: the same degree, knots and weights, every control point at
