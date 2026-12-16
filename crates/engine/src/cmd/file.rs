@@ -5567,7 +5567,18 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(reply);
     }
     if !products && names.is_empty() && !persistent {
-        return export_to_stamped(s, cmd, path, Format::Step, &bodies, &[], solidcraft_io::MeshQuality::default().into(), true, IntentOpt::default(), stamp);
+        return export_to_stamped(
+            s,
+            cmd,
+            path,
+            Format::Step,
+            &bodies,
+            &[],
+            solidcraft_io::MeshQuality::default().into(),
+            true,
+            IntentOpt::default(),
+            stamp,
+        );
     }
     // Named faces are written in a flat file. A design with components otherwise exports as an
     // assembly, so with several bodies the caller says which placed bodies the flat file holds;
