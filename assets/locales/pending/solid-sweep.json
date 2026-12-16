@@ -1,5 +1,6 @@
 {
   "en": {
-    "cmd.solid_solid_sweep": "Solid Sweep"
+    "cmd.solid_solid_sweep": "Solid Sweep",
+    "help.solid.solid_sweep": "Carries a body along a path of sketch curves, a slide, a turn or a screw and keeps everything it passes through, as a new body or cut from or joined to others. Use it for a groove or slot milled along a tool path, or a thread cut by a form tool."
   }
 }

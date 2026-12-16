@@ -34,6 +34,7 @@ pub(crate) fn operation(kind: &Kind) -> Option<usize> {
         | Kind::Sweep { operation, .. }
         | Kind::Primitive { operation, .. }
         | Kind::Pipe { operation, .. }
+        | Kind::SolidSweep { operation, .. }
         | Kind::Surface(Surf::Thicken { operation, .. }) => Some(*operation),
         _ => None,
     }
@@ -448,6 +449,7 @@ fn stored_targets(kind: &FeatureKind) -> (&[solidcraft_engine::doc::BodyName], b
         | FeatureKind::Loft { targets, .. }
         | FeatureKind::Sweep { targets, .. }
         | FeatureKind::Pipe { targets, .. }
+        | FeatureKind::SolidSweep { targets, .. }
         | FeatureKind::Coil { targets, .. }
         | FeatureKind::Thicken { targets, .. } => (targets, false),
         _ => (&[], false),

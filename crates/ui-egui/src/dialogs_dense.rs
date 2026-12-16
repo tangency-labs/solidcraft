@@ -1469,6 +1469,7 @@ fn trailing_cut_options(kind: &Kind) -> Option<usize> {
         Kind::Revolve { operation, .. }
         | Kind::Loft { operation, .. }
         | Kind::Pipe { operation, .. }
+        | Kind::SolidSweep { operation, .. }
         | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }) => Some(*operation),
         Kind::Primitive { cmd, operation, .. } if crate::dialogs::KEEP_REMOVED_PRIMITIVES.contains(cmd) && *cmd != "solid.coil" => Some(*operation),
         _ => None,
@@ -1877,7 +1878,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     let mut enter = false;
     if let Some(fields) = super::tool_definitions::fields(d) {
         let mut enter = render(host, fields);
-        if matches!(d.kind, Kind::Pipe { .. }) {
+        if matches!(d.kind, Kind::Pipe { .. } | Kind::SolidSweep { .. }) {
             enter |= crate::dialogs_new_component::name_row(d, host);
         }
         // The faces a Delete Face pick takes with it where the healer refused it alone, said before OK.

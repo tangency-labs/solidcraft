@@ -25,6 +25,17 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::choice("pp_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[super::targets::TARGETS]),
             ]
         }
+        Kind::SolidSweep { motion, axis, distance, angle, pitch, operation } => {
+            let m = *motion;
+            vec![
+                Field::choice("ss_motion", "Motion", motion, &super::SOLID_SWEEP_MOTION_LABELS),
+                Field::choice("ss_axis", if m == 1 { "Direction" } else { "Axis" }, axis, &super::WORLD_AXES).enabled(m != 0),
+                Field::expr("ss_distance", "Distance", distance, "").with_quantity(Quantity::Length).enabled(m == 1),
+                Field::expr("ss_angle", "Angle", angle, "").with_quantity(Quantity::Angle).enabled(m >= 2),
+                Field::expr("ss_pitch", "Pitch", pitch, "").with_quantity(Quantity::Length).enabled(m == 3),
+                Field::choice("ss_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[super::targets::TARGETS]),
+            ]
+        }
         Kind::Scale { factor, per_axis, factor_x, factor_y, factor_z } => {
             let separate = *per_axis;
             let mut fields = vec![Field::binary("scale_type", "Type", per_axis, ["scale.uniform", "scale.per_axis"])];

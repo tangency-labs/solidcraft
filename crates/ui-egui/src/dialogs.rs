@@ -131,6 +131,7 @@ pub(crate) fn keep_removed_offered(kind: &Kind) -> bool {
         | Kind::Loft { operation, .. }
         | Kind::Sweep { operation, .. }
         | Kind::Pipe { operation, .. }
+        | Kind::SolidSweep { operation, .. }
         | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }) => OPS.get(*operation) == Some(&"cut"),
         Kind::Primitive { cmd, operation, .. } => KEEP_REMOVED_PRIMITIVES.contains(cmd) && OPS.get(*operation) == Some(&"cut"),
         _ => false,
@@ -183,6 +184,33 @@ fn apply_body_name(d: &Dialog, cmds: &mut [(String, Value)]) {
 
 /// A pipe's section: a solid rod or a hollow tube, which has a wall (#18344).
 pub(crate) const PIPE_TYPES: [&str; 2] = ["Solid", "Hollow"];
+
+/// A Solid Sweep's motions, in the window's order, as the command names them.
+pub(crate) const SOLID_SWEEP_MOTIONS: [&str; 4] = ["path", "slide", "turn", "screw"];
+/// Their labels.
+pub(crate) const SOLID_SWEEP_MOTION_LABELS: [&str; 4] = ["Path", "Slide", "Turn", "Screw"];
+/// The world axes a Solid Sweep's window offers for a slide's direction or a turn's axis.
+pub(crate) const WORLD_AXES: [&str; 3] = ["X", "Y", "Z"];
+
+/// A saved motion's place in [`SOLID_SWEEP_MOTIONS`].
+fn solid_sweep_motion_index(m: solidcraft_engine::doc::SolidSweepMotion) -> usize {
+    use solidcraft_engine::doc::SolidSweepMotion as M;
+    match m {
+        M::Path => 0,
+        M::Slide => 1,
+        M::Turn => 2,
+        M::Screw => 3,
+    }
+}
+
+/// The world axis a saved direction lies along (0 X, 1 Y, 2 Z); Z for any other.
+fn world_axis_index(d: &solidcraft_engine::doc::DirExpr) -> usize {
+    match solidcraft_engine::doc::literal_dir(d).map(|v| [v.x.abs(), v.y.abs(), v.z.abs()]) {
+        Some([x, _, _]) if x > 0.999_999 => 0,
+        Some([_, y, _]) if y > 0.999_999 => 1,
+        _ => 2,
+    }
+}
 const DIRS: [&str; 5] = ["positive", "negative", "symmetric", "positive", "negative"];
 /// The "Two sides" direction (a second distance the other way).
 pub const TWO_SIDES: usize = 3;
@@ -315,6 +343,17 @@ crate::dialog_descriptor::dialog_descriptors! {
             hollow: usize = 0 => usize::from(wall.is_some()),
             operation: usize = 0 => op_index(operation),
         } => json!({"diameter": diameter, "operation": OPS.get(*operation).copied().unwrap_or("new")});
+        // A tool body carried along a path, a slide, a turn or a screw; the axis is one of the
+        // world's, through the origin, in this window (the command takes any).
+        SolidSweep("solid.solid_sweep", "SOLID SWEEP", [("Tool", BODIES, false), ("Path", CURVES, true)],
+            FeatureKind::SolidSweep { motion, axis, distance, angle, pitch, operation, .. }) {
+            motion: usize = 0 => solid_sweep_motion_index(*motion),
+            axis: usize = 2 => world_axis_index(axis),
+            distance: String = "10 mm".into() => distance.as_deref().map_or_else(|| "10 mm".into(), |e| shown_expr(e, ValueKind::Length)),
+            angle: String = "90 deg".into() => angle.as_deref().map_or_else(|| "90 deg".into(), |e| shown_expr(e, ValueKind::Angle)),
+            pitch: String = "5 mm".into() => pitch.as_deref().map_or_else(|| "5 mm".into(), |e| shown_expr(e, ValueKind::Length)),
+            operation: usize = 0 => op_index(operation),
+        } => json!({"operation": OPS.get(*operation).copied().unwrap_or("new")});
         // The offsets and the angle place the profiles on the face without editing the sketch
         // (#20386); each is left out of the command while its field is empty.
         Emboss("solid.emboss", "EMBOSS", [("Profiles", PROFILES, true), ("Target Face", FACES, false)],
@@ -2432,6 +2471,7 @@ impl Dialog {
                 | Kind::Remove
                 | Kind::PathPattern { .. }
                 | Kind::Pipe { .. }
+                | Kind::SolidSweep { .. }
                 | Kind::Stock { .. }
                 | Kind::Scale { .. }
                 | Kind::OffsetFaces { .. }
@@ -8050,6 +8090,7 @@ fn rememberable(kind: &Kind) -> bool {
             | Kind::TransformFace { .. }
             | Kind::Stock { .. }
             | Kind::Pipe { .. }
+            | Kind::SolidSweep { .. }
             | Kind::Emboss { .. }
             | Kind::ViewDxf { .. }
             | Kind::SketchModify(_)
@@ -11151,6 +11192,35 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             pattern_objects(s, sels(d, 0), edits_components(d, s), &mut p);
             ("solid.pattern.path", p)
+        }
+        Kind::SolidSweep { motion, axis, distance, angle, pitch, .. } => {
+            need(0, "the tool body")?;
+            let tool = sels(d, 0).body_names().into_iter().next().ok_or("pick the tool body")?;
+            let named = SOLID_SWEEP_MOTIONS.get(*motion).copied().unwrap_or("path");
+            let dir = match axis {
+                0 => json!([1, 0, 0]),
+                1 => json!([0, 1, 0]),
+                _ => json!([0, 0, 1]),
+            };
+            let mut p = json!({"tool": tool, "motion": named});
+            match named {
+                "path" => {
+                    need(1, "the path")?;
+                    put_path(app, sels(d, 1), &mut p)?;
+                }
+                "slide" => {
+                    p["direction"] = dir;
+                    put(&mut p, &[("distance", distance)]);
+                }
+                _ => {
+                    p["axis"] = dir;
+                    put(&mut p, &[("angle", angle)]);
+                    if named == "screw" {
+                        put(&mut p, &[("pitch", pitch)]);
+                    }
+                }
+            }
+            ("solid.solid_sweep", p)
         }
         Kind::Pipe { wall, hollow, .. } => {
             need(0, "the path")?;
@@ -15144,6 +15214,17 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             // A component's envelope stays one.
             if *contents {
                 d.extra.insert("component".into(), json!(f.component));
+            }
+            d
+        }
+        FeatureKind::SolidSweep { tool, path_sketch, path, .. } => {
+            let mut d = start("solid.solid_sweep")?;
+            d.kind = Kind::simple_restore(&f.kind)?;
+            if let Some(inp) = d.inputs.first_mut() {
+                inp.items = vec![Sel::Body { name: tool.0.clone() }];
+            }
+            if let (Some(sketch), Some(inp)) = (path_sketch, d.inputs.get_mut(1)) {
+                inp.items = path.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();
             }
             d
         }
