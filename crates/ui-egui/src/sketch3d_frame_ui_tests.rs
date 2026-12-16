@@ -1278,15 +1278,6 @@ fn a_3d_line_and_an_axis_selected_for_tangent_start_the_tool() {
 }
 
 #[test]
-fn drawn_3d_constraint_picks_are_in_the_renderer_highlights() {
-    let (mut h, sketch, ids) = two_skew_3d_lines("Highlight3d");
-    h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: ids[0].clone(), sketch: None }];
-    h.app.start("sketch.constraint.perpendicular");
-    h.frames(2);
-    assert!(h.app.highlighted().contains(&solidcraft_engine::Sel::SketchCurve { id: ids[0].clone(), sketch: Some(sketch) }));
-}
-
-#[test]
 fn mixed_3d_constraint_glyph_is_pickable_and_deletable() {
     let (mut h, sketch, _, _) = preselected_one_then_click("Glyph3d", "sketch.constraint.perpendicular", true);
     h.step(&json!({"key":"Escape"})).unwrap();

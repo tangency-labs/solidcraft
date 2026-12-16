@@ -1070,6 +1070,29 @@ fn toast_card_uses_shell_tokens_wraps_and_rejects_hostile_rects() {
     }
 }
 
+/// A 3D line's end picked for a constraint is ringed where it stands in the world, as a planar
+/// sketch point is.
+#[test]
+fn a_3d_point_picked_for_a_constraint_is_ringed() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    let line = h.app.run("sketch.line3d", json!({"points":[[0, 5, 3],[8, 6, 7]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view":"home"}));
+    h.settle();
+    let proj = display_proj(&h.app);
+    for cmd in ["sketch.constraint.coincident", "sketch.constraint.perpendicular"] {
+        let mut tool = crate::tools::Tool::for_command(cmd).unwrap();
+        tool.picks = vec![format!("{line}@1")];
+        let at = proj.to_screen(Vec3::new(8.0, 6.0, 7.0)).unwrap();
+        let output = draw(&h.ctx, |ui| crate::tools::preview(&h.app, &tool, ui.painter(), &proj));
+        assert!(
+            output.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c) if c.radius == 6.0 && c.center.distance(at) < 0.5)),
+            "{cmd}: the picked 3D point has no ring"
+        );
+    }
+}
+
 #[test]
 fn sketch_previews_selection_band_and_number_focus_follow_sketch_accent() {
     for mode in [LayoutMode::Floating, LayoutMode::Docked] {

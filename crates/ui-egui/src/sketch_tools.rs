@@ -3559,9 +3559,8 @@ pub fn fixed_glyph_positions() -> Vec<(String, Pos2)> {
     FIXED_GLYPHS.with(|g| g.borrow().clone())
 }
 
-/// Where a constraint's glyphs go: one per entity (the middle of a curve, with its direction
-/// there; a point, without).
-// Reuse planar badge icons and translated names; indices here are never evaluated.
+/// The planar constraint whose marker icon and name a 3D constraint shares, if it has a marker.
+/// The indices in it are placeholders.
 fn wire_glyph_kind(k: &solidcraft_engine::sketch::WireConstraintKind) -> Option<solidcraft_engine::sketch::ConstraintKind> {
     use solidcraft_engine::sketch::{ConstraintKind as C, WireConstraintKind as W};
     Some(match k {
@@ -3578,6 +3577,7 @@ fn wire_glyph_kind(k: &solidcraft_engine::sketch::WireConstraintKind) -> Option<
     })
 }
 
+/// Where a 3D constraint's markers go, in the world: its point, or the middle of each line.
 fn wire_glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_engine::sketch::WireConstraintKind) -> Vec<Vec3> {
     use solidcraft_engine::sketch::WireConstraintKind as W;
     match k {
@@ -3595,6 +3595,8 @@ fn wire_glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_eng
     }
 }
 
+/// Where a constraint's glyphs go: one per entity (the middle of a curve, with its direction
+/// there; a point, without).
 fn glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_engine::sketch::ConstraintKind) -> Vec<(Vec2, Option<Vec2>)> {
     use solidcraft_engine::sketch::ConstraintKind::*;
     // Half way along the curve, and the direction there.
