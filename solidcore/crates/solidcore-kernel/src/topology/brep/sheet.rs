@@ -505,8 +505,16 @@ fn corner_faces_away(patch: &BSplineSurface, normal: Vec3) -> Result<bool> {
     }
     let at = |i: usize, j: usize| net[i * nv + j].to_euclid();
     for (i, j) in [(0, 0), (nu - 1, 0), (0, nv - 1), (nu - 1, nv - 1)] {
-        let du = if i == 0 { at(1, j) - at(0, j) } else { at(i, j) - at(i - 1, j) };
-        let dv = if j == 0 { at(i, 1) - at(i, 0) } else { at(i, j) - at(i, j - 1) };
+        let du = if i == 0 {
+            at(1, j) - at(0, j)
+        } else {
+            at(i, j) - at(i - 1, j)
+        };
+        let dv = if j == 0 {
+            at(i, 1) - at(i, 0)
+        } else {
+            at(i, j) - at(i, j - 1)
+        };
         let along = du.cross(dv).dot(normal);
         // rounding of the differences, the cross product and the dot stays far below this
         let rounding = 1e-12 * du.length() * dv.length();
