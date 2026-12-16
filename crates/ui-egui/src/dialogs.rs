@@ -952,6 +952,10 @@ pub struct Dialog {
     face_drag: Option<std::sync::Arc<transform_face::DragStart>>,
     /// A user pick or clear makes the profile selector explicit, even if all are reselected.
     pub profile_selection_changed: bool,
+    /// The sketches whose profiles the user picked or cleared in this form: a feature's default
+    /// pick (`drawn_material`) of such a sketch is saved as the profiles picked, even the same
+    /// regions, and of any other kept, section by section in a loft (#33362).
+    pub(crate) profiles_picked_in: std::collections::BTreeSet<u64>,
     /// Give the on-canvas value box the keyboard (and select its text) on the next frame.
     pub focus: bool,
     /// Last focused value editor, shared by the form and its on-canvas value box.
@@ -1380,17 +1384,6 @@ fn tracks_profile_selection(kind: &Kind) -> bool {
     matches!(kind, Kind::Extrude { .. } | Kind::Revolve { .. } | Kind::Emboss { .. } | Kind::Primitive { cmd: "solid.coil", .. })
 }
 
-/// Whether a pick of profiles in `d`'s form is the user's own choice, which an edit saves as
-/// picked: in the forms that keep a whole-sketch selection ([`tracks_profile_selection`]), and in
-/// the editor of any feature that holds the default pick (`drawn_material`, #33362), so picking
-/// the same regions again stops it following the sketch.
-fn tracks_profile_picks(d: &Dialog, s: &Session) -> bool {
-    tracks_profile_selection(&d.kind)
-        || d.editing
-            .and_then(|(id, _)| s.doc.feature(id))
-            .is_some_and(|f| f.kind.profile_sels().iter().any(|(_, sel)| **sel == ProfileSel::DrawnMaterial))
-}
-
 impl Dialog {
     /// The command this dialog runs, whose icon and label its header shows.
     /// An Edit Feature form with a method chosen in its Type row (#30164): its rows take the
@@ -1427,6 +1420,7 @@ impl Dialog {
             edit_source_bodies: Vec::new(),
             face_drag: None,
             profile_selection_changed: false,
+            profiles_picked_in: Default::default(),
             focus: true,
             value_focus: None,
             had_keyboard_focus: false,
@@ -3269,7 +3263,8 @@ impl Dialog {
         // The field the user clicked into has its pick, as after a pick in the view.
         self.awaiting_pick = false;
         self.pick_refused = None;
-        self.profile_selection_changed = tracks_profile_picks(self, s);
+        self.profile_selection_changed = tracks_profile_selection(&self.kind);
+        self.profiles_picked_in.insert(id);
         self.focus = true;
         self.error = None;
         self.sync_thread(s);
@@ -3405,8 +3400,13 @@ impl Dialog {
             *sketch = None;
             self.extra.remove("path");
         }
-        if self.active == 0 && tracks_profile_picks(self, s) {
+        if self.active == 0 && tracks_profile_selection(&self.kind) {
             self.profile_selection_changed = true;
+        }
+        if self.active == 0
+            && let Sel::Profile { sketch, .. } = &sel
+        {
+            self.profiles_picked_in.insert(*sketch);
         }
         let measure = matches!(self.kind, Kind::Measure { .. });
         // The chat's picks stay what was clicked: a rim is one edge there, not its pieces. So do
@@ -3541,8 +3541,17 @@ impl Dialog {
             *sketch = None;
             self.extra.remove("path");
         }
-        if self.active == 0 && tracks_profile_picks(self, s) {
+        if self.active == 0 && tracks_profile_selection(&self.kind) {
             self.profile_selection_changed = true;
+        }
+        if self.active == 0 {
+            // The profiles boxed, and those a box that replaces the picks takes away.
+            let replaced = if add { Vec::new() } else { self.inputs.first().map(|i| i.items.clone()).unwrap_or_default() };
+            for x in sels.iter().chain(&replaced) {
+                if let Sel::Profile { sketch, .. } = x {
+                    self.profiles_picked_in.insert(*sketch);
+                }
+            }
         }
         let measure = matches!(self.kind, Kind::Measure { .. });
         let takes_components = self.takes_components();
@@ -3822,8 +3831,13 @@ impl Dialog {
         if empty && self.listed == Some(i) {
             self.listed = None;
         }
-        if i == 0 && tracks_profile_picks(self, s) {
+        if i == 0 && tracks_profile_selection(&self.kind) {
             self.profile_selection_changed = true;
+        }
+        if i == 0
+            && let Sel::Profile { sketch, .. } = item
+        {
+            self.profiles_picked_in.insert(*sketch);
         }
         self.list_hover = None;
         self.error = None;
@@ -10064,7 +10078,7 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
                 // A thin wall along the outline names its sides by the outline's curves as they are
                 // now, so it takes the profiles picked: the engine refuses the default there.
                 let thin = params.get("thin").and_then(Value::as_bool).unwrap_or(false);
-                if original == ProfileSel::DrawnMaterial && !thin && sels(d, 0).len() == selected.len() {
+                if original == ProfileSel::DrawnMaterial && !thin && !d.profiles_picked_in.contains(&sketch.0) && sels(d, 0).len() == selected.len() {
                     let mut material = profile_indices(&ss, &original);
                     material.sort_unstable();
                     if selected == material {
@@ -10081,7 +10095,8 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
             {
                 let world = crate::open_meshing::session_world(&app.session);
                 for (sec, out) in sections.iter().zip(edited.iter_mut()) {
-                    let default = matches!(sec.profiles, ProfileSel::All | ProfileSel::DrawnMaterial);
+                    let default = sec.profiles == ProfileSel::All
+                        || (sec.profiles == ProfileSel::DrawnMaterial && !d.profiles_picked_in.contains(&sec.sketch.0));
                     let Some(ss) = world.sketch(sec.sketch.0).filter(|_| default && sec.point.is_none()) else { continue };
                     let mut taken = profile_indices(ss, &sec.profiles);
                     taken.sort_unstable();
@@ -13545,6 +13560,13 @@ fn saved_path_pick(s: &Session, st: &solidcraft_engine::doc::ModelState, compone
 /// A dialog that edits an existing feature, filled from it. The timeline is rolled back to just
 /// before the feature, so its references show on the geometry they refer to.
 pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dialog> {
+    // The form is filled from the feature: nothing in it is the user's pick yet (#33362).
+    let mut d = for_feature_filled(app, id, marker)?;
+    d.profiles_picked_in.clear();
+    Some(d)
+}
+
+fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dialog> {
     let _refill = Refill::start();
     let s = &app.session;
     let mut f = s.doc.feature(id)?.clone();
