@@ -1848,6 +1848,42 @@ fn a_section_line_is_joined_back_onto_a_piece_it_left() {
     }
 }
 
+/// A seam held as two edges: a line ending on the vertex they share lies on both, and is joined to
+/// the line that starts there. An end on edges to different pieces is no junction: both lines stay.
+#[test]
+fn a_section_line_ending_on_two_edges_of_one_seam_is_joined() {
+    use crate::section_lines::{Line, join_lines};
+    use cad_values::Vec2;
+
+    let part = |face: u32, from: f64, to: f64, edges: [&[usize]; 2]| Line {
+        ends: [Vec2::new(from, 0.0), Vec2::new(to, 0.0)],
+        side: Vec2::new(1.0, 0.0),
+        edges: [edges[0].to_vec(), edges[1].to_vec()],
+        on: vec![face],
+        on_cylinder: false,
+    };
+    // Edges 9 and 10 are one seam between pieces 1 and 2; 8 leads to face 5 and 11 to face 6.
+    let pair = |edge| match edge {
+        9 => Some([1, 2]),
+        10 => Some([2, 1]),
+        8 => Some([1, 5]),
+        11 => Some([1, 6]),
+        _ => Some([2, 7]),
+    };
+    let lines = vec![part(1, 1.0, 2.0, [&[8], &[9, 10]]), part(2, 2.0, 3.0, [&[9, 10], &[12]])];
+    let joined = join_lines(lines.clone(), &[1, 2], pair).unwrap();
+    assert_eq!(joined.len(), 1);
+    assert_eq!(joined[0].ends, [Vec2::new(1.0, 0.0), Vec2::new(3.0, 0.0)]);
+    assert_eq!(joined[0].edges, [vec![8], vec![12]]);
+    // The other order of the pieces and of the lines.
+    let joined = join_lines(vec![lines[1].clone(), lines[0].clone()], &[1, 2], pair).unwrap();
+    assert_eq!(joined.len(), 1);
+
+    // An end on a seam edge and on an edge to another face is a corner: nothing is joined.
+    let corner = vec![part(1, 1.0, 2.0, [&[8], &[9, 11]]), part(2, 2.0, 3.0, [&[9, 11], &[12]])];
+    assert_eq!(join_lines(corner, &[1, 2], pair).map(|joined| joined.len()), Some(2));
+}
+
 #[test]
 fn a_line_of_a_face_that_is_whole_again_is_only_the_one_that_was_alone_and_still_leaves_its_neighbour_the_same_way() {
     use crate::section_lines::{Merged, merged_line};

@@ -122,19 +122,28 @@ fn same_point(p: Vec2, q: Vec2, size: f64) -> bool {
 /// when no line goes on from such an end, more than one could, two end where one goes on, or the
 /// lines close into a ring.
 pub(crate) fn join_lines(lines: Vec<Line>, faces: &[u32], pair: impl Fn(usize) -> Option<[u32; 2]>) -> Option<Vec<Line>> {
-    let between_pieces = |edges: &[usize]| match edges {
-        [edge] => pair(*edge).filter(|[a, b]| a != b && faces.contains(a) && faces.contains(b)).map(|faces| (*edge, faces)),
-        _ => None,
+    // The two pieces an end lies between: every edge there is between the same two of `faces`. One
+    // seam may be held as several edges, and an end on the vertex they share lies on all of them.
+    let between_pieces = |edges: &[usize]| {
+        let mut found: Option<[u32; 2]> = None;
+        for &edge in edges {
+            let [a, b] = pair(edge).filter(|[a, b]| a != b && faces.contains(a) && faces.contains(b))?;
+            if found.is_some_and(|[x, y]| [x, y] != [a, b] && [x, y] != [b, a]) {
+                return None;
+            }
+            found = found.or(Some([a, b]));
+        }
+        found
     };
     let mut next: Vec<Option<usize>> = vec![None; lines.len()];
     let mut goes_on_from: Vec<bool> = vec![false; lines.len()];
     for (first, line) in lines.iter().enumerate() {
-        let Some((edge, [a, b])) = between_pieces(&line.edges[1]) else { continue };
+        let Some([a, b]) = between_pieces(&line.edges[1]) else { continue };
         // One closed edge can be crossed more than once, so the point is compared too.
         let mut could = lines.iter().enumerate().filter(|(i, other)| {
             let size = line.ends[0].dist(line.ends[1]).min(other.ends[0].dist(other.ends[1]));
             let across = matches!((line.on.as_slice(), other.on.as_slice()), (&[p], &[q]) if [p, q] == [a, b] || [p, q] == [b, a]);
-            *i != first && across && other.edges[0] == [edge] && same_point(other.ends[0], line.ends[1], size) && same_side(other.side, line.side)
+            *i != first && across && between_pieces(&other.edges[0]).is_some_and(|faces| faces == [a, b] || faces == [b, a]) && same_point(other.ends[0], line.ends[1], size) && same_side(other.side, line.side)
         });
         let (second, _) = could.next()?;
         if could.next().is_some() || std::mem::replace(goes_on_from.get_mut(second)?, true) {

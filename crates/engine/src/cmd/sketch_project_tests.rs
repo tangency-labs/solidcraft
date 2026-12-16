@@ -7556,6 +7556,11 @@ fn offset_curve_from_an_imported_ellipse_rim_lies_its_distance_away() {
 /// more to the cup before the sketch is made: each feature it names is suppressed while the sketch
 /// is made, then restored.
 fn intersect_cup(inner_d: &str, ring_d: &str, split: &[&str]) -> (Session, u64) {
+    intersect_cup_shelved(inner_d, ring_d, split, ([0.0, 0.0, -8.0], [0.0, 0.0, 1.0]))
+}
+
+/// [`intersect_cup`] with the plane of a "Shelf" given: its origin and normal.
+fn intersect_cup_shelved(inner_d: &str, ring_d: &str, split: &[&str], shelf: ([f64; 3], [f64; 3])) -> (Session, u64) {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "ring_d", "expression": ring_d}));
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Wall"}));
@@ -7572,7 +7577,7 @@ fn intersect_cup(inner_d: &str, ring_d: &str, split: &[&str]) -> (Session, u64) 
     for feature in split {
         match *feature {
             "Shelf" => {
-                run(&mut s, "solid.split_face", json!({"body": "Cup", "faces": [[0, 6, -6]], "plane": {"origin": [0, 0, -8], "normal": [0, 0, 1]}}));
+                run(&mut s, "solid.split_face", json!({"body": "Cup", "faces": [[0, 6, -6]], "plane": {"origin": shelf.0, "normal": shelf.1}}));
                 let name = s.doc.features.last().unwrap().name.clone();
                 run(&mut s, "timeline.suppress", json!({"feature": name, "suppressed": true}));
             }
@@ -8659,5 +8664,49 @@ fn a_line_that_moved_to_where_the_other_was_keeps_its_own_curve() {
             assert!((a.x - ends[0].x - 20.0).abs() < 1e-6 && (a.dist(b) - length).abs() < 1e-6, "{notched} {id}: {ends:?} {:?}", after[id]);
             assert!(after[&format!("l{}", i + 3)][0].dist(a) < 1e-6, "{notched} {after:?}");
         }
+    }
+}
+
+/// The cup with the section made before a shelf splits its cone face by the plane through `origin`
+/// square to `normal`; then the shelf is restored. Returns it as a new file and as an older one,
+/// whose sketch is read by plain face names.
+fn shelved_cup(origin: [f64; 3], normal: [f64; 3]) -> (Session, u64, Session) {
+    let (mut s, cut) = intersect_cup_shelved("ring_d - 2 mm", "28 mm", &["Shelf"], (origin, normal));
+    let shelf = s.doc.features.iter().find(|f| f.suppressed).unwrap().name.clone();
+    let old = plain_named(&s, cut, |_| {});
+    run(&mut s, "timeline.suppress", json!({"feature": shelf, "suppressed": false}));
+    let mut old = old;
+    run(&mut old, "timeline.suppress", json!({"feature": shelf, "suppressed": false}));
+    (s, cut, old)
+}
+
+fn assert_whole(s: &Session, cut: u64, what: &str) {
+    assert!(!refused(s, cut), "{what}: the link is refused");
+    let lengths = line_lengths(s, cut);
+    let root2 = std::f64::consts::SQRT_2;
+    assert!(lengths.len() == 2 && lengths.iter().all(|l| (l - 11.0 * root2).abs() < 1e-6), "{what}: {lengths:?}");
+}
+
+#[test]
+fn a_tilted_shelf_joins_the_section_lines_it_crosses() {
+    for (origin, normal) in [([0.0, 0.0, -8.0], [0.0, 0.3, 1.0]), ([0.0, 0.0, -8.0], [0.0, 0.01, 1.0]), ([0.0, 0.0, -8.0], [0.0, 1e-6, 1.0]), ([0.0, 0.0, -5.0], [0.0, 0.01, 1.0]), ([0.0, 0.0, -5.0], [0.0, 0.3, 1.0])] {
+        let (s, cut, old) = shelved_cup(origin, normal);
+        assert_whole(&s, cut, &format!("{origin:?} {normal:?} new"));
+        assert_whole(&old, cut, &format!("{origin:?} {normal:?} older"));
+    }
+}
+
+#[test]
+#[ignore = "waits on solidcore's axial_lines, which drops a piece thinner than the weld gap"]
+fn a_level_shelf_a_hair_from_an_end_keeps_both_section_lines_whole() {
+    for z in [-2.0001, -12.9999] {
+        let (s, cut, old) = shelved_cup([0.0, 0.0, z], [0.0, 0.0, 1.0]);
+        assert_whole(&s, cut, &format!("{z} new"));
+        assert_whole(&old, cut, &format!("{z} older"));
+    }
+    for z in [-8.0, -2.001, -12.999] {
+        let (s, cut, old) = shelved_cup([0.0, 0.0, z], [0.0, 0.0, 1.0]);
+        assert_whole(&s, cut, &format!("{z} new"));
+        assert_whole(&old, cut, &format!("{z} older"));
     }
 }
