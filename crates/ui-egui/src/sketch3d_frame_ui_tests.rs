@@ -1302,7 +1302,12 @@ fn mixed_3d_constraint_glyph_is_pickable_and_deletable() {
         h.app.session.selection.iter().any(|s| matches!(s,
             solidcraft_engine::Sel::SketchPoint { id } if id == &format!("{sketch}:{}:{}", point.wire, point.index)
         )),
-        "the endpoint click stores a scoped point selection"
+        "the endpoint click stores a scoped point selection: {:?}, point {}:{}:{}, tool {:?}",
+        h.app.session.selection,
+        sketch,
+        point.wire,
+        point.index,
+        h.app.tool.as_ref().map(|t| t.cmd)
     );
     h.frames(3);
     let glyphs = crate::sketch_tools::glyph_positions();
