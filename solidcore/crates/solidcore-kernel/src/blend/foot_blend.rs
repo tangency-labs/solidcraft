@@ -2445,10 +2445,17 @@ impl FootBlend {
             };
             let domain = side.surface.natural_uv_domain_with_nurb(k)?;
             let periods = periods_of(k, &side.surface, &domain)?;
-            if face_holds(k, target, face, wrapped(&domain, periods, uv))? {
+            let uv = wrapped(&domain, periods, uv);
+            if face_holds(k, target, face, uv)? {
+                continue;
+            }
+            // a toe over a hole of the face is on it, as `toes_held` reads it (#24180 W19 item 2)
+            let holes = hole_loops(k, target, face)?;
+            if !holes.is_empty() && face_holds_except(k, target, face, uv, &holes)? {
                 continue;
             }
             let onward = self.onward(k, target, face, legs)?;
+            let onward = with_holes(k, target, &onward)?;
             if !held_on_any(k, target, &onward, foot)? {
                 return Ok(false);
             }
