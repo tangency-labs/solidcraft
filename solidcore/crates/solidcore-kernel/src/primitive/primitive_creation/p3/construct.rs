@@ -1551,7 +1551,14 @@ impl PrimitiveCreation {
                 // (a B-spline surface just made: never lazy)
                 let domain = surface.natural_uv_domain_if_built();
                 let mut made = Vec::new();
-                ignore_status(a.surface_faces(brep, surface, domain, &mut made))?;
+                if options.cap_ends {
+                    ignore_status(a.surface_faces(brep, surface, domain, &mut made))?;
+                } else {
+                    a.surface_faces(brep, surface, domain, &mut made)?;
+                    if made.is_empty() {
+                        return Err(SolidError::sweep(OP, SweepFailure::CurveTangentToSweep));
+                    }
+                }
                 // a corner arc whose inner radius is inside the approximation tolerance
                 // leaves a boundary close to a point. Surface test 5 refuses that, and moving
                 // the straight walls onto the bend's centre changes the volume. Refuse here;
@@ -1602,6 +1609,15 @@ impl PrimitiveCreation {
             }
             // fork c8f6a31 (WR-662): SER(pBrep->StitchAndOrient()).
             a.stitch_and_orient(brep)?;
+            // An uncapped sheet sweep must not silently drop a swept wall whose profile leg
+            // collapsed along the path into a degenerate laminar sliver (#33633).
+            if !options.cap_ends
+                && side_faces
+                    .iter()
+                    .any(|&f| a.brep(brep).is_ok_and(|b| b.face(f).is_err()))
+            {
+                return Err(SolidError::sweep(OP, SweepFailure::CurveTangentToSweep));
+            }
             Ok(())
         })();
         a.kernel_mut(brep)?.context.set_doing_boolean(previous);

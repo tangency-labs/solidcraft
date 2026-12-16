@@ -71,6 +71,7 @@ use crate::curve::curve::Curve;
 use crate::curve::ellipse::Ellipse;
 use crate::curve::line::Line;
 use crate::error::primitive::{AnalyticSweepRefusal, PrimitiveFailure};
+use crate::error::sweep::SweepFailure;
 use crate::error::{ignore_status, ignored, Failure, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
@@ -1602,6 +1603,11 @@ impl PrimitiveCreation {
             // A single full-circle sweep into an empty B-rep makes the same convex right cylinder
             // as `create_cylinder`, so `stitch_solid` can orient its shell without a closing ray.
             let was_empty = cap_ends && curves.len() == 1 && is_empty(brep);
+            let faces_before: Vec<FaceId> = if cap_ends {
+                Vec::new()
+            } else {
+                brep.face_list().to_vec()
+            };
             let mut single_cylinder: Option<FaceId> = None;
             for curve in &curves {
                 let interval = match curve.kind() {
@@ -1614,10 +1620,18 @@ impl PrimitiveCreation {
                 analytic_domain.set_u_interval(&interval);
                 let surface = if curve.is_linear(k, EFF_ZERO, false)?.linear {
                     let ends = curve.ends(k)?;
-                    let tangent = (ends.end - ends.start).unitize_or_z();
+                    let along = ends.end - ends.start;
+                    let len = along.length();
+                    let tol = brep.tolerance();
+                    let width = along.cross(sweep_dir).length();
+                    if len > tol && width <= tol && width * distance <= tol * len {
+                        return Err(SolidError::sweep(
+                            "primitive::create_linear_sweep",
+                            SweepFailure::CurveTangentToSweep,
+                        ));
+                    }
+                    let tangent = along.unitize_or_z();
                     if tangent.dot(sweep_dir).abs() < EFF_ZERO {
-                        let len = (ends.end - ends.start).length();
-                        let tol = brep.tolerance();
                         // Keep the underlying plane's natural UV patch wider than 2 * tol so
                         // `assert_valid` does not reject a narrow wall in `(tol, 2 * tol]` as
                         // having coincident opposite iso-boundaries; trim the face to `[0, u_max]`.
@@ -1752,8 +1766,22 @@ impl PrimitiveCreation {
                     stitch_exact_sweep(k, brep)?;
                 }
             } else {
+                let wall_faces: Vec<FaceId> = brep
+                    .face_list()
+                    .iter()
+                    .copied()
+                    .filter(|f| !faces_before.contains(f))
+                    .collect();
                 // the profile's two copies stay open: the walls are a sheet
                 stitch_open(k, brep)?;
+                // A sheet sweep must not silently drop a profile leg that collapsed to a
+                // zero-area sliver along the sweep direction (#33633).
+                if wall_faces.iter().any(|&f| brep.face(f).is_err()) {
+                    return Err(SolidError::sweep(
+                        "primitive::create_linear_sweep",
+                        SweepFailure::CurveTangentToSweep,
+                    ));
+                }
             }
             brep.set_editing_enabled(false);
             Ok(())

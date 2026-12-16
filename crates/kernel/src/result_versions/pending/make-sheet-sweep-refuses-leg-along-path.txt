@@ -1,0 +1,1 @@
+make: uncapped linear and curve sheet sweeps refuse profile legs that collapse along the sweep path instead of dropping them (#33633)
