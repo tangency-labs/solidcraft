@@ -59,7 +59,7 @@ pub fn paint_glyph(ui: &Ui, c: Caption, maximized: bool, at: egui::Pos2, s: Stro
     }
 }
 
-/// [`Glyphs::badge`]: the `lock` or `pin` status badge in `r`.
+/// [`Glyphs::badge`]: the `lock`, `pin` or `free` status badge in `r`.
 pub fn badge(p: &egui::Painter, r: Rect, name: &str, c: Color32) {
     let s = Stroke::new(1.3, c);
     match name {
@@ -83,6 +83,26 @@ pub fn badge(p: &egui::Painter, r: Rect, name: &str, c: Color32) {
             let head = pos2(r.center().x + 2.0, r.top() + 4.0);
             p.circle_filled(head, 3.2, c);
             p.line_segment([head, pos2(r.left() + 1.5, r.bottom() - 1.0)], Stroke::new(1.6, c));
+        }
+        // Free: a mouse pointer with four arrows, for a placement that can still move. Drawn on a
+        // 24-unit grid scaled into `r`.
+        "free" => {
+            let u = r.width().min(r.height()) / 24.0;
+            let at = |x: f32, y: f32| pos2(r.left() + x * u, r.top() + y * u);
+            let fill = |pts: &[(f32, f32)]| {
+                p.add(egui::Shape::convex_polygon(pts.iter().map(|&(x, y)| at(x, y)).collect(), c, Stroke::NONE));
+            };
+            // The pointer's head and its tail, each convex and clockwise like the other glyphs.
+            fill(&[(1.0, 1.0), (7.8, 7.8), (1.0, 10.6)]);
+            fill(&[(3.0, 8.8), (4.8, 8.0), (6.5, 11.6), (4.8, 12.4)]);
+            // Four arrows from (16, 16).
+            let shaft = Stroke::new(3.0 * u, c);
+            p.line_segment([at(16.0, 10.5), at(16.0, 21.5)], shaft);
+            p.line_segment([at(10.5, 16.0), at(21.5, 16.0)], shaft);
+            fill(&[(16.0, 7.6), (19.3, 11.2), (12.7, 11.2)]);
+            fill(&[(16.0, 24.4), (12.7, 20.8), (19.3, 20.8)]);
+            fill(&[(7.6, 16.0), (11.2, 12.7), (11.2, 19.3)]);
+            fill(&[(24.4, 16.0), (20.8, 19.3), (20.8, 12.7)]);
         }
         _ => {}
     }
