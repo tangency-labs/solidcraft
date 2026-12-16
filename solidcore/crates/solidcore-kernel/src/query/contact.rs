@@ -879,6 +879,24 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
         state.restore_attributes(body)?;
     }
     let _exact = NetScope::exact(k);
+    if let (Some((ca, ra)), Some((cb, rb))) = (ball(k, &a)?, ball(k, &b)?) {
+        let offset = cb - ca;
+        let distance = cad_geom::interval::norm3_upper([offset.x, offset.y, offset.z]);
+        let depth = (rb - (distance - ra).abs())
+            .max(ra - (distance - rb).abs())
+            .max(0.0);
+        // Both directed depths are 1-Lipschitz in the centre distance.
+        let round = [ca.x, ca.y, ca.z, cb.x, cb.y, cb.z, distance, ra, rb]
+            .into_iter()
+            .map(|x| gamma(32) * x.abs())
+            .sum::<f64>();
+        if depth.is_finite() && round.is_finite() {
+            return Ok((
+                cad_geom::interval::round_down(depth - round).max(0.0),
+                cad_geom::interval::round_up(depth + round),
+            ));
+        }
+    }
     let pa = Prepared::new(k, &a, origin)?;
     let pb = Prepared::new(k, &b, origin)?;
     let mut normals = planar_face_normals(Some(k), &a, &b)?;
@@ -911,6 +929,29 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
         k, &mut b, &pb, &mut a, &pa, &normals, tol, ceiling, a_depth.0,
     )?;
     Ok((b_depth.0, a_depth.1.max(b_depth.1)))
+}
+
+/// A closed material boundary on one sphere covers that sphere. This gives a
+/// constant-time bound on penetration even when a whole spherical face attains it.
+fn ball(k: &Kernel, b: &Brep) -> Result<Option<(Point3, f64)>> {
+    let mut support = None;
+    for &f in b.face_list() {
+        k.check_cancelled("query::contact::penetration")?;
+        let Some(AnalyticSupport::Sphere { placement, radius }) =
+            b.face(f)?.surface.as_ref().and_then(AnalyticSupport::of)
+        else {
+            return Ok(None);
+        };
+        let sphere = (placement.origin(), radius.abs());
+        if support.is_some_and(|known| known != sphere) {
+            return Ok(None);
+        }
+        support = Some(sphere);
+    }
+    if no_unsure_region(b).is_err() {
+        return Ok(None);
+    }
+    Ok(support)
 }
 
 struct DepthPiece {
