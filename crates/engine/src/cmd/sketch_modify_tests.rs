@@ -3708,22 +3708,34 @@ fn text_curvature_synthetic_arch_extrudes_as_one_closed_body() {
         let points = [Vec2::ZERO, Vec2::new(12.0, 12.0) * scale, Vec2::new(0.02, 12.0) * scale, Vec2::new(12.0, 0.0) * scale];
         let build = |segments: Vec<Seg2>| {
             let mut s = new_sketch();
+            let mut first = None;
+            let mut previous = None;
             for segment in segments {
-                match segment {
-                    Seg2::Line { a, b } => {
-                        run(&mut s, "sketch.line", json!({"points":[[a.x,a.y],[b.x,b.y]],"connect":false}));
-                    }
-                    Seg2::Cubic { p0, p1, p2, p3 } => {
-                        run(
-                            &mut s,
-                            "sketch.spline.control_point",
-                            json!({"points":[[p0.x,p0.y],[p1.x,p1.y],[p2.x,p2.y],[p3.x,p3.y]],"degree":3,"connect":false}),
-                        );
-                    }
+                // Share the actual end point, rather than asking profile discovery to
+                // infer joints among several almost coincident ends at the sharp tip.
+                let start = previous.as_ref().map_or_else(
+                    || json!([segment.start().x, segment.start().y]),
+                    |id: &String| json!(format!("{id}.end")),
+                );
+                let created = match segment {
+                    Seg2::Line { b, .. } => run(&mut s, "sketch.line", json!({"points":[start,[b.x,b.y]],"connect":false})),
+                    Seg2::Cubic { p1, p2, p3, .. } => run(
+                        &mut s,
+                        "sketch.spline.control_point",
+                        json!({"points":[start,[p1.x,p1.y],[p2.x,p2.y],[p3.x,p3.y]],"degree":3,"connect":false}),
+                    ),
                     _ => panic!("unexpected synthetic outline segment"),
-                }
+                };
+                let id = created["curves"][0].as_str().unwrap().to_string();
+                first.get_or_insert_with(|| id.clone());
+                previous = Some(id);
             }
-            run(&mut s, "sketch.line", json!({"points":[[12.0*scale,0],[0,0]],"connect":false}));
+            run(
+                &mut s,
+                "sketch.line",
+                json!({"points":[format!("{}.end",previous.unwrap()),format!("{}.start",first.unwrap())],"connect":false}),
+            );
+            assert_eq!(profiles(&s).len(), 1, "the synthetic outline is a connected closed profile");
             run(&mut s, "sketch.finish", json!({}));
             s
         };
