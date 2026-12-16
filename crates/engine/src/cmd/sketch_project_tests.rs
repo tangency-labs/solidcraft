@@ -1738,6 +1738,37 @@ fn a_root_sketch_snaps_to_a_vertex_of_a_further_placement() {
     linked_at(&mut s, 50.0, 300.0, true);
 }
 
+/// A drawing tool in a root sketch snaps onto an edge of a part's further placement, picked
+/// without a body, and the point stays on that placement's edge when it moves (#33715). The
+/// copy's top edge along Y, through (50, 25, 290), is the line z = 290 on the YZ plane.
+#[test]
+fn a_root_sketch_snaps_onto_an_edge_of_a_further_placement() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Pack"}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 90}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": 1, "translate": [0, 0, 200]}))["occurrence"].as_u64().unwrap();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "YZ"}))["sketch"].as_u64().unwrap();
+    // The line's start, kept on a projected edge.
+    let start_at = |s: &mut Session, line: &str| {
+        let si = inspect(s);
+        assert!(si["constraints"].as_array().unwrap().iter().any(|c| c["type"] == "point_on_curve"), "{si}");
+        let start = si["curves"].as_array().unwrap().iter().find(|c| c["id"] == line).unwrap()["start"].clone();
+        let p = si["points"].as_array().unwrap().iter().find(|p| p["id"] == start).unwrap().clone();
+        (p["at"][0].as_f64().unwrap(), p["at"][1].as_f64().unwrap())
+    };
+    let r = run(&mut s, "sketch.line", json!({"points": [{"on_edge": [50, 25, 290]}, [80, 330]]}));
+    let line = ids(&r["curves"])[0].clone();
+    let (y, z) = start_at(&mut s, &line);
+    assert!((y - 25.0).abs() < 1e-6 && (z - 290.0).abs() < 1e-6, "({y}, {z})");
+    // The point follows the copy, not the first placement.
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": copy, "translate": [0, 0, 10], "capture": true}));
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    let (y, z) = start_at(&mut s, &line);
+    assert!((y - 25.0).abs() < 1e-6 && (z - 300.0).abs() < 1e-6, "({y}, {z})");
+}
+
 #[test]
 fn fit_curves_to_a_mesh_section() {
     let mut s = Session::default();

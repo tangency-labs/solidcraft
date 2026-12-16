@@ -376,6 +376,35 @@ fn world_body(s: &Session, name: &str, path: Option<&[u64]>) -> Option<WorldBody
 /// sketch reads it without a name (a first placement, or the root's) has a vertex there, or
 /// none does: the pick then goes on as before.
 fn vertex_owner(s: &Session, doc: &Document, id: u64, at: Vec3) -> Option<String> {
+    further_owner(s, doc, id, at, |b, p| {
+        let i = solidcraft_doc::naming::vertex_index_at(b, p)?;
+        b.body.vertex_point(i).map(|q| q.dist(p))
+    })
+}
+
+/// [`vertex_owner`] for a point on an edge: the further placement whose body has the nearest
+/// edge through `at`, on the exact curves within Fillet's reach (#33715).
+fn edge_owner_placed(s: &Session, doc: &Document, id: u64, at: Vec3) -> Option<String> {
+    further_owner(s, doc, id, at, |b, p| {
+        if b.body.is_mesh() {
+            return None;
+        }
+        let reach = super::features::edge_reach(b.body.size());
+        let bb = b.body.exact_bounds().ok()?;
+        let off = |lo: f64, v: f64, hi: f64| v < lo - reach || v > hi + reach;
+        if off(bb.min.x, p.x, bb.max.x) || off(bb.min.y, p.y, bb.max.y) || off(bb.min.z, p.z, bb.max.z) {
+            return None;
+        }
+        let d = (0..b.body.edge_count()).filter_map(|i| super::features::edge_foot(&b.body, i, p).map(|(d, _)| d)).fold(f64::INFINITY, f64::min);
+        (d <= reach).then_some(d)
+    })
+}
+
+/// The world name of the further placement whose body is the one nearest `at` by `near` (a
+/// distance in the body's own frame, `None` when it has nothing there), `at` picked in sketch
+/// `id`'s frame. `None` when that is a body the sketch reads without a name, when more than one
+/// body is as near, or when none is.
+fn further_owner(s: &Session, doc: &Document, id: u64, at: Vec3, near: impl Fn(&solidcraft_doc::ModelBody, Vec3) -> Option<f64>) -> Option<String> {
     if s.doc.occurrences.is_empty() {
         return None;
     }
@@ -388,19 +417,23 @@ fn vertex_owner(s: &Session, doc: &Document, id: u64, at: Vec3) -> Option<String
     } else {
         at
     };
-    let mut further = None;
+    let mut hits: Vec<(f64, String)> = Vec::new();
     for (name, own, component, _, frame) in placed.body_frames_with_source(&state) {
         let Some(b) = state.bodies.iter().find(|b| b.definition_name() == own && placed.model_body_component(b) == component) else { continue };
         let Some(inverse) = solidcraft_doc::mat_inverse(&frame) else { continue };
-        if solidcraft_doc::naming::vertex_index_at(b, solidcraft_doc::apply_point(&inverse, world)).is_none() {
-            continue;
+        if let Some(d) = near(b, solidcraft_doc::apply_point(&inverse, world)) {
+            hits.push((d, name));
         }
-        if state.body(&name).is_some() {
-            return None;
-        }
-        further.get_or_insert(name);
     }
-    further
+    // Grouped as `edge_owner` groups them: more than one body there is left to the design to
+    // decide (or refuse) as before.
+    let d_min = hits.iter().map(|(d, _)| *d).fold(f64::INFINITY, f64::min);
+    let mut there = hits.into_iter().filter(|(d, _)| *d <= 2.0 * d_min + 1e-3).map(|(_, name)| name);
+    let name = there.next()?;
+    if there.any(|other| other != name) || state.body(&name).is_some() {
+        return None;
+    }
+    Some(name)
 }
 
 /// An occurrence path parameter: 0..64 occurrence ids from the root.
@@ -469,13 +502,16 @@ pub(super) fn pick(
     let explicit = v.get("path").map(|p| path_param(p, cmd)).transpose()?;
     let mut src = source_into(s, v, cmd, Some(id))?;
     let legacy = src.clone();
-    // A vertex picked without a body is the one there, on whichever placement it is (#33715).
-    if explicit.is_none()
-        && let LinkSource::Vertex { body, at } = &mut src
-        && body.is_empty()
-        && let Some(owner) = vertex_owner(s, doc, id, *at)
-    {
-        *body = owner;
+    // A vertex or edge picked without a body is the one there, on whichever placement it is (#33715).
+    if explicit.is_none() {
+        let owner = match &src {
+            LinkSource::Vertex { body, at } if body.is_empty() => vertex_owner(s, doc, id, *at),
+            LinkSource::Edge { body, at } if body.is_empty() => edge_owner_placed(s, doc, id, *at),
+            _ => None,
+        };
+        if let (Some(owner), LinkSource::Vertex { body, .. } | LinkSource::Edge { body, .. }) = (owner, &mut src) {
+            *body = owner;
+        }
     }
     let receiver = doc.sketch_component(id);
     let inside_other = |path: &[u64], author: &[u64]| {
@@ -1824,7 +1860,13 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
             let pi = sk.link_points(&l).first().copied().ok_or_else(|| bad(cmd, "vertex projects to nothing"))?;
             sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
         } else if let Some(at) = edge {
-            let l = add_link(s, d, id, sk, LinkKind::Project, LinkSource::Edge { body, at }, None).map_err(|e| bad(cmd, format!("edge: {e}")))?;
+            // A further placement's edge follows that placement, as the vertex does (#33715).
+            let mut picked = json!({"edge": [at.x, at.y, at.z], "body": body});
+            if let (Some(path), Some(o)) = (v.get("path"), picked.as_object_mut()) {
+                o.insert("path".into(), path.clone());
+            }
+            let (src, placement) = pick(s, d, id, sk, &picked, cmd, false)?;
+            let l = add_link(s, d, id, sk, LinkKind::Project, src, placement).map_err(|e| bad(cmd, format!("edge: {e}")))?;
             let before = s.model.state_before(id);
             let plane = sketch_plane(d, id, &*state_for_sketch(s, d, id, &before, &[])?)?;
             let q = plane.to_local(at);
