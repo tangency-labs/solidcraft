@@ -1881,7 +1881,12 @@ pub(crate) fn locate_axis_face(st: &ModelState, body: Option<&str>, name: &str, 
         .filter(|(stem, _)| crate::persistent_name::in_old_form(stem))
         .map(|(stem, number)| format!("{}#{number}", crate::persistent_name::written_now(stem)));
     let name = normalized.as_deref().unwrap_or(name);
-    locate_thread_face_on_body(st, body, name, p)
+    let hit = locate_thread_face_on_body(st, body, name, p)?;
+    // Threads may project a stale diameter pick onto the recovered wall. An axis
+    // needs evidence that its saved pick still lies on that wall.
+    let owner = st.bodies.get(hit.body)?;
+    on_face(owner, hit.face, p)?;
+    Some(hit)
 }
 
 /// The face a stored face name finds, on any body: the face with that name, or the named piece
