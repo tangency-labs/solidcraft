@@ -336,9 +336,8 @@ pub use measure::{
 };
 pub use picks::{
     CylinderFace, EdgeCircle, EndOpening, FieldKind, PieceSides, comb_edge_near, cone_face, cylinder_between_rims, cylinder_end_at, cylinder_face,
-    end_opening,
-    cylinder_face_at, edge_circle, edge_closest_point, edge_distance, edge_middle, edge_middle_offset, exact_cylinder_face, face_edge_indices,
-    material_in_ring, split_piece_sides,
+    cylinder_face_at, edge_circle, edge_closest_point, edge_distance, edge_middle, edge_middle_offset, end_opening, exact_cylinder_face,
+    face_edge_indices, material_in_ring, split_piece_sides,
 };
 pub use projection::{PlanarPiece, PlanarSpline};
 pub use rigor::with_rigor;

@@ -1101,7 +1101,9 @@ pub fn end_opening(b: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) 
             let slope = (far.1 - here.1).abs() / rise;
             // the outer rim's edge, and the one face other than the cone along it
             let flat_to = (|| {
-                let edge = crate::face_edge_indices(b, face).into_iter().find(|&e| ring(e).is_some_and(|(u, r)| (u - rise).abs() <= tol && (r - rim_radius).abs() <= tol))?;
+                let edge = crate::face_edge_indices(b, face)
+                    .into_iter()
+                    .find(|&e| ring(e).is_some_and(|(u, r)| (u - rise).abs() <= tol && (r - rim_radius).abs() <= tol))?;
                 let mut beside = (0..b.face_count()).filter(|&g| g != face && crate::face_edge_indices(b, g).contains(&edge));
                 let flat = beside.next().filter(|_| beside.next().is_none())?;
                 let crate::FaceSurface::Plane { normal, point } = crate::face_surface(b, flat)? else { return None };

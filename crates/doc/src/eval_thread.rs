@@ -1915,7 +1915,8 @@ pub(super) fn cut_with_flanks(
     let mut kept = None;
     let first = continuous_flanks && (taper.is_none() || !cone_tip);
     if first {
-        input = if cone_tip { chamfer_ends(input, &t, radius, true, &tips, &mut kept)? } else { legacy_chamfer_ends(input, &t, &groove, radius, &tips)? };
+        input =
+            if cone_tip { chamfer_ends(input, &t, radius, true, &tips, &mut kept)? } else { legacy_chamfer_ends(input, &t, &groove, radius, &tips)? };
     }
     let cut_grooves = |ends: [End; 2]| -> Result<(Option<Body>, Body, Option<Body>)> {
         let tool = groove_tool(&t, &groove, drill, cyl, ends, steep, ease, radius, taper, continuous_flanks)?;
@@ -2039,7 +2040,9 @@ fn chamfer_ends(mut input: Traced, t: &ThreadInfo, radius: f64, modelled: bool, 
 /// from that cone's outer rim ([`TipEnd::entry`]).
 fn with_openings(body: &Body, t: &ThreadInfo, radius: f64, tips: Vec<TipEnd>) -> Vec<TipEnd> {
     let k = *t.axis;
-    tips.into_iter().map(|end| TipEnd { opening: kernel::end_opening(body, t.axis_point + k * end.at, end.out_dir, radius, t.internal), ..end }).collect()
+    tips.into_iter()
+        .map(|end| TipEnd { opening: kernel::end_opening(body, t.axis_point + k * end.at, end.out_dir, radius, t.internal), ..end })
+        .collect()
 }
 
 /// `input` with each of `tips` cut by its ring ([`tip_cones`]): the ends of a thread of an older
@@ -2889,7 +2892,7 @@ mod tests {
     fn a_chamfer_and_a_countersink_of_different_angles_make_the_wider_profile() {
         let at = Vec3::new(2.5, 0.0, 5.0);
         let foot = minor_of("M5") + 1.5;
-        for degrees in [30.0, 60.0] {
+        for degrees in [30.0_f64, 60.0] {
             let slope = degrees.to_radians().det_tan();
             let (body, note) =
                 Cut::cosmetic().designation("M5").angle(degrees).depth(1.5).on(holed_block(&[(2.5, 10.5), (4.0, 12.0), (5.0, 13.0)], 20.0), at, true);
@@ -2915,8 +2918,13 @@ mod tests {
     fn a_cone_the_part_goes_on_past_stays_the_entry_and_a_shoulder_that_fits_takes_the_chamfer() {
         let at = Vec3::new(2.5, 0.0, 5.0);
         let says = |note: &Option<String>| note.as_deref().is_some_and(|n| n.contains("already opens into a cone"));
-        let (kept, note) = Cut::cosmetic().designation("M10").on(shaft_with_end(&[(5.0, 19.0), (4.5, 19.5), (4.5, 22.0)]), Vec3::new(5.0, 0.0, 10.0), false);
-        let (bare, _) = Cut::cosmetic().designation("M10").without_tips().on(shaft_with_end(&[(5.0, 19.0), (4.5, 19.5), (4.5, 22.0)]), Vec3::new(5.0, 0.0, 10.0), false);
+        let (kept, note) =
+            Cut::cosmetic().designation("M10").on(shaft_with_end(&[(5.0, 19.0), (4.5, 19.5), (4.5, 22.0)]), Vec3::new(5.0, 0.0, 10.0), false);
+        let (bare, _) = Cut::cosmetic().designation("M10").without_tips().on(
+            shaft_with_end(&[(5.0, 19.0), (4.5, 19.5), (4.5, 22.0)]),
+            Vec3::new(5.0, 0.0, 10.0),
+            false,
+        );
         assert!(says(&note), "{note:?}");
         for z in [19.1, 19.3, 19.45, 19.7, 21.0] {
             assert!((solid_radius(&kept, z, 0.0) - solid_radius(&bare, z, 0.0)).abs() < 2e-3, "pilot at z {z}");
