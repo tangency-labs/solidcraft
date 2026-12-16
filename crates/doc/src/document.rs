@@ -7783,9 +7783,10 @@ impl Document {
         self.rename_body_keys_slice(&[(old, new)]);
     }
 
-    /// Update all document maps, tables, and browser lists for a batch of accepted `(old, new)`
-    /// body renames in order, running one pass over list collections (`appearances.faces`,
-    /// `configs.columns`, `browser_groups`, `named_selections`, `browser_order`).
+    /// Update all document maps, tables, and browser lists simultaneously for a batch of accepted
+    /// `(old, new)` body renames (safe for both chains and cycles), running one pass over list
+    /// collections (`appearances.faces`, `configs.columns`, `browser_groups`, `named_selections`,
+    /// `browser_order`).
     pub fn rename_body_keys_batch(&mut self, pairs: &[(String, String)]) {
         if pairs.is_empty() {
             return;
@@ -7798,48 +7799,65 @@ impl Document {
         if pairs.is_empty() {
             return;
         }
-        for &(old, new) in pairs {
-            for drawing in &mut self.drawings {
-                // An untouched drawing keeps its `Arc`: history tells changes by it.
-                if let Some(renamed) = crate::drawing::with_bodies_renamed(drawing, &[(old, new)]) {
-                    *drawing = std::sync::Arc::new(renamed);
+        fn remap_body_map<V>(map: &mut std::collections::BTreeMap<String, V>, pairs: &[(&str, &str)]) {
+            if map.is_empty() {
+                return;
+            }
+            let mut moved: Vec<(String, V)> = Vec::new();
+            for &(old, new) in pairs {
+                if let Some(value) = map.remove(old) {
+                    moved.push((new.to_string(), value));
                 }
             }
+            for (new, value) in moved {
+                map.insert(new, value);
+            }
+        }
+        fn remap_body_set(set: &mut std::collections::BTreeSet<String>, pairs: &[(&str, &str)]) {
+            if set.is_empty() {
+                return;
+            }
+            let mut moved: Vec<String> = Vec::new();
+            for &(old, new) in pairs {
+                if set.remove(old) {
+                    moved.push(new.to_string());
+                }
+            }
+            set.extend(moved);
+        }
+
+        for drawing in &mut self.drawings {
+            // An untouched drawing keeps its `Arc`: history tells changes by it.
+            if let Some(renamed) = crate::drawing::with_bodies_renamed(drawing, pairs) {
+                *drawing = std::sync::Arc::new(renamed);
+            }
+        }
+        for &(old, _) in pairs {
             if is_counted_body_name(old) {
                 self.reserved_body_names.insert(old.to_string());
             }
-            if let Some(m) = self.materials.remove(old) {
-                self.materials.insert(new.to_string(), m);
+        }
+        remap_body_map(&mut self.materials, pairs);
+        remap_body_map(&mut self.file_materials, pairs);
+        remap_body_map(&mut self.collision_shapes, pairs);
+        remap_body_set(&mut self.edgeless_bodies, pairs);
+        remap_body_set(&mut self.triangle_edge_bodies, pairs);
+        if !self.print_faces.is_empty() {
+            let mut moved = Vec::new();
+            for &(old, new) in pairs {
+                if let Some(mut face) = self.print_faces.remove(old) {
+                    face.body = new.to_string();
+                    moved.push((new.to_string(), face));
+                }
             }
-            if let Some(m) = self.file_materials.remove(old) {
-                self.file_materials.insert(new.to_string(), m);
-            }
-            if let Some(shape) = self.collision_shapes.remove(old) {
-                self.collision_shapes.insert(new.to_string(), shape);
-            }
-            if self.edgeless_bodies.remove(old) {
-                self.edgeless_bodies.insert(new.to_string());
-            }
-            if self.triangle_edge_bodies.remove(old) {
-                self.triangle_edge_bodies.insert(new.to_string());
-            }
-            if let Some(mut face) = self.print_faces.remove(old) {
-                face.body = new.to_string();
-                self.print_faces.insert(new.to_string(), face);
-            }
-            if let Some(rule) = self.plastic.assigned.remove(old) {
-                self.plastic.assigned.insert(new.to_string(), rule);
-            }
-            if let Some(c) = self.appearances.bodies.remove(old) {
-                self.appearances.bodies.insert(new.to_string(), c);
-            }
-            if let Some(o) = self.body_offsets.remove(old) {
-                self.body_offsets.insert(new.to_string(), o);
-            }
-            if let Some(c) = self.body_components.remove(old) {
-                self.body_components.insert(new.to_string(), c);
+            for (new, face) in moved {
+                self.print_faces.insert(new, face);
             }
         }
+        remap_body_map(&mut self.plastic.assigned, pairs);
+        remap_body_map(&mut self.appearances.bodies, pairs);
+        remap_body_map(&mut self.body_offsets, pairs);
+        remap_body_map(&mut self.body_components, pairs);
         let renames: std::collections::HashMap<&str, &str> = pairs.iter().copied().collect();
         let targets: std::collections::HashSet<&str> = pairs.iter().map(|&(_, new)| new).collect();
         for f in &mut self.appearances.faces {

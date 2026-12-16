@@ -483,6 +483,44 @@ impl Session {
         state: &solidcraft_doc::ModelState,
         rename: Option<(&str, &str)>,
     ) {
+        let mut renames = std::collections::BTreeMap::new();
+        if let Some((old, new)) = rename {
+            renames.insert(old.to_string(), new.to_string());
+        }
+        self.remap_hidden_bodies_map(previous, state, &renames);
+    }
+
+    /// Simultaneous batch variant for `rename_import_bodies_batch`: updates hidden/isolated bodies,
+    /// opacity, selection, locked bodies, and control-net faces in a single pass so chains and
+    /// cycles never clobber or swap entries.
+    pub(crate) fn follow_body_renames_batch(
+        &mut self,
+        previous: &solidcraft_doc::Document,
+        state: &solidcraft_doc::ModelState,
+        renames: &std::collections::BTreeMap<String, String>,
+    ) {
+        if renames.is_empty() {
+            return;
+        }
+        self.remap_hidden_bodies_map(previous, state, renames);
+        for b in &mut self.visibility.locked_bodies {
+            if let Some(new) = renames.get(b.as_str()) {
+                b.clone_from(new);
+            }
+        }
+        for k in &mut self.control_nets {
+            if let Some(new) = renames.get(k.body.as_str()) {
+                k.body.clone_from(new);
+            }
+        }
+    }
+
+    fn remap_hidden_bodies_map(
+        &mut self,
+        previous: &solidcraft_doc::Document,
+        state: &solidcraft_doc::ModelState,
+        renames: &std::collections::BTreeMap<String, String>,
+    ) {
         let selected: std::collections::BTreeSet<&str> = self.selection.iter().filter_map(|s| s.body_name()).collect();
         // The bodies Unisolate will hide again follow renames too (#8120).
         let before_isolate = self.visibility.before_isolate.as_ref().map_or(&[][..], |before| before.hidden_bodies.as_slice());
@@ -496,7 +534,7 @@ impl Session {
         {
             return;
         }
-        if rename.is_none() {
+        if renames.is_empty() {
             if previous.occurrences == self.doc.occurrences {
                 return;
             }
@@ -506,9 +544,11 @@ impl Session {
             }
         }
         let mut renamed = state.clone();
-        if let Some((old, new)) = rename {
-            for body in renamed.bodies.iter_mut().filter(|body| body.name == old) {
-                body.name = new.to_string();
+        if !renames.is_empty() {
+            for body in &mut renamed.bodies {
+                if let Some(new) = renames.get(body.name.as_str()) {
+                    body.name.clone_from(new);
+                }
             }
         }
         let hidden: std::collections::BTreeSet<_> =
@@ -524,7 +564,7 @@ impl Session {
         for (component, path, _) in previous.placements() {
             for body in by_component.get(&component).into_iter().flatten().copied() {
                 let old = before.name(&body.name, component, &path);
-                let source = rename.filter(|(old, _)| *old == body.name).map_or(body.name.as_str(), |(_, new)| new);
+                let source = renames.get(body.name.as_str()).map_or(body.name.as_str(), String::as_str);
                 let new = after.name(source, component, &path);
                 if old != new {
                     destinations.insert(new.clone());

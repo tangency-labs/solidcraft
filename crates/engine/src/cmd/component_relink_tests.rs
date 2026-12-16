@@ -5173,3 +5173,235 @@ fn update_links_keeps_references_off_the_body_that_took_a_deleted_bodys_number()
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+fn body_volume(s: &Session, name: &str) -> f64 {
+    let state = s.model.state();
+    let body = state.body(name).unwrap_or_else(|| panic!("missing body `{name}`"));
+    solidcraft_kernel::measure(&body.body).unwrap().volume
+}
+
+fn saved_distinct_boxes(path: &Path, specs: &[(&str, f64, &str)]) {
+    let mut s = Session::default();
+    for (i, &(name, side, material)) in specs.iter().enumerate() {
+        run(&mut s, "solid.box", json!({"length": side, "width": side, "height": side, "body_name": name, "corner": [i as f64 * 40.0, 0, 0]}));
+        run(&mut s, "material.assign", json!({"bodies": [name], "material": material}));
+    }
+    run(&mut s, "file.save", json!({"path": path}));
+}
+
+/// `component.relink` (`names: "sync"`) resolves a 2-cycle swap (`["Beta", "Alpha"] -> ["Alpha", "Beta"]`)
+/// in a single pass with zero collision warnings, preserving each body's geometry and material.
+#[test]
+fn relink_sync_names_resolves_2cycle_swap_in_one_pass() {
+    let dir = folder("relink-sync-2cycle");
+    let src = dir.join("sub.sc");
+    saved_distinct_boxes(&src, &[("Alpha", 10.0, "Steel"), ("Beta", 6.0, "Brass")]);
+
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": src}))["component"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Alpha", "name": "SwapTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Alpha"}));
+    run(&mut s, "body.rename", json!({"body": "SwapTmp", "name": "Beta"}));
+    assert_eq!(linked_names(&s, comp), ["Beta", "Alpha"]);
+
+    let out = run(&mut s, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    let warnings = out["warnings"].as_array().unwrap();
+    assert!(warnings.is_empty(), "expected zero warnings on 2-cycle sync: {warnings:?}");
+    assert_eq!(linked_names(&s, comp), ["Alpha", "Beta"]);
+    assert!((body_volume(&s, "Alpha") - 1000.0).abs() < 1e-3);
+    assert!((body_volume(&s, "Beta") - 216.0).abs() < 1e-3);
+    assert_eq!(s.doc.body_material("Alpha"), "Steel");
+    assert_eq!(s.doc.body_material("Beta"), "Brass");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `component.relink` (`names: "sync"`) resolves a 3-cycle rotation
+/// (`["Motor (2)", "Bracket", "Motor"] -> ["Motor", "Motor (2)", "Bracket"]`) in one pass with
+/// zero collision warnings and exact body volumes and materials.
+#[test]
+fn relink_sync_names_resolves_3cycle_rotation_in_one_pass() {
+    let dir = folder("relink-sync-3cycle");
+    let src = dir.join("subassembly.sc");
+    saved_distinct_boxes(&src, &[("Motor", 10.0, "Steel"), ("Motor (2)", 6.0, "Aluminum"), ("Bracket", 8.0, "Brass")]);
+
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": src}))["component"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Motor", "name": "RotTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Bracket", "name": "Motor"}));
+    run(&mut s, "body.rename", json!({"body": "Motor (2)", "name": "Bracket"}));
+    run(&mut s, "body.rename", json!({"body": "RotTmp", "name": "Motor (2)"}));
+    assert_eq!(linked_names(&s, comp), ["Motor (2)", "Bracket", "Motor"]);
+
+    let out = run(&mut s, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    let warnings = out["warnings"].as_array().unwrap();
+    assert!(warnings.is_empty(), "expected zero warnings on 3-cycle sync: {warnings:?}");
+    assert_eq!(linked_names(&s, comp), ["Motor", "Motor (2)", "Bracket"]);
+    assert!((body_volume(&s, "Motor") - 1000.0).abs() < 1e-3);
+    assert!((body_volume(&s, "Motor (2)") - 216.0).abs() < 1e-3);
+    assert!((body_volume(&s, "Bracket") - 512.0).abs() < 1e-3);
+    assert_eq!(s.doc.body_material("Motor"), "Steel");
+    assert_eq!(s.doc.body_material("Motor (2)"), "Aluminum");
+    assert_eq!(s.doc.body_material("Bracket"), "Brass");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An internal cycle (`Beta <-> Alpha`) resolves with no warning in the same batch as a genuine
+/// external collision (`LocalName -> Clash` against an outside body `Clash`), which keeps its
+/// numbered fallback and warning.
+#[test]
+fn relink_sync_names_resolves_cycle_alongside_external_collision() {
+    let dir = folder("relink-sync-cycle-ext-clash");
+    let src = dir.join("sub.sc");
+    saved_distinct_boxes(&src, &[("Alpha", 10.0, "Steel"), ("Beta", 6.0, "Aluminum"), ("Clash", 8.0, "Brass")]);
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "body_name": "Clash"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Clash"], "material": "Copper"}));
+    let comp = run(&mut s, "component.insert_design", json!({"path": src}))["component"].as_u64().unwrap();
+    assert_eq!(linked_names(&s, comp), ["Alpha", "Beta", "Clash (2)"]);
+
+    run(&mut s, "body.rename", json!({"body": "Alpha", "name": "SwapTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Alpha"}));
+    run(&mut s, "body.rename", json!({"body": "SwapTmp", "name": "Beta"}));
+    run(&mut s, "body.rename", json!({"body": "Clash (2)", "name": "LocalName"}));
+    assert_eq!(linked_names(&s, comp), ["Beta", "Alpha", "LocalName"]);
+
+    let out = run(&mut s, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    let warnings: Vec<&str> = out["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(warnings.len(), 1, "only the external collision should warn: {warnings:?}");
+    assert!(
+        warnings[0].contains("body LocalName is called Clash (2) instead of Clash") && warnings[0].contains("another body is called `Clash`"),
+        "unexpected warning text: {warnings:?}"
+    );
+    assert_eq!(linked_names(&s, comp), ["Alpha", "Beta", "Clash (2)"]);
+    assert!((body_volume(&s, "Alpha") - 1000.0).abs() < 1e-3);
+    assert!((body_volume(&s, "Beta") - 216.0).abs() < 1e-3);
+    assert!((body_volume(&s, "Clash (2)") - 512.0).abs() < 1e-3);
+    assert_eq!(s.doc.body_material("Alpha"), "Steel");
+    assert_eq!(s.doc.body_material("Beta"), "Aluminum");
+    assert_eq!(s.doc.body_material("Clash (2)"), "Brass");
+    assert_eq!(s.doc.body_material("Clash"), "Copper");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Cyclical `names: "sync"` remaps per-body materials, body appearances, face appearances,
+/// visibility, and downstream feature references simultaneously so nothing swaps or breaks.
+#[test]
+fn relink_sync_names_cycle_preserves_materials_appearances_and_downstream_features() {
+    let dir = folder("relink-sync-cycle-refs");
+    let src = dir.join("sub.sc");
+    saved_distinct_boxes(&src, &[("Alpha", 10.0, "Steel"), ("Beta", 12.0, "Aluminum")]);
+
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": src}))["component"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Alpha", "name": "SwapTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Alpha"}));
+    run(&mut s, "body.rename", json!({"body": "SwapTmp", "name": "Beta"}));
+    assert_eq!(linked_names(&s, comp), ["Beta", "Alpha"]);
+
+    // Assign distinct local overrides (materials, body looks, face looks) and downstream cuts.
+    run(&mut s, "material.assign", json!({"bodies": ["Beta"], "material": "Brass"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Alpha"], "material": "Copper"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Beta"], "color": "#ff0000"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Alpha"], "color": "#0000ff"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]], "body": "Beta", "color": "#00ff00"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[46, 6, 12]], "body": "Alpha", "color": "#ffff00"}));
+    run(&mut s, "browser.visibility", json!({"items": ["Beta"], "visible": false}));
+
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [2, 2, 6], "body_name": "CutTool0"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [42, 2, 8], "body_name": "CutTool1"}));
+    let comb0 = run(&mut s, "solid.combine", json!({"target": "Beta", "tools": ["CutTool0"], "operation": "cut"}))["feature"].as_u64().unwrap();
+    let comb1 = run(&mut s, "solid.combine", json!({"target": "Alpha", "tools": ["CutTool1"], "operation": "cut"}))["feature"].as_u64().unwrap();
+
+    let red = s.doc.appearances.bodies.get("Beta").cloned().unwrap();
+    let blue = s.doc.appearances.bodies.get("Alpha").cloned().unwrap();
+    assert_ne!(red, blue);
+    let green = s.doc.appearances.faces.iter().find(|f| f.body == "Beta").unwrap().look.clone();
+    let yellow = s.doc.appearances.faces.iter().find(|f| f.body == "Alpha").unwrap().look.clone();
+    assert_ne!(green, yellow);
+
+    let out = run(&mut s, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    let warnings = out["warnings"].as_array().unwrap();
+    assert!(warnings.is_empty(), "expected zero warnings: {warnings:?}");
+    assert_eq!(linked_names(&s, comp), ["Alpha", "Beta"]);
+
+    // Local materials, body appearances, face appearances, and visibility all followed their bodies.
+    assert_eq!(s.doc.body_material("Alpha"), "Brass");
+    assert_eq!(s.doc.body_material("Beta"), "Copper");
+    assert_eq!(s.doc.appearances.bodies.get("Alpha"), Some(&red));
+    assert_eq!(s.doc.appearances.bodies.get("Beta"), Some(&blue));
+    assert_eq!(s.doc.appearances.faces.iter().find(|f| f.body == "Alpha").map(|f| &f.look), Some(&green));
+    assert_eq!(s.doc.appearances.faces.iter().find(|f| f.body == "Beta").map(|f| &f.look), Some(&yellow));
+    assert!(!s.body_visible("Alpha"), "hidden state should follow slot 0 (`Beta` -> `Alpha`)");
+    assert!(s.body_visible("Beta"), "visible state should follow slot 1 (`Alpha` -> `Beta`)");
+
+    // Downstream Combine features followed their bodies and rebuilt cleanly.
+    assert!(
+        matches!(&s.doc.feature(comb0).unwrap().kind, solidcraft_doc::FeatureKind::Combine { target, .. } if target == "Alpha"),
+        "comb0 should target Alpha: {:?}",
+        s.doc.feature(comb0).unwrap().kind
+    );
+    assert!(
+        matches!(&s.doc.feature(comb1).unwrap().kind, solidcraft_doc::FeatureKind::Combine { target, .. } if target == "Beta"),
+        "comb1 should target Beta: {:?}",
+        s.doc.feature(comb1).unwrap().kind
+    );
+    assert!(s.model.result(comb0).is_some_and(|r| r.error.is_none()), "comb0 should rebuild without error");
+    assert!(s.model.result(comb1).is_some_and(|r| r.error.is_none()), "comb1 should rebuild without error");
+    assert!((body_volume(&s, "Alpha") - (1000.0 - 64.0)).abs() < 1e-3);
+    assert!((body_volume(&s, "Beta") - (1728.0 - 64.0)).abs() < 1e-3);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A single `edit.undo` after cyclical `component.relink` (`names: "sync"`) restores the exact
+/// original body names, materials, body/face appearances, and downstream feature targets.
+#[test]
+fn relink_sync_names_cycle_single_undo_restores_all_state() {
+    let dir = folder("relink-sync-cycle-undo");
+    let src = dir.join("sub.sc");
+    saved_distinct_boxes(&src, &[("Alpha", 10.0, "Steel"), ("Beta", 12.0, "Aluminum")]);
+
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": src}))["component"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Alpha", "name": "SwapTmp"}));
+    run(&mut s, "body.rename", json!({"body": "Beta", "name": "Alpha"}));
+    run(&mut s, "body.rename", json!({"body": "SwapTmp", "name": "Beta"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Beta"], "material": "Brass"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Alpha"], "material": "Copper"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Beta"], "color": "#ff0000"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Alpha"], "color": "#0000ff"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]], "body": "Beta", "color": "#00ff00"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[46, 6, 12]], "body": "Alpha", "color": "#ffff00"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [2, 2, 6], "body_name": "CutTool0"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [42, 2, 8], "body_name": "CutTool1"}));
+    let comb0 = run(&mut s, "solid.combine", json!({"target": "Beta", "tools": ["CutTool0"], "operation": "cut"}))["feature"].as_u64().unwrap();
+    let comb1 = run(&mut s, "solid.combine", json!({"target": "Alpha", "tools": ["CutTool1"], "operation": "cut"}))["feature"].as_u64().unwrap();
+
+    let red = s.doc.appearances.bodies.get("Beta").cloned().unwrap();
+    let blue = s.doc.appearances.bodies.get("Alpha").cloned().unwrap();
+    let green = s.doc.appearances.faces.iter().find(|f| f.body == "Beta").unwrap().look.clone();
+    let yellow = s.doc.appearances.faces.iter().find(|f| f.body == "Alpha").unwrap().look.clone();
+
+    let out = run(&mut s, "component.relink", json!({"component": comp, "path": src, "names": "sync"}));
+    assert!(out["warnings"].as_array().unwrap().is_empty(), "expected zero warnings: {out}");
+    assert_eq!(linked_names(&s, comp), ["Alpha", "Beta"]);
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(linked_names(&s, comp), ["Beta", "Alpha"]);
+    assert_eq!(s.doc.body_material("Beta"), "Brass");
+    assert_eq!(s.doc.body_material("Alpha"), "Copper");
+    assert_eq!(s.doc.appearances.bodies.get("Beta"), Some(&red));
+    assert_eq!(s.doc.appearances.bodies.get("Alpha"), Some(&blue));
+    assert_eq!(s.doc.appearances.faces.iter().find(|f| f.body == "Beta").map(|f| &f.look), Some(&green));
+    assert_eq!(s.doc.appearances.faces.iter().find(|f| f.body == "Alpha").map(|f| &f.look), Some(&yellow));
+    assert!(matches!(&s.doc.feature(comb0).unwrap().kind, solidcraft_doc::FeatureKind::Combine { target, .. } if target == "Beta"));
+    assert!(matches!(&s.doc.feature(comb1).unwrap().kind, solidcraft_doc::FeatureKind::Combine { target, .. } if target == "Alpha"));
+    assert!(s.model.result(comb0).is_some_and(|r| r.error.is_none()));
+    assert!(s.model.result(comb1).is_some_and(|r| r.error.is_none()));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
