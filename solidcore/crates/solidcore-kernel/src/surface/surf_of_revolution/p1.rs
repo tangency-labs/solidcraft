@@ -2541,9 +2541,11 @@ impl crate::geom::content::Content for SurfOfRevolution {
 mod tests {
     use super::*;
     use crate::curve::line::{BoundedLineOptions, Line};
+    use crate::geom::assert_array::ObjectKey;
     use crate::math::INFINITE_PARAMETER;
     use crate::nurbs::crv_basic::Curve as NurbCurve;
     use crate::nurbs::math::{CPoint, NOW};
+    use crate::surface::surface::Surface;
 
     fn k() -> Kernel {
         Kernel::default()
@@ -3068,9 +3070,9 @@ mod tests {
                 "{name} at {uv:?}: back at {back:?}"
             );
         }
-        let surface = crate::surface::surface::Surface::from(s);
+        let surface = Surface::from(s);
         let mut reports = crate::geom::assert_array::AssertArray::new();
-        let key = crate::geom::assert_array::ObjectKey(1);
+        let key = ObjectKey(1);
         let valid = surface.assert_valid(&k, Some(&mut reports), 2, key);
         assert!(valid.unwrap(), "{name}: {:?}", reports.reports());
     }
@@ -3135,6 +3137,152 @@ mod tests {
                 assert_converts(&format!("X axis {x:?}, [{start}, {end}]"), s);
             }
         }
+    }
+
+    /// The largest distance of `off` from the offset of `s` by `d`, worked out from the
+    /// profile alone. `S(u, v) = Rz(u) P(v)` has the normal `Rz(u) N(v)` with `N` along
+    /// `(z x P) x P'` (the other way with u and v swapped), so the offset is the revolution of
+    /// `P + d N`: every point of `off` must have the radius and height of a point of that
+    /// curve (4000 chords, within 1e-7 of it here), and its corners must be the corners of `s`
+    /// moved by `d N`.
+    fn distance_from_the_true_offset(s: &SurfOfRevolution, off: &Surface, d: f64) -> f64 {
+        let k = k();
+        let domain = s.step_uv_domain();
+        let side = if s.swap_uv() { -d } else { d };
+        let moved = |u: f64, v: f64| {
+            let at = |v| s.evaluate_step_point(&k, Point2::new(u, v)).unwrap();
+            let p = at(v);
+            // the derivative to second order, from points inside the profile
+            let h = if v + 2e-5 <= domain.max().y {
+                1e-5
+            } else {
+                -1e-5
+            };
+            let tangent = (4.0 * at(v + h) - at(v + 2.0 * h) - 3.0 * p) / h;
+            let n = Vec3::Z.cross(p).cross(tangent);
+            p + side / n.length() * n
+        };
+        let (from, to) = (domain.min(), domain.max());
+        let meridian: Vec<(f64, f64)> = (0..=4000)
+            .map(|i| moved(from.x, from.y + (to.y - from.y) * f64::from(i) / 4000.0))
+            .map(|p| (det::hypot(p.x, p.y), p.z))
+            .collect();
+        let nat = off.natural_uv_domain_with_nurb(&k).unwrap();
+        let point = |a: f64, b: f64| {
+            let (a, b) = if s.swap_uv() { (b, a) } else { (a, b) };
+            off.evaluate_point(&k, nat.evaluate(a, b)).unwrap()
+        };
+        let mut worst = 0.0_f64;
+        for (a, u) in [(0.0, from.x), (1.0, to.x)] {
+            for (b, v) in [(0.0, from.y), (1.0, to.y)] {
+                worst = worst.max(point(a, b).distance(moved(u, v)));
+            }
+        }
+        for i in 0..=8 {
+            for j in 0..=8 {
+                let q = point(f64::from(i) / 8.0, f64::from(j) / 8.0);
+                let (r, z) = (det::hypot(q.x, q.y), q.z);
+                let nearest = meridian.windows(2).fold(f64::INFINITY, |best, w| {
+                    let ((r0, z0), (r1, z1)) = (w[0], w[1]);
+                    let (dr, dz) = (r1 - r0, z1 - z0);
+                    let t = ((r - r0) * dr + (z - z0) * dz) / (dr * dr + dz * dz);
+                    let t = t.clamp(0.0, 1.0);
+                    best.min(det::hypot(r - r0 - t * dr, z - z0 - t * dz))
+                });
+                worst = worst.max(nearest);
+            }
+        }
+        worst
+    }
+
+    /// solidcraft#33592: the offset of a surface of revolution is at its distance along the
+    /// surface's normal, wherever the profile lies about the axis and wherever the sweep
+    /// starts, and it passes the surface check. The copies of the sweep circle were flipped to
+    /// the other side of the axis for a sweep starting between 90 and 270 degrees, and the
+    /// profile was moved within the frame's x-z plane whether it lay there or not.
+    #[test]
+    fn an_offset_lies_along_the_normals_whatever_the_profile_and_sweep() {
+        let k = k();
+        let profiles = [
+            ("line in the xz plane", slanted_line(0.0, 1.0)),
+            (
+                "cubic in the xz plane",
+                cubic(
+                    &[
+                        [2.0, 0.0, 0.0],
+                        [2.3, 0.0, 1.0],
+                        [2.1, 0.0, 2.0],
+                        [2.5, 0.0, 3.0],
+                    ],
+                    0.0,
+                    1.0,
+                ),
+            ),
+            (
+                "cubic beside the axis",
+                cubic(
+                    &[
+                        [2.0, 0.0, 0.0],
+                        [2.0, 1.0, 1.0],
+                        [2.5, 2.0, 2.0],
+                        [2.0, 3.0, 3.0],
+                    ],
+                    0.0,
+                    1.0,
+                ),
+            ),
+            (
+                "cubic in space",
+                cubic(
+                    &[
+                        [2.0, 0.0, 0.0],
+                        [2.0, 2.0, 1.0],
+                        [0.0, 3.0, 2.0],
+                        [-2.0, 2.0, 3.0],
+                    ],
+                    0.0,
+                    1.0,
+                ),
+            ),
+        ];
+        let sweeps = [
+            (0.0, 360.0),
+            (0.0, 90.0),
+            (80.0, 170.0),
+            (100.0, 200.0),
+            (200.0, 260.0),
+            (280.0, 350.0),
+            (-60.0, 30.0),
+            (-120.0, 60.0),
+        ];
+        let mut wrong = Vec::new();
+        for (name, profile) in &profiles {
+            for (from, to) in sweeps {
+                for x in [Vec3::X, -Vec3::X] {
+                    for swap in [false, true] {
+                        let domain = Extent2d::from_bounds(from, 0.0, to, 1.0);
+                        let y = Vec3::Z.cross(x);
+                        let gen = profile.clone();
+                        let mut s =
+                            SurfOfRevolution::new(&k, gen, Vec3::ZERO, x, y, domain, swap).unwrap();
+                        s.make_nurb(&k).unwrap();
+                        let surface = Surface::from(s.clone());
+                        for d in [0.1, -0.1] {
+                            let off = surface.create_offset_surface(&k, d, 1e-6).unwrap().unwrap();
+                            let e = distance_from_the_true_offset(&s, &off, d);
+                            let valid = off.assert_valid(&k, None, 2, ObjectKey(1)).unwrap();
+                            if e.is_nan() || e > 1e-6 || !valid {
+                                wrong.push(format!(
+                                    "{name}, [{from}, {to}], X {:+}, swapped {swap}, by {d}: {e:.3e} off, valid {valid}",
+                                    x.x
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     /// A trim that leaves the far side of a profile across the axis moves the NURB's start to
