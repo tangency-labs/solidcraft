@@ -169,7 +169,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .read_only()
         .contract(&THREADS_CONTRACT)
-        .output(output_schema_for::<ModelThreads>),
+        .output(output_schema_for::<ModelThreads>)
+        .params(
+            "no parameters → threads: [{feature, body, designation, major_diameter, radius, pitch, internal, series, class?, hand, starts, axis_point, axis, start, end}] \
+             (mm), the threads of the design as built, cosmetic and modelled, in timeline order: none from a suppressed feature or one past the history marker. Read-only",
+        ),
     CommandSpec::new("model.body_features", "List Body Features", crate::checked!("model.body_features", body_features::model_body_features))
         .icon("inspect")
         .noundo()
@@ -246,7 +250,19 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("list")
         .noundo()
         .contract(&COMMANDS_CONTRACT)
-        .output(output_schema_for::<Vec<CommandEntry>>),
+        .output(output_schema_for::<Vec<CommandEntry>>)
+        .params(
+            "no parameters → [{id, label, tab, panel, icon, shortcut, params, enabled, state: {checked, pressed}, disabled_reason, planned?}]: every command in toolbar order, \
+             then the runtime entries of the installed plugins. params is the command's description as prose; enabled says whether it can run now, \
+             and disabled_reason why not (null when it can). engine.describe gives one command's schemas",
+        ),
+    CommandSpec::new("engine.script_types", "Script Types", crate::checked!("engine.script_types", script_types)).any_part()
+        .icon("list")
+        .noundo()
+        .doc_only()
+        .contract(&SCRIPT_TYPES_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::inspect::ScriptTypesResult>)
+        .params("commands?: [ids or families, e.g. \"solid.box\", \"sketch\"]. Returns {declarations, commands}: the TypeScript declarations (.d.ts) of what a run_script script can call, generated from the command registry: each command as a function taking its parameters as one object (its input schema as the type) and returning its result (its output schema), plus check, expect and cmd. Left out, every command (over a megabyte); give the families you use. Read-only."),
     CommandSpec::new("engine.describe", "Describe Command", crate::checked!("engine.describe", describe)).any_part()
         .icon("list")
         .noundo()
@@ -1039,39 +1055,18 @@ fn model_edges(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn edge_rows(b: &solidcraft_doc::ModelBody) -> Result<Vec<ModelEdge>> {
     let tol = (b.body.size() * 2e-3).max(1e-3);
     let names = solidcraft_doc::naming::edge_names(b);
-    Ok(b.body
-        .edges(tol)?
+    // Measured once per geometry: an agent asks for the same body's edges again and again.
+    Ok(b.edge_measures(tol)?
         .iter()
-        .map(|e| {
-            let (mid, length) = edge_mid_and_length(&b.body, e.index).unwrap_or((e.mid, e.length));
-            ModelEdge {
-                index: e.index,
-                name: names.get(e.index).cloned(),
-                mid: mid.into(),
-                length,
-                start: e.points.first().map(|&p| p.into()),
-                end: e.points.last().map(|&p| p.into()),
-            }
+        .map(|e| ModelEdge {
+            index: e.index,
+            name: names.get(e.index).cloned(),
+            mid: e.mid.into(),
+            length: e.length,
+            start: e.start.map(Into::into),
+            end: e.end.map(Into::into),
         })
         .collect())
-}
-
-/// Edge `index`'s length and the point halfway along it, measured on its exact curve rather than
-/// on the polyline [`solidcraft_kernel::Body::edges`] samples: a small arc on a large part can be
-/// one chord there, and then its length is the chord and its `mid` sits on it (#25739). `None`
-/// where the kernel gives no exact curve or no measure, and the caller keeps the polyline's.
-fn edge_mid_and_length(body: &solidcraft_kernel::Body, index: usize) -> Option<(Vec3, f64)> {
-    let exact = body.edge_exact(index)?;
-    // The interval is on the NURBS form when the edge has one, as every point of the edge is.
-    let interval = Some(exact.interval);
-    let curve = exact.form.unwrap_or(exact.curve);
-    let length = solidcraft_kernel::curves::arc_length(&curve, interval).ok()?;
-    if !(length.is_finite() && length > 0.0) {
-        return None;
-    }
-    let mid = solidcraft_kernel::curves::point_at_arc_length(&curve, interval, false, length * 0.5).ok()?.point;
-    let mid = Vec3::from(mid);
-    mid.is_finite().then_some((mid, length))
 }
 
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
@@ -1150,7 +1145,16 @@ pub(super) fn face_rows(b: &solidcraft_doc::ModelBody) -> Result<Vec<ModelFace>>
                 name: names.get(f.index).cloned(),
                 exact: solidcraft_doc::naming::face_name_exact(b, f.index),
                 area: super::measure_exact::face_area(&b.body, f.index).unwrap_or(f.area),
-                centroid: f.centroid.into(),
+                // A flat face's centroid is that of its exact area: the display polygon of a round
+                // hole runs inside the circle and moves it. The display mesh's for a curved face,
+                // a mesh body or a face the kernel cannot integrate.
+                centroid: f
+                    .plane_normal
+                    .and_then(|_| b.body.face_centroid(f.index).ok().flatten())
+                    .map(|(_, c)| c)
+                    .filter(|c| c.is_finite())
+                    .unwrap_or(f.centroid)
+                    .into(),
                 plane_normal: f.plane_normal.map(Into::into),
                 point: spot.map(|x| x.point.into()),
                 cylinder,
@@ -1196,6 +1200,24 @@ fn surface_fields(kind: FaceSurfaceKind) -> SurfaceFields {
         FaceSurfaceKind::Spline => only(SurfaceType::Spline),
         FaceSurfaceKind::Other => only(SurfaceType::Other),
     }
+}
+
+const SCRIPT_TYPES_CONTRACT: crate::schema::TypedContract<crate::schema::inspect::ScriptTypesParams> = crate::schema::TypedContract::new();
+
+/// The `.d.ts` of a code-mode script's globals (`crate::script_api::declarations`).
+fn script_types(_s: &mut Session, p: &Value) -> Result<Value> {
+    let p: crate::schema::inspect::ScriptTypesParams = serde_json::from_value(p.clone()).map_err(|e| bad("engine.script_types", e.to_string()))?;
+    let only: Vec<String> = p.commands.unwrap_or_default();
+    for o in &only {
+        if crate::script_api::selected(&[o.as_str()]).is_empty() {
+            let o = o.trim_end_matches('.');
+            return Err(bad("engine.script_types", format!("`{o}` is no command or command family a script can call{}", super::did_you_mean(o))));
+        }
+    }
+    let only: Vec<&str> = only.iter().map(String::as_str).collect();
+    let declarations = crate::script_api::declarations(&only);
+    let commands = crate::script_api::selected(&only).len();
+    typed_reply("engine.script_types", crate::schema::inspect::ScriptTypesResult { declarations, commands })
 }
 
 const DESCRIBE_CONTRACT: crate::schema::TypedContract<crate::schema::inspect::DescribeParams> = crate::schema::TypedContract::new();
@@ -1408,6 +1430,22 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
             (b.clone(), *pt, n)
         })
         .collect();
+    // Faces that already show the look, by an entry of their own at that spot: left as they are,
+    // so a repeat changes nothing. Any other assignment goes to the end, where it wins over an
+    // earlier one on the same face.
+    let shown: Vec<bool> = st_names
+        .iter()
+        .map(|(body, pt, name)| {
+            look.as_ref().is_some_and(|l| {
+                let entry = s.doc.appearances.faces.iter().any(|f| f.body == *body && f.point.dist(*pt) < 1e-9 && f.look == *l && f.name == *name);
+                entry
+                    && st.body(body).is_some_and(|mb| {
+                        solidcraft_doc::appearance::face_index_at(mb, *pt)
+                            .is_some_and(|i| s.doc.face_colors(mb).iter().any(|(face, seen)| *face == i && seen == l))
+                    })
+            })
+        })
+        .collect();
     let previous_body_looks: Vec<(String, Option<solidcraft_doc::appearance::Look>)> =
         bodies.iter().map(|b| (b.clone(), s.doc.appearances.bodies.get(b).cloned())).collect();
     let doc = s.doc_mut();
@@ -1432,7 +1470,10 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let a = &mut doc.appearances;
-    for (body, pt) in &faces {
+    for ((body, pt), shown) in faces.iter().zip(shown) {
+        if shown {
+            continue;
+        }
         // One entry per face: a new one replaces any at the same spot.
         a.faces.retain(|f| !(f.body == *body && f.point.dist(*pt) < 1e-9));
         if let Some(l) = &look {

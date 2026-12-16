@@ -148,7 +148,7 @@ pub use query::{
     WallRelation, WallSide,
 };
 pub use refusals::{CallError, CheckFailure, DomeRefusal, DomeShape, FailedTest, HealFailure, LipRefusal, RepairRefusal};
-pub use regions::{PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
+pub use regions::{ParallelFace, ParallelFaces, PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
 pub use sweep::{Helix, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation};
@@ -417,6 +417,9 @@ pub enum BackendError {
     /// The operation failed for a reason the kernel doesn't sort into the kinds above.
     #[error("{0}")]
     Failed(String),
+    /// The contact query could not prove whether the bodies meet.
+    #[error("{0}")]
+    ContactUndecided(String),
     /// Stopped by the cancel token.
     #[error("{0} cancelled")]
     Cancelled(String),

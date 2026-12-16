@@ -1292,6 +1292,11 @@ impl HeldBody for Loopback {
         Some(near.map(|all| all.into_iter().map(|(f, d)| (f as u64, d)).collect()).map_err(BackendError::from))
     }
 
+    fn meets(&self, other: &dyn HeldBody, tol: f64) -> Option<Result<bool, BackendError>> {
+        let other = other.as_any().downcast_ref::<Loopback>()?;
+        Some(self.body.meets_exact(&other.body, tol).map_err(BackendError::from))
+    }
+
     fn interiors_disjoint(&self, other: &dyn HeldBody) -> Option<Result<Option<bool>, BackendError>> {
         // solidcore's certified test on the two bodies it holds.
         let other = other.as_any().downcast_ref::<Loopback>()?;
@@ -1782,6 +1787,32 @@ mod tests {
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
+    #[test]
+    fn body_contact_between_held_boxes_uses_their_kernel() {
+        let held = hold(boxed());
+        for (x, expected) in [(9.9, true), (10.001, true), (10.01, false)] {
+            let other = crate::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 5.0, 5.0, 5.0)).unwrap();
+            let other = hold(other);
+            assert_eq!(held.meets(&other).unwrap(), expected, "other starts at x={x}");
+            assert_eq!(other.held_record_reads(), Some((false, 0)));
+        }
+        assert_eq!(held.held_record_reads(), Some((false, 0)));
+    }
+
+    #[test]
+    fn body_contact_between_held_boxes_keeps_an_undecided_verdict() {
+        // The 7 mm diagonal gives the same contact reach as the 0.0014 mm gap.
+        let size = Vec3::new(2.0, 3.0, 6.0);
+        let corner = Vec3::new(2.0014, 0.0, 0.0);
+        let target = hold(crate::box_solid(Vec3::ZERO, size).unwrap());
+        let tool = hold(crate::box_solid(corner, corner + size).unwrap());
+
+        let contact = target.meets(&tool);
+        assert!(matches!(contact, Err(crate::KernelError::ContactUndecided(_))), "{contact:?}");
+        assert_eq!(target.held_record_reads(), Some((false, 0)));
+        assert_eq!(tool.held_record_reads(), Some((false, 0)));
+    }
+
     /// A held body mirrored or scaled is its kernel's ([`HeldBody::transformed`]): the same record
     /// as solidcore's transform of its own body, with a history over the held body that checks.
     /// A drilled box mirrored across x = 0 and scaled by 2 along z.
@@ -1812,6 +1843,21 @@ mod tests {
             let want = crate::topo::own_face_area(&drilled, f, 1e-2).unwrap();
             assert_eq!(held.held_face_area(f, 1e-2).flatten().map(f64::to_bits), Some(want.to_bits()), "face {f}");
         }
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// What List Faces reads ([`Body::face_area`]) of a held body is its kernel's integration, the
+    /// same as solidcore's on its own body, with no record made; past the faces it is none.
+    #[test]
+    fn list_faces_areas_of_a_held_body_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        for f in 0..drilled.face_count() {
+            let want = drilled.face_area(f).unwrap().unwrap();
+            assert_eq!(held.face_area(f).unwrap().map(f64::to_bits), Some(want.to_bits()), "face {f}");
+        }
+        assert_eq!(held.face_area(drilled.face_count()).unwrap(), None);
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 

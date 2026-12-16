@@ -666,6 +666,23 @@ impl Body {
         refused("outline cuts")
     }
 
+    /// Two extreme points of the exact trim curves of the selected faces.
+    pub fn face_boundary_ends(&self, _faces: &[usize], _axis: Vec3) -> Result<Option<[Vec3; 2]>> {
+        refused("face boundary ends")
+    }
+
+    /// Whether a cylinder generator reaches the selected trims.
+    pub fn cylinder_generator_meets_faces(
+        &self,
+        _faces: &[usize],
+        _through: Vec3,
+        _axis: Vec3,
+        _plane_normal: Vec3,
+        _tolerance: f64,
+    ) -> Result<bool> {
+        refused("line on faces")
+    }
+
     /// The same body: the stub keeps no extrude cap certificates.
     ///
     /// # Errors
@@ -1057,6 +1074,11 @@ impl Body {
     #[must_use]
     pub fn face_edge_polylines(&self, _face: usize) -> Vec<Vec<Vec3>> {
         unanswered("Body::face_edge_polylines", Vec::new())
+    }
+
+    /// Exact boundary queries require the geometry backend.
+    pub fn planar_boundary_openings(&self, _face: usize, _plane: &cad_values::Plane, _eps: f64) -> Result<Vec<(f64, bool)>> {
+        Err(KernelError::Invalid("pick the planar rim face".into()))
     }
 
     /// The face within `reach` of `p`.
@@ -1519,6 +1541,14 @@ pub fn point_closest(_p: Vec3, _b: &Body, _to: Members) -> Result<Option<BodyDis
 /// Always, in the stub build.
 pub fn segment_closest(_start: Vec3, _end: Vec3, _body: &Body, _to: Members) -> Result<Option<BodyDistance>> {
     refused("closest point")
+}
+
+/// `body`'s faces seen along `plane`'s normal.
+///
+/// # Errors
+/// Always, in the stub build: it reads no face.
+pub fn parallel_faces(_body: &Body, _plane: &Plane) -> Result<solidcraft_kernel_api::ParallelFaces> {
+    refused("parallel faces")
 }
 
 /// The regions where `plane` cuts `body`.

@@ -208,11 +208,45 @@ pub fn hidden_lines_on(
     cancel: &(dyn Fn() -> bool + Sync),
     workers: &dyn Workers,
 ) -> Result<Drawing, HlrError> {
+    hidden_lines_of_on(defs, scene, &[], view, opts, cancel, workers)
+}
+
+/// [`hidden_lines`] drawing the lines of only the placements `lines_of` marks (one flag per
+/// placement; empty marks every one), the others only hiding what lies behind them: their lines
+/// come back with no pieces or are left out, and the lines drawn are those of the whole drawing
+/// ([`solidcore_ops::hlr::hidden_lines_of_on`]).
+///
+/// # Errors
+/// As [`hidden_lines`], and a `lines_of` that is neither empty nor one flag per placement.
+pub fn hidden_lines_of(
+    defs: &[Prepared],
+    scene: &[Placement],
+    lines_of: &[bool],
+    view: &View,
+    opts: &Options,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<Drawing, HlrError> {
+    hidden_lines_of_on(defs, scene, lines_of, view, opts, cancel, &Threads)
+}
+
+/// [`hidden_lines_of`] on the threads `workers` runs ([`solidcore_ops::hlr::hidden_lines_of_on`]).
+///
+/// # Errors
+/// As [`hidden_lines_of`].
+pub fn hidden_lines_of_on(
+    defs: &[Prepared],
+    scene: &[Placement],
+    lines_of: &[bool],
+    view: &View,
+    opts: &Options,
+    cancel: &(dyn Fn() -> bool + Sync),
+    workers: &dyn Workers,
+) -> Result<Drawing, HlrError> {
     let scene: Vec<k::Placement> = scene.iter().map(kernel_placement).collect();
     let k_view = kernel_view(view);
     let k_opts = kernel_options(opts);
     let k_workers = KernelWorkers(workers);
-    k::hidden_lines_on(defs, &scene, &k_view, &k_opts, cancel, &k_workers).map(drawing).map_err(error)
+    k::hidden_lines_of_on(defs, &scene, lines_of, &k_view, &k_opts, cancel, &k_workers).map(drawing).map_err(error)
 }
 
 /// The silhouettes of `def`'s curved faces placed by `p` and seen in `view`
