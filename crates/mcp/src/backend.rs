@@ -362,9 +362,15 @@ impl Headless {
                 let mut scene = solidcraft_engine::view::scene_with_guides(s, &cam, &s.section, guides).map_err(|e| e.to_string())?;
                 // Drawn on the GPU by the renderer the host installed (`solidcraft-cli mcp`).
                 use solidcraft_engine::capture;
+                let transparent = p.get("transparent").and_then(Value::as_bool).unwrap_or(false);
+                if transparent && labels {
+                    return Err("ui.render: `transparent` and `labels` cannot be used together".into());
+                }
                 let (png, labels) = if labels {
                     let (png, labels) = capture::png_with_body_labels(s, &mut scene, &cam, w, h, false)?;
                     (png, Some(labels))
+                } else if transparent {
+                    (capture::png_transparent(&mut scene, &cam, w, h)?, None)
                 } else {
                     (capture::png(&scene, &cam, w, h)?, None)
                 };

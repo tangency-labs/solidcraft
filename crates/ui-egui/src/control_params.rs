@@ -393,7 +393,7 @@ pub(crate) struct Help {
     pub item: Option<String>,
 }
 
-/// `ui.render {path?, width?, height?, grid?, axes?, labels?}`: `grid` and `axes` as the window shows
+/// `ui.render {path?, width?, height?, grid?, axes?, labels?, transparent?}`: `grid` and `axes` as the window shows
 /// them when left out.
 #[derive(Deserialize)]
 pub(crate) struct Render {
@@ -405,6 +405,8 @@ pub(crate) struct Render {
     pub grid: Option<bool>,
     pub axes: Option<bool>,
     pub labels: Option<RenderLabels>,
+    /// Leave the background out: clear pixels around the model, as `solidcraft-cli snapshot --transparent`.
+    pub transparent: Option<bool>,
 }
 
 #[derive(Deserialize)]
