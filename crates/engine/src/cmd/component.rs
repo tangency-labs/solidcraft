@@ -122,7 +122,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("component")
         .contract(&FROM_BODIES_CONTRACT)
         .output(output_schema_for::<FromBodiesResult>)
-        .params("bodies: [names] → one new component per body, named after it"),
+        .params(
+            "bodies: [names] → one new component per body in the active component, named after it; a Body Transfer feature \
+             moves each body into its component and keeps it where it is in the world. All or none, in one undo step; refused \
+             while the timeline is rolled back → components: [{component, body, feature}] in the order of bodies",
+        ),
     CommandSpec::new("component.activate", "Activate Component", crate::checked!("component.activate", activate))
         .icon("activate")
         .noundo()
