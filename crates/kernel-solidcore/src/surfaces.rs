@@ -3043,13 +3043,26 @@ mod imp {
 
     /// The record `r` sewn at `tol`, the result taken when `accept` (given SMLib's input and
     /// result) does; sewn with the body's tolerance raised over its widest item when `cover`.
-    fn stitched_with(r: &Brep, tol: f64, cover: bool, requested: bool, mut accept: impl FnMut(&SmBrep, &SmBrep) -> Result<()>) -> Result<(Body, Option<History>)> {
+    fn stitched_with(
+        r: &Brep,
+        tol: f64,
+        cover: bool,
+        requested: bool,
+        mut accept: impl FnMut(&SmBrep, &SmBrep) -> Result<()>,
+    ) -> Result<(Body, Option<History>)> {
         // Import can rotate a loop's start, reverse a support's orientation, or
         // choose a different canonical traversal without changing its topology.
         // Use the same verified record/native correspondence as booleans.
         let (brep, order) = crate::native::smlib_record_ordered(r)?;
         let tagged = brep.tagged(0).map_err(sm("stitch"))?;
-        let (sewn, _closed) = if requested { tagged.stitch_at_requested_tolerance(tol) } else if cover { tagged.stitch(tol) } else { tagged.stitch_uncovered(tol) }.map_err(sm("stitch"))?;
+        let (sewn, _closed) = if requested {
+            tagged.stitch_at_requested_tolerance(tol)
+        } else if cover {
+            tagged.stitch(tol)
+        } else {
+            tagged.stitch_uncovered(tol)
+        }
+        .map_err(sm("stitch"))?;
         accept(&brep, &sewn)?;
         let (record, kept) = sewn.to_native_ordered().map_err(|e| failed(format!("SMLib stitch: {e}")))?;
         let h = order.and_then(|order| sewn.history().ok().and_then(|raw| raw.history(&[order], &kept).ok()));
