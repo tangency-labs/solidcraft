@@ -8127,6 +8127,7 @@ impl Document {
             annotations,
             welds,
             weld_execution_class,
+            weld_symbol_look,
             bend_notes,
             visibility,
             drawings,
@@ -8155,6 +8156,7 @@ impl Document {
             && *annotations == other.annotations
             && *welds == other.welds
             && *weld_execution_class == other.weld_execution_class
+            && *weld_symbol_look == other.weld_symbol_look
             && *bend_notes == other.bend_notes
             && *timeline_groups == other.timeline_groups
             && *marker == other.marker

@@ -1000,7 +1000,16 @@ fn a_spot_s_fit_up_notice_names_a_sheet_it_found_by_its_new_name() {
         ..WeldSettings::default()
     });
     let doc = crate::Document {
-        welds: vec![WeldRecord { id: 7, number: 1, label: None, settings: s, symbol: None, symbol_place: None }],
+        welds: vec![WeldRecord {
+            id: 7,
+            number: 1,
+            label: None,
+            settings: s,
+            symbol: None,
+            symbol_place: None,
+            suppressed: false,
+            symbol_deleted: false,
+        }],
         ..crate::Document::default()
     };
     let state = |upper: &str| {
