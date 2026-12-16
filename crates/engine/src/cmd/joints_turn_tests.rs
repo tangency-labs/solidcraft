@@ -192,8 +192,7 @@ fn probe_33792_drive_with_threads() {
 #[ignore = "probe"]
 fn probe_33792_root_features() {
     use std::sync::Arc;
-    // (label, cut first, cut hits the moving part)
-    for (label, cut_first, cut_moving) in [("threads then cut", false, true), ("cut then threads", true, true), ("cut of static part then threads", true, false)] {
+    for mid in ["none", "cyl_join", "cyl_cut", "fillet", "box_new", "chamfer", "cyl_new_cut_all"] {
         let mut s = Session::default();
         run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
         run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "body_name": "BaseBox"}));
@@ -211,44 +210,43 @@ fn probe_33792_root_features() {
             "joint.create",
             json!({"type": "revolute", "flip": true, "name": "J", "a": {"occurrence": "Base", "point": [10, 10, 10], "z": [0, 0, 1]}, "b": {"occurrence": "Arm", "point": [10, 10, 10], "z": [0, 0, 1]}}),
         );
-        let target = if cut_moving { "ArmBox" } else { "BaseBox" };
-        let cut = |s: &mut Session, z: f64| {
-            run(s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [5, 5, z], "operation": "cut", "targets": [target]}));
+        // The one feature that depends on where the arm is.
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [5, 5, 12], "operation": "cut", "targets": ["ArmBox"]}));
+        let r = match mid {
+            "cyl_join" => s.execute("solid.cylinder", &json!({"radius": 1, "height": 3, "base": [230, 0, 10], "operation": "join", "targets": ["S1"]})),
+            "cyl_cut" => s.execute("solid.cylinder", &json!({"radius": 1, "height": 5, "base": [230, 0, 7], "operation": "cut", "targets": ["S1"]})),
+            "fillet" => s.execute("solid.fillet", &json!({"edges": [[234, 0, 10]], "radius": 0.5, "body": "S1"})),
+            "chamfer" => s.execute("solid.chamfer", &json!({"edges": [[234, 0, 10]], "distance": 0.5, "body": "S1"})),
+            "box_new" => s.execute("solid.box", &json!({"length": 3, "width": 3, "height": 3, "corner": [400, 0, 0], "body_name": "Extra"})),
+            "cyl_new_cut_all" => s.execute("solid.cylinder", &json!({"radius": 1, "height": 5, "base": [230, 0, 7], "operation": "cut"})),
+            _ => Ok(json!({})),
         };
-        let threads = |s: &mut Session| {
-            for i in 0..6 {
-                let r = s.execute(
-                    "solid.thread",
-                    &json!({"faces": [{"body": format!("S{i}"), "point": [204.0 + 30.0 * i as f64, 0, 5]}], "designation": "M8", "modeled": true}),
-                );
-                if let Err(e) = r {
-                    eprintln!("PROBE thread failed {e}");
-                }
+        if let Err(e) = r {
+            eprintln!("PROBE mid {mid} failed {e}");
+        }
+        for i in 0..6 {
+            let r = s.execute(
+                "solid.thread",
+                &json!({"faces": [{"body": format!("S{i}"), "point": [204.0 + 30.0 * i as f64, 0, 5]}], "designation": "M8", "modeled": true}),
+            );
+            if let Err(e) = r {
+                eprintln!("PROBE thread failed {e}");
             }
-        };
-        if cut_first {
-            cut(&mut s, 12.0);
-            threads(&mut s);
-        } else {
-            threads(&mut s);
-            cut(&mut s, 12.0);
         }
         let errs = s.model.results.iter().filter(|r| r.error.is_some()).count();
-        for step in 0..3 {
+        for step in 0..2 {
             let before: Vec<_> = s.model.results.iter().map(|r| (r.id, Arc::as_ptr(&r.state))).collect();
-            let t = std::time::Instant::now();
             run(&mut s, "joint.drive", json!({"joint": "J", "value": 10.0 * (step + 1) as f64}));
-            let ms = t.elapsed().as_secs_f64() * 1e3;
             let ran: Vec<String> = s
                 .model
                 .results
                 .iter()
                 .zip(&before)
                 .filter(|(r, (id, p))| r.id != *id || Arc::as_ptr(&r.state) != *p)
-                .map(|(r, _)| s.doc.feature(r.id).map(|f| format!("{}", format!("{:?}", f.kind).split([' ', '{']).next().unwrap_or(""))).unwrap_or_default())
+                .map(|(r, _)| s.doc.feature(r.id).map(|f| format!("{:?}", f.kind).split([' ', '{']).next().unwrap_or("").to_string()).unwrap_or_default())
                 .collect();
             eprintln!(
-                "PROBE root {label} step {step}: {ms:.0} ms errs {errs} features {} recomputed {} restored {} changed {:?}",
+                "PROBE root mid={mid} step {step}: errs {errs} features {} recomputed {} restored {} changed {:?}",
                 s.model.results.len(),
                 s.model.last_recomputed,
                 s.model.last_restored,
