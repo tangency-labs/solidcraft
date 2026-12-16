@@ -271,13 +271,13 @@ fn sweep_boxes(bodies: &[&solidcraft_doc::ModelBody]) -> Vec<(Aabb3, bool)> {
     let mut order = first;
     order.extend(rest);
     let measured = solidcraft_kernel::map_on_threads(&order, 16, |&i| bodies.get(i).map(|b| one(b)));
-    let mut out = vec![(Aabb3::EMPTY, true); bodies.len()];
+    let mut out: Vec<Option<(Aabb3, bool)>> = vec![None; bodies.len()];
     for (idx, bx) in order.into_iter().zip(measured) {
-        if let (Some(slot), Some(bb)) = (out.get_mut(idx), bx) {
-            *slot = bb;
+        if let Some(slot) = out.get_mut(idx) {
+            *slot = bx.flatten();
         }
     }
-    out
+    out.into_iter().zip(bodies).map(|(bx, b)| bx.unwrap_or_else(|| one(b))).collect()
 }
 
 /// The design's solid bodies in world placement, and the occurrences each sits in: what a sweep
