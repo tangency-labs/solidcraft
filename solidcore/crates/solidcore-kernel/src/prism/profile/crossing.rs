@@ -319,7 +319,7 @@ mod tests {
             // Shifting by 0.5 puts every point at y>=0.3, above A's y<=0.02.
             for (left, right) in [(&a, &b), (&b, &a)] {
                 assert_eq!(loops_meet(left, right, 0.001), shift == 0.0);
-                let reversed: Vec<_> = right.iter().rev().map(|s| s.reversed()).collect();
+                let reversed: Vec<_> = right.iter().rev().map(Seg2::reversed).collect();
                 assert_eq!(loops_meet(left, &reversed, 0.001), shift == 0.0);
             }
         }
