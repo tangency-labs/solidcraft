@@ -81,7 +81,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<StitchParams>(), &with(&["allow_open", "bodies", "tolerance"]));
     assert_keys(
         input_schema_for::<PatchParams>(),
-        &["body", "body_name", "body_names", "continuity", "crown", "edges", "name", "participants", "points", "profiles", "profiles_3d", "sketch"],
+        &with(&["body", "continuity", "crown", "edges", "groups", "points", "profiles", "profiles_3d", "rails", "single_face", "sketch", "splits"]),
     );
     assert_keys(input_schema_for::<UnstitchParams>(), &with(&["body", "faces"]));
     assert_keys(input_schema_for::<ReverseNormalParams>(), &with(&["body", "faces"]));
@@ -850,6 +850,7 @@ fn surface_patch_contract_and_reply() {
         ("surface.patch", json!({"profiles_3d": "x"})),
         ("surface.patch", json!({"profiles_3d": []})),
         ("surface.patch", json!({"profiles_3d": [1.5]})),
+        ("surface.patch", json!({"rails": []})),
         ("surface.patch", json!({"sketch": null})),
         ("surface.patch", json!({"profiles": null})),
         ("surface.patch", json!({"edges": vec![[0, 0, 0]; 10_001]})),
@@ -866,7 +867,7 @@ fn surface_patch_contract_and_reply() {
     let r = check(&mut s, json!({"sketch": "S", "body_name": "Sheet2"}));
     assert_eq!(r["crown"], json!(0.0), "{r}");
     assert_eq!(r["continuity"], json!({}), "every edge g0: {r}");
-    check(&mut s, json!({"sketch": "S", "profiles": 0, "body_name": "Sheet3"}));
+    check(&mut s, json!({"sketch": "S", "profiles": 0, "body_name": "Sheet3", "rails": null}));
     // A fitted patch on the saddle's rim: the crown comes back in the reply.
     let z = |x: f64| 50.0 - (1600.0 - x * x).sqrt();
     let rim = json!([[14, 0, z(14.0)], [0, 14, z(0.0)], [-14, 0, z(-14.0)], [0, -14, z(0.0)]]);

@@ -1390,6 +1390,9 @@ fn patch_profiles_3d_schema(_: &mut SchemaGenerator) -> Schema {
 
 fn patch_rails<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     let v = Value::deserialize(d)?;
+    if v.is_null() {
+        return Ok(None);
+    }
     if let Some(problem) = guide_rails_problem(&v, Some("patch"), false) {
         return Err(D::Error::custom(problem));
     }
@@ -1398,7 +1401,7 @@ fn patch_rails<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Erro
 
 fn patch_rails_schema(generator: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "type": "array",
+        "type": ["array", "null"],
         "minItems": 1,
         "maxItems": 2,
         "description": "Internal guide curves on an edge-bounded patch, one chain of sketch curves per guide.",

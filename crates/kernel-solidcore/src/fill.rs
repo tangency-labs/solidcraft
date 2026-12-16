@@ -223,6 +223,24 @@ pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<
     body.require_brep("patch")?;
     let record = crate::native::brep_record(body)?;
     let chain = picked_loop(&record, at, pick_reach(body))?;
+    // A free rim closes an opening. A point on a retained face away from that rim
+    // would pull the patch back into the existing shell.
+    if !spec.points.is_empty() && chain.iter().all(|&(i, _)| record.edges.get(i).is_some_and(|edge| edge.uses.len() == 1)) {
+        let tolerance = face_tolerance(body);
+        let on_body = crate::trimmed_guides(body, &spec.points, tolerance)?;
+        for (&point, on_body) in spec.points.iter().zip(on_body) {
+            if on_body
+                && !chain.iter().filter_map(|&(i, _)| record.edges.get(i)).any(|edge| {
+                    solidcore_ops::curve::closest_point_over(edge.parameters(), edge.interval, point.into(), tolerance)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|closest| closest.distance <= tolerance)
+                })
+            {
+                return Err(KernelError::Invalid("a patch point lies on an existing face away from the contour".into()));
+            }
+        }
+    }
     let mut orders = vec![spec.continuity; chain.len()];
     for (p, g) in &spec.edges {
         let e = nearest_edge(&record, *p, pick_reach(body)).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
@@ -565,6 +583,8 @@ fn trimmed_fit(
     };
     let tol = face_tolerance(body);
     let target = angle_tol / solidcraft_geom::fill_iso::turn(1.0, 2, size);
+    // A divided contour uses this one-face fit even without the output face limit.
+    let refine_curvature = spec.single_face || !spec.splits.is_empty();
     let build = |surface, ccw, pcurves: &Pcurves, mut report: PatchReport| {
         let patch = patch_body(body, record, chain, surface, ccw, pcurves, tol)?;
         if patch.face_count() != 1 || patch.edge_count() != chain.len() {
@@ -595,7 +615,7 @@ fn trimmed_fit(
                 .and_then(project)
         };
         match fit(f64::MAX) {
-            Ok((patch, report, target)) if !spec.single_face || report.jumps[2] <= target => return Ok((patch, report, target)),
+            Ok((patch, report, target)) if !refine_curvature || report.jumps[2] <= target => return Ok((patch, report, target)),
             rough => {
                 if rough.is_ok()
                     && let Ok(refined) = fit(target)
@@ -623,7 +643,7 @@ fn trimmed_fit(
         build(crate::surfaces::spline_surface(&fit.surface), fit.counter_clockwise, &Pcurves::Computed, report)
     };
     let free = fit_free(curvature_tol);
-    if spec.single_face
+    if refine_curvature
         && curvature_tol > target
         && free.as_ref().is_ok_and(|(_, report, _)| report.jumps[2] > target)
         && let Ok(refined) = fit_free(target)

@@ -316,12 +316,9 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
         _ => return false,
     };
     let orders = if patch { crate::dialogs_surface::patch_orders() } else { crate::dialogs_surface::boundary_orders() };
-    let tip = if patch {
-        crate::dialogs_surface::patch_continuity_tip()
-    } else {
-        crate::dialogs_surface::continuity_help(crate::dialogs_surface::levels(&orders), None)
-    };
-    let mut labels: Vec<_> = orders.iter().map(|g| g.label_id()).collect();
+    let levels = crate::dialogs_surface::levels(&orders);
+    let tip = if patch { crate::dialogs_surface::patch_continuity_tip() } else { crate::dialogs_surface::continuity_help(levels, None) };
+    let mut labels = levels.labels().to_vec();
     if patch {
         labels.insert(0, "app_bar.default");
     }
@@ -335,7 +332,7 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
         .max()
         .unwrap_or(0);
     let split_orders = &orders[..orders.len().min(3)];
-    let split_labels: Vec<_> = split_orders.iter().map(|g| g.label_id()).collect();
+    let split_labels = crate::dialogs_surface::levels(split_orders).labels();
     let mut drafts: Vec<_> = listed
         .iter()
         .map(|curve| {
@@ -422,7 +419,7 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
                         &step_split_fraction,
                     ));
                     children.push(Field::text(&part.second_number_id, tr!("ui.patch_second_group"), &mut part.second_number, ""));
-                    children.push(Field::choice(&part.second_order_id, tr!("ui.patch_second_continuity"), &mut part.second_order, &split_labels));
+                    children.push(Field::choice(&part.second_order_id, tr!("ui.patch_second_continuity"), &mut part.second_order, split_labels));
                     if show_strength {
                         children.push(Field::expr(&part.second_strength_id, tr!("ui.patch_second_strength"), &mut part.second_strength, "1"));
                     }

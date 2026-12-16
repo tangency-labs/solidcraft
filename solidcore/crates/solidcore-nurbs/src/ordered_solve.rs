@@ -511,10 +511,13 @@ impl SparseNormal {
 
     fn solve(self, mut b: Vec<f64>) -> Result<Vec<f64>> {
         use faer::dyn_stack::{MemBuffer, MemStack};
+        use faer::linalg::cholesky::llt::factor::{LltParams, LltRegularization};
         use faer::sparse::linalg::amd;
-        use faer::sparse::linalg::cholesky::{factorize_symbolic_cholesky, SymmetricOrdering};
+        use faer::sparse::linalg::cholesky::{
+            factorize_symbolic_cholesky, CholeskySymbolicParams, SymmetricOrdering,
+        };
         use faer::sparse::{CreationError, FaerError, SparseColMat, Triplet};
-        use faer::{Conj, MatMut, Par, Side};
+        use faer::{Conj, MatMut, Par, Side, Spec};
 
         if let Some(failure) = self.failure {
             return refuse(failure);
@@ -567,7 +570,7 @@ impl SparseNormal {
             &mut order,
             &mut inverse,
             matrix.symbolic(),
-            Default::default(),
+            amd::Control::default(),
             MemStack::new(&mut workspace),
         )
         .map_err(map_error)?;
@@ -583,7 +586,7 @@ impl SparseNormal {
             matrix.symbolic(),
             Side::Upper,
             ordering,
-            Default::default(),
+            CholeskySymbolicParams::default(),
         )
         .map_err(map_error)?;
         if symbolic.len_val() > MAX_FACTOR_VALUES {
@@ -591,17 +594,17 @@ impl SparseNormal {
         }
         let mut values = filled(symbolic.len_val(), 0.0)?;
         let par = Par::Seq;
-        let mut workspace =
-            allocate(symbolic.factorize_numeric_llt_scratch::<f64>(par, Default::default()))?;
+        let params = Spec::<LltParams, f64>::default();
+        let mut workspace = allocate(symbolic.factorize_numeric_llt_scratch::<f64>(par, params))?;
         let factor = symbolic
             .factorize_numeric_llt(
                 &mut values,
                 matrix.as_ref(),
                 Side::Upper,
-                Default::default(),
+                LltRegularization::default(),
                 par,
                 MemStack::new(&mut workspace),
-                Default::default(),
+                params,
             )
             .map_err(|_| error(LinearSolveFailure::PatchSingular))?;
         drop(workspace);

@@ -1242,15 +1242,15 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             if (!profiles.is_empty() || picks.iter().all(|pick| !matches!(pick, Sel::Edge { .. }))) && rails.iter().any(|rail| !rail.is_empty()) {
                 return Err(tr!("ui.patch_guide_needs_edges").to_owned());
             }
-            if let Some((sk, _)) = profiles.first() {
+            let mut p = if let Some((sk, _)) = profiles.first() {
                 let idx: Vec<usize> = profiles.iter().filter(|(s, _)| s == sk).map(|(_, i)| *i).collect();
-                ("surface.patch", json!({"sketch": sk, "profiles": idx, "single_face": single_face}))
+                json!({"sketch": sk, "profiles": idx})
             } else if let Some((sk, loops)) = patch_3d_loops(app, picks)? {
-                ("surface.patch", json!({"sketch": sk, "profiles_3d": loops, "single_face": single_face}))
+                json!({"sketch": sk, "profiles_3d": loops})
             } else {
                 let edges: Vec<Value> = picks.edge_points().into_iter().map(pt).collect();
                 let body = picks.iter().find_map(|x| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None });
-                let mut p = json!({"edges": edges, "body": body, "single_face": single_face});
+                let mut p = json!({"edges": edges, "body": body});
                 if !groups.is_empty() {
                     p["groups"] = json!(crate::boundary_curves::patch_numbers(picks, groups, splits));
                 }
@@ -1298,8 +1298,12 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                     p["points"] = json!(points);
                 }
                 crate::dialogs_sweep::rail_params(app, 0, &rails, &mut p)?;
-                ("surface.patch", p)
+                p
+            };
+            if *single_face {
+                p["single_face"] = json!(true);
             }
+            ("surface.patch", p)
         }
         Surf::Offset { chain, .. } => {
             need(0, "the faces to offset")?;
