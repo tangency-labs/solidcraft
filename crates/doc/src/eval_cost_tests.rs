@@ -19342,3 +19342,211 @@ fn probe_33792_neighbour_cost() {
         }
     }
 }
+
+/// What a drive of [`beside_design`] needs to know about it.
+struct Beside {
+    doc: Document,
+    pocket: u64,
+}
+
+/// A plate with a screw standing in it and a pad sitting flush on its top, in the still part or in
+/// the turned one (`on_turned`), and the root part's features after them: a cut into the turned
+/// part that reads where the part is (built again on every drive), a round on the plate's corner, a
+/// hole through the plate, a modelled thread on the screw. Each of those names its faces from
+/// geometry beside the bodies it reads, with the screw and the pad standing in the plate's box.
+fn beside_design(on_turned: bool) -> Beside {
+    let (mut doc, fixed, turned) = grounded_and_turned_parts("beside");
+    let comp = if on_turned { turned } else { fixed };
+    // The turned part's arm lies at x 0 to 200, y -105 to -95, z 45 to 55: the plate lies beside it.
+    let (at, up) = if on_turned { (Vec3::new(20.0, -88.0, 45.0), 45.0) } else { (Vec3::new(300.0, -15.0, 0.0), 0.0) };
+    let block = |doc: &mut Document, corner: Vec3, size: [f64; 3], name: &str| {
+        let kind = FeatureKind::Box {
+            corner: point_expr(corner),
+            length: size[0].to_string().into(),
+            width: size[1].to_string().into(),
+            height: size[2].to_string().into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        let id = doc.add_feature(kind, Some(name)).unwrap();
+        let f = doc.feature_mut(id).unwrap();
+        f.component = comp;
+        f.body_names = vec![name.into()];
+        id
+    };
+    block(&mut doc, at, [30.0, 30.0, 2.0], "Plate");
+    let screw_base = Vec3::new(at.x + 15.0, at.y + 15.0, up + 1.5);
+    let screw = doc
+        .add_feature(
+            FeatureKind::Cylinder {
+                base: point_expr(screw_base),
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "3".into(),
+                height: "8".into(),
+                operation: Operation::NewBody,
+                references: Vec::new(),
+            },
+            Some("Screw"),
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(screw).unwrap();
+        f.component = comp;
+        f.body_names = vec!["Screw".into()];
+    }
+    block(&mut doc, Vec3::new(at.x + 5.0, at.y + 20.0, up + 2.0), [10.0, 8.0, 3.0], "Pad");
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    let arm = seed.state().bodies.iter().find(|b| doc.model_body_component(b) == turned && b.name != "Plate" && b.name != "Screw" && b.name != "Pad");
+    let arm = arm.map(|b| b.name.clone()).unwrap();
+    // The root part's cut into the arm: where the arm is, the cut is.
+    let pocket = block(&mut doc, Vec3::new(50.0, -103.0, 47.0), [4.0, 4.0, 4.0], "Pocket");
+    {
+        let f = doc.feature_mut(pocket).unwrap();
+        if let FeatureKind::Box { operation, .. } = &mut f.kind {
+            *operation = Operation::Cut;
+        }
+        f.component = 0;
+        f.body_names = Vec::new();
+        f.participants = vec![arm];
+    }
+    // A round on the plate's first corner, a hole through it, both by the root part.
+    let round = doc
+        .add_feature(
+            FeatureKind::Fillet {
+                faces: Vec::new(),
+                edges: vec![Position(Vec3::new(at.x, at.y, up + 1.0))],
+                radius: "0.5".into(),
+                body: None,
+                style: Default::default(),
+                fit: Default::default(),
+                corner: Default::default(),
+                setbacks: Vec::new(),
+                turn: Default::default(),
+                tangent_chain: false,
+                edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
+            },
+            Some("Round"),
+        )
+        .unwrap();
+    doc.feature_mut(round).unwrap().component = 0;
+    let hole = doc
+        .add_feature(
+            FeatureKind::Cylinder {
+                base: point_expr(Vec3::new(at.x + 6.0, at.y + 6.0, up - 0.5)),
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "1.5".into(),
+                height: "3".into(),
+                operation: Operation::Cut,
+                references: Vec::new(),
+            },
+            Some("Hole"),
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(hole).unwrap();
+        f.component = 0;
+        f.body_names = Vec::new();
+        f.participants = vec!["Plate".into()];
+    }
+    let mut thread = marking(Vec3::new(screw_base.x + 3.0, screw_base.y, up + 5.0));
+    if let FeatureKind::Thread { modeled, designation, target_bodies, continuous_flanks, .. } = &mut thread {
+        *modeled = true;
+        *designation = Some("M6".into());
+        *target_bodies = vec!["Screw".into()];
+        *continuous_flanks = true;
+    }
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    let names = face_point_names(&doc, &seed.state(), &thread, 0).unwrap();
+    assert!(names.iter().all(|n| !n.is_empty()), "{names:?}");
+    let thread = doc.add_feature(thread, Some("ScrewThread")).unwrap();
+    doc.feature_mut(thread).unwrap().face_names = names;
+    Beside { doc, pocket }
+}
+
+/// #33792: what a feature of the root part made beside bodies it did not read (a round, a hole, a
+/// thread, each naming faces from geometry where its lineage says nothing) is kept across a
+/// joint drive, as what it read is. Only the cut into the turned part reads where that part is.
+#[test]
+fn a_drive_keeps_a_round_a_hole_and_a_thread_made_beside_other_bodies() {
+    let Beside { doc, pocket } = beside_design(false);
+    let mut doc = Arc::new(doc);
+    let mut model = Model::new();
+    let first = counted(|| assert!(model.evaluate_shared(&doc)));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert!(first.thread_cuts >= 1 && first.blends >= 1, "the first evaluation builds them all: {first:?}");
+    for deg in [20.0, 45.0, 0.0] {
+        let work = counted(|| assert!(turn_joint(&mut doc, &mut model, deg), "deg={deg}: the cut across parts makes the drive evaluate"));
+        assert!(model.results.iter().all(|r| r.error.is_none()), "deg={deg}");
+        assert_eq!(model.last_recomputed, 1, "deg={deg}: only the cut ({pocket}) is built again: {work:?}");
+        assert_eq!((work.thread_cuts, work.blends, work.cut), (0, 0, 1), "deg={deg}: no round, hole or thread is built again: {work:?}");
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "deg={deg}: reuse must match a fresh evaluation");
+        assert_world_bit_exact(&doc, &model, &format!("deg={deg}"));
+    }
+}
+
+/// The same features on the turned part: the root part's hole and round meet that part where it
+/// stands, so they are built again on every drive (a hole at a fixed place of the world is at
+/// another place of a part that moved), and the result is still a fresh evaluation's.
+#[test]
+fn a_drive_builds_the_root_parts_features_on_the_turned_part_as_a_fresh_evaluation_does() {
+    let Beside { doc, .. } = beside_design(true);
+    let mut doc = Arc::new(doc);
+    let mut model = Model::new();
+    assert!(model.evaluate_shared(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    for deg in [20.0, 45.0, 0.0] {
+        let work = counted(|| assert!(turn_joint(&mut doc, &mut model, deg)));
+        assert!(model.results.iter().all(|r| r.error.is_none()), "deg={deg}");
+        eprintln!("moving side deg {deg}: recomputed {}, restored {}, {work:?}", model.last_recomputed, model.last_restored);
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "deg={deg}: reuse must match a fresh evaluation");
+        assert_world_bit_exact(&doc, &model, &format!("deg={deg}"));
+    }
+}
+
+/// A body the features were made beside changing (the pad flush on the plate gets taller, so its
+/// faces and the plate's coincide differently) builds them again, as a fresh evaluation does; so
+/// does a body that comes to stand in their boxes.
+#[test]
+fn a_body_beside_a_feature_changing_or_arriving_builds_it_again_as_a_fresh_evaluation_does() {
+    let Beside { doc, .. } = beside_design(false);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    let pad = doc.features.iter().find(|f| f.body_names.iter().any(|n| n == "Pad")).map(|f| f.id).unwrap();
+    let mut taller = doc.clone();
+    if let FeatureKind::Box { height, .. } = &mut taller.feature_mut(pad).unwrap().kind {
+        *height = "5".into();
+    }
+    let work = counted(|| model.evaluate(&taller));
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert!(work.thread_cuts >= 1 && work.blends >= 1, "a changed neighbour builds them again: {work:?}");
+    assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&taller)));
+    // A body arriving in the plate's box, before the round.
+    let mut crowded = taller.clone();
+    let kind = FeatureKind::Box {
+        corner: point_expr(Vec3::new(310.0, -10.0, 1.0)),
+        length: "6".into(),
+        width: "6".into(),
+        height: "4".into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    let id = crowded.add_feature(kind, Some("Guest")).unwrap();
+    {
+        let f = crowded.feature_mut(id).unwrap();
+        f.component = 0;
+        f.body_names = vec!["Guest".into()];
+    }
+    let at = crowded.features.iter().position(|f| f.name == "Round").unwrap();
+    let moved = crowded.features.remove(crowded.features.len() - 1);
+    crowded.features.insert(at, moved);
+    let work = counted(|| model.evaluate(&crowded));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert!(work.blends >= 1, "a body arriving beside the round builds it again: {work:?}");
+    assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&crowded)));
+}

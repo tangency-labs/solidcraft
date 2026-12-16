@@ -7623,6 +7623,10 @@ struct ModelChange {
     clear_of: Arc<[solidcraft_geom::Aabb3]>,
     /// Body indices read from `before` when `clear_of` is non-empty, for [`ModelState::with_change`].
     clear_read_indices: Arc<[usize]>,
+    /// The bodies it did not read whose boxes met `clear_of` when it was made, by name and key: the
+    /// bodies its face naming looked at beside the ones it read (see [`bodies_meeting`]). Replaying
+    /// is sound while those are the bodies they were and no other unread body meets `clear_of`.
+    neighbours: Arc<[(String, u64)]>,
     /// The same change whatever the bodies the feature did not read, when it can be told so.
     relative: Option<Arc<Relative>>,
 }
@@ -7947,13 +7951,53 @@ fn naming_bounds(f: &Feature, before_body: Option<&ModelBody>, after: &ModelBody
     Some(bb.inflated(tol))
 }
 
-/// Whether every unread non-mesh body in `bodies` is strictly outside every box in `clear_of`.
-fn unread_bodies_clear<'a>(bodies: impl Iterator<Item = &'a ModelBody>, clear_of: &[solidcraft_geom::Aabb3]) -> bool {
+/// The most bodies a change is recorded beside ([`bodies_meeting`]): a feature in a crowd of
+/// bodies is built again instead of keeping a long list.
+const MAX_NEIGHBOURS: usize = 32;
+
+/// The unread non-mesh bodies in `bodies` that are not strictly outside every box in `clear_of`,
+/// by name and key: what a feature's geometric face naming (`naming::geometric_names`) may take a
+/// face name from, besides the bodies it read. Names are taken only from a body's faces, whose
+/// geometry its key stands for, in the frame the model's bodies are stored in. `None` past
+/// [`MAX_NEIGHBOURS`], or for a body that has no key yet.
+fn bodies_meeting<'a>(bodies: impl Iterator<Item = &'a ModelBody>, clear_of: &[solidcraft_geom::Aabb3]) -> Option<Vec<(String, u64)>> {
+    let mut meeting = Vec::new();
+    if clear_of.is_empty() {
+        return Some(meeting);
+    }
+    for x in bodies {
+        if x.body.is_mesh() {
+            continue;
+        }
+        let near = match more::exact_box(&x.body) {
+            Some(bx) => clear_of.iter().any(|bb| !more::boxes_apart(&Some(*bb), &Some(bx))),
+            None => true,
+        };
+        if near {
+            if x.key == 0 || meeting.len() >= MAX_NEIGHBOURS {
+                return None;
+            }
+            meeting.push((x.name.clone(), x.key));
+        }
+    }
+    Some(meeting)
+}
+
+/// Whether every unread non-mesh body in `bodies` is strictly outside every box in `clear_of`, or
+/// one of the `known` bodies a change was made beside ([`bodies_meeting`]), by name and key.
+fn unread_bodies_clear<'a>(
+    bodies: impl Iterator<Item = &'a ModelBody>,
+    clear_of: &[solidcraft_geom::Aabb3],
+    known: &[(String, u64)],
+) -> bool {
     if clear_of.is_empty() {
         return true;
     }
     for x in bodies {
         if x.body.is_mesh() {
+            continue;
+        }
+        if x.key != 0 && known.iter().any(|(name, key)| *key == x.key && *name == x.name) {
             continue;
         }
         let Some(bx) = more::exact_box(&x.body) else {
@@ -8094,11 +8138,10 @@ impl ModelState {
                 }
             }
         }
+        let mut neighbours = Vec::new();
         let clear_checked = if any_needs_clearance && local_geometric_naming(f) {
             let unread = before.bodies.iter().enumerate().filter(|(j, _)| !read.bodies.contains(j)).map(|(_, b)| b);
-            if !unread_bodies_clear(unread, &clear_boxes) {
-                return None;
-            }
+            neighbours = bodies_meeting(unread, &clear_boxes)?;
             true
         } else {
             false
@@ -8128,6 +8171,7 @@ impl ModelState {
             modelled_threads: self.modelled_threads.get(&feature).cloned(),
             clear_of: Arc::from(clear_boxes),
             clear_read_indices,
+            neighbours: Arc::from(neighbours),
             relative: Relative::of(before, self, f, read, clear_checked).map(Arc::new),
         })))
     }
@@ -8161,6 +8205,7 @@ impl ModelState {
             && !unread_bodies_clear(
                 self.bodies.iter().enumerate().filter(|(j, _)| !change.clear_read_indices.contains(j)).map(|(_, b)| b),
                 &change.clear_of,
+                &change.neighbours,
             )
         {
             return None;
@@ -8187,7 +8232,8 @@ impl ModelState {
         };
         let relative = change.relative.as_deref()?;
         let fates: std::collections::HashMap<&str, &Fate> = relative.read.iter().map(|(n, fate)| (n.as_str(), fate)).collect();
-        if !change.clear_of.is_empty() && !unread_bodies_clear(self.bodies.iter().filter(|b| !fates.contains_key(b.name.as_str())), &change.clear_of)
+        if !change.clear_of.is_empty()
+            && !unread_bodies_clear(self.bodies.iter().filter(|b| !fates.contains_key(b.name.as_str())), &change.clear_of, &change.neighbours)
         {
             return None;
         }
