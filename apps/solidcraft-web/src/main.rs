@@ -68,6 +68,12 @@ fn browser_owns_key(key: &str, ctrl: bool) -> bool {
     browser_switches_tabs(key, ctrl) || key == "F11"
 }
 
+/// An input event that only moves the pointer: it changes no setting (`store_prefs`).
+#[cfg(any(target_arch = "wasm32", test))]
+fn pointer_motion_only(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_) | egui::Event::PointerGone)
+}
+
 #[cfg(any(target_arch = "wasm32", test))]
 fn query_flag(query: &str, name: &str) -> bool {
     url::form_urlencoded::parse(query.trim_start_matches('?').as_bytes()).any(|(key, _)| key == name)
@@ -620,9 +626,12 @@ mod web {
 
         /// A settings change goes to the browser's storage in the frame it is made, and from
         /// there to the other open tabs (#8644). Input is what changes settings, so a frame
-        /// without any is skipped; eframe's own save still catches anything else.
+        /// without any is skipped, and so is one where the pointer only moved: writing the
+        /// settings out to compare them took about a tenth of every frame while the pointer moved
+        /// over the window. A drag that changes them (a panel's edge) ends with a button event,
+        /// whose frame saves; eframe's own save still catches anything else.
         fn store_prefs(&mut self, ctx: &egui::Context) {
-            if !self.launch.persists() || ctx.input(|i| i.events.is_empty()) {
+            if !self.launch.persists() || ctx.input(|i| i.events.iter().all(crate::pointer_motion_only)) {
                 return;
             }
             let Some(prefs) = self.persisted_prefs(Self::stored_prefs) else { return };
@@ -1983,6 +1992,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a frame with nothing but pointer motion (or the pointer leaving) skips the settings
+    /// save; a button, a key or a zoom saves, also among motion in the same frame.
+    #[test]
+    fn only_pointer_motion_skips_the_settings_save() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, Vec2};
+        let motion = [Event::PointerMoved(Pos2::new(1.0, 2.0)), Event::MouseMoved(Vec2::new(3.0, 4.0)), Event::PointerGone];
+        assert!(motion.iter().all(pointer_motion_only));
+        let press = Event::PointerButton { pos: Pos2::ZERO, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+        assert!(!pointer_motion_only(&press), "a drag's release saves");
+        assert!(!pointer_motion_only(&Event::Text("a".into())));
+        assert!(!pointer_motion_only(&Event::Zoom(1.1)));
+        let frame = [Event::PointerMoved(Pos2::ZERO), press];
+        assert!(!frame.iter().all(pointer_motion_only), "motion with a release in the same frame saves");
+    }
 
     #[test]
     fn link_query_decodes_once_and_embed_disables_persistence() {
