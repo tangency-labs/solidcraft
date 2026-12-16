@@ -100,6 +100,11 @@ impl Similarity2 {
             self.sin * p.x + self.cos * p.y,
         ) + self.shift
     }
+
+    /// The point [`Self::apply`] takes to `p`: moved back, turned back and scaled back.
+    pub fn unapply(&self, p: Vec2) -> Vec2 {
+        crate::affine::similarity_preimage(self.cos, self.sin, self.shift, p)
+    }
 }
 
 /// A Bézier segment over `pts` (2…[`MAX_BEZIER_CTRL`] points): a line, a cubic or a higher-degree
@@ -1384,6 +1389,72 @@ pub fn cubic_cleanup_chord(points: [Vec2; 4], tolerance: f64, others: &[Vec<Seg2
     })
 }
 
+/// An oriented planar boundary curve, independent of a kernel's topology.
+pub enum BoundaryCurve {
+    /// A straight edge, in traversal order.
+    Line(cad_values::Vec3, cad_values::Vec3),
+    /// A circular edge with its analytic frame and oriented angular interval.
+    Circle {
+        /// The circle's centre.
+        centre: cad_values::Vec3,
+        /// Unit vector at angle 0 in the circle's plane.
+        x: cad_values::Vec3,
+        /// Unit vector a quarter turn on from `x` in the circle's plane.
+        y: cad_values::Vec3,
+        /// The circle's radius.
+        radius: f64,
+        /// Start and end angle, in traversal order.
+        interval: [f64; 2],
+    },
+}
+
+/// Exact enclosed area and probes just inside a planar loop and above its plane.
+/// Circular sectors contribute their analytic area, rather than a chord polygon's.
+pub fn boundary_area_and_probes(
+    curves: &[BoundaryCurve],
+    plane: &cad_values::Plane,
+    eps: f64,
+) -> (f64, Vec<cad_values::Vec3>) {
+    use cad_values::Vec3;
+    let mut area = 0.0;
+    let mut mids = Vec::new();
+    for curve in curves {
+        let (a, b, mid, tangent, sector) = match curve {
+            BoundaryCurve::Line(a, b) => (*a, *b, (*a + *b) * 0.5, *b - *a, 0.0),
+            BoundaryCurve::Circle {
+                centre,
+                x,
+                y,
+                radius,
+                interval: [start, end],
+            } => {
+                let point = |t| *centre + (*x * det::cos(t) + *y * det::sin(t)) * *radius;
+                let t = (start + end) * 0.5;
+                let sweep = end - start;
+                (
+                    point(*start),
+                    point(*end),
+                    point(t),
+                    (*y * det::cos(t) - *x * det::sin(t)) * sweep,
+                    radius * radius * (sweep - det::sin(sweep)) * x.cross(*y).dot(plane.normal()),
+                )
+            }
+        };
+        area += plane.to_local(a).cross(plane.to_local(b)) + sector;
+        mids.push((mid, tangent));
+    }
+    let sign = if area < 0.0 { -1.0 } else { 1.0 };
+    let probes = mids
+        .into_iter()
+        .filter_map(|(mid, tangent)| {
+            let inward: Vec3 = plane.normal().cross(tangent.normalized()?) * sign;
+            Some(mid + inward * eps + plane.normal() * eps)
+        })
+        .take(3)
+        .collect();
+    (area.abs() * 0.5, probes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1401,6 +1472,25 @@ mod tests {
         Region2 {
             outer: l,
             holes: Vec::new(),
+        }
+    }
+
+    /// A similarity undone takes each point back where it came from, turned or not.
+    #[test]
+    fn a_similarity_undone_gives_each_point_back() {
+        for (scale, angle) in [(0.5, 0.0), (2.0, 1.0), (1e-3, -2.5)] {
+            let map = Similarity2::new(scale, angle, Vec2::new(185.0, -143.5)).unwrap();
+            for p in [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(-40.0, 10.0),
+                Vec2::new(1e6, -3.0),
+            ] {
+                let back = map.unapply(map.apply(p));
+                assert!(
+                    (back - p).len() <= 1e-9 * p.len().max(1.0),
+                    "{scale} {angle}: {p:?} -> {back:?}"
+                );
+            }
         }
     }
 

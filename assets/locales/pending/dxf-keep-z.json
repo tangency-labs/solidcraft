@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.insert_keep_z": "Keep Z (3D sketch)",
+    "ui.insert_keep_z_tip": "Imports the DXF file in three dimensions: lines, points, and polylines retain their Z-coordinates. Lines and polylines are imported as 3D line segments; points are imported as individual points. If no sketch is currently being edited, a separate 3D sketch is created for each layer. If a sketch is already being edited, all layers are imported into it and the sketch is converted to 3D. Arcs, circles, splines, and text are not imported. If this option is disabled, the drawing is projected onto the sketch plane."
+  },
+  "ar": {
+    "ui.insert_keep_z": "الاحتفاظ بالإحداثي Z (رسم ثلاثي الأبعاد)",
+    "ui.insert_keep_z_tip": "يقرأ ملف DXF بالأبعاد الثلاثة: تحتفظ الخطوط والنقاط والخطوط المتعددة بإحداثي Z وتدخل كخطوط ثلاثية الأبعاد في رسم ثلاثي الأبعاد، برسم واحد لكل طبقة. تُستبعد الأقواس والدوائر والمنحنيات والنصوص. عند الإيقاف يُسطَّح الرسم على مستوى الرسم."
+  },
+  "he": {
+    "ui.insert_keep_z": "שמירת Z (סקיצה תלת-ממדית)",
+    "ui.insert_keep_z_tip": "קורא את ה-DXF בתלת-ממד: קווים, נקודות ופוליליינים שומרים על ה-Z שלהם ונכנסים כקווים תלת-ממדיים בסקיצה תלת-ממדית, סקיצה אחת לכל שכבה. קשתות, מעגלים, ספליינים וטקסט מושמטים. כשהאפשרות כבויה, השרטוט משוטח על מישור הסקיצה."
+  },
+  "ja": {
+    "ui.insert_keep_z": "Z を保持（3D スケッチ）",
+    "ui.insert_keep_z_tip": "DXF を 3D として読み込みます。線、点、ポリラインは Z を保ったまま、レイヤーごとに 1 つの 3D スケッチへ 3D の線として入ります。円弧、円、スプライン、テキストは含まれません。オフにすると図面はスケッチ平面に平らにされます。"
+  },
+  "vi": {
+    "ui.insert_keep_z": "Giữ Z (phác thảo 3D)",
+    "ui.insert_keep_z_tip": "Đọc DXF ở dạng 3D: đường thẳng, điểm và đa tuyến giữ nguyên Z và được đưa vào thành đường 3D trong phác thảo 3D, mỗi lớp một phác thảo. Cung, đường tròn, spline và văn bản bị bỏ qua. Khi tắt, bản vẽ được làm phẳng lên mặt phẳng phác thảo."
+  },
+  "zh": {
+    "ui.insert_keep_z": "保留 Z（3D 草图）",
+    "ui.insert_keep_z_tip": "以 3D 方式读取 DXF：直线、点和多段线保留其 Z 值，作为 3D 线进入 3D 草图，每个图层一个草图。圆弧、圆、样条和文字不会导入。关闭时，图纸会被压平到草图平面上。"
+  }
+}

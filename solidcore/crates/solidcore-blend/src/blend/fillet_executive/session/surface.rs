@@ -576,7 +576,7 @@ impl FilletSession<'_> {
 
         // stitch all topology in the fillet B-rep
         self.objects.faces_enable_editing(fillet)?;
-        let mut stitch = self.objects.stitch_body(k, fillet, tol)?;
+        let mut stitch = self.objects.stitch_surface_body(k, fillet, tol)?;
         if let Some(error) = stitch.status.take() {
             return Err(error);
         }
