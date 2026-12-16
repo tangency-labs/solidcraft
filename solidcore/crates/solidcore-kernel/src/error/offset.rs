@@ -1273,7 +1273,6 @@ impl OffsetFailure {
             | Self::GapEndWithoutEdge { .. }
             | Self::InvalidValue(_)
             | Self::LaminaEdgeOtherSide
-            | Self::LocalFaceNotListed
             | Self::LoopGapUncertified { .. }
             | Self::LoopsCross { .. }
             | Self::LooseTangentEdge { .. }
@@ -1319,6 +1318,7 @@ impl OffsetFailure {
             | Self::WallsTouch { .. } => false,
             Self::Defect { .. }
             | Self::Inconsistent(_)
+            | Self::LocalFaceNotListed
             | Self::LoopGapEndsAmbiguous { .. }
             | Self::LoopGapPassLimit { .. }
             | Self::SplitAtEdgeEnd { .. }
@@ -1495,13 +1495,13 @@ impl OffsetFailure {
             | Self::FaceuseNotGiven
             | Self::FollowedBlendIncomplete
             | Self::InvalidValue(_)
-            | Self::LocalFaceNotListed
             | Self::ShellFaceNotOfBody { .. }
             | Self::ShellHasNoRegion { .. }
             | Self::ShellWallUnresolved { .. }
             | Self::ToleranceUnresolved { .. }
             | Self::UnnamedFaceHasNoSurface
             | Self::VertexNotGiven => ErrorKind::InvalidInput,
+            Self::LocalFaceNotListed => ErrorKind::StageFailed,
             Self::EdgeVanishes { .. } => ErrorKind::OffsetEdgeVanishes,
             // neither a defect nor a refusal: the failure keeps the error of the step that
             // failed, which decides (`SolidError::is_defect`, `is_refusal`); the phrase causes
@@ -2761,9 +2761,9 @@ mod tests {
             ),
             (
                 O::LocalFaceNotListed,
-                ErrorKind::InvalidInput,
+                ErrorKind::StageFailed,
                 false,
-                false,
+                true,
                 true,
             ),
             (

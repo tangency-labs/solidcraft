@@ -1733,16 +1733,14 @@ impl SolidError {
                 ErrorKind::Unsupported
             }
             Self::FaceTrimsUnavailable { .. } => ErrorKind::FaceTrimsUnavailable,
-            // an error that carries only a status, and a blend refusal, whose status varies
-            // with the site for one refusal (#21871)
-            Self::Upstream { code, .. } | Self::BlendRefused { code, .. } => kind_of_status(*code),
+            Self::Upstream { code, .. } => kind_of_status(*code),
+            Self::BlendRefused { refusal, .. } => refusal.kind(),
             Self::PortInvariant { .. } => ErrorKind::PortInvariant,
             Self::PreparationRequired { .. } => ErrorKind::PreparationRequired,
             Self::Cancelled { .. } => ErrorKind::Cancelled,
             Self::OutOfFuel { .. } => ErrorKind::OutOfFuel,
             Self::FilletRefused { .. } => ErrorKind::FilletTooLarge,
-            // built only by `round_room::refused`, with `SM_ERR`
-            Self::RoundRefused { .. } => ErrorKind::Failed,
+            Self::RoundRefused { refusal, .. } => refusal.kind(),
             Self::Failed(f) => f.kind(),
             Self::Unported { .. } => ErrorKind::Unported,
         }
@@ -1938,6 +1936,22 @@ impl SolidError {
         Failure::new(operation, Reason::Failed(what))
             .caused_by(cause)
             .into_error()
+    }
+
+    /// A callee refused an argument this routine built: the kernel's fault here. Any other
+    /// error passes through unchanged (RFC 0024 §8.2).
+    #[must_use]
+    pub(crate) fn own_argument(self, operation: &'static str, why: &'static str) -> Self {
+        if matches!(self.kind(), ErrorKind::InvalidInput) {
+            Failure::new(
+                operation,
+                Reason::Topology(topology::TopologyFailure::Defect { why }),
+            )
+            .caused_by(self)
+            .into_error()
+        } else {
+            self
+        }
     }
 
     /// [`SolidError::Failed`] for a stage that failed, as the phrase says, with status
@@ -2423,6 +2437,19 @@ mod tests {
         // the port-failure kinds on top still count
         assert!(SolidError::port_invariant("op", "broken").is_port_failure());
         assert!(!SolidError::sm_err("op").is_port_failure());
+    }
+
+    #[test]
+    fn own_argument_turns_invalid_input_into_a_defect() {
+        let bad = SolidError::invalid_input("callee", "value out of range");
+        let owned = bad.clone().own_argument("caller", "built the argument");
+        assert_eq!(owned.kind(), ErrorKind::StageFailed);
+        assert!(owned.is_defect());
+        assert_eq!(owned.cause(), Some(&bad));
+        assert_eq!(
+            SolidError::sm_err("other").own_argument("caller", "x"),
+            SolidError::sm_err("other")
+        );
     }
 
     /// An error's class is the one `is_port_failure`, `is_defect` and `is_refusal` give it, read
@@ -3477,20 +3504,20 @@ mod tests {
         }
     }
 
-    /// A round's refusal is of class `Failed` whatever status it carries (it is built with
-    /// `SM_ERR` only), and the status is kept; a blend refusal still takes its status's
-    /// class, which varies with the site for one refusal (#21871).
+    /// A round or blend refusal keeps its class whatever status it carries.
     #[test]
     fn a_round_refusal_has_its_class_whatever_its_status() {
         use crate::blend::round_room::RoundRefusal;
+        use crate::error::blend::BlendRefusal;
 
         let refusal = RoundRefusal::LawRadiusUnusable {
             at: 2.0,
             radius: f64::INFINITY,
         };
+        assert_eq!(refusal.kind(), ErrorKind::InvalidInput);
         assert_eq!(
             crate::blend::round_room::refused("op", refusal.clone()).kind(),
-            ErrorKind::Failed
+            ErrorKind::InvalidInput
         );
         for code in [SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER] {
             let e = SolidError::RoundRefused {
@@ -3498,8 +3525,23 @@ mod tests {
                 code,
                 refusal: refusal.clone(),
             };
-            assert_eq!(e.kind(), ErrorKind::Failed, "{code}");
+            assert_eq!(e.kind(), ErrorKind::InvalidInput, "{code}");
             assert_eq!(e.sm_status(), Some(code));
+        }
+
+        let blend = BlendRefusal::SetbackTooShort {
+            vertex: VertexId::from_index(1),
+            least: 0.5,
+            why: blend::SetbackTooShortWhy::ConvexFill,
+        };
+        assert_eq!(blend.kind(), ErrorKind::SetbackTooShort);
+        for code in [SM_ERR, SM_ERR_INVALID_INPUT] {
+            let e = SolidError::BlendRefused {
+                operation: "blend::op",
+                code,
+                refusal: blend,
+            };
+            assert_eq!(e.kind(), ErrorKind::SetbackTooShort, "{code}");
         }
     }
 
