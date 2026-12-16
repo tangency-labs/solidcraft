@@ -46,12 +46,7 @@ pub fn towards_axis(point: [f64; 3], origin: [f64; 3], axis: [f64; 3]) -> [f64; 
 
 /// Whether an outward normal at a cylinder wall point faces into its unit axis.
 #[must_use]
-pub fn inward_normal(
-    point: [f64; 3],
-    origin: [f64; 3],
-    axis: [f64; 3],
-    normal: [f64; 3],
-) -> bool {
+pub fn inward_normal(point: [f64; 3], origin: [f64; 3], axis: [f64; 3], normal: [f64; 3]) -> bool {
     let v = sub(point, origin);
     let radial = sub(v, scaled(axis, dot(v, axis)));
     dot(radial, normal) < 0.0

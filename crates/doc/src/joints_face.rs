@@ -787,7 +787,9 @@ pub(super) fn x_axis(doc: &Document, st: &ModelState, component: u64, x: Option<
             let nf = named_face(doc, st, component, pick.unwrap_or(o), face)?;
             if let Some((_, n)) = nf.plane()? {
                 Some(n)
-            } else if let Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, .. }) = solidcraft_kernel::face_surface(&nf.body.body, nf.face) {
+            } else if let Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, .. }) =
+                solidcraft_kernel::face_surface(&nf.body.body, nf.face)
+            {
                 let origin = apply_point(&nf.offset, origin);
                 let axis = apply_vector(&nf.offset, *axis);
                 Some(cad_geom::cylinder::towards_axis(o.into(), origin.into(), axis.into()).into())

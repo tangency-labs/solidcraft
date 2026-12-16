@@ -5480,12 +5480,9 @@ mod tests {
         // The plane z = 7 + x leaves the bottom circle z = 0 intact and makes
         // an elliptical top. The Z axis still passes through (0, 0, z).
         let plane = Plane::from_normal(Vec3::new(0.0, 0.0, 7.0), Vec3::new(-1.0, 0.0, 1.0)).unwrap();
-        let shape = solidcraft_kernel::trim_keep(
-            &cylinder,
-            &solidcraft_kernel::SplitTool::Plane(plane),
-            solidcraft_kernel::TrimKeep::Side(Vec3::ZERO),
-        )
-        .unwrap();
+        let shape =
+            solidcraft_kernel::trim_keep(&cylinder, &solidcraft_kernel::SplitTool::Plane(plane), solidcraft_kernel::TrimKeep::Side(Vec3::ZERO))
+                .unwrap();
         let wall = (0..shape.face_count())
             .find(|&f| matches!(solidcraft_kernel::face_surface(&shape, f), Some(solidcraft_kernel::FaceSurface::Cylinder { .. })))
             .unwrap();
