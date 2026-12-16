@@ -4,7 +4,7 @@
 use crate::profile::Loop2Geom as _;
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 
-use crate::vec_geom::{Vec2Geom as _, EPS};
+use crate::vec_geom::{EPS, Vec2Geom as _};
 
 /// A point a signed distance along a unit direction from an origin.
 #[must_use]
