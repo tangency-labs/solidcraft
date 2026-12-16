@@ -469,7 +469,7 @@ fn pocket_at(s: &Session, component: u64, m: &solidcraft_doc::Mat, x: f64, y: f6
 fn assert_ring(s: &Session, component: u64, m: &solidcraft_doc::Mat, (cx, cy, radius, start): (f64, f64, f64, f64), count: usize, label: &str) {
     for k in 0..count {
         let a = (start + 360.0 * k as f64 / count as f64).to_radians();
-        let (x, y) = (cx + radius * a.cos(), cy + radius * a.sin());
+        let (x, y) = (cx + radius * a.det_cos(), cy + radius * a.det_sin());
         assert!(pocket_at(s, component, m, x, y), "{label}: no pocket for copy {k} at ({x:.1}, {y:.1})");
     }
 }
