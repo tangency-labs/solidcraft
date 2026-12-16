@@ -1745,6 +1745,12 @@ impl ModelState {
         self.member_ends.get(&feature).map_or(&[], Vec::as_slice)
     }
 
+    /// What Rebuild Surface `feature` did in this evaluation: each face's nets and certified
+    /// bound, each edge's kind.
+    pub fn net_edit_report(&self, feature: u64) -> Option<&kernel::nets::NetEdited> {
+        self.net_edits.get(&feature)
+    }
+
     /// What dogbone `feature` relieved and skipped in this evaluation.
     pub fn dogbone_report(&self, feature: u64) -> Option<&crate::dogbone::DogboneReport> {
         self.dogbones.get(&feature)
@@ -1953,6 +1959,9 @@ pub struct ModelState {
     grown_pick: BTreeMap<u64, GrownFaces>,
     /// What each dogbone feature relieved and skipped (by feature id), for its result.
     pub(crate) dogbones: BTreeMap<u64, crate::dogbone::DogboneReport>,
+    /// What each Rebuild Surface did (by feature id): each face's nets and certified bound, each
+    /// edge's kind, for its result.
+    pub(crate) net_edits: BTreeMap<u64, kernel::nets::NetEdited>,
     /// What each living hinge cut (by feature id), for its result.
     living_hinges: BTreeMap<u64, living_hinge::HingeReport>,
     /// What each Tab and Slot did (by feature id), for its result.
@@ -2168,6 +2177,7 @@ impl ModelState {
             cut_splits,
             slow_cuts,
             dogbones,
+            net_edits,
             tab_slots,
             living_hinges,
             mating,
@@ -2208,6 +2218,7 @@ impl ModelState {
             cut_splits: cut_splits.clone(),
             slow_cuts: slow_cuts.clone(),
             dogbones: dogbones.clone(),
+            net_edits: net_edits.clone(),
             tab_slots: tab_slots.clone(),
             living_hinges: living_hinges.clone(),
             mating: mating.clone(),
@@ -3762,6 +3773,23 @@ impl ModelState {
             + self.threads.len() * 192
             + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
             + self.construct.len() * 192
+            + self.net_edits_bytes()
+    }
+
+    /// The heap the Rebuild Surface reports hold ([`ModelState::net_edits`]): each report's faces
+    /// and edges and its node in the map. Every state after a rebuild holds its own copy (the map
+    /// is cloned, sharing nothing), so [`ModelState::added_bytes`] counts it in full too.
+    fn net_edits_bytes(&self) -> usize {
+        self.net_edits
+            .values()
+            .map(|r| {
+                r.faces
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<kernel::nets::FaceEdited>())
+                    .saturating_add(r.edges.capacity().saturating_mul(std::mem::size_of::<kernel::nets::EdgeEdited>()))
+                    .saturating_add(64)
+            })
+            .fold(0, usize::saturating_add)
     }
 
     /// [`ModelState::retained_bytes`] of what this state holds that `before` does not: bodies
@@ -3788,6 +3816,7 @@ impl ModelState {
             + self.threads.len() * 192
             + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
             + self.construct.len() * 192
+            + self.net_edits_bytes()
     }
 
     pub fn body(&self, name: &str) -> Option<&ModelBody> {
@@ -11774,7 +11803,7 @@ impl Model {
                     let thin = matches!(&f.kind, FeatureKind::Extrude { thin: Some(_), .. });
                     for (sketch, sel) in f.kind.profile_sels() {
                         if let (false, Some(ss)) = (thin, state.sketch(sketch)) {
-                            for note in crate::profile_fallback_notes(ss, sel) {
+                            for note in crate::profile_fallback_notes(ss, sel).into_iter().chain(crate::crossing_loop_notes(ss, sel, f)) {
                                 append_warning(&mut warning, note);
                             }
                         }
@@ -18836,7 +18865,7 @@ fn hole_position(vals: &BTreeMap<String, Value>, position: &crate::FacePick, at:
 }
 
 // Pick an actual cylindrical wall, not a depth derived from its radius: a large pipe bore can
-// be shallow or pass through a thin plate. Sampling its finite face also skips a wider entry
+// be shallow or pass through a thin plate. Reading its finite face also skips a wider entry
 // pocket and keeps metadata attached to the narrow cylindrical bore.
 //
 // A hole drilled across a pocket or a slot leaves its wall in pieces along the axis (#13505):
@@ -18856,12 +18885,10 @@ fn parallel_tapped_wall(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64,
         }
         #[cfg(test)]
         cost_tests::count(|c| c.tapped_wall += 1);
-        let mut mesh = None;
         for face in 0..body.body.face_count() {
             // The face's radius and axis are its own cylinder's, the ones `cylinder_face` gives
             // unchanged: a face not of this radius on the hole's axis is left before its extent
-            // and side are read from the mesh, which scans every triangle of the body for each
-            // face (#28618).
+            // and side are read from its exact boundary curves and oriented surface.
             let Some(kernel::FaceSurface::Cylinder { origin, axis, radius: r }) = kernel::face_surface(&body.body, face) else { continue };
             let offset = entry - origin;
             if (r - radius).abs() > tol || axis.dot(inward).abs() < 1.0 - 1e-8 || (offset - axis * offset.dot(axis)).len() > tol {
@@ -18869,8 +18896,7 @@ fn parallel_tapped_wall(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64,
             }
             #[cfg(test)]
             cost_tests::count(|c| c.tapped_wall_faces += 1);
-            let mesh: &Mesh = mesh.get_or_insert_with(|| body.mesh());
-            let Some(c) = kernel::cylinder_face(&body.body, mesh, face) else { continue };
+            let Some(c) = kernel::exact_cylinder_face(&body.body, face) else { continue };
             if !c.internal {
                 continue;
             }
@@ -30213,6 +30239,8 @@ pub(crate) mod frame_member;
 pub mod living_hinge;
 #[path = "eval_loft_shape.rs"]
 pub(crate) mod loft_shape;
+#[path = "eval_net_edit.rs"]
+mod net_edit;
 #[path = "eval_release.rs"]
 mod release;
 #[path = "eval_shaft_spline.rs"]
@@ -32796,6 +32824,7 @@ fn eval_feature_kind(
         | FeatureKind::SurfaceMidsurface { .. }
         | FeatureKind::SurfaceRuled { .. }
         | FeatureKind::SurfaceUntrim { .. } => surface::eval(doc, vals, f, st, warning),
+        FeatureKind::SurfaceRebuild { .. } => net_edit::eval(vals, f, st, warning),
         FeatureKind::Emboss { .. }
         | FeatureKind::Rib { .. }
         | FeatureKind::ReplaceFace { .. }

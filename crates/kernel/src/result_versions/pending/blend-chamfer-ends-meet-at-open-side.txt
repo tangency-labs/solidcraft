@@ -1,1 +1,0 @@
-blend: a chamfer of a ball pocket's rim that breaks out through a plate's side takes all of the wall left at the side, where its two ends meet, instead of leaving a thin piece of it (#32020)
