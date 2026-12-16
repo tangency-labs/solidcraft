@@ -15174,3 +15174,157 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
         }
     }
 }
+
+/// #33627: union of two externally tangent pins (`r = 0.07`, `h = 0.3`, `z in [-0.14, 0.16]` at
+/// `(1.5, -0.07)` and `(1.5, 0.07)`), a near-tangent box `q = (1.570005, -0.12, -0.14) + [0.1,
+/// 0.1, 0.3]` (first unioned with `p1`), and the block `[-2, 2]^2 x [0, 1]` must be valid and
+/// have the exact closed-form volume `16.0 + 2 * 0.14 * pi * 0.07^2 + 0.1 * 0.1 * 0.14 =
+/// 16.005710265120725` in every operand order and rigid frame.
+#[test]
+#[allow(clippy::disallowed_methods)] // test operand setup, not ops computing geometry
+fn issue_33627_pins_beside_block_union_order_and_frame_invariant() {
+    all_fixes();
+
+    let rigid_matrix = |axis: [f64; 3], angle: f64, shift: [f64; 3]| -> [[f64; 4]; 4] {
+        let norm = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let [ux, uy, uz] = if norm > 0.0 {
+            [axis[0] / norm, axis[1] / norm, axis[2] / norm]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let (s, c) = det::sin_cos(angle);
+        let t = 1.0 - c;
+        // Standard column-vector Rodrigues R(axis, angle); rows of `transform` are images of x,y,z
+        // so row i is column i of R (i.e. R^T).
+        let r = [
+            [
+                c + ux * ux * t,
+                ux * uy * t - uz * s,
+                ux * uz * t + uy * s,
+            ],
+            [
+                uy * ux * t + uz * s,
+                c + uy * uy * t,
+                uy * uz * t - ux * s,
+            ],
+            [
+                uz * ux * t - uy * s,
+                uz * uy * t + ux * s,
+                c + uz * uz * t,
+            ],
+        ];
+        [
+            [r[0][0], r[1][0], r[2][0], 0.0],
+            [r[0][1], r[1][1], r[2][1], 0.0],
+            [r[0][2], r[1][2], r[2][2], 0.0],
+            [shift[0], shift[1], shift[2], 1.0],
+        ]
+    };
+
+    let want_p1q = 0.3 * PI * 0.07_f64.powi(2) + 0.1 * 0.1 * 0.3;
+    let want_total = 16.0 + 2.0 * 0.14 * PI * 0.07_f64.powi(2) + 0.1 * 0.1 * 0.14;
+
+    let frames: &[(&str, Option<[[f64; 4]; 4]>)] = &[
+        ("unturned", None),
+        (
+            "rot30z",
+            Some(rigid_matrix([0.0, 0.0, 1.0], 30.0_f64.to_radians(), [0.0; 3])),
+        ),
+        (
+            "near_rot",
+            Some(rigid_matrix([1.0, 2.0, 3.0], 0.7, [0.0; 3])),
+        ),
+        (
+            "far_rot",
+            Some(rigid_matrix([1.0, 2.0, 3.0], 0.7, [1e5, -1e5, 1e5])),
+        ),
+    ];
+
+    let orders: &[(&str, [usize; 3])] = &[
+        ("p1q,p2,block", [0, 1, 2]),
+        ("p1q,block,p2", [0, 2, 1]),
+        ("p2,p1q,block", [1, 0, 2]),
+        ("p2,block,p1q", [1, 2, 0]),
+        ("block,p1q,p2", [2, 0, 1]),
+        ("block,p2,p1q", [2, 1, 0]),
+    ];
+
+    let mut failures = Vec::new();
+    for &(frame_name, xform) in frames {
+        let mk = |b: Body| -> Body {
+            if let Some(m) = xform {
+                b.transform(&m).unwrap();
+            }
+            b
+        };
+        let p1 = mk(solidcore_ops::make_cylinder([1.5, -0.07, -0.14], 0.07, 0.3).unwrap());
+        let q = mk(make_box([1.570005, -0.12, -0.14], [0.1, 0.1, 0.3]).unwrap());
+        let p1q = match boolean(p1, q, BooleanOp::Union) {
+            Ok(Some(b)) => b,
+            other => {
+                failures.push(format!("{frame_name}: p1 U q failed: {other:?}"));
+                continue;
+            }
+        };
+        let v_p1q = p1q.volume(1e-10).unwrap();
+        if (v_p1q - want_p1q).abs() > 1e-6 * want_p1q {
+            failures.push(format!(
+                "{frame_name}: p1 U q vol {v_p1q:.9} != {want_p1q:.9}"
+            ));
+        }
+
+        let p2_src = mk(solidcore_ops::make_cylinder([1.5, 0.07, -0.14], 0.07, 0.3).unwrap());
+        let block_src = mk(make_box([-2.0, -2.0, 0.0], [4.0, 4.0, 1.0]).unwrap());
+
+        for &(order_name, perm) in orders {
+            let parts = [
+                p1q.copy().unwrap(),
+                p2_src.copy().unwrap(),
+                block_src.copy().unwrap(),
+            ];
+            let [i0, i1, i2] = perm;
+            let step1 = match boolean(
+                parts[i0].copy().unwrap(),
+                parts[i1].copy().unwrap(),
+                BooleanOp::Union,
+            ) {
+                Ok(Some(b)) => b,
+                other => {
+                    failures.push(format!(
+                        "{frame_name} [{order_name}] step 1 failed: {other:?}"
+                    ));
+                    continue;
+                }
+            };
+            let res = match boolean(step1, parts[i2].copy().unwrap(), BooleanOp::Union) {
+                Ok(Some(b)) => b,
+                other => {
+                    failures.push(format!(
+                        "{frame_name} [{order_name}] step 2 failed: {other:?}"
+                    ));
+                    continue;
+                }
+            };
+            let chk = res.check(CheckLevel::All).unwrap();
+            let v = res.volume(1e-10).unwrap();
+            if !chk.is_valid() {
+                failures.push(format!(
+                    "{frame_name} [{order_name}] invalid (vol={v:.9}, want={want_total:.9}): {}",
+                    chk.text.lines().take(3).collect::<Vec<_>>().join(" | ")
+                ));
+            } else if (v - want_total).abs() > 1e-6 {
+                failures.push(format!(
+                    "{frame_name} [{order_name}] vol={v:.9} != want={want_total:.9} (diff={:+.9})",
+                    v - want_total
+                ));
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#33627 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
