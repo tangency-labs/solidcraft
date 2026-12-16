@@ -25,6 +25,7 @@ const CONTRACT: TypedContract<SketchCellGridParams> = TypedContract::new();
 const WELD: f64 = 1e-6;
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Cell Grid in Sketch", crate::checked!("sketch.cell_grid", cell_grid))
+    .icon("sketch_perforate")
     .in_sketch_part()
     .contract(&CONTRACT)
     .output(output_schema_for::<SketchCellGridResult>)
