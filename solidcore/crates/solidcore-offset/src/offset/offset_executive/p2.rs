@@ -647,8 +647,9 @@ fn face_regularity(
 /// planar face shares an edge with each and has its interior strictly between their planes:
 /// the cap of the protrusion the two bound, both its edges with them convex (a floor between
 /// a recess and a cut below it has no such cap, and its shell builds). The
-/// cavity is [`crate::offset::wall_room::shell_wall_room`]'s certified witness. Each test
-/// is a witness: a pair or a cavity none shows leaves the inset to the offset.
+/// cavity is a certified witness from `wall_room`, using the body resolution for a sealed
+/// shell and the regular offset margin for Solid Offset. Without a witness for both a pair
+/// and a cavity, the offset handles the inset.
 ///
 /// This finds every such pair and the cavity before any offset face is built;
 /// [`MeetingInsets::refuse`] decides once the extinct branches are known (#22783). Its
@@ -661,10 +662,11 @@ fn meeting_planar_insets(
     original: &mut Brep,
     open: &[FaceId],
     wall: f64,
+    shell: bool,
     operation: &'static str,
 ) -> Result<MeetingInsets> {
     use crate::intersect::point_class::PointClassType;
-    use crate::offset::wall_room::{shell_wall_room, WallRoom};
+    use crate::offset::wall_room::{shell_wall_room, shell_wall_room_of_proved, WallRoom};
     use crate::query::api_queries::face_classify_uv;
     let none = MeetingInsets {
         pairs: Vec::new(),
@@ -714,10 +716,12 @@ fn meeting_planar_insets(
     if pairs.is_empty() || !crate::topology::brep::is_outward_solid(kernel, original)? {
         return Ok(none);
     }
-    let cavity = matches!(
-        shell_wall_room(kernel, original, open, wall)?,
-        WallRoom::Room { .. }
-    );
+    let room = if shell {
+        shell_wall_room_of_proved(kernel, original, open, wall)?
+    } else {
+        shell_wall_room(kernel, original, open, wall)?
+    };
+    let cavity = matches!(room, WallRoom::Room { .. });
     Ok(MeetingInsets { pairs, cavity })
 }
 
@@ -2304,7 +2308,14 @@ impl OffsetExecutive {
             let wall = self.offset_distance();
             let open = self.shell_faces().to_vec();
             Some((
-                meeting_planar_insets(kernel, original, &open, wall, OP_EXTENDED)?,
+                meeting_planar_insets(
+                    kernel,
+                    original,
+                    &open,
+                    wall,
+                    self.create_offset_solid(),
+                    OP_EXTENDED,
+                )?,
                 wall,
             ))
         } else {
@@ -2621,6 +2632,7 @@ impl OffsetExecutive {
             // it out. A collapsed face that could not be bridged leaves the offset open:
             // refuse it rather than build a body with holes.
             if !self.collapsed_faces.is_empty() {
+                let strip_ends = self.strip_ends_to_merge(kernel, original, &mapped)?;
                 for &edgeuse in &mapped {
                     kernel.check_cancelled(OP_EXTENDED)?;
                     let Some(radial) = eu::radial(original, edgeuse)? else {
@@ -2632,7 +2644,9 @@ impl OffsetExecutive {
                     let Some(collapsed) = self.radial_collapsed_face(original, radial)? else {
                         continue;
                     };
-                    if self.is_collapsed_rail(kernel, original, radial)? {
+                    if strip_ends.contains(&edgeuse)
+                        || self.is_collapsed_rail(kernel, original, radial)?
+                    {
                         continue;
                     }
                     if !self.squeeze_collapsed_end_edge(kernel, edgeuse, notifications)? {
@@ -3657,6 +3671,7 @@ impl OffsetExecutive {
                 self.offset_distance(),
                 self.tangency_tol_degrees(),
                 &unmoved,
+                self.merge_results(),
             )? {
                 self.collapsed_faces.push(id);
                 if let super::eliminated_strip::Eliminated::Mated(rails) = eliminated {
@@ -6053,13 +6068,37 @@ mod tests {
         settle_planar_trims(&mut k, &mut part, OP_EXTENDED).unwrap();
         let (settled, settled_trims) = (faces(&part), trims(&part));
         assert_ne!(settled, fresh, "settling built no trim cache");
-        let meeting = meeting_planar_insets(&mut k, &mut part, &[], 1.0, OP_EXTENDED).unwrap();
+        let meeting =
+            meeting_planar_insets(&mut k, &mut part, &[], 1.0, true, OP_EXTENDED).unwrap();
         assert!(!meeting.pairs.is_empty() && meeting.cavity);
         assert!(faces(&part) == settled, "the check changed a settled face");
         assert!(
             trims(&part) == settled_trims,
             "the check changed an edge use's UV trim curve"
         );
+    }
+
+    #[test]
+    fn meeting_walls_find_the_thin_cavity_beside_them() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        // The pad's two side insets meet. The block keeps a cavity 0.00002 thick.
+        let height = 2.00002;
+        let block = create_box(&mut k, Point3::ZERO, 20.0, 20.0, height).unwrap();
+        let pad = create_box(&mut k, Point3::new(20.0, 9.0, 0.0), 2.0, 2.0, height).unwrap();
+        let mut body = boolean_union(&mut k, block, pad).unwrap();
+        settle_planar_trims(&mut k, &mut body, OP_EXTENDED).unwrap();
+        let shell = meeting_planar_insets(&mut k, &mut body, &[], 1.0, true, OP_EXTENDED).unwrap();
+        let offset =
+            meeting_planar_insets(&mut k, &mut body, &[], 1.0, false, OP_EXTENDED).unwrap();
+        assert_eq!(shell.pairs.len(), 1);
+        assert_eq!(shell.pairs[0].2, 2.0);
+        assert_eq!(shell.pairs, offset.pairs);
+        assert!(shell.cavity);
+        assert!(!offset.cavity);
     }
 
     /// `sm_OrderEdgeusesByBrep`: the B-rep's edge uses come from the end of its
