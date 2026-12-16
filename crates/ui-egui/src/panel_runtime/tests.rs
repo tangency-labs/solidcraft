@@ -14753,8 +14753,8 @@ fn plugin_panel_text_and_buttons_start_where_a_table_card_does() {
     let mut panel = plugin_table_snapshot();
     let table = panel.panel.layout.nodes[0].clone();
     let text = Node { widget: Widget::Text("Operations, cut from the top down.".into()) };
-    let apply = Node { widget: Widget::Button(ButtonSpec { label: "Apply".into(), icon: None, entry: "apply".into() }) };
-    let bar = Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Check".into(), icon: None, entry: "check".into() }]) };
+    let apply = Node { widget: Widget::Button(ButtonSpec { label: "Apply".into(), icon: None, entry: "apply".into(), enabled: None }) };
+    let bar = Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Check".into(), icon: None, entry: "check".into(), enabled: None }]) };
     panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Group(vec![1, 2, 3, 4]) }, text, bar, table, apply] };
     let ctx = crate::fonts::test_context();
     let mut actions = Vec::new();

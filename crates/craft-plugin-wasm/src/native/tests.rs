@@ -3517,7 +3517,6 @@ fn a_screen_component_imports_nothing_but_log_and_source() {
     assert!(matches!(error, HostError::InvalidInput { .. }), "{error}");
     assert!(crate::ScreenSession::start(&manifest, &component("call $box"), None, RuntimeOptions::default()).is_err());
 }
-<<<<<<< HEAD
 
 #[test]
 fn ui_v2_toolbar_enabled_binding_describes_and_runs() {
@@ -3556,8 +3555,6 @@ fn ui_v2_toolbar_enabled_binding_describes_and_runs() {
     let (_, result) = crate::run(App::default(), &manifest, &component, "make", &json!({}));
     result.unwrap();
 }
-||||||| 7a3247ddfb
-=======
 
 // Extend the existing text fixture; wat::parse_str builds it in the test, with no
 // committed Wasm or separate guest toolchain (as for with_capability_query).
@@ -3631,4 +3628,3 @@ fn previous_control_interface_without_usage_still_loads_and_runs() {
     run(&mut app, &manifest(), &bytes, "make", &json!({})).unwrap();
     assert_eq!((app.value, app.commits), (2, 1));
 }
->>>>>>> origin/main

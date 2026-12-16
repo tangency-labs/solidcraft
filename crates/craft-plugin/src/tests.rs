@@ -2768,7 +2768,6 @@ fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
     assert!(screen::Frame { width: 2, height: 2, rgba: vec![0; 15] }.check(&spec).is_err());
     assert!(screen::Frame { width: 0, height: 2, rgba: Vec::new() }.check(&spec).is_err());
 }
-<<<<<<< HEAD
 
 #[test]
 fn panel_toolbar_enabled_flags_validate_and_round_trip() {
@@ -2786,8 +2785,6 @@ fn panel_toolbar_enabled_flags_validate_and_round_trip() {
     let encoded = serde_json::to_value(old).unwrap();
     assert!(encoded["panels"][0]["layout"]["nodes"][0]["widget"]["button"].get("enabled").is_none());
 }
-||||||| 7a3247ddfb
-=======
 
 #[test]
 fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
@@ -2825,4 +2822,3 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
         ]
     );
 }
->>>>>>> origin/main

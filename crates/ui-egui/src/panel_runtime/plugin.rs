@@ -486,15 +486,6 @@ fn panel_selection_id(panel: &PanelSnapshot) -> egui::Id {
     egui::Id::unique((&panel.plugin, &panel.panel.id, "active-selection"))
 }
 
-<<<<<<< HEAD
-fn button(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::ButtonSpec, actions: &mut Actions) {
-    let value = spec.enabled.as_ref().and_then(|value| serde_json::to_value(value).ok());
-    let enabled = crate::ui_kit::plugin_ui::resolve_flag(value.as_ref(), &|path| panel.data.get(path).map(ui_value_json), true, false);
-    let response = crate::ui_kit::icon_label_action(ui, &spec.label, spec.icon.as_deref(), enabled, false);
-||||||| 7a3247ddfb
-fn button(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::ButtonSpec, actions: &mut Actions) {
-    let response = crate::ui_kit::icon_label_action(ui, &spec.label, spec.icon.as_deref(), true, false);
-=======
 /// Resolve a panel button's icon: a value ending in `.svg` looks up the plugin's checked package
 /// image (omitted if missing or refused so the button shows its label alone); anything else names
 /// the host's icon registry.
@@ -505,8 +496,9 @@ pub(crate) fn resolve_icon<'a>(icon: Option<&'a str>, images: Option<&'a BTreeMa
 
 fn button(ui: &mut egui::Ui, panel: &PanelSnapshot, images: Option<&BTreeMap<String, String>>, spec: &model::ButtonSpec, actions: &mut Actions) {
     let icon = resolve_icon(spec.icon.as_deref(), images);
-    let response = crate::ui_kit::icon_label_action(ui, &spec.label, icon, true, false);
->>>>>>> origin/main
+    let value = spec.enabled.as_ref().and_then(|value| serde_json::to_value(value).ok());
+    let enabled = crate::ui_kit::plugin_ui::resolve_flag(value.as_ref(), &|path| panel.data.get(path).map(ui_value_json), true, false);
+    let response = crate::ui_kit::icon_label_action(ui, &spec.label, icon, enabled, false);
     crate::scenario::publish_rect(&format!("plugin-panel:{}:{}:button:{}", panel.plugin, panel.panel.id, spec.entry), response.rect);
     if enabled && response.clicked() {
         let row = ui.ctx().data_mut(|data| data.get_temp::<Option<String>>(panel_selection_id(panel))).flatten();
