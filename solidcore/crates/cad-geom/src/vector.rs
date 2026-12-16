@@ -1,5 +1,14 @@
 //! Points and directions as `[x, y, z]`.
 
+/// Matching two independently constructed edge loci includes both bodies' geometric
+/// uncertainty and floating point error in a rigid transform. The absolute floor is
+/// in mm; 64 epsilons covers the transform and inverse at the coordinate scale.
+#[must_use]
+pub fn copied_edge_tolerance(source: f64, target: f64, size: f64, point: [f64; 3]) -> f64 {
+    (source + target + 64.0 * f64::EPSILON * size.max(max_dimension(point))).max(1e-6)
+}
+
+
 /// `a - b`, component by component.
 #[must_use]
 #[inline]
@@ -104,6 +113,17 @@ pub fn box_distance_lower_bound(lo: [f64; 3], hi: [f64; 3], p: [f64; 3], margin:
 #[cfg(test)]
 mod box_distance_tests {
     use super::box_distance_lower_bound;
+
+    #[test]
+    fn copied_edges_include_both_fit_errors_and_coordinate_roundoff() {
+        let t = super::copied_edge_tolerance(2e-5, 3e-5, 10.0, [100000.0, 0.0, 0.0]);
+        let expected = 5e-5 + 64.0 * f64::EPSILON * 100000.0;
+        assert!((t - expected).abs() < 1e-19);
+        assert!(t > 5e-5 && t < 0.05); // accepts fit uncertainty, rejects a 0.05 mm missed slot
+        assert_eq!(super::copied_edge_tolerance(0.0, 0.0, 1.0, [0.0; 3]), 1e-6);
+        let far = super::copied_edge_tolerance(0.0, 0.0, 10.0, [1e12, 0.0, 0.0]);
+        assert_eq!(far, 64.0 * f64::EPSILON * 1e12);
+    }
 
     #[test]
     fn a_box_distance_is_zero_inside_and_the_corner_gap_outside_less_the_margin() {

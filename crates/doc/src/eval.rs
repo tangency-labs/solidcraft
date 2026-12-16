@@ -4237,6 +4237,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if let Some(digest) = steps.heal_digest(f.id) {
         digest.hash(&mut h);
     }
+    if matches!(&f.kind, FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. } if bodies.is_empty()) {
+        // Feature copies (including nested patterns) must recheck blend picks on open.
+        // A cached partial bevel from before this check is not the same result.
+        "patterned-blend-matching-edges-27935".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Rib { .. }) {
         // Saved ribs predating an end that follows a slanted wall (#31260) rebuild once, so a
         // design that comes out differently says so.
@@ -29332,8 +29337,11 @@ fn replay_planned(
                                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                                 std::collections::hash_map::Entry::Vacant(e) => e.insert(cad_geom::vector::BoxIndex::new(&target.edge_boxes()?)),
                             };
+                            let tolerance = cad_geom::vector::copied_edge_tolerance(
+                                source.tolerance(), target.tolerance(), source.size().max(target.size()), copy_pick.into(),
+                            );
                             let mut nearest: Option<(usize, f64)> = None;
-                            for edge in boxes.candidates(copy_pick.into(), sd + 1e-6) {
+                            for edge in boxes.candidates(copy_pick.into(), sd + tolerance) {
                                 count_edge_solves(1);
                                 if let Some(hit) = target.closest_to_point(&[], &[edge], copy_pick.into())?
                                     && nearest.is_none_or(|(e, d)| hit.distance < d || (hit.distance == d && edge < e))
@@ -29345,7 +29353,7 @@ fn replay_planned(
                                 missing = true;
                                 continue;
                             };
-                            if cd > sd + 1e-6 {
+                            if cd > sd + tolerance {
                                 missing = true;
                                 continue;
                             }
@@ -29365,7 +29373,7 @@ fn replay_planned(
                                     };
                                     count_edge_solves(1);
                                     let hit = body.closest_to_point(&[], &[edge], point.into())?;
-                                    missing |= !hit.is_some_and(|hit| hit.distance <= 1e-6);
+                                    missing |= !hit.is_some_and(|hit| hit.distance <= tolerance);
                                 }
                             }
                         }

@@ -10771,6 +10771,26 @@ fn rectangular_pattern_zero_direction_gives_clear_error() {
     assert!(err2.contains("second pattern direction must be non-zero and finite"), "{err2}");
 }
 
+/// Four identical separated cylinders are related by rigid quarter turns. Each rim
+/// removes the same volume, so four fillets must remove four times the seed's delta.
+#[test]
+fn circular_fillet_pattern_matches_curved_rims_far_from_origin() {
+    for x in [0.0, 100000.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":5,"height":10,"base":[x+20.0,0,0],"name":"Peg"}));
+        let axis = json!({"origin":[x,0,0],"dir":[0,0,1]});
+        run(&mut s, "solid.pattern.circular", json!({"features":["Peg"],"axis":axis,"count":4}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges":[[x+25.0,0,10]],"radius":1,"name":"Rim"}));
+        let seed = volume(&mut s);
+        assert!(seed < before);
+        let result = run(&mut s, "solid.pattern.circular", json!({"features":["Rim"],"axis":axis,"count":4}));
+        assert!(result["warning"].is_null(), "{result}");
+        let expected = before - 4.0 * (before - seed);
+        assert!((volume(&mut s) - expected).abs() < 1e-6, "four congruent fillets: {expected}");
+    }
+}
+
 #[test]
 fn chamfer_pattern_requires_matching_edges() {
     let mut s = Session::default();
