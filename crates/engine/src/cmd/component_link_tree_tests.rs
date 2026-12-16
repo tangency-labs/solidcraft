@@ -3399,3 +3399,125 @@ fn opening_settles_the_expressions_of_a_saved_old_link_and_update_links_keeps_th
     run(&mut reopened, "component.update_links", json!({}));
     assert_eq!(listed(&mut reopened), (json!("CAB-500"), json!(1050.0)));
 }
+
+/// When the source file of a saved old link changed on disk, opening keeps the bodies the design
+/// was saved with and reports `changed: true` without marking the design dirty. Update Links then
+/// brings in the new bodies, settles the expressions from the linked design's parameters, marks
+/// the design dirty, and can be undone.
+#[test]
+fn opening_keeps_changed_old_link_until_update_links_and_allows_undo() {
+    let dir = scratch("old-saved-link-changed");
+    let (child, parent) = (dir.join("child.sc"), dir.join("parent.sc"));
+    let mut source = Session::default();
+    run(&mut source, "parameters.add", json!({"name": "span", "expression": "500 mm"}));
+    run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut source, "component.create", json!({"name": "Cable", "virtual": true, "bom_quantity": "2 * span + 50 mm"}));
+    run(&mut source, "component.metadata.set", json!({"component": "Cable", "part_number_expression": "'CAB-' + number(span, 0)"}));
+    run(&mut source, "file.save", json!({"path": child}));
+
+    let mut host = Session::default();
+    run(&mut host, "component.insert_design", json!({"path": child, "structure": true}));
+    let cable = host.doc.components.iter().find(|c| c.name == "Cable").map(|c| c.id).unwrap();
+    let part = &mut host.doc_mut().components.iter_mut().find(|c| c.id == cable).unwrap().metadata.0;
+    part.insert("bom_quantity".into(), json!("2 * span + 50 mm"));
+    part.insert("part_number_expression".into(), json!("'CAB-' + number(span, 0)"));
+    run(&mut host, "parameters.add", json!({"name": "span", "expression": "3000 mm"}));
+    run(&mut host, "file.save", json!({"path": parent, "linked_bodies": true}));
+
+    // Edit and save the linked design: 1 -> 2 bodies, 1000 -> 3000 mm3, span 500 -> 600 mm.
+    let mut edited = Session::default();
+    run(&mut edited, "parameters.add", json!({"name": "span", "expression": "600 mm"}));
+    run(&mut edited, "solid.box", json!({"length": 20, "width": 10, "height": 10}));
+    run(&mut edited, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]}));
+    run(&mut edited, "component.create", json!({"name": "Cable", "virtual": true, "bom_quantity": "2 * span + 50 mm"}));
+    run(&mut edited, "component.metadata.set", json!({"component": "Cable", "part_number_expression": "'CAB-' + number(span, 0)"}));
+    run(&mut edited, "file.save", json!({"path": child}));
+
+    let mut reopened = open(&parent);
+    assert_eq!(reopened.world_state().unwrap().bodies.len(), 1, "original saved body is preserved");
+    assert!((volume(&mut reopened) - 1000.0).abs() < 1e-3, "volume={}", volume(&mut reopened));
+    let links = run(&mut reopened, "component.links", json!({}));
+    assert_eq!(links["links"][0]["changed"], json!(true), "{links}");
+    assert!(!reopened.is_dirty(), "opening a design with a changed old link stays clean");
+
+    let listed = |s: &mut Session| {
+        let bom = run(s, "assembly.bom", json!({"levels": "all"}));
+        let row = bom["rows"].as_array().unwrap().iter().find(|r| r["definition"] == "Cable").unwrap().clone();
+        (row["part_number"].clone(), row["quantity"].clone())
+    };
+    run(&mut reopened, "component.update_links", json!({}));
+    assert_eq!(reopened.world_state().unwrap().bodies.len(), 2, "update_links brings in the new bodies");
+    assert!((volume(&mut reopened) - 3000.0).abs() < 1e-3, "volume={}", volume(&mut reopened));
+    assert_eq!(listed(&mut reopened), (json!("CAB-600"), json!(1250.0)), "update_links settles the expressions");
+    let links = run(&mut reopened, "component.links", json!({}));
+    assert_eq!(links["links"][0]["changed"], json!(false), "{links}");
+    assert!(reopened.is_dirty(), "update_links marks the design dirty");
+
+    run(&mut reopened, "edit.undo", json!({}));
+    assert_eq!(reopened.world_state().unwrap().bodies.len(), 1, "undo restores the saved body");
+    assert!((volume(&mut reopened) - 1000.0).abs() < 1e-3, "volume={}", volume(&mut reopened));
+    let links = run(&mut reopened, "component.links", json!({}));
+    assert_eq!(links["links"][0]["changed"], json!(true), "{links}");
+    assert!(!reopened.is_dirty(), "undo returns to the clean opened state");
+}
+
+/// With two saved old links, opening settles only the unchanged one silently and leaves the
+/// changed sibling with its saved bodies and `changed: true`, while keeping the design clean.
+#[test]
+fn opening_settles_unchanged_old_link_while_leaving_changed_sibling_untouched() {
+    let dir = scratch("old-saved-link-mixed");
+    let (part_a, part_b, parent) = (dir.join("part_a.sc"), dir.join("part_b.sc"), dir.join("parent.sc"));
+
+    let mut a = Session::default();
+    run(&mut a, "parameters.add", json!({"name": "span", "expression": "400 mm"}));
+    run(&mut a, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut a, "component.create", json!({"name": "CableA", "virtual": true, "bom_quantity": "2 * span + 50 mm"}));
+    run(&mut a, "component.metadata.set", json!({"component": "CableA", "part_number_expression": "'CABA-' + number(span, 0)"}));
+    run(&mut a, "file.save", json!({"path": part_a}));
+
+    let mut b = Session::default();
+    run(&mut b, "parameters.add", json!({"name": "span", "expression": "500 mm"}));
+    run(&mut b, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut b, "component.create", json!({"name": "CableB", "virtual": true, "bom_quantity": "2 * span + 50 mm"}));
+    run(&mut b, "component.metadata.set", json!({"component": "CableB", "part_number_expression": "'CABB-' + number(span, 0)"}));
+    run(&mut b, "file.save", json!({"path": part_b}));
+
+    let mut host = Session::default();
+    run(&mut host, "component.insert_design", json!({"path": part_a, "name": "LinkA", "structure": true}));
+    run(&mut host, "component.insert_design", json!({"path": part_b, "name": "LinkB", "structure": true, "translate": [50, 0, 0]}));
+    for (name, expr) in [("CableA", "'CABA-' + number(span, 0)"), ("CableB", "'CABB-' + number(span, 0)")] {
+        let id = host.doc.components.iter().find(|c| c.name == name).map(|c| c.id).unwrap();
+        let part = &mut host.doc_mut().components.iter_mut().find(|c| c.id == id).unwrap().metadata.0;
+        part.insert("bom_quantity".into(), json!("2 * span + 50 mm"));
+        part.insert("part_number_expression".into(), json!(expr));
+    }
+    run(&mut host, "parameters.add", json!({"name": "span", "expression": "3000 mm"}));
+    run(&mut host, "file.save", json!({"path": parent, "linked_bodies": true}));
+
+    // Modify only LinkB on disk (1 -> 2 bodies, 1000 -> 3000 mm3); LinkA stays unchanged.
+    let mut b_edited = Session::default();
+    run(&mut b_edited, "parameters.add", json!({"name": "span", "expression": "600 mm"}));
+    run(&mut b_edited, "solid.box", json!({"length": 20, "width": 10, "height": 10}));
+    run(&mut b_edited, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]}));
+    run(&mut b_edited, "component.create", json!({"name": "CableB", "virtual": true, "bom_quantity": "2 * span + 50 mm"}));
+    run(&mut b_edited, "component.metadata.set", json!({"component": "CableB", "part_number_expression": "'CABB-' + number(span, 0)"}));
+    run(&mut b_edited, "file.save", json!({"path": part_b}));
+
+    let mut reopened = open(&parent);
+    assert!(!reopened.is_dirty(), "settling the unchanged link keeps the design clean");
+    assert_eq!(reopened.world_state().unwrap().bodies.len(), 2, "LinkB keeps its single saved body");
+    assert!((volume(&mut reopened) - 2000.0).abs() < 1e-3, "volume={}", volume(&mut reopened));
+
+    let bom = run(&mut reopened, "assembly.bom", json!({"levels": "all"}));
+    let row = |name: &str| {
+        let r = bom["rows"].as_array().unwrap().iter().find(|r| r["definition"] == name).unwrap();
+        (r["part_number"].clone(), r["quantity"].clone())
+    };
+    assert_eq!(row("CableA"), (json!("CABA-400"), json!(850.0)), "unchanged LinkA is settled on open");
+    assert_eq!(row("CableB"), (json!("CABB-3000"), json!(6050.0)), "changed LinkB stays untouched on open");
+
+    let links = run(&mut reopened, "component.links", json!({}));
+    let changed_of = |name: &str| links["links"].as_array().unwrap().iter().find(|l| l["name"] == name).unwrap()["changed"].clone();
+    assert_eq!(changed_of("LinkA"), json!(false), "{links}");
+    assert_eq!(changed_of("LinkB"), json!(true), "{links}");
+}

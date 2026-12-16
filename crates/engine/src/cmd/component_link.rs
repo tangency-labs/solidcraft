@@ -4394,11 +4394,30 @@ fn holds_unsettled_expressions(d: &Document, top: u64, link: &DesignLink) -> boo
 }
 
 /// A design saved with such links shows the values the linked designs give them when it opens,
-/// not only after Update Links: the links that hold expressions are read again here, as Update
-/// Links reads them. A link whose design cannot be read stays as it was, and Update Links says why.
-/// Neither an unsaved change nor a step to undo: the design looks as the linked designs say.
+/// not only after Update Links: the links that hold expressions and whose source file is still the
+/// one the link last read are read again here, as Update Links reads them. A link whose file
+/// changed, cannot be read, or has no recorded digest stays as it was, so Update Links handles it
+/// with its warnings and undo step. Neither an unsaved change nor a step to undo: the design looks
+/// as the linked designs say.
 pub(super) fn settle_old_links(s: &mut Session) {
-    let comps: Vec<u64> = s.doc.links.iter().filter(|(c, l)| holds_unsettled_expressions(&s.doc, **c, l)).map(|(c, _)| *c).collect();
+    let own = s.path.as_deref();
+    let comps: Vec<u64> = s
+        .doc
+        .links
+        .iter()
+        .filter(|&(c, l)| {
+            holds_unsettled_expressions(&s.doc, *c, l)
+                && !l.path.is_empty()
+                && !left_out(&s.doc, *c, l)
+                && link_refusal(own, &l.path).is_none()
+                && l.file_sha256.as_deref().is_some_and(|kept| {
+                    let file = resolve(own, &l.path);
+                    !(l.importer.is_some() && importer_file_refusal(s, &file).is_some())
+                        && file_sha256_against(&file, own, l.importer.is_some(), kept).as_deref() == Some(kept)
+                })
+        })
+        .map(|(c, _)| *c)
+        .collect();
     if comps.is_empty() || comps.len() > 10_000 {
         return;
     }
