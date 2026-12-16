@@ -471,7 +471,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
 /// the time is looked at before each sample, so the last one may run past it (#7855).
 /// Leaves out of `geometry` the pairs of bodies declared intended in `s` (for the session, or saved
 /// in the design, #32248), and returns them as the reply lists them.
-fn set_aside_intended(s: &Session, geometry: &mut ContactGeometry) -> Vec<DeclaredPair> {
+pub(super) fn set_aside_intended(s: &Session, geometry: &mut ContactGeometry) -> Vec<DeclaredPair> {
     let declared = crate::cmd::interference::Declared::new(s);
     let st = s.model.state();
     let world = |name: &str, path: &[u64]| {
