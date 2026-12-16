@@ -592,6 +592,11 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         // the Browser as well.
                         if selected == 1 && !app.preferences.history_in_browser && !crate::panel_runtime::history_at_side(app) {
                             app.preferences.history_in_browser = true;
+                            // A closed Browser would leave no History at all; Cancel closes it
+                            // again with the rest of the Preferences transaction.
+                            if !crate::browser::panel_open(app) {
+                                let _ = app.run("view.browser", json!({"visible": true}));
+                            }
                         }
                     }
                 });

@@ -13576,6 +13576,21 @@ mod tests {
         assert!(!h.app.preferences.history_in_browser, "a programmatic call sets only the setting it names");
         h.call("ui.prefs", json!({"history_sketches": "in_order"}));
 
+        h.app.run("view.browser", json!({"visible": false})).unwrap();
+        h.frames(2);
+        assert!(!crate::browser::panel_open(&h.app));
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        super::reveal_preference(&mut h, &handle);
+        let at = crate::scenario::handle_at(&handle).unwrap();
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert!(h.app.preferences.history_in_browser);
+        assert!(crate::browser::panel_open(&h.app), "a closed Browser opens, so the History stays in view");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert!(!h.app.preferences.history_in_browser);
+        assert!(!crate::browser::panel_open(&h.app), "Cancel closes the Browser again");
+        h.app.run("view.browser", json!({"visible": true})).unwrap();
+        h.frames(2);
+
         h.app.run("view.history_layout", json!({"dock": "left"})).unwrap();
         h.frames(2);
         assert!(crate::panel_runtime::history_at_side(&h.app));
