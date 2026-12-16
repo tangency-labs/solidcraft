@@ -472,11 +472,23 @@ fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
     if !outer && holes.as_ref().is_some_and(Vec::is_empty) {
         return Err(bad(cmd, "nothing to untrim: pick holes to remove or restore the outer boundary"));
     }
+    let in_place = bool_(p, "in_place").unwrap_or(false);
+    // Only a surface's face is untrimmed where it is; a copy is made where the sheet is shown.
+    let (mut point, mut holes) = (point, holes);
+    if in_place
+        && s.model.state().body(&body).is_some_and(|b| b.body.is_surface())
+        && let Some(m) = pick_on_body(s, &body, cmd)?
+    {
+        point = solidcraft_doc::apply_point(&m, point);
+        for h in holes.iter_mut().flatten() {
+            *h = solidcraft_doc::apply_point(&m, *h);
+        }
+    }
     let kind = FeatureKind::SurfaceUntrim {
         face: FaceAt { body: BodyName(body), point: Position(point) },
         holes: holes.map(|h| h.into_iter().map(Position).collect()),
         outer,
-        in_place: bool_(p, "in_place").unwrap_or(false),
+        in_place,
         shown_pick: false,
     };
     add_feature(s, p, pick_frame(s, kind))
@@ -821,6 +833,21 @@ fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput
         tolerance: tolerance_given.as_ref().map_or(0.0, |(_, v)| *v),
         tolerance_expr: tolerance_given.map(|(e, _)| e),
     })
+}
+
+/// The matrix that takes a point picked where `body` is shown to where a feature that changes the
+/// body reads it, on the body as modelled; `add_feature` turns a point into the active
+/// component's frame, so it ends in that one. `None` where nothing is to be done: the body is
+/// shown as the active component is, or the picks are mapped already.
+pub(super) fn pick_on_body(s: &Session, body: &str, cmd: &str) -> Result<Option<solidcraft_doc::Mat>> {
+    if crate::frames::mapped() || !crate::frames::placed(s) {
+        return Ok(None);
+    }
+    let Some(shown) = s.body_frames().iter().find(|(name, ..)| name == body).map(|f| f.2) else { return Ok(None) };
+    let active = if s.active_component == 0 { solidcraft_doc::IDENTITY } else { s.active_component_frame() };
+    let to_body = solidcraft_doc::mat_inverse(&shown).ok_or_else(|| bad(cmd, format!("`{body}`'s placement cannot be undone")))?;
+    let m = solidcraft_doc::mat_mul(&active, &to_body);
+    Ok((!solidcraft_doc::is_identity(&m)).then_some(m))
 }
 
 /// A list of points under `key`, or an error naming the form.
@@ -1321,7 +1348,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
-    let edges: Vec<cad_values::Vec3> = p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let mut edges: Vec<cad_values::Vec3> = p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     if edges.is_empty() || edges.len() > 10_000 {
         return Err(bad(cmd, "`edges` must list points on the edges to extend"));
     }
@@ -1387,6 +1414,15 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
     let extend_target = optional_flag(p, "extend_target", false, cmd)?;
     if extend_target && !matches!(up_to, Some(ExtendTo::Body(_))) {
         return Err(bad(cmd, "`extend_target` belongs to an extension up to a whole body (`up_to: {body}`)"));
+    }
+    // Up to a body or a face the sheet is read where it is shown; up to a plane it is read as
+    // modelled, with a plane that isn't, so those picks stay as given.
+    if matches!(up_to, None | Some(ExtendTo::Bounds | ExtendTo::EachOther))
+        && let Some(m) = pick_on_body(s, &body, cmd)?
+    {
+        for e in &mut edges {
+            *e = solidcraft_doc::apply_point(&m, *e);
+        }
     }
     add_feature(
         s,
@@ -1530,7 +1566,12 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
 /// more than a hair of itself.
 fn fair(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.fair";
-    let (body, faces) = body_faces(s, p, cmd)?;
+    let (body, mut faces) = body_faces(s, p, cmd)?;
+    if let Some(m) = pick_on_body(s, &body, cmd)? {
+        for f in &mut faces {
+            *f = solidcraft_doc::apply_point(&m, *f);
+        }
+    }
     let size = {
         let state = s.model.state();
         let Some(mb) = state.body(&body) else { return Err(bad(cmd, format!("no body `{body}`"))) };
@@ -6183,6 +6224,82 @@ mod tests {
 
     /// A rectangle patch in a plane (`plane`: a sketch plane name), corners (u0, v0) and (u1, v1)
     /// in its coordinates.
+    /// The commands that change a sheet in place take their picks where the sheet is shown, with
+    /// its part moved and turned and the root active; the change is there after reopening.
+    #[test]
+    fn in_place_surface_edits_read_a_pick_on_a_sheet_in_a_moved_part() {
+        let part = |holed: bool| {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+            if holed {
+                run(&mut s, "sketch.circle.center", json!({"center": [10, 5], "diameter": 4}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "S", "profiles": [0], "body_name": "Sheet"}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            // A quarter turn about Z, then 100 along X: (x, y, z) is shown at (100 - y, x, z).
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "matrix": [[0, -1, 0, 100], [1, 0, 0, 0], [0, 0, 1, 0]]}));
+            s
+        };
+        let reopened = |s: &Session| Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        // The edge at x = 20 is shown at y = 20: 5 more makes 25 x 10.
+        let mut s = part(false);
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[95, 20, 0]], "distance": 5}));
+        assert!((area(&s, "Sheet") - 250.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
+        assert!((area(&reopened(&s), "Sheet") - 250.0).abs() < 1e-6);
+        // Back to the whole rectangle: the hole's rim is picked with a point of the face.
+        let mut s = part(true);
+        run(&mut s, "surface.untrim", json!({"face": {"body": "Sheet", "point": [98, 2, 0]}, "holes": [[95, 12, 0]], "in_place": true}));
+        assert!((area(&s, "Sheet") - 200.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
+        assert!((area(&reopened(&s), "Sheet") - 200.0).abs() < 1e-6);
+        // Fair finds the face; a plane has nothing to fair, and says so.
+        let mut s = part(false);
+        let said = s.execute("surface.fair", &json!({"body": "Sheet", "faces": [[95, 2, 0]]})).unwrap_err().to_string();
+        assert!(said.contains("not a B-spline face"), "{said}");
+    }
+
+    /// Morph and Match read each operand's picks where that operand is shown.
+    #[test]
+    fn morph_and_match_read_picks_on_sheets_in_a_moved_part() {
+        let part = || {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            s
+        };
+        let moved = |s: &mut Session| {
+            run(s, "component.activate", json!({"component": "root"}));
+            run(s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
+        };
+        let mut s = part();
+        sheet(&mut s, "XY", "Base", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 2, "name": "Low"}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "High"}));
+        sheet(&mut s, "Low", "Target", [2.0, 2.0], [8.0, 8.0]);
+        sheet(&mut s, "High", "Control", [0.0, 0.0], [10.0, 10.0]);
+        moved(&mut s);
+        let made = run(
+            &mut s,
+            "surface.morph",
+            json!({"body": "Target", "faces": [[105, 5, 2]], "base": "Base", "base_face": [105, 5, 0], "control": "Control",
+                "control_face": [105, 5, 5]}),
+        );
+        assert!(made["warning"].is_null(), "{made}");
+        // Lifted from the base to the control: 5 up, still over x 102…108 where it is shown.
+        let shown = s.world_state().unwrap();
+        let b = shown.body("Target").unwrap().body.outline_bounds();
+        assert!((b.min.x - 102.0).abs() < 1e-3 && (b.max.x - 108.0).abs() < 1e-3 && (b.min.z - 7.0).abs() < 1e-3, "{b:?}");
+
+        let mut s = part();
+        sheet(&mut s, "XY", "Low", [0.0, 0.0], [20.0, 10.0]);
+        sheet(&mut s, "XY", "Next", [30.0, 0.0], [50.0, 10.0]);
+        moved(&mut s);
+        run(&mut s, "surface.match", json!({"body": "Next", "faces": [[140, 5, 0]], "target": "Low", "edges": [[120, 5, 0]], "order": "g1"}));
+        let b = s.world_state().unwrap().body("Next").unwrap().body.outline_bounds();
+        assert!((b.min.x - 120.0).abs() < 1e-3 && (b.max.x - 150.0).abs() < 1e-3, "{b:?}");
+    }
+
     fn sheet(s: &mut Session, plane: &str, name: &str, p0: [f64; 2], p1: [f64; 2]) {
         let sk = format!("{name} sketch");
         run(s, "sketch.create", json!({"plane": plane, "name": sk}));
@@ -7453,6 +7570,82 @@ mod tests {
         assert!((volume(&s, "Block") - 300.0).abs() < 1e-6, "{}", volume(&s, "Block"));
         let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!((volume(&cold, "Block") - 300.0).abs() < 1e-6, "{}", volume(&cold, "Block"));
+    }
+
+    /// A Thicken that makes a new body puts its slab on the sheet where the sheet is shown, as a
+    /// cut or join does: the sheet's part is moved, or the active part is, and the slab follows a
+    /// later move and a reopen.
+    #[test]
+    fn a_thickened_new_body_lands_on_its_sheet_in_a_moved_part() {
+        let low = |s: &Session, name: &str| {
+            let st = s.world_state().unwrap();
+            let slab = st.bodies.iter().find(|b| !b.body.is_surface() && b.name == name).unwrap().mesh().bounds();
+            [slab.min.x.round(), slab.min.y.round(), slab.min.z.round()]
+        };
+        // The sheet in a part moved 7 mm along x, the root active.
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [7, 0, 0]}));
+        let made = run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 2, "operation": "new_body"}));
+        let slab = made["created_bodies"][0].as_str().unwrap().to_string();
+        assert_eq!(low(&s, &slab), [7.0, 0.0, 0.0]);
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(low(&cold, &slab), [7.0, 0.0, 0.0]);
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [0, 5, 0]}));
+        assert_eq!(low(&s, &slab), [7.0, 5.0, 0.0]);
+        // The sheet in the root, and the part the slab is made in moved and active.
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [7, 0, 0]}));
+        let made = run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 2, "operation": "new_body"}));
+        let slab = made["created_bodies"][0].as_str().unwrap().to_string();
+        assert_eq!(low(&s, &slab), [0.0, 0.0, 0.0]);
+    }
+
+    /// A closed surface sweep in a moved part is still a sheet where it is shown: it thickens as
+    /// a new body there, and cuts a block it meets.
+    #[test]
+    fn thicken_takes_a_closed_sheet_in_a_moved_part() {
+        for operation in ["new_body", "cut"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [70, -5, -10], "length": 20, "width": 10, "height": 20, "body_name": "Block"}));
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 40}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Ring"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 5}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.sweep", json!({"sketch": "Ring", "curves": ["c1"], "path_sketch": "Path", "path": ["c1"], "body_name": "Torus"}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [30, 0, 0]}));
+            assert!(s.model.state().body("Torus").unwrap().is_closed_sheet());
+            let made = run(&mut s, "surface.thicken", json!({"bodies": ["Torus"], "thickness": 2, "operation": operation}));
+            if operation == "cut" {
+                assert!(volume(&s, "Block") < 4000.0 - 1.0, "{}", volume(&s, "Block"));
+            } else {
+                let slab = made["created_bodies"][0].as_str().unwrap().to_string();
+                let max = bbox(&s, &slab).max.x;
+                assert!(max > 74.9 && max < 77.1, "{max}");
+            }
+        }
+    }
+
+    /// `thicken-new-moved-part-0.63.0.sc`: a new body thickened from a sheet in a part moved 7 mm
+    /// along x, saved by SolidCraft 0.63.0, which made the slab at x 0 rather than on the sheet.
+    /// The file opens showing what it saved, and the rebuild beside the window says it came out
+    /// differently.
+    #[test]
+    fn a_thickened_new_body_saved_by_0_63_from_a_moved_part_rebuilds_once() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thicken-new-moved-part-0.63.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!(bbox(&s, "Body1").min.x.abs() < 1e-6, "shown as saved: {}", bbox(&s, "Body1").min.x);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
     }
 
     /// `thicken-cut-moved-part-0.62.0.sc`: the cut of

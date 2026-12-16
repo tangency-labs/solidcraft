@@ -1,6 +1,7 @@
 //! Profiles picked by the curves around them stay the same region when a parameter moves the
 //! sketch, where a pick by point can land in another region.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
@@ -723,6 +724,64 @@ fn a_curve_pick_in_a_mixed_list_is_not_grown_to_the_drawn_profile() {
     assert!((mixed - 200.0 * 5.0).abs() < 1e-3, "{mixed}");
 }
 
+/// A 40 × 30 block with a 20 × 20 notch, its six lines dimensioned to dof 0, the notch wall `l4`
+/// driven by the parameter `D` (20 mm), extruded 10 mm with every profile.
+fn notched_block() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "20 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [20, 30], [20, 10], [0, 10]], "closed": true, "infer": true}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "40 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "30 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "value": "20 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l4"], "value": "D"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "name": "Block"}));
+    s
+}
+
+/// A parameter that runs the notch wall past the bottom line makes the one loop cross itself, so
+/// it bounds two regions and the extrude of every profile makes two bodies. That stays as it was;
+/// the extrude now says why (#29849), and says nothing again once the loop is simple.
+#[test]
+fn an_extrude_of_every_profile_says_when_its_loop_comes_to_cross_itself() {
+    let mut s = notched_block();
+    let block = s.doc.features.last().map(|f| f.id).unwrap_or_default();
+    let warning = |s: &Session| s.model.result(block).and_then(|r| r.warning.clone());
+    assert_eq!(volumes(&s).len(), 1);
+    assert_eq!(warning(&s), None);
+    let reply = run(&mut s, "parameters.change", json!({"name": "D", "expression": "35 mm"}));
+    assert_eq!(reply["errors"], json!([]), "{reply}");
+    assert_eq!(volumes(&s).len(), 2, "every profile is still taken");
+    assert_eq!(
+        warning(&s).as_deref(),
+        Some("the outline of `Profile` crosses itself (`l1` and `l4` cross), so it bounds 2 regions and `Block` extrudes each of them")
+    );
+    run(&mut s, "parameters.change", json!({"name": "D", "expression": "20 mm"}));
+    assert_eq!(volumes(&s).len(), 1);
+    assert_eq!(warning(&s), None);
+}
+
+/// A loop that only touches itself says nothing: one whose corner lies on another of its sides,
+/// and a bow tie whose two middle corners are at one point. Each bounds two regions where they
+/// touch, but no two of its curves cross.
+#[test]
+fn an_extrude_of_every_profile_is_quiet_about_a_loop_that_only_touches_itself() {
+    let corner_on_a_side = json!([[0, 0], [40, 0], [40, 20], [20, 0], [0, 20]]);
+    let bow_tie = json!([[0, 0], [20, 10], [40, 0], [40, 20], [20, 10], [0, 20]]);
+    for points in [corner_on_a_side, bow_tie] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Touching"}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Pieces"}));
+        let id = s.doc.features.last().map(|f| f.id).unwrap_or_default();
+        assert_eq!(last_error(&s), None, "{points}");
+        assert!(!volumes(&s).is_empty(), "{points}");
+        assert_eq!(s.model.result(id).and_then(|r| r.warning.clone()), None, "{points}");
+    }
+}
+
 /// Refs #12767: the corner region of a rectangle bounded by a conic must extrude.
 /// At rho=1/2 the conic is the quadratic Bezier (10,0), (20,0), (20,10).
 /// Its area against the two rectangle sides is 10*10/6 mm²; height 10 gives 500/3 mm³.
@@ -740,4 +799,31 @@ fn a_rectangle_corner_bounded_by_a_parabolic_conic_extrudes() {
     assert!(bodies[0].body.validity().is_empty(), "{:?}", bodies[0].body.validity());
     let measured = solidcraft_kernel::measure(&bodies[0].body).unwrap();
     assert!((measured.volume - 500.0 / 3.0).abs() < 1e-6, "{}", measured.volume);
+}
+
+/// A simple closed outline of 1000 lines, extruded with every profile, gives one body and no note
+/// about a crossing, within a loose time bound: in the `ci` profile the extrude takes about 1 s
+/// (1.7 s when every pair of its lines was searched for a crossing), and the bound is ten times
+/// that, so a slower machine passes it.
+#[test]
+fn an_extrude_of_every_profile_of_a_large_simple_outline_is_quiet() {
+    let n = 1000;
+    let points: Vec<Value> = (0..n)
+        .map(|i| {
+            let t = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+            json!([100.0 * t.det_cos(), 100.0 * t.det_sin()])
+        })
+        .collect();
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let started = std::time::Instant::now();
+    run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Plate"}));
+    let elapsed = started.elapsed();
+    let id = s.doc.features.last().map(|f| f.id).unwrap_or_default();
+    assert_eq!(last_error(&s), None);
+    assert_eq!(volumes(&s).len(), 1);
+    assert_eq!(s.model.result(id).and_then(|r| r.warning.clone()), None);
+    assert!(elapsed < std::time::Duration::from_secs(10), "extrude of every profile of a {n}-line outline took {elapsed:?}");
 }
