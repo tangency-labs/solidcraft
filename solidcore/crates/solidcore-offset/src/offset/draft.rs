@@ -869,7 +869,11 @@ pub fn full_round_followers(
             };
             let bx = crate::query::api_queries::face_bounding_box(k, b, p, true)?;
             let (lo, hi) = (bx.min(), bx.max());
-            let centre = Vec3::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0, (lo.z + hi.z) / 2.0);
+            let centre = Vec3::new(
+                (lo.x + hi.x) / 2.0,
+                (lo.y + hi.y) / 2.0,
+                (lo.z + hi.z) / 2.0,
+            );
             walls.push(((centre - a0).dot(pull), no, nn));
         }
         let [(s1, o1, n1), (s2, o2, n2)] = walls[..] else {

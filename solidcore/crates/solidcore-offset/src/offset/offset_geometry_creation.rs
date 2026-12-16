@@ -8472,8 +8472,12 @@ impl OffsetGeometryCreation {
             // the two faces' own new surfaces: their extensions are not read as analytic
             if let (Some(one), Some(two)) = (offset_edgeuse, other_offset_edgeuse) {
                 let surface_on = |eu| -> Result<&Surface> {
-                    let face = brep.edgeuse_face(eu)?.ok_or(dangling("edge use without face"))?;
-                    let h = brep.face_surface(face)?.ok_or(dangling("face without surface"))?;
+                    let face = brep
+                        .edgeuse_face(eu)?
+                        .ok_or(dangling("edge use without face"))?;
+                    let h = brep
+                        .face_surface(face)?
+                        .ok_or(dangling("face without surface"))?;
                     surface_of(brep, h)
                 };
                 let (a, b) = (surface_on(one)?, surface_on(two)?);
@@ -11496,7 +11500,6 @@ fn closed_curve_signed_area(k: &Kernel, curve: &Curve, ivl: &Extent1d) -> Result
     Ok(area)
 }
 
-
 /// (C33 prototype, ported from SolidCraft 8e8329994e) The line along which plane and cylinder
 /// surfaces `a` and `b` (either way round) touch: a point on it (the foot of the cylinder's axis
 /// origin on the plane) and its direction (the axis). `None` unless one is a plane and the other
@@ -11509,7 +11512,10 @@ fn plane_cylinder_tangent_line(a: &Surface, b: &Surface) -> Option<(Point3, Vec3
     };
     let (
         AnalyticSupport::Plane { placement: pp, .. },
-        AnalyticSupport::Cylinder { placement: cp, radius },
+        AnalyticSupport::Cylinder {
+            placement: cp,
+            radius,
+        },
     ) = (plane, cylinder)
     else {
         return None;
@@ -11561,10 +11567,16 @@ fn shift_onto_line<O: SolutionObject>(
         None,
         SolutionRequested::Single,
     )?;
-    let sol = sols.get(0).ok_or(dangling("touching line off the surface"))?;
+    let sol = sols
+        .get(0)
+        .ok_or(dangling("touching line off the surface"))?;
     let uv_target = Point2::new(sol.start.param(0)?, sol.start.param(1)?);
     let mut shift = Axis2Placement::IDENTITY;
-    shift.translate(Vec3::new(uv_target.x - uv_mid.x, uv_target.y - uv_mid.y, 0.0));
+    shift.translate(Vec3::new(
+        uv_target.x - uv_mid.x,
+        uv_target.y - uv_mid.y,
+        0.0,
+    ));
     uv.transform(&shift, None)
 }
 

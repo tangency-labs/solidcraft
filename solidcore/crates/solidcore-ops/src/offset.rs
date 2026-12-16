@@ -1319,11 +1319,7 @@ pub fn draft_with(
         let (picked, surfaces) = {
             let (mut picked, mut surfaces) = (picked, surfaces);
             match solidcore::offset::draft::full_round_followers(
-                k,
-                b,
-                &picked,
-                &surfaces,
-                &the_draft,
+                k, b, &picked, &surfaces, &the_draft,
             ) {
                 Ok(more) => {
                     for (f, s) in more {

@@ -16843,10 +16843,24 @@ mod full_round_follow {
         let region = Region2 {
             outer: Loop2 {
                 segs: vec![
-                    Seg2::Line { a: v(0.0, -6.0), b: v(9.0, -6.0) },
-                    Seg2::Arc { center: v(9.0, 0.0), radius: 6.0, start: -PI / 2.0, sweep: PI },
-                    Seg2::Line { a: v(9.0, 6.0), b: v(0.0, 6.0) },
-                    Seg2::Line { a: v(0.0, 6.0), b: v(0.0, -6.0) },
+                    Seg2::Line {
+                        a: v(0.0, -6.0),
+                        b: v(9.0, -6.0),
+                    },
+                    Seg2::Arc {
+                        center: v(9.0, 0.0),
+                        radius: 6.0,
+                        start: -PI / 2.0,
+                        sweep: PI,
+                    },
+                    Seg2::Line {
+                        a: v(9.0, 6.0),
+                        b: v(0.0, 6.0),
+                    },
+                    Seg2::Line {
+                        a: v(0.0, 6.0),
+                        b: v(0.0, -6.0),
+                    },
                 ],
             },
             holes: vec![],
@@ -16860,10 +16874,15 @@ mod full_round_follow {
         all_fixes();
         let b = half_pad();
         let o = order(&b);
-        let walls: Vec<FaceId> = [[4.5, 6.0, 4.0], [4.5, -6.0, 4.0], [4.5, 0.0, 8.0], [4.5, 0.0, 0.0]]
-            .iter()
-            .map(|&p| o.faces[through(&b, &o, p)])
-            .collect();
+        let walls: Vec<FaceId> = [
+            [4.5, 6.0, 4.0],
+            [4.5, -6.0, 4.0],
+            [4.5, 0.0, 8.0],
+            [4.5, 0.0, 0.0],
+        ]
+        .iter()
+        .map(|&p| o.faces[through(&b, &o, p)])
+        .collect();
         let round = o.faces[through(&b, &o, [15.0, 0.0, 4.0])];
         let draft = Draft::new(Vec3::new(15.0, 0.0, 0.0), Vec3::X, Vec3::X, ONE).unwrap();
         let mut refusal = None;
@@ -16901,16 +16920,305 @@ mod full_round_follow {
         all_fixes();
         let b = half_pad();
         let o = order(&b);
-        let walls: Vec<usize> = [[4.5, 6.0, 4.0], [4.5, -6.0, 4.0], [4.5, 0.0, 8.0], [4.5, 0.0, 0.0]]
-            .iter()
-            .map(|&p| through(&b, &o, p))
-            .collect();
-        crate::offset::draft(&b, &o, &walls, [15.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], ONE)
-            .unwrap();
+        let walls: Vec<usize> = [
+            [4.5, 6.0, 4.0],
+            [4.5, -6.0, 4.0],
+            [4.5, 0.0, 8.0],
+            [4.5, 0.0, 0.0],
+        ]
+        .iter()
+        .map(|&p| through(&b, &o, p))
+        .collect();
+        crate::offset::draft(
+            &b,
+            &o,
+            &walls,
+            [15.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            ONE,
+        )
+        .unwrap();
         let got = volume(&b);
         assert!(rel(got, DRAFTED) < 1e-9, "{got} vs {DRAFTED}");
         let report = b.check(crate::CheckLevel::All).unwrap();
         assert_eq!(report.failures, 0, "{}", report.text);
         assert_eq!(b.counts().unwrap()[0], 6);
+    }
+
+    /// 3 degrees, radians.
+    const THREE: f64 = 0.052_359_877_559_829_89;
+    /// The slot's +x end after its walls are drafted 3° about its tip x = 20 (pull +x): tangent to
+    /// both drafted walls y = ±(10 + (20 − x) tan 3°), through the tip (20, 0), so the radius is
+    /// (10 + 20 t − 20 t) / (sec 3° − tan 3°) and the axis x = 20 − r.
+    const TIP_RADIUS: f64 = 10.537_801_252_809_62;
+    const TIP_AXIS_X: f64 = 9.462_198_747_190_38;
+    /// The −x end: the same walls widen toward it, its tip (−20, 0) kept:
+    /// (10 + 40 t) / (sec 3° + tan 3°), axis x = −20 + r.
+    const BACK_RADIUS: f64 = 11.478_970_689_541_605;
+    const BACK_AXIS_X: f64 = -8.521_029_310_458_395;
+    /// The drafted slot's volume, 10 × (the walls' 2 (10 + (20 − x) t) integrated between the two
+    /// tangent lines x = −7.920266 and 10.013705, plus each end circle's segment beyond its line),
+    /// in closed form (`work/c33-full-round` probes measured 7778.832293 on the release CLI).
+    const SLOT_DRAFTED: f64 = 7_778.832_292_542_452;
+
+    /// A 40 × 20 slot 10 thick (z 0 to 10): the flats y = ±10 from x = −10 to 10, an end round
+    /// r 10 about (±10, 0) on each side.
+    fn slot() -> Body {
+        let v = Vec2::new;
+        let region = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Line {
+                        a: v(-10.0, -10.0),
+                        b: v(10.0, -10.0),
+                    },
+                    Seg2::Arc {
+                        center: v(10.0, 0.0),
+                        radius: 10.0,
+                        start: -PI / 2.0,
+                        sweep: PI,
+                    },
+                    Seg2::Line {
+                        a: v(10.0, 10.0),
+                        b: v(-10.0, 10.0),
+                    },
+                    Seg2::Arc {
+                        center: v(-10.0, 0.0),
+                        radius: 10.0,
+                        start: PI / 2.0,
+                        sweep: PI,
+                    },
+                ],
+            },
+            holes: vec![],
+        };
+        extrude_planar_regions(&Plane::XY, &[region], 0.0, 10.0).unwrap()
+    }
+
+    /// Every face of `b` that is no plane, as its cylinder's (axis x, radius), or `None` for a
+    /// face on any other surface.
+    fn curved(b: &Body) -> Vec<Option<(f64, f64)>> {
+        let (record, _) = b.to_record().unwrap();
+        record
+            .faces
+            .iter()
+            .filter_map(|f| match &f.surface {
+                solidcore_record::brep::Surface::Plane { .. } => None,
+                solidcore_record::brep::Surface::Cylinder { frame, radius } => {
+                    Some(Some((frame.origin[0], *radius)))
+                }
+                _ => Some(None),
+            })
+            .collect()
+    }
+
+    /// The slot's walls drafted 3° about its +x tip: both end rounds follow, each an exact
+    /// cylinder tangent to both walls with its tip kept (the −x one grows, the +x one too).
+    fn drafted_slot_ends_follow(b: &Body) {
+        let o = order(b);
+        let walls: Vec<usize> = [[0.0, 10.0, 5.0], [0.0, -10.0, 5.0]]
+            .iter()
+            .map(|&p| through(b, &o, p))
+            .collect();
+        crate::offset::draft(
+            b,
+            &o,
+            &walls,
+            [20.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            THREE,
+        )
+        .unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{}", report.text);
+        let ends = curved(b);
+        assert!(!ends.is_empty());
+        for end in ends {
+            let Some((x, r)) = end else {
+                panic!(
+                    "an end round is no longer an exact cylinder: {:?}",
+                    curved(b)
+                );
+            };
+            let (want_x, want_r) = if x > 0.0 {
+                (TIP_AXIS_X, TIP_RADIUS)
+            } else {
+                (BACK_AXIS_X, BACK_RADIUS)
+            };
+            assert!(
+                rel(r, want_r) < 1e-9 && (x - want_x).abs() < 1e-9 * want_r,
+                "{x} {r}"
+            );
+        }
+    }
+
+    /// Both ends of a sketched slot follow its walls, and each stays an exact cylinder.
+    #[test]
+    fn both_ends_of_a_slot_follow_its_drafted_walls_as_exact_cylinders() {
+        all_fixes();
+        let b = slot();
+        drafted_slot_ends_follow(&b);
+        let got = volume(&b);
+        assert!(rel(got, SLOT_DRAFTED) < 1e-9, "{got} vs {SLOT_DRAFTED}");
+        assert_eq!(b.counts().unwrap()[0], 6);
+    }
+
+    /// The same outline from a box and two joined cylinders: an end round whose cylinder's seam
+    /// splits it in two faces, each touching one wall, follows as one round.
+    #[test]
+    fn an_end_round_split_by_its_cylinders_seam_follows_as_one_round() {
+        all_fixes();
+        let mut b = make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 10.0]).unwrap();
+        for x in [10.0, -10.0] {
+            let end = make_cylinder([x, 0.0, 0.0], 10.0, 10.0).unwrap();
+            b = crate::boolean::boolean(b, end, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        }
+        assert!(
+            curved(&b).len() > 2,
+            "no end round is split: {:?}",
+            curved(&b)
+        );
+        drafted_slot_ends_follow(&b);
+        let got = volume(&b);
+        assert!(rel(got, SLOT_DRAFTED) < 1e-9, "{got} vs {SLOT_DRAFTED}");
+    }
+
+    /// A hole along the pull through both tips (r 2 on the line y = 0, z = 5) leaves each end
+    /// round one face with a hole in it, and the rounds still follow. The hole takes out
+    /// ∫∫ (x₊(y) − x₋(y)) over its disc, x± the drafted ends' circles (axis x ± and radius as in
+    /// [`drafted_slot_ends_follow`]): 501.506395258331 (Simpson on y = 2 sin φ, 200000 steps).
+    #[test]
+    fn an_end_round_with_a_hole_through_its_tip_follows() {
+        all_fixes();
+        let b = slot();
+        let hole = make_cylinder([0.0, 0.0, -30.0], 2.0, 60.0).unwrap();
+        // z onto x, x onto −z, then up to z = 5
+        hole.transform(&[
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 5.0, 1.0],
+        ])
+        .unwrap();
+        let b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&b);
+        let walls: Vec<usize> = [[0.0, 10.0, 5.0], [0.0, -10.0, 5.0]]
+            .iter()
+            .map(|&p| through(&b, &o, p))
+            .collect();
+        crate::offset::draft(
+            &b,
+            &o,
+            &walls,
+            [20.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            THREE,
+        )
+        .unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{}", report.text);
+        let want = SLOT_DRAFTED - 501.506_395_258_330_8;
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "{got} vs {want}");
+    }
+
+    /// The half pad's walls drafted 25° about its back x = 0 (pull +x) meet at x = 6 / tan 25° =
+    /// 12.867, short of the tip at 15: no round can be tangent to both and keep the tip (its
+    /// radius would be −1.56), so the round is no follower, and the walls' far edges close to
+    /// nothing: the draft refuses as it does today, the body untouched.
+    #[test]
+    fn a_full_round_whose_walls_meet_before_its_tip_is_refused() {
+        all_fixes();
+        const TWENTY_FIVE: f64 = 0.436_332_312_998_582_4;
+        let b = half_pad();
+        let o = order(&b);
+        let walls: Vec<usize> = [[4.5, 6.0, 4.0], [4.5, -6.0, 4.0]]
+            .iter()
+            .map(|&p| through(&b, &o, p))
+            .collect();
+        let before = volume(&b);
+        match crate::offset::draft(
+            &b,
+            &o,
+            &walls,
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            TWENTY_FIVE,
+        ) {
+            Err(Error::OffsetRefused {
+                why: crate::OffsetRefusal::EdgeVanishes,
+                ..
+            }) => {}
+            other => panic!("{other:?}"),
+        }
+        assert!(rel(volume(&b), before) < 1e-12);
+    }
+
+    /// A pad whose flats are 1 long (x 0 to 1, a round r 6 about (1, 0) to the tip x = 7), its
+    /// walls drafted 30° about x = 0 with the pull −x, so they widen toward the round. The round
+    /// that keeps its tip (r 5.797, axis x 1.203) touches them at x = −1.696, behind the walls'
+    /// far end x = 0: the walls would have to vanish, and the draft refuses with their edges
+    /// closing to nothing, the body untouched.
+    #[test]
+    fn a_full_round_that_would_take_its_walls_whole_is_refused() {
+        all_fixes();
+        const THIRTY: f64 = 0.523_598_775_598_298_8;
+        let v = Vec2::new;
+        let region = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Line {
+                        a: v(0.0, -6.0),
+                        b: v(1.0, -6.0),
+                    },
+                    Seg2::Arc {
+                        center: v(1.0, 0.0),
+                        radius: 6.0,
+                        start: -PI / 2.0,
+                        sweep: PI,
+                    },
+                    Seg2::Line {
+                        a: v(1.0, 6.0),
+                        b: v(0.0, 6.0),
+                    },
+                    Seg2::Line {
+                        a: v(0.0, 6.0),
+                        b: v(0.0, -6.0),
+                    },
+                ],
+            },
+            holes: vec![],
+        };
+        let b = extrude_planar_regions(&Plane::XY, &[region], 0.0, 8.0).unwrap();
+        let o = order(&b);
+        let walls: Vec<usize> = [[0.5, 6.0, 4.0], [0.5, -6.0, 4.0]]
+            .iter()
+            .map(|&p| through(&b, &o, p))
+            .collect();
+        let before = volume(&b);
+        match crate::offset::draft(
+            &b,
+            &o,
+            &walls,
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            THIRTY,
+        ) {
+            Err(Error::OffsetRefused {
+                why: crate::OffsetRefusal::EdgeVanishes,
+                ..
+            }) => {}
+            other => panic!("{other:?}"),
+        }
+        assert!(rel(volume(&b), before) < 1e-12);
     }
 }
