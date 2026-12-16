@@ -3416,7 +3416,15 @@ fn missing_save_cache(
     };
     // A successful design without bodies has nothing to cache, also while its sketch is open.
     // Editing an earlier sketch moves the marker, which can hide bodies of later features.
-    if s.model.state().bodies.is_empty() && first_error().is_none() && (s.active_sketch.is_none() || s.doc.marker.is_none()) {
+    // Cancellation also leaves error-free, bodyless results, but active features were skipped.
+    let evaluated = s.model.results.len() == s.doc.features.len()
+        && s.doc
+            .features
+            .iter()
+            .zip(&s.model.results)
+            .enumerate()
+            .all(|(i, (f, r))| r.id == f.id && (!r.skipped || f.suppressed || i >= s.doc.marker.unwrap_or(usize::MAX)));
+    if evaluated && s.model.state().bodies.is_empty() && first_error().is_none() && (s.active_sketch.is_none() || s.doc.marker.is_none()) {
         return None;
     }
     let reason = if s.active_sketch.is_some() {
@@ -3424,7 +3432,7 @@ fn missing_save_cache(
     } else if s.moved_uncaptured() {
         "a component was moved and its position not captured yet".into()
     } else if s.model.state().bodies.is_empty() {
-        first_error()?
+        first_error().unwrap_or_else(|| "there are no evaluated bodies to cache".into())
     } else if let Some(refusal) = solidcraft_io::take_last_cache_refusal() {
         refusal
     } else if let Some(reason) = skip_reason.or_else(|| s.model.cache_skip_reason(&s.doc)) {
@@ -11694,6 +11702,16 @@ Shape { geometry Box { size 2 2 2 } }",
         watch(progress, || stopped.execute("doc.open", &json!({"path":path, "reuse_import": false}))).unwrap();
         assert!(stopped.model.results.iter().all(|r| r.skipped), "no feature was rebuilt after Cancel");
         assert!(stopped.world_state().unwrap().bodies.is_empty());
+
+        // After Cancel, Save keeps the design but must say that opening will rebuild it.
+        let saved = stopped.execute("file.save", &json!({"path":path})).unwrap();
+        let notice = saved["cache_not_saved"].as_str().expect("the unevaluated model needs a cache notice");
+        assert!(notice.contains("there are no evaluated bodies to cache") && notice.contains("will rebuild"), "{saved}");
+        assert_eq!(saved["warnings"][0], notice);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!DesignContainerReader::new(Cursor::new(bytes.as_slice())).unwrap().has_model_cache());
+        assert_eq!(solidcraft_io::read_design(&bytes).unwrap().to_json(), stopped.doc.to_json());
+        assert!(stopped.model.results.iter().all(|r| r.skipped), "saving must not rebuild the cancelled model");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
