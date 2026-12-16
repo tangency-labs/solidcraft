@@ -892,6 +892,11 @@ pub trait OffsetExecutive<O> {
     fn is_local_operation(&self) -> bool {
         false
     }
+    /// Whether a local operation replaces this original face's support.
+    fn moves_face_surface(&self, face: O) -> bool {
+        let _ = face;
+        false
+    }
     /// Whether the executive has certified an exact thread move.
     fn refines_thread_corners(&self) -> bool {
         false
@@ -1283,6 +1288,17 @@ pub trait OffsetBrep<O>: ProtoGeometry<O> {
     /// `SmEdgeuse::IsTangentSector(tolDeg)` with upstream's other defaults
     /// (`topology::edgeuse::p2::is_tangent_sector`).
     fn edgeuse_is_tangent_sector(&mut self, k: &Kernel, eu: O, tol_deg: f64) -> Result<bool>;
+
+    /// Whether the two faces across `eu` are tangent with binormals pointing to the same side
+    /// (a zero-thickness knife-edge tangency, `is_tangent_sector(..., coincidence_test = true)`).
+    fn edgeuse_is_coincident_tangent_sector(
+        &mut self,
+        _k: &Kernel,
+        _eu: O,
+        _tol_deg: f64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     /// `SmEdgeuse::IsConvexRadialSector(samples)` with upstream's other defaults
     /// (`topology::edgeuse::p2::is_convex_radial_sector`).
     fn edgeuse_is_convex_radial_sector(
@@ -3999,6 +4015,97 @@ pub struct OffsetGeometryCreation {
     make_analytics: bool,
 }
 
+/// Not upstream: bounds on how far a UV trim lies from its edge's line ([`line_trim_gap`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TrimGap {
+    /// Below the distance from the line of a point of the trim (an end of the UV curve on the
+    /// plane): the trim is at least this far from the edge somewhere, however it is measured.
+    below: f64,
+    /// Above the distance between the trim and the line at the same fraction of their natural
+    /// intervals, where that is proved: the UV curve a line.
+    above: Option<f64>,
+}
+
+/// Not upstream: bounds on how far the UV curve `uv` on the plane `surface` lies from the 3D line
+/// `c3` ([`TrimGap`]); `None` where the surface is not a plane, `c3` is not a line, the line's ends
+/// are not apart, or an evaluation is not finite. Each end of `uv` is put on the plane as the
+/// plane evaluates it (`S(uv(a))`, `S(uv(b))`, clamped into its evaluation domain,
+/// `Plane::evaluate_point`). `below` is the larger of their distances from the infinite line
+/// through `c3`'s ends, less the rounding allowance: each is a distance from a point of the trim,
+/// as evaluated, to the nearest point of the edge or nearer. `above` holds where `uv` is a line (a
+/// [`CurveKind::Line`], or a B-spline of degree 1 with two control points, not rational) with both
+/// ends inside the evaluation domain, so all of it (a rectangle is convex) and nothing clamps:
+/// `S(uv(t)) - c3(t)` is then affine in `t` over the two curves' natural intervals, so its length
+/// is largest at an end, and `above` is the larger end gap with the allowance.
+///
+/// The allowance is from the operands, not the results: the plane's point is
+/// `O + u su X + v sv Y` (unit `X`, `Y`, `(u, v)` clamped), within a few units of rounding of
+/// `|O| + |u su| + |v sv|` however small the sum, and the UV curve's and the line's ends, each a
+/// degree 1 combination at its interval's end, within a few units of rounding of their own
+/// magnitudes (the UV one carried onto the plane by `su`, `sv`, so within the same sum); the
+/// distances taken from them add a few more of the larger of those. 64 units of rounding of the
+/// largest covers them all.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn line_trim_gap(k: &Kernel, surface: &Surface, c3: &Curve, uv: &Curve) -> Result<Option<TrimGap>> {
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Ok(None);
+    };
+    if !matches!(c3.kind(), CurveKind::Line(_)) {
+        return Ok(None);
+    }
+    let uv_is_line = match uv.kind() {
+        CurveKind::Line(_) => true,
+        CurveKind::BSpline(b) => {
+            b.degree()? == 1 && b.control_points()?.len() == 2 && !b.is_rational()?
+        }
+        _ => false,
+    };
+    let domain = plane.evaluation_domain();
+    let origin = plane.position().origin().length();
+    let scale = plane.uv_scale();
+    let (c3_ivl, uv_ivl) = (c3.natural_interval(), uv.natural_interval());
+    // each end of the trim on the plane with its operands' magnitude and whether it is inside the
+    // evaluation domain, and the line's point at the same end
+    let end = |t3: f64, tuv: f64| -> Result<(Point3, f64, bool, Point3)> {
+        let p = uv.evaluate_point(k, tuv)?;
+        let at = Point2::new(p.x, p.y);
+        let inside = domain.is_none_or(|d| d.contains_point(at, 0.0));
+        let evaluated = domain.filter(|_| !inside).map_or(at, |d| d.clamp_point(at));
+        let operands = origin + (evaluated.x * scale.x).abs() + (evaluated.y * scale.y).abs();
+        Ok((
+            surface.evaluate_point(k, at)?,
+            operands,
+            inside,
+            c3.evaluate_point(k, t3)?,
+        ))
+    };
+    let (on0, m0, in0, at0) = end(c3_ivl.min(), uv_ivl.min())?;
+    let (on1, m1, in1, at1) = end(c3_ivl.max(), uv_ivl.max())?;
+    let size = [m0, m1, at0.length(), at1.length()]
+        .into_iter()
+        .fold(0.0_f64, f64::max);
+    let rounding = 64.0 * f64::EPSILON * (1.0 + size);
+    let along = at1 - at0;
+    let length = along.length();
+    if length.is_nan() || length <= rounding || !length.is_finite() {
+        return Ok(None);
+    }
+    let from_line = |p: Point3| (p - at0).cross(along).length() / length;
+    let below = from_line(on0).max(from_line(on1)) - rounding;
+    let above =
+        (uv_is_line && in0 && in1).then(|| on0.distance(at0).max(on1.distance(at1)) + rounding);
+    if !below.is_finite() || above.is_some_and(|a| !a.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some(TrimGap {
+        below: below.max(0.0),
+        above,
+    }))
+}
+
 impl OffsetGeometryCreation {
     /// `SmOffsetGeometryCreation(dOffsetDistance, dThisApproxTol3d)`: tangency
     /// tolerance 2 degrees, analytics made.
@@ -4935,12 +5042,9 @@ impl OffsetGeometryCreation {
                 return Ok(out);
             }
 
-            // Edgeuse MidPoint (use cpOptOrigEdgeuse if given)
-            let pv = match opt_orig_edgeuse {
-                None => {
-                    let param = edge_ivl.evaluate(0.5);
-                    curve_of(brep, eu_curve)?.evaluate(k, param, 1, true, true)?
-                }
+            // Reference curve (use cpOptOrigEdgeuse if given)
+            let (ref_curve_h, ref_ivl) = match opt_orig_edgeuse {
+                None => (eu_curve, edge_ivl),
                 Some(orig) => {
                     let orig_edge = brep
                         .edgeuse_edge(orig)?
@@ -4948,19 +5052,55 @@ impl OffsetGeometryCreation {
                     let orig_curve = brep
                         .edge_curve(orig_edge)?
                         .ok_or(dangling("edge without curve"))?;
-                    let param = brep.edge_interval(orig_edge)?.evaluate(0.5);
-                    curve_of(brep, orig_curve)?.evaluate(k, param, 1, true, true)?
+                    (orig_curve, brep.edge_interval(orig_edge)?)
                 }
             };
 
-            // input 3DCurve midPoint
-            let pv2 = curve_of(brep, c3)?.evaluate(k, c3_ivl.evaluate(0.5), 1, true, true)?;
+            // Determine whether input and existing edge curves run in opposite directions.
+            // For a standalone closed base edge (`vertex_edges(v).len() == 1`) whose seam
+            // phase is unpinned (solidcraft#32528), compare the signed loop-area vectors
+            // rather than pointwise mid-parameter tangents: signed area is invariant to
+            // both seam phase and rigid translation. Check `opt_orig_edgeuse` (in the base
+            // B-rep) rather than the detached offset lamina `edgeuse`, so edges pinned by
+            // a seam edge in the base B-rep (e.g. a revolved barrel or bore) keep the
+            // mid-parameter tangent test and an inverted offset across an axis of
+            // revolution is not silently un-inverted.
+            let standalone_closed = match opt_orig_edgeuse {
+                Some(orig) => is_standalone_closed_edge(brep, orig)?,
+                None => false,
+            };
+            let opposite = {
+                let ref_curve = curve_of(brep, ref_curve_h)?;
+                let c3_curve = curve_of(brep, c3)?;
+                let closed_sign = if standalone_closed
+                    && ref_curve.is_closed(k, &ref_ivl, edge_tol)?
+                    && c3_curve.is_closed(k, &c3_ivl, edge_tol)?
+                {
+                    let a1 = closed_curve_signed_area(k, ref_curve, &ref_ivl)?;
+                    let a2 = closed_curve_signed_area(k, c3_curve, &c3_ivl)?;
+                    let denom = (a1.length_squared() * a2.length_squared()).sqrt();
+                    if denom > 0.0 && a1.dot(a2).abs() > 1e-6 * denom {
+                        Some(a1.dot(a2) < 0.0)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(opp) = closed_sign {
+                    opp
+                } else {
+                    let pv = ref_curve.evaluate(k, ref_ivl.evaluate(0.5), 1, true, true)?;
+                    let pv2 = c3_curve.evaluate(k, c3_ivl.evaluate(0.5), 1, true, true)?;
+                    let t1 = pv.get(1).copied().ok_or(dangling("tangent missing"))?;
+                    let t2 = pv2.get(1).copied().ok_or(dangling("tangent missing"))?;
+                    t1.dot(t2) < 0.0
+                }
+            };
 
             // when input and existing edge curves run in opposite directions - reverse 3DCurve and UVCurve
-            let t1 = pv.get(1).copied().ok_or(dangling("tangent missing"))?;
-            let t2 = pv2.get(1).copied().ok_or(dangling("tangent missing"))?;
             // (not upstream) an inverted edge's curve runs the other way
-            if (t1.dot(t2) < 0.0) != inverted {
+            if opposite != inverted {
                 // Opposite orientation - reverse 3DCurve and UVCurve (statuses ignored
                 // upstream; passed on here, WR-658)
                 let ivl = curve_of(brep, c3)?.natural_interval();
@@ -4983,9 +5123,41 @@ impl OffsetGeometryCreation {
             brep.set_edge_interval(edge, natural)?;
         } // end rp3DCurve existence check
 
-        // Update Edgeuse UVTrimCurve = rpUVCurve (TRUE = delete existing UVTrimCurve)
+        // Update Edgeuse UVTrimCurve = rpUVCurve (TRUE = delete existing UVTrimCurve). Upstream
+        // passes the edge's tolerance as the trim's distance from the surface, unmeasured, so
+        // the edge is raised to twice its tolerance at every replacement. Not upstream: where
+        // the new 3D curve is a line on a plane, the trim's distance from it is bounded
+        // ([`line_trim_gap`]): a trim proved within the edge's tolerance passes its bound, so
+        // an exact edge keeps its tolerance; a trim proved farther from the line than twice
+        // the tolerance (the face's trim from before the move, put on with the new curve and
+        // dropped again from it later, as `extend_result_faces_prefix` does) is not covered by
+        // upstream's raise either, and raises nothing. Doubled, the edges of four sides drafted
+        // until the top face is two tolerances wide had the corners across it glued into one
+        // when the faces were stitched (a top face 0.00002 wide).
         let edge_tol = brep.edge_tolerance(edge)?;
-        brep.edgeuse_set_uv_trim_curve(k, edgeuse, uv_curve, edge_tol, extended)?;
+        let mut gap = edge_tol;
+        if let (Some(c3), Some(uv)) = (curve_3d, uv_curve) {
+            let surface = match brep.edgeuse_face(edgeuse)? {
+                Some(face) => brep.face_surface(face)?,
+                None => None,
+            };
+            if let Some(surface) = surface {
+                let bounds = line_trim_gap(
+                    k,
+                    surface_of(brep, surface)?,
+                    curve_of(brep, c3)?,
+                    curve_of(brep, uv)?,
+                )?;
+                if let Some(TrimGap { below, above }) = bounds {
+                    if let Some(above) = above.filter(|&above| above < edge_tol) {
+                        gap = above;
+                    } else if below > 2.0 * edge_tol {
+                        gap = 0.0;
+                    }
+                }
+            }
+        }
+        brep.edgeuse_set_uv_trim_curve(k, edgeuse, uv_curve, gap, extended)?;
 
         // when given a 3DCurve - Update pEdgeuse Start and End Vertex->Positions = rp3DCurve->Evals
         if curve_3d.is_some() {
@@ -5856,6 +6028,33 @@ impl OffsetGeometryCreation {
         if let Some(whole) =
             self.whole_across_open_lens(k, brep, executive, base_edgeuse, curve_3d)?
         {
+            return Ok(Some(TrimmedEdge {
+                interval: whole,
+                inverted: false,
+                unreached: false,
+                periodic_ends: Vec::new(),
+                periodic_corner: None,
+                dropped: 0,
+                dropped_vertices: Vec::new(),
+                across_seam: false,
+            }));
+        }
+
+        // A standalone closed edge whose single vertex meets no other edge has no neighbour
+        // to pin its seam vertex; any closed candidate curve is kept whole over its natural
+        // interval rather than failing when the old vertex drops away from the new curve's
+        // seam (solidcraft#32528).
+        if let Some(whole) = self.whole_standalone_closed_edge(
+            k,
+            brep,
+            executive,
+            base_edge,
+            [
+                (Some(base_edgeuse), uv_curve_base),
+                (other_base_edgeuse, uv_curve_other_base),
+            ],
+            curve_3d,
+        )? {
             return Ok(Some(TrimmedEdge {
                 interval: whole,
                 inverted: false,
@@ -6997,6 +7196,45 @@ impl OffsetGeometryCreation {
         let whole = curve.natural_interval();
         if !curve.is_closed(k, &whole, self.this_approx_tol_3d)? {
             return Ok(None);
+        }
+        Ok(Some(whole))
+    }
+
+    /// Whole natural interval of a closed candidate curve when `base_edge` is a standalone
+    /// closed edge whose single vertex has no other incident edges (solidcraft#32528), and the
+    /// curve runs round the same side of each face's UV space as the edge (`sides`: the edge's
+    /// uses with the curve on the offset of each one's face). A rim moved past a pole of its
+    /// sphere runs round the other side: the face gains or loses a pole, and needs a seam it
+    /// does not have, or has one it must lose (solidcraft#31454), so it is not the edge whole.
+    fn whole_standalone_closed_edge<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        base_edge: O,
+        sides: [(Option<O>, Option<O>); 2],
+        curve_3d: O,
+    ) -> Result<Option<Extent1d>> {
+        if !brep.edge_is_closed(base_edge)? {
+            return Ok(None);
+        }
+        let vertex = brep
+            .edge_vertex(base_edge)?
+            .ok_or(dangling("edge without vertex"))?;
+        if executive.is_kept_pinch(vertex) || brep.vertex_edges(vertex)?.len() != 1 {
+            return Ok(None);
+        }
+        let curve = curve_of(brep, curve_3d)?;
+        let whole = curve.natural_interval();
+        if !curve.is_closed(k, &whole, self.this_approx_tol_3d)? {
+            return Ok(None);
+        }
+        for side in sides {
+            if let (Some(edgeuse), Some(uv)) = side {
+                if !runs_round_same_side(k, brep, edgeuse, curve_3d, uv)? {
+                    return Ok(None);
+                }
+            }
         }
         Ok(Some(whole))
     }
@@ -8232,11 +8470,14 @@ impl OffsetGeometryCreation {
         // refresh sExtIvl to trimmed Ivl
         ext_ivl = uv_curve_extended.natural_interval();
 
-        // Set pLiftedCurve = pUVCurveExtended projected through pExtSurf
+        // Set pLiftedCurve = pUVCurveExtended projected through pExtSurf.
+        // Match `uv_curve_extended`'s parameterisation so the lifted 3D curve and the UV trim
+        // curve stay paired within tolerance at equal parameters (needed both when trimming at
+        // UV-space tangent intersections and when trimming both curves to `common_trim_interval`).
         let edge_tol = brep.edge_tolerance(edge)?;
         let ext_surface = surface_of(brep, ext_surf_h)?.clone_for_evaluation()?;
         let lifted = ext_surface
-            .lift_curve(
+            .lift_curve_matching_parameterization(
                 k,
                 &ext_domain,
                 &Curve::from(uv_curve_extended.clone()),
@@ -8551,6 +8792,67 @@ impl OffsetGeometryCreation {
         Ok(())
     }
 
+    /// (solidcore#3710) Of two edge uses whose faces' supports were two cylinders on parallel
+    /// axes touching along the edge and whose new supports cross, the use of the face a local
+    /// operation keeps on its support, where the two new meeting rulings are proved to lie one
+    /// on each side of the edge ([`reach::cylinders_cross_apart`]): the cut on that face's
+    /// side, so the kept round is not continued past its old edge, and the moved one runs on
+    /// past its own to meet it. `None` where neither or both faces moved, nothing is proved, or
+    /// a step of the proof fails (the mate is then refused with its reason), but for a
+    /// cancelled or unported call.
+    ///
+    /// [`reach::cylinders_cross_apart`]: super::offset_executive::reach::cylinders_cross_apart
+    fn kept_cylinder_use<O: ClassObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        edge: O,
+        uses: [O; 2],
+        after: [O; 2],
+    ) -> Result<Option<O>> {
+        let mut proof = || -> Result<Option<O>> {
+            let [first, second] = uses;
+            let faces = [brep.edgeuse_face(first)?, brep.edgeuse_face(second)?];
+            let [Some(first_face), Some(second_face)] = faces else {
+                return Ok(None);
+            };
+            let kept = match (
+                executive.moves_face_surface(first_face),
+                executive.moves_face_surface(second_face),
+            ) {
+                (false, true) => first,
+                (true, false) => second,
+                _ => return Ok(None),
+            };
+            let (Some(first_before), Some(second_before)) = (
+                brep.face_surface(first_face)?,
+                brep.face_surface(second_face)?,
+            ) else {
+                return Ok(None);
+            };
+            let at = edgeuse_normalized_evaluate(k, brep, first, 0.5, false, false, true)?;
+            let across = brep.edgeuse_middle_binormal(k, kept)?;
+            let tolerance = brep.edge_tolerance(edge)?.max(brep.brep_tolerance(edge)?);
+            let apart = super::offset_executive::reach::cylinders_cross_apart(
+                k,
+                [
+                    surface_of(brep, first_before)?,
+                    surface_of(brep, second_before)?,
+                ],
+                [surface_of(brep, after[0])?, surface_of(brep, after[1])?],
+                at,
+                across,
+                tolerance,
+            )?;
+            Ok(apart.then_some(kept))
+        };
+        match proof() {
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(None),
+            found => found,
+        }
+    }
+
     /// `MateEdges(ctx, exec, pEdgeuse, pOtherEdgeuse, pOffsetEdgeuse,
     /// pOtherOffsetEdgeuse, eMarkType)`: mates two offset edge uses by extending their
     /// faces' surfaces and intersecting them (at a quarter of the B-rep tolerance, 20
@@ -8561,7 +8863,9 @@ impl OffsetGeometryCreation {
     /// (`ReplaceEdgeCurves`, oriented by the original edge uses). Not upstream: at an edge
     /// whose faces were tangent in the input and whose new surfaces, a plane and a curved
     /// surface, cross in a local operation (`OffsetExecutive::crosses_at`), only the curves
-    /// on the curved face's side of the edge are candidates.
+    /// on the curved face's side of the edge are candidates; where they are two cylinders on
+    /// parallel axes, one of them moved, those on the kept face's side
+    /// ([`Self::kept_cylinder_use`]).
     /// A disappearing periodic seam instead requires the unique branch incident
     /// to its already mated opposite boundary; midpoint distance does not select it.
     ///
@@ -8615,6 +8919,9 @@ impl OffsetGeometryCreation {
         let surf2 = brep
             .face_surface(face2)?
             .ok_or(dangling("face without surface"))?;
+        let edge = brep
+            .edgeuse_edge(edgeuse)?
+            .ok_or(dangling("edge use without edge"))?;
         // Not upstream: where faces tangent in the input cross in a local operation
         // (`OffsetExecutive::crosses_at`), the plane cuts the curved surface on both sides of
         // the old edge, about as far on each (`√(2 r δ)` for a round of radius `r` moved
@@ -8626,8 +8933,17 @@ impl OffsetGeometryCreation {
         // face it was tangent to, the edge is the cut on the open face's own side of the
         // old edge, certified to exist there (`reach::opening_crossing`); a cut on the
         // other side lies on the open face's continuation, inside the wall's own offset.
+        // Also applies where a plane meets a curved face at a zero-thickness knife-edge
+        // tangency (`edgeuse_is_coincident_tangent_sector`, solidcraft#32413): moving the
+        // plane into the curved face again produces two symmetric cuts on opposite sides of
+        // the old edge, and only the cut on the curved face's binormal side lies on the face.
         let crossing_tangent = executive.crosses_at(edgeuse)
-            && brep.edgeuse_is_tangent_sector(k, edgeuse, self.tangency_tol_degrees())?;
+            && (brep.edgeuse_is_tangent_sector(k, edgeuse, self.tangency_tol_degrees())?
+                || brep.edgeuse_is_coincident_tangent_sector(
+                    k,
+                    edgeuse,
+                    self.tangency_tol_degrees(),
+                )?);
         let open_use = if crossing_tangent {
             let shell_faces = executive.shell_faces();
             let mut open_use = None;
@@ -8675,15 +8991,29 @@ impl OffsetGeometryCreation {
                 )? {
                     Some(true) => Some(edgeuse),
                     Some(false) => Some(other_edgeuse),
-                    None => {
+                    // (solidcore#3710) two cylinders on parallel axes, as two rounds
+                    // tangent across an S-bend, one of them moved: the cut on the kept
+                    // face's side
+                    None => match Self::kept_cylinder_use(
+                        k,
+                        brep,
+                        executive,
+                        edge,
+                        [edgeuse, other_edgeuse],
+                        [surf1, surf2],
+                    )? {
+                        Some(kept) => Some(kept),
                         // The nearest circle can lie on a curved face's continuation past
                         // the old edge. Unlike a plane/curved pair, neither face supplies
                         // the existing one-sided construction; distance proves no branch.
-                        return Err(
-                            Failure::new(OP_MATE, OffsetFailure::TangentBranchUncertified)
-                                .into_error(),
-                        );
-                    }
+                        None => {
+                            return Err(Failure::new(
+                                OP_MATE,
+                                OffsetFailure::TangentBranchUncertified,
+                            )
+                            .into_error())
+                        }
+                    },
                 },
                 (true, true) => None,
             };
@@ -8702,9 +9032,6 @@ impl OffsetGeometryCreation {
         let (ext_surface2, domain2) = executive.get_create_extended_surface(k, brep, surf2)?;
 
         // locals for surf/surf intersection
-        let edge = brep
-            .edgeuse_edge(edgeuse)?
-            .ok_or(dangling("edge use without edge"))?;
         let ssi_tol = brep.brep_tolerance(edge)? / 4.0;
         let mut march_tol = ssi_tol;
         if executive.refines_thread_corners() {
@@ -8937,9 +9264,26 @@ impl OffsetGeometryCreation {
             };
             let my_trim = match (my_trim, curved_side) {
                 (Some(my_trim), Some((orig_mid, into_curved))) => {
-                    let mid_pnt =
-                        curve_of(brep, c3)?.evaluate_point(k, my_trim.interval.evaluate(0.5))?;
-                    ((mid_pnt - orig_mid).dot(into_curved) > 0.0).then_some(my_trim)
+                    let curve = curve_of(brep, c3)?;
+                    let sample_pnt = if curve.is_closed(k, &my_trim.interval, ssi_tol)? {
+                        let dropped = curve.drop_point(
+                            k,
+                            &my_trim.interval,
+                            orig_mid,
+                            None,
+                            ssi_tol,
+                            None,
+                            SolverOperation::Minimize,
+                        )?;
+                        if dropped.success {
+                            curve.evaluate_point(k, dropped.parameter)?
+                        } else {
+                            curve.evaluate_point(k, my_trim.interval.evaluate(0.5))?
+                        }
+                    } else {
+                        curve.evaluate_point(k, my_trim.interval.evaluate(0.5))?
+                    };
+                    ((sample_pnt - orig_mid).dot(into_curved) > 0.0).then_some(my_trim)
                 }
                 (my_trim, _) => my_trim,
             };
@@ -8975,11 +9319,31 @@ impl OffsetGeometryCreation {
                 // when there is more than 1 intersection curve to check
                 if curves_3d.len() > 1 {
                     // save the trimmed XSectCurve that has the smallest change from the original 3DCurve.
-                    let mid_pnt = curve_of(brep, c3)?.evaluate_point(k, my_trim.evaluate(0.5))?;
                     let orig_mid =
                         edgeuse_normalized_evaluate(k, brep, edgeuse, 0.5, false, false, true)?; // FALSE = 3d Eval
+                    let standalone_closed = is_standalone_closed_edge(brep, edgeuse)?;
+                    let curve = curve_of(brep, c3)?;
+                    let sample_pnt =
+                        if standalone_closed && curve.is_closed(k, &my_trim, ssi_tol)? {
+                            let dropped = curve.drop_point(
+                                k,
+                                &my_trim,
+                                orig_mid,
+                                None,
+                                ssi_tol,
+                                None,
+                                SolverOperation::Minimize,
+                            )?;
+                            if dropped.success {
+                                curve.evaluate_point(k, dropped.parameter)?
+                            } else {
+                                curve.evaluate_point(k, my_trim.evaluate(0.5))?
+                            }
+                        } else {
+                            curve.evaluate_point(k, my_trim.evaluate(0.5))?
+                        };
 
-                    let dist = distance(mid_pnt, orig_mid);
+                    let dist = distance(sample_pnt, orig_mid);
 
                     // Not upstream: a curve the neighbours' offsets bound at more of its ends
                     // comes first. An end no neighbour bounds is the base vertex dropped onto
@@ -11081,6 +11445,90 @@ fn uv_piece_in_domain(piece: &BSplineCurve, domain: &Extent2d) -> Result<PieceIn
         PieceInDomain::Undecided
     } else {
         PieceInDomain::Inside
+    })
+}
+
+/// Whether `edgeuse`'s edge is a standalone closed loop edge whose single vertex has no
+/// other incident edges (so its seam phase is unpinned).
+fn is_standalone_closed_edge<O: ClassObject + SolutionObject>(
+    brep: &mut impl OffsetBrep<O>,
+    edgeuse: O,
+) -> Result<bool> {
+    let edge = brep
+        .edgeuse_edge(edgeuse)?
+        .ok_or(dangling("edge use without edge"))?;
+    if !brep.edge_is_closed(edge)? {
+        return Ok(false);
+    }
+    let Some(vertex) = brep.edgeuse_vertex(edgeuse)? else {
+        return Ok(false);
+    };
+    Ok(brep.vertex_edges(vertex)?.len() == 1)
+}
+
+/// Twice the signed area vector of a closed curve sampled over `ivl`: invariant to both
+/// seam phase and rigid translation, and negated when the curve is reversed.
+fn closed_curve_signed_area(k: &Kernel, curve: &Curve, ivl: &Extent1d) -> Result<Vec3> {
+    Ok(sampled_loop(|t| curve.evaluate_point(k, ivl.evaluate(t)))?.area)
+}
+
+/// A loop sampled by [`sampled_loop`].
+struct SampledLoop {
+    /// Twice its signed area vector, the loop closed by its chord.
+    area: Vec3,
+    /// From its start to its end: nothing in space, a period for a loop round a periodic
+    /// surface in its UV space.
+    advance: Vec3,
+    /// The length of its samples' polygon.
+    length: f64,
+}
+
+/// The loop `point` runs along for parameters from 0 to 1, by 16 chords.
+fn sampled_loop(mut point: impl FnMut(f64) -> Result<Point3>) -> Result<SampledLoop> {
+    const SAMPLES: u32 = 16;
+    let p0 = point(0.0)?;
+    let mut prev = p0;
+    let mut area = Vec3::ZERO;
+    let mut length = 0.0;
+    for i in 1..=SAMPLES {
+        let cur = point(f64::from(i) / f64::from(SAMPLES))?;
+        area += (prev - p0).cross(cur - p0);
+        length += (cur - prev).length();
+        prev = cur;
+    }
+    Ok(SampledLoop {
+        area,
+        advance: prev - p0,
+        length,
+    })
+}
+
+/// Whether the closed curve `curve_3d`, `uv` on the offset of `edgeuse`'s face, runs round
+/// the same side of the face's UV space as `edgeuse`'s closed edge, both taken in the same
+/// direction in space: each round a period the same way, or neither and the same way round
+/// in UV space.
+fn runs_round_same_side<O: ClassObject + SolutionObject>(
+    k: &Kernel,
+    brep: &mut impl OffsetBrep<O>,
+    edgeuse: O,
+    curve_3d: O,
+    uv: O,
+) -> Result<bool> {
+    let [was, was_uv] = [false, true].map(|in_uv| {
+        sampled_loop(|t| edgeuse_normalized_evaluate(k, brep, edgeuse, t, in_uv, false, true))
+    });
+    let [now, now_uv] = [curve_3d, uv].map(|curve| {
+        let curve = curve_of(brep, curve)?;
+        let ivl = curve.natural_interval();
+        sampled_loop(|t| curve.evaluate_point(k, ivl.evaluate(t)))
+    });
+    let (was_uv, now_uv) = (was_uv?, now_uv?);
+    let along = was?.area.dot(now?.area);
+    let round_period = |l: &SampledLoop| l.advance.length() > 1.0e-3 * l.length;
+    Ok(match (round_period(&was_uv), round_period(&now_uv)) {
+        (true, true) => along * was_uv.advance.dot(now_uv.advance) > 0.0,
+        (false, false) => along * was_uv.area.dot(now_uv.area) > 0.0,
+        _ => false,
     })
 }
 
