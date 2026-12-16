@@ -342,6 +342,9 @@ pub struct Body {
     pub(crate) mesh: Option<std::sync::Arc<crate::meshbody::TriMesh>>,
     /// Display colour (linear RGB 0..1) from an imported file; operations drop it.
     pub(crate) color: Option<[f32; 3]>,
+    /// What the file import could not make of this body, which its measurement says in its
+    /// notes; a rigid move keeps it, operations drop it.
+    pub(crate) import_note: Option<std::sync::Arc<str>>,
     /// Opacity and face colours for export (set by the document; operations drop it).
     pub(crate) paint: Option<std::sync::Arc<Paint>>,
     /// The physical material a STEP export states for the body ([`Body::with_material`]).
@@ -1148,6 +1151,7 @@ impl Body {
             faces_measured: std::sync::Arc::default(),
             mesh,
             color: None,
+            import_note: None,
             paint: None,
             material: None,
             splits: None,
@@ -2770,6 +2774,23 @@ impl Body {
         })
     }
 
+    /// Two extreme points of the exact trim curves of `faces` in the direction `axis`.
+    pub fn face_boundary_ends(&self, faces: &[usize], axis: Vec3) -> Result<Option<[Vec3; 2]>> {
+        let form = self.ops_body_result("face boundary ends", || KernelError::Invalid("face boundary ends need an exact body".into()))?;
+        let (body, order) = &*form;
+        body.face_boundary_ends(order, faces, axis.into())
+            .map(|ends| ends.map(|ends| ends.map(Vec3::from)))
+            .map_err(|why| ops_failure("face boundary ends", why))
+    }
+
+    /// Whether a cylinder generator reaches the selected trims. The plane contains the generator and cylinder axis.
+    pub fn cylinder_generator_meets_faces(&self, faces: &[usize], through: Vec3, axis: Vec3, plane_normal: Vec3, tolerance: f64) -> Result<bool> {
+        let form = self.ops_body_result("line on faces", || KernelError::Invalid("line on faces needs an exact body".into()))?;
+        let (body, order) = &*form;
+        body.cylinder_generator_meets_faces(order, faces, through.into(), axis.into(), plane_normal.into(), tolerance)
+            .map_err(|why| ops_failure("line on faces", why))
+    }
+
     /// Exact polyline samples for each non-seam edge bordering `face` of `self`.
     pub fn face_edge_polylines(&self, face: usize) -> Vec<Vec<Vec3>> {
         if self.is_mesh() {
@@ -3061,6 +3082,12 @@ impl Body {
         self
     }
 
+    /// The same body saying `note` of how it was imported.
+    pub(crate) fn with_import_note(mut self, note: String) -> Body {
+        self.import_note = Some(note.into());
+        self
+    }
+
     /// Lines faces were split along on purpose (Split Face), as polylines.
     pub fn split_lines(&self) -> Option<&std::sync::Arc<Vec<Vec<Vec3>>>> {
         self.splits.as_ref()
@@ -3160,6 +3187,7 @@ impl Body {
             faces_measured: std::sync::Arc::new(self.faces_measured.moved()),
             mesh: None,
             color: self.color,
+            import_note: self.import_note.clone(),
             paint: self.paint.clone(),
             material: self.material.clone(),
             splits: None,
@@ -3209,6 +3237,7 @@ impl Body {
             faces_measured: std::sync::Arc::new(self.faces_measured.moved()),
             mesh: None,
             color: self.color,
+            import_note: self.import_note.clone(),
             paint: self.paint.clone(),
             material: self.material.clone(),
             splits: None,
