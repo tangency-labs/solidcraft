@@ -1478,8 +1478,15 @@ impl OffsetExecutive {
             };
             // (with "Certify geometry" off the net is sampled, not proved: the shell's and the
             // thicken's sheets are its main cost)
+            // (not upstream) fitted no finer than a ten-thousandth of the offset's distance
+            // ([`offset_fit_tolerance`]), not to a file's point precision
+            let fit = offset_fit_tolerance(
+                approximation_tol_3d,
+                offset.offset_distance(),
+                brep.tolerance(),
+            );
             let (approximation, bound) =
-                offset_sheet_surface(kernel, offset, approximation_tol_3d, kernel.uncertified())?;
+                offset_sheet_surface(kernel, offset, fit, kernel.uncertified())?;
             // remember face/surface pair, with the net's bound off the exact offset
             fix.push((f, approximation, bound));
         }
@@ -1564,6 +1571,11 @@ impl OffsetExecutive {
                     [Some(face_ref), None, None],
                 ))
             })?;
+            // (not upstream) the face holds its net, within the net's bound of the exact offset:
+            // its tolerance, and its edges' (which lie on the exact offset), cover that bound
+            if bound.is_finite() && bound > brep.face(f)?.tolerance {
+                crate::topology::face::p3::set_tolerance(brep, f, bound, true, true)?;
+            }
             replaced.push(f);
         }
 
@@ -4102,6 +4114,32 @@ fn defect(why: &'static str, status: i32) -> SolidError {
     Failure::new(OP, OffsetFailure::Defect { why })
         .with_status(status)
         .into_error()
+}
+
+/// How closely, against the offset distance, [`OffsetExecutive::replace_implicit_offsets`]
+/// fits the net that stands in for an implicit offset ([`offset_fit_tolerance`]).
+pub const OFFSET_FIT_RELATIVE: f64 = 1e-4;
+
+/// The most, in the body's tolerances, [`offset_fit_tolerance`] fits a net to: well inside the
+/// check's limit on an edge's tolerance against the body's (`SmBrep` Test #59, 500 times it),
+/// as the face's edges take the net's bound on top of their own.
+pub const OFFSET_FIT_MOST_BODY_TOLERANCES: f64 = 250.0;
+
+/// The tolerance an implicit offset by `distance` is fitted to, from the executive's
+/// approximation tolerance `asked` and the body's tolerance `body` (not upstream): `asked`, but
+/// never finer than [`OFFSET_FIT_RELATIVE`] of the distance, up to
+/// [`OFFSET_FIT_MOST_BODY_TOLERANCES`] of the body's. A file's stated uncertainty (a STEP
+/// export's 1e-7 mm, a quarter of it here) is a point's precision, not a fit's: the bicubic net
+/// of an imported degree-12 loft's 1.2 mm offset fitted to 2.5e-8 mm took 869 × 515 points and
+/// minutes. The face states the net's bound as its tolerance.
+#[must_use]
+pub fn offset_fit_tolerance(asked: f64, distance: f64, body: f64) -> f64 {
+    let floor = (OFFSET_FIT_RELATIVE * distance.abs()).min(OFFSET_FIT_MOST_BODY_TOLERANCES * body);
+    if floor.is_finite() && floor > asked {
+        floor
+    } else {
+        asked
+    }
 }
 
 /// The certified B-spline of the implicit offset surface `offset`: a bicubic B-spline within

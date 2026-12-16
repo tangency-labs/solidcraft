@@ -1432,7 +1432,7 @@ pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64
         return taken(body, r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>());
     }
     // SMLib offsets along the surface's normal, which its import turns to the face's side.
-    let moved = picked.iter().map(|f| imp::offset_face(r, *f, distance)).collect::<Result<Vec<_>>>()?;
+    let moved = picked.iter().map(|f| imp::offset_face(r, *f, distance, tolerance)).collect::<Result<Vec<_>>>()?;
     let (parts, offsets) = Parts::joined(&moved.iter().collect::<Vec<_>>())?;
     let c = parts.canonical()?;
     let (result, h) = imp::stitched_offsets(&c.brep, tolerance.max(c.brep.tolerance))?;
@@ -3089,9 +3089,16 @@ mod imp {
     }
 
     /// The face `f` of `r` alone, offset by `d` along its normal (`smlib_offset_sheet`), checked
-    /// unless the evaluation's validation mode is off (`crate::validation`).
-    pub(super) fn offset_face(r: &Brep, f: usize, d: f64) -> Result<Brep> {
-        let one = Parts::of(r, &[(f, false)])?.canonical()?;
+    /// unless the evaluation's validation mode is off (`crate::validation`). The sheet states half
+    /// the joining `tolerance` (its own where that is larger), so a spline face's offset is fitted
+    /// within it, as asked: two neighbours fitted so still meet within `tolerance`. A sheet
+    /// stating an imported file's 1e-7 mm fitted its offset a hundred thousand times finer than
+    /// asked, and failed after minutes.
+    pub(super) fn offset_face(r: &Brep, f: usize, d: f64, tolerance: f64) -> Result<Brep> {
+        let mut one = Parts::of(r, &[(f, false)])?.canonical()?;
+        if tolerance.is_finite() && 0.5 * tolerance > one.brep.tolerance {
+            one.brep.tolerance = 0.5 * tolerance;
+        }
         let sheet = SmBrep::from_record(&one.brep, true).map_err(sm("offset"))?;
         let moved = sheet.offset_sheet(d).map_err(|e| offset_refused(d, e))?;
         if crate::validation::skipped() { moved.to_native().map_err(|e| failed(format!("SMLib offset: {e}"))) } else { checked(&moved, "offset") }

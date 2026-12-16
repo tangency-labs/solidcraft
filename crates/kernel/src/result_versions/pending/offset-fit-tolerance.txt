@@ -1,0 +1,1 @@
+offset: an offset spline face is fitted no finer than a ten-thousandth of its distance (up to 250 body tolerances), and Offset Surface fits within half its joining tolerance, instead of a file's point precision

@@ -259,7 +259,8 @@ pub struct OffsetParams {
     #[serde(default)]
     pub chain: Option<bool>,
     /// How far apart the offsets of two neighbouring faces may lie along their shared edge and
-    /// still be joined into one edge. It does not change any face's shape. Default: 0.01 mm.
+    /// still be joined into one edge; a spline face's offset, which has no exact form of its own,
+    /// is fitted within half of it. Default: 0.01 mm.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
