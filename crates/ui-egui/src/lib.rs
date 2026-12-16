@@ -2057,6 +2057,7 @@ impl SolveApp {
     }
 
     fn prefs_with_panel_layout(&self, panel_layout: Option<Value>) -> String {
+        let (browser_collapsed, browser_expanded) = browser::saved_folds(self);
         let mut v = json!({
             "dark": self.ui.dark,
             "grid": self.ui.show_grid,
@@ -2068,8 +2069,8 @@ impl SolveApp {
             "auto_project": self.session.auto_project,
             "project_construction": self.session.project_construction,
             "visual_style": self.ui.visual_style,
-            "browser_collapsed": self.tree.collapsed,
-            "browser_expanded": self.tree.expanded,
+            "browser_collapsed": browser_collapsed,
+            "browser_expanded": browser_expanded,
             "history_folds": history_folds::prefs(self),
             "recent": self.home.recent,
             "recent_opened_at": self.home.opened_at,
@@ -2158,22 +2159,13 @@ impl SolveApp {
             self.ui.visual_style = u8::try_from(s.min(3)).unwrap_or(0);
         }
         // Browser folders the user opened or closed.
+        (self.tree.collapsed, self.tree.expanded) = browser::folds_from_prefs(&v);
         let keys = |k: &str| -> std::collections::BTreeSet<String> {
-            use solidcraft_engine::schema::browser::{MAX_FOLD_KEY_BYTES, MAX_FOLD_KEYS};
             v.get(k)
                 .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .take(MAX_FOLD_KEYS)
-                .filter_map(Value::as_str)
-                .scan(MAX_FOLD_KEY_BYTES, |remaining, key| {
-                    *remaining = remaining.checked_sub(key.len())?;
-                    Some(key.to_owned())
-                })
-                .collect()
+                .map(|a| a.iter().take(10_000).filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default()
         };
-        self.tree.collapsed = keys("browser_collapsed");
-        self.tree.expanded = keys("browser_expanded");
         history_folds::load_prefs(self, &v);
         self.home.recent = v
             .get("recent")

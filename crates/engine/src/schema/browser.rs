@@ -1524,8 +1524,7 @@ pub struct BrowserFoldParams {
 
 /// Rows in one fold reply. Every placement row the Browser can list may bring its six fixed
 /// rows (itself, Origin, Bodies, Sketches, Construction, Features); the rest is room for groups,
-/// patterned sketches and the document's own rows. Restoring the Browser's saved folds uses the
-/// same bound.
+/// patterned sketches and the document's own rows.
 pub const MAX_FOLD_KEYS: usize = 6 * solidcraft_doc::MAX_PLACEMENTS + 10_000;
 /// Keep long paths within the control client's 64 MiB reply limit. Keys contain only
 /// unescaped ASCII, so 4 MiB covers quotes, separators and the response envelope.

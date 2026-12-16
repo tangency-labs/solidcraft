@@ -1638,6 +1638,58 @@ pub fn apply_fold<K: AsRef<str>>(app: &mut SolveApp, open: bool, open_by_default
     }
 }
 
+/// The most the preferences keep of the Browser's folds: the JSON text of the row keys of both
+/// sets together, each with its quotes and comma. The web app keeps the preferences in the
+/// browser's local storage, which takes about 5 MB for the whole site and refuses a value that
+/// does not fit: with it every other setting would stop being saved (#33144). Folds over this
+/// size stay as they are while the app runs; they are not saved, so the next start shows the
+/// Browser's rows as they start.
+pub(crate) const SAVED_FOLD_BYTES: usize = 1 << 20;
+
+/// Whether `keys` are within [`SAVED_FOLD_BYTES`] as JSON, where a quote or backslash takes two
+/// characters and a control character up to six.
+fn folds_fit<'a>(mut keys: impl Iterator<Item = &'a str>) -> bool {
+    let saved = |key: &str| {
+        key.bytes().fold(3_usize, |size, byte| {
+            size.saturating_add(match byte {
+                b'"' | b'\\' => 2,
+                0..=0x1f => 6,
+                _ => 1,
+            })
+        })
+    };
+    keys.try_fold(SAVED_FOLD_BYTES, |left, key| left.checked_sub(saved(key))).is_some()
+}
+
+/// The folds the preferences keep, closed rows first: every one, or none when they are over
+/// [`SAVED_FOLD_BYTES`], so what is saved is never a part of them. [`folds_from_prefs`] restores
+/// by the same rule.
+pub(crate) fn saved_folds(app: &SolveApp) -> (&BTreeSet<String>, &BTreeSet<String>) {
+    static NONE: BTreeSet<String> = BTreeSet::new();
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let (collapsed, expanded) = (&app.tree.collapsed, &app.tree.expanded);
+    if folds_fit(collapsed.iter().chain(expanded).map(String::as_str)) {
+        return (collapsed, expanded);
+    }
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::warn!(
+            "preferences: the Browser's {} folds are over {SAVED_FOLD_BYTES} bytes and are not saved",
+            collapsed.len().saturating_add(expanded.len())
+        );
+    }
+    (&NONE, &NONE)
+}
+
+/// The folds saved in the preferences `v`, closed rows first. Lists over [`SAVED_FOLD_BYTES`]
+/// (an earlier version saved every fold) restore none, as [`saved_folds`] saves none.
+pub(crate) fn folds_from_prefs(v: &Value) -> (BTreeSet<String>, BTreeSet<String>) {
+    let keys = |list: &str| v.get(list).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    if !folds_fit(keys("browser_collapsed").chain(keys("browser_expanded"))) {
+        return Default::default();
+    }
+    (keys("browser_collapsed").map(str::to_owned).collect(), keys("browser_expanded").map(str::to_owned).collect())
+}
+
 /// Everything a frame's rows want done, applied after drawing.
 #[derive(Default)]
 pub(crate) struct Actions {
