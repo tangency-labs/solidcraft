@@ -4138,7 +4138,7 @@ pub struct Model {
     evaluated_values: Option<Arc<BTreeMap<String, Value>>>,
     /// A failed sketch shown while it is edited ([`Model::hold_failed_sketch`]).
     held: Option<HeldSketch>,
-    /// The design's weld beads laid on the final state ([`Model::lay_weld_beads`]).
+    /// The design's weld beads, display only, built on the final state ([`Model::lay_weld_beads`]).
     beads: crate::weld_beads::Beads,
     /// The [`placement_digest`] each [`pose_only`] feature was last evaluated at, by feature id.
     /// Their fingerprints leave it out, so a pose change doesn't reach the features after them.
@@ -10336,21 +10336,9 @@ impl Model {
         self.results.iter().any(|r| r.unkept)
     }
 
-    /// The final model state, with the design's weld beads ([`Model::lay_weld_beads`]).
+    /// The final model state. The welds' beads are not in it: they are shown apart, in the
+    /// Welds folder ([`Model::weld_beads`]).
     pub fn state(&self) -> Arc<ModelState> {
-        let base = self.state_without_beads();
-        self.beads.shown_on(&base).unwrap_or(base)
-    }
-
-    /// What weld `id`'s builder said of it when its beads were last laid
-    /// ([`Model::lay_weld_beads`]); `None` when they are not laid on the model's final state (a
-    /// state replaced since, as a rename replaces it, gives none) or it did not build.
-    pub fn weld_notices(&self, id: u64) -> Option<&[crate::weld_build::WeldNotice]> {
-        self.beads.notices_on(&self.state_without_beads(), id)
-    }
-
-    /// The final model state without the weld beads: what the welds are built on.
-    pub(crate) fn state_without_beads(&self) -> Arc<ModelState> {
         let last = self.evaluated_state();
         match &self.held {
             Some(held) if Arc::ptr_eq(&held.base, &last) => held.shown.clone(),
@@ -10358,16 +10346,39 @@ impl Model {
         }
     }
 
-    /// Lays the beads of `doc`'s welds on the final state ([`crate::weld_beads`]): each weld built
-    /// where its picks' names find its parts. [`Model::evaluate`] does it; call it again when only
-    /// the welds changed and the timeline was not evaluated. A weld whose settings and parts did
-    /// not change is not built again.
+    /// What weld `id`'s builder said of it when its beads were last laid
+    /// ([`Model::lay_weld_beads`]); `None` when they are not laid on the model's final state (a
+    /// state replaced since, as a rename replaces it, gives none) or it did not build.
+    pub fn weld_notices(&self, id: u64) -> Option<&[crate::weld_build::WeldNotice]> {
+        self.beads.notices_on(&self.state(), id)
+    }
+
+    /// Builds the beads of `doc`'s welds on the final state ([`crate::weld_beads`]): each weld
+    /// built where its picks' names find its parts. [`Model::evaluate`] does it; call it again
+    /// when only the welds changed and the timeline was not evaluated. A weld whose settings and
+    /// parts did not change is not built again.
     pub fn lay_weld_beads(&mut self, doc: &Document) {
         if self.shown_only {
             return;
         }
-        let base = self.state_without_beads();
+        let base = self.state();
         self.beads.lay(doc, &base);
+    }
+
+    /// What the viewport draws: [`Model::state`] with the welds' beads after its bodies, the same
+    /// state (the same `Arc`) until the beads are laid again. For drawing only: the beads are
+    /// still not bodies of the model, so measuring, exports and the Bodies list read
+    /// [`Model::state`].
+    pub fn drawn_state(&self) -> Arc<ModelState> {
+        let state = self.state();
+        self.beads.drawn_on(&state).unwrap_or(state)
+    }
+
+    /// The welds' beads on the final state, shown in the Welds folder: display only, not bodies
+    /// of the model. They are not in [`Model::state`], so mass properties and exports leave
+    /// them out. Empty until [`Model::lay_weld_beads`] has laid them on the current state.
+    pub fn weld_beads(&self) -> Arc<[ModelBody]> {
+        self.beads.on(&self.state()).unwrap_or_else(|| Arc::from([]))
     }
 
     /// The state after the last feature evaluated, without a failed sketch held for its editor.
@@ -13670,7 +13681,7 @@ fn absorb_sheet_cuts(
     let drawn = after.cut_extents.get(&f.id).copied();
     for (i, absorbed) in crate::sheet_surface_cuts::absorb(before, after, f, weigh || !cuts, drawn.as_ref())? {
         let (mut sk, built) = match absorbed {
-            crate::sheet_surface_cuts::Absorbed::Read(sk, built) => (*sk, built),
+            crate::sheet_surface_cuts::Absorbed::Read(read) => *read,
             // An intersect keeps what lies in its tool and takes the rest: refused, it says what
             // the sheet can read back instead.
             crate::sheet_surface_cuts::Absorbed::Refused(why)
@@ -31792,6 +31803,42 @@ pub(crate) fn lost_sheet_face(plane: &PlaneRef) -> DocError {
     DocError::Invalid(format!("lost face attachment: the sheet face `{name}` no longer exists; reattach the sketch to a face"))
 }
 
+/// Recover only a single-panel old flange pick, verified against its rebuilt cap and trim.
+/// Ordinals from a multi-panel feature cannot establish identity.
+pub(crate) fn legacy_flange_plane(st: &ModelState, plane: &PlaneRef) -> Result<(Plane, Option<String>)> {
+    use crate::sheet_surface_convert::{PanelMade, SheetPart};
+    let fail = || lost_sheet_face(plane);
+    let PlaneRef::Face { name: Some(name), at, plane: picked, anchor: None, .. } = plane else { return Err(fail()) };
+    let (body_name, face) = crate::sheet::split_sheet_face_name(name).ok_or_else(fail)?;
+    let (panel, side) = face.rsplit_once(':').ok_or_else(fail)?;
+    let feature = panel.strip_prefix('F').and_then(|p| p.strip_suffix(".0")).and_then(|p| p.parse::<u64>().ok()).ok_or_else(fail)?;
+    if !matches!(side, "top" | "bottom") {
+        return Err(fail());
+    }
+    let mut sheets = st.surface_sheets.iter().filter(|s| s.body == body_name);
+    let (Some(sheet), None) = (sheets.next(), sheets.next()) else { return Err(fail()) };
+    let mut recipes = sheet.recipes.iter().filter(|(_, made)| made.feature() == feature);
+    let (Some((key, PanelMade::Bend { .. })), None) = (recipes.next(), recipes.next()) else { return Err(fail()) };
+    let body = st.body(body_name).ok_or_else(fail)?;
+    let on_point = crate::name_lookup::faces_at_saved_point(body, *at);
+    let faces = body.body.faces((body.body.size() * 1e-3).max(1e-3))?;
+    // Older sheets used the opposite top/bottom convention on some converted panels.
+    // The unchanged oriented plane and exact saved point must identify one cap themselves.
+    let mut caps = sheet.parts.iter().enumerate().filter(|(index, part)| {
+        part.as_ref().is_some_and(|p| matches!(&p.part, SheetPart::Cap { panel, .. } if panel == key))
+            && crate::naming::face_name_exact(body, *index)
+            && on_point.iter().any(|(i, _)| i == index)
+            && faces
+                .iter()
+                .any(|f| f.index == *index && f.plane_normal.is_some_and(|n| picked.matches_oriented_face(f.centroid, n, 1.0 - 1e-9, 1e-6)))
+    });
+    if !matches!((caps.next(), caps.next()), (Some(_), None)) {
+        return Err(fail());
+    }
+    // Preserve the old sketch's in-plane frame, including its origin outside the cap.
+    Ok((*picked, Some(format!("sheet face `{name}` recovered from its single flange panel and verified saved point"))))
+}
+
 /// The plane of the body face a sketch sits on, found again: the face its stored `name` finds,
 /// which must still be planar and face the picked plane's way (else the sketch fails, asking for
 /// its face to be picked again); without a name, among planar faces with the picked plane's
@@ -33250,7 +33297,13 @@ fn eval_feature_kind(
                     pl
                 }
                 // On a flat face of a sheet by the sheet's name for it: no such face now.
-                None if crate::sheet::plane_sheet_face(plane).is_some() => return Err(lost_sheet_face(plane)),
+                None if crate::sheet::plane_sheet_face(plane).is_some() => {
+                    let (pl, note) = legacy_flange_plane(st, plane)?;
+                    if let Some(note) = note {
+                        append_warning(warning, note);
+                    }
+                    pl
+                }
                 // A plane of numbers alone reads no body: placing them all is the design's size.
                 None if plane_is_fixed(plane) => doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?,
                 // Picks on bodies of other (moved) components are where those bodies are shown.
@@ -35202,7 +35255,7 @@ fn eval_sketch(
     let (plane, face_warning) = match (anchor, plane) {
         (Some(_), plane) => doc.resolve_attached_plane_noted(vals, plane, f.component, st, &fst)?,
         // A flat face of a sheet by the sheet's name for it: no such face now.
-        (None, plane) if crate::sheet::plane_sheet_face(plane).is_some() => return Err(lost_sheet_face(plane)),
+        (None, plane) if crate::sheet::plane_sheet_face(plane).is_some() => legacy_flange_plane(&fst, plane)?,
         (None, PlaneRef::Face { plane: picked, at, name, anchor: None, .. }) => face_plane(&fst, picked, *at, name.as_deref())?,
         (None, other) => {
             (doc.resolve_plane_in(vals, &*construction_planes_in_frame(doc, st, f.component, other)?, 0, f.component, Some(&fst))?, None)
