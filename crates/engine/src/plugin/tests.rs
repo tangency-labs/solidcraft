@@ -9138,3 +9138,24 @@ fn program_approval_does_not_restore_revoked_or_changed_grants() {
     grant_store::replace_if_unchanged(dir.path(), "worker", &changed, &original).unwrap();
     assert_eq!(grant_store::read_all(dir.path()).get("worker"), Some(&original));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn installed_program_replacement_never_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let exe = root.path().join("program");
+    let replacement = root.path().join("replacement");
+    std::fs::write(&exe, b"#!/bin/sh\nprintf verified\n").unwrap();
+    std::fs::write(&replacement, b"#!/bin/sh\nprintf unapproved\n").unwrap();
+    for path in [&exe, &replacement] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let (output, _scratch) = super::programs::capture_after_verification(exe.to_str().unwrap(), || {
+        std::fs::rename(&replacement, &exe).unwrap();
+    })
+    .unwrap();
+    assert_eq!(output.exit_code, Some(0));
+    assert_eq!(output.stdout, "verified");
+    assert!(!output.stdout.contains("unapproved"));
+}

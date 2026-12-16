@@ -56,43 +56,97 @@ pub fn resolve(p: &Program) -> Option<String> {
         })
         .find(|p| crate::slicers::custom(p).is_some_and(|s| s.command.len() == 1))
 }
-fn identity(path: &str) -> Result<Identity, Error> {
-    fingerprint(path, Duration::from_secs(5), solidcraft_doc::progress::cancelled)
+/// Owns the file used for both verification and execution.
+struct Executable {
+    file: std::fs::File,
+    path: PathBuf,
+    // Keep the private macOS snapshot alive until the child has finished.
+    _snapshot: Option<Scratch>,
 }
-fn fingerprint(path: &str, limit: Duration, cancelled: impl Fn() -> bool) -> Result<Identity, Error> {
-    let began = Instant::now();
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).map_err(|e| err("approval_needed", e))?;
-    let meta = file.metadata().map_err(|e| err("approval_needed", e))?;
-    if !meta.is_file() {
-        return Err(err("approval_needed", "program is not a regular file"));
-    }
-    let modified = meta.modified().map_err(|e| err("approval_needed", e))?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 65536];
-    loop {
-        if cancelled() {
-            return Err(err("cancelled", "identity check cancelled"));
+impl Executable {
+    fn open(path: &str) -> Result<Self, Error> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ: deny writes, deletion and replacement while open.
+            options.share_mode(1);
         }
-        if began.elapsed() >= limit {
-            return Err(err("timeout", "identity check exceeded the run deadline"));
+        let file = options.open(path).map_err(|e| err("approval_needed", e))?;
+        if !file.metadata().map_err(|e| err("approval_needed", e))?.is_file() {
+            return Err(err("approval_needed", "program is not a regular file"));
         }
-        let n = file.read(&mut buffer).map_err(|e| err("approval_needed", e))?;
-        if n == 0 {
-            break;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // The child can reopen the parent's descriptor even after exec closes
+            // its CLOEXEC descriptors. This also works for interpreter scripts.
+            let path = PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd()));
+            Ok(Self { file, path, _snapshot: None })
         }
-        hash.update(&buffer[..n]);
+        #[cfg(windows)]
+        {
+            Ok(Self { file, path: PathBuf::from(path), _snapshot: None })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let dir = scratch()?;
+            let path = dir.0.join("program");
+            let modified = file.metadata().and_then(|m| m.modified()).map_err(|e| err("approval_needed", e))?;
+            let mut source = file;
+            let mut copy =
+                std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o700).open(&path).map_err(|e| err("io", e))?;
+            std::io::copy(&mut source, &mut copy).map_err(|e| err("io", e))?;
+            copy.set_times(std::fs::FileTimes::new().set_modified(modified)).map_err(|e| err("io", e))?;
+            // Close the writable descriptor before exec (ETXTBSY on some systems).
+            drop(copy);
+            let file = std::fs::File::open(&path).map_err(|e| err("io", e))?;
+            Ok(Self { file, path, _snapshot: Some(dir) })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = file;
+            Err(err("unavailable", "verified installed program execution is unavailable on this platform"))
+        }
     }
-    let after = file.metadata().map_err(|e| err("approval_needed", e))?;
-    if after.len() != meta.len() || after.modified().ok() != Some(modified) {
-        return Err(err("approval_needed", "program changed during identity check"));
+    fn fingerprint(&mut self, limit: Duration, cancelled: impl Fn() -> bool) -> Result<Identity, Error> {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Seek, SeekFrom};
+        let began = Instant::now();
+        let file = &mut self.file;
+        file.seek(SeekFrom::Start(0)).map_err(|e| err("approval_needed", e))?;
+        let meta = file.metadata().map_err(|e| err("approval_needed", e))?;
+        if !meta.is_file() {
+            return Err(err("approval_needed", "program is not a regular file"));
+        }
+        let modified = meta.modified().map_err(|e| err("approval_needed", e))?;
+        let mut hash = Sha256::new();
+        let mut buffer = [0; 65536];
+        loop {
+            if cancelled() {
+                return Err(err("cancelled", "identity check cancelled"));
+            }
+            if began.elapsed() >= limit {
+                return Err(err("timeout", "identity check exceeded the run deadline"));
+            }
+            let n = file.read(&mut buffer).map_err(|e| err("approval_needed", e))?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
+        }
+        let after = file.metadata().map_err(|e| err("approval_needed", e))?;
+        if after.len() != meta.len() || after.modified().ok() != Some(modified) {
+            return Err(err("approval_needed", "program changed during identity check"));
+        }
+        Ok(Identity {
+            size: meta.len(),
+            modified_ns: modified.duration_since(std::time::UNIX_EPOCH).map_err(|e| err("approval_needed", e))?.as_nanos(),
+            sha256: format!("{:x}", hash.finalize()),
+        })
     }
-    Ok(Identity {
-        size: meta.len(),
-        modified_ns: modified.duration_since(std::time::UNIX_EPOCH).map_err(|e| err("approval_needed", e))?.as_nanos(),
-        sha256: format!("{:x}", hash.finalize()),
-    })
 }
 fn scratch() -> Result<Scratch, Error> {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -114,7 +168,7 @@ fn scratch() -> Result<Scratch, Error> {
     }
     Err(err("io", "cannot create a fresh working folder"))
 }
-fn capture(path: &str, args: &[String], limit: Duration, cancelled: impl Fn() -> bool) -> Result<(Output, Scratch), Error> {
+fn capture(executable: &Executable, args: &[String], limit: Duration, cancelled: impl Fn() -> bool) -> Result<(Output, Scratch), Error> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::sync::{Arc, Mutex};
@@ -128,14 +182,21 @@ fn capture(path: &str, args: &[String], limit: Duration, cancelled: impl Fn() ->
         return Err(err("timeout", "plugin deadline expired before launch"));
     }
     let dir = scratch()?;
-    let mut child = Command::new(path)
+    let mut child = Command::new(&executable.path)
         .args(args)
         .current_dir(&dir.0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| err("io", e))?;
+        .map_err(|e| {
+            #[cfg(target_os = "macos")]
+            {
+                err("io", format!("cannot run verified private program copy; programs requiring their installation folder are unsupported: {e}"))
+            }
+            #[cfg(not(target_os = "macos"))]
+            err("io", e)
+        })?;
     let stdout = Arc::new(Mutex::new(Vec::new()));
     let stderr = Arc::new(Mutex::new(Vec::new()));
     let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -204,11 +265,11 @@ fn capture(path: &str, args: &[String], limit: Duration, cancelled: impl Fn() ->
     let output = |data: &Arc<Mutex<Vec<u8>>>| String::from_utf8_lossy(&data.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).into_owned();
     Ok((Output { exit_code, stdout: output(&stdout), stderr: output(&stderr), folder: dir.0.to_string_lossy().into_owned() }, dir))
 }
-fn version(p: &Program, path: &str, limit: Duration, cancelled: impl Fn() -> bool) -> Result<String, Error> {
+fn version(p: &Program, executable: &Executable, limit: Duration, cancelled: impl Fn() -> bool) -> Result<String, Error> {
     let Some(args) = &p.version_args else {
         return Ok(String::new());
     };
-    let (out, _dir) = capture(path, args, limit, cancelled)?;
+    let (out, _dir) = capture(executable, args, limit, cancelled)?;
     if out.exit_code != Some(0) {
         return Err(err("approval_needed", "version probe failed"));
     }
@@ -226,8 +287,9 @@ pub fn approve(p: &Program, consent: &Approval) -> Result<Approval, Error> {
     if consent.name != p.name || consent.path != path {
         return Err(err("permission_denied", "approve the resolved absolute program path explicitly"));
     }
-    let identity = identity(&path)?;
-    let version = version(p, &path, Duration::from_secs(5), solidcraft_doc::progress::cancelled)?;
+    let mut executable = Executable::open(&path)?;
+    let identity = executable.fingerprint(Duration::from_secs(5), solidcraft_doc::progress::cancelled)?;
+    let version = version(p, &executable, Duration::from_secs(5), solidcraft_doc::progress::cancelled)?;
     if !consent.version.is_empty() && consent.version != version {
         return Err(err("approval_needed", "program version differs from consent"));
     }
@@ -243,11 +305,21 @@ pub fn run(p: &Program, grant: &Approval, args: &[String], limit: Duration, canc
     }
     let began = Instant::now();
     let path = resolve(p).ok_or_else(|| err("approval_needed", "program no longer found; approve again"))?;
-    if path != grant.path || Some(fingerprint(&path, limit.saturating_sub(began.elapsed()), &cancelled)?) != grant.identity {
+    let mut executable = Executable::open(&path)?;
+    if path != grant.path || Some(executable.fingerprint(limit.saturating_sub(began.elapsed()), &cancelled)?) != grant.identity {
         return Err(err("approval_needed", "installed program changed; re-approve it in Plugins"));
     }
-    if version(p, &path, limit.saturating_sub(began.elapsed()), &cancelled)? != grant.version {
+    if version(p, &executable, limit.saturating_sub(began.elapsed()), &cancelled)? != grant.version {
         return Err(err("approval_needed", "program version changed; re-approve it in Plugins"));
     }
-    capture(&path, args, limit.saturating_sub(began.elapsed()), cancelled)
+    capture(&executable, args, limit.saturating_sub(began.elapsed()), cancelled)
+}
+
+/// Deterministic race injection, local to this invocation rather than global state.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn capture_after_verification(path: &str, replace: impl FnOnce()) -> Result<(Output, Scratch), Error> {
+    let mut executable = Executable::open(path)?;
+    executable.fingerprint(Duration::from_secs(5), || false)?;
+    replace();
+    capture(&executable, &[], Duration::from_secs(5), || false)
 }
