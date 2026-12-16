@@ -1043,6 +1043,11 @@ pub struct KeptRays {
     faces: Vec<FaceId>,
     /// The B-rep's queries, made by the first ray that needed them.
     query: Option<BrepQuery<'static>>,
+    /// The corners of the B-rep's box and its zone tolerance, as the first ray found them.
+    frame: Option<([Point3; 8], f64)>,
+    /// Each face's box for [`ray_clear_of_face`] ([`face_ray_box`]), made by the first ray that
+    /// asked.
+    boxes: std::collections::HashMap<FaceId, Option<Extent3d>>,
 }
 
 impl core::fmt::Debug for KeptRays {
@@ -1051,6 +1056,8 @@ impl core::fmt::Debug for KeptRays {
             .field("body", &self.body.is_some())
             .field("faces", &self.faces.len())
             .field("query", &self.query.is_some())
+            .field("frame", &self.frame.is_some())
+            .field("boxes", &self.boxes.len())
             .finish()
     }
 }
@@ -1068,7 +1075,25 @@ pub fn face_hits_kept(
     ray: Ray,
     kept: &mut KeptRays,
 ) -> Result<Vec<FaceHit>> {
-    let corners = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?.corners();
+    let faces = bp1::faces(b, None)?;
+    let body = b.value_identity();
+    if kept.body.as_ref() != Some(&body) || kept.faces != faces {
+        kept.body = Some(body);
+        kept.faces.clone_from(&faces);
+        kept.query = None;
+        kept.frame = None;
+        kept.boxes.clear();
+    }
+    let (corners, tolerance) = match kept.frame {
+        Some(frame) => frame,
+        None => {
+            let corners =
+                calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?.corners();
+            let frame = (corners, brep_zone_tol_3d(k, b, SmallTopoType::NormalSize));
+            kept.frame = Some(frame);
+            frame
+        }
+    };
     let distances = corners.map(|c| c.distance(ray.origin));
     // (checked one by one: `f64::max` below passes a NaN over)
     if distances.iter().any(|d| !d.is_finite()) {
@@ -1084,9 +1109,7 @@ pub fn face_hits_kept(
     // (finite: a finite distance is a square root, far below half the floating range)
     let far = 2.0 * reach;
     let segment: Curve = create_line_segment(ray.origin, ray.origin + ray.direction * far)?.into();
-    let tolerance = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     let along_ray = |p: Point3| (p - ray.origin).dot(ray.direction);
-    let faces = bp1::faces(b, None)?;
     // each point a solve found, with the face it was solved on
     let mut points: Vec<(FaceId, Point3)> = Vec::new();
     // each stretch the ray lies along a face: the face and its range along the ray
@@ -1096,7 +1119,15 @@ pub fn face_hits_kept(
     let solve_reach = tolerance.max(CURVE_TOLERANCE);
     let far_end = ray.origin + ray.direction * far;
     for &f in &faces {
-        if ray_clear_of_face(k, b, f, ray, solve_reach)? {
+        let face_box = match kept.boxes.get(&f) {
+            Some(face_box) => *face_box,
+            None => {
+                let face_box = face_ray_box(k, b, f)?;
+                kept.boxes.insert(f, face_box);
+                face_box
+            }
+        };
+        if ray_clear_of_box(face_box, ray, solve_reach) {
             continue;
         }
         // each solve passed over where the segment is clear of a cylinder by its tolerance
@@ -1141,12 +1172,6 @@ pub fn face_hits_kept(
     }
     // each hit with its face's place in `faces`, for ties
     let mut hits: Vec<(Option<usize>, FaceHit)> = Vec::new();
-    let body = b.value_identity();
-    if kept.body.as_ref() != Some(&body) || kept.faces != faces {
-        kept.body = Some(body);
-        kept.faces.clone_from(&faces);
-        kept.query = None;
-    }
     let query: &BrepQuery<'static> = kept.query.get_or_insert_with(|| BrepQuery::of_brep(b));
     let on_stretch = |face: FaceId, at: f64| {
         stretches
@@ -1264,13 +1289,32 @@ fn inside_face(k: &Kernel, b: &mut Brep, f: FaceId, point: Point3, tolerance: f6
 /// # Errors
 ///
 /// A cancellation.
+#[cfg(test)]
 fn ray_clear_of_face(k: &Kernel, b: &Brep, f: FaceId, ray: Ray, reach: f64) -> Result<bool> {
+    Ok(ray_clear_of_box(face_ray_box(k, b, f)?, ray, reach))
+}
+
+/// Whether `ray` passes clear of `face_box` ([`face_ray_box`]) as [`ray_clear_of_face`] asks:
+/// never for no box or an empty one.
+fn ray_clear_of_box(face_box: Option<Extent3d>, ray: Ray, reach: f64) -> bool {
+    face_box.is_some_and(|face_box| {
+        !face_box.has_negative_volume() && !face_box.meets_ray(ray.origin, ray.direction, reach)
+    })
+}
+
+/// The box [`ray_clear_of_face`] tests face `f` by: a function of the face alone, so a caller
+/// casting many rays makes it once ([`KeptRays`]). `None` when the face has none.
+///
+/// # Errors
+///
+/// A cancellation.
+fn face_ray_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
     let Some(Some(surface)) = qf1::probe(face::p2::surface(b, f))? else {
-        return Ok(false);
+        return Ok(None);
     };
     let face_box = if matches!(surface.kind(), SurfaceKind::Plane(_)) {
         let Some(tolerance) = qf1::probe(face::p2::tolerance(b, f))? else {
-            return Ok(false);
+            return Ok(None);
         };
         qf1::probe(qf1::calculate_bounding_box(k, b, f, false))?.map(|mut face_box| {
             face_box.expand_absolute(tolerance.max(0.0));
@@ -1278,7 +1322,7 @@ fn ray_clear_of_face(k: &Kernel, b: &Brep, f: FaceId, ray: Ray, reach: f64) -> R
         })
     } else {
         let Some(domain) = qf1::probe(face::p2::uv_domain(b, f))? else {
-            return Ok(false);
+            return Ok(None);
         };
         match surface.kind() {
             // the net lies in the hull of its control points over the domain, and the
@@ -1295,9 +1339,7 @@ fn ray_clear_of_face(k: &Kernel, b: &Brep, f: FaceId, ray: Ray, reach: f64) -> R
             _ => qf1::probe(surface.certified_bounding_box(k, &domain))?.flatten(),
         }
     };
-    Ok(face_box.is_some_and(|face_box| {
-        !face_box.has_negative_volume() && !face_box.meets_ray(ray.origin, ray.direction, reach)
-    }))
+    Ok(face_box)
 }
 
 /// Whether the segment from `a` to `end` passes clear of the cylinder face `f` lies on: farther
