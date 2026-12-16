@@ -313,12 +313,15 @@ fn a_linear_radius_round_is_enclosed_on_its_definition() {
     use crate::topology::brep::p1;
     use crate::topology::face;
 
-    const WIDTH: f64 = 5e-3;
+    const LENGTH: f64 = 40.0;
+    const R0: f64 = 1.0;
+    const R1: f64 = 2.0;
+    const WIDTH: f64 = 1e-3;
     let mut k = Kernel::default();
     let mut b = crate::primitive::api_primitives::create_box(
         &mut k,
         Point3::new(0.0, 0.0, 0.0),
-        40.0,
+        LENGTH,
         30.0,
         20.0,
     )
@@ -333,7 +336,7 @@ fn a_linear_radius_round_is_enclosed_on_its_definition() {
                 .is_ok_and(|c| c.closest.distance < 1e-9)
         })
         .unwrap();
-    variable_radius_fillet(&mut k, &mut b, &[edge], 1.0, 2.0, 1, 1).unwrap();
+    variable_radius_fillet(&mut k, &mut b, &[edge], R0, R1, 1, 1).unwrap();
     assert_eq!(p1::faces(&b, None).unwrap().len(), 7);
     assert_eq!(p1::edges(&b, None).unwrap().len(), 15);
     assert_eq!(p1::vertices(&b, None).unwrap().len(), 10);
@@ -379,7 +382,25 @@ fn a_linear_radius_round_is_enclosed_on_its_definition() {
         original.lo <= moved.hi && moved.lo <= original.hi,
         "the same definition, enclosures apart: {original:?} and {moved:?}"
     );
+    // The balls' envelope is a cone. In a plane x = constant with inward distances
+    // y and z, its ellipse satisfies (y-r)^2 + (z-r)^2 - r^2 =
+    // k^2/(1+k^2) * (y+z-r)^2, where k is the radius slope and r = r(x).
+    // The removed area is the triangle of legs r less the ellipse segment between
+    // its tangencies. Integrate the resulting coefficient of r^2 along the edge.
+    let k2 = ((R1 - R0) / LENGTH).powi(2);
+    let half_angle = ((1.0 + k2) / 2.0).sqrt().acos();
+    let unit_corner = (1.0 - ((1.0 + k2) / (1.0 - k2)).sqrt() * half_angle) / (1.0 - k2);
+    let integral_r2 = LENGTH * (R0 * R0 + R0 * R1 + R1 * R1) / 3.0;
+    let exact = LENGTH * 30.0 * 20.0 - unit_corner * integral_r2;
     for e in [original, moved] {
+        assert!(
+            e.lo <= exact && exact <= e.hi,
+            "closed-form volume {exact}: {e:?}"
+        );
+        assert!(
+            matches!(e.stop, EnclosureStop::Reached | EnclosureStop::Floor),
+            "{e:?}"
+        );
         assert_eq!(e.counts.on_net, 0, "{e:?}");
     }
 }
