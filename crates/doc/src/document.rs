@@ -1023,7 +1023,7 @@ impl RibThicknessSide {
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().replace([' ', '-'], "_").as_str() {
-            "center" | "centre" | "centered" | "centred" => Some(Self::Center),
+            "center" | "centre" | "centered" | "centred" | "symmetric" => Some(Self::Center),
             "side1" | "side_1" | "one_side" => Some(Self::Side1),
             "side2" | "side_2" | "other_side" => Some(Self::Side2),
             _ => None,

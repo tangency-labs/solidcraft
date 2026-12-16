@@ -9615,11 +9615,35 @@ fn rib_and_web_thickness_side_places_wall_on_one_side_of_curve_or_plane() {
         assert_eq!(classify(&s_s2, Vec3::new(50.0, 37.5, 15.0)), PointClass::Outside);
     }
 
-    // `solid.web` honours `thickness_side` identically.
+    // `solid.web` honours `thickness_side` identically, and `"symmetric"` is accepted as centered.
     let (s_web, v_web) = run_normal("solid.web", Some("one_side"), true);
     assert!((v_web - 104_000.0).abs() < 1e-2, "web vol={v_web}");
     assert_eq!(classify(&s_web, Vec3::new(50.0, 37.5, 15.0)), PointClass::Inside);
     assert_eq!(classify(&s_web, Vec3::new(50.0, 32.5, 15.0)), PointClass::Outside);
+    let (s_sym, v_sym) = run_normal("solid.rib", Some("symmetric"), true);
+    assert!((v_sym - 104_000.0).abs() < 1e-2, "symmetric vol={v_sym}");
+    assert_eq!(classify(&s_sym, Vec3::new(50.0, 35.0, 15.0)), PointClass::Inside);
+
+    // Multi-curve chain where curve 0 is drawn backward from the join with curve 1:
+    // `whole_curves = true` and `whole_curves = false` must place `side1` on the same side.
+    for whole_curves in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Chain"}));
+        let c1 = run(&mut s, "sketch.line", json!({"points": [[50, 35], [10, 35]]}))["curves"][0].clone();
+        let c2 = run(&mut s, "sketch.line", json!({"points": [[50, 35], [90, 35]]}))["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.rib",
+            json!({
+                "sketch": "Chain", "curves": [c1, c2], "thickness": 5, "direction": "normal",
+                "thickness_side": "side1", "whole_curves": whole_curves
+            }),
+        );
+        assert_eq!(classify(&s, Vec3::new(50.0, 37.5, 15.0)), PointClass::Inside, "whole={whole_curves}");
+        assert_eq!(classify(&s, Vec3::new(50.0, 32.5, 15.0)), PointClass::Outside, "whole={whole_curves}");
+    }
 
     // `direction: in_plane` on XZ plane offset to y = 35: thickness goes along plane normal (±Y).
     let run_in_plane = |side: Option<&str>| -> (Session, Vec3) {

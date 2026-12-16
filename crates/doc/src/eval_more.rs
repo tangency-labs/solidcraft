@@ -1112,13 +1112,23 @@ fn trim_rib_to_next_face(st: &ModelState, band: Traced, probes: &[Vec3]) -> Trac
 /// not make one band (a wall thicker than a curve bends, curves that do not meet end to end):
 /// the sampled band is kept then.
 fn exact_rib_band(ss: &SolvedSketch, ids: &[String], left: f64, right: f64) -> Option<(Region2, Vec<(Seg2, Option<(usize, bool)>)>)> {
-    let curves = ids
+    let mut curves = ids
         .iter()
         .map(|id| {
             let ci = ss.sketch.curve_index(id)?;
             Some(ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci)))
         })
         .collect::<Option<Vec<_>>>()?;
+    // Orient the first curve along the chain (matching `chain_points`) so `left`/`right`
+    // place `thickness_side` on the same side as the sampled band when curve 0 was drawn
+    // backward from its join with curve 1.
+    let ends = |segs: &[Seg2]| segs.first().map(Seg2::start).zip(segs.last().map(Seg2::end));
+    if let (Some((start, _)), Some((s, e))) = (curves.first().and_then(|c| ends(c)), curves.get(1).and_then(|c| ends(c)))
+        && (start.dist(s) < 1e-6 || start.dist(e) < 1e-6)
+        && let Some(first) = curves.first_mut()
+    {
+        *first = first.iter().rev().map(Seg2::reversed).collect();
+    }
     let mut regions = solidcraft_sketch::thin_wall_regions(&curves, left, right).ok()?;
     if regions.len() != 1 {
         return None;
@@ -1152,14 +1162,14 @@ fn point_on_polyline(pts: &[Vec2], d: f64) -> Vec2 {
     point_and_left_on_polyline(pts, d).0
 }
 
-/// The point `d` along a polyline and the unit left-hand normal (`dir.perp()`) of its segment.
+/// The point `d` along a polyline and the unit left-hand normal (`((b - a) / len).perp()`) of its segment.
 fn point_and_left_on_polyline(pts: &[Vec2], d: f64) -> (Vec2, Vec2) {
     let mut left = d.max(0.0);
     let mut last_n = Vec2::new(0.0, 0.0);
     for w in pts.windows(2) {
         let l = w[0].dist(w[1]);
         if l > 0.0 {
-            let n = (w[1] - w[0]).normalized().map_or(last_n, Vec2::perp);
+            let n = ((w[1] - w[0]) / l).perp();
             last_n = n;
             if left <= l {
                 return (w[0].lerp(w[1], left / l), n);

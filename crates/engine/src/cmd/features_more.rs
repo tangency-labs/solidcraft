@@ -277,7 +277,7 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
     let extend = bool_(p, "extend").unwrap_or(false);
     let symmetric = bool_(p, "symmetric").unwrap_or(false);
     let thickness_side = match str_(p, "thickness_side").map(str::to_ascii_lowercase).as_deref() {
-        None | Some("center" | "centre" | "centered" | "centred") => RibThicknessSide::Center,
+        None | Some("center" | "centre" | "centered" | "centred" | "symmetric") => RibThicknessSide::Center,
         Some("side1" | "side_1" | "one_side") => RibThicknessSide::Side1,
         Some("side2" | "side_2" | "other_side") => RibThicknessSide::Side2,
         Some(o) => return Err(bad(cmd, format!("unknown thickness side `{o}` (center, side1 or side2)"))),
