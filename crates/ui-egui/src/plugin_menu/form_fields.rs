@@ -77,15 +77,6 @@ pub(super) fn describe_field(
     }
     if let Some((lo, hi)) = field.slider {
         let mut changed = false;
-        let units = is_length(field).then_some(app.session.doc.units.as_str());
-        let suffix = match &field.kind {
-            Kind::Number { unit: Some(unit), .. } => format!(" {unit}"),
-            _ => String::new(),
-        };
-        let step = match &field.kind {
-            Kind::Number { step, .. } => *step,
-            _ => None,
-        };
         match input {
             Input::Number(value) => {
                 show(
@@ -94,14 +85,12 @@ pub(super) fn describe_field(
                     field,
                     Row::control(
                         &id,
-                        Control::CommittedSlider {
-                            units,
-                            suffix: &suffix,
-                            decimals: app.preferences.length_decimals,
+                        Control::Slider {
                             label: &label,
                             value,
                             range: lo..=hi,
-                            step,
+                            logarithmic: false,
+                            format: |value| value.to_string(),
                             changed: &mut changed,
                         },
                     ),
@@ -116,14 +105,12 @@ pub(super) fn describe_field(
                     field,
                     Row::control(
                         &id,
-                        Control::CommittedSlider {
-                            units,
-                            suffix: &suffix,
-                            decimals: app.preferences.length_decimals,
+                        Control::Slider {
                             label: &label,
                             value: &mut value,
                             range: lo..=hi,
-                            step,
+                            logarithmic: false,
+                            format: |value| value.to_string(),
                             changed: &mut changed,
                         },
                     ),

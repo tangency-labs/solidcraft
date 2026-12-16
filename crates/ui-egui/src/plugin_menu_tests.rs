@@ -797,10 +797,6 @@ fn a_millimetre_field_is_a_length_in_the_designs_units() {
                         self.0.push((field.id.to_owned(), Some(units.to_owned())));
                     }
                     Element::Numeric(Numeric::Number(..)) => self.0.push((field.id.to_owned(), None)),
-                    Element::Control(solidcraft_ui_intent::form::Control::CommittedSlider { units, value, .. }) => {
-                        *value = self.1;
-                        self.0.push((field.id.to_owned(), units.map(str::to_owned)));
-                    }
                     _ => {}
                 }
             }
@@ -814,8 +810,7 @@ fn a_millimetre_field_is_a_length_in_the_designs_units() {
         "a_units":{"type":"string","enum":["mm","in"],"default":"mm"},
         "b_length":{"type":"number","unit":"mm","default":20},
         "c_width":{"type":"number","unit":"mm","default":10,"x-solidcraft-unit-from":"a_units"},
-        "d_angle":{"type":"number","unit":"deg","default":30},
-        "e_slider":{"type":"number","unit":"mm","default":20,"minimum":0,"maximum":100,"x-solidcraft-widget":"slider"}
+        "d_angle":{"type":"number","unit":"deg","default":30}
     }});
     let mut fields = form(&schema).unwrap();
     let mut host = Lengths(Vec::new(), 25.4);
@@ -827,8 +822,7 @@ fn a_millimetre_field_is_a_length_in_the_designs_units() {
         [
             ("plugin_field_b_length".to_owned(), Some("in".to_owned())),
             ("plugin_field_c_width".to_owned(), None),
-            ("plugin_field_d_angle".to_owned(), None),
-            ("plugin_field_e_slider".to_owned(), Some("in".to_owned()))
+            ("plugin_field_d_angle".to_owned(), None)
         ]
     );
     assert_eq!(params(&fields).unwrap()["b_length"], json!(25.4), "the plugin gets millimetres");
@@ -6159,91 +6153,47 @@ fn entry_number_slider_annotation_requires_bounds_and_preserves_plain_fields() {
 }
 
 #[test]
-fn entry_number_slider_commits_only_on_release() {
-    let ctx = crate::fonts::test_context();
-    let (field, _) =
-        field("randomness", &json!({"type":"number","minimum":0,"maximum":100,"default":20,"x-solidcraft-widget":"slider"}), true).unwrap();
+fn entry_number_slider_uses_the_builtin_control() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use solidcraft_ui_intent::form::{Control, Element, Field as ToolField};
+
+    struct Sliders(usize, bool);
+    impl ToolBody for Sliders {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<ToolField<'_>>) {
+            for field in fields {
+                let Element::Control(Control::Slider { value, range, logarithmic, format, changed, .. }) = field.element else {
+                    panic!("expected the built-in slider");
+                };
+                self.0 += 1;
+                assert_eq!(range, 2.0..=8.0);
+                assert!(!logarithmic);
+                assert_eq!(format(4.0), "4");
+                if self.1 {
+                    *value = 6.0;
+                    *changed = true;
+                }
+            }
+        }
+    }
+
     let app = SolveApp::new(Default::default(), Default::default());
     let plugin = listed("slider", Vec::new());
-    let mut input = Input::Number(20.0);
-    let mut commits = 0;
-    let mut frame = |events: Vec<egui::Event>| {
-        let mut rect = egui::Rect::NOTHING;
-        let mut output = ctx.run_ui(egui::RawInput { focused: true, events, ..Default::default() }, |ui| {
-            let (_, changed, _) = form_fields::field_row(&app, ui, &plugin, &field, &mut input);
-            rect = crate::scenario::rect_of("dialog:committed_slider").expect("shared slider renderer");
-            commits += usize::from(changed);
-        });
-        output.textures_delta.clear();
-        (
-            rect,
-            match input {
-                Input::Number(value) => value,
-                _ => panic!("slider input"),
-            },
-            commits,
-        )
-    };
-    let (rect, _, _) = frame(vec![]);
-    let start = egui::pos2(rect.left() + 20.0, rect.center().y);
-    let end = egui::pos2(rect.left() + 80.0, rect.center().y);
-    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-    frame(vec![egui::Event::PointerMoved(start), button(start, true)]);
-    let (_, during, count) = frame(vec![egui::Event::PointerMoved(end)]);
-    assert_eq!(during, 20.0);
-    assert_eq!(count, 0, "preview input stays unchanged during a drag");
-    let (_, released, count) = frame(vec![button(end, false)]);
-    assert!((0.0..=100.0).contains(&released));
-    assert_ne!(released, 20.0);
-    assert_eq!(count, 1, "one new preview input on release");
-    assert_eq!(frame(vec![]).2, 1);
-    // A hook can hide the row while the pointer is down. Release with no row rendered,
-    // then show it again: the abandoned draft must not become a new committed input.
-    frame(vec![egui::Event::PointerMoved(start), button(start, true)]);
-    frame(vec![egui::Event::PointerMoved(end)]);
-    let _ = ctx.run_ui(egui::RawInput { events: vec![button(end, false)], ..Default::default() }, |_| {});
-    let (_, restored, count) = frame(vec![]);
-    assert_eq!(restored, released);
-    assert_eq!(count, 1);
-    // Double-click the adjacent value editor, select its text, and type a value.
-    let editor = egui::pos2(rect.right() - 12.0, rect.center().y);
-    frame(vec![egui::Event::PointerMoved(editor), button(editor, true)]);
-    frame(vec![button(editor, false)]);
-    frame(vec![button(editor, true)]);
-    frame(vec![button(editor, false)]);
-    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
-    frame(vec![key(egui::Key::A, egui::Modifiers { ctrl: true, command: true, ..Default::default() }), egui::Event::Text("37".into())]);
-    let (_, typed, _) = frame(vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
-    assert_eq!(typed, 37.0, "the slider's adjacent value remains editable by typing");
-}
-
-#[test]
-fn entry_number_slider_editor_fits_dialog_content() {
-    for width in [240.0, 270.0, 320.0] {
-        for unit in [None, Some("mm")] {
-            let ctx = crate::fonts::test_context();
-            let mut schema = json!({"type":"number","minimum":0,"maximum":100,"default":10,"x-solidcraft-widget":"slider"});
-            if let Some(unit) = unit {
-                schema["unit"] = json!(unit);
-            }
-            let (field, _) = field(if unit.is_some() { "Width" } else { "Count" }, &schema, true).unwrap();
-            let app = SolveApp::new(Default::default(), Default::default());
-            let plugin = listed("slider", Vec::new());
-            let mut input = Input::Number(10.0);
-            for _ in 0..2 {
-                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    ui.set_width(width);
-                    let content = ui.available_rect_before_wrap();
-                    form_fields::field_row(&app, ui, &plugin, &field, &mut input);
-                    let editor = crate::scenario::rect_of("dialog:committed_slider_editor").expect("slider editor");
-                    let track = crate::scenario::rect_of("dialog:committed_slider").expect("slider track");
-                    assert!(content.contains_rect(editor), "{unit:?} at {width}: editor {editor:?}, content {content:?}");
-                    assert!(content.contains_rect(track), "{unit:?} at {width}: track {track:?}, content {content:?}");
-                    if unit.is_some() {
-                        assert!(track.right() <= editor.left(), "the track must leave room for the length editor");
-                    }
-                });
-            }
+    for unit in [None, Some("mm"), Some("deg")] {
+        let mut schema = json!({"type":"number","minimum":1,"maximum":9,"multipleOf":2,"x-solidcraft-widget":"slider"});
+        if let Some(unit) = unit {
+            schema["unit"] = json!(unit);
+        }
+        let (field, _) = field("n", &schema, true).unwrap();
+        for mut input in [Input::Number(4.0), Input::Typed(String::new())] {
+            let before = input.clone();
+            let mut host = Sliders(0, false);
+            assert!(!form_fields::describe_field(&app, &mut host, &plugin, &field, &mut input, Vec::new()).1);
+            assert_eq!(input, before, "rendering alone does not supply a value");
+            host.1 = true;
+            assert!(form_fields::describe_field(&app, &mut host, &plugin, &field, &mut input, Vec::new()).1);
+            assert_eq!(host.0, 2);
+            assert_eq!(input, Input::Number(6.0));
         }
     }
 }
@@ -6273,28 +6223,4 @@ fn entry_number_slider_multiple_grid_starts_at_zero() {
     // No multiple of two lies between 0.1 and 0.9: retain the ordinary numeric editor.
     let (slider, _) = field("n", &json!({"type":"number","minimum":0.1,"maximum":0.9,"multipleOf":2,"x-solidcraft-widget":"slider"}), true).unwrap();
     assert_eq!(slider.slider, None);
-}
-
-#[test]
-fn entry_number_slider_accepts_empty_single_value_range() {
-    let ctx = crate::fonts::test_context();
-    let app = SolveApp::new(Default::default(), Default::default());
-    let plugin = listed("slider", Vec::new());
-    let (field, mut input) = field("n", &json!({"type":"number","minimum":2,"maximum":2,"x-solidcraft-widget":"slider"}), true).unwrap();
-    let mut draw = |events| {
-        let mut rect = egui::Rect::NOTHING;
-        let _ = ctx.run_ui(egui::RawInput { focused: true, events, ..Default::default() }, |ui| {
-            form_fields::field_row(&app, ui, &plugin, &field, &mut input);
-            rect = crate::scenario::rect_of("dialog:committed_slider").unwrap();
-        });
-        (rect, input.clone())
-    };
-    let (rect, untouched) = draw(vec![]);
-    assert_eq!(untouched, Input::Typed(String::new()));
-    let pos = egui::pos2(rect.left() + 10.0, rect.center().y);
-    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-    draw(vec![egui::Event::PointerMoved(pos), button(true)]);
-    let (_, accepted) = draw(vec![button(false)]);
-    // Both bounds are two, so accepting any track position must supply two.
-    assert_eq!(accepted, Input::Number(2.0));
 }

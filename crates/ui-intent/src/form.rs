@@ -733,17 +733,6 @@ pub enum Control<'a> {
         value: &'a mut String,
         select_all: &'a mut bool,
     },
-    /// Keep a drag local to the renderer and report one edit when it is released.
-    CommittedSlider {
-        units: Option<&'a str>,
-        suffix: &'a str,
-        decimals: u8,
-        label: &'a str,
-        value: &'a mut f64,
-        range: RangeInclusive<f64>,
-        step: Option<f64>,
-        changed: &'a mut bool,
-    },
     Slider {
         label: &'a str,
         value: &'a mut f64,

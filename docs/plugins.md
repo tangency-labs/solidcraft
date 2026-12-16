@@ -2268,8 +2268,8 @@ Supply finite `minimum` and `maximum` values in ascending order, for example:
 {"type":"number","minimum":0,"maximum":100,"default":20,"x-solidcraft-widget":"slider"}
 ```
 
-The value beside the slider remains editable by typing. Dragging updates the live
-preview once on release. Without valid bounds the field remains a number box and
+The field uses the app’s own slider control, including its editable value and
+live updates while dragging. Without valid bounds the field remains a number box and
 manifest checking warns with the field name. Fields without the annotation keep
 their existing controls.
 
