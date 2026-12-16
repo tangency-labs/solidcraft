@@ -173,6 +173,7 @@ use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, VertexId};
 
 mod holes;
 mod pockets;
+mod stretch;
 
 pub use crate::error::offset::OffsetFacesRefusal;
 
@@ -3473,11 +3474,107 @@ impl OffsetFacesExecutive {
         // (SmTemporaryChangeValue on m_bEditingEnabled)
         let editing = b.editing_enabled();
         b.set_editing_enabled(true);
-        let r = self.offset_faces_editing(k, b, faces, distance);
+        let r = self.offset_faces_or_stretch(k, b, faces, distance);
         b.set_editing_enabled(editing);
         // (not upstream: the port's cached topology fields, true for the caller)
         b.refresh_cached_topology();
         r
+    }
+
+    /// [`Self::offset_faces_editing`], and where it refuses one plane face whose rounds
+    /// cannot come off, the face moved with the rounds and corners hanging on it as one
+    /// rigid piece ([`stretch`]). Not in the fork: a round on the face that ends on a corner
+    /// patch not touching the face (a block's side under a top rim rounded all round) cannot
+    /// come off, but where every face round the piece is the same surface after the
+    /// translation, the piece moves whole and those faces grow or are cut back along it.
+    /// The stretch is tried only after the refusal, from the body as it came in, so every
+    /// move that builds keeps its result; when it fails too, the first refusal stands.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::offset_faces_editing`] and of the stretch's plan.
+    fn offset_faces_or_stretch(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        distance: f64,
+    ) -> Result<()> {
+        let tol = b.tolerance();
+        // a plane's offset is the translation along its outward normal
+        let along = match faces {
+            [face] => match crate::topology::face::p2::surface(b, *face)?.map(Surface::kind) {
+                Some(SurfaceKind::Plane(_)) => outward_normal(k, b, *face)?
+                    .and_then(|(_, n)| n.unitize().ok())
+                    .map(|n| (*face, n * distance)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let plan = match along {
+            Some((face, t)) => stretch::plan(k, b, face, t, tol)?,
+            None => None,
+        };
+        let Some(plan) = plan else {
+            return self.offset_faces_editing(k, b, faces, distance);
+        };
+        let first = b.with_rollback(
+            |b| self.offset_faces_editing(k, b, faces, distance),
+            Result::is_ok,
+        );
+        let refused = match first {
+            Ok(()) => return Ok(()),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(e) => e,
+        };
+        match b.with_rollback(|b| stretch::apply(k, b, &plan), |r| matches!(r, Ok(true))) {
+            Ok(true) => {
+                self.refusal = OffsetFacesRefusal::None;
+                self.reason.clear();
+                Ok(())
+            }
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            _ => Err(refused),
+        }
+    }
+
+    /// Not in the fork: Transform Face's move of the one face `face` by `motion` onto `surface`
+    /// (its surface moved so), the rounds and corners on it following, for a move the local
+    /// operation alone refuses (a face rounded to its neighbours, whose rounds it would leave
+    /// behind). A translation that every face round the hanging rounds keeps is a stretch:
+    /// the face and those rounds move as one rigid piece ([`stretch`]). Any other move, or
+    /// one the stretch refuses, is [`Self::move_onto`]: the rounds come off, the face moves
+    /// and the rounds go back on. The stretch runs under a rollback, so the move after it
+    /// starts from the body as it came in. On failure the B-rep is left in an unspecified
+    /// state: work on a copy.
+    ///
+    /// # Errors
+    ///
+    /// Those of the stretch's plan and of [`Self::move_onto`].
+    pub fn transform_following(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        face: FaceId,
+        motion: &crate::topology::brep::local_operation::FaceMotion,
+        surface: Surface,
+    ) -> Result<()> {
+        if let Some(t) = motion.translation() {
+            let tol = b.tolerance();
+            if let Some(plan) = stretch::plan(k, b, face, t, tol)? {
+                let editing = b.editing_enabled();
+                b.set_editing_enabled(true);
+                let r = b.with_rollback(|b| stretch::apply(k, b, &plan), |r| matches!(r, Ok(true)));
+                b.set_editing_enabled(editing);
+                b.refresh_cached_topology();
+                match r {
+                    Ok(true) => return Ok(()),
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    _ => {}
+                }
+            }
+        }
+        self.move_onto(k, b, &[face], vec![surface])
     }
 
     /// Not in the fork: each face `faces[i]` moved onto `surfaces[i]` by the local operation
@@ -5687,6 +5784,179 @@ mod tests {
                 (got - want).abs() <= 1e-9 * want,
                 "rim {rim}: volume {got}, expected {want}"
             );
+        }
+    }
+
+    /// A 42 x 44 x 56 block, its vertical edges rounded `vertical` and its top rim (all
+    /// round) rounded `rim`, under every upstream fix (as SolidCraft runs the kernel).
+    fn block_rounded(vertical: f64, rim: f64) -> (Kernel, Brep) {
+        let mut k = Kernel::default();
+        for name in crate::kernel::UpstreamFixes::NAMES {
+            *k.fixes.flag_mut(name).unwrap() = true;
+        }
+        let mut b = create_box(&mut k, Point3::new(-21.0, -22.0, 0.0), 42.0, 44.0, 56.0).unwrap();
+        let vertical_edges: Vec<EdgeId> =
+            [(-21.0, -22.0), (21.0, -22.0), (21.0, 22.0), (-21.0, 22.0)]
+                .into_iter()
+                .map(|(x, y)| edge_where(&b, |p| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6))
+                .collect();
+        fillet_edges(&mut k, &mut b, &vertical_edges, vertical, 1, 1, 1.0).unwrap();
+        let rim_edges: Vec<EdgeId> = b
+            .edges()
+            .ids()
+            .filter(|&e| {
+                let (s, t) = edge::start_end_vertices(&b, e).unwrap();
+                [s, t]
+                    .into_iter()
+                    .flatten()
+                    .all(|v| (vertex::point(&b, v).unwrap().z - 56.0).abs() < 1e-6)
+            })
+            .collect();
+        fillet_edges(&mut k, &mut b, &rim_edges, rim, 1, 1, 1.0).unwrap();
+        (k, b)
+    }
+
+    /// The block's side x = 21 moved by `d` grows the body by `d` times its section across
+    /// x: the 44 x 56 rectangle less its two top corners rounded `rim`,
+    /// `44 * 56 - 2 (1 - pi/4) rim^2`.
+    fn side_section(rim: f64) -> f64 {
+        44.0 * 56.0 - 2.0 * (1.0 - crate::math::PI / 4.0) * rim * rim
+    }
+
+    /// Not in the fork: the side of a block whose vertical edges are rounded R12 and whose top
+    /// rim is rounded all round moves out 22 and in 5, its vertical rounds, its side rim and
+    /// its two corner patches (balls for an R12 rim, tori for R11.9 and R5) moving with it.
+    /// The rounds on the side end on the corner patches, which do not touch it, so they cannot
+    /// come off; the side is stretched instead. Every face stays: V = V0 + d * the section.
+    #[test]
+    fn a_side_under_a_rim_rounded_all_round_moves_with_its_rounds_and_corners() {
+        for rim in [12.0, 11.9, 5.0] {
+            for d in [22.0, -5.0] {
+                let (mut k, mut b) = block_rounded(12.0, rim);
+                let faces = b.face_list().len();
+                let v0 = volume(&k, &mut b);
+                let side = face_where(&b, |p| (p.x - 21.0).abs() < 1e-6);
+                let mut ex = OffsetFacesExecutive::new();
+                let r = ex.offset_faces(&mut k, &mut b, &[side], d);
+                assert!(
+                    r.is_ok(),
+                    "rim {rim} d {d}: {r:?}, {:?}: {}",
+                    ex.refusal(),
+                    ex.reason
+                );
+                assert_eq!(b.face_list().len(), faces, "rim {rim} d {d}");
+                assert!(
+                    b.face_list().contains(&side),
+                    "rim {rim} d {d}: the side is kept"
+                );
+                let want = v0 + d * side_section(rim);
+                let got = volume(&k, &mut b);
+                assert!(
+                    (got - want).abs() <= 1e-9 * want,
+                    "rim {rim} d {d}: volume {got}, expected {want}"
+                );
+            }
+        }
+    }
+
+    /// Not in the fork: Transform Face's move of the same side by (22, 0, 0) and (-5, 0, 0)
+    /// with its rounds following is the stretch above, the same closed form.
+    #[test]
+    fn a_side_translated_with_its_rounds_following_is_the_stretch() {
+        use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+        for d in [22.0, -5.0] {
+            let (mut k, mut b) = block_rounded(12.0, 5.0);
+            let v0 = volume(&k, &mut b);
+            let side = face_where(&b, |p| (p.x - 21.0).abs() < 1e-6);
+            let motion = FaceMotion::new(
+                Vec3::new(d, 0.0, 0.0),
+                Vec3::ZERO,
+                Vec3::new(0.0, 0.0, 1.0),
+                0.0,
+            )
+            .unwrap();
+            let surface = transformed_face_surface(&k, &b, side, &motion)
+                .unwrap()
+                .unwrap();
+            let mut ex = OffsetFacesExecutive::new();
+            let r = ex.transform_following(&mut k, &mut b, side, &motion, surface);
+            assert!(r.is_ok(), "d {d}: {r:?}, {:?}: {}", ex.refusal(), ex.reason);
+            let want = v0 + d * side_section(5.0);
+            let got = volume(&k, &mut b);
+            assert!(
+                (got - want).abs() <= 1e-9 * want,
+                "d {d}: volume {got}, expected {want}"
+            );
+        }
+    }
+
+    /// Not in the fork: Transform Face's turn of the block's top 10 degrees about the y axis
+    /// through its middle (0, 0, 56), its rim rounds and corners following (they come off and
+    /// go back on). The result is a valid closed solid with the faces it had, and every vertex
+    /// of the turned top lies on the turned plane, `z - 56 = -x tan(10 deg)`.
+    #[test]
+    fn a_top_turned_with_its_rim_following_lies_on_the_turned_plane() {
+        use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+        for rim in [12.0, 5.0] {
+            let (mut k, mut b) = block_rounded(12.0, rim);
+            let faces = b.face_list().len();
+            let top = face_where(&b, |p| (p.z - 56.0).abs() < 1e-6);
+            let angle = 10f64.to_radians();
+            let motion = FaceMotion::new(
+                Vec3::ZERO,
+                Vec3::new(0.0, 0.0, 56.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                angle,
+            )
+            .unwrap();
+            let surface = transformed_face_surface(&k, &b, top, &motion)
+                .unwrap()
+                .unwrap();
+            // the local operation alone refuses: the rim would be left behind
+            {
+                let (mut k2, mut b2) = block_rounded(12.0, rim);
+                let top2 = face_where(&b2, |p| (p.z - 56.0).abs() < 1e-6);
+                let s2 = transformed_face_surface(&k2, &b2, top2, &motion)
+                    .unwrap()
+                    .unwrap();
+                assert!(local_operation_simple(&mut k2, &mut b2, &[top2], vec![s2]).is_err());
+            }
+            let mut ex = OffsetFacesExecutive::new();
+            let r = ex.transform_following(&mut k, &mut b, top, &motion, surface);
+            assert!(
+                r.is_ok(),
+                "rim {rim}: {r:?}, {:?}: {}",
+                ex.refusal(),
+                ex.reason
+            );
+            assert!(crate::topology::brep::p2::is_manifold_solid(&b).unwrap());
+            assert_eq!(b.face_list().len(), faces, "rim {rim}");
+            // the turned top: the plane face whose normal leans 10 degrees off z
+            let lean = |f: FaceId| {
+                crate::topology::face::p2::surface(&b, f)
+                    .unwrap()
+                    .and_then(|s| match s.kind() {
+                        SurfaceKind::Plane(p) => Some(p.evaluate_normal()),
+                        _ => None,
+                    })
+                    .filter(|n| (n.z.abs() - det::cos(angle)).abs() < 1e-9)
+            };
+            let turned: Vec<FaceId> = b
+                .face_list()
+                .iter()
+                .copied()
+                .filter(|&f| lean(f).is_some())
+                .collect();
+            assert_eq!(turned.len(), 1, "rim {rim}: one turned top");
+            for v in crate::topology::face::p4::vertices(&b, turned[0], None, false, None).unwrap()
+            {
+                let p = vertex::point(&b, v).unwrap();
+                let off = (p.z - 56.0) + p.x * det::tan(angle);
+                assert!(
+                    off.abs() < 1e-6,
+                    "rim {rim}: vertex {p:?} is {off} off the plane"
+                );
+            }
         }
     }
 }

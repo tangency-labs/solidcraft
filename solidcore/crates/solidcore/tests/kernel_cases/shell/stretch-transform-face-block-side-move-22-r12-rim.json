@@ -1,0 +1,91 @@
+{
+  "area": "shell",
+  "case": "stretch-transform-face-block-side-move-22-r12-rim",
+  "sources": [
+    "tangency-labs/solidcraft#33549"
+  ],
+  "what": "Transform Face: move the side x = 21 of a 42 x 44 x 56 block whose vertical edges are rounded R12 and whose top rim is rounded R12 all round by (22, 0, 0); the local operation alone would leave the side's rounds behind, so they follow it, moved with it as one piece",
+  "bodies": {
+    "b18": {
+      "trusted": true,
+      "keeping_splines": false
+    }
+  },
+  "records": "stretch-transform-face-block-side-move-22-r12-rim.bodies.json.gz",
+  "calls": [
+    {
+      "op": "tagged",
+      "inputs": [
+        "b18"
+      ],
+      "outputs": [
+        "b19"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "op": "transform_face",
+      "inputs": [
+        "b19"
+      ],
+      "outputs": [
+        "b20"
+      ],
+      "params": {
+        "face": {
+          "kind": "face",
+          "points": [
+            [
+              21.0,
+              0.0,
+              22.0
+            ]
+          ],
+          "tolerance": 0.001,
+          "picked": [
+            {
+              "index": 8,
+              "at": []
+            }
+          ]
+        },
+        "translate": [
+          22.0,
+          0.0,
+          0.0
+        ],
+        "origin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "axis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "angle": 0.0
+      }
+    }
+  ],
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b20"
+    }
+  ],
+  "expected": {
+    "source": "analytic",
+    "body_count": 1,
+    "faces": 18,
+    "method": "V0 as in 3755-offset-block-top-rim-r12-on-r12-corners = 92407.643290; the section across x is 44*56 - 2 (1 - pi/4) 12^2 = 2402.194671; V = V0 + (22) * section = 145255.926053",
+    "volume_mm3": 145255.926053,
+    "tolerance": {
+      "rel": 1e-09
+    }
+  },
+  "expressible": true,
+  "operation_expressible": true
+}

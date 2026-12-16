@@ -1,0 +1,68 @@
+{
+  "area": "shell",
+  "case": "stretch-offset-block-side-out-22-r12-rim",
+  "sources": [
+    "tangency-labs/solidcraft#33549"
+  ],
+  "what": "Offset Face 22 on the side x = 21 of a 42 x 44 x 56 block whose vertical edges are rounded R12 and whose top rim is rounded R12 all round: the side's vertical rounds, its rim round and its two corner patches end on rounds that do not touch it, so they cannot come off; they move with the side as one piece and the faces round them grow along x",
+  "bodies": {
+    "b18": {
+      "trusted": true,
+      "keeping_splines": false
+    }
+  },
+  "records": "stretch-offset-block-side-out-22-r12-rim.bodies.json.gz",
+  "calls": [
+    {
+      "op": "tagged",
+      "inputs": [
+        "b18"
+      ],
+      "outputs": [
+        "b19"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "op": "offset_faces",
+      "inputs": [
+        "b19"
+      ],
+      "outputs": [
+        "b20"
+      ],
+      "params": {
+        "distance": 22.0,
+        "faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 8
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b20"
+    }
+  ],
+  "expected": {
+    "source": "analytic",
+    "body_count": 1,
+    "faces": 18,
+    "method": "V0 as in 3755-offset-block-top-rim-r12-on-r12-corners = 92407.643290; the section across x is 44*56 - 2 (1 - pi/4) 12^2 = 2402.194671; V = V0 + (22) * section = 145255.926053",
+    "volume_mm3": 145255.926053,
+    "tolerance": {
+      "rel": 1e-09
+    }
+  },
+  "expressible": true,
+  "operation_expressible": true
+}
