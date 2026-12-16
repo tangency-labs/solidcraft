@@ -750,6 +750,12 @@ fn contact_check_resolves_a_sphere_near_a_box_corner() {
     let pushed = run(&mut s, "contact.check", json!({}));
     assert_eq!(pushed["collisions"].as_array().map(Vec::len), Some(1), "{pushed}");
     assert!(pushed.get("unchecked").is_none(), "{pushed}");
+    // At z = 5, moving equally away from the adjacent x and y faces maximizes
+    // the sphere's clearance inside the block. The reverse depth is 2.5 - 1 mm.
+    let expected = 1.0 + 2.5 * std::f64::consts::FRAC_1_SQRT_2;
+    let tolerance = 1e-3 * cad_geom::det::sqrt(3.0);
+    let depth = pushed["collisions"][0]["depth_mm"].as_f64().unwrap_or_else(|| panic!("{pushed}"));
+    assert!((depth - expected).abs() <= tolerance, "expected {expected} mm: {pushed}");
 }
 
 /// #29845: Enable All Contact checks the bodies of every component against each other. A body
