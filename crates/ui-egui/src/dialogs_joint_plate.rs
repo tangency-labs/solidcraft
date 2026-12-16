@@ -607,7 +607,7 @@ fn rule_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut JointPlate) {
     let modes = [tr!(app, "ui.joint_plate.enforce"), tr!(app, "ui.joint_plate.warn_only")];
     let snapshot = rule_bolt(r).map(|(s, _)| s);
     let mut bolts = Offered::new(r.bolt, BOLTS.len(), |i| bolt_in(snapshot.as_ref(), i));
-    let bolt_names = bolts.names(&BOLTS.map(|b| b.0));
+    let bolt_names = bolts.names(&BOLTS.iter().map(|b| b.0).collect::<Vec<_>>());
     let presets = [tr!(app, "ui.joint_plate.minimum"), tr!(app, "ui.joint_plate.typical"), tr!(app, "ui.joint_plate.custom")];
     let excs = [tr!(app, "ui.joint_plate.exc1"), tr!(app, "ui.joint_plate.exc2"), tr!(app, "ui.joint_plate.exc3"), tr!(app, "ui.joint_plate.exc4")];
     let grades = [tr!(app, "ui.joint_plate.p1"), tr!(app, "ui.joint_plate.p2"), tr!(app, "ui.joint_plate.p3")];
