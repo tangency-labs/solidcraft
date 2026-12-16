@@ -393,6 +393,36 @@ impl<'a> Builder<'a> {
     }
 
     /// The mass of a body in its component's frame, independent of export mesh quality.
+    /// The collider of body `body` (`b` in the design), as its collision shape asks: its mesh's
+    /// convex hull (`auto` and `mesh`: a moving body collides convex), its bounding box or sphere,
+    /// or none. A cylinder is written as the hull, with a warning.
+    fn add_collider(&mut self, b: &ExportBody, body: &BodyId, shape: solidcraft_doc::CollisionShape) -> Result<(), String> {
+        use cadmpeg_ir::physics::{Collider, ColliderShape, PhysicsTarget};
+        use solidcraft_doc::CollisionShape as Shape;
+        let shape = match shape {
+            Shape::None => return Ok(()),
+            Shape::Auto | Shape::Mesh => ColliderShape::ConvexHull,
+            Shape::Box => ColliderShape::BoundingBox,
+            Shape::Sphere => ColliderShape::BoundingSphere,
+            Shape::Cylinder => {
+                self.warnings.push(format!(
+                    "{}: OpenUSD has no cylinder fitted to a mesh: it collides as its convex hull",
+                    clean(&b.name).unwrap_or_else(|| "a body".into())
+                ));
+                ColliderShape::ConvexHull
+            }
+        };
+        let collider = Collider {
+            id: id::<cadmpeg_ir::ids::ColliderId>("collider", self.ir.model.colliders.len())?,
+            target: cadmpeg_ir::references::InstanceTarget::new(PhysicsTarget::Body { body: body.clone() }),
+            shape,
+            enabled: true,
+            material: None,
+        };
+        self.ir.model.colliders.push(collider);
+        Ok(())
+    }
+
     fn add_mass(&mut self, b: &ExportBody, mass: &Option<Result<Option<BodyMass>, String>>, component: u64) {
         match mass {
             Some(Ok(Some(mp))) => self.masses.entry(component).or_default().push(*mp),
@@ -724,10 +754,11 @@ impl<'a> Builder<'a> {
                         paths.len()
                     ));
                 }
-                list.push(id);
                 if self.physics {
                     self.add_mass(b, &part.mass, owner);
+                    self.add_collider(b, &id, part.collision)?;
                 }
+                list.push(id);
             }
         }
         for d in self.decals {

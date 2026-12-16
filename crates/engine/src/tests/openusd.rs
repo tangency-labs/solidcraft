@@ -932,6 +932,72 @@ fn physics_for_a_simulator_floats_names_and_leaves_the_scene_out() {
     assert!(e.contains("for OpenUSD"), "{e}");
 }
 
+/// The body of component `name` in `s`'s model.
+fn body_of(s: &Session, name: &str) -> String {
+    let c = s.doc.find_component(name).unwrap();
+    s.model.state().bodies.iter().find(|b| s.doc.model_body_component(b) == c).unwrap().name.clone()
+}
+
+/// What a simulator needs of a servo joint and the links: `joint.dynamics`' position drive
+/// (stiffness, damping and target, its force limited by the effort) is a `UsdPhysics` angular
+/// drive, per degree as USD's angular drives are; its armature, friction and speed limit are
+/// `PhysxJointAPI`'s (the speed in degrees per second); `self_collision: false` turns the
+/// articulation's self-collision off; and each body collides as `body.collision` says: `auto`
+/// as its mesh's convex hull, `box` and `sphere` as its bounding shapes, `none` not at all. MJCF
+/// writes the armature too.
+#[test]
+fn physics_writes_drives_joint_dynamics_self_collision_and_colliders() {
+    let dir = temp_dir("drives");
+    let mut s = Session::default();
+    coupled_leg(&mut s);
+    let dynamics = json!({
+        "joint": "J_K1", "effort": 0.5, "velocity": 6.0, "friction": 0.01, "armature": 2e-5,
+        "drive_stiffness": 3.0, "drive_damping": 0.05, "drive_target": 0.1,
+    });
+    let reply = run(&mut s, "joint.dynamics", dynamics);
+    assert_eq!(reply["drive"], json!({"stiffness": 3.0, "damping": 0.05, "target": 0.1}), "{reply}");
+    assert_eq!(reply["armature"], json!(2e-5), "{reply}");
+    let e = s.execute("joint.dynamics", &json!({"joint": "J_K1", "drive_damping": 1.0})).unwrap_err().to_string();
+    assert!(e.contains("drive_stiffness"), "{e}");
+    for (part, shape) in [("Base", "box"), ("K2", "none"), ("T1", "sphere")] {
+        let body = body_of(&s, part);
+        run(&mut s, "body.collision", json!({"body": body, "shape": shape}));
+    }
+    let path = dir.join("leg.usda");
+    run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true, "self_collision": false}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let joint = prim_block(&text, "PhysicsRevoluteJoint", "J_K1");
+    assert!(joint.contains("PhysicsDriveAPI:angular") && joint.contains("PhysxJointAPI"), "{joint}");
+    let per_degree = std::f64::consts::PI / 180.0;
+    for (line, want) in [
+        ("float drive:angular:physics:stiffness = ", 3.0 * per_degree),
+        ("float drive:angular:physics:damping = ", 0.05 * per_degree),
+        ("float drive:angular:physics:maxForce = ", 0.5),
+        ("float drive:angular:physics:targetPosition = ", 0.1 / per_degree),
+        ("float physxJoint:armature = ", 2e-5),
+        ("float physxJoint:jointFriction = ", 0.01),
+        ("float physxJoint:maxJointVelocity = ", 6.0 / per_degree),
+    ] {
+        let got = value_after(joint, 0, line);
+        assert!((got[0] - want).abs() <= 1e-5 * want.abs(), "{line}{got:?}, not {want}:\n{joint}");
+    }
+    // The other joints have no drive.
+    assert_eq!(text.matches("PhysicsDriveAPI").count(), 1, "{text}");
+    assert_eq!(text.matches("physxArticulation:enabledSelfCollisions = 0").count(), 1, "{text}");
+    // Base a box, K1 and T2 hulls, T1 a sphere, K2 nothing.
+    assert_eq!(text.matches("PhysicsCollisionAPI").count(), 4, "{text}");
+    assert_eq!(text.matches("physics:approximation = \"boundingCube\"").count(), 1, "{text}");
+    assert_eq!(text.matches("physics:approximation = \"boundingSphere\"").count(), 1, "{text}");
+    assert_eq!(text.matches("physics:approximation = \"convexHull\"").count(), 2, "{text}");
+    // Without `physics`, no collider.
+    let plain = dir.join("plain.usda");
+    run(&mut s, "file.export", json!({"path": plain.to_string_lossy()}));
+    assert!(!std::fs::read_to_string(&plain).unwrap().contains("PhysicsCollisionAPI"));
+    let mjcf = solidcraft_io::mjcf(&s.doc, &s.doc.painted(&s.model.state()), "leg").unwrap().xml;
+    let line = mjcf.lines().find(|l| l.contains("<joint name=\"J_K1\"")).unwrap_or_else(|| panic!("{mjcf}"));
+    assert!(line.contains("armature=\"2e-5\""), "{line}");
+}
+
 /// A gear coupling joins the two gears, the parts its hinges turn, whichever side of each hinge
 /// the grounded base is on: here B of one hinge and A of the other.
 #[test]

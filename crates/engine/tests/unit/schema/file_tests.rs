@@ -70,6 +70,7 @@ fn schemas_and_the_key_check_agree() {
             "purpose",
             "quality",
             "render_setup",
+            "self_collision",
             "solids",
             "stamp",
             "static",
