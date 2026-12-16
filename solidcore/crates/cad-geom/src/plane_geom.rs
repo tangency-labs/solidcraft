@@ -254,6 +254,16 @@ pub fn gap_to_plane(
     Some((h.abs(), v - normal * h, v))
 }
 
+/// Whether two cutting planes, each a point on it and its unit normal, are one cut as stored: the
+/// points within 1e-9 of each other, relative to how far from the origin they lie, and the
+/// normals within 1e-9. Planes copied from one another, or read back from a saved number, are;
+/// the same plane through another of its points is not.
+#[must_use]
+pub fn same_cut(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
+    let tol = 1e-9 * (1.0 + a.0.len().max(b.0.len()));
+    (a.0 - b.0).len() <= tol && (a.1 - b.1).len() <= 1e-9
+}
+
 /// The point of a shape given as points (its corners, or samples along it) farthest from a plane
 /// that runs on for ever (through `point`, facing the unit `normal`), on either side. Returns the
 /// distance, the point on the plane and the point on the shape. `None` for no points or one that
@@ -822,5 +832,21 @@ mod gap_to_plane_tests {
         assert!(lowest_point_in_box(Vec3::ZERO, Vec3::Z, around(20.0), 1.0, ball(20.0)).is_none());
         let x = point_on_both_in_box(Vec3::ZERO, Vec3::Z, around(3.0), ball(3.0));
         assert!(x.is_some_and(|x| x.z.abs() <= 1e-7), "{x:?}");
+    }
+}
+
+#[cfg(test)]
+mod same_cut_tests {
+    use super::*;
+
+    /// A cut is the same as itself read back with a rounding, and not the same moved by a
+    /// micrometre, turned over, or through another point of the same plane.
+    #[test]
+    fn a_cut_is_the_same_to_a_rounding_only() {
+        let cut = (Vec3::new(20.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+        assert!(same_cut(cut, (Vec3::new(20.0 + 1e-12, 0.0, 0.0), cut.1)));
+        assert!(!same_cut(cut, (Vec3::new(20.001, 0.0, 0.0), cut.1)));
+        assert!(!same_cut(cut, (cut.0, Vec3::new(-1.0, 0.0, 0.0))));
+        assert!(!same_cut(cut, (Vec3::new(20.0, 5.0, 0.0), cut.1)));
     }
 }
