@@ -10,6 +10,9 @@ pub(super) struct Job {
     /// Where the body goes (its instance's placement in the assembly).
     pub placement: M4,
     pub check_mesh: bool,
+    /// The import's one solid, with cores to spare: its read may share its own work out
+    /// ([`smlib_part`]). Off where solids are shared out between the workers already.
+    pub alone: bool,
 }
 
 /// What a job places: a solid item to read from the file (and orient), or a part an earlier
@@ -328,7 +331,7 @@ pub(super) fn prepare(ex: &Exchange, job: &Job) -> Prepared {
                 (Arc::new(Part { body, closed, file_faces: 0, face_origin: Vec::new(), refused: None, split_edges: 0 }), Some(Vec::new()))
             } else {
                 let read = || {
-                    smlib_part(ex, *item, *units).or_else(|refused| {
+                    smlib_part(ex, *item, *units, job.alone).or_else(|refused| {
                         if solidcore_ops::cancel::is_cancelled() {
                             return Err(refused);
                         }
@@ -532,13 +535,52 @@ pub(super) fn placed(body: &Body, m: &M4) -> crate::Result<Body> {
     Ok(moved)
 }
 
+/// The read's second read run on a kernel thread of its own, under the import's stop
+/// ([`crate::par::join_beside`]).
+struct OnKernelThread;
+
+impl solidcore_step::topology::Beside for OnKernelThread {
+    fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send)) {
+        crate::par::join_beside(here, there);
+    }
+
+    /// One after another where the stop counts its polls (polls on several threads would count
+    /// in another order), else on kernel threads ([`crate::par::map_on_threads`]).
+    fn each(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
+        if solidcraft_smlib::stop::token().is_some_and(|t| t.counts_polls()) {
+            (0..count).for_each(work);
+            return;
+        }
+        let items: Vec<usize> = (0..count).collect();
+        crate::par::map_on_threads(&items, READ_THREADS, |&i| work(i));
+    }
+}
+
+/// Whether a solid's read shares its own work out ([`OnKernelThread`]): the import's one solid
+/// ([`Job::alone`]), with workers to spare, under a stop that does not count its polls.
+pub(super) fn reads_beside(alone: bool) -> bool {
+    alone && workers() >= 2 && !solidcraft_smlib::stop::token().is_some_and(|t| t.counts_polls())
+}
+
+/// The most threads a read makes its faces' trims on ([`OnKernelThread::each`]).
+const READ_THREADS: usize = 8;
+
 /// A solid item read with the STEP reader into its schema 4 record, then into SMLib as given,
 /// and brought back as a body: the part SMLib made of the file. A solid the reader or SMLib
 /// refuses fails with the reason ([`surface_part`] then imports what it can of it).
-pub(super) fn smlib_part(ex: &Exchange, item: u64, units: Units) -> std::result::Result<(Part, Vec<Note>), Failure> {
+///
+/// `alone`: the import's one solid, with cores to spare ([`Job::alone`]): its second read and its
+/// faces' trims are then worked out together on kernel threads ([`OnKernelThread`]); else, and
+/// where the stop counts its polls, one after another as before, so nothing is worked out ahead
+/// that no core is free for.
+pub(super) fn smlib_part(ex: &Exchange, item: u64, units: Units, alone: bool) -> std::result::Result<(Part, Vec<Note>), Failure> {
     let _span = solidcraft_profile::span("import", "step.read_solid").arg("item", format_args!("#{item}"));
-    let solid = solidcore_step::topology::read_solid_with(ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims)
-        .map_err(|msg| Failure { read: true, msg })?;
+    let solid = if !reads_beside(alone) {
+        solidcore_step::topology::read_solid_with(ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims)
+    } else {
+        solidcore_step::topology::read_solid_with_beside(ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims, &OnKernelThread)
+    }
+    .map_err(|msg| Failure { read: true, msg })?;
     drop(_span);
     let part = solid_part(&solid)?;
     Ok((part, solid.notes.into_iter().map(Note::Repaired).collect()))
@@ -950,7 +992,7 @@ impl Queue {
         }
         let weight = self.weights.get(&p.item).copied().unwrap_or_else(|| item_weight(&reader.ex, p.item));
         let placement = reader.batches.get(p.batch).map_or(IDENTITY, |b| b.m);
-        let job = Job { source: Source::Item { item: p.item, units: p.units }, placement, check_mesh: true };
+        let job = Job { source: Source::Item { item: p.item, units: p.units }, placement, check_mesh: true, alone: false };
         let (send, receive) = std::sync::mpsc::channel();
         self.pending.insert(p.item, receive);
         batch.push(QueuedJob { weight, order: plan_idx, item: p.item, job, reply: send });

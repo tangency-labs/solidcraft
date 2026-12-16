@@ -118,6 +118,63 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     out
 }
 
+/// `here` on this thread and `there` on a kernel thread of its own ([`kernel_thread`]) under
+/// the caller's validation mode, rigor, heal preference, watch, traced run and stop (as
+/// [`map_on_threads`]' items), so the caller's Stop stops both; returns once both are done.
+/// Where the thread cannot start (and in the browser build, which starts none), `there` runs
+/// after `here` on this thread. A panic in `there` is caught there (`crate::guard`).
+pub fn join_beside(here: impl FnOnce(), there: impl FnOnce() + Send) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let scope = crate::validation::current();
+        let stop = solidcraft_smlib::stop::current();
+        let traced = solidcraft_smlib::trace::current();
+        let watch = crate::watch::current();
+        let held_heal = crate::tolerance_heal::held_current();
+        let rigor = crate::rigor::rigor();
+        let there = std::sync::Mutex::new(Some(there));
+        std::thread::scope(|threads| {
+            let run = || {
+                let Some(there) = there.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else { return };
+                crate::rigor::with_rigor(rigor, || {
+                    crate::tolerance_heal::within_held(held_heal, || {
+                        crate::watch::scoped(watch, || {
+                            solidcraft_smlib::trace::scoped(traced, || {
+                                solidcraft_smlib::stop::scoped(stop, || {
+                                    crate::validation::within(scope, || {
+                                        let _ = guard("beside", || {
+                                            there();
+                                            Ok(())
+                                        });
+                                    })
+                                })
+                            })
+                        })
+                    })
+                });
+            };
+            let started = kernel_thread("solidcraft-beside").spawn_scoped(threads, run);
+            here();
+            match started {
+                Ok(handle) => {
+                    let _ = handle.join();
+                }
+                // (the closure was not run: take it back and run it here)
+                Err(_) => {
+                    if let Some(there) = there.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+                        there();
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        here();
+        there();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

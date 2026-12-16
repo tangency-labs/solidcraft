@@ -1552,7 +1552,7 @@ fn parallel_body_preparation_reports_errors_in_place_and_preserves_placement() {
     // The second item is not in the file.
     let jobs: Vec<_> = [solid, 999_999_999, solid, solid]
         .into_iter()
-        .map(|item| parallel::Job { source: parallel::Source::Item { item, units }, placement, check_mesh: true })
+        .map(|item| parallel::Job { source: parallel::Source::Item { item, units }, placement, check_mesh: true, alone: false })
         .collect();
     let serial = parallel::bodies(&ex, &jobs, 1);
     let threaded = parallel::bodies(&ex, &jobs, 4);
@@ -6162,7 +6162,7 @@ fn step_conformance_parts_read_into_smlib() {
         items.sort_unstable();
         let (mut v, mut n) = (0.0, 0);
         for item in items {
-            let (part, _) = parallel::smlib_part(&ex, item, units).unwrap_or_else(|f| panic!("{name}: {}", f.msg));
+            let (part, _) = parallel::smlib_part(&ex, item, units, false).unwrap_or_else(|f| panic!("{name}: {}", f.msg));
             assert_eq!(part.face_origin.len(), part.body.face_count(), "{name}");
             assert!(part.face_origin.iter().all(|f| ex.get(*f).is_some_and(|e| e.name() == "ADVANCED_FACE")), "{name}: {:?}", part.face_origin);
             let m = measure(&part.body).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -12804,4 +12804,19 @@ fn benchmark_structure_read() {
     }
     solidcraft_profile::set_enabled(false);
     println!("STEP_BENCH structure_read entities={entities} best_structure_less_parse_ms={best:.1}");
+}
+
+/// A solid's read shares its own work out only for a file's one solid, with workers to spare,
+/// under a stop that does not count its polls: nothing is worked out ahead for a file of two
+/// solids (they share the workers out already), on one worker, or under a counted stop (whose
+/// polls on several threads would count in another order).
+#[test]
+fn only_a_files_one_solid_under_an_uncounted_stop_is_read_with_work_ahead() {
+    assert!(alone(4, 1));
+    assert!(!alone(4, 2));
+    assert!(!alone(1, 1));
+    assert!(!parallel::reads_beside(false));
+    let (counted, _) = solidcraft_smlib::stop::within_polls(u64::MAX, || parallel::reads_beside(true));
+    assert!(!counted);
+    assert_eq!(parallel::reads_beside(true), parallel::workers() >= 2);
 }
