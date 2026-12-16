@@ -1281,6 +1281,24 @@ impl AgentChat {
         }
     }
 
+    /// True if another tool call in the current turn was `InProgress` during `[from, now]`.
+    fn other_call_running_during(&self, idx: usize, from: f64, now: f64) -> bool {
+        let turn_start = self.items.iter().rposition(|i| matches!(i, Item::User { .. })).map_or(0, |i| i + 1);
+        (turn_start..self.items.len()).any(|other_idx| {
+            if other_idx == idx {
+                return false;
+            }
+            let Item::Tool { status, .. } = &self.items[other_idx] else {
+                return false;
+            };
+            if *status == Some(ToolStatus::InProgress) {
+                return true;
+            }
+            matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed))
+                && self.times.get(other_idx).is_some_and(|s| s.in_progress && s.known() && s.at <= now && s.elapsed.is_some_and(|e| s.at + e > from))
+        })
+    }
+
     /// Answer the agent's own permission question at `index` (`None`: cancelled).
     pub fn answer(&mut self, index: usize, option: Option<&str>) {
         let (key, chosen_kind, is_plan) = {
@@ -1408,7 +1426,7 @@ impl AgentChat {
                     self.push(Item::Agent { thought, text });
                 }
             }
-            Event::Tool { id, title, kind, status, input, output } => {
+            Event::Tool { id, title, kind, status, input, output, elapsed_ms } => {
                 if let Some(turn) = self.turn.as_mut() {
                     turn.tool_called = true;
                 }
@@ -1416,44 +1434,71 @@ impl AgentChat {
                 let input = input.filter(|v| serde_json::to_string(v).is_ok_and(|s| s.len() <= MAX_TOOL_INPUT));
                 let existing = self.items.iter().rposition(|i| matches!(i, Item::Tool { id: x, .. } if *x == id));
                 if let Some(idx) = existing
-                    && let Some(Item::Tool { title: t, kind: k, status: s, input: i, output: o, .. }) = self.items.get_mut(idx)
+                    && self.items.get(idx).is_some()
                 {
-                    let prev_status = *s;
-                    if let Some(v) = title {
-                        *t = v;
-                    }
-                    if let Some(v) = kind {
-                        *k = v;
-                    }
-                    if status.is_some() {
-                        *s = status;
-                    }
-                    if input.is_some() {
-                        *i = input;
-                    }
-                    if output.is_some() {
-                        *o = output;
-                    }
+                    let prev_status = if let Some(Item::Tool { title: t, kind: k, status: s, input: i, output: o, .. }) = self.items.get_mut(idx) {
+                        let prev = *s;
+                        if let Some(v) = title {
+                            *t = v;
+                        }
+                        if let Some(v) = kind {
+                            *k = v;
+                        }
+                        if status.is_some() {
+                            *s = status;
+                        }
+                        if input.is_some() {
+                            *i = input;
+                        }
+                        if output.is_some() {
+                            *o = output;
+                        }
+                        prev
+                    } else {
+                        None
+                    };
                     if self.times.len() == self.items.len()
-                        && let Some(stamp) = self.times.get_mut(idx)
+                        && let Some(stamp_copy) = self.times.get(idx).copied()
                     {
                         if status == Some(ToolStatus::InProgress) && prev_status != Some(ToolStatus::InProgress) {
-                            stamp.at = crate::now_ms();
-                            stamp.elapsed = None;
-                            stamp.declined = false;
-                            stamp.allowed = false;
+                            let now = crate::now_ms();
+                            // Backdate start by heartbeat `elapsedTimeSeconds`, clamped so it never predates card arrival or approval.
+                            let start = if stamp_copy.known() {
+                                elapsed_ms.filter(|ms| ms.is_finite() && *ms > 0.0).map_or(now, |ms| (now - ms).max(stamp_copy.at))
+                            } else {
+                                now
+                            };
+                            if let Some(stamp) = self.times.get_mut(idx) {
+                                stamp.at = start;
+                                stamp.elapsed = None;
+                                stamp.declined = false;
+                                stamp.allowed = false;
+                                stamp.in_progress = true;
+                            }
                         } else if matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed))
                             && !matches!(prev_status, Some(ToolStatus::Completed | ToolStatus::Failed))
                             // A call declined while it waited never ran: its wait is no run time.
-                            && ((status, prev_status) != (Some(ToolStatus::Failed), Some(ToolStatus::Pending)) || stamp.allowed)
-                            && !stamp.declined
-                            && stamp.known()
+                            && ((status, prev_status) != (Some(ToolStatus::Failed), Some(ToolStatus::Pending)) || stamp_copy.allowed)
+                            && !stamp_copy.declined
+                            && stamp_copy.known()
                         {
-                            stamp.elapsed = Some((crate::now_ms() - stamp.at).max(0.0));
+                            let now = crate::now_ms();
+                            // When a call skips `in_progress` without approval, keep arrival-to-done only if no sibling call in the turn ran meanwhile.
+                            let blocked_by_peer = prev_status == Some(ToolStatus::Pending)
+                                && status == Some(ToolStatus::Completed)
+                                && !stamp_copy.allowed
+                                && self.other_call_running_during(idx, stamp_copy.at, now);
+                            if !blocked_by_peer && let Some(stamp) = self.times.get_mut(idx) {
+                                stamp.elapsed = Some((now - stamp.at).max(0.0));
+                            }
                         }
                     }
                 } else {
+                    let started_running = status == Some(ToolStatus::InProgress);
                     self.push(Item::Tool { id, title: title.unwrap_or_default(), kind: kind.unwrap_or_default(), status, input, output });
+                    if started_running && let Some(stamp) = self.times.last_mut() {
+                        stamp.in_progress = true;
+                    }
                 }
             }
             Event::Plan(entries) => {

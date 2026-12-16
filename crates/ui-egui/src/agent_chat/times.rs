@@ -22,11 +22,14 @@ pub(crate) struct Stamp {
     /// True once an approval or permission gate allowed this call while it was pending, so a
     /// subsequent `Failed` or `Exited` before `InProgress` still records its elapsed time.
     pub allowed: bool,
+    /// True once this call entered `InProgress`, so overlapping `Pending -> Completed` calls in the
+    /// same turn do not mistake time shared with it for their own run time.
+    pub in_progress: bool,
 }
 
 impl Stamp {
     pub fn now() -> Self {
-        Self { at: crate::now_ms(), elapsed: None, took: None, declined: false, allowed: false }
+        Self { at: crate::now_ms(), elapsed: None, took: None, declined: false, allowed: false, in_progress: false }
     }
 
     pub fn known(&self) -> bool {

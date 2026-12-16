@@ -448,8 +448,17 @@ fn streamed_text_joins_and_tool_updates_change_their_call() {
             status: Some(ToolStatus::Pending),
             input: None,
             output: None,
+            elapsed_ms: None,
         },
-        Event::Tool { id: "t".into(), title: None, kind: None, status: Some(ToolStatus::Completed), input: None, output: Some("ok".into()) },
+        Event::Tool {
+            id: "t".into(),
+            title: None,
+            kind: None,
+            status: Some(ToolStatus::Completed),
+            input: None,
+            output: Some("ok".into()),
+            elapsed_ms: None,
+        },
     ] {
         c.on_event(e);
     }
@@ -3243,7 +3252,15 @@ fn an_unresponsive_cancel_exit_keeps_the_queue_and_completed_changes() {
     let completed = app.session.doc.clone();
     let statuses = [Some(ToolStatus::Completed), Some(ToolStatus::Failed), Some(ToolStatus::Pending), Some(ToolStatus::InProgress), None];
     for (id, status) in statuses.into_iter().enumerate() {
-        script.report(Event::Tool { id: id.to_string(), title: Some("search".into()), kind: None, status, input: None, output: None });
+        script.report(Event::Tool {
+            id: id.to_string(),
+            title: Some("search".into()),
+            kind: None,
+            status,
+            input: None,
+            output: None,
+            elapsed_ms: None,
+        });
     }
     poll(&mut app, &ctx);
     send(&mut app, &ctx, "later".into());
@@ -7479,6 +7496,7 @@ fn no_tool_turn_warning_does_not_follow_a_tool_call() {
         status: Some(ToolStatus::Failed),
         input: None,
         output: None,
+        elapsed_ms: None,
     });
     app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
     end_turn(&mut app);
@@ -8828,6 +8846,7 @@ fn age(chat: &mut AgentChat, ms: f64) {
 /// hover), and a running call counts how long it has run.
 #[test]
 fn each_message_and_tool_card_shows_when_it_came_in() {
+    let _clock = crate::test_support::freeze_wall_clock(1_793_801_825_000.0);
     let (mut h, script) = timed_chat();
     let ctx = h.ctx.clone();
     send(&mut h.app, &ctx, "make a dodecahedron".into());
@@ -8839,39 +8858,49 @@ fn each_message_and_tool_card_shows_when_it_came_in() {
         status: Some(ToolStatus::InProgress),
         input: None,
         output: None,
+        elapsed_ms: None,
     });
     h.frames(2);
     assert_eq!(h.app.agent_chat.times.len(), h.app.agent_chat.items.len(), "every item has its time");
     assert!(h.app.agent_chat.times.iter().all(times::Stamp::known));
-    age(&mut h.app.agent_chat, 4.0 * 60_000.0 + 5_000.0);
+    crate::test_support::skip_wall_clock(4.0 * 60_000.0 + 5_000.0);
     h.frames(2);
     assert!(drawn(&h, "4 min ago") >= 2, "the prompt and the reply say when they came");
     assert!(drawn(&h, "running for 4 min") > 0, "the running call counts how long it has run");
     assert!(crate::scenario::rect_of("agent_chat:thinking").is_none(), "a running call counts for itself");
     let exact = times::exact(&h.app.agent_chat.stamp(0)).unwrap();
-    assert!(exact.ends_with(" UTC") && exact.len() == "2026-11-04 14:17:05 UTC".len(), "{exact}");
+    assert_eq!(exact, "2026-11-04 14:17:05 UTC");
     // Once done, the card shows both its execution duration and its relative age (#33544).
-    script.report(Event::Tool { id: "t1".into(), title: None, kind: None, status: Some(ToolStatus::Completed), input: None, output: None });
+    script.report(Event::Tool {
+        id: "t1".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
     h.frames(2);
     assert!(drawn(&h, "running for 4 min") == 0);
     assert_eq!(drawn(&h, "4 min · 4 min ago"), 1, "the done card shows duration and relative age");
     assert_eq!(drawn(&h, "4 min ago"), 2, "prompt and reply show relative age");
     // As more time passes, relative age advances while the finished tool's duration stays fixed.
-    age(&mut h.app.agent_chat, 10.0 * 60_000.0);
+    crate::test_support::skip_wall_clock(10.0 * 60_000.0);
     h.frames(2);
     assert_eq!(drawn(&h, "14 min ago"), 2, "prompt and reply age together");
     assert_eq!(drawn(&h, "4 min · 14 min ago"), 1, "the done tool's execution duration stays fixed while its age advances");
 }
 
 /// #33447 / #33544: pending wait time is excluded once a tool starts running, failed and exited
-/// `in_progress` tools record their duration (in minutes for clock margin), while pending,
-/// statusless, declined, and single-shot completed tools keep none.
+/// `in_progress` tools record their duration, while pending, statusless, declined, and
+/// single-shot completed tools keep none (verified deterministically with a frozen thread clock).
 #[test]
 fn finished_tool_duration_handles_pending_failed_exited_and_single_shot() {
+    let _clock = crate::test_support::freeze_wall_clock(1_793_801_825_000.0);
     let (mut h, script) = timed_chat();
     let ctx = h.ctx.clone();
     send(&mut h.app, &ctx, "check parts".into());
-    // Pending for 20 min, then runs for 7.5 min before succeeding: duration should be 7 min, not 27 min.
+    // Pending for 20 s, then runs for 7 s before succeeding: duration should be 7 s, not 27 s.
     script.report(Event::Tool {
         id: "t_pending".into(),
         title: Some("solid.check".into()),
@@ -8879,13 +8908,30 @@ fn finished_tool_duration_handles_pending_failed_exited_and_single_shot() {
         status: Some(ToolStatus::Pending),
         input: None,
         output: None,
+        elapsed_ms: None,
     });
     h.frames(2);
-    age(&mut h.app.agent_chat, 20.0 * 60_000.0);
-    script.report(Event::Tool { id: "t_pending".into(), title: None, kind: None, status: Some(ToolStatus::InProgress), input: None, output: None });
+    crate::test_support::skip_wall_clock(20_000.0);
+    script.report(Event::Tool {
+        id: "t_pending".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::InProgress),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
     h.frames(2);
-    age(&mut h.app.agent_chat, 7.5 * 60_000.0);
-    script.report(Event::Tool { id: "t_pending".into(), title: None, kind: None, status: Some(ToolStatus::Completed), input: None, output: None });
+    crate::test_support::skip_wall_clock(7_000.0);
+    script.report(Event::Tool {
+        id: "t_pending".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
     // Single-shot tool arriving already completed has no measured duration -> falls back to ago.
     script.report(Event::Tool {
         id: "t_oneshot".into(),
@@ -8894,14 +8940,31 @@ fn finished_tool_duration_handles_pending_failed_exited_and_single_shot() {
         status: Some(ToolStatus::Completed),
         input: None,
         output: None,
+        elapsed_ms: None,
     });
     // Declined/waiting calls and statusless calls still open on agent exit record no duration.
     for (id, st) in [("t_declined", Some(ToolStatus::Pending)), ("t_waiting", Some(ToolStatus::Pending)), ("t_none", None)] {
-        script.report(Event::Tool { id: id.into(), title: Some("file.save".into()), kind: None, status: st, input: None, output: None });
+        script.report(Event::Tool {
+            id: id.into(),
+            title: Some("file.save".into()),
+            kind: None,
+            status: st,
+            input: None,
+            output: None,
+            elapsed_ms: None,
+        });
     }
     h.frames(2);
-    age(&mut h.app.agent_chat, 20.0 * 60_000.0);
-    script.report(Event::Tool { id: "t_declined".into(), title: None, kind: None, status: Some(ToolStatus::Failed), input: None, output: None });
+    crate::test_support::skip_wall_clock(20_000.0);
+    script.report(Event::Tool {
+        id: "t_declined".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Failed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
     // Running tool interrupted by agent exit freezes its elapsed duration.
     script.report(Event::Tool {
         id: "t_exited".into(),
@@ -8910,9 +8973,10 @@ fn finished_tool_duration_handles_pending_failed_exited_and_single_shot() {
         status: Some(ToolStatus::InProgress),
         input: None,
         output: None,
+        elapsed_ms: None,
     });
     h.frames(2);
-    age(&mut h.app.agent_chat, 12.5 * 60_000.0);
+    crate::test_support::skip_wall_clock(12_000.0);
     script.report(Event::Exited { tail: Vec::new() });
     h.frames(2);
 
@@ -8920,9 +8984,9 @@ fn finished_tool_duration_handles_pending_failed_exited_and_single_shot() {
         let idx = h.app.agent_chat.items.iter().position(|item| matches!(item, Item::Tool { id: x, .. } if x == id)).unwrap();
         h.app.agent_chat.stamp(idx)
     };
-    assert_eq!(times::duration(&find_stamp("t_pending")).as_deref(), Some("7 min"));
+    assert_eq!(times::duration(&find_stamp("t_pending")).as_deref(), Some("7 s"));
     assert!(times::duration(&find_stamp("t_oneshot")).is_none(), "single-shot completed tool has no measured duration");
-    assert_eq!(times::duration(&find_stamp("t_exited")).as_deref(), Some("12 min"));
+    assert_eq!(times::duration(&find_stamp("t_exited")).as_deref(), Some("12 s"));
     assert!(times::duration(&find_stamp("t_declined")).is_none(), "a declined call never ran");
     assert!(times::duration(&find_stamp("t_waiting")).is_none(), "a call that waited until the agent exited never ran");
     assert!(times::duration(&find_stamp("t_none")).is_none(), "a call without status on exit has no measured duration");
@@ -8930,6 +8994,7 @@ fn finished_tool_duration_handles_pending_failed_exited_and_single_shot() {
 
 #[test]
 fn approval_wait_is_excluded_from_duration_and_declined_calls_have_none() {
+    let _clock = crate::test_support::freeze_wall_clock(1_793_801_825_000.0);
     let (mut h, script) = timed_chat();
     let ctx = h.ctx.clone();
     send(&mut h.app, &ctx, "run tools".into());
@@ -8938,7 +9003,7 @@ fn approval_wait_is_excluded_from_duration_and_declined_calls_have_none() {
         chat.stamp(idx)
     };
 
-    // 1. ACP flow: Pending -> Permission wait (5 min) -> allowed -> 7.5 min work -> Completed => "7 min".
+    // 1. ACP flow: Pending -> Permission wait (5 min) -> allowed -> 7 s work -> Completed => "7 s".
     script.report(Event::Tool {
         id: "t_perm".into(),
         title: Some("Read".into()),
@@ -8946,6 +9011,7 @@ fn approval_wait_is_excluded_from_duration_and_declined_calls_have_none() {
         status: Some(ToolStatus::Pending),
         input: None,
         output: None,
+        elapsed_ms: None,
     });
     script.report(Event::Permission {
         key: 1,
@@ -8962,14 +9028,22 @@ fn approval_wait_is_excluded_from_duration_and_declined_calls_have_none() {
     });
     h.frames(2);
     let perm_idx = h.app.agent_chat.items.iter().rposition(|i| matches!(i, Item::Permission { key: 1, .. })).unwrap();
-    age(&mut h.app.agent_chat, 5.0 * 60_000.0);
+    crate::test_support::skip_wall_clock(5.0 * 60_000.0);
     answer_permission(&mut h.app, perm_idx, Some("allow"));
-    age(&mut h.app.agent_chat, 7.5 * 60_000.0);
-    script.report(Event::Tool { id: "t_perm".into(), title: None, kind: None, status: Some(ToolStatus::Completed), input: None, output: None });
+    crate::test_support::skip_wall_clock(7_000.0);
+    script.report(Event::Tool {
+        id: "t_perm".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
     h.frames(2);
-    assert_eq!(times::duration(&find_stamp(&h.app.agent_chat, "t_perm")).as_deref(), Some("7 min"));
+    assert_eq!(times::duration(&find_stamp(&h.app.agent_chat, "t_perm")).as_deref(), Some("7 s"));
 
-    // 2. API/MCP flow: InProgress -> held approval (5 min) -> allowed -> 7.5 min work -> Completed => "7 min".
+    // 2. API/MCP flow: InProgress -> held approval (5 min) -> allowed -> 7 s work -> Completed => "7 s".
     script.report(Event::Tool {
         id: "t_mcp_ok".into(),
         title: Some("solid.box".into()),
@@ -8977,16 +9051,25 @@ fn approval_wait_is_excluded_from_duration_and_declined_calls_have_none() {
         status: Some(ToolStatus::InProgress),
         input: None,
         output: None,
+        elapsed_ms: None,
     });
     h.frames(2);
     let (req_ok, _rx_ok) = crate::control::ControlRequest::new("engine.execute", json!({"command": "solid.box"}));
     h.app.agent_chat.held.push(Held { id: 101, req: req_ok, since: crate::now_ms(), review: None });
-    age(&mut h.app.agent_chat, 5.0 * 60_000.0);
+    crate::test_support::skip_wall_clock(5.0 * 60_000.0);
     approve_with(&mut h.app, 101, true, "");
-    age(&mut h.app.agent_chat, 7.5 * 60_000.0);
-    script.report(Event::Tool { id: "t_mcp_ok".into(), title: None, kind: None, status: Some(ToolStatus::Completed), input: None, output: None });
+    crate::test_support::skip_wall_clock(7_000.0);
+    script.report(Event::Tool {
+        id: "t_mcp_ok".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
     h.frames(2);
-    assert_eq!(times::duration(&find_stamp(&h.app.agent_chat, "t_mcp_ok")).as_deref(), Some("7 min"));
+    assert_eq!(times::duration(&find_stamp(&h.app.agent_chat, "t_mcp_ok")).as_deref(), Some("7 s"));
 
     // 3. API/MCP flow declined: InProgress -> held approval (5 min) -> declined -> Failed => no duration.
     script.report(Event::Tool {
@@ -8996,17 +9079,26 @@ fn approval_wait_is_excluded_from_duration_and_declined_calls_have_none() {
         status: Some(ToolStatus::InProgress),
         input: None,
         output: None,
+        elapsed_ms: None,
     });
     h.frames(2);
     let (req_no, _rx_no) = crate::control::ControlRequest::new("engine.execute", json!({"command": "file.save"}));
     h.app.agent_chat.held.push(Held { id: 102, req: req_no, since: crate::now_ms(), review: None });
-    age(&mut h.app.agent_chat, 5.0 * 60_000.0);
+    crate::test_support::skip_wall_clock(5.0 * 60_000.0);
     approve_with(&mut h.app, 102, false, "declined");
-    script.report(Event::Tool { id: "t_mcp_no".into(), title: None, kind: None, status: Some(ToolStatus::Failed), input: None, output: None });
+    script.report(Event::Tool {
+        id: "t_mcp_no".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Failed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
     h.frames(2);
     assert!(times::duration(&find_stamp(&h.app.agent_chat, "t_mcp_no")).is_none(), "declined InProgress call never ran");
 
-    // 4. Pending -> Permission wait (5 min) -> allowed -> 7.5 min work -> Failed without InProgress => "7 min".
+    // 4. Pending -> Permission wait (5 min) -> allowed -> 7 s work -> Failed without InProgress => "7 s".
     script.report(Event::Tool {
         id: "t_perm_fail".into(),
         title: Some("Write".into()),
@@ -9014,6 +9106,7 @@ fn approval_wait_is_excluded_from_duration_and_declined_calls_have_none() {
         status: Some(ToolStatus::Pending),
         input: None,
         output: None,
+        elapsed_ms: None,
     });
     script.report(Event::Permission {
         key: 2,
@@ -9027,12 +9120,20 @@ fn approval_wait_is_excluded_from_duration_and_declined_calls_have_none() {
     });
     h.frames(2);
     let perm_idx2 = h.app.agent_chat.items.iter().rposition(|i| matches!(i, Item::Permission { key: 2, .. })).unwrap();
-    age(&mut h.app.agent_chat, 5.0 * 60_000.0);
+    crate::test_support::skip_wall_clock(5.0 * 60_000.0);
     answer_permission(&mut h.app, perm_idx2, Some("allow"));
-    age(&mut h.app.agent_chat, 7.5 * 60_000.0);
-    script.report(Event::Tool { id: "t_perm_fail".into(), title: None, kind: None, status: Some(ToolStatus::Failed), input: None, output: None });
+    crate::test_support::skip_wall_clock(7_000.0);
+    script.report(Event::Tool {
+        id: "t_perm_fail".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Failed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
     h.frames(2);
-    assert_eq!(times::duration(&find_stamp(&h.app.agent_chat, "t_perm_fail")).as_deref(), Some("7 min"));
+    assert_eq!(times::duration(&find_stamp(&h.app.agent_chat, "t_perm_fail")).as_deref(), Some("7 s"));
 
     // 5. Held approval stopped by the user (`cancel`) records no duration.
     script.report(Event::Tool {
@@ -9042,14 +9143,23 @@ fn approval_wait_is_excluded_from_duration_and_declined_calls_have_none() {
         status: Some(ToolStatus::InProgress),
         input: None,
         output: None,
+        elapsed_ms: None,
     });
     h.frames(2);
     let (req_stop, _rx_stop) = crate::control::ControlRequest::new("engine.execute", json!({"command": "file.save"}));
     h.app.agent_chat.held.push(Held { id: 103, req: req_stop, since: crate::now_ms(), review: None });
-    age(&mut h.app.agent_chat, 5.0 * 60_000.0);
+    crate::test_support::skip_wall_clock(5.0 * 60_000.0);
     cancel(&mut h.app);
     // The refused call comes back as failed, then the agent says that it stopped.
-    script.report(Event::Tool { id: "t_stop_held".into(), title: None, kind: None, status: Some(ToolStatus::Failed), input: None, output: None });
+    script.report(Event::Tool {
+        id: "t_stop_held".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Failed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
     ended(&script, "cancelled");
     h.frames(2);
     assert!(times::duration(&find_stamp(&h.app.agent_chat, "t_stop_held")).is_none(), "call stopped while held must keep no duration");
@@ -9063,14 +9173,223 @@ fn approval_wait_is_excluded_from_duration_and_declined_calls_have_none() {
         status: Some(ToolStatus::InProgress),
         input: None,
         output: None,
+        elapsed_ms: None,
     });
     h.frames(2);
     let (req_exit, _rx_exit) = crate::control::ControlRequest::new("engine.execute", json!({"command": "file.save"}));
     h.app.agent_chat.held.push(Held { id: 104, req: req_exit, since: crate::now_ms(), review: None });
-    age(&mut h.app.agent_chat, 5.0 * 60_000.0);
+    crate::test_support::skip_wall_clock(5.0 * 60_000.0);
     script.report(Event::Exited { tail: Vec::new() });
     h.frames(2);
     assert!(times::duration(&find_stamp(&h.app.agent_chat, "t_exit_held")).is_none(), "call waiting on exit must keep no duration");
+}
+
+#[test]
+fn heartbeat_elapsed_backdates_start_and_pending_completed_checks_peer_calls() {
+    let _clock = crate::test_support::freeze_wall_clock(1_793_801_825_000.0);
+    let (mut h, script) = timed_chat();
+    let ctx = h.ctx.clone();
+    let find_stamp = |chat: &AgentChat, id: &str| {
+        let idx = chat.items.iter().position(|item| matches!(item, Item::Tool { id: x, .. } if x == id)).unwrap();
+        chat.stamp(idx)
+    };
+
+    // 1. Heartbeat `elapsed_ms` shifts start back by the reported elapsed time, while staying bounded by card arrival / approval time.
+    send(&mut h.app, &ctx, "beat test".into());
+    script.report(Event::Tool {
+        id: "t_beat".into(),
+        title: Some("Bash".into()),
+        kind: None,
+        status: Some(ToolStatus::Pending),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    h.frames(2);
+    crate::test_support::skip_wall_clock(4_000.0);
+    script.report(Event::Tool {
+        id: "t_beat".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::InProgress),
+        input: None,
+        output: None,
+        elapsed_ms: Some(3_000.0),
+    });
+    h.frames(2);
+    assert!(drawn(&h, "running for 3 s") > 0, "BUG-33544-BEAT: heartbeat must restore earlier running start");
+    crate::test_support::skip_wall_clock(4_000.0);
+    script.report(Event::Tool {
+        id: "t_beat".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    h.frames(2);
+    assert_eq!(times::duration(&find_stamp(&h.app.agent_chat, "t_beat")).as_deref(), Some("7 s"));
+
+    // Oversized heartbeat past approval time clamps at the post-approval start.
+    script.report(Event::Tool {
+        id: "t_clamp".into(),
+        title: Some("Write".into()),
+        kind: None,
+        status: Some(ToolStatus::Pending),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    script.report(Event::Permission {
+        key: 9,
+        title: "Write".into(),
+        kind: Some("edit".into()),
+        options: vec![PermissionOption { id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() }],
+        reads: None,
+        writes: None,
+        plan: None,
+        claude_tool: None,
+    });
+    h.frames(2);
+    let perm_idx = h.app.agent_chat.items.iter().rposition(|i| matches!(i, Item::Permission { key: 9, .. })).unwrap();
+    crate::test_support::skip_wall_clock(60_000.0);
+    answer_permission(&mut h.app, perm_idx, Some("allow"));
+    crate::test_support::skip_wall_clock(2_000.0);
+    script.report(Event::Tool {
+        id: "t_clamp".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::InProgress),
+        input: None,
+        output: None,
+        elapsed_ms: Some(30_000.0),
+    });
+    h.frames(2);
+    crate::test_support::skip_wall_clock(3_000.0);
+    script.report(Event::Tool {
+        id: "t_clamp".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    h.frames(2);
+    assert_eq!(times::duration(&find_stamp(&h.app.agent_chat, "t_clamp")).as_deref(), Some("5 s"));
+
+    // 2. Pending -> Completed without approval keeps arrival-to-done only when no sibling call in the same turn was `InProgress` meanwhile.
+    ended(&script, "");
+    send(&mut h.app, &ctx, "short and parallel".into());
+    for id in ["t_short_a", "t_short_b"] {
+        script.report(Event::Tool {
+            id: id.into(),
+            title: Some("Read".into()),
+            kind: None,
+            status: Some(ToolStatus::Pending),
+            input: None,
+            output: None,
+            elapsed_ms: None,
+        });
+    }
+    h.frames(2);
+    crate::test_support::skip_wall_clock(2_000.0);
+    script.report(Event::Tool {
+        id: "t_short_a".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    crate::test_support::skip_wall_clock(2_000.0);
+    script.report(Event::Tool {
+        id: "t_short_b".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    h.frames(2);
+    assert_eq!(times::duration(&find_stamp(&h.app.agent_chat, "t_short_a")).as_deref(), Some("2 s"));
+    assert_eq!(times::duration(&find_stamp(&h.app.agent_chat, "t_short_b")).as_deref(), Some("4 s"));
+
+    ended(&script, "");
+    send(&mut h.app, &ctx, "queued behind running".into());
+    script.report(Event::Tool {
+        id: "t_busy".into(),
+        title: Some("Bash".into()),
+        kind: None,
+        status: Some(ToolStatus::InProgress),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    script.report(Event::Tool {
+        id: "t_queued_while".into(),
+        title: Some("Read".into()),
+        kind: None,
+        status: Some(ToolStatus::Pending),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    h.frames(2);
+    crate::test_support::skip_wall_clock(5_000.0);
+    script.report(Event::Tool {
+        id: "t_queued_after".into(),
+        title: Some("Read".into()),
+        kind: None,
+        status: Some(ToolStatus::Pending),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    h.frames(2);
+    crate::test_support::skip_wall_clock(5_000.0);
+    script.report(Event::Tool {
+        id: "t_queued_while".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    crate::test_support::skip_wall_clock(10_000.0);
+    script.report(Event::Tool {
+        id: "t_busy".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    crate::test_support::skip_wall_clock(1_000.0);
+    script.report(Event::Tool {
+        id: "t_queued_after".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    h.frames(2);
+    assert!(
+        times::duration(&find_stamp(&h.app.agent_chat, "t_queued_while")).is_none(),
+        "BUG-33544-OVERLAP: pending->completed while peer ran must omit unmeasured duration"
+    );
+    assert!(
+        times::duration(&find_stamp(&h.app.agent_chat, "t_queued_after")).is_none(),
+        "BUG-33544-OVERLAP: pending->completed after overlapping peer must omit unmeasured duration"
+    );
+    assert_eq!(times::duration(&find_stamp(&h.app.agent_chat, "t_busy")).as_deref(), Some("20 s"));
 }
 
 /// #11986: while the agent works with nothing running, the conversation counts how long since it
