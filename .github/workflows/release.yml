@@ -157,7 +157,8 @@ jobs:
       - name: Install packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream zsync rpm
+          # libwebkit2gtk-4.1-dev: the McMaster-Carr window (packaging/linux/package.sh builds it when present).
+          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream zsync rpm libwebkit2gtk-4.1-dev
           curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/nfpm.deb" \
             "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_${{ matrix.deb }}.deb"
           sudo dpkg -i "$RUNNER_TEMP/nfpm.deb"

@@ -17,12 +17,17 @@ pub const ARG: &str = "--mcmaster-browser";
 /// A window that ends this soon after it started, having said nothing, never opened.
 const EARLY: std::time::Duration = std::time::Duration::from_secs(4);
 
-/// The program that shows the window: on Linux the `solidcraft-mcmaster` helper beside `exe`
-/// (so the app never links WebKitGTK), when it is there; elsewhere, or without it, `exe` itself,
-/// which then needs the window built in.
+/// The program that shows the window on Linux: the `solidcraft-mcmaster` helper (so the app never
+/// links WebKitGTK), in `../lib/solidcraft` as the packages install it (`/usr/bin/solidcraft` and
+/// `/usr/lib/solidcraft/solidcraft-mcmaster`) or beside `exe` as a build leaves it. `None`
+/// elsewhere, or without it: `exe` itself, which then needs the window built in.
 pub fn window_program(exe: &Path) -> Option<PathBuf> {
-    let helper = exe.with_file_name(if cfg!(windows) { "solidcraft-mcmaster.exe" } else { "solidcraft-mcmaster" });
-    if cfg!(target_os = "linux") && helper.is_file() { Some(helper) } else { None }
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let dir = exe.parent()?;
+    let packaged = dir.parent().map(|usr| usr.join("lib/solidcraft/solidcraft-mcmaster"));
+    packaged.into_iter().chain([dir.join("solidcraft-mcmaster")]).find(|p| p.is_file())
 }
 
 /// Where the browser keeps its files.
@@ -104,5 +109,32 @@ impl Drop for Browser {
         // The app is closing: close the window with it.
         let _ = self.send(&Request::Quit);
         self.stdin = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The packaged layout first, then beside the executable; nothing on other systems.
+    #[test]
+    fn the_helper_is_found_where_packages_and_builds_put_it() {
+        let root = std::env::temp_dir().join(format!("solidcraft-mcmaster-helper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe = root.join("usr/bin/solidcraft");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        assert_eq!(window_program(&exe), None);
+        let beside = root.join("usr/bin/solidcraft-mcmaster");
+        std::fs::write(&beside, "").unwrap();
+        let packaged = root.join("usr/lib/solidcraft/solidcraft-mcmaster");
+        if cfg!(target_os = "linux") {
+            assert_eq!(window_program(&exe), Some(beside));
+            std::fs::create_dir_all(packaged.parent().unwrap()).unwrap();
+            std::fs::write(&packaged, "").unwrap();
+            assert_eq!(window_program(&exe), Some(packaged));
+        } else {
+            assert_eq!(window_program(&exe), None);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

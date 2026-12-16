@@ -41,6 +41,9 @@ overrides:
       - mesa-vulkan-drivers
       - libegl-mesa0
       - xdg-desktop-portal
+      # Insert > McMaster-Carr's window only (/usr/lib/solidcraft/solidcraft-mcmaster), so not a
+      # dependency: without it the app installs and runs, and the button opens the browser.
+      - libwebkit2gtk-4.1-0
   rpm:
     # Soname provides rather than package names, so the same requirements resolve on Fedora/RHEL
     # and openSUSE.
@@ -57,6 +60,7 @@ overrides:
     recommends:
       - mesa-vulkan-drivers
       - xdg-desktop-portal
+      - libwebkit2gtk-4.1.so.0()(64bit)
 
 # xz instead of nfpm's default gzip: the .deb and .rpm are about 20 MB smaller, and every dpkg and
 # rpm reads it.

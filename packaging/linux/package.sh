@@ -68,6 +68,18 @@ else
     BIN="$CARGO_TARGET_DIR/release"
   fi
 fi
+# Insert > McMaster-Carr's window, a program of its own so the app never links WebKitGTK
+# (crates/mcmaster): built where WebKitGTK's headers are (libwebkit2gtk-4.1-dev), and left out
+# elsewhere (cross builds), where the button opens mcmaster.com in the system's browser instead.
+MCMASTER=0
+if [ -z "${CROSS_TARGET:-}" ] && pkg-config --exists webkit2gtk-4.1 2>/dev/null; then
+  if [ "$SKIP_BUILD" = 0 ]; then
+    (cd "$ROOT" && cargo build --release --locked -p solidcraft-mcmaster --features webview --bin solidcraft-mcmaster)
+  fi
+  [ -x "$BIN/solidcraft-mcmaster" ] && MCMASTER=1
+else
+  echo "note: no WebKitGTK 4.1 headers here: the package has no McMaster-Carr window (the button opens the site in the browser)"
+fi
 WORK="$CARGO_TARGET_DIR/linux-package"
 STAGE="$WORK/root"
 rm -rf "$WORK"
@@ -92,6 +104,13 @@ strip_binaries() {
 }
 strip_binaries "$STAGE/usr/bin/solidcraft" "$STAGE/usr/bin/solidcraft-cli"
 install -Dm644 "$WORK/index/SolidCraft.sym.gz" "$STAGE/usr/lib/solidcraft/SolidCraft.sym.gz"
+# Not on PATH: the app finds it in ../lib/solidcraft (crates/mcmaster/src/launcher.rs). It needs
+# libwebkit2gtk-4.1 at run time, which the deb and rpm recommend, the Snap's gnome extension
+# carries, and an AppImage, tarball or Flatpak takes from the system when it is there.
+if [ "$MCMASTER" = 1 ]; then
+  install -Dm755 "$BIN/solidcraft-mcmaster" "$STAGE/usr/lib/solidcraft/solidcraft-mcmaster"
+  strip_binaries "$STAGE/usr/lib/solidcraft/solidcraft-mcmaster"
+fi
 install -Dm644 "$ROOT/assets/platforms/linux/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
 # solidcraft:// links: a hidden entry of their own, so the visible one opens files as it always has.
 install -Dm644 "$ROOT/assets/platforms/linux/$APP_ID.workshop-links.desktop" "$STAGE/usr/share/applications/$APP_ID.workshop-links.desktop"
@@ -139,6 +158,10 @@ if has deb || has rpm; then
   export NFPM_ARCH="$DEB_ARCH"
   # nfpm expands env vars in fields like `version` and `arch`, but not in `contents[].src`.
   sed "s|\${STAGE}|$STAGE|g" "$HERE/nfpm.yaml" >"$WORK/nfpm.yaml"
+  if [ "$MCMASTER" = 1 ]; then
+    printf '  - src: %s\n    dst: %s\n    file_info: { mode: 0755 }\n' \
+      "$STAGE/usr/lib/solidcraft/solidcraft-mcmaster" /usr/lib/solidcraft/solidcraft-mcmaster >>"$WORK/nfpm.yaml"
+  fi
   for fmt in deb rpm; do
     if has "$fmt"; then (cd "$ROOT" && nfpm package -f "$WORK/nfpm.yaml" -p "$fmt" -t "$DIST/$BASENAME.$fmt"); fi
   done
