@@ -667,8 +667,9 @@ pub fn axial_lines(
     };
     // Every end of a line piece, two to a piece in the order given (none for another kind). A cut
     // within `gap` of an end belongs to it only if no end of any piece is nearer to the cut. An
-    // end equally near goes shares it only where the two ends are one point (within `gap` of each
-    // other, welded as one vertex): ends that stay apart give it to the earlier one.
+    // end equally near shares it only where the two ends are one point (within `gap` of each
+    // other, welded as one vertex): between ends that stay apart it is a stray tangent cut and
+    // goes to neither, whichever order the pieces come in.
     let all_ends: Vec<Option<Point3>> = pieces
         .iter()
         .flat_map(|piece| match *piece {
@@ -689,7 +690,7 @@ pub fn axial_lines(
                         let Some(other) = other else { return true };
                         let there = (**cut - *other).length();
                         here < there
-                            || (here == there && (k >= index || (*end - *other).length() <= gap))
+                            || (here == there && (*end - *other).length() <= gap)
                             || k == index
                     })
             })

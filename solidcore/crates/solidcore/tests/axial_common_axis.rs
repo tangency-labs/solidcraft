@@ -430,8 +430,8 @@ fn hair_start() -> Vec3 {
     v(0.0, 2.0, -2.0)
 }
 
-/// A line is a line while its ends differ at all: a cone's piece whose radius changes by less than
-/// the weld gap far from the axis is kept, whatever the radius.
+/// A line is a line while its ends differ at all: a cone's piece whose radius changes by more than
+/// the weld gap (0.0005 against 0.00032) far from the axis is kept, whatever the radius.
 #[test]
 fn a_piece_far_from_the_axis_is_a_line_while_its_ends_differ() {
     let cone = Revolved::Cone {
@@ -475,43 +475,72 @@ fn a_cut_goes_to_the_nearest_end_of_any_piece() {
 }
 
 /// A cut equally near two ends is shared only where the two ends are one point (within the weld
-/// gap of each other): ends that stay apart do not both take it.
+/// gap of each other). A tangent cut between ends that stay apart goes to neither, in whatever
+/// order the pieces, cuts and axis come.
 #[test]
-fn a_cut_equally_near_two_ends_that_stay_apart_goes_to_one() {
-    let cylinder = Revolved::Cylinder {
-        origin: v(0.0, 0.0, 0.0),
-        axis: v(0.0, 0.0, 1.0),
-        radius: 2.0,
-    };
+fn a_cut_equally_near_two_ends_that_stay_apart_goes_to_neither() {
     let normal = v(1.0, 0.0, 0.0);
     let gap = 16.0 * 2e-5;
-    let h = 1.0 / 4096.0; // 2^-12
     let at = |z: f64| v(0.0, 2.0, z);
     let span = |a: f64, b: f64| AxialPiece::Line {
         start: at(a),
         end: at(b),
     };
-    // The face touches the plane at z = 1: only the two outer spans are kept, 2h = 0.000488 apart.
-    let cuts = [at(0.0), at(1.0 - h), at(1.0), at(1.0 + h), at(2.0)];
-    let lines = axial_lines(
-        &cylinder,
-        normal,
-        &[span(0.0, 1.0 - h), span(1.0 + h, 2.0)],
-        &cuts,
-        gap,
-    )
-    .unwrap();
-    assert_eq!(lines[0].cuts, [vec![0], vec![1, 2]]);
-    assert_eq!(lines[1].cuts, [vec![3], vec![4]]);
-    // Ends that are one point share the cut they both lie on.
-    let lines = axial_lines(
-        &cylinder,
-        normal,
-        &[span(0.0, 1.0), span(1.0, 2.0)],
-        &[at(0.0), at(1.0), at(2.0)],
-        gap,
-    )
-    .unwrap();
-    assert_eq!(lines[0].cuts, [vec![0], vec![1]]);
-    assert_eq!(lines[1].cuts, [vec![1], vec![2]]);
+    for axis in [1.0, -1.0] {
+        let cylinder = Revolved::Cylinder {
+            origin: v(0.0, 0.0, 0.0),
+            axis: v(0.0, 0.0, axis),
+            radius: 2.0,
+        };
+        // The face touches the plane at z = 1: only the two outer spans are kept, 2h = 0.000488
+        // apart, more than the gap.
+        let h = 1.0 / 4096.0; // 2^-12
+        let cuts = [at(0.0), at(1.0 - h), at(1.0), at(1.0 + h), at(2.0)];
+        let lines = axial_lines(
+            &cylinder,
+            normal,
+            &[span(0.0, 1.0 - h), span(1.0 + h, 2.0)],
+            &cuts,
+            gap,
+        )
+        .unwrap();
+        assert_eq!(lines[0].cuts, [vec![0], vec![1]], "axis {axis}");
+        assert_eq!(lines[1].cuts, [vec![3], vec![4]], "axis {axis}");
+        // The same, the pieces, their ends and the cuts all given the other way round.
+        let cuts = [at(2.0), at(1.0 + h), at(1.0), at(1.0 - h), at(0.0)];
+        let lines = axial_lines(
+            &cylinder,
+            normal,
+            &[span(2.0, 1.0 + h), span(1.0 - h, 0.0)],
+            &cuts,
+            gap,
+        )
+        .unwrap();
+        assert_eq!(lines[0].cuts, [vec![1], vec![0]], "axis {axis}, reversed");
+        assert_eq!(lines[1].cuts, [vec![4], vec![3]], "axis {axis}, reversed");
+        // Ends within the gap of each other (2h = 0.000244) are one vertex: both take the cut.
+        let h = 1.0 / 8192.0; // 2^-13
+        let cuts = [at(0.0), at(1.0 - h), at(1.0), at(1.0 + h), at(2.0)];
+        let lines = axial_lines(
+            &cylinder,
+            normal,
+            &[span(0.0, 1.0 - h), span(1.0 + h, 2.0)],
+            &cuts,
+            gap,
+        )
+        .unwrap();
+        assert_eq!(lines[0].cuts, [vec![0], vec![1, 2]], "axis {axis}, 2^-13");
+        assert_eq!(lines[1].cuts, [vec![2, 3], vec![4]], "axis {axis}, 2^-13");
+        // Ends that are one point share the cut they both lie on.
+        let lines = axial_lines(
+            &cylinder,
+            normal,
+            &[span(0.0, 1.0), span(1.0, 2.0)],
+            &[at(0.0), at(1.0), at(2.0)],
+            gap,
+        )
+        .unwrap();
+        assert_eq!(lines[0].cuts, [vec![0], vec![1]], "axis {axis}");
+        assert_eq!(lines[1].cuts, [vec![1], vec![2]], "axis {axis}");
+    }
 }
