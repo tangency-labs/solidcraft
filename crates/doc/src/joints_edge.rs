@@ -45,35 +45,40 @@ fn edge_index(b: &ModelBody, name: Option<&str>, pick: Vec3) -> Option<usize> {
 }
 
 /// The planar face beside edge `i` the origin sits on: the named one, else the larger planar face
-/// the edge bounds. Its index, outward normal, and trimmed interior point.
-fn face_of(b: &ModelBody, i: usize, name: Option<&str>, pick: Vec3) -> Result<(usize, Vec3, Vec3)> {
+/// the edge bounds. Its index and outward normal.
+fn face_of(b: &ModelBody, i: usize, name: Option<&str>, pick: Vec3) -> Result<(usize, Vec3)> {
     let beside: Vec<usize> = if b.body.is_mesh() {
         Vec::new()
     } else {
         b.body.topology().edge_uses(i).map(|uses| uses.map(|u| u.face as usize).collect()).unwrap_or_default()
     };
-    let mut infos = Vec::new();
-    for &f in &beside {
-        if b.body.planar_face(f).is_some() {
-            let inside = b.body.point_inside_face(f)?;
-            if let (Some(n), Some(area)) = (b.body.face_normal_at(f, inside)?, b.body.face_area(f)?) {
-                infos.push((f, n, inside, area));
-            }
-        }
-    }
-    let planar = |f: usize| infos.iter().find(|x| x.0 == f).copied();
-    let chosen = match name {
+    let planar: Vec<_> = beside.iter().copied().filter(|&f| b.body.planar_face(f).is_some()).collect();
+    let candidates = match name {
         Some(n) => {
             let (f, _) = crate::naming::face_on_body(b, n, pick)
                 .ok_or_else(|| DocError::Invalid(format!("joint origin: the face `{n}` no longer exists (edit the joint to pick again)")))?;
             if !beside.contains(&f) {
                 return Err(DocError::Invalid(format!("joint origin: the face `{n}` no longer meets its edge (edit the joint to pick again)")));
             }
-            planar(f)
+            planar.into_iter().filter(|&p| p == f).collect::<Vec<_>>()
         }
-        None => beside.iter().filter_map(|f| planar(*f)).max_by(|a, b| a.3.total_cmp(&b.3)),
+        None => planar,
     };
-    chosen.map(|(f, n, c, _)| (f, n, c)).ok_or_else(|| DocError::Invalid("joint origin: no planar face beside that edge".into()))
+    let need_area = name.is_none() && candidates.len() > 1;
+    let mut infos = Vec::new();
+    for f in candidates {
+        let (normal, area) = b.planar_joint_face(f, need_area)?;
+        if let Some(n) = normal
+            && (!need_area || area.is_some())
+        {
+            infos.push((f, n, area.unwrap_or(0.0)));
+        }
+    }
+    infos
+        .into_iter()
+        .max_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|(f, n, _)| (f, n))
+        .ok_or_else(|| DocError::Invalid("joint origin: no planar face beside that edge".into()))
 }
 
 /// An edge's end at `p` (within `tol`) and the direction it leaves the end in.
@@ -105,7 +110,7 @@ pub(super) fn edge_frame(doc: &Document, st: &ModelState, comp: u64, snap: &Snap
     })?;
     let ends = b.body.edge_ends(0.0)?;
     let e = ends.get(i).ok_or_else(bad)?;
-    let (face_index, z, _) = face_of(b, i, face.as_deref(), pick)?;
+    let (face_index, z) = face_of(b, i, face.as_deref(), pick)?;
     let local = match corner {
         None => {
             let (mid, along, reference) = kernel::edge_half_length(&b.body, i)?.ok_or_else(bad)?;

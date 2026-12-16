@@ -33,6 +33,13 @@ use crate::{
     PatternMemberIdentity, PatternMemberKey, PatternStep, PlaneRef, ProfileSel, Result, ScaleAbout,
 };
 
+#[derive(Default, Debug)]
+struct PlanarJointFaces {
+    body: Option<Body>,
+    normals: BTreeMap<usize, kernel::Result<Option<Vec3>>>,
+    areas: BTreeMap<usize, kernel::Result<Option<f64>>>,
+}
+
 type JointFaces = (Body, kernel::Result<Arc<[kernel::FaceInfo]>>);
 
 /// A body's face measurements worked out so far ([`ModelBody::faces_at`]), the latest first:
@@ -131,6 +138,7 @@ pub struct ModelBody {
     /// Joint face measurements use their own tolerance, independent of display quality.
     /// Shared by snapshots of this geometry; the body identity guards direct replacement.
     joint_faces: Arc<OnceLock<JointFaces>>,
+    planar_joint_faces: Arc<std::sync::Mutex<PlanarJointFaces>>,
     /// [`ModelBody::faces_at`] worked out so far. Shared by snapshots of this geometry; each
     /// measurement's body guards direct replacement.
     faces: Arc<std::sync::Mutex<MeasuredFaces>>,
@@ -496,6 +504,7 @@ impl ModelBody {
             mesh: Arc::new(OnceLock::new()),
             bounds: Arc::new(OnceLock::new()),
             joint_faces: Arc::new(OnceLock::new()),
+            planar_joint_faces: Default::default(),
             faces: Default::default(),
             edge_measures: Default::default(),
             mesh_placement: None,
@@ -640,6 +649,26 @@ impl ModelBody {
         };
         let (body, faces) = self.joint_faces.get_or_init(|| (self.body.clone(), measure()));
         if body.same(&self.body) { faces.clone().map_err(Into::into) } else { measure().map_err(Into::into) }
+    }
+
+    /// Exact measurements of only the planar faces requested by an edge origin.
+    /// Snapshots share these; replacing the geometry invalidates both maps.
+    pub(crate) fn planar_joint_face(&self, face: usize, area: bool) -> kernel::Result<(Option<Vec3>, Option<f64>)> {
+        let normal = || {
+            let inside = self.body.point_inside_face(face)?;
+            self.body.face_normal_at(face, inside)
+        };
+        let Ok(mut cache) = self.planar_joint_faces.lock() else {
+            return Ok((normal()?, if area { self.body.face_area(face)? } else { None }));
+        };
+        if !cache.body.as_ref().is_some_and(|body| body.same(&self.body)) {
+            *cache = PlanarJointFaces { body: Some(self.body.clone()), ..Default::default() };
+            #[cfg(test)]
+            cost_tests::count(|c| c.joint_faces += 1);
+        }
+        let n = cache.normals.entry(face).or_insert_with(normal).clone()?;
+        let a = if area { cache.areas.entry(face).or_insert_with(|| self.body.face_area(face)).clone()? } else { None };
+        Ok((n, a))
     }
 
     /// Face measurements ([`Body::faces`]) at chord tolerance `tol`, worked out once for this
@@ -36296,6 +36325,7 @@ impl PlacedBodies {
             fresh.bounds = placed.bounds.clone();
             fresh.measured = placed.measured.clone();
             fresh.joint_faces = placed.joint_faces.clone();
+            fresh.planar_joint_faces = placed.planar_joint_faces.clone();
             fresh.faces = placed.faces.clone();
             fresh.edge_measures = placed.edge_measures.clone();
             fresh.mesh_placement = placed.mesh_placement.clone();

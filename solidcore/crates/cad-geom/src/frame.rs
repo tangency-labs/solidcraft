@@ -104,46 +104,6 @@ pub fn transport(u: [f64; 3], a: [f64; 3], b: [f64; 3]) -> Result<[f64; 3], Tran
     unit(sub(rotated, scaled(b, dot(rotated, b)))).ok_or(TransportRefused::LostPerpendicular)
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_frame_is_proper_and_keeps_its_first_axis() {
-        let axes = frame([2.0, 0.0, 0.0], [1.0, 3.0, 0.0]).unwrap();
-        assert_eq!(axes, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-        assert!(proper_axes(axes, 1e-12));
-        assert!(!proper_axes([axes[1], axes[0], axes[2]], 1e-12));
-        assert!(frame([1.0, 0.0, 0.0], [2.0, 0.0, 0.0]).is_none());
-        assert!(frame([1e-10, 0.0, 0.0], [0.0, 1.0, 0.0]).is_none());
-        assert!(!proper_axes(axes, 1.0));
-    }
-
-    #[test]
-    fn an_ellipse_has_its_major_direction_and_the_normal_crossed_with_it() {
-        let (x, y, radius) =
-            ellipse_axes([1.0, 2.0, 3.0], [1.0, 9.0, 3.0], [0.0, 0.0, 2.0]).unwrap();
-        assert_eq!((x, y, radius), ([0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], 7.0));
-        assert!(ellipse_axes([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [0.0, 0.0, 1.0]).is_none());
-        assert!(ellipse_axes([1.0, 2.0, 3.0], [1.0, 9.0, 3.0], [0.0; 3]).is_none());
-    }
-
-    #[test]
-    fn transport_turns_a_perpendicular_with_its_tangent() {
-        let x = transport([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]).unwrap();
-        assert!(dot(x, [0.0, 0.0, -1.0]) > 1.0 - 1e-15);
-        assert_eq!(
-            transport([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]),
-            Err(TransportRefused::Reverses)
-        );
-        assert_eq!(
-            transport([0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]),
-            Err(TransportRefused::LostPerpendicular)
-        );
-    }
-}
-
 /// Along-edge x axis for a planar edge frame. Compare the topology's inward
 /// direction with the tangent at its reference parameter, then keep that side
 /// at the half-length tangent. This works across concavities and openings.
@@ -197,4 +157,49 @@ pub fn meeting_ends(
         .filter(|(_, d)| *d <= tolerance)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(a, _)| a)
+}
+
+/// Halfway between a line's endpoints.
+pub fn line_middle(a: cad_values::Vec3, b: cad_values::Vec3) -> cad_values::Vec3 {
+    a * 0.5 + b * 0.5
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_is_proper_and_keeps_its_first_axis() {
+        let axes = frame([2.0, 0.0, 0.0], [1.0, 3.0, 0.0]).unwrap();
+        assert_eq!(axes, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert!(proper_axes(axes, 1e-12));
+        assert!(!proper_axes([axes[1], axes[0], axes[2]], 1e-12));
+        assert!(frame([1.0, 0.0, 0.0], [2.0, 0.0, 0.0]).is_none());
+        assert!(frame([1e-10, 0.0, 0.0], [0.0, 1.0, 0.0]).is_none());
+        assert!(!proper_axes(axes, 1.0));
+    }
+
+    #[test]
+    fn an_ellipse_has_its_major_direction_and_the_normal_crossed_with_it() {
+        let (x, y, radius) =
+            ellipse_axes([1.0, 2.0, 3.0], [1.0, 9.0, 3.0], [0.0, 0.0, 2.0]).unwrap();
+        assert_eq!((x, y, radius), ([0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], 7.0));
+        assert!(ellipse_axes([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [0.0, 0.0, 1.0]).is_none());
+        assert!(ellipse_axes([1.0, 2.0, 3.0], [1.0, 9.0, 3.0], [0.0; 3]).is_none());
+    }
+
+    #[test]
+    fn transport_turns_a_perpendicular_with_its_tangent() {
+        let x = transport([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]).unwrap();
+        assert!(dot(x, [0.0, 0.0, -1.0]) > 1.0 - 1e-15);
+        assert_eq!(
+            transport([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]),
+            Err(TransportRefused::Reverses)
+        );
+        assert_eq!(
+            transport([0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]),
+            Err(TransportRefused::LostPerpendicular)
+        );
+    }
 }
