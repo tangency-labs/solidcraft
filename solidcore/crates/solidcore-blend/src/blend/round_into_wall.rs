@@ -571,7 +571,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
                 if near > REACH * size {
                     continue;
                 }
-                let mut pieces = Vec::with_capacity(chain.len());
+                let mut pieces = Vec::new();
                 let mut whole = true;
                 for &(g, reversed) in &chain {
                     let Some(at) = feet.iter().position(|x| *x == g) else {

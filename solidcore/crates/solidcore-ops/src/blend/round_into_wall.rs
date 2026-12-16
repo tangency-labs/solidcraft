@@ -150,18 +150,14 @@ pub(super) fn blend_into_walls(
     // the end: no side of the box lies on a wall, so the cut meets no wall along a face); and
     // what the part has within each column above the face
     let mut without = snapshot.copy()?;
-    let mut back = Vec::with_capacity(2 * columns.len());
+    let mut back = Vec::new();
     for column in &columns {
-        let rect: Vec<Curve> = (0..4)
-            .filter_map(|i| {
-                let (a, b) = (
-                    column.box_corners.get(i)?,
-                    column.box_corners.get((i + 1) % 4)?,
-                );
-                Some(Curve::Line {
-                    start: a3(*a),
-                    end: a3(*b),
-                })
+        let [c0, c1, c2, c3] = column.box_corners;
+        let rect: Vec<Curve> = [(c0, c1), (c1, c2), (c2, c3), (c3, c0)]
+            .into_iter()
+            .map(|(a, b)| Curve::Line {
+                start: a3(a),
+                end: a3(b),
             })
             .collect();
         let boxed = swept(&rect, column.up, column.below)?;
