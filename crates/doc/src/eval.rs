@@ -17058,19 +17058,24 @@ pub(crate) fn blend_edges_on(
             continue;
         };
         // The body changed since the pick: the pick may now sit at an end of the edge. `None`: no
-        // box was saved with the pick.
-        let moved_since = f.edge_refs.get(i).map(|r| {
-            let now = mb.mesh().bounds();
-            let tight = (mb.body.size() * 2e-3).max(1e-3);
-            now.min.dist(r.min) > tight || now.max.dist(r.max) > tight
-        });
+        // box was saved with the pick. Asked only where a pick that its name does not find on its
+        // point needs it: the box is its display mesh's, as the pick saved it, and meshing the
+        // body for it cost every round and chamfer 4 to 10 ms on a body nothing else had meshed
+        // (T-7072), for the common pick its name finds.
+        let moved_since = || {
+            f.edge_refs.get(i).map(|r| {
+                let now = mb.mesh().bounds();
+                let tight = (mb.body.size() * 2e-3).max(1e-3);
+                now.min.dist(r.min) > tight || now.max.dist(r.max) > tight
+            })
+        };
         let named = trusted_edge_name(f, i, p);
         // On the body the pick was made on, a pick on an edge named alike but for its faces' tie
         // numbers is that edge: the numbers moved, not the edge (#22230). So is a pick on an edge
         // named by its faces' numbers, past the naming depth limit, that runs the way the picked
         // edge ran: builds have numbered a body's faces otherwise (#26833). An unchanged box does
         // not show the body unmoved where an earlier feature places it whole.
-        let unmoved = moved_since == Some(false) && !placed;
+        let unmoved = || !placed && moved_since() == Some(false);
         let dir = f.edge_refs.get(i).map_or(Vec3::ZERO, |r| r.dir);
         let at_pick = |name: &str, found: Option<usize>| {
             let m = mb.mesh();
@@ -17084,7 +17089,7 @@ pub(crate) fn blend_edges_on(
                 // #22418: with the other number, the name can find no edge at all, where only one
                 // of the faces told apart by it meets the edge's other face; the pick then lies on
                 // the edge it is, clear of its ends.
-                if named.filter(|_| unmoved).and_then(|n| at_pick(n, None)).is_some() {
+                if named.filter(|_| unmoved()).and_then(|n| at_pick(n, None)).is_some() {
                     out.push((i, p));
                     continue;
                 }
@@ -17120,7 +17125,7 @@ pub(crate) fn blend_edges_on(
         // A pick off the named edge, on one named alike but for its faces' tie numbers (#22230),
         // or by other numbers of its faces (#26833).
         let hit = match hit.on_point {
-            false if unmoved => {
+            false if unmoved() => {
                 at_pick(stored, Some(hit.edge)).map_or(hit, |edge| crate::name_lookup::EdgeHit { edge, point: p, verified: false, on_point: true })
             }
             _ => hit,

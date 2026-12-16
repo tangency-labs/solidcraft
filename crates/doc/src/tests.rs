@@ -9787,3 +9787,35 @@ fn a_patterned_hole_that_cuts_every_body_keeps_its_run_on_clear() {
     let got = built_volume(&doc, "Block");
     assert!((got - want).abs() < 1e-6 * want, "block {got}, want {want}: its roof is kept");
 }
+
+/// A round whose saved pick its edge's name finds on its point does not mesh the body it rounds:
+/// the box saved with the pick is compared with the body's mesh only where the name does not find
+/// the pick (T-7072: every round and chamfer meshed its input body, 4 to 10 ms, on a body nothing
+/// else had meshed). The round is built as before: it takes the edge, and the volume is the
+/// block's less the quarter-round's ring, 2² (1 - π/4) × 10 mm³.
+#[test]
+fn a_round_found_by_its_name_does_not_mesh_the_body_it_rounds() {
+    let mut doc = Document::new("named round");
+    boxed(&mut doc, 0, "Block", 0.0, &["Block"]);
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    no_errors(&m);
+    let edge = Vec3::new(5.0, 0.0, 10.0);
+    let body = Some(BodyName("Block".into()));
+    let (refs, names) = (crate::edge_refs(&m.state(), &body, &[edge]), crate::edge_names_for(&m.state(), &body, &[edge]));
+    assert!(!refs.is_empty() && !names.is_empty(), "{refs:?} {names:?}");
+    add_in(&mut doc, 0, "Round", serde_json::json!({"type": "fillet", "edges": [[5.0, 0.0, 10.0]], "radius": "2", "body": "Block"}));
+    let round = doc.find_feature("Round").unwrap().id;
+    let f = doc.feature_mut(round).unwrap();
+    (f.edge_refs, f.edge_names) = (refs, names);
+    // Built from nothing, so no mesh is left from the picks above.
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    no_errors(&m);
+    let before = m.state_before(round);
+    assert!(before.body("Block").unwrap().cached_mesh().is_none(), "the round meshed the block it rounds");
+    let block = m.state().body("Block").unwrap().body.clone();
+    let volume = solidcraft_kernel::measure(&block).unwrap().volume;
+    let ring = 4.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 10.0;
+    assert!((volume - (1000.0 - ring)).abs() < 1e-6, "{volume}");
+}
