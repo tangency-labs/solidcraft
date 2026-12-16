@@ -26,7 +26,7 @@ use solidcore::blend::definition_check::surface_kind_name;
 use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::face_bounding_box;
-use solidcore::surface::surface::SurfaceKind;
+use solidcore::surface::procedural_blend::BlendRef;
 use solidcore::topology::proto_topology::p1::api_transform::{
     api_rotate, api_translate, TransformObject,
 };
@@ -1484,8 +1484,8 @@ fn chamfers_overlapping_near_free_ends_build_as_two_features_do() {
     );
 }
 
-/// Four square spherical caps joined at their sides. The horizontal and vertical valleys
-/// meet at one vertex, and the spherical meridians split two of the valley arms.
+/// Four square spherical caps joined at their sides. The valleys meet at one vertex.
+/// Each arm is split at a meridian, so all eight edge pieces are picked.
 #[test]
 fn a_round_builds_at_the_crossing_of_spherical_valleys() {
     all_fixes();
@@ -1515,6 +1515,8 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
         [10.0, 15.0, z],
         [10.0, 25.0, z],
         [-5.0, 10.0, z],
+        [5.0, 10.0, z],
+        [15.0, 10.0, z],
         [25.0, 10.0, z],
     ]
     .map(|point| edge_at(&body, point));
@@ -1527,7 +1529,7 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
     assert_eq!(body.solid_count().unwrap(), 1);
     assert!(body.check(CheckLevel::All).unwrap().is_valid());
 
-    let (_, brep) = kernel_copy(&body);
+    let brep = body.kernel();
     // Inside and outside of one closed solid.
     assert_eq!(brep.shells().len(), 2);
 
@@ -1537,15 +1539,18 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
     let mut corner_faces = 0;
     for &face in brep.face_list() {
         let surface = brep.face(face).unwrap().surface.as_ref().unwrap();
-        if let SurfaceKind::BallPatch(patch) = surface.kind() {
-            assert!(surface.procedural_blend().is_some());
-            assert_eq!(patch.radius(), 1.0);
-            let actual = patch.centre();
-            assert!((actual.x - centre.x).abs() < 1e-8);
-            assert!((actual.y - centre.y).abs() < 1e-8);
-            assert!((actual.z - centre.z).abs() < 1e-8);
-            corner_faces += 1;
-        }
+        let Some(BlendRef::Corner { corner, .. }) = surface.procedural_blend() else {
+            continue;
+        };
+        let Some(patch) = corner.as_ball() else {
+            continue;
+        };
+        assert_eq!(patch.radius(), 1.0);
+        let actual = patch.centre();
+        assert!((actual.x - centre.x).abs() < 1e-8);
+        assert!((actual.y - centre.y).abs() < 1e-8);
+        assert!((actual.z - centre.z).abs() < 1e-8);
+        corner_faces += 1;
     }
     assert_eq!(corner_faces, 2);
 }
