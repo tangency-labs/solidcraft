@@ -6861,6 +6861,24 @@ fn a_tapped_hole_wider_than_the_part_is_refused_for_leaving_no_wall() {
     }
 }
 
+/// The fallback wall pick is r/2 below the entry. A 1.7 mm post above the slab
+/// puts that pick on the slab for a cosmetic M8 bore (r = 3.4 mm), even though
+/// the blind 1 mm cut removes only the post's top and leaves no bore wall.
+#[test]
+fn a_blind_tapped_hole_over_a_narrow_post_reports_no_wall() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"corner":[-10,-10,0],"body_name":"Stock"}));
+    run(&mut s, "solid.cylinder", json!({"radius":1,"height":1.7,"base":[0,0,10],"operation":"join","targets":["Stock"]}));
+    let before = s.doc.to_json();
+    let error = s.execute("solid.hole", &json!({
+        "position":[0,0,11.7],"direction":[0,0,-1],"diameter":6.8,"depth":1,"thread":"M8","modeled":false
+    })).unwrap_err().to_string();
+    assert!(error.contains("the hole leaves no wall to thread: no Ø6.8 mm cylindrical wall is left around it"), "{error}");
+    assert!(!error.contains("use Hole with a thread"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    assert!(s.model.state().threads.is_empty());
+}
+
 /// #7596: Thread adds to an existing round wall; Hole makes a tapped opening in a flat face.
 #[test]
 fn flat_face_thread_refusal_points_to_a_working_threaded_hole() {

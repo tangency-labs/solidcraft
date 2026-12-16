@@ -360,7 +360,9 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         })
         .ok_or_else(|| {
             // Classify the failed pick against exact trimmed faces, not display triangles.
-            let flat = st.bodies.iter().filter(|b| !b.body.is_mesh()).any(|b| {
+            // A tapped Hole supplies a guessed wall point when no bore remains.
+            // Keep its no-cylinder result so Hole can explain its missing wall.
+            let flat = !ask.tapped && st.bodies.iter().filter(|b| !b.body.is_mesh()).any(|b| {
                 let tol = b.body.tolerance().max(1e-9);
                 (0..b.body.face_count()).any(|fi| {
                     b.body.planar_face(fi).is_some_and(|plane| plane.height(p).abs() <= tol)
