@@ -2518,6 +2518,38 @@ pub fn build_raw_offset_surface(
                     None
                 }
             }
+            None if se.kind == MitreKind::Seam => {
+                if let Some((cand_curve, cand_ivl)) = se.candidates.first() {
+                    let (ext_c, ext_ivl, ext_tol) = trim_or_extend_step_rail(
+                        k,
+                        cand_curve,
+                        *cand_ivl,
+                        p_start,
+                        p_end,
+                        anchor_mid,
+                        plan.sheets.get(se.sheet_a.0),
+                        sel_tol,
+                    )?;
+                    let check_tol = sel_tol.max(ext_tol);
+                    if select_curve_for_endpoints(
+                        k,
+                        &[(ext_c.clone(), ext_ivl)],
+                        p_start,
+                        p_end,
+                        anchor_mid,
+                        check_tol,
+                    )?
+                    .is_some()
+                    {
+                        edge_tol = edge_tol.max(ext_tol);
+                        Some((ext_c, ext_ivl))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
             None => None,
         };
         let (curve_3d, ivl) = selected_cand.ok_or_else(|| {
@@ -2591,6 +2623,13 @@ pub fn build_raw_offset_surface(
                     }
                 }
             }
+        }
+
+        let q_start = trimmed_curve.evaluate_point(k, trimmed_ivl.min())?;
+        let q_end = trimmed_curve.evaluate_point(k, trimmed_ivl.max())?;
+        let end_gap = q_start.distance(p_start).max(q_end.distance(p_end));
+        if end_gap > edge_tol && end_gap <= sel_tol * 10.0 {
+            edge_tol = edge_tol.max(end_gap * (1.0 + 1e-6));
         }
 
         final_edges.insert(

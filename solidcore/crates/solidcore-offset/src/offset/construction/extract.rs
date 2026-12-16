@@ -1053,6 +1053,17 @@ fn extract_solid_inner(
     )?;
 
     bp4::shrink_geometry(k, &mut brep)?;
+    bp2::create_missing_uv_trim_curves(k, &mut brep)?;
+    super::arrangement::repair_periodic_seam_uv_trims(k, &mut brep)?;
+    for e in bp1::edges(&brep, None)? {
+        if let Some(solidcore_kernel::curve::curve::CurveKind::Line(l)) =
+            brep.edge_mut(e)?.curve.as_mut().map(solidcore_kernel::curve::curve::Curve::kind_mut)
+        {
+            if l.base().gw_nurb().is_none() {
+                let _ = l.make_nurb();
+            }
+        }
+    }
     brep.refresh_cached_topology();
     if !brep_is_manifold_solid(&brep)? {
         return Err(failed(OffsetFailure::Defect {

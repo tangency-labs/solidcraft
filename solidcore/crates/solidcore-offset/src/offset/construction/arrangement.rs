@@ -670,6 +670,110 @@ struct GroupFaceRecord {
 
 type SigmaBrepGroup = (Brep, Vec<GroupFaceRecord>);
 
+pub(super) fn repair_periodic_seam_uv_trims(k: &Kernel, brep: &mut Brep) -> Result<()> {
+    use solidcore_kernel::geom::axis2_placement::Axis2Placement;
+    use solidcore_kernel::nurbs::b_spline_surface::p1::SurfParamType;
+    use solidcore_kernel::topology::edgeuse::p1::UvTrimCurveArg;
+
+    for f in bp1::faces(brep, None)? {
+        let Some(surf) = brep.face(f)?.surface.clone() else {
+            continue;
+        };
+        let dom = surf.natural_uv_domain_with_nurb(k)?;
+        let u_per = surf.is_periodic(k, &dom, SurfParamType::U)?;
+        let v_per = surf.is_periodic(k, &dom, SurfParamType::V)?;
+        if !u_per && !v_per {
+            continue;
+        }
+        let u_span = dom.u_interval().length();
+        let v_span = dom.v_interval().length();
+        let mut cur_fu = brep.face(f)?.faceuse;
+        while let Some(fu) = cur_fu {
+            let lus = brep.faceuse(fu)?.loopuses.clone();
+            for lu in lus {
+                let eus = solidcore_kernel::topology::loopuse::edgeuses(brep, lu, None, None)?;
+                if eus.len() < 3 {
+                    continue;
+                }
+                let mut ends: Vec<Option<(Point3, Point3)>> = Vec::with_capacity(eus.len());
+                for &eu in &eus {
+                    if let (Some(uvc), _) = eu1::uv_trim_curve(brep, eu)? {
+                        let iv = uvc.natural_interval();
+                        let p0 = uvc.evaluate_point(k, iv.min())?;
+                        let p1 = uvc.evaluate_point(k, iv.max())?;
+                        let ordered = match eu1::orientation(brep, eu)? {
+                            OrientType::Same | OrientType::Unknown => (p0, p1),
+                            OrientType::Opposite => (p1, p0),
+                        };
+                        ends.push(Some(ordered));
+                    } else {
+                        ends.push(None);
+                    }
+                }
+                for (i, &eu) in eus.iter().enumerate() {
+                    let Some((p0, p1)) = ends.get(i).copied().flatten() else {
+                        continue;
+                    };
+                    let prev_idx = (i + eus.len() - 1) % eus.len();
+                    let next_idx = (i + 1) % eus.len();
+                    let (Some((_, prev_end)), Some((next_start, _))) = (
+                        ends.get(prev_idx).copied().flatten(),
+                        ends.get(next_idx).copied().flatten(),
+                    ) else {
+                        continue;
+                    };
+                    let mut shift = Vec3::ZERO;
+                    if v_per && v_span > EFF_ZERO {
+                        let tol_v = 0.05 * v_span;
+                        if (prev_end.y - (p0.y + v_span)).abs() <= tol_v
+                            && (next_start.y - (p1.y + v_span)).abs() <= tol_v
+                        {
+                            shift.y = v_span;
+                        } else if (prev_end.y - (p0.y - v_span)).abs() <= tol_v
+                            && (next_start.y - (p1.y - v_span)).abs() <= tol_v
+                        {
+                            shift.y = -v_span;
+                        }
+                    }
+                    if u_per && u_span > EFF_ZERO && shift == Vec3::ZERO {
+                        let tol_u = 0.05 * u_span;
+                        if (prev_end.x - (p0.x + u_span)).abs() <= tol_u
+                            && (next_start.x - (p1.x + u_span)).abs() <= tol_u
+                        {
+                            shift.x = u_span;
+                        } else if (prev_end.x - (p0.x - u_span)).abs() <= tol_u
+                            && (next_start.x - (p1.x - u_span)).abs() <= tol_u
+                        {
+                            shift.x = -u_span;
+                        }
+                    }
+                    if shift != Vec3::ZERO {
+                        if let (Some(uvc), _) = eu1::uv_trim_curve(brep, eu)? {
+                            let mut moved = uvc.clone();
+                            let mut xf = Axis2Placement::IDENTITY;
+                            xf.translate(shift);
+                            moved.transform(k, &xf, None)?;
+                            eu1::set_uv_trim_curve(
+                                brep,
+                                eu,
+                                UvTrimCurveArg::New(Box::new(moved)),
+                                brep.tolerance(),
+                                true,
+                                None,
+                            )?;
+                        }
+                    }
+                }
+            }
+            cur_fu = brep.faceuse(fu)?.mate;
+            if cur_fu == brep.face(f)?.faceuse {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn build_sigma_group_brep(
     k: &mut Kernel,
     tolerance: f64,
@@ -703,6 +807,8 @@ fn build_sigma_group_brep(
         };
         build(k, &mut brep, region, &mut fenv, &mut records)?;
     }
+    bp2::create_missing_uv_trim_curves(k, &mut brep)?;
+    repair_periodic_seam_uv_trims(k, &mut brep)?;
     brep.set_editing_enabled(false);
     brep.refresh_cached_topology();
     Ok((brep, records))
