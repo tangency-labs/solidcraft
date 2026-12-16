@@ -962,9 +962,10 @@ impl SurfOfRevolution {
             };
             let end_iso = iso(self, k, param, end_param)?;
             // The far circle's angles are read for the surface's, so it is taken only where
-            // they are its sweep interval. Where the line's ends lie in different half planes
-            // through the axis (it crosses the axis, or is skew to it) they can be turned: by
-            // half a turn on a double cone.
+            // they are its sweep interval. Measured from the line's own point they are, in
+            // whatever half planes through the axis its ends lie; but where the x-axis faces
+            // the far end, its circle keeps the turn the iso curve counts in, and for a sweep
+            // of negative angles that can be a whole turn above the sweep's.
             if !end_iso.is_degenerate(k, EFF_ZERO, None)? && self.measures_the_sweep(&end_iso) {
                 sweep_iso = end_iso;
             }
@@ -2790,11 +2791,16 @@ mod tests {
     /// The whole turn of the line from `(near, 0, 0)` to `to` about the z axis through
     /// `(128, 0, 0)`, its points given from there (#33133).
     fn narrow_start(k: &Kernel, near: f64, to: Vec3) -> SurfOfRevolution {
+        narrow_start_over(k, near, to, (0.0, 360.0))
+    }
+
+    /// [`narrow_start`] over the sweep `sweep` (start and end angle, in degrees).
+    fn narrow_start_over(k: &Kernel, near: f64, to: Vec3, sweep: (f64, f64)) -> SurfOfRevolution {
         let origin = Vec3::new(128.0, 0.0, 0.0);
         let near = Vec3::new(near, 0.0, 0.0);
         let mut l = Line::from_points(origin + near, origin + to, 3);
         l.make_nurb().unwrap();
-        let domain = Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0);
+        let domain = Extent2d::from_bounds(sweep.0, 0.0, sweep.1, 1.0);
         let mut s =
             SurfOfRevolution::new(k, Curve::from(l), origin, Vec3::X, Vec3::Y, domain, false)
                 .unwrap();
@@ -2828,37 +2834,45 @@ mod tests {
         assert!((polar_radius(&s) - 4.0).abs() < 1e-9);
     }
 
+    /// The largest distance of `s`'s NURB at the converted parameters from its formula over a
+    /// few points, as a fraction of test 8's tolerance, `10 * EFF_ZERO * (1 + size)`.
+    fn off_the_formula(k: &Kernel, s: &SurfOfRevolution) -> f64 {
+        let mut worst = 0.0_f64;
+        for a in [0.125, 0.25, 0.5, 0.6, 0.85] {
+            for b in [0.25, 0.5, 0.9, 1.0] {
+                let uv = s.step_uv_domain().evaluate(a, b);
+                let want = s.evaluate_step_point(k, uv).unwrap();
+                let nurb = s.convert_uv_from_step_to_nurbs(k, uv).unwrap();
+                let got = s.base.evaluate_point(nurb).unwrap();
+                worst = worst
+                    .max(want.distance(got) / (10.0 * EFF_ZERO * (1.0 + want.max_dimension())));
+            }
+        }
+        worst
+    }
+
     /// A line whose ends lie in different half planes through the axis: one through the axis
     /// (a double cone's, its far end half a turn round) and one skew to it (a hyperboloid's,
-    /// its far end `atan(3 / 2)` round). The far circle's angles are not the sweep's there, so
-    /// the converter keeps the start circle. The same double cone started on the far side of
-    /// the frame's x-axis has the sweep's angles on its far circle, and takes that one. On
-    /// each, a STEP parameter converts to the NURB parameter of the same point (#33133):
-    /// `(90, 1)` on the first is `(128, -4, 2)`, not the sweep's start `(124, 0, 2)`. The bound
-    /// is the start circle's lost direction carried to the far end, `2^-52 * 128 * 4 * 2^18 =
-    /// 3e-8`, with room for a few roundings.
+    /// its far end `atan(3 / 2)` round). Each circle's angles are measured from the line's own
+    /// point on it, so the far circle's are the sweep's there as on one nappe, and the far
+    /// circle is taken (#33133). A STEP parameter converts to the NURB parameter of the same
+    /// point, to the tolerance of the surface check's test 8: `(90, 1)` on the first is
+    /// `(128, -4, 2)`. Measured from the frame's x-axis, the far circle of the first gave
+    /// the sweep's start there, `(124, 0, 2)`. Over `[-30, 200]` the third line's start circle
+    /// is 8.5 times that tolerance off at the far end, its far circle 4e-5 of it.
     #[test]
-    fn the_far_polar_circle_is_taken_only_where_it_measures_the_sweep() {
+    fn the_far_polar_circle_measures_the_sweep_in_any_half_plane() {
         let k = k();
-        for (near, to, far_circle) in [
-            (NARROW, Vec3::new(-4.0, 0.0, 2.0), false),
-            (NARROW, Vec3::new(2.0, 3.0, 2.0), false),
-            (-NARROW, Vec3::new(4.0, 0.0, 2.0), true),
+        for (near, to) in [
+            (NARROW, Vec3::new(-4.0, 0.0, 2.0)),
+            (NARROW, Vec3::new(2.0, 3.0, 2.0)),
+            (-NARROW, Vec3::new(4.0, 0.0, 2.0)),
         ] {
-            let s = narrow_start(&k, near, to);
-            assert_eq!(polar_radius(&s) > 1.0, far_circle, "{near:e} {to:?}");
-            for uv in [
-                (90.0, 1.0),
-                (90.0, 0.5),
-                (45.0, 1.0),
-                (200.0, 0.9),
-                (300.0, 0.25),
-            ] {
-                let uv = Point2::new(uv.0, uv.1);
-                let want = s.evaluate_step_point(&k, uv).unwrap();
-                let nurb = s.convert_uv_from_step_to_nurbs(&k, uv).unwrap();
-                let got = s.base.evaluate_point(nurb).unwrap();
-                assert!(want.distance(got) < 1e-6, "{to:?} {uv:?}: {want:?} {got:?}");
+            for sweep in [(0.0, 360.0), (-30.0, 200.0)] {
+                let s = narrow_start_over(&k, near, to, sweep);
+                assert!(polar_radius(&s) > 1.0, "{near:e} {to:?} {sweep:?}");
+                let off = off_the_formula(&k, &s);
+                assert!(off < 1.0, "{near:e} {to:?} {sweep:?}: {off:e}");
             }
         }
         let double_cone = narrow_start(&k, NARROW, Vec3::new(-4.0, 0.0, 2.0));
@@ -2866,6 +2880,19 @@ mod tests {
             .evaluate_step_point(&k, Point2::new(90.0, 1.0))
             .unwrap();
         assert!(p.distance(Vec3::new(128.0, -4.0, 2.0)) < 1e-9, "{p:?}");
+    }
+
+    /// The far circle is not taken where its angles are a turn off the sweep's: the far end in
+    /// the direction of the frame's x-axis and the sweep `[-245, -195]`, which the iso curve
+    /// there counts as `[115, 165]`; the NURB at its angles is up to 3.3 off the formula. The
+    /// start circle, across the axis, is counted in the sweep's own turn and is kept.
+    #[test]
+    fn a_far_polar_circle_a_turn_off_the_sweep_is_not_taken() {
+        let k = k();
+        let s = narrow_start_over(&k, -NARROW, Vec3::new(4.0, 0.0, 2.0), (-245.0, -195.0));
+        assert!(polar_radius(&s) < 1.0);
+        let off = off_the_formula(&k, &s);
+        assert!(off < 1.0, "{off:e}");
     }
 
     /// The polar circle is the surface's whole sweep iso, so its angles are the surface's
