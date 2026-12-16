@@ -2349,6 +2349,12 @@ pub enum FeatureKind {
     CableBody {
         /// The route's id ([`crate::routes::CableRoute::id`]).
         route: u64,
+        /// The bend radius, in mm, at which the body rounds the corners a route without lengths
+        /// turns at and does not round itself; smaller where a corner's arc does not fit its
+        /// spans, with a warning. The route is not changed. `None` (older designs): such a
+        /// corner is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        corner_radius: Option<f64>,
     },
     /// A separate fabrication plate attached to two planar support faces.
     FrameGusset {

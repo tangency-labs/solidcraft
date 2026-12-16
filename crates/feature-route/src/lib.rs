@@ -409,6 +409,74 @@ pub fn laid_arcs(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Vec<shape::P
     }
     Ok(out)
 }
+
+/// The straight a rounded corner at interior anchor `i` of `pose` takes off each span it joins,
+/// per mm of its radius: tan(θ/2) of its turn θ, in the form of [`rounded_pose`]. `None` where
+/// [`laid_arcs`] passes straight through the anchor (no turn, or an anchor on its neighbour);
+/// infinite at a fold-back, which no arc rounds.
+fn setback_per_radius(pose: &[Vec3], i: usize) -> Option<f64> {
+    let (a, b) = (pose[i] - pose[i - 1], pose[i + 1] - pose[i]);
+    let turn = angle_between(a.into(), b.into(), EFF_ZERO_SQ)?;
+    if turn <= 1e-9 {
+        return None;
+    }
+    let (u, v) = (a / a.len(), b / b.len());
+    let (sin, cos) = (u.cross(v).len(), u.dot(v));
+    Some(if sin == 0.0 {
+        f64::INFINITY
+    } else if cos >= 0.0 {
+        sin / (1.0 + cos)
+    } else {
+        (1.0 - cos) / sin
+    })
+}
+
+/// The corners a cable's body rounds along `pose` when it is given a corner radius: the route's
+/// own rounded corners `own` (each its anchor and radius) as they are, and every other interior
+/// anchor the route turns at rounded at `radius`, or smaller where that arc would take more than
+/// its share of a span: the whole of a span whose other end is a hard end or a straight anchor,
+/// half of one between two such corners, and what a corner of the route's own leaves of it.
+/// Returns every corner to round, in the route's order, and those rounded smaller than
+/// `radius`, each with the radius it took. A fold-back, or a span the route's own corners
+/// already overfill, keeps `radius`, for [`laid_arcs`] to refuse with its reason. `None` for a
+/// radius that is not finite and above 0.
+#[allow(clippy::type_complexity)]
+pub fn body_corners(pose: &[Vec3], own: &[(usize, f64)], radius: f64) -> Option<(Vec<(usize, f64)>, Vec<(usize, f64)>)> {
+    if !radius.is_finite() || radius <= 0.0 || pose.iter().any(|p| !p.is_finite()) {
+        return None;
+    }
+    let interior = 1..pose.len().saturating_sub(1);
+    let own_radius = |i: usize| own.iter().find(|&&(c, _)| c == i).map(|&(_, r)| r);
+    // The corners this rounds, by anchor, with their setback per mm of radius.
+    let added: Vec<(usize, f64)> =
+        interior.clone().filter(|&i| own_radius(i).is_none()).filter_map(|i| setback_per_radius(pose, i).map(|k| (i, k))).collect();
+    // What a span from corner `i` to its neighbour `other` leaves corner `i`'s arc.
+    let share = |i: usize, other: usize| {
+        let length = (pose[other] - pose[i]).len();
+        let room = if added.iter().any(|&(c, _)| c == other) {
+            length / 2.0
+        } else if let (Some(r), true) = (own_radius(other), interior.contains(&other)) {
+            length - r * setback_per_radius(pose, other).filter(|k| k.is_finite()).unwrap_or(0.0)
+        } else {
+            length
+        };
+        // Short of the whole share by a millionth, so the arcs' meeting point is never one the
+        // span check cannot settle.
+        room * (1.0 - 1e-6)
+    };
+    let mut corners = own.to_vec();
+    let mut smaller = Vec::new();
+    for &(i, k) in &added {
+        let fit = share(i, i - 1).min(share(i, i + 1)) / k;
+        let r = if fit > 0.0 && fit < radius { fit } else { radius };
+        if r < radius {
+            smaller.push((i, r));
+        }
+        corners.push((i, r));
+    }
+    corners.sort_by_key(|&(i, _)| i);
+    Some((corners, smaller))
+}
 /// The depth of a circular arc with chord `d` and arc length `length`. With a vanishing chord
 /// the arc tends to a circle, and its depth tends to the diameter.
 fn loop_depth(d: f64, length: f64) -> f64 {
@@ -796,6 +864,41 @@ mod tests {
         let tight = [Vec3::ZERO, Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 0.0)];
         assert!(matches!(laid_arcs(&tight, &[(1, 10.0)]), Err(LaidError::Rounding(RoundedOutcome::Short { .. }))));
         assert!(matches!(laid_arcs(&[Vec3::ZERO], &[]), Err(LaidError::Invalid)));
+    }
+
+    /// A body's corner radius rounds every corner the route leaves sharp, at the radius where it
+    /// fits and smaller where it does not: a right angle's arc takes its radius off each span
+    /// (tan 45° = 1), so two right angles 4 mm apart take 2 mm each of that span, and a corner
+    /// beside one the route rounds at R3 takes the 7 mm that leaves of a 10 mm span. Anchors the
+    /// route passes straight through are not corners; a fold-back keeps the radius, for the
+    /// laying to refuse.
+    #[test]
+    fn a_body_corner_radius_rounds_the_sharp_corners_to_fit() {
+        use super::{LaidError, body_corners, laid_arcs};
+        let zigzag = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 4.0, 0.0), Vec3::new(20.0, 4.0, 0.0)];
+        let (corners, smaller) = body_corners(&zigzag, &[], 5.0).unwrap();
+        assert_eq!(corners.iter().map(|&(i, _)| i).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(smaller, corners);
+        assert!(corners.iter().all(|&(_, r)| (r - 2.0).abs() < 1e-5 && r < 2.0), "{corners:?}");
+        assert!(laid_arcs(&zigzag, &corners).is_ok());
+        // Wide enough everywhere: every corner at the radius, none smaller.
+        let (corners, smaller) = body_corners(&zigzag, &[], 1.5).unwrap();
+        assert_eq!((corners, smaller.len()), (vec![(1, 1.5), (2, 1.5)], 0));
+        // Beside a corner the route rounds itself, which keeps its radius.
+        let step = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 0.0), Vec3::new(20.0, 10.0, 0.0)];
+        let (corners, smaller) = body_corners(&step, &[(1, 3.0)], 8.0).unwrap();
+        assert_eq!(corners[0], (1, 3.0));
+        assert!(corners[1].0 == 2 && (corners[1].1 - 7.0).abs() < 1e-5, "{corners:?}");
+        assert_eq!(smaller, vec![corners[1]]);
+        assert!(laid_arcs(&step, &corners).is_ok());
+        // A straight anchor is passed through; a fold-back is refused when laid.
+        let straight = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0)];
+        assert_eq!(body_corners(&straight, &[], 5.0).unwrap().0, vec![]);
+        let fold = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0)];
+        let (corners, _) = body_corners(&fold, &[], 5.0).unwrap();
+        assert_eq!(corners, vec![(1, 5.0)]);
+        assert!(matches!(laid_arcs(&fold, &corners), Err(LaidError::Rounding(RoundedOutcome::Unrounded { reason: Unrounded::FoldBack, .. }))));
+        assert!(body_corners(&zigzag, &[], 0.0).is_none() && body_corners(&zigzag, &[], f64::NAN).is_none());
     }
 
     #[test]

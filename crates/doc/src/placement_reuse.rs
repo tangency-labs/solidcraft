@@ -449,7 +449,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
     }
     match &f.kind {
         // It reads its anchors' placements from the root.
-        FeatureKind::CableBody { route: _ } => false,
+        FeatureKind::CableBody { .. } => false,
         FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
         | FeatureKind::MeshImport { file: _, meshes: _ } => no_attachments(f),
         FeatureKind::Sketch { plane, sketch } => {
