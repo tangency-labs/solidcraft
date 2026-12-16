@@ -2680,6 +2680,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // Nor with a model saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
     linked.extend(solidcraft_doc::occurrence_mirror::moving_after_open(&opened.doc, Some(&opened.model.state())));
     let reply = opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref().filter(|m| compare && !m.is_unchecked()))?;
+    super::component_link::settle_old_links(s);
     if let Some(keep) = keep {
         keep.write(s);
     }
@@ -2807,6 +2808,15 @@ fn open_drawing_file(s: &mut Session, p: &Value, path: &str) -> Result<Value> {
     let design = super::drawing_file::drawn_design(&drawing, path)
         .filter(|design| solidcraft_io::is_design_path(design))
         .ok_or_else(|| bad(cmd, format!("{path}: the drawing names no design file to draw")))?;
+    // The design path is stored in the file, so it is judged like a linked design's before it is
+    // opened: as stored and as resolved against the drawing file, from its text, before any disk
+    // or network call. A network location not allowed or a device is refused.
+    let stored = drawing.sources.iter().find_map(|source| source.path.as_deref()).unwrap_or_default();
+    for named in [stored, design.as_str()] {
+        if solidcraft_io::vfs::design_path_refusal(named, Some(path)).is_some() {
+            solidcraft_io::vfs::check_design_path(named, Some(path)).map_err(|e| bad(cmd, format!("{path}: the design it draws: {e}")))?;
+        }
+    }
     let mut again = p.clone();
     if let Some(params) = again.as_object_mut() {
         params.insert("path".into(), json!(design));
