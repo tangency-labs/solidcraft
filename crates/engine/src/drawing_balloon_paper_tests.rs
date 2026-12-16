@@ -15,6 +15,7 @@ fn balloon(at: [f64; 2]) -> Balloon {
         at,
         parts_list: None,
         along: None,
+        tip: None,
     }
 }
 

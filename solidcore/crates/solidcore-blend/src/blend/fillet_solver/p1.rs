@@ -635,6 +635,7 @@ pub struct RolledEdge {
 
 /// The fillet solver base (`SmFilletSolver`).
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // upstream's independent SmBoolean members
 pub struct FilletSolver {
     /// `m_pEdgeuses`: the two radial edge uses of the sector being filleted.
     pub edgeuses: [Option<EdgeuseId>; 2],
@@ -678,6 +679,13 @@ pub struct FilletSolver {
     pub saved_offsets: [f64; 2],
     /// `m_dSurfaceExtensionFactor` (`0.5`).
     pub surface_extension_factor: f64,
+    /// Not upstream (#32020): the blend runs on past an end of its edge to where the blend of
+    /// the edge's chain from the other side meets it ([`FilletVertex::facing_end`]): a blend
+    /// revolved about an arc's axis then takes up to half of the turn its edge leaves open past
+    /// an end, not a quarter.
+    ///
+    /// [`FilletVertex::facing_end`]: crate::blend::fillet_geom::p1::FilletVertex::facing_end
+    pub extend_to_facing_end: bool,
     /// Fork `m_dTraceReach` (WR-609, `fixes.fillet_trace_reaches_rails`): how far (3D)
     /// the trace's base surface domains reach past their own at least, across the edge
     /// (`0` = by the extension factor alone; [`FilletSolver::domain_extension`]).
@@ -690,6 +698,9 @@ pub struct FilletSolver {
     /// [`FilletSolver::domain_extension`]), when a side edge leaves a corner vertex
     /// obliquely backward past the filleted edge's end.
     pub trace_reach_along: f64,
+    /// Contact curves of continued end faces, in the corresponding rail face's UV.
+    /// The two ends can have different seams. The target's trims keep their original bounds.
+    pub(crate) foot_trims: std::collections::BTreeMap<EdgeuseId, Curve>,
     /// `[surface][u, v]`, whether that parameter direction runs along the filleted edge
     /// (gets [`FilletSolver::trace_reach_along`]).
     pub trace_along: [[bool; 2]; 2],
@@ -741,6 +752,10 @@ pub struct FilletSolver {
     /// Not upstream (tangency-labs/solidcraft#21940): how the rail ends' feet on a closed base
     /// are named before the trace ([`RailEndNames`]).
     pub rail_end_names: RailEndNames,
+    /// Not upstream: the support plan of each end (0: the edge's start, 1: its end) where one
+    /// is kept (`FilletSession::plan_end_supports`).
+    pub(crate) end_plans:
+        [Option<crate::blend::fillet_executive::session::support_plan::EndPlan>; 2],
 }
 
 /// Not upstream (tangency-labs/solidcraft#21940): how [`FilletSolver`]'s rail ends' feet on a
@@ -812,9 +827,11 @@ impl FilletSolver {
             lent_rollover: None,
             saved_offsets: [0.0, 0.0],
             surface_extension_factor: 0.5,
+            extend_to_facing_end: false,
             trace_reach: 0.0,
             trace_across: [[true, true], [true, true]],
             trace_reach_along: 0.0,
+            foot_trims: std::collections::BTreeMap::new(),
             trace_along: [[false, false]; 2],
             conversion_tol: EFF_ZERO / 10.0,
             reverse_trim: false,
@@ -829,6 +846,7 @@ impl FilletSolver {
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,
             rail_end_names: RailEndNames::TrimCurveSide,
+            end_plans: [None, None],
             chamfer: None,
             law_corner_pieces: Vec::new(),
         }
@@ -2978,6 +2996,8 @@ pub struct RailUvCurveIntersectEnfo<'a> {
     pub uv_curve: &'a Curve,
     /// `m_vInterval`.
     pub interval: Extent1d,
+    /// The end face's continued seam in the rail's UV chart beyond `interval`.
+    pub(crate) seam: Option<&'a Curve>,
     /// `m_lRailIndex`.
     pub rail_index: usize,
     solver: &'a mut dyn FilletSolverOps,
@@ -2995,6 +3015,7 @@ impl<'a> RailUvCurveIntersectEnfo<'a> {
         Self {
             uv_curve,
             interval,
+            seam: None,
             rail_index,
             solver,
         }
@@ -3017,7 +3038,12 @@ impl<'a> RailUvCurveIntersectEnfo<'a> {
         mut jacobian: Option<&mut Matrix>,
     ) -> Result<bool> {
         const OP_E: &str = "blend::fillet_solver::p1::RailUvCurveIntersectEnfo::evaluate";
-        let pv = self.uv_curve.evaluate(k, x_at(x, 0)?, 1, true, false)?;
+        let t = x_at(x, 0)?;
+        let curve = match self.seam {
+            Some(seam) if !self.interval.contains_value(t, 0.0) => seam,
+            _ => self.uv_curve,
+        };
+        let pv = curve.evaluate(k, t, 1, true, false)?;
         let p0 = pv
             .first()
             .copied()

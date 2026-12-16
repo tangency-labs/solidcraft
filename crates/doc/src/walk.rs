@@ -113,6 +113,7 @@ impl<T: Walk> Walk for Box<T> {
 }
 impl Walk for ProfileSel {}
 impl Walk for std::collections::BTreeMap<String, String> {}
+impl Walk for std::collections::BTreeMap<String, f64> {}
 impl Walk for crate::frame::Anchor {}
 impl Walk for crate::frame::UpAxis {}
 impl Walk for crate::frame::CornerType {}
@@ -129,7 +130,6 @@ impl Walk for crate::hardware_catalog::HardwareKind {}
 impl Walk for solidcraft_kernel::Continuity {}
 impl Walk for solidcraft_kernel::DraftCorner {}
 impl Walk for crate::MorphMapMode {}
-impl Walk for crate::MorphProjection {}
 impl Walk for crate::document::Direction {}
 impl Walk for crate::document::HoleMeasure {}
 impl Walk for crate::document::PatternDistance {}
@@ -139,9 +139,11 @@ impl Walk for crate::document::CellGridMode {}
 impl Walk for solidcraft_feature_cell_grid::data::CellShape {}
 impl Walk for solidcraft_feature_cell_grid::data::DotGrid {}
 impl Walk for solidcraft_feature_cell_grid::data::Clip {}
+impl Walk for solidcraft_feature_cell_grid::living_hinge::data::HingeClip {}
 impl Walk for crate::document::FilletFit {}
 impl Walk for crate::document::FilletCorner {}
 impl Walk for crate::document::FilletTurn {}
+impl Walk for crate::document::FilletOverflow {}
 impl Walk for crate::dogbone::DogboneStyle {}
 impl Walk for crate::dogbone::DogboneSide {}
 impl Walk for crate::document::TabSlotRelief {}
@@ -159,6 +161,8 @@ impl Walk for crate::document::CoilEndCut {}
 impl Walk for crate::document::ThinSide {}
 impl Walk for crate::document::PickedPlacement {}
 impl Walk for crate::document::ExtendMode {}
+impl Walk for crate::document::NetCounts {}
+impl Walk for crate::document::NetContinuity {}
 impl Walk for crate::document::SplitSheet {}
 impl Walk for crate::document::RuledMode {}
 impl Walk for crate::document::RuledCorners {}
@@ -247,6 +251,20 @@ macro_rules! point {
             }
             fn each_mut<'a>(&'a mut self, f: &mut dyn FnMut(&'a mut Vec3)) {
                 f(&mut self.0)
+            }
+        }
+
+        // An optional one, as a field that is a pick only sometimes (`pick_if`) holds it.
+        impl Each<Vec3> for Option<$t> {
+            fn each<'a>(&'a self, f: &mut dyn FnMut(&'a Vec3)) {
+                if let Some(t) = self {
+                    f(&t.0)
+                }
+            }
+            fn each_mut<'a>(&'a mut self, f: &mut dyn FnMut(&'a mut Vec3)) {
+                if let Some(t) = self {
+                    f(&mut t.0)
+                }
             }
         }
     };
@@ -583,6 +601,7 @@ impl PlaneRef {
                 }
             }
             Self::AlongPath { path, .. } => path.walk_feature_refs(f, depth + 1),
+            Self::Sketch { sketch } => f(Ref::Sketch(sketch)),
             Self::Origin { .. } | Self::Custom { .. } | Self::Datum { .. } | Self::Placed { .. } | Self::Face { .. } => {}
         }
     }
@@ -627,6 +646,7 @@ impl PlaneRef {
                 }
             }
             Self::AlongPath { path, .. } => path.walk_feature_refs_mut(f, depth + 1),
+            Self::Sketch { sketch } => f(Ref::Sketch(sketch)),
             Self::Origin { .. } | Self::Custom { .. } | Self::Datum { .. } | Self::Placed { .. } | Self::Face { .. } => {}
         }
     }
@@ -639,10 +659,10 @@ impl GeoRef {
             return;
         }
         match self {
-            Self::Axis { name } | Self::ConstructPoint { name } => f(Ref::FeatureName(name)),
+            Self::Axis { feature } | Self::ConstructPoint { feature } => f(Ref::Feature(feature)),
             Self::Plane { plane } => plane.walk_feature_refs(f, depth + 1),
             Self::Snap { of, .. } => of.walk_feature_refs(f, depth + 1),
-            Self::PlacedEdge { body, .. } => f(Ref::Body(body)),
+            Self::PlacedEdge { body, .. } | Self::Face { body: Some(body), .. } => f(Ref::Body(body)),
             Self::Point { .. }
             | Self::Datum { .. }
             | Self::Origin
@@ -661,10 +681,10 @@ impl GeoRef {
             return;
         }
         match self {
-            Self::Axis { name } | Self::ConstructPoint { name } => f(Ref::FeatureName(name)),
+            Self::Axis { feature } | Self::ConstructPoint { feature } => f(Ref::Feature(feature)),
             Self::Plane { plane } => plane.walk_feature_refs_mut(f, depth + 1),
             Self::Snap { of, .. } => of.walk_feature_refs_mut(f, depth + 1),
-            Self::PlacedEdge { body, .. } => f(Ref::Body(body)),
+            Self::PlacedEdge { body, .. } | Self::Face { body: Some(body), .. } => f(Ref::Body(body)),
             Self::Point { .. }
             | Self::Datum { .. }
             | Self::Origin

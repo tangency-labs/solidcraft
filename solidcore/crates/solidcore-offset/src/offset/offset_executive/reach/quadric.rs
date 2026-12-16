@@ -8,7 +8,7 @@
 //! section in the piece, followed by both cones' nappe checks. A tangent, separated or
 //! otherwise unproved meeting is refused. No recursion; the shared solvers have fixed caps.
 
-use super::{mean_value, Di, Dv, Implicit, Ivl, Kernel, Result, Vec3, LOCAL_OP};
+use super::{mean_value, round_up, Di, Dv, Implicit, Ivl, Kernel, Result, Vec3, LOCAL_OP};
 use crate::geom::expansion as exact;
 use crate::geom::krawczyk::{inverse_of_columns3, krawczyk, newton};
 
@@ -50,7 +50,8 @@ pub(super) fn norm_defect(axis: Vec3) -> Option<Ivl> {
     defect.is_finite().then_some(defect)
 }
 
-/// The polynomial used by `implicit::lies_on`, its exact gradient, and the cone radius.
+/// The polynomial used by `implicit::lies_on`, its exact gradient, and the cone radius (1 for
+/// a sphere or a torus, which have no nappe to keep).
 /// The cone is `v.v - z² - (r + tz)²`: this does not assume that a stored unit axis has
 /// exactly unit squared length. All arithmetic, including its parameter derivative, is
 /// rounded outward.
@@ -90,7 +91,39 @@ fn evaluate(q: &Implicit, x: Dv) -> Option<(Di, Dv, Di)> {
             let r = Di::constant(radius);
             Some((v.dot(v) - r * r, v.scale(two), Di::constant(1.0)))
         }
-        _ => None,
+        // `(|v|² + R² − r²)² − 4R² (|v|² − (v·a)²)`, as `implicit::lies_on` proves it
+        Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        } => {
+            let v = x.sub(Dv::constant(centre));
+            let a = Dv::constant(axis);
+            let along = v.dot(a);
+            // products of the radii round: taken as intervals, not as rounded points
+            let (major, minor) = (Di::constant(major), Di::constant(minor));
+            let g = v.dot(v) + (major * major - minor * minor);
+            let rr4 = two * two * major * major;
+            let radial = v.sub(a.scale(along));
+            let f = g * g - rr4 * (v.dot(v) - along * along);
+            let gradient = v.scale(two * two * g).sub(radial.scale(two * rr4));
+            Some((f, gradient, Di::constant(1.0)))
+        }
+        Implicit::Plane { .. } => None,
+    }
+}
+
+/// [`evaluate`], and for a plane its height `n.(x − o)` over it with its normal as stored
+/// (not unit: the height is zero on the plane whatever its length), for [`meet`]'s
+/// equations: a plane beside a torus, or with one at a corner, is met as a quadric is.
+fn evaluate_or_plane(q: &Implicit, x: Dv) -> Option<(Di, Dv, Di)> {
+    match *q {
+        Implicit::Plane { origin, normal } => {
+            let n = Dv::constant(normal);
+            Some((x.sub(Dv::constant(origin)).dot(n), n, Di::constant(1.0)))
+        }
+        _ => evaluate(q, x),
     }
 }
 
@@ -552,6 +585,58 @@ pub(super) fn plane_apart_near(point: Vec3, normal: Vec3, q: &Implicit, p: Vec3)
     None
 }
 
+/// Whether the plane and cylinder are disjoint in a ball of radius `h` about `p`.
+/// For `v = x − origin`, let `z = a·v` and `v = za/|a|² + w`. The cylinder's
+/// implicit equation `v·v − z² = r²` gives
+/// `|w|² = r² − (1 − |a|²) z² / |a|²`. Including that term in the radial bound
+/// accounts for rounding in the stored axis. The plane's signed value is enclosed
+/// over the ball's projection `a·(p − origin) ± h|a|` on the axis.
+pub(super) fn plane_cylinder_apart_in_ball(
+    point: Vec3,
+    normal: Vec3,
+    q: &Implicit,
+    p: Vec3,
+    h: f64,
+) -> bool {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = *q
+    else {
+        return false;
+    };
+    if tan_angle != 0.0 || !h.is_finite() {
+        return false;
+    }
+    let i = Ivl::from;
+    let of = |v: Vec3| [i(v.x), i(v.y), i(v.z)];
+    let dot =
+        |[a, b, c]: I3, [x, y, z]: I3| a.mul_ulp(x).add_ulp(b.mul_ulp(y)).add_ulp(c.mul_ulp(z));
+    let sub = |[a, b, c]: I3, [x, y, z]: I3| [a.sub_ulp(x), b.sub_ulp(y), c.sub_ulp(z)];
+    let (a, n) = (of(axis), of(normal));
+    let norm_sq = dot(a, a);
+    if !norm_sq.is_finite() || norm_sq.lo <= 0.0 {
+        return false;
+    }
+    let axial_radius = i(round_up(norm_sq.sqrt().hi)).mul_ulp(i(h)).hi;
+    let z = dot(a, sub(of(p), of(origin))).add_ulp(Ivl::new(-axial_radius, axial_radius));
+    let defect = i(1.0).sub_ulp(norm_sq).div_ulp(norm_sq);
+    let rho_sq = i(radius)
+        .mul_ulp(i(radius))
+        .sub_ulp(defect.mul_ulp(z.mul_ulp(z)));
+    let along = dot(n, a).div_ulp(norm_sq);
+    let across = sub(n, a.map(|c| c.mul_ulp(along)));
+    let swing = i(round_up(rho_sq.sqrt().hi))
+        .mul_ulp(i(round_up(dot(across, across).sqrt().hi)))
+        .hi;
+    let height = dot(n, sub(of(origin), of(point)))
+        .add_ulp(along.mul_ulp(z))
+        .add_ulp(Ivl::new(-swing, swing));
+    height.lo > 0.0 || height.hi < 0.0
+}
+
 /// The gradient of `q`'s implicit function at `p`, enclosed (`None` for a surface
 /// [`evaluate`] does not take).
 pub(super) fn gradient_at(q: &Implicit, p: Vec3) -> Option<Dv> {
@@ -589,8 +674,8 @@ impl Section {
 
     fn equations(self, a: &Implicit, b: &Implicit, d: Dv) -> Option<([Di; 3], [Dv; 3])> {
         let x = self.point.add(d);
-        let (fa, ga, _) = evaluate(a, x)?;
-        let (fb, gb, _) = evaluate(b, x)?;
+        let (fa, ga, _) = evaluate_or_plane(a, x)?;
+        let (fb, gb, _) = evaluate_or_plane(b, x)?;
         Some((
             [fa, fb, self.normal.dot(d) - self.height],
             [ga, gb, self.normal],
@@ -672,7 +757,8 @@ pub(super) fn meet(
     };
     let d = enclosed(root);
     let x = over.point.add(d);
-    let (Some((_, ga, ra)), Some((_, gb, rb))) = (evaluate(a, x), evaluate(b, x)) else {
+    let (Some((_, ga, ra)), Some((_, gb, rb))) = (evaluate_or_plane(a, x), evaluate_or_plane(b, x))
+    else {
         return Ok(None);
     };
     if !(ra.v.lo >= 0.0 && rb.v.lo >= 0.0) {
