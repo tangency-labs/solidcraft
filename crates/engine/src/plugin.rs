@@ -406,14 +406,12 @@ const FILE_COMMANDS: &[&str] = &[
     "component.relink",
     "component.replace_with_link",
     "component.update_links",
-    "drawing.export",
     "drawing.image.add",
     "drawing.open_file",
     "drawing.print",
     "drawing.save_file",
     "drawing.template.import",
     "drawing.template.save",
-    "drawing.title_block.logo",
     "inspect.where_used",
     "motion.export",
     "motion.export_animation",
@@ -487,13 +485,24 @@ fn input_only_command(id: &str) -> bool {
     )
 }
 
-/// Whether `drawing.create` or `drawing.template.apply` is reading an external template or source
-/// file rather than a built-in template, so it needs the `file` group and granted-folder scope
-/// without forcing plugins that create blank or built-in drawings to request `file` (#33495).
-fn drawing_file_read(name: &str, params: &Value) -> bool {
-    let file_template = params.get("template").and_then(Value::as_str).is_some_and(|t| solidcraft_doc::drawing::template::built_in(t).is_none());
-    let file_source = name == "drawing.create" && params.get("source").and_then(Value::as_str).is_some();
-    matches!(name, "drawing.create" | "drawing.template.apply") && (file_template || file_source)
+/// Whether a drawing command is accessing an external file (`template`/`source` on `drawing.create`
+/// or `drawing.template.apply`, non-null `path` on `drawing.export`, or non-null `file` on
+/// `drawing.title_block.logo`) so it needs the `file` group and granted-folder scope without
+/// forcing plugins that only perform document-only drawing operations (blank/built-in drawings,
+/// inline SVG/DXF export without `path`, or removing a logo with `file: null`) to request `file`
+/// (#33495).
+fn drawing_file_access(name: &str, params: &Value) -> bool {
+    match name {
+        "drawing.create" | "drawing.template.apply" => {
+            let file_template =
+                params.get("template").and_then(Value::as_str).is_some_and(|t| solidcraft_doc::drawing::template::built_in(t).is_none());
+            let file_source = name == "drawing.create" && params.get("source").and_then(Value::as_str).is_some();
+            file_template || file_source
+        }
+        "drawing.export" => params.get("path").is_some_and(|v| !v.is_null()),
+        "drawing.title_block.logo" => params.get("file").is_some_and(|v| !v.is_null()),
+        _ => false,
+    }
 }
 
 /// Whether a plugin changed the design, sketch being edited, pending moves, visibility, the
@@ -1312,7 +1321,7 @@ impl PluginHost for SolidCraftHost {
         if catalog_command(name).is_none() {
             return Err(HostError::PermissionDenied { permission: format!("command {name} is not granted") });
         }
-        let group = command_group(name).or_else(|| drawing_file_read(name, params).then_some("file"));
+        let group = command_group(name).or_else(|| drawing_file_access(name, params).then_some("file"));
         if let Some(group) = group
             && !self.groups.contains(group)
         {
