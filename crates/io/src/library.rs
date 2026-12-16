@@ -257,6 +257,8 @@ pub struct Listed {
     label: String,
     kind: Kind,
     state: Result<Entry, Reason>,
+    /// The id the file names, usable or not, so a new entry never takes it ([`write`]).
+    named: Option<String>,
 }
 impl Listed {
     pub fn label(&self) -> &str {
@@ -616,14 +618,19 @@ fn read_library(dir: &str, listing: Listing, limits: &Limits, seen: &mut Seen) -
             Err(reason) => return unavailable(reason),
         };
         for path in files.iter().filter(|p| ends_with(p, ".json")) {
-            let state = read_capped(path, Cap::EntryBytes, limits.entry_bytes).and_then(|bytes| {
-                used = used.saturating_add(bytes.len() as u64);
-                read_entry(&bytes, kind, &header.id)
-            });
+            let state = match read_capped(path, Cap::EntryBytes, limits.entry_bytes) {
+                Ok(bytes) => {
+                    used = used.saturating_add(bytes.len() as u64);
+                    let state = read_entry(&bytes, kind, &header.id);
+                    let named = state.as_ref().map_or_else(|_| named_id(&bytes), |entry| Some(entry.id.clone()));
+                    (state, named)
+                }
+                Err(reason) => (Err(reason), None),
+            };
             if used > limits.library_bytes {
                 return unavailable(Reason::OverLimit { cap: Cap::LibraryBytes, limit: limits.library_bytes });
             }
-            entries.push(Listed { label: file_label(path), kind, state });
+            entries.push(Listed { label: file_label(path), kind, state: state.0, named: state.1 });
         }
     }
     refuse_duplicate_entries(&mut entries);
@@ -641,6 +648,15 @@ fn read_capped(path: &str, cap: Cap, limit: u64) -> Result<Vec<u8>, Reason> {
         return Err(Reason::OverLimit { cap, limit });
     }
     checked::read(path, usize::try_from(limit).unwrap_or(usize::MAX)).map_err(reason)
+}
+
+/// The `id` of an entry file this version refuses, when it is JSON that names one.
+fn named_id(bytes: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Named {
+        id: String,
+    }
+    serde_json::from_slice::<Named>(bytes).ok().map(|n| n.id)
 }
 
 /// Two files with one entry id: neither is used, and each names the others by kind folder and file name
@@ -821,10 +837,9 @@ fn built_in() -> Library {
     const AUTHOR: &str = "SolidCraft contributors";
     // A path in SolidCraft's source, as the starter pack's own provenance gives it.
     let from = |source: &str| Provenance { license: LICENSE.into(), author: Some(AUTHOR.into()), source_url: Some(source.into()) };
-    let listed = |label: &str, kind: Kind, local: String, definition: crate::Result<Definition>, provenance: Provenance| Listed {
-        label: label.to_string(),
-        kind,
-        state: definition.and_then(|d| Entry::with_id(BUILT_IN_ID, &local, d, provenance)).map_err(|e| Reason::Invalid(e.to_string())),
+    let listed = |label: &str, kind: Kind, local: String, definition: crate::Result<Definition>, provenance: Provenance| {
+        let state = definition.and_then(|d| Entry::with_id(BUILT_IN_ID, &local, d, provenance)).map_err(|e| Reason::Invalid(e.to_string()));
+        Listed { label: label.to_string(), kind, named: state.as_ref().ok().map(|e| e.id.clone()), state }
     };
     let mut entries: Vec<Listed> = MATERIALS
         .iter()
@@ -852,7 +867,7 @@ fn built_in() -> Library {
             let provenance = Provenance { license: p.license.into(), author: Some(p.author.into()), source_url: Some(p.source.into()) };
             listed(preset.name, Kind::Appearance, preset.id.to_string(), LibraryLook::from_look(&look).map(Definition::Appearance), provenance)
         }
-        Err(e) => Listed { label: preset.name.to_string(), kind: Kind::Appearance, state: Err(Reason::Unsupported(e.to_string())) },
+        Err(e) => Listed { label: preset.name.to_string(), kind: Kind::Appearance, state: Err(Reason::Unsupported(e.to_string())), named: None },
     }));
     refuse_duplicate_entries(&mut entries);
     let provenance = Provenance { license: LICENSE.into(), author: Some(AUTHOR.into()), source_url: None };

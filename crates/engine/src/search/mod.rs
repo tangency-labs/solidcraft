@@ -496,6 +496,13 @@ pub struct SearchContext<'a> {
     pub viewer: &'a SearchViewer,
 }
 
+/// Items and non-fatal source failures returned by one [`SearchSource`].
+#[derive(Clone, Debug, Default)]
+pub struct SourceOutput {
+    pub items: Vec<SearchItem>,
+    pub failures: Vec<SourceFailure>,
+}
+
 /// One searchable source registered with [`SearchRegistry`] (RFC 0019 §3.1).
 pub trait SearchSource: Send + Sync {
     /// Stable source identifier (`"commands"`, `"design.features"`, `"parts"`, `"plugins.installed"`, …).
@@ -512,6 +519,16 @@ pub trait SearchSource: Send + Sync {
     }
     /// Gather candidate items from `ctx`. Returning `Err` records an entry in `sources_failed`.
     fn search(&self, ctx: &SearchContext<'_>) -> std::result::Result<Vec<SearchItem>, String>;
+    /// Gather candidate items plus any per-package or coverage failures without discarding
+    /// partial results.
+    fn search_with_failures(&self, ctx: &SearchContext<'_>) -> SourceOutput {
+        match self.search(ctx) {
+            Ok(items) => SourceOutput { items, failures: Vec::new() },
+            Err(reason) => {
+                SourceOutput { items: Vec::new(), failures: vec![SourceFailure { source: self.id().to_string(), reason, timed_out: false }] }
+            }
+        }
+    }
 }
 
 /// Registry holding every [`SearchSource`] for unified global search.
@@ -565,60 +582,55 @@ impl SearchRegistry {
             }
             sources_searched.push(source.id().to_string());
             let started = web_time::Instant::now();
-            let result = source.search(&ctx);
+            let output = source.search_with_failures(&ctx);
             let elapsed = started.elapsed();
 
-            match result {
-                Err(reason) => {
-                    sources_failed.push(SourceFailure { source: source.id().to_string(), reason, timed_out: false });
-                }
-                Ok(_) if elapsed > source.budget() => {
-                    sources_failed.push(SourceFailure {
-                        source: source.id().to_string(),
-                        reason: format!("source `{}` exceeded its {} ms search budget", source.id(), source.budget().as_millis()),
-                        timed_out: true,
-                    });
-                }
-                Ok(items) => {
-                    for item in items {
-                        if !viewer.can_read(item.visibility) {
-                            continue;
-                        }
-                        if !bounded_query.include_disabled && !item.enabled {
-                            continue;
-                        }
-                        if !bounded_query.kinds.is_empty() && !bounded_query.kinds.iter().any(|k| k.eq_ignore_ascii_case(&item.kind)) {
-                            continue;
-                        }
-                        let Some(matched) = matcher::match_query_against_fields(&normalized_query, &item.fields, viewer) else {
-                            continue;
-                        };
-                        let group = if !normalized_query.is_empty() && matched.exact_identifier && !matched.near_match {
-                            SearchGroup::BestMatch
-                        } else {
-                            item.group
-                        };
-                        all_hits.push(SearchHit {
-                            id: item.id,
-                            kind: item.kind,
-                            group,
-                            source: source.id().to_string(),
-                            title: item.title,
-                            subtitle: item.subtitle,
-                            detail: item.detail,
-                            icon: item.icon,
-                            confidence: matched.confidence,
-                            match_kind: matched.match_kind,
-                            score: matched.score,
-                            near_match: matched.near_match,
-                            installed: item.installed,
-                            enabled: item.enabled,
-                            disabled_reason: item.disabled_reason,
-                            highlights: matched.highlights,
-                            action: item.action,
-                            metadata: item.metadata,
-                        });
+            if elapsed > source.budget() {
+                sources_failed.push(SourceFailure {
+                    source: source.id().to_string(),
+                    reason: format!("source `{}` exceeded its {} ms search budget", source.id(), source.budget().as_millis()),
+                    timed_out: true,
+                });
+            } else {
+                sources_failed.extend(output.failures);
+                for item in output.items {
+                    if !viewer.can_read(item.visibility) {
+                        continue;
                     }
+                    if !bounded_query.include_disabled && !item.enabled {
+                        continue;
+                    }
+                    if !bounded_query.kinds.is_empty() && !bounded_query.kinds.iter().any(|k| k.eq_ignore_ascii_case(&item.kind)) {
+                        continue;
+                    }
+                    let Some(matched) = matcher::match_query_against_fields(&normalized_query, &item.fields, viewer) else {
+                        continue;
+                    };
+                    let group = if !normalized_query.is_empty() && matched.exact_identifier && !matched.near_match {
+                        SearchGroup::BestMatch
+                    } else {
+                        item.group
+                    };
+                    all_hits.push(SearchHit {
+                        id: item.id,
+                        kind: item.kind,
+                        group,
+                        source: source.id().to_string(),
+                        title: item.title,
+                        subtitle: item.subtitle,
+                        detail: item.detail,
+                        icon: item.icon,
+                        confidence: matched.confidence,
+                        match_kind: matched.match_kind,
+                        score: matched.score,
+                        near_match: matched.near_match,
+                        installed: item.installed,
+                        enabled: item.enabled,
+                        disabled_reason: item.disabled_reason,
+                        highlights: matched.highlights,
+                        action: item.action,
+                        metadata: item.metadata,
+                    });
                 }
             }
         }
@@ -708,6 +720,8 @@ pub fn command_keywords(id: &str) -> &'static str {
         "file.export_urdf" | "file.export_urdf_options" => "robot ros simulation",
         "file.export_sdf" => "gazebo model simulation world texture",
         "file.export_mjcf" => "mujoco robot simulation",
+        "sketch.arc.tangent" => "tangentialbogen",
+        "sketch.rectangle.rounded" => "abgerundetes rechteck",
         "sketch.constraint.tangent" => "g1 tangency continuity smooth",
         "sketch.constraint.curvature" => "g2 curvature continuity smooth",
         "sketch.blend_curve" => "g1 g2 g3 g4 continuity tangent curvature bridge",

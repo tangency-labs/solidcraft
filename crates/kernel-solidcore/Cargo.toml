@@ -15,7 +15,11 @@ solidcore-record = { workspace = true }
 solidcore-ops = { workspace = true }
 solidcraft-smlib = { workspace = true }
 solidcore-tess = { workspace = true }
+# Threads a call waits for (`par`): std threads, or the browser build's worker pool.
+solidcore-par = { workspace = true }
 solidcraft-geom = { workspace = true }
+# The T-spline maths the sheet is built from (src/tspline.rs).
+solidcore-nurbs = { workspace = true }
 # Profile-segment numbering and the shared plain maths (cad-values only).
 solidcraft-math = { workspace = true }
 solidcraft-kernel-api = { workspace = true }
@@ -25,6 +29,8 @@ solidcraft-profile = { workspace = true }
 solidcore-step = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# a failed operation's kernel case: its operand records, gzipped (src/kernel_case.rs)
+flate2 = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
@@ -44,9 +50,11 @@ sysinfo = { workspace = true }
 # the router reads them without their records.
 solidcraft-kernel-probe = { workspace = true }
 # Form cages the subdivision chart tests fit (tspline.rs).
-solidcraft-feature-forms = { workspace = true }
+solidcraft-feature-forms = { workspace = true, features = ["solidcore"] }
 solidcraft-profile = { workspace = true, features = ["enabled"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
+# Heap counts of a kept STEP import read back (tests/kept_import_reads_in_place.rs).
+dhat = "0.3.3"
 
 [features]
 # Solidcore's own profiler, written as JSON Lines through `write_kernel_profiles`.

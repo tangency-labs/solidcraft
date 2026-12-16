@@ -38,14 +38,27 @@ struct WordSlice {
     end: usize,
 }
 
+fn is_combining_diacritic(ch: char) -> bool {
+    matches!(ch, '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{FE20}'..='\u{FE2F}')
+}
+
 impl FoldedText {
     pub fn new(raw: &str) -> Self {
         let mut chars = Vec::new();
         let mut byte_ranges = Vec::new();
         let mut raw_is_upper = Vec::new();
 
-        for (byte_idx, ch) in raw.char_indices().take(MAX_CANDIDATE_CHARS) {
+        for (byte_idx, ch) in raw.char_indices() {
             let end_byte = byte_idx + ch.len_utf8();
+            if is_combining_diacritic(ch) {
+                if let Some(last) = byte_ranges.last_mut() {
+                    last.1 = end_byte;
+                }
+                continue;
+            }
+            if chars.len() >= MAX_CANDIDATE_CHARS {
+                break;
+            }
             let upper = ch.is_uppercase();
             if let Some(folded) = fold_latin_accent(ch) {
                 for fc in folded.chars() {
@@ -88,7 +101,15 @@ impl FoldedText {
 /// Fold a string to lowercase, ASCII-accent-folded text (bounded to `max_chars`).
 pub fn fold_str(raw: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(raw.len().min(max_chars * 2));
-    for ch in raw.chars().take(max_chars) {
+    let mut base_count = 0usize;
+    for ch in raw.chars() {
+        if is_combining_diacritic(ch) {
+            continue;
+        }
+        if base_count >= max_chars {
+            break;
+        }
+        base_count += 1;
         if let Some(folded) = fold_latin_accent(ch) {
             out.push_str(folded);
         } else {
@@ -286,7 +307,7 @@ struct TokenHit {
 }
 
 /// Match a single folded token against one folded candidate string.
-fn match_token(tok: &[char], cand: &FoldedText, allow_subsequence: bool, allow_typo: bool) -> Option<TokenHit> {
+fn match_token(tok: &[char], cand: &FoldedText, allow_subsequence: bool, allow_typo: bool, allow_short_subseq: bool) -> Option<TokenHit> {
     if tok.is_empty() || cand.is_empty() {
         return None;
     }
@@ -322,8 +343,9 @@ fn match_token(tok: &[char], cand: &FoldedText, allow_subsequence: bool, allow_t
     }
 
     let has_digit = token_has_digit(tok);
-    // Tokens under 3 chars or containing digits match contiguous substrings only.
-    if tok.len() < 3 || has_digit {
+    // Tokens under 3 chars (outside the command palette's two-letter abbreviations) or containing
+    // digits match contiguous substrings only.
+    if (tok.len() < 3 && !allow_short_subseq) || has_digit {
         return None;
     }
 
@@ -429,25 +451,25 @@ pub struct FieldMatch {
 /// Returns `1` for an empty query and `0` for no match.
 pub fn score_text(query: &str, candidate: &str) -> u32 {
     let q = fold_str(query.trim(), MAX_QUERY_CHARS);
-    if q.is_empty() {
-        return 1;
+    if q.is_empty() || q.split_whitespace().nth(MAX_QUERY_TOKENS).is_some() {
+        return if q.is_empty() { 1 } else { 0 };
     }
     let cand = FoldedText::new(candidate);
     if cand.is_empty() {
         return 0;
     }
     let full: Vec<char> = q.chars().collect();
-    if let Some(hit) = match_token(&full, &cand, true, false) {
+    if let Some(hit) = match_token(&full, &cand, true, false, true) {
         return hit.score;
     }
     // Multi-token fallback for phrases like "center rect" or "repeat last".
-    let tokens: Vec<Vec<char>> = q.split_whitespace().take(MAX_QUERY_TOKENS).map(|t| t.chars().collect()).collect();
+    let tokens: Vec<Vec<char>> = q.split_whitespace().map(|t| t.chars().collect()).collect();
     if tokens.len() <= 1 {
         return 0;
     }
     let mut total = 0u32;
     for tok in &tokens {
-        let Some(hit) = match_token(tok, &cand, true, false) else { return 0 };
+        let Some(hit) = match_token(tok, &cand, true, false, true) else { return 0 };
         total = total.saturating_add(hit.score);
     }
     (total / tokens.len() as u32).saturating_sub(40).max(1)
@@ -467,9 +489,11 @@ pub fn match_query_against_fields(raw_query: &str, fields: &[SearchField], viewe
         });
     }
     let folded_query = fold_str(trimmed, MAX_QUERY_CHARS);
+    if folded_query.split_whitespace().nth(MAX_QUERY_TOKENS).is_some() {
+        return None;
+    }
     let full_chars: Vec<char> = folded_query.chars().collect();
-    let tokens: Vec<Vec<char>> =
-        folded_query.split_whitespace().take(MAX_QUERY_TOKENS).filter(|t| !t.is_empty()).map(|t| t.chars().collect()).collect();
+    let tokens: Vec<Vec<char>> = folded_query.split_whitespace().filter(|t| !t.is_empty()).map(|t| t.chars().collect()).collect();
     if tokens.is_empty() {
         return None;
     }
@@ -489,7 +513,7 @@ pub fn match_query_against_fields(raw_query: &str, fields: &[SearchField], viewe
     let mut best_full: Option<(u32, MatchKind, bool, Option<MatchSpan>)> = None;
     for (field, folded) in &readable {
         let allow_subseq = field.is_title || field.is_identifier || field.weight >= 80;
-        if let Some(hit) = match_token(&full_chars, folded, allow_subseq, true) {
+        if let Some(hit) = match_token(&full_chars, folded, allow_subseq, true, false) {
             let weighted = hit.score.saturating_mul(field.weight) / 100;
             let exact_id = hit.kind == MatchKind::Exact && (field.is_identifier || field.is_title);
             let title_span = field.is_title.then_some(hit.span).flatten();
@@ -533,7 +557,7 @@ pub fn match_query_against_fields(raw_query: &str, fields: &[SearchField], viewe
             let mut best_tok: Option<(u32, MatchKind, Option<MatchSpan>)> = None;
             for (field, folded) in &readable {
                 let allow_subseq = field.is_title || field.is_identifier || field.weight >= 80;
-                if let Some(hit) = match_token(tok, folded, allow_subseq, true) {
+                if let Some(hit) = match_token(tok, folded, allow_subseq, true, false) {
                     let weighted = hit.score.saturating_mul(field.weight) / 100;
                     let title_span = field.is_title.then_some(hit.span).flatten();
                     let better = best_tok.as_ref().is_none_or(|(best_s, best_k, _)| {
@@ -577,6 +601,9 @@ pub fn match_query_against_fields(raw_query: &str, fields: &[SearchField], viewe
     }
 
     // Pass 3: single-token typo fallback from Pass 1.
+    if tokens.len() > 1 {
+        return None;
+    }
     best_full.map(|(score, kind, _, span)| FieldMatch {
         confidence: MatchConfidence::Possible,
         match_kind: kind,

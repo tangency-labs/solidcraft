@@ -40,6 +40,8 @@ pub struct ShortcutBox {
     pub recent: Vec<String>,
     pub pinned: Vec<String>,
     design: std::cell::RefCell<Option<(u64, u64, String, Vec<DesignRow>)>>,
+    /// The last ranking of the commands, reused while its query and inputs are unchanged.
+    pub(crate) ranking: std::cell::RefCell<Option<crate::modules::command_search::Ranking>>,
     /// Retained paint content while closing; the public query still clears immediately.
     closing_text: String,
     /// The pointer moved while the box was open: only then does a hovered result reveal its
@@ -385,7 +387,7 @@ pub(crate) fn activate_design_target(app: &mut SolveApp, target: DesignTarget) {
             app.edit_sketch_in(id, placement.as_ref().map(|(c, p)| (*c, p.as_slice())));
         }
         DesignTarget::Construction(id) => {
-            crate::browser::reveal_construction(app, id);
+            app.edit_feature(id);
         }
         DesignTarget::Body(name) => {
             let _ = app.run("select.set", json!({ "items": [solidcraft_engine::Sel::Body { name: name.clone() }] }));
@@ -898,6 +900,8 @@ mod tests {
             }
         }
         assert!(hidden.len() > 50, "search leaves out the script-only commands ({} now)", hidden.len());
+        // #32368: Convert STL to STEP has no dialog and needs its two file names.
+        assert!(hidden.contains("file.stl_to_step"), "search offers Convert STL to STEP, which can only fail from there");
         // The window works the set out once per revision of the design.
         refresh_hidden(&mut app);
         assert_eq!(app.sbox.hidden.as_ref().map(|(revision, h)| (*revision, h.len())), Some((app.session.revision, hidden.len())));
@@ -1184,7 +1188,7 @@ mod tests {
             results.commands.iter().filter_map(CommandRow::from_row).find(|row| row.command == id).unwrap().enabled()
         };
         assert!(enabled("drawing.view.base.planned"), "known options are inspectable");
-        assert!(!enabled("drawing.view.section.planned"), "uncertain tools cannot start");
+        assert!(!enabled("drawing.view.auxiliary.planned"), "uncertain tools cannot start");
         assert!(!solidcraft_engine_app::find_command("drawing.view.base.planned").unwrap().info(&app.session).enabled);
     }
 
@@ -1687,5 +1691,21 @@ mod tests {
         assert!(h.app.sbox.recent.is_empty());
         assert!(crate::scenario::rect_of("menu:solid.extrude").is_some());
         assert_eq!(crate::scenario::handles("menu:").len(), 1);
+    }
+
+    #[test]
+    fn palette_keeps_two_letter_abbreviations_and_opens_construction_plane_editor() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        // Two-letter subsequence abbreviation (`bx` -> `Box`) remains available in Ctrl+K.
+        assert!(search(&h.app, "bx").iter().any(|r| r.0 == "solid.box"), "bx must still find Box");
+
+        let reply = h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 12.0, "name": "DatumOffset"})).unwrap();
+        let plane_id = reply["feature"].as_u64().expect("construction plane feature id");
+        let rows = design_rows(&h.app, "DatumOffset");
+        let plane_row =
+            rows.iter().find(|r| matches!(r.target, DesignTarget::Construction(id) if id == plane_id)).expect("construction plane in design rows");
+        activate_design_target(&mut h.app, plane_row.target.clone());
+        assert!(h.app.dialog.is_some(), "selecting a construction plane opens its feature editor");
     }
 }

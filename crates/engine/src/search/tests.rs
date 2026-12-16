@@ -321,6 +321,11 @@ fn registry_reports_source_errors_timeouts_deduplication_and_viewer_privacy() {
     assert!(res.sources_failed.iter().any(|f| f.source == "test.slow" && f.timed_out));
     assert!(!res.hits.iter().any(|h| h.id == "slow-item"));
 
+    // A matching query for the slow source verifies it is still marked timed_out and contributes 0 hits.
+    let slow_res = reg.search(&session, &SearchQuery::new("Slow Part"), &SearchViewer::local_user());
+    assert!(slow_res.sources_failed.iter().any(|f| f.source == "test.slow" && f.timed_out), "{slow_res:?}");
+    assert!(!slow_res.hits.iter().any(|h| h.id == "slow-item"), "{slow_res:?}");
+
     // Duplicate (kind, id) across sources collapses to one hit keeping the higher-ranked copy.
     let shared: Vec<_> = res.hits.iter().filter(|h| h.id == "dup-1").collect();
     assert_eq!(shared.len(), 1);
@@ -473,4 +478,111 @@ fn document_entity_search_handles_empty_and_large_documents_cleanly() {
     let exact = global_search(&large, &SearchQuery::new("rib_spacing_099").with_scopes(vec![SearchScope::Parameters]), &viewer);
     assert_eq!(exact.hits.first().map(|h| h.title.as_str()), Some("rib_spacing_099"));
     assert_eq!(exact.hits.first().map(|h| h.group), Some(SearchGroup::BestMatch));
+}
+
+#[test]
+fn coderabbit_fixes_matcher_bounds_accents_parts_and_coverage() {
+    use super::{MatchConfidence, MatchKind, SearchField, SearchScope, SearchViewer, global_search};
+
+    let viewer = SearchViewer::local_user();
+
+    // 1. Decomposed Latin combining marks fold identically to precomposed forms and highlight cleanly.
+    let decomposed_title = "Re\u{0301}sume\u{0301}";
+    let decomposed = match_query_against_fields("resume", &[SearchField::title(decomposed_title)], &viewer).expect("decomposed accent match");
+    assert_eq!(decomposed.match_kind, MatchKind::Exact);
+    assert_eq!(decomposed.confidence, MatchConfidence::Exact);
+    assert_eq!(decomposed.highlights.len(), 1);
+    let hl = decomposed.highlights[0];
+    assert_eq!(&decomposed_title[hl.start..hl.end], decomposed_title);
+
+    // 2. Two-letter palette abbreviations (`bx` -> `Box`) remain available in `score_text`
+    // while `match_query_against_fields` keeps the 3-char non-contiguous rule.
+    assert!(score_text("bx", "Box") > 0, "palette score_text keeps 2-letter ordered subsequence");
+    assert!(
+        match_query_against_fields("bx", &[SearchField::title("Box")], &viewer).is_none(),
+        "shared global matcher keeps 3-char minimum for non-contiguous subsequence"
+    );
+
+    // 3. Queries exceeding MAX_QUERY_TOKENS are not matched by silently ignoring extra tokens.
+    let over_tokens = format!("{} z9", vec!["red"; 16].join(" "));
+    assert_eq!(score_text(&over_tokens, "Red Bracket"), 0);
+    assert!(match_query_against_fields(&over_tokens, &[SearchField::title("Red Bracket")], &viewer).is_none());
+
+    // 4. Multi-token queries do not fall through to single-token typo fallback (`bracket z` != `Bracket`).
+    assert!(
+        match_query_against_fields("bracket z", &[SearchField::title("Bracket")], &viewer).is_none(),
+        "multi-token query must not match single word via whole-query typo"
+    );
+    let single_typo = match_query_against_fields("brakcet", &[SearchField::title("Bracket")], &viewer).expect("single-token typo still matches");
+    assert_eq!(single_typo.match_kind, MatchKind::Typo);
+
+    // 5. Sized parts validate length rules: M6x2 CSK is invalid (head 3.72 mm > 2 mm), M6x12 CSK is valid.
+    let s = Session::default();
+    let bad_csk = global_search(&s, &SearchQuery::new("M6x2 CSK").with_scopes(vec![SearchScope::Parts]), &viewer);
+    assert!(
+        !bad_csk.hits.iter().any(|h| h.id == "countersunk_socket_screw:M6x2"),
+        "invalid M6x2 CSK must not appear as a standard part hit: {bad_csk:?}"
+    );
+    let good_csk = global_search(&s, &SearchQuery::new("M6x12 CSK").with_scopes(vec![SearchScope::Parts]), &viewer);
+    assert!(good_csk.hits.iter().any(|h| h.id == "countersunk_socket_screw:M6x12" && h.enabled), "valid M6x12 CSK remains actionable: {good_csk:?}");
+}
+
+#[test]
+fn bodies_source_reports_incomplete_coverage_and_finds_tail_exact_name_past_cap() {
+    use super::{SearchScope, SearchViewer, global_search};
+    use std::sync::Arc;
+
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "BulkBody_00000"})).unwrap();
+    let proto = s.model.state().bodies[0].clone();
+    let mut world = (*s.model.state()).clone();
+    world.bodies.clear();
+    for i in 0..10_001 {
+        let mut b = proto.clone();
+        b.name = format!("BulkBody_{i:05}");
+        world.bodies.push(b);
+    }
+    s.model.results.last_mut().expect("box result").state = Arc::new(world);
+
+    let viewer = SearchViewer::local_user();
+    let tail = global_search(&s, &SearchQuery::new("BulkBody_10000").with_scopes(vec![SearchScope::Bodies]), &viewer);
+    assert!(tail.hits.iter().any(|h| h.id == "BulkBody_10000"), "exact tail body past cap is found: {tail:?}");
+    assert!(tail.sources_failed.iter().any(|f| f.source == "design.bodies" && !f.timed_out), "cap truncation reports incomplete coverage: {tail:?}");
+}
+
+#[test]
+fn installed_plugins_source_keeps_healthy_hits_when_another_package_fails() {
+    use super::{SearchScope, SearchViewer, global_search};
+
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-search-plugin-partial-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let healthy_dir = root.join("healthy");
+    std::fs::create_dir_all(&healthy_dir).unwrap();
+    let manifest = json!({
+        "id": "healthy",
+        "name": "Healthy Search",
+        "version": "0.1.0",
+        "capabilities": ["commands@0.1"],
+        "runtime": {
+            "module": "plugin.wasm",
+            "entries": ["make"],
+            "commands": ["solid.box"],
+            "limits": {"fuel": 100000, "memory_mib": 1, "deadline_ms": 5000}
+        }
+    });
+    std::fs::write(healthy_dir.join("plugin.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    std::fs::write(healthy_dir.join("plugin.wasm"), b"\0asm").unwrap();
+
+    let mut s = Session::default();
+    s.plugin_state.packages.insert("healthy".into(), healthy_dir.to_string_lossy().into_owned());
+    s.plugin_state.packages.insert("broken".into(), root.join("missing").to_string_lossy().into_owned());
+
+    let res = global_search(&s, &SearchQuery::new("Healthy").with_scopes(vec![SearchScope::Plugins]), &SearchViewer::local_user());
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert!(res.hits.iter().any(|h| h.id == "healthy" && h.kind == "plugin"), "healthy plugin hit stays present: {res:?}");
+    assert!(
+        res.sources_failed.iter().any(|f| f.source == "plugins.installed" && !f.timed_out),
+        "unreadable package failure is still reported: {res:?}"
+    );
 }

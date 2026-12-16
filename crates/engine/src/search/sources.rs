@@ -9,7 +9,10 @@ use serde_json::json;
 use solidcraft_doc::joints::JointKind;
 use solidcraft_doc::{Document, FeatureKind, WorldNames};
 
-use super::{ItemVisibility, SearchContext, SearchField, SearchGroup, SearchItem, SearchRegistry, SearchScope, SearchSource, SearchSurfaces};
+use super::{
+    ItemVisibility, SearchContext, SearchField, SearchGroup, SearchItem, SearchRegistry, SearchScope, SearchSource, SearchSurfaces, SourceFailure,
+    SourceOutput,
+};
 
 /// Maximum number of items emitted by one design source to bound work on huge designs.
 const MAX_SOURCE_ITEMS: usize = 10_000;
@@ -236,25 +239,53 @@ impl SearchSource for BodiesSource {
         SearchGroup::Design
     }
     fn search(&self, ctx: &SearchContext<'_>) -> Result<Vec<SearchItem>, String> {
+        Ok(self.collect(ctx).items)
+    }
+    fn search_with_failures(&self, ctx: &SearchContext<'_>) -> SourceOutput {
+        self.collect(ctx)
+    }
+}
+
+impl BodiesSource {
+    fn collect(&self, ctx: &SearchContext<'_>) -> SourceOutput {
         let s = ctx.session;
         let doc = &s.doc;
         let state = s.model.state();
         let world_names = WorldNames::new(doc, &state);
+        let folded_query = super::matcher::fold_str(ctx.query.text.trim(), super::matcher::MAX_QUERY_CHARS);
+        let all_placements = doc.placements();
+        let mut truncated = all_placements.len() > MAX_SOURCE_ITEMS;
         let mut comp_placements: HashMap<u64, Vec<Vec<u64>>> = HashMap::new();
-        for (owner, path, _) in doc.placements().into_iter().take(MAX_SOURCE_ITEMS) {
+        for (owner, path, _) in all_placements.into_iter().take(MAX_SOURCE_ITEMS) {
             if owner != 0 {
                 comp_placements.entry(owner).or_default().push(path);
             }
         }
         let mut items = Vec::new();
-        for body in state.bodies.iter().take(MAX_SOURCE_ITEMS) {
-            if items.len() >= MAX_SOURCE_ITEMS {
-                break;
-            }
+        for body in &state.bodies {
             if s.body_removed_later(&body.name) {
                 continue;
             }
+            let at_cap = items.len() >= MAX_SOURCE_ITEMS;
+            if at_cap {
+                truncated = true;
+                if folded_query.is_empty() {
+                    break;
+                }
+            }
             let component = doc.model_body_component(body);
+            let placements: &[Vec<u64>] = if component == 0 { &[] } else { comp_placements.get(&component).map(Vec::as_slice).unwrap_or(&[]) };
+            if at_cap {
+                let direct_exact = placements.is_empty() && super::matcher::fold_str(&body.name, super::matcher::MAX_QUERY_CHARS) == folded_query;
+                let placed_exact = !placements.is_empty()
+                    && (super::matcher::fold_str(&body.name, super::matcher::MAX_QUERY_CHARS) == folded_query
+                        || placements.iter().any(|path| {
+                            super::matcher::fold_str(&world_names.name(&body.name, component, path), super::matcher::MAX_QUERY_CHARS) == folded_query
+                        }));
+                if !direct_exact && !placed_exact {
+                    continue;
+                }
+            }
             let comp_path = component_path_label(doc, component);
             let material = doc.materials.get(&body.name).cloned();
             let (body_kind, body_kind_label, icon) = if body.body.is_mesh() {
@@ -264,8 +295,6 @@ impl SearchSource for BodiesSource {
             } else {
                 ("solid", "Solid", "body")
             };
-
-            let placements: &[Vec<u64>] = if component == 0 { &[] } else { comp_placements.get(&component).map(Vec::as_slice).unwrap_or(&[]) };
 
             if placements.is_empty() {
                 let visible = s.body_visible(&body.name);
@@ -313,10 +342,17 @@ impl SearchSource for BodiesSource {
                 });
             } else {
                 for path in placements {
-                    if items.len() >= MAX_SOURCE_ITEMS {
+                    if !at_cap && items.len() >= MAX_SOURCE_ITEMS {
+                        truncated = true;
                         break;
                     }
                     let world_name = world_names.name(&body.name, component, path);
+                    if at_cap
+                        && super::matcher::fold_str(&body.name, super::matcher::MAX_QUERY_CHARS) != folded_query
+                        && super::matcher::fold_str(&world_name, super::matcher::MAX_QUERY_CHARS) != folded_query
+                    {
+                        continue;
+                    }
                     let visible = s.body_visible(&world_name);
                     let occ_label = occurrence_path_label(doc, path);
                     let location = occ_label.as_deref().or(comp_path.as_deref());
@@ -374,7 +410,16 @@ impl SearchSource for BodiesSource {
                 }
             }
         }
-        Ok(items)
+        let failures = if truncated {
+            vec![SourceFailure {
+                source: self.id().to_string(),
+                reason: format!("source `{}` reached the {MAX_SOURCE_ITEMS}-item cap; coverage is incomplete", self.id()),
+                timed_out: false,
+            }]
+        } else {
+            Vec::new()
+        };
+        SourceOutput { items, failures }
     }
 }
 
@@ -946,7 +991,9 @@ impl SearchSource for PartsSource {
             // pre-parameterized hit for every family that actually carries that size.
             if fam.has_length {
                 for (raw_tok, size_part, length_mm) in &sized_tokens {
-                    if let Some(canonical_size) = fam.sizes.iter().find(|s| s.eq_ignore_ascii_case(size_part)) {
+                    if let Some(canonical_size) = fam.sizes.iter().find(|s| s.eq_ignore_ascii_case(size_part))
+                        && crate::cmd::parts::is_valid_size_length(fam.id, canonical_size, *length_mm)
+                    {
                         let sized_title = format!("{} {}x{}", fam.name, canonical_size, format_length(*length_mm));
                         let sized_id = format!("{}:{}x{}", fam.id, canonical_size, format_length(*length_mm));
                         items.push(SearchItem {
@@ -1066,9 +1113,30 @@ impl SearchSource for InstalledPluginsSource {
         SearchGroup::InstalledPlugins
     }
     fn search(&self, ctx: &SearchContext<'_>) -> Result<Vec<SearchItem>, String> {
+        let out = self.collect(ctx);
+        if let Some(first) = out.failures.into_iter().next() { Err(first.reason) } else { Ok(out.items) }
+    }
+    fn search_with_failures(&self, ctx: &SearchContext<'_>) -> SourceOutput {
+        self.collect(ctx)
+    }
+}
+
+impl InstalledPluginsSource {
+    fn collect(&self, ctx: &SearchContext<'_>) -> SourceOutput {
         let mut items = Vec::new();
+        let mut failures = Vec::new();
         for (package_id, path) in &ctx.session.plugin_state.packages {
-            let package = crate::plugin::read_package(path).map_err(|e| format!("failed to read plugin `{package_id}`: {e}"))?;
+            let package = match crate::plugin::read_package(path) {
+                Ok(package) => package,
+                Err(e) => {
+                    failures.push(SourceFailure {
+                        source: self.id().to_string(),
+                        reason: format!("failed to read plugin `{package_id}`: {e}"),
+                        timed_out: false,
+                    });
+                    continue;
+                }
+            };
             let manifest = package.manifest;
             let disabled = ctx.session.disabled_plugins.contains(package_id);
             let mut fields = vec![SearchField::title(&manifest.name), SearchField::identifier(&manifest.id)];
@@ -1099,7 +1167,7 @@ impl SearchSource for InstalledPluginsSource {
                 fields,
             });
         }
-        Ok(items)
+        SourceOutput { items, failures }
     }
 }
 
