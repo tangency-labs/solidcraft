@@ -18793,9 +18793,14 @@ fn a_preview_takes_checked_builds_and_a_checked_evaluation_never_takes_unchecked
         window.set_validation(checked);
         window.evaluate(&rounded);
         assert!(window.result(round).unwrap().error.is_none());
-        let mut preview = None;
-        let work = counted(|| preview = Some(previewed(&window, &rounded)));
-        let preview = preview.unwrap();
+        // A fresh model on the window's cache alone: a copy of the window would carry its
+        // results, which a model reuses before it asks the cache.
+        let mut preview = Model::new();
+        preview.cache = window.cache.clone();
+        preview.set_preview(true);
+        preview.set_validation(kernel::Validation::Off);
+        preview.set_records_unchecked(true);
+        let work = counted(|| preview.evaluate(&rounded));
         assert_eq!((work.blends, preview.last_recomputed), (0, 0), "{checked:?}: the preview built again what the window built");
         assert_eq!(preview.state().digest(), window.state().digest(), "{checked:?}");
 
