@@ -6165,7 +6165,7 @@ fn own_tabs_follow_visible_anchors_and_disabled_plugins_disappear() {
 /// Original Joinery package: its three sample joints make a rectangular blank through the
 /// existing test component. It is intentionally a command example, not joinery geometry.
 #[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub(crate) fn install_joinery(h: &mut Harness) {
+fn install_joinery(h: &mut Harness) {
     use std::io::Write;
     let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
     let wat = include_str!("plugin_menu_fixture.wat").replace("PLUGIN_PACKAGE", package).replace("PLUGIN_VERSION", version);
@@ -6181,6 +6181,23 @@ pub(crate) fn install_joinery(h: &mut Harness) {
     let (reply, _) = h.call_queued("engine.execute", json!({"command":"plugin.install","params":{"path":path}}));
     assert_eq!(reply["ok"], true, "{reply}");
     crate::plugin_menu::refresh(&mut h.app);
+}
+
+/// The installed plugin's tab is on the ribbon, opens by its key, and leaves with its plugin.
+#[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[test]
+fn joinery_tab_is_drawn_and_opens() {
+    const TAB: &str = "Joinery · joinery";
+    let mut h = Harness::new();
+    install_joinery(&mut h);
+    h.step(&json!({"call": "ui.home", "params": {"open": false}})).unwrap();
+    h.step(&json!({"call": "ui.set", "params": {"tab": TAB}})).unwrap();
+    h.step(&json!({"expect": {"shown_handles": [format!("tab:{TAB}")]}})).unwrap();
+    assert_eq!(h.app.ui.tab, TAB);
+    h.app.preferences.disabled_plugins.insert("joinery".into());
+    h.frames(3);
+    h.step(&json!({"expect": {"hidden_handles": [format!("tab:{TAB}")]}})).unwrap();
+    assert_ne!(h.app.ui.tab, TAB, "a hidden tab is not left open");
 }
 
 #[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
