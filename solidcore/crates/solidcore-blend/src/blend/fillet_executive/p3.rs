@@ -3483,6 +3483,11 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         // A continued cliff only bounds the overflow of the solver that crosses it.
         let mut bounded_cliffs = BTreeSet::new();
         let mut round_into_material = false;
+        // Not the fork's (tangency-labs/solidcore#3466): whether a blend overflows other than
+        // across a cliff join's rim (a corner's continued cliff), which trims it at its crease
+        // whatever the other blends add. A wall the concave overflow's trim found does not
+        // count: beside another concave blend that run stays refused
+        let mut unbounded_overflow = false;
         self.end_runs.clear();
         let mut rolls_over = false;
         let mut wraps = false;
@@ -3545,6 +3550,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 end_fit = access.geometry_end_sections_fit(k, solver, self)?.0;
             }
             let bounded_cliff = continued && judged.fit && end_fit;
+            unbounded_overflow |= !(bounded_cliff && judged.across_cliff_join);
             let crashes = !bounded_cliff
                 && adds_material
                 && judged.into_material
@@ -3589,9 +3595,16 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         if concave_crash && takes_overflow {
             concave = true;
         }
-        // whether the other blends add material (concave), when one overflows
+        // whether the other blends add material (concave), when one overflows other than
+        // across a cliff join's rim
         let mut index = 0;
-        while overflow && !concave_overflow && !rolled_overflow && !concave_crash && !concave {
+        while overflow
+            && unbounded_overflow
+            && !concave_overflow
+            && !rolled_overflow
+            && !concave_crash
+            && !concave
+        {
             let Some(solver) = self.solvers.get(index).copied() else {
                 break;
             };
