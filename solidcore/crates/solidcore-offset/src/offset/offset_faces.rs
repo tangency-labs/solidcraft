@@ -2059,6 +2059,7 @@ pub(super) fn sharpen_inside_rounds(
     }
     let mut rounds = Vec::new();
     for f in crate::topology::brep::p1::faces(b, None)? {
+        k.check_cancelled(OP)?;
         if !open.contains(&f) && small_inside_round(k, b, f, open, wall)? {
             rounds.push(f);
         }
@@ -2069,18 +2070,29 @@ pub(super) fn sharpen_inside_rounds(
     // Only the faces bordering the whole selection need to grow. A section at
     // the end of another section goes away with it.
     for &f in &rounds {
-        for e in face_edges(b, f)? {
+        k.check_cancelled(OP)?;
+        let edges = face_edges(b, f)?;
+        let mut joins = 0;
+        for &e in &edges {
+            k.check_cancelled(OP)?;
             let Some(other) = face_across(b, e, f)? else {
                 continue; // the round's own seam
             };
-            if !rounds.contains(&other) {
-                let Some(s) = crate::topology::face::p2::surface(b, other)? else {
-                    return Ok(false);
-                };
-                if !grows_exactly(s)? {
-                    return Ok(false);
-                }
+            if rounds.contains(&other) {
+                joins += 1;
+                continue;
             }
+            let Some(s) = crate::topology::face::p2::surface(b, other)? else {
+                return Ok(false);
+            };
+            if !grows_exactly(s)? {
+                return Ok(false);
+            }
+        }
+        // The chain edit joins opposite ends of four-sided sections. A lone
+        // ring has no joins and uses the ordinary ring edit instead.
+        if joins > 0 && (edges.len() != 4 || joins > 2) {
+            return Ok(false);
         }
     }
 
@@ -2094,8 +2106,11 @@ pub(super) fn sharpen_inside_rounds(
     // A cap at a round's end may disappear if no area remains. Each selected
     // opening must still be a face of the cavity source.
     let remaining = crate::topology::brep::p1::faces(b, None)?;
-    if let Some(index) = open.iter().position(|f| !remaining.contains(f)) {
-        return Err(failed(OffsetFailure::ShellFaceNotOfBody { index }));
+    if open.iter().any(|f| !remaining.contains(f)) {
+        return Err(defect(
+            "sharpening the shell cavity removed a selected opening",
+            SM_ERR,
+        ));
     }
     Ok(true)
 }
@@ -2115,14 +2130,14 @@ fn small_inside_round(
     let Some(s) = crate::topology::face::p2::surface(b, f)? else {
         return Ok(false);
     };
-    let radius = match (s.procedural_blend(), s.kind()) {
+    let (radius, straight_spine) = match (s.procedural_blend(), s.kind()) {
         (Some(BlendRef::Exact { round, .. }), _)
             if round.order() == 1
                 && matches!(round.class(), ExactClass::Line | ExactClass::Circle) =>
         {
-            round.radius()
+            (round.radius(), round.class() == ExactClass::Line)
         }
-        (None, SurfaceKind::Cone(c)) if c.is_cylinder() => c.base_radius(),
+        (None, SurfaceKind::Cone(c)) if c.is_cylinder() => (c.base_radius(), true),
         _ => return Ok(false),
     };
     let tol = b.tolerance();
@@ -2130,7 +2145,7 @@ fn small_inside_round(
     if !(tol.is_finite() && tol > 0.0 && wall >= 2.0 * tol && residual.is_positive())
         || !residual.is_finite()
         || is_radius_supported(residual.hi, tol)
-        || !inside_round_turn_fits(s, radius, tol)?
+        || !inside_round_turn_fits(k, s, radius, tol)?
     {
         return Ok(false);
     }
@@ -2146,8 +2161,30 @@ fn small_inside_round(
             want_min_max_radii: false,
         },
     )?;
-    if !id.is_fillet {
+    let ([first], [last]) = (id.rail_edges_min.as_slice(), id.rail_edges_max.as_slice()) else {
         return Ok(false);
+    };
+    if !id.is_fillet || first == last {
+        return Ok(false);
+    }
+    let [Some(a), Some(z)] = [face_across(b, *first, f)?, face_across(b, *last, f)?] else {
+        return Ok(false);
+    };
+    if a == z || open.contains(&a) || open.contains(&z) {
+        return Ok(false);
+    }
+    // The reach proof uses straight supports in the section. A line spine
+    // needs planar walls. In the exact circle class the same section turns
+    // about the common axis, so a revolved line is also a straight support.
+    for wall_face in [a, z] {
+        let Some(support) = crate::topology::face::p2::surface(b, wall_face)? else {
+            return Ok(false);
+        };
+        match support.kind() {
+            SurfaceKind::Plane(_) => {}
+            SurfaceKind::Cone(_) if !straight_spine => {}
+            _ => return Ok(false),
+        }
     }
     let Recognised::Blend(round, bulge) = OffsetFacesExecutive::recognised(k, b, f, &id, tol)?
     else {
@@ -2167,14 +2204,6 @@ fn small_inside_round(
     if !round.size.is_finite() || (round.size - radius).abs() > tol {
         return Ok(false);
     }
-    for &rail in round.rails.iter().flatten().chain(&round.rail_pieces) {
-        let Some(wall_face) = face_across(b, rail, f)? else {
-            return Ok(false);
-        };
-        if open.contains(&wall_face) {
-            return Ok(false);
-        }
-    }
     Ok(true)
 }
 
@@ -2182,7 +2211,7 @@ fn small_inside_round(
 /// continuation on each inset wall is (r - wall) tan(a/2). Requiring
 /// 2r cos(a) >= -tol bounds that continuation by the residual radius plus
 /// tol: tan(a/2) <= sqrt((2r+tol)/(2r-tol)) <= 1 + tol/(2r-tol).
-fn inside_round_turn_fits(s: &Surface, radius: f64, tol: f64) -> Result<bool> {
+fn inside_round_turn_fits(k: &Kernel, s: &Surface, radius: f64, tol: f64) -> Result<bool> {
     use crate::blend::fillet_section::interval::{sin_cos_certified, Ivl};
 
     let cosine = match s.kind() {
@@ -2197,13 +2226,13 @@ fn inside_round_turn_fits(s: &Surface, radius: f64, tol: f64) -> Result<bool> {
             sin_cos_certified(radians).1
         }
         SurfaceKind::SurfOfRevolution(rev) => {
-            let Some(cosine) = round_generator_cosine(rev)? else {
+            let Some(cosine) = round_generator_cosine(k, rev)? else {
                 return Ok(false);
             };
             cosine
         }
         SurfaceKind::Torus(torus) => {
-            let Some(cosine) = round_generator_cosine(torus.base())? else {
+            let Some(cosine) = round_generator_cosine(k, torus.base())? else {
                 return Ok(false);
             };
             cosine
@@ -2219,6 +2248,7 @@ fn inside_round_turn_fits(s: &Surface, radius: f64, tol: f64) -> Result<bool> {
 /// its end weights is the cosine of half its turn. Compose these rotations
 /// to bound the complete arc using the weights alone.
 fn round_generator_cosine(
+    k: &Kernel,
     rev: &crate::surface::surf_of_revolution::SurfOfRevolution,
 ) -> Result<Option<crate::blend::fillet_section::interval::Ivl>> {
     use crate::blend::fillet_section::interval::Ivl;
@@ -2242,6 +2272,7 @@ fn round_generator_cosine(
     let mut sine = Ivl::from(0.0);
     let weight = |w: f64| Ivl::from(if w == NOW { 1.0 } else { w });
     for span in points.windows(3).step_by(2) {
+        k.check_cancelled(OP)?;
         let [first, middle, last] = span else {
             return Ok(None);
         };

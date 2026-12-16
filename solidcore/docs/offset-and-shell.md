@@ -846,7 +846,8 @@ tolerances), `sharpen_inside_rounds` in `offset/offset_faces.rs` can meet the wa
 sharp edge. This changes the inside shape. The outer round keeps its original radius.
 
 The radius comes from a cylinder or an exact round with a line or circle spine. Both
-tangent supports must move. For a turn a through the section, the contact on either
+tangent supports must move and give straight lines in section. A line spine needs
+planes. A circle spine can also use coaxial cylinders or cones. For a turn a, the contact on either
 wall lies (r − t) tan(a / 2) from the sharp edge. Enclose the cosine of the turn from
 the cylinder's angular domain or the circular generator's quadratic Bézier weights.
 The bound 2r cos(a) ≥ −tol limits the extension to the residual radius plus the
