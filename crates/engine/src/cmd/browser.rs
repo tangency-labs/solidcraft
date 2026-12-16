@@ -3217,10 +3217,7 @@ fn apply_feature_body_renames(
     for (i, f) in d.features.iter_mut().enumerate().filter(|(_, f)| f.id != fid) {
         // An unbuilt pattern's copies named after a renamed source take the new name (#22761),
         // unless a template names them itself (#23605) or another feature already names a copy.
-        if !follows.is_empty()
-            && unbuilt.contains(&f.id)
-            && matches!(&f.kind, FeatureKind::Pattern { body_name_template: None, .. })
-        {
+        if !follows.is_empty() && unbuilt.contains(&f.id) && matches!(&f.kind, FeatureKind::Pattern { body_name_template: None, .. }) {
             let before = f.body_names.clone();
             for ((old, target, derived), named_elsewhere) in follows.iter().zip(&copies_named_elsewhere) {
                 if !*named_elsewhere
@@ -8198,11 +8195,7 @@ mod tests {
         run(&mut s, "body.rename", json!({"body": "Body2", "name": "B"}));
         let ext_id = s.doc.find_feature("BaseExt").unwrap().id;
 
-        run(
-            &mut s,
-            "solid.pattern.rectangular",
-            json!({"bodies": ["A"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40, "name": "Pat"}),
-        );
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["A"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40, "name": "Pat"}));
         let pat_id = s.doc.find_feature("Pat").unwrap().id;
         assert_eq!(s.doc.feature(pat_id).unwrap().body_names, ["A (2)"]);
 
@@ -8229,7 +8222,11 @@ mod tests {
         let save_part = |names_pair: (&str, &str)| {
             let mut p = Session::default();
             run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": names_pair.0}));
-            run(&mut p, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [30, 0, 0], "operation": "new", "body_name": names_pair.1}));
+            run(
+                &mut p,
+                "solid.box",
+                json!({"length": 20, "width": 10, "height": 10, "corner": [30, 0, 0], "operation": "new", "body_name": names_pair.1}),
+            );
             run(&mut p, "file.save", json!({"path": part_path}));
         };
         save_part(("A", "B"));
