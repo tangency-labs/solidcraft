@@ -7197,6 +7197,55 @@ mod tests {
         assert!(st.body("WallA").is_some() && st.body("WallB").is_some());
     }
 
+    /// A 20000 square patch trimmed by a cylinder that reaches 0.00002 past its sides, the middle
+    /// kept, thickens by 2000 (#32867). The patch carried 10⁻⁶ of its size as its tolerance
+    /// (0.014), which took the 1.26 long straight pieces the circle leaves on the sides for
+    /// nothing, and the thicken's walls did not close. The disc with its four flats is
+    /// 2000 · (π r² − 4 (r² acos(h / r) − h √(r² − h²))), h = 10000 and r = h + 0.00002.
+    #[test]
+    fn a_large_patch_trimmed_just_past_its_sides_thickens() {
+        let mut s = Session::default();
+        let (h, r) = (10_000.0_f64, 10_000.000_02_f64);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20000, 0], [20000, 20000], [0, 20000]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -20000], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "C"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [h, h], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "C", "distance": 40000, "body_name": "Tool"}));
+        run(&mut s, "surface.trim", json!({"body": "Sheet", "tool": {"body": "Tool", "point": [h + 0.6 * r, h + 0.8 * r, 0]}, "keep": [h, h, 0]}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 2000, "body_name": "Slab"}));
+        let want = 2000.0 * (std::f64::consts::PI * r * r - 4.0 * (r * r * cad_geom::det::DetMath::det_acos(h / r) - h * (r * r - h * h).sqrt()));
+        let v = volume(&s, "Slab");
+        assert!((v - want).abs() < 1e-9 * want, "{v} against {want}");
+    }
+
+    /// `large-patch-trimmed-0.64.0.sc` was saved by the SolidCraft 0.64.0 release CLI: the patch
+    /// and the trim of the test above (#32867), the sheet's tolerance 0.014 then, where 0.64.0
+    /// refused the thicken ("not a closed solid"). Opened now, the patch is made again with its
+    /// working tolerance (the Make family's pending change): the rebuild says the sheet came out
+    /// differently and keeps it as saved, and Undo shows the rebuilt sheet, which thickens.
+    #[test]
+    fn a_large_patch_saved_by_0_64_0_is_made_again_and_thickens() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/large-patch-trimmed-0.64.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let said = s.settle_recheck(true).join(" ");
+        // 0.64.0's trim kept 9 edges of the sheet, the rebuilt one 8: kept as saved until Undo.
+        assert!(said.contains("A~sheet came out differently"), "{said}");
+        assert!(
+            s.execute("surface.thicken", &json!({"bodies": ["A~sheet"], "thickness": 2000, "body_name": "Slab"})).is_err(),
+            "as saved it still does not thicken"
+        );
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["A~sheet"], "thickness": 2000, "body_name": "Slab"}));
+        let (h, r) = (10_000.0_f64, 10_000.000_02_f64);
+        let want = 2000.0 * (std::f64::consts::PI * r * r - 4.0 * (r * r * cad_geom::det::DetMath::det_acos(h / r) - h * (r * r - h * h).sqrt()));
+        let v = volume(&s, "Slab");
+        assert!((v - want).abs() < 1e-9 * want, "{v} against {want}, after: {said}");
+    }
+
     /// A rectangle patched, trimmed by a plane and thickened; a box's open top patched; a rim
     /// that is not planar patched.
     #[test]
