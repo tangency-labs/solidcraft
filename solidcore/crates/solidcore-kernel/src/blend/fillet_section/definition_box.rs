@@ -1340,7 +1340,7 @@ pub(crate) fn definition_partials_over_box_centred(
     lk: usize,
 ) -> Result<(Partials<Ivl>, Option<CentredPartials>)> {
     crate::profile::profile_scope!(k, "blend::certificate::definition_partials_over_box");
-    if !(lk < MAX_S && (ub > ua || vb > va)) {
+    if !(lk < d.max_partials_order() && (ub > ua || vb > va)) {
         return Ok((
             definition_partials_naive(k, d, net, ku, kv, ua, ub, va, vb, lk)?,
             None,
@@ -1418,13 +1418,11 @@ pub fn definition_partials_tm(
     lk: usize,
 ) -> Result<Partials<Ft>> {
     let refused = || SolidError::blend(OP, BlendFailure::SectionNotProved(SectionProof::Enclosure));
-    if lk > MAX_S {
+    let most = d.max_partials_order();
+    if lk > most {
         return Err(SolidError::blend(
             OP,
-            BlendFailure::SectionUnsupported(SectionLimit::OrderPastSeries {
-                order: lk,
-                most: MAX_S,
-            }),
+            BlendFailure::SectionUnsupported(SectionLimit::OrderPastSeries { order: lk, most }),
         ));
     }
     let um = u.c.first().map_or(f64::NAN, |c| c.mid());
@@ -1443,7 +1441,7 @@ pub fn definition_partials_tm(
     let (ua, ub) = (cmin(ur.lo, um), cmax(ur.hi, um));
     let (va, vb) = (cmin(vr.lo, vm), cmax(vr.hi, vm));
     let kk = if d.swapped { kv } else { ku };
-    let top = MAX_S.min(lk + TM_DEPTH);
+    let top = most.min(lk + TM_DEPTH);
     let (s, t) = box_st(d, ua, ub, va, vb)?;
     let parts = leader_parts(d, s)?;
     let [(part, leader)] = parts.as_slice() else {
