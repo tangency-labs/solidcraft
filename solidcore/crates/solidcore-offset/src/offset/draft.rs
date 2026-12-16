@@ -797,16 +797,24 @@ pub fn drafted_through(
 /// `AXIS_ALONG_PULL`, which is private there.
 const FULL_ROUND_AXIS_ACROSS: f64 = 1e-9;
 
+/// (C33 prototype) A wall tangent to a round, and two faces on one cylinder: distances within
+/// this many times the radius (at least 1) of each other.
+const FULL_ROUND_ON_ONE: f64 = 1e-7;
+
 /// (C33 prototype, ported from SolidCraft 8e8329994e) The full-round ends that follow drafted
-/// walls: each face of `b` not in `picked` that is a cylinder whose axis runs across the pull,
-/// tangent along shared edges to exactly two picked planes, with the surface it takes. The new
-/// cylinder keeps the old one's axis direction and is tangent to both walls' drafted planes
+/// walls: each round of `b` not in `picked`, a cylinder whose axis runs across the pull, tangent
+/// along shared edges to exactly two picked planes, with the surface each of its faces takes.
+/// The faces of `b` that lie on one cylinder (same radius, axis line) are one round: a
+/// cylinder's seam can split a round in two faces, each touching one wall. The new cylinder
+/// keeps the old one's axis direction and is tangent to both walls' drafted planes
 /// (`drafted[i]` is `picked[i]`'s), and its tip (its farthest point along the pull, away from the
 /// walls) keeps its height: with the axis origin moved by x along the tip direction e1 and y
 /// across it (e2 = axis × e1), and the radius r', each wall's plane (o, n, n facing out of the
 /// body) gives x (e1·n) + y (e2·n) + r' = (o − a)·n, and the tip x + r' = r: three linear
-/// equations. A face whose walls are not two such planes, or whose equations have no positive
-/// radius, is not a follower (and stays as the draft found it).
+/// equations. Each face of the round takes that cylinder made from its own surface (offset to
+/// r', then moved), so its UV trims keep their parameters. A round whose walls are not two
+/// such planes, or whose equations have no positive radius, is not a follower (and stays as the
+/// draft found it).
 ///
 /// # Errors
 ///
@@ -833,7 +841,9 @@ pub fn full_round_followers(
     let Some(pull) = dir(draft.pull()) else {
         return Ok(Vec::new());
     };
-    let mut out = Vec::new();
+    // every unpicked face on a cylinder across the pull: (face, surface, axis origin, axis,
+    // radius), gathered into rounds, the faces on one cylinder together
+    let mut rounds: Vec<Vec<(FaceId, &Surface, Point3, Vec3, f64)>> = Vec::new();
     for &f in b.face_list() {
         if picked.contains(&f) {
             continue;
@@ -851,7 +861,31 @@ pub fn full_round_followers(
             continue;
         }
         let a0 = placement.origin();
-        let edges = face_edges(b, f)?;
+        let near = FULL_ROUND_ON_ONE * radius.max(1.0);
+        let same = |&(_, _, a, x, r): &(FaceId, &Surface, Point3, Vec3, f64)| {
+            let off = a0 - a;
+            (r - radius).abs() <= near
+                && axis.cross(x).length() <= FULL_ROUND_AXIS_ACROSS
+                && (off - x * off.dot(x)).length() <= near
+        };
+        let face = (f, own, a0, axis, radius);
+        match rounds
+            .iter_mut()
+            .find(|round| round.first().is_some_and(same))
+        {
+            Some(round) => round.push(face),
+            None => rounds.push(vec![face]),
+        }
+    }
+    let mut out = Vec::new();
+    for round in &rounds {
+        let Some(&(_, _, a0, axis, radius)) = round.first() else {
+            continue;
+        };
+        let mut edges = Vec::new();
+        for &(f, ..) in round {
+            edges.extend(face_edges(b, f)?);
+        }
         // (the side of the axis the walls lie on, the new plane)
         let mut walls: Vec<(f64, Point3, Vec3)> = Vec::new();
         for (i, &p) in picked.iter().enumerate() {
@@ -859,7 +893,7 @@ pub fn full_round_followers(
                 continue;
             };
             if n.dot(axis).abs() > FULL_ROUND_AXIS_ACROSS
-                || ((a0 - o).dot(n).abs() - radius).abs() > 1e-7 * radius.max(1.0)
+                || ((a0 - o).dot(n).abs() - radius).abs() > FULL_ROUND_ON_ONE * radius.max(1.0)
                 || !face_edges(b, p)?.iter().any(|e| edges.contains(e))
             {
                 continue;
@@ -910,23 +944,32 @@ pub fn full_round_followers(
         if !(grown_radius > 0.0 && grown_radius.is_finite()) {
             continue;
         }
-        let mut grown = match own.create_offset_surface(k, grown_radius - radius, 1e-9)? {
-            Some(s) => s,
-            None => continue,
-        };
-        // an offset along normals that face the axis shrinks it instead: the other way
-        if let Some(AnalyticSupport::Cylinder { radius: got, .. }) = AnalyticSupport::of(&grown) {
-            if (got - grown_radius).abs() > 1e-9 * grown_radius.max(1.0) {
-                match own.create_offset_surface(k, radius - grown_radius, 1e-9)? {
-                    Some(s) => grown = s,
-                    None => continue,
-                }
-            }
-        }
         let mut moved = Axis2Placement::IDENTITY;
         moved.translate(e1 * x + e2 * y);
-        grown.transform(k, &moved, None)?;
-        out.push((f, grown));
+        // every face of the round, each from its own surface
+        let mut grown_faces = Vec::new();
+        for &(f, own, ..) in round {
+            let mut grown = match own.create_offset_surface(k, grown_radius - radius, 1e-9)? {
+                Some(s) => s,
+                None => break,
+            };
+            // an offset along normals that face the axis shrinks it instead: the other way
+            if let Some(AnalyticSupport::Cylinder { radius: got, .. }) = AnalyticSupport::of(&grown)
+            {
+                if (got - grown_radius).abs() > 1e-9 * grown_radius.max(1.0) {
+                    match own.create_offset_surface(k, radius - grown_radius, 1e-9)? {
+                        Some(s) => grown = s,
+                        None => break,
+                    }
+                }
+            }
+            grown.transform(k, &moved, None)?;
+            grown_faces.push((f, grown));
+        }
+        // a round follows whole or not at all
+        if grown_faces.len() == round.len() {
+            out.extend(grown_faces);
+        }
     }
     Ok(out)
 }

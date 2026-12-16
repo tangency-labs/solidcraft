@@ -610,9 +610,14 @@ rulings are proved one on each side of the old one by more than the larger of th
 the body's tolerance (`reach::cylinders_cross_apart`, both axes of unit length exactly, as a
 cardinal axis is), the cut is on the kept face's side: the kept round is not continued past
 its old edge, and the moved one runs on to meet it. Any other pair of curved faces, or a step
-of the proof that fails, stays refused (`OffsetFailure::TangentBranchUncertified`). An edge mated next to such a tangent edge, once that one is
-mated, ends at its new vertex (a lamina edge still ends at its vertex's image); where that vertex
-is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
+of the proof that fails, stays refused (`OffsetFailure::TangentBranchUncertified`). A plane and a
+cylinder that both move and stay tangent, a full round following its drafted walls (below), touch
+along a new line, the foot of the axis on the plane run along the axis: before the lift, the edge's
+curve on the extended face slides onto that line (`ExtendTrimEdges`, `plane_cylinder_tangent_line`),
+so the lift lands on it and the drop onto the other face meets it. An edge mated next to such a
+tangent edge, once that one is mated, ends at its new vertex (a lamina edge still ends at its
+vertex's image); where that vertex is not on the edge's curve, the mate is refused
+(`OffsetFailure::TangentEndOffCurve`).
 
 **A plane crossing a kept rail.** At a three-face corner, a kept spline and a kept
 quadric can meet tangentially along an edge. The spline's UV trim identifies the
@@ -771,6 +776,23 @@ along the foot's curves with a certified bound on a plane, cylinder or cone (the
 changes no faster than the point moves). Beside a drafted surface of another kind, or another
 kind of blend, every such feature comes off. A feature that fails to come off or go back on
 leaves the draft as it was without it (the body rolled back), never a new refusal.
+
+**A full round between drafted walls** (tangency-labs/solidcore#3754). A round of one cylinder (its
+faces together, where the cylinder's seam splits it) whose axis runs across the pull and which two
+of the drafted planes touch along its edges, one on each side, cannot keep its radius: the walls
+lean toward or away from each other. It follows them (`full_round_followers`, `offset/draft.rs`):
+its new cylinder keeps the axis direction, is tangent to both drafted planes, and keeps its tip, its
+farthest point along the pull away from the walls. With the axis moved by x along the tip direction
+and y across it, and the radius r', each plane gives x (e₁·n) + y (e₂·n) + r' = (o − a)·n and the
+tip x + r' = r: three linear equations. Each face of the round takes that cylinder made from its own
+surface (offset to r', then moved), keeping its parameters, and goes to the local operation with the
+drafted walls. The new circle touches the old one at the tip, inside it where the walls lean in and
+around it where they lean out, and along its arc the surface leans at least the draft angle from the
+pull. Where no positive radius solves the equations (the walls meet before the tip) the round is no
+follower, and the draft is refused as before; where the new tangent line falls past a wall's far
+end, the local operation refuses the wall's vanishing edge (`OffsetRefusal::EdgeVanishes`). A round
+that grows past its old half turn is extended by its own net, on its cylinder, and carried as a
+B-spline.
 
 **A complete radial wall drafted inward.** Where the one drafted face is a whole cylinder or cone
 about the pull (its UV box's four sides its whole boundary, bare planes across both rims, one
