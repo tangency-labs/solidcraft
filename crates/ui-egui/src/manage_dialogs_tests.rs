@@ -1738,6 +1738,32 @@ fn configuration_occurrence_suppression_targets_the_picked_copy() {
     assert_eq!(h.app.session.doc.configs.columns, [Column::SuppressOccurrence(first)]);
 }
 
+/// Two placements named `Support` are listed with their ids. A third whose own name reads like
+/// the label of one of them (`Support (#<its id>)`, as an imported assembly can name it) takes
+/// its id too: each entry of the Add Column menu names one placement. Before, two entries read
+/// the same.
+#[test]
+fn configuration_occurrence_labels_each_name_one_placement() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width":1600,"height":1200}));
+    let part = h.app.run("component.create", json!({"name":"Support"})).unwrap();
+    let first = part["occurrence"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let copy = |h: &mut Harness| h.app.run("occurrence.copy", json!({"component":part["component"]})).unwrap()["occurrence"].as_u64().unwrap();
+    let (second, third) = (copy(&mut h), copy(&mut h));
+    for o in &mut h.app.session.doc_mut().occurrences {
+        o.name = if o.id == third { format!("Support (#{first})") } else { "Support".into() };
+    }
+    h.app.start("config.table");
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:menu:Add Column"}})).unwrap();
+    h.frames(2);
+    for label in [format!("Support (#{first})"), format!("Support (#{second})"), format!("Support (#{first}) (#{third})")] {
+        assert_eq!(h.widgets(&format!("Suppress occurrence {label}")).len(), 1, "{label}");
+    }
+}
+
 #[test]
 fn configuration_folder_suppression_columns_add_toggle_activate_and_remove() {
     let mut h = fixture();

@@ -15,18 +15,31 @@ fn folder_name_counts(app: &SolveApp) -> std::collections::BTreeMap<&str, usize>
 /// A placement keeps its numeric column key even when renamed. Only names shared
 /// by several placements need the id in the picker and the header.
 fn occurrence_names(app: &SolveApp) -> std::collections::BTreeMap<u64, String> {
-    let occurrences = &app.session.doc.occurrences;
-    let mut counts = std::collections::BTreeMap::<_, usize>::new();
-    for o in occurrences {
-        *counts.entry(o.name.as_str()).or_default() += 1;
+    occurrence_labels(&app.session.doc.occurrences)
+}
+
+/// A label for each placement that no other placement has: its name, with its id after a name
+/// that would also stand for another placement. Labels with an id never meet each other (the ids
+/// differ), so only a plain name can still meet one: `Support (#1)` beside two `Support`, the
+/// first of them with id 1. That name takes its id on the next round.
+fn occurrence_labels(occurrences: &[solidcraft_engine::doc::Occurrence]) -> std::collections::BTreeMap<u64, String> {
+    let mut labels: std::collections::BTreeMap<u64, String> = occurrences.iter().map(|o| (o.id, o.name.clone())).collect();
+    // Each round gives at least one more placement its id, so there are no more rounds than placements.
+    for _ in occurrences {
+        let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+        for label in labels.values() {
+            *counts.entry(label.as_str()).or_default() += 1;
+        }
+        let plain = |o: &&solidcraft_engine::doc::Occurrence| labels.get(&o.id).is_some_and(|label| *label == o.name);
+        let shared: Vec<_> = occurrences.iter().filter(plain).filter(|o| counts.get(o.name.as_str()).copied().unwrap_or(0) > 1).collect();
+        if shared.is_empty() {
+            break;
+        }
+        for o in shared {
+            labels.insert(o.id, format!("{} (#{})", o.name, o.id));
+        }
     }
-    occurrences
-        .iter()
-        .map(|o| {
-            let name = if counts.get(o.name.as_str()).copied().unwrap_or(0) > 1 { format!("{} (#{})", o.name, o.id) } else { o.name.clone() };
-            (o.id, name)
-        })
-        .collect()
+    labels
 }
 
 fn occurrence_header(tb: &super::Table, key: &str) -> String {
