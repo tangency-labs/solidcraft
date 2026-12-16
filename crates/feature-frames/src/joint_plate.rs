@@ -772,13 +772,14 @@ const FIT_UPS: usize = 75;
 /// Most steps back: the reach 20 mm down already fell short.
 const FIT_DOWNS: usize = 4;
 
-/// Fitted reaches, and the members that can't get their holes within [`MAX_REACH`].
+/// Fitted reaches, and the members that can't get their holes within [`MAX_REACH`] and their own
+/// length.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fit {
     /// Each member's reach, in member order.
     pub reaches: Vec<f64>,
     /// The members short of their holes on the plate laid out with `reaches`, ascending: at
-    /// [`MAX_REACH`], or below it where another member's reach took holes the fit had found.
+    /// their cap, or below it where another member's reach took holes the fit had found.
     pub short: Vec<usize>,
 }
 
@@ -786,12 +787,12 @@ pub struct Fit {
 ///
 /// Two passes over the members in order, since a member's reach moves its neighbours' edges.
 /// Each member starts at its width rounded up to 5 mm and climbs 20 mm at a time, capped at
-/// [`MAX_REACH`], until the plate laid out by `outline_spec` and `hole_spec` gives it its count;
-/// it then steps back 5 mm while the count holds and the reach stays at least its width; a member
-/// that never gets its count stays at [`MAX_REACH`]. A later member's climb can take an earlier
-/// member's holes, so each member short on the plate the reaches then give climbs once more, and
+/// [`MAX_REACH`] and at its body's far end ([`Member::ends`]) rounded up to 5 mm, until the plate
+/// laid out by `outline_spec` and `hole_spec` gives it its count; it then steps back 5 mm while
+/// the count holds and the reach stays at least its width; a member that never gets its count
+/// stays at that cap. A later member's climb can take an earlier member's holes, so each member short on the plate the reaches then give climbs once more, and
 /// `short` lists the members short of their count on the plate the returned reaches give (one
-/// may sit below [`MAX_REACH`]). A reach whose plate [`outline`] or [`holes`] refuses gives that
+/// may sit below its cap). A reach whose plate [`outline`] or [`holes`] refuses gives that
 /// member no holes.
 ///
 /// # Errors
@@ -834,13 +835,16 @@ pub fn fit_reaches_on_faces(
     };
     let climb = |ms: &mut [Member], i: usize, n: usize| {
         let width = ms.get(i).map_or(MAX_REACH, |m| m.width);
-        let mut reach = ((width / FIT_DOWN).ceil() * FIT_DOWN).min(MAX_REACH);
+        let up = |x: f64| ((x / FIT_DOWN).ceil() * FIT_DOWN).min(MAX_REACH);
+        let mut reach = up(width);
+        // Past its body's end a member gains no holes, only bare plate.
+        let most = ms.get(i).and_then(|m| m.ends).map_or(MAX_REACH, |(a, b)| up(b.max(-a)).max(reach));
         set(ms, i, reach);
         for _ in 0..FIT_UPS {
-            if reach >= MAX_REACH || count(ms, i) >= n {
+            if reach >= most || count(ms, i) >= n {
                 break;
             }
-            reach = (reach + FIT_UP).min(MAX_REACH);
+            reach = (reach + FIT_UP).min(most);
             set(ms, i, reach);
         }
         if count(ms, i) < n {
@@ -1346,8 +1350,8 @@ const SQUARE: f64 = 1e-6;
 
 /// The layout member from its body's exact bounds `lo`, `hi` in its [`Axes::to_local`] frame:
 /// `side` the middle of y, `width` its span, `flat` the width less two `outer_radius`, `start`
-/// `lo.x` for a branch (0 for a through member), and `top`, `bottom` the bounds' z. `section` is
-/// the tube's stored width and height: the y and z spans must be those sides, in either order,
+/// `lo.x` for a branch (0 for a through member), `ends` the span of x, and `top`, `bottom` the
+/// bounds' z. `section` is the tube's stored width and height: the y and z spans must be those sides, in either order,
 /// to within 1e-6 of their size, or the tube is turned about its axis and its bounds aren't it.
 ///
 /// # Errors

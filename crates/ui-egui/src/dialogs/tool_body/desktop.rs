@@ -125,6 +125,11 @@ impl ToolBody for DesktopToolBody<'_> {
         crate::dialogs::fillet_least_setback(self.ui.ctx(), session, items, corners, radius)
     }
 
+    fn pointer_on_row(&self, target: &str) -> bool {
+        let row = |r: egui::Rect| egui::Rect::from_x_y_ranges(self.ui.max_rect().x_range(), r.y_range());
+        crate::scenario::rect_of(target).is_some_and(|r| self.ui.rect_contains_pointer(row(r)))
+    }
+
     fn separator(&mut self) {
         self.ui.separator();
     }
@@ -153,10 +158,6 @@ impl ToolBody for DesktopToolBody<'_> {
 
     fn end_plate_preview(&mut self, app: &mut crate::SolveApp, k: &mut crate::dialogs_end_plate::EndPlate) {
         crate::end_plate_canvas::show(app, self.ui, k);
-    }
-
-    fn joint_plate_rows(&mut self, app: &mut crate::SolveApp, d: &mut crate::dialogs::Dialog) -> bool {
-        crate::dialogs_joint_plate::rows(app, self.ui, d)
     }
 
     fn gdt_fields(

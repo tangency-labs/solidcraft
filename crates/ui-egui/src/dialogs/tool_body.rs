@@ -87,6 +87,11 @@ pub trait ToolBody {
         None
     }
 
+    /// The pointer is on the row that published `target`. A host without a pointer: never.
+    fn pointer_on_row(&self, _target: &str) -> bool {
+        false
+    }
+
     fn separator(&mut self) {}
     fn highlighted<'a>(&mut self, _name: &str, _lit: bool, fields: impl IntoIterator<Item = Field<'a>>) -> bool {
         self.show(fields)
@@ -116,10 +121,6 @@ pub trait ToolBody {
 
     /// The Endplate Connector's Edit Plate… button and plate preview.
     fn end_plate_preview(&mut self, _app: &mut SolveApp, _k: &mut crate::dialogs_end_plate::EndPlate) {}
-    /// The Joint Plate dialog's rows (`dialogs_joint_plate`).
-    fn joint_plate_rows(&mut self, _app: &mut SolveApp, _d: &mut Dialog) -> bool {
-        false
-    }
     /// The GD&T fields of a model Datum Feature or Feature Control Frame: the drawing's own editor
     /// ([`crate::drawing_workspace::gdt::fields`]). Returns the standard picked, when another one was.
     fn gdt_fields(

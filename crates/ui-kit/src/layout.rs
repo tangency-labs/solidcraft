@@ -368,11 +368,6 @@ pub fn choice_row(ui: &mut Ui, label: &str, id: &str, selected: &mut usize, opti
     row(ui, label, |ui| super::dropdown(ui, id, selected, options))
 }
 
-/// Indexed choice row whose options can be individually enabled or greyed out. Tokens: `row, dropdown_enabled`.
-pub fn choice_row_enabled(ui: &mut Ui, label: &str, id: &str, selected: &mut usize, options: &[&str], enabled: &[bool]) -> Response {
-    row(ui, label, |ui| super::dropdown_enabled(ui, id, selected, options, enabled))
-}
-
 /// A card row whose control is one action: the kit's [`super::button_at`] across the control
 /// column, under an empty label column so it lines up with the rows' fields, its text the
 /// catalog's for `label`. Returns whether it was clicked. Published as `dialog:action:{key}`.
