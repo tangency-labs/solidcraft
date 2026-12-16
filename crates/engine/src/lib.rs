@@ -5421,13 +5421,9 @@ impl Session {
                 return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
             }
             // A line turned round, which the sides saved with a pick of the sketch cannot tell
-            // from a side that changed: the walk took it round (the way before it leaves the edit
-            // unsolved or flipped), or the finished sketch has it pointing the other way, whatever
-            // held its ends (a size on an axis names no side of a line, so the solve names none).
-            // It is kept only where every pick of the sketch that names it shows the turn: the
-            // region has a part folded over past a corner after the edit or before it, not both.
-            // A pick that does not shows nothing of the turn: the edit that turns a line the region
-            // cannot follow is refused, as it was before the walk.
+            // from a side that changed. It is kept only where every pick of the sketch that names
+            // it shows the turn: the region has a part folded over past a corner after the edit or
+            // before it, not both.
             if !keep && let Some(before_sketch) = solved_geometry.get(&r.id) {
                 let mut turned = k.report.turned_lines.clone();
                 let mut read_off = Vec::new();
@@ -5436,6 +5432,12 @@ impl Session {
                         read_off.push(id.clone());
                         turned.push(id);
                     }
+                }
+                // An edit the way before the walk solves too was accepted then, and stays so unless a
+                // line held level or plumb is proved to have passed through zero length. One only the
+                // walk solves was refused then: every line turned has to be shown.
+                if !k.report.walk_saved {
+                    turned.retain(|id| before_sketch.line_held_through_zero(&k.sketch, id));
                 }
                 if k.report.walk_saved || !turned.is_empty() {
                     let picks = self.doc.features.iter().flat_map(|f| f.kind.profile_sels()).filter(|(sketch, _)| *sketch == r.id);

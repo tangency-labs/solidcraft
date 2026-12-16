@@ -1807,7 +1807,8 @@ fn reopened(s: &mut Session) {
 
 /// A size that turns the chord round while its ends are held by sizes along x: the picked piece
 /// ("right of the line", "left of it") is the other piece once the line points the other way, and no
-/// part of the region shows the turn. The edit is refused and the body stays, whatever way the size
+/// part of the region shows the turn. The chord is held level, so it has passed through zero length:
+/// the edit is refused and the body stays, whatever way the size
 /// got there: in one step, past the circle's middle, over a size already past it, or after the
 /// design was saved and opened again. A size that leaves the line as drawn is still accepted.
 #[test]
@@ -1821,7 +1822,7 @@ fn a_size_that_turns_a_chord_held_by_distances_is_refused_when_the_pick_does_not
         &[("95", true, true), ("120", false, false), ("140", false, false)],
         &[("70", true, false), ("80", true, true), ("140", false, false)],
     ];
-    for tie in ["level", "fixed", "free"] {
+    for tie in ["level", "free"] {
         for piece in ["right", "left"] {
             for path in paths {
                 let mut s = chord_held_by_distances(tie, piece);
@@ -1847,6 +1848,20 @@ fn a_size_that_turns_a_chord_held_by_distances_is_refused_when_the_pick_does_not
                 }
             }
         }
+    }
+}
+
+/// The same chord kept off level by nothing but its distance from a fixed point: nothing proves it
+/// passed through zero length, and the edit goes through as it did before the turned-line rule,
+/// with the other piece.
+#[test]
+fn a_size_that_turns_a_chord_nothing_holds_level_is_let_through() {
+    for (piece, other) in [("right", "left"), ("left", "right")] {
+        let mut s = chord_held_by_distances("fixed", piece);
+        run(&mut s, "parameters.change", json!({"name": "A", "expression": "140 mm"}));
+        let kept = volume(&chord_held_by_distances("fixed", other));
+        assert!((volume(&s) - kept).abs() < 1e-3, "{piece}: the body is {}, the other piece is {kept}", volume(&s));
+        assert_eq!(result(&s, "E1"), (None, None), "{piece}");
     }
 }
 
@@ -2200,51 +2215,16 @@ fn a_diameter_angled_to_a_line_that_sizes_along_the_axes_swing_round_takes_its_h
                 outcome.unwrap_or_else(|e| panic!("{piece} {path:?}: {size} was refused: {e}"));
                 assert!((volume(&s) - half).abs() < 1e-3, "{piece} {path:?}: {size}: the body is {}", volume(&s));
                 assert_eq!(result(&s, "E1"), (None, None), "{piece} {path:?}: {size}: the feature says nothing");
-                // A half of a circle has its centre 40 / pi from the circle's own, whatever way it faces.
+                // The diameter stays at 30 degrees to `l2`; the half lies on the right-hand normal of
+                // its direction for `right`, on the other side for `left`, 40 / pi from the middle.
+                let at: f64 = size.parse().expect("a number");
+                let h = (1600.0 - (at - 100.0) * (at - 100.0)).sqrt();
+                let (sin, cos) = ((2.0 * h).det_atan2(200.0 - 2.0 * at) + std::f64::consts::FRAC_PI_6).det_sin_cos();
+                let reach = if piece == "right" { 1.0 } else { -1.0 } * 40.0 / std::f64::consts::PI;
+                let (x, y) = (100.0 + reach * sin, 100.0 - reach * cos);
                 let now = middle(&s);
-                let reach = (now.0 - 100.0).det_hypot(now.1 - 100.0);
-                assert!((reach - 40.0 / std::f64::consts::PI).abs() < 1e-2, "{piece} {path:?}: {size}: the half is at {now:?}");
+                assert!((now.0 - x).abs() < 1e-2 && (now.1 - y).abs() < 1e-2, "{piece} {path:?}: {size}: the half is at {now:?}, not ({x}, {y})");
             }
-        }
-    }
-}
-
-/// A chord whose ends are held by sizes along x and whose line runs through the circle's middle but
-/// for `offset` (mm): the circle's middle is the only point that tells the piece "right of the line"
-/// from "left of it" after the ends pass each other. The solve places the middle only to within
-/// the accuracy it accepts a solution to, so an offset inside that accuracy is no sign and the
-/// edit goes through as it did before the turned-line rule (the other piece); one outside it is a
-/// sign, and the edit is refused.
-#[test]
-fn a_chord_through_the_middle_to_within_the_accuracy_of_the_solve_is_let_through() {
-    for (offset, refused) in [(0.0, false), (5e-7, false), (2e-6, true), (-2e-6, true), (1e-3, true)] {
-        let mut s = crate::session();
-        run(&mut s, "parameters.add", json!({"name": "A", "expression": "60 mm"}));
-        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
-        run(&mut s, "sketch.circle.center", json!({"center": [100.0, 100.0 + offset], "radius": 30}));
-        run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
-        run(&mut s, "sketch.line", json!({"points": [[60, 100], [140, 100]]}));
-        for (point, kind, value) in [
-            ("l1.start", "distance_x", "A"),
-            ("l1.start", "distance_y", "100 mm"),
-            ("l1.end", "distance_x", "200 mm - A"),
-            ("l1.end", "distance_y", "100 mm"),
-        ] {
-            run(&mut s, "sketch.dimension", json!({"entities": ["origin", point], "type": kind, "value": value}));
-        }
-        run(&mut s, "sketch.finish", json!({}));
-        let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": "right"}]]});
-        run(
-            &mut s,
-            "solid.extrude",
-            json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "10 mm", "operation": "new", "name": "E1"}),
-        );
-        let outcome = s.execute("parameters.change", &json!({"name": "A", "expression": "140 mm"}));
-        match (refused, outcome) {
-            (true, Ok(_)) => panic!("offset {offset}: 140 was let through"),
-            (true, Err(e)) => assert!(e.to_string().contains("the values were not changed"), "offset {offset}: {e}"),
-            (false, Ok(_)) => assert_eq!(result(&s, "E1").0, None, "offset {offset}: the feature keeps its body"),
-            (false, Err(e)) => panic!("offset {offset}: 140 was refused: {e}"),
         }
     }
 }
@@ -2347,17 +2327,18 @@ fn zigzag_plate(pick: &str) -> Session {
     s
 }
 
-/// Dropping the corner of a line below the other end of the plate turns the line `l6` round. A pick
-/// made now is refused (the region cannot follow the turn); the same pick from an older file keeps
-/// what it always built, the part of the plate that is left, and says so.
+/// Dropping the corner of a line below the other end of the plate turns the line `l6` round, and
+/// nothing proves it passed through zero length: the value is taken. A pick made now says two parts
+/// of the region are left; the same pick from an older file keeps what it always built, the part of
+/// the plate that is left, and says so.
 #[test]
 fn a_zigzag_plate_older_files_keep_what_they_built_when_a_line_turns_round() {
     let mut s = zigzag_plate("sides");
-    let drawn = volume(&s);
-    assert!(drawn > 1.0, "the plate builds");
-    let refused = s.execute("parameters.change", &json!({"name": "H", "expression": "8.5 mm"})).expect_err("a new pick is refused");
-    assert!(refused.to_string().contains("the values were not changed"), "{refused}");
-    assert!((volume(&s) - drawn).abs() < 1e-6, "the refused edit leaves the body as it was");
+    assert!(volume(&s) > 1.0, "the plate builds");
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "8.5 mm"}));
+    let (error, _) = result(&s, "E1");
+    let error = error.expect("a new pick says why it cannot build");
+    assert!(error.contains("two parts of the region"), "{error}");
 
     let mut s = zigzag_plate("sides");
     from_an_older_file(&mut s);

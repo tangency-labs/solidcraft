@@ -1478,45 +1478,9 @@ impl Sketch {
             .collect()
     }
 
-    /// Whether the line `line` (as directed, start to end) has a point of the curves `against`
-    /// on the other side of it in `after` than here: `Some(true)` when one went from its left to
-    /// its right or back, `Some(false)` when some point stood off the line in both sketches and
-    /// every one stayed on its side (a figure that turns as a whole keeps all of them), `None`
-    /// when no point stood off the line in both (a circle's centre on a diameter says nothing).
-    /// The line's own ends are not asked.
-    pub fn line_turned_against(&self, after: &Sketch, line: &str, against: &[&str]) -> Option<bool> {
-        let Some(CurveKind::Line { a, b }) = self.curves.iter().find(|c| c.id == line).map(|c| &c.kind) else {
-            return None;
-        };
-        // The distance of a point from the line, positive on its left.
-        let side = |sketch: &Sketch, p: usize| -> Option<f64> {
-            let (pa, pb) = (sketch.point(*a)?, sketch.point(*b)?);
-            let d = pb - pa;
-            let r = sketch.point(p)? - pa;
-            let length = d.x.det_hypot(d.y);
-            (length > 0.0).then(|| (d.x * r.y - d.y * r.x) / length)
-        };
-        let mut seen = false;
-        for p in
-            against.iter().filter_map(|id| self.curves.iter().find(|c| c.id == *id)).flat_map(|c| c.kind.point_ids()).filter(|p| p != a && p != b)
-        {
-            let Some((was, now)) = side(self, p).zip(side(after, p)) else { continue };
-            if was.abs() <= crate::solver::ACCEPT || now.abs() <= crate::solver::ACCEPT {
-                continue;
-            }
-            if was * now < 0.0 {
-                return Some(true);
-            }
-            seen = true;
-        }
-        seen.then_some(false)
-    }
-
     /// Whether the line `line` is held level (or plumb) and runs the other way along that axis in
     /// `after` than here. Its other direction component is held at nothing, so any way from the
-    /// one to the other passes through zero length: a proved collapse, whatever else is known of
-    /// it. A direction within the accepted accuracy of the solve is no sign (`ACCEPT`), and the line
-    /// is not named then.
+    /// one to the other passes through zero length: a proved collapse.
     pub fn line_held_through_zero(&self, after: &Sketch, line: &str) -> bool {
         let Some(l) = self.curves.iter().position(|c| c.id == line) else { return false };
         let Some(CurveKind::Line { a, b }) = self.curves.get(l).map(|c| &c.kind) else { return false };
@@ -1532,23 +1496,7 @@ impl Sketch {
                 ConstraintKind::VerticalPoints { p, q } if (p == *a && q == *b) || (p == *b && q == *a) => false,
                 _ => return false,
             };
-            along(self, x)
-                .zip(along(after, x))
-                .is_some_and(|(was, now)| was.abs() > crate::solver::ACCEPT && now.abs() > crate::solver::ACCEPT && was * now < 0.0)
-        })
-    }
-
-    /// Whether an angle size ties the line `line` to a line of `nominated` that was held through
-    /// zero length (`line_held_through_zero`): the angle takes this line round with it.
-    pub fn line_follows_a_collapsed_line(&self, after: &Sketch, line: &str, nominated: &[String]) -> bool {
-        let Some(l) = self.curves.iter().position(|c| c.id == line) else { return false };
-        self.constraints.iter().filter(|c| !c.driven).any(|c| {
-            let other = match c.kind {
-                ConstraintKind::Angle { a, b, .. } if a == l => b,
-                ConstraintKind::Angle { a, b, .. } if b == l => a,
-                _ => return false,
-            };
-            self.curves.get(other).is_some_and(|o| nominated.contains(&o.id) && self.line_held_through_zero(after, &o.id))
+            along(self, x).zip(along(after, x)).is_some_and(|(was, now)| was * now < 0.0)
         })
     }
 
