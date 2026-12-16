@@ -5614,7 +5614,8 @@ fn the_disk_joined_with_its_lofted_blades_passes_the_check() {
     assert!(report.is_valid(), "{}", report.text);
 }
 
-/// A bounded cliff does not excuse a separate material-adding blend on the same plate.
+/// A bounded cliff alongside a separate valid concave blend on the same plate builds both in
+/// one call, matching the sequential one-at-a-time result.
 #[test]
 fn tangent_cliff_still_checks_a_separate_concave_blend() {
     use solidcore_ops::blend::blend_with;
@@ -5638,14 +5639,31 @@ fn tangent_cliff_still_checks_a_separate_concave_blend() {
             BlendOptions::default(),
         )
     };
+    let seq = body.copy().unwrap();
     for point in points {
         let copy = body.copy().unwrap();
         let pick = pick::edges(&copy, &[point], 1e-4).unwrap().unwrap();
         apply(&copy, &pick).unwrap();
         copy.check_solid().unwrap();
+
+        let seq_pick = pick::edges(&seq, &[point], 1e-4).unwrap().unwrap();
+        apply(&seq, &seq_pick).unwrap();
+        seq.check_solid().unwrap();
     }
-    let error = apply(&body, &picks).unwrap_err();
-    assert_eq!(error, solidcore_ops::Error::NoRoom);
+    apply(&body, &picks).unwrap();
+    body.check_solid().unwrap();
+    let report = body.check(solidcore_ops::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(body.solid_count().unwrap(), 1);
+    let v_both = body.volume(1e-10).unwrap();
+    let v_seq = seq.volume(1e-10).unwrap();
+    assert!(
+        (v_both - v_seq).abs() < 1e-6,
+        "simultaneous volume {v_both} != sequential volume {v_seq} (counts {:?} vs {:?})",
+        body.counts().unwrap(),
+        seq.counts().unwrap()
+    );
+    assert_eq!(body.counts().unwrap(), seq.counts().unwrap());
 }
 
 /// The exact cone, the original tangent walls and the upper rail survive clipping.
