@@ -82,8 +82,9 @@ impl Body {
     /// Invalid operands, cancellation or exhausted caller fuel, and failures of
     /// the exact contact query.
     pub fn penetration(&self, other: &Body, tol: f64, remaining: &mut usize) -> Result<(f64, f64)> {
-        poisoned(&[self, other])?;
         const CALL: &str = "contact::penetration";
+
+        poisoned(&[self, other])?;
         // The kernel bounds its subdivisions. Charge each poll to the caller's
         // budget, or just count it when the caller uses a deadline instead.
         let token = if *remaining == usize::MAX {
