@@ -21,6 +21,8 @@ use solidcore_record::brep::Curve;
 use solidcraft_geom::mesh_distance::{MeshClosest, TriangleSet};
 use solidcraft_geom::{Aabb3, Mesh};
 
+use crate::api::BackendError;
+use crate::api::body_values::Penetration;
 use crate::body::{Body, PointClass};
 use crate::surface_kind::{FaceSurface, surface_of};
 use crate::{KernelError, Result, guard};
@@ -608,6 +610,53 @@ pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
     };
     let ((ops_a, _), (ops_b, _)) = (&*form_a, &*form_b);
     ops_a.interiors_disjoint(ops_b).ok().flatten()
+}
+
+/// Place solids for a penetration query if their conservative boxes meet.
+/// Refuses a placement whose bounds cannot be represented.
+pub fn penetration_pair(a: &Body, a_frame: &[[f64; 4]; 4], b: &Body, b_frame: &[[f64; 4]; 4], tol: f64) -> Result<Option<(Body, Body)>> {
+    // Cancel their common translation before moving the solids. At a distant
+    // placement the rounded world coordinates can lose a small clearance.
+    let [x, y, z, _] = a_frame[3];
+    let local = solidcore_ops::affine::translation_between([x, y, z], [0.0; 3]).map_err(|e| failed(&e))?;
+    let a_frame = solidcore_ops::affine::then(a_frame, &local).map_err(|e| failed(&e))?;
+    let b_frame = solidcore_ops::affine::then(b_frame, &local).map_err(|e| failed(&e))?;
+    let bounds = |body: &Body, frame| -> Result<Aabb3> {
+        let b = body.exact_bounds()?;
+        let (lo, hi) = solidcore_ops::affine::transformed_box(frame, b.min.into(), b.max.into()).map_err(|e| failed(&e))?;
+        Ok(Aabb3 { min: Vec3::from(lo), max: Vec3::from(hi) }.inflated(2.0 * body.tolerance()))
+    };
+    let (aabb, bbb) = (bounds(a, &a_frame)?, bounds(b, &b_frame)?);
+    if !aabb.meets(&bbb) || !aabb.may_penetrate(&bbb, tol) {
+        return Ok(None);
+    }
+    Ok(Some((crate::transform_matrix(a, a_frame)?, crate::transform_matrix(b, b_frame)?)))
+}
+
+/// Deepest penetration of either boundary inside the other body, on the trimmed faces.
+/// A touch within `tol` has no depth. A mesh body or undecided depth returns an error.
+pub fn penetration(a: &Body, b: &Body, tol: f64, remaining: &mut usize) -> Result<Penetration> {
+    crate::guard("penetration", || {
+        if let (Some(ha), Some(hb)) = (a.held_body(), b.held_body())
+            && ha.backend() == hb.backend()
+            && let Some(answer) = ha.penetration(hb, tol, remaining).transpose().map_err(|e| match e {
+                BackendError::Cancelled(message) => KernelError::Stopped(message),
+                e => KernelError::from(e),
+            })?
+        {
+            return Ok(answer);
+        }
+        let (Some(a), Some(b)) = (exact_body(a)?, exact_body(b)?) else {
+            return Err(KernelError::Failed("penetration requires two B-rep bodies".into()));
+        };
+        match a.0.penetration(&b.0, tol, remaining) {
+            Ok(Some(depth)) => Ok(Penetration::Depth(depth)),
+            Ok(None) => Ok(Penetration::Clear),
+            Err(solidcore_ops::Error::OutOfFuel { .. }) => Ok(Penetration::WorkLimit),
+            Err(solidcore_ops::Error::Cancelled) => Err(KernelError::Stopped("penetration cancelled".into())),
+            Err(e) => Err(failed(&e)),
+        }
+    })
 }
 
 /// `body`'s exact B-rep for a measurement: `None` for a mesh body, whose triangles are its

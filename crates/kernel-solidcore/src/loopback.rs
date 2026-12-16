@@ -24,6 +24,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use solidcraft_kernel_api::body_values::Penetration;
 use solidcraft_kernel_api::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit, HeldBody, HeldCurve, HeldMesh, HeldPlane, HeldSurface};
 
 use crate::body::Body;
@@ -1296,6 +1297,14 @@ impl HeldBody for Loopback {
         // solidcore's certified test on the two bodies it holds.
         let other = other.as_any().downcast_ref::<Loopback>()?;
         Some(Ok(crate::distance::interiors_disjoint(&self.body, &other.body)))
+    }
+
+    fn penetration(&self, other: &dyn HeldBody, tol: f64, remaining: &mut usize) -> Option<Result<Penetration, BackendError>> {
+        let other = other.as_any().downcast_ref::<Loopback>()?;
+        Some(crate::distance::penetration(&self.body, &other.body, tol, remaining).map_err(|e| match e {
+            crate::KernelError::Stopped(message) => BackendError::Cancelled(message),
+            e => BackendError::from(e),
+        }))
     }
 
     fn closest_to_point(&self, point: [f64; 3], faces: &[u64], edges: &[u64]) -> Option<Result<Option<([f64; 3], f64)>, BackendError>> {

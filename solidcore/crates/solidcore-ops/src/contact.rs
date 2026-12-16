@@ -21,6 +21,7 @@ impl Answer for Contact {}
 impl Answer for Vec<Contact> {}
 impl Answer for Vec<Point3> {}
 impl Answer for Verdict {}
+impl Answer for (f64, f64) {}
 
 /// The bracket of the distance between two bodies' boundaries, at most the width asked.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,6 +74,50 @@ pub fn poisoned(bodies: &[&Body]) -> Result<()> {
 }
 
 impl Body {
+    /// Greatest witnessed boundary penetration on the trimmed faces of both bodies.
+    /// A touch within `tol` has no depth. A witness beyond `tol` proves contact
+    /// once the maximum is enclosed to one eighth of the tolerance.
+    ///
+    /// # Errors
+    /// Refuses a bracket that cannot decide the depth at this tolerance.
+    pub fn penetration(
+        &self,
+        other: &Body,
+        tol: f64,
+        remaining: &mut usize,
+    ) -> Result<Option<f64>> {
+        poisoned(&[self, other])?;
+        const CALL: &str = "contact::penetration";
+        // A surface piece can take many classification and distance polls. The
+        // kernel limits pieces separately, and the caller pays for every poll.
+        const MAX_POLLS: usize = 2_000_000;
+        let token = crate::cancel::CancelToken::with_fuel((*remaining).min(MAX_POLLS) as u64);
+        let depth = crate::cancel::within(&token, || {
+            run_on(CALL, &[("a", self), ("b", other)], |k| {
+                let a = copy_of(k, self)?;
+                let b = copy_of(k, other)?;
+                c::penetration(k, &a, &b, tol)
+            })
+        });
+        *remaining = remaining
+            .saturating_sub(usize::try_from(token.polls().unwrap_or(0)).unwrap_or(usize::MAX));
+        if let Some((spent, limit)) = token.out_of_fuel() {
+            return Err(Error::OutOfFuel {
+                op: CALL,
+                spent,
+                limit,
+            });
+        }
+        let (lower, upper) = depth?;
+        if upper <= tol {
+            Ok(None)
+        } else if lower > tol && upper <= lower + tol * 0.125 {
+            Ok(Some(lower))
+        } else {
+            Err(Error::PenetrationUndecided { lower, upper })
+        }
+    }
+
     /// Whether this body and `other` meet at `tol` (the caller's: ops invents none): share
     /// material, or have boundaries within `tol` of each other
     /// ([`solidcore::query::contact::meets`]). Neither body changes; `other` may be this body.

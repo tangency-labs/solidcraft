@@ -437,6 +437,14 @@ pub enum Error {
         /// A pair of points, one on each boundary, is this far apart.
         upper: f64,
     },
+    /// Bounds on the greatest penetration of either boundary inside the other body.
+    #[non_exhaustive]
+    PenetrationUndecided {
+        /// A depth witnessed on a trimmed face.
+        lower: f64,
+        /// An upper bound over the full boundary of both bodies.
+        upper: f64,
+    },
     /// The application cancelled the call.
     Cancelled,
     /// The call spent the fuel it was given ([`crate::fuel`]): a deterministic budget of
@@ -637,6 +645,15 @@ pub enum Error {
 }
 
 impl Error {
+    /// The witnessed lower and conservative upper bounds of an undecided depth.
+    #[must_use]
+    pub const fn penetration_bounds(&self) -> Option<(f64, f64)> {
+        match self {
+            Self::PenetrationUndecided { lower, upper } => Some((*lower, *upper)),
+            _ => None,
+        }
+    }
+
     /// The test a body failed where this is [`Error::NotSolidBecause`], and `None` for every
     /// other error. A caller can then tell a body that is not a solid from one whose volume's
     /// sign the kernel could not prove ([`SolidTest::VolumeUndecided`]), which is undecided
@@ -752,6 +769,7 @@ impl Error {
             Error::Exception => "Exception",
             Error::Invariant { .. } => "Invariant",
             Error::ContactUndecided { .. } => "ContactUndecided",
+            Error::PenetrationUndecided { .. } => "PenetrationUndecided",
             Error::Cancelled => "Cancelled",
             Error::OutOfFuel { .. } => "OutOfFuel",
             Error::DefinitionNotCertified { .. } => "DefinitionNotCertified",
@@ -829,6 +847,7 @@ impl Error {
             // a missed intersection, a caught panic, and a failure the kernel marks as its own
             // fault whatever its kind
             Error::EmptyRefuted { .. }
+            | Error::PenetrationUndecided { .. }
             | Error::ResultBoundsNoMaterial
             | Error::Internal(..)
             | Error::Invariant { defect: true, .. } => Some(Remedy::Report),
@@ -1914,6 +1933,10 @@ impl std::fmt::Display for Error {
             } => write!(
                 f,
                 "contact with body {other} is undecided: the boundary distance is in [{lower}, {upper}]"
+            ),
+            Error::PenetrationUndecided { lower, upper } => write!(
+                f,
+                "contact depth is undecided: penetration is in [{lower}, {upper}] mm; report the pair of bodies"
             ),
             Error::Cancelled => write!(f, "cancelled"),
             Error::OutOfFuel { op, spent, limit } => write!(

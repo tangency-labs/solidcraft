@@ -148,6 +148,23 @@ impl Default for Aabb3 {
 }
 
 impl Aabb3 {
+    /// Can points of either box reach farther than `tol` inside the other?
+    /// If one interval contains the other, retain the pair. Otherwise the
+    /// width of their overlap bounds the depth through the facing ends.
+    #[must_use]
+    pub fn may_penetrate(&self, other: &Self, tol: f64) -> bool {
+        let shallow = |lo_a: f64, hi_a: f64, lo_b: f64, hi_b: f64| {
+            lo_a <= lo_b && hi_a <= hi_b && crate::interval::round_up(hi_a - lo_b) <= tol
+        };
+        ![
+            (self.min.x, self.max.x, other.min.x, other.max.x),
+            (self.min.y, self.max.y, other.min.y, other.max.y),
+            (self.min.z, self.max.z, other.min.z, other.max.z),
+        ]
+        .into_iter()
+        .any(|(a0, a1, b0, b1)| shallow(a0, a1, b0, b1) || shallow(b0, b1, a0, a1))
+    }
+
     /// The box of no points: every coordinate's least above its greatest.
     pub const EMPTY: Aabb3 = Aabb3 {
         min: Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
