@@ -389,7 +389,7 @@ fn offset_refused(
             stage,
             cause,
             edge: edge.and_then(|e| edge_index(index(EntityRef::Edge(e)))),
-            unextended,
+            unextended: unextended.map(|(kind, _)| kind),
         },
         OffsetFailure::Unsound { what } => match unsound(what, index) {
             Some(what) => OffsetRefusal::Unsound { what },

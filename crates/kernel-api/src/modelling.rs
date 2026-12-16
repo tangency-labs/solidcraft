@@ -249,8 +249,9 @@ pub struct OffsetKeptApart {
     /// The kind of the kernel error that step stopped on (`failed`, `not_converged`, ...);
     /// none for a gap S2's closedness check found, or a face left with nothing.
     pub cause: Option<String>,
-    /// Beside a gap S2's closedness check found: the failure (its operation and kind) that
-    /// left an unmoved copy of a face there unextended. Context, not the gap's proved cause.
+    /// Beside a gap S2's closedness check found: the kind of the failure that left an unmoved
+    /// copy of a face there unextended (`offset_folds`, ...). Context, not the gap's proved
+    /// cause.
     pub unextended: Option<String>,
     /// A face of the body beside the gap (the face trimmed away), where the construction names
     /// one.
@@ -610,13 +611,13 @@ mod tests {
             "faces 0, 1 kept apart: the joined offset could not be closed at edge 4 of face 1: a face closes to nothing there \
              (in the raw offset surface (S2): trim_curve_between_points collapsed a line onto a zero-length span, failed)"
         );
-        let mut gap = note("CurveOffSheet", None, Some("offset::reach::extended_by_margin, not_certified"));
+        let mut gap = note("CurveOffSheet", None, Some("offset_folds"));
         gap.stage = Some("the closedness check (S2)".to_owned());
         assert_eq!(
             gap.to_string(),
             "faces 0, 1 kept apart: the joined offset could not be closed at edge 4 of face 1: an edge could not be proved to \
              lie on its faces (in the closedness check (S2): CurveOffSheet); beside it a face's unmoved copy was not extended \
-             (offset::reach::extended_by_margin, not_certified)"
+             (offset_folds)"
         );
     }
 }

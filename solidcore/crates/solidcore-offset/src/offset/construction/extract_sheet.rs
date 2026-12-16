@@ -290,30 +290,7 @@ fn thicken_and_extract(
         .map_err(|e| not_joined(S2_CHECK, None, e))?;
     if let Some(defect) = report.defects.first() {
         let (face, edge) = defect_place(source, &raw, defect).unwrap_or((None, None));
-        // the gap stays what was found; an unmoved sheet at it whose extension failed (it kept
-        // its face's own domain) is said beside it, its failure's kind and operation, as
-        // context: the check does not prove that failure caused the gap (an edge it cannot
-        // prove may be off another sheet at it, and an endpoint mismatch tests no surface)
-        let unextended = defect_sheets(&raw, defect).iter().find_map(|sid| {
-            let Some(SheetRole::OffsetFace {
-                source: of, side, ..
-            }) = raw.sheets.get(sid.0).map(|s| &s.role)
-            else {
-                return None;
-            };
-            raw.unextended
-                .iter()
-                .find(|(f, s, _, _)| f == of && s == side)
-                .map(|&(_, _, kind, operation)| (kind, operation))
-        });
-        return Err(failed(OffsetFailure::SheetNotJoined {
-            defect: defect_kind(defect),
-            stage: S2_CHECK,
-            cause: None,
-            face,
-            edge,
-            unextended,
-        }));
+        return Err(failed(gap_not_joined(&raw, defect, face, edge)));
     }
     // S3 and S4 are the construction's own steps too: what they cannot do is its limit, said
     // as not joined, never as a bare kernel error; the extraction's refusals stay as they are.
@@ -332,6 +309,40 @@ fn thicken_and_extract(
         &options.extract,
     )
     .map_err(|e| not_joined(EXTRACTION, None, e))
+}
+
+/// A gap S2's closedness check found in `raw`, at `face` and `edge` of the input, as
+/// [`OffsetFailure::SheetNotJoined`]: the gap stays what was found (its kind), and where a
+/// thicken's unmoved sheet at it kept its face's own domain because its extension failed, that
+/// failure (its kind and operation) is said beside it, as context: the check does not prove it
+/// caused the gap (an edge it cannot prove may be off another sheet at it, and an endpoint
+/// mismatch tests no surface).
+fn gap_not_joined(
+    raw: &RawOffsetSurface,
+    defect: &ClosednessDefect,
+    face: Option<FaceId>,
+    edge: Option<EdgeId>,
+) -> OffsetFailure {
+    let unextended = defect_sheets(raw, defect).iter().find_map(|sid| {
+        let Some(SheetRole::OffsetFace {
+            source: of, side, ..
+        }) = raw.sheets.get(sid.0).map(|s| &s.role)
+        else {
+            return None;
+        };
+        raw.unextended
+            .iter()
+            .find(|(f, s, _, _)| f == of && s == side)
+            .map(|&(_, _, kind, operation)| (kind, operation))
+    });
+    OffsetFailure::SheetNotJoined {
+        defect: defect_kind(defect),
+        stage: S2_CHECK,
+        cause: None,
+        face,
+        edge,
+        unextended,
+    }
 }
 
 /// The steps of the construction, as [`OffsetFailure::SheetNotJoined`] names them.
@@ -857,5 +868,80 @@ mod tests {
             assert_eq!(n, Vec3::new(0.0, 0.0, 4.0), "at {at}");
         }
         assert_eq!(vector_area(&[]), Vec3::ZERO);
+    }
+
+    /// A gap the closedness check finds stays the gap where an unmoved sheet at it kept its
+    /// face's domain because its extension failed: the edge off that sheet is still
+    /// `CurveOffSheet`, with the extension's failure beside it; a gap on no unextended sheet
+    /// has nothing beside it.
+    #[test]
+    fn a_gap_beside_an_unextended_sheet_stays_the_gap() {
+        use solidcore_kernel::error::ErrorKind;
+        use solidcore_kernel::geom::extent2d::Extent2d;
+        use solidcore_kernel::geom::vector2d::Vec2;
+        use solidcore_kernel::surface::plane::Plane;
+        use solidcore_kernel::surface::surface::p2::Surface;
+
+        use super::super::mitres::{MitreEdgeId, TrimmedSheet};
+
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let plane = Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &domain,
+        );
+        let face = FaceId::from_index(0);
+        let sheet = |id: usize, side: SheetSide| TrimmedSheet {
+            id: SheetId(id),
+            role: SheetRole::OffsetFace {
+                source: face,
+                displacement: 0.0,
+                class: SheetClass::Regular,
+                side,
+            },
+            surface: Surface::from(plane.clone()),
+            uv_domain: domain,
+            tolerance: 0.0,
+            outward_reversed: false,
+            loops: Vec::new(),
+        };
+        let raw = RawOffsetSurface {
+            tolerance: 1e-6,
+            sheets: vec![sheet(0, SheetSide::Forward), sheet(1, SheetSide::Reversed)],
+            edges: Vec::new(),
+            vertices: Vec::new(),
+            dropped_spines: Vec::new(),
+            vertex_graph_corners: Vec::new(),
+            unextended: vec![(face, SheetSide::Forward, ErrorKind::OffsetFolds, "extend")],
+        };
+        let gap = |sheet: usize| ClosednessDefect::CurveOffSheet {
+            edge: MitreEdgeId(0),
+            sheets: vec![SheetId(sheet)],
+            limit: 1e-6,
+        };
+        assert_eq!(
+            gap_not_joined(&raw, &gap(0), Some(face), None),
+            OffsetFailure::SheetNotJoined {
+                defect: "CurveOffSheet",
+                stage: S2_CHECK,
+                cause: None,
+                face: Some(face),
+                edge: None,
+                unextended: Some((ErrorKind::OffsetFolds, "extend")),
+            }
+        );
+        assert_eq!(
+            gap_not_joined(&raw, &gap(1), None, None),
+            OffsetFailure::SheetNotJoined {
+                defect: "CurveOffSheet",
+                stage: S2_CHECK,
+                cause: None,
+                face: None,
+                edge: None,
+                unextended: None,
+            }
+        );
     }
 }

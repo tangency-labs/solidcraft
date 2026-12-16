@@ -3263,7 +3263,7 @@ mod imp {
                 defect: (*defect).to_owned(),
                 stage: Some((*stage).to_owned()),
                 cause: cause.map(|kind| kind.name().to_owned()),
-                unextended: unextended.map(|(kind, operation)| format!("{operation}, {}", kind.name())),
+                unextended: unextended.map(|kind| kind.name().to_owned()),
                 face: face.and_then(|f| body_face(order, one, picked, f)),
                 edge: edge.and_then(|x| body_edge(order, one, x)),
             }),

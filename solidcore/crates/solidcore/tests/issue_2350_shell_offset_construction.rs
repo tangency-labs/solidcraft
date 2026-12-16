@@ -7594,7 +7594,9 @@ fn s6_sheet_slanted_lamina_corner_keeps_the_free_segment() {
 
 /// The joined offset resolves a distance as long as the sheet's tolerance, as the offset
 /// executive does and as ops' remedy (at least the tolerance) says: the L at 90° by its
-/// tolerance and just past it is not refused as unresolved; just short of it, it is.
+/// tolerance and just past it is not refused (it builds, or where the construction cannot
+/// part sheets that close it is not joined, which its caller moves apart); just short of it,
+/// it is refused as unresolved.
 #[test]
 fn s6_sheet_a_distance_as_long_as_the_tolerance_is_resolved() {
     let unresolved = |r: &solidcore::Result<Brep>| {
@@ -7602,6 +7604,13 @@ fn s6_sheet_a_distance_as_long_as_the_tolerance_is_resolved() {
             r.as_ref().err().and_then(|e| e.offset_failure()),
             Some(OffsetFailure::DistanceUnresolved { .. })
         )
+    };
+    let built_or_not_joined = |r: &solidcore::Result<Brep>| match r {
+        Ok(_) => true,
+        Err(e) => matches!(
+            e.offset_failure(),
+            Some(OffsetFailure::SheetNotJoined { .. })
+        ),
     };
     let mut k = Kernel::default();
     let tol = s6_l(&mut k, 90.0).tolerance();
@@ -7612,8 +7621,7 @@ fn s6_sheet_a_distance_as_long_as_the_tolerance_is_resolved() {
         let mut k = Kernel::default();
         let mut l = s6_l(&mut k, 90.0);
         let r = s6_offset(&mut k, &mut l, d);
-        eprintln!("L by {d:e}: {:?}", r.as_ref().map(|b| b.face_list().len()));
-        assert!(!unresolved(&r), "L by {d:e}: {r:?}");
+        assert!(built_or_not_joined(&r), "L by {d:e}: {r:?}");
     }
     for d in [short, -short, 0.0] {
         let mut k = Kernel::default();
@@ -7742,9 +7750,8 @@ fn s6_tapered_offset_sheet(k: &mut Kernel, d0: f64) -> (Brep, f64, f64) {
 /// face's own domain, as one whose extension fails does, and the build goes on: the tapered
 /// sheet ([`s6_tapered_offset_sheet`], offset 4 towards its centres, its least radius 5)
 /// thickened by 3.5 back towards the parabolas. The unmoved copy is the sheet at 4, extended
-/// by 3.5 past z = 10 where the apex radius falls below 4; the moved one at 0.5 certifies.
-/// The joined offset of the same sheet by 3.5 then builds, or where S2's closedness check
-/// finds a gap at the unmoved copy, is not joined naming the gap, with the failure beside it.
+/// by 3.5 past z = 10, where the apex radius falls below 4, so its extension folds; the moved
+/// one at 0.5 certifies. The fold is kept for the closedness check to name.
 #[test]
 fn s6_sheet_an_unmoved_copy_whose_extension_is_not_certified_keeps_its_face() {
     use solidcore::offset::construction::mitres::sheets::build_offset_sheets;
@@ -7770,32 +7777,8 @@ fn s6_sheet_an_unmoved_copy_whose_extension_is_not_certified_keeps_its_face() {
         .get(&(face, unmoved))
         .copied()
         .unwrap_or_else(|| panic!("tapered sheet by {d}: unextended {:?}", plan.unextended));
-    eprintln!("tapered sheet by {d}: unmoved copy kept, {operation}, {kind:?}");
+    assert_eq!(kind, ErrorKind::OffsetFolds, "{operation}");
     assert_eq!(plan.sheets.len(), 2);
-
-    let mut k = Kernel::default();
-    let (mut sheet, _, _) = s6_tapered_offset_sheet(&mut k, 4.0);
-    let r = s6_offset(&mut k, &mut sheet, d);
-    eprintln!("tapered sheet joined by {d}: {r:?}");
-    match &r {
-        Ok(_) => {}
-        Err(e) => match e.offset_failure() {
-            Some(OffsetFailure::SheetNotJoined {
-                defect,
-                stage,
-                unextended,
-                ..
-            }) => {
-                assert!(stage.contains("closedness"), "{e:?}");
-                assert!(
-                    ["CurveOffSheet", "EndpointMismatch"].contains(defect),
-                    "the gap stays what was found: {e:?}"
-                );
-                assert_eq!(*unextended, Some((kind, operation)), "{e:?}");
-            }
-            _ => panic!("tapered sheet joined by {d}: {e:?}"),
-        },
-    }
 }
 
 #[test]

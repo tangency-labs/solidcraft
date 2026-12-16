@@ -1240,10 +1240,9 @@ pub enum OffsetRefusal {
         cause: Option<solidcore::error::ErrorKind>,
         /// The edge at the gap, by its record index.
         edge: Option<usize>,
-        /// Beside a gap the closedness check found: the kind and the operation of the failure
-        /// that left a thicken's unmoved copy at the gap unextended. Context, not the gap's
-        /// proved cause.
-        unextended: Option<(solidcore::error::ErrorKind, &'static str)>,
+        /// Beside a gap the closedness check found: the kind of the failure that left a
+        /// thicken's unmoved copy at the gap unextended. Context, not the gap's proved cause.
+        unextended: Option<solidcore::error::ErrorKind>,
     },
     /// A face's surface cannot be extended past its edges as far as the faces beside it need
     /// to meet it: the kernel's `SolidError::ExtendRefused`, not an `OffsetFailure` (a
@@ -1470,8 +1469,8 @@ impl std::fmt::Display for OffsetRefusal {
                  the faces are not joined; corners \"apart\" moves each face on its own",
                 edge.map_or_else(String::new, |e| format!(" at edge {e}")),
                 cause.map_or_else(String::new, |k| format!(", {}", k.name())),
-                unextended.map_or_else(String::new, |(k, operation)| format!(
-                    "; beside it a face's unmoved copy was not extended: {operation}, {}",
+                unextended.map_or_else(String::new, |k| format!(
+                    "; beside it a face's unmoved copy was not extended: {}",
                     k.name()
                 ))
             ),
