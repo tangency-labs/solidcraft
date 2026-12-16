@@ -18965,3 +18965,119 @@ fn a_default_modelled_thread_builds_as_its_half_turn_flanks_do() {
         }
     }
 }
+
+/// #33792: a joint drive built every modelled thread of a design again though none of them read
+/// anything the motion changes. A part turned by a joint is cut by a feature of the root part
+/// (which reads where the part is, so it is built again on every drive), and every feature after
+/// it then had to be known by the bodies it read alone. A thread on a screw that stands in a plate
+/// read the screw but not the plate its box meets, which kept its change from being kept: it was
+/// cut again, helix by helix, after any change before it. It reads the plate now, as its face naming
+/// does.
+#[test]
+fn a_drive_keeps_a_modelled_thread_on_a_screw_standing_in_a_plate() {
+    let (mut doc, fixed, turned) = grounded_and_turned_parts("screw in a plate");
+    let block = |doc: &mut Document, comp: u64, corner: Vec3, size: [f64; 3], name: &str| {
+        let kind = FeatureKind::Box {
+            corner: point_expr(corner),
+            length: size[0].to_string().into(),
+            width: size[1].to_string().into(),
+            height: size[2].to_string().into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        let id = doc.add_feature(kind, Some(name)).unwrap();
+        let f = doc.feature_mut(id).unwrap();
+        f.component = comp;
+        f.body_names = vec![name.into()];
+        id
+    };
+    let plate = block(&mut doc, fixed, Vec3::new(300.0, -15.0, 0.0), [30.0, 30.0, 2.0], "Plate");
+    let screw = doc
+        .add_feature(
+            FeatureKind::Cylinder {
+                base: point_expr(Vec3::new(315.0, 0.0, 1.5)),
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "3".into(),
+                height: "8".into(),
+                operation: Operation::NewBody,
+                references: Vec::new(),
+            },
+            Some("Screw"),
+        )
+        .unwrap();
+    {
+        let f = doc.feature_mut(screw).unwrap();
+        f.component = fixed;
+        f.body_names = vec!["Screw".into()];
+    }
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    let arm = seed.state().bodies.iter().find(|b| doc.model_body_component(b) == turned).map(|b| b.name.clone()).unwrap();
+    // The root part's cut into the turned part: where the part is, the cut is.
+    let cut = block(&mut doc, 0, Vec3::new(50.0, -103.0, 47.0), [4.0, 4.0, 4.0], "Pocket");
+    {
+        let f = doc.feature_mut(cut).unwrap();
+        if let FeatureKind::Box { operation, .. } = &mut f.kind {
+            *operation = Operation::Cut;
+        }
+        f.body_names = Vec::new();
+        f.participants = vec![arm.clone()];
+    }
+    let mut thread = marking(Vec3::new(318.0, 0.0, 5.0));
+    if let FeatureKind::Thread { modeled, designation, target_bodies, continuous_flanks, .. } = &mut thread {
+        *modeled = true;
+        *designation = Some("M6".into());
+        *target_bodies = vec!["Screw".into()];
+        *continuous_flanks = true;
+    }
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    let names = face_point_names(&doc, &seed.state(), &thread, fixed).unwrap();
+    assert!(names.iter().all(|n| !n.is_empty()), "{names:?}");
+    let thread = doc.add_feature(thread, Some("ScrewThread")).unwrap();
+    {
+        let f = doc.feature_mut(thread).unwrap();
+        f.component = fixed;
+        f.face_names = names;
+    }
+
+    let mut doc = Arc::new(doc);
+    let mut model = Model::new();
+    let first = counted(|| assert!(model.evaluate_shared(&doc)));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert!(first.thread_cuts >= 1, "the first evaluation cuts the thread: {first:?}");
+    for deg in [20.0, 45.0, 0.0] {
+        let work = counted(|| assert!(turn_joint(&mut doc, &mut model, deg)));
+        assert!(model.results.iter().all(|r| r.error.is_none()), "deg={deg}");
+        // The cut across parts is the one feature that reads where the part is.
+        // Back where it began, even that cut is the one the cache holds.
+        assert_eq!(model.last_recomputed + model.last_restored, 1, "deg={deg}: only the cut is looked at again: {work:?}");
+        assert_eq!(model.last_recomputed, usize::from(deg != 0.0), "deg={deg}: {work:?}");
+        assert_eq!(work.thread_cuts, 0, "deg={deg}: the drive must not cut the thread again: {work:?}");
+        assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "deg={deg}: reuse must match a fresh evaluation");
+        assert_world_bit_exact(&doc, &model, &format!("deg={deg}"));
+    }
+
+    // Soundness: what a thread reads is still read. The plate it stands in changing (thinner, so it
+    // no longer reaches the screw's base) builds the thread again, and the result is the fresh one.
+    let mut thinner = (*doc).clone();
+    if let FeatureKind::Box { height, .. } = &mut thinner.feature_mut(plate).unwrap().kind {
+        *height = "1".into();
+    }
+    let work = counted(|| model.evaluate(&thinner));
+    assert!(model.results.iter().all(|r| r.error.is_none()));
+    assert!(work.thread_cuts >= 1, "a changed plate cuts the thread again: {work:?}");
+    assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&thinner)));
+    // A body made to stand in the thread's box builds it again too.
+    let mut crowded = thinner.clone();
+    block(&mut crowded, fixed, Vec3::new(318.0, -2.0, 6.0), [6.0, 4.0, 2.0], "Washer");
+    // Before the thread, so that the thread has it to read.
+    let at = crowded.features.iter().position(|f| f.id == screw).unwrap() + 1;
+    let moved = crowded.features.remove(crowded.features.len() - 1);
+    crowded.features.insert(at, moved);
+    let work = counted(|| model.evaluate(&crowded));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert!(work.thread_cuts >= 1, "a body in the thread's box cuts it again: {work:?}");
+    assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&crowded)));
+}
