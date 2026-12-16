@@ -7944,14 +7944,25 @@ fn thread_naming_box(f: &Feature, prev: &ModelBody) -> Option<solidcraft_geom::A
     // a tenth of the shaft's diameter, which the body's box is at least as long as.
     let resized = matches!(f.kind, FeatureKind::Thread { modeled: true, face_as_drawn: false, .. });
     let depth = match &f.kind {
-        FeatureKind::Thread { designation: Some(d), .. } => {
-            crate::read_thread(d).ok().and_then(|t| t.span(false).ok()).map_or(0.0, |(root, major)| (major - root).max(0.0))
-        }
+        FeatureKind::Thread { designation: Some(d), .. } if resized => thread_depth(d),
         _ => 0.0,
     };
     let grown = if resized { (0.1 * bb.diagonal().max(0.0)).max(depth) } else { 0.0 };
     let tol = (prev.body.size().max(1e-6) * 1e-4).max(1e-6) + 1.0 + grown;
     Some(bb.inflated(tol))
+}
+
+/// The depth of the named thread (its root to its major radius), 0 when it has none. Worked out
+/// once a designation: the box above is asked for every thread on every look-up of its cache.
+fn thread_depth(designation: &str) -> f64 {
+    static DEPTHS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, f64>>> = std::sync::OnceLock::new();
+    let depths = DEPTHS.get_or_init(Default::default);
+    if let Some(&known) = depths.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(designation) {
+        return known;
+    }
+    let depth = crate::read_thread(designation).ok().and_then(|t| t.span(false).ok()).map_or(0.0, |(root, major)| (major - root).max(0.0));
+    depths.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(designation.to_owned(), depth);
+    depth
 }
 
 /// `read` (body indices of `st`) and every other non-mesh body whose box meets the box `naming_box`

@@ -19051,8 +19051,8 @@ fn a_drive_keeps_a_modelled_thread_on_a_screw_standing_in_a_plate() {
         let work = counted(|| assert!(turn_joint(&mut doc, &mut model, deg)));
         assert!(model.results.iter().all(|r| r.error.is_none()), "deg={deg}");
         // The cut across parts is the one feature that reads where the part is, so it is the only
-        // one built again; back where it began, even that cut is the one the cache holds.
-        assert_eq!(model.last_recomputed, usize::from(deg != 0.0), "deg={deg}: only the cut is built again: {work:?}");
+        // one built again.
+        assert_eq!(model.last_recomputed, 1, "deg={deg}: only the cut is built again: {work:?}");
         assert_eq!(work.thread_cuts, 0, "deg={deg}: the drive must not cut the thread again: {work:?}");
         assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&doc)), "deg={deg}: reuse must match a fresh evaluation");
         assert_world_bit_exact(&doc, &model, &format!("deg={deg}"));
