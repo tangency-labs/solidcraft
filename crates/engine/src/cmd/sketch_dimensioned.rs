@@ -12,7 +12,7 @@
 //! Z direction; the UI routes the 3D tools through `tools::draw`, which asks `dimension_roles`.
 use cad_values::Vec3;
 use serde_json::{Map, Value, json};
-use solidcraft_doc::expr::{Kind, definition};
+use solidcraft_doc::expr::{Kind, definition, without_formula_marker};
 
 use crate::{
     Result, Session,
@@ -227,7 +227,17 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
                         defined.push(added.get("name").and_then(Value::as_str).unwrap_or(name).to_string());
                         Some(json!(format!("-({name})")))
                     }
-                    None => Some(json!(format!("-({e})"))),
+                    // A typed `=90 deg` marks a formula only at the start: the marker comes off
+                    // before the sign goes on, and a text the sign would take past what an
+                    // expression may be is refused, not dropped for the drawn sweep.
+                    None => {
+                        let text = e.to_string();
+                        let negated = format!("-({})", without_formula_marker(&text));
+                        if negated.len() > 4096 {
+                            return Err(bad(cmd, format!("{role}: the expression is too long")));
+                        }
+                        Some(json!(negated))
+                    }
                 }
             }
             value => value.cloned(),

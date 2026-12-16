@@ -112,11 +112,13 @@ fn a_three_point_arc_takes_a_typed_radius_and_sweep() {
 /// with the sweep it was typed with, not the arc on the other side of its chord.
 #[test]
 fn a_clockwise_three_point_arc_keeps_its_points_with_a_typed_sweep() {
-    let k = 50.0 - 50.0 * 0.5f64.sqrt();
-    for (start, end) in [([50.0, 0.0], [0.0, 50.0]), ([0.0, 50.0], [50.0, 0.0])] {
+    // 50 - 50 / sqrt(2): the arc's midpoint, on the circle about (50, 50) through both ends.
+    let k = 14.644660940672622;
+    // `=90 deg` is the same sweep marked as a formula.
+    for ((start, end), sweep) in [([50.0, 0.0], [0.0, 50.0]), ([0.0, 50.0], [50.0, 0.0])].into_iter().flat_map(|e| [(e, "90 deg"), (e, "=90 deg")]) {
         let params = json!({"start":start,"end":end,"through":[k,k]});
         let mut s = session();
-        let out = draw(&mut s, "sketch.arc.three_point", params.clone(), json!({"radius":50,"sweep":"90 deg"}));
+        let out = draw(&mut s, "sketch.arc.three_point", params.clone(), json!({"radius":50,"sweep":sweep}));
         let mut plain = session();
         run(&mut plain, "sketch.arc.three_point", params);
         let id = out["curves"][0].as_str().unwrap().to_string();
@@ -151,6 +153,15 @@ fn a_clockwise_three_point_arc_keeps_its_points_with_a_typed_sweep() {
     assert!(listed.to_string().contains("90 deg"), "{listed}");
     run(&mut s, "parameters.change", json!({"name":"open","expression":"60 deg"}));
     close(measure(&s, |k| matches!(k, ConstraintKind::ArcSweep { .. })).abs(), 60f64.to_radians());
+    // A sweep text the sign would take past the longest expression is refused, not replaced by
+    // the drawn sweep.
+    let long = format!("({}60 deg)", " ".repeat(4086));
+    let mut s = session();
+    let refused = s.execute(
+        "sketch.draw.dimensioned",
+        &json!({"command":"sketch.arc.three_point","params":{"start":[50,0],"end":[0,50],"through":[k,k]},"dimensions":{"radius":50,"sweep":long}}),
+    );
+    assert!(refused.is_err(), "{refused:?}");
 }
 
 /// #20719: the quarter circle round the corner of an L, drawn through its outer point, is R 50 over
