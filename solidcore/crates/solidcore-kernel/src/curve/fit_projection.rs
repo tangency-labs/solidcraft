@@ -998,6 +998,7 @@ pub fn bspline_closest(
     if !domain_len.is_finite() || domain_len <= 0.0 {
         return None;
     }
+    let span_range_all = span_range.clone();
     let knot = |j: usize| -> f64 {
         match mode {
             KnotMode::OpenUniform { k, n, spans } => {
@@ -1280,7 +1281,6 @@ pub fn bspline_closest(
     }
     let delta = q - best.pt;
     let d = det::hypot(delta.x, delta.y);
-    let signed_dist = if cross2(best.d1, delta) >= 0.0 { d } else { -d };
     let t_len = det::hypot(best.d1.x, best.d1.y);
     let is_interior =
         periodic || (best.u > u_min + 1e-7 * domain_len && best.u < u_max - 1e-7 * domain_len);
@@ -1290,6 +1290,49 @@ pub fn bspline_closest(
         && (knot(best.span) - knot(best.span.saturating_sub(k - 1))).abs() <= 1e-12;
     let at_right_c0 = (span_hi - best.u).abs() <= span_eps
         && (knot(best.span + k) - knot(best.span + 1)).abs() <= 1e-12;
+    // The side of `q`: left of the tangent at the closest point. At a corner (a C0 joint inside
+    // the curve) the two spans' tangents differ, and the side is that of the corner's
+    // pseudo-normal, the sum of the two spans' unit left normals there: `q`'s nearest point is the
+    // corner only from within the normals' cone, where that sum tells the sides apart (one
+    // span's tangent alone puts a point outside a sharp bend on the wrong side).
+    let other_d1 = if is_interior && (at_left_c0 || at_right_c0) {
+        let joint = if at_left_c0 { span_lo } else { span_hi };
+        let mut found = None;
+        for s2 in span_range_all.clone() {
+            let (a, b) = (knot(s2), knot(s2 + 1));
+            let beside = if at_left_c0 {
+                b == joint && a < b
+            } else {
+                a == joint && a < b
+            };
+            if !beside {
+                continue;
+            }
+            let (_, dnv, _) = bspline_basis_ders2(s2, k, joint, &knot)?;
+            let mut t = Vec2::ZERO;
+            for r in 0..=k {
+                let mut idx = s2 - k + r;
+                if periodic && idx >= n {
+                    idx -= n;
+                }
+                t += *ctrl.get(idx)? * *dnv.get(r)?;
+            }
+            found = Some(t);
+            break;
+        }
+        found
+    } else {
+        None
+    };
+    let left_normal = |t: Vec2| {
+        let l = det::hypot(t.x, t.y);
+        (l > 1e-300).then(|| Vec2::new(-t.y / l, t.x / l))
+    };
+    let side = match (other_d1.and_then(left_normal), left_normal(best.d1)) {
+        (Some(a), Some(b)) if det::hypot(a.x + b.x, a.y + b.y) > 1e-12 => dot2(delta, a + b),
+        _ => cross2(best.d1, delta),
+    };
+    let signed_dist = if side >= 0.0 { d } else { -d };
     let smooth_c1 = !at_left_c0 && !at_right_c0;
     let ortho_ok = t_len > 1e-12 && dot2(delta, best.d1).abs() <= 1e-6 * t_len * (1.0 + d);
     let normal = if t_len > 1e-12 {
@@ -1317,6 +1360,45 @@ pub fn bspline_closest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SCX's truth catalogue (brett19), entry 135: the open uniform degree-1 spline through these
+    /// eight points turns left by about 150 degrees at (5.294, 0.515); the query (7.351, 1.229)
+    /// is nearest that corner from outside the bend, on the right of both spans' directions as
+    /// the corner's pseudo-normal tells: its signed distance is -|q - corner|. It came out
+    /// positive, the side of whichever span's tangent the search kept. Every order of the search
+    /// gives the one answer.
+    #[test]
+    fn a_query_outside_a_corners_bend_is_on_its_right() {
+        let ctrl = [
+            Vec2::new(-5.575, -4.112),
+            Vec2::new(-1.388, -9.244),
+            Vec2::new(9.693, -2.215),
+            Vec2::new(-0.232, -3.410),
+            Vec2::new(9.615, -6.526),
+            Vec2::new(-7.991, 4.233),
+            Vec2::new(5.294, 0.515),
+            Vec2::new(-6.714, 7.122),
+        ];
+        let q = Vec2::new(7.351, 1.229);
+        let corner = Vec2::new(5.294, 0.515);
+        let want = -det::hypot(q.x - corner.x, q.y - corner.y);
+        let got = bspline_closest(&ctrl, 1, false, None, None, q).unwrap();
+        assert!(
+            (got.signed_dist - want).abs() < 1e-9,
+            "{} vs {want}",
+            got.signed_dist
+        );
+        // the same corner, the spline run the other way: the query is then on its left
+        let mut back = ctrl;
+        back.reverse();
+        let got = bspline_closest(&back, 1, false, None, None, q).unwrap();
+        assert!(
+            (got.signed_dist + want).abs() < 1e-9,
+            "{} vs {}",
+            got.signed_dist,
+            -want
+        );
+    }
 
     #[test]
     fn directed_rounding_preserves_binary64_boundary_values() {
