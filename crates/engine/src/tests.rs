@@ -258,7 +258,7 @@ mod weld_tests {
         assert_eq!(names(&drawn), [names(&world), vec!["W1 bead".to_owned()]].concat());
         // where the builder made it, along the joint between the root's parts
         let bead = drawn.body("W1 bead").unwrap().mesh().bounds();
-        let built = s.weld_beads()[0].body.mesh().bounds();
+        let built = s.weld_beads()[0].mesh().bounds();
         assert_eq!((bead.min, bead.max), (built.min, built.max));
         assert!(bead.min.y > 39.0 && bead.max.y <= 45.0 + 1e-6 && bead.min.z >= 10.0 - 1e-6, "{bead:?}");
         // the Lug is placed by its occurrence as before
