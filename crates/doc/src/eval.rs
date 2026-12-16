@@ -5323,10 +5323,12 @@ impl Document {
     /// can't be worked out now.
     pub fn hole_position_now(&self, st: &ModelState, f: &Feature) -> Option<Vec3> {
         let FeatureKind::Hole { position, at, points, .. } = &f.kind else { return None };
+        let i = self.feature_index(f.id)?;
+        let vals = evaluation_values_for_state(self, i, st, &self.param_defs(), &self.driven_params()).0;
         match points {
             Some(sp) if !sp.single => None,
             None if at.is_none() => None,
-            _ => single_hole_position(self, &evaluation_values(self).0, st, position, at, points).ok(),
+            _ => single_hole_position(self, &vals, st, position, at, points).ok(),
         }
     }
 

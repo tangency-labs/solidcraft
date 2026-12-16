@@ -3839,6 +3839,29 @@ fn inspecting_a_hole_placed_by_a_parameter_gives_where_it_is_now() {
     }
 }
 
+#[test]
+fn inspecting_a_hole_placed_by_a_driven_dimension_drops_position_now_when_its_sketch_fails() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "name": "Plate"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 30, 0], "length": 40, "width": 20, "height": 10, "operation": "new", "name": "GaugeBlock"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [20, 40, 10]}, "project_edges": false, "name": "Guide"}));
+    run(&mut s, "sketch.line", json!({"points": [[5, 5], [25, 5]]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "driven": true, "name": "measured"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"position": ["measured / 2", "10 mm", "10 mm"], "diameter": "4 mm", "depth": "5 mm", "name": "H"}));
+
+    let before = run(&mut s, "timeline.inspect", json!({"feature": "H"}));
+    assert_eq!(before["position_now"], json!([10.0, 10.0, 10.0]), "{before}");
+
+    // Suppressing GaugeBlock upstream fails Guide so `measured` is no longer solved.
+    run(&mut s, "timeline.suppress", json!({"feature": "GaugeBlock", "suppressed": true}));
+    let guide_id = s.doc.find_feature("Guide").unwrap().id;
+    assert!(s.model.result(guide_id).and_then(|r| r.error.as_ref()).is_some(), "Guide must fail when its support face is suppressed");
+    let after = run(&mut s, "timeline.inspect", json!({"feature": "H"}));
+    assert!(after.get("position_now").is_none(), "stale driven value must not produce position_now: {after}");
+    assert!(after.get("error").and_then(|v| v.as_str()).is_some_and(|e| !e.is_empty()), "{after}");
+}
+
 /// #11258: a feature name belongs to the component that holds it. Two components may hold
 /// features with the same name, and a name already taken inside the same component is still
 /// refused.
