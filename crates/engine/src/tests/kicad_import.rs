@@ -595,7 +595,8 @@ fn update_links_keeps_the_solder_mask_option_and_old_records_mean_none() {
     assert!((got - expected).abs() < 1e-6, "{got} vs {expected}");
 
     // Links saved before the new option have no key and keep the previous, mask-free result.
-    s.doc_mut().links.get_mut(&component).unwrap().importer.as_mut().unwrap().options.as_object_mut().unwrap().remove("solder_mask");
+    let removed = s.doc_mut().links.get_mut(&component).unwrap().importer.as_mut().unwrap().options.as_object_mut().unwrap().remove("solder_mask");
+    assert_eq!(removed, Some(json!("mesh")));
     rewrite_board(&path, 31.0);
     let updated = run(&mut s, "component.update_links", json!({}));
     assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
