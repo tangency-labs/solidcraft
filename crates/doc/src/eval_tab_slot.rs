@@ -8,10 +8,10 @@ use solidcraft_feature_fabrication::tab_slot_body::{self as kernel_ts, Layout, P
 use solidcraft_kernel::Body;
 
 use super::{ModelState, append_warning, val};
-use crate::{Document, Mat, ModelBody};
 use crate::expr::{Kind, Value};
 use crate::lineage::Traced;
 use crate::{DocError, FeatureKind, PlatePick, Result};
+use crate::{Document, Mat, ModelBody};
 
 /// The least land of a slot plate beside a slot, and between two openings (design 0 row 43, 8.4):
 /// a floor the layout keeps, not a strength rule.
@@ -215,7 +215,8 @@ pub(crate) fn plate_frames(doc: &Document, st: &ModelState, tab_plates: &[PlateP
     let mut plates = tab_plates.iter().chain(slot_plates).filter_map(|p| st.body(p.body.as_ref()));
     let Some(first) = plates.next() else { return Ok(frames) };
     let first_world = super::body_world(doc, first);
-    let back = crate::mat_inverse(&first_world).ok_or_else(|| DocError::Invalid(format!("tab and slot: {}'s placement cannot be inverted", first.name)))?;
+    let back =
+        crate::mat_inverse(&first_world).ok_or_else(|| DocError::Invalid(format!("tab and slot: {}'s placement cannot be inverted", first.name)))?;
     for b in plates {
         let world = super::body_world(doc, b);
         if world != first_world {
@@ -1085,7 +1086,9 @@ mod tests {
         let (sheet, _) = crate::SurfaceSheet::base("Bottom", "Steel (mm)", &rule, cad_values::Plane::XY, region, &[], 1).unwrap();
         st.surface_sheets.push(sheet);
         let mut warning = None;
-        let err = apply(&BTreeMap::new(), &kind(serde_json::json!({"clearance": "0.1"})), true, &BTreeMap::new(), &mut st, &mut warning).unwrap_err().to_string();
+        let err = apply(&BTreeMap::new(), &kind(serde_json::json!({"clearance": "0.1"})), true, &BTreeMap::new(), &mut st, &mut warning)
+            .unwrap_err()
+            .to_string();
         assert_eq!(
             err,
             "tab and slot: no plate joint to make (Wall → Bottom needs the sheet metal route, not built yet: Bottom is sheet metal) (no_plate_joint)"
@@ -1179,9 +1182,12 @@ mod tests {
         use solidcraft_kernel as kernel;
         let mut st = fixture_f_with(&[("Far", [20.0, 60.0, 10.0], [140.0, 66.0, 70.0])]);
         let mut warning = None;
-        let err = apply(&BTreeMap::new(), &tab_slot_of(&["Ghost"], &["Bottom"]), true, &BTreeMap::new(), &mut st, &mut warning).unwrap_err().to_string();
+        let err =
+            apply(&BTreeMap::new(), &tab_slot_of(&["Ghost"], &["Bottom"]), true, &BTreeMap::new(), &mut st, &mut warning).unwrap_err().to_string();
         assert_eq!(err, "tab and slot: no plate joint to make (Ghost → Bottom cannot be cut: Ghost is gone) (no_plate_joint)");
-        let err = apply(&BTreeMap::new(), &tab_slot_of(&["Far", "Ghost"], &["Bottom"]), true, &BTreeMap::new(), &mut st, &mut warning).unwrap_err().to_string();
+        let err = apply(&BTreeMap::new(), &tab_slot_of(&["Far", "Ghost"], &["Bottom"]), true, &BTreeMap::new(), &mut st, &mut warning)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("Ghost → Bottom cannot be cut: Ghost is gone") && err.contains("Far → Bottom "), "{err}");
         assert!(err.ends_with("(no_plate_joint)"), "{err}");
         let volume = |n: &str| kernel::measure_mass(&st.body(n).unwrap().body).unwrap().volume;

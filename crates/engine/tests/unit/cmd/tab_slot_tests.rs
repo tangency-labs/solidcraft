@@ -560,9 +560,10 @@ fn a_wall_turned_and_moved_into_place_by_its_part_gets_the_tabs_it_gets_in_place
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 30, "operation": "new"}));
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 120, "width": 80, "height": 30, "operation": "new"}));
     run(&mut s, "component.from_bodies", json!({"bodies": ["Body1"]}));
-    let wall = run(&mut s, "component.from_bodies", json!({"bodies": ["Body2"]}));
-    run(&mut s, "occurrence.move", json!({"occurrence": wall["occurrence"], "axis": [0, 1, 0], "angle": "-pi/2"}));
-    run(&mut s, "occurrence.move", json!({"occurrence": wall["occurrence"], "space": "world", "translate": ["42 mm", "10 mm", "30 mm"]}));
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Body2"]}));
+    let wall = s.doc.occurrence_of(made["components"][0]["component"].as_u64().unwrap()).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence": wall, "axis": [0, 1, 0], "angle": "-pi/2"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": wall, "space": "world", "translate": ["42 mm", "10 mm", "30 mm"]}));
     run(&mut s, "component.capture_position", json!({}));
     let reply = run(&mut s, "solid.tab_slot", params);
     assert_eq!((reply["tabs"].as_u64(), reply["slots"].as_u64()), (Some(2), Some(2)), "{reply}");
