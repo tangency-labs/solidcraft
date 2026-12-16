@@ -121,7 +121,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ParamExportResult>)
         .params(
             "format?: csv|json (default csv, or from the path), path?: write to a file, include_model?: bool (default false: user parameters only; \
-             true: also report sketch dimensions, named driven dimensions and feature inputs, with source, owner and input) → text",
+             true: also report sketch dimensions, named driven dimensions and feature inputs, with source, owner and input) → text, \
+             not_exported (dimension parameters left out), note (when nothing was written)",
         ),
     CommandSpec::new("parameters.import", "Import Parameters", crate::checked!("parameters.import", import))
         .icon("import")
@@ -858,6 +859,14 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(cmd, "`include_model` must be true or false")),
     };
+    // Without `include_model` the feature inputs and sketch dimensions are left out; the reply
+    // counts them, and says why when nothing was written (#28815).
+    let (users, not_exported) = if include_model {
+        (None, 0)
+    } else {
+        let listed = s.doc.param_rows();
+        (Some(listed.iter().filter(|r| r.source == "user").count()), listed.iter().filter(|r| matches!(r.source, "feature" | "sketch")).count())
+    };
     // In both formats `value` is in the parameter's own unit, rounded for reading (#10747).
     let text = match format.as_str() {
         "csv" if !include_model => s.doc.params_csv(),
@@ -901,7 +910,18 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(path) = path {
         solidcraft_io::vfs::write(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     }
-    reply(cmd, ParamExportResult { format, path: path.map(str::to_string), text, param_warnings: Vec::new() })
+    let note = (users == Some(0) && not_exported > 0).then(|| export_note(not_exported));
+    reply(cmd, ParamExportResult { format, path: path.map(str::to_string), text, not_exported, note, param_warnings: Vec::new() })
+}
+
+/// Why an export wrote no parameter although the design has `n` dimension parameters, and what
+/// to do (#28815).
+fn export_note(n: usize) -> String {
+    let what = if n == 1 { "1 dimension parameter".to_string() } else { format!("{n} dimension parameters") };
+    format!(
+        "No user parameters to export. This design has {what} (feature or sketch), which export writes only with \
+         `include_model` (a report, not for import); add user parameters in the Parameters window to export them."
+    )
 }
 
 /// Largest parameter table we read from a file.
