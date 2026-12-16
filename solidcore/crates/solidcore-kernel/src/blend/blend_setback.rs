@@ -160,10 +160,17 @@ pub(crate) fn with_attempt_stop<R>(
     stop: std::sync::Arc<core::sync::atomic::AtomicBool>,
     f: impl FnOnce() -> R,
 ) -> R {
-    let before = ATTEMPT_STOP.with(|s| s.replace(Some(stop)));
-    let out = f();
-    ATTEMPT_STOP.with(|s| *s.borrow_mut() = before);
-    out
+    /// Puts the flag before back when dropped: on return and on a panic out of `f` alike, so
+    /// a later fill on this thread never reads a stopped attempt's flag.
+    struct Restore(Option<std::sync::Arc<core::sync::atomic::AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            ATTEMPT_STOP.with(|s| *s.borrow_mut() = before);
+        }
+    }
+    let _restore = Restore(ATTEMPT_STOP.with(|s| s.replace(Some(stop))));
+    f()
 }
 
 /// Whether this thread's attempt has been told to stop ([`with_attempt_stop`]); false where

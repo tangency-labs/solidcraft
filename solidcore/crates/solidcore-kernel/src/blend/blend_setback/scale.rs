@@ -686,6 +686,28 @@ mod tests {
         }
     }
 
+    /// A stopped attempt that panics leaves no flag behind: the thread's next fill runs whole.
+    #[test]
+    fn a_panic_out_of_a_stopped_attempt_leaves_no_flag() {
+        let stopped = std::panic::catch_unwind(|| {
+            with_attempt_stop(Arc::new(AtomicBool::new(true)), || {
+                assert!(super::super::attempt_stopped());
+                panic!("an attempt that panics");
+            });
+        });
+        assert!(stopped.is_err());
+        assert!(!super::super::attempt_stopped());
+        // nested: the outer flag is back after the inner one panics
+        with_attempt_stop(Arc::new(AtomicBool::new(true)), || {
+            let inner = std::panic::catch_unwind(|| {
+                with_attempt_stop(Arc::new(AtomicBool::new(false)), || panic!("inner"));
+            });
+            assert!(inner.is_err());
+            assert!(super::super::attempt_stopped());
+        });
+        assert!(!super::super::attempt_stopped());
+    }
+
     /// A fill whose degrees below 9 run beside 9 (`Probe::lower_beside`) is the fill with its
     /// degrees one at a time: the same fill or refusal and the same work, built or certify
     /// only, on corners whose fills certify at 9, below 9 only, or nowhere.
