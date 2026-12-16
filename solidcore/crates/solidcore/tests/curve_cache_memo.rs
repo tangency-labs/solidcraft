@@ -225,7 +225,7 @@ fn elliptic_skin_fitted_joints_do_not_add_walls() {
     let mut k = kernel(true);
     let cs = (0..5)
         .map(|i| {
-            let s = i as f64 / 4.0;
+            let s = f64::from(i) / 4.0;
             section(20.0 * (1.0 - 0.3 * s), 12.0 * (1.0 - 0.2 * s), 40.0 * s, 12).unwrap()
         })
         .collect::<Vec<_>>();
