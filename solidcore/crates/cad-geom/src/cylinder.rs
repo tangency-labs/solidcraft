@@ -37,6 +37,26 @@ pub fn wall_point(
     ))
 }
 
+/// The vector from `point` square towards the line through `origin` along unit `axis`.
+#[must_use]
+pub fn towards_axis(point: [f64; 3], origin: [f64; 3], axis: [f64; 3]) -> [f64; 3] {
+    let v = sub(origin, point);
+    sub(v, scaled(axis, dot(v, axis)))
+}
+
+/// Whether an outward normal at a cylinder wall point faces into its unit axis.
+#[must_use]
+pub fn inward_normal(
+    point: [f64; 3],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    normal: [f64; 3],
+) -> bool {
+    let v = sub(point, origin);
+    let radial = sub(v, scaled(axis, dot(v, axis)));
+    dot(radial, normal) < 0.0
+}
+
 /// How far `p` lies along the unit `axis` from `axis_point`.
 #[must_use]
 pub fn station(p: [f64; 3], axis_point: [f64; 3], axis: [f64; 3]) -> f64 {

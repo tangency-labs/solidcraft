@@ -136,9 +136,22 @@ impl NamedFace<'_> {
         cone_round_in(&self.body.body, self.face)
     }
 
-    /// The face as a cylinder, in the component's coordinates.
-    pub fn cylinder(&self) -> Option<CylinderFace> {
-        self.own_cylinder().map(|c| placed(&self.offset, c))
+    /// The exact cylinder with its boundary extent, even when a rim is oblique.
+    /// Used only to resolve a saved end; unnamed end selection still requires circular rims.
+    fn bounded_cylinder(&self) -> Option<RoundFace> {
+        let body = &self.body.body;
+        let solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius } = solidcraft_kernel::face_surface(body, self.face)? else {
+            return None;
+        };
+        let extent = solidcraft_kernel::query::Query::of(body).cylinder_axial_extent(self.face, (body.size() * 1e-9).max(1e-9))?;
+        if !extent.within_tolerance {
+            return None;
+        }
+        let point = body.closest_to_point(&[self.face], &[], self.local(self.point).into()).ok()??.to.into();
+        let normal = body.face_normal_at(self.face, point).ok()??;
+        let internal = cad_geom::cylinder::inward_normal(point.into(), origin.into(), axis.vec().into(), normal.into());
+        let [start, end] = extent.range;
+        Some(RoundFace { cyl: CylinderFace { axis_point: origin, axis, radius, start, end, internal }, cone_half_angle: None })
     }
 
     /// The face as a round end, in the component's coordinates (`None`: not a cylinder or cone).
@@ -505,7 +518,15 @@ fn end_across_bevel(b: &ModelBody, face: usize, own: &CylinderFace, name: &str) 
 /// fillet), else the one nearer `pick`.
 pub(super) fn named_round(doc: &Document, st: &ModelState, component: u64, pick: Vec3, face: &str, end: Option<&str>) -> Result<Option<Round>> {
     let nf = named_face(doc, st, component, pick, face)?;
-    let Some(own) = nf.own_round() else { return Ok(None) };
+    let own = nf.own_round();
+    if own.is_none()
+        && let Some(name) = end
+        && let Some(bounded) = nf.bounded_cylinder()
+        && let Some(chosen) = end_by_name(&nf, &bounded, name)
+    {
+        return Ok(Some(bounded.at_end(chosen, &nf.offset)));
+    }
+    let Some(own) = own else { return Ok(None) };
     let chosen = end.and_then(|name| end_by_name(&nf, &own, name)).unwrap_or_else(|| end_by_pick(&nf, &own, pick));
     Ok(Some(own.at_end(chosen, &nf.offset)))
 }
@@ -521,7 +542,7 @@ fn end_by_name(nf: &NamedFace, own: &RoundFace, name: &str) -> Option<(f64, f64)
 /// the face is gone or not round.
 pub(super) fn named_end_meets(doc: &Document, st: &ModelState, component: u64, pick: Vec3, face: &str, end: &str) -> Option<bool> {
     let nf = named_face(doc, st, component, pick, face).ok()?;
-    let own = nf.own_round()?;
+    let own = nf.own_round().or_else(|| nf.bounded_cylinder())?;
     Some(end_by_name(&nf, &own, end).is_some())
 }
 
@@ -766,9 +787,10 @@ pub(super) fn x_axis(doc: &Document, st: &ModelState, component: u64, x: Option<
             let nf = named_face(doc, st, component, pick.unwrap_or(o), face)?;
             if let Some((_, n)) = nf.plane()? {
                 Some(n)
-            } else if let Some(c) = nf.cylinder() {
-                let v = c.axis_point - o;
-                Some(v - c.axis * v.dot(c.axis))
+            } else if let Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, .. }) = solidcraft_kernel::face_surface(&nf.body.body, nf.face) {
+                let origin = apply_point(&nf.offset, origin);
+                let axis = apply_vector(&nf.offset, *axis);
+                Some(cad_geom::cylinder::towards_axis(o.into(), origin.into(), axis.into()).into())
             } else {
                 Some(nf.point - o)
             }

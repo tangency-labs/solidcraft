@@ -5474,6 +5474,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn round_origin_keeps_named_end_and_axis_after_oblique_cut() {
+        let cylinder = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 3.0, 10.0).unwrap();
+        // The plane z = 7 + x leaves the bottom circle z = 0 intact and makes
+        // an elliptical top. The Z axis still passes through (0, 0, z).
+        let plane = Plane::from_normal(Vec3::new(0.0, 0.0, 7.0), Vec3::new(-1.0, 0.0, 1.0)).unwrap();
+        let shape = solidcraft_kernel::trim_keep(
+            &cylinder,
+            &solidcraft_kernel::SplitTool::Plane(plane),
+            solidcraft_kernel::TrimKeep::Side(Vec3::ZERO),
+        )
+        .unwrap();
+        let wall = (0..shape.face_count())
+            .find(|&f| matches!(solidcraft_kernel::face_surface(&shape, f), Some(solidcraft_kernel::FaceSurface::Cylinder { .. })))
+            .unwrap();
+        assert!(solidcraft_kernel::cylinder_between_rims(&shape, wall).is_none());
+        let bottom = (0..shape.face_count())
+            .find(|&f| matches!(solidcraft_kernel::face_surface(&shape, f), Some(solidcraft_kernel::FaceSurface::Plane { point, .. }) if point.z == 0.0))
+            .unwrap();
+        let mut st = ModelState::default();
+        st.bodies.push(crate::ModelBody::new("Cylinder".into(), shape, 1));
+        let names = crate::naming::face_names(&st.bodies[0]);
+        let doc = Document::default();
+        let pick = Vec3::new(3.0, 0.0, 8.0);
+        let end = face::named_round(&doc, &st, 0, pick, &names[wall], Some(&names[bottom])).unwrap().unwrap();
+        assert!(end.centre.dist(Vec3::ZERO) < 1e-8);
+        assert!(end.z.dist(-Vec3::Z) < 1e-8);
+        assert_eq!(face::named_end_meets(&doc, &st, 0, pick, &names[wall], &names[bottom]), Some(true));
+        // A removed name leaves selection to the existing distance fallback.
+        assert!(face::named_round(&doc, &st, 0, pick, &names[wall], Some("missing end")).unwrap().is_none());
+        let reference = XRef::Face { face: names[wall].clone(), pick: Some(pick) };
+        let direction = face::x_axis(&doc, &st, 0, Some(&reference), Vec3::new(5.0, 4.0, 2.0)).unwrap().unwrap();
+        // Projection from (5, 4, 2) onto the Z axis gives (0, 0, 2).
+        assert!(direction.dist(Vec3::new(-5.0, -4.0, 0.0)) < 1e-8);
+    }
+
     thread_local! {
         pub(super) static PLACEMENT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static PLACEMENT_INSERTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
