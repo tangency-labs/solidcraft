@@ -15220,8 +15220,22 @@ fn issue_33496_cut_along_tear_relief_slit() {
     };
 
     // Full-depth cuts: 1 um inside cut (control), exact tear-slit line, and 1 um into flange.
-    for &(cut_x, want_vol) in &[(-0.001, 1240.02), (0.0, 1240.0), (0.001, 1239.98)] {
-        for &(mode, use_rt) in &[("direct", false), ("round_tripped", true)] {
+    // Exact [F, E, V] counts derived from the 12-face planar tear plate (direct, round_tripped):
+    // - cut_x = -0.001: all 12 faces survive + 2 cut walls (y=0, x=-0.001), +4 corner vertices -> [14, 32, 20].
+    // - cut_x =  0.0:   direct keeps the two coplanar x=0 faces separate and keeps the 2 tool-edge
+    //   imprint vertices at (0, -10, -1.5) and (0, -10, -3.5) -> [12, 28, 18]; round_tripped merges
+    //   the two coplanar x=0 faces (dropping the (0,-8,-2..0) seam) and drops the 2 collinear
+    //   imprint vertices -> [11, 25, 16].
+    // - cut_x = +0.001: 12 faces + flange step wall (y=-10), +4 step vertices -> [13, 31, 20].
+    for &(cut_x, want_vol, want_direct, want_rt) in &[
+        (-0.001, 1240.02, [14, 32, 20], [14, 32, 20]),
+        (0.0, 1240.0, [12, 28, 18], [11, 25, 16]),
+        (0.001, 1239.98, [13, 31, 20], [13, 31, 20]),
+    ] {
+        for &(mode, use_rt, want_counts) in &[
+            ("direct", false, want_direct),
+            ("round_tripped", true, want_rt),
+        ] {
             let label = format!("{mode} cut_x={cut_x}");
             let plate = make_tear_plate();
             let tool = make_box([-20.0, -10.0, -10.0], [20.0 + cut_x, 10.0, 10.0]).unwrap();
@@ -15236,7 +15250,8 @@ fn issue_33496_cut_along_tear_relief_slit() {
             let rep = res.check(CheckLevel::All).unwrap();
             assert!(rep.is_valid(), "{label}: result invalid: {}", rep.text);
             assert_eq!(res.solid_count().unwrap(), 1, "{label}: solid count");
-            let [f, e, v] = res.counts().unwrap();
+            let counts @ [f, e, v] = res.counts().unwrap();
+            assert_eq!(counts, want_counts, "{label}: exact [F, E, V] topology");
             assert_eq!(
                 f + v,
                 e + 2,
@@ -15270,7 +15285,11 @@ fn issue_33496_cut_along_tear_relief_slit() {
         assert_eq!(res.solid_count().unwrap(), 1, "{label}: solid count");
         // The lower half of the tear slit (z in [-2, -1]) still meets at the shared slit-tip edge
         // (0, -8, -2..-1): pinching one edge reduces V by 2 and E by 1, so F - E + V = 1.
-        let [f, e, v] = res.counts().unwrap();
+        // 12 original faces + 3 step faces (z=-1, y=0, x=0) = 15 faces; 6 top + 6 bottom + 5 step
+        // + 1 grazed slope vertex at (0, -8 - 4/3, -1) + 4 flange front = 22 vertices;
+        // E = F + V - 1 = 36.
+        let counts @ [f, e, v] = res.counts().unwrap();
+        assert_eq!(counts, [15, 36, 22], "{label}: exact [F, E, V] topology");
         assert_eq!(
             f + v,
             e + 1,
@@ -15376,10 +15395,24 @@ fn issue_33496_cut_along_tear_relief_slit() {
     let v_total = 77200.0 + 400.0 * (2.0 * PI + 18.0);
     // Exact integral of (sqrt(9 - u^2) - sqrt(1 - u^2)) over u in [0, 1] for y in [-39, -38]:
     let bend_slit_area = 0.5 * 8.0_f64.sqrt() + 4.5 * det::asin(1.0 / 3.0) - PI / 4.0;
-    for &(cut_x, want_vol) in &[
-        (-200.001, v_total - 999.98),
-        (-200.0, v_total - 1000.0),
-        (-199.999, v_total - 1000.0 - 0.001 * (18.0 + bend_slit_area)),
+    // Exact [F, E, V] counts derived from the 16-face curved tear plate (9 base + 7 flange;
+    // base+flange union splits the tab front edges at (+/-200, -39, -3+sqrt(8)), so the intact
+    // curved plate has [16, 40, 26]):
+    // - cut_x = -200.001: all 16 faces survive + 2 cut walls (y=-29, x=-200.001), +4 vertices -> [18, 46, 30].
+    // - cut_x = -200.0:   left tab front & slit walls removed, coplanar x=-200 cut wall merges
+    //   with the flange's left end cap (15 faces), and both (+/-200, -39, -3+sqrt(8)) split
+    //   vertices remain (24 + 2 = 26 vertices, E = 15 + 26 - 2 = 39) -> [15, 39, 26].
+    // - cut_x = -199.999: the bend step at y=-39 (z in [-3, -3+sqrt(8)]) merges coplanar with
+    //   the flange's inner wall y=-39 (16 faces; dropping the collinear vertex at (-200, -39, -3)
+    //   leaves 27 vertices and E = 16 + 27 - 2 = 41) -> [16, 41, 27].
+    for &(cut_x, want_vol, want_counts) in &[
+        (-200.001, v_total - 999.98, [18, 46, 30]),
+        (-200.0, v_total - 1000.0, [15, 39, 26]),
+        (
+            -199.999,
+            v_total - 1000.0 - 0.001 * (18.0 + bend_slit_area),
+            [16, 41, 27],
+        ),
     ] {
         for &(mode, use_rt) in &[("direct", false), ("round_tripped", true)] {
             let label = format!("curved {mode} cut_x={cut_x}");
@@ -15396,6 +15429,13 @@ fn issue_33496_cut_along_tear_relief_slit() {
             let rep = res.check(CheckLevel::All).unwrap();
             assert!(rep.is_valid(), "{label}: result invalid: {}", rep.text);
             assert_eq!(res.solid_count().unwrap(), 1, "{label}: solid count");
+            let counts @ [f, e, v] = res.counts().unwrap();
+            assert_eq!(counts, want_counts, "{label}: exact [F, E, V] topology");
+            assert_eq!(
+                f + v,
+                e + 2,
+                "{label}: Euler invariant F-E+V=2 violated: [{f}, {e}, {v}]"
+            );
             let got = volume(&res);
             assert!(
                 (got - want_vol).abs() < 1e-4,

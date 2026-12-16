@@ -1065,7 +1065,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             K_FACE => {
                 let mut pe = PointClassification::new(tolerance);
                 pe.set_src_zone_tol_3d(tolerance);
-                let res = crate::query::face::p1::point_3d_classify(
+                crate::query::face::p1::point_3d_classify(
                     k,
                     b,
                     fid(target),
@@ -1074,13 +1074,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
                     true,
                     &mut pe,
                     crate::query::face::p1::Point3dClassifyOptions::default(),
-                );
-                if let Err(err) = res {
-                    if err.is_unported_or_cancelled() {
-                        return Err(err);
-                    }
-                    return Ok(None);
-                }
+                )?;
                 if !matches!(
                     pe.point_class(),
                     PointClassType::Vertex | PointClassType::Edge | PointClassType::Face
