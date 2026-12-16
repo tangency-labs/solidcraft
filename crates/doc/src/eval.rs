@@ -284,6 +284,32 @@ fn name_faces_taken_along(error: kernel::KernelError, took: &[usize]) -> kernel:
 }
 
 #[cfg(all(test, feature = "solidcore"))]
+mod plane_surely_new_tests {
+    use super::*;
+
+    /// A plane found new inside the vertices' box ([`a_plane_surely_new`]) is new in the exact
+    /// box too ([`new_surface_faces`]), and the proof needs no exact box of the result: a pocket's
+    /// walls are proved new with the cut body's box unmeasured. A body cut where its tool only
+    /// touches it (no new surface), and a body against itself, are not proved new, and the exact
+    /// test agrees.
+    #[test]
+    fn a_plane_proved_new_inside_the_vertices_box_is_new_inside_the_exact_box() {
+        let block = kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let pocket = kernel::box_solid(Vec3::new(10.0, 10.0, 12.0), Vec3::new(25.0, 20.0, 30.0)).unwrap();
+        let touching = kernel::box_solid(Vec3::new(10.0, 10.0, 20.0), Vec3::new(25.0, 20.0, 30.0)).unwrap();
+        let cut = kernel::boolean(&block, &pocket, BoolOp::Cut).unwrap().unwrap();
+        assert!(a_plane_surely_new(&block, &cut), "the pocket's walls are new planes");
+        assert!(!cut.has_cached_exact_bounds(), "the proof measured the cut body's exact box");
+        assert!(new_surface_faces(&block, &cut).into_iter().any(|f| f));
+        let split = kernel::boolean(&block, &touching, BoolOp::Cut).unwrap().unwrap_or_else(|| block.clone());
+        assert!(!a_plane_surely_new(&block, &split));
+        assert!(!new_surface_faces(&block, &split).into_iter().any(|f| f));
+        assert!(!a_plane_surely_new(&block, &block));
+        assert!(!has_a_new_surface(&block, &block));
+    }
+}
+
+#[cfg(all(test, feature = "solidcore"))]
 mod grazing_cut_face_tests {
     use super::*;
 
@@ -26197,7 +26223,43 @@ fn no_face_from_tools(mb: &ModelBody) -> bool {
 /// faces all lie on surfaces the body had already (a thin wall cut away between two pockets)
 /// leaves none either, so the caller compares volumes when it finds none.
 fn has_a_new_surface(old: &Body, new: &Body) -> bool {
-    new_surface_faces(old, new).into_iter().any(|f| f)
+    a_plane_surely_new(old, new) || new_surface_faces(old, new).into_iter().any(|f| f)
+}
+
+/// Whether a flat face of `new` lies on no surface a face of `old` lies on, proved without the
+/// bodies' exact boxes, which a cut's result has not measured yet: the planes are compared
+/// inside the box of the two bodies' vertices, which lies inside the box
+/// [`new_surface_faces`] compares in. Two planes that differ by more than the tolerance inside a
+/// box differ inside any box holding it (the test reads the box's corners), and a plane is no
+/// other kind of surface; so a face new here is new there too. `false` proves nothing: the
+/// caller asks [`new_surface_faces`]. Only bodies this kernel holds, not meshes.
+fn a_plane_surely_new(old: &Body, new: &Body) -> bool {
+    use kernel::FaceSurface as S;
+    if old.is_mesh() || new.is_mesh() || old.held_body().is_some() || new.held_body().is_some() {
+        return false;
+    }
+    let mut corners = solidcraft_geom::Aabb3::EMPTY;
+    for b in [old, new] {
+        for v in 0..b.vertex_count() {
+            match b.vertex_point(v) {
+                Some(p) => corners.add(p),
+                None => return false,
+            }
+        }
+    }
+    let (lo, hi) = (corners.min, corners.max);
+    if corners.is_empty() || !lo.is_finite() || !hi.is_finite() || !(lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z) || !(corners.diagonal() > 0.0) {
+        return false;
+    }
+    let tol = (old.size().max(new.size()) * 1e-7).max(1e-7);
+    let olds: Vec<Option<S>> = (0..old.face_count()).map(|fi| kernel::face_surface(old, fi)).collect();
+    (0..new.face_count()).any(|fi| match kernel::face_surface(new, fi) {
+        Some(plane @ S::Plane { .. }) => olds.iter().all(|o| match o {
+            Some(o @ S::Plane { .. }) => !kernel::same_surface(o, &plane, tol, &corners),
+            _ => true,
+        }),
+        _ => false,
+    })
 }
 
 /// For each face of `new`, whether it lies on a surface no face of `old` lies on, compared as
