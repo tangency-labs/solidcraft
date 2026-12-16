@@ -3745,7 +3745,8 @@ fn cap_fan(
             // plan: which way it turns in (u, v) says nothing of the cap (the two copies of a
             // node within the reach of the pole are a step apart along the collapsed direction,
             // and may lie against the ring's side).
-            let flat = pos.get(a) == pos.get(b) || pos.get(b) == pos.get(c) || pos.get(c) == pos.get(a);
+            let flat =
+                pos.get(a) == pos.get(b) || pos.get(b) == pos.get(c) || pos.get(c) == pos.get(a);
             if !flat && !(area * whole > 0.0) {
                 return None;
             }

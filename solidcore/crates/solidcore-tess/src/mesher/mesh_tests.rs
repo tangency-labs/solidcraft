@@ -2137,38 +2137,24 @@ fn assert_bent_pole_patch_meshes(bump: f64, chord: f64, what: &str) -> (f64, f64
     (area, enclosed)
 }
 
-/// tangency-labs/solidcraft#33765: a thin three-sided patch with a pole ([`bent_pole_patch`]) is
-/// refused at a fine chord, "a pole's cap cannot be fanned in (u, v)", and meshes at a coarser
-/// one. At the chord, the nodes of its bent side nearer the pole than the patch is wide are the
-/// pole's run: the first of them, in reach of the pole, has two copies in (u, v) a step apart
-/// along v = const (its own u and the one of the node before it), which are one point in 3D. The
-/// fan's triangle on that step has no area in 3D (the planner leaves it out) but turned against
-/// the cap's polygon in (u, v), so the cap was refused though every triangle of the fan that has
-/// an area covers it once. Flat, the patch's area is what its boundary polygon encloses; bent out
-/// of the plane, it stands within the chord of its surface; either way, closed against the
-/// neighbours on its boundary.
+/// tangency-labs/solidcraft#33765: a thin three-sided patch with a pole ([`bent_pole_patch`]),
+/// bent out of its plane, is refused at the chords 0.1 to 0.012 mm, "a pole's cap cannot be fanned
+/// in (u, v)", and meshes at a chord of 0.2 and of 0.01 and finer (down to the 0.003 tried): the
+/// refusal is of the reach of the pole against the width of the face, not of a fine chord alone.
+/// At such a chord the first node of the bent side that lies within the reach of the pole has two
+/// copies in (u, v) a step apart along v = const (its own u and the one of the node before it),
+/// which are one point in 3D. The fan's triangle on that step has no area in 3D (the planner
+/// leaves it out) but turned against the cap's polygon in (u, v), so the cap was refused though
+/// every triangle of the fan that has an area covers it once. Flat, the mesh's area is what its
+/// boundary polygon encloses; bent, every point of its triangles stands within the chord of the
+/// patch; either way every triangle has an area and is not folded, and the mesh is closed
+/// against the neighbours across its three edges.
 #[test]
 fn a_thin_patch_with_a_pole_and_a_bent_trim_meshes_at_a_fine_chord() {
-    for (chord, what) in [(0.06, "standard"), (0.02, "fine"), (0.015, "finer"), (0.012, "finest")] {
-        let (area, enclosed) = assert_bent_pole_patch_meshes(0.0, chord, &format!("flat, {what}"));
-        assert!((area - enclosed).abs() <= 1e-9 * enclosed, "flat, {what}: the mesh's area {area}, its boundary polygon's {enclosed}");
-        assert_bent_pole_patch_meshes(0.03, chord, &format!("bent, {what}"));
-    }
-}
-
-#[test]
-fn probe_33765_sweep() {
-    for bump in [0.0, 0.03] {
-        for chord in [0.2, 0.1, 0.06, 0.04, 0.03, 0.025, 0.02, 0.015, 0.012, 0.01, 0.008, 0.005, 0.003, 0.001] {
-            let what = format!("bump {bump} chord {chord}");
-            let r = std::panic::catch_unwind(|| assert_bent_pole_patch_meshes(bump, chord, &what));
-            match r {
-                Ok((a, e)) => eprintln!("SWEEP {what}: ok area {a} enclosed {e}"),
-                Err(p) => {
-                    let m = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string())).unwrap_or_default();
-                    eprintln!("SWEEP {what}: FAIL {}", m.chars().take(260).collect::<String>());
-                }
-            }
-        }
+    for chord in [0.2, 0.06, 0.02, 0.012, 0.005] {
+        let what = format!("flat, chord {chord}");
+        let (area, enclosed) = assert_bent_pole_patch_meshes(0.0, chord, &what);
+        assert!((area - enclosed).abs() <= 1e-9 * enclosed, "{what}: the mesh's area {area}, its boundary polygon's {enclosed}");
+        assert_bent_pole_patch_meshes(0.03, chord, &format!("bent, chord {chord}"));
     }
 }
