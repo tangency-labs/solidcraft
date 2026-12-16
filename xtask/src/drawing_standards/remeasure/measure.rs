@@ -90,6 +90,9 @@ pub struct KernelSphere {
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 pub struct KernelCone {
     pub half_angle_deg: f64,
+    /// The cone's axis, which an angle to it reads (#33251).
+    #[serde(default)]
+    pub axis: Option<[f64; 3]>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -273,7 +276,7 @@ struct ModelFace {
     name: String,
 }
 
-/// An angle's line (#33251): an edge, saved bare, or `{axis: face}`, a cylinder's axis.
+/// An angle's line (#33251): an edge, saved bare, or `{axis: face}`, a cylinder's or cone's axis.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 enum AngleArm {
@@ -973,15 +976,15 @@ fn from_origin_line_2d(basis: &ViewBasis, origin: [f64; 3], targets: &[[f64; 3]]
     direction_unit_2d(basis, origin, last, dir)
 }
 
-/// An angle's line's unit direction: its edge's, or its cylinder's axis. The bundle gives a cone no
-/// axis, so a cone's axis is refused.
+/// An angle's line's unit direction: its edge's, or its cylinder's or cone's axis.
 fn arm_direction(arm: &AngleArm, bodies: &BTreeMap<String, KernelBody>) -> Result<[f64; 3], String> {
     match arm {
         AngleArm::Edge(edge) => edge_direction(resolve_edge(edge, bodies)?),
         AngleArm::Axis { axis: face } => {
             let f = resolve_face(face, bodies)?;
-            let cyl = f.cylinder.ok_or_else(|| format!("face '{}' on '{}' has no cylinder axis in the bundle", face.name, face.body))?;
-            norm3(cyl.axis).ok_or_else(|| "degenerate cylinder axis".to_string())
+            let axis = f.cylinder.map(|cyl| cyl.axis).or_else(|| f.cone.and_then(|cone| cone.axis));
+            let axis = axis.ok_or_else(|| format!("face '{}' on '{}' has no cylinder or cone axis in the bundle", face.name, face.body))?;
+            norm3(axis).ok_or_else(|| "degenerate axis".to_string())
         }
     }
 }
