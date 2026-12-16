@@ -595,35 +595,25 @@ pub struct TimelineRenameResult {
     pub param_warnings: Vec<String>,
 }
 
-/// The keys `timeline.rollback` and `timeline.roll_to` share, for one handler reads both.
-/// `feature` is read first: when it is given, `position` is not read at all.
+/// The keys `timeline.rollback` and `timeline.roll_to` share, for one handler reads both. A call
+/// gives one of them, not both; a `null` `position` is not given, as the handler reads it.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MarkerKeys {
-    /// Put the marker right after this feature, by id or name. When given, `position` is
-    /// ignored; `null` is refused.
+    /// Put the marker right after this feature, by id or name. Not with `position`; `null` is
+    /// refused.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FeatureRef")]
     pub feature: Option<FeatureRef>,
-    /// How many features stay active, or "end". Default: end, also when `null`. Ignored when
-    /// `feature` is given.
+    /// How many features stay active, or "end". Default: end, also when `null`. A `position`
+    /// that is not `null` is refused with `feature`.
     #[serde(default, deserialize_with = "marker_position", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<MarkerPosition>")]
     pub position: Option<MarkerPosition>,
 }
 
-/// `value` as the marker commands' handler reads it: with `feature` given, `position` is not
-/// looked at.
-fn read_marker_keys<'de, D: Deserializer<'de>>(d: D) -> Result<MarkerKeys, D::Error> {
-    let mut value = Value::deserialize(d)?;
-    if let Value::Object(o) = &mut value
-        && o.contains_key("feature")
-    {
-        o.remove("position");
-    }
-    serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))
-}
-
+/// The marker commands' parameters: [`MarkerKeys`], with `feature` and a `position` that is not
+/// `null` together refused first, as the handler does (#33913).
 macro_rules! marker_params {
     ($(#[$doc:meta])* $name:ident, $summary:literal) => {
         $(#[$doc])*
@@ -632,7 +622,12 @@ macro_rules! marker_params {
 
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                read_marker_keys(d).map($name)
+                let value = Value::deserialize(d)?;
+                let given = |key: &str| value.get(key).is_some_and(|v| !v.is_null());
+                if given("feature") && given("position") {
+                    return Err(D::Error::custom(whole("give `feature` or `position`, not both")));
+                }
+                serde_path_to_error::deserialize(&value).map($name).map_err(|e| D::Error::custom(located(&e)))
             }
         }
 
@@ -643,6 +638,7 @@ macro_rules! marker_params {
             fn json_schema(generator: &mut SchemaGenerator) -> Schema {
                 let mut schema = MarkerKeys::json_schema(generator);
                 schema.insert("description".into(), $summary.into());
+                schema.insert("not".into(), json!({"required": ["feature", "position"], "properties": {"position": {"not": {"type": "null"}}}}));
                 schema
             }
         }
@@ -2062,8 +2058,8 @@ mod tests {
         assert_eq!(r["deleted_with_it"], json!(["Pad"]), "{r}");
         matches(output_schema_for::<TimelineDependentsResult>(), "timeline.dependents", &r);
 
-        // The marker: a count, a count as text, the end in any case, null, a feature (which
-        // makes `position` unread, whatever it holds).
+        // The marker: a count, a count as text, the end in any case, null, a feature (with a
+        // `null` `position`, which is not given).
         for cmd in ["timeline.rollback", "timeline.roll_to"] {
             for p in [
                 json!({"position": 1}),
@@ -2072,9 +2068,6 @@ mod tests {
                 json!({"position": null}),
                 json!({}),
                 json!({"feature": "Base"}),
-                json!({"feature": 1, "position": true}),
-                json!({"feature": "Base", "position": "start"}),
-                json!({"feature": "Base", "position": -4}),
                 json!({"feature": "Base", "position": null}),
             ] {
                 let r = run(cmd, p.clone());
@@ -2082,7 +2075,6 @@ mod tests {
                 matches(output_schema_for::<TimelineMarkerResult>(), cmd, &r);
             }
         }
-        assert_eq!(run("timeline.roll_to", json!({"feature": "Base", "position": 7}))["marker"], 1);
 
         // Suppress: one feature, a list, a single name as `features`, null keys read as absent, folders.
         for (p, shape) in [
@@ -2184,8 +2176,7 @@ mod tests {
         // A key a handler doesn't read in this case may hold anything.
         for (id, p) in [
             ("timeline.inspect", json!({"group": 1, "feature": {"anything": [1]}})),
-            ("timeline.rollback", json!({"feature": 1, "position": {"anything": true}})),
-            ("timeline.roll_to", json!({"feature": "Base", "position": [1, 2]})),
+            ("timeline.rollback", json!({"feature": 1, "position": null})),
             ("timeline.suppress", json!({"feature": null, "features": null, "groups": [1], "suppressed": null})),
             ("timeline.delete", json!({"features": null, "groups": [1]})),
             ("timeline.rollback", json!({"position": null})),
@@ -2200,6 +2191,8 @@ mod tests {
             ("timeline.inspect", json!({"group": null}), "`group` must be a timeline folder id"),
             ("timeline.inspect", json!({"feature": null}), "`feature` must be an id or name"),
             ("timeline.rollback", json!({"feature": null, "position": 1}), "`feature` must be an id or name"),
+            ("timeline.rollback", json!({"feature": 1, "position": {"anything": true}}), "give `feature` or `position`, not both"),
+            ("timeline.roll_to", json!({"feature": "Base", "position": [1, 2]}), "give `feature` or `position`, not both"),
             ("timeline.roll_to", json!({"position": "x"}), "`position` must be a number of features to keep active, or \"end\""),
             ("timeline.delete", json!({"feature": null}), "`feature` must be an id or name"),
             ("timeline.delete", json!({"groups": null}), "`groups` must be a list of timeline folder ids"),
@@ -2338,13 +2331,8 @@ mod tests {
     /// either is deliberate.
     #[test]
     fn unread_keys_pass_the_check_but_not_the_schema() {
-        for (id, p) in [
-            ("timeline.inspect", json!({"group": 1, "feature": true})),
-            ("timeline.rollback", json!({"feature": 1, "position": true})),
-            ("timeline.roll_to", json!({"feature": 1, "position": [1]})),
-        ] {
-            assert_eq!(issues(id, p.clone()), Vec::<String>::new(), "{id} {p}");
-        }
+        let p = json!({"group": 1, "feature": true});
+        assert_eq!(issues("timeline.inspect", p.clone()), Vec::<String>::new(), "{p}");
         let schema = input_schema_for::<TimelineInspectParams>();
         assert!(!conforms(schema.as_value(), schema.as_value(), &json!({"group": 1, "feature": true})));
     }
