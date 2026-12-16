@@ -1979,3 +1979,33 @@ fn picking_a_saved_size_restores_rows_a_failed_edit_left_broken() {
     assert_eq!((r.diameter.as_str(), r.pitch.as_str()), ("10 mm", "1.5 mm"), "the saved size's rows are back");
     assert_eq!(params(&h)["thread"], "Custom 10x1.5x60");
 }
+
+/// A saved size changed elsewhere is taken, never overwritten with the rows' older value (#6134
+/// review): with `Ten` picked and its rows untouched, another tab saves `Ten` as 12 x 1.75. The
+/// rows must take 12 mm and the dialog's thread follow it, and the size must not count as
+/// modified, so Overwrite stays off. Before the fix the rows kept 10 mm, counted as modified
+/// against the new value, and Overwrite wrote 10 x 1.5 back. An edit made here is still offered
+/// to overwrite the size.
+#[test]
+fn a_saved_size_changed_elsewhere_fills_untouched_rows_instead_of_being_overwritten() {
+    let mut h = tapped_hole();
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 10x1.5x60"}])).unwrap();
+    choose_listed(&mut h, "thread.series", "thread.series.custom");
+    click(&mut h, &["dialog:section:thread.saved_sizes.title"]);
+    choose(&mut h, "thread.saved_sizes.size", "Ten");
+    let rows = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Hole { opts, .. } => opts.custom_rows.clone().expect("the Custom series' rows"),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(rows(&h).diameter, "10 mm");
+    h.app.preferences.thread_sizes = serde_json::from_value(json!([{"name": "Ten", "designation": "Custom 12x1.75x60"}])).unwrap();
+    h.frames(2);
+    let r = rows(&h);
+    assert_eq!((r.diameter.as_str(), r.pitch.as_str()), ("12 mm", "1.75 mm"), "the newer value fills the untouched rows");
+    assert_eq!(params(&h)["thread"], "Custom 12x1.75x60");
+    assert_eq!(r.saved_as.as_deref(), Some("Custom 12x1.75x60"), "the size is not modified here");
+    type_in(&mut h, "thread.diameter", "14 mm");
+    h.frames(2);
+    assert_eq!(rows(&h).diameter, "14 mm", "an edit made here stays");
+    assert_ne!(rows(&h).saved_as.as_deref(), Some("Custom 14x1.75x60"), "and is still an edit to offer to overwrite");
+}

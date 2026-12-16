@@ -181,6 +181,19 @@ pub(crate) fn rows(
         return false;
     }
     let now = r.portable(doc);
+    let mut saved_as = r.saved_as.take();
+    // The size picked was changed elsewhere (another tab saved over it) while the rows here are
+    // still the ones it filled: take its new value, so the rows never offer to write the older
+    // one back (#6134 review).
+    let newer = library
+        .get(&r.saved.selected)
+        .filter(|size| {
+            size.unknown.is_empty()
+                && saved_as.is_some()
+                && now.as_deref() == saved_as.as_deref()
+                && saved_as.as_deref() != Some(size.designation.as_str())
+        })
+        .map(|size| size.designation.clone());
     let state = &mut r.saved;
     let intent = crate::tool_form::presets::personal(
         host,
@@ -191,7 +204,9 @@ pub(crate) fn rows(
             name: &|index| library.0.get(index).map(|item| item.name.as_str()),
             active: library.find(&state.selected),
             selected: &state.selected,
-            modified: library.modified(&state.selected, now.as_deref()),
+            // Only an edit made here: rows that still make the value they were filled from are
+            // not modified, whatever the profile holds now.
+            modified: newer.is_none() && library.modified(&state.selected, now.as_deref()) && now.as_deref() != saved_as.as_deref(),
             confirming: state.confirming_delete,
             error: state.error.filter(|_| state.prompt.is_none()),
         },
@@ -199,6 +214,12 @@ pub(crate) fn rows(
     // A pick recalls the size even when it is the one picked already: the rows may have been
     // edited since.
     let mut picked = false;
+    if let Some(value) = newer {
+        designation.clear();
+        designation.push_str(&value);
+        saved_as = Some(value);
+        picked = true;
+    }
     if let Some(selected) = intent.select {
         state.selected = selected;
         state.prompt = None;
@@ -209,14 +230,20 @@ pub(crate) fn rows(
                 Ok(saved) => {
                     designation.clear();
                     designation.push_str(saved);
+                    saved_as = Some(saved.to_string());
                     picked = true;
                 }
                 Err(why) => state.error = Some(why),
             }
+        } else {
+            saved_as = None;
         }
     }
     if intent.overwrite {
-        state.error = library.overwrite(&state.selected, now).err();
+        state.error = library.overwrite(&state.selected, now.clone()).err();
+        if state.error.is_none() {
+            saved_as = now;
+        }
         state.confirming_delete = false;
     }
     if intent.save || intent.rename {
@@ -233,6 +260,7 @@ pub(crate) fn rows(
             library.0.remove(index);
         }
         *state = PersonalState::default();
+        saved_as = None;
     } else if intent.cancel {
         state.confirming_delete = false;
     }
@@ -242,6 +270,7 @@ pub(crate) fn rows(
         fresh.saved = std::mem::take(&mut r.saved);
         *r = fresh;
     }
+    r.saved_as = saved_as;
     picked
 }
 
@@ -293,9 +322,13 @@ pub(crate) fn name_prompt(ctx: &egui::Context, d: &mut Dialog, library: &mut Lib
     if closed || action == ui_kit::Action::Cancel {
         state.error = None;
     } else if action == ui_kit::Action::Ok {
-        state.error = if prompt.renaming { library.rename(&state.selected, &prompt.name).err() } else { library.save(&prompt.name, now).err() };
+        state.error =
+            if prompt.renaming { library.rename(&state.selected, &prompt.name).err() } else { library.save(&prompt.name, now.clone()).err() };
         if state.error.is_none() {
             state.selected = prompt.name.trim().into();
+            if !prompt.renaming {
+                r.saved_as = now;
+            }
         } else {
             state.prompt = Some(prompt);
         }

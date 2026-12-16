@@ -926,6 +926,10 @@ pub struct CustomRows {
     /// The Saved sizes section's size picked, name prompt and error ([`crate::thread_sizes`]),
     /// kept when the rows are read again from a new designation.
     pub(crate) saved: crate::tool_form::presets::PersonalState,
+    /// The designation of the saved size the rows were last filled from or saved as. The rows
+    /// differ from it only by an edit here, so only then is the size offered to be overwritten;
+    /// a change made to the size elsewhere (another tab) fills rows not edited here instead.
+    pub(crate) saved_as: Option<String>,
 }
 
 impl CustomRows {
@@ -947,6 +951,7 @@ impl CustomRows {
             error: None,
             refusal: None,
             saved: Default::default(),
+            saved_as: None,
         }
     }
 
@@ -988,6 +993,7 @@ impl CustomRows {
             error: None,
             refusal: None,
             saved: Default::default(),
+            saved_as: None,
         })
     }
 
@@ -1383,6 +1389,7 @@ fn custom_rows(
         if let Some(mut read) = CustomRows::of(designation) {
             // New rows, the same Saved sizes section: its pick, prompt and error carry over.
             read.saved = rows.as_mut().map(|r| std::mem::take(&mut r.saved)).unwrap_or_default();
+            read.saved_as = rows.as_mut().and_then(|r| r.saved_as.take());
             let evaluated = evaluated_designation(doc, designation);
             if thread(&evaluated).is_none() {
                 read.refusal = threads::read_thread(&evaluated).err();
