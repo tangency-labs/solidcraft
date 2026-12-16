@@ -1097,11 +1097,13 @@ pub fn loft_runs(
 const MATCHED_MAX_DEGREE: usize = crate::nurbs::knots::MAX_DEGREE;
 
 /// A run's end as the skin sees it: the derivative in space and the weight's relative slope
-/// `w'/w`, both per unit of the run's parameter.
+/// `w'/w`, both per unit of the run's parameter, together with the relative rounding
+/// uncertainty of `|d|` from the end control points' world-space coordinates.
 #[derive(Clone, Copy)]
 struct RunEnd {
     d: Vec3,
     slope: f64,
+    rel_err: f64,
 }
 
 /// The start (or, `at_end`, the end) of a chain as a [`RunEnd`].
@@ -1118,28 +1120,37 @@ fn run_end(c: &Chain, at_end: bool) -> Option<RunEnd> {
     } else {
         (*span.first()?, *span.get(1)?)
     };
-    // The homogeneous derivative p (H1 - H0) on the span's own width, per unit of the run.
+    if !(h[3] > 0.0 && other[3] > 0.0) {
+        return None;
+    }
+    // Rational end derivative: p * (total / width) * (w_other / w_h) * (P_other - P_h)
+    // (sign flipped at the end). Subtracting Euclidean points avoids the catastrophic
+    // cancellation of `(w_other P_other - w_h P_h) - P_h (w_other - w_h)` far from the origin.
     let scale = p as f64 * total / width;
-    let hd = if at_end {
-        [
-            h[0] - other[0],
-            h[1] - other[1],
-            h[2] - other[2],
-            h[3] - other[3],
-        ]
-    } else {
-        [
-            other[0] - h[0],
-            other[1] - h[1],
-            other[2] - h[2],
-            other[3] - h[3],
-        ]
-    };
-    let hd = scaled(hd, scale);
     let at = point(h);
-    let d = (Vec3::new(hd[0], hd[1], hd[2]) - at * hd[3]) * (1.0 / h[3]);
-    let slope = hd[3] / h[3];
-    (finite3(d) && slope.is_finite()).then_some(RunEnd { d, slope })
+    let neighbor = point(other);
+    let diff = if at_end { at - neighbor } else { neighbor - at };
+    let d = diff * (scale * (other[3] / h[3]));
+    let dw = if at_end {
+        h[3] - other[3]
+    } else {
+        other[3] - h[3]
+    };
+    let slope = scale * dw / h[3];
+    let leg = diff.length();
+    let coord =
+        at.x.abs()
+            .max(at.y.abs())
+            .max(at.z.abs())
+            .max(neighbor.x.abs())
+            .max(neighbor.y.abs())
+            .max(neighbor.z.abs());
+    let rel_err = if leg > 0.0 {
+        8.0 * f64::EPSILON * coord / leg
+    } else {
+        0.0
+    };
+    (finite3(d) && slope.is_finite() && rel_err.is_finite()).then_some(RunEnd { d, slope, rel_err })
 }
 
 /// `n` choose `k`, as `f64` (exact for the degrees NLib has). From raykholo's #16850.
@@ -1444,17 +1455,37 @@ fn joint_kind(all: &[Vec<Chain>], (left, right): (usize, usize)) -> Joint {
     if rho.iter().any(|x| !(x.is_finite() && *x > 0.0)) {
         return Joint::Free;
     }
-    let alike = |v: &[f64]| {
-        let m = v.iter().sum::<f64>() / v.len() as f64;
-        v.iter().all(|x| (x - m).abs() <= ONE_DERIVATIVE)
+    let intervals_agree = |items: &[(f64, f64)]| -> bool {
+        let mut lo = f64::NEG_INFINITY;
+        let mut hi = f64::INFINITY;
+        for &(a, b) in items {
+            if !(a.is_finite() && b.is_finite()) {
+                return false;
+            }
+            lo = lo.max(a);
+            hi = hi.min(b);
+        }
+        lo <= hi
     };
-    let mean = det::exp(rho.iter().map(|x| det::ln(*x)).sum::<f64>() / rho.len() as f64);
-    let kappa: Vec<f64> = ends
+    let rho_intervals: Vec<(f64, f64)> = ends
         .iter()
         .zip(&rho)
-        .map(|((l, r), k)| r.slope - k * l.slope)
+        .map(|((l, r), &x)| {
+            let e = ONE_DERIVATIVE.max(l.rel_err + r.rel_err);
+            (x * (1.0 - e).max(0.0), x * (1.0 + e))
+        })
         .collect();
-    if rho.iter().all(|x| (mean / x - 1.0).abs() <= ONE_DERIVATIVE) && alike(&kappa) {
+    let mean = det::exp(rho.iter().map(|x| det::ln(*x)).sum::<f64>() / rho.len() as f64);
+    let kappa_intervals: Vec<(f64, f64)> = ends
+        .iter()
+        .zip(&rho)
+        .map(|((l, r), &k)| {
+            let v = r.slope - k * l.slope;
+            let e = ONE_DERIVATIVE.max((l.rel_err + r.rel_err) * k * l.slope.abs());
+            (v - e, v + e)
+        })
+        .collect();
+    if intervals_agree(&rho_intervals) && intervals_agree(&kappa_intervals) {
         return Joint::Kept;
     }
     let target = if straight(all, right, &tangent) {
@@ -2528,5 +2559,96 @@ mod tests {
         let disagreement =
             |l: usize, r: usize| joint_disagreement(&runs, &one_loop(l, r + 1), false);
         assert!(disagreement(2, 4) < 1e-9, "{}", disagreement(2, 4));
+    }
+
+    /// #32854: a loft between two exact circles tapering to a tiny tip circle (radius 2e-5)
+    /// far from the origin (where `y = -200_000` introduces ~1.5e-6 relative `f64` rounding
+    /// between the seam's two tangent legs) keeps both circles as degree-2 runs (`Joint::Kept`)
+    /// rather than spuriously degree-doubling them at the seam.
+    #[test]
+    fn tiny_circle_far_from_origin_is_kept_without_recomposition() {
+        let circle = |o: [f64; 3], r: f64| -> RunSection {
+            let c = std::f64::consts::FRAC_1_SQRT_2;
+            let pts = [
+                (1.0, 0.0, 1.0),
+                (1.0, 1.0, c),
+                (0.0, 1.0, 1.0),
+                (-1.0, 1.0, c),
+                (-1.0, 0.0, 1.0),
+                (-1.0, -1.0, c),
+                (0.0, -1.0, 1.0),
+                (1.0, -1.0, c),
+                (1.0, 0.0, 1.0),
+            ];
+            let points = pts
+                .iter()
+                .map(|&(dx, dy, w)| [(o[0] + r * dx) * w, (o[1] + r * dy) * w, o[2] * w, w])
+                .collect();
+            let knots = vec![
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ];
+            RunSection {
+                pieces: vec![SectionCurve {
+                    degree: 2,
+                    knots,
+                    points,
+                }],
+                joins: vec![false],
+            }
+        };
+        for o in [
+            [0.0, -200_000.0, 0.0],
+            [100_000.0, -200_000.0, 50_000.0],
+            [0.0, -400_000.0, 0.0],
+        ] {
+            let sections = [circle(o, 15.00002), circle([o[0], o[1], o[2] + 20.0], 2e-5)];
+            let runs = loft_runs(&sections, true, true).unwrap();
+            assert_eq!(runs, as_given(&sections), "origin {o:?}");
+        }
+    }
+
+    /// A single high-uncertainty section (short legs far from the origin) must not relax the
+    /// agreement test between the other sections in a multi-section loft.
+    #[test]
+    fn uncertain_section_does_not_mask_mismatch_between_other_sections() {
+        let two_cubics = |z: f64, l_leg: f64, r_leg: f64| -> RunSection {
+            let cubic = |pts: [[f64; 3]; 4]| SectionCurve {
+                degree: 3,
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                points: pts.into_iter().map(|[x, y, z]| [x, y, z, 1.0]).collect(),
+            };
+            let left = cubic([
+                [-3.0 * l_leg, 0.0, z],
+                [-2.0 * l_leg, 0.0, z],
+                [-l_leg, 0.0, z],
+                [0.0, 0.0, z],
+            ]);
+            let right = cubic([
+                [0.0, 0.0, z],
+                [r_leg, 0.0, z],
+                [2.0 * r_leg, 0.0, z],
+                [3.0 * r_leg, 0.0, z],
+            ]);
+            RunSection {
+                pieces: vec![left, right],
+                joins: vec![false, false],
+            }
+        };
+        // Sections 0 and 1 disagree by 1% (rho = 1.0 vs 1.01) at well-conditioned coordinates;
+        // section 2 has tiny legs at z = 1e9 (huge rel_err ~ 0.018). The joint must still be
+        // matched (not kept), resolving the 1% mismatch.
+        let sections = [
+            two_cubics(0.0, 10.0, 10.0),
+            two_cubics(10.0, 10.0, 10.1),
+            two_cubics(1.0e9, 1.0e-4, 1.0e-4),
+        ];
+        let chains: Vec<Vec<Chain>> = sections
+            .iter()
+            .map(|s| section_chains(s, false).unwrap().0)
+            .collect();
+        assert!(
+            matches!(joint_kind(&chains, (0, 1)), Joint::Matched(_)),
+            "uncertain third section must not hide 1% speed-ratio mismatch"
+        );
     }
 }

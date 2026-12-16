@@ -8,7 +8,7 @@
     "ui.pen_navigation_offer": "هل تستخدم قلمًا؟ فعّل وضع القلم للتنقل بالأصابع وتجاهل لمس راحة اليد."
   },
   "de": {
-    "prefs.pencil_navigation_tip": "Bewege die Ansicht mit den Fingern. Tippe mit einem Finger doppelt auf eine ebene Fläche, um eine Skizze zu beginnen. Eine einzelne Berührung bei aufgesetztem Stift wird als Handballen ignoriert; zwei Finger verschieben und zoomen weiterhin. Schaltflächen und Bereiche reagieren wie gewohnt auf Fingertipps. Die Stiftauswahl funktioniert unabhängig von dieser Einstellung.",
+    "prefs.pencil_navigation_tip": "Bewegen Sie die Ansicht mit den Fingern. Tippen Sie mit einem Finger doppelt auf eine ebene Fläche, um eine Skizze zu beginnen. Eine einzelne Berührung bei aufgesetztem Stift wird als Handballen ignoriert; zwei Finger verschieben und zoomen weiterhin. Schaltflächen und Bereiche reagieren wie gewohnt auf Fingertipps. Die Stiftauswahl funktioniert unabhängig von dieser Einstellung.",
     "ui.pen_navigation_offer": "Sie verwenden einen Stift? Aktivieren Sie den Stiftmodus für Fingernavigation und Handballenerkennung."
   },
   "he": {
