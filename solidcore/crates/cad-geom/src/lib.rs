@@ -14,6 +14,7 @@
 pub mod aabb2;
 pub mod affine;
 pub mod arc_fit;
+pub mod arc_plane;
 pub mod bezier;
 pub mod blend_groups;
 pub mod box2;

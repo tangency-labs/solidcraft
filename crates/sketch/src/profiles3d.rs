@@ -148,8 +148,7 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
             && w.pts.len() >= 2
             && w.pts.iter().all(|p| p.is_finite())
             && edges.len() + w.pts.len() <= MAX_EDGES
-            && first.dist(arc.start) <= MERGE_TOL
-            && last.dist(arc.end) <= MERGE_TOL
+            && cad_geom::arc_plane::samples_span_arc(first, last, arc.start, arc.end, MERGE_TOL)
         {
             arcs.push((w.id.as_str(), arc, nodes.add(first), nodes.add(last)));
         }
@@ -191,14 +190,13 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
         // The exact arcs that lie in this plane (their own plane is it: the centre on it, the
         // normal along its normal), each as the arc it is; its samples are left out below.
         // With each, whether its normal points against the plane's.
-        let plane_normal = basis.normal();
         let in_plane: Vec<(&str, WireArc, usize, usize, bool)> = arcs
             .iter()
+            .filter(|&&(id, _, a, b)| a != b && edges_on.iter().any(|e| e.id == id))
             .filter_map(|&(id, arc, a, b)| {
-                let fits = a != b && arc.radius.is_finite() && arc.radius > MERGE_TOL && on(arc.center) && edges_on.iter().any(|e| e.id == id);
-                let (parallel, against) =
-                    cad_geom::vector::parallel_sense(arc.normal.into(), plane_normal.into(), ARC_PLANE_DEG, cad_geom::vector::EFF_ZERO_SQ);
-                (fits && parallel).then_some((id, arc, a, b, against?))
+                let against =
+                    cad_geom::arc_plane::arc_sense_in_plane(arc.center, arc.normal, arc.radius, cand.n, cand.off, MERGE_TOL, ARC_PLANE_DEG)?;
+                Some((id, arc, a, b, against))
             })
             .collect();
         let project = |p: Vec3| Vec2 { x: (p - basis.origin).dot(basis.x), y: (p - basis.origin).dot(basis.y) };
