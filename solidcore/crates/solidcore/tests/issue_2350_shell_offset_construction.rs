@@ -2203,8 +2203,8 @@ fn s2b_plane_intersections_global_closest_point_and_strict_branch_selection() {
         Curve::from(ell.base.clone())
     };
     let half_angle = 1.5 * tol / r;
-    let near = Point3::new(-r * half_angle.sin(), r * half_angle.cos(), 0.0);
-    let far = Point3::new(r * half_angle.sin(), r * half_angle.cos(), 0.0);
+    let near = Point3::new(-r * det::sin(half_angle), r * det::cos(half_angle), 0.0);
+    let far = Point3::new(r * det::sin(half_angle), r * det::cos(half_angle), 0.0);
     assert!((near.distance(far) - 3.0 * tol).abs() < 1e-9);
     let nurb_ivl = closed_nurb.natural_interval();
     let (t_near, _, _) = closest_param_on_curve(&k, &closed_nurb, nurb_ivl, near, tol).unwrap();
