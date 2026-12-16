@@ -492,7 +492,7 @@ fn round_edges(s: &Session, state: &ModelState, plane: &Plane, centre: Vec3, rad
     let mut found: Vec<(f64, EdgePick, ModelEdge)> = Vec::new();
     // The design's own bodies only: a component's body keeps its geometry in its component's
     // frame, where a circle about the same numbers is another circle.
-    let own = |b: &&solidcraft_doc::ModelBody| !b.body.is_mesh() && s.doc.body_component(&b.name, b.feature) == 0;
+    let own = |b: &&solidcraft_doc::ModelBody| !b.body.is_mesh() && s.doc.model_body_component(b) == 0;
     for body in state.bodies.iter().filter(own) {
         for index in 0..body.body.topology().edge_count() {
             let EdgeCurveKind::Circle { center, axis, radius: r, .. } = body.body.edge_curve_kind(index) else { continue };
