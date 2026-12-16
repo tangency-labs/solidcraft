@@ -662,14 +662,18 @@ impl Session {
     /// Where component `component`'s first placement is shown: the design's own
     /// ([`solidcraft_doc::Document::component_transform`]) with a joint drag's shown frame over it
     /// ([`Session::drag_moves`]), so what is drawn in the component's frame (its construction
-    /// geometry) follows the part while it is dragged.
+    /// geometry) follows the part while it is dragged. While the active configuration suppresses
+    /// that placement, the first one placed now
+    /// ([`solidcraft_doc::Document::first_placed_path`]): the world has the component's
+    /// construction geometry there, and a feature that reads it finds it there.
     pub fn shown_component_transform(&self, component: u64) -> Mat {
         let moves = self.drag_moves();
-        if moves.is_empty() {
+        let path = self.doc.first_placed_path(component);
+        if moves.is_empty() && path == self.doc.first_path(component) {
             return self.doc.component_transform(component);
         }
         let mut world = IDENTITY;
-        for id in self.doc.first_path(component) {
+        for id in path {
             let Some(o) = self.doc.occurrences.iter().find(|o| o.id == id) else { return self.doc.component_transform(component) };
             world = mat_mul(&world, moves.get(&id).unwrap_or(&o.transform));
         }

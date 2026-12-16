@@ -1764,6 +1764,32 @@ fn configuration_occurrence_labels_each_name_one_placement() {
     }
 }
 
+/// A projection of a part's sketch names the placement that sketch is drawn at: the part's first,
+/// and the second while a row suppresses the first. Before, it went on naming the suppressed
+/// placement, which the command refuses as no placement of the part.
+#[test]
+fn configuration_suppressed_placement_is_not_the_one_a_sketch_projection_names() {
+    let mut h = Harness::new();
+    let part = h.app.run("component.create", json!({"name":"Support"})).unwrap();
+    let first = part["occurrence"].as_u64().unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+    h.app.run("sketch.point", json!({"point":[0,0]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let copy = h.app.run("occurrence.copy", json!({"component":part["component"],"translate":[20,0,0]})).unwrap();
+    let second = copy["occurrence"].as_u64().unwrap();
+    h.app.run("config.configure", json!({"occurrences":[first]})).unwrap();
+    h.app.run("config.row", json!({"name":"Without first","values":{format!("suppress_occurrence:{first}"):true}})).unwrap();
+    let named = |h: &Harness| {
+        let mut params = json!({"refs":[{"sketch":"S","point":"p1"}]});
+        crate::sketch_tools::projection_paths(&h.app, &mut params);
+        params["refs"][0]["path"].clone()
+    };
+    assert_eq!(named(&h), json!([first]));
+    h.app.run("config.activate", json!({"row":"Without first"})).unwrap();
+    assert_eq!(named(&h), json!([second]));
+}
+
 #[test]
 fn configuration_folder_suppression_columns_add_toggle_activate_and_remove() {
     let mut h = fixture();

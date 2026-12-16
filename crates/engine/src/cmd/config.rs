@@ -3650,6 +3650,37 @@ mod tests {
         assert_eq!(pin(&s), 20.0);
     }
 
+    /// #33176: a construction plane of the part is shown where the world has it and a feature
+    /// reads it: at the part's first placement, and at the second while a row suppresses the
+    /// first. Before, the view kept drawing it at the suppressed placement, where no part is.
+    #[test]
+    fn a_part_plane_is_shown_at_the_first_placement_left_when_the_first_is_suppressed() {
+        let (mut s, component, _) = part_placed_three_times();
+        run(&mut s, "component.activate", json!({"component": component}));
+        run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 5, "name": "Wall"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let mm = |x: f64| (x * 1e6).round() / 1e6;
+        // Where the view draws the plane, and where the world has it.
+        let wall = |s: &Session| {
+            let shown = crate::view::construction_planes(s).into_iter().find(|(_, name, _)| name == "Wall").unwrap().2;
+            let world = s.world_state().unwrap();
+            let placed = match &world.construct.iter().find(|c| c.name == "Wall").unwrap().geom {
+                solidcraft_doc::construct::ConstructGeom::Plane(p) => p.origin.x,
+                other => panic!("{other:?}"),
+            };
+            (mm(shown.origin.x), mm(placed))
+        };
+        assert_eq!(wall(&s), (25.0, 25.0));
+        run(&mut s, "config.activate", json!({"row": "Without first"}));
+        assert_eq!(wall(&s), (75.0, 75.0));
+        // The same while the part is the one edited, at the second placement.
+        run(&mut s, "component.activate", json!({"component": component}));
+        assert_eq!(wall(&s), (75.0, 75.0));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(wall(&s), (25.0, 25.0));
+    }
+
     #[test]
     fn suppress_folder_toggles_nested_features_and_joints_per_row() {
         let mut s = Session::default();

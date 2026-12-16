@@ -70,8 +70,9 @@ back with its joints. An occurrence has no suppression switch of its own: deleti
 (`config.column` with `occurrence` and `delete: true`) places the occurrence again, and deleting
 the occurrence removes its column.
 
-A component's sketches are drawn at its first occurrence, with a copy on each other one. While a
-row suppresses that first occurrence, the first one still placed takes its part. The same holds
+A component's sketches are drawn at its first occurrence, with a copy on each other one, and its
+construction planes, axes and points are shown there. While a row suppresses that first
+occurrence, the first one still placed takes its part. The same holds
 for the active component: when a row suppresses the occurrence it is edited at, the component
 stays active and is edited at its first occurrence still placed, so a point given in world
 coordinates is that point where this occurrence shows the component. When a row suppresses every
