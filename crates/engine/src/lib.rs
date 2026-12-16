@@ -4231,8 +4231,9 @@ impl Session {
         // Only a design with such a Pattern is touched, and only when the placements change: the
         // live document stays the same document otherwise (undo, checkpoints and Save rely on it).
         let patterns_components = has_component_pattern(&self.doc);
+        let no_keep = std::collections::BTreeSet::new();
         if patterns_components {
-            self.reconcile_component_patterns_if_changed();
+            self.reconcile_component_patterns_if_changed(&no_keep);
         }
         self.revision += 1;
         self.prune_occurrence_state();
@@ -4251,10 +4252,11 @@ impl Session {
         // Occurrences moved by expressions follow the parameters they name (#8192); features that
         // read where a part is placed are evaluated again for where it now is.
         if cmd::follow_expressed_moves(self) {
-            self.evaluate_after_occurrence_move(patterns_components);
+            self.evaluate_after_occurrence_move(patterns_components, &no_keep);
         }
         self.prune_sheet_sketch_edit();
         let held = std::mem::take(&mut self.hold_after_body_move);
+        let mut jointed_copies = std::collections::BTreeSet::new();
         // Joints follow the geometry their origins snap to.
         if !self.doc.assembly.joints.is_empty() {
             if !held.is_empty() {
@@ -4268,6 +4270,7 @@ impl Session {
             for _ in 0..3 {
                 let before = self.doc.clone();
                 if let Some(solution) = self.solve_joints() {
+                    jointed_copies = solution.jointed_copies.clone();
                     solved = Some(solution);
                 }
                 let moved = !Arc::ptr_eq(&before, &self.doc) && joint_solve_moved(&before.occurrences, &self.doc.occurrences);
@@ -4276,7 +4279,7 @@ impl Session {
                     evaluated_after_solve = false;
                     break;
                 }
-                self.evaluate_after_occurrence_move(patterns_components);
+                self.evaluate_after_occurrence_move(patterns_components, &jointed_copies);
                 evaluated_after_solve = true;
             }
             if want_joint_report && evaluated_after_solve {
@@ -4293,9 +4296,14 @@ impl Session {
         // Mirrored occurrences follow their sources, where the joints left them.
         let gen_before_mirrors = self.doc_generation;
         cmd::follow_mirrors(self);
-        if patterns_components && self.doc_generation != gen_before_mirrors && self.reconcile_component_patterns_if_changed() {
-            self.model.evaluate(&self.doc);
-            self.evaluations = self.evaluations.saturating_add(1);
+        if patterns_components && self.doc_generation != gen_before_mirrors {
+            if solved.is_none() && !self.doc.assembly.joints.is_empty() {
+                jointed_copies = solidcraft_doc::joints::solve(&self.doc, &self.model.state()).jointed_copies;
+            }
+            if self.reconcile_component_patterns_if_changed(&jointed_copies) {
+                self.model.evaluate(&self.doc);
+                self.evaluations = self.evaluations.saturating_add(1);
+            }
         }
         cmd::motion::associative::refresh(self);
         if let Some(id) = self.active_sketch
@@ -4326,30 +4334,41 @@ impl Session {
     }
 
     /// Reconcile component pattern copies against the current model and occurrence poses,
-    /// returning `true` when the document changed. Only replaces `self.doc` when placements
-    /// actually change so unchanged refreshes keep the exact same `Arc<Document>`.
-    fn reconcile_component_patterns_if_changed(&mut self) -> bool {
+    /// returning `true` when the document changed. Preserves the existing transform of every
+    /// occurrence in `keep` (copies placed by an explicit joint) before comparing against
+    /// `self.doc`, so unchanged refreshes keep the exact same `Arc<Document>`.
+    fn reconcile_component_patterns_if_changed(&mut self, keep: &std::collections::BTreeSet<u64>) -> bool {
         let state = self.model.state();
         let mut doc = (*self.doc).clone();
-        if solidcraft_doc::reconcile_component_patterns(&mut doc, &state).is_ok() && doc != *self.doc {
-            self.set_doc(doc);
-            true
-        } else {
-            false
+        if solidcraft_doc::reconcile_component_patterns(&mut doc, &state).is_ok() {
+            if !keep.is_empty() {
+                for occ in &mut doc.occurrences {
+                    if keep.contains(&occ.id)
+                        && let Some(prev) = self.doc.occurrences.iter().find(|o| o.id == occ.id)
+                    {
+                        occ.transform = prev.transform;
+                    }
+                }
+            }
+            if doc != *self.doc {
+                self.set_doc(doc);
+                return true;
+            }
         }
+        false
     }
 
     /// Re-evaluate the model after occurrences moved (by expressed moves or a joint solve),
     /// placing component pattern copies from any moved seed before the model rebuilds and again
     /// if that rebuild changes geometry a pattern reads.
-    fn evaluate_after_occurrence_move(&mut self, patterns_components: bool) {
+    fn evaluate_after_occurrence_move(&mut self, patterns_components: bool, keep: &std::collections::BTreeSet<u64>) {
         if patterns_components {
-            self.reconcile_component_patterns_if_changed();
+            self.reconcile_component_patterns_if_changed(keep);
         }
         self.model.evaluate(&self.doc);
         self.evaluations = self.evaluations.saturating_add(1);
         self.sync_capture_position_state();
-        if patterns_components && self.reconcile_component_patterns_if_changed() {
+        if patterns_components && self.reconcile_component_patterns_if_changed(keep) {
             self.model.evaluate(&self.doc);
             self.evaluations = self.evaluations.saturating_add(1);
             self.sync_capture_position_state();

@@ -520,3 +520,79 @@ fn chained_component_pattern_and_subassembly_seed_follow_solved_pose_in_one_refr
     set_s_and_single_refresh(&mut nested, "150 mm");
     assert_xy_close(&component_xy_positions(&nested, "Seed"), &[(0.0, -75.0), (0.0, 75.0)], "subassembly seed single refresh at S=150");
 }
+
+#[test]
+fn a_copy_held_by_its_own_joint_stays_where_the_joint_puts_it() {
+    let world_xyz = |s: &Session, occ: u64| -> (f64, f64, f64) {
+        let m = solidcraft_doc::joints::occurrence_world(&s.doc, occ);
+        (m[3][0], m[3][1], m[3][2])
+    };
+    let assert_xyz = |actual: (f64, f64, f64), expected: (f64, f64, f64), ctx: &str| {
+        assert!(
+            (actual.0 - expected.0).abs() < 1e-4 && (actual.1 - expected.1).abs() < 1e-4 && (actual.2 - expected.2).abs() < 1e-4,
+            "{ctx}: expected {expected:?}, got {actual:?}"
+        );
+    };
+
+    // Part A: Direct rigid joint from grounded `Base` to pattern copy 1 (count = 3, spacing D).
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "30 mm"}));
+    let base_occ = run(&mut s, "component.create", json!({"name": "Base", "grounded": true}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, -5], "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let pin_occ = run(&mut s, "component.create", json!({"name": "Pin", "grounded": true}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 10, "center": [0, 0, 5], "operation": "new", "body_name": "Shaft"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 3, "spacing1": "D"}));
+
+    let pin_comp = s.doc.components.iter().find(|c| c.name == "Pin").unwrap().id;
+    let mut copies: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.component == pin_comp && o.id != pin_occ).map(|o| o.id).collect();
+    copies.sort_by(|&a, &b| world_xyz(&s, a).0.total_cmp(&world_xyz(&s, b).0));
+    assert_eq!(copies.len(), 2, "expected two pattern copies");
+    let (copy1, copy2) = (copies[0], copies[1]);
+
+    let joint_id = run(&mut s, "joint.as_built", json!({"type": "rigid", "a": base_occ, "b": copy1, "name": "HoldCopy"}))["joint"].as_u64().unwrap();
+    run(&mut s, "joint.edit", json!({"joint": joint_id, "offset": 10}));
+
+    assert_xyz(world_xyz(&s, pin_occ), (0.0, 0.0, 0.0), "seed stays at z=0");
+    assert_xyz(world_xyz(&s, copy1), (30.0, 0.0, 10.0), "jointed copy moves to z=10");
+    assert_xyz(world_xyz(&s, copy2), (60.0, 0.0, 0.0), "unjointed copy stays at pattern spacing");
+
+    // Second refresh keeps the jointed copy where its joint holds it.
+    s.refresh();
+    assert_xyz(world_xyz(&s, pin_occ), (0.0, 0.0, 0.0), "second refresh keeps seed at z=0");
+    assert_xyz(world_xyz(&s, copy1), (30.0, 0.0, 10.0), "second refresh keeps jointed copy at z=10");
+    assert_xyz(world_xyz(&s, copy2), (60.0, 0.0, 0.0), "second refresh keeps unjointed copy at pattern spacing");
+
+    // Changing spacing moves copy2 while the jointed copy stays where its joint holds it.
+    run(&mut s, "parameters.change", json!({"name": "D", "expression": "45 mm"}));
+    assert_xyz(world_xyz(&s, pin_occ), (0.0, 0.0, 0.0), "seed stays at origin after spacing edit");
+    assert_xyz(world_xyz(&s, copy1), (30.0, 0.0, 10.0), "jointed copy resists spacing edit");
+    assert_xyz(world_xyz(&s, copy2), (90.0, 0.0, 0.0), "unjointed copy follows new spacing");
+
+    // Part B: Copy reached through an intermediate part (`Base` -> `Link` -> `copy`).
+    let mut s2 = Session::default();
+    let base2 = run(&mut s2, "component.create", json!({"name": "Base", "grounded": true}))["occurrence"].as_u64().unwrap();
+    run(&mut s2, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, -5], "operation": "new", "body_name": "Plate"}));
+    run(&mut s2, "component.activate", json!({"component": "root"}));
+    let link = run(&mut s2, "component.create", json!({"name": "Link", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s2, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [15, 0, 5], "operation": "new", "body_name": "Arm"}));
+    run(&mut s2, "component.activate", json!({"component": "root"}));
+    let pin2 = run(&mut s2, "component.create", json!({"name": "Pin", "grounded": true}))["occurrence"].as_u64().unwrap();
+    run(&mut s2, "solid.box", json!({"length": 6, "width": 6, "height": 10, "center": [0, 0, 5], "operation": "new", "body_name": "Shaft"}));
+    run(&mut s2, "component.activate", json!({"component": "root"}));
+    run(&mut s2, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+
+    let pin2_comp = s2.doc.components.iter().find(|c| c.name == "Pin").unwrap().id;
+    let copy_via_link = s2.doc.occurrences.iter().find(|o| o.component == pin2_comp && o.id != pin2).unwrap().id;
+    let j_base_link = run(&mut s2, "joint.as_built", json!({"type": "rigid", "a": base2, "b": link, "name": "BaseLink"}))["joint"].as_u64().unwrap();
+    run(&mut s2, "joint.as_built", json!({"type": "rigid", "a": link, "b": copy_via_link, "name": "LinkCopy"}));
+    run(&mut s2, "joint.edit", json!({"joint": j_base_link, "offset": 12}));
+
+    assert_xyz(world_xyz(&s2, pin2), (0.0, 0.0, 0.0), "seed stays at z=0 in indirect chain");
+    assert_xyz(world_xyz(&s2, link), (0.0, 0.0, 12.0), "intermediate link moves to z=12");
+    assert_xyz(world_xyz(&s2, copy_via_link), (30.0, 0.0, 12.0), "copy held via intermediate part moves to z=12");
+    s2.refresh();
+    assert_xyz(world_xyz(&s2, pin2), (0.0, 0.0, 0.0), "second refresh keeps seed at z=0 in indirect chain");
+    assert_xyz(world_xyz(&s2, copy_via_link), (30.0, 0.0, 12.0), "indirectly jointed copy stays at z=12");
+}
