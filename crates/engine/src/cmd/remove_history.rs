@@ -187,6 +187,32 @@ fn rewrite_strings(v: &mut Value, f: &dyn Fn(&str) -> Option<String>) -> bool {
     }
 }
 
+/// `text` with the face names `map` moves moved, or `None` when it names none of them. Only a
+/// name the map moves counts: an order-only canonicalization from `remap_topology` must neither
+/// rewrite untouched strings nor block rewriting an unsorted legacy edge name.
+fn renamed_text(text: &str, map: &BTreeMap<String, Option<String>>) -> Option<String> {
+    if map.is_empty() || !text.contains(':') || text.len() > 64 * 1024 {
+        return None;
+    }
+    let (none, none_bodies) = (BTreeMap::new(), BTreeMap::new());
+    let baseline = solidcraft_doc::remap_topology(text, &none, &none_bodies);
+    let mapped = solidcraft_doc::remap_topology_faces(text, &none, &none_bodies, map).ok()?;
+    (mapped != baseline).then_some(mapped)
+}
+
+/// Whether a string in `v` names a face `map` moves: one the renaming rewrites (in any spelling it
+/// reads, an older design's included), or one an attachment finds by name or unsplit stem.
+fn names_any(v: &Value, map: &BTreeMap<String, Option<String>>) -> bool {
+    match v {
+        Value::String(text) => {
+            map.contains_key(text.as_str()) || map.contains_key(solidcraft_doc::naming::strip_piece(text)) || renamed_text(text, map).is_some()
+        }
+        Value::Array(items) => items.iter().any(|i| names_any(i, map)),
+        Value::Object(fields) => fields.values().any(|i| names_any(i, map)),
+        _ => false,
+    }
+}
+
 /// `item` with every face or edge name in it moved through `faces`; unchanged when none is.
 pub(super) fn moved<T: serde::Serialize + serde::de::DeserializeOwned>(item: &mut T, rename: &dyn Fn(&str) -> Option<String>) -> Result<()> {
     let mut value = serde_json::to_value(&*item).map_err(|e| bad(CMD, e.to_string()))?;
@@ -441,27 +467,34 @@ fn trial(
     // The body's face names, each to the base feature's face it became; a name another body's
     // face also has is left alone.
     // Only this body's names are looked for: the other bodies' names are read, never copied.
-    // And only those the design's text holds: `moved` rewrites the strings of the features as
-    // they are written out, and an attachment is found by its name or its unsplit stem (a prefix
-    // of it), so a name the text does not hold renames nothing. The other bodies' names, slow to
-    // work out on a large design (a third of a second at 743 bodies, #33250), are then read only
-    // when one is held. A name with a character JSON writes escaped is taken as held.
-    let text = serde_json::to_string(&*s.doc).ok();
-    let held = |n: &str| text.as_deref().is_none_or(|t| n.chars().any(|c| c == '"' || c == '\\' || c.is_control()) || t.contains(n));
-    let own: BTreeSet<&str> = frozen.names.iter().map(String::as_str).filter(|n| !n.is_empty() && held(n)).collect();
+    let own: BTreeSet<&str> = frozen.names.iter().map(String::as_str).filter(|n| !n.is_empty()).collect();
+    // The other bodies' names are slow to work out on a large design (a third of a second at 743
+    // bodies, #33250), and only matter when the design names one of this body's faces: they are
+    // read only then. Whether it does is asked of the renaming itself, with every name of the body
+    // moved, over the whole design (every feature, joint and painted face of the body, more than
+    // the renaming below reaches), so any spelling it reads counts, an older design's included.
+    let every: BTreeMap<String, Option<String>> = own.iter().map(|n| ((*n).to_owned(), Some(format!("F{base}:face:0")))).collect();
+    let named = |v: Result<Value>| v.map_or(true, |v| names_any(&v, &every));
+    let used = s.doc.features.iter().any(|f| named(serde_json::to_value(f).map_err(|e| bad(CMD, e.to_string()))))
+        || s.doc.assembly.joints.iter().any(|j| named(serde_json::to_value(j).map_err(|e| bad(CMD, e.to_string()))))
+        || s.doc
+            .appearances
+            .faces
+            .iter()
+            .any(|f| f.body == name && f.name.as_deref().is_some_and(|n| names_any(&Value::String(n.to_owned()), &every)));
     let state_now = s.model.state();
     let mut other_names: BTreeSet<&str> = BTreeSet::new();
-    let other_faces: Vec<_> = if own.is_empty() {
-        Vec::new()
-    } else {
+    let other_faces: Vec<_> = if used {
         state_now.bodies.iter().filter(|b| b.name != name && !b.body.is_mesh()).map(solidcraft_doc::naming::face_names).collect()
+    } else {
+        Vec::new()
     };
     for faces in &other_faces {
         other_names.extend(faces.iter().filter_map(|n| own.get(n.as_str()).copied()));
     }
     let mut map: BTreeMap<String, Option<String>> = BTreeMap::new();
     for (k, old) in frozen.names.iter().enumerate() {
-        if !own.contains(old.as_str()) || other_names.contains(old.as_str()) {
+        if old.is_empty() || other_names.contains(old.as_str()) {
             continue;
         }
         let new = frozen.faces.get(k).copied().flatten().map(|i| format!("F{base}:face:{i}"));
@@ -486,18 +519,7 @@ fn trial(
     };
     let probe_state = || probe.get_or_init(evaluate_probe).state();
     let notes = doc.rebind_frozen_faces_with(&s.doc, name, base, &renamed, &s.model.state(), solidcraft_doc::After::Later(&probe_state));
-    let none = BTreeMap::new();
-    let none_bodies = BTreeMap::new();
-    let rename = |text: &str| -> Option<String> {
-        if map.is_empty() || !text.contains(':') || text.len() > 64 * 1024 {
-            return None;
-        }
-        // Only a name the map moves: an order-only canonicalization from `remap_topology` must
-        // neither rewrite untouched strings nor block rewriting an unsorted legacy edge name.
-        let baseline = solidcraft_doc::remap_topology(text, &none, &none_bodies);
-        let mapped = solidcraft_doc::remap_topology_faces(text, &none, &none_bodies, &map).ok()?;
-        (mapped != baseline).then_some(mapped)
-    };
+    let rename = |text: &str| renamed_text(text, &map);
     // Features before the base still find the faces the features kept before them made.
     let at = doc.feature_index(base).unwrap_or(usize::MAX);
     let later: BTreeSet<u64> = doc.features.iter().skip(at.saturating_add(1)).map(|f| f.id).collect();
