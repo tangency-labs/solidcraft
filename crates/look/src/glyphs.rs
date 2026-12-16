@@ -59,21 +59,22 @@ pub fn paint_glyph(ui: &Ui, c: Caption, maximized: bool, at: egui::Pos2, s: Stro
     }
 }
 
-/// [`Glyphs::badge`]: the `lock`, `pin` or `free` status badge in `r`.
+/// The closed or open lock, pin or free status badge.
 pub fn badge(p: &egui::Painter, r: Rect, name: &str, c: Color32) {
     let s = Stroke::new(1.3, c);
     match name {
-        "lock" => {
+        "lock" | "lock-open" => {
+            let closed = name == "lock";
             let body = Rect::from_min_max(pos2(r.left() + 1.5, r.center().y - 0.5), pos2(r.right() - 1.5, r.bottom() - 0.5));
             p.rect_filled(body, 1.5, c);
             let top = pos2(r.center().x, r.top() + 4.0);
             p.add(egui::Shape::line(
-                (0..=8)
+                (0..=if closed { 8 } else { 6 })
                     .map(|k| {
                         let a = std::f32::consts::PI * (k as f32 / 8.0);
                         pos2(top.x - 3.2 * a.cos(), top.y - 3.2 * a.sin() + 1.0)
                     })
-                    .chain([pos2(top.x + 3.2, body.top())])
+                    .chain(closed.then_some(pos2(top.x + 3.2, body.top())))
                     .collect(),
                 s,
             ));

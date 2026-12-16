@@ -3585,41 +3585,20 @@ fn rigid_joint_component_is_fully_constrained_in_move_copy() {
 }
 
 #[test]
-fn a_grounded_component_moves_in_move_copy_and_stays_grounded() {
-    // A design's first component is grounded when it is made; Move/Copy must still move it.
-    let (mut h, base, part, _) = jointed_pair_harness("rigid", [0.0, 0.0, 1.0]);
+fn move_copy_grounded_placement_cannot_move() {
+    let (mut h, base, _, _) = jointed_pair_harness("rigid", [0.0, 0.0, 1.0]);
     open_on_occurrence(&mut h.app, vec![base], false);
-    {
-        let d = h.app.dialog.as_ref().unwrap();
-        let c = constraint(&h.app, d);
-        assert!(matches!(c, MoveConstraint::Free), "a grounded component is free to move here, got {c:?}");
-        assert!(can_edit_values(&h.app, d));
-        assert!(triad(&h.app, d).is_some(), "a grounded component shows the triad");
-    }
-    type_x(&mut h, "10 mm");
-    h.frames(2);
-    let cmds = commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    let moved = cmds.iter().find(|(id, _)| id == "occurrence.move").expect("expected occurrence.move");
-    assert_eq!(moved.1["occurrence"], json!(base));
-    assert_eq!(moved.1["move_grounded"], json!(true), "the move must say it may move a grounded part: {cmds:?}");
-    // The part joined to it moves with it in the commands themselves, so it also goes along when
-    // the move is left pending for Capture Position, and in the preview.
-    let moved_occs: Vec<u64> = cmds.iter().filter(|(id, _)| id == "occurrence.move").filter_map(|(_, p)| p["occurrence"].as_u64()).collect();
-    assert!(moved_occs.contains(&part), "the joined part moves with the grounded base: {cmds:?}");
-    let mut prev = Vec::new();
-    preview(&h.app, h.app.dialog.as_ref().unwrap(), &mut prev);
-    let prev_bodies: Vec<&str> = prev.first().and_then(|(_, p)| p["bodies"].as_array()).into_iter().flatten().filter_map(Value::as_str).collect();
-    assert!(prev_bodies.contains(&"Body1") && prev_bodies.contains(&"Body2"), "the preview shows the joined part moving too: {prev_bodies:?}");
-    for (id, p) in cmds {
-        h.app.run(&id, p).unwrap();
-    }
-    h.settle();
-    let center = |h: &mut crate::scenario::Harness, occ: u64| {
-        h.app.run("occurrence.properties", json!({"occurrence": occ})).unwrap()["total"]["center_of_mass"][0].as_f64().unwrap()
-    };
-    assert!((center(&mut h, base) - 10.0).abs() < 1e-4, "the grounded base moved 10 mm along X");
-    assert!((center(&mut h, part) - 10.0).abs() < 1e-4, "the part joined to it follows");
-    assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == base && o.grounded), "the base stays grounded");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(constraint(&h.app, d), MoveConstraint::FullyConstrained { .. }));
+    assert!(!can_edit_values(&h.app, d));
+    assert!(triad(&h.app, d).is_none());
+    assert!(commands(&h.app, d).unwrap().is_empty());
+
+    h.app.run("occurrence.ground", json!({"occurrence": base, "grounded": false})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(constraint(&h.app, d), MoveConstraint::Free));
+    assert!(can_edit_values(&h.app, d));
+    assert!(triad(&h.app, d).is_some());
 }
 
 #[test]

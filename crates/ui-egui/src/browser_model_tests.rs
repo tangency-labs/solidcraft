@@ -23,6 +23,37 @@ fn navigating_and_selecting_reuse_placements_but_rows_read_live_view_state() {
     assert!(Arc::ptr_eq(&after, &super::model_placement(&mut h.app, &[occurrence]).unwrap()));
 }
 
+#[test]
+fn browser_grounded_placement_toggles_on_right_click() {
+    let (mut h, _, occurrence) = fixture();
+    let copy = h.app.run("occurrence.copy", json!({"occurrence": occurrence, "translate": [20, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let is_grounded = |h: &Harness, id| h.app.session.doc.occurrences.iter().find(|o| o.id == id).unwrap().grounded;
+    let key = super::occurrence_key(&[occurrence]);
+    let handle = format!("ground:occurrence:{}", key.trim_start_matches("o:"));
+    let right_click_lock = |h: &mut Harness| {
+        let pos = crate::scenario::handle_at(&handle).expect("the placement has a lock");
+        h.frame_with(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            h.frame_with(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE }]);
+        }
+        h.frames(2);
+    };
+
+    h.settle();
+    assert!(!is_grounded(&h, occurrence));
+    right_click_lock(&mut h);
+    assert!(is_grounded(&h, occurrence));
+    assert!(!is_grounded(&h, copy));
+    assert!(h.app.session.drag_group(&[occurrence]).is_err());
+    assert!(h.app.session.drag_group(&[copy]).is_ok());
+    let move_part = json!({"occurrence": occurrence, "translate": [10, 0, 0]});
+    assert!(h.app.run("occurrence.move", move_part.clone()).unwrap_err().to_string().contains("grounded"));
+
+    right_click_lock(&mut h);
+    assert!(!is_grounded(&h, occurrence));
+    h.app.run("occurrence.move", move_part).unwrap();
+}
+
 /// The component rows' defect tips are worded in the interface language: changing it alone
 /// words them again.
 #[test]

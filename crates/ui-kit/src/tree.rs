@@ -103,6 +103,8 @@ pub struct Row<'a> {
     pub radio: Option<bool>,
     /// Trailing badges: "lock", "pin", "free".
     pub badges: &'a [&'a str],
+    /// Some(grounded) for a placement that can be fixed or freed in this design.
+    pub grounding: Option<bool>,
     /// A button right after the name: (icon, tooltip label), e.g. a feature's profile sketch.
     pub action: Option<(&'a str, &'a str)>,
     /// A message id the row's tooltip names it by (a body row: mesh, surface or solid body).
@@ -181,6 +183,8 @@ pub struct RowResp {
     pub eye: bool,
     pub eye_rect: Option<Rect>,
     pub radio: bool,
+    pub grounding_clicked: bool,
+    pub grounding_at: Option<Pos2>,
     /// The row's [`Row::action`] button was clicked.
     pub action: bool,
     pub hovered: bool,
@@ -424,6 +428,9 @@ pub(crate) fn tree_row_with_badges(
     let slot = if eye_end { t.space_10 } else { 18.0 };
     let radio_x = x + 14.0 + slot + 6.0;
     let radio_r = Rect::from_center_size(pos2(radio_x, cy), vec2(t.space_12 + t.space_3, r.height()));
+    let end = if (row.compact || eye_end) && row.eye.is_some() { eye_r.left() - t.space_4 } else { action_left };
+    let grounding_rect = Rect::from_min_max(pos2(end - eye_width, r.top()), pos2(end, r.bottom()));
+    let grounding = row.grounding.filter(|_| grounding_rect.left() >= radio_r.right());
     // The button right after the name takes room from the label; it is placed once the label is laid out.
     let (name_action_gap, name_action_size) = (t.space_8, t.space_16 + t.space_4);
     let name_action_width = if row.action.is_some() { name_action_gap + name_action_size } else { 0.0 };
@@ -436,6 +443,8 @@ pub(crate) fn tree_row_with_badges(
             2
         } else if row.radio.is_some() && radio_r.contains(p) {
             3
+        } else if grounding.is_some() && grounding_rect.contains(p) {
+            5
         } else {
             0
         }
@@ -532,8 +541,15 @@ pub(crate) fn tree_row_with_badges(
     // The label stops before the badges, which follow it, and the count, status and card edge
     // after them; a longer name ends in an ellipsis and its full text is in the tooltip (#22361).
     let badges_width = row.badges.len() as f32 * 15.0;
-    let end = if (row.compact || eye_end) && row.eye.is_some() { eye_r.left() - t.space_4 } else { action_left };
     let mut right = end;
+    if let Some(grounded) = grounding {
+        right = grounding_rect.left() - t.space_4;
+        let rect = Rect::from_center_size(grounding_rect.center(), vec2(t.space_12, t.space_12));
+        let ink = if hover_on == 5 { t.text } else { t.text_dim };
+        badge(ui.painter(), rect, if grounded { "lock" } else { "lock-open" }, ink);
+        out.grounding_at = Some(rect.center());
+        out.grounding_clicked = click_on == 5 && (resp.clicked() || resp.secondary_clicked());
+    }
     if let Some(status) = row.status {
         right -= t.space_16;
         let sr = Rect::from_center_size(pos2(right + t.space_8, cy), vec2(t.space_14, t.space_14));
@@ -660,6 +676,7 @@ pub(crate) fn tree_row_with_badges(
         } else {
             solidcraft_ui_text::tr_by_id("ui.activate")
         }),
+        5 => grounding.map(|grounded| solidcraft_ui_text::tr_by_id(if grounded { "ui.unground" } else { "cmd.occurrence_ground" })),
         _ => None,
     };
     let state = row.kind_tip.map(solidcraft_ui_text::tr_by_id).or(row.tip);
@@ -707,7 +724,7 @@ pub(crate) fn tree_row_with_badges(
     out.clicked = resp.clicked() && click_on == 0 && !action_click;
     out.double = resp.double_clicked() && click_on == 0 && !action_click;
     out.resp = Some(resp.clone());
-    if resp.secondary_clicked() {
+    if resp.secondary_clicked() && !out.grounding_clicked {
         out.secondary = resp.interact_pointer_pos().or(Some(r.left_bottom()));
     }
     out
