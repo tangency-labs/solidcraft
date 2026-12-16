@@ -1389,7 +1389,6 @@ pub fn cubic_cleanup_chord(points: [Vec2; 4], tolerance: f64, others: &[Vec<Seg2
     })
 }
 
-<<<<<<< HEAD
 // A pair of outward-rounded coordinates. Every subdivision below encloses the
 // exact restriction of the input cubic, including de Casteljau rounding.
 #[derive(Clone, Copy)]
@@ -1722,8 +1721,6 @@ pub fn cubic_cleanup_corners(
     Some(out)
 }
 
-||||||| 2b5f1953cf
-=======
 /// An oriented planar boundary curve, independent of a kernel's topology.
 pub enum BoundaryCurve {
     /// A straight edge, in traversal order.
@@ -1790,7 +1787,6 @@ pub fn boundary_area_and_probes(
     (area.abs() * 0.5, probes)
 }
 
->>>>>>> origin/main
 #[cfg(test)]
 mod tests {
     use super::*;
