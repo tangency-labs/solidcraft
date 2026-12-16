@@ -2,6 +2,7 @@
 //! following, as Offset Face does, or extrudes their outline. The window's Flat face row says
 //! which, and is kept for the next time (`press_pull_extrudes_faces`).
 
+use solidcraft_engine::doc::expr::without_formula_marker;
 use solidcraft_engine::{Sel, Session};
 
 use crate::dialogs::tool_body::ToolBody;
@@ -59,25 +60,32 @@ pub(crate) fn row(app: &mut SolveApp, d: &Dialog, host: &mut impl ToolBody) {
 }
 
 /// Opens a Press Pull window again as the kind its picks and the Flat face row ask for, with the
-/// same picks and distance. An extrude's start distance, not changed yet, gives way to Offset
-/// Face's: it is often more than the face can move.
+/// same picks and distance; Cancel still puts back the selection from before the first one. An
+/// extrude's start distance, not changed yet, gives way to Offset Face's: it is often more than
+/// the face can move.
 pub(crate) fn sync(app: &mut SolveApp) {
     let Some(d) = app.dialog.as_ref().filter(|d| d.press_pull && app.applying.is_none()) else { return };
     let distance = match &d.kind {
         Kind::OffsetFaces { distance } if !moves(app, picks(d)) && picks(d).iter().all(|pick| flat(&app.session, pick)) => Some(distance.clone()),
         Kind::Extrude { distance, direction, .. } if moves(app, picks(d)) => match *direction {
             // A reversed extrude measures its distance against the normal.
-            1 | TWO_SIDES_REVERSED => Some(crate::dialogs_assembly::signed_text(distance, -1.0)),
-            _ => (*distance != crate::dialogs::extrude_start_distance(app)).then(|| distance.clone()),
+            1 | TWO_SIDES_REVERSED => Some(crate::dialogs_assembly::signed_text(without_formula_marker(distance), -1.0)),
+            _ => (d.distance_kept || *distance != crate::dialogs::extrude_start_distance(app)).then(|| distance.clone()),
         },
         _ => return,
     };
     let picks = picks(d).to_vec();
+    let Some((preselection, opened)) = app.dialog.as_mut().map(|d| (d.preselection.take(), d.opened)) else { return };
     crate::dialogs::cancel(app);
     app.session.selection = picks;
     open(app);
+    let Some(d) = &mut app.dialog else { return };
+    d.preselection = preselection;
+    // The same window to the user: it stays where it was dragged.
+    d.opened = opened;
+    d.distance_kept = distance.is_some();
     if let Some(distance) = distance
-        && let Some((.., value)) = app.dialog.as_mut().and_then(Dialog::primary)
+        && let Some((.., value)) = d.primary()
     {
         *value = distance;
     }

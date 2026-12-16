@@ -1850,6 +1850,96 @@ fn press_pull_s_flat_face_row_switches_between_move_and_extrude() {
     assert_eq!(h.app.session.doc.features.len(), 1);
 }
 
+/// A 20 × 20 × 10 box with its top selected and Press Pull started on it.
+fn press_pull_on_a_top() -> (crate::scenario::Harness, Sel) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0]})).unwrap();
+    let top = face(&h.app, Vec3::new(10.0, 10.0, 10.0));
+    h.app.session.selection = vec![top.clone()];
+    h.step(&json!({"start": "solid.press_pull"})).unwrap();
+    h.frames(3);
+    (h, top)
+}
+
+/// Chooses `side` in the Flat face row.
+fn choose_flat_face(h: &mut crate::scenario::Harness, side: &str) {
+    h.step(&json!({"widget": side, "near": "Flat face"})).unwrap();
+    h.frames(3);
+}
+
+/// Types `text` over the window's distance.
+fn type_distance(h: &mut crate::scenario::Harness, text: &str) {
+    h.step(&json!({"click": {"handle": "dialog:Distance"}})).unwrap();
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"text": text})).unwrap();
+    h.frames(2);
+}
+
+/// Cancel after the Flat face row changed the window puts back the selection Press Pull started
+/// from, not the picks made in the window (#20226).
+#[test]
+fn cancel_after_switching_the_flat_face_row_restores_the_first_selection() {
+    for instead in [false, true] {
+        let (mut h, top) = press_pull_on_a_top();
+        let side = face(&h.app, Vec3::new(20.0, 10.0, 5.0));
+        let d = h.app.dialog.as_mut().unwrap();
+        d.pick(&h.app.session, side.clone());
+        if instead {
+            d.pick(&h.app.session, top.clone());
+        }
+        let picked = if instead { vec![side] } else { vec![top.clone(), side] };
+        assert_eq!(d.inputs[0].items, picked);
+        choose_flat_face(&mut h, "Extrude");
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(matches!(d.kind, Kind::Extrude { .. }) && d.inputs[0].items == picked);
+        h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.selection, vec![top], "instead {instead}");
+    }
+}
+
+/// A Press Pull window dragged aside stays there when the Flat face row switches it (#20226).
+#[test]
+fn a_dragged_window_stays_put_when_the_flat_face_row_switches_it() {
+    let (mut h, _) = press_pull_on_a_top();
+    let title = crate::scenario::handle_at("dialog:title").unwrap();
+    h.call("ui.drag", json!({"x0": title.x, "y0": title.y, "x1": title.x - 300.0, "y1": title.y, "steps": 8}));
+    h.frames(4);
+    let left = |h: &crate::scenario::Harness| h.app.viewport.dialog_rect.unwrap().min.x;
+    let dragged = left(&h);
+    for side in ["Extrude", "Move"] {
+        choose_flat_face(&mut h, side);
+        assert!((left(&h) - dragged).abs() < 50.0, "{side}: dragged to {dragged}, now at {}", left(&h));
+    }
+}
+
+/// A distance typed in Move that reads as Extrude's start distance is still a typed one: it stays
+/// through Extrude and back (#20226).
+#[test]
+fn a_typed_distance_like_extrude_s_start_survives_the_flat_face_row() {
+    let (mut h, _) = press_pull_on_a_top();
+    let start = crate::dialogs::extrude_start_distance(&h.app);
+    type_distance(&mut h, &start);
+    choose_flat_face(&mut h, "Extrude");
+    choose_flat_face(&mut h, "Move");
+    let kind = &h.app.dialog.as_ref().unwrap().kind;
+    assert!(matches!(kind, Kind::OffsetFaces { distance } if *distance == start), "{start}: {kind:?}");
+}
+
+/// A reversed extrude's distance typed as a formula (`=3 mm`) moves the face 3 mm the other way
+/// (#20226).
+#[test]
+fn a_reversed_formula_distance_is_negated_for_move() {
+    let (mut h, _) = press_pull_on_a_top();
+    choose_flat_face(&mut h, "Extrude");
+    h.step(&json!({"widget": "Reverse Direction"})).unwrap();
+    h.frames(2);
+    type_distance(&mut h, "=3 mm");
+    choose_flat_face(&mut h, "Move");
+    let Some(Kind::OffsetFaces { distance }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("{:?}", h.app.dialog) };
+    assert_eq!(h.app.session.doc.eval(distance, ValueKind::Length).ok(), Some(-3.0), "{distance}");
+}
+
 /// Whether an accessibility node labeled `text` is drawn inside the published rect
 /// `rect_handle` ("dialog:header" is the dialog's heading band), so a same-named widget
 /// elsewhere on screen cannot satisfy the check.
