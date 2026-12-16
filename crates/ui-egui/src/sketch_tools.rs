@@ -3022,14 +3022,15 @@ pub fn constraint_glyphs_visible_at_scale(px_per_mm: f32, hide_when_zoomed_out: 
     !hide_when_zoomed_out || px_per_mm >= MIN_GLYPH_PX_PER_MM || span_px() >= MIN_GLYPH_SPAN_PX
 }
 
-/// The larger side, in screen pixels, of the bounds of the active sketch's points and curves. It
+/// The larger side, in screen pixels, of the bounds of planar geometry and 3D wire fit points. It
 /// stops measuring once that reaches `MIN_GLYPH_SPAN_PX`, so a large sketch costs no more.
 fn sketch_span_px(ss: &solidcraft_engine::doc::SolvedSketch, proj: &Proj) -> f32 {
     let sk = &ss.sketch;
     let at = sk.points.iter().map(|p| p.pos).chain((0..sk.curves.len()).flat_map(|c| sk.polyline(c)));
     let mut r = egui::Rect::NOTHING;
-    for q in at {
-        if let Some(p) = proj.to_screen(ss.plane.to_world(q)) {
+    let world = at.map(|q| ss.plane.to_world(q)).chain(sk.wires.iter().flat_map(|w| w.fit.iter().copied()));
+    for q in world {
+        if let Some(p) = proj.to_screen(q) {
             r.extend_with(p);
             if r.width().max(r.height()) >= MIN_GLYPH_SPAN_PX {
                 return r.width().max(r.height());
@@ -3202,7 +3203,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         anchors.extend(
             glyph_anchors(&ss.sketch, &c.kind)
                 .into_iter()
-                .map(|(at, dir)| (c.id.clone(), None, ss.plane.to_world(at), dir.map(|d| ss.plane.to_world(at + d) - ss.plane.to_world(at)))),
+                .map(|(at, dir)| (c.id.clone(), None, ss.plane.to_world(at), dir.map(|d| ss.plane.dir_to_world(d)))),
         );
     }
     // Geometry fixed by its own flag rather than a Fix constraint shows the Fix glyph too.
@@ -3210,18 +3211,19 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         if app.ui.constraint_glyphs_selected_only && !fixed_matches_selection(&ss.sketch, fixed, &app.session.selection) {
             continue;
         }
-        anchors.push((id, Some(fixed), ss.plane.to_world(at), dir.map(|d| ss.plane.to_world(at + d) - ss.plane.to_world(at))));
+        anchors.push((id, Some(fixed), ss.plane.to_world(at), dir.map(|d| ss.plane.dir_to_world(d))));
     }
     for c in &ss.sketch.wire_constraints {
         if wire_glyph_kind(&c.kind).is_none() {
             continue;
         }
         if app.ui.constraint_glyphs_selected_only
+            && !constraint_is_failing(&ss.report, &c.id)
             && picked.as_deref() != Some(c.id.as_str())
             && !app.session.selection.iter().any(|s| match s {
                 solidcraft_engine::Sel::SketchConstraint { id } => id == &c.id,
                 solidcraft_engine::Sel::SketchCurve { id, .. } => c.kind.wires().contains(&id.as_str()),
-                solidcraft_engine::Sel::SketchPoint { id } => ss.sketch.wire_point(id).is_some_and(|p| c.kind.points().contains(&p)),
+                solidcraft_engine::Sel::SketchPoint { id } => selected_wire_point(&ss.sketch, sid, id).is_some_and(|p| c.kind.points().contains(&p)),
                 _ => false,
             })
         {
@@ -3331,7 +3333,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
             .or_else(|| ss.sketch.wire_constraints.iter().find(|c| &c.id == id).and_then(|c| wire_glyph_kind(&c.kind)));
         let Some(kind) = kind else { continue };
         let group = glyph_group(&ss.sketch, id);
-        let failing = group.iter().any(|g| ss.report.failing.contains(g));
+        let failing = group.iter().any(|g| constraint_is_failing(&ss.report, g));
         // Redundant (already implied by the others, but holding): dimmed, not an error.
         let redundant = !failing && group.iter().all(|g| ss.report.redundant.contains(g));
         let selected = picked.as_deref() == Some(id.as_str())
@@ -3577,6 +3579,23 @@ fn wire_glyph_kind(k: &solidcraft_engine::sketch::WireConstraintKind) -> Option<
     })
 }
 
+/// Both solvers retain failing constraints in their own reports.
+fn constraint_is_failing(report: &solidcraft_engine::sketch::SolveReport, id: &str) -> bool {
+    report.failing.iter().any(|g| g == id) || report.wires.as_ref().is_some_and(|r| r.failing.iter().any(|g| g == id))
+}
+
+/// Resolve a wire endpoint selection, checking the owner of a scoped viewport pick.
+pub(crate) fn selected_wire_point(sk: &solidcraft_engine::sketch::Sketch, sid: u64, id: &str) -> Option<solidcraft_engine::sketch::WirePoint> {
+    if let Some((owner, point)) = id.split_once(':') {
+        if owner.parse::<u64>().ok()? != sid {
+            return None;
+        }
+        let (wire, index) = point.rsplit_once(':')?;
+        return sk.wire_point(&format!("{wire}@{index}"));
+    }
+    sk.wire_point(id)
+}
+
 /// Where a 3D constraint's markers go, in the world: its point, or the middle of each line.
 fn wire_glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_engine::sketch::WireConstraintKind) -> Vec<Vec3> {
     use solidcraft_engine::sketch::WireConstraintKind as W;
@@ -3589,7 +3608,7 @@ fn wire_glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_eng
             .filter_map(|id| {
                 let w = sk.wires.get(sk.wire_index(id)?)?;
                 // Drawn line endpoints are exact world geometry, independent of its display mesh.
-                Some((*w.fit.first()? + *w.fit.last()?) * 0.5)
+                Some(w.fit.first()?.lerp(*w.fit.last()?, 0.5))
             })
             .collect(),
     }
@@ -3883,6 +3902,36 @@ mod glyph_zoom_tests {
         CURSOR_REACH, GLYPH, MIN_GLYPH_PX_PER_MM, MIN_GLYPH_SPAN_PX, constraint_glyphs_visible_at_scale, glyph_label_rect, glyph_label_wrap_width,
         glyph_px, nearest_glyph,
     };
+
+    #[test]
+    fn wire_glyph_span_and_scoped_endpoint_selection() {
+        let mut h = crate::scenario::Harness::new();
+        let sid = h.app.run("sketch.create", serde_json::json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.options", serde_json::json!({"sketch_3d":true})).unwrap();
+        let id = h.app.run("sketch.line3d", serde_json::json!({"points":[[0,0,0],[400,0,0]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let ss = state.sketch(sid).unwrap();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let proj = crate::viewport::projection(&h.app, rect);
+        let a = proj.to_screen(cad_values::Vec3::ZERO).unwrap();
+        let b = proj.to_screen(cad_values::Vec3::new(400.0, 0.0, 0.0)).unwrap();
+        // A single straight wire's projected bounds are exactly its two endpoints' bounds.
+        let expected = (a.x - b.x).abs().max((a.y - b.y).abs());
+        assert!(expected > 0.0);
+        assert_eq!(super::sketch_span_px(ss, &proj), expected);
+        let endpoint = super::selected_wire_point(&ss.sketch, sid, &format!("{sid}:{id}:0")).unwrap();
+        assert_eq!(endpoint, ss.sketch.wire_point(&format!("{id}@0")).unwrap());
+        assert!(super::selected_wire_point(&ss.sketch, sid + 1, &format!("{sid}:{id}:0")).is_none());
+        assert!(super::selected_wire_point(&ss.sketch, sid, &format!("{sid}:{id}:99")).is_none());
+        let mut report = ss.report.clone();
+        report.failing.clear();
+        report.wires.get_or_insert_with(Default::default).failing = vec!["wire-failure".into()];
+        assert!(super::constraint_is_failing(&report, "wire-failure"));
+        assert!(!super::constraint_is_failing(&report, "other"));
+        report.wires = None;
+        report.failing.push("planar-failure".into());
+        assert!(super::constraint_is_failing(&report, "planar-failure"));
+    }
 
     /// A sketch that is small on screen.
     fn small() -> f32 {

@@ -15212,8 +15212,9 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
     for item in &app.session.selection {
         if let Sel::SketchPoint { id } = item
-            && let Some(ss) = app.session.active_sketch.and_then(|sid| st.sketch(sid))
-            && let Some(point) = ss.sketch.wire_point(id).and_then(|p| ss.sketch.wire_point_at(&p))
+            && let Some(sid) = app.session.active_sketch
+            && let Some(ss) = st.sketch(sid)
+            && let Some(point) = crate::sketch_tools::selected_wire_point(&ss.sketch, sid, id).and_then(|p| ss.sketch.wire_point_at(&p))
             && let Some(pos) = proj.to_screen(point)
         {
             crate::tools::highlight_point(painter, pos);
