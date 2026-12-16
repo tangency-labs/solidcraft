@@ -57,9 +57,9 @@ use crate::query::planar_disjoint::planar_interiors_disjoint;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::brep::p2::is_manifold_solid;
+use crate::topology::brep::p2::{is_manifold_solid, ArenaNotifyState};
 use crate::topology::brep::p3::brep_copy;
-use crate::topology::brep::p5::transform;
+use crate::topology::brep::p5::transform_with_notifications;
 use crate::topology::face::p2::faceuses;
 use crate::topology::{edge, edgeuse::p1 as eu1, loopuse, Brep, FaceId, ShellId};
 use crate::{EntityRef, Result, SolidError};
@@ -864,8 +864,20 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
     placement.translate(origin - centre);
     let mut a = brep_copy(k, a)?;
     let mut b = brep_copy(k, b)?;
-    transform(k, &mut a, &placement, None, true)?;
-    transform(k, &mut b, &placement, None, true)?;
+    // Keep the copies' edit notifications in a context with no caller callbacks.
+    let mut context = k.context.metadata_copy();
+    for body in [&mut a, &mut b] {
+        let mut state = ArenaNotifyState::with_attributes_of(body);
+        transform_with_notifications(
+            k,
+            body,
+            &placement,
+            None,
+            true,
+            Some(&mut state.env(Some(&mut context))),
+        )?;
+        state.restore_attributes(body)?;
+    }
     let _exact = NetScope::exact(k);
     let pa = Prepared::new(k, &a, origin)?;
     let pb = Prepared::new(k, &b, origin)?;
