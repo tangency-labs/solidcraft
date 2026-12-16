@@ -6,10 +6,10 @@
 
 use std::f64::consts::PI;
 
-use cad_values::{Plane, Region2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Vec3};
 use solidcraft_feature_frames::frames_api::JointPlateFailure as Error;
 use solidcraft_feature_frames::joint_plate as kj;
-use solidcraft_feature_frames::ops::frame_joint_plate::{Edges, HoleSettings, Joint, Lines, Measured, Settings, Sides, Slab, joint, layout};
+use solidcraft_feature_frames::ops::frame_joint_plate::{Edges, HoleSettings, Joint, Layout, Lines, Measured, Settings, Sides, Slab, joint, layout};
 use solidcraft_kernel::{BoolOp as BooleanOp, planar_regions_boolean};
 use solidcraft_math::prelude::*;
 
@@ -70,7 +70,10 @@ fn assert_slab(slab: &Slab, z: f64, from: f64, to: f64) {
 
 /// The kernel's layout members of `k_joint` with `measured`'s sizes.
 fn members(j: &Joint) -> Vec<kj::Member> {
-    j.axes.iter().map(|a| kj::Member { dir: a.dir, side: 0.0, width: 100.0, flat: 80.0, through: a.through, start: 0.0, reach: 260.0 }).collect()
+    j.axes
+        .iter()
+        .map(|a| kj::Member { dir: a.dir, side: 0.0, width: 100.0, flat: 80.0, through: a.through, start: 0.0, ends: None, reach: 260.0 })
+        .collect()
 }
 
 const STRAIGHT: kj::OutlineSpec = kj::OutlineSpec { edges: Edges::Straight, setback: 0.0, cutback: 0.0 };
@@ -252,14 +255,51 @@ fn fit_holes_sets_the_reaches() {
 
 /// A branch shorter than the reach gets no packer past its end: a T whose lower branch runs
 /// 50 to 170 along y under a 260 mm reach.
-#[test]
-fn a_short_branch_packer_stops_at_its_end() {
+/// A chord along x and a branch along y whose body runs only from 50 to 170, 10 mm under the plate.
+fn short_branch() -> (Joint, Vec<Measured>) {
     let lines = [(v(-500.0, 0.0, 0.0), v(500.0, 0.0, 0.0)), (v(0.0, 0.0, 0.0), v(0.0, 300.0, 0.0))];
-    let j = joint(&face(), &lines).unwrap();
     let mut ms = measured((-90.0, -10.0));
     ms.truncate(2);
     ms[1].lo.x = 50.0;
     ms[1].hi.x = 170.0;
+    (joint(&face(), &lines).unwrap(), ms)
+}
+
+/// The branch's hole centres along it: those off the chord's width.
+fn branch_holes(l: &Layout) -> Vec<f64> {
+    let centre = |h: &Loop2| h.segs.iter().find_map(|s| if let cad_values::Seg2::Arc { center, .. } = s { Some(center.y) } else { None });
+    l.plates[0].region.holes.iter().map(|h| centre(h).unwrap()).filter(|y| *y > 50.0).collect()
+}
+
+#[test]
+fn a_short_branchs_holes_stop_at_its_end() {
+    let (j, ms) = short_branch();
+    let l = layout(&j, &ms, &Settings { holes: Some(HOLES), ..PLAIN }).unwrap();
+    let ys = branch_holes(&l);
+    assert!(!ys.is_empty() && ys.iter().all(|y| *y <= 170.0 - HOLES.edge + 1e-6), "{ys:?}");
+
+    // Three holes don't fit on it: it is short, and the plate doesn't run on past it.
+    let l = layout(&j, &ms, &Settings { holes: Some(HOLES), fit_holes: Some(3), ..PLAIN }).unwrap();
+    let ys = branch_holes(&l);
+    assert!(ys.len() < 3 && ys.iter().all(|y| *y <= 170.0 - HOLES.edge + 1e-6), "{ys:?}");
+    assert_eq!(l.short, [1], "{l:?}");
+    assert_eq!(l.reaches[1], 170.0, "{l:?}");
+}
+
+/// A chord's holes stop at both its ends.
+#[test]
+fn a_short_chords_holes_stop_at_its_ends() {
+    let mut ms = measured((-100.0, 0.0));
+    (ms[0].lo.x, ms[0].hi.x) = (-120.0, 200.0);
+    let l = layout(&k_joint(), &ms, &Settings { holes: Some(HOLES), ..PLAIN }).unwrap();
+    let arc = |h: &Loop2| h.segs.iter().find_map(|s| if let cad_values::Seg2::Arc { center, .. } = s { Some(*center) } else { None });
+    let xs: Vec<f64> = l.plates[0].region.holes.iter().map(|h| arc(h).unwrap()).filter(|c| c.y.abs() < 1e-6).map(|c| c.x).collect();
+    assert!(xs.len() > 1 && xs.iter().all(|x| (-90.0 - 1e-6..=170.0 + 1e-6).contains(x)), "{xs:?}");
+}
+
+#[test]
+fn a_short_branch_packer_stops_at_its_end() {
+    let (j, ms) = short_branch();
     let l = layout(&j, &ms, &PLAIN).unwrap();
     assert!(!l.packers.is_empty(), "{l:?}");
     for (i, slab) in &l.packers {
