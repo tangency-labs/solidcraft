@@ -512,6 +512,9 @@ fn rib_tool(
     // the bodies' meshes' own answer, each ray testing only the triangles whose boxes it may meet,
     // not every triangle of every body for every point (#28136).
     let insides: Vec<_> = meshes.iter().map(|m| m.inside_index()).collect();
+    // The rays below cross each mesh hundreds of times: through its triangles' index, the same
+    // nearest hit (ties included) as the plain scan of every triangle.
+    let indexes: Vec<_> = meshes.iter().map(|m| solidcraft_geom::MeshIndex::new(m)).collect();
     let inside = |q: Vec2, off: f64| {
         let w = ss.plane.to_world(q) + normal * off;
         insides.iter().any(|m| m.contains(w))
@@ -524,10 +527,10 @@ fn rib_tool(
     let entry = |q: Vec2, d: Vec2, limit: f64, off: f64| -> Option<(f64, f64)> {
         let (o, dir) = (ss.plane.to_world(q) + normal * off, ss.plane.dir_to_world(d));
         let mut cuts = Vec::new();
-        for m in &meshes {
+        for (m, index) in meshes.iter().zip(&indexes) {
             let mut from = 0.0;
             while cuts.len() < 4096 {
-                let Some((s, _)) = m.raycast(o + dir * from, dir) else { break };
+                let Some((s, _)) = index.raycast(m, o + dir * from, dir) else { break };
                 from += s;
                 cuts.push(from);
                 if !(from <= limit) {
@@ -925,6 +928,8 @@ fn rib_tool_normal(
     let reach = meshes.iter().map(|m| m.bounds()).fold(0.0f64, |acc, bb| acc.max((bb.max - bb.min).len()));
     let tol = 1e-7 * (1.0 + reach);
     let inside = |q: Vec3| meshes.iter().any(|m| m.contains(q));
+    // As in [`rib_tool`]: the rays through each mesh's triangle index.
+    let indexes: Vec<_> = meshes.iter().map(|m| solidcraft_geom::MeshIndex::new(m)).collect();
     // Where the body begins from each point of the curves, along `sign` × the sketch normal:
     // the ray's crossings of the bodies' surfaces, each span between two tested at its middle,
     // so no thin wall is stepped over (#16874).
@@ -935,10 +940,10 @@ fn rib_tool_normal(
         let mut out = Vec::new();
         for q in &along {
             let mut cuts = Vec::new();
-            for m in &meshes {
+            for (m, index) in meshes.iter().zip(&indexes) {
                 let mut from = 0.0;
                 while cuts.len() < 4096 {
-                    let Some((s, _)) = m.raycast(*q + dir * from, dir) else { break };
+                    let Some((s, _)) = index.raycast(m, *q + dir * from, dir) else { break };
                     from += s;
                     cuts.push(from);
                     if !(from <= limit) {
