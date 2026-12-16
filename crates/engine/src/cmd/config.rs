@@ -3504,6 +3504,152 @@ mod tests {
         assert!(back.doc.configs.rows.iter().all(|row| row.cells.is_empty()));
     }
 
+    /// A part placed at 20, 70 and 120 mm along X, with a 1 mm cube and a sketch `S` on XY, a
+    /// column for each placement, and the rows `Without first` and `None`. Returns the component
+    /// and its three placements.
+    fn part_placed_three_times() -> (Session, u64, [u64; 3]) {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        let (component, first) = (part["component"].as_u64().unwrap(), part["occurrence"].as_u64().unwrap());
+        run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.point", json!({"point": [0, 0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "occurrence.move", json!({"occurrence": first, "translate": [20, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+        let third = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+        let x = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).unwrap().transform[3][0];
+        assert_eq!([x(first), x(second), x(third)], [20.0, 70.0, 120.0]);
+        let key = |id: u64| format!("suppress_occurrence:{id}");
+        run(&mut s, "config.configure", json!({"occurrences": [first, second, third]}));
+        run(&mut s, "config.row", json!({"name": "Without first", "values": {key(first): true}}));
+        run(&mut s, "config.row", json!({"name": "None", "values": {key(first): true, key(second): true, key(third): true}}));
+        (s, component, [first, second, third])
+    }
+
+    /// Where the world shows the cubes of side `side`: the X of each one's lowest corner, in order.
+    fn cubes_at(s: &Session, side: f64) -> Vec<f64> {
+        use solidcraft_geom::MeshGeom as _;
+        let world = s.world_state().unwrap();
+        let bounds = world.bodies.iter().map(|b| b.mesh().bounds());
+        let mut at: Vec<f64> = bounds.filter(|b| (b.max.x - b.min.x - side).abs() < 1e-9).map(|b| (b.min.x * 1e6).round() / 1e6).collect();
+        at.sort_by(f64::total_cmp);
+        at
+    }
+
+    /// #33176: a row that suppresses the placement being edited leaves the edit in its component,
+    /// as a deleted placement does, at the first placement still placed: a box made at a world
+    /// point shows at that point. With no placement left, the frame is the first placement's own,
+    /// so the box stands at the typed point once a row places the part again. Before, both cases
+    /// took the world point as the component's own, and the box stood a placement away from it.
+    #[test]
+    fn a_row_that_suppresses_the_edited_placement_keeps_world_input_where_it_is_typed() {
+        let (mut s, component, [first, second, third]) = part_placed_three_times();
+        run(&mut s, "component.activate", json!({"component": component, "occurrence": first, "path": [first]}));
+        assert_eq!(s.active_component_frame()[3][0], 20.0);
+
+        run(&mut s, "config.activate", json!({"row": "Without first"}));
+        assert_eq!(s.active_component, component);
+        // 100 mm in the world is 30 mm in the part where the second placement shows it, so the
+        // third placement, 50 mm on, shows it at 150 mm.
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "operation": "new"}));
+        assert_eq!(cubes_at(&s, 5.0), [100.0, 150.0]);
+        assert_eq!((s.active_occurrence_path.clone(), s.active_path()), (Some(vec![second]), vec![second]));
+        assert_eq!(s.active_component_frame()[3][0], 70.0);
+        // A sketch on the box's top face, picked where the second placement shows it, lies there:
+        // the face is found from the placement that is edited.
+        run(&mut s, "sketch.create", json!({"plane": {"face": [102.5, 2.5, 5]}, "name": "Top"}));
+        run(&mut s, "sketch.point", json!({"point": [1, 1]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let top = s.doc.find_feature("Top").unwrap().id;
+        let plane = s.world_state().unwrap().sketches.iter().find(|sk| sk.feature == top).unwrap().plane;
+        assert!((plane.origin.z - 5.0).abs() < 1e-9 && plane.x.z.abs() < 1e-9 && plane.y.z.abs() < 1e-9, "{plane:?}");
+        // The same with the part activated only after the row.
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.activate", json!({"component": component}));
+        assert_eq!(s.active_occurrence_path, Some(vec![second]));
+        assert_eq!(s.active_component_frame()[3][0], 70.0);
+        // A placement of its own stays the one edited: the row does not suppress it.
+        run(&mut s, "component.activate", json!({"component": component, "occurrence": third, "path": [third]}));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        run(&mut s, "config.activate", json!({"row": "Without first"}));
+        assert_eq!(s.active_occurrence_path, Some(vec![third]));
+        assert_eq!(s.active_component_frame()[3][0], 120.0);
+
+        // Nothing places the part: the first placement's own frame, 20 mm along X.
+        run(&mut s, "config.activate", json!({"row": "None"}));
+        assert!(s.world_state().unwrap().bodies.is_empty());
+        assert_eq!((s.active_component, s.active_occurrence_path.clone()), (component, None));
+        assert_eq!(s.active_component_frame()[3][0], 20.0);
+        run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [200, 0, 0], "operation": "new"}));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(cubes_at(&s, 3.0), [200.0, 250.0, 300.0]);
+    }
+
+    /// #33176: with the first of three placements suppressed, the part's sketch is drawn at the
+    /// second and copied to the third, also while the second is the placement being edited.
+    /// Before, the copies were worked out from the suppressed first placement, so the third
+    /// showed no sketch, and the edited placement drew its sketch a placement away.
+    #[test]
+    fn a_sketch_is_shown_on_every_placement_left_when_the_first_is_suppressed() {
+        let (mut s, component, [first, second, third]) = part_placed_three_times();
+        let sketch = s.doc.find_feature("S").unwrap().id;
+        // Where the sketch is drawn, and the placements it is copied to with the move to each.
+        let shown = |s: &Session| {
+            let world = s.world_state().unwrap();
+            let mm = |x: f64| (x * 1e6).round() / 1e6;
+            let drawn = world.sketches.iter().find(|sk| sk.feature == sketch).unwrap().plane.origin.x;
+            let copies =
+                world.sketch_copies.get(&sketch).map(|copies| copies.iter().map(|c| (c.path.clone(), mm(c.delta[3][0]))).collect::<Vec<_>>());
+            (mm(drawn), copies.unwrap_or_default())
+        };
+        assert_eq!(shown(&s), (20.0, vec![(vec![second], 50.0), (vec![third], 100.0)]));
+        run(&mut s, "config.activate", json!({"row": "Without first"}));
+        assert_eq!(shown(&s), (70.0, vec![(vec![third], 50.0)]));
+        assert_eq!(s.feature_path(component), [second]);
+        run(&mut s, "component.activate", json!({"component": component, "occurrence": second, "path": [second]}));
+        assert_eq!(shown(&s), (70.0, vec![(vec![third], 50.0)]));
+        run(&mut s, "component.activate", json!({"component": component, "occurrence": third, "path": [third]}));
+        assert_eq!(shown(&s), (120.0, vec![(vec![second], -50.0)]));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(shown(&s), (20.0, vec![(vec![second], 50.0), (vec![third], 100.0)]));
+        assert_eq!(s.feature_path(component), [first]);
+    }
+
+    /// #33176: a construction point of the design on a point of the part's sketch stands where
+    /// the world shows that sketch: at the part's first placement, and at the second while a row
+    /// suppresses the first. Before, a row switch kept the point the row before it had built, so
+    /// what a row gave depended on the rows activated before it.
+    #[test]
+    fn a_design_point_on_a_part_sketch_follows_the_row_that_is_active() {
+        let (mut s, _, [_, second, _]) = part_placed_three_times();
+        let sketch = run(&mut s, "sketch.inspect", json!({"sketch": "S"}));
+        let point = sketch["points"][0]["id"].as_str().unwrap().to_string();
+        run(&mut s, "construct.point.vertex", json!({"point": {"sketch": "S", "point": point}, "name": "Pin"}));
+        let pin = |s: &Session| {
+            let state = s.model.state();
+            match &state.construct.iter().find(|c| c.name == "Pin").unwrap().geom {
+                solidcraft_doc::construct::ConstructGeom::Point(p) => (p.x * 1e6).round() / 1e6,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(pin(&s), 20.0);
+        run(&mut s, "config.activate", json!({"row": "Without first"}));
+        assert_eq!(pin(&s), 70.0);
+        // The same as a design evaluated from nothing gives.
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert_eq!(pin(&s), 70.0);
+        // After a move of the placement that stands in for the first one, too.
+        run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [10, 0, 0]}));
+        let moved = pin(&s);
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert_eq!(moved, pin(&s));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(pin(&s), 20.0);
+    }
+
     #[test]
     fn suppress_folder_toggles_nested_features_and_joints_per_row() {
         let mut s = Session::default();

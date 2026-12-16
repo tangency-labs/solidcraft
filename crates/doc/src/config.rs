@@ -1139,8 +1139,10 @@ mod tests {
         d.apply_configuration("Second only").unwrap();
         assert!(d.configuration_matches());
         assert_eq!(d.config_current(&Column::SuppressOccurrence(first)).as_deref(), Some("true"));
-        // The Foot is still placed, through the second Frame.
+        // The Foot is still placed, through the second Frame, which is where its first placement
+        // placed now runs; the design still has the one through the first Frame.
         assert_eq!(placed(&d), [inner, second]);
+        assert_eq!((d.first_placed_path(foot), d.first_path(foot)), (vec![second, inner], vec![first, inner]));
         assert_eq!(d.active_assembly().occurrences.iter().map(|o| o.id).collect::<Vec<_>>(), [inner, second]);
         // The first Frame and the joint on it are still in the design, for the row that places it
         // again; the assembly that is solved has neither.
@@ -1148,14 +1150,17 @@ mod tests {
         assert!(d.active_assembly().assembly.joints.is_empty());
 
         d.apply_configuration("None").unwrap();
-        // Nothing places the Frame now, so nothing places the Foot inside it.
+        // Nothing places the Frame now, so nothing places the Foot inside it: no placement
+        // stands in for the first.
         assert!(placed(&d).is_empty());
+        assert_eq!(d.first_placed_path(foot), [first, inner]);
         assert!(d.active_assembly().occurrences.is_empty());
         let back = Document::from_json(&d.to_json()).unwrap();
         assert!(placed(&back).is_empty() && back.configuration_matches());
 
         d.apply_configuration("Both").unwrap();
         assert_eq!(placed(&d), [first, inner, second]);
+        assert_eq!(d.first_placed_path(foot), [first, inner]);
         assert_eq!(d.active_assembly().assembly.joints.len(), 1);
         assert!(!d.to_json().contains("suppressed_occurrences"), "nothing suppressed, nothing saved");
 
