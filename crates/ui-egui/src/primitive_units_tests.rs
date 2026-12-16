@@ -1518,6 +1518,11 @@ fn shows_body_name(h: &Harness) -> bool {
         .any(|(_, n)| n.role() == egui::accesskit::Role::TextInput && n.label() == Some(label) && !n.is_disabled())
 }
 
+/// The name in the open dialog's Body Name row, if any.
+fn shown_body_name(h: &Harness) -> Option<String> {
+    crate::dialogs::typed_body_name(h.app.dialog.as_ref().unwrap()).map(str::to_string)
+}
+
 /// The `body_name` the open dialog's OK sends, if any.
 fn sent_body_name(h: &Harness) -> Option<String> {
     // A refusal (a Cut with nothing to cut) sends nothing, so no name either.
@@ -1570,7 +1575,10 @@ fn editing_a_primitive_shows_the_name_its_body_was_given() {
     h.app.edit_feature(id);
     h.frames(3);
     assert!(shows_body_name(&h));
-    assert_eq!(sent_body_name(&h).as_deref(), Some("Frame"));
+    assert_eq!(shown_body_name(&h).as_deref(), Some("Frame"));
+    assert_eq!(sent_body_name(&h), None, "an unchanged name is not sent: the box keeps its own");
+    ok(&mut h);
+    assert!(h.app.session.world_state().unwrap().body("Frame").is_some());
 }
 
 /// #29701: Pipe, Thicken and Boundary Fill have the Body Name row too, and a typed name names
@@ -1615,7 +1623,7 @@ fn pipe_thicken_and_boundary_fill_name_their_new_body() {
         assert!(h.app.session.world_state().unwrap().body(name).is_some(), "{feature}'s body is named {name}: {:?}", made(&h, feature));
         h.app.edit_feature(id);
         h.frames(3);
-        assert_eq!(sent_body_name(&h).as_deref(), Some(name), "{feature}: the next edit shows the name");
+        assert_eq!(shown_body_name(&h).as_deref(), Some(name), "{feature}: the next edit shows the name");
         match h.app.dialog.as_mut().map(|d| &mut d.kind) {
             Some(
                 Kind::Pipe { operation, .. }
@@ -1662,6 +1670,52 @@ fn editing_an_extrude_of_two_bodies_keeps_both_names() {
     let state = h.app.session.world_state().unwrap();
     let names: Vec<_> = state.bodies.iter().map(|b| b.name.as_str()).collect();
     assert_eq!(names, ["Left", "Right"]);
+}
+
+/// OK on an edit that leaves Body Name alone keeps the name that was asked for, not only the one
+/// the body got because another body had it, and takes a numbered name longer than one can type
+/// (#29701).
+#[test]
+fn an_edit_that_leaves_body_name_alone_keeps_what_was_asked_for() {
+    let mut h = design("mm");
+    let long = "N".repeat(128);
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Path"})),
+        ("sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["l1"]})),
+        ("sketch.finish", json!({})),
+        ("surface.extrude", json!({"sketch": "Path", "curves": ["l1"], "distance": 10, "body_name": "Sheet"})),
+        ("surface.extrude", json!({"sketch": "Path", "curves": ["l1"], "distance": -10, "body_name": "Sheet below"})),
+        ("solid.box", json!({"corner": [0, 50, 0], "length": 20, "width": 20, "height": 20, "operation": "new", "body_name": "Nut"})),
+        ("surface.thicken", json!({"bodies": ["Sheet"], "thickness": 2, "name": "Slab", "body_name": "Nut", "operation": "new"})),
+        ("surface.thicken", json!({"bodies": ["Sheet", "Sheet below"], "thickness": -2, "name": "Pair", "body_name": long, "operation": "new"})),
+    ] {
+        h.app.run(command, params).unwrap();
+    }
+    let names = |h: &Harness, feature: &str| {
+        let f = h.app.session.doc.find_feature(feature).unwrap();
+        (f.id, f.body_names.clone(), f.requested_body_names.clone())
+    };
+    let slab = names(&h, "Slab");
+    assert_ne!(slab.1, ["Nut"], "the box has the name");
+    assert_eq!(slab.2, ["Nut"]);
+    let pair = names(&h, "Pair");
+    assert!(pair.1[1].chars().count() > 128, "{:?}", pair.1);
+    for before in [&slab, &pair] {
+        h.app.edit_feature(before.0);
+        h.frames(3);
+        ok(&mut h);
+        let f = h.app.session.doc.feature(before.0).unwrap();
+        assert_eq!((f.id, f.body_names.clone(), f.requested_body_names.clone()), *before);
+    }
+    // A new name for the first body is taken too: the numbered one is made again.
+    h.app.edit_feature(pair.0);
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().extra.insert("body_name".into(), json!("Top"));
+    h.frames(2);
+    ok(&mut h);
+    let after = names(&h, "Pair").1;
+    assert_eq!(after[0], "Top");
+    assert!(after[1].chars().count() <= 128, "{after:?}");
 }
 
 /// #20674: the Coil dialog sizes the coil by revolutions and pitch (as before), height and pitch,
