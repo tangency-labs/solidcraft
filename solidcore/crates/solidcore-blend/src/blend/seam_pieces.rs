@@ -275,7 +275,17 @@ pub fn chain_off_short_seam_pieces(
         let turned = if matches!(surface.kind(), SurfaceKind::Cone(_) | SurfaceKind::Torus(_)) {
             turned_about_axis(k, b, f, &live)?
         } else {
-            spline_seam_in_gap(k, b, f, &live)?
+            // a turn before may have joined pieces of the chain on this face, its old seam's
+            // pieces now one edge: the gap is read from the chain's edges still on `b` (a bored
+            // ball's rim, split by the bore's seam and the ball's: once the bore's seam is
+            // turned its two pieces are one edge, and the ball's face was read with the gone
+            // piece, "edge not found")
+            let present: Vec<EdgeId> = live
+                .iter()
+                .copied()
+                .filter(|&e| b.edge(e).is_ok())
+                .collect();
+            spline_seam_in_gap(k, b, f, &present)?
         };
         let Some(turned) = turned else {
             continue;
