@@ -264,8 +264,9 @@ fn check_imported(what: &str, body: &Body) -> Result<DecodedCheck> {
     }
 }
 
-/// The check known of `body`'s record ([`Known::check`]), unless the work is stopped.
-fn known_now(body: &Body) -> Option<solidcraft_smlib::CheckReport> {
+/// The check known of `body`'s record ([`Known::check`]), unless the work is stopped: a blend
+/// takes a pass of it for its input (`crate::blend_smlib`).
+pub(crate) fn known_now(body: &Body) -> Option<solidcraft_smlib::CheckReport> {
     if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) {
         return None;
     }
