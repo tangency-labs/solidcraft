@@ -6706,7 +6706,8 @@ mod fillet_groups {
     fn scripted(edges: Value, radii: Value) -> (Harness, u64) {
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
-        let made = h.app.run("solid.fillet", json!({"edges": edges, "radius": 1, "edge_radii": radii, "tangent_chain": false, "body": "Body1"})).unwrap();
+        let made =
+            h.app.run("solid.fillet", json!({"edges": edges, "radius": 1, "edge_radii": radii, "tangent_chain": false, "body": "Body1"})).unwrap();
         let id = made["feature"].as_u64().unwrap();
         (h, id)
     }
