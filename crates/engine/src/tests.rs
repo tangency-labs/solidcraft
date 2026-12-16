@@ -11592,6 +11592,27 @@ fn default_extrude_profiles_leave_the_gap_where_a_projected_corner_meets_a_strip
     assert!(rel(v, 4.0 * 12.0 - 4.0) < 1e-6, "{v}");
 }
 
+/// A closed ellipse 40 x 20 with a round hole 6 across, extruded 5 mm with `profiles` left out,
+/// saves the default pick, not the ellipse's whole boundaries (its loop repeats a curve id,
+/// span by span), so it follows the sketch once the hole is deleted (#33362).
+#[test]
+fn default_extrude_profiles_on_an_ellipse_follow_a_deleted_hole() {
+    let mut s = Session::default();
+    let sk = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Oval"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [20, 0], "minor_radius": 10}));
+    let hole = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}))["curves"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Oval", "distance": 5, "name": "Disc"}));
+    assert_eq!(saved_profiles(&s, "Disc"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    assert!(rel(volume(&mut s), PI * (200.0 - 9.0) * 5.0) < 1e-6);
+    run(&mut s, "sketch.edit", json!({"sketch": sk}));
+    let items: Vec<_> = hole.as_array().unwrap().iter().map(|id| json!({"type": "sketch_curve", "id": id})).collect();
+    run(&mut s, "selection.delete", json!({"items": items}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(timeline_errors(&s), Vec::<String>::new());
+    assert!(rel(volume(&mut s), PI * 200.0 * 5.0) < 1e-6);
+}
+
 /// The profiles an extrude saves when `profiles` is left out: the feature named `name`'s.
 fn saved_profiles(s: &Session, name: &str) -> solidcraft_doc::ProfileSel {
     use solidcraft_doc::FeatureKind;

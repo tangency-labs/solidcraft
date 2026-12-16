@@ -2354,14 +2354,15 @@ pub(super) fn default_extrude_profiles(s: &Session, sketch: u64) -> ProfileSel {
     if matches!(saved, ProfileSel::All) {
         return ProfileSel::All;
     }
-    // Only a pick that would be saved as the curves of its profiles is worked out again instead.
-    // One captured some other way keeps that form: the whole faces a projection outlines
-    // (`linked_faces`) keep the face's name on a join or cut and follow the face's new edges. A
-    // pick that can't be captured stays as it was, and the command refuses it as before.
+    // A pick that would be saved by the curves around its profiles (their ids, or whole
+    // boundaries where a loop repeats a curve, as a closed ellipse's spans do) is worked out again
+    // instead. The whole faces a projection outlines (`linked_faces`) keep that form: they keep
+    // the face's name on a join or cut and follow the face's new edges. A pick that can't be
+    // captured stays as it was, and the command refuses it as before.
     let picked = saved.clone();
     match stable_one(s, sketch, ss, &mut saved, false) {
-        Ok(()) if matches!(saved, ProfileSel::Curves { .. }) => ProfileSel::DrawnMaterial,
-        Ok(()) => saved,
+        Ok(()) if matches!(saved, ProfileSel::LinkedFaces { .. }) => saved,
+        Ok(()) => ProfileSel::DrawnMaterial,
         Err(_) => picked,
     }
 }
