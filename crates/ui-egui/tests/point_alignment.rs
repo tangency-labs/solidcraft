@@ -1008,7 +1008,9 @@ fn midpoint_selection_review_images() {
 }
 
 /// Three idle MID picks, the existing menu, each axis on its own, then both axes. The small
-/// window repeats the same picks and menu; every picture uses the app's actual egui meshes.
+/// window repeats the same picks and menu; every picture draws actual egui meshes and the GPU
+/// viewport callback into one render target, as the desktop window does.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore = "writes multi-point alignment review images; run explicitly for visual verification"]
 fn multipoint_alignment_review_images() {
@@ -1018,19 +1020,146 @@ fn multipoint_alignment_review_images() {
         fonts,
         viewport::Hit,
     };
-    fn screenshot(h: &mut Harness, dir: &std::path::Path, name: &str, size: egui::Vec2) {
+    // The same device, callback resources and render pass as gpu::test_support::EguiFixture.
+    // Keep the fixture here: this explicit evidence test alone needs a complete GPU UI frame.
+    struct GpuFixture {
+        device: egui_wgpu::wgpu::Device,
+        queue: egui_wgpu::wgpu::Queue,
+        renderer: egui_wgpu::Renderer,
+        stats: solidcraft_viewport_gpu::view::DrawStatsHandle,
+    }
+    impl GpuFixture {
+        fn new(app: &mut solidcraft_ui_egui::SolveApp) -> Self {
+            use egui_wgpu::wgpu;
+            use solidcraft_viewport_gpu::view::{GpuTarget, Renderer};
+            let policy = solidcraft_gpu::env::policy().unwrap();
+            let (_, device, queue) = solidcraft_viewport_gpu::open_headless(policy).unwrap();
+            let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+            let mut renderer = egui_wgpu::Renderer::new(&device, format, Default::default());
+            let window = GpuTarget { format, depth: None, samples: 1, tess: false, oit: false, edges: false };
+            let scene = GpuTarget { depth: Some(solidcraft_viewport_gpu::depth_format(&device, true)), ..window };
+            let view = Renderer::with_window_target(&device, scene, window, None);
+            app.viewport.gpu = Some(view.target());
+            let stats = view.stats();
+            renderer.callback_resources.insert(view);
+            Self { device, queue, renderer, stats }
+        }
+
+        fn picture(&mut self, h: &mut Harness, size: egui::Vec2) -> (image::RgbaImage, Vec<solidcraft_viewport_gpu::view::DrawStats>) {
+            use egui_wgpu::wgpu;
+            let [width, height] = [size.x as u32, size.y as u32];
+            let output = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("multi-point alignment full UI"),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let mut drawn = Vec::new();
+            for _ in 0..9 {
+                let time = h.ctx.cumulative_frame_nr() as f64 / 15.0;
+                let mut out = h.ctx.run_ui(
+                    egui::RawInput {
+                        time: Some(time),
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        focused: true,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        h.app.logic(ui.ctx());
+                        h.app.ui(ui);
+                    },
+                );
+                let jobs = h.ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+                assert!(
+                    jobs.iter().any(|job| {
+                        let egui::epaint::Primitive::Callback(callback) = &job.primitive else { return false };
+                        callback
+                            .callback
+                            .downcast_ref::<egui_wgpu::Callback>()
+                            .is_some_and(|c| c.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>().is_some())
+                    }),
+                    "the complete frame must include the actual viewport callback"
+                );
+                let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [width, height], pixels_per_point: out.pixels_per_point };
+                let mut encoder = self.device.create_command_encoder(&Default::default());
+                for (id, deltas) in out.textures_delta.set.drain() {
+                    for delta in deltas {
+                        self.renderer.update_texture(&self.device, &self.queue, id, &delta);
+                    }
+                }
+                let extra = self.renderer.update_buffers(&self.device, &self.queue, &mut encoder, &jobs, &screen);
+                let target = output.create_view(&Default::default());
+                {
+                    let mut pass = encoder
+                        .begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("multi-point alignment UI and viewport"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &target,
+                                resolve_target: None,
+                                depth_slice: None,
+                                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        })
+                        .forget_lifetime();
+                    self.renderer.render(&mut pass, &jobs, &screen);
+                }
+                self.queue.submit(extra.into_iter().chain([encoder.finish()]));
+                for id in out.textures_delta.free.drain() {
+                    self.renderer.free_texture(&id);
+                }
+                self.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                drawn.push(*self.stats.lock().unwrap());
+            }
+            let stride = (width * 4).div_ceil(256) * 256;
+            let read = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("multi-point alignment UI readback"),
+                size: u64::from(stride) * u64::from(height),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                output.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &read,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: Some(height) },
+                },
+                output.size(),
+            );
+            self.queue.submit([encoder.finish()]);
+            let slice = read.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            self.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let bytes = slice.get_mapped_range().unwrap();
+            let rgba = bytes.chunks_exact(stride as usize).flat_map(|row| row[..width as usize * 4].iter().copied()).collect();
+            (image::RgbaImage::from_raw(width, height, rgba).unwrap(), drawn)
+        }
+    }
+    fn screenshot(gpu: &mut GpuFixture, h: &mut Harness, dir: &std::path::Path, name: &str, size: egui::Vec2) {
         // Start a fresh atlas for each picture, including glyphs first drawn by the pick steps.
         h.ctx = egui::Context::default();
         fonts::setup_fonts_for(&h.ctx, "en", "");
         solidcraft_theme::apply(&h.ctx);
-        let mut textures = std::collections::HashMap::new();
-        for _ in 0..8 {
-            raster::paint_at(h, &mut textures, vec![], size);
-        }
-        let output = raster::paint_at(h, &mut textures, vec![], size);
-        let picture = raster::raster(h, &textures, output);
+        let (picture, drawn) = gpu.picture(h, size);
         assert_eq!([picture.width(), picture.height()], [size.x as u32, size.y as u32]);
+        // Keep the real readback even if the drawing check fails, for diagnosis.
         picture.save(dir.join(name)).unwrap();
+        let frames: Vec<_> = drawn
+            .iter()
+            .map(|s| json!({"draw_calls":s.draw_calls,"triangles":s.triangles,"line_segments":s.line_segments,"supersampled":s.supersampled,"lowered":s.lowered}))
+            .collect();
+        std::fs::write(dir.join(format!("{name}.gpu.json")), serde_json::to_vec_pretty(&frames).unwrap()).unwrap();
+        // A still frame blits the cached picture and reports no line work. The picture's
+        // initial draw must still draw the sketch edges, recorded before those cached frames.
+        assert!(drawn.iter().any(|s| s.line_segments >= 3), "the GPU must draw the sketch edges: {drawn:?}");
     }
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/multipoint-alignment-review");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1051,6 +1180,7 @@ fn multipoint_alignment_review_images() {
         h.call("ui.view", json!({"view":"top"}));
         h.app.fit_view();
         h.frames(8);
+        let mut gpu = GpuFixture::new(&mut h.app);
         for (i, point) in [[30, 15], [45, 45], [80, 75]].into_iter().enumerate() {
             h.step(&json!({"move":{"sketch":point}})).unwrap();
             assert!(matches!(h.app.viewport.hover, Some(Hit::SketchMidpoint { .. })));
@@ -1068,7 +1198,7 @@ fn multipoint_alignment_review_images() {
             assert_eq!(item.params.as_ref().unwrap()["points"].as_array().unwrap().len(), 3);
         }
         if horizontal {
-            screenshot(&mut h, &dir, if small { "menu-960x600.png" } else { "before-menu-1280x720.png" }, size);
+            screenshot(&mut gpu, &mut h, &dir, if small { "menu-960x600.png" } else { "before-menu-1280x720.png" }, size);
         }
         context_menu::pick(&mut h.app, if horizontal { "ui.horizontalConstraint" } else { "ui.verticalConstraint" }).unwrap();
         assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
@@ -1083,7 +1213,7 @@ fn multipoint_alignment_review_images() {
         if small {
             continue;
         }
-        screenshot(&mut h, &dir, if horizontal { "horizontal-1280x720.png" } else { "vertical-1280x720.png" }, size);
+        screenshot(&mut gpu, &mut h, &dir, if horizontal { "horizontal-1280x720.png" } else { "vertical-1280x720.png" }, size);
         if horizontal {
             context_menu::open_for(&mut h.app, egui::pos2(700.0, 400.0), Target::Viewport);
             context_menu::pick(&mut h.app, "ui.verticalConstraint").unwrap();
@@ -1096,7 +1226,7 @@ fn multipoint_alignment_review_images() {
             assert_eq!(ss.report.dof, dof - 4);
             assert_eq!(ss.sketch.points.len(), 10);
             assert_eq!(h.app.session.selection, selected);
-            screenshot(&mut h, &dir, "both-1280x720.png", size);
+            screenshot(&mut gpu, &mut h, &dir, "both-1280x720.png", size);
             h.app.run("edit.undo", json!({})).unwrap();
             h.app.run("edit.undo", json!({})).unwrap();
             assert_eq!(h.app.session.doc.to_json(), before);
