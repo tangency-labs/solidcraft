@@ -562,6 +562,38 @@ impl Curve {
         other: &Self,
         other_interval: Extent1d,
     ) -> Result<bool> {
+        self.proved_apart(k, interval, other, other_interval, 0.0)
+    }
+
+    /// Not upstream (#27249): proves that no point of this curve over `interval` lies within
+    /// `gap` of a point of `other` over `other_interval`, as [`Curve::proved_disjoint`]
+    /// proves them disjoint (`gap` 0): a parameter rectangle is discarded only when the
+    /// outward native hull boxes of its two pieces are farther apart than `gap` on a
+    /// coordinate axis, the sum each side is compared with rounded up. A `gap` that is not
+    /// finite and non-negative proves nothing.
+    ///
+    /// # Errors
+    /// The kernel's cancellation.
+    pub(crate) fn proved_apart(
+        &self,
+        k: &Kernel,
+        interval: Extent1d,
+        other: &Self,
+        other_interval: Extent1d,
+        gap: f64,
+    ) -> Result<bool> {
+        if !(gap.is_finite() && gap >= 0.0) {
+            return Ok(false);
+        }
+        // `side + gap` rounded up: the boxes are apart only past it
+        let past = |side: f64| {
+            let sum = side + gap;
+            if gap > 0.0 {
+                next_up(sum)
+            } else {
+                sum
+            }
+        };
         for (curve, domain) in [(self, interval), (other, other_interval)] {
             let natural = curve.natural_interval();
             if !(domain.min().is_finite()
@@ -586,12 +618,12 @@ impl Curve {
                 return Ok(false);
             };
             let (lo, hi, other_lo, other_hi) = (x.min(), x.max(), y.min(), y.max());
-            if hi.x < other_lo.x
-                || other_hi.x < lo.x
-                || hi.y < other_lo.y
-                || other_hi.y < lo.y
-                || hi.z < other_lo.z
-                || other_hi.z < lo.z
+            if past(hi.x) < other_lo.x
+                || past(other_hi.x) < lo.x
+                || past(hi.y) < other_lo.y
+                || past(other_hi.y) < lo.y
+                || past(hi.z) < other_lo.z
+                || past(other_hi.z) < lo.z
             {
                 continue;
             }
@@ -1572,6 +1604,92 @@ mod tests {
         let t = 0.5_f64.next_up();
         let clustered = spline(&[0.0, 0.1, 0.1, 0.9, 1.0], &[0.0, 0.0, 0.5, t, t, 1.0, 1.0]);
         assert!(form(&clustered).unwrap().tube(0.0, 1.0).unwrap().is_none());
+    }
+
+    /// #27249: two parallel segments of length 10 one unit apart. Along the x axis they are
+    /// proved apart by 0.5 and by 0.9 but not by 1.0 or 1.5, and disjoint (`proved_disjoint`, a
+    /// gap of 0). Turned to run along (1, 1, 0), the boxes that prove a gap separate on one
+    /// coordinate axis, where facing pieces are only 1 / sqrt 2 apart: proved apart by 0.5,
+    /// not by 0.9 though they are 1 apart (the limit `faces_that_meet` takes for a touch). A
+    /// gap that is not finite or is negative proves nothing.
+    #[test]
+    fn parallel_segments_are_proved_apart_by_less_than_their_axis_separation_only() {
+        let k = Kernel::default();
+        let pair = |along: Vec3, across: Vec3| {
+            let start = Point3::new(3.0, -2.0, 1.0);
+            (
+                Curve::from(Line::from_points(start, start + along * 10.0, 3)),
+                Curve::from(Line::from_points(
+                    start + across,
+                    start + across + along * 10.0,
+                    3,
+                )),
+            )
+        };
+        let axis = pair(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let diagonal = pair(
+            Vec3::new(1.0, 1.0, 0.0).unitize().unwrap(),
+            Vec3::new(-1.0, 1.0, 0.0).unitize().unwrap(),
+        );
+        for ((one, other), gaps) in [
+            (
+                &axis,
+                [
+                    (0.0, true),
+                    (0.5, true),
+                    (0.9, true),
+                    (1.0, false),
+                    (1.5, false),
+                ],
+            ),
+            (
+                &diagonal,
+                [
+                    (0.0, true),
+                    (0.5, true),
+                    (0.9, false),
+                    (1.0, false),
+                    (1.5, false),
+                ],
+            ),
+        ] {
+            let (i, j) = (one.natural_interval(), other.natural_interval());
+            for (gap, proved) in gaps {
+                assert_eq!(
+                    one.proved_apart(&k, i, other, j, gap).unwrap(),
+                    proved,
+                    "gap {gap}"
+                );
+            }
+            assert!(one.proved_disjoint(&k, i, other, j).unwrap());
+            for gap in [-0.1, f64::NAN, f64::INFINITY] {
+                assert!(
+                    !one.proved_apart(&k, i, other, j, gap).unwrap(),
+                    "gap {gap}"
+                );
+            }
+        }
+    }
+
+    /// #27249: the long close sides of `faces_with_long_close_diagonal_sides_are_not_grouped`
+    /// (solidcore-ops' prism tests): (0, 1) to (100, 101) and (0, 1.1) to (100, 101.1), 0.07
+    /// apart along (1, 1) for 141. The proof runs out of pieces before it shows them apart even
+    /// by 1e-6, so `faces_that_meet` intersects them instead.
+    #[test]
+    fn long_close_diagonal_segments_are_not_proved_apart() {
+        let k = Kernel::default();
+        let one = Curve::from(Line::from_points(
+            Point3::new(0.0, 1.0, 0.0),
+            Point3::new(100.0, 101.0, 0.0),
+            3,
+        ));
+        let other = Curve::from(Line::from_points(
+            Point3::new(0.0, 1.1, 0.0),
+            Point3::new(100.0, 101.1, 0.0),
+            3,
+        ));
+        let (i, j) = (one.natural_interval(), other.natural_interval());
+        assert!(!one.proved_apart(&k, i, &other, j, 1e-6).unwrap());
     }
 
     /// A chord of a circle strays from its arc by the sagitta, and the arc from the chord

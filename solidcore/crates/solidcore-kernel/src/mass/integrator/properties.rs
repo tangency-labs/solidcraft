@@ -1194,19 +1194,42 @@ where
 
 /// [`kronrod_integrate`] by `rule`.
 fn kronrod_integrate_with<F>(
+    rule: KronrodRule,
+    k: &Kernel,
+    ab: (f64, f64),
+    accuracy: f64,
+    scale: &[f64],
+    y: &mut [f64],
+    integrand: F,
+) -> Result<()>
+where
+    F: FnMut(f64, &mut [f64]) -> Result<()>,
+{
+    let n = y.len();
+    kronrod_parts_with(rule, k, ab, accuracy, scale, n, integrand, &mut |part| {
+        for (total, part) in y.iter_mut().zip(part) {
+            *total += *part;
+        }
+    })
+}
+
+/// Not upstream: [`kronrod_integrate_with`]'s accepted pieces' integrals (`n` values each),
+/// handed to `accept` one after another, in the order it adds them up: added up in that
+/// order, they are its integral to the bit.
+fn kronrod_parts_with<F>(
     (nodes, kronrod_weights, gauss_weights): KronrodRule,
     k: &Kernel,
     (a, b): (f64, f64),
     accuracy: f64,
     scale: &[f64],
-    y: &mut [f64],
+    n: usize,
     mut integrand: F,
+    accept: &mut dyn FnMut(&[f64]),
 ) -> Result<()>
 where
     F: FnMut(f64, &mut [f64]) -> Result<()>,
 {
     use crate::mass::integrator::{OP_INTEGRAND, OP_STEP_CONTROL};
-    let n = y.len();
     let mut kronrod = vec![0.0; n];
     let mut gauss = vec![0.0; n];
     let mut dy = vec![0.0; n];
@@ -1270,9 +1293,7 @@ where
             }
         }
         if accepted {
-            for (total, part) in y.iter_mut().zip(&kronrod) {
-                *total += *part;
-            }
+            accept(&kronrod);
             continue;
         }
         if depth >= KRONROD_MAX_DEPTH || unsteppable(lo, mid) || unsteppable(mid, hi) {
@@ -1410,15 +1431,12 @@ pub fn boundary_properties(
     if lines.len() >= MIN_BANDS {
         floors.extend(lines.iter().copied());
     }
-    let banded = floors.len() > 1;
     // Every trim piece ends at each crossing, found by sign change between samples, of its
     // trim with a surface v knot line, banded or not:
     // across one the iso-u integrand's v derivatives jump, so the outer integrand along
     // the trim is not smooth there and a piece's error estimate, the leading term of an
     // expansion that holds only where it is smooth, may not bound the piece's error.
     let v_lines = lines.as_slice();
-    let band_of = |v: f64| floors.partition_point(|&f| f <= v).saturating_sub(1);
-    let floor = |band: usize| floors.get(band).copied().unwrap_or(base_v);
 
     let area_scale = estimated_area / 10.0;
     if let Some(s) = scale.first_mut() {
@@ -1469,12 +1487,227 @@ pub fn boundary_properties(
         polynomial: polynomial_iso_lines(surface, trims, base_v, thickness),
     };
 
-    let mut y = vec![0.0; layout.num_components];
-    let mut span_y = vec![0.0; layout.num_components];
-    let mut scratch = vec![0.0; layout.num_components + 1];
+    let bands = Bands {
+        floors: &floors,
+        v_lines,
+        base_v,
+    };
+    // Not upstream: the pieces' integrals worked out beside each other (`pieces_beside`),
+    // taken here in order, each only for the very piece it was listed for; else (a piece
+    // that differs, an answer of another length, or more pieces than were listed) worked out
+    // here as it comes, as is every piece where nothing was worked out ahead. Either way each
+    // piece's integral is the same, and they are added in the same order.
+    let mut ahead = pieces_beside(k, &iso, trims, &bands).map(Vec::into_iter);
+    let y = sum_pieces(k, &iso, trims, &bands, &mut |piece, out| {
+        match ahead.as_mut().and_then(Iterator::next) {
+            Some((listed, integral, counted))
+                if listed == *piece && integral.len() == out.len() =>
+            {
+                for (o, x) in out.iter_mut().zip(&integral) {
+                    *o = *x;
+                }
+                k.work_counters.add_counted(&counted);
+                Ok(())
+            }
+            // (the listing and the sum parted: what is left of the list is not taken)
+            Some(_) => {
+                ahead = None;
+                integrate_piece(k, &iso, trims, piece, out)
+            }
+            None => integrate_piece(k, &iso, trims, piece, out),
+        }
+    })?;
+    // (the listing is the sum's own walk, so every listed piece has been taken here; were an
+    // answer left over, it would be work not taken: neither added nor counted)
+    let value = |index: usize| y.get(index.wrapping_sub(1)).copied().unwrap_or(0.0);
+    let mut result = PreciseProperties::default();
+    if layout.area != 0 {
+        result.area += value(layout.area);
+    }
+    if layout.volume != 0 {
+        result.volume += value(layout.volume) * sign;
+    }
+    for (kk, (m, &index)) in result
+        .moments
+        .iter_mut()
+        .zip(layout.moments.iter())
+        .enumerate()
+    {
+        if index == 0 {
+            continue;
+        }
+        let moment_sign = if kk < 4 { 1.0 } else { sign };
+        m.x += value(index) * moment_sign;
+        m.y += value(index + 1) * moment_sign;
+        m.z += value(index + 2) * moment_sign;
+    }
+    Ok(result)
+}
+
+/// Where [`boundary_properties`]' trim pieces are integrated from: the floors of its bands
+/// (the trims' lowest v, then each surface v knot line inside them where the face is banded),
+/// the surface's v knot lines inside the trims, and the trims' lowest v.
+struct Bands<'a> {
+    floors: &'a [f64],
+    v_lines: &'a [f64],
+    base_v: f64,
+}
+
+/// One integral of [`boundary_properties`]: a trim piece's (the trim's index, its parameters'
+/// ends and the floor its iso-u integrals start from), or a band's full height under the
+/// pieces above it between two u (the band's floor and top, and the v knots inside it).
+/// Two pieces are equal when they are the same kind with the same numbers, bit for bit.
+#[derive(Clone, Debug)]
+enum Piece {
+    Trim {
+        index: usize,
+        a: f64,
+        b: f64,
+        base: f64,
+    },
+    Band {
+        a: f64,
+        b: f64,
+        lo: f64,
+        hi: f64,
+        v_knots: Vec<f64>,
+    },
+}
+
+impl PartialEq for Piece {
+    fn eq(&self, other: &Self) -> bool {
+        let bits = |xs: &[f64], ys: &[f64]| {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| x.to_bits() == y.to_bits())
+        };
+        match (self, other) {
+            (
+                &Self::Trim { index, a, b, base },
+                &Self::Trim {
+                    index: index2,
+                    a: a2,
+                    b: b2,
+                    base: base2,
+                },
+            ) => index == index2 && bits(&[a, b, base], &[a2, b2, base2]),
+            (
+                Self::Band {
+                    a,
+                    b,
+                    lo,
+                    hi,
+                    v_knots,
+                },
+                Self::Band {
+                    a: a2,
+                    b: b2,
+                    lo: lo2,
+                    hi: hi2,
+                    v_knots: v_knots2,
+                },
+            ) => bits(&[*a, *b, *lo, *hi], &[*a2, *b2, *lo2, *hi2]) && bits(v_knots, v_knots2),
+            _ => false,
+        }
+    }
+}
+
+/// [`boundary_properties`]' integral over `piece` into `out` (zeroed).
+///
+/// # Errors
+///
+/// Those of the integrations ([`kronrod_integrate`], [`gauss3_integrate`]).
+fn integrate_piece(
+    k: &Kernel,
+    iso: &IsoLine<'_>,
+    trims: &[Curve],
+    piece: &Piece,
+    out: &mut [f64],
+) -> Result<()> {
+    let mut scratch = vec![0.0; iso.layout.num_components + 1];
+    match piece {
+        &Piece::Trim { index, a, b, base } => {
+            let trim = trims
+                .get(index)
+                .ok_or_else(|| defect("a trim piece names no trim"))?;
+            // Gauss-Kronrod at both levels, as the bands are (#14460): a Runge-Kutta step
+            // pair a level cost at least 144 samples a piece, and an iso-u line long in v
+            // (a cylinder's quarter turns) hundreds a sample; the 7-point rule takes 49 a
+            // piece when no piece is halved. Neither level's nodes reach a piece's ends,
+            // so no sample is read at a knot of the trim, or at a piece's end on a surface
+            // knot line.
+            // Where the iso integral is a polynomial of degree 4 at most in `(u, v)`
+            // (`polynomial_iso_lines`) and the trim straight, `(u, v)` affine along the
+            // piece, the integrand (that integral times the constant `-du/dt`) is one of
+            // degree 4 at most in `t`: one 3-point Gauss piece, exact to degree 5
+            // (tangency-labs/solidcore#3325; 9 iso evaluations, not 7 x 15 at the least).
+            let mut integrand =
+                |t: f64, dy: &mut [f64]| trim_integrand(k, iso, trim, base, t, &mut scratch, dy);
+            if iso.polynomial && straight(trim) {
+                gauss3_integrate(k, (a, b), out, &mut integrand)
+            } else {
+                kronrod_integrate(k, a, b, iso.accuracy, iso.scale, out, &mut integrand)
+            }
+        }
+        Piece::Band {
+            a,
+            b,
+            lo,
+            hi,
+            v_knots,
+        } => {
+            // Gauss-Kronrod at both levels: a dense grid (a G2 corner patch) has a band cell
+            // per u span, and a Runge-Kutta step pair a level cost at least 144 samples a
+            // cell, the 7-point rule 49 (#14460). Its nodes are inside each piece, so neither
+            // level reads an integrand on the far side of a knot.
+            kronrod_integrate(k, *a, *b, iso.accuracy, iso.scale, out, |u, dy| {
+                let eval = OdeIsoCurveLength::new(
+                    k,
+                    iso.surface,
+                    u,
+                    iso.origin,
+                    iso.thickness,
+                    iso.layout,
+                );
+                // (the band's height, piece by piece between any v knots inside it)
+                let mut v0 = *lo;
+                for v1 in v_knots.iter().copied().chain(core::iter::once(*hi)) {
+                    kronrod_integrate(k, v0, v1, iso.accuracy, iso.scale, dy, |v, g| {
+                        eval.evaluate(v, &mut scratch)?;
+                        for (d, x) in g.iter_mut().zip(scratch.iter().skip(1)) {
+                            *d = *x;
+                        }
+                        Ok(())
+                    })?;
+                    v0 = v1;
+                }
+                Ok(())
+            })
+        }
+    }
+}
+
+/// [`boundary_properties`]' sum, before its signs: every piece of every trim in order (each
+/// trim's pieces summed, then added), then each band's full height under the pieces above it,
+/// each piece's integral taken from `integral`.
+///
+/// # Errors
+///
+/// Those of the trims' breaks and points, the surface's knots, and `integral`.
+fn sum_pieces(
+    k: &Kernel,
+    iso: &IsoLine<'_>,
+    trims: &[Curve],
+    bands: &Bands<'_>,
+    integral: &mut dyn FnMut(&Piece, &mut [f64]) -> Result<()>,
+) -> Result<Vec<f64>> {
+    let (floors, v_lines, base_v) = (bands.floors, bands.v_lines, bands.base_v);
+    let banded = floors.len() > 1;
+    let band_of = |v: f64| floors.partition_point(|&f| f <= v).saturating_sub(1);
+    let floor = |band: usize| floors.get(band).copied().unwrap_or(base_v);
+    let mut y = vec![0.0; iso.layout.num_components];
+    let mut span_y = vec![0.0; iso.layout.num_components];
     // every piece of every trim: its ends' u and its band
     let mut pieces: Vec<(f64, f64, usize)> = Vec::new();
-    for trim in trims {
+    for (index, trim) in trims.iter().enumerate() {
         // Integrate piece by piece between the trim curve's knots and its crossings of the
         // surface's knot lines u = k (WR-494; the SolidCraft fork's
         // tangency-labs/smlib@08d9a14): at either the integrand's derivatives jump, and
@@ -1482,14 +1715,14 @@ pub fn boundary_properties(
         // the integrand itself does. A step's error estimate is the leading term of an
         // expansion that holds only where the integrand is smooth across the step.
         // Also at its crossings of the bands' floors, where its iso-u base changes.
-        let knots = trim_curve_breaks(k, trim, surface, v_lines)?;
+        let knots = trim_curve_breaks(k, trim, iso.surface, v_lines)?;
         let mut u_at = Vec::new();
         if banded {
             for &t in &knots {
                 u_at.push(trim.evaluate_point(k, t)?.x);
             }
         }
-        let mut trim_y = vec![0.0; layout.num_components];
+        let mut trim_y = vec![0.0; iso.layout.num_components];
         for (i, pair) in knots.windows(2).enumerate() {
             let &[a, b] = pair else {
                 continue;
@@ -1505,34 +1738,16 @@ pub fn boundary_properties(
             if b.partial_cmp(&a) != Some(std::cmp::Ordering::Greater) {
                 continue; // a crossing at a knot
             }
-            // Gauss-Kronrod at both levels, as the bands are (#14460): a Runge-Kutta step
-            // pair a level cost at least 144 samples a piece, and an iso-u line long in v
-            // (a cylinder's quarter turns) hundreds a sample; the 7-point rule takes 49 a
-            // piece when no piece is halved. Neither level's nodes reach a piece's ends,
-            // so no sample is read at a knot of the trim, or at a piece's end on a surface
-            // knot line.
-            // Where the iso integral is a polynomial of degree 4 at most in `(u, v)`
-            // (`polynomial_iso_lines`) and the trim straight, `(u, v)` affine along the
-            // piece, the integrand (that integral times the constant `-du/dt`) is one of
-            // degree 4 at most in `t`: one 3-point Gauss piece, exact to degree 5
-            // (tangency-labs/solidcore#3325; 9 iso evaluations, not 7 x 15 at the least).
-            let base = floor(band);
             span_y.fill(0.0);
-            let mut integrand =
-                |t: f64, dy: &mut [f64]| trim_integrand(k, &iso, trim, base, t, &mut scratch, dy);
-            if iso.polynomial && straight(trim) {
-                gauss3_integrate(k, (a, b), &mut span_y, &mut integrand)?;
-            } else {
-                kronrod_integrate(
-                    k,
+            integral(
+                &Piece::Trim {
+                    index,
                     a,
                     b,
-                    accuracy / 10.0,
-                    &scale,
-                    &mut span_y,
-                    &mut integrand,
-                )?;
-            }
+                    base: floor(band),
+                },
+                &mut span_y,
+            )?;
             for (total, part) in trim_y.iter_mut().zip(span_y.iter()) {
                 *total += *part;
             }
@@ -1546,7 +1761,6 @@ pub fn boundary_properties(
     // (each piece's end +1, its start -1). Consecutive pieces' shared ends cancel, so `c`
     // changes only where the loops cross the band's top line, and a loop wholly above
     // it adds nothing.
-    let mut scratch_iso = vec![0.0; layout.num_components + 1];
     let mut ends: Vec<(f64, i32)> = Vec::new();
     let mut steps: Vec<(f64, i32)> = Vec::new();
     for (band, pair) in floors.windows(2).enumerate() {
@@ -1585,35 +1799,25 @@ pub fn boundary_properties(
             if count == 0 {
                 continue;
             }
-            // (`G_i` is smooth within the surface's u knot spans.) Gauss-Kronrod at both
-            // levels: a dense grid (a G2 corner patch) has a band cell per u span, and a
-            // Runge-Kutta step pair a level cost at least 144 samples a cell, the
-            // 7-point rule 49 (#14460). Its nodes are inside each piece, so neither
-            // level reads an integrand on the far side of a knot.
+            // (`G_i` is smooth within the surface's u knot spans.)
             let mut a = u0;
-            let v_knots = surface_knots_inside(k, surface, SurfParamType::V, lo, hi)?;
-            let u_knots = surface_knots_inside(k, surface, SurfParamType::U, u0, u1)?;
+            let v_knots = surface_knots_inside(k, iso.surface, SurfParamType::V, lo, hi)?;
+            let u_knots = surface_knots_inside(k, iso.surface, SurfParamType::U, u0, u1)?;
             for b in u_knots.into_iter().chain(core::iter::once(u1)) {
                 if unsteppable(a, b) {
                     continue;
                 }
                 span_y.fill(0.0);
-                kronrod_integrate(k, a, b, accuracy / 10.0, &scale, &mut span_y, |u, dy| {
-                    let eval = OdeIsoCurveLength::new(k, surface, u, origin, thickness, &layout);
-                    // (the band's height, piece by piece between any v knots inside it)
-                    let mut v0 = lo;
-                    for v1 in v_knots.iter().copied().chain(core::iter::once(hi)) {
-                        kronrod_integrate(k, v0, v1, iso.accuracy, &scale, dy, |v, g| {
-                            eval.evaluate(v, &mut scratch_iso)?;
-                            for (d, x) in g.iter_mut().zip(scratch_iso.iter().skip(1)) {
-                                *d = *x;
-                            }
-                            Ok(())
-                        })?;
-                        v0 = v1;
-                    }
-                    Ok(())
-                })?;
+                integral(
+                    &Piece::Band {
+                        a,
+                        b,
+                        lo,
+                        hi,
+                        v_knots: v_knots.clone(),
+                    },
+                    &mut span_y,
+                )?;
                 let c = f64::from(count);
                 for (total, part) in y.iter_mut().zip(span_y.iter()) {
                     *total += c * *part;
@@ -1622,29 +1826,60 @@ pub fn boundary_properties(
             }
         }
     }
-    let value = |index: usize| y.get(index.wrapping_sub(1)).copied().unwrap_or(0.0);
-    let mut result = PreciseProperties::default();
-    if layout.area != 0 {
-        result.area += value(layout.area);
-    }
-    if layout.volume != 0 {
-        result.volume += value(layout.volume) * sign;
-    }
-    for (kk, (m, &index)) in result
-        .moments
-        .iter_mut()
-        .zip(layout.moments.iter())
-        .enumerate()
+    Ok(y)
+}
+
+/// The fewest pieces [`pieces_beside`] integrates beside each other.
+const PIECES_BESIDE: usize = 4;
+
+/// Every piece of [`boundary_properties`]' sum (`sum_pieces`) integrated on worker threads
+/// beside each other ([`crate::beside::work_beside`]), with the work each counted, in the
+/// order the sum takes them: listed by the sum itself on a kernel of its own (its counts not
+/// kept), each integrated by [`integrate_piece`] as the sum would. A piece's integral reads
+/// the surface, the trims and the iso line's inputs only, so it is the same on any thread.
+/// A face integrated on a worker as one of a body's faces beside each other
+/// ([`summands_beside`]) shares its pieces over the same workers, taken by those with no face
+/// left ([`crate::beside::work_beside_within`]): a body's one long face no longer integrates
+/// on one thread while the others wait.
+/// `None`, before anything is listed, where the helper declines
+/// ([`crate::beside::declines_within`]: a face integrated on a worker already other than as
+/// one of those faces, a cancel token that counts its polls, one core); for fewer than
+/// [`PIECES_BESIDE`] pieces or a face whose trim pieces are all one 3-point Gauss
+/// piece each (a plane's: cheaper than a worker's start), where nothing is worked out beside
+/// each other, or where the listing or any piece fails: the caller then integrates every
+/// piece itself, one after another, and fails where it fails.
+fn pieces_beside(
+    k: &Kernel,
+    iso: &IsoLine<'_>,
+    trims: &[Curve],
+    bands: &Bands<'_>,
+) -> Option<Vec<(Piece, Vec<f64>, crate::kernel::Counted)>> {
+    if crate::beside::declines_within(k)
+        || (iso.polynomial && trims.iter().all(straight) && bands.floors.len() <= 1)
     {
-        if index == 0 {
-            continue;
-        }
-        let moment_sign = if kk < 4 { 1.0 } else { sign };
-        m.x += value(index) * moment_sign;
-        m.y += value(index + 1) * moment_sign;
-        m.z += value(index + 2) * moment_sign;
+        return None;
     }
-    Ok(result)
+    let mut pieces = Vec::new();
+    let listing = k.metadata_view(&k.context);
+    sum_pieces(&listing, iso, trims, bands, &mut |piece, _| {
+        pieces.push(piece.clone());
+        Ok(())
+    })
+    .ok()?;
+    if pieces.len() < PIECES_BESIDE {
+        return None;
+    }
+    let n = iso.layout.num_components;
+    let made = crate::beside::work_beside_within(k, pieces.len(), |wk, i| {
+        let mut out = vec![0.0; n];
+        integrate_piece(wk, iso, trims, pieces.get(i)?, &mut out).ok()?;
+        Some(out)
+    })?;
+    pieces
+        .into_iter()
+        .zip(made)
+        .map(|(piece, (out, counted))| out.map(|out| (piece, out, counted)))
+        .collect()
 }
 
 fn face_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Extent3d> {
@@ -2036,6 +2271,77 @@ fn gap_side(trim: Curve, vertex: Vec3) -> ClosureSide {
     }
 }
 
+/// Not upstream: [`kronrod_integrate`]'s accepted pieces of the integral of `integrand`
+/// (13 values: a closure strip's column) from `a` to `b`, handed to `accept` in the order it
+/// adds them up ([`kronrod_parts_with`]).
+fn kronrod_parts<F>(
+    k: &Kernel,
+    a: f64,
+    b: f64,
+    accuracy: f64,
+    scale: &[f64],
+    accept: &mut dyn FnMut(&[f64]),
+    integrand: F,
+) -> Result<()>
+where
+    F: FnMut(f64, &mut [f64]) -> Result<()>,
+{
+    kronrod_parts_with(
+        (&KRONROD_NODES, &KRONROD_WEIGHTS, &GAUSS_WEIGHTS),
+        k,
+        (a, b),
+        accuracy,
+        scale,
+        13,
+        integrand,
+        accept,
+    )
+}
+
+/// Not upstream: a closure strip's `pieces`, each integrated by `piece` (its accepted parts
+/// handed on in order, [`kronrod_parts`]), added into `strip` part after part, piece after
+/// piece. With [`PIECES_BESIDE`] pieces or more, from an item of a nesting call (a face of
+/// [`summands_beside`]), the pieces are worked out beside each other
+/// ([`crate::beside::work_beside_within`]) and their parts and counts then taken here in
+/// order; else, or where a piece fails there, each is worked out here as it comes. Either
+/// way the strip is added up from the same parts in the same order, so it is the same to the
+/// bit, and so is every count.
+fn strip_pieces<P: Sync>(
+    k: &Kernel,
+    pieces: &[P],
+    strip: &mut [f64; 13],
+    piece: impl Fn(&Kernel, &P, &mut dyn FnMut(&[f64])) -> Result<()> + Sync,
+) -> Result<()> {
+    let mut add = |part: &[f64]| {
+        for (o, x) in strip.iter_mut().zip(part) {
+            *o += *x;
+        }
+    };
+    if pieces.len() >= PIECES_BESIDE && !crate::beside::declines_within(k) {
+        let made = crate::beside::work_beside_within(k, pieces.len(), |wk, i| {
+            let mut parts: Vec<f64> = Vec::new();
+            piece(wk, pieces.get(i)?, &mut |part| {
+                parts.extend_from_slice(part);
+            })
+            .ok()?;
+            Some(parts)
+        });
+        if let Some(made) = made.filter(|made| made.iter().all(|(parts, _)| parts.is_some())) {
+            for (parts, counted) in made {
+                k.work_counters.add_counted(&counted);
+                for part in parts.unwrap_or_default().chunks_exact(13) {
+                    add(part);
+                }
+            }
+            return Ok(());
+        }
+    }
+    for p in pieces {
+        piece(k, p, &mut add)?;
+    }
+    Ok(())
+}
+
 /// Not upstream (#16735): the volume group of the strips and corners closing face `f`'s
 /// trims onto its edges' curves and vertices (see above), its area vectors the face's
 /// surface normal's way round, relative to `origin`; the strips integrated along the
@@ -2211,7 +2517,8 @@ fn gap_closure(
     )?;
     // the surface as the face's integrand evaluates it (`OdeIsoCurveLength`): the point,
     // then the u and v derivatives
-    let at = |uv: Vec3| -> Result<(Vec3, Vec3, Vec3)> {
+    // (on the kernel given: a strip's pieces may be worked out beside each other)
+    let at = |k: &Kernel, uv: Vec3| -> Result<(Vec3, Vec3, Vec3)> {
         let flags = EvaluateFlags {
             u_side: Side::Left,
             v_side: Side::Left,
@@ -2248,26 +2555,32 @@ fn gap_closure(
         for side in sides.iter_mut() {
             let ivl = side.trim.natural_interval();
             let (c0, c1) = (ivl.min(), ivl.max());
-            let p0 = at(side.trim.evaluate_point(k, c0)?)?.0;
-            let p1 = at(side.trim.evaluate_point(k, c1)?)?.0;
+            let p0 = at(k, side.trim.evaluate_point(k, c0)?)?.0;
+            let p1 = at(k, side.trim.evaluate_point(k, c1)?)?.0;
             let Some((curve, e0, e1)) = &side.edge else {
                 // no edge curve: the strip is the cone from the trim to the vertex
                 let v = side.vertex;
                 side.trim_ends = if side.same { [p0, p1] } else { [p1, p0] };
                 let mut strip = [0.0; 13];
                 let breaks = trim_curve_breaks(k, &side.trim, &surface, &v_lines)?;
-                for piece in breaks.windows(2) {
-                    let [lo, hi] = piece else { continue };
-                    if hi.partial_cmp(lo) != Some(std::cmp::Ordering::Greater) {
-                        continue;
-                    }
-                    kronrod_integrate(k, *lo, *hi, accuracy, &scale, &mut strip, |t, dy| {
+                let pieces: Vec<(f64, f64)> = breaks
+                    .windows(2)
+                    .filter_map(|piece| match piece {
+                        [lo, hi] if hi.partial_cmp(lo) == Some(std::cmp::Ordering::Greater) => {
+                            Some((*lo, *hi))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let trim = &side.trim;
+                strip_pieces(k, &pieces, &mut strip, |k, &(lo, hi), accept| {
+                    kronrod_parts(k, lo, hi, accuracy, &scale, accept, |t, dy| {
                         k.work_counters.add_mass_closure_evaluation();
-                        let d = side.trim.evaluate(k, t, 1, true, false)?;
+                        let d = trim.evaluate(k, t, 1, true, false)?;
                         let (Some(&uv), Some(&duv)) = (d.first(), d.get(1)) else {
                             return Err(missing());
                         };
-                        let (p, su, sv) = at(uv)?;
+                        let (p, su, sv) = at(k, uv)?;
                         let mut col = [0.0; 13];
                         let zero = Vec3::new(0.0, 0.0, 0.0);
                         ruled_column(
@@ -2282,8 +2595,8 @@ fn gap_closure(
                             *o = c;
                         }
                         Ok(())
-                    })?;
-                }
+                    })
+                })?;
                 let sigma = if side.same { 1.0 } else { -1.0 };
                 for (o, v) in sum.iter_mut().zip(strip) {
                     *o -= sigma * v;
@@ -2301,7 +2614,7 @@ fn gap_closure(
             let mut last = e0;
             for i in 1..grid {
                 let tau = c0 + (c1 - c0) * f64::from(i) / f64::from(grid);
-                let p = at(side.trim.evaluate_point(k, tau)?)?.0;
+                let p = at(k, side.trim.evaluate_point(k, tau)?)?.0;
                 // marched from the last point; where that seed is singular (the edge's
                 // end, for the first), from the grid point's share of the edge's interval;
                 // singular from both, the strip is refused
@@ -2335,38 +2648,52 @@ fn gap_closure(
             breaks.sort_by(f64::total_cmp);
             breaks.dedup();
             let mut strip = [0.0; 13];
-            for piece in breaks.windows(2) {
-                let [lo, hi] = piece else { continue };
-                // the grid segment holding the piece
-                let mid = 0.5 * (lo + hi);
-                let j = table
-                    .partition_point(|&(tau, _)| tau <= mid)
-                    .saturating_sub(1);
-                let (Some(&(ta, sa)), Some(&(tb, sb))) = (table.get(j), table.get(j + 1)) else {
-                    continue;
-                };
-                let slope = if tb > ta { (sb - sa) / (tb - ta) } else { 0.0 };
-                kronrod_integrate(k, *lo, *hi, accuracy, &scale, &mut strip, |tau, dy| {
-                    k.work_counters.add_mass_closure_evaluation();
-                    let d = side.trim.evaluate(k, tau, 1, true, false)?;
-                    let (Some(&uv), Some(&duv)) = (d.first(), d.get(1)) else {
-                        return Err(missing());
+            // each piece with the grid segment holding it: its start, the edge's parameter
+            // there and the segment's slope
+            let pieces: Vec<[f64; 5]> = breaks
+                .windows(2)
+                .filter_map(|piece| {
+                    let [lo, hi] = piece else { return None };
+                    let mid = 0.5 * (lo + hi);
+                    let j = table
+                        .partition_point(|&(tau, _)| tau <= mid)
+                        .saturating_sub(1);
+                    let (Some(&(ta, sa)), Some(&(tb, sb))) = (table.get(j), table.get(j + 1))
+                    else {
+                        return None;
                     };
-                    let (p, su, sv) = at(uv)?;
-                    let dp = su * duv.x + sv * duv.y;
-                    let t = sa + (tau - ta) * slope;
-                    let e = curve.evaluate(k, t, 1, true, false)?;
-                    let (Some(&ep), Some(&de)) = (e.first(), e.get(1)) else {
-                        return Err(missing());
-                    };
-                    let mut col = [0.0; 13];
-                    ruled_column(p - origin, dp, ep - origin, de * slope, 1.0, &mut col);
-                    for (o, c) in dy.iter_mut().zip(col) {
-                        *o = c;
-                    }
-                    Ok(())
-                })?;
-            }
+                    let slope = if tb > ta { (sb - sa) / (tb - ta) } else { 0.0 };
+                    Some([*lo, *hi, ta, sa, slope])
+                })
+                .collect();
+            let trim = &side.trim;
+            strip_pieces(
+                k,
+                &pieces,
+                &mut strip,
+                |k, &[lo, hi, ta, sa, slope], accept| {
+                    kronrod_parts(k, lo, hi, accuracy, &scale, accept, |tau, dy| {
+                        k.work_counters.add_mass_closure_evaluation();
+                        let d = trim.evaluate(k, tau, 1, true, false)?;
+                        let (Some(&uv), Some(&duv)) = (d.first(), d.get(1)) else {
+                            return Err(missing());
+                        };
+                        let (p, su, sv) = at(k, uv)?;
+                        let dp = su * duv.x + sv * duv.y;
+                        let t = sa + (tau - ta) * slope;
+                        let e = curve.evaluate(k, t, 1, true, false)?;
+                        let (Some(&ep), Some(&de)) = (e.first(), e.get(1)) else {
+                            return Err(missing());
+                        };
+                        let mut col = [0.0; 13];
+                        ruled_column(p - origin, dp, ep - origin, de * slope, 1.0, &mut col);
+                        for (o, c) in dy.iter_mut().zip(col) {
+                            *o = c;
+                        }
+                        Ok(())
+                    })
+                },
+            )?;
             // the strip's area vector X_tau x X_w runs against the face's along the trim
             let sigma = if side.same { 1.0 } else { -1.0 };
             for (o, v) in sum.iter_mut().zip(strip) {
@@ -2699,23 +3026,20 @@ fn make_trims_in_face_order(
 /// start costs about what a face's integration does.
 const FACES_BESIDE: usize = 4;
 
-/// The most worker threads [`summands_beside`] starts.
-const MOST_WORKERS: usize = 8;
-
-/// A worker's stack, as the kernel's other workers take (`blend_setback`'s).
-const WORKER_STACK: usize = 16 << 20;
-
 /// Every face's [`face_summands`], in `faces`' order, worked out on worker threads beside
 /// each other, where that is the same work as one face after another: on the body read only
 /// (taken mutably, its missing UV trims made first, as the face loop makes them:
 /// [`make_trims_in_face_order`]), so no face makes anything on it; no attribute of its own
-/// on any face; and a cancel token whose polls are not counted
-/// ([`CancelToken::counts_polls`](crate::kernel::CancelToken)). A face's integration reads
+/// on any face; and a helper that does not decline ([`crate::beside::declines`]: a cancel
+/// token whose polls are counted, one thread: the browser build without its worker pool), asked before any trim is
+/// made. A face's integration reads
 /// the body and writes only its own surface's continuation flags ([`Unclamped`], each face
 /// owning its surface, and its closure a copy of it) and the kernel's caches, whose hits are
 /// what working them out gives; each worker has its own kernel ([`Kernel::metadata_view`]).
 /// Each face's summands are then what [`face_summands`] makes of it alone, and
-/// [`properties_in_box`] adds them in face order, so the total is the same, bit for bit.
+/// [`properties_in_box`] adds them in face order, so the total is the same, bit for bit. A
+/// face's trim pieces are shared over the same workers once more ([`pieces_beside`],
+/// [`crate::beside::work_beside_nesting`]), each piece's integral the same on any thread.
 /// `None` where any of that does not hold, or making the trims or any face fails (a
 /// cancellation, a failure of its own): the caller then integrates every face itself, one
 /// after another, and fails where it fails.
@@ -2730,115 +3054,57 @@ fn summands_beside(
     origin: Point3,
     estimated: f64,
 ) -> Option<Vec<Vec<Summand>>> {
-    #[cfg(target_arch = "wasm32")]
+    if faces.len() < FACES_BESIDE
+        || crate::beside::declines(k)
+        || faces
+            .iter()
+            .any(|&f| attributes.has_mass(EntityRef::Face(f)))
     {
-        let _ = (
-            k, b, faces, attributes, behavior, accuracy, origin, estimated,
-        );
-        None
+        return None;
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::Mutex;
-        if faces.len() < FACES_BESIDE
-            || k.cancel
-                .as_ref()
-                .is_some_and(crate::kernel::CancelToken::counts_polls)
-            || faces
-                .iter()
-                .any(|&f| attributes.has_mass(EntityRef::Face(f)))
+    // (no face has a mass attribute: each face's is the behaviour's)
+    let mass = {
+        let mut m = Vec3::new(behavior.density, behavior.face_thickness, 0.0);
+        if m.x < EFF_ZERO {
+            m.x = 1.0;
+        }
+        m
+    };
+    if let QueryTopology::Mutable(_) = b {
+        if !matches!(missing_uv_trim(b, None), Ok(None))
+            && make_trims_in_face_order(k, b, faces, mass, behavior).is_err()
         {
             return None;
         }
-        let workers = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(MOST_WORKERS)
-            .min(faces.len() / 2);
-        if workers < 2 {
-            return None;
-        }
-        // (no face has a mass attribute: each face's is the behaviour's)
-        let mass = {
-            let mut m = Vec3::new(behavior.density, behavior.face_thickness, 0.0);
-            if m.x < EFF_ZERO {
-                m.x = 1.0;
-            }
-            m
-        };
-        if let QueryTopology::Mutable(_) = b {
-            if !matches!(missing_uv_trim(b, None), Ok(None))
-                && make_trims_in_face_order(k, b, faces, mass, behavior).is_err()
-            {
-                return None;
-            }
-        }
-        let read: &Brep = b;
-        let next = AtomicUsize::new(0);
-        let failed = AtomicBool::new(false);
-        let made: Vec<Mutex<Option<Vec<Summand>>>> =
-            faces.iter().map(|_| Mutex::new(None)).collect();
-        let counted: Mutex<Vec<crate::kernel::WorkCounters>> = Mutex::new(Vec::new());
-        let work = |wk: &Kernel| {
-            let mut view = QueryTopology::Prepared(read);
-            while !failed.load(Ordering::Relaxed) {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(&f) = faces.get(i) else { break };
-                let Ok(summands) = face_summands(
-                    wk, &mut view, f, mass, behavior, accuracy, origin, estimated,
-                ) else {
-                    failed.store(true, Ordering::Relaxed);
-                    break;
-                };
-                if let Some(slot) = made.get(i) {
-                    *slot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(summands);
-                }
-            }
-        };
-        let started = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    let wk = k.metadata_view(&k.context);
-                    let (work, counted) = (&work, &counted);
-                    std::thread::Builder::new()
-                        .stack_size(WORKER_STACK)
-                        .spawn_scoped(scope, move || {
-                            work(&wk);
-                            counted
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push(wk.work_counters);
-                        })
-                })
-                .collect();
-            let mut all = true;
-            for h in handles {
-                match h {
-                    Ok(h) => all &= h.join().is_ok(),
-                    Err(_) => all = false,
-                }
-            }
-            all
-        });
-        if !started || failed.load(Ordering::Relaxed) {
-            return None;
-        }
-        // (the workers' evaluations are the integration's: counted where it was made)
-        for c in counted
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
-            k.work_counters.add_mass_evaluations_of(&c);
-        }
+    }
+    let read: &Brep = b;
+    let made = crate::beside::work_beside_nesting(k, faces.len(), |wk, i| {
+        let &f = faces.get(i)?;
+        face_summands(
+            wk,
+            &mut QueryTopology::Prepared(read),
+            f,
+            mass,
+            behavior,
+            accuracy,
+            origin,
+            estimated,
+        )
+        .ok()
+    })?;
+    let made: Vec<_> = made
+        .into_iter()
+        .map(|(summands, counted)| summands.map(|s| (s, counted)))
+        .collect::<Option<_>>()?;
+    // (the workers' work is the integration's: counted where it was made)
+    Some(
         made.into_iter()
-            .map(|slot| {
-                slot.into_inner()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map(|(summands, counted)| {
+                k.work_counters.add_counted(&counted);
+                summands
             })
-            .collect()
-    }
+            .collect(),
+    )
 }
 
 /// [`brep_properties_in_box`], recording its summands on `terms` when given.
@@ -3586,7 +3852,15 @@ fn estimate(
     )?;
     valid_api_number(properties.mass)?;
     valid_api_number(properties.volume)?;
-    if properties.mass < EFF_ZERO || properties.volume < EFF_ZERO {
+    // The floor under which a mass or volume counts as nonpositive scales with the body below
+    // a millimetre: the cube of its box's diagonal, capped at 1 mm³, times `EFF_ZERO`. A true
+    // solid smaller than a millimetre has a volume far under 1e-12 mm³ (the tip a block leaves
+    // of a cone, 0.00002 mm high: 4.7e-15 mm³, #29866) and is measured; a body of a millimetre
+    // or more keeps the absolute floor, and an inverted or empty one is still refused.
+    let size = bbox.size();
+    let diagonal_sq = size.x * size.x + size.y * size.y + size.z * size.z;
+    let floor = EFF_ZERO * (diagonal_sq * diagonal_sq.sqrt()).min(1.0);
+    if !(properties.mass >= floor && properties.volume >= floor && properties.volume > 0.0) {
         return Err(SolidError::invalid_input(OP, "nonpositive mass or volume"));
     }
     // [4] = static moment S about the midpoint; [7] = moments of inertia
@@ -4468,6 +4742,45 @@ mod tests {
         assert!(near(p.inertia.z, along, 1e-6), "{p:?}");
     }
 
+    /// #29866: a solid far smaller than a millimetre is measured, not refused as having no
+    /// volume: a cylinder of radius 0.000015 and height 0.00002 (the size of the tip a block
+    /// leaves of a cone) has volume `pi r^2 h` = 1.4e-14, under the 1e-12 a body of a
+    /// millimetre or more must have, at the origin and 0.3 away from it. Its lengths are exact
+    /// to a few rounding units of 0.3 (6e-17, 4e-12 of the radius), so 1e-7 of the volume
+    /// holds with room beside the 1e-8 asked for.
+    #[test]
+    fn a_solid_smaller_than_a_micrometre_is_measured() {
+        let (r, h) = (0.000_015, 0.000_02);
+        for base in [Point3::new(0.0, 0.0, 0.0), Point3::new(0.3, 0.2, 0.19998)] {
+            let mut k = Kernel::default();
+            let mut b =
+                crate::primitive::api_primitives::create_cylinder(&mut k, base, r, h).unwrap();
+            let store = no_attributes();
+            let attrs = PropertyAttributes {
+                store: &store,
+                key_of: &|_| ObjectKey(0),
+            };
+            let c = brep_mass_properties_estimated(
+                &k,
+                &mut b,
+                1e-8,
+                &MassPropertyRequest::centroidal(),
+                &attrs,
+            )
+            .unwrap_or_else(|e| panic!("{base:?}: {e}"));
+            let volume = PI * r * r * h;
+            assert!(
+                (c.volume - volume).abs() <= 1e-7 * volume,
+                "{base:?}: {c:?}"
+            );
+            let centre = base + Vec3::new(0.0, 0.0, h / 2.0);
+            assert!(
+                (c.centroid - centre).length() <= 1e-6 * r,
+                "{base:?}: {c:?}"
+            );
+        }
+    }
+
     /// #27205: a body far from the origin holding a curve of a kind with no transform is not
     /// moved to be measured: it is measured where it stands, as it was before far bodies were
     /// moved. A 2 mm cube at (1e5, -2e5, 5e4), 1e5 of its sizes out, with one edge's curve
@@ -4911,6 +5224,144 @@ mod tests {
             p::create_sphere(k, Point3::new(1.0, 2.0, -3.0), 2.0).unwrap(),
             p::create_torus(k, Point3::new(3.0, 0.0, -1.0), 4.0, 1.0).unwrap(),
         ]
+    }
+
+    /// A plate with four holes, all of it turned to splines (ten curved faces, curved edges),
+    /// a sphere and a torus: what a measure works out beside each other (the box's edges and
+    /// faces, a body's faces, a face's pieces within its body's faces or alone:
+    /// `crate::beside`) is what it works out one
+    /// after another with a cancel token that counts its polls, which works nothing out
+    /// beside each other. The box and every mass property are the same bit for bit, and so is
+    /// every work count.
+    #[test]
+    fn measures_worked_out_side_by_side_are_the_serial_ones_bit_for_bit() {
+        use crate::primitive::api_primitives as p;
+        let bodies = |k: &mut Kernel| {
+            let mut plate = p::create_box(k, Point3::new(-1.0, 2.0, 0.5), 60.0, 40.0, 8.0).unwrap();
+            for (i, x) in [10.0, 22.0, 34.0, 46.0].into_iter().enumerate() {
+                let r = 2.0 + 0.5 * i as f64;
+                let hole = p::create_cylinder(k, Point3::new(x, 20.0, -1.0), r, 12.0).unwrap();
+                plate = crate::boolean::api_brep::boolean_difference(k, plate, hole).unwrap();
+            }
+            crate::topology::brep::p5::turn_to_nurbs_plain(k, &mut plate).unwrap();
+            vec![
+                plate,
+                p::create_sphere(k, Point3::new(1.0, 2.0, -3.0), 2.0).unwrap(),
+                p::create_torus(k, Point3::new(3.0, 0.0, -1.0), 4.0, 1.0).unwrap(),
+            ]
+        };
+        let measure = |serial: bool| {
+            let mut k = Kernel::default();
+            let made = bodies(&mut k);
+            k.work_counters.reset();
+            if serial {
+                k.cancel = Some(crate::kernel::CancelToken::after_polls(u64::MAX));
+            }
+            let mut out = Vec::new();
+            for mut b in made {
+                let bbox = crate::query::brep::calculate_tight_bounding_box(&k, &mut b).unwrap();
+                let corners = [bbox.min(), bbox.max()].map(|c| [c.x, c.y, c.z].map(f64::to_bits));
+                let m = estimated(&k, &mut b, &MassPropertyRequest::centroidal()).unwrap();
+                out.push(format!("{corners:?} {m:?}"));
+            }
+            (out, format!("{:?}", k.work_counters))
+        };
+        let plate_faces = {
+            let mut k = Kernel::default();
+            faces(&bodies(&mut k)[0]).unwrap().len()
+        };
+        assert!(plate_faces >= 8, "{plate_faces} faces");
+        assert_eq!(measure(false), measure(true));
+    }
+
+    /// A cube whose top front edge is moved off its faces' trims (#16735): a quadratic
+    /// bowed 1e-5 out at its middle control point, run along the trims at a changing rate,
+    /// so both of its uses' strips keep their grid's 64 pieces and have width all along.
+    /// Measured with the pool (the faces beside each other, each strip's pieces beside each
+    /// other within its face) and with a cancel token that counts its polls (which declines
+    /// all sharing), the mass properties and every work count are equal bit for bit.
+    #[test]
+    fn strips_worked_out_side_by_side_are_the_serial_ones_bit_for_bit() {
+        use crate::nurbs::b_spline_curve::p1::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+        let measure = |serial: bool| {
+            let mut k = Kernel::default();
+            let mut b = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::ZERO,
+                20.0,
+                20.0,
+                20.0,
+            )
+            .unwrap();
+            // measured once first, which makes the edge uses' trims on the straight edges
+            estimated(&k, &mut b, &MassPropertyRequest::centroidal()).unwrap();
+            let e = edges(&b)
+                .unwrap()
+                .into_iter()
+                .find(|&e| {
+                    crate::query::api_queries::edge_closest_point(
+                        &k,
+                        &b,
+                        e,
+                        Point3::new(10.0, 0.0, 20.0),
+                    )
+                    .unwrap()
+                    .closest
+                    .distance
+                        < 1e-9
+                })
+                .unwrap();
+            let interval = b.edge(e).unwrap().interval;
+            let line = b.edge(e).unwrap().curve.clone().unwrap();
+            let a0 = line.evaluate_point(&k, interval.min()).unwrap();
+            let a1 = line.evaluate_point(&k, interval.max()).unwrap();
+            let out = Vec3::new(0.0, -1.0, 1.0) * (2e-5 / 2f64.sqrt());
+            let curve = BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 2,
+                control_points: &[a0, a0 + (a1 - a0) * 0.3 + out, a1],
+                form: BSplineCurveForm::default(),
+                knot_multiplicities: &[3, 3],
+                knots: &[0.0, 1.0],
+                knot_type: KnotType::default(),
+                weights: None,
+                trim: None,
+            })
+            .unwrap();
+            let edge = b.edge_mut(e).unwrap();
+            edge.curve = Some(curve.into());
+            edge.interval = Extent1d::from_min_max(0.0, 1.0);
+            edge.tolerance = 2e-5;
+            k.work_counters.reset();
+            if serial {
+                k.cancel = Some(crate::kernel::CancelToken::after_polls(u64::MAX));
+            }
+            let m = estimated(&k, &mut b, &MassPropertyRequest::centroidal()).unwrap();
+            // and each face's closure on its own, whose low bits the whole's sums would hide
+            let closures: Vec<String> = faces(&b)
+                .unwrap()
+                .into_iter()
+                .map(|f| {
+                    let mut q = QueryTopology::Prepared(&b);
+                    let c = gap_closure(&k, &mut q, f, Point3::new(1.0, 2.0, 3.0), 1e-9, 400.0)
+                        .unwrap();
+                    format!("{:?} {:?}", c.volume.to_bits(), c.moments)
+                })
+                .collect();
+            (
+                format!("{m:?}"),
+                closures,
+                k.work_counters.mass_closure_evaluations(),
+                format!("{:?}", k.work_counters),
+            )
+        };
+        let (pooled, serial) = (measure(false), measure(true));
+        // (both of the bowed edge's uses keep their 64 pieces, so at least 4 x 64 x 7 with
+        // the closures measured again face by face)
+        assert!(pooled.2 >= 4 * 64 * 7, "{} closure evaluations", pooled.2);
+        assert_eq!(pooled, serial);
     }
 
     /// On a body whose UV trims exist, each `_prepared` form gives the `&mut` form's

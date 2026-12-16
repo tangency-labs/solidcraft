@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 //! #11597: offsetting a chain of an arc, a line and a spline.
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -12,7 +13,7 @@ fn run(s: &mut Session, command: &str, params: Value) -> Value {
 /// An arc, a line and a control-point spline meeting end to end (the line leaves the arc's end
 /// and the spline leaves the line's end going the same way).
 fn chain() -> (Session, Vec<String>) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let mut ids = Vec::new();
     let mut id_of = |v: Value| ids.push(v["curves"][0].as_str().unwrap().to_string());
@@ -74,7 +75,7 @@ fn the_chain_offset_ends_lie_one_millimetre_from_the_source_ends() {
             [sk.points[a].pos, sk.points[b].pos]
         })
         .collect();
-    let near = |x: f64, y: f64| ends.iter().any(|p| (((p.x - x).powi(2) + (p.y - y).powi(2)).sqrt() - 1.0).abs() < 1e-6);
+    let near = |x: f64, y: f64| ends.iter().any(|p| (((p.x - x).det_powi(2) + (p.y - y).det_powi(2)).sqrt() - 1.0).abs() < 1e-6);
     assert!(near(27.057152168740334, 4.6392170815647855), "the arc's free end: {ends:?}");
     assert!(near(16.7566174523, 22.8085245156), "the spline's free end: {ends:?}");
 }

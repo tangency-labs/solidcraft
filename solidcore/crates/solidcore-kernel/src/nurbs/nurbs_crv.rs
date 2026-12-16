@@ -418,6 +418,25 @@ fn knots_already_fixed(knots: &[f64], tol2d: f64, scaled_zero: f64) -> bool {
     })
 }
 
+/// The first two consecutive knots of `knots` that [`fixup_knot_vector`] at `tol2d` would
+/// change (merge into one knot, or spread apart), or `None` when it leaves every knot bit for
+/// bit as it is (not upstream). The rule is [`knots_already_fixed`]'s, pair by pair, so a caller
+/// that must keep knots exactly (a surface made from a given net) refuses what the fix-up
+/// would move instead of building on other knots.
+#[must_use]
+pub fn knots_fixup_would_move(knots: &[f64], tol2d: f64) -> Option<[f64; 2]> {
+    let (Some(&u0), Some(&u1)) = (knots.first(), knots.last()) else {
+        return None;
+    };
+    let zero = scaled_zero2(&u0, &u1);
+    knots.windows(2).find_map(|w| {
+        let &[a, b] = w else {
+            return None;
+        };
+        (!knots_already_fixed(&[a, b], tol2d.abs(), zero)).then_some([a, b])
+    })
+}
+
 /// [`fixup_knot_vector`] on the knots of `c` (and, with `collect_source`, whether its
 /// writes preserved them, as [`fixup_knot_vector_observed`]). Not upstream: knots the
 /// fix-up would leave bit for bit as they are are read in place, so a copy that shares its
@@ -1944,11 +1963,12 @@ pub fn basis_i_eval(knt: &KnotVector<'_>, i: usize, p: usize, u: f64, side: Side
         return Err(SolidError::nurbs(OP, NurbsFailure::Index));
     }
 
-    // Special cases for end values.
-    if u == get(uk, pi, OP)? {
+    // Special cases for end values, on clamped ends only (see
+    // [`crate::nurbs::knots::KnotVector::basis_eval_into`]).
+    if u == get(uk, pi, OP)? && get(uk, 0, OP)? == u {
         return Ok(if ii == 0 { 1.0 } else { 0.0 });
     }
-    if u == get(uk, m - pi, OP)? {
+    if u == get(uk, m - pi, OP)? && get(uk, m, OP)? == u {
         return Ok(if ii == n { 1.0 } else { 0.0 });
     }
 
@@ -2846,6 +2866,49 @@ pub fn is_clamped(knots: &[f64], p: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Knots the constructors' fix-up would move are named, the first pair first: knots closer
+    /// than the scaled zero that differ in their bits (merged), distinct knots closer than the
+    /// parameter tolerance (spread); knots it keeps, a repeated knot and knots exactly the
+    /// tolerance apart, are not.
+    #[test]
+    fn knots_the_fix_up_would_move_are_named() {
+        let tol = crate::math::EFF_ZERO_PARAM;
+        assert_eq!(
+            knots_fixup_would_move(&[0.0, 0.0, 0.5, 0.5, 1.0, 1.0], tol),
+            None
+        );
+        assert_eq!(
+            knots_fixup_would_move(&[0.0, 0.0, 0.5, 0.5 + 2e-8, 1.0, 1.0], tol),
+            None
+        );
+        assert_eq!(
+            knots_fixup_would_move(&[0.0, 0.0, 0.5, 0.5 + 1e-9, 1.0, 1.0], tol),
+            Some([0.5, 0.5 + 1e-9])
+        );
+        assert_eq!(
+            knots_fixup_would_move(&[0.0, 0.0, 0.5, 0.5 + 1e-14, 1.0, 1.0], tol),
+            Some([0.5, 0.5 + 1e-14])
+        );
+        assert_eq!(
+            knots_fixup_would_move(&[-0.0, 0.0, 1.0, 1.0], tol),
+            Some([-0.0, 0.0])
+        );
+        assert_eq!(knots_fixup_would_move(&[], tol), None);
+        let bits = |k: &[f64]| k.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for knots in [
+            vec![0.0, 0.0, 0.5, 0.5 + 2e-8, 1.0, 1.0],
+            vec![0.0, 0.0, 0.3, 0.3, 0.3, 1.0, 1.0],
+        ] {
+            let mut fixed = knots.clone();
+            fixup_knot_vector(&mut fixed, tol);
+            assert_eq!(bits(&fixed), bits(&knots), "{knots:?}");
+        }
+        let close = vec![0.0, 0.0, 0.5, 0.5 + 1e-9, 1.0, 1.0];
+        let mut moved = close.clone();
+        fixup_knot_vector(&mut moved, tol);
+        assert_ne!(moved, close, "the fix-up spreads knots 1e-9 apart");
+    }
 
     fn line(p: usize) -> Curve {
         // Degree p Bezier along x from 0 to p.

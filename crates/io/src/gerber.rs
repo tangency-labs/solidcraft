@@ -16,6 +16,7 @@
 //!   definitions and macros are read by the pre-pass, not the parser; the parser gets a stand-in
 //!   definition so it accepts the aperture's number.
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 use std::io::BufReader;
 
@@ -1140,13 +1141,13 @@ fn single_quadrant_centre(start: Vec2, end: Vec2, i: f64, j: f64, ccw: bool) -> 
 
 /// Counter-clockwise angle from `a` to `b` around `c`, in `[0, 2π)`.
 fn ccw_sweep(c: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let ta = (a.y - c.y).atan2(a.x - c.x);
-    let tb = (b.y - c.y).atan2(b.x - c.x);
+    let ta = (a.y - c.y).det_atan2(a.x - c.x);
+    let tb = (b.y - c.y).det_atan2(b.x - c.x);
     (tb - ta).rem_euclid(std::f64::consts::TAU)
 }
 
 fn dist(a: Vec2, b: Vec2) -> f64 {
-    (b.x - a.x).hypot(b.y - a.y)
+    (b.x - a.x).det_hypot(b.y - a.y)
 }
 
 /// How far an arc's end may be off its circle before a warning.

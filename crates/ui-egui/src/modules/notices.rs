@@ -1,0 +1,339 @@
+use crate::SolveApp;
+use crate::ui_intent::*;
+
+pub(crate) struct Notices(ModuleId);
+
+pub(super) fn message(key: &str) -> Text {
+    Text::Msg { id: MessageId(key.into()), args: Default::default() }
+}
+
+struct Notice {
+    id: NodeId,
+    text: Text,
+    severity: Severity,
+    lifetime: Lifetime,
+    anchor: Anchor,
+    actions: Vec<Node>,
+}
+
+impl Notice {
+    fn action(&mut self, key: &str, label: Text, action: ActionRef, emphasis: Option<Emphasis>, help: Option<Text>) {
+        if let Ok(id) = self.id.child(key) {
+            self.actions.push(Node {
+                id,
+                kind: NodeKind::Action(Action {
+                    label,
+                    action,
+                    help,
+                    icon: None,
+                    availability: Availability::Enabled,
+                    checked: None,
+                    pressed: false,
+                    busy: false,
+                    shortcut: None,
+                }),
+                hints: Hints { emphasis, ..Default::default() },
+            });
+        }
+    }
+
+    fn respond(&mut self, key: &str, label: Text, emphasis: Option<Emphasis>, help: Option<Text>) {
+        self.action(key, label, ActionRef::Ui(UiAction::RespondToNotice { notice: self.id.clone() }), emphasis, help);
+    }
+
+    fn dismiss(&mut self) {
+        self.action("dismiss", message("ui.close"), ActionRef::Ui(UiAction::Dismiss { node: self.id.clone() }), None, None);
+    }
+
+    fn node(self) -> Node {
+        Node {
+            id: self.id,
+            hints: Hints { anchor: Some(self.anchor), ..Default::default() },
+            kind: NodeKind::Notice { text: self.text, severity: self.severity, lifetime: self.lifetime, actions: self.actions },
+        }
+    }
+}
+
+impl Notices {
+    pub(super) fn new() -> Result<Self, IdError> {
+        Ok(Self(ModuleId::new("notices")?))
+    }
+
+    fn entries(&self, app: &SolveApp) -> Vec<Node> {
+        let frame = &app.notice_frame;
+        let mut entries = Vec::new();
+        let anchor = match app.preferences.toast_place {
+            crate::viewport::ToastPlace::Corner => Corner::BottomTrailing,
+            crate::viewport::ToastPlace::Centre => Corner::BottomCentre,
+        };
+        let mut add = |key: &str, text, lifetime, build: &dyn Fn(&mut Notice)| {
+            if let Ok(id) = self.0.as_node_id().child(key) {
+                let mut notice = Notice { id, text, severity: Severity::Info, lifetime, anchor: Anchor::Viewport(anchor), actions: Vec::new() };
+                build(&mut notice);
+                entries.push(notice.node());
+            }
+        };
+        let primary = Some(Emphasis::Accent);
+        let timed = |seconds: f64| Lifetime::Timed { ms: (1000.0 * seconds) as u64 };
+        use Lifetime::Persistent;
+        if let Some(line) = crate::safe_graphics::line(app) {
+            let (text, button) = crate::safe_graphics::line_keys(app, line);
+            add(&format!("safe_graphics:{text}"), message(text), Persistent, &|n| {
+                if let Some(button) = button {
+                    n.respond("respond", message(button), None, None);
+                }
+                n.dismiss();
+            });
+        }
+        if let Some(label) = crate::stand_up::note_message(app) {
+            add(&format!("stand_up:{}", app.session.uid), message(label), timed(crate::stand_up::NOTE_SECONDS), &|n| {
+                let [stand, never] = crate::stand_up::NOTE_LABELS;
+                n.respond("stand", message(stand), primary, None);
+                n.respond("never", message(never), None, None);
+                n.dismiss();
+            });
+        }
+        #[cfg(feature = "usage-stats")]
+        if crate::usage_stats::notice_pending(app) {
+            add("usage_stats", message("usage.notice"), Persistent, &|n| {
+                if app.home.open {
+                    n.anchor = Anchor::Screen;
+                }
+                n.respond("settings", message("usage.settings"), None, None);
+                n.respond("ok", message("usage.ok"), primary, None);
+                n.dismiss();
+            });
+        }
+        if let Some(offer) = &frame.mouse_offer
+            && crate::space_mouse_offer::offerable(app).as_ref() == Some(&offer.device)
+            && !crate::space_mouse_offer::status_up(app)
+        {
+            use crate::space_mouse_offer::Action::*;
+            add(
+                &format!("space_mouse_offer:{}", frame.mouse_revision),
+                message("ui.3d_mouse_offer"),
+                timed(crate::space_mouse_offer::SHOW_SECONDS),
+                &|n| {
+                    for action in &offer.actions {
+                        let (key, emphasis) = match action {
+                            Calibrate => ("calibrate", primary),
+                            Swap => ("swap", None),
+                            Never => ("never", None),
+                            Close => continue,
+                        };
+                        n.respond(key, message(action.label()), emphasis, action.tip().map(message));
+                    }
+                    n.dismiss();
+                },
+            );
+        }
+        if frame.pen && crate::pen_offer::offerable(app) && !crate::space_mouse_offer::status_up(app) {
+            add("pen_offer", message("ui.pen_navigation_offer"), timed(crate::space_mouse_offer::SHOW_SECONDS), &|n| {
+                n.respond("turn_on", message(crate::pen_offer::Action::TurnOn.label()), primary, None);
+                n.dismiss();
+            });
+        }
+        if frame.wheel && crate::wheel_hint::pending(app) {
+            add("wheel_hint", message("ui.browser_wheel_hint"), timed(crate::wheel_hint::SHOW_SECONDS), &|n| {
+                n.respond("zoom", message(crate::wheel_hint::Action::Zoom.label()), primary, None);
+                n.respond("never", message(crate::wheel_hint::Action::Dismiss.label()), None, None);
+                n.dismiss();
+            });
+        }
+        if let Some(tool) = app.tool.as_ref().filter(|tool| matches!(tool.cmd, "canvas.insert" | "canvas.decal")) {
+            add(&format!("placement:{}:{}", app.session.uid, tool.cmd), Text::User(crate::tools::hint(tool.cmd)), Persistent, &Notice::dismiss);
+        }
+        if let Some((text, at, error)) = &app.status
+            && (*error || !app.status_is_tool_hint || crate::workspace::tool_receives_input(app))
+        {
+            let lifetime = if app.status_sticky_at == Some(*at) { Persistent } else { Lifetime::Timed { ms: crate::notice_host::STATUS_MS } };
+            let key = format!("status:{}:{}:{}", app.session.uid, frame.status_revision, at.to_bits());
+            add(&key, Text::User(text.clone()), lifetime, &|n| {
+                if *error {
+                    n.severity = Severity::Error;
+                }
+                if app.status_undo {
+                    n.action("undo", message("Undo"), ActionRef::Command { id: "edit.undo".into(), params: Some(serde_json::json!({})) }, None, None);
+                } else {
+                    if app.status_save_sc {
+                        n.respond("save", message("document.save_as_sc"), primary, None);
+                    } else if *error && crate::issue_report::toast_offers_report(app) {
+                        n.respond("report", message("report.report_action"), None, None);
+                    }
+                    n.action("messages", message("messages.chip_hint"), ActionRef::Ui(UiAction::OpenPanel { panel: "messages".into() }), None, None);
+                }
+                n.dismiss();
+            });
+        }
+        if let Some(since) = app.computing_since().filter(|_| !(app.preferences.operations_panel && app.operations.rect.is_some())) {
+            let seconds = ((frame.now_ms - since) / 1000.0).floor().max(0.0);
+            let text = Text::Msg { id: MessageId("dialog.computing".into()), args: [("seconds".into(), Arg::Text(format!("{seconds:.0}")))].into() };
+            add(&format!("computing:{}:{}", app.session.uid, since.to_bits()), text, Persistent, &|n| {
+                if app.can_cancel_computing() {
+                    n.respond("cancel", message("ui.cancel"), None, None);
+                }
+                n.dismiss();
+            });
+        }
+        for (window, event) in app.sketch_notices.entries(app.session.uid) {
+            let text = Text::Msg { id: MessageId("sketch_finish.finished".into()), args: [("name".into(), Arg::Text(event.name.clone()))].into() };
+            add(&crate::sketch_notice::key(app.session.uid, window, event), text, Lifetime::Timed { ms: crate::notice_host::STATUS_MS }, &|n| {
+                n.anchor = Anchor::Viewport(Corner::BottomCentre);
+                n.respond("edit", message("sketch_finish.edit"), None, None);
+                n.dismiss();
+            });
+        }
+        if !app.preferences.operations_panel
+            && let Some((done, total)) = crate::open_meshing::progress(app)
+        {
+            add(&format!("meshing:{}", app.session.uid), Text::User(format!("Loading parts {done}/{total}")), Persistent, &|n| {
+                n.anchor = Anchor::Viewport(Corner::BottomLeading);
+                n.dismiss();
+            });
+        }
+        if let Some((key, text)) = crate::view_windows::returned_notice(app) {
+            add(&key, text, timed(crate::notice_host::RETURNED_SECONDS), &|n| {
+                n.anchor = Anchor::Screen;
+                n.respond("undo", message("Undo"), None, None);
+                n.dismiss();
+            });
+        }
+        if app.home.open {
+            entries.retain(|node| {
+                node.id.as_str() == "notices/usage_stats"
+                    || node.id.as_str().starts_with("notices/returned:")
+                    || node.id.as_str().starts_with("notices/meshing:")
+            });
+        }
+        entries.retain(|n| {
+            frame.dismissed_placement.as_ref() != Some(&n.id)
+                && frame.dismissed_computing.as_ref() != Some(&n.id)
+                && frame.dismissed_meshing.as_ref() != Some(&n.id)
+        });
+        entries
+    }
+}
+
+impl Module<SolveApp> for Notices {
+    fn id(&self) -> &ModuleId {
+        &self.0
+    }
+    fn role(&self) -> Role {
+        Role::Notices
+    }
+    fn instance(&self) -> InstanceEpoch {
+        InstanceEpoch { module: self.0.to_string(), instance: 0 }
+    }
+    fn describe(&self, app: &SolveApp) -> Node {
+        Node {
+            id: self.0.as_node_id().clone(),
+            kind: NodeKind::Feed { entries: self.entries(app) },
+            hints: Hints { flow: Some(Flow::Stack), ..Default::default() },
+        }
+    }
+    fn handle(&mut self, app: &mut SolveApp, intent: Intent) -> Outcome {
+        if intent.phase != Phase::Commit {
+            return Outcome::default();
+        }
+        for node in self.entries(app) {
+            let NodeKind::Notice { actions, .. } = node.kind else { continue };
+            let key = match intent.act {
+                Act::Dismiss if intent.node == node.id => "dismiss",
+                Act::Activate if actions.iter().any(|a| a.id == intent.node) => intent.node.as_str().rsplit('/').next().unwrap_or_default(),
+                _ => continue,
+            };
+            return respond(app, &node.id, key);
+        }
+        Outcome::default()
+    }
+}
+fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
+    let source = id.as_str().split('/').nth(1).unwrap_or_default().split(':').next().unwrap_or_default();
+    let mut undo = UndoClass::Ui;
+    match (source, button) {
+        ("safe_graphics", "dismiss") => app.safe_graphics_dismissed = true,
+        ("safe_graphics", "respond") => {
+            if let Some(line) = crate::safe_graphics::line(app) {
+                crate::safe_graphics::act(app, line);
+            }
+        }
+        ("stand_up", "stand") => {
+            crate::stand_up::note_act(app, 0);
+            undo = UndoClass::Document;
+        }
+        ("stand_up", "never") => crate::stand_up::note_act(app, 1),
+        ("stand_up", "dismiss") => crate::stand_up::leave(app),
+        #[cfg(feature = "usage-stats")]
+        ("usage_stats", key) => {
+            use crate::usage_stats::NoticeAction;
+            let act = match key {
+                "ok" => NoticeAction::Ok,
+                "settings" => NoticeAction::Settings,
+                "dismiss" => NoticeAction::Close,
+                _ => return Outcome::default(),
+            };
+            crate::usage_stats::act(app, act);
+        }
+        ("space_mouse_offer", key) => {
+            use crate::space_mouse_offer::Action;
+            let act = match key {
+                "calibrate" => Action::Calibrate,
+                "swap" => Action::Swap,
+                "never" => Action::Never,
+                "dismiss" => Action::Close,
+                _ => return Outcome::default(),
+            };
+            crate::notice_host::mouse_action(app, act);
+        }
+        ("pen_offer", key) => {
+            use crate::pen_offer::Action;
+            let act = match key {
+                "turn_on" => Action::TurnOn,
+                "dismiss" => Action::Close,
+                _ => return Outcome::default(),
+            };
+            crate::notice_host::pen_action(app, act);
+        }
+        ("wheel_hint", "zoom") => crate::wheel_hint::act(app, crate::wheel_hint::Action::Zoom),
+        ("wheel_hint", "never" | "dismiss") => crate::wheel_hint::act(app, crate::wheel_hint::Action::Dismiss),
+        ("status", "messages") => app.messages.open = true,
+        ("status", "undo") => {
+            app.status = None;
+            app.status_undo = false;
+            if app.run("edit.undo", serde_json::json!({})).is_ok() {
+                undo = UndoClass::Document;
+            }
+        }
+        ("status", "save") => {
+            app.status = None;
+            app.status_save_sc = false;
+            let name = app.session.save_as_name();
+            crate::toolbar::save_as_named(app, &name, solidcraft_engine::io::DESIGN_EXT);
+        }
+        ("status", "report") => {
+            crate::notice_host::report_status(app);
+        }
+        ("status", "dismiss") => {
+            app.status = None;
+            app.status_undo = false;
+            app.status_save_sc = false;
+            app.status_sticky_at = None;
+        }
+        ("placement", "dismiss") => app.notice_frame.dismissed_placement = Some(id.clone()),
+        ("computing", "dismiss") => app.notice_frame.dismissed_computing = Some(id.clone()),
+        ("computing", "cancel") => {
+            app.cancel_computing();
+        }
+        ("sketch_finish", "edit" | "dismiss") => {
+            if let Some(event) = app.sketch_notices.take(app.session.uid, id)
+                && button == "edit"
+            {
+                crate::sketch_view::reopen_finished(app, event);
+            }
+        }
+        ("meshing", "dismiss") => app.notice_frame.dismissed_meshing = Some(id.clone()),
+        ("returned", "undo" | "dismiss") => crate::view_windows::respond_returned(app, button == "undo"),
+        _ => return Outcome::default(),
+    }
+    Outcome { undo, ..Default::default() }
+}

@@ -262,6 +262,20 @@ pub(super) fn is_unnamed_key(key: &str) -> bool {
     key.starts_with("unnamed:")
 }
 
+/// What driven dimension `kind` measures, as (unit, expression) in the design's unit, or
+/// degrees for an angle; nothing while it measures no finite value.
+pub(crate) fn driven_expression(
+    doc: &solidcraft_engine::doc::Document,
+    kind: &solidcraft_engine::sketch::ConstraintKind,
+) -> Option<(String, String)> {
+    let measured = kind.value().filter(|v| v.is_finite())?;
+    Some(if kind.is_angle() {
+        ("deg".to_owned(), format!("{} deg", (measured.to_degrees() * 1e6).round() / 1e6))
+    } else {
+        doc.design_length(measured)
+    })
+}
+
 /// One read-only row for each driven dimension that has no name yet, so it can be found in the
 /// window and given one (#25214). Their measure and group read as a named one's do.
 fn unnamed_driven_rows(doc: &solidcraft_engine::doc::Document, component_of: &std::collections::HashMap<&str, u64>) -> Vec<Row> {
@@ -269,12 +283,7 @@ fn unnamed_driven_rows(doc: &solidcraft_engine::doc::Document, component_of: &st
     for f in &doc.features {
         let solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
         for c in sketch.constraints.iter().filter(|c| c.driven && c.driven_param.is_none() && c.kind.is_dimension()) {
-            let Some(measured) = c.kind.value().filter(|v| v.is_finite()) else { continue };
-            let (unit, expression) = if c.kind.is_angle() {
-                ("deg".to_owned(), format!("{} deg", (measured.to_degrees() * 1e6).round() / 1e6))
-            } else {
-                doc.design_length(measured)
-            };
+            let Some((unit, expression)) = driven_expression(doc, &c.kind) else { continue };
             let value = expression.split_whitespace().next().and_then(|n| n.parse::<f64>().ok());
             rows.push(Row {
                 name: unnamed_key(f.id, &c.id),
@@ -1341,7 +1350,7 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
     }
     let ran = match all.as_slice() {
         [("parameters.change", params)] => change(app, d, params.clone()),
-        _ => run_as_one(app, &all),
+        _ => app.run_as_one(&all),
     };
     match ran {
         Ok(()) => {
@@ -1406,33 +1415,6 @@ fn change(app: &mut SolveApp, d: &mut ParamsDialog, params: Value) -> Result<(),
     app.run_heavy("parameters.change", params)?;
     if app.computing_since().is_some() || !app.deferred_queue.is_empty() {
         d.applying.extend(applying);
-    }
-    Ok(())
-}
-
-/// Run `steps` as one gesture: all of them or none, and one undo step for all. A refused step
-/// takes back the ones before it; afterwards only the design before the first step stays in the
-/// undo history, so one Undo takes the whole paste or fill back.
-fn run_as_one(app: &mut SolveApp, steps: &[(&str, Value)]) -> Result<(), String> {
-    let before = app.session.doc.clone();
-    let undo = app.session.undo.len();
-    for (index, (command, params)) in steps.iter().enumerate() {
-        if let Err(error) = app.run(command, params.clone()) {
-            if index > 0 {
-                while app.session.undo.len() > undo && !Arc::ptr_eq(&app.session.doc, &before) {
-                    if app.run("edit.undo", json!({})).is_err() {
-                        break;
-                    }
-                }
-                app.session.redo.clear();
-            }
-            return Err(error);
-        }
-    }
-    if steps.len() > 1
-        && let Some(first) = app.session.undo.iter().rposition(|s| Arc::ptr_eq(&s.doc, &before))
-    {
-        app.session.undo.truncate(first + 1);
     }
     Ok(())
 }
@@ -1557,7 +1539,7 @@ fn commit_pending(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], live: 
                 if d.redesign.naming.as_ref().is_some_and(|(name, star, _)| name == &old && *star) {
                     steps.push(("parameters.favorite", json!({"name": trimmed, "favorite": true})));
                 }
-                if let Err(error) = run_as_one(app, &steps) {
+                if let Err(error) = app.run_as_one(&steps) {
                     d.error = Some(error);
                     return false;
                 }
@@ -2269,6 +2251,41 @@ mod tests {
     }
 
     #[test]
+    fn parameter_expression_cell_focus_outline_is_inset_like_the_name_cell() {
+        let mut h = redesign_model();
+        h.app.run("parameters.add", json!({"name":"width","expression":"25 mm"})).unwrap();
+        h.frames(4);
+        let d = h.app.params.as_ref().unwrap();
+        let state = grid_state(d, "user");
+        let columns = redesign::column_order(d);
+        let mut insets = Vec::new();
+        for (col, key) in [(NAME, "name"), (EXPRESSION, "expression")] {
+            let index = columns.iter().position(|id| *id == col).unwrap();
+            ui_kit::Grid::select(&h.ctx, state, "width", 0, index);
+            h.frames(3);
+            let cell = crate::scenario::rect_of(&format!("grid:user:width:{key}")).unwrap();
+            let ring = h
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if cell.contains(r.rect.center())
+                            && r.stroke.color == solidcraft_theme::Tokens::get().form_primary
+                            && r.stroke.width == 1.5 =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .expect("selected cell has a focus outline");
+            insets.push((key, ring.top() - cell.top(), cell.bottom() - ring.bottom()));
+        }
+        assert!(insets[0].1 > 0.0, "name cell outline is inset: {insets:?}");
+        assert_eq!(insets[0].1, insets[1].1, "top inset of the expression outline differs from the name cell's: {insets:?}");
+        assert_eq!(insets[0].2, insets[1].2, "bottom inset of the expression outline differs from the name cell's: {insets:?}");
+    }
+
+    #[test]
     fn params_redesign_used_by_is_plain_text_and_still_opens_readers() {
         let mut h = redesign_model();
         h.app.run("parameters.add", json!({"name":"width","expression":"5 mm"})).unwrap();
@@ -2859,7 +2876,7 @@ mod tests {
         let mut h = escape_dialog();
         h.app.run("parameters.change", json!({"name":"width","expression":"12 mm"})).unwrap();
         h.app.run("edit.undo", json!({})).unwrap();
-        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into() }];
+        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }];
         h.step(&json!({"click":{"handle":"params:title"}})).unwrap();
         assert!(!h.app.session.undo.is_empty() && !h.app.session.redo.is_empty());
         let before = escape_state(&h);

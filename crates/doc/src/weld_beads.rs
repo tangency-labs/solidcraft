@@ -19,6 +19,8 @@
 //!   [`crate::Model::weld_shows_last_good`] with the bead's `feature` (the weld's id). `weld.status`
 //!   says why, and that its bead is that last good shape. Only for the session: a weld that does
 //!   not build when the design is opened has no bead.
+//! - A built weld's notices are kept with its beads ([`Beads::notices`]), so the weld panel reads
+//!   them without building the weld again (#24180 W19).
 //! - A weld is built again only when its settings or one of the parts its picks name change; a
 //!   weld with a pick that names no part (a fixed point) is built again when any part changes.
 
@@ -28,6 +30,7 @@ use std::sync::Arc;
 use solidcraft_kernel::Body;
 
 use crate::weld::WeldRecord;
+use crate::weld_build::WeldNotice;
 use crate::weld_follow::{WeldStatus, follow_weld};
 use crate::{Document, ModelBody, ModelState};
 
@@ -49,6 +52,8 @@ struct Laid {
     base: Arc<ModelState>,
     welds: Vec<WeldRecord>,
     beads: Arc<[ModelBody]>,
+    /// `base` with the beads after its bodies, for drawing only; `base` itself when there are none.
+    drawn: Arc<ModelState>,
 }
 
 /// One weld's beads, none when it does not build, and the inputs they were built from: its
@@ -58,11 +63,25 @@ struct Built {
     settings: crate::weld::WeldSettings,
     parts: Vec<Body>,
     beads: Arc<[Body]>,
+    /// What the weld's builder said of it; none when it does not build.
+    notices: Option<Arc<[WeldNotice]>>,
     /// When it does not build: its beads as it last built, in [`BEAD_COLOR`], if it ever did.
     last_good: Option<Arc<[Body]>>,
 }
 
 impl Beads {
+    /// The notices of weld `id` as last built, when its beads are built on `base` and it built.
+    pub(crate) fn notices_on(&self, base: &Arc<ModelState>, id: u64) -> Option<&[WeldNotice]> {
+        self.laid.as_ref().filter(|l| Arc::ptr_eq(&l.base, base))?;
+        self.built.get(&id).and_then(|b| b.notices.as_deref())
+    }
+
+    /// `base` with the beads of its welds after its bodies, to draw them; `None` when they were
+    /// not built on it.
+    pub(crate) fn drawn_on(&self, base: &Arc<ModelState>) -> Option<Arc<ModelState>> {
+        self.laid.as_ref().filter(|l| Arc::ptr_eq(&l.base, base)).map(|l| l.drawn.clone())
+    }
+
     /// The beads of the welds on `base`, when they were built on it.
     pub(crate) fn on(&self, base: &Arc<ModelState>) -> Option<Arc<[ModelBody]>> {
         self.laid.as_ref().filter(|l| Arc::ptr_eq(&l.base, base)).map(|l| l.beads.clone())
@@ -91,11 +110,19 @@ impl Beads {
         let mut built = BTreeMap::new();
         for record in &doc.welds {
             let read = parts_read(record, base);
+            // a notice naming a part the weld found itself (a spot's upper sheet) is kept only
+            // while that part keeps its name (CodeRabbit on #29090)
+            let named = |b: &Built| {
+                b.notices.iter().flat_map(|n| n.iter()).all(|n| match n {
+                    WeldNotice::FitUp { part, .. } => base.bodies.iter().any(|x| &x.name == part),
+                    _ => true,
+                })
+            };
             let before = self.built.remove(&record.id);
-            let (beads, last_good) = match before {
-                Some(b) if b.settings == record.settings && same_parts(&b.parts, &read) => (b.beads, b.last_good),
+            let (beads, notices, last_good) = match before {
+                Some(b) if b.settings == record.settings && same_parts(&b.parts, &read) && named(&b) => (b.beads, b.notices, b.last_good),
                 before => {
-                    let beads = build(record, &parts);
+                    let (beads, notices) = build(record, &parts);
                     // a weld that does not build keeps the beads it last built (W67)
                     let last_good = match before {
                         _ if !beads.is_empty() => None,
@@ -103,7 +130,7 @@ impl Beads {
                         Some(b) => b.last_good,
                         None => None,
                     };
-                    (beads, last_good)
+                    (beads, notices, last_good)
                 }
             };
             let stem = format!("{} bead", record.label.clone().unwrap_or_else(|| format!("W{}", record.number)));
@@ -116,19 +143,27 @@ impl Beads {
                 taken.insert(name.clone());
                 shown.push(ModelBody::new(name, bead.clone(), record.id));
             }
-            built.insert(record.id, Built { settings: record.settings.clone(), parts: read, beads, last_good });
+            built.insert(record.id, Built { settings: record.settings.clone(), parts: read, beads, notices, last_good });
         }
         self.built = built;
-        self.laid = Some(Laid { base: base.clone(), welds: doc.welds.clone(), beads: shown.into() });
+        // Made once per lay, so a viewport that keys its meshes on the state's identity meshes
+        // the beads once, not at every frame.
+        let drawn = if shown.is_empty() {
+            base.clone()
+        } else {
+            Arc::new(base.with_bodies(base.bodies.iter().cloned().chain(shown.iter().cloned()).collect()))
+        };
+        self.laid = Some(Laid { base: base.clone(), welds: doc.welds.clone(), beads: shown.into(), drawn });
     }
 }
 
-/// The weld `record` built on `parts`, its beads in [`BEAD_COLOR`]; none when it does not build.
-fn build(record: &WeldRecord, parts: &[&ModelBody]) -> Arc<[Body]> {
+/// The weld `record` built on `parts`, its beads in [`BEAD_COLOR`] and its notices; no beads and
+/// no notices when it does not build.
+fn build(record: &WeldRecord, parts: &[&ModelBody]) -> (Arc<[Body]>, Option<Arc<[WeldNotice]>>) {
     let followed = follow_weld(&record.settings, parts);
     match (followed.status, followed.built) {
-        (WeldStatus::Built, Some(built)) => built.bodies.into_iter().map(|b| b.with_color(Some(BEAD_COLOR))).collect(),
-        _ => Arc::from([]),
+        (WeldStatus::Built, Some(built)) => (built.bodies.into_iter().map(|b| b.with_color(Some(BEAD_COLOR))).collect(), Some(built.notices.into())),
+        _ => (Arc::from([]), None),
     }
 }
 
