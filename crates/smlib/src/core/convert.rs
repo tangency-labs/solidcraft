@@ -843,10 +843,10 @@ fn offset_of_c0_base(k: &Kernel, surface: &Surface) -> Result<bool> {
 }
 
 /// Whether `net` has an interior `C0` knot, where a certified offset net is not written
-/// ([`solidcore::offset::offset_executive::p1::has_interior_c0_knot`], the test an offset that
+/// ([`solidcore_ops::offset::has_interior_c0_knot`], the test an offset that
 /// keeps its faces' definitions leaves such a face implicit by).
 fn has_interior_c0_knot(k: &Kernel, net: &Surface) -> Result<bool> {
-    solidcore::offset::offset_executive::p1::has_interior_c0_knot(k, net).map_err(sc("has_interior_c0_knot"))
+    solidcore_ops::offset::has_interior_c0_knot(k, net).map_err(sc("has_interior_c0_knot"))
 }
 
 /// The shells in `SmBrepData::FromBrep`'s order: the regions, the infinite one first, each

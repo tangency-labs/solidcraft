@@ -32,7 +32,9 @@ use solidcore::offset::offset_executive::certified_sheets::replace_implicit_offs
 use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
 };
-use solidcore::offset::offset_executive::p1::{certified_offset_surface, Uncertifiable};
+use solidcore::offset::offset_executive::p1::{
+    certified_offset_surface, has_interior_c0_knot as net_has_interior_c0_knot, Uncertifiable,
+};
 use solidcore::offset::offset_executive::p2::{
     local_operation_simple, offset_brep_simple, shell_brep_simple, OffsetOptions, ShellOptions,
 };
@@ -118,6 +120,17 @@ impl Body {
     pub fn outline_touch(&self) -> Result<Option<[f64; 3]>> {
         read_body("outline_touch", self, |k, b| outline_touch(k, b))
     }
+}
+
+/// Whether `net`, a B-spline, has an interior knot of multiplicity its degree or more in either
+/// direction, where it is only `C0` in its parameter; a surface with no NURB has none. A
+/// certified offset net with such a knot is not written as the face: the writer fits the offset
+/// instead ([`solidcore::offset::offset_executive::p1::has_interior_c0_knot`]).
+///
+/// # Errors
+/// The kernel's, making the surface's NURB.
+pub fn has_interior_c0_knot(k: &Kernel, net: &Surface) -> solidcore::Result<bool> {
+    net_has_interior_c0_knot(k, net)
 }
 
 /// The B-spline that stands in for the implicit offset surface `surface` where it cannot be kept
