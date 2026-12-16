@@ -986,8 +986,15 @@ fn line_of_edge(body: &ModelBody, index: usize) -> Result<(Vec3, Vec3)> {
 fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
     match g {
         GeoRef::Edge { at, name } => {
+            // A seam is a valid line even beside a circular rim. Only a circular
+            // axis may recover a former half-rim's supporting edge.
+            if let Ok((b, i, _)) = edge_pick(st, *at, name)
+                && let Ok(line) = kernel::datum::edge_line(&b.body, i)
+            {
+                return Ok(line);
+            }
             let (b, i) = supporting_edge(st, *at, name)?;
-            line_of_edge(b, i)
+            kernel::datum::edge_circle(&b.body, i).map(|(c, axis, _)| (c, axis)).map_err(|e| worded(Asked::ModelLine, e))
         }
         GeoRef::Face { at, name, body } => {
             let (b, fi) = if let Some(name) = name {
@@ -1847,7 +1854,15 @@ pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<String> {
             GeoRef::Face { at, name, body } => {
                 face_of(ctx.st, *at, name, body).map(|(b, ..)| vec![b.definition_name().to_string()]).unwrap_or_default()
             }
-            GeoRef::Edge { at, name } => edge_pick(ctx.st, *at, name).map(|(b, ..)| vec![b.definition_name().to_string()]).unwrap_or_default(),
+            GeoRef::Edge { at, name } => edge_pick(ctx.st, *at, name)
+                .map(|(b, ..)| b)
+                .or_else(|_| {
+                    let (body, edge) = supporting_edge(ctx.st, *at, name)?;
+                    kernel::datum::edge_circle(&body.body, edge)?;
+                    Ok::<_, DocError>(body)
+                })
+                .map(|b| vec![b.definition_name().to_string()])
+                .unwrap_or_default(),
             GeoRef::Vertex { .. } => {
                 point(ctx, g).ok().and_then(|p| vertex_body(ctx.st, p)).map(|b| vec![b.definition_name().to_string()]).unwrap_or_default()
             }
@@ -1884,7 +1899,7 @@ pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
         AxisDef::ThroughFace { face } => line(ctx, face),
         AxisDef::Edge { edge } => match edge {
             GeoRef::Edge { at, name } => {
-                let (b, i) = supporting_edge(ctx.st, *at, name)?;
+                let (b, i, _) = edge_pick(ctx.st, *at, name)?;
                 kernel::datum::edge_line(&b.body, i).map_err(|e| worded(Asked::AxisEdge, e))
             }
             _ => line(ctx, edge),
@@ -2177,11 +2192,6 @@ impl GeoRef {
                     let tol = (b.body.size() * 1e-3).max(1e-3);
                     if b.body.nearest_edge(*at, tol).ok().flatten().is_some_and(|(_, d)| d <= tol * 10.0) {
                         *name = crate::naming::edge_names_at(b, &[*at]).into_iter().next().filter(|n| !n.is_empty());
-                        if let Some(saved) = name.as_deref()
-                            && let Ok(hit) = crate::name_lookup::locate_supporting_edge(b, saved, *at)
-                        {
-                            *name = crate::naming::edge_names(b).get(hit.edge).cloned();
-                        }
                         break;
                     }
                 }

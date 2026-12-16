@@ -2999,3 +2999,61 @@ fn an_inch_design_saved_by_0_62_with_a_plane_offset_beside_a_parameter_says_it_c
     assert!(reply["warnings"].to_string().contains("came out differently"), "{reply}");
     assert!((plane(&scripted, "Shelf").origin.z - 20.32).abs() < 1e-9);
 }
+
+
+/// A pick 0.01 mm below the rim is on the seam, whose endpoints are z=0 and z=20.
+#[test]
+fn seam_near_rim_keeps_its_path_and_straight_axis() {
+    let mut s = crate::session_new(solidcraft_doc::Document::default());
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20}));
+    let pick = json!({"edge": [10, 0, 19.99]});
+    run(&mut s, "construct.point.along_path", json!({"path": pick, "t": 0.5, "name": "Middle"}));
+    run(&mut s, "construct.axis.edge", json!({"edge": pick, "name": "Seam"}));
+    run(&mut s, "construct.plane.at_angle", json!({"axis": pick, "angle": "10 deg", "name": "Hinge"}));
+    let check = |s: &Session| {
+        // Half the straight seam's length gives (10,0,10), not a point on either rim.
+        assert!(near(point(s, "Middle"), Vec3::new(10.0, 0.0, 10.0)));
+        let (origin, dir) = axis(s, "Seam");
+        assert!(parallel(dir, Vec3::Z));
+        assert!(on_line(origin, dir, Vec3::new(10.0, 0.0, 0.0)));
+        let hinge = plane(s, "Hinge");
+        assert!(on_plane(&hinge, Vec3::new(10.0, 0.0, 0.0)));
+        assert!(on_plane(&hinge, Vec3::new(10.0, 0.0, 20.0)));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    };
+    check(&s);
+    let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    cold.model.no_cache = true;
+    cold.refresh();
+    check(&cold);
+}
+
+
+#[test]
+fn recovered_half_rim_centre_follows_its_moved_body() {
+    let mut s = crate::session_new(solidcraft_doc::Document::default());
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20}));
+    run(&mut s, "construct.point.center", json!({"of": {"edge": [10, 0, 20]}, "name": "Centre"}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let centre = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Centre").unwrap();
+    let old = centre["def"]["of"]["name"].as_str().unwrap().replace(":side:c1", ":side:c1#2");
+    centre["def"]["of"]["name"] = json!(old);
+    let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    cold.model.no_cache = true;
+    cold.refresh();
+    assert!(near(point(&cold, "Centre"), Vec3::new(0.0, 0.0, 20.0)));
+    let body = cold.model.state().bodies[0].name.clone();
+    run(&mut cold, "solid.move", json!({"bodies": [body], "translate": [30, 0, 0]}));
+    // Translation adds (30,0,0) to the recovered circle's centre (0,0,20).
+    assert!(near(point(&cold, "Centre"), Vec3::new(30.0, 0.0, 20.0)));
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&cold.doc.to_json()).unwrap());
+    reopened.refresh();
+    assert!(near(point(&reopened, "Centre"), Vec3::new(30.0, 0.0, 20.0)));
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()));
+}
