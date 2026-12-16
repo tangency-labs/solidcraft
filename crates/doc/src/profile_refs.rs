@@ -1384,6 +1384,71 @@ pub fn pick_shows_turn_undone(
     undone
 }
 
+/// `selection` with left and right exchanged on the lines `reversed`, whose ends a size edit
+/// carried past each other. A line's side is told from the way it points, so the other word names
+/// the side of the sketch that was picked. A line whose turn the region's tail already shows keeps
+/// its word. `older_too` takes in the picks of a design saved before the turn rule. `None` when no
+/// word changes, or when the exchanged words would not name a region of `after`.
+pub fn pick_following_reversed_lines(
+    before: &solidcraft_sketch::Sketch,
+    after: &solidcraft_sketch::Sketch,
+    selection: &ProfileSel,
+    reversed: &[String],
+    older_too: bool,
+) -> Option<ProfileSel> {
+    let mut followed = selection.clone();
+    let (mut changed, mut holds) = (false, true);
+    each_saved_loop_mut(&mut followed, !older_too, &mut |sided: &mut [SidedCurve]| {
+        let want: std::collections::BTreeMap<&str, CurveSide> = sided.iter().map(|s| (s.curve.as_str(), s.side)).collect();
+        let exchange: BTreeSet<String> = sided
+            .iter()
+            .filter(|s| reversed.contains(&s.curve) && matches!(s.side, CurveSide::Left | CurveSide::Right))
+            .filter(|s| has_tail(before, &want, &s.curve) == has_tail(after, &want, &s.curve))
+            .map(|s| s.curve.clone())
+            .collect();
+        if exchange.is_empty() {
+            return;
+        }
+        for s in sided.iter_mut().filter(|s| exchange.contains(&s.curve)) {
+            s.side = if s.side == CurveSide::Left { CurveSide::Right } else { CurveSide::Left };
+        }
+        let want = sided.iter().map(|s| (s.curve.as_str(), s.side)).collect();
+        holds &= exchange.iter().all(|line| names_region_on(after, &want, line));
+        changed = true;
+    });
+    (changed && holds).then_some(followed)
+}
+
+/// Whether the saved sides `want` name a region of `sketch` as far as `line` goes: a kept region
+/// of the saved curves lies on it, or it bounds none of their regions (it no longer cuts them).
+fn names_region_on(sketch: &solidcraft_sketch::Sketch, want: &std::collections::BTreeMap<&str, CurveSide>, line: &str) -> bool {
+    if let Some(parts) = region_parts(sketch, want) {
+        return parts.kept.iter().any(|(_, curves)| curves.contains(line));
+    }
+    let alone = alone_sketch(sketch, |id| want.contains_key(id));
+    let loops = solidcraft_sketch::find_profiles(&alone);
+    loops.len() <= 10_000 && loops.iter().all(|profile| piece_sides(&alone, profile).is_none_or(|sides| !sides.contains_key(line)))
+}
+
+/// [`each_saved_loop_of`], to change the words.
+fn each_saved_loop_mut(selection: &mut ProfileSel, new_only: bool, change: &mut dyn FnMut(&mut [SidedCurve])) {
+    match selection {
+        ProfileSel::Curves { before_two_parts, .. } | ProfileSel::SidedCurves { before_two_parts, .. } if new_only && *before_two_parts => {}
+        ProfileSel::Curves { loops, sides, .. } => {
+            for k in 0..loops.len() {
+                if saved_sides(loops, sides, k).is_some()
+                    && let Some(sided) = sides.get_mut(k)
+                {
+                    change(sided);
+                }
+            }
+        }
+        ProfileSel::SidedCurves { loops, .. } => loops.iter_mut().for_each(|sided| change(sided)),
+        ProfileSel::Mixed { picks } => picks.iter_mut().for_each(|pick| each_saved_loop_mut(pick, new_only, change)),
+        _ => {}
+    }
+}
+
 /// Each loop of a pick that saved the sides of its curves.
 fn each_saved_loop(selection: &ProfileSel, ask: &mut dyn FnMut(&[SidedCurve])) {
     each_saved_loop_of(selection, false, ask);

@@ -1805,52 +1805,6 @@ fn reopened(s: &mut Session) {
     *s = crate::session_new(opened);
 }
 
-/// A size that turns the chord round while its ends are held by sizes along x: the picked piece
-/// ("right of the line", "left of it") is the other piece once the line points the other way, and no
-/// part of the region shows the turn. The chord is held level, so it has passed through zero length:
-/// the edit is refused and the body stays, whatever way the size
-/// got there: in one step, past the circle's middle, over a size already past it, or after the
-/// design was saved and opened again. A size that leaves the line as drawn is still accepted.
-#[test]
-fn a_size_that_turns_a_chord_held_by_distances_is_refused_when_the_pick_does_not_show_the_turn() {
-    // Each path: sizes in turn, and whether each is taken. A size is refused or the body is as the
-    // size says; `reopen` after the step writes the design out and opens it again.
-    let paths: [&[(&str, bool, bool)]; 5] = [
-        &[("140", false, false)],
-        &[("95", true, false), ("140", false, false)],
-        &[("95", true, false), ("120", false, false), ("140", false, false)],
-        &[("95", true, true), ("120", false, false), ("140", false, false)],
-        &[("70", true, false), ("80", true, true), ("140", false, false)],
-    ];
-    for tie in ["level", "free"] {
-        for piece in ["right", "left"] {
-            for path in paths {
-                let mut s = chord_held_by_distances(tie, piece);
-                let mut last = volume(&s);
-                let mut shown = result(&s, "E1");
-                let name = format!("{tie} {piece} {path:?}");
-                for (size, taken, reopen) in path {
-                    let outcome = s.execute("parameters.change", &json!({"name": "A", "expression": format!("{size} mm")}));
-                    if *taken {
-                        outcome.unwrap_or_else(|e| panic!("{name}: {size} was refused: {e}"));
-                        last = volume(&s);
-                        shown = result(&s, "E1");
-                    } else {
-                        let error = outcome.err().map(|e| e.to_string()).unwrap_or_default();
-                        assert!(error.contains("the values were not changed"), "{name}: {size} was accepted: {error:?} (volume {})", volume(&s));
-                        assert!((volume(&s) - last).abs() < 1e-6, "{name}: {size}: the body changed to {}", volume(&s));
-                        assert_eq!(result(&s, "E1"), shown, "{name}: {size}: the feature keeps what it showed");
-                    }
-                    if *reopen {
-                        reopened(&mut s);
-                        assert!((volume(&s) - last).abs() < 1e-6, "{name}: reopened, the body is {}", volume(&s));
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// The same chord kept off level by nothing but its distance from a fixed point: nothing proves it
 /// passed through zero length, and the edit goes through as it did before the turned-line rule,
 /// with the other piece.
@@ -2415,13 +2369,19 @@ fn a_sided_chord_pick_keeps_its_piece_when_its_endpoints_exchange() {
     let moment = 2.0 * q * q * q / 3.0;
     // `right` is the large piece below the chord while the line points right.
     let pieces = [("right", rest_area * depth, 100.0 - moment / rest_area), ("left", cap_area * depth, 100.0 + moment / cap_area)];
-    let paths: [&[(&str, bool)]; 4] =
-        [&[("140", false)], &[("95", false), ("140", false)], &[("120", false), ("140", false)], &[("120", true), ("140", false)]];
+    let paths: [&[(&str, bool)]; 6] = [
+        &[("140", false)],
+        &[("95", false), ("140", false)],
+        &[("120", false), ("140", false)],
+        &[("120", true), ("140", false)],
+        &[("95", true), ("120", false), ("140", false)],
+        &[("70", false), ("80", true), ("140", false)],
+    ];
     let mut failures = Vec::new();
-    for (piece, volume_of_piece, y_of_piece) in pieces {
+    for (tie, (piece, volume_of_piece, y_of_piece)) in ["level", "free"].into_iter().flat_map(|tie| pieces.map(|piece| (tie, piece))) {
         for path in paths {
-            let mut s = chord_held_by_distances("level", piece);
-            let name = format!("{piece} {path:?}");
+            let mut s = chord_held_by_distances(tie, piece);
+            let name = format!("{tie} {piece} {path:?}");
             assert!((volume(&s) - volume_of_piece).abs() < 5.0, "{name}: starts as {}", volume(&s));
             let mut refused = None;
             for (size, reopen) in path {
@@ -2449,5 +2409,184 @@ fn a_sided_chord_pick_keeps_its_piece_when_its_endpoints_exchange() {
             }
         }
     }
-    assert!(failures.is_empty(), "{} of 8 paths lose their piece:\n{}", failures.len(), failures.join("\n"));
+    assert!(failures.is_empty(), "{} of 24 paths lose their piece:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The words follow the line through undo and redo, through a save at the turned size, and through a
+/// new pick made after the turn: a pick made of the piece while the line points left is that piece,
+/// and an edit that changes nothing leaves it.
+#[test]
+fn a_chord_pick_that_followed_its_line_is_undone_redone_and_picked_again() {
+    let mut s = chord_held_by_distances("level", "right");
+    let drawn = volume(&s);
+    run(&mut s, "parameters.change", json!({"name": "A", "expression": "140 mm"}));
+    assert!((volume(&s) - drawn).abs() < 5.0, "followed: {} against {drawn}", volume(&s));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(result(&s, "E1"), (None, None), "undone");
+    assert!((volume(&s) - drawn).abs() < 5.0, "undone: {}", volume(&s));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(result(&s, "E1").0, None, "redone");
+    assert!((volume(&s) - drawn).abs() < 5.0, "redone: {}", volume(&s));
+    reopened(&mut s);
+    run(&mut s, "parameters.change", json!({"name": "A", "expression": "60 mm"}));
+    assert!((volume(&s) - drawn).abs() < 5.0, "back to the drawn size: {}", volume(&s));
+    run(&mut s, "parameters.change", json!({"name": "A", "expression": "140 mm"}));
+
+    // The line points left now, and "right of it" is the cap: picked anew, it stays the cap.
+    let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": "right"}]]});
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "10 mm", "operation": "new", "name": "E2"}),
+    );
+    let cap = volume(&chord_held_by_distances("level", "left"));
+    let both = volume(&s);
+    assert!((both - drawn - cap).abs() < 5.0, "the new pick is the cap: {both}");
+    run(&mut s, "parameters.change", json!({"name": "A", "expression": "140 mm"}));
+    assert!((volume(&s) - both).abs() < 1e-6, "unchanged by a no-op edit: {}", volume(&s));
+}
+
+/// A level chord that moves through the circle's middle and past it has not turned round, though the
+/// centre is then on its other side: the pick keeps its words, on the diameter too.
+#[test]
+fn a_chord_that_moves_past_the_middle_without_turning_keeps_its_side() {
+    for piece in ["right", "left"] {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "B", "expression": "110 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [100, 100], "radius": 30}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
+        run(&mut s, "sketch.line", json!({"points": [[60, 110], [140, 110]]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.start"], "type": "distance_x", "value": "60 mm"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.start"], "type": "distance_y", "value": "B"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.end"], "type": "distance_x", "value": "140 mm"}));
+        run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l1", "mode": "horizontal"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": piece}]]});
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "10 mm", "operation": "new", "name": "E1"}),
+        );
+        for size in [100.0, 90.0, 110.0] {
+            run(&mut s, "parameters.change", json!({"name": "B", "expression": format!("{size} mm")}));
+            assert_eq!(result(&s, "E1"), (None, None), "{piece} {size}");
+            let (_, y) = middle(&s);
+            assert_eq!(y > size, piece == "left", "{piece} {size}: at y {y}");
+        }
+    }
+}
+
+/// The chord plumb instead of level, the chord drawn as two lines in a row, and the circle drawn as
+/// two arcs: the same piece is kept when the chord's ends pass each other. Two lines on one line,
+/// or two arcs on one circle, have no side to save, so those shapes are picked by a point.
+#[test]
+fn a_sided_chord_pick_keeps_its_piece_plumb_or_drawn_in_two_parts() {
+    let k = |name: &str| format!("sketch.constraint.{name}");
+    for shape in ["plumb", "two lines", "two arcs"] {
+        for piece in ["right", "left"] {
+            let mut s = crate::session();
+            run(&mut s, "parameters.add", json!({"name": "A", "expression": "60 mm"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+            let mut pick = Vec::new();
+            if shape == "two arcs" {
+                for ends in [[[100, 130], [100, 70]], [[100, 70], [100, 130]]] {
+                    let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [100, 100], "start": ends[0], "end": ends[1]}));
+                    let id = arc["curves"][0].as_str().unwrap().to_string();
+                    run(&mut s, &k("fix"), json!({"entity": id, "fixed": true}));
+                    pick.push(json!({"curve": id, "side": "left"}));
+                }
+            } else {
+                run(&mut s, "sketch.circle.center", json!({"center": [100, 100], "radius": 30}));
+                run(&mut s, &k("fix"), json!({"entity": "c1", "fixed": true}));
+                pick.push(json!({"curve": "c1", "side": "inside"}));
+            }
+            let (across, along) = if shape == "plumb" { ("distance_x", "distance_y") } else { ("distance_y", "distance_x") };
+            let off = if shape == "plumb" { "90 mm" } else { "110 mm" };
+            let points = match shape {
+                "plumb" => json!([[90, 60], [90, 140]]),
+                "two lines" => json!([[60, 110], [100, 110], [140, 110]]),
+                _ => json!([[60, 110], [140, 110]]),
+            };
+            run(&mut s, "sketch.line", json!({"points": points}));
+            let mut ends = vec![("l1.start", "A"), ("l1.end", "200 mm - A")];
+            let mut lines = vec!["l1"];
+            if shape == "two lines" {
+                ends = vec![("l1.start", "A"), ("l1.end", "100 mm"), ("l2.end", "200 mm - A")];
+                lines.push("l2");
+            }
+            for (end, at) in ends {
+                run(&mut s, "sketch.dimension", json!({"entities": ["origin", end], "type": along, "value": at}));
+            }
+            run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.start"], "type": across, "value": off}));
+            for line in lines {
+                let mode = if shape == "plumb" { "vertical" } else { "horizontal" };
+                run(&mut s, &k("horizontal_vertical"), json!({"line": line, "mode": mode}));
+                pick.push(json!({"curve": line, "side": piece}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            let pick = match (shape, piece) {
+                ("plumb", _) => json!({"type": "sided_curves", "loops": [pick]}),
+                (_, "right") => json!([{"point": [100, 80]}]),
+                _ => json!([{"point": [100, 120]}]),
+            };
+            run(
+                &mut s,
+                "solid.extrude",
+                json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "10 mm", "operation": "new", "name": "E1"}),
+            );
+            let drawn = volume(&s);
+            assert_eq!(drawn > 4500.0 * std::f64::consts::PI, piece == "right", "{shape} {piece}: drawn as {drawn}");
+            for size in ["140", "60", "120", "140"] {
+                run(&mut s, "parameters.change", json!({"name": "A", "expression": format!("{size} mm")}));
+                if size != "120" {
+                    assert_eq!(result(&s, "E1").0, None, "{shape} {piece} {size}");
+                    assert!((volume(&s) - drawn).abs() < 5.0, "{shape} {piece} {size}: {} against {drawn}", volume(&s));
+                }
+            }
+        }
+    }
+}
+
+/// A design written by the build before this change, after the chord's ends had passed each other
+/// and at the size where the line no longer cuts the circle (`profile_fallback_reversed_chord.json`:
+/// `chord_held_by_distances("level", "right")` with A set to 120). Its words cannot tell whether the
+/// pick was made before the turn or after it, so they are left alone: it opens and builds at each
+/// size as that build built it. An edit that gives the same words leaves it that pick (as for any
+/// older design's pick), so it still builds as before; after another piece is picked, the next
+/// pick follows its line.
+#[test]
+fn a_design_saved_after_its_chord_turned_keeps_the_results_it_had() {
+    let open = || {
+        let saved = include_str!("profile_fallback_reversed_chord.json");
+        crate::session_new(solidcraft_doc::Document::from_json(saved).expect("the older design opens"))
+    };
+    let (r, h, depth) = (30.0_f64, 10.0_f64, 10.0);
+    let q = (r * r - h * h).sqrt();
+    let cap = (r * r * (h / r).det_acos() - h * q) * depth;
+    let disc = std::f64::consts::PI * r * r * depth;
+    let s = open();
+    assert_eq!(result(&s, "E1").0, None, "it opens with its body");
+    assert!(result(&s, "E1").1.is_some(), "and the note it was saved with");
+    assert!((volume(&s) - disc).abs() < 5.0, "the whole disc: {}", volume(&s));
+    for (size, expected) in [("60 mm", disc - cap), ("140 mm", cap)] {
+        let mut s = open();
+        run(&mut s, "parameters.change", json!({"name": "A", "expression": size}));
+        assert!((volume(&s) - expected).abs() < 5.0, "{size}: {} (before this change {expected})", volume(&s));
+    }
+    let picked_again = |sides: &[&str]| {
+        let mut s = open();
+        run(&mut s, "parameters.change", json!({"name": "A", "expression": "140 mm"}));
+        for side in sides {
+            let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": side}]]});
+            run(&mut s, "timeline.edit", json!({"feature": "E1", "set": {"profiles": pick}}));
+        }
+        assert!((volume(&s) - cap).abs() < 5.0, "picked {sides:?} at 140 mm: {}", volume(&s));
+        run(&mut s, "parameters.change", json!({"name": "A", "expression": "60 mm"}));
+        volume(&s)
+    };
+    let same_words = picked_again(&["right"]);
+    assert!((same_words - (disc - cap)).abs() < 5.0, "the same words are the same pick: {same_words}");
+    let after_another = picked_again(&["left", "right"]);
+    assert!((after_another - cap).abs() < 5.0, "picked anew, the piece is followed: {after_another}");
 }

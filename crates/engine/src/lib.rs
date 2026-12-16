@@ -5281,6 +5281,8 @@ impl Session {
     ) -> Result<Option<solidcraft_doc::joints::Solution>> {
         let before = self.active_sketch.zip(self.doc.marker).map(|_| self.model.state());
         let previous_copies = self.snapshot_copy_bodies();
+        // Picks to store with left and right exchanged: sketch, feature, its n-th pick, the pick.
+        let mut exchanges = Vec::new();
         // The solved geometry each sketch had before the edit, for the shrink/fling checks
         // after the refresh below (the same checks `settle` runs on an edit's own solve).
         let solved_geometry: std::collections::BTreeMap<u64, solidcraft_sketch::Sketch> =
@@ -5421,10 +5423,11 @@ impl Session {
                 return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
             }
             // A line turned round, which the sides saved with a pick of the sketch cannot tell
-            // from a side that changed. It is kept only where every pick of the sketch that names
-            // it shows the turn: the region has a part folded over past a corner after the edit or
-            // before it, not both.
-            if !keep && let Some(before_sketch) = solved_geometry.get(&r.id) {
+            // from a side that changed. A line proved to have passed through zero length has the
+            // left and right saved for it exchanged. Any other is kept only where every pick of
+            // the sketch that names it shows the turn: the region has a part folded over past a
+            // corner after the edit or before it, not both.
+            if let Some(before_sketch) = solved_geometry.get(&r.id) {
                 let mut turned = k.report.turned_lines.clone();
                 let mut read_off = Vec::new();
                 for id in before_sketch.lines_turned_round(&k.sketch) {
@@ -5441,12 +5444,22 @@ impl Session {
                     turned.retain(|id| before_sketch.line_held_through_zero(&k.sketch, id));
                 }
                 if k.report.walk_saved || !turned.is_empty() {
-                    let picks = self.doc.features.iter().flat_map(|f| f.kind.profile_sels()).filter(|(sketch, _)| *sketch == r.id);
-                    let asked: Vec<Option<bool>> = picks
-                        .map(|(_, sel)| solidcraft_doc::pick_shows_turn_of(before_sketch, &k.sketch, sel, &turned, &read_off, k.report.walk_saved))
-                        .collect();
-                    let followed = !turned.is_empty() && asked.iter().flatten().all(|shown| *shown);
-                    if !followed {
+                    let (reversed, unproved): (Vec<String>, Vec<String>) =
+                        turned.iter().cloned().partition(|id| before_sketch.line_held_through_zero(&k.sketch, id));
+                    let mut followed = !turned.is_empty();
+                    for feature in &self.doc.features {
+                        for (n, (sketch, sel)) in feature.kind.profile_sels().into_iter().enumerate() {
+                            if sketch != r.id {
+                                continue;
+                            }
+                            let older_too = k.report.walk_saved;
+                            let exchanged = solidcraft_doc::pick_following_reversed_lines(before_sketch, &k.sketch, sel, &reversed, older_too);
+                            let left = if exchanged.is_some() { &unproved } else { &turned };
+                            followed &= solidcraft_doc::pick_shows_turn_of(before_sketch, &k.sketch, sel, left, &read_off, older_too) != Some(false);
+                            exchanges.extend(exchanged.map(|sel| (r.id, feature.id, n, sel)));
+                        }
+                    }
+                    if !followed && !keep {
                         return Err(EngineError::Other(format!(
                             "sketch `{}`: a line would turn round and the region picked from it does not show the turn; the values were not changed",
                             r.name
@@ -5477,6 +5490,7 @@ impl Session {
                 return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
             }
         }
+        exchanges.retain(|(sketch, ..)| !kept.contains(sketch));
         self.kept_sketches = kept_why;
         // Checked first: storing makes the document unique (a copy when the undo step shares it).
         let refreshed_before = Arc::as_ptr(&self.doc) as usize;
@@ -5497,6 +5511,14 @@ impl Session {
         // The document now stores solved sketch points and copy looks the model already has:
         // the refresh is still current, so the command's end need not evaluate them again.
         self.keep_refreshed_doc(refreshed_before);
+        // The words of picks whose lines turned round, last: the features are built again from them.
+        for (_, id, n, exchanged) in exchanges {
+            if let Some(feature) = self.doc_mut().feature_mut(id)
+                && let Some((_, sel)) = feature.kind.profile_sels_mut().into_iter().nth(n)
+            {
+                *sel = exchanged;
+            }
+        }
         Ok(solved)
     }
 

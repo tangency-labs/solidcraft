@@ -124,7 +124,7 @@ pub use profile_refs::profile_fallback_notes;
 pub use profile_refs::profile_selection_indices;
 pub use profile_refs::profile_selection_indices_lenient;
 pub use profile_refs::{capture_profile_selection, picked_sides};
-pub use profile_refs::{pick_shows_turn, pick_shows_turn_of, pick_shows_turn_undone};
+pub use profile_refs::{pick_following_reversed_lines, pick_shows_turn, pick_shows_turn_of, pick_shows_turn_undone};
 pub mod plastic;
 mod plugin_screen;
 pub use plugin_screen::PluginScreen;
