@@ -294,7 +294,7 @@ pub fn end_at_smooth_vertex(
     tan_tol_deg: f64,
     earlier_pass_faces: &[FaceId],
 ) -> Result<bool> {
-    let found = continuing_edges(
+    let found = continuing_edges_inner(
         k,
         target,
         vertex,
@@ -302,6 +302,7 @@ pub fn end_at_smooth_vertex(
         all_eus,
         tan_tol_deg,
         earlier_pass_faces,
+        true,
         true,
         true,
     )?;
@@ -689,28 +690,58 @@ pub fn continuing_edges(
     first: bool,
     run_out: bool,
 ) -> Result<Vec<EdgeId>> {
+    continuing_edges_inner(
+        k,
+        target,
+        vertex,
+        fil_eu,
+        all_eus,
+        tan_tol_deg,
+        earlier_pass_faces,
+        first,
+        run_out,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn continuing_edges_inner(
+    k: &Kernel,
+    target: &mut Brep,
+    vertex: VertexId,
+    fil_eu: EdgeuseId,
+    all_eus: &[EdgeuseId],
+    tan_tol_deg: f64,
+    earlier_pass_faces: &[FaceId],
+    first: bool,
+    run_out: bool,
+    include_smooth_faces: bool,
+) -> Result<Vec<EdgeId>> {
     let mut found = Vec::new();
     let fil_edge = edge_of(target, fil_eu)?;
     let fil_faces = [face_of(target, fil_eu)?, radial_face(target, fil_eu)?];
-    // Faces adjacent to each side of `fil_eu` across a smooth (tangential) edge at `vertex`:
-    // an edge between two faces that smoothly continue both sides of `fil_eu` (such as a mitre
-    // edge between two earlier rim rounds meeting a pocket's vertical corner) continues
-    // `fil_eu` tangentially even though it shares neither literal FaceId (#33409).
+    // When deciding whether to cap at a smooth vertex (`end_at_smooth_vertex`), also recognize
+    // an edge between two faces that smoothly continue both sides of `fil_eu` across tangential
+    // edges at `vertex` (such as a mitre edge between two earlier rim rounds meeting a pocket's
+    // vertical corner, #33409). Tangent-chain callers keep `include_smooth_faces = false` so
+    // tangent propagation never climbs an earlier blend's mitre seam.
     let mut smooth_cont: [Vec<FaceId>; 2] = [Vec::new(), Vec::new()];
-    for &t_eu in all_eus {
-        let t_edge = edge_of(target, t_eu)?;
-        if t_edge == fil_edge {
-            continue;
-        }
-        if !check_tangential_edgeuse_at_vertex(k, target, t_eu, vertex, tan_tol_deg)? {
-            continue;
-        }
-        let [tf0, tf1] = [face_of(target, t_eu)?, radial_face(target, t_eu)?];
-        for (f, cont) in fil_faces.into_iter().zip(&mut smooth_cont) {
-            if tf0 == f && tf1 != f && !cont.contains(&tf1) {
-                cont.push(tf1);
-            } else if tf1 == f && tf0 != f && !cont.contains(&tf0) {
-                cont.push(tf0);
+    if include_smooth_faces {
+        for &t_eu in all_eus {
+            let t_edge = edge_of(target, t_eu)?;
+            if t_edge == fil_edge {
+                continue;
+            }
+            if !check_tangential_edgeuse_at_vertex(k, target, t_eu, vertex, tan_tol_deg)? {
+                continue;
+            }
+            let [tf0, tf1] = [face_of(target, t_eu)?, radial_face(target, t_eu)?];
+            for (f, cont) in fil_faces.into_iter().zip(&mut smooth_cont) {
+                if tf0 == f && tf1 != f && !cont.contains(&tf1) {
+                    cont.push(tf1);
+                } else if tf1 == f && tf0 != f && !cont.contains(&tf0) {
+                    cont.push(tf0);
+                }
             }
         }
     }
