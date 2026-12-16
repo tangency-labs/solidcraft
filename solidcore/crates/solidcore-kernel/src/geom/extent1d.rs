@@ -827,15 +827,6 @@ impl Extent1d {
     /// periodic value and its distances to the ends (`ContainsPeriodicValue`).
     #[must_use]
     pub fn contains_periodic_value(&self, v: f64, period: f64, tol: f64) -> PeriodicContainment {
-        // An interval holding a whole period has an interior representative for
-        // every angle. Map to that representative before the tolerant early return:
-        // otherwise an angle just outside a seam stays outside the raw sweep even
-        // though the opposite end of the same turn contains it exactly.
-        let v = if period > 0.0 && self.length() >= period && !self.contains_value(v, 0.0) {
-            Self::from_min_max(self.min, self.min + period).periodic_wrap(v)
-        } else {
-            v
-        };
         let zero = if tol > 0.0 { tol } else { EFF_ZERO_DEG };
         let mut contained = self.contains_value(v, zero);
         if contained || period == 0.0 {
@@ -1210,6 +1201,33 @@ mod tests {
         assert_eq!(c.periodic_value, w - 360.0);
         // its distance to the start is a distance, not the signed offset -5e-5
         assert!((c.dist_to_min - 5.0e-5).abs() < 1e-12, "{}", c.dist_to_min);
+    }
+
+    #[test]
+    fn periodic_containment_preserves_trim_endpoints_and_boundary_distances() {
+        let full = Extent1d::from_min_max(0.0, 360.0);
+        assert_eq!(
+            full.contains_periodic_value(-5e-13, 360.0, -1.0).periodic_value,
+            -5e-13
+        );
+        for endpoint in [0.0, 360.0] {
+            assert_eq!(
+                full.contains_periodic_value(endpoint, 360.0, -1.0).periodic_value,
+                endpoint
+            );
+        }
+        // A trim from 90 - epsilon to 91 spans 1 + epsilon degrees,
+        // not its 359 - epsilon degree complement.
+        let shifted = Extent1d::from_min_max(90.0, 450.0);
+        let start = 90.0 - 1e-9;
+        assert_eq!(
+            shifted.contains_periodic_value(start, 360.0, -1.0).periodic_value,
+            start
+        );
+        let long = Extent1d::from_min_max(0.0, 400.0);
+        let (on, distance) = long.is_value_on_periodic_boundary(-1e-6, 360.0, 1e-4);
+        assert!(on);
+        assert!((distance - 1e-6).abs() < 1e-12);
     }
 
     #[test]

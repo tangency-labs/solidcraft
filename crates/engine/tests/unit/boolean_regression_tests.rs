@@ -5644,6 +5644,8 @@ fn check_half_disc_cut_beside_split(gap: f64) {
     ] {
         s.execute(command, &params).unwrap();
     }
+    // A plane through the bar leaves two solids; subsequent cuts cannot join them.
+    assert_eq!(s.model.state().bodies.len(), 2);
     let mut total = 0.0;
     for b in &s.model.state().bodies {
         assert!(b.body.validity().is_empty(), "{:?}", b.body.validity());
