@@ -4882,10 +4882,13 @@ fn make_export_folder(path: &str) -> Result<()> {
     let Some(folder) = std::path::Path::new(path).parent().filter(|folder| !folder.as_os_str().is_empty()) else {
         return Ok(());
     };
+    let at = folder.to_string_lossy();
+    // Authorize the folder before asking the filesystem about it: on Windows a UNC path
+    // would connect to the host before the VFS refuses it.
+    solidcraft_io::vfs::check_new(&at).map_err(|e| EngineError::Other(format!("{at}: {e}")))?;
     if folder.is_dir() {
         return Ok(());
     }
-    let at = folder.to_string_lossy();
     solidcraft_io::vfs::create_new_dir_all(&at).map_err(|e| EngineError::Other(format!("{at}: {e}")))
 }
 
@@ -6437,7 +6440,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let at = |n: &str| dir.join(n).to_string_lossy().to_string();
         let mut s = Session::default();
-        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
+        s.execute("appearance.assign", &json!({"bodies": ["Box"], "color": "#ff0000", "opacity": 1.0})).unwrap();
         for (cmd, path) in
             [("file.export", at("one/two/part.step")), ("file.export_stl", at("three/four/part.stl")), ("file.export_obj", at("five/six/part.obj"))]
         {
