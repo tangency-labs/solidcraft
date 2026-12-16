@@ -1140,6 +1140,47 @@ fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
         run(&mut s, "solid.chamfer", json!({"edges": [[7.5, 20, 0]],
             "distance": distance, "angle": "45 deg", "flip": flip, "body": "Block"}));
         assert_eq!(chamfer_error(&s), None, "distance {distance}, flip {flip}");
+        {
+            let state = s.model.state();
+            let body = &state.body("Block").unwrap().body;
+            assert_eq!(body.shell_count(), 1);
+            assert!(body.validity().is_empty(), "{:?}", body.validity());
+            assert!(body.topology().open_face_shells().is_empty());
+
+            // The picked wall is x=7.5, perpendicular to the block's z=0
+            // face. Its straight mouth edge runs in y. Intersecting the
+            // sketch centre's extrusion line with z=0 gives this midpoint y
+            // (the normal is proportional to [0, .594823, .803857]).
+            // At wedge pi/2 and angle pi/4 both setbacks equal d, including
+            // after flip. The y=midpoint section therefore has rails
+            // (7.5+d,y,0), (7.5,y,d), and normal (1,0,1)/sqrt(2).
+            // These are exact surface/trim queries, with relative error 1e-9.
+            use solidcraft_kernel::api::record::Vec3;
+            let query = solidcraft_kernel::query::Query::of(body);
+            let y = 17.025885 + 4.019285 * 0.594823 / 0.803857;
+            let rails = [Vec3::new(7.5 + distance, y, 0.0), Vec3::new(7.5, y, distance)];
+            let middle = Vec3::new(7.5 + distance / 2.0, y, distance / 2.0);
+            let tolerance = distance * 1e-9;
+            let face = (0..query.face_count())
+                .find(|&f| query.face_contains(f, middle, tolerance))
+                .expect("chamfer face at the picked edge's section");
+            for rail in rails {
+                assert!(query.face_contains(face, rail, tolerance));
+                // A rail is also on an original support, so it is a trim
+                // boundary rather than merely on the extended chamfer plane.
+                assert!(query.faces_at(rail, tolerance).iter().any(|&(_, f)| f != face));
+                let uv = query.face_uv(face, rail, tolerance).unwrap();
+                let measured = query.face_point(face, uv).unwrap();
+                let setback = if rail.z == 0.0 { measured.x - 7.5 } else { measured.z };
+                assert!((setback - distance).abs() <= tolerance, "{setback} != {distance}");
+            }
+            let uv = query.face_uv(face, middle, tolerance).unwrap();
+            let normal = query.face_normal(face, uv).unwrap();
+            // Dot with either reference normal (x or z); cos(pi/4).
+            let cosine = (PI / 4.0).cos();
+            assert!((normal.x.abs() - cosine).abs() <= cosine * 1e-9);
+            assert!((normal.z.abs() - cosine).abs() <= cosine * 1e-9);
+        }
         let after = volume(&mut s);
         assert!(after > 0.0 && after < before, "{before} -> {after}");
     }

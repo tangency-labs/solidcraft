@@ -830,7 +830,8 @@ impl FilletSession<'_> {
     /// folds ([`unfolded_wedge`]), so their rails meet where they run on into each
     /// other. If the planar wedges require different offsets, a symmetric chamfer on
     /// the intervening curved faces keeps its setback at every station. A distance-and-angle
-    /// chain uses its first planar member as the reference section for all its offsets.
+    /// chain uses its first picked member at its parameter midpoint as the reference
+    /// section for all its offsets, including a pick on a rounded corner.
     /// The linear
     /// section joins its rails and the solver keeps the sizes: the
     /// chamfer's surface is its definition, the
@@ -1094,11 +1095,12 @@ impl FilletSession<'_> {
             // A distance and angle define one reference section, not a new angle on
             // every planar member. Changing the reference wedge changes both normal
             // offsets, so the rails cannot meet at a smooth Join, at any scale.
-            // Use the first planar member in selection order for the entire chain.
+            // chamfers_run_on retains the input picks before appending run-ons;
+            // on_chain is built in that same index order. Thus its first member
+            // is the first pick on this chain, even on a rounded corner. Use
+            // that pick's parameter midpoint, never a traversal-chosen planar wall.
             if uniform && matches!(size, ChamferSize::DistanceAngle { .. }) {
-                if let Some(&reference) = on_chain
-                    .iter()
-                    .find(|&&i| between_planes.get(i).copied().unwrap_or(false))
+                if let Some(&reference) = on_chain.first()
                 {
                     wedge = wedges
                         .get(reference)
