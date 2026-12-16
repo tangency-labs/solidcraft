@@ -1990,7 +1990,7 @@ fn bent_pole_patch(bump: f64) -> brep::Brep {
     };
     let dip = |v: f64| {
         let x = 1.0 - v;
-        BEND * if x < 0.11 { (std::f64::consts::FRAC_PI_2 * x / 0.11).sin() } else { (1.0 - (x - 0.11) / 0.89).powi(2) }
+        BEND * if x < 0.11 { det::sin(std::f64::consts::FRAC_PI_2 * x / 0.11) } else { det::powi(1.0 - (x - 0.11) / 0.89, 2) }
     };
     let (corner0, corner1, tip) = (at(0.0, 0.0), at(1.0, 0.0), at(1.0, 1.0));
     let right: Vec<([f64; 2], [f64; 3])> = (0..=SEGMENTS)
