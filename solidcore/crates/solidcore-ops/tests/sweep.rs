@@ -1966,7 +1966,10 @@ fn a_loft_whose_walls_come_back_through_its_end_is_refused() {
             assert_eq!(operation, "loft");
             assert!(reason.contains("validity check"), "{reason}");
         }
-        other => panic!("the crossed loft must be refused, got {:?}", other.map(|_| ())),
+        other => panic!(
+            "the crossed loft must be refused, got {:?}",
+            other.map(|_| ())
+        ),
     }
 }
 
