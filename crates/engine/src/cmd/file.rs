@@ -5081,6 +5081,69 @@ fn physics_flag(p: &Value, cmd: &str, format: Format) -> Result<bool> {
     }
 }
 
+/// OpenUSD's simulation choices as `file.export` reads them: `floating_base`, `physics_scene`
+/// (by default only for interchange), `couplings`, `follower_margin` (degrees for a revolute
+/// follower, mm for a slider), `link_names` and `name`. Each is refused for another format, and the physics
+/// ones without `physics`.
+#[derive(Clone, Default)]
+struct UsdChoices {
+    simulation: solidcraft_io::Simulation,
+    root_name: Option<String>,
+    component_names: bool,
+}
+
+fn usd_choices(p: &Value, cmd: &str, format: Format, physics: bool, distribution: bool) -> Result<UsdChoices> {
+    let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+    let physics_keys = ["floating_base", "physics_scene", "couplings", "follower_margin"];
+    for key in physics_keys.iter().chain(&["link_names"]) {
+        if given(key) && format != Format::Usd {
+            return Err(bad(cmd, format!("`{key}` is for OpenUSD")));
+        }
+    }
+    if let Some(key) = physics_keys.iter().find(|k| given(k)).filter(|_| !physics) {
+        return Err(bad(cmd, format!("`{key}` sets how the physics is written: give `physics: true` too")));
+    }
+    let flag = |key: &str, default: bool| -> Result<bool> {
+        match p.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
+        }
+    };
+    let mut simulation = solidcraft_io::Simulation {
+        floating_base: flag("floating_base", false)?,
+        scene: flag("physics_scene", !distribution)?,
+        ..Default::default()
+    };
+    simulation.couplings = match p.get("couplings") {
+        None | Some(Value::Null) => solidcraft_io::CouplingForm::Mimic,
+        Some(Value::String(c)) if c == "mimic" => solidcraft_io::CouplingForm::Mimic,
+        Some(Value::String(c)) if c == "joints" => solidcraft_io::CouplingForm::Joint,
+        Some(_) => return Err(bad(cmd, "`couplings` must be mimic or joints")),
+    };
+    let margin = match p.get("follower_margin") {
+        None | Some(Value::Null) => 0.0,
+        Some(v) => match v.as_f64() {
+            Some(m) if m.is_finite() && (0.0..=360.0).contains(&m) => m,
+            _ => return Err(bad(cmd, "`follower_margin` must be a number from 0 to 360")),
+        },
+    };
+    simulation.follower_margin = margin;
+    let component_names = match p.get("link_names") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(n)) if n == "occurrence" => false,
+        Some(Value::String(n)) if n == "component" => true,
+        Some(_) => return Err(bad(cmd, "`link_names` must be occurrence or component")),
+    };
+    let root_name = match p.get("name") {
+        _ if format != Format::Usd => None,
+        None | Some(Value::Null) => None,
+        Some(Value::String(n)) if !n.trim().is_empty() => Some(n.trim().to_string()),
+        Some(_) => return Err(bad(cmd, "`name` must be text")),
+    };
+    Ok(UsdChoices { simulation, root_name, component_names })
+}
+
 /// `render_setup` as `file.export` reads it: the saved render setup whose image textures an
 /// OpenUSD package holds. Only OpenUSD takes it.
 fn render_setup_arg<'a>(p: &'a Value, cmd: &str, format: Format) -> Result<Option<&'a str>> {
@@ -5418,6 +5481,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let exact_brep = usd_flag("exact_brep")?;
+    let usd = usd_choices(p, cmd, format, physics, purpose == crate::schema::file::UsdPurpose::Distribution)?;
     // STEP and IGES: SolidCraft's own writer unless `writer: cadmpeg` asks for cadmpeg's.
     let writer = crate::schema::file::export_writer(p.get("writer"), format).map_err(|e| bad(cmd, e))?;
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), format, writer).map_err(|e| bad(cmd, e))?.unwrap_or(false);
@@ -5456,7 +5520,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let images = format == Format::Usd && usd_flag("images")?.unwrap_or(distribution);
     let meshes_only = format == Format::Usd && !exact_brep.unwrap_or(!distribution);
     if written_by_cadmpeg(format) {
-        return export_cadmpeg(s, cmd, path, &bodies, quality, format, CadmpegChoices { physics, setup, images, meshes_only });
+        return export_cadmpeg(s, cmd, path, &bodies, quality, format, CadmpegChoices { physics, setup, images, meshes_only, usd });
     }
     export_to_stamped(s, cmd, path, format, &bodies, &parts, quality, hierarchy(p, cmd, format)?, stamp)
 }
@@ -5830,12 +5894,13 @@ fn exported_image(c: &solidcraft_doc::canvas::Canvas, warnings: &mut Vec<String>
 
 /// What an export through cadmpeg writes beyond the bodies: OpenUSD's physics, a render setup's
 /// images and the pictures shown on the model.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct CadmpegChoices<'a> {
     physics: bool,
     setup: Option<&'a str>,
     images: bool,
     meshes_only: bool,
+    usd: UsdChoices,
 }
 
 /// The design's shown decals for an OpenUSD export, each in its component's frame and the world.
@@ -6071,7 +6136,7 @@ fn export_cadmpeg(
     format: Format,
     choices: CadmpegChoices<'_>,
 ) -> Result<Value> {
-    let CadmpegChoices { physics, setup, images, meshes_only } = choices;
+    let CadmpegChoices { physics, setup, images, meshes_only, usd } = choices;
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let world = s.world_state()?;
     // The placements the world has, uncaptured moves included, so the assembly is written where
@@ -6097,7 +6162,17 @@ fn export_cadmpeg(
         None => (Vec::new(), Vec::new()),
     };
     let decals = if images { usd_decals(&doc, &s.model.state(), &mut warnings) } else { Vec::new() };
-    let options = solidcraft_io::CadmpegOptions { hidden, physics, surfaces, decals, optics, meshes_only };
+    let options = solidcraft_io::CadmpegOptions {
+        hidden,
+        physics,
+        surfaces,
+        decals,
+        optics,
+        meshes_only,
+        simulation: usd.simulation,
+        root_name: usd.root_name,
+        component_names: usd.component_names,
+    };
     let (bytes, written) =
         solidcraft_io::cadmpeg_export(&doc, &s.model.state(), &world, bodies, &options, path, quality.quality, format).map_err(EngineError::Other)?;
     warnings.extend(written);

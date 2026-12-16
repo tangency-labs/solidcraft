@@ -587,7 +587,7 @@ fn physics_writes_joints_grounding_and_mass() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// With `physics`, gears and a rack couple their joints as PhysX does: G1 (radius 10) meshing G2
+/// With `physics` and `couplings: joints`, gears and a rack couple their joints as PhysX does: G1 (radius 10) meshing G2
 /// (radius 20) turns it half as far the other way, a PhysX gear joint of ratio 0.5 from G1's
 /// hinge to G2's; a 10 mm pinion moves its rack 10 mm per radian, 0.1 rad/mm, which the stage
 /// writes in degrees per metre. An internal gear turns its mate the same way: G3 (radius 15)
@@ -622,7 +622,7 @@ fn physics_writes_gears_and_racks_as_couplings() {
     run(&mut s, "joint.rack_pinion", json!({"a": "H1", "b": "Rail", "radius": 10}));
     run(&mut s, "joint.gear", json!({"a": "H2", "b": "H3", "ra": 20, "rb": 15, "internal": true}));
     let path = dir.join("gears.usda");
-    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true}));
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true, "couplings": "joints"}));
     let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap_or_default();
     assert!(!warnings.iter().any(|w| w.starts_with("motion link")), "{warnings:?}");
     let text = std::fs::read_to_string(&path).unwrap();
@@ -659,8 +659,129 @@ fn physics_writes_gears_and_racks_as_couplings() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A gear coupling joins the two gears, the parts its hinges turn, whichever side of each hinge
-/// the grounded base is on: here B of one hinge and A of the other.
+/// A leg as a simulator needs it: a grounded base, a hinge K1 with limits, K2 turning with it the
+/// same way (internal gears of equal radii, a rolling joint's second half), T1 turning against it
+/// (external gears, a pantograph) and T2 following T1 the same way (a chain of links).
+fn coupled_leg(s: &mut Session) {
+    let part = |s: &mut Session, name: &str, x: f64| {
+        run(s, "component.activate", json!({"component": "root"}));
+        run(s, "component.create", json!({"name": name, "grounded": false}));
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    };
+    for (name, x) in [("Base", 0.0), ("K1", 20.0), ("K2", 40.0), ("T1", 60.0), ("T2", 80.0)] {
+        part(s, name, x);
+    }
+    run(s, "component.activate", json!({"component": "root"}));
+    let base = s.doc.occurrence_of(s.doc.find_component("Base").unwrap()).unwrap().id;
+    run(s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let hinge = |s: &mut Session, name: &str, a: &str, b: &str, x: f64, limits: Value| {
+        let at = |o: &str| json!({"occurrence": o, "point": [x, 5.0, 5.0], "z": [0.0, 1.0, 0.0]});
+        run(s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "flip": true, "name": name, "limits": limits}));
+    };
+    hinge(s, "J_K1", "Base", "K1", 15.0, json!([[-30.0, 60.0]]));
+    hinge(s, "J_K2", "K1", "K2", 35.0, Value::Null);
+    hinge(s, "J_T1", "Base", "T1", 55.0, Value::Null);
+    hinge(s, "J_T2", "T1", "T2", 75.0, Value::Null);
+    run(s, "joint.gear", json!({"a": "J_K1", "b": "J_K2", "ra": 5, "rb": 5, "internal": true}));
+    run(s, "joint.gear", json!({"a": "J_K1", "b": "J_T1", "ra": 5, "rb": 5}));
+    run(s, "joint.gear", json!({"a": "J_T1", "b": "J_T2", "ra": 5, "rb": 5, "internal": true}));
+}
+
+/// The block of the prim `def <kind> "<name>"` in `text`, up to the next sibling.
+fn prim_block<'t>(text: &'t str, kind: &str, name: &str) -> &'t str {
+    let head = format!("def {kind} \"{name}\"");
+    let at = text.find(&head).unwrap_or_else(|| panic!("no {head}:\n{text}"));
+    let rest = &text[at..];
+    let end = rest[1..].find("\n    def ").map_or(rest.len(), |e| e + 1);
+    &rest[..end]
+}
+
+/// With `physics`, each motion link is a mimic constraint on its follower joint, inside the
+/// articulation, not a PhysX gear joint beside it: the follower's value is ratio × the leader's,
+/// so PhysX's `gearing` is −ratio. Its signs are the MJCF export's (`polycoef`'s linear term is
+/// the ratio). A chain is composed down to its first driver: T2 follows K1 through T1, turning
+/// against it. Each follower without limits gets its leader's range through the coupling, widened
+/// by `follower_margin`. Same-sense gears are kept, with no warning.
+#[test]
+fn physics_writes_motion_links_as_mimics_with_follower_limits() {
+    let dir = temp_dir("mimic");
+    let mut s = Session::default();
+    coupled_leg(&mut s);
+    let path = dir.join("leg.usda");
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true, "follower_margin": 2}));
+    let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap_or_default();
+    assert!(!warnings.iter().any(|w| w.contains("motion link") || w.contains("PhysX")), "{warnings:?}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("GearJoint"), "{text}");
+    assert_eq!(text.matches("PhysxMimicJointAPI:rotZ").count(), 3, "{text}");
+    let mjcf = solidcraft_io::mjcf(&s.doc, &s.doc.painted(&s.model.state()), "leg").unwrap().xml;
+    for (follower, leader, ratio) in [("J_K2", "J_K1", 1.0), ("J_T1", "J_K1", -1.0), ("J_T2", "J_K1", -1.0)] {
+        let joint = prim_block(&text, "PhysicsRevoluteJoint", follower);
+        let gearing = value_after(joint, 0, "float physxMimicJoint:rotZ:gearing = ");
+        assert!((gearing[0] + ratio).abs() < 1e-6, "{follower}: {joint}");
+        let reference = joint.lines().find(|l| l.contains("rel physxMimicJoint:rotZ:referenceJoint")).unwrap_or_else(|| panic!("{joint}"));
+        assert!(reference.contains(&format!("/{leader}>")), "{reference}");
+        assert!(joint.contains("uniform token physxMimicJoint:rotZ:referenceJointAxis = \"rotZ\""), "{joint}");
+        // The leader's −30..60 through the ratio, 2° wider each way.
+        let (lo, hi) = if ratio > 0.0 { (-32.0, 62.0) } else { (-62.0, 32.0) };
+        let (lower, upper) = (value_after(joint, 0, "float physics:lowerLimit = "), value_after(joint, 0, "float physics:upperLimit = "));
+        assert!((lower[0] - lo).abs() < 1e-4 && (upper[0] - hi).abs() < 1e-4, "{follower}: {lower:?} {upper:?}");
+        // MJCF's equality for the direct links: the same sign.
+        if follower != "J_T2" {
+            let line = mjcf.lines().find(|l| l.contains(&format!("joint1=\"{follower}\""))).unwrap_or_else(|| panic!("{mjcf}"));
+            let coef: Vec<f64> =
+                line.split("polycoef=\"").nth(1).unwrap().split('"').next().unwrap().split(' ').map(|v| v.parse().unwrap()).collect();
+            assert_eq!(coef[1].signum(), ratio, "{line}");
+        }
+    }
+    // With `couplings: joints`, PhysX gear joints as before.
+    let joints = dir.join("joints.usda");
+    run(&mut s, "file.export", json!({"path": joints.to_string_lossy(), "physics": true, "couplings": "joints"}));
+    let text = std::fs::read_to_string(&joints).unwrap();
+    assert_eq!(text.matches("def PhysxPhysicsGearJoint").count(), 3, "{text}");
+    assert!(!text.contains("PhysxMimicJointAPI"), "{text}");
+}
+
+/// A robot for a simulator: `floating_base` leaves the grounded base free (no fixed joint to the
+/// world) and keeps the articulation rooted there; a distribution file has no scene unless asked;
+/// `name` names the root prim and `link_names: component` names each part placed once after its
+/// component. The joints keep their names.
+#[test]
+fn physics_for_a_simulator_floats_names_and_leaves_the_scene_out() {
+    let dir = temp_dir("float");
+    let mut s = Session::default();
+    coupled_leg(&mut s);
+    let path = dir.join("leg.usda");
+    let options = json!({"path": path.to_string_lossy(), "physics": true, "purpose": "distribution", "floating_base": true, "name": "bird", "link_names": "component"});
+    run(&mut s, "file.export", options);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("PhysicsFixedJoint"), "{text}");
+    assert!(!text.contains("PhysicsScene"), "{text}");
+    assert!(text.contains("def Xform \"bird\""), "{text}");
+    for part in ["Base", "K1", "K2", "T1", "T2"] {
+        assert!(text.contains(&format!("\"{part}\"")) && !text.contains(&format!("\"{part}_1\"")), "{part}:\n{text}");
+    }
+    assert!(text.contains("def PhysicsRevoluteJoint \"J_K1\""), "{text}");
+    let base = text.find("\"Base\"").unwrap();
+    assert!(text[base..base + text[base..].find('{').unwrap()].contains("PhysicsArticulationRootAPI"), "{text}");
+    assert_eq!(text.matches("PhysicsArticulationRootAPI").count(), 1, "{text}");
+    // Interchange keeps its scene; distribution writes one when asked.
+    for (options, scene) in [(json!({"purpose": "interchange"}), true), (json!({"purpose": "distribution", "physics_scene": true}), true)] {
+        let mut p = json!({"path": path.to_string_lossy(), "physics": true});
+        p.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        run(&mut s, "file.export", p);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().contains("def PhysicsScene"), scene);
+    }
+    // The physics options need `physics`, and OpenUSD.
+    let e = s.execute("file.export", &json!({"path": path.to_string_lossy(), "floating_base": true})).unwrap_err().to_string();
+    assert!(e.contains("physics: true"), "{e}");
+    let stl = dir.join("leg.stl");
+    let e = s.execute("file.export", &json!({"path": stl.to_string_lossy(), "couplings": "mimic"})).unwrap_err().to_string();
+    assert!(e.contains("for OpenUSD"), "{e}");
+}
+
+/// A gear joint (`couplings: joints`) joins the two gears, the parts its hinges turn, whichever
+/// side of each hinge the grounded base is on: here B of one hinge and A of the other.
 #[test]
 fn a_gear_coupling_joins_the_gears_whichever_side_the_base_is_on() {
     let dir = temp_dir("gears-sides");
@@ -683,7 +804,7 @@ fn a_gear_coupling_joins_the_gears_whichever_side_the_base_is_on() {
     run(&mut s, "joint.create", json!({"type": "revolute", "a": at("G2", p2), "b": at("Base", p2), "flip": true, "name": "H2"}));
     run(&mut s, "joint.gear", json!({"a": "H1", "b": "H2", "ra": 10, "rb": 20}));
     let path = dir.join("gears.usda");
-    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true}));
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true, "couplings": "joints"}));
     let text = std::fs::read_to_string(&path).unwrap();
     let at = text.find("def PhysxPhysicsGearJoint").unwrap_or_else(|| panic!("no gear joint: {reply}\n{text}"));
     let rest = &text[at + 1..];

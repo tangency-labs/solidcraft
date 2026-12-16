@@ -12,10 +12,20 @@
 //! revolute and slider joints only. A joint of another kind and a suppressed joint are left out,
 //! each with a warning. A grounded placement is fixed to the world, in every placement written.
 //!
-//! Motion links: a gear link between two revolute joints and a rack-and-pinion link between a
-//! revolute joint and a slider become PhysX gear and rack-and-pinion joints that couple the two
-//! written joints ([`coupling`]). Another link (a screw, a cam, a link with no coupling) is left
-//! out with a warning.
+//! Motion links: by default each linear link (gears, a rack and pinion, a screw) is a mimic
+//! constraint on its follower joint (`PhysxMimicJointAPI`, which Newton and PhysX read), so the
+//! coupling stays inside the articulation ([`mimics`]). A chain of links is composed down to its
+//! first driver, as URDF's `<mimic>` is: a mimic of a mimic is not solved. A follower without
+//! limits gets its leader's range through the coupling, widened by
+//! [`crate::Simulation::follower_margin`], since PhysX applies a mimic only to a limited joint.
+//! With [`crate::CouplingForm::Joint`], a gear link between two revolute joints and a
+//! rack-and-pinion link between a revolute joint and a slider become PhysX gear and
+//! rack-and-pinion joints beside the articulation ([`coupling`]). Another link (a cam, a link
+//! with no coupling) is left out with a warning.
+//!
+//! [`crate::Simulation::floating_base`] leaves the grounded placements free (no fixed joint to the
+//! world); the articulation is still rooted at the grounded placement. A scene is written unless
+//! [`crate::Simulation::scene`] is off.
 //!
 //! Mass: each component placed in the design gets its bodies' mass, centre of mass and principal
 //! inertia, from each body's density (its material's) and its closed mesh at standard quality, as
@@ -34,8 +44,10 @@ use cadmpeg_ir::design::ops::shared::{
     AxisLimits, Bounds, Coupling as Coupled, Joint as DesignJoint, JointConnector, JointKind as DesignKind, JointMotion, JointOffset,
 };
 use cadmpeg_ir::design::selection::{Anchor, Members, OccurrencePath, PathStep, PickContext, PickTarget, Picked, Picks, Selection, StepRef};
-use cadmpeg_ir::ids::{ArticulationId, MassPropertiesId, OccurrenceId, PhysicsSceneId, ProductDefinitionId, RigidBodyId};
+use cadmpeg_ir::design::units::Quantity;
+use cadmpeg_ir::ids::{ArticulationId, MassPropertiesId, OccurrenceId, PhysicsSceneId, ProductDefinitionId, RigidBodyId, SolverSettingsId};
 use cadmpeg_ir::math::{Point3, Vector3};
+use cadmpeg_ir::physics::solver::{SolverSettings, SolverTarget, SolverValue};
 use cadmpeg_ir::physics::{Articulation, MassProperties, PhysicsScene, PhysicsTarget, PrincipalInertia, RigidBody};
 use cadmpeg_ir::references::InstanceTarget;
 use cadmpeg_ir::scalar::{Angle, FiniteReal, Length, NonNegativeReal, PositiveReal};
@@ -44,7 +56,7 @@ use cadmpeg_ir::units::{FinitePoint3, UnitVector3};
 use solidcraft_doc::joints::{Coupling, Joint, JointKind, MotionLink};
 use solidcraft_doc::{IDENTITY, Mat};
 
-use crate::{BodyMass, ExportPhysics, ExportPlacement, Side};
+use crate::{BodyMass, CouplingForm, ExportPhysics, ExportPlacement, Side, Simulation};
 
 /// The physics records of a design, and what they leave out: its joints are design features of
 /// the root definition, `root`.
@@ -55,6 +67,8 @@ pub(crate) struct Physics {
     pub rigid_bodies: Vec<RigidBody>,
     pub articulations: Vec<Articulation>,
     pub scenes: Vec<PhysicsScene>,
+    /// Solver settings: the mimic constraints.
+    pub settings: Vec<SolverSettings>,
     pub warnings: Vec<String>,
 }
 
@@ -151,8 +165,16 @@ pub(crate) fn build(
     placed: &HashMap<Vec<u64>, (Vec<OccurrenceId>, Mat)>,
     root: &ProductDefinitionId,
     masses: &HashMap<u64, Vec<BodyMass>>,
+    simulation: &Simulation,
 ) -> Result<Physics, String> {
     let mut out = Physics::default();
+    let all = &physics.joints;
+    // The mimic constraints, worked out before the joints so a follower's limits come from them.
+    let mimics = match simulation.couplings {
+        CouplingForm::Mimic => mimics(physics, simulation.follower_margin, &mut out.warnings),
+        CouplingForm::Joint => Vec::new(),
+    };
+    let follower_limits: HashMap<u64, (f64, f64)> = mimics.iter().filter_map(|m| Some((m.follower, m.limits?))).collect();
     // A side's written placement, as its occurrence path: `Some(None)` for the design itself (the
     // world).
     let end = |side: &Side| -> Option<Option<&[OccurrenceId]>> {
@@ -167,13 +189,26 @@ pub(crate) fn build(
     let mut edges: Vec<(Option<OccurrenceId>, Option<OccurrenceId>, String)> = Vec::new();
     // Each written joint's feature and kind, by the design's joint, for the motion links.
     let mut written: HashMap<u64, (FeatureId, JointKind)> = HashMap::new();
-    let all = &physics.joints;
     for e in all.iter() {
         let j = &e.joint;
         if j.suppressed {
             out.warnings.push(format!("joint `{}`: suppressed: left out of the physics", j.name));
             continue;
         }
+        // A follower with no limits of its own takes its leader's range through the coupling.
+        let limited;
+        let j = match follower_limits.get(&j.id) {
+            Some(&range) if j.limits.first().copied().flatten().is_none() => {
+                let mut with = j.clone();
+                match with.limits.first_mut() {
+                    Some(first) => *first = Some(range),
+                    None => with.limits.push(Some(range)),
+                }
+                limited = with;
+                &limited
+            }
+            _ => j,
+        };
         let Some(kind) = design_kind(j, &mut out.warnings) else { continue };
         let sides = match (connectors(e), end(&e.a), end(&e.b)) {
             (Some([fa, fb]), Some(a), Some(b)) if e.a.occurrence != e.b.occurrence => {
@@ -196,7 +231,15 @@ pub(crate) fn build(
     // Each coupling joins the parts its two joints turn or slide: each joint's moving side (the
     // side not grounded, as the assembly solver moves it). It runs outside the articulations, so
     // it adds no edge.
-    for (n, link) in physics.links.iter().enumerate() {
+    for m in &mimics {
+        let (Some((follower, _)), Some((leader, _))) = (written.get(&m.follower), written.get(&m.leader)) else {
+            out.warnings.push(format!("the motion link to `{}`: its joints are not both written: left out of the physics", m.name));
+            continue;
+        };
+        out.settings.push(m.settings(out.settings.len(), follower, leader)?);
+    }
+    let coupled_joints = simulation.couplings == CouplingForm::Joint;
+    for (n, link) in physics.links.iter().enumerate().filter(|_| coupled_joints) {
         let name = |id: u64| all.iter().find(|e| e.joint.id == id).map_or_else(|| format!("#{id}"), |e| e.joint.name.replace('/', "_"));
         let what = format!("motion link {} between `{}` and `{}`", n + 1, name(link.a), name(link.b));
         let (coupled, joints) = match coupling(link, &written) {
@@ -240,6 +283,11 @@ pub(crate) fn build(
     for (path, (occurrences, world)) in &paths {
         let Some(name) = path.last().and_then(|o| grounded.get(o)) else { continue };
         let Some(occurrence) = occurrences.last() else { continue };
+        // A floating base roots its articulation where the grounding is, with no joint to the world.
+        if simulation.floating_base {
+            anchored.push(occurrence.clone());
+            continue;
+        }
         let Some(at) = transform(world) else {
             out.warnings.push(format!("`{name}`: its placement is not finite: not grounded in the physics"));
             continue;
@@ -288,6 +336,9 @@ pub(crate) fn build(
         });
     }
     out.articulations = articulations(&edges, &anchored, &mut out.warnings)?;
+    if !simulation.scene {
+        return Ok(out);
+    }
     out.scenes.push(PhysicsScene {
         id: id::<PhysicsSceneId>("scene", 0)?,
         name: Some("PhysicsScene".into()),
@@ -384,6 +435,125 @@ pub(crate) fn articulations(
         });
     }
     Ok(out)
+}
+
+/// A motion link as a mimic constraint: the follower's value is `ratio · leader + offset`, in the
+/// joints' own units (radians, mm), the leader being the first driver of a chain of links.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Mimic {
+    pub follower: u64,
+    pub leader: u64,
+    /// The follower's name, for warnings.
+    pub name: String,
+    pub ratio: f64,
+    pub offset: f64,
+    /// Each joint turns (true) or slides.
+    pub follower_turns: bool,
+    pub leader_turns: bool,
+    /// The follower's range when it has no limits of its own: its leader's through the coupling,
+    /// widened by the margin; `None` when the leader has none either.
+    pub limits: Option<(f64, f64)>,
+}
+
+impl Mimic {
+    /// The `PhysxMimicJointAPI` settings on the follower's written joint `follower`, referring to
+    /// the leader's `leader`. PhysX holds `follower + gearing · leader + offset = 0`.
+    fn settings(&self, key: usize, follower: &FeatureId, leader: &FeatureId) -> Result<SolverSettings, String> {
+        let axis = |turns: bool| if turns { "rotZ" } else { "transZ" };
+        let real = |value: f64, dimension: Quantity| {
+            FiniteReal::new(value)
+                .map(|value| SolverValue::Real { value, dimension })
+                .ok_or_else(|| format!("`{}`: its coupling is not finite", self.name))
+        };
+        let unit = |turns: bool| if turns { Quantity::ANGLE } else { Quantity::LENGTH };
+        let (f, l) = (unit(self.follower_turns), unit(self.leader_turns));
+        let gearing = Quantity::of(f.length - l.length, 0, f.angle - l.angle, 0);
+        let joint = |id: &FeatureId| InstanceTarget::new(SolverTarget::Joint { joint: id.clone() });
+        let values = BTreeMap::from([
+            ("physxMimicJoint:{}:referenceJoint".replace("{}", axis(self.follower_turns)), SolverValue::Targets { targets: vec![joint(leader)] }),
+            (
+                "physxMimicJoint:{}:referenceJointAxis".replace("{}", axis(self.follower_turns)),
+                SolverValue::Token { value: axis(self.leader_turns).into() },
+            ),
+            ("physxMimicJoint:{}:gearing".replace("{}", axis(self.follower_turns)), real(-self.ratio, gearing)?),
+            ("physxMimicJoint:{}:offset".replace("{}", axis(self.follower_turns)), real(-self.offset, f)?),
+        ]);
+        Ok(SolverSettings {
+            id: id::<SolverSettingsId>("mimic", key)?,
+            solver: "physx".into(),
+            schema: format!("PhysxMimicJointAPI:{}", axis(self.follower_turns)),
+            target: joint(follower),
+            values,
+        })
+    }
+}
+
+/// The motion links of `physics` as mimic constraints, each follower's chain of linear links
+/// composed down to its first driver; links that have none are warnings. `margin` (degrees for
+/// a revolute follower, mm for a slider) widens the ranges followers take from their leaders.
+pub(crate) fn mimics(physics: &ExportPhysics, margin: f64, warnings: &mut Vec<String>) -> Vec<Mimic> {
+    let joint = |id: u64| physics.joints.iter().find(|e| e.joint.id == id && !e.joint.suppressed).map(|e| &e.joint);
+    let one_value = |id: u64| joint(id).and_then(|j| matches!(j.kind, JointKind::Revolute | JointKind::Slider).then_some(j));
+    let linear: HashMap<(u64, usize), &MotionLink> = physics.links.iter().filter(|l| l.coupling_is_linear()).map(|l| ((l.b, l.ib), l)).collect();
+    let mut out = Vec::new();
+    for l in &physics.links {
+        let name = joint(l.b).map_or_else(|| format!("#{}", l.b), |j| j.name.replace('/', "_"));
+        if !l.coupling_is_linear() {
+            warnings.push(format!("the cam driving `{name}` has no OpenUSD physics form: `{name}` is left free"));
+            continue;
+        }
+        let Some(follower) = one_value(l.b).filter(|_| l.ib == 0) else {
+            warnings.push(format!("the motion link to `{name}`: a mimic couples revolute and slider joints: left out of the physics"));
+            continue;
+        };
+        // Back along the chain to the first driver: b = ratio · driver + offset.
+        let (mut driver, mut ratio, mut offset) = ((l.a, l.ia), l.ratio, l.offset);
+        let mut seen = std::collections::HashSet::from([(l.b, l.ib)]);
+        let mut cycle = false;
+        while let Some(prev) = linear.get(&driver) {
+            if !seen.insert(driver) {
+                cycle = true;
+                break;
+            }
+            offset += ratio * prev.offset;
+            ratio *= prev.ratio;
+            driver = (prev.a, prev.ia);
+        }
+        if cycle {
+            warnings.push(format!("motion links form a cycle through `{name}`: it is left free in the physics"));
+            continue;
+        }
+        let Some(leader) = one_value(driver.0).filter(|_| driver.1 == 0) else {
+            warnings.push(format!("the joint driving `{name}` is not a revolute or slider joint written: `{name}` is left free in the physics"));
+            continue;
+        };
+        if !(ratio.is_finite() && offset.is_finite()) || ratio == 0.0 {
+            warnings.push(format!("the motion link to `{name}` is not usable numbers: `{name}` is left free in the physics"));
+            continue;
+        }
+        let margin = if follower.kind == JointKind::Revolute { margin.to_radians() } else { margin };
+        let limits = leader.limits.first().copied().flatten().map(|(lo, hi)| {
+            let (a, b) = (ratio * lo + offset, ratio * hi + offset);
+            (a.min(b) - margin, a.max(b) + margin)
+        });
+        if limits.is_none() && follower.limits.first().copied().flatten().is_none() {
+            warnings.push(format!(
+                "`{name}` follows `{}`, which has no limits: PhysX applies a mimic only to a limited joint",
+                leader.name.replace('/', "_")
+            ));
+        }
+        out.push(Mimic {
+            follower: follower.id,
+            leader: leader.id,
+            name,
+            ratio,
+            offset,
+            follower_turns: follower.kind == JointKind::Revolute,
+            leader_turns: leader.kind == JointKind::Revolute,
+            limits,
+        });
+    }
+    out
 }
 
 /// The CADIR coupling of motion link `link` between the written joints `written` (each design
