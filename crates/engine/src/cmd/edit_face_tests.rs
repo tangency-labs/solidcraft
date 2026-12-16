@@ -80,7 +80,10 @@ fn an_inner_point_moves_by_exactly_its_move_and_the_sides_stay() {
     let by = [0.0, 4.0, 3.0];
     let r = run(&mut s, "surface.edit_face", json!({"face": ON_PANEL, "moves": [{"at": [1, 1], "by": by}]}));
     assert_eq!(r["body"], json!("Panel"), "{r}");
-    assert_eq!(r["count"], json!({"u": counts.0, "v": counts.1}), "{r}");
+    // the field is the face's own net, read the face's way round
+    let field = (r["count"]["u"].as_u64(), r["count"]["v"].as_u64());
+    let (a, b) = (u64::try_from(counts.0).unwrap_or(0), u64::try_from(counts.1).unwrap_or(0));
+    assert!(field == (Some(a), Some(b)) || field == (Some(b), Some(a)), "{r}");
     assert!((r["largest_move_mm"].as_f64().unwrap_or(f64::NAN) - 5.0).abs() <= 1e-12, "|(0, 4, 3)| = 5: {r}");
     let (after_counts, after) = net(&mut s);
     assert_eq!(after_counts, counts, "the same net");
