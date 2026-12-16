@@ -15734,16 +15734,19 @@ pub fn through_all_distance(st: &ModelState, plane: &Plane, start: f64, targets:
 /// first point.
 pub(crate) fn body_at(st: &ModelState, body: &Option<crate::BodyName>, points: &[Vec3]) -> Result<usize> {
     if let Some(n) = body {
+        let named = st.bodies.iter().position(|b| &b.name == n);
+        let on = |b: &ModelBody| points.iter().all(|p| matches!(b.body.face_at_point(*p), Ok(Some(_))));
         // A saved face pick may now belong to a piece separated from its named body.
-        // Follow only exact hits on that body's descendants, never unrelated bodies.
-        if !points.is_empty() {
+        // The named body keeps a pick that lies on its own faces (pieces touching along a face);
+        // otherwise follow only exact hits on that body's descendants, never unrelated bodies.
+        if !points.is_empty() && !named.and_then(|i| st.bodies.get(i)).is_some_and(on) {
             for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| b.split_from.as_deref() == Some(n.as_ref())) {
-                if points.iter().all(|p| matches!(b.body.face_at_point(*p), Ok(Some(_)))) {
+                if on(b) {
                     return Ok(i);
                 }
             }
         }
-        return st.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`")));
+        return named.ok_or_else(|| DocError::Unknown(format!("body `{n}`")));
     }
     let p = points.first().ok_or_else(|| DocError::Invalid("no faces selected".into()))?;
     // Only one body to choose from: its box cannot change the answer, and measuring the exact box of
