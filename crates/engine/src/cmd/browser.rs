@@ -2169,8 +2169,7 @@ fn has_eye(c: &Value) -> bool {
 /// frame. Agents think of a camera this way, and the angles the other form wants are easy to get
 /// wrong (degrees for radians, the sign of the yaw).
 fn eye_camera_form(c: &Value) -> std::result::Result<solidcraft_viewport::Camera, String> {
-    use cad_geom::det::DetMath;
-    use solidcraft_viewport::vec::Vec3Ops;
+    use cad_geom::view_orientation::{EyeRefusal, eye_angles};
     for key in ["yaw", "pitch", "distance", "frame"] {
         if c.get(key).is_some() {
             return Err(format!("camera `{key}` is not read with `eye`: the eye and the target give the direction and the distance"));
@@ -2191,29 +2190,33 @@ fn eye_camera_form(c: &Value) -> std::result::Result<solidcraft_viewport::Camera
         Some(value) => value.as_f64().ok_or("camera `fov` must be a number in radians")?,
         None => 0.0,
     };
-    let distance = eye.dist(target);
-    let back = (eye - target).normalized().filter(|_| distance.is_finite()).ok_or("camera `eye` must be away from `target`")?;
-    let yaw = if back.x.det_hypot(back.y) < 1e-10 { 0.0 } else { (-back.x).det_atan2(-back.y) };
-    // atan2, not asin: near a pole asin of the height loses the angle's last digits.
-    let pitch = back.z.det_atan2(back.x.det_hypot(back.y));
-    let level = solidcraft_viewport::Camera { target, yaw, pitch, distance, fov, roll: 0.0, frame: None, ..Default::default() };
-    let roll = match (c.get("up"), c.get("roll")) {
-        (Some(up), _) => {
-            let up = serde_json::from_value::<cad_values::Vec3>(up.clone())
+    let up = match c.get("up") {
+        Some(up) => Some(
+            serde_json::from_value::<cad_values::Vec3>(up.clone())
                 .ok()
                 .filter(|u| u.is_finite())
-                .ok_or("camera `up` with `eye` must be a world direction [x, y, z]")?;
-            let (right, screen_up, _) = level.basis();
-            let (across, along) = (up.dot(right), up.dot(screen_up));
-            if across.det_hypot(along) <= 1e-9 * up.len() {
-                return Err("camera `up` must not point along the line from `eye` to `target`".into());
-            }
-            (-across).det_atan2(along)
-        }
-        (None, Some(value)) => value.as_f64().filter(|r| r.is_finite()).ok_or("camera `roll` must be a finite number in radians")?,
-        (None, None) => 0.0,
+                .ok_or("camera `up` with `eye` must be a world direction [x, y, z]")?,
+        ),
+        None => None,
     };
-    let cam = solidcraft_viewport::Camera { roll: roll.clamp(-std::f64::consts::PI, std::f64::consts::PI), ..level };
+    let angles = eye_angles(eye, target, up).map_err(|refusal| match refusal {
+        EyeRefusal::EyeOnTarget => "camera `eye` must be away from `target`",
+        EyeRefusal::UpAlongSight => "camera `up` must not point along the line from `eye` to `target`",
+    })?;
+    let roll = match (up, c.get("roll")) {
+        (None, Some(value)) => value.as_f64().filter(|r| r.is_finite()).ok_or("camera `roll` must be a finite number in radians")?,
+        _ => angles.roll,
+    };
+    let cam = solidcraft_viewport::Camera {
+        target,
+        yaw: angles.yaw,
+        pitch: angles.pitch,
+        distance: angles.distance,
+        fov,
+        roll: roll.clamp(-std::f64::consts::PI, std::f64::consts::PI),
+        frame: None,
+        ..Default::default()
+    };
     if !usable_camera(&cam) {
         return Err("the camera must be finite with a positive distance".into());
     }
