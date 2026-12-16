@@ -467,6 +467,37 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
         tolerance: f64,
         boundary_intersections: bool,
     ) -> Result<PointClassification<O>>;
+    /// Whether this owner implements [`ProtoBrep::topo_point_3d_classify`] for single-entity
+    /// fallback across zero-width slits.
+    fn supports_topo_point_3d_classify(&self) -> bool {
+        false
+    }
+    /// Classifies `point` directly against a single topology entity `target` (vertex, edge, or
+    /// face), used when whole-B-rep classification lands on a disconnected sheet across a
+    /// zero-width slit or self-contact. Returns `Ok(None)` when the owner has no single-entity
+    /// classifier or `point` does not lie on `target`.
+    ///
+    /// # Errors
+    ///
+    /// Those of the single-entity point classification.
+    fn topo_point_3d_classify(
+        &mut self,
+        _k: &Kernel,
+        _target: O,
+        _point: Point3,
+        _tolerance: f64,
+    ) -> Result<Option<PointClassification<O>>> {
+        Ok(None)
+    }
+    /// Whether `a` and `b` are distinct back-to-back faces on the same surface with opposite
+    /// outward orientation (across a zero-width slit).
+    ///
+    /// # Errors
+    ///
+    /// Those of the surface coincidence and orientation checks.
+    fn are_back_to_back_faces(&self, _k: &Kernel, _a: O, _b: O) -> Result<bool> {
+        Ok(false)
+    }
     /// `pBrep->MakeEdgeInFace(pFace, pStartVtx, pEndVtx, pCurve, pTempUV, ivl, eOrient,
     /// dTol, rpNewEdge, rpNewLoop, rpNewFace)` of `SmEdgeDefinition::Imprint` on the
     /// B-rep `brep` (`GetWhichBrep`): the owner of real B-reps runs

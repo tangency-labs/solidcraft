@@ -279,6 +279,10 @@ pub trait ManifoldIntersector {
     fn edge_mate(&self, edge: EdgeId) -> Option<EdgeId>;
     /// `GetOtherMate` for a primary face.
     fn face_mate(&self, face: FaceId) -> Option<FaceId>;
+    /// Primary-operand mate of an other-operand face, if related.
+    fn other_face_mate(&self, _face: FaceId) -> Option<FaceId> {
+        None
+    }
     /// `Relate` for coincident faces (the `topology_intersector_p1` port).
     fn relate_faces(
         &mut self,
@@ -1445,10 +1449,17 @@ fn remate_edges_beside(
             .iter()
             .any(|f| faces.other_keep.contains(f)))
     };
-    let kept = |b: &Brep, e: EdgeId| -> Result<bool> {
-        Ok(edge::faces(b, e, None)?
-            .iter()
-            .any(|f| !faces.delete.contains(f)))
+    let face_counts = |b: &Brep, e: EdgeId| -> Result<(usize, usize)> {
+        let mut kept_n = 0usize;
+        let mut del_n = 0usize;
+        for f in edge::faces(b, e, None)? {
+            if faces.delete.contains(&f) {
+                del_n += 1;
+            } else {
+                kept_n += 1;
+            }
+        }
+        Ok((kept_n, del_n))
     };
     // the bound of the primary edge `e` and the other edge `oe` when it is within the sum of
     // their tolerances, with `oe`'s tolerance; written so that a NaN bound or tolerance refuses
@@ -1466,6 +1477,7 @@ fn remate_edges_beside(
     };
     for (e, oe) in edges.into_iter().zip(other_edges) {
         kernels.primary.check_cancelled(OP)?;
+        let (kept_e, del_e) = face_counts(primary, e)?;
         let (from, to, gap) = if !copied(other, oe)? {
             let mut found = None;
             for beside in edges_beside(kernels.other(), other, oe)? {
@@ -1479,10 +1491,27 @@ fn remate_edges_beside(
             }
             let Some(found) = found else { continue };
             found
-        } else if !kept(primary, e)? {
+        } else if kept_e == 0 {
             let mut found = None;
             for beside in edges_beside(&*kernels.primary, primary, e)? {
-                if mated.contains(&beside) || !kept(primary, beside)? {
+                let (kept_b, _) = face_counts(primary, beside)?;
+                if mated.contains(&beside) || kept_b == 0 {
+                    continue;
+                }
+                if let Some(gap) = proved(primary, beside, other, oe)? {
+                    found = Some(((e, oe), (beside, oe), gap));
+                    break;
+                }
+            }
+            let Some(found) = found else { continue };
+            found
+        } else if del_e == 0 && kept_e >= 2 {
+            // `e` already has a closed manifold pair of kept faces on one side of a zero-width
+            // slit, while `beside` lost a face and needs `oe`'s copied face to close its boundary.
+            let mut found = None;
+            for beside in edges_beside(&*kernels.primary, primary, e)? {
+                let (kept_b, del_b) = face_counts(primary, beside)?;
+                if mated.contains(&beside) || kept_b != 1 || del_b == 0 {
                     continue;
                 }
                 if let Some(gap) = proved(primary, beside, other, oe)? {
@@ -1709,7 +1738,7 @@ fn classify_edge_faces(
             ) && surfaces_of_other_kinds(primary, pf, other, of)?
                 && within_partner(kernels, primary, pf, other, of, reverse)?;
             let keep = coincident_keep(operation, same_side, non_solid, None);
-            if if reverse {
+            let partner_marked = if reverse {
                 state
                     .primary_marks
                     .is_marked(kernels.primary, Entity::Face(pf), marks.0)
@@ -1717,7 +1746,8 @@ fn classify_edge_faces(
                 state
                     .other_marks
                     .is_marked(kernels.other(), Entity::Face(of), marks.1)
-            } {
+            };
+            if partner_marked {
                 if tangent_patch {
                     faces.tangent_patches.push(TangentPatch {
                         reverse,
@@ -1725,6 +1755,74 @@ fn classify_edge_faces(
                         of,
                         keep,
                     });
+                    continue;
+                }
+                let partner_has_other_coincident_mate = if reverse {
+                    intersector.face_mate(pf).is_some_and(|prev| prev != of)
+                } else {
+                    intersector
+                        .other_face_mate(of)
+                        .is_some_and(|prev| prev != pf)
+                };
+                if partner_has_other_coincident_mate
+                    && matches!(
+                        operation,
+                        BooleanOperation::Union
+                            | BooleanOperation::Difference
+                            | BooleanOperation::Intersection
+                    )
+                {
+                    let (compatible, other_compatible, modified) = intersector
+                        .fix_face_coincidence(kernels, primary, other, attributes, pf, of)?;
+                    if modified {
+                        return Ok(false);
+                    }
+                    pairs(&compatible, &other_compatible)?;
+                    for (&pf_m, &of_m) in compatible.iter().zip(&other_compatible) {
+                        if reverse {
+                            if state.other_marks.is_marked(
+                                kernels.other(),
+                                Entity::Face(of_m),
+                                marks.1,
+                            ) {
+                                continue;
+                            }
+                            state
+                                .other_marks
+                                .mark(kernels.other(), Entity::Face(of_m), marks.1);
+                            if faces.keep.contains(&pf_m) {
+                                faces.other_delete.push(of_m);
+                            } else if let Some(keep) =
+                                coincident_keep(operation, same_side, non_solid, slice_same)
+                            {
+                                if keep {
+                                    faces.other_keep.push(of_m);
+                                } else {
+                                    faces.other_delete.push(of_m);
+                                }
+                            }
+                        } else {
+                            if state.primary_marks.is_marked(
+                                kernels.primary,
+                                Entity::Face(pf_m),
+                                marks.0,
+                            ) {
+                                continue;
+                            }
+                            state
+                                .primary_marks
+                                .mark(kernels.primary, Entity::Face(pf_m), marks.0);
+                            if let Some(keep) =
+                                coincident_keep(operation, same_side, non_solid, slice_same)
+                            {
+                                if keep {
+                                    faces.keep.push(pf_m);
+                                } else {
+                                    faces.delete.push(pf_m);
+                                }
+                            }
+                        }
+                    }
                 }
                 continue;
             }
