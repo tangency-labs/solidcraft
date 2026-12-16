@@ -6662,17 +6662,26 @@ impl Feature {
         }
         let left: std::collections::BTreeSet<usize> = left_out.iter().copied().filter(|s| *s < sources).collect();
         let copied = sources.checked_sub(left.len()).filter(|c| *c > 0)?;
-        if sources < 2 || left.is_empty() || !made.len().is_multiple_of(copied) {
+        if sources < 2 || !made.len().is_multiple_of(copied) {
             return None;
         }
         let per = made.len() / copied;
-        let mut names = Vec::with_capacity(sources.saturating_mul(per));
+        // Names stored source by source for a higher count: a source keeps the names of the copies
+        // it no longer makes, after the ones it makes, so they come back with the count and a
+        // later source's names stay in their places.
+        let stored = self.body_names.len();
+        let stored_per = if !self.pattern_names_in_order && stored > 0 && stored.is_multiple_of(sources) { stored / sources } else { 0 };
+        let store = per.max(stored_per);
+        if left.is_empty() && store <= per {
+            return None;
+        }
+        let mut names = Vec::with_capacity(sources.saturating_mul(store));
         let mut slots = Vec::with_capacity(made.len());
         let mut made = made.iter();
         for s in 0..sources {
-            for k in 0..per {
-                if left.contains(&s) {
-                    let slot = crate::eval::pattern_name_slot(self.body_names.len(), sources, per, s, k, self.pattern_names_in_order);
+            for k in 0..store {
+                if left.contains(&s) || k >= per {
+                    let slot = crate::eval::pattern_name_slot(stored, sources, per, s, k, self.pattern_names_in_order);
                     names.push(slot.and_then(|i| self.body_names.get(i)).cloned().unwrap_or_default());
                 } else {
                     slots.push(names.len());

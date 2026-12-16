@@ -14840,7 +14840,14 @@ fn apply_traced_with(
                 (Some(base), _, _) | (None, false, Some(base)) => pattern_copy_name(&mut copy_names, f, Some(slot), base),
                 // A pattern given its own body name, and copies counted by the name counter.
                 _ => {
-                    let name = new_name(state, f, slot);
+                    let mut name = new_name(state, f, slot);
+                    // A numbered name never takes one a later step stored for its own body.
+                    while let Some(base) = disambiguated_body_name_base(&name).map(str::to_string) {
+                        if !copy_names.stored_elsewhere.contains(&name) || f.body_names.get(slot) == Some(&name) {
+                            break;
+                        }
+                        name = copy_names.first_free(&base, 2);
+                    }
                     copy_names.taken.insert(name.clone());
                     name
                 }
