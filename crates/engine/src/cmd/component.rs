@@ -220,7 +220,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("delete")
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<DeleteResult>)
-        .params("component: deletes it, its subcomponents, occurrences and features"),
+        .params(
+            "component: deletes it, its subcomponents, their placements and features, the joints and motion records on those \
+             placements, and the components' images and decals; a part that a component outside it still places stays. Timeline \
+             folders it empties go too, and the design becomes active when the active component went. Refused for the design \
+             itself, for a component a linked design keeps, and for one that supplies a body transfer recorded outside it → \
+             deleted: component ids, features: feature ids",
+        ),
     CommandSpec::new("component.unlock", "Unlock Contents", crate::checked!("component.unlock", unlock))
         .icon("rigid_group")
         .contract(&UNLOCK_CONTRACT)
