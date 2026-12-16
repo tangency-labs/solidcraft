@@ -2744,6 +2744,10 @@ fn tool_unknown_commands_suggest_equivalent_verbs() {
         ("parameters.create", "parameters.add"),
         ("render.lights.create", "render.lights.add"),
         ("render.lights.delete", "render.lights.remove"),
+        // The design file's namespaces: `doc.open` and `file.save` are both real.
+        ("doc.save", "file.save"),
+        ("doc.export", "file.export"),
+        ("file.open", "doc.open"),
     ] {
         for name in ["describe_command", "execute", "batch"] {
             let step = json!({"command": id, "params": {}});
@@ -3591,6 +3595,27 @@ fn screenshot_renders_a_saved_named_view() {
     let direct = tool(&mut s, "screenshot", json!({"camera": camera, "width": 96, "height": 64}));
     assert_eq!(direct["data"].as_str().unwrap_or_default(), photo);
     assert_eq!(shot(&mut s, "iso"), iso);
+}
+
+/// `fit: true` frames the whole model from where a camera looks: from far away and from close by
+/// in the same direction, the fitted pictures are the same; without it the far one stays far.
+#[test]
+fn screenshot_fit_frames_the_model_from_the_cameras_direction() {
+    if !renders() {
+        return;
+    }
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10}}));
+    let shot = |s: &mut Server, distance: f64, fit: bool| {
+        let camera = json!({"target": [20, 10, 5], "yaw": 0.5, "pitch": -0.6, "distance": distance});
+        let img = tool(s, "screenshot", json!({"camera": camera, "fit": fit, "width": 96, "height": 64}));
+        img["data"].as_str().unwrap_or_default().to_string()
+    };
+    let far = shot(&mut s, 5000.0, false);
+    let far_fitted = shot(&mut s, 5000.0, true);
+    assert!(far_fitted.starts_with("iVBORw0KGgo"), "not a PNG");
+    assert_ne!(far_fitted, far, "fit left the far camera where it was");
+    assert_eq!(shot(&mut s, 60.0, true), far_fitted, "fit depends on how far the camera was");
 }
 
 /// The ground grid lies on Z 0 and cuts through a part that straddles it: `grid: false` and

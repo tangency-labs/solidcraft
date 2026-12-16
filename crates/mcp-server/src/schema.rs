@@ -145,9 +145,10 @@ pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), S
                 continue;
             }
             let valid: Vec<&str> = props.map(|p| p.keys().map(String::as_str).collect()).unwrap_or_default();
+            let hint = nearest(k, &valid).map(|s| format!(" (did you mean `{s}`?)")).unwrap_or_default();
             let valid = if valid.is_empty() { "none".to_string() } else { valid.join(", ") };
             let k: String = k.chars().take(64).collect();
-            return Err(format!("{name}: unknown argument `{k}`; its arguments are: {valid}"));
+            return Err(format!("{name}: unknown argument `{k}`{hint}; its arguments are: {valid}"));
         };
         if v.is_null() {
             continue;
@@ -178,6 +179,39 @@ pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), S
         }
     }
     Ok(())
+}
+
+/// The argument `key` was probably meant to be: the one of `names` a few letters away (`bodys`
+/// for `bodies`, `View` for `view`), when exactly one is nearest. A long key is not compared.
+fn nearest<'a>(key: &str, names: &[&'a str]) -> Option<&'a str> {
+    let key = key.to_ascii_lowercase();
+    if key.is_empty() || key.len() > 64 {
+        return None;
+    }
+    let near = (key.chars().count() / 4).max(2).min(key.chars().count() - 1);
+    let mut found: Vec<(usize, &str)> =
+        names.iter().map(|n| (edit_distance(&key, &n.to_ascii_lowercase()), *n)).filter(|(d, _)| *d <= near).collect();
+    found.sort_unstable();
+    match found.as_slice() {
+        [(d, n), rest @ ..] if rest.first().is_none_or(|(next, _)| next > d) => Some(n),
+        _ => None,
+    }
+}
+
+/// Levenshtein distance between two short strings, by characters.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (above + 1).min(row[j] + 1).min(diagonal + usize::from(ca != *cb));
+            diagonal = above;
+        }
+    }
+    row[b.len()]
 }
 
 /// Check `args` against prompt `name` as `defs` list it (MCP `Prompt`): unknown prompt, missing
