@@ -33224,7 +33224,8 @@ fn eval_feature_kind(
             if let Some(p) = tab_plates.iter().chain(slot_plates).find(|p| doc.body_offsets.contains_key(p.body.as_ref())) {
                 return Err(DocError::Invalid(tab_slot::offset_plate_text(p.body.as_ref())));
             }
-            let report = tab_slot::apply(vals, &f.kind, f.plate_face_history, st, warning)?;
+            let frames = tab_slot::plate_frames(doc, st, tab_plates, slot_plates)?;
+            let report = tab_slot::apply(vals, &f.kind, f.plate_face_history, &frames, st, warning)?;
             st.tab_slots.insert(f.id, report);
             Ok(())
         }

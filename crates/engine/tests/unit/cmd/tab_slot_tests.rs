@@ -542,3 +542,32 @@ fn two_walls_overlapping_at_a_corner_point_to_finger_joint() {
         assert_eq!(s.doc.features.len(), n, "{t} → {sl}: a refused tab and slot was added");
     }
 }
+
+/// #33756: a 30 thick wall, 120 x 80 x 30 in a part of its own, turned upright about y and moved
+/// to stand on a 100 x 100 x 30 floor in another part, as the box 30 x 80 x 120 at (12, 10, 30)
+/// stands on it built in place. Its plates are judged where the assembly shows them, so it gets
+/// the same 2 tabs and both plates lose and gain what the plates built in place do; the plates
+/// used to be compared each in its own part's frame (the wall lying on the floor) and refused.
+#[test]
+fn a_wall_turned_and_moved_into_place_by_its_part_gets_the_tabs_it_gets_in_place() {
+    let params = json!({"tab_plates": ["Body2"], "slot_plates": ["Body1"], "tab_width": "20 mm", "end_distance": "10 mm"});
+    let mut built = crate::session();
+    run(&mut built, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 30, "operation": "new"}));
+    run(&mut built, "solid.box", json!({"corner": [12, 10, 30], "length": 30, "width": 80, "height": 120, "operation": "new"}));
+    let in_place = run(&mut built, "solid.tab_slot", params.clone());
+    assert_eq!(in_place["tabs"], 2, "{in_place}");
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 30, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 120, "width": 80, "height": 30, "operation": "new"}));
+    run(&mut s, "component.from_bodies", json!({"bodies": ["Body1"]}));
+    let wall = run(&mut s, "component.from_bodies", json!({"bodies": ["Body2"]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": wall["occurrence"], "axis": [0, 1, 0], "angle": "-pi/2"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": wall["occurrence"], "space": "world", "translate": ["42 mm", "10 mm", "30 mm"]}));
+    run(&mut s, "component.capture_position", json!({}));
+    let reply = run(&mut s, "solid.tab_slot", params);
+    assert_eq!((reply["tabs"].as_u64(), reply["slots"].as_u64()), (Some(2), Some(2)), "{reply}");
+    for name in ["Body1", "Body2"] {
+        let (a, b) = (volume(&s, name), volume(&built, name));
+        assert!((a - b).abs() < 1e-3, "{name}: {a} moved, {b} in place");
+    }
+}
