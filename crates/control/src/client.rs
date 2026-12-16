@@ -426,12 +426,14 @@ impl Connection {
     /// first when not connected. Any failure closes the connection (a timed-out read leaves a
     /// late reply on the stream).
     fn roundtrip(&mut self, line: &str) -> std::io::Result<String> {
-        self.roundtrip_waiting(line, false)
+        self.roundtrip_inner(line, WaitMode::Single)
     }
 
-    /// [`Connection::roundtrip`]; with `patient`, a read that times out goes on while the app's
-    /// patient wait lasts ([`Connection::patient_left`]).
-    fn roundtrip_waiting(&mut self, line: &str, patient: bool) -> std::io::Result<String> {
+    /// [`Connection::roundtrip`] with configurable read-timeout handling: a single bounded read
+    /// ([`WaitMode::Single`]), a patient connection that extends past [`READ_TIMEOUT`]
+    /// ([`WaitMode::Patient`]), or a [`Request::once`] call that wakes periodically up to
+    /// [`ONCE_TIMEOUT`] to emit progress while waiting for the app's reply ([`WaitMode::Once`]).
+    fn roundtrip_inner(&mut self, line: &str, mut mode: WaitMode<'_>) -> std::io::Result<String> {
         if self.conn.is_none() {
             self.connect()?;
         }
@@ -443,9 +445,21 @@ impl Connection {
             self.disconnect();
             return Err(e);
         }
+        let sink_interval = self.progress_sink.is_some().then_some(self.progress_interval);
+        let mut tracker = match &mode {
+            WaitMode::Once { total, .. } => Some(ReadProgressTracker::new(*total, sink_interval)),
+            WaitMode::Single | WaitMode::Patient { .. } => None,
+        };
         let mut reply = Vec::new();
         let mut extended = false;
         let read = loop {
+            if let Some(t) = tracker.as_ref() {
+                let Some(slice) = t.next_timeout(started.elapsed()) else {
+                    break Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out waiting for reply"));
+                };
+                self.set_read_timeout(slice);
+                extended = true;
+            }
             let Some((reader, _)) = self.conn.as_mut() else { break Err(std::io::Error::other("not connected")) };
             let left = MAX_REPLY.saturating_sub(u64::try_from(reply.len()).unwrap_or(MAX_REPLY));
             match reader.by_ref().take(left).read_until(b'\n', &mut reply) {
@@ -453,10 +467,31 @@ impl Connection {
                     break Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "connection closed"));
                 }
                 Ok(_) => break String::from_utf8(reply).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-                Err(e) if patient && matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
-                    let Some(left) = self.patient_left(started) else { break Err(e) };
-                    self.set_read_timeout(left);
-                    extended = true;
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                    let elapsed = started.elapsed();
+                    match &mut mode {
+                        WaitMode::Single => break Err(e),
+                        WaitMode::Patient { what, progress_step } => {
+                            if tracker.is_none() {
+                                let Some(left) = self.patient_left(started) else { break Err(e) };
+                                tracker = Some(ReadProgressTracker::new(elapsed.saturating_add(left), sink_interval));
+                            }
+                            let Some(t) = tracker.as_mut() else { break Err(e) };
+                            let action = t.on_timeout(elapsed);
+                            if action.expired {
+                                break Err(e);
+                            }
+                            self.emit_wait_progress(what, elapsed.as_secs(), action, progress_step);
+                        }
+                        WaitMode::Once { what, progress_step, .. } => {
+                            let Some(t) = tracker.as_mut() else { break Err(e) };
+                            let action = t.on_timeout(elapsed);
+                            if action.expired {
+                                break Err(e);
+                            }
+                            self.emit_wait_progress(what, elapsed.as_secs(), action, progress_step);
+                        }
+                    }
                 }
                 Err(e) => break Err(e),
             }
@@ -467,6 +502,16 @@ impl Connection {
             self.set_read_timeout(READ_TIMEOUT);
         }
         read
+    }
+
+    fn emit_wait_progress(&self, what: &str, secs: u64, action: WakeAction, progress_step: &mut u64) {
+        if action.emit_text {
+            (self.progress)(&format!("{what} is running in the app ({secs} s)"));
+        }
+        if action.emit_sink {
+            *progress_step += 1;
+            self.emit_progress(*progress_step, None, format!("{what} is running in the app ({secs} s)"));
+        }
     }
 
     /// How much longer a request sent at `started` may wait for its reply when this connection's
@@ -495,14 +540,14 @@ impl Connection {
         capabilities.get("patient_wait_ms").and_then(Value::as_u64).map(Duration::from_millis)
     }
 
-    fn roundtrip_with_timeout(&mut self, line: &str, timeout: Option<Duration>) -> std::io::Result<String> {
+    fn roundtrip_with_timeout(&mut self, line: &str, timeout: Option<Duration>, what: &str, progress_step: &mut u64) -> std::io::Result<String> {
         if self.conn.is_none() {
             self.connect()?;
         }
         if let Some(t) = timeout {
             self.set_read_timeout(t);
         }
-        let reply = self.roundtrip_waiting(line, true);
+        let reply = self.roundtrip_inner(line, WaitMode::Patient { what, progress_step });
         if timeout.is_some() {
             self.set_read_timeout(READ_TIMEOUT);
         }
@@ -780,26 +825,25 @@ impl Connection {
         let again = retry_busy.then(|| params.clone());
         let sent = Instant::now();
         let line = self.request_line(&method, params);
+        let mut progress_step = 0u64;
         let reply = if let Some(serial) = connection {
             if self.conn.is_none() || self.serial() != serial {
                 return Err(CallError::Lost(format!("the app connection changed before {what} was sent")));
             }
-            self.roundtrip_with_timeout(&line, read_timeout)
+            self.roundtrip_with_timeout(&line, read_timeout, &what, &mut progress_step)
         } else if once {
             // A fresh connection (an idle one may have been closed by an app restart; connecting
             // again sends nothing).
             self.connect().or_else(|_| self.connect()).and_then(|()| {
-                self.set_read_timeout(read_timeout.map_or(ONCE_TIMEOUT, |t| ONCE_TIMEOUT.max(t)));
-                let r = self.roundtrip(&line);
-                self.set_read_timeout(READ_TIMEOUT);
-                r
+                let total = read_timeout.map_or(ONCE_TIMEOUT, |t| ONCE_TIMEOUT.max(t));
+                self.roundtrip_inner(&line, WaitMode::Once { total, what: &what, progress_step: &mut progress_step })
             })
         } else {
-            self.roundtrip_with_timeout(&line, read_timeout).or_else(|lost| {
+            self.roundtrip_with_timeout(&line, read_timeout, &what, &mut progress_step).or_else(|lost| {
                 if matches!(lost.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
                     return Err(lost);
                 }
-                self.roundtrip_with_timeout(&line, read_timeout)
+                self.roundtrip_with_timeout(&line, read_timeout, &what, &mut progress_step)
                     .map_err(|e| if e.kind() == std::io::ErrorKind::NotConnected && lost.kind() != e.kind() { lost } else { e })
             })
         }
@@ -820,8 +864,9 @@ impl Connection {
             );
             (self.progress)(&msg);
             let initial_step = if self.progress_sink.is_some() {
-                self.emit_progress(1, None, msg);
-                1
+                progress_step += 1;
+                self.emit_progress(progress_step, None, msg);
+                progress_step
             } else {
                 0
             };
@@ -844,6 +889,10 @@ impl Connection {
             self.settle_earlier()?;
             return self.exchange_inner(Request { method, params, what, effect, once, read_only }, false, read_timeout, connection);
         }
+        if progress_step > 0 {
+            progress_step += 1;
+            self.emit_progress(progress_step, None, format!("{what} finished in the app"));
+        }
         Ok(v)
     }
 
@@ -857,6 +906,134 @@ impl Connection {
     }
 }
 
+/// How [`Connection::roundtrip_inner`] handles socket read timeouts.
+enum WaitMode<'a> {
+    /// Single bounded read using the socket's current timeout.
+    Single,
+    /// Ordinary request: after a timeout, check whether this is a patient connection and extend
+    /// the wait up to the app's patient wait, emitting progress while waiting.
+    Patient { what: &'a str, progress_step: &'a mut u64 },
+    /// [`Request::once`] request: loop in short timeout slices up to `total`, emitting progress at
+    /// each wake so an MCP client's idle timeout does not abort a long batch.
+    Once { total: Duration, what: &'a str, progress_step: &'a mut u64 },
+}
+
+/// Tracks periodic progress reporting and read-timeout slicing during a long socket read
+/// ([`Request::once`] or an extended patient wait).
+struct ReadProgressTracker {
+    total: Duration,
+    progress_every: Duration,
+    sink_interval: Option<Duration>,
+    last_progress: Duration,
+    last_sink: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WakeAction {
+    expired: bool,
+    emit_text: bool,
+    emit_sink: bool,
+}
+
+impl ReadProgressTracker {
+    fn new(total: Duration, sink_interval: Option<Duration>) -> Self {
+        Self { total, progress_every: PROGRESS_EVERY, sink_interval, last_progress: Duration::ZERO, last_sink: Duration::ZERO }
+    }
+
+    fn next_timeout(&self, elapsed: Duration) -> Option<Duration> {
+        let remaining = self.total.checked_sub(elapsed).filter(|d| !d.is_zero())?;
+        let mut wait = self.progress_every.saturating_sub(elapsed.saturating_sub(self.last_progress));
+        if let Some(interval) = self.sink_interval {
+            wait = wait.min(interval.saturating_sub(elapsed.saturating_sub(self.last_sink)));
+        }
+        Some(wait.min(remaining).max(Duration::from_millis(1)))
+    }
+
+    fn on_timeout(&mut self, elapsed: Duration) -> WakeAction {
+        if elapsed >= self.total {
+            return WakeAction { expired: true, emit_text: false, emit_sink: false };
+        }
+        let emit_text = elapsed.saturating_sub(self.last_progress) >= self.progress_every;
+        if emit_text {
+            self.last_progress = elapsed;
+        }
+        let emit_sink = self.sink_interval.is_some_and(|interval| elapsed.saturating_sub(self.last_sink) >= interval);
+        if emit_sink {
+            self.last_sink = elapsed;
+        }
+        WakeAction { expired: false, emit_text, emit_sink }
+    }
+}
+
 #[cfg(test)]
 #[path = "client_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod read_progress_tracker_tests {
+    use super::*;
+
+    /// With default `ONCE_TIMEOUT` (3720 s) and `SINK_PROGRESS_EVERY` (2 s), the read-wait
+    /// schedule keeps emitting sink and text progress updates past 30 minutes (1800 s) all the way
+    /// through the 1-hour server wait (`LONG_WAIT`), stopping only at `ONCE_TIMEOUT`.
+    #[test]
+    fn once_read_schedule_emits_progress_past_thirty_minutes_without_idle_gap() {
+        let idle_limit = Duration::from_secs(1800);
+        assert!(ONCE_TIMEOUT > idle_limit);
+        let mut tracker = ReadProgressTracker::new(ONCE_TIMEOUT, Some(SINK_PROGRESS_EVERY));
+        let mut elapsed = Duration::ZERO;
+        let mut last_sink_at = Duration::ZERO;
+        let mut max_sink_gap = Duration::ZERO;
+        let mut sink_before_30m = 0u64;
+        let mut sink_after_30m = 0u64;
+        let mut text_after_30m = 0u64;
+
+        while let Some(slice) = tracker.next_timeout(elapsed) {
+            elapsed += slice;
+            let action = tracker.on_timeout(elapsed);
+            if action.expired {
+                break;
+            }
+            if action.emit_sink {
+                max_sink_gap = max_sink_gap.max(elapsed - last_sink_at);
+                last_sink_at = elapsed;
+                if elapsed <= idle_limit {
+                    sink_before_30m += 1;
+                } else {
+                    sink_after_30m += 1;
+                }
+            }
+            if action.emit_text && elapsed > idle_limit {
+                text_after_30m += 1;
+            }
+        }
+
+        assert_eq!(elapsed, ONCE_TIMEOUT);
+        assert!(max_sink_gap <= SINK_PROGRESS_EVERY, "gap {max_sink_gap:?} exceeded {SINK_PROGRESS_EVERY:?}");
+        assert!(sink_before_30m >= 900, "expected >=900 sink updates in first 30 min, got {sink_before_30m}");
+        assert!(sink_after_30m >= 900, "expected >=900 sink updates past 30 min, got {sink_after_30m}");
+        assert!(text_after_30m >= 60, "expected >=60 text updates past 30 min, got {text_after_30m}");
+    }
+
+    /// Without a structured progress sink, no sink updates are emitted and text progress wakes
+    /// every `PROGRESS_EVERY` (30 s) past 30 minutes until `ONCE_TIMEOUT`.
+    #[test]
+    fn once_read_schedule_without_sink_emits_no_sink_updates() {
+        let mut tracker = ReadProgressTracker::new(ONCE_TIMEOUT, None);
+        let mut elapsed = Duration::ZERO;
+        let mut text_count = 0u64;
+        while let Some(slice) = tracker.next_timeout(elapsed) {
+            elapsed += slice;
+            let action = tracker.on_timeout(elapsed);
+            assert!(!action.emit_sink);
+            if action.expired {
+                break;
+            }
+            if action.emit_text {
+                text_count += 1;
+            }
+        }
+        assert_eq!(elapsed, ONCE_TIMEOUT);
+        assert!(text_count >= 120, "expected >=120 text updates over ONCE_TIMEOUT, got {text_count}");
+    }
+}
