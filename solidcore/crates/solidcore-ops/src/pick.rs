@@ -311,15 +311,31 @@ impl Body {
     }
 }
 
-/// The allowance of an approximate stored hit: a thousandth of the exact box diagonal,
-/// at least a thousandth of a unit and the record's tolerance. Measuring the farthest box
-/// corner from its least corner gives the diagonal through an existing kernel query.
+/// The allowance of an approximate stored hit on the body [`Body::bounds`] boxes
+/// ([`stored_allowance`]).
+fn stored_tolerance(body: &Body, record_tolerance: f64) -> Result<f64> {
+    let (lo, hi) = body.bounds()?;
+    stored_allowance(lo, hi, record_tolerance)
+}
+
+/// The allowance of an approximate stored hit (a stored face or edge pick) on a body boxed
+/// from `lo` to `hi` with tolerance `record_tolerance`: a thousandth of the box diagonal, at
+/// least a thousandth of a unit and the tolerance. Measuring the farthest box corner from its
+/// least corner gives the diagonal through an existing kernel query. What [`stored_face`] and
+/// [`stored_edge`] allow, for a body another kernel holds and boxes.
+///
+/// # Errors
+/// [`Error::Argument`] for a box corner or tolerance that is not finite, a tolerance below
+/// zero, and an allowance that is not finite.
 #[allow(
     clippy::float_arithmetic,
     reason = "scales the kernel's measured diagonal for a workflow tolerance, not a geometric quantity (docs/layers.md)"
 )]
-fn stored_tolerance(body: &Body, record_tolerance: f64) -> Result<f64> {
-    let (lo, hi) = body.bounds()?;
+pub fn stored_allowance(lo: [f64; 3], hi: [f64; 3], record_tolerance: f64) -> Result<f64> {
+    // `max` passes over a NaN, and the floors would hide a tolerance below zero: refused first.
+    if !(record_tolerance.is_finite() && record_tolerance >= 0.0) {
+        return Err(Error::Argument);
+    }
     let diagonal = box_max_distance_to_point(lo, hi, lo)?;
     let tolerance = (diagonal * 1e-3).max(1e-3).max(record_tolerance);
     if !tolerance.is_finite() {
@@ -743,6 +759,22 @@ mod tests {
         assert_eq!(stored_tolerance(&body, 1e-6).unwrap(), 1e-3);
         assert_eq!(stored_tolerance(&body, 0.02).unwrap(), 0.02);
         assert_eq!(stored_tolerance(&body, f64::INFINITY), Err(Error::Argument));
+        // The same allowance from a box alone, as a body another kernel holds gives it.
+        assert_eq!(stored_allowance([0.0; 3], [0.1; 3], 1e-6).unwrap(), 1e-3);
+        assert!(
+            (stored_allowance([0.0; 3], [3000.0, 4000.0, 0.0], 1e-6).unwrap() - 5.0).abs() < 1e-12
+        );
+        assert_eq!(
+            stored_allowance([0.0; 3], [f64::NAN, 0.0, 0.0], 1e-6),
+            Err(Error::Argument)
+        );
+        for tolerance in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY, -1e-3] {
+            assert_eq!(
+                stored_allowance([0.0; 3], [3.0, 4.0, 12.0], tolerance),
+                Err(Error::Argument),
+                "{tolerance}"
+            );
+        }
     }
 
     #[test]

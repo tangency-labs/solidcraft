@@ -1,1 +1,0 @@
-blend: a chamfer wider than a face that bends away beside its edge (a ring, a ball or a lying cylinder on a plate) is refused as too large past that face's top, instead of built at another size (#31445)

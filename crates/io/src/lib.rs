@@ -19,6 +19,7 @@ mod design;
 pub mod design_lock;
 mod design_metadata;
 mod dxf;
+mod dxf3d;
 mod dxf_out;
 mod e57;
 mod excellon;
@@ -32,7 +33,6 @@ pub use design::CacheStanding;
 pub use design::DesignCompression;
 pub use design::DesignContainerReader;
 pub use design::DesignFile;
-pub use design::DesignPreview;
 pub use design::DesignStampFacts;
 pub use design::FileKind;
 pub use design::ImportCache;
@@ -101,6 +101,7 @@ pub use design::write_drawing_container;
 pub use design::write_recovery_container;
 pub use design::write_recovery_container_reusing;
 pub use design::written_design_provenance_chain;
+pub use design::{DesignPreview, PreviewInstance};
 pub use glb::DEFAULT_COLOR as GLB_DEFAULT_COLOR;
 pub use glb::GlbOptions;
 pub use glb::MAX_GLB_BYTES;
@@ -218,6 +219,7 @@ pub use dxf_out::write_dxf_drawing_units;
 pub use dxf_out::write_dxf_file;
 pub use dxf_out::write_dxf_file_as;
 pub use dxf_out::write_dxf_file_with_text_bounds;
+pub use dxf3d::{Entity3, Geom3, flatten_closed_loops, layers_3d, place_entities, read_dxf_3d, read_dxf_3d_counting, spans_z, xy_bounds_3d};
 pub use excellon::DrillArc;
 pub use excellon::DrillHit;
 pub use excellon::DrillSlot;
@@ -887,7 +889,7 @@ pub fn usd_import_feature(bytes: &[u8], file: &str, names: StepNames) -> Result<
 /// the one cadmpeg detects in the contents, not the file's name.
 fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Result<StepFeature> {
     let RecordsRead { records, warnings: decode_warnings, freecad, preprocessor, description } = read;
-    design::check_step_importable_bytes(records.digest()?.bytes)?;
+    design::check_step_importable_bytes(solidcraft_kernel::records_digest(&records)?.bytes)?;
     let mut imp = solidcraft_kernel::records_import_shared(&records)?;
     // The rest of a STEP header, which the records do not keep, as a STEP import has it: with the
     // program (the records' `system`) it says whether the file has Y up. A copy, so the shared
@@ -941,7 +943,7 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
 pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_kernel::NativeRecordBody<'_>], file: &str) -> Result<StepFeature> {
     let _span = solidcraft_profile::span("import", "native_records_import_feature");
     let (records, imp) = solidcraft_kernel::records_from_bodies(design_name, bodies)?;
-    design::check_step_importable_bytes(records.digest()?.bytes)?;
+    design::check_step_importable_bytes(solidcraft_kernel::records_digest(&records)?.bytes)?;
     if imp.bodies.is_empty() {
         return Err(IoError::Invalid(format!("{file}: no bodies could be made of this file")));
     }
@@ -1301,12 +1303,13 @@ fn mesh_notes(stats: &solidcraft_kernel::PlanStats, spec: &solidcraft_kernel::Me
             u.limits.iter().map(|l| format!("{l:?}")).collect::<Vec<_>>().join(", ")
         };
         // A bound can stop the shaping (too many points, a side kept whole) after every
-        // triangle already keeps the angle: that face is not short of it.
+        // triangle already keeps the angle: that face is not short of it, and the line says so
+        // first, as information (#31760).
         notes.push(if u.smallest_angle < spec.min_angle {
             format!("face {}: smallest angle {:.2}°, short of the {}° asked (stopped by: {limits})", u.face, u.smallest_angle, spec.min_angle)
         } else {
             format!(
-                "face {}: its shaping stopped at a bound ({limits}) with the {}° asked reached (smallest angle {:.2}°)",
+                "face {}: reaches the {}° asked (smallest angle {:.2}°); its shaping stopped at a bound ({limits}), for information only",
                 u.face, spec.min_angle, u.smallest_angle
             )
         });
@@ -1990,6 +1993,26 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
         .map(|b| format!("{}: skipped: a mesh body is not written to {format}; convert it with Convert Mesh to include it", b.name))
         .collect();
     Ok((exact, notes))
+}
+
+/// Write each selected body (all when `bodies` is empty) as its own STEP product under one
+/// assembly. Unlike [`step_assembly`], this takes placed bodies, so the occurrences need no
+/// further transform. Mesh bodies are skipped with a note as for a flat STEP export.
+pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, meta: &Metadata) -> Result<(Vec<u8>, Vec<String>)> {
+    use solidcraft_kernel::{ExportBody, ExportProduct};
+    let (bodies, notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
+    let mut products = vec![ExportProduct {
+        name: name.to_string(),
+        bodies: Vec::new(),
+        children: bodies.iter().enumerate().map(|(i, b)| (i + 1, solidcraft_doc::IDENTITY, b.name.clone())).collect(),
+    }];
+    products.extend(bodies.into_iter().map(|b| ExportProduct {
+        name: b.name.clone(),
+        bodies: vec![ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }],
+        children: Vec::new(),
+    }));
+    let header = step_header(format!("{name}.step"), meta);
+    Ok((solidcraft_kernel::step_export_products(&products, 0, &header)?.into_bytes(), notes))
 }
 
 /// Names for flat STEP export by placed body name and persistent face reference.
@@ -2869,14 +2892,17 @@ pub const JSON_CANT_CARRY: &str = "a .json design can't carry";
 /// that data is kept only in a container, as its own parts, never as text. Saving such a design as
 /// JSON is refused, naming what it holds, rather than leaving the data out.
 pub fn write_design(doc: &Document) -> Result<Vec<u8>> {
-    let binary = doc.binary_data();
-    if !binary.is_empty() {
-        return Err(IoError::Invalid(format!(
-            "this design holds {} that {JSON_CANT_CARRY}: save it as a .{DESIGN_EXT} design",
-            binary.join(" and ")
-        )));
+    if let Some(why) = json_refusal(doc) {
+        return Err(IoError::Invalid(why));
     }
     design::reopens(doc.to_json_checked()?.into_bytes())
+}
+
+/// Why `doc` can't be saved as plain JSON, if it can't: it holds binary data. It depends only on
+/// the design, so a window can refuse before it starts a save.
+pub fn json_refusal(doc: &Document) -> Option<String> {
+    let binary = doc.binary_data();
+    (!binary.is_empty()).then(|| format!("this design holds {} that {JSON_CANT_CARRY}: save it as a .{DESIGN_EXT} design", binary.join(" and ")))
 }
 
 /// Parse a binary or ASCII STL (used by tests and round-trip checks): triangles.
@@ -3944,7 +3970,8 @@ mod tests {
     }
 
     /// A face left short of the angle is said to be short of it; one whose shaping a bound stopped
-    /// after it reached the angle is said to have reached it. A mesh with nothing to report has no notes.
+    /// after it reached the angle is said to reach it, for information. A mesh with nothing to
+    /// report has no notes.
     #[test]
     fn notes_say_short_only_for_a_face_under_the_angle() {
         let spec = solidcraft_kernel::MeshSpec::chord(0.01);
@@ -3959,7 +3986,8 @@ mod tests {
         assert_eq!(notes.len(), 2);
         assert!(notes[0].starts_with("face 3: smallest angle 18.50°, short of the 25° asked"), "{}", notes[0]);
         assert!(!notes[1].contains("short"), "{}", notes[1]);
-        assert!(notes[1].contains("face 7") && notes[1].contains("reached") && notes[1].contains("27.25°"), "{}", notes[1]);
+        // #31760: it says first that the face reaches the angle, and that the line is information.
+        assert_eq!(notes[1], "face 7: reaches the 25° asked (smallest angle 27.25°); its shaping stopped at a bound (Rounds), for information only");
     }
 
     /// A closed mesh has no unsealed note; one missing a triangle (a hole) or with a fin on a side
