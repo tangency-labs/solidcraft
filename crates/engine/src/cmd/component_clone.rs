@@ -1247,7 +1247,9 @@ fn build_to(
         let image_expressions =
             source.canvases.iter().filter(|c| components.contains_key(&c.component)).flat_map(|c| solidcraft_doc::plane_expressions(&c.plane));
         // So do the quantities and built part numbers of the components that come along.
-        let part_expressions = definitions.iter().filter_map(|old| definition_records.get(old)).flat_map(|c| {
+        // A component copied into keeps its own, so the source root's are not read (Break Link).
+        let copied_records = definitions.iter().filter(|old| into.is_none() || **old != component).filter_map(|old| definition_records.get(old));
+        let part_expressions = copied_records.flat_map(|c| {
             let quantity = c.metadata.bom_quantity().map(solidcraft_doc::expr::references).unwrap_or_default();
             let number =
                 c.metadata.text(solidcraft_doc::metadata::PART_NUMBER_EXPRESSION).map(solidcraft_doc::text_params::references).unwrap_or_default();
@@ -1261,6 +1263,9 @@ fn build_to(
             &mut parameters,
         )?;
         for new in components.values() {
+            if into == Some(*new) {
+                continue;
+            }
             let Some(c) = scratch.doc_mut().components.iter_mut().find(|c| c.id == *new) else { continue };
             let (quantity, number) = (
                 c.metadata.bom_quantity().map(|q| solidcraft_doc::clone_expression(q, &parameters)),
@@ -2242,13 +2247,19 @@ fn outside_references(notices: &[String], feats: &[Feature], bodies: &BTreeMap<S
 fn renamed_words(source: &str, parameters: &BTreeMap<String, String>) -> String {
     let used = solidcraft_doc::text_params::references(source);
     let used: Vec<_> = parameters.iter().filter(|(old, _)| used.contains(old)).collect();
-    let token = |i: usize| format!("__clone_reference_{i}");
     let mut out = source.to_string();
-    for (i, (old, _)) in used.iter().enumerate() {
-        out = solidcraft_doc::text_params::rename_reference(&out, old, &token(i));
+    let mut temporary = Vec::with_capacity(used.len());
+    for (i, (old, new)) in used.iter().enumerate() {
+        // A stand-in no parameter of either design has, so the second pass renames only these.
+        let mut token = format!("__clone_reference_{i}");
+        while source.contains(&token) || used.iter().any(|(_, n)| **n == token) {
+            token.push('_');
+        }
+        out = solidcraft_doc::text_params::rename_reference(&out, old, &token);
+        temporary.push((token, new));
     }
-    for (i, (_, new)) in used.iter().enumerate() {
-        out = solidcraft_doc::text_params::rename_reference(&out, &token(i), new);
+    for (token, new) in temporary {
+        out = solidcraft_doc::text_params::rename_reference(&out, &token, new);
     }
     out
 }

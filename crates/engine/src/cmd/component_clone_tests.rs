@@ -2624,6 +2624,29 @@ fn a_part_pasted_from_another_design_keeps_the_parameters_its_quantity_and_part_
     assert_eq!(cable["quantity"], json!(1450.0), "{cable}");
 }
 
+/// Parameters named like the stand-ins used while renaming do not take each other's place.
+#[test]
+fn a_pasted_part_number_keeps_parameters_named_like_the_renaming_stand_ins() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"a","expression":"3 mm"}));
+    run(&mut s, "parameters.add", json!({"name":"__clone_reference_1","expression":"5 mm"}));
+    let part = run(&mut s, "component.create", json!({"name":"Part","virtual":true}));
+    run(
+        &mut s,
+        "component.metadata.set",
+        json!({"component":part["component"],"part_number_expression":"number(a, 0) + number(__clone_reference_1, 0)"}),
+    );
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let occurrence = part["occurrence"].as_u64().unwrap();
+    let mut target = Session::default();
+    run(&mut target, "parameters.add", json!({"name":"a","expression":"100 mm"}));
+    target.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap()));
+    run(&mut target, "component.paste_from_design", json!({}));
+    let rows = run(&mut target, "assembly.bom", json!({}))["rows"].clone();
+    let row = rows.as_array().unwrap().iter().find(|r| r["definition"] == "Part").unwrap();
+    assert_eq!(row["part_number"], json!("35"), "{row}");
+}
+
 /// Copying a component occurrence whose frozen body has a stale named face appearance drops that
 /// stale face appearance and keeps the remaining valid face appearance instead of refusing.
 #[test]
