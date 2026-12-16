@@ -14219,8 +14219,22 @@ fn two_owners_isolate_relative_links_and_network_path_alias_in_shared_cache() {
             has_dedicated: true,
             links: vec![(1, part_b_resolved.clone())],
         },
-        OpenTabRef { tab: 12, document_id: "part-a".into(), path: Some(part_a_resolved), name: "PartA".into(), has_dedicated: false, links: Vec::new() },
-        OpenTabRef { tab: 13, document_id: "part-b".into(), path: Some(part_b_resolved), name: "PartB".into(), has_dedicated: false, links: Vec::new() },
+        OpenTabRef {
+            tab: 12,
+            document_id: "part-a".into(),
+            path: Some(part_a_resolved),
+            name: "PartA".into(),
+            has_dedicated: false,
+            links: Vec::new(),
+        },
+        OpenTabRef {
+            tab: 13,
+            document_id: "part-b".into(),
+            path: Some(part_b_resolved),
+            name: "PartB".into(),
+            has_dedicated: false,
+            links: Vec::new(),
+        },
     ];
     let subtrees = build_dedicated_subtrees(&open_tabs);
     let sub_a = subtrees.iter().find(|s| s.owner_tab == 10).unwrap();
