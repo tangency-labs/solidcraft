@@ -8462,16 +8462,29 @@ impl OffsetGeometryCreation {
         // UV-space tangent intersections and when trimming both curves to `common_trim_interval`).
         let edge_tol = brep.edge_tolerance(edge)?;
         let ext_surface = surface_of(brep, ext_surf_h)?.clone_for_evaluation()?;
-        // Not upstream (tangency-labs/solidcore#3754): where the edge's two faces both move and
-        // their new surfaces are a plane and a cylinder still tangent (a full round following
-        // its drafted walls, `draft::full_round_followers`), they touch along a new line the
-        // old edge's UV curve no longer lifts onto. The UV curve slides onto that line first,
-        // so the lift lands on it and the drop onto the other surface meets it; the drop's own
-        // check below (`LooseTangentEdge`) still refuses an edge that does not meet. Faces that
-        // did not both move are not tangent so, and their curve is left as it is.
+        // Not upstream: where a local operation moves both of the edge's faces and their new
+        // surfaces are a plane and a cylinder still tangent (a full round following its drafted
+        // walls, `draft::full_round_followers`), they touch along a new line the old edge's UV
+        // curve no longer lifts onto. The UV curve slides onto that line first, so the lift
+        // lands on it and the drop onto the other surface meets it; the slid piece must still
+        // lie in the domain, and the drop's own check below (`LooseTangentEdge`) still refuses
+        // an edge that does not meet. An edge with a face the operation keeps is left as it is.
         if executive.is_local_operation() {
+            let moves = |eu: Option<O>| -> Result<bool> {
+                Ok(match eu {
+                    Some(eu) => brep
+                        .edgeuse_face(eu)?
+                        .is_some_and(|face| executive.moves_face_surface(face)),
+                    None => false,
+                })
+            };
             // the two faces' own new surfaces: their extensions are not read as analytic
-            if let (Some(one), Some(two)) = (offset_edgeuse, other_offset_edgeuse) {
+            if let (true, true, Some(one), Some(two)) = (
+                moves(Some(edgeuse))?,
+                moves(other_edgeuse)?,
+                offset_edgeuse,
+                other_offset_edgeuse,
+            ) {
                 let surface_on = |eu| -> Result<&Surface> {
                     let face = brep
                         .edgeuse_face(eu)?
@@ -8483,16 +8496,38 @@ impl OffsetGeometryCreation {
                 };
                 let (a, b) = (surface_on(one)?, surface_on(two)?);
                 let touch_tol = smos_max(edge_tol, self.this_approx_tol_3d());
-                if let Some((foot, along)) = plane_cylinder_tangent_line(a, b, touch_tol) {
-                    shift_onto_line::<O>(
+                // how far the edge runs, over which a tilt of the cylinder's axis counts
+                let uv_at = Curve::from(uv_curve_extended.clone());
+                let lifted_at = |t: f64| -> Result<Point3> {
+                    let p = uv_at.evaluate_point(k, t)?;
+                    ext_surface.evaluate_point(k, Point2::new(p.x, p.y))
+                };
+                let reach = lifted_at(ext_ivl.min())?.distance(lifted_at(ext_ivl.max())?);
+                let slid = match plane_cylinder_tangent_line(a, b, reach, touch_tol) {
+                    Some(line) => shift_onto_line::<O>(
                         k,
                         &ext_surface,
                         &ext_domain,
                         &mut uv_curve_extended,
                         &ext_ivl,
-                        (foot, along),
+                        line,
                         touch_tol,
-                    )?;
+                    )?,
+                    None => false,
+                };
+                if slid {
+                    if let PieceInDomain::Outside(outside) =
+                        uv_piece_in_domain(&uv_curve_extended, &ext_domain)?
+                    {
+                        let edge = match brep.topology_entity(edge) {
+                            Some((_, EntityRef::Edge(e))) => Some(e),
+                            _ => None,
+                        };
+                        return Err(failed(
+                            OP_EXTEND,
+                            OffsetFailure::ExtendedCurveOffDomain { edge, outside },
+                        ));
+                    }
                 }
             }
         }
@@ -11504,9 +11539,15 @@ fn closed_curve_signed_area(k: &Kernel, curve: &Curve, ivl: &Extent1d) -> Result
 
 /// The line along which plane and cylinder surfaces `a` and `b` (either way round) touch: a
 /// point on it (the foot of the cylinder's axis origin on the plane) and its direction (the
-/// axis). `None` unless one is a plane and the other a cylinder whose axis is parallel to the
-/// plane (`draft::FULL_ROUND_AXIS_ACROSS`) at the cylinder's radius from it within `tol`.
-fn plane_cylinder_tangent_line(a: &Surface, b: &Surface, tol: f64) -> Option<(Point3, Vec3)> {
+/// axis). `None` unless one is a plane and the other a cylinder whose axis runs along the plane
+/// (its tilt out of the plane over `reach`, the length of the edge they meet along, within
+/// `tol`) at the cylinder's radius from it within `tol`.
+fn plane_cylinder_tangent_line(
+    a: &Surface,
+    b: &Surface,
+    reach: f64,
+    tol: f64,
+) -> Option<(Point3, Vec3)> {
     let ((
         AnalyticSupport::Plane { placement: pp, .. },
         AnalyticSupport::Cylinder {
@@ -11524,13 +11565,10 @@ fn plane_cylinder_tangent_line(a: &Surface, b: &Surface, tol: f64) -> Option<(Po
     else {
         return None;
     };
-    let unit = |v: Vec3| {
-        let l = v.length();
-        (l > 0.0).then(|| v * (1.0 / l))
-    };
-    let n = unit(pp.x_axis().cross(pp.y_axis()))?;
-    let along = unit(cp.x_axis().cross(cp.y_axis()))?;
-    if n.dot(along).abs() > super::draft::FULL_ROUND_AXIS_ACROSS {
+    let (_, n) = pp.x_axis().cross(pp.y_axis()).length_and_unit()?;
+    let (_, along) = cp.x_axis().cross(cp.y_axis()).length_and_unit()?;
+    let tilt = n.dot(along).abs() * reach;
+    if tilt.is_nan() || tilt > tol {
         return None;
     }
     let origin = cp.origin();
@@ -11544,8 +11582,9 @@ fn plane_cylinder_tangent_line(a: &Surface, b: &Surface, tol: f64) -> Option<(Po
 /// Slides UV curve `uv` on `surface` (a plane or a cylinder, where a line along the axis is a
 /// straight UV line, so a shift of the curve moves every point of it by the same step along the
 /// surface) so the point lifted from its middle lands on the line `(foot, along)`: the point
-/// of the surface nearest the line's point beside it (found within `tol`), unless the middle
-/// already lies within `tol` of the line.
+/// of the surface nearest the line's point beside it (found within `tol`). Whether it slid:
+/// not where the middle already lies within `tol` of the line, nor where the surface has no
+/// point there in `domain` (the edge is then left for the tangent-edge check to judge).
 #[allow(clippy::too_many_arguments)]
 fn shift_onto_line<O: SolutionObject>(
     k: &Kernel,
@@ -11555,13 +11594,13 @@ fn shift_onto_line<O: SolutionObject>(
     ivl: &Extent1d,
     (foot, along): (Point3, Vec3),
     tol: f64,
-) -> Result<()> {
+) -> Result<bool> {
     let mid = Curve::from(uv.clone()).evaluate_point(k, ivl.evaluate(0.5))?;
     let uv_mid = Point2::new(mid.x, mid.y);
     let lifted = surface.evaluate_point(k, uv_mid)?;
     let target = foot + along * (lifted - foot).dot(along);
     if (target - lifted).length() <= tol {
-        return Ok(());
+        return Ok(false);
     }
     let sols: SolutionArray<O> = surface.global_point_solve(
         k,
@@ -11573,9 +11612,9 @@ fn shift_onto_line<O: SolutionObject>(
         None,
         SolutionRequested::Single,
     )?;
-    let sol = sols
-        .get(0)
-        .ok_or(dangling("touching line off the surface"))?;
+    let Some(sol) = sols.get(0) else {
+        return Ok(false);
+    };
     let uv_target = Point2::new(sol.start.param(0)?, sol.start.param(1)?);
     let mut shift = Axis2Placement::IDENTITY;
     shift.translate(Vec3::new(
@@ -11583,7 +11622,8 @@ fn shift_onto_line<O: SolutionObject>(
         uv_target.y - uv_mid.y,
         0.0,
     ));
-    uv.transform(&shift, None)
+    uv.transform(&shift, None)?;
+    Ok(true)
 }
 
 #[cfg(test)]

@@ -73,6 +73,7 @@ use crate::nurbs::srf_tool::p1::insert_knots;
 use crate::offset::construction::sheets::{certified_offset, certify_regular, Regularity};
 #[cfg(test)]
 use crate::surface::cone::Cone;
+use crate::surface::cylinder_circle::Cylinder;
 #[cfg(test)]
 use crate::surface::implicit::lies_on;
 #[cfg(test)]
@@ -793,38 +794,38 @@ pub fn drafted_through(
     Ok(None)
 }
 
-/// A direction square to another to rounding: |a · b| within this. The draft's own test of an
-/// axis along the pull (`definition.rs`'s `AXIS_ALONG_PULL`, the capi's 1e-9) read the other way:
-/// a full round's axis across the pull, a wall's plane along that axis.
-pub(crate) const FULL_ROUND_AXIS_ACROSS: f64 = 1e-9;
+/// A face of a round in [`full_round_followers`]: the face, its surface and its tolerance.
+type Piece<'a> = (FaceId, &'a Surface, f64);
 
-/// A face of a round in [`full_round_followers`]: the face, its surface, its axis origin and
-/// axis, its radius and its tolerance.
-type Piece<'a> = (FaceId, &'a Surface, Point3, Vec3, f64, f64);
-
-/// The full-round ends that follow drafted walls (tangency-labs/solidcore#3754): each round of
-/// `b` not in `picked`, a cylinder whose axis runs across the pull, tangent along shared edges
-/// to exactly two picked planes on opposite sides of it, with the surface each of its faces
-/// takes. The faces of `b` that lie on one cylinder (the same radius and axis line within the
-/// larger of their tolerances) are one round: a cylinder's seam can split a round in two faces,
-/// each touching one wall. A wall is tangent to the round where its distance from the axis is
-/// the radius within the tolerance of an edge they share.
+/// The full-round ends that follow drafted walls: each round of `b` beside a face in `picked`,
+/// not itself picked, on a cylinder tangent along shared edges to exactly two picked planes on
+/// opposite sides of it, with the surface each of its faces takes. A round is grown across its
+/// edges from a face beside a picked wall to the faces on the same cylinder (a cylinder's seam
+/// can split a round in two faces, each touching one wall), as [`Cylinder::same_cylinder`]
+/// reads it within the larger of the two faces' tolerances. Every test that a line or plane
+/// runs along the round's axis counts the tilt over the round's length along that axis (from
+/// its vertices) against a tolerance of the body: the axis across the pull within the round's
+/// face tolerance, each wall's plane and its drafted plane along the axis within the tolerance
+/// of the edges the wall shares with the round. A wall is tangent to the round where its
+/// distance from the axis is the radius within that edge tolerance.
 ///
 /// The new cylinder keeps the old one's axis direction and is tangent to both walls' drafted
 /// planes (`drafted[i]` is `picked[i]`'s), and its tip (its farthest point along the pull, on
 /// the side away from the walls) keeps its height: with the axis origin moved by x along the
 /// tip direction e1 and y across it (e2 = axis × e1), and the radius r', each wall's plane
 /// (o, n, n facing away from the axis) gives x (e1·n) + y (e2·n) + r' = (o − a)·n, and the tip
-/// x + r' = r: three linear equations. The side the walls lie on is read from their vertices
-/// (the one farthest along the pull from the axis), and both walls must lie on the same side.
-/// Each face of the round takes that cylinder made from its own surface (offset to r' within
-/// its tolerance, then moved), so its UV trims keep their parameters. A round whose walls are
-/// not two such planes, or whose equations have no positive finite radius (the walls meet
-/// before the tip, or a singular system), is not a follower and stays as the draft finds it.
+/// x + r' = r: the circle tangent to three lines in the section across the axis, three linear
+/// equations. The side the walls lie on is read from their vertices (the one farthest along the
+/// pull from the axis), and both walls must lie on the same side. Each face of the round takes
+/// that cylinder made from its own surface: offset along its net's normal by the change of
+/// radius times the net's proved sense ([`net_sense`]), then moved, so its UV trims keep their
+/// parameters. A round whose walls are not two such planes, whose drafted walls leave its axis,
+/// or whose equations have no positive finite radius (the walls meet before the tip, or a
+/// singular system) is not a follower and stays as the draft finds it.
 ///
 /// # Errors
 ///
-/// Those of the topology reads, the tolerances and the offset surface.
+/// Those of the topology reads, the tolerances and the offset surface; a cancelled run.
 pub fn full_round_followers(
     k: &Kernel,
     b: &Brep,
@@ -834,175 +835,228 @@ pub fn full_round_followers(
 ) -> Result<Vec<(FaceId, Surface)>> {
     use crate::surface::implicit::AnalyticSupport;
     use crate::topology::face::p2::tolerance as face_tolerance;
-    use crate::topology::face::p4::vertices;
     use crate::topology::topology_traverser::face_edges;
-    let dir = |v: Vec3| {
-        let l = v.length();
-        (l > 0.0).then(|| v * (1.0 / l))
-    };
-    let plane_of = |s: &Surface| match AnalyticSupport::of(s) {
-        Some(AnalyticSupport::Plane { placement, .. }) => {
-            dir(placement.x_axis().cross(placement.y_axis())).map(|n| (placement.origin(), n))
-        }
-        _ => None,
-    };
-    let Some(pull) = dir(draft.pull()) else {
+    let Some((_, pull)) = draft.pull().length_and_unit() else {
         return Ok(Vec::new());
     };
-    // every unpicked face on a cylinder across the pull: (face, surface, axis origin, axis,
-    // radius, tolerance), gathered into rounds, the faces on one cylinder together
-    let mut rounds: Vec<Vec<Piece<'_>>> = Vec::new();
-    for &f in b.face_list() {
-        if picked.contains(&f) {
-            continue;
-        }
+    // the face across edge `e` from face `f`, on a manifold edge
+    let across = |e, f| -> Result<Option<FaceId>> {
+        Ok(match crate::topology::edge::faces(b, e, None)?.as_slice() {
+            [a, c] if *a == f => Some(*c),
+            [a, c] if *c == f => Some(*a),
+            _ => None,
+        })
+    };
+    // a face on a cylinder: its surface, the cylinder and the face's tolerance
+    let cylinder_of = |f: FaceId| -> Result<Option<(&Surface, Cylinder, f64)>> {
         let Some(own) = b.face(f)?.surface.as_ref() else {
-            continue;
+            return Ok(None);
         };
         let Some(AnalyticSupport::Cylinder { placement, radius }) = AnalyticSupport::of(own) else {
-            continue;
+            return Ok(None);
         };
-        let Some(axis) = dir(placement.x_axis().cross(placement.y_axis())) else {
-            continue;
+        let Some((_, axis)) = placement
+            .x_axis()
+            .cross(placement.y_axis())
+            .length_and_unit()
+        else {
+            return Ok(None);
         };
-        if axis.dot(pull).abs() > FULL_ROUND_AXIS_ACROSS {
-            continue;
-        }
-        let a0 = placement.origin();
-        let tol = face_tolerance(b, f)?;
-        let same = |&(_, _, a, x, r, t): &Piece<'_>| {
-            let near = tol.max(t);
-            let off = a0 - a;
-            (r - radius).abs() <= near
-                && axis.cross(x).length() <= FULL_ROUND_AXIS_ACROSS
-                && (off - x * off.dot(x)).length() <= near
+        let cylinder = Cylinder {
+            origin: placement.origin(),
+            axis,
+            radius,
         };
-        let piece = (f, own, a0, axis, radius, tol);
-        match rounds
-            .iter_mut()
-            .find(|round| round.first().is_some_and(same))
-        {
-            Some(round) => round.push(piece),
-            None => rounds.push(vec![piece]),
-        }
-    }
+        Ok(Some((own, cylinder, face_tolerance(b, f)?)))
+    };
     let mut out = Vec::new();
-    for round in &rounds {
-        let Some(&(_, _, a0, axis, radius, _)) = round.first() else {
-            continue;
-        };
-        let mut edges = Vec::new();
-        for &(f, ..) in round {
-            edges.extend(face_edges(b, f)?);
-        }
-        // (how far along the pull the wall lies from the axis, its unit direction from the axis,
-        // the new plane)
-        let mut walls: Vec<(f64, Vec3, Point3, Vec3)> = Vec::new();
-        for (i, &p) in picked.iter().enumerate() {
-            let Some((o, n)) = b.face(p)?.surface.as_ref().and_then(plane_of) else {
+    let mut seen: Vec<FaceId> = Vec::new();
+    for &p in picked {
+        for e in face_edges(b, p)? {
+            k.check_cancelled(OP)?;
+            let Some(start) = across(e, p)? else {
                 continue;
             };
-            if n.dot(axis).abs() > FULL_ROUND_AXIS_ACROSS {
+            if picked.contains(&start) || seen.contains(&start) {
                 continue;
             }
-            let mut shared_tol = None::<f64>;
-            for e in face_edges(b, p)? {
-                if edges.contains(&e) {
-                    let t = crate::topology::edge::tolerance(b, e)?;
-                    shared_tol = Some(shared_tol.map_or(t, |m| m.max(t)));
+            let Some((own, cylinder, tol)) = cylinder_of(start)? else {
+                continue;
+            };
+            seen.push(start);
+            let mut round: Vec<Piece<'_>> = vec![(start, own, tol)];
+            let mut next = 0;
+            while let Some(&(f, ..)) = round.get(next) {
+                next += 1;
+                for e in face_edges(b, f)? {
+                    let Some(g) = across(e, f)? else {
+                        continue;
+                    };
+                    if picked.contains(&g) || seen.contains(&g) {
+                        continue;
+                    }
+                    if let Some((other_own, other, other_tol)) = cylinder_of(g)? {
+                        if cylinder.same_cylinder(&other, tol.max(other_tol)) {
+                            seen.push(g);
+                            round.push((g, other_own, other_tol));
+                        }
+                    }
                 }
             }
-            let height = (o - a0).dot(n);
-            if !shared_tol.is_some_and(|t| (height.abs() - radius).abs() <= t) {
-                continue;
+            if let Some(grown) = follow_round(k, b, picked, drafted, pull, &cylinder, &round)? {
+                out.extend(grown);
             }
-            let Some((no, nn)) = drafted.get(i).and_then(plane_of) else {
-                continue;
-            };
-            // the vertex farthest along the pull from the axis, either way
-            let mut along = 0.0_f64;
-            for v in vertices(b, p, None, false, None)? {
-                let h = (b.vertex(v)?.point - a0).dot(pull);
-                if h.abs() > along.abs() {
-                    along = h;
-                }
-            }
-            walls.push((along, n * height.signum(), no, nn));
-        }
-        let [(s1, d1, o1, n1), (s2, d2, o2, n2)] = walls[..] else {
-            continue;
-        };
-        // one wall each side of the axis, both on one side along the pull
-        if d1.dot(d2) >= 0.0 || s1 * s2 <= 0.0 {
-            continue;
-        }
-        // the tip faces away from the walls
-        let e1 = if s1 < 0.0 { pull } else { pull * -1.0 };
-        let e2 = axis.cross(e1);
-        let row = |o: Point3, n: Vec3| {
-            let n = if (a0 - o).dot(n) > 0.0 { n * -1.0 } else { n };
-            ([e1.dot(n), e2.dot(n), 1.0], (o - a0).dot(n))
-        };
-        let (r1, b1) = row(o1, n1);
-        let (r2, b2) = row(o2, n2);
-        let m = [r1, r2, [1.0, 0.0, 1.0]];
-        let rhs = [b1, b2, radius];
-        let det3 = |m: &[[f64; 3]; 3]| {
-            m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-                - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-                + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
-        };
-        let d = det3(&m);
-        let solve = |c: usize| {
-            let mut mc = m;
-            for (row, value) in mc.iter_mut().zip(rhs) {
-                if let Some(entry) = row.get_mut(c) {
-                    *entry = value;
-                }
-            }
-            det3(&mc) / d
-        };
-        let (x, y, grown_radius) = (solve(0), solve(1), solve(2));
-        if !(grown_radius > 0.0 && grown_radius.is_finite() && x.is_finite() && y.is_finite()) {
-            continue;
-        }
-        let mut moved = Axis2Placement::IDENTITY;
-        moved.translate(e1 * x + e2 * y);
-        // every face of the round, each from its own surface, offset along its net's normal:
-        // the net's proved sense (its normal against the direction away from the axis) says
-        // whether that grows the radius or shrinks it
-        let mut grown_faces = Vec::new();
-        for &(f, own, .., tol) in round {
-            let SurfaceKind::Cone(c) = own.kind() else {
-                break;
-            };
-            let at = &c.rev.position;
-            let Some(sense) = net_sense(c.rev.base(), at.origin(), at.x_axis(), at.y_axis())?
-            else {
-                break;
-            };
-            let Some(mut grown) =
-                own.create_offset_surface(k, sense * (grown_radius - radius), tol)?
-            else {
-                break;
-            };
-            // the round follows on the cylinder it was solved for or not at all
-            let on_it = matches!(
-                AnalyticSupport::of(&grown),
-                Some(AnalyticSupport::Cylinder { radius: got, .. }) if (got - grown_radius).abs() <= tol
-            );
-            if !on_it {
-                break;
-            }
-            grown.transform(k, &moved, None)?;
-            grown_faces.push((f, grown));
-        }
-        // a round follows whole or not at all
-        if grown_faces.len() == round.len() {
-            out.extend(grown_faces);
         }
     }
     Ok(out)
+}
+
+/// The surfaces round `round` on `cylinder` takes when its two walls among `picked` are drafted
+/// to `drafted` along `pull` ([`full_round_followers`]), or `None` when it is no follower.
+fn follow_round(
+    k: &Kernel,
+    b: &Brep,
+    picked: &[FaceId],
+    drafted: &[Surface],
+    pull: Vec3,
+    cylinder: &Cylinder,
+    round: &[Piece<'_>],
+) -> Result<Option<Vec<(FaceId, Surface)>>> {
+    use crate::surface::implicit::AnalyticSupport;
+    use crate::topology::face::p4::vertices;
+    use crate::topology::topology_traverser::face_edges;
+    let plane_of = |s: &Surface| match AnalyticSupport::of(s) {
+        Some(AnalyticSupport::Plane { placement, .. }) => placement
+            .x_axis()
+            .cross(placement.y_axis())
+            .length_and_unit()
+            .map(|(_, n)| (placement.origin(), n)),
+        _ => None,
+    };
+    let (a0, axis, radius) = (cylinder.origin, cylinder.axis, cylinder.radius);
+    // the round's edges, its tolerance and its length along the axis
+    let mut edges = Vec::new();
+    let mut tol = 0.0_f64;
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &(f, _, t) in round {
+        edges.extend(face_edges(b, f)?);
+        tol = tol.max(t);
+        for v in vertices(b, f, None, false, None)? {
+            let h = (b.vertex(v)?.point - a0).dot(axis);
+            low = low.min(h);
+            high = high.max(h);
+        }
+    }
+    let length = high - low;
+    // its tip, a line along the axis, square to the pull
+    if !(length.is_finite() && axis.dot(pull).abs() * length <= tol) {
+        return Ok(None);
+    }
+    // (how far along the pull the wall lies from the axis, its unit direction from the axis,
+    // the new plane)
+    let mut walls: Vec<(f64, Vec3, Point3, Vec3)> = Vec::new();
+    for (i, &p) in picked.iter().enumerate() {
+        let Some((o, n)) = b.face(p)?.surface.as_ref().and_then(plane_of) else {
+            continue;
+        };
+        let mut shared_tol = None::<f64>;
+        for e in face_edges(b, p)? {
+            if edges.contains(&e) {
+                let t = crate::topology::edge::tolerance(b, e)?;
+                shared_tol = Some(shared_tol.map_or(t, |m| m.max(t)));
+            }
+        }
+        let Some(shared_tol) = shared_tol else {
+            continue;
+        };
+        let height = (o - a0).dot(n);
+        if n.dot(axis).abs() * length > shared_tol || (height.abs() - radius).abs() > shared_tol {
+            continue;
+        }
+        let Some((no, nn)) = drafted.get(i).and_then(plane_of) else {
+            return Ok(None);
+        };
+        // a drafted wall that leaves the axis is tangent to no cylinder about it
+        if nn.dot(axis).abs() * length > shared_tol {
+            return Ok(None);
+        }
+        // the vertex farthest along the pull from the axis, either way
+        let mut along = 0.0_f64;
+        for v in vertices(b, p, None, false, None)? {
+            let h = (b.vertex(v)?.point - a0).dot(pull);
+            if h.abs() > along.abs() {
+                along = h;
+            }
+        }
+        walls.push((along, n * height.signum(), no, nn));
+    }
+    let [(s1, d1, o1, n1), (s2, d2, o2, n2)] = walls[..] else {
+        return Ok(None);
+    };
+    // one wall each side of the axis, both on one side along the pull
+    if d1.dot(d2) >= 0.0 || s1 * s2 <= 0.0 {
+        return Ok(None);
+    }
+    // the tip faces away from the walls
+    let e1 = if s1 < 0.0 { pull } else { pull * -1.0 };
+    let e2 = axis.cross(e1);
+    let row = |o: Point3, n: Vec3| {
+        let n = if (a0 - o).dot(n) > 0.0 { n * -1.0 } else { n };
+        ([e1.dot(n), e2.dot(n), 1.0], (o - a0).dot(n))
+    };
+    let (r1, b1) = row(o1, n1);
+    let (r2, b2) = row(o2, n2);
+    let m = [r1, r2, [1.0, 0.0, 1.0]];
+    let rhs = [b1, b2, radius];
+    let det3 = |m: &[[f64; 3]; 3]| {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let d = det3(&m);
+    let solve = |c: usize| {
+        let mut mc = m;
+        for (row, value) in mc.iter_mut().zip(rhs) {
+            if let Some(entry) = row.get_mut(c) {
+                *entry = value;
+            }
+        }
+        det3(&mc) / d
+    };
+    let (x, y, grown_radius) = (solve(0), solve(1), solve(2));
+    if !(grown_radius > 0.0 && grown_radius.is_finite() && x.is_finite() && y.is_finite()) {
+        return Ok(None);
+    }
+    let mut moved = Axis2Placement::IDENTITY;
+    moved.translate(e1 * x + e2 * y);
+    // every face of the round, each from its own surface, offset along its net's normal: the
+    // net's proved sense (its normal against the direction away from the axis) says whether
+    // that grows the radius or shrinks it
+    let mut grown_faces = Vec::new();
+    for &(f, own, tol) in round {
+        let SurfaceKind::Cone(c) = own.kind() else {
+            return Ok(None);
+        };
+        let at = &c.rev.position;
+        let Some(sense) = net_sense(c.rev.base(), at.origin(), at.x_axis(), at.y_axis())? else {
+            return Ok(None);
+        };
+        let Some(mut grown) = own.create_offset_surface(k, sense * (grown_radius - radius), tol)?
+        else {
+            return Ok(None);
+        };
+        // the round follows on the cylinder it was solved for or not at all
+        let on_it = matches!(
+            AnalyticSupport::of(&grown),
+            Some(AnalyticSupport::Cylinder { radius: got, .. }) if (got - grown_radius).abs() <= tol
+        );
+        if !on_it {
+            return Ok(None);
+        }
+        grown.transform(k, &moved, None)?;
+        grown_faces.push((f, grown));
+    }
+    Ok(Some(grown_faces))
 }
 
 #[cfg(test)]

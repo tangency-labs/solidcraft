@@ -16839,6 +16839,11 @@ mod full_round_follow {
     /// Half a pad 8 thick (z 0 to 8): the flats y = ±6 from x = 0 to 9, a round end r 6 about
     /// (9, 0) out to the tip at x = 15, the flat back on x = 0.
     fn half_pad() -> Body {
+        pad(0.0, 8.0)
+    }
+
+    /// The half pad's outline from z = `z0` to `z1`.
+    fn pad(z0: f64, z1: f64) -> Body {
         let v = Vec2::new;
         let region = Region2 {
             outer: Loop2 {
@@ -16865,7 +16870,7 @@ mod full_round_follow {
             },
             holes: vec![],
         };
-        extrude_planar_regions(&Plane::XY, &[region], 0.0, 8.0).unwrap()
+        extrude_planar_regions(&Plane::XY, &[region], z0, z1).unwrap()
     }
 
     #[test]
@@ -17248,5 +17253,213 @@ mod full_round_follow {
             other => panic!("{other:?}"),
         }
         assert!(rel(volume(&b), before) < 1e-12);
+    }
+
+    /// A clevis: a back plate (x −5 to 0, y ±10, z 0 to 24) with two ears, each the half pad's
+    /// outline (flats y = ±6 from x = 0 to 9, a round r 6 about (9, 0)), one z 0 to 8 and one
+    /// z 16 to 24. Their round tips lie on one cylinder, but they are two rounds: only the
+    /// faces met across edges are one.
+    fn clevis() -> Body {
+        let mut b = make_box([-5.0, -10.0, 0.0], [5.0, 20.0, 24.0]).unwrap();
+        for ear in [pad(0.0, 8.0), pad(16.0, 24.0)] {
+            b = crate::boolean::boolean(b, ear, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        }
+        b
+    }
+
+    /// An ear's area after its walls are drafted 1° about x = 15 (pull +x): the walls'
+    /// 2 (6 + (15 − x) tan 1°) from the back x = 0 to their tangent line x = 8.894356 + r' tan 1° /
+    /// sec 1°, plus the new circle's segment beyond it, r' = 6 / (sec 1° − tan 1°) = 6.105644
+    /// about x = 15 − r' (Python, the same closed form as [`SLOT_DRAFTED`]'s).
+    const EAR_DRAFTED: f64 = 168.566_566_119_687_7;
+    /// An ear as built: 9 × 12 + 18π.
+    const EAR: f64 = 164.548_667_764_616_28;
+
+    /// The clevis with one ear's walls drafted: that ear's tip follows them, and the other ear,
+    /// on the same cylinder but not met across an edge, keeps its tip and walls.
+    #[test]
+    fn one_ear_of_a_clevis_follows_its_drafted_walls_and_the_other_keeps_its_tip() {
+        all_fixes();
+        let b = clevis();
+        let o = order(&b);
+        let walls: Vec<usize> = [[4.5, 6.0, 4.0], [4.5, -6.0, 4.0]]
+            .iter()
+            .map(|&p| through(&b, &o, p))
+            .collect();
+        crate::offset::draft(
+            &b,
+            &o,
+            &walls,
+            [15.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            ONE,
+        )
+        .unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{}", report.text);
+        let want = 5.0 * 20.0 * 24.0 + 8.0 * EAR_DRAFTED + 8.0 * EAR;
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "{got} vs {want}");
+    }
+
+    /// The clevis with all four ear walls drafted: both tips follow, each its own round.
+    #[test]
+    fn both_ears_of_a_clevis_follow_their_drafted_walls_as_two_rounds() {
+        all_fixes();
+        let b = clevis();
+        let o = order(&b);
+        let walls: Vec<usize> = [
+            [4.5, 6.0, 4.0],
+            [4.5, -6.0, 4.0],
+            [4.5, 6.0, 20.0],
+            [4.5, -6.0, 20.0],
+        ]
+        .iter()
+        .map(|&p| through(&b, &o, p))
+        .collect();
+        crate::offset::draft(
+            &b,
+            &o,
+            &walls,
+            [15.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            ONE,
+        )
+        .unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{}", report.text);
+        let want = 5.0 * 20.0 * 24.0 + 16.0 * EAR_DRAFTED;
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "{got} vs {want}");
+    }
+
+    /// The slot pocket's area after its walls are drafted 3° about x = 20 (pull +x): a hole's
+    /// walls widen along the pull, y = ±(10 − (20 − x) tan 3°), so its round ends, concave, are
+    /// the circles tangent to them that keep the tips: 10 / (sec 3° + tan 3°) = 9.489646 about
+    /// x = 20 − r, and (10 − 40 tan 3°) / (sec 3° − tan 3°) = 8.328750 about x = −20 + r; the
+    /// area as for [`SLOT_DRAFTED`] (the same closed form with the walls' slope negated, which
+    /// gives [`SLOT_DRAFTED`] back unnegated).
+    const POCKET_DRAFTED: f64 = 646.200_655_114_644_5;
+
+    /// The slot's outline as a pocket 10 deep in the top of a 60 × 40 × 20 block: its walls
+    /// drafted, its two round ends, concave (their normals face their axes), follow them.
+    #[test]
+    fn the_concave_round_ends_of_a_slot_pocket_follow_its_drafted_walls() {
+        all_fixes();
+        let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 20.0]).unwrap();
+        let pocket = slot();
+        pocket
+            .transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 10.0, 1.0],
+            ])
+            .unwrap();
+        let b = crate::boolean::boolean(block, pocket, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&b);
+        let walls: Vec<usize> = [[0.0, 10.0, 15.0], [0.0, -10.0, 15.0]]
+            .iter()
+            .map(|&p| through(&b, &o, p))
+            .collect();
+        crate::offset::draft(
+            &b,
+            &o,
+            &walls,
+            [20.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            THREE,
+        )
+        .unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{}", report.text);
+        let want = 60.0 * 40.0 * 20.0 - 10.0 * POCKET_DRAFTED;
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "{got} vs {want}");
+    }
+
+    /// The slot turned about z (cos 0.6, sin 0.8) then about x (cos 5/13, sin 12/13) and moved
+    /// to (100, −50, 25), drafted as in [`drafted_slot_ends_follow`] with its neutral plane and
+    /// pull moved with it: a rigid motion keeps the volume.
+    #[test]
+    fn a_turned_and_moved_slot_follows_its_drafted_walls() {
+        all_fixes();
+        let b = slot();
+        let (c, s, c2, s2) = (0.6, 0.8, 5.0 / 13.0, 12.0 / 13.0);
+        // rows: where x, y and z go, then the move (a point is a row times this)
+        let m = [
+            [c, s * c2, s * s2, 0.0],
+            [-s, c * c2, c * s2, 0.0],
+            [0.0, -s2, c2, 0.0],
+            [100.0, -50.0, 25.0, 1.0],
+        ];
+        b.transform(&m).unwrap();
+        let to = |p: [f64; 3], w: f64| -> [f64; 3] {
+            let mut q = [0.0; 3];
+            for (i, qi) in q.iter_mut().enumerate() {
+                *qi = p[0] * m[0][i] + p[1] * m[1][i] + p[2] * m[2][i] + w * m[3][i];
+            }
+            q
+        };
+        let o = order(&b);
+        let walls: Vec<usize> = [[0.0, 10.0, 5.0], [0.0, -10.0, 5.0]]
+            .iter()
+            .map(|&p| through(&b, &o, to(p, 1.0)))
+            .collect();
+        crate::offset::draft(
+            &b,
+            &o,
+            &walls,
+            to([20.0, 0.0, 0.0], 1.0),
+            to([1.0, 0.0, 0.0], 0.0),
+            to([1.0, 0.0, 0.0], 0.0),
+            THREE,
+        )
+        .unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{}", report.text);
+        let got = volume(&b);
+        assert!(rel(got, SLOT_DRAFTED) < 1e-9, "{got} vs {SLOT_DRAFTED}");
+    }
+
+    /// A neutral plane slanted to the round's axis, normal (0.6, 0, 0.8) through (15, 0, 0) with
+    /// the pull +x: each wall turns about n × N, which leaves the z axis, so no cylinder about
+    /// it is tangent to both drafted walls, and the round is no follower. About the plane x = 15
+    /// the same walls keep the axis, and the round is one.
+    #[test]
+    fn a_round_whose_drafted_walls_leave_its_axis_is_no_follower() {
+        use solidcore::offset::draft::full_round_followers;
+        all_fixes();
+        let b = half_pad();
+        let o = order(&b);
+        let walls: Vec<FaceId> = [[4.5, 6.0, 4.0], [4.5, -6.0, 4.0]]
+            .iter()
+            .map(|&p| o.faces[through(&b, &o, p)])
+            .collect();
+        let mut found = Vec::new();
+        for normal in [Vec3::new(0.6, 0.0, 0.8), Vec3::X] {
+            let draft = Draft::new(Vec3::new(15.0, 0.0, 0.0), normal, Vec3::X, ONE).unwrap();
+            with_body("LocalOperation", &b, |k, brep| {
+                let drafted: Vec<Surface> = walls
+                    .iter()
+                    .map(|&f| draft_surface(k, brep, f, &draft).unwrap().unwrap())
+                    .collect();
+                found.push(
+                    full_round_followers(k, brep, &walls, &drafted, &draft)
+                        .unwrap()
+                        .len(),
+                );
+                Ok(false)
+            })
+            .unwrap();
+        }
+        assert_eq!(found, [0, 1]);
     }
 }
