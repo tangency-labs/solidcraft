@@ -944,7 +944,7 @@ mod tests {
         let past = kind_for(&app, std::slice::from_ref(&boss), Vec2::new(178.0, 175.0)).unwrap_or_else(|| panic!("no kind past the boss's end"));
         assert!(past.get("cylinder").is_some(), "past its end, the boss's Ø: {past}");
         // A lone corner's line waits for a second line only where it shows no length.
-        let draft = Draft { sheet, revision: 0, view: 0, picks: vec![corner], overall: false, preview: None };
+        let draft = Draft { sheet, revision: 0, view: 0, picks: vec![corner], overall: false, preview: None, snap: None };
         assert!(draft.waits_for_second());
         let beside = Preview { at: Vec2::new(150.0, 143.0), marks: None, refused: None };
         assert!(!Draft { preview: Some(beside), ..draft }.waits_for_second(), "beside it, its length shows");

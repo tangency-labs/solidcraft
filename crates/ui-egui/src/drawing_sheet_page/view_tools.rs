@@ -453,7 +453,7 @@ impl Canvas<'_> {
                 }
             }
             if let Some(snap) = &state.snap {
-                let (_, paper, ink) = super::sheet_colours(app);
+                let (_, paper, [ink, ..]) = super::sheet_colours(app);
                 snap.paint(self.painter, self.at, paper, ink);
             }
             if self.response.drag_stopped() || !ui.input(|input| input.pointer.primary_down()) {
