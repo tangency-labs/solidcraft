@@ -823,7 +823,9 @@ fn issue_32413_offset_face_beside_tangent_torus_groove() {
 
     // Neighbouring controls that cannot intersect the torus (groove 0.1 mm below top face, or
     // moving the top face upward away from the tangent groove) must be refused cleanly rather
-    // than silently producing a wrong volume.
+    // than silently producing a wrong volume. Moved down into the groove below it, the top
+    // face may also take the body's own part of the layer behind it (#33705), which opens the
+    // groove: right where it is the body built with its top there.
     for (label, zc, dist) in [
         ("neighbour z=12.9 down", 12.9, -0.5),
         ("tangent groove upward", 13.0, 0.5),
@@ -840,7 +842,20 @@ fn issue_32413_offset_face_beside_tangent_torus_groove() {
             .unwrap();
         let order = body.own_order();
         if offset_faces(&body, &order, &top, dist).is_ok() {
-            failures.push(format!("{label}: expected refusal, got Ok"));
+            let plate = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 14.0 + dist]).unwrap();
+            let bore = make_cylinder([0.0, 0.0, -1.0], 4.5, 40.0).unwrap();
+            let direct = boolean(plate, bore, BooleanOp::Subtract).unwrap().unwrap();
+            let groove = make_torus([0.0, 0.0, zc], 4.5, 1.0).unwrap();
+            let direct = boolean(direct, groove, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let (got, want) = (body.volume(1e-7).unwrap(), direct.volume(1e-7).unwrap());
+            let valid = body.check(CheckLevel::All).unwrap().is_valid();
+            if dist > 0.0 || !valid || (got - want).abs() > 1e-6 * want {
+                failures.push(format!(
+                    "{label}: expected refusal or volume {want}, got {got} (valid {valid})"
+                ));
+            }
         }
     }
 

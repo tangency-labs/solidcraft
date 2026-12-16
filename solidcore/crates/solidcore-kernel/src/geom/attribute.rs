@@ -205,6 +205,10 @@ pub mod ids {
     /// target's own faces) and removed when filleting ends. Its own id: the attribute carried
     /// to a replacement face is an entity's first of its id.
     pub const FILLET_TARGET_FACE: u64 = 142;
+    /// Not upstream (#33705): what a face is to a flat face moved past the faces beside it
+    /// (`flat_past`), set on the body's and the layer's faces before its Booleans and removed after
+    /// them, within one call.
+    pub const FLAT_PAST: u64 = 143;
     /// Not upstream (#32412): temporary void-side [`OrientType`] (`+1` for `Same`, `-1` for
     /// `Opposite`) set on offset sheets before a local operation's breakthrough
     /// `PiecewiseMerge` with `Behavior::Copy` so split fragments carry it to winding-number

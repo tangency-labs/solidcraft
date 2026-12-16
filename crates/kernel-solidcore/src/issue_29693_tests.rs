@@ -42,6 +42,6 @@ fn a_cone_top_rises_while_its_rim_notch_reaches_it() {
 fn a_cone_top_raised_past_its_rim_notch_is_refused_with_the_limit() {
     for d in [4.0, 4.001, 8.0] {
         let e = offset_faces(&notched_cone(), &[Vec3::new(0.0, 0.0, 50.0)], d).unwrap_err().to_string();
-        assert!(e.ends_with("the face would move past the curved face beside it; keep the distance below 4 mm in magnitude"), "{d}: {e}");
+        assert!(e.ends_with("the face would move past the end of the face beside it; keep the distance below 4 mm in magnitude"), "{d}: {e}");
     }
 }

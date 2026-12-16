@@ -104,6 +104,9 @@ use crate::topology::{Brep, EdgeId, FaceId};
 
 pub use crate::offset::offset_executive::p2::local_operation_simple;
 
+mod flat_past;
+pub use flat_past::{offset_flat_past_neighbours, FlatPast};
+
 const OP: &str = "topology::brep::local_operation::local_operation";
 
 /// A complete cylindrical or conical wall contracts by removing the closed radial sweep
