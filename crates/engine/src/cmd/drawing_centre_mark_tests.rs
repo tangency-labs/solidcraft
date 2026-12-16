@@ -582,6 +582,25 @@ fn a_pitch_circle_goes_through_its_holes_and_follows_them() {
     assert_eq!(run(&mut s, CIRCLE_INSPECT, json!({"circle": circle}))["status"], "ok");
 }
 
+/// A pitch circle left lost by a deleted hole takes no new dimension: it would save with no value.
+/// Its circle stays, and comes back with the hole on undo (#32487).
+#[test]
+fn a_lost_pitch_circle_takes_no_new_dimension() {
+    let (mut s, view, rims) = plate(&bolt_circle(4, 0.0));
+    let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "timeline.delete", json!({"feature": "Hole 2"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    assert_eq!(run(&mut s, CIRCLE_INSPECT, json!({"circle": circle}))["status"], "lost");
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    assert!(s.execute(DIMENSION_ADD, &pitch(view, &circle, None)).is_err(), "refused");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "nothing added");
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    assert_eq!(run(&mut s, DIMENSION_ADD, pitch(view, &circle, None))["status"], "ok", "found again, it takes one");
+}
 #[test]
 fn a_pitch_circle_is_refused_unless_every_centre_is_on_it() {
     let mut off = bolt_circle(4, 0.0);
@@ -1119,6 +1138,36 @@ fn a_notes_leader_ends_on_a_centre_mark_and_a_centre_line() {
     refused(&mut s, copied_mark.clone(), "is on another view");
     let elsewhere = json!({"note": note, "set": {"branches": {"add": [{"centre": copied_mark}]}}});
     refused_without_change(&mut s, NOTE_EDIT, elsewhere, "is on another view");
+}
+/// A pitch circle's centre is a point of the part at its holes' depth, so a true distance from it to
+/// a hole's centre reads the pitch radius, and a true angle between two radii reads the angle the
+/// view shows, whichever face's rims the circle goes through: never the view plane's offset (#32487).
+#[test]
+fn a_pitch_circles_centre_reads_true_at_its_holes_depth() {
+    let holes = bolt_circle(4, 0.0);
+    let (mut s, view, front) = plate(&holes);
+    let back: Vec<usize> = {
+        let state = s.model.state();
+        let mesh = state.body("Plate").unwrap().mesh();
+        let rim = |[x, z]: [f64; 2]| {
+            let centre = Vec3::new(x, 10.0, z);
+            mesh.edges.iter().position(|line| line.iter().all(|p| (p.dist(centre) - 4.0).abs() < 1e-6)).unwrap()
+        };
+        holes.iter().copied().map(rim).collect()
+    };
+    let value = |read: &Value| read["value"].as_f64().unwrap();
+    for (face, rims) in [("front", front), ("back", back)] {
+        let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
+        let hole = json!({"point": {"centre": {"body": "Plate", "index": rims[0]}}});
+        let mut distance = centres(view, json!({"circle": circle}), hole);
+        distance["kind"]["centres"]["reading"] = json!("true");
+        let read = run(&mut s, DIMENSION_ADD, distance);
+        assert!((value(&read) - 30.0).abs() < 1e-6, "{face}: the pitch radius, true: {read}");
+        let mut angle = centre_angle(view, json!({"radius": {"circle": circle, "hole": 0}}), json!({"radius": {"circle": circle, "hole": 1}}));
+        angle["kind"]["centre_angle"]["reading"] = json!("true");
+        let read = run(&mut s, DIMENSION_ADD, angle);
+        assert!((value(&read) - 90.0).abs() < 1e-6, "{face}: from one hole to the next, true: {read}");
+    }
 }
 fn centre_angle(view: u64, a: Value, b: Value) -> Value {
     json!({"view": ids::encode(view), "kind": {"centre_angle": {"a": a, "b": b}}})
