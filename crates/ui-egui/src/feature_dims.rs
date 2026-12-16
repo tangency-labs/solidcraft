@@ -52,6 +52,8 @@ const HEAD_PX: f64 = 16.0;
 const HEAD_RADIUS_PX: f64 = 6.5;
 /// How many sides the 3D arrow's head is drawn with.
 const HEAD_SIDES: usize = 16;
+/// The radius of an angle's arc (screen points).
+const ARC_PX: f64 = 40.0;
 /// The values without a dimension line: how far left of their face or edge the list ends (the
 /// menu a selection opens sits to the right of the pointer), and the step between rows.
 const LIST_PX: f32 = 22.0;
@@ -84,6 +86,19 @@ struct Line {
     off: Vec3,
     /// It spans both sides of `base` (a symmetric extrude): its far end moves too.
     both: bool,
+    /// A faint line along the model from its end back to where it starts (a chamfer's distance
+    /// runs from the sharp corner the chamfer cut away, which no longer exists).
+    trace: bool,
+}
+
+/// An angle drawn as an arc about `center`: from the unit `from` turned about the unit `axis` by
+/// the value, `radius` from the centre.
+#[derive(Clone, Debug)]
+struct Arc {
+    center: Vec3,
+    from: Vec3,
+    axis: Vec3,
+    radius: f64,
 }
 
 /// How a dragged value follows the pointer.
@@ -133,6 +148,7 @@ struct Pull {
 struct Shown {
     input: Input,
     line: Option<Line>,
+    arc: Option<Arc>,
     /// The arrowhead's tip and which way it points on screen.
     tip: Option<(Pos2, egui::Vec2)>,
     /// The value's box.
@@ -377,16 +393,16 @@ fn extrude_lines(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> Vec<
         // The whole distance across both sides, or one side's (older designs): the line spans
         // both sides and its arrowhead moves on the positive one.
         let per = 1.0 / extent.convention.symmetric_half_distance(1.0);
-        lines.push(("Distance", Line { from: base - n * (d1 / per), base, dir: n, per, off, both: true }));
+        lines.push(("Distance", Line { from: base - n * (d1 / per), base, dir: n, per, off, both: true, trace: false }));
     } else {
-        lines.push(("Distance", Line { from: base, base, dir: n * side, per: 1.0, off, both: false }));
+        lines.push(("Distance", Line { from: base, base, dir: n * side, per: 1.0, off, both: false, trace: false }));
         // The second side's side, as the model puts it (`eval::second_side`): Direction fixes it,
         // and only older designs (`second_follows_first`) turn it over with the first's sign.
         if value("Distance 2").is_some() && extent.to2.is_none() && !extent.through_all2 {
             let negative = extent.direction == Direction::Negative;
             let along = if extent.second_follows_first { side * d1 < 0.0 } else { negative };
             let second = if along { 1.0 } else { -1.0 };
-            lines.push(("Distance 2", Line { from: base, base, dir: n * second, per: 1.0, off, both: false }));
+            lines.push(("Distance 2", Line { from: base, base, dir: n * second, per: 1.0, off, both: false, trace: false }));
         }
     }
     lines
@@ -461,7 +477,7 @@ fn hole_line(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> Option<(
         .map(|(v, dx)| if dx < 0.0 { -v } else { v })?;
     let radius = solidcraft_engine::doc::Document::eval_as_features(&doc.evaluation_values(), diameter.as_str(), Kind::Length).ok()? * 0.5;
     let off = side * (radius.abs() + f64::from(STANDOFF_PX) * px);
-    Some(("Depth", Line { from: start, base: start, dir, per: 1.0, off, both: false }))
+    Some(("Depth", Line { from: start, base: start, dir, per: 1.0, off, both: false, trace: false }))
 }
 
 /// The dimension lines of feature `id`'s values that have one: an extrude's distances, a
@@ -469,7 +485,107 @@ fn hole_line(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> Option<(
 fn value_lines(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> Vec<(&'static str, Line)> {
     let mut lines = extrude_lines(app, proj, id, values);
     lines.extend(hole_line(app, proj, id, values));
+    lines.extend(chamfer_marks(app, proj, id, values).0);
     lines
+}
+
+/// A model point given as `[x, y, z]`.
+fn vec3(p: [f64; 3]) -> Vec3 {
+    Vec3::new(p[0], p[1], p[2])
+}
+
+/// A chamfer's values drawn as on a drawing, in the section square to the chamfered edge through
+/// a face of the chamfer (the one picked, else the first it made): each distance runs along its
+/// face from the sharp corner the chamfer cut away to where the chamfer starts, and an angle is
+/// an arc at the chamfer's edge, from the face its distance runs along round to the chamfer. Which
+/// face takes which distance is read from the model: the one whose length is nearer the value.
+/// Only a flat chamfer between two flat faces.
+fn chamfer_marks(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> (Vec<(&'static str, Line)>, Vec<(&'static str, Arc)>) {
+    let none = (Vec::new(), Vec::new());
+    let doc = &app.session.doc;
+    if !doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Chamfer { .. })) {
+        return none;
+    }
+    let st = crate::open_meshing::still_world(app);
+    let picked = app.session.selection.iter().find_map(|s| match s {
+        solidcraft_engine::Sel::Face { body, index, point } => {
+            let b = st.body(body)?;
+            (crate::context_menu::face_feature(app, b, *index) == Some(id)).then(|| (body.clone(), *index, *point))
+        }
+        _ => None,
+    });
+    let first = || {
+        st.bodies.iter().filter(|b| !b.body.is_mesh()).find_map(|b| {
+            (0..b.body.face_count())
+                .find(|f| crate::context_menu::face_feature(app, b, *f) == Some(id) && b.body.planar_face(*f).is_some())
+                .and_then(|f| b.body.planar_face(f).map(|pl| (b.name.clone(), f, pl.origin)))
+        })
+    };
+    let Some((body, face, at)) = picked.or_else(first) else { return none };
+    let Some(b) = st.body(&body) else { return none };
+    let Some(chamfer) = b.body.planar_face(face) else { return none };
+    // The flat faces beside the chamfer face, each once.
+    let q = solidcraft_engine::kernel::query::Query::of(&b.body);
+    let mut beside: Vec<(usize, Vec3, Vec3)> = Vec::new();
+    for e in solidcraft_engine::kernel::face_edge_indices(&b.body, face) {
+        for g in q.edge_faces(e) {
+            if g != face
+                && !beside.iter().any(|x| x.0 == g)
+                && let Some(pl) = b.body.planar_face(g)
+            {
+                beside.push((g, pl.origin, pl.normal()));
+            }
+        }
+    }
+    let normals: Vec<[f64; 3]> = beside.iter().map(|x| arr(x.2)).collect();
+    let Some((i, j, run)) = cad_geom::dimension::chamfer_sides(arr(chamfer.normal()), &normals) else { return none };
+    let (Some(a), Some(bb)) = (beside.get(i), beside.get(j)) else { return none };
+    let section = (arr(at), run);
+    let plane = |x: &(usize, Vec3, Vec3)| (arr(x.1), arr(x.2));
+    let cut = (arr(chamfer.origin), arr(chamfer.normal()));
+    let (Some(corner), Some(on_a), Some(on_b)) = (
+        cad_geom::dimension::three_planes(plane(a), plane(bb), section),
+        cad_geom::dimension::three_planes(plane(a), cut, section),
+        cad_geom::dimension::three_planes(plane(bb), cut, section),
+    ) else {
+        return none;
+    };
+    let (corner, on_a, on_b) = (vec3(corner), vec3(on_a), vec3(on_b));
+    let value = |label: &str| values.iter().find(|v| v.label == label).map(|v| v.value);
+    let Some(d1) = value("Distance") else { return none };
+    let length = |p: Vec3| cad_geom::vector::length(arr(p - corner));
+    // The first distance's face: the one whose length is nearer the value.
+    let ((first, first_n), (other, other_n)) =
+        if (length(on_a) - d1).abs() <= (length(on_b) - d1).abs() { ((on_a, a.2), (on_b, bb.2)) } else { ((on_b, bb.2), (on_a, a.2)) };
+    let Some(px) = mm_per_px(proj, corner, vec3(run)) else { return none };
+    // Out from a face, into the air the chamfer cut away: towards the corner from the other face.
+    let away = |n: Vec3, from: Vec3| {
+        let n = vec3(arr(n));
+        if cad_geom::vector::dot(arr(corner - from), arr(n)) < 0.0 { -n } else { n }
+    };
+    let off = f64::from(STANDOFF_PX) * px;
+    let mut lines = Vec::new();
+    let line = |to: Vec3, n: Vec3, from: Vec3| {
+        let dir = vec3(cad_geom::vector::unit(arr(to - corner))?);
+        Some(Line { from: corner, base: corner, dir, per: 1.0, off: away(n, from) * off, both: false, trace: true })
+    };
+    lines.extend(line(first, first_n, other).map(|l| ("Distance", l)));
+    if value("Distance 2").is_some() {
+        lines.extend(line(other, other_n, first).map(|l| ("Distance 2", l)));
+    }
+    let mut arcs = Vec::new();
+    if value("Angle").is_some()
+        && let (Some(from), Some(toward)) = (cad_geom::vector::unit(arr(corner - first)), cad_geom::vector::unit(arr(other - first)))
+        && let Some(axis) = cad_geom::vector::unit(cad_geom::vector::cross(from, toward))
+    {
+        arcs.push(("Angle", Arc { center: first, from: vec3(from), axis: vec3(axis), radius: ARC_PX * px }));
+    }
+    (lines, arcs)
+}
+
+/// The end of an angle's arc for `degrees`.
+fn arc_end(arc: &Arc, degrees: f64) -> Vec3 {
+    arc.center + vec3(cad_geom::dimension::turned(arr(arc.from), arr(arc.axis), degrees.to_radians())) * arc.radius
 }
 
 /// The 3D arrows on the picked faces of feature `id` that a value moves: an extrude's end face
@@ -481,6 +597,7 @@ fn pulls(app: &SolveApp, proj: &Proj, id: u64, values: &[Input], lines: &[(&'sta
     let st = crate::open_meshing::still_world(app);
     let doc = &app.session.doc;
     let hole = doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Hole { .. }));
+    let fillet = doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Fillet { .. }));
     let mut out = Vec::new();
     for s in &app.session.selection {
         let solidcraft_engine::Sel::Face { body, index, point } = s else { continue };
@@ -491,6 +608,16 @@ fn pulls(app: &SolveApp, proj: &Proj, id: u64, values: &[Input], lines: &[(&'sta
         let found = if hole {
             // Any face of the hole: the arrow stands at the bottom, on the hole's axis.
             lines.iter().find(|(label, _)| *label == "Depth").map(|(label, line)| (*label, line.base, line.dir, line.per))
+        } else if fillet {
+            // A round face: the arrow points in, towards the axis it rounds about. Pulled in, the
+            // round grows; its radius is the fillet's first length.
+            let radius = model.iter().find(|v| matches!(v.kind, Kind::Length)).map(|v| v.label);
+            match (radius, solidcraft_engine::kernel::face_surface(&b.body, *index)) {
+                (Some(label), Some(solidcraft_engine::kernel::FaceSurface::Cylinder { origin, axis, .. })) => {
+                    cad_geom::dimension::outward(arr(origin), arr(*point), arr(*axis)).map(|o| (label, *point, -vec3(o), 1.0))
+                }
+                _ => None,
+            }
         } else {
             // An end face: flat, square to the extrude, where the distance puts it now.
             let Some(plane) = b.body.planar_face(*index) else { continue };
@@ -518,7 +645,7 @@ fn pulls(app: &SolveApp, proj: &Proj, id: u64, values: &[Input], lines: &[(&'sta
         }
         out.push(Pull { input: v.clone(), at, dir, per, foot, tip, sketch: false });
     }
-    if !hole {
+    if !hole && !fillet {
         out.extend(side_pulls(app, proj, id, &out));
     }
     out
@@ -736,11 +863,22 @@ fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Sh
         }
     }
     let lines = value_lines(app, proj, id, &values);
+    let arcs = chamfer_marks(app, proj, id, &values).1;
     let pulls = pulls(app, proj, id, &values, &lines, &model);
     let font = crate::dim_view::model_value_font(app);
     let mut out = Vec::new();
     let mut listed = Vec::new();
     for v in values {
+        if let Some((_, arc)) = arcs.iter().find(|(label, _)| *label == v.label) {
+            // The arrowhead at the arc's end, pointing on round it.
+            let (Some(tip), Some(ahead)) = (proj.to_screen(arc_end(arc, v.value)), proj.to_screen(arc_end(arc, v.value + 1.0))) else { continue };
+            let Some(toward) = cad_geom::dimension::screen_unit(scr(ahead - tip)).map(|u| vec2(u[0] as f32, u[1] as f32)) else { continue };
+            let Some(mid) = proj.to_screen(arc.center + (arc_end(arc, v.value * 0.5) - arc.center) * 1.35) else { continue };
+            let galley = painter.layout_no_wrap(marked_text(app, &v, v.value), font.clone(), Color32::PLACEHOLDER);
+            let text = Align2::CENTER_CENTER.anchor_size(mid, crate::dim_view::model_value_size(&galley));
+            out.push(Shown { input: v, line: None, arc: Some(arc.clone()), tip: Some((tip, toward)), text });
+            continue;
+        }
         let Some((_, line)) = lines.iter().find(|(label, _)| *label == v.label) else {
             listed.push(v);
             continue;
@@ -760,7 +898,7 @@ fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Sh
         let across = vec2(-toward.y, toward.x);
         let across = if across.x < 0.0 { -across } else { across };
         let text = Align2::LEFT_CENTER.anchor_size(mid + across * 8.0, crate::dim_view::model_value_size(&galley));
-        out.push(Shown { input: v, line: Some(line.clone()), tip: Some((tip, toward)), text });
+        out.push(Shown { input: v, line: Some(line.clone()), arc: None, tip: Some((tip, toward)), text });
     }
     if !listed.is_empty()
         && let Some(at) = list_anchor(app, id).and_then(|p| proj.to_screen(p))
@@ -769,7 +907,7 @@ fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Sh
             let words = format!("{} {}", solidcraft_ui_text::tr_label(v.label), marked_text(app, &v, v.value));
             let galley = painter.layout_no_wrap(words, font.clone(), Color32::PLACEHOLDER);
             let text = Align2::RIGHT_CENTER.anchor_size(at + vec2(-LIST_PX, row as f32 * ROW_PX), crate::dim_view::model_value_size(&galley));
-            out.push(Shown { input: v, line: None, tip: None, text });
+            out.push(Shown { input: v, line: None, arc: None, tip: None, text });
         }
     }
     Some((id, out, pulls))
@@ -831,8 +969,12 @@ pub(crate) fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
     }
     let (shown, expression, value, kind, way) = match hit(press) {
         Some(Hit::Value(s, true)) => {
-            let Some(line) = s.line else { return false };
-            (s.input.name, s.input.expression, s.input.value, s.input.kind, Way::Along { base: line.base + line.off, dir: line.dir, per: line.per })
+            let way = match (&s.line, &s.arc) {
+                (Some(line), _) => Way::Along { base: line.base + line.off, dir: line.dir, per: line.per },
+                (None, Some(arc)) => Way::Turn { center: arc.center, axis: arc.axis, sign: 1.0 },
+                (None, None) => return false,
+            };
+            (s.input.name, s.input.expression, s.input.value, s.input.kind, way)
         }
         Some(Hit::Pull(p)) => (p.input.name, p.input.expression, p.input.value, p.input.kind, Way::Along { base: p.at, dir: p.dir, per: p.per }),
         Some(Hit::Sketch(g)) => (g.name, g.expression, g.value, g.kind, g.way),
@@ -1101,6 +1243,11 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
                     painter.line_segment([a, b], Stroke::new(crate::dim_view::MODEL_LINE_PX, colour));
                 }
             }
+            if line.trace
+                && let (Some(a), Some(b)) = (proj.to_screen(end), proj.to_screen(line.from))
+            {
+                painter.line_segment([a, b], Stroke::new(crate::dim_view::MODEL_LINE_PX, colour.gamma_multiply(0.5)));
+            }
             // The line and the arrow of every dimension over the model (`browser::sketch_dims`).
             if let Some(start) = proj.to_screen(line.from + line.off)
                 && cad_geom::dimension::screen_distance(scr(start.to_vec2()), scr(tip.to_vec2())) > 0.5
@@ -1114,8 +1261,19 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
                 solidcraft_ui_registry::publish_handle(&format!("feature_value:{}", s.input.name), grip(tip, toward));
             }
         }
+        if let (Some(arc), Some((tip, toward))) = (&s.arc, s.tip) {
+            // The arc in steps of a degree at most, then its arrowhead.
+            let steps = (s.input.value.abs().ceil() as usize).clamp(2, 360);
+            let points: Vec<Pos2> = (0..=steps).filter_map(|k| proj.to_screen(arc_end(arc, s.input.value * k as f64 / steps as f64))).collect();
+            painter.add(egui::Shape::line(points, Stroke::new(crate::dim_view::MODEL_LINE_PX, colour)));
+            let back = pos(cad_geom::dimension::behind(scr(tip.to_vec2()), scr(toward), f64::from(ARROW_PX)));
+            crate::icons::markers::dimension_arrow(painter, tip, back, colour);
+            if drag_target(doc, &s.input.name, &s.input.expression).is_some() {
+                solidcraft_ui_registry::publish_handle(&format!("feature_value:{}", s.input.name), grip(tip, toward));
+            }
+        }
         // The value in the box every dimension has over the model (`dim_view::paint_model_value`).
-        let words = if s.line.is_some() {
+        let words = if s.line.is_some() || s.arc.is_some() {
             marked_text(app, &s.input, s.input.value)
         } else {
             format!("{} {}", solidcraft_ui_text::tr_label(s.input.label), marked_text(app, &s.input, s.input.value))

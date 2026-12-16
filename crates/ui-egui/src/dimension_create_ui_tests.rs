@@ -3369,6 +3369,84 @@ fn edit_dimensions_on_a_fillet_lists_its_radius_to_type() {
     assert_eq!(h.app.session.undo.len(), undo + 1);
 }
 
+/// A block with one top edge treated by `command` (`params` without the edge), seen from the iso
+/// view with the treated feature's face picked at `face` and Show dimensions on click on.
+/// Returns the harness and the feature.
+fn treated_block(command: &str, mut params: serde_json::Value, face: [f64; 3]) -> (Harness, u64) {
+    crate::feature_dims::cancel();
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,0,0],"body_name":"Block"})).unwrap();
+    params["edges"] = json!([[20, 10, 20]]);
+    let feature = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("select.dimensions_on_click", json!({"on": true})).unwrap();
+    h.call("ui.view", json!({"view":"iso"}));
+    h.settle();
+    h.step(&json!({"click":{"world": face}})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, Some(feature), "the face shows the feature's values: {:?}", h.app.session.selection);
+    (h, feature)
+}
+
+/// The value of feature `id` labelled `label`.
+fn feature_value(h: &Harness, id: u64, label: &str) -> crate::feature_dims::Input {
+    crate::feature_dims::inputs(&h.app, id).into_iter().find(|v| v.label == label).unwrap_or_else(|| panic!("no {label}"))
+}
+
+/// Drag a feature value's handle `by` screen points along the way from its value's box to it,
+/// which runs along its dimension line.
+fn drag_value_out(h: &mut Harness, name: &str, by: f32) {
+    let grip = crate::scenario::handle_at(&format!("feature_value:{name}")).expect("the value has a handle");
+    let text = crate::scenario::handle_at(&format!("feature_value_text:{name}")).unwrap();
+    let to = grip + (grip - text).normalized() * by;
+    h.step(&json!({"drag": [[grip.x, grip.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.settle();
+}
+
+/// A fillet's round face picked carries an arrow pointing in (#6642): pulled in, the round
+/// grows.
+#[test]
+fn a_picked_fillet_face_has_an_arrow_in_that_grows_the_radius() {
+    // The middle of a 2 mm round on the block's top right edge.
+    let mid = 18.0 + 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let (mut h, fillet) = treated_block("solid.fillet", json!({"radius": 2}), [mid, 10.0, mid]);
+    let radius = feature_value(&h, fillet, "Radius").name;
+    let arrow = crate::scenario::handle_at(&format!("feature_pull:{radius}")).expect("the round face has an arrow");
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let at = cad_values::Vec3::new(mid, 10.0, mid);
+    let inward = proj.to_screen(at - cad_values::Vec3::new(1.0, 0.0, 1.0)).unwrap() - proj.to_screen(at).unwrap();
+    let to = arrow + inward.normalized() * 40.0;
+    h.step(&json!({"drag": [[arrow.x, arrow.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.settle();
+    let grown = feature_value(&h, fillet, "Radius").value;
+    assert!(grown > 2.5, "pulling the arrow in grows the round: {grown}");
+}
+
+/// A chamfer's distances show on the model as a drawing's do (#6642), each along its own face
+/// from the corner the chamfer cut away, and drag: an unequal chamfer shows both, the longer on
+/// the face it runs along.
+#[test]
+fn a_chamfers_distances_show_on_the_model_and_drag() {
+    // The chamfer runs from 2 mm in on the top to 4 mm down the side: its middle.
+    let (mut h, chamfer) = treated_block("solid.chamfer", json!({"distance": 2, "distance2": 4}), [19.0, 10.0, 18.0]);
+    let first = feature_value(&h, chamfer, "Distance");
+    let second = feature_value(&h, chamfer, "Distance 2");
+    assert!(crate::scenario::handle_at(&format!("feature_value:{}", first.name)).is_some(), "the Distance is a dimension line");
+    assert!(crate::scenario::handle_at(&format!("feature_value:{}", second.name)).is_some(), "and so is Distance 2");
+    drag_value_out(&mut h, &first.name, 40.0);
+    let dragged = feature_value(&h, chamfer, "Distance").value;
+    assert!(dragged > 2.5, "dragging the Distance out lengthens it: {dragged}");
+    assert_eq!(feature_value(&h, chamfer, "Distance 2").value, 4.0, "Distance 2 stays");
+}
+
+/// A chamfer set by a distance and an angle shows the angle as an arc with an arrowhead to drag.
+#[test]
+fn a_chamfers_angle_shows_as_an_arc_to_drag() {
+    let (h, chamfer) = treated_block("solid.chamfer", json!({"distance": 3, "angle": 30}), [19.0, 10.0, 19.0]);
+    let angle = feature_value(&h, chamfer, "Angle");
+    assert!(crate::scenario::handle_at(&format!("feature_value:{}", angle.name)).is_some(), "the Angle has an arc with a handle");
+    assert!(crate::scenario::handle_at(&format!("feature_value_text:{}", angle.name)).is_some(), "and its value");
+}
+
 /// A sketch seen nearly edge-on, with one of its directions pointing at the eye, keeps its
 /// dimensions near the sketch: shown on a finished sketch (Show Dimensions) and on the sketch
 /// being edited. The text sizes in millimetres came from that foreshortened direction alone, so

@@ -206,6 +206,56 @@ pub fn turn_between(axis: [f64; 3], from: [f64; 3], to: [f64; 3]) -> Option<f64>
     signed_unit_angle(axis, from, to)
 }
 
+/// The point where three planes (each a point on it and its normal) meet. `None` when two of
+/// them are parallel or the three share a line.
+#[must_use]
+pub fn three_planes(
+    a: ([f64; 3], [f64; 3]),
+    b: ([f64; 3], [f64; 3]),
+    c: ([f64; 3], [f64; 3]),
+) -> Option<[f64; 3]> {
+    let (bc, ca, ab) = (cross(b.1, c.1), cross(c.1, a.1), cross(a.1, b.1));
+    let det = dot(a.1, bc);
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let p = add(
+        add(scaled(bc, dot(a.0, a.1)), scaled(ca, dot(b.0, b.1))),
+        scaled(ab, dot(c.0, c.1)),
+    );
+    let p = scaled(p, 1.0 / det);
+    p.iter().all(|v| v.is_finite()).then_some(p)
+}
+
+/// Of the flat faces next to a chamfer face (their unit normals `beside`), the two it was cut
+/// between: the two that meet the chamfer face along lines of one direction and are not parallel
+/// to each other (the ends of the chamfer meet it across). Their places in `beside`, and that
+/// direction, the chamfered edge's (unit). `None` when no two do.
+#[must_use]
+pub fn chamfer_sides(chamfer: [f64; 3], beside: &[[f64; 3]]) -> Option<(usize, usize, [f64; 3])> {
+    let runs: Vec<Option<[f64; 3]>> = beside.iter().map(|n| unit(cross(chamfer, *n))).collect();
+    for (i, ri) in runs.iter().enumerate() {
+        let Some(ri) = ri else { continue };
+        for (j, rj) in runs.iter().enumerate().skip(i + 1) {
+            let Some(rj) = rj else { continue };
+            let along = dot(*ri, *rj).abs() > 1.0 - 1e-9;
+            let apart = unit(cross(beside[i], beside[j])).is_some();
+            if along && apart {
+                return Some((i, j, *ri));
+            }
+        }
+    }
+    None
+}
+
+/// `v` turned by `angle` radians about the unit `axis` (counter-clockwise seen from its tip).
+#[must_use]
+pub fn turned(v: [f64; 3], axis: [f64; 3], angle: f64) -> [f64; 3] {
+    let (s, c) = crate::det::sin_cos(angle);
+    let along = scaled(axis, dot(axis, v) * (1.0 - c));
+    add(add(scaled(v, c), scaled(cross(axis, v), s)), along)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,5 +331,27 @@ mod tests {
         let turn = turn_between(z, from, to).unwrap();
         assert!((turn - core::f64::consts::FRAC_PI_2).abs() < 1e-12);
         assert!(turn_direction([5.0, 0.0, 9.0], [1.0, 0.0, 0.0], [0.0; 3], z).is_none());
+    }
+    #[test]
+    fn a_chamfers_corner_and_sides() {
+        let z = [0.0, 0.0, 1.0];
+        let x = [1.0, 0.0, 0.0];
+        let y = [0.0, 1.0, 0.0];
+        let p = three_planes(
+            ([0.0, 0.0, 5.0], z),
+            ([3.0, 0.0, 0.0], x),
+            ([0.0, 2.0, 0.0], y),
+        )
+        .unwrap();
+        assert_eq!(p, [3.0, 2.0, 5.0]);
+        assert!(three_planes(([0.0; 3], z), ([0.0, 0.0, 1.0], z), ([0.0; 3], x)).is_none());
+        // A 45 degree chamfer between the top (z) and the side (x), with end faces along y.
+        let h = core::f64::consts::FRAC_1_SQRT_2;
+        let chamfer = [h, 0.0, h];
+        let (i, j, run) = chamfer_sides(chamfer, &[y, z, [0.0, -1.0, 0.0], x]).unwrap();
+        assert_eq!((i, j), (1, 3));
+        assert!((run[1].abs() - 1.0).abs() < 1e-12);
+        let t = turned(x, z, core::f64::consts::FRAC_PI_2);
+        assert!((t[0]).abs() < 1e-12 && (t[1] - 1.0).abs() < 1e-12);
     }
 }
