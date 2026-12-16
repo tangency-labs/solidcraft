@@ -27,7 +27,7 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
-use solidcore::query::api_queries::brep_loose_box_holds;
+use solidcore::query::api_queries::{brep_loose_box_holds, brep_material_census};
 use solidcore::topology::api_files::rebuild_native;
 use solidcore::topology::brep::p3::{brep_copy, collapse_proved_coincident_two_edge_faces};
 use solidcore::topology::brep::p4::shrink_folded_faces;
@@ -535,9 +535,9 @@ const MOST_WITNESSES: usize = 16;
 /// the boolean leaves the operand there as it was, and reading them would cost every boolean
 /// a point location per vertex of both operands (a plate of many holes cut one more time).
 /// Of the rest, at most [`MOST_WITNESSES`] per operand are read, spread over its vertex list.
-/// Not proved: an operand of more than one region whose internal face's vertex the merge
-/// removes would be refused by that vertex; the solid booleans that take witnesses expect a
-/// solid result of single-region operands.
+/// Only operands of one solid region each are read: the merge may remove an internal face of
+/// an operand of more, and a vertex of that face, clear of the other operand, would then lie
+/// inside the result and refute a correct boolean. Such booleans get no witnesses.
 ///
 /// # Errors
 /// The vertex reads'.
@@ -552,6 +552,13 @@ fn boundary_witnesses(
         BooleanOp::Subtract => [(a, b, false), (b, a, true)],
         BooleanOp::Intersect => [(a, b, true), (b, a, true)],
     };
+    // an operand of more than one solid region may lose an internal face, and its vertices,
+    // to the merge: such booleans take main's path, with no witnesses
+    for operand in [a, b] {
+        if brep_material_census(operand)?.0 != 1 {
+            return Ok(Vec::new());
+        }
+    }
     let mut points = Vec::new();
     for (from, against, material) in pairs {
         let all = vertices(k, from)?;
