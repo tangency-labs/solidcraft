@@ -650,7 +650,7 @@ fn the_spline_coil_keeps_its_triangles() {
 /// A narrow band's finer sampling replaces an edge's first nodes only when no bound stopped it
 /// (#33085 review): a capped pass with more nodes than the first is still coarser at its tail, so
 /// the first nodes and parameters stay; an uncapped pass with as many nodes or more replaces them,
-/// and one with fewer never does.
+/// and one with fewer never does. The capped pass is reported, so the unmet target is not lost.
 #[test]
 fn a_finer_band_pass_a_bound_stopped_leaves_the_first_nodes() {
     let nodes = |n: usize, capped: Option<(crate::EdgeCap, f64, f64)>, tol: f64| edges::Nodes {
@@ -661,11 +661,12 @@ fn a_finer_band_pass_a_bound_stopped_leaves_the_first_nodes() {
         ..Default::default()
     };
     let mut first = nodes(5, None, 0.1);
-    take_finer(&mut first, nodes(9, Some((crate::EdgeCap::Nodes, 0.2, 2.0)), 0.01));
+    let why = take_finer(&mut first, nodes(9, Some((crate::EdgeCap::Nodes, 0.2, 2.0)), 0.01));
     assert_eq!((first.points.len(), first.params.len(), first.capped, first.tol), (5, 5, None, 0.1), "a capped pass is dropped");
-    take_finer(&mut first, nodes(4, None, 0.01));
+    assert!(why.as_deref().is_some_and(|w| w.contains("Nodes bound")), "and the unmet target is named: {why:?}");
+    assert_eq!(take_finer(&mut first, nodes(4, None, 0.01)), None, "a pass with fewer nodes is dropped without a report");
     assert_eq!(first.points.len(), 5, "a pass with fewer nodes is dropped");
-    take_finer(&mut first, nodes(9, None, 0.01));
+    assert_eq!(take_finer(&mut first, nodes(9, None, 0.01)), None);
     assert_eq!((first.points.len(), first.tol), (9, 0.01), "a whole finer pass replaces the first nodes");
 }
 

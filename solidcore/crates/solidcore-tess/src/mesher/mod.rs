@@ -2696,11 +2696,15 @@ fn relax_crowded_faces(
                 tol: relaxed.tol.min((gap * NARROW_SHARE).max(rules.tol * NARROW_FLOOR)),
                 ..relaxed
             };
-            // An edge whose coarser sampling fails keeps the nodes it has (valid, only finer),
-            // named with why.
+            // An edge whose coarser sampling fails, or stops at a bound (its chords there are not
+            // split, so they may sag past the band's tolerance), keeps the nodes it has (valid,
+            // only finer), named with why.
             if let Some(slot) = nodes.get_mut(e) {
                 match edges::sample_edge(b, e, &relaxed, h) {
-                    Ok(n) => *slot = n,
+                    Ok(n) => match stopped(&n) {
+                        Some(reason) => kept.push(crate::RefusedEdge { edge: e, reason }),
+                        None => *slot = n,
+                    },
                     Err(why) => kept.push(crate::RefusedEdge {
                         edge: e,
                         reason: why.to_string(),
@@ -2722,11 +2726,24 @@ const NARROW_SHARE: f64 = 1.0 / 2.0;
 /// Puts a narrow band's finer sampling `finer` of an edge in place of its first nodes `first`,
 /// when it is whole: a pass a bound stopped left part of the edge at its top-level spans, coarser
 /// there than the first sampling, though it may hold more nodes in all; and a pass with fewer nodes
-/// would take some away from the faces. Either way the edge keeps its first nodes.
-fn take_finer(first: &mut edges::Nodes, finer: edges::Nodes) {
-    if finer.capped.is_none() && finer.points.len() >= first.points.len() {
+/// would take some away from the faces. Either way the edge keeps its first nodes. Returns why,
+/// when a bound stopped the pass: the band's finer target is then not met, and is reported as such
+/// (a pass with fewer nodes needs no report: the first nodes already sample the edge finer).
+fn take_finer(first: &mut edges::Nodes, finer: edges::Nodes) -> Option<String> {
+    if let Some(reason) = stopped(&finer) {
+        return Some(reason);
+    }
+    if finer.points.len() >= first.points.len() {
         *first = finer;
     }
+    None
+}
+
+/// Why a resampling of an edge is not used, when a bound stopped it: which bound, and the sag it
+/// left against the tolerance it was asked for.
+fn stopped(n: &edges::Nodes) -> Option<String> {
+    let (cap, sag, _) = n.capped?;
+    Some(format!("its resampling stopped at the {cap:?} bound with a sag of {sag:.3e} against {:.3e}; the edge keeps its earlier nodes", n.tol))
 }
 
 /// Edge `edge` named with the bound that stopped its sampling, if one did: its sag is judged
@@ -2790,7 +2807,11 @@ fn keep_narrow_faces_open(
         // the band asks), named with why.
         if let Some(slot) = nodes.get_mut(e) {
             match edges::sample_edge_sized(b, e, &tight, h, size_at, true) {
-                Ok(n) => take_finer(slot, n),
+                Ok(n) => {
+                    if let Some(reason) = take_finer(slot, n) {
+                        kept.push(crate::RefusedEdge { edge: e, reason });
+                    }
+                }
                 Err(why) => kept.push(crate::RefusedEdge {
                     edge: e,
                     reason: why.to_string(),
