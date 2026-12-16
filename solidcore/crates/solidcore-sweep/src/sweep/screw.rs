@@ -1998,33 +1998,93 @@ fn sweep_pieces(
 /// which can fail the surface corner check even though the wall is regular.
 /// Rephase before constructing caps, nets and definitions so they share the seam.
 fn section_seam(k: &Kernel, profile: &[Curve], m: &Screw) -> Result<Vec<Curve>> {
-    use crate::curve::ellipse::Ellipse;
     use crate::nurbs::b_spline_curve::NurbCircleParam;
 
     let mut section = profile.to_vec();
     let [curve] = profile else {
         return Ok(section);
     };
-    if bspline_of(curve)?.form() != BSplineCurveForm::CircularArc {
+    let spline = bspline_of(curve)?;
+    if spline.degree()? != 2 || !curve.is_closed(k, &curve.natural_interval(), 0.0)? {
         return Ok(section);
     }
-    let Some(circle) = Ellipse::is_nurb_curve_circle(k, curve, None)? else {
+    // There is no closed-net rotation API here. Only replace a quadratic whose
+    // complete control data proves it is circular; recognition samples cannot
+    // establish this (a control point between samples may have moved).
+    let (points, weights) = spline.control_polygon()?;
+    let (_, multiplicities) = spline.knots(None)?;
+    if points.len() < 5
+        || points.len() % 2 != 1
+        || weights.len() != points.len()
+        || multiplicities.first() != Some(&3)
+        || multiplicities.last() != Some(&3)
+        || multiplicities
+            .iter()
+            .skip(1)
+            .take(multiplicities.len().saturating_sub(2))
+            .any(|&n| n != 2)
+        || points
+            .iter()
+            .any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite())
+        || weights.iter().any(|w| !w.is_finite())
+    {
+        return Ok(section);
+    }
+    let (Some(&a), Some(&b), Some(&c)) = (points.first(), points.get(2), points.get(4)) else {
         return Ok(section);
     };
-    // A closed circular arc has no geometric endpoint; its seam is free.
-    if !curve.is_closed(k, &curve.natural_interval(), 0.0)? {
+    let u = b - a;
+    let v = c - a;
+    let n = u.cross(v);
+    let n2 = n.dot(n);
+    if !(n2 > 0.0 && n2.is_finite()) {
         return Ok(section);
     }
-    let frame = circle.position();
-    let mut normal = frame.z_axis();
-    if circle.inside_out() {
-        normal = -normal;
+    let centre = a + (n.cross(u) * v.dot(v) + v.cross(n) * u.dot(u)) * (0.5 / n2);
+    let radius = (a - centre).length();
+    if !(radius > 0.0 && radius.is_finite()) {
+        return Ok(section);
+    }
+    let normal = n * (1.0 / n.length());
+    let tol = crate::math::EFF_ZERO;
+    // Lengths carry the rounding of the coordinates they come from: scale by the
+    // section's own size and position, so a far or large circle still certifies.
+    let length_tol = tol * (1.0 + radius + centre.length());
+    let mut angle = 0.0;
+    for (p, w) in points
+        .windows(3)
+        .step_by(2)
+        .zip(weights.windows(3).step_by(2))
+    {
+        let ([a, b, c], [wa, wb, wc]) = (p, w) else {
+            return Ok(section);
+        };
+        let u = *a - centre;
+        let v = *c - centre;
+        let cos2 = (1.0 + u.dot(v) / (radius * radius)) * 0.5;
+        // Rational quadratic arc: endpoint weights agree, middle weight is
+        // cos(half-angle), and its pole is the intersection of endpoint tangents.
+        let sine = u.cross(v).dot(normal);
+        if !(cos2 > 0.0 && sine > 0.0 && *wa > 0.0 && *wb > 0.0 && *wc > 0.0)
+            || (wc / wa - 1.0).abs() > tol
+            || (wb / wa - cos2.sqrt()).abs() > tol
+            || (u.length() - radius).abs() > length_tol
+            || (v.length() - radius).abs() > length_tol
+            || u.dot(normal).abs() > length_tol
+            || v.dot(normal).abs() > length_tol
+            || (*b - (centre + (u + v) * (0.5 / cos2))).length() > length_tol / cos2
+        {
+            return Ok(section);
+        }
+        angle += det::atan2(sine, u.dot(v));
+    }
+    if (angle - TAU).abs() > tol {
+        return Ok(section);
     }
     // Exact parallelism only: no new angular tolerance or change of plane.
     if normal.cross(m.k).length() > 0.0 {
         return Ok(section);
     }
-    let centre = frame.origin();
     let offset = centre - m.o;
     let radial = offset - m.k * offset.dot(m.k);
     let reach = radial.length();
@@ -2036,7 +2096,7 @@ fn section_seam(k: &Kernel, profile: &[Curve], m: &Screw) -> Result<Vec<Curve>> 
     let rebased = BSplineCurve::create_circle_segment(
         3,
         &placement,
-        circle.x_radius(),
+        radius,
         0.0,
         360.0,
         NurbCircleParam::Quadratic,

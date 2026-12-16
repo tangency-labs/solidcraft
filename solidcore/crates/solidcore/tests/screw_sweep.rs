@@ -1814,6 +1814,86 @@ fn issue_23886_square_disc_screw_has_no_flat_seam_corner() {
     }
 }
 
+/// A 32-span rational circle with one pole moved between recognition samples.
+#[test]
+fn screw_keeps_an_off_sample_quadratic_section_displacement() {
+    use solidcore::curve::ellipse::Ellipse;
+    use solidcore::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+
+    let mut k = Kernel::default();
+    let half = PI / 32.0;
+    let w = half.cos();
+    let mut points = Vec::new();
+    let mut weights = Vec::new();
+    for i in 0..=64 {
+        let angle = i as f64 * half;
+        let scale = if i % 2 == 0 { 1.0 } else { 1.0 / w };
+        points.push(Point3::new(
+            10.0 + scale * angle.cos(),
+            scale * angle.sin(),
+            0.0,
+        ));
+        weights.push(if i % 2 == 0 { 1.0 } else { w });
+    }
+    points[64] = points[0];
+    let pole = points[3];
+    points[3].x += 0.05;
+    let knots: Vec<_> = (0..=32).map(|i| i as f64 / 32.0).collect();
+    let mut multiplicities = vec![2; 33];
+    multiplicities[0] = 3;
+    multiplicities[32] = 3;
+    let section = Curve::from(
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 2,
+            control_points: &points,
+            form: BSplineCurveForm::CircularArc,
+            knot_multiplicities: &multiplicities,
+            knots: &knots,
+            knot_type: KnotType::default(),
+            weights: Some(&weights),
+            trim: None,
+        })
+        .unwrap(),
+    );
+    // This is exactly the old acceptance predicate: restoring the old seam
+    // reconstruction loses the displacement despite passing this recognition.
+    assert!(Ellipse::is_nurb_curve_circle(&k, &section, None)
+        .unwrap()
+        .is_some());
+    let t = 1.5 / 32.0;
+    // At the span midpoint Bernstein weights are (1/4, 1/2, 1/4).
+    let base = Point3::new(
+        (points[2].x + 2.0 * w * pole.x + points[4].x) / (2.0 + 2.0 * w),
+        (points[2].y + 2.0 * w * pole.y + points[4].y) / (2.0 + 2.0 * w),
+        0.0,
+    );
+    let expected = base + Vec3::X * (0.05 * w / (1.0 + w));
+    assert!((section.evaluate_point(&k, t).unwrap() - expected).length() < 1e-12);
+    let body = solidcore::sweep::screw::screw_sweep_with_body(
+        &mut k,
+        &[section],
+        O,
+        Z,
+        0.5,
+        0.125,
+        None,
+        1e-4,
+        Walls::Joined,
+    )
+    .unwrap();
+    let surfaces = walls(&body);
+    assert!(!surfaces.is_empty());
+    for wall in surfaces {
+        let sweep = wall.procedural_sweep().unwrap();
+        let got = sweep.definition().profile().evaluate_point(t).unwrap();
+        assert!(
+            (got - expected).length() < 1e-12,
+            "section changed: {got:?}"
+        );
+    }
+}
+
 /// A normal offset of an M20 thread and its lands has shallow cap intersections.
 /// A coarse cap–flank rail can miss the land's corner even when its fit passes
 /// the face tolerance, leaving the exact attempt to fall back to spline faces.
