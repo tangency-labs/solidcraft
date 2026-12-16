@@ -691,7 +691,7 @@ const INSIDE_ROUNDS_30027: [f64; 11] = [1e-6, 2e-6, 5e-6, 1e-5, 1.5e-5, 2e-5, 3e
 /// Shells the `rounded` body and checks it against the closed-form volume `want`. #30027 accepts the inside
 /// round kept or closed to the sharp corner, which differ by at most (1 - π/4)·d²·54 (1.2e-7 mm³
 /// at d = 1e-4); SMLib's volume at relative accuracy 1e-8 (2e-4 mm³ here) with a bound of 1e-7 of
-/// the volume (2e-3 mm³) takes both and still tells apart the outer rounds of neighbouring `d`.
+/// the volume (2e-3 mm³) takes both. The block's topology and radii are checked separately.
 fn shell_30027<E: std::fmt::Display>(tag: &str, rounded: std::result::Result<Body, E>, open: Vec3, wall: f64, want: f64, failures: &mut Vec<String>) {
     let body = match rounded {
         Ok(body) => body,
@@ -736,21 +736,25 @@ fn issue_30027_shell_one_round_a_hair_larger_than_the_wall() {
     assert!(failures.is_empty(), "#30027 one edge, {} of {} refused or wrong:\n{}", failures.len(), INSIDE_ROUNDS_30027.len(), failures.join("\n"));
 }
 
-/// Volume barely distinguishes a sharp inside edge from a tiny round. At the smallest
-/// supported fillet radius (eight body tolerances) the cylinder itself must survive.
+/// The rounded block has six outer faces, one bottom rim face, and five cavity walls.
+/// Its outer edges and vertices number 15 and 10 (three edges and two vertices more
+/// than a sharp box). The sharp cavity contributes 12 edges and 8 vertices. A retained
+/// inner round adds its cylinder, three edges, and two vertices to that cavity.
 #[test]
-fn issue_30027_shell_keeps_a_supported_inside_round() {
+fn issue_30027_shell_keeps_the_outside_round_and_resolves_the_inside() {
     let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 25.0)).unwrap();
-    for d in [8e-5, 1e-4] {
+    for (d, keeps_inside) in [(2e-5, false), (8e-5, true), (1e-4, true)] {
         let rounded = fillet(&block, &[Vec3::new(30.0, 0.0, 25.0)], 3.0 + d).unwrap();
         let body = shell(&rounded, &[Vec3::new(30.0, 20.0, 0.0)], 3.0).unwrap();
-        for expected in [d, 3.0 + d] {
-            assert!(
-                (0..body.face_count())
-                    .any(|i| matches!(face_surface(&body, i), Some(FaceSurface::Cylinder { radius, .. }) if (radius - expected).abs() < 1e-9)),
-                "missing cylinder of radius {expected} for d={d:e}"
-            );
-        }
+        let expected = if keeps_inside { (13, 30, 20, 1) } else { (12, 27, 18, 1) };
+        assert_eq!((body.face_count(), body.edge_count(), body.vertex_count(), body.shell_count()), expected, "topology at d={d:e}");
+        let cylinder_count = |r: f64| {
+            (0..body.face_count())
+                .filter(|&i| matches!(face_surface(&body, i), Some(FaceSurface::Cylinder { radius, .. }) if (radius - r).abs() < 1e-9))
+                .count()
+        };
+        assert_eq!(cylinder_count(3.0 + d), 1, "outer cylinder at d={d:e}");
+        assert_eq!(cylinder_count(d), usize::from(keeps_inside), "inner cylinder at d={d:e}");
     }
 }
 
