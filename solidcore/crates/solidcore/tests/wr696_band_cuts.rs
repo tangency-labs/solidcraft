@@ -331,6 +331,28 @@ fn blend_edits_seed_the_records_of_new_objects_only() {
     }
 }
 
+/// #6478: a blend's roll-over pass lists each face's edges once and keeps its smooth ones, so a
+/// round beside the plate's top face reads only those (none, for rims at right angles), not all
+/// the face's edges for every round. The rims of plates of 4 x 4 and 8 x 8 holes at an 8 mm
+/// pitch are chamfered (volume checked in `chamfered_holed_plate`): 68 and 260 edges listed,
+/// under 5 per hole, with the same tangency tests as before (52 and 196). Listing the face for
+/// each round, as before, lists 736 and 9,088 (736 > 80 fails at the first plate), growing with
+/// the square of the holes.
+#[test]
+fn rounds_beside_a_face_of_many_holes_list_its_edges_once() {
+    for n in [4, 8] {
+        let k = chamfered_holed_plate(n, 8.0 * f64::from(n));
+        let listed = k.work_counters.rollover_edge_visits();
+        let holes = u64::from(n * n);
+        eprintln!("{n} x {n} holes: {listed} edges listed");
+        assert!(listed > 0, "{n} x {n}: no face was listed");
+        assert!(
+            listed <= 5 * holes,
+            "{n} x {n}: {listed} edges listed, over 5 for each of the {holes} holes"
+        );
+    }
+}
+
 fn chamfered_holed_plate(n: u32, side: f64) -> Kernel {
     use std::f64::consts::PI;
     let pitch = side / f64::from(n);
