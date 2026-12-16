@@ -94,7 +94,9 @@ pub use solidcore::sweep::skin_round_walls::StationMap;
 /// A profile arc of [`skin_with_round_walls`]: its centre, its axis and its radius.
 pub type ProfileArc = ([f64; 3], [f64; 3], f64);
 
-use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Outward};
+use crate::body::{
+    fails_level2, finish_closed, finish_proved, finish_under, Body, Contract, Expect, Outward,
+};
 use crate::error::status;
 use crate::order::{self, Order};
 use crate::session::{read_body, run, with_body};
@@ -2255,7 +2257,8 @@ pub fn unify_loft_curves(columns: &[Vec<LoftCurve>]) -> Result<Vec<Vec<LoftCurve
 ///
 /// # Errors
 /// [`Error::Argument`] for a section or number refused; the kernel's status; [`Error::Empty`],
-/// [`Error::NotSolid`].
+/// [`Error::NotSolid`]; [`Error::Refused`] for a skin that fails the validity check (walls that
+/// cross each other or the ends, or fold) or comes out inside out.
 pub fn loft(sections: &[Vec<Curve>], degree: u32, cap: bool) -> Result<Body> {
     skinned_loft(sections, degree, cap, [LoftLeave::default(); 2], false)
 }
@@ -2396,10 +2399,47 @@ fn skinned_loft(
             matched,
         );
         match skin {
-            Ok(r) => finish_closed(k, r.brep, if cap { Expect::SOLID } else { Expect::FACES }),
+            Ok(r) => skin_finished(k, r.brep, cap),
             Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         }
     })
+}
+
+/// A loft's skin as its result, as the kernel made it where it passes the validity check (and
+/// with `cap`, is a closed solid whose volume is not proved negative). A skin whose walls cross
+/// each other or its own end faces, or fold over, is refused where it was returned as it was:
+/// a loft through four squares whose walls come back through its last section, a sheet between
+/// two lines running opposite ways, a loft whose sections go back down and come out inside out
+/// (found by SCX's truth catalogue). A volume whose sign is not decided keeps the skin.
+///
+/// # Errors
+/// The kernel's, from the tests.
+fn skin_finished(k: &mut Kernel, brep: Brep, cap: bool) -> solidcore::Result<Out<Brep>> {
+    let expect = if cap { Expect::SOLID } else { Expect::FACES };
+    let mut b = match finish_closed(k, brep, expect)? {
+        Ok(b) => b,
+        Err(e) => return Ok(Err(e)),
+    };
+    if fails_level2(k, &mut b)? {
+        return Ok(Err(Error::Refused {
+            operation: "loft",
+            reason: if cap {
+                "the loft's walls cross each other or its ends, or fold: it fails the validity check"
+            } else {
+                "the lofted sheet folds or crosses itself: it fails the validity check"
+            },
+        }));
+    }
+    if cap {
+        use solidcore::mass::enclosure::{volume_sign, VolumeSign};
+        if let VolumeSign::Negative(_) = volume_sign(k, &mut b)? {
+            return Ok(Err(Error::Refused {
+                operation: "loft",
+                reason: "the loft comes out inside out: its sections turn back across each other",
+            }));
+        }
+    }
+    Ok(Ok(b))
 }
 
 /// A loft of two sections of lines in equal number (three or more), each one closed loop,
@@ -2721,7 +2761,7 @@ fn skinned_sheet(
                 SkinSources::Traced(faces) => Some(faces),
                 SkinSources::NotTraced { .. } => None,
             };
-            Ok(finish_closed(k, skin.brep, Expect::FACES)?.map(|b| (b, traced)))
+            Ok(skin_finished(k, skin.brep, false)?.map(|b| (b, traced)))
         },
     )?;
     let (brep, traced) = made?;

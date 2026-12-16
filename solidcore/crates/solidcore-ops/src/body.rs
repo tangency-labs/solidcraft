@@ -1429,6 +1429,16 @@ fn level2(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<Option<BrepCheck>> 
     }
 }
 
+/// Whether `b` fails the validity check at level 2; `false` where the check cannot be run on
+/// it ([`level2`]). For a result with no solid test of its own to keep (a sheet) that must not
+/// come back broken.
+///
+/// # Errors
+/// The kernel's other errors from the check, a cancellation among them.
+pub(crate) fn fails_level2(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<bool> {
+    Ok(level2(k, b)?.is_some_and(|c| !c.is_valid()))
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests: the level-2 checks of an input this thread made ([`Expect::with_valid`]).
