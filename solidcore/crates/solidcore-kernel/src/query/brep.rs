@@ -1833,6 +1833,8 @@ impl<'a> BrepQuery<'a> {
         // none), `None` on failure.
         // (the solve of each ray fire builds the cache when needed; the face caches its
         // solves make are kept for the next, `bp2::ray_fire` on them)
+        // the axes in firing order, those that graze a cylinder last
+        let rays = classify_rays(target.shared(), point, point_zone_tol_3d)?;
         let mut fire = |direction: Vec3| -> Result<Option<Option<RegionId>>> {
             let b = target.mutable()?;
             let fired = self.cache(k, b).and_then(|cache| {
@@ -1861,7 +1863,7 @@ impl<'a> BrepQuery<'a> {
             Ok(native_failure(fired)?.map(|r| r.region))
         };
         let mut region = None;
-        for (forward, backward) in classify_rays(target.shared(), point, point_zone_tol_3d)? {
+        for (forward, backward) in rays {
             region = match fire(forward)? {
                 Some(r) => r,
                 None => fire(backward)?.flatten(),
