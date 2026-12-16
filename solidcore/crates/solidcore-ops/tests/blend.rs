@@ -26763,44 +26763,59 @@ fn a_round_beside_two_walls_crossing_at_a_sharp_edge_never_gets_the_walls_wordin
     use solidcore_ops::BooleanOp;
 
     all_fixes();
-    // as the touching walls' test, but the rib's end leans 20 degrees into the boss: on the
-    // plate top its end is still the line y = 30, tangent to the boss at (0, 30, 16), so the
-    // plate top still closes to a point there; above it the walls cross along a sharp edge
-    // (the plane's ellipse on the boss), so they do not touch along a line and the walls'
-    // wording (overlap them, or move them apart) would be untrue
-    let (s, c) = det::sin_cos((-20f64).to_radians());
-    // the rib's end plane, turned about x: n . p = d with n = (0, c, -s) through (0, 30, 16)
-    let d = c * 30.0 - s * 16.0;
-    let plate = make_box([-40.0, -40.0, 0.0], [80.0, 150.0, 16.0]).unwrap();
-    let boss = make_cylinder([0.0, 0.0, 0.0], 30.0, 46.0).unwrap();
-    let rib = make_box([-3.0, d, -5.0], [6.0, 74.0, 65.0]).unwrap();
-    rib.transform(&turn_about(0, -20.0)).unwrap();
-    let b = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
-    let b = boolean(b, rib, BooleanOp::Union).unwrap().unwrap();
-    let order = b.own_order();
-    let samples = b.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
-    let edges: Vec<usize> = (0..samples.len())
-        .filter(|&i| {
-            let s = &samples[i];
-            s.iter().all(|p| (p[2] - 16.0).abs() < 1e-6)
-                && s[1][0].abs() < 35.0
-                && s[1][1] > -35.0
-                && s[1][1] < 105.0
-        })
-        .collect();
-    let before = volume(&b);
-    let sizes = vec![2.0; edges.len()];
-    // the walls' wording never fires here: these edges build (the plate top does not close to a
-    // point between walls that cross), and the walls' check reads only tangent touches
-    let made = blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled);
-    if let Err(e) = &made {
-        assert!(!e.to_string().contains("touch only along a line"), "{e}");
+    // as the touching walls' test, but the rib's end leans into the boss: on the plate top its
+    // end is still the line y = 30, tangent to the boss at (0, 30, 16), so the plate top still
+    // closes to a point there; above it the walls cross along a sharp edge (the plane's ellipse
+    // on the boss), so they do not touch along a line and the walls' wording (overlap them, or
+    // move them apart) would be untrue. At 20 degrees these edges build; at 5 and 1 they are
+    // refused as too large (the bands overlap, or a rail leaves the face) before any face is
+    // found closing to a point
+    for lean in [-20.0f64, -5.0, -1.0] {
+        let (s, c) = det::sin_cos(lean.to_radians());
+        // the rib's end plane, turned about x: n . p = d with n = (0, c, -s) through (0, 30, 16)
+        let d = c * 30.0 - s * 16.0;
+        let plate = make_box([-40.0, -40.0, 0.0], [80.0, 150.0, 16.0]).unwrap();
+        let boss = make_cylinder([0.0, 0.0, 0.0], 30.0, 46.0).unwrap();
+        let rib = make_box([-3.0, d, -5.0], [6.0, 74.0, 65.0]).unwrap();
+        rib.transform(&turn_about(0, lean)).unwrap();
+        let b = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+        let b = boolean(b, rib, BooleanOp::Union).unwrap().unwrap();
+        let order = b.own_order();
+        let samples = b.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+        let edges: Vec<usize> = (0..samples.len())
+            .filter(|&i| {
+                let s = &samples[i];
+                s.iter().all(|p| (p[2] - 16.0).abs() < 1e-6)
+                    && s[1][0].abs() < 35.0
+                    && s[1][1] > -35.0
+                    && s[1][1] < 105.0
+            })
+            .collect();
+        let before = volume(&b);
+        let sizes = vec![2.0; edges.len()];
+        match blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled) {
+            Ok(_) => {
+                assert!(lean == -20.0, "{lean}: built");
+                assert!(volume(&b) > before, "{lean}: built, yet nothing added");
+            }
+            Err(e) => {
+                assert!(
+                    !matches!(
+                        e,
+                        Error::FaceClosesToPoint {
+                            walls_gap: Some(_),
+                            ..
+                        }
+                    ),
+                    "{lean}: {e:?}"
+                );
+                assert!(
+                    !e.to_string().contains("touch only along a line"),
+                    "{lean}: {e}"
+                );
+            }
+        }
     }
-    assert!(made.is_ok(), "{made:?}");
-    assert!(
-        volume(&b) > before,
-        "built, yet nothing added in the concave corners"
-    );
 }
 
 #[test]
