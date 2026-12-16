@@ -3532,13 +3532,23 @@ fn manifold_boolean_transformed(
     // This outer scope matches sTempXfm's lifetime: every Result exit from the
     // complete operation (including imprint, extraction and deletion) first
     // leaves its mark/edit scopes, then restores only surviving operands.
+    let shift_scale = transform.shift_scale();
     let mut environment = (kernels, intersector, attributes, kept);
     transform.run(
         primary,
         other,
         &mut environment,
         |(kernels, intersector, attributes, _), primary, other| {
-            manifold_boolean_translated(
+            let prev_primary = kernels
+                .primary
+                .caches
+                .origin_shift_scale
+                .replace(shift_scale);
+            let prev_other = kernels
+                .other
+                .as_deref()
+                .map(|k| k.caches.origin_shift_scale.replace(shift_scale));
+            let out = manifold_boolean_translated(
                 kernels,
                 primary,
                 other,
@@ -3549,7 +3559,12 @@ fn manifold_boolean_transformed(
                 manifold,
                 operation,
                 caller_lock,
-            )
+            );
+            kernels.primary.caches.origin_shift_scale.set(prev_primary);
+            if let (Some(k), Some(prev)) = (kernels.other.as_deref(), prev_other) {
+                k.caches.origin_shift_scale.set(prev);
+            }
+            out
         },
         |(kernels, intersector, attributes, kept), brep, is_other, xfm, scale, scale_tol| {
             shift_operand(

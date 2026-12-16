@@ -15197,21 +15197,9 @@ fn issue_33627_pins_beside_block_union_order_and_frame_invariant() {
         // Standard column-vector Rodrigues R(axis, angle); rows of `transform` are images of x,y,z
         // so row i is column i of R (i.e. R^T).
         let r = [
-            [
-                c + ux * ux * t,
-                ux * uy * t - uz * s,
-                ux * uz * t + uy * s,
-            ],
-            [
-                uy * ux * t + uz * s,
-                c + uy * uy * t,
-                uy * uz * t - ux * s,
-            ],
-            [
-                uz * ux * t - uy * s,
-                uz * uy * t + ux * s,
-                c + uz * uz * t,
-            ],
+            [c + ux * ux * t, ux * uy * t - uz * s, ux * uz * t + uy * s],
+            [uy * ux * t + uz * s, c + uy * uy * t, uy * uz * t - ux * s],
+            [uz * ux * t - uy * s, uz * uy * t + ux * s, c + uz * uz * t],
         ];
         [
             [r[0][0], r[1][0], r[2][0], 0.0],
@@ -15228,7 +15216,11 @@ fn issue_33627_pins_beside_block_union_order_and_frame_invariant() {
         ("unturned", None),
         (
             "rot30z",
-            Some(rigid_matrix([0.0, 0.0, 1.0], 30.0_f64.to_radians(), [0.0; 3])),
+            Some(rigid_matrix(
+                [0.0, 0.0, 1.0],
+                30.0_f64.to_radians(),
+                [0.0; 3],
+            )),
         ),
         (
             "near_rot",
@@ -15266,7 +15258,7 @@ fn issue_33627_pins_beside_block_union_order_and_frame_invariant() {
                 continue;
             }
         };
-        let v_p1q = p1q.volume(1e-10).unwrap();
+        let v_p1q = p1q.volume(1e-7).unwrap();
         if (v_p1q - want_p1q).abs() > 1e-6 * want_p1q {
             failures.push(format!(
                 "{frame_name}: p1 U q vol {v_p1q:.9} != {want_p1q:.9}"
@@ -15306,11 +15298,16 @@ fn issue_33627_pins_beside_block_union_order_and_frame_invariant() {
                 }
             };
             let chk = res.check(CheckLevel::All).unwrap();
-            let v = res.volume(1e-10).unwrap();
+            let solids = res.solid_count().unwrap();
+            let v = res.volume(1e-7).unwrap();
             if !chk.is_valid() {
                 failures.push(format!(
-                    "{frame_name} [{order_name}] invalid (vol={v:.9}, want={want_total:.9}): {}",
+                    "{frame_name} [{order_name}] invalid (solids={solids}, vol={v:.9}, want={want_total:.9}): {}",
                     chk.text.lines().take(3).collect::<Vec<_>>().join(" | ")
+                ));
+            } else if solids != 1 {
+                failures.push(format!(
+                    "{frame_name} [{order_name}] solids={solids} != 1 (vol={v:.9})"
                 ));
             } else if (v - want_total).abs() > 1e-6 {
                 failures.push(format!(

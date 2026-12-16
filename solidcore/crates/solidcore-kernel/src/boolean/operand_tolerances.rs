@@ -225,8 +225,14 @@ fn tightened_to_finer(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> 
         _ => return Ok(()),
     };
     // (the kernel holds a zone tolerance, half the intersection tolerance a record and a file
-    // state)
-    let need = zone_tolerance(FEATURE_MARGIN * shortest_edge(fine)?).max(fine.tolerance());
+    // state). A finer-than-default operand may carry sub-default feature separations (such as
+    // close disjoint solids or loops, not only short edges) that require its own zone
+    // tolerance to stay distinct, regardless of operand order.
+    let need = if fine.tolerance() < ZONE_TOL_3D {
+        fine.tolerance()
+    } else {
+        zone_tolerance(FEATURE_MARGIN * shortest_edge(fine)?).max(fine.tolerance())
+    };
     if need.partial_cmp(&coarse.tolerance()) != Some(core::cmp::Ordering::Less) {
         return Ok(());
     }
@@ -723,5 +729,42 @@ mod tests {
         let near: Vec<f64> = balls.near(9.9999).iter().map(|b| b.0.x).collect();
         assert_eq!(near, vec![9.9998, 10.0, 10.0001]);
         assert!(balls.near(5.0).is_empty());
+    }
+
+    /// A default-tolerance valid operand paired with a sub-default operand tightens to the
+    /// finer operand's zone tolerance in both operand orders, even when the finer operand's
+    /// edges are long.
+    #[test]
+    fn matched_tolerances_tightens_default_peer_to_sub_default_operand_both_orders() {
+        let mut k = Kernel::default();
+        let make_pair = |k: &mut Kernel| {
+            let mut fine = crate::primitive::api_primitives::create_box(
+                k,
+                Point3::new(0.0, 0.0, 0.0),
+                0.1,
+                0.1,
+                0.3,
+            )
+            .unwrap();
+            tightened(k, &mut fine, 1e-6).unwrap();
+            let coarse = crate::primitive::api_primitives::create_box(
+                k,
+                Point3::new(-2.0, -2.0, 0.0),
+                4.0,
+                4.0,
+                1.0,
+            )
+            .unwrap();
+            (fine, coarse)
+        };
+        let (mut fine, mut coarse) = make_pair(&mut k);
+        matched_tolerances(&mut k, &mut fine, &mut coarse).unwrap();
+        assert_eq!(fine.tolerance(), 1e-6);
+        assert_eq!(coarse.tolerance(), 1e-6);
+
+        let (mut fine, mut coarse) = make_pair(&mut k);
+        matched_tolerances(&mut k, &mut coarse, &mut fine).unwrap();
+        assert_eq!(fine.tolerance(), 1e-6);
+        assert_eq!(coarse.tolerance(), 1e-6);
     }
 }

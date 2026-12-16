@@ -1787,6 +1787,15 @@ pub struct TemporaryBrepTransform {
 }
 
 impl TemporaryBrepTransform {
+    /// Magnitude of the world-coordinate origin shift applied to the operands, or `0.0`
+    /// when no shift was applied.
+    #[must_use]
+    pub fn shift_scale(&self) -> f64 {
+        self.inverse
+            .as_ref()
+            .map_or(0.0, |xfm| xfm.origin().max_dimension())
+    }
+
     /// Explicit destructor for a completed scope with borrowed operands. `false`
     /// identifies the primary operand and `true` the other; the callback applies
     /// the placement with its live context and notification/attribute state.

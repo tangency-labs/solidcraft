@@ -1,0 +1,1 @@
+boolean: preserve face zone tolerance in loop checks, sub-default operand tolerance across operand orders, and parallel-cylinder tangency across origin-shift rounding
