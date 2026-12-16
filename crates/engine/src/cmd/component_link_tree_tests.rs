@@ -3521,3 +3521,116 @@ fn opening_settles_unchanged_old_link_while_leaving_changed_sibling_untouched() 
     assert_eq!(changed_of("LinkA"), json!(false), "{links}");
     assert_eq!(changed_of("LinkB"), json!(true), "{links}");
 }
+
+/// Replacing the source file (or a nested left-out dependency) between `settle_old_links`'s
+/// upfront digest check and `update_links`'s actual read must never silently pull the new geometry
+/// into the opened assembly: the saved bodies, unsettled values, and `changed: true` stay intact,
+/// while an explicit `component.update_links` still applies the update normally.
+#[test]
+fn opening_does_not_settle_link_replaced_between_digest_check_and_update_links_reread() {
+    let dir = scratch("old-saved-link-toctou");
+    let (child, child_v2, parent) = (dir.join("child.sc"), dir.join("child_v2.sc"), dir.join("parent.sc"));
+
+    let mut source = Session::default();
+    run(&mut source, "parameters.add", json!({"name": "span", "expression": "500 mm"}));
+    run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut source, "component.create", json!({"name": "Cable", "virtual": true, "bom_quantity": "2 * span + 50 mm"}));
+    run(&mut source, "component.metadata.set", json!({"component": "Cable", "part_number_expression": "'CAB-' + number(span, 0)"}));
+    run(&mut source, "file.save", json!({"path": child}));
+
+    let mut host = Session::default();
+    run(&mut host, "component.insert_design", json!({"path": child, "structure": true}));
+    let cable = host.doc.components.iter().find(|c| c.name == "Cable").map(|c| c.id).unwrap();
+    let part = &mut host.doc_mut().components.iter_mut().find(|c| c.id == cable).unwrap().metadata.0;
+    part.insert("bom_quantity".into(), json!("2 * span + 50 mm"));
+    part.insert("part_number_expression".into(), json!("'CAB-' + number(span, 0)"));
+    run(&mut host, "parameters.add", json!({"name": "span", "expression": "3000 mm"}));
+    run(&mut host, "file.save", json!({"path": parent, "linked_bodies": true}));
+
+    // Build replacement child v2 offline (2 bodies, 3000 mm3, span 600 mm) so disk still holds v1 during settle pre-check.
+    let mut edited = Session::default();
+    run(&mut edited, "parameters.add", json!({"name": "span", "expression": "600 mm"}));
+    run(&mut edited, "solid.box", json!({"length": 20, "width": 10, "height": 10}));
+    run(&mut edited, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]}));
+    run(&mut edited, "component.create", json!({"name": "Cable", "virtual": true, "bom_quantity": "2 * span + 50 mm"}));
+    run(&mut edited, "component.metadata.set", json!({"component": "Cable", "part_number_expression": "'CAB-' + number(span, 0)"}));
+    run(&mut edited, "file.save", json!({"path": child_v2}));
+    let v2_bytes = std::fs::read(&child_v2).unwrap();
+
+    let mut reopened = super::with_before_settle_reread(
+        {
+            let child = child.clone();
+            move || std::fs::write(&child, &v2_bytes).unwrap()
+        },
+        || open(&parent),
+    );
+    assert_eq!(
+        reopened.world_state().unwrap().bodies.len(),
+        1,
+        "BUG-33952-TOCTOU: settle_old_links must keep saved bodies when source changes between digest check and update_links reread"
+    );
+    assert!((volume(&mut reopened) - 1000.0).abs() < 1e-3, "volume={}", volume(&mut reopened));
+    assert!(!reopened.is_dirty(), "skipping raced settle leaves assembly clean");
+
+    let listed = |s: &mut Session| {
+        let bom = run(s, "assembly.bom", json!({"levels": "all"}));
+        let row = bom["rows"].as_array().unwrap().iter().find(|r| r["definition"] == "Cable").unwrap().clone();
+        (row["part_number"].clone(), row["quantity"].clone())
+    };
+    assert_eq!(listed(&mut reopened), (json!("CAB-3000"), json!(6050.0)), "saved expression stays untouched until Update Links");
+    let links = run(&mut reopened, "component.links", json!({}));
+    assert_eq!(links["links"][0]["changed"], json!(true), "{links}");
+
+    // Ordinary explicit Update Links still reads and applies v2 normally.
+    run(&mut reopened, "component.update_links", json!({}));
+    assert_eq!(reopened.world_state().unwrap().bodies.len(), 2);
+    assert!((volume(&mut reopened) - 3000.0).abs() < 1e-3, "volume={}", volume(&mut reopened));
+    assert_eq!(listed(&mut reopened), (json!("CAB-600"), json!(1250.0)));
+    assert!(reopened.is_dirty());
+
+    // Nested left-out dependency replaced between pre-check and nested read also leaves parent untouched.
+    let (grand, grand_v2, sub, top) = (dir.join("grand.sc"), dir.join("grand_v2.sc"), dir.join("sub.sc"), dir.join("top.sc"));
+    let mut g = Session::default();
+    run(&mut g, "parameters.add", json!({"name": "span", "expression": "400 mm"}));
+    run(&mut g, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut g, "component.create", json!({"name": "CableNested", "virtual": true, "bom_quantity": "2 * span + 50 mm"}));
+    run(&mut g, "component.metadata.set", json!({"component": "CableNested", "part_number_expression": "'CABN-' + number(span, 0)"}));
+    run(&mut g, "file.save", json!({"path": grand}));
+
+    let mut s_sub = Session::default();
+    run(&mut s_sub, "component.insert_design", json!({"path": grand, "structure": true}));
+    run(&mut s_sub, "file.save", json!({"path": sub, "linked_bodies": false}));
+
+    let mut s_top = Session::default();
+    run(&mut s_top, "component.insert_design", json!({"path": sub, "structure": true}));
+    let cid = s_top.doc.components.iter().find(|c| c.name == "CableNested").map(|c| c.id).unwrap();
+    let md = &mut s_top.doc_mut().components.iter_mut().find(|c| c.id == cid).unwrap().metadata.0;
+    md.insert("bom_quantity".into(), json!("2 * span + 50 mm"));
+    md.insert("part_number_expression".into(), json!("'CABN-' + number(span, 0)"));
+    run(&mut s_top, "parameters.add", json!({"name": "span", "expression": "2000 mm"}));
+    run(&mut s_top, "file.save", json!({"path": top, "linked_bodies": true}));
+
+    let mut g2 = Session::default();
+    run(&mut g2, "parameters.add", json!({"name": "span", "expression": "700 mm"}));
+    run(&mut g2, "solid.box", json!({"length": 20, "width": 10, "height": 10}));
+    run(&mut g2, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]}));
+    run(&mut g2, "component.create", json!({"name": "CableNested", "virtual": true, "bom_quantity": "2 * span + 50 mm"}));
+    run(&mut g2, "component.metadata.set", json!({"component": "CableNested", "part_number_expression": "'CABN-' + number(span, 0)"}));
+    run(&mut g2, "file.save", json!({"path": grand_v2}));
+    let grand_v2_bytes = std::fs::read(&grand_v2).unwrap();
+
+    let mut reopened_top = super::with_before_settle_reread(
+        {
+            let grand = grand.clone();
+            move || std::fs::write(&grand, &grand_v2_bytes).unwrap()
+        },
+        || open(&top),
+    );
+    assert_eq!(
+        reopened_top.world_state().unwrap().bodies.len(),
+        1,
+        "BUG-33952-NESTED-TOCTOU: settle_old_links must not pull changed nested left-out link into parent"
+    );
+    assert!((volume(&mut reopened_top) - 1000.0).abs() < 1e-3);
+    assert!(!reopened_top.is_dirty());
+}
