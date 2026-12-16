@@ -3501,8 +3501,8 @@ mod tests {
         }
         h.frames(1);
 
-        assert!(h.app.session.model.checking_features(), "check still runs");
         assert_eq!(h.app.session.document_id, doc_a, "close with then_activate must not switch active tab while held requests wait");
+        assert!(h.app.session.model.checking_features(), "check still runs");
         assert_eq!(h.app.docs.count(), 4, "tab B must remain open behind held requests");
         assert!(held_read_reply.try_recv().is_err());
         assert!(held_box_reply.try_recv().is_err());
@@ -3555,10 +3555,15 @@ mod tests {
         assert_eq!(h.app.control_held.len(), 71, "all 71 requests queued in control_held");
         assert!(h.app.control_checks_waiting);
 
-        // Settle checks and run 1 frame (executes 64 reads; 6 reads + solid.box remain held).
+        // End the checks, then stop on the first frame that runs held requests: the frames before
+        // it only settle the checks. It runs 64 reads; 6 reads + solid.box remain held.
         end();
-        h.frames(1);
-        assert!(!h.app.control_held.is_empty(), "budget of 64 left remaining requests held");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.control_held.len() == 71 {
+            assert!(std::time::Instant::now() < deadline, "the held requests run once the check ended");
+            h.frames(1);
+        }
+        assert_eq!(h.app.control_held.len(), 7, "budget of 64 left remaining requests held");
         assert!(edit_reply.try_recv().is_err(), "box still waits in control_held");
 
         // Send a newer read while `solid.box` is still waiting in `control_held`.
