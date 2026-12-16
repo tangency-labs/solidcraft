@@ -240,8 +240,10 @@ fn listen_on_listener(
     wake: Wake,
 ) -> Option<(u16, server::Stop)> {
     let port = listener.local_addr().ok()?.port();
+    // Only the app's own channel marks its files, so a client looking for the app never finds the
+    // chat's endpoint (`patient`).
     match APP.token_path(port) {
-        Some(path) => match APP.write_token_file(&path, &token) {
+        Some(path) => match APP.write_token_file(&path, &token, !patient) {
             Ok(()) => {
                 solidcraft_engine::note!("SolidCraft: control server listening on 127.0.0.1:{port} (token in {})", path.display());
                 if let Ok(mut files) = TOKEN_FILES.lock() {
