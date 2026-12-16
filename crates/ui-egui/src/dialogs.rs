@@ -13842,7 +13842,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                         _ => None,
                     })
                     .collect();
-                crate::dialogs_fillet_groups::from_saved(&mut d, &own, &radius.to_string());
+                crate::dialogs_fillet_groups::from_saved(&mut d, &own, radius.as_ref());
             }
             // Setbacks: one distance at exactly the dialog's smooth-patch corners shows in Setback;
             // any other list (from the command) is kept as saved.

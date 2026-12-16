@@ -439,14 +439,14 @@ pub(crate) fn rows(
             Field::action(&card.pick_id, tr!("ui.fillet_group_pick_here"), !card.active, &mut card.activate).target(&card.pick_target),
         ];
         fields.push(Field::reference_card(&card.key, &card.title, "fillet", true, children).with_card_delete(
-            solidcraft_ui_intent::form::CardDelete { tooltip: &remove_tip, target: &card.delete_target, clicked: &mut card.removed },
+            solidcraft_ui_intent::form::CardDelete { tooltip: remove_tip, target: &card.delete_target, clicked: &mut card.removed },
         ));
     }
     if let Some(note) = &note {
         fields.push(Field::hint("fillet_groups_note", note));
     }
     fields.push(
-        Field::action("fillet_add_group", tr!("ui.fillet_group_add"), blocked.is_none(), &mut add).with_help(&tip).target("dialog:fillet_add_group"),
+        Field::action("fillet_add_group", tr!("ui.fillet_group_add"), blocked.is_none(), &mut add).with_help(tip).target("dialog:fillet_add_group"),
     );
     if let Some(reason) = &reason {
         fields.push(Field::hint("fillet_groups_blocked", reason));
