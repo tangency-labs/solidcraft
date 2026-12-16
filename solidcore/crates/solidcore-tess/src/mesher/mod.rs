@@ -2719,6 +2719,16 @@ fn relax_crowded_faces(
 /// half, so the chords of its two sides, each sagging toward the other, can't cross.
 const NARROW_SHARE: f64 = 1.0 / 2.0;
 
+/// Puts a narrow band's finer sampling `finer` of an edge in place of its first nodes `first`,
+/// when it is whole: a pass a bound stopped left part of the edge at its top-level spans, coarser
+/// there than the first sampling, though it may hold more nodes in all; and a pass with fewer nodes
+/// would take some away from the faces. Either way the edge keeps its first nodes.
+fn take_finer(first: &mut edges::Nodes, finer: edges::Nodes) {
+    if finer.capped.is_none() && finer.points.len() >= first.points.len() {
+        *first = finer;
+    }
+}
+
 /// Edge `edge` named with the bound that stopped its sampling, if one did: its sag is judged
 /// against the tolerance the edge was sampled to, a narrow band's finer one included (#33085),
 /// never the plan's, which would call a chord within the plan's tolerance but past the edge's
@@ -2780,10 +2790,7 @@ fn keep_narrow_faces_open(
         // the band asks), named with why.
         if let Some(slot) = nodes.get_mut(e) {
             match edges::sample_edge_sized(b, e, &tight, h, size_at, true) {
-                // A pass a bound stopped left part of the edge at its top-level spans, coarser
-                // there than the first sampling: the edge keeps its first nodes.
-                Ok(n) if n.capped.is_none() && n.points.len() >= slot.points.len() => *slot = n,
-                Ok(_) => {}
+                Ok(n) => take_finer(slot, n),
                 Err(why) => kept.push(crate::RefusedEdge {
                     edge: e,
                     reason: why.to_string(),
