@@ -711,9 +711,6 @@ pub struct FilletExecutive<O> {
     /// default, so a session nobody asks rolls past, as designs saved before the option do):
     /// rolls past (`FilletSession::set_keep_edges`).
     pub keep_edges: bool,
-    /// Not upstream: the turn the caller's tangent chain follows, in radians
-    /// (`FilletSession::set_chain_turn`).
-    pub chain_turn: Option<f64>,
     /// Not upstream (`false` from the constructor): set by `choose_cliff_overflow`
     /// when a blend's rails took the trim of [`Self::concave_overflow_trim`]
     /// (`FilletSession::took_concave_overflow_trim`).

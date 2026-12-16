@@ -56,7 +56,6 @@ fn runs_on_into(
     b: &mut Brep,
     e: EdgeId,
     tangency: f64,
-    turn: f64,
     run_out: bool,
 ) -> Result<Vec<(VertexId, EdgeId)>> {
     let mut out = Vec::new();
@@ -74,7 +73,6 @@ fn runs_on_into(
             fil_eu,
             &round,
             rad_to_deg(tangency),
-            rad_to_deg(turn),
             &[],
             false,
             run_out,
@@ -111,7 +109,7 @@ pub fn chains_among(
         if !ends.iter().enumerate().any(meets) {
             continue;
         }
-        for (_, f) in runs_on_into(k, b, e, tangency, tangency, false)? {
+        for (_, f) in runs_on_into(k, b, e, tangency, false)? {
             let Some(j) = edges.iter().position(|&x| x == f) else {
                 continue;
             };
@@ -162,7 +160,7 @@ pub fn tangent_chain(
     let mut next = 0;
     while let Some(&e) = chain.get(next) {
         next += 1;
-        for (_, f) in runs_on_into(k, b, e, tangency, tangency, false)? {
+        for (_, f) in runs_on_into(k, b, e, tangency, false)? {
             if !chain.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
                 chain.push(f);
             }
@@ -183,7 +181,7 @@ pub fn continuation(
     tangency: f64,
 ) -> Result<Option<(EdgeId, VertexId, EdgeId)>> {
     for &e in edges {
-        for (v, f) in runs_on_into(k, b, e, tangency, tangency, true)? {
+        for (v, f) in runs_on_into(k, b, e, tangency, true)? {
             if !edges.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
                 return Ok(Some((e, v, f)));
             }
@@ -203,10 +201,9 @@ pub fn continuation_at(
     e: EdgeId,
     v: VertexId,
     tangency: f64,
-    turn: f64,
     blended: &[EdgeId],
 ) -> Result<Option<EdgeId>> {
-    for (w, f) in runs_on_into(k, b, e, tangency, turn, true)? {
+    for (w, f) in runs_on_into(k, b, e, tangency, true)? {
         if w == v && !blended.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
             return Ok(Some(f));
         }
@@ -236,7 +233,7 @@ pub fn chain_continuation(
         ));
     }
     for &e in edges {
-        for (v, f) in runs_on_into(k, b, e, tangency, tangency, false)? {
+        for (v, f) in runs_on_into(k, b, e, tangency, false)? {
             if !edges.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
                 return Ok(Some((e, v, f)));
             }

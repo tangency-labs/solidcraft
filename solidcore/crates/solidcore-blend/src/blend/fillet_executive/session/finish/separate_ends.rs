@@ -58,7 +58,6 @@ impl FilletSession<'_> {
             SectionKind::Round => FilletSurfaceGeneratorType::Circular,
         };
         let keep_edges = self.executive.keep_edges;
-        let chain_turn = self.executive.chain_turn;
         let objects = &mut self.objects;
         let serial = objects.target_serial;
         let mut attrs = objects.attributes.clone();
@@ -80,9 +79,7 @@ impl FilletSession<'_> {
                     // sessions run. Import what survives back into this session.
                     target.set_attributes(body_attrs);
                     groups.build(k, target, |k, b, edges, sizes| {
-                        Ok(constant_group(
-                            k, b, edges, sizes, section, keep_edges, chain_turn,
-                        ))
+                        Ok(constant_group(k, b, edges, sizes, section, keep_edges))
                     })??;
                     super::super::seed_body_attributes(&mut attrs, target, serial)?;
                     target.take_attributes();
@@ -212,13 +209,11 @@ fn constant_group(
     sizes: &[f64],
     section: FilletSurfaceGeneratorType,
     keep_edges: bool,
-    chain_turn: Option<f64>,
 ) -> Result<()> {
     {
         let mut session = FilletSession::new(k, b)?;
         // as the session it was split off from: keeping the far edges or rolling past (#30466)
         session.set_keep_edges(keep_edges);
-        session.set_chain_turn(chain_turn);
         session.prepare_per_edge_constant_radius(k, edges, sizes, &[section], 1, 1.0)?;
         let tolerance = session.net_tolerance(k);
         NetScope::within_mut(k, tolerance, |k| session.do_fillet_within(k))?;

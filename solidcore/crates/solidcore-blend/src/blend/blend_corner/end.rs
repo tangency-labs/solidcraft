@@ -292,7 +292,6 @@ pub fn end_at_smooth_vertex(
     fil_eu: EdgeuseId,
     all_eus: &[EdgeuseId],
     tan_tol_deg: f64,
-    turn_tol_deg: f64,
     earlier_pass_faces: &[FaceId],
 ) -> Result<bool> {
     let found = continuing_edges(
@@ -302,7 +301,6 @@ pub fn end_at_smooth_vertex(
         fil_eu,
         all_eus,
         tan_tol_deg,
-        turn_tol_deg,
         earlier_pass_faces,
         true,
         true,
@@ -659,10 +657,8 @@ pub fn end_at_knife_overhang(
 /// runs on into at `vertex`, tangentially, each of its convexity (the fork's
 /// `EndAtSmoothVertex`'s test, 41a39ec; `first`: only the first found). Such an edge runs
 /// on along one of the edge's faces and leaves the vertex opposite to it, within
-/// `turn_tol_deg` (two edges leaving it the same way meet in a cusp, a knife edge's tip,
-/// which nothing continues). `turn_tol_deg` is the turn the caller's tangent chain follows,
-/// `tan_tol_deg` itself for a caller with no narrower one; `tan_tol_deg` classifies the
-/// faces' tangency.
+/// `tan_tol_deg` (two edges leaving it the same way meet in a cusp, a knife edge's tip,
+/// which nothing continues).
 ///
 /// An edge whose faces meet tangentially (a flat side running onto a round end) has no
 /// convexity and is no such edge: the End on the end face takes the vertex (the fork's
@@ -689,7 +685,6 @@ pub fn continuing_edges(
     fil_eu: EdgeuseId,
     all_eus: &[EdgeuseId],
     tan_tol_deg: f64,
-    turn_tol_deg: f64,
     earlier_pass_faces: &[FaceId],
     first: bool,
     run_out: bool,
@@ -750,11 +745,8 @@ pub fn continuing_edges(
         let [leave0, leave1] = leave;
         if along_its_face
             && leaves
-            && leave0.dot(leave1) < -det::cos(turn_tol_deg * (PI / 180.0))
-            // Compare the sectors meeting at this vertex. A region can contain
-            // both sectors of the candidate edge; its first arena use does not
-            // identify the sector on the shared face.
-            && same_convexity_edges(k, target, fil_eu, eu, vertex)?
+            && leave0.dot(leave1) < -det::cos(tan_tol_deg * (PI / 180.0))
+            && same_convexity_edges_round_vertex(k, target, fil_eu, other)?
             && !(run_out && run_on_leaves_the_part(k, target, vertex, fil_eu, eu, leave0)?)
         {
             found.push(other);
@@ -1583,12 +1575,11 @@ fn blend_runs_out_past_vertex(
         .ok_or_else(|| bad_input(OP, CornerInput::RingNotSet, None))?;
     let vertex = corner_vertex(corner)?;
     let tol = rad_to_deg(corner.tangency_tol_radians);
-    let turn = rad_to_deg(corner.turn_tol_radians());
-    let continues = continuing_edges(k, target, vertex, fil_eu, all, tol, turn, &[], true, false)?;
+    let continues = continuing_edges(k, target, vertex, fil_eu, all, tol, &[], true, false)?;
     if continues.is_empty() {
         return Ok(false);
     }
-    let capped = continuing_edges(k, target, vertex, fil_eu, all, tol, turn, &[], true, true)?;
+    let capped = continuing_edges(k, target, vertex, fil_eu, all, tol, &[], true, true)?;
     Ok(capped.is_empty())
 }
 
@@ -1731,8 +1722,7 @@ pub fn fit_of_end_into_the_part(
     }
     let vertex = corner_vertex(corner)?;
     let tol = rad_to_deg(corner.tangency_tol_radians);
-    let turn = rad_to_deg(corner.turn_tol_radians());
-    let continues = continuing_edges(k, target, vertex, fil_eu, all, tol, turn, &[], true, false)?;
+    let continues = continuing_edges(k, target, vertex, fil_eu, all, tol, &[], true, false)?;
     let Some(&next) = continues.first() else {
         return Ok(None);
     };
@@ -4760,11 +4750,9 @@ fn cap_end_whose_rail_misses_side_edge(
     let mut closes = false;
     if let Some(all) = corner.all_eus.as_deref() {
         let tol = rad_to_deg(corner.tangency_tol_radians);
-        let turn = rad_to_deg(corner.turn_tol_radians());
         closes = blend_face_closes_at(k, target, vertex, fil_eu, all, tol)?;
         if !closes
-            && !continuing_edges(k, target, vertex, fil_eu, all, tol, turn, &[], true, false)?
-                .is_empty()
+            && !continuing_edges(k, target, vertex, fil_eu, all, tol, &[], true, false)?.is_empty()
         {
             return Ok(MissedEnd::NotTaken);
         }

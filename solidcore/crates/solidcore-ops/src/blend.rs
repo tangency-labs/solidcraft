@@ -387,7 +387,7 @@ pub enum ChamferCorner {
 
 /// How [`blend_ordered`]'s blends close where they meet; the default is what ops builds without
 /// asking.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BlendOptions {
     /// How two rounds turn where they meet at a sharp side edge on a face they share.
     pub turn: Turn,
@@ -404,10 +404,6 @@ pub struct BlendOptions {
     /// What a round bigger than a face beside its edge does at that face's far edge
     /// ([`EdgeOverflow::KeepEdges`] unless asked).
     pub edge_overflow: EdgeOverflow,
-    /// The turn the caller's tangent chain follows ([`crate::ChainAngles::join`], radians):
-    /// a blend ending at a smooth vertex takes an edge there as a tangent run-on only within
-    /// it. `None` (the default): within the blend's tangency tolerance.
-    pub chain_turn: Option<f64>,
     /// The caller's own check of the body it hands in found it valid at level 2 (the same
     /// check of the same body: an application that checked the body when it kept it), so the
     /// blend takes that body as checked instead of checking it again for [`Expect::with_valid`].
@@ -1329,8 +1325,6 @@ struct ConcaveTrim {
     met_a_turn: std::cell::Cell<bool>,
     /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
     keep_edges: bool,
-    /// [`BlendOptions::chain_turn`].
-    chain_turn: Option<f64>,
 }
 
 impl ConcaveTrim {
@@ -1347,14 +1341,7 @@ impl ConcaveTrim {
             auto_turn_asked: std::cell::Cell::new(false),
             met_a_turn: std::cell::Cell::new(false),
             keep_edges: true,
-            chain_turn: None,
         }
-    }
-
-    /// This trim, its blends ending as a chain of `turn` runs ([`BlendOptions::chain_turn`]).
-    fn chaining(mut self, turn: Option<f64>) -> Self {
-        self.chain_turn = turn;
-        self
     }
 
     /// This trim, its rounds keeping edges as `overflow` says.
@@ -1586,7 +1573,6 @@ fn pass_on(
         let mut s = FilletSession::new(k, b)?;
         // read as the corners are made: a lone round's rims (#30466)
         s.set_keep_edges(p.trim.keep_edges);
-        s.set_chain_turn(p.trim.chain_turn);
         // read as the corners are made
         s.set_turns(match p.turn {
             // (`MitreFirst` is made Mitre or Auto before a pass: see `blend_impl_in`)
@@ -3001,12 +2987,7 @@ fn blend_impl(
                 class: solidcore::error::ErrorKind::Failed,
                 ..
             },
-        ) => match chain_runs_on(
-            body,
-            order,
-            edges,
-            options.chain_turn.unwrap_or(BAND_CHAIN_TANGENCY),
-        ) {
+        ) => match chain_runs_on(body, order, edges) {
             Some((edge, continues_into)) => Err(Error::ContinuesInto {
                 edge,
                 continues_into,
@@ -3104,8 +3085,7 @@ fn blend_impl(
 /// Not the kernel's: where one of the edges of `body` at record indices `edges` (through
 /// `order`, or the body's own edge order) runs on tangentially at its end into an edge with a
 /// blend that is not among them, as a tangent chain takes it on
-/// ([`chain_continuation`], at the caller's chain turn, or [`BAND_CHAIN_TANGENCY`]
-/// when none is supplied): that edge's
+/// ([`chain_continuation`], at [`BAND_CHAIN_TANGENCY`], the executive's 10 degrees): that edge's
 /// index and the index of the edge it runs on into. `None` where none does, or where the
 /// question cannot be asked (a copy the kernel cannot make, a query that fails): asked only of a
 /// blend that has failed, it decides nothing but the refusal's reason.
@@ -3113,7 +3093,6 @@ fn chain_runs_on(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],
-    turn: f64,
 ) -> Option<(usize, usize)> {
     let run = |k: &mut Kernel, b: &mut Brep, list: &[EdgeId]| {
         let mut picked = Vec::new();
@@ -3123,7 +3102,7 @@ fn chain_runs_on(
                 None => return Ok(None),
             }
         }
-        let Some((e, _, f)) = chain_continuation(k, b, &picked, turn)? else {
+        let Some((e, _, f)) = chain_continuation(k, b, &picked, BAND_CHAIN_TANGENCY)? else {
             return Ok(None);
         };
         let at = |x: EdgeId| list.iter().position(|&y| y == x);
@@ -4858,9 +4837,7 @@ fn blend_session(
     if overflow == EdgeOverflow::KeepEdges {
         EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
     }
-    let trim = ConcaveTrim::on()
-        .overflowing(overflow)
-        .chaining(options.chain_turn);
+    let trim = ConcaveTrim::on().overflowing(overflow);
     match run(crossing, &trim) {
         // A concave round trimmed by the walls past its face's convex rims (keep-surface
         // overflow, as a session reported taking it) that then failed: the blend without that
@@ -4868,10 +4845,7 @@ fn blend_session(
         // named size, not a bare failure).
         Err(e) if trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) => {
             crossing.clear();
-            let retry = ConcaveTrim::with(false)
-                .overflowing(overflow)
-                .chaining(options.chain_turn);
-            run(crossing, &retry)
+            run(crossing, &ConcaveTrim::with(false).overflowing(overflow))
         }
         other => other,
     }
