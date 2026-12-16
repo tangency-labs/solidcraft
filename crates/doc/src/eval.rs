@@ -5574,6 +5574,70 @@ fn chain_fingerprint(
     constructions: &[usize],
     components: &FeatureComponents,
 ) -> u64 {
+    let fp = chain_fingerprint_unsalted(doc, vals, f, prev, rolled_back, steps, st, constructions, components);
+    // A mirror reflects its sources through `transform_matrix`, which no result number covers.
+    // One whose source bodies hold a torus face now keeps that face a torus (#26246), so a saved
+    // one rebuilds once. A mirror of bodies without a torus keeps the key it had.
+    if !rolled_back && !f.suppressed && st.is_some_and(|st| mirror_source_holds_torus(doc, f, st)) { fp ^ mirror_torus_salt() } else { fp }
+}
+
+/// The salt a mirror of a torus face adds to its fingerprint (a saved model's old fingerprint is
+/// the new one XOR this; a test of a saved design reads it).
+#[doc(hidden)]
+pub fn mirror_torus_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "mirror-torus-26246".hash(&mut h);
+    h.finish()
+}
+
+/// Whether `f` is a Mirror one of whose sources holds or builds a torus face: a body it names or
+/// one the features it replays made, as the model stands before it, or (a Mirror of features
+/// reflects each source's tool, not a body) a replayed Revolve, Torus, Sweep, Pipe, Combine or
+/// Form, which can build or carry a torus tool for a cut or a join (a Combine reflects the tools
+/// it combines; over-salting only costs one rebuild). Read from the faces' kinds
+/// without sampling any surface; a placed revolution counts too, since a revolved circle may be
+/// held as one.
+fn mirror_source_holds_torus(doc: &Document, f: &Feature, st: &ModelState) -> bool {
+    let FeatureKind::Mirror { features, bodies, .. } = &f.kind else { return false };
+    let named: Vec<String> = crate::plain::<String, _>(bodies);
+    let (made, tools): (Vec<u64>, bool) = if bodies.is_empty() {
+        let sources = replayed_sources(doc, features);
+        let tools = sources.iter().any(|g| {
+            matches!(
+                g.kind,
+                FeatureKind::Revolve { .. }
+                    | FeatureKind::Torus { .. }
+                    | FeatureKind::Sweep { .. }
+                    | FeatureKind::Pipe { .. }
+                    | FeatureKind::Combine { .. }
+                    | FeatureKind::Form { .. }
+            )
+        });
+        (sources.iter().map(|g| g.id).collect(), tools)
+    } else {
+        (Vec::new(), false)
+    };
+    tools
+        || st
+            .bodies
+            .iter()
+            .filter(|b| named.contains(&b.name) || made.contains(&b.feature))
+            .any(|b| kernel::face_kinds(&b.body).iter().any(|k| matches!(k, kernel::FaceKind::Torus | kernel::FaceKind::Revolution)))
+}
+
+/// [`chain_fingerprint`] before the salts that need the model's bodies.
+#[allow(clippy::too_many_arguments)]
+fn chain_fingerprint_unsalted(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    prev: u64,
+    rolled_back: bool,
+    steps: &ImportDigests,
+    st: Option<&ModelState>,
+    constructions: &[usize],
+    components: &FeatureComponents,
+) -> u64 {
     // A pose-only feature's placement is checked on its own ([`Model::poses`]), so moving the
     // parts it reads doesn't change the fingerprint of every feature after it (#12139).
     let placed = if pose_only(f) { 0 } else { placement_digest(doc, f, st, components) };
