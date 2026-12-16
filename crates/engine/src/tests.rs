@@ -2819,6 +2819,16 @@ fn silhouette_is_an_agent_command_not_a_toolbar_button() {
 }
 
 #[test]
+fn silhouette_stops_when_cancelled() {
+    let mut s = Session::default();
+    silhouette_box(&mut s, "Box", 0.0, 20.0, 30.0);
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let err = stop.within(|| s.execute("inspect.silhouette", &json!({"rows": 60}))).unwrap_err();
+    assert!(matches!(err, crate::EngineError::Cancelled(_)), "{err:?}");
+}
+
+#[test]
 fn sample_edges_chain_and_faces() {
     let mut s = Session::default();
     s.run_script(&crate::sample::script()).unwrap();

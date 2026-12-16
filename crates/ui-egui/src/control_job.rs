@@ -367,6 +367,10 @@ fn reading(req: &ControlRequest) -> Option<(&'static str, Value)> {
     }
 }
 
+fn colours_faces(id: &str, params: &Value) -> bool {
+    id == "inspect.compare" && params.get("color").is_some_and(|c| !matches!(c, Value::Null | Value::Bool(false)))
+}
+
 /// A read-only command that can run on a copy right now for `session` (`drawing.scene` on an
 /// automatic drawing settles the live sheet cache, so deferred drawings stay on the window thread).
 pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<(&'static str, Value)> {
@@ -375,7 +379,7 @@ pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlR
         return None;
     }
     // Colouring the regions' faces is an undo step: it must land in the window's design.
-    if id == "inspect.compare" && params.get("color").is_some_and(|c| !matches!(c, Value::Null | Value::Bool(false))) {
+    if colours_faces(id, &params) {
         return None;
     }
     Some((id, params))
@@ -1333,16 +1337,17 @@ fn reads_ahead(method: &str, p: &Value) -> Vec<(String, Value)> {
         return Vec::new();
     }
     let reads: Vec<(String, Value)> = batch_runs(p).into_iter().map_while(|run| run.filter(|(c, params)| steady(c, params))).collect();
-    if reads.iter().any(|(c, _)| spec_id(c).is_some_and(answered_ahead)) { reads } else { Vec::new() }
+    if reads.iter().any(|(c, params)| spec_id(c).is_some_and(|id| answered_ahead(id, params))) { reads } else { Vec::new() }
 }
 
 /// Whether a batch step leaves the session as the steps after it find it: a reading (one that
 /// only reads, or one of [`READ_ON_A_COPY`]) or a checkpoint taken.
 fn steady(command: &str, params: &Value) -> bool {
     spec_id(command).is_some_and(|id| {
-        id == "edit.checkpoint"
-            || READ_ON_A_COPY.contains(&id)
-            || solidcraft_engine::control_pending::command_effect(id, params) == solidcraft_control::Effect::ReadsOnly
+        !colours_faces(id, params)
+            && (id == "edit.checkpoint"
+                || READ_ON_A_COPY.contains(&id)
+                || solidcraft_engine::control_pending::command_effect(id, params) == solidcraft_control::Effect::ReadsOnly)
     })
 }
 
@@ -1351,9 +1356,11 @@ fn steady(command: &str, params: &Value) -> bool {
 /// bodies keep their measure, [`measures_bodies`]), and `document.inspect` reports the design's
 /// history and file, which a copy has not; a drawing's scene and a plugin's inspection keep what
 /// they read on the window's session, and the parts' edges and faces are read where they show
-/// now. A comparison may colour faces (an undo step), so a batch's runs here.
-fn answered_ahead(id: &str) -> bool {
+/// now. A coloured `inspect.compare` writes face appearances (an undo step), so only uncoloured
+/// compares answer ahead.
+fn answered_ahead(id: &str, params: &Value) -> bool {
     READ_ON_A_COPY.contains(&id)
+        && !colours_faces(id, params)
         && !matches!(
             id,
             "inspect.measure"
@@ -1366,7 +1373,6 @@ fn answered_ahead(id: &str) -> bool {
                 | "model.faces"
                 | "model.select"
                 | "inspect.machinability"
-                | "inspect.compare"
         )
 }
 
@@ -1400,7 +1406,7 @@ impl ReadAnswers {
     fn compute(&self, copy: &mut solidcraft_engine::Session, reads: &[(String, Value)], step: &AtomicUsize) -> bool {
         for (i, (command, params)) in reads.iter().enumerate() {
             step.store(i + 1, Ordering::Relaxed);
-            let answered = spec_id(command).filter(|id| answered_ahead(id));
+            let answered = spec_id(command).filter(|id| answered_ahead(id, params));
             if self.timed && answered.is_none() {
                 continue;
             }
@@ -1425,7 +1431,7 @@ impl ReadAnswers {
     /// stand. Any other reading answered ahead, or another design, drops the answers left: the
     /// window computes it, and the readings after it.
     pub(crate) fn take(&self, session: &solidcraft_engine::Session, id: &str, params: &Value) -> Option<Value> {
-        if !answered_ahead(id) {
+        if !answered_ahead(id, params) {
             return None;
         }
         let mut answers = self.answers.lock().ok()?;
@@ -4459,5 +4465,46 @@ mod tests {
         let error = plugin_run_error(stale.into());
         assert_eq!(error.stale, Some((token.clone(), token)));
         assert!(plugin_run_error(solidcraft_engine::EngineError::Other("trap".into())).stale.is_none());
+    }
+
+    #[test]
+    fn uncoloured_compare_runs_ahead_in_a_batch_while_coloured_compare_stays_on_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"body_name": "Before", "length": 20, "width": 10, "height": 5})).unwrap();
+        h.app
+            .run("solid.box", json!({"body_name": "After", "corner": [0, 0, 1], "length": 20, "width": 10, "height": 5, "operation": "new_body"}))
+            .unwrap();
+        let base = h.app.session.doc.clone();
+
+        // A coloured compare adds face appearances (an undo step), so steady/reads_ahead stop before it.
+        let classify = json!({"command": "inspect.classify_points", "params": {"body": "Before", "points": [[1, 1, 1]]}});
+        let coloured = json!({"command": "inspect.compare", "params": {"a": "Before", "b": "After", "color": true}});
+        let coloured_batch = json!({"commands": [classify.clone(), coloured.clone()]});
+        assert!(!steady("inspect.compare", &json!({"a": "Before", "b": "After", "color": true})));
+        assert_eq!(reads_ahead("engine.batch", &coloured_batch).len(), 1);
+        assert_eq!(
+            solidcraft_engine::control_pending::command_effect("inspect.compare", &json!({"a": "Before", "b": "After", "color": true})),
+            solidcraft_control::Effect::Changes
+        );
+
+        // An uncoloured compare in a batch is answered ahead on a copy and matches running inline.
+        let uncoloured = json!({"command": "inspect.compare", "params": {"a": "Before", "b": "After", "measure_regions": false}});
+        let uncoloured_batch = json!({"commands": [uncoloured]});
+        assert_eq!(reads_ahead("engine.batch", &uncoloured_batch).len(), 1);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let (left, reply) = offload(&mut h, &uncoloured_batch);
+        assert!(left.is_none(), "uncoloured compare batch leaves the window thread");
+        worker_done(&mut h.app);
+        h.app.poll_control_jobs(&h.ctx);
+        let beside = reply.try_recv().expect("answered once its reading is in");
+        assert_eq!(beside["result"]["completed"], 1, "{beside}");
+        let undo_len = h.app.session.undo.len();
+
+        let (twin, here) = again_at_once(0, &base, &uncoloured_batch);
+        assert_eq!(untimed(&beside), untimed(&here));
+        assert!(*h.app.session.doc == *twin.app.session.doc);
+        assert_eq!(undo_len, twin.app.session.undo.len());
     }
 }
