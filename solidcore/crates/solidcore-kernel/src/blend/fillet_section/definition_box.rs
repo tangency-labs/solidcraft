@@ -59,7 +59,9 @@ use super::station::{as_b_spline, gn_solve_station_counted, knot, smax, Nurbs, P
 use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
 use crate::error::{Failure, Result, SolidError};
 use crate::kernel::Kernel;
+use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
+use crate::nurbs::math::NOW;
 use crate::surface::procedural_blend::{ProceduralBlend, PROCEDURAL_BLEND_TYPE};
 use crate::surface::surface::{Surface, SurfaceKind};
 use std::sync::Arc;
@@ -201,6 +203,30 @@ fn has_nurbs_supports(d: &ProceduralBlend) -> bool {
     true
 }
 
+/// One finite, non-rational span of degree one. Raw curve data can have a knot
+/// count or control weights that disagree with the degree.
+fn is_linear_radius_law(law: &BSplineCurve) -> bool {
+    let Ok(curve) = law.nurb_ref() else {
+        return false;
+    };
+    let [first, lo, hi, last] = curve.knots() else {
+        return false;
+    };
+    let [a, b] = curve.cpts() else {
+        return false;
+    };
+    curve.degree() == 1
+        && first.is_finite()
+        && last.is_finite()
+        && first <= lo
+        && lo < hi
+        && hi <= last
+        && (hi - lo).is_finite()
+        && [a, b]
+            .into_iter()
+            .all(|p| p.w == NOW && p.to_array().into_iter().all(f64::is_finite))
+}
+
 /// Not the fork's (#13644): a definition the volume enclosure reads on its section, the
 /// ball's circle at constant radius or with one linear radius span, or a G^n section (order 2 to
 /// [`GN_MAX_ORDER`]) of a fixed thumbweight below 1, of constant offsets (no radius law;
@@ -224,9 +250,7 @@ pub fn section_enclosable(surface: &Surface) -> bool {
         // those same surfaces in their NURBS form, including supports with kept definitions.
         return has_nurbs_supports(d)
             && (0..2).all(|i| d.support(i).is_some_and(|s| !s.net_is_fitted()))
-            && law.degree().is_ok_and(|p| p == 1)
-            && law.number_control_points().is_ok_and(|n| n == 2)
-            && law.is_rational().is_ok_and(|rational| !rational);
+            && is_linear_radius_law(law);
     }
     let w = d.def.thumbweight;
     let fixed = w != GN_THUMBWEIGHT_EQUAL_AREA && w.is_finite() && w < 1.0;
@@ -1585,6 +1609,30 @@ pub mod rows;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_linear_radius_law_requires_complete_finite_curve_data() {
+        use crate::nurbs::math::CPoint;
+
+        let points = [
+            CPoint::new(1.0, 0.0, 0.0, NOW),
+            CPoint::new(2.0, 0.0, 0.0, NOW),
+        ];
+        let full = [0.0, 0.0, 1.0, 1.0];
+        let make =
+            |u: &[f64], p: &[CPoint]| BSplineCurve::from_data(3, 1, u.len() - 1, 1, p, u).unwrap();
+        assert!(is_linear_radius_law(&make(&full, &points)));
+        assert!(!is_linear_radius_law(&make(&[0.0, 0.0, 1.0], &points)));
+        let [a, b] = points;
+        let nonfinite = [
+            a,
+            CPoint {
+                x: f64::INFINITY,
+                ..b
+            },
+        ];
+        assert!(!is_linear_radius_law(&make(&full, &nonfinite)));
+    }
 
     /// [`onto_net`] cuts a finite box to the net's knots, and leaves a side with a NaN or an
     /// infinite end as it is, so that the box is still refused later: `f64::max` and `min` drop
