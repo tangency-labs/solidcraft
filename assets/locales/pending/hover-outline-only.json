@@ -1,0 +1,50 @@
+{
+  "en": {
+    "prefs.hover_face_outline_only": "Outline hovered faces without lighting the surface",
+    "prefs.hover_face_outline_only_help": "Highlight only the boundary edges of a hovered face in orange instead of brightening the whole face, reducing flashing when moving the pointer over many faces.",
+    "prefs.hover_profile_commands_only": "Highlight sketch profiles on hover only during profile commands",
+    "prefs.hover_profile_commands_only_help": "Keep closed sketch profiles steadily shaded without flashing on hover while sketching or idle, and highlight profiles on hover only when a command such as Extrude or Revolve asks for profiles."
+  },
+  "ar": {
+    "prefs.hover_face_outline_only": "تحديد حواف الوجوه عند التمرير دون إضاءة السطح",
+    "prefs.hover_face_outline_only_help": "إبراز حواف الحدود للوجه الذي يمر فوقه المؤشر باللون البرتقالي فقط بدلاً من تفتيح الوجه بالكامل، لتقليل الوميض عند تحريك المؤشر فوق وجوه كثيرة.",
+    "prefs.hover_profile_commands_only": "إبراز المقاطع عند التمرير أثناء أوامر المقاطع فقط",
+    "prefs.hover_profile_commands_only_help": "الحفاظ على تظليل المقاطع المغلقة ثابتاً دون وميض عند التمرير أثناء الرسم أو السكون، وإبراز المقاطع عند التمرير فقط عندما يطلب أمر مثل البثق أو التدوير مقاطع."
+  },
+  "de": {
+    "prefs.hover_face_outline_only": "Überfahrene Flächen ohne Flächenaufhellung umranden",
+    "prefs.hover_face_outline_only_help": "Nur die Begrenzungskanten einer überfahrenen Fläche orange hervorheben, statt die gesamte Fläche aufzuhellen, um Flimmern bei schnellen Zeigerbewegungen zu verringern.",
+    "prefs.hover_profile_commands_only": "Skizzenprofile beim Überfahren nur während Profilbefehlen hervorheben",
+    "prefs.hover_profile_commands_only_help": "Geschlossene Skizzenprofile beim Zeichnen oder im Leerlauf gleichmäßig schattiert ohne Hover-Flimmern lassen und Profile erst hervorheben, wenn ein Befehl wie Extrusion oder Drehung Profile anfordert."
+  },
+  "he": {
+    "prefs.hover_face_outline_only": "הדגשת קווי מתאר של פאה בריחוף בלי להאיר את המשטח",
+    "prefs.hover_face_outline_only_help": "הדגשת קווי הגבול של הפאה שמתחת לסמן בכתום בלבד במקום הבהרת הפאה כולה, להפחתת הבהובים בעת תנועה מעל פאות רבות.",
+    "prefs.hover_profile_commands_only": "הדגשת פרופילי סקיצה בריחוף רק בפקודות פרופיל",
+    "prefs.hover_profile_commands_only_help": "שמירה על הצללה קבועה של פרופילים סגורים בלי הבהוב בריחוף בזמן סקיצה או המתנה, והדגשת פרופילים בריחוף רק כשפקודה כמו Extrude או Revolve מבקשת פרופילים."
+  },
+  "ja": {
+    "prefs.hover_face_outline_only": "ホバー時に面を明るくせず輪郭のみ表示",
+    "prefs.hover_face_outline_only_help": "ポインター下の面全体を明るくする代わりに境界エッジのみをオレンジ色で強調表示し、多数の面上を移動する際の点滅を抑えます。",
+    "prefs.hover_profile_commands_only": "プロファイル選択コマンド中のみホバー時にスケッチプロファイルを強調",
+    "prefs.hover_profile_commands_only_help": "スケッチ中や待機中は閉じたプロファイルの網掛けを一定に保ってホバー点滅を防ぎ、押し出しや回転などのコマンドがプロファイルを求める間だけホバー強調します。"
+  },
+  "ko": {
+    "prefs.hover_face_outline_only": "호버 시 면을 밝히지 않고 윤곽선만 표시",
+    "prefs.hover_face_outline_only_help": "포인터 아래 면 전체를 밝게 만드는 대신 경계 모서리만 주황색으로 강조하여 많은 면 위를 이동할 때의 깜빡임을 줄입니다.",
+    "prefs.hover_profile_commands_only": "프로파일 명령 중에만 호버 시 스케치 프로파일 강조",
+    "prefs.hover_profile_commands_only_help": "스케치 중이나 대기 상태에서는 닫힌 프로파일의 음영을 일정하게 유지해 호버 깜빡임을 없애고, 돌출이나 회전 같은 명령이 프로파일을 요구할 때만 호버 강조를 표시합니다."
+  },
+  "vi": {
+    "prefs.hover_face_outline_only": "Chỉ viền cạnh bề mặt khi di chuột mà không làm sáng mặt",
+    "prefs.hover_face_outline_only_help": "Chỉ làm nổi bật các cạnh biên của bề mặt dưới con trỏ bằng màu cam thay vì làm sáng toàn bộ bề mặt, giúp giảm nhấp nháy khi di chuột qua nhiều mặt.",
+    "prefs.hover_profile_commands_only": "Chỉ làm nổi bật biên dạng phác thảo khi di chuột trong lệnh chọn biên dạng",
+    "prefs.hover_profile_commands_only_help": "Giữ phần tô bóng của biên dạng kín ổn định không nhấp nháy khi đang phác thảo hoặc rảnh, và chỉ làm nổi bật khi di chuột lúc một lệnh như Extrude hay Revolve yêu cầu chọn biên dạng."
+  },
+  "zh": {
+    "prefs.hover_face_outline_only": "悬停面仅显示轮廓而不提亮表面",
+    "prefs.hover_face_outline_only_help": "仅以橙色高亮显示指针下表面的边界边，而不提亮整个表面，从而减少指针快速掠过多个面时的闪烁。",
+    "prefs.hover_profile_commands_only": "仅在选择轮廓命令期间悬停高亮草图轮廓",
+    "prefs.hover_profile_commands_only_help": "在绘制草图或空闲时保持封闭草图轮廓的恒定着色且悬停不闪烁，仅当拉伸或旋转等命令需要选择轮廓时才在悬停时高亮轮廓。"
+  }
+}

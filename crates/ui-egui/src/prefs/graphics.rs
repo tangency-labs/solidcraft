@@ -370,6 +370,11 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::scenario::publish_target("prefs:show_selected_hidden_edges", hidden_edges.rect);
             let feature = setting::hover_feature_outline(app, ui).backing_on_hover_text(tr!(app, "prefs.hover_feature_outline_help"));
             crate::scenario::publish_target("prefs:hover_feature_outline", feature.rect);
+            let face_outline = setting::hover_face_outline_only(app, ui).backing_on_hover_text(tr!(app, "prefs.hover_face_outline_only_help"));
+            crate::scenario::publish_target("prefs:hover_face_outline_only", face_outline.rect);
+            let profile_hover =
+                setting::hover_profile_commands_only(app, ui).backing_on_hover_text(tr!(app, "prefs.hover_profile_commands_only_help"));
+            crate::scenario::publish_target("prefs:hover_profile_commands_only", profile_hover.rect);
             let reference = setting::reference_geometry_through_bodies(app, ui)
                 .backing_on_hover_text(tr!(app, "settings.reference_geometry_through_bodies_help"));
             crate::scenario::publish_target("dialog:Show reference geometry through bodies", reference.rect);

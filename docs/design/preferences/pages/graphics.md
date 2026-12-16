@@ -58,6 +58,8 @@ Four toggle tiles, then a chip row.
 | Halo under sketch curves | Checkbox | `Prefs.sketch_halo` | `false` | none | none | |
 | Fade sketches of other components | Checkbox | `Prefs.fade_other_component_sketches` | `true` | `prefs.fade_other_component_sketches_help` | none | With a component active, its sketches stay lit and other components' sketches fade, as their bodies do. |
 | Show hidden edges of selected bodies | Checkbox | `Prefs.show_selected_hidden_edges` | `false` | `prefs.show_selected_hidden_edges_help` | none | Dims a selected whole body's hidden edges through the model. |
+| Outline hovered faces without lighting the surface | Checkbox | `Prefs.hover_face_outline_only` | `false` | `prefs.hover_face_outline_only_help` | none | Draws boundary edges of a hovered face in orange without lifting the face fill. |
+| Highlight sketch profiles on hover only during profile commands | Checkbox | `Prefs.hover_profile_commands_only` | `false` | `prefs.hover_profile_commands_only_help` | none | Keeps constant sketch profile shading steady and shows profile hover only when an active dialog input accepts profiles. |
 | Reference geometry through bodies | Checkbox | `Prefs.reference_geometry_through_bodies` | `false` | none | none | |
 | Grid follows the view | Checkbox | `Prefs.grid_follows_view` (no page id in the table today) | `false` | "Side views show the grid on the facing plane." | none | |
 | Single surface analysis | Checkbox | `Prefs.single_surface_analysis` | `true` | "Shading and Continuity share one analysis." | none | |

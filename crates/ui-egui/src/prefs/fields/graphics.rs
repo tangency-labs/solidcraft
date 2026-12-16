@@ -41,10 +41,16 @@ macro_rules! graphics_preferences {
             /// construction has fully constrained. Off: every joint draws alike. The ring and axis
             /// style draws every joint alike either way.
             highlight_moving_joints: bool = true, PAGE_GRAPHICS => check_id("prefs.highlight_moving_joints");
+            /// Outline hovered faces in `hover_edge_lit` instead of brightening the whole face. Off by
+            /// default: the face under the pointer lights up as before.
+            hover_face_outline_only: bool = false, PAGE_GRAPHICS => check_id("prefs.hover_face_outline_only");
             /// With nothing running, the faces of the feature that made the face under the pointer are
             /// outlined, thin, in `hover_feature_edge` (#10912). Off by default: only the face under
             /// the pointer lights up, as before.
             hover_feature_outline: bool = false, PAGE_GRAPHICS => check_id("prefs.hover_feature_outline");
+            /// Highlight closed sketch profiles on hover only while a command asks for profiles.
+            /// Closed profiles keep their constant sketch shading either way. Off by default.
+            hover_profile_commands_only: bool = false, PAGE_GRAPHICS => check_id("prefs.hover_profile_commands_only");
             /// How the view shows what an Isolate hid: not at all (the default), see-through, or as
             /// edges (#8120). Chosen on the Isolation pill or the bar's Isolate slot.
             isolate_others: solidcraft_engine::schema::view_navigation::IsolateShow = Default::default(), PAGE_GRAPHICS;
