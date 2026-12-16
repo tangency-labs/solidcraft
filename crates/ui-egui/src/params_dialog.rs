@@ -2143,6 +2143,49 @@ mod tests {
         h
     }
 
+    /// #28815: Export CSV on a design whose parameters are all dimensions writes the header
+    /// only, since export writes user parameters only, and the window says why on its hint line
+    /// (not as an error). With a user parameter the export has its row and the hint goes.
+    #[test]
+    fn exporting_a_design_with_only_dimension_parameters_shows_why_the_file_is_empty() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+            ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]})),
+            ("sketch.dimension", json!({"entities": ["l1"], "value": 40})),
+            ("sketch.dimension", json!({"entities": ["l2"], "value": 30})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 10, "body_name": "Block"})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        let path = h.dir.join("p.csv");
+        let chosen = path.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        h.app.start("parameters.change");
+        h.frames(4);
+        h.step(&json!({"click": {"handle": "params:export_csv"}})).unwrap();
+        h.settle();
+        h.frames(2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "name,unit,expression,value,comment,favorite\n");
+        let want = "No user parameters to export. This design has 3 dimension parameters (feature or sketch), which export does \
+                    not write; add user parameters in the Parameters window to export them.";
+        let d = h.app.params.as_ref().expect("the window stays open");
+        assert_eq!(d.notice.as_deref(), Some(want));
+        assert!(d.error.is_none(), "{:?}", d.error);
+        assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == want)), "the hint is drawn");
+
+        h.app.run("parameters.add", json!({"name": "gap", "expression": "2 mm"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "params:export_csv"}})).unwrap();
+        h.settle();
+        h.frames(2);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("gap,mm,2 mm"));
+        assert!(h.app.params.as_ref().is_some_and(|d| d.notice.is_none() && d.error.is_none()));
+    }
+
     #[test]
     fn params_redesign_header_and_footer_match_the_reference_layout() {
         let mut h = redesign_model();
