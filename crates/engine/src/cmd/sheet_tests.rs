@@ -10130,6 +10130,157 @@ fn flat_face_points(s: &Session) -> Vec<(usize, cad_values::Vec3, cad_values::Ve
         .collect()
 }
 
+/// Pulling a straight rim out changes the folded solid, developed blank
+/// and exported outline together, including after edit and reopen (#4713).
+#[test]
+fn press_pull_extends_the_blank_and_the_dxf() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "parameters.add", json!({"name":"rim_growth","expression":"8 mm"}));
+    run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[100,30,1.25],"distance":"rim_growth"}));
+    let check = |s: &mut Session, width: f64| {
+        let f = flat(s);
+        assert_eq!(f["outline"].as_array().unwrap().len(), 1);
+        for (i, length) in [width, 60.0, 2.5].into_iter().enumerate() {
+            assert!((f["flat_size_mm"][i].as_f64().unwrap() - length).abs() < 1e-6);
+        }
+        assert!((flat_area(&f) - width * 60.0).abs() < 1e-6);
+        assert!((volume(s) - width * 60.0 * 2.5).abs() < 1e-5);
+        let export = run(s, "sheet.export_dxf", json!({"layers":"roles"}));
+        let text = export["dxf"].as_str().unwrap();
+        let file = solidcraft_io::read_dxf_file(text).unwrap();
+        assert!(file.entities().iter().any(|e| {
+            let DxfShape::Line(a, b) = e.geometry() else { return false };
+            file.layer(e.layer()).unwrap().name() == "OUTLINE"
+                && (a.x - width).abs() < 1e-6
+                && (b.x - width).abs() < 1e-6
+                && (a.dist(*b) - 60.0).abs() < 1e-6
+        }));
+    };
+    check(&mut s, 108.0);
+    run(&mut s, "parameters.change", json!({"name":"rim_growth","expression":"13 mm"}));
+    check(&mut s, 113.0);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.refresh();
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
+    check(&mut reopened, 113.0);
+
+    // The extended rim has to be a real sheet edge. Its flange develops
+    // exactly as on a plate made this width from the outset.
+    let flange = |s: &mut Session| {
+        run(s, "sheet.flange", json!({"edges": [[113, 30, 2.5]], "height": 20}));
+        let pattern = flat(s);
+        assert_eq!(pattern["bends"].as_array().unwrap().len(), 1);
+        (flat_area(&pattern), volume(s))
+    };
+    let mut direct = Session::default();
+    base(&mut direct, 113.0, 60.0);
+    let (area, solid) = flange(&mut direct);
+    let (grown_area, grown_solid) = flange(&mut reopened);
+    assert!((area - grown_area).abs() < 1e-5 && (solid - grown_solid).abs() < 1e-5);
+}
+
+/// Simulate the old saved state of a rim Join, including its refusal to
+/// export. Only the join needs to run again. The resaved state opens directly.
+#[test]
+fn press_pull_replays_a_stale_flat_from_the_warned_join() {
+    use solidcraft_doc::Model;
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[0,30,1.25],"distance":8}));
+    let mut cache = s.model.saved(&s.doc).unwrap();
+    let last = cache.records["features"].as_array_mut().unwrap().last_mut().unwrap();
+    let state = last["state"].as_u64().unwrap() as usize;
+    last["warning"] = json!("obsolete sheet");
+    last.as_object_mut().unwrap().remove("sheet_rim_joins");
+    let sheet = cache.records["states"][state]["surface_sheets"][0].as_u64().unwrap() as usize;
+    cache.records["surface_sheets"][sheet]["altered_by"] = json!(s.doc.features.last().unwrap().name);
+    let restored = Model::adopt(&s.doc, &cache).unwrap();
+    assert_eq!(restored.last_recomputed, 1);
+    let state = restored.state();
+    let sheet = state.surface_sheets.first().unwrap();
+    sheet.flat_matches_body().unwrap();
+    assert!((sheet.regions.iter().map(|r| r.area()).sum::<f64>() - 108.0 * 60.0).abs() < 1e-6);
+    let resaved = restored.saved(&s.doc).unwrap();
+    assert_eq!(Model::adopt(&s.doc, &resaved).unwrap().last_recomputed, 0);
+}
+
+/// Thickening a broad skin is still unsupported. Another sheet can be
+/// worked on independently without clearing the first sheet's export guard.
+#[test]
+fn press_pull_on_a_skin_keeps_the_refusal_local_to_its_sheet() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    rectangle_tool(&mut s, "Other", [160.0, 0.0], [260.0, 60.0]);
+    run(&mut s, "sheet.flange", json!({"sketch":"Other"}));
+    run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[50,30,2.5],"distance":1}));
+    run(&mut s, "sheet.flange", json!({"body":"Body2","edges":[[210,0,2.5]],"height":20}));
+    assert!(s.execute("sheet.export_dxf", &json!({"body":"Body1"})).is_err());
+    assert!(s.execute("sheet.export_dxf", &json!({"body":"Body2"})).is_ok());
+    let cache = s.model.saved(&s.doc).unwrap();
+    assert_eq!(solidcraft_doc::Model::adopt(&s.doc, &cache).unwrap().last_recomputed, 0);
+}
+
+/// The Press Pull dialog uses an outward face extrude. Extending a flange's
+/// top edge adds 100 × 7 mm to its flat without changing its bend or a base hole.
+#[test]
+fn press_pull_on_a_flange_tip_survives_unfold_and_refold() {
+    let mut s = Session::default();
+    plate_with_flange(&mut s);
+    run(&mut s, "solid.hole", json!({"position":[50,30,2.5],"direction":[0,0,-1],"diameter":6}));
+    let before = flat(&mut s);
+    let v0 = volume(&mut s);
+    run(&mut s, "solid.extrude", json!({"face":[50,1.25,20],"face_body":"Body1","distance":7,"operation":"join"}));
+    let check = |s: &mut Session| {
+        let f = flat(s);
+        assert_eq!(f["bends"], before["bends"]);
+        assert!((flat_area(&f) - flat_area(&before) - 700.0).abs() < 1e-5);
+        assert!((volume(s) - v0 - 700.0 * 2.5).abs() < 1e-5);
+        assert!(contains(s, [50.0, 1.25, 26.0]));
+        assert!(!contains(s, [50.0, 1.25, 28.0]));
+        assert!(dxf_has_circle(s, [50.0, 30.0], 3.0));
+    };
+    check(&mut s);
+    run(&mut s, "sheet.unfold", json!({}));
+    // Straight legs of 55 and 22 mm, plus one quarter turn, less the Ø6 hole.
+    let allowance = FRAC_PI_2 * (2.5 + 0.44 * 2.5);
+    let area = (55.0 + allowance + 22.0) * 100.0 - PI * 9.0;
+    assert!((volume(&mut s) - area * 2.5).abs() < 0.05);
+    run(&mut s, "sheet.refold", json!({}));
+    check(&mut s);
+}
+
+/// Press Pull on a component after it has been placed. The clicked point is
+/// in the assembly, while the flat stays in the plate's frame.
+#[test]
+fn press_pull_finds_the_rim_of_a_placed_sheet() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part", "grounded":false}));
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","translate":[37,-12,5],"capture":true}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[137,18,6.25],"distance":8}));
+    let pattern = flat(&mut s);
+    assert!((flat_area(&pattern) - 108.0 * 60.0).abs() < 1e-6, "{pattern}");
+}
+
+/// A return can have room in the flat while the other return lies in
+/// its path when folded. Pulling through that wall changes neither part.
+#[test]
+fn press_pull_stops_at_an_opposing_return() {
+    let mut s = u_channel_with_returns("inside", "inside", false);
+    let before = flat(&mut s);
+    let initial = volume(&mut s);
+    let (_, tip, _) = flat_face_points(&s)
+        .into_iter()
+        .find(|(_, point, normal)| normal.y > 0.9999 && (10.0..21.0).contains(&point.y))
+        .expect("the end of the first return faces the second");
+    let error = s.execute("solid.press_pull", &json!({"face":[tip.x,tip.y,tip.z],"distance":8})).unwrap_err();
+    assert!(error.to_string().contains("overlap"), "{error}");
+    assert!((volume(&mut s) - initial).abs() < 1e-6);
+    assert_eq!(flat(&mut s)["outline"], before["outline"]);
+}
+
 /// Every flat face of a sheet takes an attached sketch (#495): its panels, the rims along the
 /// panels' straight edges (named after the base sketch line or the flange's far edge and ends) and
 /// the flat ends of a bend, each by the model's name for it (#7990). Each lies on its face, facing out of the sheet, and a rim's sketch

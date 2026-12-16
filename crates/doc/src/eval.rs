@@ -13894,11 +13894,13 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
     // Every feature comes here: a sheet is changed (copied, when another state shares it) only
     // when its mark is cleared.
     for i in 0..after.surface_sheets.len() {
-        let Some(sk) = after.surface_sheets.get(i) else { continue };
+        let Some(sk) = after.surface_sheets.get(i).filter(|s| s.altered_by.is_some()) else { continue };
         let Some(old) = before.surface_sheets.iter().find(|s| s.body == sk.body) else { continue };
+        // An unrelated sheet feature (or a mark alone) cannot have restored
+        // this body's missing flat. Keep the guard until the body is rebuilt.
         if old.altered_by.is_some()
             && (f.kind.is_sheet() || old.sheet != sk.sheet)
-            && sk.altered_by.is_some()
+            && before.body(&sk.body).zip(after.body(&sk.body)).is_some_and(|(a, b)| !a.body.same_shape(&b.body))
             && let Some(sk) = after.surface_sheets.get_mut(i)
             && let Some(lost) = sk.altered_by.take()
         {

@@ -22,6 +22,15 @@ fn err<T>(msg: impl Into<String>) -> Result<T> {
 /// sheet's tolerance.
 const FAR: f64 = 1e7;
 
+fn profile_in_range(r: &Region2) -> bool {
+    let finite = |p: Vec2| p.x.is_finite() && p.y.is_finite() && p.x.abs() < FAR && p.y.abs() < FAR;
+    std::iter::once(&r.outer).chain(&r.holes).all(|l| (&l.polyline(1e-3)).into_iter().all(|p| finite(*p)))
+}
+
+fn finite_plane(plane: &Plane) -> bool {
+    [plane.origin, plane.x, plane.y].iter().all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
+}
+
 fn area(r: &[Region2]) -> f64 {
     r.iter().map(|g| g.area().abs()).sum()
 }
@@ -32,6 +41,54 @@ fn oriented(r: Region2) -> Region2 {
 }
 
 impl SurfaceSheet {
+    /// Resolve all selected faces before changing any panel. A tall face on
+    /// another flange can share a support plane, but not the same free edge.
+    /// Return the staged sheet and expected blank area increase for the caller
+    /// to check during its single rebuild.
+    pub(crate) fn join_rims(
+        &self,
+        panels: &[(usize, Rigid3, Region2)],
+        plane: &Plane,
+        span: (f64, f64),
+        regions: &[Region2],
+    ) -> Result<Option<(Self, f64)>> {
+        if !span.0.is_finite() || !span.1.is_finite() || !finite_plane(plane) {
+            return err("Press Pull needs a finite distance and face plane.");
+        }
+        let mut strips = std::collections::BTreeMap::<usize, Vec<Region2>>::new();
+        for face in regions {
+            let mut matches = panels.iter().filter_map(|(p, frame, own)| {
+                solidcraft_feature_sheet_metal::route::rim_strip(face, plane, span, frame, self.thickness, own).map(|strip| (*p, strip))
+            });
+            let Some((p, strip)) = matches.next() else { return Ok(None) };
+            if matches.next().is_some() {
+                return err("Press Pull found more than one matching sheet edge. Select one free end face.");
+            }
+            // Check the generated vertices in the panel's chart. A distance
+            // within range can still put the far edge outside it.
+            if !profile_in_range(&strip) {
+                return err("Press Pull exceeds the sheet coordinate limit of 10,000,000 mm. Shorten the extension.");
+            }
+            strips.entry(p).or_default().push(strip);
+        }
+        if strips.is_empty() {
+            return Ok(None);
+        }
+        let mut out = self.clone();
+        // Check clearance in the folded part even when the edit was made unfolded.
+        out.unfolded = false;
+        let mut added = 0.0;
+        for (p, strip) in strips {
+            added += area(&strip);
+            out.tab_on(p, &strip).map_err(|e| DocError::Invalid(format!("Press Pull cannot extend this sheet edge: {e}")))?;
+        }
+        if out.sheet.cuts != self.sheet.cuts {
+            return err("Press Pull would fill a cut across a bend. Shorten the extension.");
+        }
+        out.unfolded = self.unfolded;
+        Ok(Some((out, added)))
+    }
+
     /// A tab: the closed `regions` of a sketch in `plane` join the flat panel whose face (either
     /// side) the plane lies in, through the thickness. Where the plane lies in the faces of several
     /// panels, the one panel that takes them; which is never a matter of the panels' order, so a
@@ -44,11 +101,7 @@ impl SurfaceSheet {
         if regions.is_empty() {
             return err("the tab needs a closed profile");
         }
-        let finite = |p: Vec2| p.x.is_finite() && p.y.is_finite() && p.x.abs() < FAR && p.y.abs() < FAR;
-        let all_finite =
-            regions.iter().all(|r| std::iter::once(&r.outer).chain(&r.holes).all(|l| (&l.polyline(1e-3)).into_iter().all(|p| finite(*p))));
-        let plane_ok = [plane.origin, plane.x, plane.y].iter().all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite());
-        if !all_finite || !plane_ok {
+        if !regions.iter().all(profile_in_range) || !finite_plane(plane) {
             return err(TAB_OFF_SHEET);
         }
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
