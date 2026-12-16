@@ -1281,3 +1281,23 @@ fn step_export_with_pmi_leaves_out_a_suppressed_pasted_dimension() {
     };
     assert_eq!(export(true), export(false));
 }
+
+#[test]
+fn step_export_with_pmi_reads_a_datum_on_a_suppressed_pasted_size_as_on_a_missing_one() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Flat"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "diameter"}));
+    run(&mut s, "sketch.suppress", json!({"constraints": [d["created"]["dimensions"][0]], "suppressed": true}));
+    run(&mut s, "sketch.copy", json!({"entities": ["c1"]}));
+    run(&mut s, "sketch.paste", json!({"sketch": plane}));
+    run(&mut s, "sketch.finish", json!({}));
+    let id = run(&mut s, "annotation.list", json!({"kind": "dimension"}))["items"][0]["id"].as_str().unwrap().to_owned();
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"dimension": id}, "at": [60, 50]}));
+    let path = std::env::temp_dir().join(format!("sc-pmi-datum-suppressed-{}.step", std::process::id()));
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let _ = std::fs::remove_file(&path);
+    let left_out = reply["pmi"]["not_written"].to_string();
+    assert!(left_out.contains(&format!("its dimension `{id}` is gone")), "{left_out}");
+}
