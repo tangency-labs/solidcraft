@@ -34,6 +34,10 @@ pub struct NetworkPrompt {
     /// The servers, as the design names them.
     pub hosts: Vec<String>,
     pub then: Then,
+    /// The design it was asked for (its session's uid): an answer acts on that design only, so a
+    /// question left waiting while another design takes the window (a tab switch, closing the last
+    /// design, an open that replaces a blank one) does nothing.
+    pub design: u64,
 }
 
 /// The answer.
@@ -74,7 +78,7 @@ pub(crate) fn update_links_for(app: &mut SolveApp, components: Option<Vec<u64>>)
     if hosts.is_empty() {
         run(app, Vec::new(), then);
     } else {
-        app.network_prompt = Some(NetworkPrompt { hosts, then });
+        app.network_prompt = Some(NetworkPrompt { hosts, then, design: app.session.uid });
     }
 }
 
@@ -86,7 +90,10 @@ pub(crate) fn open_linked(app: &mut SolveApp, link: &Value) {
     };
     if link["found"].is_null() {
         match link["host"].as_str() {
-            Some(host) => app.network_prompt = Some(NetworkPrompt { hosts: vec![host.to_string()], then: Then::OpenLinked(file.to_string()) }),
+            Some(host) => {
+                app.network_prompt =
+                    Some(NetworkPrompt { hosts: vec![host.to_string()], then: Then::OpenLinked(file.to_string()), design: app.session.uid })
+            }
             None => {
                 app.set_localized_status(format!("{file}: {}", crate::i18n::tr_diagnostic(link["reason"].as_str().unwrap_or("not a file"))), true)
             }
@@ -105,7 +112,7 @@ pub(crate) fn open_linked(app: &mut SolveApp, link: &Value) {
 pub(crate) fn reload_cloud(app: &mut SolveApp, cloud: u64, source: &str) {
     let design = app.session.path.as_deref();
     if let Some(Remote::Network(host)) = design_path_refusal(source, design) {
-        app.network_prompt = Some(NetworkPrompt { hosts: vec![host], then: Then::ReloadCloud(cloud) });
+        app.network_prompt = Some(NetworkPrompt { hosts: vec![host], then: Then::ReloadCloud(cloud), design: app.session.uid });
     } else {
         run(app, Vec::new(), Then::ReloadCloud(cloud));
     }
@@ -115,7 +122,7 @@ pub(crate) fn reload_cloud(app: &mut SolveApp, cloud: u64, source: &str) {
 pub(crate) fn change_configuration(app: &mut SolveApp, path: String, component: u64, occurrence: u64) {
     let then = Then::ChangeConfiguration { path: path.clone(), component, occurrence, tab: app.docs.active_tab(), document: app.session.doc.clone() };
     if let Some(Remote::Network(host)) = design_path_refusal(&path, app.session.path.as_deref()) {
-        app.network_prompt = Some(NetworkPrompt { hosts: vec![host], then });
+        app.network_prompt = Some(NetworkPrompt { hosts: vec![host], then, design: app.session.uid });
     } else {
         run(app, Vec::new(), then);
     }
@@ -160,7 +167,10 @@ fn run(app: &mut SolveApp, hosts: Vec<String>, then: Then) {
 
 /// Act on the answer to the waiting question.
 pub fn answer(app: &mut SolveApp, answer: Answer) {
-    let Some(NetworkPrompt { hosts, then }) = app.network_prompt.take() else { return };
+    let Some(NetworkPrompt { hosts, then, design }) = app.network_prompt.take() else { return };
+    if design != app.session.uid {
+        return;
+    }
     match answer {
         Answer::Cancel => {}
         Answer::Once => run(app, hosts, then),
@@ -179,6 +189,10 @@ pub fn answer(app: &mut SolveApp, answer: Answer) {
 /// The question, when one is waiting.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(prompt) = app.network_prompt.as_ref() else { return };
+    if prompt.design != app.session.uid {
+        app.network_prompt = None;
+        return;
+    }
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let hosts = prompt.hosts.iter().map(|h| format!("\\\\{h}")).collect::<Vec<_>>().join(", ");
     let detail = tr!("network.prompt_detail", host = &hosts);
@@ -274,7 +288,7 @@ mod tests {
         update_links(&mut app);
         assert_eq!(link_queries.load(std::sync::atomic::Ordering::Relaxed), 0, "update_links must not execute component.links");
         assert_eq!(file_calls(), calls_before, "update_links must make zero VFS calls");
-        assert_eq!(app.network_prompt, Some(NetworkPrompt { hosts: from_command, then: Then::UpdateLinks(None) }));
+        assert_eq!(app.network_prompt, Some(NetworkPrompt { hosts: from_command, then: Then::UpdateLinks(None), design: app.session.uid }));
 
         // Allowing one host removes only that host, case-insensitively, and a design opened from
         // a host allows links on its own host without prompting.

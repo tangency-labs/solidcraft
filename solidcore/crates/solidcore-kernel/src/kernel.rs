@@ -251,7 +251,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 81;
+const COUNTERS: usize = 82;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -337,6 +337,7 @@ pub struct WorkCounters {
     shells: Cell<u64>,
     booleans: Cell<u64>,
     cylinder_rings: Cell<u64>,
+    mates_worked_ahead: Cell<u64>,
     apart_unions: Cell<u64>,
     volume_sign_decisions: Cell<u64>,
     move_trim_bisection_pieces: Cell<u64>,
@@ -900,6 +901,17 @@ impl WorkCounters {
         self.cylinder_rings.get()
     }
 
+    /// Offset mates an offset lists for the work ahead on the kept workers
+    /// (`work_out_mates_ahead`, #27064): each one an intersection its mate may take, so one its
+    /// mate never makes is work for nothing. Counted as listed, before the machine decides
+    /// whether any worker takes them (none where the kernel works alone, or no worker is
+    /// spare), so the count is the offset's and the same on any machine, as every work counter
+    /// is. Not the fork's.
+    #[must_use]
+    pub fn mates_worked_ahead(&self) -> u64 {
+        self.mates_worked_ahead.get()
+    }
+
     /// Unions of two solids proved apart made side by side, without a boolean
     /// (`boolean::apart::union_apart`). Not the fork's.
     #[must_use]
@@ -1091,6 +1103,7 @@ impl WorkCounters {
         self.shells.set(0);
         self.booleans.set(0);
         self.cylinder_rings.set(0);
+        self.mates_worked_ahead.set(0);
         self.apart_unions.set(0);
         self.volume_sign_decisions.set(0);
         self.move_trim_bisection_pieces.set(0);
@@ -1183,6 +1196,13 @@ impl WorkCounters {
     /// whose edit was then not kept: its ring was rolled back with the body.
     pub fn set_cylinder_rings(&self, n: u64) {
         self.cylinder_rings.set(n);
+    }
+
+    /// Counts `n` offset mates worked out ahead.
+    pub fn add_mates_worked_ahead(&self, n: usize) {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        self.mates_worked_ahead
+            .set(self.mates_worked_ahead.get().saturating_add(n));
     }
 
     /// Counts one union of two solids made side by side.
@@ -1495,6 +1515,7 @@ impl WorkCounters {
             shells,
             booleans,
             cylinder_rings,
+            mates_worked_ahead,
             apart_unions,
             volume_sign_decisions,
             move_trim_bisection_pieces,
@@ -1578,6 +1599,7 @@ impl WorkCounters {
             shells,
             booleans,
             cylinder_rings,
+            mates_worked_ahead,
             apart_unions,
             volume_sign_decisions,
             move_trim_bisection_pieces,
