@@ -1904,7 +1904,12 @@ pub(super) fn cut_with_flanks(
     let tips = if tip == ThreadTip::None {
         Vec::new()
     } else {
-        without_opened_ends(&mb.body, &t, cyl.radius, tip_ends(&t, &groove, (cyl.start, cyl.end), ends, (tip, from_side), angle, depth, taper, shift)?)
+        without_opened_ends(
+            &mb.body,
+            &t,
+            cyl.radius,
+            tip_ends(&t, &groove, (cyl.start, cyl.end), ends, (tip, from_side), angle, depth, taper, shift)?,
+        )
     };
     let first = continuous_flanks && (taper.is_none() || !cone_tip);
     if first {
@@ -2625,7 +2630,8 @@ mod tests {
     /// The radius of the void about the z axis at height `z` along the ray at `angle`, from point
     /// classification (the first material going out from the axis).
     fn void_radius(body: &Body, z: f64, angle: f64) -> f64 {
-        let inside = |r: f64| matches!(body.classify_point(Vec3::new(r * angle.cos(), r * angle.sin(), z)), Ok(solidcraft_kernel::PointClass::Inside));
+        let inside =
+            |r: f64| matches!(body.classify_point(Vec3::new(r * angle.cos(), r * angle.sin(), z)), Ok(solidcraft_kernel::PointClass::Inside));
         let step = 0.05;
         let mut hi = 2.0;
         while hi < 9.0 && !inside(hi) {
@@ -2666,7 +2672,8 @@ mod tests {
     /// `st` threaded M6 with both ends chamfered 1 mm deep (or not at all), modelled or cosmetic.
     fn threaded_block(mut st: ModelState, tip: ThreadTip, modelled: bool) -> Body {
         let at = Vec3::new(2.5, 0.0, 5.0);
-        let on = thread_on(&st, 1, at, &ThreadAsk { designation: Some("M6"), tapped: modelled, modeled: modelled, chamfered: true, ..ask() }).unwrap();
+        let on =
+            thread_on(&st, 1, at, &ThreadAsk { designation: Some("M6"), tapped: modelled, modeled: modelled, chamfered: true, ..ask() }).unwrap();
         if modelled {
             cut_with_flanks(&mut st, on, (tip, None, Some(1.0)), true, true).unwrap();
         } else if tip != ThreadTip::None {
@@ -2716,7 +2723,10 @@ mod tests {
             for angle in ANGLES {
                 // The cone opens to the minor radius plus the 1 mm depth at the face, 45 degrees.
                 let (cone, wall) = (void_radius(&plain, 11.95, angle), void_radius(&bare, 11.95, angle));
-                assert!(cone > wall + 0.3 && (3.3..3.5).contains(&cone), "modelled {modelled}: plain hole {cone} mm at 0.05 mm depth, {wall} without");
+                assert!(
+                    cone > wall + 0.3 && (3.3..3.5).contains(&cone),
+                    "modelled {modelled}: plain hole {cone} mm at 0.05 mm depth, {wall} without"
+                );
                 let shoulder = void_radius(&counterbored, 9.95, angle);
                 assert!((3.3..3.5).contains(&shoulder), "modelled {modelled}: counterbore's shoulder {shoulder} mm at 0.05 mm below it");
                 assert!((void_radius(&counterbored, 10.5, angle) - 4.5).abs() < 2e-3);
