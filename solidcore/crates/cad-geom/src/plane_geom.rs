@@ -28,13 +28,14 @@ pub trait PlaneGeom {
     fn to_local(&self, p: Vec3) -> Vec2;
     /// Signed distance of `p` above the plane (along the normal).
     fn height(&self, p: Vec3) -> f64;
-    /// Same-facing normals with dot deficit below `normal_tolerance`, and the other
-    /// origin within `distance_tolerance` of this plane. Axes must be orthonormal.
-    fn matches_oriented_plane(
+    /// Whether a planar face point and unit normal agree with this oriented plane.
+    /// Alignment must exceed `min_alignment`; absolute height may equal `max_height`.
+    fn matches_oriented_face(
         &self,
-        other: &Plane,
-        normal_tolerance: f64,
-        distance_tolerance: f64,
+        point: Vec3,
+        normal: Vec3,
+        min_alignment: f64,
+        max_height: f64,
     ) -> bool;
     /// The plane moved along its normal by `d`.
     fn offset(&self, d: f64) -> Plane;
@@ -89,14 +90,14 @@ impl PlaneGeom for Plane {
     fn height(&self, p: Vec3) -> f64 {
         (p - self.origin).dot(self.normal())
     }
-    fn matches_oriented_plane(
+    fn matches_oriented_face(
         &self,
-        other: &Plane,
-        normal_tolerance: f64,
-        distance_tolerance: f64,
+        point: Vec3,
+        normal: Vec3,
+        min_alignment: f64,
+        max_height: f64,
     ) -> bool {
-        other.normal().dot(self.normal()) > 1.0 - normal_tolerance
-            && self.height(other.origin).abs() <= distance_tolerance
+        normal.dot(self.normal()) > min_alignment && self.height(point).abs() <= max_height
     }
     fn offset(&self, d: f64) -> Plane {
         Plane {
@@ -269,6 +270,16 @@ pub fn gap_to_plane(
         return Some((0.0, x, x));
     }
     Some((h.abs(), v - normal * h, v))
+}
+
+/// Whether two cutting planes, each a point on it and its unit normal, are one cut as stored: the
+/// points within 1e-9 of each other, relative to how far from the origin they lie, and the
+/// normals within 1e-9. Planes copied from one another, or read back from a saved number, are;
+/// the same plane through another of its points is not.
+#[must_use]
+pub fn same_cut(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
+    let tol = 1e-9 * (1.0 + a.0.len().max(b.0.len()));
+    (a.0 - b.0).len() <= tol && (a.1 - b.1).len() <= 1e-9
 }
 
 /// The point of a shape given as points (its corners, or samples along it) farthest from a plane
@@ -543,6 +554,23 @@ mod face_onto_plane_tests {
 mod flush_tests {
     use super::*;
 
+    #[test]
+    fn oriented_face_matching_preserves_alignment_and_height_boundaries() {
+        let plane = Plane {
+            origin: Vec3::new(3.0, 5.0, 7.0),
+            x: Vec3::X,
+            y: Vec3::Y,
+        };
+        // In-plane displacement is irrelevant; the height bound is inclusive.
+        assert!(plane.matches_oriented_face(Vec3::new(100.0, -20.0, 7.25), Vec3::Z, 0.5, 0.25));
+        assert!(plane.matches_oriented_face(Vec3::new(100.0, -20.0, 6.75), Vec3::Z, 0.5, 0.25));
+        assert!(!plane.matches_oriented_face(Vec3::new(3.0, 5.0, 7.5), Vec3::Z, 0.5, 0.25));
+        assert!(!plane.matches_oriented_face(plane.origin, -Vec3::Z, 0.5, 0.25));
+        // The alignment bound is strict, even at exact equality.
+        assert!(!plane.matches_oriented_face(plane.origin, Vec3::Z, 1.0, 0.25));
+        assert!(!plane.matches_oriented_face(plane.origin, Vec3::X, 0.0, 0.25));
+    }
+
     const DOWN: Vec3 = Vec3::new(0.0, 0.0, -1.0);
 
     /// The square 0..10 × 0..10 at height `z`, by its corners, facing `normal`.
@@ -565,18 +593,6 @@ mod flush_tests {
             points: Vec::new(),
             circles: vec![(centre, centre + Vec3::new(0.0, r, 0.0))],
         }
-    }
-
-    #[test]
-    fn oriented_plane_match_preserves_direction_and_distance_limits() {
-        let plane = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
-        let shifted = Plane::new(Vec3::new(3.0, 4.0, 0.0), Vec3::Y, -Vec3::X).unwrap();
-        assert!(plane.matches_oriented_plane(&shifted, 1e-9, 0.125));
-        assert!(plane.matches_oriented_plane(&plane.offset(0.125), 1e-9, 0.125));
-        assert!(!plane.matches_oriented_plane(&plane.offset(0.25), 1e-9, 0.125));
-        assert!(!plane.matches_oriented_plane(&plane.flipped(false), 1e-9, 0.125));
-        let tilted = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
-        assert!(!plane.matches_oriented_plane(&tilted, 1e-9, 0.125));
     }
 
     /// A bottom face 1.5 above a top face it overlaps (moved on by 3 sideways): the gap is 1.5
@@ -851,5 +867,21 @@ mod gap_to_plane_tests {
         assert!(lowest_point_in_box(Vec3::ZERO, Vec3::Z, around(20.0), 1.0, ball(20.0)).is_none());
         let x = point_on_both_in_box(Vec3::ZERO, Vec3::Z, around(3.0), ball(3.0));
         assert!(x.is_some_and(|x| x.z.abs() <= 1e-7), "{x:?}");
+    }
+}
+
+#[cfg(test)]
+mod same_cut_tests {
+    use super::*;
+
+    /// A cut is the same as itself read back with a rounding, and not the same moved by a
+    /// micrometre, turned over, or through another point of the same plane.
+    #[test]
+    fn a_cut_is_the_same_to_a_rounding_only() {
+        let cut = (Vec3::new(20.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+        assert!(same_cut(cut, (Vec3::new(20.0 + 1e-12, 0.0, 0.0), cut.1)));
+        assert!(!same_cut(cut, (Vec3::new(20.001, 0.0, 0.0), cut.1)));
+        assert!(!same_cut(cut, (cut.0, Vec3::new(-1.0, 0.0, 0.0))));
+        assert!(!same_cut(cut, (Vec3::new(20.0, 5.0, 0.0), cut.1)));
     }
 }

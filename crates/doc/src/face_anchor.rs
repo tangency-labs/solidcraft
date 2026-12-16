@@ -1231,13 +1231,11 @@ impl Document {
                 model.state().sketch(feature.id).map(|sketch| sketch.plane).or_else(|| self.resolve_plane(&self.evaluation_values(), plane, 0).ok());
             let current = world.and_then(|world| current.and_then(|plane| map_plane(&world, &plane).ok()));
             // Attached by the sheet's name for a face, which no sheet gives a face now.
-            if crate::sheet::plane_sheet_face(plane).is_some() {
-                let state = model.state_before(feature.id);
-                if let Ok(state) = crate::state_in_frame(self, &state, feature.component)
-                    && let Ok(resolved) = self.resolve_plane_in(&self.param_values().0, plane, 0, feature.component, Some(&state))
-                {
-                    return FaceAttachmentStatus::Legacy { plane: world.and_then(|world| map_plane(&world, &resolved).ok()) };
-                }
+            if crate::sheet::plane_sheet_face(plane).is_some()
+                && crate::eval::state_in_frame(self, &model.state_before(feature.id), feature.component)
+                    .and_then(|framed| crate::eval::legacy_sheet_plane(self, &self.evaluation_values(), &framed, plane, feature.component))
+                    .is_err()
+            {
                 return FaceAttachmentStatus::Lost { message: crate::eval::lost_sheet_face(plane).to_string(), repair_plane: current };
             }
             return if has_face_reference(plane) {

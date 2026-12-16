@@ -952,7 +952,7 @@ pub(crate) fn recover_face_plane(st: &crate::ModelState, name: &str, picked: &Pl
     let tolerance = (body.body.size() * 1e-9).max(1e-7);
     let mut candidates = (0..body.body.face_count()).filter(|&index| {
         names.info.get(index).is_some_and(|info| info.verified)
-            && body.body.planar_face(index).is_some_and(|face| picked.matches_oriented_plane(&face, 1e-9, tolerance))
+            && body.body.planar_face(index).is_some_and(|face| picked.matches_oriented_face(face.origin, face.normal(), 1.0 - 1e-9, tolerance))
             && body.body.point_lies_on_face(index, at, tolerance).ok().flatten().is_some()
     });
     let (Some(_), None) = (candidates.next(), candidates.next()) else { return None };
