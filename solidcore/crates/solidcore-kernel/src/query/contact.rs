@@ -2160,3 +2160,58 @@ fn analytic_separating_cylinder_certifies_disjoint(
     }
     Ok(false)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitive::api_primitives::create_box;
+
+    #[test]
+    fn depth_at_a_point_stops_projecting_at_the_work_limit() {
+        let mut k = Kernel::default();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let mut target = create_box(&mut k, origin, 10.0, 10.0, 10.0).unwrap();
+        let prepared = Prepared::new(&k, &target, origin).unwrap();
+        assert_eq!(prepared.faces.len(), 6);
+        let query = BrepQuery::of_brep(&target);
+        let point = Point3::new(5.0, 5.0, 5.0);
+        let mut tested = MAX_PAIRS;
+        let (lower, upper) = signed_depth_at(
+            &k,
+            &mut target,
+            &prepared,
+            &query,
+            point,
+            1e-5,
+            5.0,
+            1e-4,
+            1e-3,
+            &mut tested,
+        )
+        .unwrap();
+        assert_eq!(tested, MAX_PAIRS);
+        assert!(lower <= 0.0 && upper == f64::INFINITY, "[{lower}, {upper}]");
+
+        tested = MAX_PAIRS - 1;
+        let (lower, upper) = signed_depth_at(
+            &k,
+            &mut target,
+            &prepared,
+            &query,
+            point,
+            1e-5,
+            5.0,
+            1e-4,
+            1e-3,
+            &mut tested,
+        )
+        .unwrap();
+        assert_eq!(tested, MAX_PAIRS);
+        // Every face centre is 5 mm away. A projected face supplies an upper
+        // bound, but proving a positive lower bound needs all six faces.
+        assert!(
+            lower <= 0.0 && (5.0..5.0 + 1e-12).contains(&upper),
+            "[{lower}, {upper}]"
+        );
+    }
+}
