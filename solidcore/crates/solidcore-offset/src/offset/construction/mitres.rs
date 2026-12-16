@@ -331,6 +331,7 @@ impl RawOffsetSurface {
 
 const OP: &str = "offset::construction::mitres";
 
+#[track_caller]
 fn failed(reason: OffsetFailure) -> SolidError {
     Failure::new(OP, reason).with_status(SM_ERR).into_error()
 }
@@ -2588,7 +2589,7 @@ pub fn build_raw_offset_surface(
             (trimmed_curve, trimmed_ivl)
         };
 
-        if se.kind == MitreKind::TangentSame {
+        if matches!(se.kind, MitreKind::TangentSame | MitreKind::Sharp) {
             let ps_a = plan
                 .sheets
                 .get(se.sheet_a.0)

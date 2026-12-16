@@ -87,6 +87,7 @@ const OP: &str = "offset::construction::mitres::edges";
 /// general offset edge curve (spans double from 8 up to 512).
 const MAX_OFFSET_CURVE_SPANS: u32 = 512;
 
+#[track_caller]
 fn failed(reason: OffsetFailure) -> SolidError {
     Failure::new(OP, reason).with_status(SM_ERR).into_error()
 }
@@ -1286,30 +1287,41 @@ pub fn sharp_mitre_curves(
     let def_proof_tol = sheet_a.tolerance.max(sheet_b.tolerance) + tol;
 
     let mut scored: Vec<(f64, Curve, Extent1d)> = Vec::new();
-    for curve in ssi_curves {
-        k.check_cancelled(OP)?;
-        let ivl = curve.natural_interval();
-        if ivl.length() <= EFF_ZERO {
-            continue;
-        }
-        // Reject degenerate zero-extent touch-point curves (e.g. tangent contact nodes emitted
-        // on `[0, 1]` with zero 3D extent).
-        let p0 = curve.evaluate_point(k, ivl.min())?;
-        let mut extent_3d = 0.0_f64;
-        for frac in [0.25, 0.5, 0.75, 1.0] {
-            let p = curve.evaluate_point(k, ivl.evaluate(frac))?;
-            extent_3d = extent_3d.max(p0.distance(p));
-        }
-        if extent_3d <= tol {
-            continue;
-        }
-        if let Some((ref sa, ref sb)) = def_proofs {
-            if !curve_on_surfaces(k, &curve, ivl, [sa, sb], def_proof_tol)? {
+    let max_def_proof_tol = (def_proof_tol * 16.0).min(1e-3).max(def_proof_tol);
+    let proof_tols: &[f64] = if def_proofs.is_some() && max_def_proof_tol > def_proof_tol {
+        &[def_proof_tol, max_def_proof_tol]
+    } else {
+        &[def_proof_tol]
+    };
+    for &proof_tol in proof_tols {
+        for curve in &ssi_curves {
+            k.check_cancelled(OP)?;
+            let ivl = curve.natural_interval();
+            if ivl.length() <= EFF_ZERO {
                 continue;
             }
+            // Reject degenerate zero-extent touch-point curves (e.g. tangent contact nodes emitted
+            // on `[0, 1]` with zero 3D extent).
+            let p0 = curve.evaluate_point(k, ivl.min())?;
+            let mut extent_3d = 0.0_f64;
+            for frac in [0.25, 0.5, 0.75, 1.0] {
+                let p = curve.evaluate_point(k, ivl.evaluate(frac))?;
+                extent_3d = extent_3d.max(p0.distance(p));
+            }
+            if extent_3d <= tol {
+                continue;
+            }
+            if let Some((ref sa, ref sb)) = def_proofs {
+                if !curve_on_surfaces(k, curve, ivl, [sa, sb], proof_tol)? {
+                    continue;
+                }
+            }
+            let (_, _, d) = closest_param_on_curve(k, curve, ivl, expected_mid, tol)?;
+            scored.push((d, curve.clone(), ivl));
         }
-        let (_, _, d) = closest_param_on_curve(k, &curve, ivl, expected_mid, tol)?;
-        scored.push((d, curve, ivl));
+        if !scored.is_empty() {
+            break;
+        }
     }
 
     if scored.is_empty() {

@@ -434,7 +434,11 @@ fn refine_corner_on_sheets(
         .iter()
         .map(|s| s.tolerance)
         .fold(0.0_f64, f64::max);
-    let budget = max_surf_tol + tol * 20.0;
+    let budget = if corner_sheets.len() >= 4 {
+        (max_surf_tol + tol * 100.0).max(1e-3)
+    } else {
+        max_surf_tol + tol * 20.0
+    };
 
     let sheet_ids: BTreeSet<SheetId> = corner_sheets.iter().map(|s| s.id).collect();
     let mut best_valid: Option<(f64, f64, Point3)> = None;

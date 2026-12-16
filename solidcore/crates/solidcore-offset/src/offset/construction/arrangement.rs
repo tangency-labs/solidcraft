@@ -76,6 +76,7 @@ use super::mitres::{
 
 const OP: &str = "offset::construction::arrangement";
 
+#[track_caller]
 fn failed(reason: OffsetFailure) -> SolidError {
     Failure::new(OP, reason).with_status(SM_ERR).into_error()
 }
