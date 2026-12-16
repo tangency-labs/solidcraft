@@ -1425,6 +1425,7 @@ fn add_usd_exact(s: &mut Session, path: &str, name: Option<&str>, y_up: Option<b
             occurrence: out["occurrence"].as_u64(),
             name: out["component_name"].as_str().unwrap_or_default().to_string(),
             components: 0,
+            slot_components: Vec::new(),
             rigid_group: None,
         };
         if let Some(shift) = import::move_to_origin(s, &placed)? {
@@ -1801,6 +1802,10 @@ pub(super) fn kicad_options(p: &Value, cmd: &str) -> Result<solidcraft_io::Kicad
             }
         };
     }
+    if let Some(v) = p.get("component_bodies").filter(|v| !v.is_null()) {
+        let refused = || bad(cmd, "`component_bodies` must be \"mesh\" or \"solid\"");
+        options.component_bodies = solidcraft_io::KicadComponentBodies::parse(v.as_str().ok_or_else(refused)?).ok_or_else(refused)?;
+    }
     if let Some(v) = p.get("holes").filter(|v| !v.is_null()) {
         let refused = || bad(cmd, "`holes` must be \"none\", \"mounting\", \"pads\" or \"all\"");
         options.holes = solidcraft_io::KicadHoles::parse(v.as_str().ok_or_else(refused)?).ok_or_else(refused)?;
@@ -1856,6 +1861,7 @@ fn kicad_options_record(options: &solidcraft_io::KicadOptions) -> Value {
         "copper": options.copper.as_str(),
         "silkscreen": options.silkscreen,
         "holes": options.holes.as_str(),
+        "component_bodies": options.component_bodies.as_str(),
     });
     if let Some(thickness) = options.thickness {
         record["thickness"] = json!(thickness);
@@ -1951,9 +1957,11 @@ fn add_kicad_with(
     // A solid board is a STEP import of its own, in the board's component: the mesh feature holds
     // the copper, silkscreen and models, this holds the substrate.
     let mut features = vec![id];
+    let board_solid = imported.board_step.is_some();
     if let Some(step) = imported.board_step {
         features.push(import::add_step_in_component(s, placed.component, "board.step", step, &feature_name)?);
     }
+    features.extend(add_kicad_component_steps(s, &placed, imported.component_steps)?);
     if keep_link {
         let source_names = s.doc.feature(id).map(|f| f.body_names.clone()).unwrap_or_default();
         s.doc_mut().links.insert(
@@ -1992,10 +2000,33 @@ fn add_kicad_with(
         out["subcomponents"] = json!(placed.components);
         out["rigid_members"] = json!(placed.rigid_group.map_or(0, |(_, members)| members));
     }
-    if features.len() > 1 {
+    if board_solid {
         out["board_solid"] = json!(true);
     }
     Ok(out)
+}
+
+/// Populate the exact model slots made by the KiCad placement plan through STEP's assembly path.
+fn add_kicad_component_steps(s: &mut Session, placed: &import::Placed, steps: std::collections::BTreeMap<usize, String>) -> Result<Vec<u64>> {
+    let mut features = Vec::new();
+    for (slot, step) in steps {
+        let component = placed.slot_components.get(slot).copied().ok_or_else(|| EngineError::Other("KiCad: missing model component".into()))?;
+        let imp = solidcraft_kernel::step_import_shared(&step).map_err(|e| EngineError::Other(e.to_string()))?;
+        let names = imp.bodies.iter().map(|b| b.name.clone()).collect();
+        let name = s.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
+        let kind = solidcraft_doc::FeatureKind::Import {
+            file: name.clone(),
+            step: step.into(),
+            components: imp.tree.clone(),
+            skip: Vec::new(),
+            records: None,
+            body_index: None,
+        };
+        let top_occ = s.doc.occurrence_of(component).map(|o| o.id);
+        let (id, _) = import::add_into_component(s, component, top_occ, kind, &name, names, &[], &[], &[], import::Tree::Step(&imp), false)?;
+        features.push(id);
+    }
+    Ok(features)
 }
 
 /// What Update Links took from a changed KiCad board.
@@ -2023,10 +2054,11 @@ pub(super) fn replace_kicad(s: &mut Session, comp: u64, board: &str, bytes: Vec<
         let feature = imported.feature;
         let feature_name = old_name.filter(|n| !n.trim().is_empty()).unwrap_or(feature.name);
         let tree = if imported.plan.places.is_empty() { import::Tree::Flat(None) } else { import::Tree::Mesh(&imported.plan) };
-        let (id, _) = import::add_into_component(s, comp, top_occ, feature.kind, &feature_name, feature.body_names, &[], &[], &[], tree, false)?;
+        let (id, placed) = import::add_into_component(s, comp, top_occ, feature.kind, &feature_name, feature.body_names, &[], &[], &[], tree, false)?;
         if let Some(step) = imported.board_step {
             import::add_step_in_component(s, comp, "board.step", step, &feature_name)?;
         }
+        add_kicad_component_steps(s, &placed, imported.component_steps)?;
         let source_names = s.doc.feature(id).map(|f| f.body_names.clone()).unwrap_or_default();
         if let Some(link) = s.doc_mut().links.get_mut(&comp) {
             link.feature = id;

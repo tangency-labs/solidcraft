@@ -222,6 +222,11 @@ const KICAD_IMPORT: &[OptionSpec] = &[
             from_file: Some(crate::kicad_file_thickness),
         },
     },
+    OptionSpec {
+        param: "component_bodies",
+        label: "Component bodies",
+        kind: OptionKind::Choice { choices: &[("mesh", "Mesh"), ("solid", "Solid")], default: 0 },
+    },
     OptionSpec { param: "representation", label: "Board", kind: OptionKind::Choice { choices: &[("brep", "Solid"), ("mesh", "Mesh")], default: 0 } },
 ];
 
