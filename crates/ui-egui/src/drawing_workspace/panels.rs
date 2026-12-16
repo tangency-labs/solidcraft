@@ -846,11 +846,18 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     }
     let marks_change = edit.marks.as_ref().zip(marks).and_then(|(fields, was)| fields.change(view, &was));
     app.drawing_workspace.view_edit = Some(edit);
+    // Marks turned off go first, so the view edit is checked without them (an exploded view takes
+    // none); marks turned on, or changed, go after it, checked against the view's new settings.
+    let (marks_off, marks_after): (Option<Value>, Option<Value>) = match marks_change {
+        Some(params) if params["enabled"] == json!(false) => (Some(params), None),
+        other => (None, other),
+    };
     let mut steps = Vec::new();
+    steps.extend(marks_off.map(|params| ("drawing.auto_center_mark.set", params)));
     if !settings.is_empty() {
         steps.push(("drawing.view.edit", json!({"view": ids::encode(view), "set": settings})));
     }
-    steps.extend(marks_change.map(|params| ("drawing.auto_center_mark.set", params)));
+    steps.extend(marks_after.map(|params| ("drawing.auto_center_mark.set", params)));
     if (!apply && !ok) || steps.is_empty() {
         return ok;
     }
