@@ -1266,7 +1266,7 @@ jobs:
               *) echo "No kernel crate is tested."; exit 0 ;;
             esac
           fi
-          junit="${CARGO_TARGET_DIR:-target}/loopback/nextest/ci-features/junit.xml"
+          junit=target/nextest/ci-features/junit.xml
           rm -f "$junit"
           status=0
           CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/loopback" cargo nextest run -p solidcraft-kernel -p solidcraft-kernel-solidcore \
