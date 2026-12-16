@@ -2405,6 +2405,13 @@ mod tests {
     use crate::primitive::api_primitives::create_box;
 
     #[test]
+    fn thin_projected_ellipse_keeps_its_minor_radius_in_the_bound() {
+        let minor = 1.1e-8;
+        let (lo, hi) = ellipse_2d_radius_bounds([1.0, 0.0], [0.0, minor]);
+        assert!(lo <= minor && hi >= 1.0, "radial bounds [{lo}, {hi}]");
+    }
+
+    #[test]
     fn depth_at_a_point_stops_projecting_at_the_work_limit() {
         let mut k = Kernel::default();
         let origin = Point3::new(0.0, 0.0, 0.0);
