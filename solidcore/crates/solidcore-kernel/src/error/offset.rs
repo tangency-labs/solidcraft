@@ -103,6 +103,14 @@ pub enum OffsetFailure {
         /// The blend face, of the operation's input.
         face: FaceId,
     },
+    /// A local-operation breakthrough merged offset sheets, but oriented winding-number
+    /// selection could not resolve every region's side: a surviving face lacks an
+    /// `OFFSET_VOID_ORIENT` tag (such as an unoriented closing cap), bounds the same region
+    /// on both sides, or adjacent regions disagree on their winding number.
+    BreakthroughWindingUnresolved {
+        /// The untagged or conflicting face of the merged result, if known.
+        face: Option<FaceId>,
+    },
     /// The operation was given no B-rep (a null body: upstream's `NER`, or its native 1007
     /// at the shell and offset APIs).
     BrepNotGiven,
@@ -507,7 +515,10 @@ pub enum OffsetFailure {
     /// The two met at an angle before the move (a plane moved off a round it was tangent to
     /// is not this: a wall closes that gap). `largest` is how far the plane could move and
     /// still meet the side: the distance from its old place to the side's extent there
-    /// (#18564). Refused before anything changes.
+    /// (#18564). Also the plane of `face` moved past where two kept cones or cylinders beside it,
+    /// square to it, no longer cross in it (a cone's top raised past the end of a notch in its
+    /// rim): `side` is the one of the smaller section, and `largest` how far the plane could move
+    /// before their circles there part (solidcraft#29693). Refused before anything changes.
     PastSide {
         /// The moved face, of the operation's input.
         face: FaceId,
@@ -954,6 +965,7 @@ impl OffsetFailure {
             | Self::ExtendedFaceCollapses { face, .. }
             | Self::FaceHasNoFaceuse { face } => Some(EntityRef::Face(face)),
             Self::WallsTouch { face, .. }
+            | Self::BreakthroughWindingUnresolved { face }
             | Self::LoopsCross { face, .. }
             | Self::LoopGapUncertified { face }
             | Self::LoopGapPassLimit { face, .. }
@@ -1128,6 +1140,7 @@ impl OffsetFailure {
         match self {
             Self::BlendRailWithoutSupport { .. }
             | Self::BlendSectionNotFound { .. }
+            | Self::BreakthroughWindingUnresolved { .. }
             | Self::BrepNotGiven
             | Self::Collapses { .. }
             | Self::CrossingUndecided
@@ -1232,6 +1245,7 @@ impl OffsetFailure {
         match self {
             Self::BlendRailWithoutSupport { .. }
             | Self::BlendSectionNotFound { .. }
+            | Self::BreakthroughWindingUnresolved { .. }
             | Self::BrepNotGiven
             | Self::Collapses { .. }
             | Self::CrossingUndecided
@@ -1352,6 +1366,7 @@ impl OffsetFailure {
             | Self::UnnamedFaceHasNoSurface
             | Self::VertexNotGiven => SM_ERR_NULL_POINTER,
             Self::BlendSectionNotFound { .. }
+            | Self::BreakthroughWindingUnresolved { .. }
             | Self::Collapses { .. }
             | Self::CrossingUndecided
             | Self::Defect { .. }
@@ -1425,6 +1440,7 @@ impl OffsetFailure {
         match self {
             Self::BlendRailWithoutSupport { .. }
             | Self::BlendSectionNotFound { .. }
+            | Self::BreakthroughWindingUnresolved { .. }
             | Self::CrossingUndecided
             | Self::CurveKindUnsupported { .. }
             | Self::DraftClosesWall { .. }
@@ -1958,6 +1974,13 @@ impl core::fmt::Display for OffsetFailure {
                 "the section of a blend that follows a moved face is not found: a rail's point \
                  drops onto neither the other rail nor the blend's surface",
             ),
+            Self::BreakthroughWindingUnresolved { face: Some(face) } => write!(
+                f,
+                "local-operation breakthrough winding could not be resolved at face {face:?}"
+            ),
+            Self::BreakthroughWindingUnresolved { face: None } => f.write_str(
+                "local-operation breakthrough winding could not be resolved across the merged regions",
+            ),
             Self::FollowedBlendIncomplete => f.write_str(
                 "invalid input: a followed blend not taken off has no blend face or rail",
             ),
@@ -2429,6 +2452,13 @@ mod tests {
                     below: 1.0,
                 },
                 ErrorKind::OffsetCollapses,
+                false,
+                false,
+                false,
+            ),
+            (
+                O::BreakthroughWindingUnresolved { face: Some(face) },
+                ErrorKind::Unsupported,
                 false,
                 false,
                 false,
@@ -3139,6 +3169,7 @@ mod tests {
             match o {
                 O::BlendRailWithoutSupport { .. } => "BlendRailWithoutSupport",
                 O::BlendSectionNotFound { .. } => "BlendSectionNotFound",
+                O::BreakthroughWindingUnresolved { .. } => "BreakthroughWindingUnresolved",
                 O::BrepNotGiven => "BrepNotGiven",
                 O::Collapses { .. } => "Collapses",
                 O::CrossingUndecided => "CrossingUndecided",

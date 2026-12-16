@@ -1,0 +1,29 @@
+{
+  "es": {
+    "diagnostic.save_cache_body_refusal_error_many_many": "Caché del modelo guardada parcialmente: {refusals}; {count} operaciones quedaron sin estado en caché, y al abrir este diseño se evaluarán de nuevo. {error_count} operaciones con errores (entre ellas {feature}) se dejaron fuera de la caché; al abrir este diseño solo se reevaluarán esas operaciones.",
+    "diagnostic.save_cache_body_refusal_error_many_one": "Caché del modelo guardada parcialmente: {refusals}; {count} operaciones quedaron sin estado en caché, y al abrir este diseño se evaluarán de nuevo. La operación {feature} tiene un error y se dejó fuera de la caché; al abrir este diseño solo se reevaluará esa operación.",
+    "diagnostic.save_cache_body_refusal_error_one": "Caché del modelo guardada parcialmente: {refusals}; {count} operación quedó sin estado en caché, y al abrir este diseño se evaluará de nuevo. La operación {feature} tiene un error y se dejó fuera de la caché; al abrir este diseño solo se reevaluará esa operación.",
+    "diagnostic.save_cache_body_refusal_error_one_many": "Caché del modelo guardada parcialmente: {refusals}; {count} operación quedó sin estado en caché, y al abrir este diseño se evaluará de nuevo. {error_count} operaciones con errores (entre ellas {feature}) se dejaron fuera de la caché; al abrir este diseño solo se reevaluarán esas operaciones.",
+    "diagnostic.save_cache_body_refusal_many": "Caché del modelo guardada parcialmente: {refusals}; {count} operaciones quedaron sin estado en caché, y al abrir este diseño se evaluarán de nuevo.",
+    "diagnostic.save_cache_body_refusal_one": "Caché del modelo guardada parcialmente: {refusals}; {count} operación quedó sin estado en caché, y al abrir este diseño se evaluará de nuevo.",
+    "diagnostic.save_cache_not_saved": "Caché del modelo no guardada: {reason}; al abrir este diseño se reconstruirá su modelo.",
+    "diagnostic.save_cache_partial": "Caché del modelo guardada parcialmente: la operación {feature} tiene un error y se dejó fuera de la caché; al abrir este diseño solo se reevaluará esa operación.",
+    "diagnostic.save_cache_partial_many": "Caché del modelo guardada parcialmente: {count} operaciones con errores (entre ellas {feature}) se dejaron fuera de la caché; al abrir este diseño solo se reevaluarán esas operaciones.",
+    "diagnostic.save_cache_reason.budget": "la caché no cabía o no se pudo codificar dentro del límite de tamaño del archivo del diseño",
+    "diagnostic.save_cache_reason.component_moved": "se movió un componente y su posición aún no se ha registrado",
+    "diagnostic.save_cache_reason.feature_checking": "la comprobación geométrica de una operación seguía en marcha (un guardado posterior a su fin la conserva)",
+    "diagnostic.save_cache_reason.feature_error": "la operación {feature} tiene un error",
+    "diagnostic.save_cache_reason.imports_checking": "aún se estaban comprobando las piezas de un archivo importado (un guardado posterior al fin de la comprobación las conserva)",
+    "diagnostic.save_cache_reason.imports_healed": "las piezas de un archivo importado se repararon tras la evaluación (un guardado posterior a la actualización las conserva)",
+    "diagnostic.save_cache_reason.legacy_names": "el diseño aún usa nombres antiguos de caras o aristas",
+    "diagnostic.save_cache_reason.no_evaluated_bodies": "no hay cuerpos evaluados que guardar en la caché",
+    "diagnostic.save_cache_reason.not_evaluated": "el modelo aún no se ha evaluado",
+    "diagnostic.save_cache_reason.not_up_to_date": "el modelo no estaba al día con el diseño",
+    "diagnostic.save_cache_reason.sketch_being_edited": "se está editando un boceto",
+    "diagnostic.save_limit_on_disk": "Guardado, pero el diseño ocupa {size} MB y supera el límite de {limit} MB de «Tamaño máximo de archivo al abrir»:{guidance}",
+    "diagnostic.save_limit_raise_desktop": "Sube el límite en Preferencias > General > Tamaño máximo de archivo al abrir, o inicia SolidCraft con --max-file-size (por ejemplo --max-file-size 2GB).",
+    "diagnostic.save_limit_unpacked": "Diseño guardado. Para volver a abrirlo hace falta un límite de tamaño de archivo mayor para su contenido descomprimido.{guidance}",
+    "diagnostic.save_limit_web_desktop": "La aplicación web no puede abrir archivos más grandes; la de escritorio permite subir el límite.",
+    "diagnostic.save_limit_web_tab": "la aplicación web no puede abrir archivos más grandes: una pestaña del navegador no puede contenerlos"
+  }
+}
