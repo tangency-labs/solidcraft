@@ -538,6 +538,27 @@ fn boundary_fill_keeps_its_place_when_components_are_reorganised() {
     assert_half_cube(&s, "Fill", 60.0, "with its tools in its component");
 }
 
+/// An independent copy of a component with such a fill has its own fill, at the same place in the
+/// copy as in the original, and takes it along when the copy is moved. The original stays.
+#[test]
+fn a_copied_component_keeps_its_boundary_fill_of_root_tools() {
+    let mut s = Session::default();
+    let half = cube_and_plane_with_a_component_beside_them(&mut s);
+    run(&mut s, "solid.boundary_fill", json!({"tools": ["Cube"], "planes": ["Cut"], "cells": [[15, 10, 10]], "body_name": "Fill"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    capture_50_along_x(&mut s, half);
+    let copied = run(&mut s, "component.paste_new", json!({"component": "Half", "translate": [0, 60, 0]}));
+    let component = copied["component"].as_u64().unwrap();
+    let copy = s.doc.occurrences.iter().find(|o| o.component == component).unwrap().id;
+    let body = s.model.state().bodies.iter().find(|b| s.doc.model_body_component(b) == component).unwrap().name.clone();
+    assert_ne!(body, "Fill");
+    assert_half_cube(&s, "Fill", 60.0, "the original, after the copy");
+    assert_half_cube(&s, &body, 60.0, "the copy");
+    capture_50_along_x(&mut s, copy);
+    assert_half_cube(&s, "Fill", 60.0, "the original, after the copy's move");
+    assert_half_cube(&s, &body, 110.0, "the copy, after its move");
+}
+
 /// An extrude in a child component from a shared root sketch captures the relative sketch frame
 /// at creation time, so joining or moving that component later moves the extruded body rigidly
 /// with the component instead of pulling it back to the root sketch's world placement.
