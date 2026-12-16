@@ -1527,9 +1527,11 @@ fn base_scene_key_with_names(
 /// The resolved ground-grid parameters that fully determine the drawn grid lines when no sketch
 /// plane is active: hashing these instead of the whole view-projection matrix lets orbits reuse
 /// the sketch scene whenever the snapped grid and its fade stay identical.
-fn ground_grid_key(app: &SolveApp, proj: &Proj) -> (u8, [u64; 3], u64, u64, u64) {
+fn ground_grid_key(app: &SolveApp, proj: &Proj) -> (u8, [u64; 3], u64, u64, u64, u64) {
     let half_height = app.cam.half_height();
-    let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, 0.0);
+    // The same pixel height the lines are drawn with. A resize or a scale change rebuilds the scene.
+    let viewport_px = f64::from(proj.rect.height().max(1.0)) * f64::from(app.viewport.pixels_per_point());
+    let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, viewport_px);
     let major = grid_ctx.grid_step(half_height).1;
     let tf = app.cam.to_frame(app.cam.target);
     let back = app.cam.to_frame(app.cam.back());
@@ -1566,6 +1568,7 @@ fn ground_grid_key(app: &SolveApp, proj: &Proj) -> (u8, [u64; 3], u64, u64, u64)
         fade.start.to_bits(),
         fade.end.to_bits(),
         half_height.to_bits(),
+        viewport_px.to_bits(),
     )
 }
 
@@ -27751,6 +27754,29 @@ mod grid_plane_tests {
                 }
             }
         }
+    }
+
+    /// The ground-grid scene is rebuilt when the picture's pixel height changes, including a
+    /// scale change that keeps the point height and doubles the pixels.
+    #[test]
+    fn the_ground_grid_cache_follows_the_picture_height() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.ui.show_grid = true;
+        app.ui.perspective = false;
+        app.cam.pitch = std::f64::consts::FRAC_PI_2;
+        let hash = |app: &SolveApp, h: f32| {
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, h));
+            let mut hasher = DefaultHasher::new();
+            ground_grid_key(app, &projection(app, rect)).hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_ne!(hash(&app, 200.0), hash(&app, 800.0), "a taller picture is a different grid");
+        app.viewport.set_pixels_per_point(2.0);
+        let scaled = hash(&app, 400.0);
+        app.viewport.set_pixels_per_point(1.0);
+        assert_eq!(scaled, hash(&app, 800.0), "the key uses the pixel height, not the point height");
     }
 
     /// #3087: zoomed in on a target below the ground (an orbit left it there), seen at a slant,
