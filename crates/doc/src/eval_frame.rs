@@ -1106,7 +1106,7 @@ fn cut_members(
                 if let Some(region) = region {
                     let roles: Vec<Vec<String>> = (0..region.face_count())
                         .map(|fi| {
-                            let Some(fp) = region.face_plane(fi) else { return Vec::new() };
+                            let Some(fp) = region.planar_face(fi) else { return Vec::new() };
                             let mut names = Vec::new();
                             for (cut_plane, role) in [(&ps_neg, "corner_start"), (&pe_neg, "corner_end")] {
                                 if matches!(

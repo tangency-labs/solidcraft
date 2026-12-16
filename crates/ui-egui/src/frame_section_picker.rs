@@ -879,9 +879,13 @@ fn show_sketch_canvas_and_list(
             }
         }
     });
-    // Derive hover unconditionally from current canvas and list responses so leaving both
-    // surfaces clears the highlight on the next frame.
-    picker.hovered = active_canvas_hover.or(list_hover);
+    // Derive hover unconditionally from current canvas and list responses and request a repaint
+    // whenever it changes so leaving both surfaces clears the canvas highlight immediately.
+    let next_hover = active_canvas_hover.or(list_hover);
+    if picker.hovered != next_hover {
+        picker.hovered = next_hover;
+        ui.ctx().request_repaint();
+    }
 
     ui.add_space(t.space_4);
     ui_kit::text(ui, tr!(app, "ui.frame_section.hint"), ui_kit::Text::Hint("frame_section_hint"));
